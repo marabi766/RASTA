@@ -15,7 +15,12 @@ import {
   JalaliDateInput,
   controlClassName,
 } from '@/ui';
-import { loadRfqSuppliers, submitRfqIssue, type RfqSupplierPage } from './issue-actions';
+import {
+  checkRfqIssue,
+  loadRfqSuppliers,
+  submitRfqIssue,
+  type RfqSupplierPage,
+} from './issue-actions';
 
 function Invitees({
   fields,
@@ -355,7 +360,8 @@ export function IssueForm({
   const hasInvalidWeight = weights.includes(null);
   const balanced = remaining === 0 && !hasInvalidWeight;
   const next = useRef(1);
-  const [result, setResult] = useState<IssueResult | null>(null);
+  const [result, setResult] = useState<IssueResult | { kind: 'LINKED'; href: string } | null>(null);
+  const [check, setCheck] = useState<'checking' | 'unresolved' | null>(null);
   const [pending, setPending] = useState(false);
   const sending = useRef(false);
   const [names, setNames] = useState(new Map<string, string>());
@@ -383,11 +389,30 @@ export function IssueForm({
     setReview({ post, deadline, invitees, weights: weights.filter((weight) => weight !== null) });
   }
 
+  async function checkLink(): Promise<void> {
+    if (!review || !retry || sending.current) return;
+    sending.current = true;
+    setCheck('checking');
+    try {
+      const href = await checkRfqIssue({
+        csrfToken: review.post.get(CSRF_FIELD),
+        baseline: review.post.get(BASELINE_FIELD),
+      });
+      if (href) setResult({ kind: 'LINKED', href });
+      setCheck(href ? null : 'unresolved');
+    } catch {
+      setCheck('unresolved');
+    } finally {
+      sending.current = false;
+    }
+  }
+
   async function send(): Promise<void> {
     if (!review || sending.current) return;
     // The signed baseline carries the submission ID. Never rebuild a reviewed post on retry.
     const { post } = review;
     sending.current = true;
+    setCheck(null);
     setPending(true);
     onLockChange?.('pending');
     try {
@@ -404,10 +429,14 @@ export function IssueForm({
     }
   }
 
-  if (result?.kind === 'CONFIRMED')
+  if (result?.kind === 'CONFIRMED' || result?.kind === 'LINKED')
     return (
-      <div className="flex flex-col items-start gap-3">
-        <Alert tone="success">صدور استعلام تأیید شد.</Alert>
+      <div dir="rtl" className="flex flex-col items-start gap-3">
+        {result.kind === 'CONFIRMED' ? (
+          <Alert tone="success">صدور استعلام تأیید شد.</Alert>
+        ) : (
+          <p role="status">برای این خرید تجمیعی استعلامی ثبت شده است.</p>
+        )}
         <ButtonLink href={result.href}>مشاهده استعلام</ButtonLink>
       </div>
     );
@@ -502,9 +531,12 @@ export function IssueForm({
       {result?.kind === 'INVALID' && <Alert tone="danger">{result.message}</Alert>}
       {retry && (
         <Alert tone="warning">
-          نتیجه صدور هنوز تأیید نشده است. فقط همین درخواست را دوباره بررسی کنید یا وضعیت خرید تجمیعی
-          را ببینید. شناسه پیگیری <Identifier>{retry.correlationId}</Identifier>
+          نتیجه صدور هنوز تأیید نشده است. می‌توانید وضعیت استعلام را بدون ارسال دوباره درخواست بررسی
+          کنید. شناسه پیگیری <Identifier>{retry.correlationId}</Identifier>
         </Alert>
+      )}
+      {check === 'unresolved' && (
+        <p role="status">وضعیت استعلام هنوز مشخص نیست. درخواستی دوباره ارسال نشد.</p>
       )}
       {review ? (
         <>
@@ -520,11 +552,25 @@ export function IssueForm({
                 ویرایش استعلام
               </Button>
             )}
-            <Button type="button" disabled={pending} onClick={() => void send()}>
+            {retry && (
+              <Button
+                type="button"
+                disabled={pending || check === 'checking'}
+                onClick={() => void checkLink()}
+              >
+                {check === 'checking' ? 'در حال بررسی…' : 'بررسی وضعیت استعلام'}
+              </Button>
+            )}
+            <Button
+              type="button"
+              tone={retry ? 'secondary' : 'primary'}
+              disabled={pending || check === 'checking'}
+              onClick={() => void send()}
+            >
               {pending
-                ? 'در حال بررسی…'
+                ? 'در حال ارسال…'
                 : retry
-                  ? 'بررسی دوباره همین درخواست'
+                  ? 'ارسال دوباره همین درخواست'
                   : 'تأیید و صدور استعلام محرمانه'}
             </Button>
           </div>

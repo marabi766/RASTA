@@ -3,9 +3,13 @@ import { AggregationActions } from './AggregationActions';
 import { submitAggregationCancel } from './cancel-actions';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { IssueForm } from './IssueForm';
-import { loadRfqSuppliers, submitRfqIssue } from './issue-actions';
+import { checkRfqIssue, loadRfqSuppliers, submitRfqIssue } from './issue-actions';
 
-jest.mock('./issue-actions', () => ({ submitRfqIssue: jest.fn(), loadRfqSuppliers: jest.fn() }));
+jest.mock('./issue-actions', () => ({
+  checkRfqIssue: jest.fn(),
+  submitRfqIssue: jest.fn(),
+  loadRfqSuppliers: jest.fn(),
+}));
 
 const tokens = { csrfToken: 'csrf', baseline: 'initial-token' };
 const pickerFields = { ...tokens, canBrowseSuppliers: true };
@@ -13,6 +17,8 @@ const browseLabel = 'انتخاب از فهرست تأمین‌کنندگان';
 const reviewLabel = 'بازبینی استعلام محرمانه';
 const confirmLabel = 'تأیید و صدور استعلام محرمانه';
 const editLabel = 'ویرایش استعلام';
+const checkLabel = 'بررسی وضعیت استعلام';
+const retryLabel = 'ارسال دوباره همین درخواست';
 
 function changeWeight(index: number, value: string): void {
   fireEvent.change(screen.getAllByLabelText(/وزن به واحد پایه/)[index]!, { target: { value } });
@@ -159,6 +165,45 @@ it('keeps the draft through empty pages and lookup failure', async () => {
   expect(screen.getByDisplayValue('ORG-B')).toBe(field);
 });
 
+it('shows only the linked RFQ after a lost reply without confirming or reposting', async () => {
+  const submit = jest.mocked(submitRfqIssue).mockClear().mockResolvedValueOnce({
+    kind: 'UNCONFIRMED',
+    correlationId: 'COR-1',
+  });
+  const href = '/procurement/discovery/RFQ-1?side=BUYER&ctx=scope';
+  const check = jest.mocked(checkRfqIssue).mockClear().mockResolvedValueOnce(href);
+  render(
+    <AggregationActions
+      issue={{ fields: tokens, maxCriteria: 2, natures: ['INQUIRY'] }}
+      cancel={tokens}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText(/ماهیت خرید/), { target: { value: 'INQUIRY' } });
+  fireEvent.change(screen.getByLabelText(/مهلت دریافت پیشنهادها/), {
+    target: { value: '۱۴۰۵/۰۶/۲۸ ۲۳:۵۹' },
+  });
+  fireEvent.change(screen.getByLabelText(/شناسه سازمان‌های دعوت/), { target: { value: 'ORG-B' } });
+  fireEvent.change(screen.getByLabelText(/کد معیار/), { target: { value: 'QUALITY' } });
+  fireEvent.change(screen.getByLabelText(/عنوان معیار/), { target: { value: 'کیفیت' } });
+  fireEvent.change(screen.getByLabelText(/روش امتیازدهی/), { target: { value: 'PASS_FAIL' } });
+  fireEvent.change(screen.getByLabelText(/حداکثر امتیاز/), { target: { value: '۱' } });
+  changeWeight(0, '۱۰۰۰۰');
+  fireEvent.click(screen.getByText(reviewLabel));
+  fireEvent.click(screen.getByText(confirmLabel));
+  const button = await screen.findByText(checkLabel);
+  fireEvent.click(button);
+  fireEvent.click(button);
+  expect((await screen.findByRole('link', { name: 'مشاهده استعلام' })).getAttribute('href')).toBe(
+    href,
+  );
+  expect(check.mock.calls).toEqual([[tokens]]);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText('صدور استعلام تأیید شد.')).toBeNull();
+  expect(screen.queryByText(retryLabel)).toBeNull();
+  expect(screen.queryByLabelText(/دلیل لغو خرید تجمیعی/)).toBeNull();
+  expect(document.body.innerHTML).not.toContain('ORG-B');
+});
+
 it('edits paged and manual invitations before confirming and retries only the exact signed post', async () => {
   const load = jest.mocked(loadRfqSuppliers).mockClear();
   const first = {
@@ -251,7 +296,7 @@ it('edits paged and manual invitations before confirming and retries only the ex
   const confirm = screen.getByRole('button', { name: confirmLabel });
   fireEvent.click(confirm);
   fireEvent.click(confirm);
-  const retry = await screen.findByRole('button', { name: 'بررسی دوباره همین درخواست' });
+  const retry = await screen.findByRole<HTMLButtonElement>('button', { name: retryLabel });
   expect(submit).toHaveBeenCalledTimes(1);
   expect(lock).toHaveBeenLastCalledWith('locked');
   expect(screen.queryByRole('button', { name: editLabel })).toBeNull();
@@ -272,6 +317,23 @@ it('edits paged and manual invitations before confirming and retries only the ex
   expect(post.get('label.0')).toBe('کیفیت ساخت');
   expect(post.get('weightBp.0')).toBe('۱۰۰۰۰');
   expect(post.has('code.1')).toBe(false);
+  const check = jest
+    .mocked(checkRfqIssue)
+    .mockClear()
+    .mockResolvedValueOnce(null)
+    .mockRejectedValueOnce(new Error('private-error'));
+  for (const attempt of [1, 2]) {
+    fireEvent.click(screen.getByText(checkLabel));
+    expect(retry.disabled).toBe(true);
+    fireEvent.click(retry);
+    await screen.findByText(/وضعیت استعلام هنوز مشخص نیست/);
+    expect(check).toHaveBeenNthCalledWith(attempt, tokens);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(lock).toHaveBeenLastCalledWith('locked');
+    expect(screen.queryByText('مشاهده استعلام')).toBeNull();
+    expect(screen.queryByLabelText(/شناسه سازمان‌های دعوت/)).toBeNull();
+    expect(document.body.innerHTML).not.toContain('private-error');
+  }
   fireEvent.click(retry);
   expect((await screen.findByText('مشاهده استعلام')).closest('a')?.getAttribute('href')).toBe(href);
   expect(submit).toHaveBeenCalledTimes(2);
