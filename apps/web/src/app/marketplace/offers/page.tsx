@@ -68,6 +68,41 @@ const STATUS_LABELS: Record<NonNullable<SellerOfferFilters['status']>, string> =
   WITHDRAWN: 'پس‌گرفته‌شده',
 };
 
+function OfferStatusSummary({
+  session,
+  offers,
+  filters,
+}: {
+  session: WebSession;
+  offers: readonly SellerOffer[];
+  filters: SellerOfferFilters;
+}): ReactElement {
+  const counts = new Map<SellerOffer['status'], number>();
+  for (const { status } of offers) {
+    counts.set(status, (counts.get(status) ?? 0) + 1);
+  }
+
+  return (
+    <section aria-labelledby="offer-status-summary" dir="rtl" className="mb-4">
+      <h3 id="offer-status-summary" className="mb-2 text-sm font-semibold">
+        وضعیت پیشنهادهای همین صفحه
+      </h3>
+      <ul className="flex flex-wrap gap-2">
+        {[...counts].map(([status, count]) => (
+          <li key={status}>
+            <ButtonLink
+              href={pageHref(session, '/marketplace/offers', { ...filters, status })}
+              tone="secondary"
+            >
+              {`${STATUS_LABELS[status]}، ${toPersianDigits(String(count))} پیشنهاد`}
+            </ButtonLink>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 function sellerForm(
   session: WebSession,
   offer: SellerOffer | null,
@@ -621,6 +656,7 @@ export default async function SellerOffersPage({
                 پیشنهادها به ترتیب نزولی شناسه نمایش داده می‌شوند. موجودی را فروشنده اعلام کرده است
                 و ممکن است با موجودی انبار متفاوت باشد.
               </p>
+              <OfferStatusSummary session={session} offers={result.data.items} filters={filters} />
               <OffersTable
                 session={session}
                 offers={result.data.items}
