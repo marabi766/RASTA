@@ -924,6 +924,9 @@ export function AssetRecords({
                 review.tokens,
               ])}
               requireSelection={quoteLinks.requireSelection ?? false}
+              newSaleOffers={
+                validComparison && renewal === undefined ? quotes.data.offers : undefined
+              }
               review={review}
               samples={samples}
             />

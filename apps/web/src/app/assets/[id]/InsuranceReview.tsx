@@ -202,6 +202,7 @@ function reviewMessage(state: LocalState): string | null {
 
 type ReviewProps = {
   review: InsuranceReviewForm;
+  newSaleOffers: Preview['offers'] | undefined;
   samples: Labels;
   requireSelection: boolean;
 };
@@ -384,6 +385,7 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
+  newSaleOffers,
   samples,
   requireSelection,
   picked,
@@ -402,9 +404,8 @@ function OfferReview({
   const message = reviewMessage(state);
   const { preview } = review;
   const renewal = review.renewalPolicyId !== null;
-  const choices = SAMPLES.filter(
-    (id) => review.tokens[id] && (!renewal || preview?.offers[id].status === 'AVAILABLE'),
-  );
+  const offers = renewal ? preview?.offers : newSaleOffers;
+  const choices = SAMPLES.filter((id) => review.tokens[id] && offers?.[id].status === 'AVAILABLE');
   const reopened = state.kind === 'SIMULATED' && state.reopened;
   const selected = reopened
     ? state.sample
@@ -429,6 +430,18 @@ function OfferReview({
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const groupId = useId();
   if (!choices.length && !restored && initial.kind !== 'SAVED_RECEIPT') return null;
+  const termsId = (id: keyof Labels): string | undefined =>
+    renewal ? undefined : `${groupId}-${id}-terms`;
+  function saleTerms(id: keyof Labels): ReactElement | null {
+    const offer = newSaleOffers?.[id];
+    if (renewal || offer?.status !== 'AVAILABLE') return null;
+    return (
+      <span id={termsId(id)} className="flex flex-col gap-1 break-words text-sm text-content">
+        <span>حق بیمه {formatMoney(offer.premiumMinor)}</span>
+        <span>فرانشیز {formatMoney(offer.deductibleMinor)}</span>
+      </span>
+    );
+  }
   return (
     <div dir="rtl" className="flex flex-col gap-3">
       <h3 className="font-medium text-content">
@@ -463,17 +476,25 @@ function OfferReview({
                 {renewal ? 'پیشنهاد تمدید را انتخاب کنید' : 'پیشنهاد بیمه را انتخاب کنید'}
               </legend>
               {choices.map((id) => (
-                <label key={id} htmlFor={`${groupId}-${id}`} className="flex items-center gap-2">
+                <label
+                  key={id}
+                  htmlFor={`${groupId}-${id}`}
+                  className="flex min-w-0 items-center gap-2"
+                >
                   <input
                     id={`${groupId}-${id}`}
                     type="radio"
                     name={groupId}
                     aria-label={samples[id]}
+                    aria-describedby={termsId(id)}
                     ref={focusOffer === id ? focusOfferControl : null}
                     checked={selected === id}
                     onChange={() => select(id)}
                   />
-                  {samples[id]}
+                  <span className="min-w-0">
+                    {samples[id]}
+                    {saleTerms(id)}
+                  </span>
                 </label>
               ))}
             </fieldset>
@@ -489,11 +510,18 @@ function OfferReview({
             <form
               key={id}
               action={action}
+              className="flex min-w-0 flex-col gap-2"
               ref={!showRadios && focusOffer === id ? focusOfferControl : null}
             >
               <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
               <input type="hidden" name={BASELINE_FIELD} value={review.tokens[id]} />
-              <Button type="submit" className="w-full" disabled={pending}>
+              {!showRadios && saleTerms(id)}
+              <Button
+                type="submit"
+                className="w-full"
+                disabled={pending}
+                aria-describedby={termsId(id)}
+              >
                 بررسی پیشنهاد {samples[id]}
               </Button>
             </form>
