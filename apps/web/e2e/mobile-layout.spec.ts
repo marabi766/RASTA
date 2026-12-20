@@ -1,5 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   loadProvinceProfile,
   PROVINCE_MODULE_REGISTRY,
@@ -152,6 +154,63 @@ if (fullProfile) {
         isMobile: width === 360,
         hasTouch: width === 360,
       });
+      test('compares both offline CLI manifests without uploading them', async ({
+        context,
+        page,
+      }, info) => {
+        await installLayoutSession(context, 'platform');
+        trackBrowserErrors(page);
+        const dir = info.outputPath('manifests');
+        await mkdir(dir, { recursive: true });
+        const destinations = [...services].map((id) => 'rasta_' + id.replaceAll('-', '_'));
+        await Promise.all(
+          destinations.map((name) =>
+            writeFile(join(dir, name + '.dump'), 'isolated fixture for ' + name),
+          ),
+        );
+        function cli(...args: string[]) {
+          return execFileSync(
+            process.execPath,
+            [join(__dirname, '../../../scripts/province-bundle-plan.mjs'), ...args],
+            {
+              input: JSON.stringify(destinations),
+              env: { RASTA_PROVINCE_PROFILE: JSON.stringify(profile) },
+              timeout: 15_000,
+            },
+          );
+        }
+        const restore = cli('--create-restore-manifest');
+        const backup = cli('--create-dump-manifest', dir);
+        const files = [backup, restore].map((buffer, i) => ({
+          name: 'operator-only-' + i + '.json',
+          mimeType: 'application/json',
+          buffer,
+        }));
+        await page.goto('/platform');
+        const summary = page.getByText('بررسی پوشش پشتیبان');
+        await summary.click();
+        const picker = page.getByLabel('انتخاب دو فهرست');
+        const requests: string[] = [];
+        page.on('request', (request) => {
+          if (request.method() !== 'GET' || request.url().includes('operator-only-'))
+            requests.push(request.method());
+        });
+        await picker.setInputFiles(files);
+        await expect(page.getByText(/سرویس موردنیاز را پوشش/)).toBeVisible();
+        await expect(page.getByText(/بررسی و بازیابی را در محیط جداگانه/)).toBeVisible();
+        expect(await picker.inputValue()).toBe('');
+        const size = await pageOverflow(page);
+        expect(Math.max(size.body, size.html)).toBeLessThanOrEqual(size.innerWidth);
+        await picker.setInputFiles([files[0], { ...files[1], buffer: Buffer.from('{}') }]);
+        await expect(page.getByText(/دو فهرست معتبر/)).toBeVisible();
+        await expect(page.getByText(/سرویس موردنیاز را پوشش/)).toHaveCount(0);
+        await summary.click();
+        await expect(page.getByText(/دو فهرست معتبر/)).toHaveCount(0);
+        await summary.click();
+        await expect(page.getByRole('button', { name: 'پاک کردن نتیجه' })).toHaveCount(0);
+        expect(requests).toEqual([]);
+        expect(browserErrors.get(page)).toEqual([]);
+      });
       test('checks dependencies and exports the selected change', async ({ context, page }) => {
         await installLayoutSession(context, 'platform');
         trackBrowserErrors(page);
@@ -198,6 +257,7 @@ if (fullProfile) {
     expect(response?.status()).toBe(200);
     await expect(page.getByRole('heading', { name: 'مدیریت سامانه', level: 1 })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'پیکربندی استان' })).toHaveCount(0);
+    await expect(page.getByText('بررسی پوشش پشتیبان')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' })).toHaveCount(0);
   });
 }
