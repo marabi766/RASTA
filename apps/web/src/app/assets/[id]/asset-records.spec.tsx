@@ -14,6 +14,7 @@ import { readFromGateway } from '@/server/assets';
 import { actingAccessToken } from '@/test/session-token';
 
 import { AssetRecords, type AssetRecordsProps } from './AssetRecords';
+import { HistoryDateField } from './AssetRecordsPolicyLookup';
 import { submitInsuranceReview } from './insurance-actions';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
@@ -1064,6 +1065,70 @@ describe('fixture comparison', () => {
         expect(byDate().getByRole('alert')).toHaveTextContent('تاریخ آغاز را وارد کنید');
         expect(byDate().queryByRole('region')).toBeNull();
         expect(byDate().queryByRole('list')).toBeNull();
+      });
+
+      it('reports each Tehran day once to the current listener and detaches replaced calendars', async () => {
+        const initial = jest.fn();
+        const current = jest.fn();
+        const field = (value: string | null, onDay: (date: string | null) => void, reset = 0) => (
+          <HistoryDateField
+            label="تاریخ آغاز شمسی به وقت تهران"
+            day={value}
+            error={undefined}
+            reset={reset}
+            focusOnReset
+            onDay={onDay}
+          />
+        );
+        const { container, rerender, unmount } = render(field('', initial));
+        const hidden = (): HTMLInputElement =>
+          container.querySelector<HTMLInputElement>('input[type="hidden"]')!;
+        const original = hidden();
+        const type = (value: string): void => {
+          fireEvent.change(screen.getByRole('textbox'), { target: { value } });
+        };
+        const pick = async (value: string): Promise<void> => {
+          fireEvent.click(screen.getByText('انتخاب از تقویم شمسی'));
+          fireEvent.change(await screen.findByLabelText('روز'), { target: { value } });
+          fireEvent.click(screen.getByRole('button', { name: 'اعمال تاریخ' }));
+        };
+
+        type(day);
+        // The parent commits the typed date before the hidden input mutation is delivered.
+        rerender(field('2027-01-11', current));
+        await Promise.resolve();
+        expect(initial.mock.calls).toEqual([['2027-01-11']]);
+        expect(current).not.toHaveBeenCalled();
+        await pick('20');
+        expect(current.mock.calls).toEqual([['2027-01-10']]);
+        rerender(field('2027-01-10', current));
+        type('۱۴۰۵/۱۳/۲۰');
+        rerender(field(null, current));
+        type('');
+        rerender(field('', current));
+        type(day);
+        rerender(field('2027-01-11', current));
+        await Promise.resolve();
+        expect(current.mock.calls).toEqual([['2027-01-10'], [null], [''], ['2027-01-11']]);
+
+        rerender(field('', current, 1));
+        const replacement = hidden();
+        expect(replacement).not.toBe(original);
+        expect(screen.getByRole('textbox')).toHaveFocus();
+        expect(screen.getByRole('textbox')).toHaveValue('');
+        original.value = '2027-01-12';
+        await Promise.resolve();
+        expect(current).toHaveBeenCalledTimes(4);
+        type(day);
+        rerender(field('2027-01-11', current, 1));
+        await pick('22');
+        expect(current).toHaveBeenLastCalledWith('2027-01-12');
+        replacement.value = '2027-01-13';
+        unmount();
+        replacement.value = '2027-01-14';
+        await Promise.resolve();
+        expect(initial).toHaveBeenCalledTimes(1);
+        expect(current).toHaveBeenCalledTimes(6);
       });
 
       it('uses the end picker across the Tehran offset change and resets both dates on asset switch', async () => {
