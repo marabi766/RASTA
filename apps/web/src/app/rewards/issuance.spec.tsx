@@ -43,6 +43,16 @@ const revoked = {
 };
 const summary = { originalPoints: '14346', compensationPoints: '-2001', remainingPoints: '12345' };
 const fixture = { source: 'FIXTURE', history: [issued, revoked], summary };
+const mixed = {
+  source: 'FIXTURE',
+  history: [
+    issued,
+    revoked,
+    { ...issued, issuanceId: 'private-third', originalPoints: 55, remainingPoints: 55 },
+    { ...revoked, issuanceId: 'private-fourth', originalPoints: 99, compensationPoints: -99 },
+  ],
+  summary: { originalPoints: '14500', compensationPoints: '-2100', remainingPoints: '12400' },
+};
 const empty = {
   source: 'FIXTURE',
   history: [],
@@ -78,9 +88,13 @@ beforeEach(() => {
   jest.mocked(currentSession).mockReset();
 });
 
-async function render(session: WebSession, data: unknown, status = 200): Promise<string> {
-  jest.mocked(currentSession).mockResolvedValue(session);
-  gateway.mockImplementation(async (url) => {
+function stubReads(
+  request: typeof gateway,
+  session: WebSession,
+  data: unknown,
+  status: number,
+): void {
+  request.mockImplementation(async (url) => {
     if (String(url) === issuanceUrl) return Response.json(data, { status });
     if (String(url) === base) {
       const balance = {
@@ -107,13 +121,20 @@ async function render(session: WebSession, data: unknown, status = 200): Promise
     }
     return Response.json({}, { status: 403 });
   });
-  const html = renderToStaticMarkup(
-    await RewardsPage({ searchParams: Promise.resolve({ ctx: pageContext(member()) }) }),
-  );
+}
+
+async function render(
+  session: WebSession,
+  data: unknown,
+  status = 200,
+  query: Record<string, string | string[]> = { ctx: pageContext(member()) },
+): Promise<string> {
+  jest.mocked(currentSession).mockResolvedValue(session);
+  stubReads(gateway, session, data, status);
+  const html = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(query) }));
   expect(nonStandardSpelling(html)).toBeNull();
   expectNotDisclosed(html, [
-    issued.issuanceId,
-    revoked.issuanceId,
+    ...mixed.history.map((row) => row.issuanceId),
     'private-order',
     'issuanceId',
     '990001',
@@ -128,9 +149,28 @@ async function render(session: WebSession, data: unknown, status = 200): Promise
   return html;
 }
 
+function issuanceSection(html: string): string {
+  const section = html.split('aria-labelledby="issuance"')[1]?.split('</section>')[0];
+  if (!section) throw new Error('Missing issuance section');
+  return section;
+}
+
+function filterQuery(section: string, value: string | null): Record<string, string> {
+  const links = Array.from(
+    section.matchAll(/href="([^"]*#issuance)"/g),
+    ([, href]) => new URL(String(href).replaceAll('&amp;', '&'), 'https://portal.test'),
+  );
+  const link = links.find((url) => url.searchParams.get('issuance') === value);
+  if (!link) throw new Error('Missing issuance filter link');
+  expect(link.pathname).toBe('/rewards');
+  const query = Object.fromEntries(link.searchParams);
+  expect(query).toEqual(value ? { issuance: value, ctx: pageContext(member()) } : {});
+  return query;
+}
+
 it('keeps exact signed simulation totals and revoked rows separate from the rewards balance', async () => {
   const html = await render(member(), fixture);
-  const section = html.split('aria-labelledby="issuance"')[1]?.split('</section>')[0];
+  const section = issuanceSection(html);
   expect(section).toContain('شبیه‌سازی');
   expect(section).toContain('قابل خرج یا تبدیل به اعتبار نیستند');
   expect(section).toMatch(
@@ -147,6 +187,93 @@ it('keeps exact signed simulation totals and revoked rows separate from the rewa
       ],
     },
   });
+});
+
+it('filters mixed awards locally with independent totals and original positions', async () => {
+  const all = issuanceSection(await render(member(), mixed));
+  expect(all).toContain('همه (۴)');
+  expect(all).toContain('با امتیاز باقی‌مانده (۲)');
+  expect(all).toContain('باطل‌شده با کسر کامل امتیاز (۲)');
+  expect(all).not.toContain('مورد انتخاب‌شده');
+  const retained = issuanceSection(
+    await render(member(), mixed, 200, filterQuery(all, 'retained')),
+  );
+  const compensated = issuanceSection(
+    await render(member(), mixed, 200, filterQuery(retained, 'compensated')),
+  );
+  for (const section of [retained, compensated]) {
+    expect(section).toMatch(/کل سابقه.*۱۴٬۵۰۰.*−۲٬۱۰۰.*۱۲٬۴۰۰.*۲ مورد انتخاب‌شده/);
+    expect(section).toContain('جزئیات ۲ مورد صدور');
+  }
+  expect(retained).toMatch(/مورد انتخاب‌شده.*۱۲٬۴۰۰.*>۰<.*۱۲٬۴۰۰.*<details open/);
+  expect(retained).toMatch(/صدور ۱<.*۱۲٬۳۴۵.*صدور ۳<.*۵۵/);
+  expect(retained).not.toMatch(/صدور [۲۴]|۲٬۰۰۱|۹۹/);
+  expect(compensated).toMatch(/مورد انتخاب‌شده.*۲٬۱۰۰.*−۲٬۱۰۰.*>۰<.*<details open/);
+  expect(compensated).toMatch(/صدور ۲ \(باطل‌شده\).*−۲٬۰۰۱.*صدور ۴ \(باطل‌شده\).*−۹۹/);
+  expect(compensated).not.toMatch(/صدور [۱۳]|۱۲٬۳۴۵|۵۵/);
+  expect(
+    gateway.mock.calls
+      .filter(([url]) => String(url).includes('/issuance'))
+      .map(([url]) => String(url)),
+  ).toEqual([issuanceUrl, issuanceUrl, issuanceUrl]);
+});
+
+it('shows zero matches without losing the full summary and resets through the all link', async () => {
+  const single = {
+    source: 'FIXTURE',
+    history: [issued],
+    summary: { originalPoints: '12345', compensationPoints: '0', remainingPoints: '12345' },
+  };
+  const all = issuanceSection(await render(member(), single));
+  const none = issuanceSection(
+    await render(member(), single, 200, filterQuery(all, 'compensated')),
+  );
+  expect(none).toMatch(/کل سابقه.*۱۲٬۳۴۵.*۰ مورد انتخاب‌شده.*>۰<.*>۰<.*>۰</);
+  expect(none).toContain('موردی با این فیلتر پیدا نشد');
+  expect(none).not.toMatch(/<details|هنوز امتیازی/);
+  const reset = issuanceSection(await render(member(), single, 200, filterQuery(none, null)));
+  expect(reset).toEqual(all);
+  expect(reset).toContain('صدور ۱');
+});
+
+it('ignores unknown, repeated and stale filter values without reflecting them', async () => {
+  for (const query of [
+    { ctx: pageContext(member()), issuance: issued.issuanceId },
+    { ctx: pageContext(member()), issuance: ['retained', 'compensated'] },
+    { ctx: pageContext(member('ORG-B')), issuance: 'compensated' },
+  ]) {
+    const section = issuanceSection(await render(member(), fixture, 200, query));
+    expect(section).toMatch(/صدور ۱.*صدور ۲/);
+    expect(section).not.toContain('مورد انتخاب‌شده');
+  }
+});
+
+it('hides the filters and skips the issuance read when insurance is disabled', async () => {
+  const profile = process.env.RASTA_PROVINCE_PROFILE;
+  try {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'test',
+      modules: ['rewards'],
+    });
+    await jest.isolateModulesAsync(async () => {
+      const { renderToStaticMarkup: renderIsolated } = await import('react-dom/server');
+      const { default: page } = await import('./page');
+      const { currentSession: session } = await import('@/server/current-session');
+      const { credentialFetch: request } = await import('@/server/credential-fetch');
+      jest.mocked(session).mockResolvedValue(member());
+      stubReads(jest.mocked(request), member(), fixture, 200);
+      const searchParams = Promise.resolve({ ctx: pageContext(member()), issuance: 'retained' });
+      const html = renderIsolated(await page({ searchParams }));
+      expect(html).toContain('>۵۷</dd>');
+      expect(html).not.toMatch(/issuance|فیلتر سابقهٔ صدور|۱۴٬۳۴۶/);
+      expect(
+        jest.mocked(request).mock.calls.some(([url]) => String(url).includes('/issuance')),
+      ).toBe(false);
+    });
+  } finally {
+    if (profile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+    else process.env.RASTA_PROVINCE_PROFILE = profile;
+  }
 });
 
 it('drops previous awards on a tenant switch and makes a fresh, scoped GET even with a stale context', async () => {

@@ -846,10 +846,16 @@ function IssuancePoints({
   );
 }
 
+type IssuanceFilter = 'retained' | 'compensated';
+
 function IssuanceDetails({
   result,
+  filter,
+  href,
 }: {
   result: NonNullable<Awaited<ReturnType<typeof fetchMyIssuance>>>;
+  filter: IssuanceFilter | undefined;
+  href: (filter?: IssuanceFilter) => string;
 }): React.JSX.Element {
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
     return <p>سابقهٔ شبیه‌سازی در دسترس نیست.</p>;
@@ -862,24 +868,72 @@ function IssuanceDetails({
     );
   const { history, summary } = result.data;
   if (!history.length) return <p>هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است.</p>;
+  const matches: { number: number; row: IssuanceHistory['history'][number] }[] = [];
+  const counts = { retained: 0, compensated: 0 };
+  let original = 0n;
+  let compensation = 0n;
+  // The reader accepts only intact awards or a single full offset.
+  for (const [index, row] of history.entries()) {
+    const status = row.compensationPoints === 0 ? 'retained' : 'compensated';
+    counts[status]++;
+    if (filter && filter !== status) continue;
+    matches.push({ number: index + 1, row });
+    if (filter) {
+      original += BigInt(row.originalPoints);
+      compensation += BigInt(row.compensationPoints);
+    }
+  }
+  const options = [
+    { value: undefined, label: 'همه', count: history.length },
+    { value: 'retained', label: 'با امتیاز باقی‌مانده', count: counts.retained },
+    { value: 'compensated', label: 'باطل‌شده با کسر کامل امتیاز', count: counts.compensated },
+  ] as const;
   return (
     <>
-      <h3 className="font-semibold">جمع امتیازهای صدور</h3>
+      <h3 className="font-semibold">جمع امتیازهای صدور در کل سابقه</h3>
       <IssuancePoints values={summary} />
-      <details>
-        <summary className="cursor-pointer">جزئیات {points(history.length)} مورد صدور</summary>
-        <ol className="divide-y divide-border">
-          {history.map((row, index) => (
-            <li key={index} className="space-y-2 py-3">
-              <h4 className="font-medium">
-                صدور {points(index + 1)}
-                {row.compensationPoints < 0 && ' (باطل‌شده)'}
-              </h4>
-              <IssuancePoints values={row} />
-            </li>
-          ))}
-        </ol>
-      </details>
+      <nav aria-label="فیلتر سابقهٔ صدور" className="flex flex-wrap gap-2">
+        {options.map(({ value, label, count }) => (
+          <ButtonLink
+            key={value ?? 'all'}
+            href={href(value)}
+            tone={filter === value ? 'primary' : 'secondary'}
+            aria-current={filter === value ? 'true' : undefined}
+          >
+            {label} ({points(count)})
+          </ButtonLink>
+        ))}
+      </nav>
+      {filter && (
+        <>
+          <h3 className="font-semibold">جمع امتیازهای {points(matches.length)} مورد انتخاب‌شده</h3>
+          <IssuancePoints
+            values={{
+              originalPoints: original.toString(),
+              compensationPoints: compensation.toString(),
+              remainingPoints: (original + compensation).toString(),
+            }}
+          />
+        </>
+      )}
+      {matches.length === 0 ? (
+        <p>موردی با این فیلتر پیدا نشد. برای دیدن کل سابقه «همه» را انتخاب کنید.</p>
+      ) : (
+        <details open={!!filter}>
+          <summary className="cursor-pointer">جزئیات {points(matches.length)} مورد صدور</summary>
+          <ol className="divide-y divide-border">
+            {matches.map(({ row, number }) => (
+              <li key={number} value={number} className="space-y-2 py-3">
+                <h4 className="font-medium">
+                  صدور {points(number)}
+                  {row.compensationPoints < 0 && ' (باطل‌شده)'}
+                </h4>
+                <IssuancePoints values={row} />
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
     </>
   );
 }
@@ -1339,7 +1393,15 @@ export default async function RewardsPage({
                 title="امتیازهای من از صدور بیمه‌نامه (شبیه‌سازی)"
                 description="این امتیازها آزمایشی‌اند و جدا از امتیاز خرید نمایش داده می‌شوند. قابل خرج یا تبدیل به اعتبار نیستند."
               >
-                <IssuanceDetails result={issuance} />
+                <IssuanceDetails
+                  result={issuance}
+                  filter={
+                    params.issuance === 'retained' || params.issuance === 'compensated'
+                      ? params.issuance
+                      : undefined
+                  }
+                  href={(filter) => pageHref(session, '/rewards#issuance', { issuance: filter })}
+                />
               </Section>
             )}
             <Section
