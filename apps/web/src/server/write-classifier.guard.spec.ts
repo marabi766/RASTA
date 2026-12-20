@@ -121,10 +121,6 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
       '@date-fns/tz',
     ].map((specifier) => [`pkg:${specifier}`, NO_NETWORK]),
   ),
-  'pkg:next/image': {
-    'src/ui/layout/RastaMark.tsx':
-      'renders only the embedded Rasta logo, with no remote source or loader',
-  },
   [NEXT_CACHE]: {
     [ACTIVITY_ACTIONS]:
       'revalidates /activity-center and /calendar only after the writer confirms the matching READ',
