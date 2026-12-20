@@ -100,23 +100,27 @@ function fixture(taskBinding: typeof binding | null = binding) {
 }
 
 describe('escalations awaiting review', () => {
-  it('checks tenant and pending status before resolving the cursor or taking a page', async () => {
-    const { list, tasks } = fixture();
-    const cursor = proposed.taskId;
-    tasks.findFirst.mockResolvedValue({ id: cursor, escalatedAt: new Date() });
-    await list({ awaitingReview: 'true', cursor, limit: '1' });
-    const scope = {
-      organizationId,
-      status: 'ESCALATED',
-      resolutions: { some: { organizationId, status: 'PENDING_APPROVAL' } },
-    };
-    expect(tasks.findFirst).toHaveBeenCalledWith(
-      expect.objectContaining({ where: expect.objectContaining({ ...scope, id: cursor }) }),
-    );
-    expect(tasks.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: expect.objectContaining(scope), take: 2 }),
-    );
-  });
+  it.each(['REFUND', 'UNCREDITED_REFUND'])(
+    'scopes both cursor and page to pending %s tasks',
+    async (kind) => {
+      const { list, tasks } = fixture();
+      const cursor = proposed.taskId;
+      tasks.findFirst.mockResolvedValue({ id: cursor, escalatedAt: new Date() });
+      await list({ kind, awaitingReview: 'true', cursor, limit: '1' });
+      const scope = {
+        kind,
+        organizationId,
+        status: 'ESCALATED',
+        resolutions: { some: { organizationId, status: 'PENDING_APPROVAL' } },
+      };
+      expect(tasks.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ ...scope, id: cursor }) }),
+      );
+      expect(tasks.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining(scope), take: 2 }),
+      );
+    },
+  );
 
   it('stops before paging when a cursor no longer matches', async () => {
     const { list, tasks } = fixture();
@@ -137,6 +141,12 @@ describe('escalations awaiting review', () => {
     );
   });
 
+  it('rejects invalid or repeated kinds instead of widening the queue', () => {
+    for (const kind of ['', 'refund', 'CAPTURE', ['REFUND', 'UNCREDITED_REFUND']]) {
+      expect(listEscalatedReconciliationsQuerySchema.safeParse({ kind }).success).toBe(false);
+    }
+  });
+
   it('rejects ambiguous flags instead of returning the full queue', () => {
     for (const awaitingReview of ['', '1', 'TRUE', ['true', 'false']]) {
       expect(listEscalatedReconciliationsQuerySchema.safeParse({ awaitingReview }).success).toBe(
@@ -149,7 +159,7 @@ describe('escalations awaiting review', () => {
     const { list, tasks } = fixture();
     const actor = { ...resolver, roles: [...resolver.roles, 'AUDITOR'] };
     await expect(
-      list({ awaitingReview: 'true', cursor: proposed.taskId }, actor),
+      list({ kind: 'REFUND', awaitingReview: 'true', cursor: proposed.taskId }, actor),
     ).rejects.toMatchObject({
       code: 'FORBIDDEN',
     });

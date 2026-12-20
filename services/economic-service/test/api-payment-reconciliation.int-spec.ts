@@ -111,8 +111,8 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     return intentId;
   }
 
-  async function uncredited(at: Date): Promise<string> {
-    const creator = as(admin(queueOrg));
+  async function uncredited(at: Date, organizationId = queueOrg): Promise<string> {
+    const creator = as(admin(organizationId));
     const wallet = await request(http)
       .get('/v1/wallets/me')
       .set('authorization', creator)
@@ -133,12 +133,12 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       credit.mockRestore();
       provider.loseNextRefund = false;
     }
-    const task = await asActor({ organizationId: queueOrg }, () =>
+    const task = await asActor({ organizationId }, () =>
       harness.prisma.client.paymentReconciliationTask.findFirstOrThrow({
-        where: { organizationId: queueOrg, kind: 'UNCREDITED_REFUND', status: 'PENDING' },
+        where: { organizationId, kind: 'UNCREDITED_REFUND', status: 'PENDING' },
       }),
     );
-    await escalate(queueOrg, task.paymentIntentId, at);
+    await escalate(organizationId, task.paymentIntentId, at);
     return task.paymentIntentId;
   }
 
@@ -157,6 +157,9 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       { limit: 0 },
       { limit: 101 },
       { cursor: '' },
+      { kind: '' },
+      { kind: 'CAPTURE' },
+      { kind: ['REFUND', 'UNCREDITED_REFUND'] },
       { awaitingReview: '1' },
       { awaitingReview: ['true', 'false'] },
     ]) {
@@ -222,9 +225,21 @@ describe('payment reconciliation operator routes (HTTP)', () => {
           hasMore: false,
           nextCursor: null,
         });
+      await list()
+        .query({ kind: 'UNCREDITED_REFUND', limit: 1 })
+        .expect(200, { items: expected.slice(2), hasMore: false, nextCursor: null });
+      await list()
+        .query({ kind: 'REFUND', cursor: first.id, limit: 1 })
+        .expect(200, { items: expected.slice(1, 2), hasMore: false, nextCursor: null });
+      const mismatch = await list()
+        .query({ kind: 'UNCREDITED_REFUND', cursor: first.id })
+        .expect(400);
+      await list().query({ kind: 'REFUND', cursor: expected[2]!.id }).expect(400);
       await list(mallory).expect(200, { items: [], hasMore: false, nextCursor: null });
       const foreign = await list(mallory).query({ cursor: first.id }).expect(400);
       const unknown = await list(mallory).query({ cursor: 'PRT_UNKNOWN' }).expect(400);
+      expect(mismatch.body.details).toEqual(unknown.body.details);
+      expect(mismatch.body.message).toBe(unknown.body.message);
       expect(foreign.body.code).toBe('VALIDATION_FAILED');
       expect(foreign.body.details).toEqual([expect.objectContaining({ path: 'cursor' })]);
       expect(foreign.body.details).toEqual(unknown.body.details);
@@ -271,9 +286,9 @@ describe('payment reconciliation operator routes (HTTP)', () => {
         harness.prisma.client.walletHold.findMany({ where: scope, orderBy: { id: 'asc' } }),
       );
     const list = (token = reviewer) => request(http).get(queue).set('authorization', as(token));
-    const pending = (token = reviewer) => list(token).query({ awaitingReview: 'true', limit: 1 });
-    async function propose(at: Date): Promise<ResolutionView> {
-      const intentId = await escalated(reviewOrg, at);
+    const pending = (token = reviewer) =>
+      list(token).query({ awaitingReview: 'true', limit: 1, kind: 'REFUND' });
+    async function propose(intentId: string): Promise<ResolutionView> {
       const response = await request(http)
         .post(`${base(intentId)}/resolutions`)
         .set('authorization', as(proposer))
@@ -286,8 +301,9 @@ describe('payment reconciliation operator routes (HTTP)', () => {
 
     // The newest escalation has no proposal and must not consume a page slot.
     const newest = await escalated(reviewOrg, new Date('2026-10-10T12:00:00Z'));
-    const first = await propose(new Date('2026-10-10T11:00:00Z'));
-    const second = await propose(new Date('2026-10-10T10:00:00Z'));
+    const first = await propose(await escalated(reviewOrg, new Date('2026-10-10T11:00:00Z')));
+    const second = await propose(await escalated(reviewOrg, new Date('2026-10-10T10:00:00Z')));
+    const capture = await propose(await uncredited(new Date('2026-10-10T09:00:00Z'), reviewOrg));
     const before = await holds();
     expect(before).toHaveLength(3);
     for (const hold of before) expect(hold).toMatchObject({ status: 'ACTIVE', amountMinor: 700n });
@@ -297,8 +313,22 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       { paymentIntentId: newest },
       { id: first.taskId },
       { id: second.taskId },
+      { id: capture.taskId, kind: 'UNCREDITED_REFUND' },
     ]);
-    const [, firstItem, secondItem] = all.body.items;
+    const [, firstItem, secondItem, captureItem] = all.body.items;
+    const captures = { awaitingReview: 'true', kind: 'UNCREDITED_REFUND', limit: 1 };
+    const capturePage = { items: [captureItem], hasMore: false, nextCursor: null };
+    await list().query(captures).expect(200, capturePage);
+    await list()
+      .query({ awaitingReview: 'true', cursor: second.taskId, limit: 1 })
+      .expect(200, capturePage);
+    await list()
+      .query({ ...captures, cursor: first.taskId })
+      .expect(400);
+    await list(mallory)
+      .query({ ...captures, cursor: capture.taskId })
+      .expect(400);
+    await pending().query({ cursor: capture.taskId }).expect(400);
     const lastPage = { items: [secondItem], hasMore: false, nextCursor: null };
     const firstPage = { items: [firstItem], hasMore: true, nextCursor: first.taskId };
     await pending().expect('Cache-Control', 'no-store').expect(200, firstPage);
@@ -323,7 +353,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     expect(stale.body.details).toEqual(foreign.body.details);
     expect(stale.body.message).toBe(foreign.body.message);
     await pending().expect(200, lastPage);
-    await list().query({ cursor: first.taskId }).expect(200, lastPage);
+    await list().query({ kind: 'REFUND', cursor: first.taskId }).expect(200, lastPage);
     expect(await holds()).toEqual(before);
   });
 
