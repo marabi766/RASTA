@@ -18,6 +18,7 @@ import { EconomicGaugeSampler } from '../src/observability/gauge-sampler';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { LocalIssuanceDispatcher } from '../src/reward/issuance-dispatcher';
 import {
   issuancePostingFixtureProvider,
   IssuancePostingFixtureStore,
@@ -71,16 +72,22 @@ function reader(
   };
 }
 
-async function start() {
-  const env = loadEconomicEnv({
+function testEnvironment(
+  profile = provinceJson('insurance', 'rewards'),
+): ReturnType<typeof loadEconomicEnv> {
+  return loadEconomicEnv({
     ...ECONOMIC_TEST_SOURCE,
     NODE_ENV: 'test',
     KAFKA_ALLOW_PLAINTEXT: 'true',
-    RASTA_PROVINCE_PROFILE: provinceJson('insurance', 'rewards'),
+    RASTA_PROVINCE_PROFILE: profile,
     MAINTENANCE_SERVICE_URL: undefined,
     CONTRACT_SERVICE_URL: undefined,
     FLEET_SERVICE_URL: undefined,
   });
+}
+
+async function start() {
+  const env = testEnvironment();
   const readIssuance = jest.fn<Promise<unknown>, [string, string]>();
   const root = AppModule.forRoot(env);
   const resolveFixture = jest.fn(
@@ -152,35 +159,123 @@ async function start() {
   const app = moduleRef.createNestApplication();
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
   await app.init();
-  return { app, readIssuance, resolveFixture, databaseAccess, enqueue };
+  const dispatcher = new LocalIssuanceDispatcher(app.get(IssuancePostingSimulation), env);
+  return { app, dispatcher, readIssuance, resolveFixture, databaseAccess, enqueue };
 }
 
 describe('provincial issuance reconciliation through AppModule', () => {
-  it.each(['delivery', 'sweep'])('%s wins the capped revocation race', async (winner) => {
-    const { app, readIssuance, resolveFixture, databaseAccess, enqueue } = await start();
+  const key = { organizationId, issuanceId };
+  const issued = {
+    ...key,
+    beneficiaryUserId,
+    kind,
+    issuedAt,
+    verified: true,
+    simulated: false,
+    status: 'ISSUED',
+    revokedAt: null,
+  };
+  const revoked = { ...issued, status: 'REVOKED', revokedAt };
+  const unconfirmed = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+
+  it('rejects disabled, unauthorized and enriched signals before owner lookup', async () => {
+    const { app, dispatcher, readIssuance, resolveFixture, databaseAccess, enqueue } =
+      await start();
     try {
       const simulation = app.get(IssuancePostingSimulation);
-      const issued = {
-        organizationId,
-        issuanceId,
-        beneficiaryUserId,
-        kind,
-        issuedAt,
-        verified: true,
-        simulated: false,
-        status: 'ISSUED',
-        revokedAt: null,
-      };
+      const disabled = [
+        { ...testEnvironment(), NODE_ENV: 'production' as const },
+        testEnvironment(provinceJson('insurance')),
+        testEnvironment(provinceJson('rewards')),
+      ].map((env) => new LocalIssuanceDispatcher(simulation, env));
+      for (const status of ['ISSUED', 'REVOKED']) {
+        const signal = { ...key, status };
+        const deliver = () => dispatcher.dispatch(signal, asOf);
+        await expect(deliver()).resolves.toStrictEqual(unconfirmed);
+        await expect(runWithContext(system(foreign), deliver)).resolves.toStrictEqual(unconfirmed);
+        await expect(
+          runWithContext({ ...system(organizationId), roles: [] }, deliver),
+        ).resolves.toStrictEqual(unconfirmed);
+        await runWithContext(system(organizationId), async () => {
+          for (const adapter of disabled) {
+            await expect(adapter.dispatch(signal, asOf)).resolves.toBeNull();
+          }
+          for (const invalid of [
+            { ...signal, points: 999 },
+            { ...signal, beneficiaryUserId: 'USR-PEER' },
+            { ...signal, verified: true },
+            { ...signal, status: 'PENDING' },
+            { ...signal, issuanceId: '' },
+          ]) {
+            await expect(dispatcher.dispatch(invalid, asOf)).resolves.toBeNull();
+          }
+        });
+      }
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(resolveFixture).not.toHaveBeenCalled();
+      expect(databaseAccess).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('retains only a confirmed early revocation and blocks replay and late issuance', async () => {
+    const { app, dispatcher, readIssuance, resolveFixture, databaseAccess, enqueue } =
+      await start();
+    try {
+      const deliver = (status: 'REVOKED' | 'ISSUED') =>
+        runWithContext(system(organizationId), () => dispatcher.dispatch({ ...key, status }, asOf));
+      readIssuance
+        .mockRejectedValueOnce(new Error('private owner outage'))
+        .mockResolvedValueOnce({ ...revoked, verified: false })
+        .mockResolvedValueOnce(issued)
+        .mockResolvedValue(revoked);
+      await expect(deliver('REVOKED')).resolves.toStrictEqual({
+        status: 'REFUSED',
+        reason: 'UPSTREAM_UNAVAILABLE',
+      });
+      await expect(deliver('REVOKED')).resolves.toStrictEqual(unconfirmed);
+      await expect(deliver('REVOKED')).resolves.toStrictEqual(unconfirmed);
+      await expect(deliver('REVOKED')).resolves.toStrictEqual({
+        status: 'RETAINED',
+        addedPoints: 0,
+      });
+      await expect(deliver('REVOKED')).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
+      expect(resolveFixture).not.toHaveBeenCalled();
+      readIssuance.mockResolvedValueOnce(issued);
+      await expect(deliver('ISSUED')).resolves.toStrictEqual(unconfirmed);
+      expect(readIssuance.mock.calls).toStrictEqual(Array(6).fill([organizationId, issuanceId]));
+      const buyer = reader(app);
+      await buyer.statement().expect(200, { source: 'FIXTURE', statement: null });
+      await buyer.history().expect(200, {
+        source: 'FIXTURE',
+        history: [],
+        summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
+      });
+      expect(databaseAccess).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each(['delivery', 'sweep'])('%s wins the capped revocation race', async (winner) => {
+    const { app, dispatcher, readIssuance, resolveFixture, databaseAccess, enqueue } =
+      await start();
+    try {
+      const simulation = app.get(IssuancePostingSimulation);
       const post = (tenant = organizationId, id = issuanceId) =>
         runWithContext(system(tenant), () =>
-          simulation.deliverIssuance({ organizationId: tenant, issuanceId: id }, asOf),
+          dispatcher.dispatch({ organizationId: tenant, issuanceId: id, status: 'ISSUED' }, asOf),
         );
       const buyer = reader(app);
-      const unconfirmed = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
       const foreignIssued = { ...issued, organizationId: foreign };
       readIssuance
         .mockRejectedValueOnce(new Error('private owner outage'))
         .mockResolvedValueOnce({ ...issued, verified: false })
+        .mockResolvedValueOnce({ ...issued, simulated: true })
+        .mockResolvedValueOnce({ ...issued, issuanceId: activeId })
         .mockResolvedValueOnce(foreignIssued);
       await expect(post()).resolves.toStrictEqual({
         status: 'REFUSED',
@@ -188,9 +283,11 @@ describe('provincial issuance reconciliation through AppModule', () => {
       });
       await expect(post()).resolves.toStrictEqual(unconfirmed);
       await expect(post()).resolves.toStrictEqual(unconfirmed);
+      await expect(post()).resolves.toStrictEqual(unconfirmed);
+      await expect(post()).resolves.toStrictEqual(unconfirmed);
       expect(resolveFixture).not.toHaveBeenCalled();
       await buyer.statement().expect(200, { source: 'FIXTURE', statement: null });
-      expect(readIssuance.mock.calls).toStrictEqual(Array(3).fill([organizationId, issuanceId]));
+      expect(readIssuance.mock.calls).toStrictEqual(Array(5).fill([organizationId, issuanceId]));
       readIssuance.mockClear();
 
       // Only the owner supplies the beneficiary. Both retries race for the same remaining 30.
@@ -283,7 +380,7 @@ describe('provincial issuance reconciliation through AppModule', () => {
         runWithContext(system(organizationId), () => simulation.reconcileTenant(page, asOf));
       const deliver = () =>
         runWithContext(system(organizationId), () =>
-          simulation.deliverRevocation({ organizationId, issuanceId }, asOf),
+          dispatcher.dispatch({ ...key, status: 'REVOKED' }, asOf),
         );
       readIssuance.mockRejectedValueOnce(new Error('private owner outage'));
       await expect(sweep()).resolves.toStrictEqual({
@@ -294,11 +391,6 @@ describe('provincial issuance reconciliation through AppModule', () => {
       await buyer.statement().expect(200, before);
       expect(readIssuance.mock.calls).toStrictEqual([[organizationId, issuanceId]]);
 
-      const revoked = {
-        ...issued,
-        status: 'REVOKED',
-        revokedAt,
-      };
       // Hold the first owner response until the competing path has applied the offset.
       let release!: () => void;
       const delayed = new Promise((resolve) => {
