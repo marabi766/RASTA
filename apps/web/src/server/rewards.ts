@@ -326,7 +326,8 @@ async function readPurchaseLookup(
     idempotency: 'NONE',
     body,
     schema: z.union([
-      z.object({ ...owner, grantId: grantCursor }).strict(),
+      // Validate reversal evidence only on a match. Detail re-reads it using the signed grant ID.
+      z.strictObject({ ...owner, grantId: grantCursor, reversal: purchaseReversal.optional() }),
       z.object({ ...owner, grantId: z.null() }).strict(),
       evaluationNotice.safeExtend({ ...owner, grantId: z.null() }),
     ]),
