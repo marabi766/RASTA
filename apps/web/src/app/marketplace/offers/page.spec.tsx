@@ -798,6 +798,9 @@ it.each([
   const { html } = await renderPage(session, boundQuery(session, { cursor: published.id }));
   expect(html).toContain('CONTRACT_MISMATCH');
   expect(html).not.toMatch(/OFR_|<table|صفحهٔ بعد/);
+  expect(html).not.toContain('offer-status-summary');
+  expect(html).not.toContain('href="/inventory?');
+  expect(html).not.toContain('ویرایش پیشنهاد');
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
