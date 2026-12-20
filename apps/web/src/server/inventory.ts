@@ -17,7 +17,7 @@ import { utcInstant } from './instant';
 import type { OrderDetail } from './orders';
 import { pageHref } from './page-context';
 import { moduleEnabled, provincePageEnabled } from './province';
-import { RETURN_ORDER_ID_PATTERN } from './returns';
+import { RETURN_ORDER_ID_PATTERN, sideOf } from './returns';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
 
@@ -415,7 +415,7 @@ function readShipmentPage(
   });
 }
 
-// Inventory has no order filter. Bound the work on a buyer's order page and
+// Inventory has no order filter. Bound the work on either party's order page and
 // require explicit pagination evidence before describing the list as complete.
 const ORDER_SHIPMENT_PAGE_LIMIT = 5;
 const orderShipmentPage = shipmentPageSchema.extend({
@@ -442,14 +442,15 @@ export async function readOrderShipments(
   const pinned = { ...session };
   const authority = sessionAuthority(pinned);
   const { id, buyerOrganizationId, supplierOrganizationId } = order;
+  if (!authority?.organizationId || supplierOrganizationId === buyerOrganizationId) return null;
+  const party = sideOf(authority, order);
+  if (party === null) return null;
+  const side = party === 'BUYER' ? 'consignee' : 'origin';
   if (
-    !authority?.organizationId ||
-    authority.organizationId !== buyerOrganizationId ||
-    supplierOrganizationId === buyerOrganizationId ||
     !RETURN_ORDER_ID_PATTERN.test(id) ||
     !moduleEnabled('parts') ||
     !provincePageEnabled('/inventory/shipments') ||
-    !shipmentVisibility(authority.roles, 'consignee').consignee
+    !shipmentVisibility(authority.roles, side)[side]
   )
     return null;
 
@@ -458,7 +459,7 @@ export async function readOrderShipments(
   const cursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < ORDER_SHIPMENT_PAGE_LIMIT; page++) {
-    const result = await readShipmentPage(pinned, 'consignee', cursor, orderShipmentPage);
+    const result = await readShipmentPage(pinned, side, cursor, orderShipmentPage);
     if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') return null;
     if (result.kind !== 'OK') return { complete: false, items: [] };
     for (const shipment of result.data.items) {
@@ -481,7 +482,7 @@ export async function readOrderShipments(
       items.push({
         id: key,
         status,
-        // A nonempty query keeps the buyer's context on the shipment link.
+        // A nonempty query keeps the acting organization's context on the shipment link.
         href: pageHref(pinned, `/inventory/shipments/${encodeURIComponent(key)}`, {
           from: 'order',
         }),

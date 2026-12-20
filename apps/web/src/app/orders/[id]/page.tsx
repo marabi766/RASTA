@@ -136,8 +136,8 @@ export default async function OrderPage({
   const [demoMode, finance, shipments] = await Promise.all([
     fetchDemoMode(session),
     isBuyer && result.kind === 'OK' ? readOrderFinance(session, result.data) : null,
-    // An optional inventory outage must not block marketplace receipt review.
-    isBuyer && result.kind === 'OK'
+    // Inventory checks the acting party and its own read permissions independently.
+    result.kind === 'OK'
       ? readOrderShipments(session, result.data).catch(() => ({ complete: false, items: [] }))
       : null,
   ]);

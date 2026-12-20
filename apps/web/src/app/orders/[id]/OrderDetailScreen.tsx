@@ -510,12 +510,18 @@ export function OrderDetailScreen({
         </div>
       </Section>
 
-      {isBuyer && shipments && (
+      {shipments && (
         <Section headingId="order-shipments" title="رهگیری محموله فیزیکی">
           <p className="text-sm">
-            این فهرست بر اساس شمارهٔ سفارش ثبت‌شده در انبار است. وضعیت هر محموله مستقل از تأیید
-            دریافت سفارش است.
+            این فهرست بر اساس شمارهٔ سفارش ثبت‌شده در انبار است. تغییر وضعیت محموله، وضعیت سفارش را
+            تغییر نمی‌دهد.
           </p>
+          {!isBuyer && shipments.items.length > 0 && (
+            <p className="mt-2 text-sm">
+              برای ثبت ارسال یا تحویل، صفحهٔ محموله را باز کنید. گزینه‌های هر محموله به وضعیت آن و
+              مجوز شما بستگی دارد.
+            </p>
+          )}
           {!shipments.complete ? (
             <Alert tone="warning" className="mt-2">
               فهرست محموله‌ها کامل نیست. از این فهرست نمی‌توان تحویل کل سفارش را نتیجه گرفت.
