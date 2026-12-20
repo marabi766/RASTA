@@ -14,30 +14,30 @@ type Attribution = {
   reservationExcessPoints: bigint;
   reservationShortfallPoints: bigint;
   missingReservationDetailCount: number;
+  outstandingFrozenGrantCount: number;
+  knownOutstandingFrozenPoints: bigint;
+  missingOutstandingReservationDetailCount: number;
 };
 type GrossPoints = Attribution & { matchedGrossPoints: bigint };
 type PurchaseReversalSummary = GrossPoints & {
   status: PurchaseReversalStatus;
   hasPendingCase: boolean;
   affectedMemberCount: number;
-  outstandingFrozenGrantCount: number;
 };
-type RuleImpact = GrossPoints & {
-  ruleId: string;
-  outstandingFrozenGrantCount: number;
-};
+type RuleImpact = GrossPoints & { ruleId: string };
 type Review = {
   impact: PurchaseReversalImpact;
   hasPendingCase: boolean;
   pointsByRule: Map<string, Attribution>;
-  outstanding: Set<string>;
 };
 
 /**
  * All three views accept an order alone only when its settlement is unambiguous
  * in the same authorized snapshot. Count only members with
  * matched grants. Even after partial application, gross points are the original
- * grant values, with no allocation, debit or valuation of outstanding rules.
+ * grant values, with no allocation or debit. Outstanding rules contribute
+ * their known clipped points only to a separate subtotal. Count missing
+ * details separately for outstanding rules and posted grants.
  * Only grants for both the frozen subject and one of their frozen rules are
  * attributed. Legacy grants without that evidence still count toward gross.
  * Compare each attributed grant to its original clipped points. Sum points
@@ -63,6 +63,9 @@ function emptyAttribution(): Attribution {
     reservationExcessPoints: 0n,
     reservationShortfallPoints: 0n,
     missingReservationDetailCount: 0,
+    outstandingFrozenGrantCount: 0,
+    knownOutstandingFrozenPoints: 0n,
+    missingOutstandingReservationDetailCount: 0,
   };
 }
 
@@ -82,13 +85,16 @@ function summarize({ impact, hasPendingCase, pointsByRule }: Review): PurchaseRe
     total.reservationExcessPoints += points.reservationExcessPoints;
     total.reservationShortfallPoints += points.reservationShortfallPoints;
     total.missingReservationDetailCount += points.missingReservationDetailCount;
+    total.outstandingFrozenGrantCount += points.outstandingFrozenGrantCount;
+    total.knownOutstandingFrozenPoints += points.knownOutstandingFrozenPoints;
+    total.missingOutstandingReservationDetailCount +=
+      points.missingOutstandingReservationDetailCount;
   }
   return {
     status: impact.status,
     hasPendingCase,
     ...grossPoints(total),
     affectedMemberCount: impact.members.length,
-    outstandingFrozenGrantCount: impact.awaitingGrants.length,
   };
 }
 
@@ -102,13 +108,9 @@ export async function readPurchaseReversalRuleBreakdown(
   const review = await readReview(db, organizationId, orderId, settlementId);
   if (!review) return null;
 
-  const { pointsByRule, outstanding } = review;
-  const ruleIds = new Set([...pointsByRule.keys(), ...outstanding]);
-  const rules = [...ruleIds].sort().map((ruleId) => ({
-    ruleId,
-    ...grossPoints(pointsByRule.get(ruleId) ?? emptyAttribution()),
-    outstandingFrozenGrantCount: outstanding.has(ruleId) ? 1 : 0,
-  }));
+  const rules = [...review.pointsByRule]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([ruleId, points]) => ({ ruleId, ...grossPoints(points) }));
   return { ...summarize(review), rules };
 }
 
@@ -151,7 +153,7 @@ async function readReview(
       return null;
     frozenRules.set(ruleId, reservedPoints);
   }
-  const outstanding = new Set(frozenRules.keys());
+  const outstanding = new Map(frozenRules);
   const totals = new Map<string, bigint>();
   const pointsByRule = new Map<string, Attribution>();
   for (const { userId, ruleId, points } of snapshot.grants) {
@@ -188,13 +190,21 @@ async function readReview(
   const members = [...totals]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([userId, points]) => ({ userId, points }));
-  const awaitingGrants = evaluation
-    ? [...outstanding].map((ruleId) => ({ userId: evaluation.userId, ruleId }))
-    : [];
+  const awaitingGrants: PurchaseReversalImpact['awaitingGrants'] = [];
+  if (evaluation) {
+    // A different member's grant can already contribute gross points to this rule.
+    for (const [ruleId, reservedPoints] of outstanding) {
+      const attribution = pointsByRule.get(ruleId) ?? emptyAttribution();
+      attribution.outstandingFrozenGrantCount = 1;
+      if (reservedPoints === null) attribution.missingOutstandingReservationDetailCount = 1;
+      else attribution.knownOutstandingFrozenPoints = BigInt(reservedPoints);
+      pointsByRule.set(ruleId, attribution);
+      awaitingGrants.push({ userId: evaluation.userId, ruleId });
+    }
+  }
   return {
     impact: { status: snapshot.status, members, awaitingGrants },
     hasPendingCase: snapshot.hasPendingCase,
     pointsByRule,
-    outstanding,
   };
 }

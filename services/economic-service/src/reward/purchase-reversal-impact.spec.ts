@@ -22,6 +22,11 @@ const principal = createSystemContext({
 const first = { id: 'test-first', userId: 'test-b', ruleId: 'test-rule-b', points: 2_147_483_647 };
 const second = { id: 'test-second', userId: 'test-a', ruleId: 'test-rule-a', points: 7 };
 const awaitingGrants = [{ userId: first.userId, ruleId: second.ruleId }];
+const noOutstanding = {
+  outstandingFrozenGrantCount: 0,
+  knownOutstandingFrozenPoints: 0n,
+  missingOutstandingReservationDetailCount: 0,
+};
 const noReservationIssues = {
   reservationPointMismatchCount: 0,
   reservationExcessPoints: 0n,
@@ -214,6 +219,8 @@ describe('internal reversal rule breakdown', () => {
       unattributedGrossPoints: 7n,
       ...noReservationIssues,
       outstandingFrozenGrantCount: 1,
+      knownOutstandingFrozenPoints: 0n,
+      missingOutstandingReservationDetailCount: 1,
     },
     {
       ruleId: first.ruleId,
@@ -221,7 +228,7 @@ describe('internal reversal rule breakdown', () => {
       frozenMatchedGrossPoints: 2_147_483_647n,
       unattributedGrossPoints: 0n,
       ...noReservationIssues,
-      outstandingFrozenGrantCount: 0,
+      ...noOutstanding,
     },
     {
       ruleId: 'test-rule-c',
@@ -229,7 +236,7 @@ describe('internal reversal rule breakdown', () => {
       frozenMatchedGrossPoints: 0n,
       unattributedGrossPoints: 2_147_483_647n,
       ...noReservationIssues,
-      outstandingFrozenGrantCount: 0,
+      ...noOutstanding,
     },
   ];
   it.each([
@@ -247,7 +254,7 @@ describe('internal reversal rule breakdown', () => {
         frozenMatchedGrossPoints: 0n,
         unattributedGrossPoints: rule.matchedGrossPoints,
         ...noReservationIssues,
-        outstandingFrozenGrantCount: 0,
+        ...noOutstanding,
       })),
     },
     {
@@ -260,6 +267,8 @@ describe('internal reversal rule breakdown', () => {
         unattributedGrossPoints: 0n,
         ...noReservationIssues,
         outstandingFrozenGrantCount: 1,
+        knownOutstandingFrozenPoints: ruleId === first.ruleId ? BigInt(first.points) : 0n,
+        missingOutstandingReservationDetailCount: ruleId === second.ruleId ? 1 : 0,
       })),
     },
     {
@@ -279,7 +288,7 @@ describe('internal reversal rule breakdown', () => {
           unattributedGrossPoints: 7n,
           ...noReservationIssues,
           missingReservationDetailCount: 1,
-          outstandingFrozenGrantCount: 0,
+          ...noOutstanding,
         },
         ...matched.slice(1),
       ],
@@ -305,6 +314,7 @@ describe('internal reversal rule breakdown', () => {
         'matchedGrossPoints',
         'frozenMatchedGrossPoints',
         'unattributedGrossPoints',
+        'knownOutstandingFrozenPoints',
         'reservationExcessPoints',
         'reservationShortfallPoints',
       ] as const) {
@@ -312,12 +322,14 @@ describe('internal reversal rule breakdown', () => {
       }
       for (const key of [
         'outstandingFrozenGrantCount',
+        'missingOutstandingReservationDetailCount',
         'reservationPointMismatchCount',
         'missingReservationDetailCount',
       ] as const) {
         expect(result.rules.reduce((sum, rule) => sum + rule[key], 0)).toBe(summary[key]);
       }
       const impact = await runWithContext(principal, () => readPurchaseReversalImpact(...args));
+      expect(impact?.awaitingGrants).toHaveLength(summary.outstandingFrozenGrantCount);
       expect(impact?.members.reduce((sum, member) => sum + member.points, 0n)).toBe(
         summary.matchedGrossPoints,
       );
@@ -355,7 +367,7 @@ describe('internal reversal rule breakdown', () => {
       frozenMatchedGrossPoints: 2_147_483_659n,
       unattributedGrossPoints: 0n,
       affectedMemberCount: 1,
-      outstandingFrozenGrantCount: 0,
+      ...noOutstanding,
       reservationPointMismatchCount: 4,
       reservationExcessPoints: 2_147_483_653n,
       reservationShortfallPoints: 2_147_483_653n,
@@ -423,7 +435,7 @@ describe('internal reversal rule breakdown', () => {
           matchedGrossPoints: 2_147_483_658n,
           frozenMatchedGrossPoints: 2_147_483_651n,
           unattributedGrossPoints: 7n,
-          outstandingFrozenGrantCount: 0,
+          ...noOutstanding,
           reservationPointMismatchCount: 1,
           ...difference,
           missingReservationDetailCount: 1,
@@ -447,49 +459,69 @@ describe('internal reversal rule breakdown', () => {
     },
   );
 
-  it('keeps the other member unattributed across late posting and partial-to-full replay', async () => {
+  it('reconciles known and missing reservations across late grants and partial-to-full replay', async () => {
+    const waitingRule = { ...firstRule, ruleId: 'test-rule-c' };
     const partial = {
       ...evidence,
       status: 'PARTIALLY_REVERSED',
       cases: ['APPLIED'],
       grants: [second],
+      evaluation: {
+        userId: first.userId,
+        rules: [firstRule, secondRule, waitingRule, waitingRule, secondRule],
+      },
     };
     const late = { ...second, id: 'test-late', userId: first.userId, points: 4 };
     const posted = { ...partial, grants: [late, second, late] };
-    const full = { ...posted, status: 'REVERSED', fullyReversed: true };
+    const matched = { ...partial, grants: [first, late, second, first, late] };
+    const full = { ...matched, status: 'REVERSED', fullyReversed: true };
     const db = { $queryRaw: jest.fn() };
     await runWithContext(principal, async () => {
-      for (const [snapshot, status, frozen, waiting] of [
-        [partial, 'PARTIALLY_APPLIED', 0n, 2],
-        [posted, 'PARTIALLY_APPLIED', 4n, 1],
-        [full, 'APPLIED', 4n, 1],
+      for (const [snapshot, status, frozen, waiting, known, missing] of [
+        [partial, 'PARTIALLY_APPLIED', 0n, 3, 4_294_967_294n, 1],
+        [posted, 'PARTIALLY_APPLIED', 4n, 2, 4_294_967_294n, 0],
+        [matched, 'PARTIALLY_APPLIED', 2_147_483_651n, 1, 2_147_483_647n, 0],
+        [full, 'APPLIED', 2_147_483_651n, 1, 2_147_483_647n, 0],
       ] as const) {
         db.$queryRaw.mockResolvedValue([snapshot]);
         const read = (): ReturnType<typeof readPurchaseReversalRuleBreakdown> =>
           readPurchaseReversalRuleBreakdown(db, buyer, 'test-order');
         const review = await read();
-        expect(review).toMatchObject({
+        const totals = {
           status,
+          hasPendingCase: false,
+          affectedMemberCount: missing ? 1 : 2,
           matchedGrossPoints: frozen + 7n,
           frozenMatchedGrossPoints: frozen,
           unattributedGrossPoints: 7n,
           ...noReservationIssues,
-          missingReservationDetailCount: frozen === 0n ? 0 : 1,
+          missingReservationDetailCount: 1 - missing,
           outstandingFrozenGrantCount: waiting,
-        });
+          knownOutstandingFrozenPoints: known,
+          missingOutstandingReservationDetailCount: missing,
+        };
+        await expect(readPurchaseReversalSummary(db, buyer, 'test-order')).resolves.toStrictEqual(
+          totals,
+        );
+        expect(review).toMatchObject(totals);
         expect(review?.rules[0]).toStrictEqual({
           ruleId: second.ruleId,
-          matchedGrossPoints: frozen + 7n,
-          frozenMatchedGrossPoints: frozen,
+          matchedGrossPoints: missing ? 7n : 11n,
+          frozenMatchedGrossPoints: missing ? 0n : 4n,
           unattributedGrossPoints: 7n,
           ...noReservationIssues,
-          missingReservationDetailCount: frozen === 0n ? 0 : 1,
-          outstandingFrozenGrantCount: waiting - 1,
+          missingReservationDetailCount: 1 - missing,
+          outstandingFrozenGrantCount: missing,
+          knownOutstandingFrozenPoints: 0n,
+          missingOutstandingReservationDetailCount: missing,
         });
+        expect(
+          review?.rules.reduce((sum, rule) => sum + rule.knownOutstandingFrozenPoints, 0n),
+        ).toBe(known);
         await expect(read()).resolves.toStrictEqual(review);
       }
     });
-    expect(db.$queryRaw).toHaveBeenCalledTimes(6);
+    expect(db.$queryRaw).toHaveBeenCalledTimes(12);
   });
 });
 
@@ -522,6 +554,8 @@ describe('internal order reversal summary', () => {
         affectedMemberCount: count,
         ...noReservationIssues,
         outstandingFrozenGrantCount: waiting,
+        knownOutstandingFrozenPoints: waiting === 2 ? BigInt(first.points) : 0n,
+        missingOutstandingReservationDetailCount: waiting === 0 ? 0 : 1,
       });
       expect(db.$queryRaw).toHaveBeenCalledTimes(1);
     },
@@ -551,6 +585,8 @@ describe('internal order reversal summary', () => {
           affectedMemberCount: 2,
           ...noReservationIssues,
           outstandingFrozenGrantCount: 1,
+          knownOutstandingFrozenPoints: 0n,
+          missingOutstandingReservationDetailCount: 1,
         };
         await expect(
           runWithContext(principal, () => readPurchaseReversalSummary(...args)),
