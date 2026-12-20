@@ -81,7 +81,7 @@ export function DemandDetailScreen({
           <Fact label="کالا">
             <Identifier>{demand.productId}</Identifier>
           </Fact>
-          <Fact label="مقدار">{formatCount(demand.quantity)}</Fact>
+          <Fact label="مقدار درخواستی شما">{formatCount(demand.quantity)} واحد پایه کالا</Fact>
           <Fact label="ثبت در">{formatJalaliDateTime(demand.submittedAt)}</Fact>
           <Fact label="نسخه">{toPersianDigits(String(demand.version))}</Fact>
           <Fact label="یادداشت">
