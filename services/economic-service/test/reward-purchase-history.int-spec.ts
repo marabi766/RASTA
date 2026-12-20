@@ -241,6 +241,47 @@ it('counts every purchase grant but each member order once across cursor pages',
       }
     }
     expect((await read()).balance?.totalPoints).toBe(72);
+
+    const detail = () => asActor(member, () => rewards.myPurchase(other));
+    expect(await detail()).not.toHaveProperty('outstandingRuleCount');
+    const nextRule = await createRule(member, 5);
+    const source = {
+      organizationId: member.organizationId,
+      triggerEvent,
+      sourceReference: otherOrder,
+    };
+    await asActor(member, () =>
+      prisma.client.rewardSourceEvaluation.create({
+        data: {
+          ...source,
+          origin: 'EVENT',
+          outcome: 'EVALUATED',
+          eventId: `EVT_${ulid()}`,
+          subjectUserId: member.userId,
+          occurredAt: at,
+          ruleIds: [localRule, nextRule],
+        },
+      }),
+    );
+    try {
+      const partial = await detail();
+      expect(partial).toMatchObject({ grossPoints: 13, totalPoints: 72, outstandingRuleCount: 1 });
+      expect(await detail()).toEqual(partial);
+      const next = await seed(member, 5, otherOrder, triggerEvent, end, nextRule);
+      await asActor(member, () =>
+        prisma.client.rewardBalance.update({
+          where: { organizationId_userId: member },
+          data: { totalPoints: { increment: 5 } },
+        }),
+      );
+      const complete = await detail();
+      expect(complete).toMatchObject({ grossPoints: 18, totalPoints: 77, outstandingRuleCount: 0 });
+      expect(await asActor(member, () => rewards.myPurchase(next))).toEqual(complete);
+    } finally {
+      await asActor(member, () =>
+        prisma.client.rewardSourceEvaluation.deleteMany({ where: source }),
+      );
+    }
   } finally {
     await cleanup(prisma, [org.a, org.b]);
     await prisma.stop();

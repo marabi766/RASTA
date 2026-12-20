@@ -70,18 +70,24 @@ function PurchaseHistory({
     <>
       <p className="mb-3 text-sm text-content-muted">
         {detail
-          ? 'این جمع شامل همهٔ پاداش‌های این خرید است. موجودی فعلی شما جداگانه نمایش داده می‌شود.'
+          ? 'این جمع فقط شامل امتیازهای ثبت‌شدهٔ این خرید است. موجودی فعلی شما جداگانه نمایش داده می‌شود.'
           : ruleFiltered
             ? 'هر خرید یک‌بار نمایش داده می‌شود. فقط امتیاز قاعدهٔ انتخابی برای هر خرید محاسبه شده است.'
             : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
       <ol className="space-y-3">
-        {groups.map(({ subtotal, grants, detailToken }, index) => (
+        {groups.map(({ subtotal, grants, detailToken, outstandingRuleCount }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
               <span>{detail ? 'جمع ناخالص امتیازهای این خرید' : 'جمع امتیازهای این خرید'}</span>
               <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
             </h3>
+            {detail && outstandingRuleCount !== undefined && (
+              <p className="mt-2 flex items-center justify-between gap-2 text-sm text-content-muted">
+                <span>تعداد قواعدی که هنوز امتیازشان ثبت نشده است</span>
+                <strong className="tabular-nums">{points(outstandingRuleCount)}</strong>
+              </p>
+            )}
             <ul className="mt-3 divide-y divide-border border-t border-border">
               {grants.map(({ points: value, grantedAt }, component) => (
                 <li
