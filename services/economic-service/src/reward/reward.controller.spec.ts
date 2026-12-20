@@ -759,12 +759,14 @@ describe('reward module selection', () => {
       expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
         isolationLevel: 'RepeatableRead',
       });
-      expect(tx.rewardSourceEvaluation.findFirst).not.toHaveBeenCalled();
+      expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenCalledTimes(1);
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
       expect(tx.reward.findFirst).toHaveBeenCalledWith({
         where: { ...owner, triggerEvent: purchase.triggerEvent, sourceReference: orderId },
         orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
         select: {
           id: true,
+          ruleId: true,
           organizationId: true,
           userId: true,
           triggerEvent: true,
@@ -812,9 +814,11 @@ describe('reward module selection', () => {
       const counted = { ...evaluated, outstandingRuleCount: 2 };
       await api('driver').post(lookupPath).send({ orderId }).expect(200, counted);
       expect(tx.$queryRaw).not.toHaveBeenCalled();
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce(row);
       tx.reward.findFirst.mockResolvedValueOnce({ ...purchase, sourceReference: orderId });
       expect((await lookup()).body).toEqual({ ...owner, grantId });
-      expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenCalledTimes(1);
+      expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenCalledTimes(2);
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
       expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenCalledWith({
         where,
         select: {
@@ -903,18 +907,75 @@ describe('reward module selection', () => {
       outcome: 'EVALUATED',
     };
 
+    const pointsGrant = {
+      ...purchase,
+      sourceReference: orderId,
+      monetised: false,
+      creditAmountMinor: 0n,
+      journalId: null,
+    };
+    const pending = {
+      status: 'SETTLED',
+      cases: ['PROPOSED'],
+      fullyReversed: false,
+      settlementId: 'STL_private',
+      orderId,
+      grossMinor: credit,
+    };
+    const partial = { ...pending, status: 'PARTIALLY_REVERSED', cases: ['APPLIED', 'OPEN'] };
+    const full = {
+      ...pending,
+      status: 'REVERSED',
+      cases: ['APPLIED', 'REJECTED'],
+      fullyReversed: true,
+    };
+
+    it('shows only verified reversal status for the exact frozen buyer grant on order lookup', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx, enqueue } = harness;
+      const lookup = () => api('driver').post(lookupPath).send({ orderId }).expect(200);
+      tx.reward.findFirst.mockResolvedValue(pointsGrant);
+      const evaluation = { ...frozenSource, sourceReference: orderId, ruleIds: [purchase.ruleId] };
+      const found = { ...owner, grantId };
+      for (const mismatch of [
+        { subjectUserId: 'peer' },
+        { organizationId: tenantB },
+        { sourceReference: 'ORD_other' },
+        { origin: 'BACKFILL' },
+        { outcome: 'NO_RULE' },
+        { ruleIds: [purchase.ruleId, 'bad id'] },
+      ]) {
+        tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({ ...evaluation, ...mismatch });
+        expect((await lookup()).body).toStrictEqual(found);
+      }
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValue(evaluation);
+      for (const rows of [[], [pending, full], [{ ...full, fullyReversed: false }]]) {
+        tx.$queryRaw.mockResolvedValueOnce(rows);
+        expect((await lookup()).body).toStrictEqual(found);
+      }
+      expect(tx.$queryRaw.mock.calls[0]?.[0].values).toEqual(
+        expect.arrayContaining([owner.organizationId, owner.userId, orderId, grantId]),
+      );
+      for (const [row, status, hasPendingCase] of [
+        [pending, 'PENDING', true],
+        [full, 'APPLIED', false],
+      ] as const) {
+        tx.$queryRaw.mockResolvedValueOnce([row]).mockResolvedValueOnce([row]);
+        const expected = { ...found, reversal: { status, hasPendingCase } };
+        expect((await lookup()).body).toStrictEqual(expected);
+        expect((await lookup()).body).toStrictEqual(expected);
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
     it('replays only verified settlement status and pending indication without changing points', async () => {
       harness = await start(profile('rewards'));
       const { api, tx, enqueue } = harness;
-      const anchor = {
-        ...purchase,
-        sourceReference: orderId,
-        monetised: false,
-        creditAmountMinor: 0n,
-        journalId: null,
-      };
-      tx.reward.findFirst.mockResolvedValue(anchor);
-      tx.reward.findMany.mockResolvedValue([anchor]);
+      tx.reward.findFirst.mockResolvedValue(pointsGrant);
+      tx.reward.findMany.mockResolvedValue([pointsGrant]);
       tx.rewardBalance.findUnique.mockResolvedValue(storedBalance);
       tx.rewardSourceEvaluation.findFirst.mockResolvedValue({
         ...frozenSource,
@@ -940,21 +1001,6 @@ describe('reward module selection', () => {
       const read = async (rows: unknown[]): Promise<unknown> => {
         tx.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce(rows);
         return (await api('driver').get(purchasePath).query({ grantId }).expect(200)).body;
-      };
-      const pending = {
-        status: 'SETTLED',
-        cases: ['PROPOSED'],
-        fullyReversed: false,
-        settlementId: 'STL_private',
-        orderId,
-        grossMinor: credit,
-      };
-      const partial = { ...pending, status: 'PARTIALLY_REVERSED', cases: ['APPLIED', 'OPEN'] };
-      const full = {
-        ...pending,
-        status: 'REVERSED',
-        cases: ['APPLIED', 'REJECTED'],
-        fullyReversed: true,
       };
       for (const [row, status, hasPendingCase] of [
         [pending, 'PENDING', true],
@@ -1790,6 +1836,19 @@ describe('reward module selection', () => {
       expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
         expect.objectContaining({ where: { ...owner, triggerEvent, sourceReference: orderId } }),
       );
+      tx.reward.findFirst.mockResolvedValue({ ...pointsGrant, ruleId: 'private' });
+      tx.$queryRaw.mockResolvedValueOnce([partial]).mockResolvedValueOnce([full]);
+      expect((await read()).body).toStrictEqual({
+        ...owner,
+        grantId,
+        reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+      });
+      expect((await read()).body).toStrictEqual({
+        ...owner,
+        grantId,
+        reversal: { status: 'APPLIED', hasPendingCase: false },
+      });
+      expect(tx.rewardSourceEvaluation.findFirst).not.toHaveBeenCalled();
       expect(enqueue).not.toHaveBeenCalled();
     });
 

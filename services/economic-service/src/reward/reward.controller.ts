@@ -72,6 +72,26 @@ import {
   type UpdateRewardRuleDto,
 } from './dto';
 
+const purchaseReversalSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['status', 'hasPendingCase'],
+  description:
+    'Settlement reversal for the returned grant. Omitted without a verified buyer, matching frozen rule and unambiguous reversal evidence. No points are deducted.',
+  properties: {
+    status: {
+      type: 'string',
+      enum: [...purchaseReversalStatuses],
+      description:
+        'APPLIED means full reversal. Applied amounts take precedence over pending or rejected cases.',
+    },
+    hasPendingCase: {
+      type: 'boolean',
+      description: 'An open or proposed case exists, including alongside an applied reversal.',
+    },
+  },
+};
+
 /**
  * The reward API (docs/06 § 6.10, docs/10 § 10.8).
  *
@@ -273,6 +293,7 @@ export class RewardController {
         organizationId: { type: 'string' },
         userId: { type: 'string' },
         grantId: { type: 'string', nullable: true },
+        reversal: purchaseReversalSchema,
         evaluation: {
           type: 'string',
           enum: ['NO_RULE', 'EVALUATED'],
@@ -340,26 +361,7 @@ export class RewardController {
         userId: { type: 'string' },
         totalPoints: { type: 'integer', minimum: 0 },
         grossPoints: { type: 'integer', minimum: 1 },
-        reversal: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['status', 'hasPendingCase'],
-          description:
-            'Settlement reversal for the requested grant. Omitted without a verified buyer, matching frozen rule and unambiguous reversal evidence. No points are deducted.',
-          properties: {
-            status: {
-              type: 'string',
-              enum: [...purchaseReversalStatuses],
-              description:
-                'APPLIED means full reversal. Applied amounts take precedence over pending or rejected cases.',
-            },
-            hasPendingCase: {
-              type: 'boolean',
-              description:
-                'An open or proposed case exists, including alongside an applied reversal.',
-            },
-          },
-        },
+        reversal: purchaseReversalSchema,
         reservationShortfallPoints: {
           type: 'integer',
           minimum: 0,
