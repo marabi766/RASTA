@@ -2,25 +2,48 @@ import { z } from 'zod';
 
 import { webServerEnv } from './env';
 import { callGateway } from './gateway';
+import { RETURN_ORDER_ID_PATTERN } from './returns';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
 const INBOX_LIMIT = 100;
 export const notificationId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+const message = z.object({
+  id: notificationId,
+  state: z.enum(['READ', 'UNREAD']),
+  title: z.string(),
+  body: z.string(),
+  severity: z.enum(['INFO', 'WARNING', 'CRITICAL']),
+  createdAt: z.iso.datetime({ offset: true }),
+});
+const notification = message.extend({
+  subjectType: z.unknown().optional(),
+  subjectId: z.unknown().optional(),
+  actionPath: z.unknown().optional(),
+});
+type InboxItem = z.infer<typeof message> & { orderId?: string };
+
+// Keep an invalid destination inert without losing the notification or its read state.
+function inboxItem({
+  subjectType,
+  subjectId,
+  actionPath,
+  ...item
+}: z.infer<typeof notification>): InboxItem {
+  if (
+    subjectType === 'Order' &&
+    typeof subjectId === 'string' &&
+    RETURN_ORDER_ID_PATTERN.test(subjectId) &&
+    actionPath === `/orders/${subjectId}`
+  ) {
+    return { ...item, orderId: subjectId };
+  }
+  return item;
+}
+
 const inbox = z
   .object({
-    items: z
-      .array(
-        z.object({
-          id: notificationId,
-          state: z.enum(['READ', 'UNREAD']),
-          title: z.string(),
-          body: z.string(),
-          severity: z.enum(['INFO', 'WARNING', 'CRITICAL']),
-          createdAt: z.iso.datetime({ offset: true }),
-        }),
-      )
-      .max(INBOX_LIMIT),
+    items: z.array(notification).max(INBOX_LIMIT),
     hasMore: z.boolean(),
     nextCursor: z.string().min(1).nullable(),
   })
@@ -28,13 +51,12 @@ const inbox = z
     ({ items, hasMore, nextCursor }) =>
       new Set(items.map((item) => item.id)).size === items.length &&
       (hasMore ? items.length === INBOX_LIMIT && nextCursor !== null : nextCursor === null),
-  )
-  .transform(({ items, hasMore }) => ({ items, hasMore }));
+  );
 
 export async function personalInbox(
   session: WebSession,
   unreadOnly = false,
-): Promise<z.infer<typeof inbox> | null> {
+): Promise<{ items: InboxItem[]; hasMore: boolean } | null> {
   if (!actingOrganizationId(session)) return null;
   try {
     const query = new URLSearchParams({ limit: String(INBOX_LIMIT) });
@@ -46,7 +68,7 @@ export async function personalInbox(
     });
     const result = inbox.parse(response.data);
     if (unreadOnly && result.items.some((item) => item.state !== 'UNREAD')) return null;
-    return result;
+    return { items: result.items.map(inboxItem), hasMore: result.hasMore };
   } catch {
     return null;
   }
