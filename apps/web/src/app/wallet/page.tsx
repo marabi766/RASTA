@@ -18,6 +18,7 @@ import {
   fetchPaymentIntents,
   fetchPaymentSelection,
   paymentHistoryFilter,
+  paymentId,
 } from '@/server/payment-intents';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
 import { PaymentHistory } from './PaymentHistory';
@@ -36,6 +37,9 @@ import { pageContext, pageParams } from '@/server/page-context';
  * time here.
  */
 export const dynamic = 'force-dynamic';
+
+const REQUEST_TIMEOUT = 408;
+const TOO_MANY_REQUESTS = 429;
 
 function one(value: string | string[] | undefined): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -147,12 +151,20 @@ export default async function WalletPage({
       ? await fetchUnresolvedPaymentIntents(session, wallet.data, cursor)
       : await fetchPaymentIntents(session, wallet.data, cursor, filter);
   const selection = await fetchPaymentSelection(session, wallet.data, payments, params.paymentId);
+  // Carry only the validated query field into the next GET. Neither response
+  // permits a detail read or establishes a payment outcome.
+  const retryPaymentId =
+    payments.kind === 'UNAVAILABLE' &&
+    (payments.status === REQUEST_TIMEOUT || payments.status === TOO_MANY_REQUESTS)
+      ? paymentId.safeParse(params.paymentId).data
+      : undefined;
   return shell(
     <>
       {screen}
       <PaymentHistory
         result={payments}
         selection={selection}
+        retryPaymentId={retryPaymentId}
         retryCursor={payments.kind === 'UNAVAILABLE' ? cursor : undefined}
         transactions={transactions.kind === 'OK' ? query : {}}
         context={context}

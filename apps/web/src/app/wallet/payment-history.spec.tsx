@@ -549,6 +549,15 @@ it.each([
   expect(await fetchPaymentIntents(session(), wallet)).toMatchObject({ kind: 'MALFORMED' });
 });
 
+function historyRefreshFields(html: string): Record<string, string> {
+  const form =
+    html.match(/<form[^>]*action="\/wallet#payment-history"[^>]*>.*?<\/form>/s)?.[0] ?? '';
+  expect(form).toContain('method="get"');
+  return Object.fromEntries(
+    Array.from(form.matchAll(/name="([^"]+)" value="([^"]*)"/g), (match) => [match[1], match[2]]),
+  );
+}
+
 it('reopens a pending payment and refreshes its outcome after it leaves the filtered page', async () => {
   const ctx = pageContext(session());
   const query = {
@@ -574,9 +583,7 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
   expect(creditReads()).toEqual([]);
   expect(opened).not.toMatch(/موجودی افزایش یافت|CAPTURED_|private-reference|method="post"/i);
   expect(opened).toContain(`href="${list}&amp;ctx=${ctx}#payment-history"`);
-  const refresh = Object.fromEntries(
-    [...opened.matchAll(/name="([^"]+)" value="([^"]*)"/g)].map(([, name, value]) => [name, value]),
-  );
+  const refresh = historyRefreshFields(opened);
   expect(refresh).toEqual({ ...selected, paymentRefresh: 'true' });
   items = [];
   detailResponse = () => Response.json(payment);
@@ -665,6 +672,61 @@ it('rechecks a lost top-up response during a list outage and recovers without an
   expect(writes).toHaveLength(1);
   expect(new Headers(writes[0]?.init.headers).get('idempotency-key')).toBe(submissionId);
 });
+
+it.each([
+  [408, 'unresolved', filteredSearch],
+  [429, 'pendingRefund', refundSearch],
+] as const)(
+  'retries history after %i before reading the selected payment',
+  async (status, mode, search) => {
+    const query = {
+      ctx: pageContext(session()),
+      [mode]: 'true',
+      paymentId: payment.id,
+      paymentCursor: 'PAY-OLD',
+    };
+    historyResponse = () => Response.json({ message: 'PRIVATE_CODE' }, { status });
+    const failed = await render(query);
+    expect(failed).toContain('تلاش دوباره برای دریافت وضعیت پرداخت');
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+    expect(failed).not.toContain(formatMoney(payment.amountMinor));
+    expect(failed).not.toContain(creditPosted);
+    expect(failed).not.toMatch(/PRIVATE_CODE|private-reference|method="post"/i);
+    const retry = historyRefreshFields(failed);
+    expect(retry).toEqual({ ...query, paymentRefresh: 'true' });
+
+    historyResponse = undefined;
+    items = [];
+    const recovered = await render(retry);
+    expect(historySearches()).toEqual(Array(2).fill(`${search}&cursor=PAY-OLD`));
+    expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+    expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+    expect(recovered).toContain(creditPosted);
+    expect(recovered).toContain(formatMoney(payment.amountMinor));
+    expect(recovered).not.toMatch(/name="paymentRefresh"|private-reference|method="post"/i);
+    expectReadOnlyRequests();
+  },
+);
+
+it.each([408, 429])(
+  'drops invalid, repeated and unscoped selections on history %i',
+  async (status) => {
+    historyResponse = () => Response.json({}, { status });
+    const ctx = pageContext(session());
+    for (const query of [
+      { ctx, paymentId: 'PAY-A/refund' },
+      { ctx, paymentId: [payment.id, 'PAY-B'] },
+      { paymentId: payment.id },
+      { ctx: pageContext(session('ORG-B')), paymentId: payment.id },
+    ]) {
+      expect(await render(query)).not.toMatch(/name="paymentId"|PAY-A|PAY-B/);
+    }
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+    expectReadOnlyRequests();
+  },
+);
 
 it('retains the selection through unavailable history and detail reads without replaying a payment', async () => {
   const query = { ctx: pageContext(session()), paymentId: payment.id, paymentCursor: 'PAY-OLD' };

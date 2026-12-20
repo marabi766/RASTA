@@ -208,6 +208,7 @@ function Rows({
 export function PaymentHistory({
   result,
   selection,
+  retryPaymentId,
   retryCursor,
   transactions,
   context,
@@ -217,6 +218,7 @@ export function PaymentHistory({
 }: {
   result: ReadResult<PaymentPage>;
   selection?: PaymentSelection;
+  retryPaymentId?: string;
   retryCursor?: string;
   transactions: TransactionListQuery;
   context: string;
@@ -236,7 +238,7 @@ export function PaymentHistory({
   };
   const current = { ...filter, paymentCursor: page?.cursor ?? retryCursor };
   const retry = selection?.result.kind === 'UNAVAILABLE';
-  const paymentId = retry || selection?.result.kind === 'OK' ? selection.id : undefined;
+  const paymentId = retry || selection?.result.kind === 'OK' ? selection.id : retryPaymentId;
   // An identical GET with a fragment can stay in the current document.
   // Alternate a UI-only flag so each submit reads the wallet again.
   const paymentRefresh = refreshRequested ? undefined : 'true';
@@ -277,7 +279,9 @@ export function PaymentHistory({
               value ? <input key={name} type="hidden" name={name} value={value} /> : null,
             )}
             <Button type="submit" tone="secondary">
-              {retry ? 'تلاش دوباره برای دریافت وضعیت پرداخت' : 'به‌روزرسانی وضعیت'}
+              {retry || retryPaymentId
+                ? 'تلاش دوباره برای دریافت وضعیت پرداخت'
+                : 'به‌روزرسانی وضعیت'}
             </Button>
           </form>
           {selection && (
