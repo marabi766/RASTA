@@ -426,6 +426,9 @@ describe('the policy form', () => {
       expect(control).toBeDisabled();
       expect(control).toHaveValue(value);
     }
+    const historyHref = `/assets/${ASSET}?policyFocus=policy-opaque&ctx=pinned#policy-opaque`;
+    const onSubmit = jest.fn();
+    form.addEventListener('submit', onSubmit);
     for (const [history, message] of [
       ['MATCH', 'همین مشخصات پیدا شد'],
       ['CONFLICT', 'مشخصات متفاوت است'],
@@ -438,6 +441,7 @@ describe('the policy form', () => {
         submissionId: SUBMISSION,
         values,
         history,
+        ...(history === 'MATCH' ? { historyHref } : {}),
       } as const;
       setState(state);
       rerender(<RecordPolicyForm {...IDENTITY} submissionId="sub_BBBBBBBBBBBBBBBBBBBB" />);
@@ -445,11 +449,24 @@ describe('the policy form', () => {
       expect(alert).toHaveTextContent(message);
       expect(alert).toHaveTextContent('صدور بیمه‌نامه را تأیید نمی‌کند');
       expect(alert).toHaveTextContent('corr-lost');
+      if (history === 'MATCH') {
+        const link = screen.getByRole('link', { name: 'مشاهدهٔ بیمه‌نامه در سوابق (زبانهٔ جدید)' });
+        expect(alert).toContainElement(link);
+        expect(link).toHaveAttribute('href', historyHref);
+        expect(link).toHaveAttribute('target', '_blank');
+        expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+        fireEvent.click(link);
+        expect(onSubmit).not.toHaveBeenCalled();
+        expect(alert).toHaveTextContent('ثبت بیمه‌نامه هنوز تأیید نشده است');
+      } else {
+        expect(screen.queryByRole('link')).not.toBeInTheDocument();
+      }
       expect(new FormData(form).get(SUBMISSION_FIELD)).toBe(SUBMISSION);
       expect(refresh).toBeEnabled();
       expect(replay).toBeEnabled();
       setState(state, true);
       rerender(<RecordPolicyForm {...IDENTITY} />);
+      expect(screen.queryByRole('link')).not.toBeInTheDocument();
       expect(refresh).toBeDisabled();
       expect(replay).toBeDisabled();
     }
