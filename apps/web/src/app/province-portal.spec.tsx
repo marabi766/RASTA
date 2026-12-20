@@ -112,14 +112,19 @@ async function portal(
   if (searchScope) expect(gateway).not.toHaveBeenCalled();
   const beforeHome = gateway.mock.calls.length;
   const seller = expected.includes(offers);
-  if (seller) gateway.mockResolvedValueOnce({
+  const { canPlaceOrder } = await import('@/server/place-order');
+  const { sessionRoles } = await import('@/server/session-organization');
+  const buyerReturns = expected.includes('/orders') && canPlaceOrder(sessionRoles(actor) ?? []);
+  const returnReads = [
+    ...(seller ? [`/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`] : []),
+    ...(buyerReturns ? [`/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED`] : []),
+  ];
+  returnReads.forEach(() => gateway.mockResolvedValueOnce({
     data: { items: [], nextCursor: null }, correlationId: 'home-returns',
-  });
+  }));
   const home = document.createElement('div');
   home.innerHTML = renderToStaticMarkup(await HomePage());
-  const homeReads = seller
-    ? [`/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`, ...additionalHomeReads]
-    : additionalHomeReads;
+  const homeReads = [...returnReads, ...additionalHomeReads];
   expect(gateway.mock.calls.slice(beforeHome).map(([{ path, credential }]) => [path, credential.organizationId]))
     .toEqual(homeReads.map(path => [path, actor.organizationId]));
   expect(home.querySelectorAll(lowStockQueue)).toHaveLength(seller ? 1 : 0);
@@ -319,20 +324,20 @@ it.each([
       unitPriceMinor: '50000', lineTotalMinor: '50000', currency: 'IRR',
     }],
   };
-  async function follow(active: WebSession, query: string): Promise<HTMLElement> {
+  async function follow(active: WebSession, query?: string): Promise<HTMLElement> {
     mockSession = active;
     const gateway = jest.mocked(callGateway).mockClear();
-    gateway
+    if (query) gateway
       .mockResolvedValueOnce({ data: { items: [order], nextCursor: null }, correlationId: 'orders' })
       .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
     const page = await OrdersPage({
       searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
     });
     const reads = gateway.mock.calls.map(([request]) => request);
-    expect(reads.map(({ path }) => path)).toEqual([
+    expect(reads.map(({ path }) => path)).toEqual(query ? [
       `/v1/orders?${query}`,
       '/v1/wallets/provider/disclosure',
-    ]);
+    ] : []);
     for (const { credential } of reads) expect(credential.organizationId).toBe(active.organizationId);
     const { children } = page.props as { children: React.ReactNode };
     const queue = document.createElement('div');
@@ -346,8 +351,8 @@ it.each([
   expect(queue.querySelector(`a[href^="/orders/${order.id}?"]`)?.getAttribute('href'))
     .toBe(`/orders/${order.id}${target.search}`);
   const switched = { ...actor, organizationId: 'ORG-B' };
-  const other = await follow(switched, `role=BUYER&limit=${ORDERS_PER_PAGE}`);
-  expect(other.textContent).toContain('فهرست سفارش‌ها خوانده نشد');
+  const other = await follow(switched);
+  expect(other.textContent).toContain('این پیوند برای سازمان فعلی معتبر نیست');
   expect(other.textContent).not.toContain(order.id);
   expect(other.textContent).not.toContain('۵۰٬۰۰۰');
   const switchedHome = (await portal(switched, isBuyer ? selling : purchase)).home;
@@ -745,7 +750,13 @@ describe('personal purchase reward history', () => {
       }],
     };
     gateway.mockResolvedValueOnce({ data: history, correlationId: 'home-history' });
-    const { entries, home } = await portal(actor, [], undefined, [historyPath]);
+    const probes = ['points', 'evaluation'].map(filter =>
+      `/v1/rewards/me?limit=1&triggerEvent=${triggerEvent}&discrepancy=${filter}`,
+    );
+    probes.forEach(() => gateway.mockResolvedValueOnce({
+      data: { ...history, outstandingPurchases: [] }, correlationId: 'home-discrepancy',
+    }));
+    const { entries, home } = await portal(actor, [], undefined, [historyPath, ...probes]);
     const hits = searchEntries(entries, query);
     expect(hits).toHaveLength(1);
     expect(searchEntries(entries, 'امتیاز خرید')).toEqual(hits);
@@ -763,7 +774,7 @@ describe('personal purchase reward history', () => {
     expect(await pageParamsWithContext(actor, params)).toEqual({
       kind: 'valid', params: { history: 'purchases' },
     });
-    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(gateway).toHaveBeenCalledTimes(1 + probes.length);
     gateway.mockClear();
     const noRule = { ...owner, status: 'NO_RULE', asOf: '2026-01-01T00:00:00Z', rule: null };
     const responses = [
