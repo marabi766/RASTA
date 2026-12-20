@@ -15,6 +15,7 @@ import {
 import {
   disputeResolutions,
   orderCompleted,
+  orderConfirmed,
   orderDisputes,
   orderFailed,
   orderFulfilled,
@@ -81,6 +82,7 @@ describe('preferences decide who is told', () => {
   }
 
   const cases = [
+    { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
     {
       scenario: 'order completion',
@@ -95,6 +97,7 @@ describe('preferences decide who is told', () => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
+    const foreign = organization();
     const rules = rulesForProfile(
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
     );
@@ -109,6 +112,7 @@ describe('preferences decide who is told', () => {
       { userId: muted, role: 'PROCUREMENT_USER' },
     ]);
     current.recipients.answers.set(supplier, [{ userId: newUserId(), role: 'ORGANIZATION_ADMIN' }]);
+    current.recipients.answers.set(foreign, [{ userId: newUserId(), role: 'PROCUREMENT_USER' }]);
     // Exercise the missing email template even for INFO, where email defaults off.
     for (const userId of [...recipients.map((recipient) => recipient.userId), muted]) {
       await storePreference({
@@ -182,7 +186,11 @@ describe('preferences decide who is told', () => {
         attemptCount: 0,
       });
     }
-    expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
+    for (const other of [supplier, foreign]) {
+      const excluded = await rowsFor(w.prisma, other);
+      expect(excluded.intents).toHaveLength(0);
+      expect(excluded.inApp).toHaveLength(0);
+    }
   });
 
   /** One notification for one organization, from event to dispatched rows. */

@@ -5,6 +5,7 @@ import {
   disputeResolutions,
   orderCancelled,
   orderCompleted,
+  orderConfirmed,
   orderDisputes,
   orderFailed,
   orderFulfilled,
@@ -15,6 +16,7 @@ import { renderInApp } from '../rules/render';
 import {
   ORDER_CANCELLED_RULE,
   ORDER_COMPLETED_RULE,
+  ORDER_CONFIRMED_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
@@ -135,6 +137,7 @@ describe('DispatcherConsumer.handle', () => {
   describe('parts order notifications', () => {
     const buyer = 'ORG-BUYER';
     const supplier = 'ORG-SUPPLIER';
+    const confirmation = orderConfirmed(buyer, supplier);
     const event = orderFulfilled(buyer, supplier);
     const receipt = orderReceiptConfirmed(event);
     const completion = orderCompleted(receipt);
@@ -146,6 +149,71 @@ describe('DispatcherConsumer.handle', () => {
     const settlement = { ...failure, eventName: 'ORDER_SETTLEMENT_FAILED' };
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
     const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
+
+    it('announces supplier acceptance with only the buyer order link', async () => {
+      const { consumer, ingest, logger } = setup();
+      const payload = {
+        ...confirmation.payload,
+        totalAmountMinor: '918273645',
+        note: 'PRIVATE-NOTE',
+      };
+      await consumer.handle({ ...confirmation, payload }, marketplace);
+      const intent = ingest.mock.calls[0]![0];
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.confirmed',
+        subjectType: 'Order',
+        subjectId: confirmation.aggregateId,
+        sourceTopic: marketplace.topic,
+      });
+      expect(intent.contextData).toEqual({ orderId: confirmation.aggregateId });
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_CONFIRMED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject({
+        title: 'تأمین‌کننده سفارش قطعات را پذیرفت',
+        body: 'برای پیگیری سفارش، جزئیات آن را ببینید.',
+        actionPath: '/orders/' + confirmation.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        [supplier, 'PRIVATE-NOTE', '918273645'],
+        { input: payload },
+      );
+    });
+
+    it('rejects invalid confirmation timestamps, parties, sources and aggregates', async () => {
+      const { consumer, ingest, logger } = setup();
+      const { payload } = confirmation;
+      const invalidTimes = [
+        undefined,
+        null,
+        'PRIVATE-DATE',
+        '2026-02-30T06:00:00Z',
+        '2026-09-17T06:00:00',
+      ];
+      for (const override of [
+        { tenantId: supplier },
+        { tenantId: 'ORG-OTHER' },
+        { producer: 'economic-service' },
+        { eventVersion: 2 },
+        { aggregateType: 'Offer' },
+        { aggregateId: 'ORD_' + ulid() },
+        { streamKey: 'ORD_' + ulid() },
+        { payload: { ...payload, supplierOrganizationId: buyer } },
+        ...invalidTimes.map((confirmedAt) => ({ payload: { ...payload, confirmedAt } })),
+      ]) {
+        await expect(
+          consumer.handle({ ...confirmation, ...override }, retry),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      await expect(consumer.handle(confirmation, delivery)).rejects.toBeInstanceOf(
+        PoisonEventError,
+      );
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, ['PRIVATE-DATE', supplier], {
+        input: { ...payload, confirmedAt: 'PRIVATE-DATE' },
+      });
+    });
 
     it('targets buyer admins and procurement in-app with only the order link', async () => {
       const { consumer, ingest, logger } = setup();
@@ -716,6 +784,7 @@ describe('DispatcherConsumer.handle', () => {
     it('ignores live and retry deliveries without parts', async () => {
       const { consumer, ingest } = setup('rewards');
       for (const source of [marketplace, retry]) {
+        await expect(consumer.handle(confirmation, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(receipt, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(completion, source)).resolves.toBe('SKIPPED');

@@ -32,6 +32,23 @@ export function orderFulfilled(
   };
 }
 
+export function orderConfirmed(
+  buyerOrganizationId: string,
+  supplierOrganizationId: string,
+): EventEnvelope<Record<string, unknown>> {
+  const envelope = orderFulfilled(buyerOrganizationId, supplierOrganizationId);
+  return {
+    ...envelope,
+    eventName: 'ORDER_CONFIRMED',
+    payload: {
+      orderId: envelope.aggregateId,
+      buyerOrganizationId,
+      supplierOrganizationId,
+      confirmedAt: envelope.occurredAt,
+    },
+  };
+}
+
 export function orderCancelled(
   fulfilled: ReturnType<typeof orderFulfilled>,
 ): ReturnType<typeof orderFulfilled> {
