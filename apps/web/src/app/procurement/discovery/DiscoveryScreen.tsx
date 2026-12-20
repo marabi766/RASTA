@@ -166,6 +166,11 @@ export function DiscoveryScreen({
             </select>
           </label>
           <Button type="submit">اعمال</Button>
+          {status ? (
+            <ButtonLink tone="quiet" href={discoveryHref(context, view)}>
+              پاک کردن فیلتر وضعیت
+            </ButtonLink>
+          ) : null}
         </form>
       ) : null}
       {result.kind === 'FORBIDDEN' ? (
