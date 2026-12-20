@@ -11,6 +11,7 @@ import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import {
   fetchRefundQueue,
+  requeueOffer,
   type RefundDetail,
   type RefundQueue,
 } from '@/server/refund-reconciliation';
@@ -29,6 +30,7 @@ import {
   TableScroll,
   TopBar,
 } from '@/ui';
+import { RequeueForm } from './RequeueForm';
 
 export const dynamic = 'force-dynamic';
 const TITLE = 'صف رسیدگی به بازپرداخت‌ها';
@@ -40,11 +42,13 @@ function LocalTime({ instant }: { instant: string }): JSX.Element {
 }
 
 function ProposalHistory({
+  requeue,
   detail,
   awaitingReview,
 }: {
   detail: RefundDetail;
   awaitingReview: boolean;
+  requeue: JSX.Element | null;
 }): JSX.Element {
   return (
     <Section
@@ -83,11 +87,13 @@ function ProposalHistory({
           ))}
         </ol>
       )}
+      {requeue}
     </Section>
   );
 }
 
 function Queue({
+  requeue,
   result,
   mode,
   context,
@@ -99,6 +105,7 @@ function Queue({
   context: string;
   cursor: string | undefined;
   awaitingReview: boolean;
+  requeue: JSX.Element | null;
 }): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
@@ -129,7 +136,11 @@ function Queue({
             </p>
           )}
           {result.detail && (
-            <ProposalHistory detail={result.detail} awaitingReview={awaitingReview} />
+            <ProposalHistory
+              requeue={requeue}
+              detail={result.detail}
+              awaitingReview={awaitingReview}
+            />
           )}
           {result.items.length === 0 ? (
             <EmptyState
@@ -206,6 +217,7 @@ export default async function ReconciliationPage({
   const page = await pageParamsWithContext(session, searchParams);
   const result = await fetchRefundQueue(session, page);
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : 'UNKNOWN';
+  const offer = requeueOffer(session, page, result, mode);
   const context = pageContext(session);
   const awaitingReview = page.params.awaitingReview === 'true';
 
@@ -222,7 +234,7 @@ export default async function ReconciliationPage({
     >
       <PageHeader
         title={TITLE}
-        description="این صف فقط برای مشاهده است. ارجاع برای بررسی به معنی تکمیل بازپرداخت نیست."
+        description="ارجاع برای بررسی به معنی تکمیل بازپرداخت نیست."
         actions={
           <ButtonLink tone="secondary" href="/wallet">
             بازگشت به کیف پول
@@ -259,6 +271,9 @@ export default async function ReconciliationPage({
         </form>
       )}
       <Queue
+        requeue={
+          offer && <RequeueForm key={offer.ticket} {...offer} csrfToken={session.csrfToken} />
+        }
         result={result}
         mode={mode}
         context={context}

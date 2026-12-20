@@ -5,6 +5,7 @@ import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
+import { submitRequeue } from './actions';
 import ReconciliationPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -120,6 +121,9 @@ let status: number;
 let disclosure: unknown;
 let detailResponse: unknown;
 let detailStatus: number;
+const REQUEUE = detailPath(0) + '/requeue';
+const reason = 'بررسی دوباره پس از رفع اختلال';
+let onRequeue: ((init: RequestInit) => Response) | undefined;
 
 beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
@@ -131,10 +135,12 @@ beforeEach(() => {
   disclosure = { simulated: true };
   detailResponse = detail();
   detailStatus = 200;
+  onRequeue = undefined;
   jest.mocked(currentSession).mockImplementation(async () => actor);
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(String(input));
     requests.push({ url, init, session: actor });
+    if (url.pathname === REQUEUE && onRequeue) return onRequeue(init);
     if (url.pathname === DISCLOSURE) return Response.json(disclosure);
     if (url.pathname !== QUEUE) return Response.json(detailResponse, { status: detailStatus });
     return Response.json(
@@ -149,25 +155,30 @@ afterEach(() => {
   if (originalProfile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
   else process.env.RASTA_PROVINCE_PROFILE = originalProfile;
   for (const { url, init, session } of requests) {
-    expect([QUEUE, DISCLOSURE, detailPath(0), detailPath(1)]).toContain(url.pathname);
+    const write = url.pathname === REQUEUE && onRequeue !== undefined;
+    if (!write) expect([QUEUE, DISCLOSURE, detailPath(0), detailPath(1)]).toContain(url.pathname);
     if (url.pathname !== QUEUE) expect(url.search).toBe('');
-    expect(init.method).toBe('GET');
+    expect(init.method).toBe(write ? 'POST' : 'GET');
     expect(init.cache).toBe('no-store');
-    expect(init.body).toBeUndefined();
+    if (write) expect(JSON.parse(String(init.body))).toEqual({ reason });
+    else expect(init.body).toBeUndefined();
     const headers = new Headers(init.headers);
     expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
     expect(headers.get('x-organization-id')).toBe(session.organizationId);
-    expect(headers.has('idempotency-key')).toBe(false);
+    if (write) expect(headers.get('idempotency-key')).toMatch(/^[a-zA-Z0-9_-]{43}$/);
+    else expect(headers.has('idempotency-key')).toBe(false);
   }
 });
 
-async function render(params: Record<string, string | string[]> = {}): Promise<string> {
+async function render(
+  params: Record<string, string | string[]> = {},
+  writable = false,
+): Promise<string> {
   const shell = await ReconciliationPage({ searchParams: Promise.resolve(params) });
   // Exclude the shared top bar's sign-out form.
   const html = renderToStaticMarkup(shell.props.children);
-  expect(html).not.toMatch(
-    /method="post"|formAction=|private-|PRR_|PRQ_|NOT_REACHED|REFUNDED|DECLINED/i,
-  );
+  if (!writable) expect(html).not.toMatch(/method="post"|formAction=|name="ticket"/i);
+  expect(html).not.toMatch(/private-|PRR_|PRQ_|NOT_REACHED|REFUNDED|DECLINED/i);
   return html;
 }
 
@@ -281,7 +292,9 @@ it('uses API membership for mixed queues and drops a rejected review on refresh'
   expect(fresh).not.toMatch(/PAY-A-0|PAY-A-1/);
   const restored = await render(switchScope(fresh, false));
   expect(restored).toContain('PAY-A-0');
-  expect(await render(selected(restored))).toContain('پیشنهاد رد شده');
+  const history = await render(selected(restored), true);
+  expect(history).toContain('پیشنهاد رد شده');
+  expect(history).toContain('name="ticket"');
 });
 
 it('keeps the review filter across pages, detail and restart after rejection of the boundary', async () => {
@@ -580,4 +593,175 @@ it.each([
   expect(html).toContain(message);
   expect(html).not.toMatch(/PAY-|سابقهٔ پیشنهادها|name="cursor"|حالت نمایشی/);
   expect(requests.at(-1)?.url.pathname).toBe(detailPath(0));
+});
+
+describe('admin requeue', () => {
+  const receipt = {
+    ...detail().task,
+    status: 'PENDING',
+    attempts: 0,
+    lastOutcome: 'REQUEUED',
+    nextAttemptAt: decidedAt,
+  };
+  const idle = { kind: 'IDLE' } as const;
+
+  async function offeredForm(params: Record<string, string> = {}): Promise<FormData> {
+    detailResponse = { ...detail(), resolutions: [] };
+    const html = await render(selected(await render(params)), true);
+    expect(html).toContain('بازگرداندن به صف بررسی');
+    expect(html.match(/<input[^>]*name="confirm"[^>]*>/)?.[0]).toContain('required');
+    const form = new FormData();
+    for (const [, field, value] of html.matchAll(
+      /name="(csrf|ticket|submission)" value="([^"]+)"/g,
+    )) {
+      form.append(field!, value!);
+    }
+    expect(form.get('csrf')).toBe(actor.csrfToken);
+    expect(form.has('submission')).toBe(true);
+    expect(form.has('ticket')).toBe(true);
+    expect(
+      Buffer.from(String(form.get('ticket')).split('.')[0]!, 'base64url').toString(),
+    ).not.toMatch(/PAY-|PRT_|private-/);
+    form.set('reason', '  ' + reason + '  ');
+    form.set('confirm', 'requeue');
+    return form;
+  }
+
+  it('rechecks the signed cursor and leaves the final authorization decision to economic', async () => {
+    response = newerPage;
+    const next = paging(await render());
+    response = { ...empty, items: [items[0]] };
+    const form = await offeredForm(next);
+    onRequeue = () =>
+      Response.json({ code: 'INSUFFICIENT_ROLE', message: 'private-refusal' }, { status: 403 });
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'REFUSED', reason: 'ACCESS' });
+    expect(requests.at(-3)?.url.searchParams.get('cursor')).toBe(newerPage.nextCursor);
+    expect(requests.at(-2)?.url.pathname).toBe(detailPath(0));
+    expect(requests.at(-1)?.url.pathname).toBe(REQUEUE);
+  });
+
+  it('replays the same key after a lost response and performs one requeue even across tabs', async () => {
+    const form = await offeredForm();
+    const tab = await offeredForm();
+    expect(tab.get('submission')).toBe(form.get('submission'));
+    const committed = new Map<string, typeof receipt>();
+    const keys: string[] = [];
+    onRequeue = (init) => {
+      const key = new Headers(init.headers).get('idempotency-key')!;
+      keys.push(key);
+      const replay = committed.get(key);
+      if (replay) return Response.json(replay);
+      committed.set(key, receipt);
+      throw new TypeError('response lost');
+    };
+    const lost = await submitRequeue(idle, form);
+    expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    // A lagging queue read still offers this escalation.
+    expect(await submitRequeue(lost, tab)).toMatchObject({ kind: 'CONFIRMED' });
+    expect(keys).toEqual([form.get('submission'), form.get('submission')]);
+    expect(committed.size).toBe(1);
+    response = empty;
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+    expect(keys).toHaveLength(2);
+  });
+
+  it('keeps a lost result unresolved when the task leaves the queue or the key changes', async () => {
+    const form = await offeredForm();
+    onRequeue = jest.fn(() => new Response(null, { status: 504 }));
+    const lost = await submitRequeue(idle, form);
+    expect(lost.kind).toBe('UNCONFIRMED');
+    response = empty;
+    expect(await submitRequeue(lost, form)).toEqual(lost);
+    response = first;
+    form.set('submission', 'another-key');
+    expect(await submitRequeue(lost, form)).toEqual(lost);
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires CSRF, explicit confirmation, an unambiguous bounded reason and the issued key', async () => {
+    const form = await offeredForm();
+    requests = [];
+    for (const value of ['  آ  ', 'آ'.repeat(501)]) {
+      form.set('reason', value);
+      expect(await submitRequeue(idle, form)).toEqual({ kind: 'INVALID' });
+    }
+    form.set('reason', reason);
+    form.append('reason', reason);
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'INVALID' });
+    form.set('reason', reason);
+    form.delete('confirm');
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'INVALID' });
+    form.set('confirm', 'requeue');
+    form.set('csrf', 'wrong');
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+    form.set('csrf', actor.csrfToken);
+    form.set('submission', 'forged-key');
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+    expect(requests).toEqual([]);
+  });
+
+  it('rejects foreign tenants, actors, login changes, role loss and tampered tickets before any read', async () => {
+    const form = await offeredForm();
+    requests = [];
+    for (actor of [
+      session('ORG-B'),
+      { ...session(), subject: 'USR-2' },
+      { ...session(), csrfToken: 'new-login' },
+    ]) {
+      form.set('csrf', actor.csrfToken);
+      expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+    }
+    form.set('csrf', session().csrfToken);
+    for (actor of [session('ORG-A', ['OPERATOR']), session('ORG-A', ['UNION_ADMIN', 'AUDITOR'])]) {
+      expect(await submitRequeue(idle, form)).toEqual({ kind: 'REFUSED', reason: 'ACCESS' });
+    }
+    actor = session();
+    form.set('ticket', form.get('ticket') + 'x');
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+    expect(requests).toEqual([]);
+  });
+
+  it('withholds the write on unknown or changed disclosure, replaced escalation or changed review history', async () => {
+    const form = await offeredForm();
+    disclosure = {};
+    await render(selected(await render()));
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+    disclosure = { simulated: false };
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+    disclosure = { simulated: true };
+    response = { ...empty, items: [{ ...items[0], escalatedAt: proposedAt }] };
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+    response = first;
+    for (const proposal of [pending, rejected]) {
+      detailResponse = { ...detail(), resolutions: [proposal] };
+      expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+    }
+  });
+
+  it.each(['LEASED', 'PENDING_APPROVAL'])(
+    'leaves a concurrent %s conflict to the owner without exposing its details',
+    async (conflict) => {
+      actor = session('ORG-A', ['SYSTEM_ADMIN']);
+      const form = await offeredForm();
+      onRequeue = jest.fn(() =>
+        Response.json(
+          { code: 'INVALID_STATE_TRANSITION', message: 'private-' + conflict },
+          { status: 409 },
+        ),
+      );
+      expect(await submitRequeue(idle, form)).toEqual({ kind: 'CONFLICT' });
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    { id: items[1]!.id },
+    { attempts: 1 },
+    { lastOutcome: null },
+    { resolution: 'private-resolution' },
+  ])('never confirms a mismatched receipt %j', async (change) => {
+    const form = await offeredForm();
+    onRequeue = () => Response.json({ ...receipt, ...change });
+    expect(await submitRequeue(idle, form)).toMatchObject({ kind: 'UNCONFIRMED' });
+  });
 });
