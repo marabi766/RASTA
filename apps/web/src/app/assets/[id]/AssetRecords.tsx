@@ -25,7 +25,7 @@ import {
   activeOverlaps,
   canCompareAfterExpiry,
   canPreviewRenewal,
-  expiredPremiumBaseline,
+  expiredPolicyBaseline,
   freshInsuranceComparisonHref,
   insuranceComparisonSchemaFor,
   POLICY_COMPARISON_FIELDS,
@@ -536,11 +536,25 @@ function CoverageTime({ instant }: { instant: number }): ReactNode {
   );
 }
 
-function CoveragePeriod({ start, end }: { start: number; end: number }): ReactNode {
+function CoveragePeriod({
+  start,
+  end,
+  showDuration = false,
+}: {
+  start: number;
+  end: number;
+  showDuration?: boolean;
+}): ReactNode {
+  const duration = end - start;
   return (
-    <span>
-      از <CoverageTime instant={start} /> تا پیش از <CoverageTime instant={end} /> به وقت تهران
-    </span>
+    <>
+      <span>
+        از <CoverageTime instant={start} /> تا پیش از <CoverageTime instant={end} /> به وقت تهران
+      </span>
+      {showDuration && duration % MS_PER_MINUTE === 0 && (
+        <strong className="block">{coverageDuration(duration)}</strong>
+      )}
+    </>
   );
 }
 
@@ -574,7 +588,6 @@ function NewSaleOverlap({
               const to = Date.parse(policy.validTo);
               const overlapStart = Math.max(start, from);
               const overlapEnd = Math.min(end, to);
-              const duration = overlapEnd - overlapStart;
               return (
                 <li key={policy.id} className="flex flex-col gap-1">
                   <span>
@@ -586,10 +599,7 @@ function NewSaleOverlap({
                       <CoveragePeriod start={from} end={to} />
                     </Pair>
                     <Pair term="بازهٔ هم‌پوشانی">
-                      <CoveragePeriod start={overlapStart} end={overlapEnd} />
-                      {duration % MS_PER_MINUTE === 0 && (
-                        <strong className="block">{coverageDuration(duration)}</strong>
-                      )}
+                      <CoveragePeriod start={overlapStart} end={overlapEnd} showDuration />
                     </Pair>
                   </dl>
                   {renewalLink(policy, quoteLinks, now)}
@@ -614,14 +624,26 @@ function InsuranceQuotes({
   baseline,
 }: {
   data: InsuranceComparison;
-  baseline: ReturnType<typeof expiredPremiumBaseline>;
+  baseline: ReturnType<typeof expiredPolicyBaseline>;
 }) {
+  const premium = baseline?.premium;
+  const interval = baseline?.interval;
   return (
     <div dir="rtl" className="flex flex-col gap-3">
-      {baseline ? (
+      {interval && (
+        <dl>
+          <Pair term="فاصلهٔ پایان ثبت‌شدهٔ بیمه‌نامهٔ انتخابی تا شروع پیشنهادی بیمهٔ جدید">
+            <CoveragePeriod {...interval} showDuration />
+            <span className="block text-content-muted">
+              این فاصله فقط بر اساس تاریخ‌هاست و وضعیت واقعی پوشش را نشان نمی‌دهد.
+            </span>
+          </Pair>
+        </dl>
+      )}
+      {premium ? (
         <p className="text-sm text-content">
           حق بیمهٔ ثبت‌شده برای بیمه‌نامهٔ منقضی‌شدهٔ{' '}
-          <Identifier>{baseline.policyNumber}</Identifier> {formatMoney(baseline.premiumMinor)} است.
+          <Identifier>{premium.policyNumber}</Identifier> {formatMoney(premium.premiumMinor)} است.
         </p>
       ) : null}
       <ul className="grid gap-3 sm:grid-cols-2">
@@ -633,9 +655,9 @@ function InsuranceQuotes({
               {offer.status === 'AVAILABLE' ? (
                 <dl className="grid gap-3">
                   <Pair term="حق بیمه">{formatMoney(offer.premiumMinor)}</Pair>
-                  {baseline ? (
+                  {premium ? (
                     <Pair term="تفاوت با حق بیمهٔ ثبت‌شده">
-                      {recordedPremiumDifference(offer.premiumMinor, baseline.premiumMinor)}
+                      {recordedPremiumDifference(offer.premiumMinor, premium.premiumMinor)}
                     </Pair>
                   ) : null}
                   <Pair term="فرانشیز">{formatMoney(offer.deductibleMinor)}</Pair>
@@ -681,7 +703,12 @@ export function AssetRecords({
       (quotes.review.assetId === quoteLinks.assetId && quotes.review.renewalPolicyId === null)) &&
     (quotes.data.offers.sampleA.status === 'AVAILABLE' ||
       quotes.data.offers.sampleB.status === 'AVAILABLE')
-      ? expiredPremiumBaseline(policies, quoteLinks.expiredPolicyId, now)
+      ? expiredPolicyBaseline(
+          policies,
+          quoteLinks.expiredPolicyId,
+          now,
+          quotes.data.window.validFrom,
+        )
       : undefined;
   return (
     <>
