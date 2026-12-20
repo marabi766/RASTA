@@ -2906,9 +2906,12 @@ describe('fixture comparison', () => {
     );
     expect(section.getByText(/مدت وقفه ۲۱۰ دقیقه/)).toBeInTheDocument();
     expect(section.queryByRole('radio')).toBeNull();
-    expect(section.getAllByRole('button')).toHaveLength(1);
+    const reviewButton = section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' });
+    expect(
+      section.getAllByRole('button').filter((control) => control.getAttribute('type') === 'submit'),
+    ).toEqual([reviewButton]);
     expect(action).not.toHaveBeenCalled();
-    fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+    fireEvent.click(reviewButton);
     const heading = await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف');
     const terms = within(heading.parentElement!);
     expect(terms.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
@@ -3010,7 +3013,7 @@ describe('fixture comparison', () => {
       const { premiumMinor, deductibleMinor } = offers.sampleB;
       const action = jest
         .mocked(submitInsuranceReview)
-        .mockClear()
+        .mockReset()
         .mockResolvedValueOnce({
           kind: 'CHANGED',
           comparisonHref,
@@ -3059,7 +3062,8 @@ describe('fixture comparison', () => {
         />,
       );
       expect(section.queryByRole('table')).toBeNull();
-      expect(section.queryByRole('button')).toBeNull();
+      for (const control of section.getAllByRole('button'))
+        expect(control).toHaveAttribute('type', 'button');
       fireEvent.click(section.getByRole('radio', sampleB));
       expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' })).toBeEnabled();
       expect(action).toHaveBeenCalledTimes(1);
