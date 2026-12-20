@@ -283,20 +283,29 @@ it.each([
     const link = screen.getByRole<HTMLAnchorElement>('link', { name: /رهگیری محموله/ });
     const url = new URL(link.href);
     const path = `/v1/shipments/${created.id}`;
+    const orderPath = `/v1/orders/${ORDER_ID}`;
     gateway.mockClear();
-    gateway.mockImplementation(async (request) => ({
-      data: request.path === path ? created : { ...created, shipmentId: created.id, events: [] },
-      correlationId: 'test-read',
-    }));
+    gateway.mockImplementation(async (request) => {
+      const correlationId = 'test-read';
+      if (request.path === orderPath) return { data: supplier.current, correlationId };
+      if (request.path === path) return { data: created, correlationId };
+      return { data: { ...created, shipmentId: created.id, events: [] }, correlationId };
+    });
     const result = await ShipmentPage({
       params: Promise.resolve({ id: url.pathname.slice('/inventory/shipments/'.length) }),
       searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
     });
-    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([path, `${path}/tracking`]);
+    expect(gateway.mock.calls.map(([request]) => request.path).sort()).toEqual(
+      [path, `${path}/tracking`, orderPath].sort(),
+    );
     const { children } = result.props as { children: ReactNode };
     const view = render(<>{children}</>);
     expect(view.container).toHaveTextContent(created.id);
     const detail = within(view.container);
+    expect(detail.getByRole('link', { name: 'مشاهدهٔ سفارش' })).toHaveAttribute(
+      'href',
+      `/orders/${ORDER_ID}?role=SUPPLIER&${CONTEXT_PARAM}=${pageContext(session)}`,
+    );
     if (mayDispatch) {
       const form = await detail.findByRole('form', { name: 'ثبت ارسال محموله' });
       const fields = new FormData(form as HTMLFormElement);

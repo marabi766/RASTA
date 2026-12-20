@@ -4,6 +4,7 @@ import type { ReactElement } from 'react';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { INVENTORY_COMMANDS } from '@/lib/inventory-commands';
+import type { OrderListRole } from '@/lib/order-fields';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
@@ -18,12 +19,13 @@ import {
   isConsigneeOnly,
   mayOperateInventory,
   shipmentMovesFor,
+  type InventoryCaller,
 } from '@/server/inventory-commands';
 import { mintInventorySubmission } from '@/server/inventory-replay';
 import { fetchOrder } from '@/server/orders';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
-import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
+import { RETURN_ORDER_ID_PATTERN, sideOf } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { actingScope } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
@@ -52,25 +54,30 @@ export const dynamic = 'force-dynamic';
 
 // A shipment reference is supplied by the origin. Only marketplace can establish
 // the order's parties, and only the order page decides whether receipt is available.
-async function matchesRecipientOrder(
+async function verifiedOrderRole(
   session: WebSession,
+  caller: InventoryCaller,
   shipment: ShipmentSummary,
-): Promise<boolean> {
+): Promise<OrderListRole | null> {
   const { orderReference, organizationId, consigneeOrganizationId } = shipment;
   if (
+    organizationId === consigneeOrganizationId ||
     !orderReference ||
     !RETURN_ORDER_ID_PATTERN.test(orderReference) ||
     !provincePageEnabled('/orders')
   ) {
-    return false;
+    return null;
   }
   const order = await fetchOrder(session, orderReference);
-  return (
-    order.kind === 'OK' &&
-    order.data.id === orderReference &&
-    order.data.buyerOrganizationId === consigneeOrganizationId &&
-    order.data.supplierOrganizationId === organizationId
-  );
+  if (
+    order.kind !== 'OK' ||
+    order.data.id !== orderReference ||
+    order.data.buyerOrganizationId !== consigneeOrganizationId ||
+    order.data.supplierOrganizationId !== organizationId
+  ) {
+    return null;
+  }
+  return sideOf(caller, order.data);
 }
 
 export default async function ShipmentPage({
@@ -102,9 +109,9 @@ export default async function ShipmentPage({
       : detail;
   const caller = inventoryCallerOf(session);
   const consigneeOnly = shipment.kind === 'OK' && isConsigneeOnly(caller, shipment.data);
-  const [tracking, orderVerified] = await Promise.all([
+  const [tracking, orderRole] = await Promise.all([
     shipment.kind === 'OK' ? fetchShipmentTracking(session, id, shipment.data) : shipment,
-    shipment.kind === 'OK' && consigneeOnly ? matchesRecipientOrder(session, shipment.data) : false,
+    shipment.kind === 'OK' ? verifiedOrderRole(session, caller, shipment.data) : null,
   ]);
   const offered: OfferedInventoryCommand[] =
     shipment.kind === 'OK'
@@ -145,7 +152,7 @@ export default async function ShipmentPage({
           offered={offered}
           canOperate={mayOperateInventory(caller)}
           consigneeOnly={consigneeOnly}
-          orderVerified={orderVerified}
+          orderRole={orderRole}
           csrfToken={session.csrfToken}
           binding={submissionBinding(session)}
           context={pageContext(session)}
