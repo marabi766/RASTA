@@ -304,6 +304,43 @@ describe('tenant issuance reconciliation', () => {
       expect(simulation.summary(historyScope)?.remainingPoints).toBe(80n);
       const otherScope = { organizationId, beneficiaryUserId: otherUser };
       expect(simulation.summary(otherScope)?.remainingPoints).toBe(30n);
+      const activeAward = {
+        issuanceId: nextIssuance.issuanceId,
+        originalPoints: 50,
+        compensationPoints: 0,
+        remainingPoints: 50,
+      };
+      const revokedAward = {
+        issuanceId: sibling.issuanceId,
+        originalPoints: 50,
+        compensationPoints: -50,
+        remainingPoints: 0,
+      };
+      const expectPersonalHistories = (cappedAward: {
+        compensationPoints: number;
+        remainingPoints: number;
+      }): void => {
+        for (const [scope, denied, fullAward, cappedId] of [
+          [historyScope, otherScope, activeAward, issuanceId],
+          [otherScope, historyScope, revokedAward, last.issuanceId],
+        ] as const) {
+          const reader = {
+            ...principal(),
+            authType: 'USER' as const,
+            roles: ['DRIVER'],
+            userId: scope.beneficiaryUserId,
+            platformUserId: true,
+          };
+          runWithContext(reader, () => {
+            expect(recreate().history(scope)).toStrictEqual([
+              fullAward,
+              { issuanceId: cappedId, originalPoints: 30, ...cappedAward },
+            ]);
+            expect(recreate().history(denied)).toBeNull();
+          });
+        }
+      };
+      expectPersonalHistories({ compensationPoints: 0, remainingPoints: 30 });
 
       const duplicate = { status: 'REPLAY', addedPoints: 0 };
       readIssuance
@@ -331,6 +368,17 @@ describe('tenant issuance reconciliation', () => {
       });
       expect(simulation.summary(historyScope)?.remainingPoints).toBe(50n);
       expect(simulation.summary(otherScope)?.remainingPoints).toBe(0n);
+      expectPersonalHistories({ compensationPoints: -30, remainingPoints: 0 });
+      for (const award of [request, last]) {
+        expect(recreate().reversal(award)?.balance(award)?.offsets).toStrictEqual([
+          {
+            issuanceId: award.issuanceId,
+            ruleId: rule.ruleId,
+            revokedAt: revoked.revokedAt,
+            points: -30,
+          },
+        ]);
+      }
       expect(readIssuance).toHaveBeenCalledTimes(10);
       runWithContext(principal(otherTenant), () => {
         expect(simulation.reversal(foreign)?.balance(foreign)).toStrictEqual({
