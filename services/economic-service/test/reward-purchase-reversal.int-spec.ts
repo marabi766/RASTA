@@ -268,6 +268,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await expect(impact(tx)).resolves.toStrictEqual(outstanding);
       const review = {
         status: 'APPLIED',
+        hasPendingCase: false,
         matchedGrossPoints: 15n,
         affectedMemberCount: 2,
         outstandingFrozenGrantCount: 1,
@@ -376,6 +377,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const rejected = await writes(tx);
       const review = {
         status: 'REJECTED',
+        hasPendingCase: false,
         matchedGrossPoints: 0n,
         affectedMemberCount: 0,
         outstandingFrozenGrantCount: 0,
@@ -396,6 +398,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const pending = await writes(tx);
       await expect(summary(tx)).resolves.toStrictEqual({
         status: 'PENDING',
+        hasPendingCase: true,
         matchedGrossPoints: 15n,
         affectedMemberCount: 2,
         outstandingFrozenGrantCount: 0,
@@ -416,6 +419,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const before = await writes(tx);
       const review = {
         status: 'PARTIALLY_APPLIED',
+        hasPendingCase: false,
         matchedGrossPoints: 8n,
         affectedMemberCount: 1,
         outstandingFrozenGrantCount: 0,
@@ -447,6 +451,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const before = await writes(tx);
       const review = {
         status: 'APPLIED',
+        hasPendingCase: false,
         matchedGrossPoints: 15n,
         affectedMemberCount: 2,
         outstandingFrozenGrantCount: 0,
@@ -494,7 +499,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     },
   );
 
-  it('prioritizes a verified partial reversal over a pending proposal', async () => {
+  it('keeps partial totals on replay while a proposal is pending and after rejection', async () => {
     await check('PARTIALLY_REVERSED', async (tx) => {
       await applied(tx, gross - 1n, 1n);
       await tx.$executeRaw`
@@ -502,10 +507,33 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           status, gross_minor, commission_minor, net_minor)
         VALUES (${buyer}, ${transaction}, ${settlement}, 'PROPOSED', 1, 0, 1)
       `;
-      await expect(readPurchaseReversal(tx, buyer, order, settlement)).resolves.toStrictEqual({
-        status: 'APPLIED',
-        rewardIds,
-      });
+      async function verify(hasPendingCase: boolean): Promise<void> {
+        const before = await writes(tx);
+        const review = {
+          status: 'PARTIALLY_APPLIED',
+          hasPendingCase,
+          matchedGrossPoints: 8n,
+          affectedMemberCount: 1,
+          outstandingFrozenGrantCount: 0,
+        };
+        await expect(summary(tx)).resolves.toStrictEqual(review);
+        await expect(summary(tx, foreign)).resolves.toBeNull();
+        await expect(summary(tx)).resolves.toStrictEqual(review);
+        await expect(breakdown(tx)).resolves.toStrictEqual({ ...review, rules: originalRules });
+        await expect(readPurchaseReversal(tx, buyer, order, settlement)).resolves.toStrictEqual({
+          status: 'APPLIED',
+          rewardIds,
+        });
+        expect(await writes(tx)).toBe(before);
+      }
+
+      await verify(true);
+      await tx.$executeRaw`
+        UPDATE pg_temp.settlement_reversal SET status = 'REJECTED'
+        WHERE organization_id = ${buyer} AND transaction_id = ${transaction}
+          AND settlement_id = ${settlement} AND status = 'PROPOSED'
+      `;
+      await verify(false);
     });
   });
 

@@ -9,6 +9,7 @@ type PurchaseReversalImpact = {
 };
 type PurchaseReversalSummary = {
   status: PurchaseReversalStatus;
+  hasPendingCase: boolean;
   matchedGrossPoints: bigint;
   affectedMemberCount: number;
   outstandingFrozenGrantCount: number;
@@ -20,6 +21,7 @@ type RuleImpact = {
 };
 type Review = {
   impact: PurchaseReversalImpact;
+  hasPendingCase: boolean;
   pointsByRule: Map<string, bigint>;
   outstanding: Set<string>;
 };
@@ -28,6 +30,7 @@ type Review = {
  * Internal order review from one authorized snapshot. Count only members with
  * matched grants. Even after partial application, gross points are the original
  * grant values, with no allocation, debit or valuation of outstanding rules.
+ * A pending case can coexist with an applied reversal without changing its status.
  */
 export async function readPurchaseReversalSummary(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
@@ -36,12 +39,13 @@ export async function readPurchaseReversalSummary(
   settlementId: string,
 ): Promise<PurchaseReversalSummary | null> {
   const review = await readReview(db, organizationId, orderId, settlementId);
-  return review && summarize(review.impact);
+  return review && summarize(review);
 }
 
-function summarize(impact: PurchaseReversalImpact): PurchaseReversalSummary {
+function summarize({ impact, hasPendingCase }: Review): PurchaseReversalSummary {
   return {
     status: impact.status,
+    hasPendingCase,
     matchedGrossPoints: impact.members.reduce((total, member) => total + member.points, 0n),
     affectedMemberCount: impact.members.length,
     outstandingFrozenGrantCount: impact.awaitingGrants.length,
@@ -58,7 +62,7 @@ export async function readPurchaseReversalRuleBreakdown(
   const review = await readReview(db, organizationId, orderId, settlementId);
   if (!review) return null;
 
-  const { impact, pointsByRule, outstanding } = review;
+  const { pointsByRule, outstanding } = review;
   // One frozen subject per order. A grant for another member can contribute
   // gross points while the subject's grant for that same rule is still due.
   const ruleIds = new Set([...pointsByRule.keys(), ...outstanding]);
@@ -67,7 +71,7 @@ export async function readPurchaseReversalRuleBreakdown(
     matchedGrossPoints: pointsByRule.get(ruleId) ?? 0n,
     outstandingFrozenGrantCount: outstanding.has(ruleId) ? 1 : 0,
   }));
-  return { ...summarize(impact), rules };
+  return { ...summarize(review), rules };
 }
 
 /**
@@ -125,6 +129,7 @@ async function readReview(
     : [];
   return {
     impact: { status: snapshot.status, members, awaitingGrants },
+    hasPendingCase: snapshot.hasPendingCase,
     pointsByRule,
     outstanding,
   };
