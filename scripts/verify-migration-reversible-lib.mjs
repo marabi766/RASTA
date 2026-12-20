@@ -2287,24 +2287,35 @@ const HOLD_DECISION_STEPS = [
   { label: 'hold decisions: up with them gone', reapply: true },
 ];
 
+const PURCHASE_DETAIL_FIXTURE = `
+  INSERT INTO reward_source_evaluation
+    (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
+  VALUES ('ORG-MIGCHECK', 'ORDER_COMPLETED', 'ORDER-DOWN', 'EVENT', 'EVT-DOWN',
+          'EVALUATED', ARRAY['RULE-DOWN']);
+  INSERT INTO reward_purchase_reservation_detail
+    (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+  VALUES ('ORG-MIGCHECK', 'ORDER_COMPLETED', 'ORDER-DOWN', 'RULE-DOWN', 5, '2026-03');`;
+
 export const ECONOMIC_DATA_ROLLBACK = {
   migration: '20260930200000_payment_reconciliation_task',
   label:
     'intents B0 left marked, and the open tasks they get; then charges and rules before and under business lines; then disputes before and beside their resolution column',
   steps: [
     {
+      label: 'down: a recorded purchase offset prevents removal of its compensation detail',
+      runDownScript: ['20261220170000_purchase_reward_reservation_compensation_detail'],
+      mustFail: 'refusing rollback: purchase reward reservation compensations exist',
+      refusalFixture: `${PURCHASE_DETAIL_FIXTURE}
+        INSERT INTO reward_purchase_reservation_compensation_detail
+          (organization_id, trigger_event, source_reference, rule_id, reserved_points, compensation_points)
+        VALUES ('ORG-MIGCHECK', 'ORDER_COMPLETED', 'ORDER-DOWN', 'RULE-DOWN', 5, -5);`,
+    },
+    {
       label: 'down: recorded purchase points prevent removal of their reservation details',
       runDownScript: ['20261217170000_purchase_reward_reservation_detail'],
       mustFail: 'refusing rollback: purchase reward reservation details exist',
       // The refusal rolls both inserts back, leaving the immutable trigger in force.
-      refusalFixture: `
-        INSERT INTO reward_source_evaluation
-          (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
-        VALUES ('ORG-MIGCHECK', 'ORDER_COMPLETED', 'ORDER-DOWN', 'EVENT', 'EVT-DOWN',
-                'EVALUATED', ARRAY['RULE-DOWN']);
-        INSERT INTO reward_purchase_reservation_detail
-          (organization_id, trigger_event, source_reference, rule_id, points, period_key)
-        VALUES ('ORG-MIGCHECK', 'ORDER_COMPLETED', 'ORDER-DOWN', 'RULE-DOWN', 5, '2026-03');`,
+      refusalFixture: PURCHASE_DETAIL_FIXTURE,
     },
     {
       label: 'down: the rollback succeeds while no task is open (the resolutions first)',
@@ -2688,11 +2699,84 @@ BEGIN
   EXCEPTION WHEN restrict_violation THEN NULL;
   END;
   BEGIN
-    TRUNCATE reward_purchase_reservation_detail;
+    -- Include the referencing table so PostgreSQL reaches the immutable trigger.
+    TRUNCATE reward_purchase_reservation_detail, reward_purchase_reservation_compensation_detail;
     RAISE assert_failure USING MESSAGE = 'purchase detail allowed truncate';
   EXCEPTION WHEN restrict_violation THEN NULL;
   END;
 
+  -- Try each invalid tuple before inserting valid offsets: a duplicate key
+  -- must never mask a missing FK column or a weakened amount check.
+  FOR invalid IN SELECT * FROM (VALUES
+    (other_tenant, event_kind, 'ORDER-2', monthly, 5, -1, 'fk_purchase_compensation_reservation'),
+    (tenant, 'OTHER_EVENT', 'ORDER-2', monthly, 5, -1, 'fk_purchase_compensation_reservation'),
+    (tenant, event_kind, 'ORDER-3', monthly, 5, -1, 'fk_purchase_compensation_reservation'),
+    (tenant, event_kind, 'ORDER-2', 'RULE-2', 5, -1, 'fk_purchase_compensation_reservation'),
+    (tenant, event_kind, 'ORDER-2', monthly, 15, -15, 'fk_purchase_compensation_reservation'),
+    (tenant, event_kind, 'ORDER-2', monthly, 5, -6, 'ck_purchase_compensation_points'),
+    (tenant, event_kind, 'ORDER-2', monthly, 5, 0, 'ck_purchase_compensation_points'),
+    (tenant, event_kind, 'ORDER-2', monthly, 5, 1, 'ck_purchase_compensation_points'),
+    (tenant, event_kind, 'ORDER-2', monthly, NULL, -1, 'reserved_points'),
+    (tenant, event_kind, 'ORDER-2', monthly, 5, NULL, 'compensation_points')
+  ) AS bad(org, kind, source_ref, rule, award, amount, expected)
+  LOOP
+    BEGIN
+      INSERT INTO reward_purchase_reservation_compensation_detail
+        (organization_id, trigger_event, source_reference, rule_id, reserved_points, compensation_points)
+      VALUES (invalid.org, invalid.kind, invalid.source_ref, invalid.rule, invalid.award, invalid.amount);
+      RAISE EXCEPTION 'purchase offset did not enforce %', invalid.expected;
+    EXCEPTION WHEN foreign_key_violation OR check_violation OR not_null_violation THEN
+      GET STACKED DIAGNOSTICS failed_table = TABLE_NAME, failed_constraint = CONSTRAINT_NAME,
+                              failed_column = COLUMN_NAME;
+      IF failed_table IS DISTINCT FROM 'reward_purchase_reservation_compensation_detail'
+         OR (CASE WHEN SQLSTATE = '23502' THEN failed_column ELSE failed_constraint END)
+            IS DISTINCT FROM invalid.expected THEN RAISE; END IF;
+    END;
+  END LOOP;
+
+  INSERT INTO reward_purchase_reservation_compensation_detail
+    (organization_id, trigger_event, source_reference, rule_id, reserved_points, compensation_points)
+  VALUES
+    (tenant, event_kind, 'ORDER-1', monthly, 15, -1),
+    (tenant, event_kind, 'ORDER-2', monthly, 5, -5),
+    (tenant, event_kind, 'ORDER-1', 'RULE-2', 1, -1),
+    (other_tenant, event_kind, 'ORDER-1', monthly, 1, -1);
+
+  BEGIN
+    INSERT INTO reward_purchase_reservation_compensation_detail
+      (organization_id, trigger_event, source_reference, rule_id, reserved_points, compensation_points)
+    VALUES (tenant, event_kind, 'ORDER-1', monthly, 15, -15);
+    RAISE EXCEPTION 'second offset accepted for one purchase reservation';
+  EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS failed_constraint = CONSTRAINT_NAME;
+    IF failed_constraint IS DISTINCT FROM 'pk_purchase_compensation' THEN RAISE; END IF;
+  END;
+  BEGIN
+    UPDATE reward_purchase_reservation_compensation_detail SET compensation_points = -2
+      WHERE organization_id = tenant AND trigger_event = event_kind
+        AND source_reference = 'ORDER-1' AND rule_id = monthly;
+    RAISE assert_failure USING MESSAGE = 'purchase offset allowed update';
+  EXCEPTION WHEN restrict_violation THEN NULL;
+  END;
+  BEGIN
+    DELETE FROM reward_purchase_reservation_compensation_detail
+      WHERE organization_id = tenant AND trigger_event = event_kind
+        AND source_reference = 'ORDER-1' AND rule_id = monthly;
+    RAISE assert_failure USING MESSAGE = 'purchase offset allowed delete';
+  EXCEPTION WHEN restrict_violation THEN NULL;
+  END;
+  BEGIN
+    TRUNCATE reward_purchase_reservation_compensation_detail;
+    RAISE assert_failure USING MESSAGE = 'purchase offset allowed truncate';
+  EXCEPTION WHEN restrict_violation THEN NULL;
+  END;
+
+  IF (SELECT array_agg(compensation_points ORDER BY source_reference)
+      FROM reward_purchase_reservation_compensation_detail
+      WHERE organization_id = tenant AND trigger_event = event_kind AND rule_id = monthly)
+      IS DISTINCT FROM ARRAY[-1, -5] THEN
+    RAISE EXCEPTION 'purchase offsets changed';
+  END IF;
   IF (SELECT array_agg(points ORDER BY source_reference)
       FROM reward_purchase_reservation_detail
       WHERE organization_id = tenant AND trigger_event = event_kind
@@ -3228,6 +3312,7 @@ export const EXPECTED = {
       'payment_refund_decline',
       'reward_source_evaluation',
       'reward_purchase_reservation_detail',
+      'reward_purchase_reservation_compensation_detail',
       // What the provider answered, and how each task was decided (#1017 r3).
       'payment_provider_outcome',
       'payment_reconciliation_decision',
@@ -3254,6 +3339,7 @@ export const EXPECTED = {
     ],
     triggers: [
       'tg_purchase_reward_detail_immutable',
+      'tg_purchase_compensation_immutable',
       'trg_ledger_entry_immutable',
       'trg_journal_immutable',
       'trg_journal_balanced',
@@ -3472,6 +3558,9 @@ export const EXPECTED = {
       'ck_purchase_detail_rule',
       'ck_purchase_detail_points',
       'ck_purchase_detail_period',
+      'pk_purchase_compensation',
+      'fk_purchase_compensation_reservation',
+      'ck_purchase_compensation_points',
       // A participation subject is a person with an instant; versions are numbered once.
       'ck_reward_source_evaluation_subject',
       'ck_participation_rule_contributions',
@@ -3485,6 +3574,7 @@ export const EXPECTED = {
     // it without the forward migration restoring it would bring back the
     // double-settlement race it closes, silently.
     indexes: [
+      'ux_purchase_reservation_award',
       'ux_transaction_source_fact',
       'ux_payment_reconciliation_open',
       'ux_payment_resolution_pending',
