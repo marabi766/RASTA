@@ -50,8 +50,9 @@ const owner = { organizationId: 'ORG-A', userId: 'USR-A' };
 const balance = { ...owner, totalPoints: 1234, lifetimeCreditMinor: '990001' };
 const rewardsUrl = 'http://gateway.test:3000/v1/rewards/me';
 const expandedUrl = rewardsUrl + '?limit=100';
-const purchasesUrl = rewardsUrl + '?triggerEvent=ORDER_COMPLETED';
-const expandedPurchasesUrl = expandedUrl + '&triggerEvent=ORDER_COMPLETED';
+const purchasesUrl = rewardsUrl + '?triggerEvent=ORDER_COMPLETED&includeReservedPoints=true';
+const expandedPurchasesUrl =
+  expandedUrl + '&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true';
 const asOf = '2026-04-04T10:00:00.000Z';
 const noRule = {
   ...owner,
@@ -195,7 +196,9 @@ function answer(
       String(url) === rewardsUrl ||
       String(url) === purchasesUrl ||
       String(url).startsWith(purchasesUrl + '&outstandingCursor=') ||
-      String(url).startsWith(rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED') ||
+      String(url).startsWith(
+        rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true',
+      ) ||
       String(url).startsWith(purchasesUrl + '&ruleGrantId=') ||
       String(url).startsWith(purchasesUrl + '&granted') ||
       String(url).startsWith(expandedPurchasesUrl + '&granted') ||
@@ -793,7 +796,9 @@ describe('exact purchase lookup', () => {
     });
     const empty = await render(returned);
     expect(String(gateway.mock.calls[0]?.[0])).toBe(
-      rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED&outstandingCursor=' + rawCursor,
+      rewardsUrl +
+        '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true&outstandingCursor=' +
+        rawCursor,
     );
     expect(empty).toContain('خرید دیگری با امتیاز ثبت‌نشده باقی نمانده است.');
     expect(empty).not.toContain('name="recheck"');
@@ -1316,7 +1321,8 @@ it('keeps the points discrepancy filter on a mixed purchase, signed detail and r
   answer({ balance, purchaseSummary: twiceRewarded, rewards });
   const html = await render({ ctx, ...query });
   expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
-    rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED&discrepancy=points',
+    rewardsUrl +
+      '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true&discrepancy=points',
   );
   expect(html).toContain('حذف فیلتر مغایرت امتیاز');
   expect(html).toContain('name="discrepancy" value="points"');
@@ -1391,7 +1397,7 @@ async function mixedPurchasePages(discrepancy: string, label: string) {
   const last = await render({ ctx, ...continued });
   expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
     rewardsUrl +
-      `?limit=1&triggerEvent=ORDER_COMPLETED&discrepancy=${discrepancy}&cursor=` +
+      `?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true&discrepancy=${discrepancy}&cursor=` +
       newer.id,
   );
   for (const html of [first, last]) {
@@ -1568,7 +1574,7 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
   const last = await render({ ctx, ...continued });
   expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
     rewardsUrl +
-      '?limit=1&triggerEvent=ORDER_COMPLETED&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
+      '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
       head.id,
   );
   for (const [html, total] of [
@@ -1605,7 +1611,7 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
   expect(tail).not.toContain('نمایش امتیازهای قدیمی‌تر');
   expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
     rewardsUrl +
-      '?limit=1&triggerEvent=ORDER_COMPLETED&grantedFrom=2026-03-01&grantedThrough=2026-03-01&ruleGrantId=' +
+      '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true&grantedFrom=2026-03-01&grantedThrough=2026-03-01&ruleGrantId=' +
       sibling.id +
       '&cursor=' +
       other.id,
@@ -1963,6 +1969,124 @@ const pendingPurchase = {
   outstandingRuleCount: 2,
   matchedGrantId: null,
 };
+
+it('keeps six purchases in the summary across pages, partial posting and replay', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  const rows = Array.from({ length: 6 }, (_, i) => ({
+    ...pendingPurchase,
+    evaluationRef: String(i + 1).repeat(64),
+  }));
+  const nextOutstandingCursor =
+    Buffer.from(pendingPurchase.evaluatedAt).toString('base64url') + rows[4]?.evaluationRef;
+  const outstandingSummary = {
+    ...owner,
+    triggerEvent: pendingPurchase.triggerEvent,
+    orderCount: 6,
+    outstandingPoints: 7290,
+  };
+  const before = {
+    balance: { ...balance, totalPoints: 34 },
+    rewards: [],
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
+    outstandingSummary,
+  };
+  answer({ ...before, outstandingPurchases: rows.slice(0, 5), nextOutstandingCursor });
+  const first = await render(query);
+  const outstandingCursor = first.match(/outstandingCursor=([A-Za-z0-9_.-]+)/)?.[1];
+  if (!outstandingCursor) throw new Error('Missing continuation for sixth purchase');
+  answer({ ...before, outstandingPurchases: rows.slice(5) });
+  for (const html of [first, await render({ ...query, outstandingCursor })]) {
+    expect(html).toMatch(/تعداد خریدهای با امتیاز ثبت‌نشده.*?>۶<\/dd>/);
+    expect(html).toMatch(/امتیاز رزروشدهٔ ثبت‌نشده.*?>۷٬۲۹۰<\/dd>/);
+    expect(html).toContain('>۳۴</dd>');
+    expectNotDisclosed(html, [
+      'ORG-A',
+      'USR-A',
+      'IRR',
+      balance.lifetimeCreditMinor,
+      nextOutstandingCursor,
+    ]);
+  }
+  answer({
+    ...before,
+    outstandingPurchases: rows.slice(0, 5),
+    nextOutstandingCursor,
+    outstandingSummary: { ...outstandingSummary, outstandingPoints: null },
+  });
+  const unknown = await render(query);
+  expect(unknown).toContain('>۶</dd>');
+  expect(unknown).toContain('>نامشخص</dd>');
+  expect(unknown).toContain('اطلاعات رزرو');
+  expect(unknown).not.toContain('۷٬۲۹۰');
+
+  answer({
+    balance,
+    rewards: [purchaseGrant],
+    purchaseSummary: singlePurchase,
+    outstandingPurchases: [
+      { ...pendingPurchase, matchedGrantId: purchaseGrant.id, outstandingRuleCount: 1 },
+      ...rows.slice(1, 5),
+    ],
+    nextOutstandingCursor,
+    outstandingSummary: { ...outstandingSummary, outstandingPoints: 6090 },
+  });
+  for (const html of [await render(query), await render(query)]) {
+    expect(html).toContain('>۶</dd>');
+    expect(html).toContain('>۶٬۰۹۰</dd>');
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expect(html).toContain('>۱٬۲۰۰</dd>');
+  }
+  answer({
+    balance: { ...balance, totalPoints: 1249 },
+    purchaseSummary: twiceRewarded,
+    rewards: [
+      purchaseGrant,
+      { ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 15 },
+    ],
+    outstandingPurchases: rows.slice(1),
+    outstandingSummary: { ...outstandingSummary, orderCount: 5, outstandingPoints: 6075 },
+  });
+  const posted = await render(query);
+  expect(posted).toContain('>۵</dd>');
+  expect(posted).toContain('>۶٬۰۷۵</dd>');
+  expect(posted).toContain('>۱٬۲۴۹</dd>');
+});
+
+it('rejects foreign, contradictory or over-disclosing unposted totals', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  const posted = { balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase };
+  const summary = {
+    ...owner,
+    triggerEvent: pendingPurchase.triggerEvent,
+    orderCount: 1,
+    outstandingPoints: 12,
+  };
+  for (const invalid of [
+    { organizationId: 'ORG-B' },
+    { userId: 'USR-B' },
+    { triggerEvent: 'USAGE_RECORDED' },
+    { orderCount: 0 },
+    { orderCount: 2 },
+    { outstandingPoints: 1 },
+    { outstandingPoints: Number.MAX_SAFE_INTEGER + 1 },
+    { creditAmountMinor: '990001' },
+  ]) {
+    answer({
+      ...posted,
+      outstandingPurchases: [pendingPurchase],
+      outstandingSummary: { ...summary, ...invalid },
+    });
+    const page = await render(query);
+    expect(page).toContain('دریافت امتیازها ممکن نشد');
+    expectNotDisclosed(page, ['۱٬۲۳۴', 'ORG-B', 'USR-B', '990001', 'امتیاز رزروشدهٔ ثبت‌نشده']);
+  }
+  answer({
+    ...posted,
+    outstandingPurchases: [],
+    outstandingSummary: { ...summary, orderCount: 0, outstandingPoints: 0 },
+  });
+  expect(await render(query)).toMatch(/امتیاز رزروشدهٔ ثبت‌نشده.*?>۰<\/dd>/);
+});
 
 it('pages seven tied open purchases separately from a completed purchase and blocks foreign links', async () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };
