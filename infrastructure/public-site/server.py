@@ -27,6 +27,7 @@ MIME = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
         '.js':'text/javascript; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml'}
 DEFAULT = {'headline':'','description':'','about':''}
 STATES = ('new','following','closed')
+CONTACT_KEY = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}')
 PAGE_SIZE = 20
 DIGITS = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩يك','01234567890123456789یک')
 # Match one host-only portal cookie per field. Expires contains a comma, so
@@ -57,6 +58,10 @@ def init():
           inquiry_id INTEGER PRIMARY KEY REFERENCES inquiries(id) ON DELETE CASCADE,
           host TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS inquiries_by_host ON inquiry_hosts(host, inquiry_id DESC);
+        CREATE TABLE IF NOT EXISTS contact_keys(
+          host TEXT NOT NULL, key_hash BLOB NOT NULL,
+          inquiry_id INTEGER NOT NULL UNIQUE REFERENCES inquiry_hosts(inquiry_id) ON DELETE CASCADE,
+          PRIMARY KEY(host, key_hash));
         CREATE TABLE IF NOT EXISTS content(id INTEGER PRIMARY KEY, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS limits(address TEXT,stamp INTEGER);
         CREATE TABLE IF NOT EXISTS documents(
@@ -244,6 +249,32 @@ def allow_submission(db, address, now):
         return False
     db.execute('INSERT INTO limits VALUES (?,?)',(address,now))
     return True
+
+
+def record_contact(db, host, key, address, contact):
+    # Serialize even the first lookup. Replays must work at the shared limit.
+    digest = hashlib.sha256(key.encode('ascii')).digest()
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        previous = db.execute("""
+            SELECT i.name, i.phone, i.organization, i.message FROM contact_keys k
+            JOIN inquiry_hosts h ON h.inquiry_id=k.inquiry_id AND h.host=k.host
+            JOIN inquiries i ON i.id=h.inquiry_id
+            WHERE k.host=? AND k.key_hash=?
+            """, (host, digest)).fetchone()
+        if previous is not None:
+            return 201 if tuple(previous) == contact else 409
+        now = int(time.time())
+        if not allow_submission(db, address, now):
+            return 429
+        inquiry = db.execute(
+            'INSERT INTO inquiries(created,name,phone,organization,message) VALUES (?,?,?,?,?)',
+            (now, *contact))
+        db.execute('INSERT INTO inquiry_hosts(inquiry_id,host) VALUES (?,?)',
+                   (inquiry.lastrowid, host))
+        db.execute('INSERT INTO contact_keys(host,key_hash,inquiry_id) VALUES (?,?,?)',
+                   (host, digest, inquiry.lastrowid))
+        return 201
 
 
 class Site(BaseHTTPRequestHandler):
@@ -442,7 +473,8 @@ class Site(BaseHTTPRequestHandler):
                     row = db.execute('SELECT data FROM content WHERE id=1').fetchone()
                 return self.send(json.loads(row[0]) if row else DEFAULT)
             if path=='/site/contact' and write:
-                if data.get('website'):
+                keys = self.headers.get_all('Idempotency-Key', [])
+                if len(keys) != 1 or not CONTACT_KEY.fullmatch(keys[0]) or data.get('website'):
                     raise ValueError
                 name=clean(data,'name',100).translate(DIGITS)
                 org=clean(data,'organization',150).translate(DIGITS)
@@ -451,17 +483,13 @@ class Site(BaseHTTPRequestHandler):
                 phone=re.sub(r'^(?:\+98|0098)','0',phone)
                 if len(name)<2 or not re.fullmatch('0[1-9][0-9]{9}',phone):
                     return self.error(400,'نام و شماره تماس ۱۱ رقمی را بررسی کنید.')
-                now=int(time.time())
                 addr=self.headers.get('X-Real-IP',self.client_address[0])
-                if not allow_submission(db,addr,now):
+                status = record_contact(db, host, keys[0], addr, (name, phone, org, msg))
+                if status == 409:
+                    return self.error(409,'درخواست قبلی با اطلاعات دیگری ثبت شده است.')
+                if status == 429:
                     return self.error(429,'تعداد درخواست‌ها زیاد است. ۱۵ دقیقه دیگر تلاش کنید.')
-                inquiry = db.execute(
-                    'INSERT INTO inquiries(created,name,phone,organization,message) VALUES (?,?,?,?,?)',
-                    (now, name, phone, org, msg))
-                db.execute('INSERT INTO inquiry_hosts(inquiry_id,host) VALUES (?,?)',
-                           (inquiry.lastrowid, host))
-                db.commit()
-                return self.send({'ok':True},201)
+                return self.send({'ok':True},status)
             if path=='/site/requests' and not write:
                 page=max(1,min(1000000,int(parse_qs(urlsplit(self.path).query).get('page',['1'])[0])))
                 rows = db.execute("""
