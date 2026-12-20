@@ -1,7 +1,14 @@
 'use client';
 
 import { TZDate } from '@date-fns/tz';
-import { useActionState, useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useActionState,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 
 import {
   Alert,
@@ -38,7 +45,7 @@ import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusa
 import type { PolicyHistoryCheck } from '@/server/asset-records';
 
 import { IDLE_RECORD_FORM, type RecordFormState } from './record-form-state';
-import { submitRecordInspection, submitRecordPolicy } from './record-actions';
+import { preflightPolicy, submitRecordInspection, submitRecordPolicy } from './record-actions';
 
 /**
  * The two record commands on a machine's page, as plain `<form>`s around server
@@ -267,6 +274,25 @@ const HISTORY_MESSAGES: Record<PolicyHistoryCheck['history'], string> = {
   UNAVAILABLE: 'بررسی سوابق ممکن نشد. بعداً دوباره بررسی کنید.',
 };
 
+const subscribeNever = (): (() => void) => () => {};
+type DraftCheck = {
+  baseline: string;
+  result?: Awaited<ReturnType<typeof preflightPolicy>>;
+};
+
+function HistoryLink({ href }: { href: string }): ReactNode {
+  return (
+    <a
+      className="block font-medium underline underline-offset-4"
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      مشاهدهٔ بیمه‌نامه در سوابق (زبانهٔ جدید)
+    </a>
+  );
+}
+
 function PolicyForm(identity: PolicyFormProps): ReactNode {
   const [state, action, pending] = useActionState<
     Awaited<ReturnType<typeof submitRecordPolicy>>,
@@ -277,7 +303,31 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
   const values =
     (state.kind === 'INVALID' || retry ? state.values : null) ?? EMPTY_RECORD_POLICY_FORM;
   const missingRequest = retry && (!state.submissionId || !state.values);
-  const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
+  const hydrated = useSyncExternalStore(
+    subscribeNever,
+    () => true,
+    () => false,
+  );
+  const [check, setCheck] = useState<DraftCheck>();
+  const draft = !retry && !pending && check?.baseline === identity.baseline ? check : undefined;
+  const result = draft?.result;
+  const checking = !!draft && !result;
+  const errors =
+    result?.history === 'INVALID'
+      ? result.fieldErrors
+      : state.kind === 'INVALID' && !draft
+        ? state.fieldErrors
+        : {};
+
+  async function checkDraft(form: HTMLFormElement): Promise<void> {
+    const request = { baseline: identity.baseline };
+    setCheck(request);
+    const response = await preflightPolicy(identity.assetId, new FormData(form)).catch(
+      () => ({ history: 'UNAVAILABLE' }) as const,
+    );
+    // Edits, a submit or a newer check retire even an in-flight match.
+    setCheck((current) => (current === request ? { ...request, result: response } : current));
+  }
   // A new action result owns the fields again. Never use an edit to reconstruct a retry.
   const [edit, setEdit] = useState<{ source: typeof state; fields: PolicyKey }>();
   const { policyNumber, insurerName } = edit?.source === state ? edit.fields : values;
@@ -288,7 +338,7 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
   const [period, setPeriod] = useState<PolicyPeriod>();
   useEffect(() => {
     const group = fields.current;
-    if (!group || retry || !identity.policies?.length) return;
+    if (!group || retry) return;
     const coverage = group.querySelector<HTMLSelectElement>('select[name="coverage"]');
     if (!coverage) return;
     let last: PolicyPeriod | undefined;
@@ -299,8 +349,9 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
       const choice = coverage.value;
       if (last?.coverage === choice && last.validFrom === validFrom && last.validTo === validTo)
         return;
+      if (last) setCheck(undefined);
       last = { coverage: choice, validFrom, validTo };
-      setPeriod(last);
+      if (identity.policies?.length) setPeriod(last);
     };
     // The calendar picker updates the named hidden input without a text change event.
     // Observe the canonical values so both entry paths preview exactly what will be sent.
@@ -316,7 +367,14 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
 
   return (
     <Disclosure summary="ثبت بیمه‌نامه…" open={state.kind !== 'IDLE'}>
-      <form action={action} className="flex flex-col gap-4" aria-label="ثبت بیمه‌نامه">
+      <form
+        action={action}
+        className="flex flex-col gap-4"
+        aria-label="ثبت بیمه‌نامه"
+        onChangeCapture={() => setCheck(undefined)}
+        onReset={() => setCheck(undefined)}
+        onSubmit={() => setCheck(undefined)}
+      >
         <Hidden
           csrfToken={identity.csrfToken}
           submissionId={
@@ -332,16 +390,7 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
               : 'می‌توانید بدون ارسال دوبارهٔ درخواست، سوابق را بررسی کنید.'}{' '}
             بررسی سوابق، ثبت این درخواست یا صدور بیمه‌نامه را تأیید نمی‌کند. کد پیگیری:{' '}
             {state.correlationId}
-            {state.history === 'MATCH' && !pending && (
-              <a
-                className="block font-medium underline underline-offset-4"
-                href={state.historyHref}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                مشاهدهٔ بیمه‌نامه در سوابق (زبانهٔ جدید)
-              </a>
-            )}
+            {state.history === 'MATCH' && !pending && <HistoryLink href={state.historyHref} />}
           </Alert>
         ) : (
           <Banner state={state} forbidden="اجازهٔ ثبت بیمه‌نامه به شما داده نشده است." />
@@ -489,6 +538,15 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
           </Field>
         </fieldset>
 
+        {result && (
+          <Alert tone="warning">
+            {result.history === 'INVALID'
+              ? 'برای بررسی سوابق، خطاهای فرم را برطرف کنید.'
+              : HISTORY_MESSAGES[result.history]}{' '}
+            این بررسی چیزی ثبت نمی‌کند و صدور بیمه‌نامه را تأیید نمی‌کند.
+            {result.history === 'MATCH' && <HistoryLink href={result.historyHref} />}
+          </Alert>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           {retry ? (
             <>
@@ -511,9 +569,24 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
               </Button>
             </>
           ) : (
-            <Button type="submit" disabled={pending}>
-              {pending ? 'در حال ثبت…' : 'ثبت بیمه‌نامه'}
-            </Button>
+            <>
+              {hydrated && (
+                <Button
+                  type="button"
+                  tone="secondary"
+                  disabled={pending || checking}
+                  onClick={(event) => {
+                    const form = event.currentTarget.form;
+                    if (form?.reportValidity()) void checkDraft(form);
+                  }}
+                >
+                  {checking ? 'در حال بررسی سوابق…' : 'بررسی سوابق پیش از ثبت'}
+                </Button>
+              )}
+              <Button type="submit" disabled={pending}>
+                {pending ? 'در حال ثبت…' : 'ثبت بیمه‌نامه'}
+              </Button>
+            </>
           )}
         </div>
       </form>

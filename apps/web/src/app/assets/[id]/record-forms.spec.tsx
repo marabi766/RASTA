@@ -5,7 +5,7 @@ import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields'
 import { POLICY_COVERAGES } from '@/lib/asset-record-fields';
 
 import { RecordInspectionForm, RecordPolicyForm } from './AssetRecordForms';
-import { submitRecordPolicy } from './record-actions';
+import { preflightPolicy, submitRecordPolicy } from './record-actions';
 import type { RecordFormState } from './record-form-state';
 
 /**
@@ -25,6 +25,7 @@ jest.mock('react', () => {
   };
 });
 jest.mock('./record-actions', () => ({
+  preflightPolicy: jest.fn(),
   submitRecordPolicy: jest.fn(),
   submitRecordInspection: jest.fn(),
 }));
@@ -222,6 +223,124 @@ describe('the policy form', () => {
       });
     });
   }
+
+  const match = {
+    history: 'MATCH',
+    historyHref: `/assets/${ASSET}?policyFocus=opaque#opaque`,
+  } as const;
+  const checkButton = () => screen.getByRole('button', { name: 'بررسی سوابق پیش از ثبت' });
+
+  async function draftForm(): Promise<HTMLFormElement> {
+    const { container } = render(<RecordPolicyForm {...IDENTITY} />);
+    fireEvent.click(screen.getByText('ثبت بیمه‌نامه…'));
+    enterKey(container, recorded.policyNumber, recorded.insurerName);
+    await enterPeriod(container, '۱۴۰۵/۰۶/۲۸', '۱۴۰۵/۰۶/۲۹');
+    return container.querySelector('form')!;
+  }
+
+  it('checks all draft terms without submitting or confirming issuance and links only an exact match', async () => {
+    const form = await draftForm();
+    const submit = jest.fn();
+    form.addEventListener('submit', submit);
+    const check = jest.mocked(preflightPolicy);
+    fireEvent.change(form.querySelector('[name="premium"]')!, { target: { value: '۱۲۳' } });
+    fireEvent.change(form.querySelector('[name="insuredValue"]')!, { target: { value: '۹۰۰۰' } });
+    expect(checkButton()).toHaveAttribute('type', 'button');
+    for (const [result, message] of [
+      [match, 'با همین مشخصات پیدا شد'],
+      [{ history: 'CONFLICT' }, 'مشخصات متفاوت است'],
+      [{ history: 'ABSENT' }, 'پیدا نشد'],
+      [{ history: 'UNAVAILABLE' }, 'بررسی سوابق ممکن نشد'],
+    ] as const) {
+      check.mockResolvedValueOnce(result);
+      await act(async () => {
+        fireEvent.click(checkButton());
+      });
+      const [assetId, data] = check.mock.calls.at(-1)!;
+      expect(assetId).toBe(ASSET);
+      expect(Object.fromEntries(data)).toEqual({
+        ...policy,
+        validFrom: '2026-09-19',
+        validTo: '2026-09-20',
+        premium: '۱۲۳',
+        insuredValue: '۹۰۰۰',
+        [CSRF_FIELD]: CSRF,
+        [SUBMISSION_FIELD]: SUBMISSION,
+        [BASELINE_FIELD]: BASELINE,
+      });
+      expect(screen.getByRole('alert')).toHaveTextContent(message);
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'چیزی ثبت نمی‌کند و صدور بیمه‌نامه را تأیید نمی‌کند',
+      );
+      if (result.history === 'MATCH')
+        expect(screen.getByRole('link')).toHaveAttribute('href', match.historyHref);
+      else expect(screen.queryByRole('link')).toBeNull();
+    }
+    expect(submit).not.toHaveBeenCalled();
+    expect(submitRecordPolicy).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'ثبت بیمه‌نامه' })).toBeEnabled();
+  });
+
+  it('retires a match on each edit, including a date applied through the picker', async () => {
+    const form = await draftForm();
+    async function findMatch(): Promise<void> {
+      jest.mocked(preflightPolicy).mockResolvedValueOnce(match);
+      await act(async () => {
+        fireEvent.click(checkButton());
+      });
+      expect(screen.getByRole('link')).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getAllByText('انتخاب از تقویم شمسی')[1]!);
+    fireEvent.change(await screen.findByLabelText('روز'), { target: { value: '30' } });
+    await findMatch();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'اعمال تاریخ' }));
+    });
+    expect(new FormData(form).get('validTo')).toBe('2026-09-21');
+    expect(screen.queryByRole('link')).toBeNull();
+    for (const [selector, value] of [
+      ['[name="premium"]', '۳'],
+      ['[name="insuredValue"]', '۴'],
+      ['[name="insurerName"]', 'بیمه دوم'],
+      ['[name="policyNumber"]', 'POL-123'],
+      ['[name="coverage"]', 'BODY'],
+      ['[data-jalali-for="validFrom"]', '۱۴۰۵/۰۶/۲۷'],
+      ['[data-jalali-for="validTo"]', '۱۴۰۵/۰۶/۲۸'],
+    ] as const) {
+      await findMatch();
+      await act(async () => {
+        fireEvent.change(form.querySelector(selector)!, { target: { value } });
+      });
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.queryByRole('link')).toBeNull();
+    }
+  });
+
+  it('ignores a late match after editing and keeps a failed newer check read-only', async () => {
+    const form = await draftForm();
+    let finish!: (value: typeof match) => void;
+    jest
+      .mocked(preflightPolicy)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new Error('offline'));
+    fireEvent.click(checkButton());
+    expect(screen.getByRole('button', { name: 'در حال بررسی سوابق…' })).toBeDisabled();
+    fireEvent.change(form.querySelector('[name="premium"]')!, { target: { value: '۲' } });
+    await act(async () => {
+      fireEvent.click(checkButton());
+    });
+    await act(async () => {
+      finish(match);
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('بررسی سوابق ممکن نشد');
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(submitRecordPolicy).not.toHaveBeenCalled();
+  });
 
   it('clips every same-coverage intersection independently of the insurer and number', async () => {
     const earlyEnd = '2026-09-18T20:30:00.001Z';

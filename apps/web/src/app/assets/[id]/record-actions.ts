@@ -1,12 +1,13 @@
 'use server';
 
 import { isDeepStrictEqual } from 'node:util';
-import { BASELINE_FIELD } from '@/lib/form-fields';
-import type {
-  RecordInspectionField,
-  RecordInspectionFormValues,
-  RecordPolicyField,
-  RecordPolicyFormValues,
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import {
+  RECORD_POLICY_FIELDS,
+  type RecordInspectionField,
+  type RecordInspectionFormValues,
+  type RecordPolicyField,
+  type RecordPolicyFormValues,
 } from '@/lib/asset-record-fields';
 import {
   checkPolicyHistory,
@@ -38,6 +39,33 @@ import { runRecord } from './record-runner';
 type State<V, F extends string> = RecordFormState<V, F>;
 type PolicyState = State<RecordPolicyFormValues, RecordPolicyField> &
   (PolicyHistoryCheck | { readonly history?: never });
+
+// A draft check has no write command, even when the submitted fields are malformed.
+export async function preflightPolicy(
+  assetId: string,
+  form: FormData,
+): Promise<
+  | PolicyHistoryCheck
+  | { history: 'INVALID'; fieldErrors: Partial<Record<RecordPolicyField, string>> }
+> {
+  const session = await currentSession();
+  const fields = [CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD, ...RECORD_POLICY_FIELDS];
+  if (
+    !session ||
+    typeof assetId !== 'string' ||
+    !(form instanceof FormData) ||
+    form.has('policyIntent') ||
+    fields.some((name) => form.getAll(name).length !== 1 || typeof form.get(name) !== 'string') ||
+    !verifyCsrf(session, form).ok ||
+    !isBoundSubmissionId(form.get(SUBMISSION_FIELD), session) ||
+    openAssetRecordBaseline(session, form.get(BASELINE_FIELD), 'policy')?.assetId !== assetId
+  ) {
+    return { history: 'UNAVAILABLE' };
+  }
+  const parsed = parseRecordPolicyForm(recordPolicyFormValues(form));
+  if (!parsed.ok) return { history: 'INVALID', fieldErrors: parsed.fieldErrors };
+  return checkPolicyHistory(session, assetId, parsed.body);
+}
 
 async function refreshHistory(
   assetId: string,

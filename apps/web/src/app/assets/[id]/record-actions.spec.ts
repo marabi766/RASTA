@@ -5,6 +5,7 @@ import { insurancePolicyReceiptProof } from '@rasta/contracts';
 import type { RecordNotice } from '@/lib/asset-record-fields';
 import { BASELINE_FIELD } from '@/lib/form-fields';
 import {
+  policyHistoryAnchor,
   recordPolicyFormValues,
   sealAssetRecordBaseline,
   type AssetRecordKind,
@@ -497,6 +498,99 @@ describe.each(CASES)('$name', (testCase) => {
       expect(ofAnotherTenant).toEqual(ofNothing);
       expect(ofNothing).toMatchObject({ kind: 'NOT_FOUND' });
     });
+  });
+});
+
+describe('policy draft preflight', () => {
+  const policy = CASES[0]!;
+  const values = { ...policy.valid, insuredValue: '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳' };
+  const row = {
+    ...POLICY_BODY,
+    id: 'INS_01J00000000000000000000001',
+    insuredValueMinor: '9007199254740993',
+    status: 'ACTIVE',
+    daysUntilExpiry: 362,
+    verification: { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' },
+  };
+
+  it('only links a unique authorized full match, without sending draft terms or consuming the key', async () => {
+    const anchor = policyHistoryAnchor(SESSION, ASSET_ID, row.id);
+    const historyHref = `/assets/${ASSET_ID}?policyFocus=${anchor}&ctx=${pageContext(SESSION)}#${anchor}`;
+    const form = formData(policy, values);
+    const read = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'));
+    try {
+      for (const [response, history] of [
+        [Response.json([row]), 'MATCH'],
+        [Response.json([{ ...row, premiumMinor: '120000001' }]), 'CONFLICT'],
+        [Response.json([{ ...row, insuredValueMinor: '9007199254740992' }]), 'CONFLICT'],
+        [Response.json([{ ...row, validFrom: '2026-09-29T20:30:00.000Z' }]), 'CONFLICT'],
+        [Response.json([{ ...row, validTo: '2027-09-29T20:30:00.000Z' }]), 'CONFLICT'],
+        [Response.json([{ ...row, coverage: 'BODY' }]), 'CONFLICT'],
+        [Response.json([row, { ...row, id: 'INS_01J00000000000000000000002' }]), 'CONFLICT'],
+        [Response.json([]), 'ABSENT'],
+        [Response.json([{ ...row, verification: undefined }]), 'ABSENT'],
+        [Response.json([{ ...row, assetId: OTHER_ASSET_ID }]), 'UNAVAILABLE'],
+        [Response.json([{ ...row, organizationId: 'ORG-OTHER' }]), 'UNAVAILABLE'],
+        [new Response(null, { status: 503 }), 'UNAVAILABLE'],
+      ] as const) {
+        read.mockResolvedValueOnce(response);
+        expect(await actions.preflightPolicy(ASSET_ID, form)).toStrictEqual({
+          history,
+          ...(history === 'MATCH' ? { historyHref } : {}),
+        });
+        expect(read).toHaveBeenCalledTimes(1);
+        const [url, init] = read.mock.calls[0]!;
+        expect(String(url)).toBe(
+          `http://gateway.test:3000/v1/assets/${ASSET_ID}/insurance-policies`,
+        );
+        expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+        expect(init?.body).toBeUndefined();
+        const headers = new Headers(init?.headers);
+        expect(headers.get('Authorization')).toBe(`Bearer ${SESSION.accessToken}`);
+        expect(headers.has('Idempotency-Key')).toBe(false);
+        read.mockClear();
+      }
+      expect(sent()).toHaveLength(0);
+      expect(redirect).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it('refuses unbound, unauthorized, ambiguous and invalid drafts before gateway access', async () => {
+    const read = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'));
+    try {
+      const duplicate = formData(policy);
+      duplicate.append('premium', '1');
+      const missing = formData(policy);
+      missing.delete('insuredValue');
+      currentSession.mockResolvedValueOnce(null).mockResolvedValueOnce({
+        ...SESSION,
+        accessToken: actingAccessToken(SESSION.organizationId),
+      });
+      for (const form of [
+        formData(policy),
+        formData(policy),
+        formData(policy, values, { csrf: 'invalid' }),
+        formData(policy, values, { submission: null }),
+        formData(policy, values, { baseline: baselineFor(policy, OTHER_ASSET_ID) }),
+        formData(policy, { ...values, policyIntent: 'retry' }),
+        duplicate,
+        missing,
+      ]) {
+        expect(await actions.preflightPolicy(ASSET_ID, form)).toStrictEqual({
+          history: 'UNAVAILABLE',
+        });
+      }
+      expect(
+        await actions.preflightPolicy(ASSET_ID, formData(policy, { ...values, premium: '-1' })),
+      ).toMatchObject({ history: 'INVALID', fieldErrors: { premium: expect.any(String) } });
+      expect(read).not.toHaveBeenCalled();
+      expect(sent()).toHaveLength(0);
+      expect(redirect).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
   });
 });
 
