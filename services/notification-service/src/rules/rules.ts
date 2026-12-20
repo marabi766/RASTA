@@ -273,6 +273,12 @@ const orderParties = z.object({
   supplierOrganizationId: organizationIdSchema,
 });
 
+const orderConfirmedPayload = orderParties
+  .extend({ confirmedAt: z.iso.datetime() })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  });
+
 const orderFulfilledPayload = orderParties
   .extend({
     fulfillmentId: z
@@ -398,6 +404,21 @@ const orderTemplate = {
   requiredVariables: ['orderId'],
   actionPath: '/orders/{{orderId}}',
 } as const;
+
+export const ORDER_CONFIRMED_RULE: NotificationRule<z.infer<typeof orderConfirmedPayload>> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.confirmed',
+  eventName: 'ORDER_CONFIRMED',
+  eventVersion: 1,
+  payloadSchema: orderConfirmedPayload,
+  dedupeBucket: () => 'confirmed',
+  template: {
+    ...orderTemplate,
+    key: 'order.confirmed.in-app',
+    title: 'تأمین‌کننده سفارش قطعات را پذیرفت',
+    body: 'برای پیگیری سفارش، جزئیات آن را ببینید.',
+  },
+};
 
 export const ORDER_FULFILLED_RULE: NotificationRule<z.infer<typeof orderFulfilledPayload>> = {
   ruleKey: 'order.fulfilled',
@@ -797,6 +818,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
     PAYMENT_RECONCILIATION_ESCALATED_RULE.eventName,
     PAYMENT_RECONCILIATION_ESCALATED_RULE as NotificationRule,
   ],
+  [ORDER_CONFIRMED_RULE.eventName, ORDER_CONFIRMED_RULE as NotificationRule],
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
   [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
   [ORDER_CANCELLED_RULE.eventName, ORDER_CANCELLED_RULE as NotificationRule],

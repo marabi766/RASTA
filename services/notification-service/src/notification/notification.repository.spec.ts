@@ -6,6 +6,7 @@ import { ulid } from 'ulid';
 import {
   disputeResolutions,
   orderCancelled,
+  orderConfirmed,
   orderDisputes,
   orderFailed,
   orderFulfilled,
@@ -96,6 +97,7 @@ function inspectionEvent(organizationId: string, assetId: string): EventEnvelope
 }
 
 const orderNotifications = [
+  { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
   { scenario: 'fulfilment', ruleKey: 'order.fulfilled', makeEvent: orderFulfilled },
   {
     scenario: 'cancellation',
@@ -1221,6 +1223,7 @@ describe('provincial notification claims', () => {
       keys: [
         'inspection.expiring',
         ...paymentKeys,
+        'order.confirmed',
         'order.fulfilled',
         'order.receipt-confirmed',
         'order.cancelled',
@@ -1237,6 +1240,7 @@ describe('provincial notification claims', () => {
         'insurance.expiring',
         'inspection.expiring',
         ...paymentKeys,
+        'order.confirmed',
         'order.fulfilled',
         'order.receipt-confirmed',
         'order.cancelled',
