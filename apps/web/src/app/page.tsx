@@ -46,6 +46,7 @@ import {
   SUPPLIER_INVITATIONS,
   portalNavAppearance,
 } from './nav';
+import { MembershipRecovery, OrganizationActions } from './OrganizationActions';
 import styles from './workspace-home.module.css';
 
 const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
@@ -157,7 +158,15 @@ export default async function HomePage() {
   // token's active organization's, which a switch made elsewhere moves.
   const roles = sessionRoles(session) ?? [];
   const isPlatform = roles.includes('SYSTEM_ADMIN') && actingOrganization === null;
-  const navigation = visiblePortalNavigation(session);
+  // Identity can withdraw a membership before token renewal. Check only the
+  // pinned membership before any tenant probes. Its rows never grant actions.
+  const result = await fetchCurrentUser(session);
+  const membership =
+    result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
+  if (actingOrganization && membership?.status !== 'ACTIVE') {
+    return <MembershipRecovery session={session} result={result} />;
+  }
+  const navigation = visiblePortalNavigation(session, actingOrganization ? 'organization' : 'all');
   const visibleDestinations = new Set(navigation.map(({ destination, href }) => destination ?? href));
   const seller = visibleDestinations.has(SELLER_OFFERS);
   const buyer = canPlaceOrder(roles);
@@ -173,8 +182,7 @@ export default async function HomePage() {
     {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
     {href:'/inventory', label:'انبارها', read:fetchWarehouses},
   ].filter(({ href }) => visibleDestinations.has(href)) : [];
-  const [result, province, overview, returns, rewards, discrepancies, shipments, hasPendingApprovals] = await Promise.all([
-    fetchCurrentUser(session),
+  const [province, overview, returns, rewards, discrepancies, shipments, hasPendingApprovals] = await Promise.all([
     isPlatform ? fetchProvinceSnapshot(session) : null,
     Promise.all(overviewRequests.map(async ({ href, label, read }) => {
       const response = await read(session);
@@ -214,8 +222,6 @@ export default async function HomePage() {
           .then(inbox => inbox.kind === 'OK' && inbox.items.length > 0)
       : false,
   ]);
-  const membership =
-    result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
   const membershipName = membership?.organizationName ?? null;
   const organization =
     !membershipName && actingOrganization && visibleDestinations.has('/organizations')
@@ -415,6 +421,10 @@ export default async function HomePage() {
             })}
           </ul>
         </section>
+      ) : null}
+
+      {actingOrganization ? (
+        <OrganizationActions navigation={navigation} hasPendingApprovals={hasPendingApprovals} />
       ) : null}
 
       {result.kind === 'USER' ? (

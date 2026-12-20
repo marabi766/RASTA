@@ -269,7 +269,7 @@ beforeEach(() => {
         username: 'admin',
         status: 'ACTIVE',
         activeOrganizationId: B,
-        memberships: [],
+        memberships: [A, B].map((organizationId) => ({ organizationId, status: 'ACTIVE' })),
       });
     }
     return json(404, { code: 'NOT_FOUND', message: 'x' });
