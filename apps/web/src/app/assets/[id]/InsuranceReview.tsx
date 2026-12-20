@@ -636,7 +636,7 @@ function OfferTerms({
         </Alert>
       )}
       <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
-      {!renewal && matchingOffer && !samePeriod ? (
+      {matchingOffer && !samePeriod ? (
         <div
           role="group"
           aria-label={`دوره‌های پیشنهادی ${samples[state.sample]}`}
