@@ -1232,6 +1232,7 @@ describe('provincial notification claims', () => {
         'order.settlement-failed',
         'order.disputed',
         'order.dispute-resolved',
+        'return.resolved',
       ],
     },
     {
@@ -1249,6 +1250,7 @@ describe('provincial notification claims', () => {
         'order.settlement-failed',
         'order.disputed',
         'order.dispute-resolved',
+        'return.resolved',
       ],
     },
     { modules: ['rewards'], keys: ['inspection.expiring', ...paymentKeys] },
