@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 
 import CalendarPage from '@/app/calendar/page';
 import { currentSession } from '@/server/current-session';
-import { callGateway } from '@/server/gateway';
+import { callGateway, callGatewayWrite, GatewayOutcomeUnknownError } from '@/server/gateway';
 import { personalInbox } from '@/server/notifications';
 import { pageContext } from '@/server/page-context';
 import { registrationAgenda } from '@/server/province-overview';
@@ -10,6 +10,7 @@ import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
+import { markNotificationRead } from './actions';
 import { Center } from './Center';
 import ActivityPage from './page';
 
@@ -35,6 +36,7 @@ jest.mock('@/server/env', () => ({
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
 }));
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('next/navigation', () => ({
@@ -73,6 +75,7 @@ const read = Array.from({ length: 100 }, (_, index) => ({
   createdAt: '2024-03-21T08:00:00Z',
 }));
 const gateway = jest.mocked(callGateway);
+const write = jest.mocked(callGatewayWrite);
 const current = jest.mocked(currentSession);
 
 async function inboxPage(
@@ -103,6 +106,7 @@ function calendarQuery(name: string): Record<string, string> {
 }
 
 beforeEach(() => {
+  jest.clearAllMocks();
   current.mockResolvedValue(session);
   gateway.mockImplementation(async ({ path }) => {
     const params = new URL(path, 'https://gateway.test').searchParams;
@@ -115,6 +119,101 @@ beforeEach(() => {
       data: { items, hasMore, nextCursor: hasMore ? 'opaque' : null },
     };
   });
+});
+
+const recheckLabel = 'بررسی دوبارهٔ وضعیت اعلان';
+const confirmed = /وضعیت خوانده‌شدهٔ این اعلان تأیید شد/;
+const uncertain = /نتیجهٔ درخواست مشخص نیست/;
+
+async function loseReplyAfterCommit(): Promise<{
+  query: Record<string, string>;
+  stored: typeof unread;
+}> {
+  const view = render(await inboxPage({ ctx: pageContext(session), state: 'UNREAD' }));
+  const form = new FormData(screen.getByRole('button', { name: /علامت‌گذاری/ }).closest('form')!);
+  view.unmount();
+  const stored = { ...unread };
+  write.mockImplementationOnce(async () => {
+    stored.state = 'READ';
+    throw new GatewayOutcomeUnknownError(503, 'test', 'TRANSPORT');
+  });
+  const location = await markNotificationRead(form).then(
+    () => {
+      throw new Error('Expected an inbox redirect');
+    },
+    (error: Error) => new URL(error.message, 'https://portal.test'),
+  );
+  expect(location.pathname).toBe('/activity-center');
+  const query = Object.fromEntries(location.searchParams);
+  expect(query).toEqual({ ctx: pageContext(session), recheck: expect.any(String) });
+  const payload = Buffer.from(query.recheck!.split('.')[0]!, 'base64url').toString();
+  for (const value of [unread.id, unread.body, session.csrfToken, session.subject, 'ORG-TEST-B']) {
+    expect(location.href + payload).not.toContain(value);
+  }
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(write.mock.calls[0]![0]).toMatchObject({
+    method: 'POST',
+    path: '/v1/notifications/NTF_old/read',
+  });
+  return { query, stored };
+}
+
+it('rechecks a lost reply by reading the inbox until the same notification is READ', async () => {
+  const { query, stored } = await loseReplyAfterCommit();
+  // The committed item is initially outside the window of 100 unrelated reads.
+  const view = render(await inboxPage({ ...query, state: 'UNREAD' }));
+  function retryQuery(): Record<string, string> {
+    expect(screen.getByText(uncertain)).toBeVisible();
+    expect(screen.queryByText(confirmed)).toBeNull();
+    const retry = inboxQuery(recheckLabel);
+    expect(retry).toEqual(query);
+    return retry;
+  }
+  gateway.mockRejectedValueOnce(new Error('offline'));
+  view.rerender(await inboxPage(retryQuery()));
+  expect(screen.getByText(/فهرست اعلان‌ها در دسترس نیست/)).toBeVisible();
+  gateway.mockResolvedValueOnce({
+    correlationId: 'test',
+    data: { items: [read[0], unread], hasMore: false, nextCursor: null },
+  });
+  view.rerender(await inboxPage(retryQuery()));
+  expect(screen.getByText(unread.title)).toBeVisible();
+  expect(screen.queryByRole('button', { name: /علامت‌گذاری/ })).toBeNull();
+  gateway.mockResolvedValueOnce({
+    correlationId: 'test',
+    data: { items: [stored], hasMore: false, nextCursor: null },
+  });
+  view.rerender(await inboxPage(retryQuery()));
+  expect(screen.getByText(confirmed)).toBeVisible();
+  expect(screen.queryByRole('link', { name: recheckLabel })).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(5);
+  for (const [request] of gateway.mock.calls.slice(1)) {
+    expect(request.path).toBe('/v1/notifications?limit=100');
+    expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG-TEST-B');
+  }
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it('drops recovery across organizations even with a replaced context and identical READ id', async () => {
+  const { query, stored } = await loseReplyAfterCommit();
+  const switched = { ...session, organizationId: 'ORG-TEST-A' };
+  current.mockResolvedValue(switched);
+  gateway.mockResolvedValue({
+    correlationId: 'test',
+    data: { items: [stored], hasMore: false, nextCursor: null },
+  });
+  for (const ctx of [query.ctx!, pageContext(switched)]) {
+    const view = render(await inboxPage({ ...query, ctx }));
+    expect(screen.getByText(stored.title)).toBeVisible();
+    expect(screen.queryByText(confirmed)).toBeNull();
+    expect(screen.queryByText(uncertain)).toBeNull();
+    expect(screen.queryByRole('link', { name: recheckLabel })).toBeNull();
+    expect(credentialHeaders(gateway.mock.calls.at(-1)![0].credential)['x-organization-id']).toBe(
+      'ORG-TEST-A',
+    );
+    view.unmount();
+  }
+  expect(write).toHaveBeenCalledTimes(1);
 });
 
 it('finds an unread message behind 100 newer read messages and restores the inbox on clear', async () => {
@@ -171,20 +270,23 @@ it('counts and lists an unread message behind 100 newer reads on the selected Ja
   }
 });
 
-it.each(['state', 'read'])(
+it.each(['state', 'read', 'denied'])(
   'keeps the %s warning and unread filter only for the acting tenant',
   async (error) => {
     const view = render(await inboxPage());
     const query = { ...inboxQuery('فقط خوانده‌نشده‌ها'), error };
     expect(query).toEqual({ ctx: pageContext(session), state: 'UNREAD', error });
     view.rerender(await inboxPage(query));
-    expect(screen.getByText(/تغییر وضعیت تأیید نشد/)).toBeVisible();
+    const warning =
+      error === 'denied' ? /درخواست تغییر وضعیت اعلان پذیرفته نشد/ : /تغییر وضعیت تأیید نشد/;
+    expect(screen.getByText(warning)).toBeVisible();
+    expect(screen.queryByRole('link', { name: recheckLabel })).toBeNull();
     expect(screen.getByText(unread.title)).toBeVisible();
 
     const switched = { ...session, organizationId: 'ORG-TEST-A' };
     current.mockResolvedValue(switched);
     view.rerender(await inboxPage(query));
-    expect(screen.queryByText(/تغییر وضعیت تأیید نشد/)).toBeNull();
+    expect(screen.queryByText(warning)).toBeNull();
     expect(screen.getByText('اعلان تازه 0')).toBeVisible();
     expect(inboxQuery('فقط خوانده‌نشده‌ها')).toEqual({
       ctx: pageContext(switched),

@@ -14,13 +14,14 @@ export default async function ActivityPage({
 }): Promise<React.JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login');
-  const { error, state } = await pageParams(session, searchParams);
+  const { error, state, recheck } = await pageParams(session, searchParams);
   return (
     <Center
       session={session}
       calendar={false}
       unreadOnly={state === 'UNREAD'}
-      failed={error === 'state' || error === 'read'}
+      failure={error === 'denied' || error === 'state' || error === 'read' ? error : undefined}
+      recheck={error === undefined && typeof recheck === 'string' ? recheck : undefined}
     />
   );
 }

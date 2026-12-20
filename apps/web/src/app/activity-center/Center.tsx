@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation';
+import { z } from 'zod';
 
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
@@ -14,31 +15,50 @@ import { canReadPlatformOrganizations } from '@/server/platform-organizations';
 import { registrationAgenda } from '@/server/province-overview';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId, actingScope } from '@/server/session-organization';
+import { verifyPayload } from '@/server/signed-payload';
 import { mintSubmissionId } from '@/server/submission';
 import { NO_ORGANIZATION_PATH } from '@/server/tenant-gate';
+import { requestDigest } from '@/server/unresolved-request';
 import { Alert, AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
 
 import { markNotificationRead } from './actions';
 import { Agenda, type AgendaItem, type JalaliDay } from './Agenda';
 
+const READ_CHECK_PURPOSE = 'notification-read-recheck';
+const readCheckSchema = z.object({ tag: z.string().min(1) });
+
 export async function Center({
   session,
   calendar,
   initialDate,
-  unreadOnly = false,
-  failed = false,
+  unreadOnly: requestedUnread = false,
+  failure,
+  recheck,
 }: {
   session: WebSession;
   calendar: boolean;
   initialDate?: JalaliDay;
   unreadOnly?: boolean;
-  failed?: boolean;
+  failure?: 'denied' | 'state' | 'read';
+  recheck?: string;
 }): Promise<React.JSX.Element> {
-  const personal = actingOrganizationId(session) !== null;
+  const organizationId = actingOrganizationId(session);
+  const personal = organizationId !== null;
   if (!personal && !canReadPlatformOrganizations(session)) redirect(NO_ORGANIZATION_PATH);
 
   const context = pageContext(session);
+  const check =
+    personal && !calendar && recheck
+      ? verifyPayload(session, READ_CHECK_PURPOSE, recheck, readCheckSchema)
+      : null;
+  // An unread-only view cannot supply positive evidence of a read.
+  const unreadOnly = requestedUnread && !check;
   const inbox = personal ? await personalInbox(session, unreadOnly) : null;
+  const target = check
+    ? inbox?.items.find(
+        ({ id }) => requestDigest(session, READ_CHECK_PURPOSE, [organizationId, id]) === check.tag,
+      )
+    : undefined;
   const registrations = personal ? null : await registrationAgenda(session);
   const items: AgendaItem[] = personal
     ? (inbox?.items ?? []).map((message) => ({
@@ -50,7 +70,7 @@ export async function Center({
         unread: message.state === 'UNREAD',
         priority: message.severity !== 'INFO',
         action:
-          !calendar && message.state === 'UNREAD' ? (
+          !calendar && message.id !== target?.id && message.state === 'UNREAD' ? (
             <form action={markNotificationRead}>
               <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
               <input type="hidden" name={SUBMISSION_FIELD} value={mintSubmissionId(session)} />
@@ -104,11 +124,34 @@ export async function Center({
           </>
         }
       />
-      {personal && failed && (
+      {personal && failure && (
         <Alert tone="warning">
-          تغییر وضعیت تأیید نشد. پیش از تلاش دوباره، وضعیت اعلان و سازمان جاری را بررسی کنید.
+          {failure === 'denied'
+            ? 'درخواست تغییر وضعیت اعلان پذیرفته نشد. سازمان جاری و دسترسی خود را بررسی کنید.'
+            : 'تغییر وضعیت تأیید نشد. پیش از تلاش دوباره، وضعیت اعلان و سازمان جاری را بررسی کنید.'}
         </Alert>
       )}
+      {check &&
+        (target?.state === 'READ' ? (
+          <Alert tone="success">وضعیت خوانده‌شدهٔ این اعلان تأیید شد.</Alert>
+        ) : (
+          <Alert
+            tone="warning"
+            actions={
+              <ButtonLink
+                tone="secondary"
+                href={contextHref(context, '/activity-center', { recheck })}
+              >
+                بررسی دوبارهٔ وضعیت اعلان
+              </ButtonLink>
+            }
+          >
+            نتیجهٔ درخواست مشخص نیست.{' '}
+            {inbox ? 'ممکن است تغییر وضعیت ثبت شده باشد.' : 'فهرست اعلان‌ها در دسترس نیست.'} با
+            بررسی دوباره فقط فهرست اعلان‌ها دریافت می‌شود و درخواست تغییر وضعیت دوباره ارسال
+            نمی‌شود.
+          </Alert>
+        ))}
       {personal && !calendar && (
         <nav aria-label="فیلتر اعلان‌ها" className="flex flex-wrap gap-2">
           <ButtonLink
@@ -145,7 +188,7 @@ export async function Center({
           unreadOnly={unreadOnly}
           today={currentJalaliDate()}
         />
-      ) : (
+      ) : check ? null : (
         <Alert tone="warning">دریافت اطلاعات کامل نشد. کمی بعد دوباره تلاش کنید.</Alert>
       )}
       {!personal && (
