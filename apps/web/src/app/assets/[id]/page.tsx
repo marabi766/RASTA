@@ -1,5 +1,5 @@
 import { redirect } from 'next/navigation';
-import { assetIdSchema } from '@rasta/contracts';
+import { assetIdSchema, ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import { AppShell, TopBar } from '@/ui';
 import { moduleEnabled } from '@/server/province';
 import { currentSession } from '@/server/current-session';
@@ -63,13 +63,17 @@ import {
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 
 // Only carry a canonical SHA-256 anchor. It is a selection hint, never a gateway ID.
-const CLAIM_ANCHOR = /^claim-[A-Za-z0-9_-]{43}$/;
+const ANCHOR_DIGEST = /^[A-Za-z0-9_-]{43}$/;
+const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 const RETRYABLE_POLICY_ERRORS = new Set([408, 429]);
 
-function isClaimAnchor(value: unknown): value is string {
-  if (typeof value !== 'string' || !CLAIM_ANCHOR.test(value)) return false;
-  const digest = value.slice('claim-'.length);
-  return Buffer.from(digest, 'base64url').toString('base64url') === digest;
+function historyAnchor(value: unknown, prefix: 'claim-' | 'policy-'): string | undefined {
+  if (typeof value !== 'string' || !value.startsWith(prefix)) return undefined;
+  const digest = value.slice(prefix.length);
+  return ANCHOR_DIGEST.test(digest) &&
+    Buffer.from(digest, 'base64url').toString('base64url') === digest
+    ? value
+    : undefined;
 }
 
 /**
@@ -213,18 +217,33 @@ export default async function AssetDossierPage({
       }
     : undefined;
   const renewal = target?.renewal;
-  const claimFocus = isClaimAnchor(query.claimFocus) ? query.claimFocus : undefined;
-  const claimRetryHref =
+  const claimFocus = historyAnchor(query.claimFocus, 'claim-');
+  const canRetryPolicies =
+    page.kind !== 'rejected' &&
     result.kind === 'OK' &&
     policies?.kind === 'UNAVAILABLE' &&
     (policies.status >= 500 || RETRYABLE_POLICY_ERRORS.has(policies.status)) &&
-    claimFocus &&
     actingOrganizationId(session) &&
-    assetIdSchema.safeParse(id).success
+    assetIdSchema.safeParse(id).success;
+  // A same-URL fragment link only scrolls. Change the query on every retry.
+  const claimRetryHref =
+    canRetryPolicies && claimFocus
       ? pageHref(session, `/assets/${encodeURIComponent(id)}#${claimFocus}`, {
           claimFocus,
-          // A same-URL fragment link only scrolls. Force a fresh GET on every retry.
           claimRetry: query.claimRetry === '1' ? undefined : '1',
+        })
+      : undefined;
+  const policyRetryHref =
+    canRetryPolicies && !claimFocus
+      ? pageHref(session, `/assets/${encodeURIComponent(id)}#policies`, {
+          policyFocus: historyAnchor(query.policyFocus, 'policy-'),
+          renewalPolicyId: target ? policyId.safeParse(query.renewalPolicyId).data : undefined,
+          expiredPolicyId: target?.expiredPolicyId,
+          recompare:
+            target?.requireSelection && typeof query.recompare === 'string'
+              ? query.recompare
+              : undefined,
+          policyRetry: query.policyRetry === '1' ? '2' : '1',
         })
       : undefined;
   const [quotes, claims] = await Promise.all([
@@ -291,6 +310,7 @@ export default async function AssetDossierPage({
           <AssetRecords
             policies={policies}
             claims={claims}
+            policyRetryHref={policyRetryHref}
             claimRetryHref={claimRetryHref}
             quotes={quotes}
             quoteLinks={quoteLinks}

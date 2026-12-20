@@ -1,7 +1,10 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactElement } from 'react';
+import { policyHistoryAnchor } from '@/server/asset-records';
 import { currentSession } from '@/server/current-session';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
+import { writeThroughGateway } from '@/server/write';
 import { actingAccessToken } from '@/test/session-token';
 import AssetDossierPage from './page';
 
@@ -10,6 +13,7 @@ jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: jest.fn(),
 }));
+jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
 jest.mock('@/server/assets', () => ({
   ...jest.requireActual('@/server/assets'),
   fetchDossier: async () => ({ kind: 'OK', data: { asset: { status: 'ACTIVE' }, documents: [] } }),
@@ -115,6 +119,149 @@ async function openList() {
   const url = new URL(choice.href);
   return { ...view, query: Object.fromEntries(url.searchParams), url };
 }
+
+describe('policy history retry', () => {
+  const manager = { ...session, accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']) };
+  const eligible = { ...policy, coverage: 'THIRD_PARTY', renewalEligible: true };
+  const historyRetry = 'تلاش دوباره برای دریافت سوابق بیمه‌نامه‌ها';
+  const renewal = /بررسی پیشنهادهای تمدید آزمایشی/;
+  const path = `/assets/${assetId}`;
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: new Date('2026-12-22T00:00:00Z') });
+    jest.mocked(currentSession).mockResolvedValue(manager);
+    window.history.replaceState(null, '', path);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    window.history.replaceState(null, '', '/');
+  });
+
+  // jsdom does not navigate. Follow the clicked anchor through the real page loader.
+  async function clickRetry(rerender: (ui: ReactElement) => void): Promise<URL> {
+    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: historyRetry });
+    anchor.addEventListener(
+      'click',
+      (event) => {
+        event.preventDefault();
+        window.history.pushState(null, '', anchor.href);
+      },
+      { once: true },
+    );
+    const previous = window.location.search;
+    fireEvent.click(anchor);
+    const url = new URL(window.location.href);
+    expect(url.pathname).toBe(path);
+    expect(url.hash).toBe('#policies');
+    expect(url.search).not.toBe(previous);
+    rerender(await records(Object.fromEntries(url.searchParams)));
+    expect(writeThroughGateway).not.toHaveBeenCalled();
+    const requests = gateway.mock.calls.map(([request]) => request);
+    expect(
+      requests.filter((request) => request.path === `/v1${path}/insurance-policies`),
+    ).toHaveLength(1);
+    for (const request of requests) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(request).not.toHaveProperty('body');
+    }
+    return url;
+  }
+
+  it('keeps the scoped selection through another outage and restores eligible renewal on a fresh GET', async () => {
+    const ctx = pageContext(manager);
+    const policyFocus = policyHistoryAnchor(manager, assetId, policy.id);
+    const query = { ctx, policyFocus, renewalPolicyId: policy.id };
+    answer(503);
+    const { rerender } = render(
+      await records({ ...query, policyRecorded: '1', unrelated: 'private' }),
+    );
+    expect(screen.queryByRole('link', { name: renewal })).toBeNull();
+    answer(429);
+    const again = await clickRetry(rerender);
+    expect(Object.fromEntries(again.searchParams)).toEqual({ ...query, policyRetry: '1' });
+    expect(claimReads()).toEqual([]);
+    expect(screen.queryByTestId('policy-list')).toBeNull();
+
+    answer(200, [], [eligible]);
+    const restored = await clickRetry(rerender);
+    expect(Object.fromEntries(restored.searchParams)).toEqual({ ...query, policyRetry: '2' });
+    const card = document.getElementById(policyFocus);
+    if (!card) throw new Error('Missing selected policy after retry');
+    expect(screen.getByTestId('policy-list')).toContainElement(card);
+    expect(card).toHaveTextContent(policy.policyNumber);
+    expect(card).toHaveFocus();
+    expect(within(card).getByRole('link', { name: renewal })).toHaveAttribute(
+      'href',
+      `${path}?renewalPolicyId=${policy.id}&ctx=${ctx}#insurance-quotes`,
+    );
+    expect(screen.queryByRole('link', { name: historyRetry })).toBeNull();
+  });
+
+  it('restores a read-only history without granting the operator a renewal action', async () => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    answer(503);
+    const { rerender } = render(await records());
+    answer(200, [], [eligible]);
+    const url = await clickRetry(rerender);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ctx: pageContext(session),
+      policyRetry: '1',
+    });
+    expect(screen.getByTestId('policy-list')).toHaveTextContent(policy.policyNumber);
+    expect(screen.queryByRole('link', { name: renewal })).toBeNull();
+  });
+
+  it.each([
+    { status: 401 },
+    { status: 403 },
+    { status: 404 },
+    { status: 200, policies: [{ ...eligible, organizationId: 'ORG_2' }] },
+    { status: 200, policies: [{ ...eligible, assetId: 'AST-OTHER' }] },
+  ])(
+    'exposes no records or renewal after retry returns $status ($#)',
+    async ({ status, policies }) => {
+      answer(200, [], [eligible]);
+      const { rerender, container } = render(await records());
+      expect(screen.getByTestId('policy-list')).toHaveTextContent(policy.policyNumber);
+      answer(408);
+      rerender(await records());
+      answer(status, [], policies);
+      await clickRetry(rerender);
+      expect(claimReads()).toEqual([]);
+      expect(screen.queryByTestId('policy-list')).toBeNull();
+      expect(container.innerHTML).not.toContain(policy.policyNumber);
+      expect(screen.queryByRole('link', { name: renewal })).toBeNull();
+      expect(screen.queryByRole('link', { name: historyRetry })).toBeNull();
+    },
+  );
+
+  it('drops ambiguous and unvalidated inputs and rejects a different organization context', async () => {
+    const ctx = pageContext(manager);
+    const focus = policyHistoryAnchor(manager, assetId, policy.id);
+    answer(503);
+    const { rerender } = render(
+      await records({
+        ctx,
+        policyFocus: [focus, focus],
+        renewalPolicyId: 'private',
+        recompare: 'invalid',
+      }),
+    );
+    expect(Object.fromEntries(link(historyRetry).searchParams)).toEqual({ ctx, policyRetry: '1' });
+    rerender(await records({ ctx, policyFocus: policy.policyNumber, renewalPolicyId: 'private' }));
+    expect(Object.fromEntries(link(historyRetry).searchParams)).toEqual({ ctx, policyRetry: '1' });
+    const recompare = '04771a7b-0192-4c7f-9ab1-5122dd222473';
+    const comparison = { ctx, recompare, expiredPolicyId: policy.id };
+    rerender(await records(comparison));
+    expect(Object.fromEntries(link(historyRetry).searchParams)).toEqual({
+      ...comparison,
+      policyRetry: '1',
+    });
+    rerender(await records({ ctx: 'wrong', policyFocus: focus }));
+    expect(screen.queryByRole('link', { name: historyRetry })).toBeNull();
+  });
+});
 
 it('retries a transient policy failure and reopens only the selected authorized claim after reordering', async () => {
   const { rerender, query, url, container } = await openList();
