@@ -69,3 +69,12 @@ document.getElementById('cmsLogout').onclick = async function () {
     alert('خروج تأیید نشد. لطفاً صفحه را دوباره بارگذاری کنید.');
   }
 };
+(() => {
+  const ids = ['inbox', 'edit', 'form-builder', 'article-builder'];
+  document.querySelector('.tabs').addEventListener('click', (e) => {
+    const id = e.target.closest('button')?.id;
+    if (ids.includes(id)) history.replaceState(null, '', '#' + id);
+  });
+  const tab = location.hash.slice(1);
+  if (ids.includes(tab)) document.getElementById(tab).click();
+})();

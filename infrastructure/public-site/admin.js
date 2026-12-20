@@ -129,4 +129,3 @@ form.onsubmit = async (e) => {
     byId('notice').scrollIntoView({ block: 'center' });
   }
 };
-refresh(1);
