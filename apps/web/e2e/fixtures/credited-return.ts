@@ -30,6 +30,7 @@ const settlement = z.strictObject({
 });
 const line = z.strictObject({ orderLineId: identifier('OLN'), productId: identifier('PRD') });
 const reversal = settlement.extend({ returnRequestId: identifier('RET') });
+const appliedRefund = z.strictObject({ id: identifier('SRV'), journalId: identifier('JRN') });
 type Settlement = z.infer<typeof settlement>;
 export type Purchase = Settlement & z.infer<typeof line>;
 type Service = 'economic' | 'marketplace';
@@ -102,9 +103,12 @@ export function seedPartialReversal(paid: Purchase, returnRequestId: string): vo
   run('economic', 'reverse', reversal.parse(data), z.literal(true));
 }
 
-export function verifySingleRefund(paid: Purchase, returnRequestId: string): void {
+export function verifySingleRefund(
+  paid: Purchase,
+  returnRequestId: string,
+): z.infer<typeof appliedRefund> {
   const data = { ...settlement.strip().parse(paid), returnRequestId };
-  run('economic', 'verify', reversal.parse(data), z.literal(true));
+  return run('economic', 'verify', reversal.parse(data), appliedRefund);
 }
 
 type Economic = typeof import('../../../../services/economic-service/test/helpers');
@@ -226,10 +230,22 @@ async function economic(h: Economic, action: string, input: unknown): Promise<un
     const wiring = h.wire(prisma, h.testEnv(process.env.RASTA_PROVINCE_PROFILE));
     if (action === 'check') return true;
     if (action === 'verify') {
-      const { transactionId, settlementId, returnRequestId } = reversal.parse(input);
+      const { orderId, transactionId, settlementId, returnRequestId } = reversal.parse(input);
       return await h.asActor({ organizationId }, () =>
         prisma.transaction(async (tx) => {
           const scope = { organizationId, transactionId };
+          await tx.transaction.findFirstOrThrow({
+            where: {
+              organizationId,
+              id: transactionId,
+              sourceType: 'ORDER',
+              sourceReference: orderId,
+              status: 'PARTIALLY_REVERSED',
+              grossAmountMinor: total,
+              currency,
+            },
+            select: { id: true },
+          });
           const refund = await tx.settlementReversal.findFirstOrThrow({
             where: {
               ...scope,
@@ -239,7 +255,7 @@ async function economic(h: Economic, action: string, input: unknown): Promise<un
               status: 'APPLIED',
               grossMinor: unit,
             },
-            select: { journalId: true },
+            select: { id: true, journalId: true },
           });
           const journals = await tx.journal.findMany({
             where: { ...scope, journalType: 'SETTLEMENT_REVERSAL' },
@@ -252,7 +268,7 @@ async function economic(h: Economic, action: string, input: unknown): Promise<un
           ) {
             throw new Error('Expected exactly one compensating journal and reversal');
           }
-          return true;
+          return appliedRefund.parse(refund);
         }),
       );
     }
