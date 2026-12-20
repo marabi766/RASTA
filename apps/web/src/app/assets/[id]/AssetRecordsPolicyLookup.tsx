@@ -761,10 +761,15 @@ export function AssetRecordsPolicyLookup({
 }: {
   context: string | undefined;
   history: readonly PolicyItem[];
-  renewals: { ready: readonly PolicyCard[]; upcoming: readonly PolicyCard[] } | null;
+  renewals: {
+    ready: readonly (PolicyCard & Pick<PolicyItem, 'validTo'>)[];
+    upcoming: readonly PolicyCard[];
+  } | null;
   hasVerification: boolean;
 }): ReactNode {
   const [query, setQuery] = useState('');
+  const [expiryDay, setExpiryDay] = useState<string | null>('');
+  const [expiryReset, setExpiryReset] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const historyList = useRef<HTMLUListElement>(null);
   const [pendingAnchor, setPendingAnchor] = useState<string>();
@@ -811,7 +816,13 @@ export function AssetRecordsPolicyLookup({
   const matches = (row: PolicyCard): boolean =>
     !searching || (number !== '' && canonicalNumber(row.number) === number);
   const rows = history.filter(matches);
-  const ready = renewals?.ready.filter(matches) ?? [];
+  const matchingReady = renewals?.ready.filter(matches) ?? [];
+  // Only a blank field removes the cutoff. Compare expiry instants, not coverage overlap.
+  const until = expiryDay ? tehranMidnight(expiryDay, 1) : null;
+  const ready =
+    expiryDay === ''
+      ? matchingReady
+      : matchingReady.filter(({ validTo }) => until !== null && Date.parse(validTo) < until);
   const upcoming = renewals?.upcoming.filter(matches) ?? [];
   const mismatchCount = rows.filter(({ mismatch }) => mismatch).length;
   const unavailableCount = rows.filter(({ unavailable }) => unavailable).length;
@@ -902,6 +913,39 @@ export function AssetRecordsPolicyLookup({
       {hydrated && <HistoryByDate history={history} comparison={comparison} onReveal={reveal} />}
       {lookup}
       {filters}
+      {hydrated && renewals && (renewals.ready.length > 0 || expiryDay !== '') && (
+        <div dir="rtl" className="hidden peer-has-[.ready:checked]:block">
+          <div className="flex flex-wrap items-end gap-2">
+            <HistoryDateField
+              label="انقضا تا پایان روز (تاریخ شمسی به وقت تهران)"
+              day={expiryDay}
+              error={expiryDay === null ? 'تاریخ شمسی معتبر وارد کنید.' : undefined}
+              reset={expiryReset}
+              focusOnReset
+              onDay={setExpiryDay}
+            />
+            {expiryDay !== '' && (
+              <Button
+                type="button"
+                tone="secondary"
+                onClick={() => {
+                  setExpiryDay('');
+                  setExpiryReset((value) => value + 1);
+                }}
+              >
+                پاک کردن تاریخ انقضا
+              </Button>
+            )}
+          </div>
+          <p aria-live="polite" className="mt-2 text-sm text-content-muted">
+            {expiryDay &&
+              matchingReady.length > 0 &&
+              (ready.length > 0
+                ? `${fa(ready.length)} بیمه‌نامه تا پایان روز انتخابی منقضی می‌شود.`
+                : 'هیچ‌یک از بیمه‌نامه‌های آمادهٔ بررسی تا پایان این روز منقضی نمی‌شود.')}
+          </p>
+        </div>
+      )}
       {rows.length > 0 && (
         <>
           {ready.length > 0 ? (
@@ -913,7 +957,7 @@ export function AssetRecordsPolicyLookup({
                 {policyItems(ready)}
               </ol>
             </div>
-          ) : renewals ? (
+          ) : renewals && matchingReady.length === 0 ? (
             <div className="hidden peer-has-[.ready:checked]:block">
               <EmptyState
                 title="بیمه‌نامه‌ای آمادهٔ بررسی تمدید آزمایشی نیست"

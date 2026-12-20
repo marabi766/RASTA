@@ -1816,6 +1816,69 @@ describe('fixture comparison', () => {
       const tied = another(3, { validTo: '2027-01-10T20:30:00.000Z' });
       const order = [nearest, opened, tied, later];
       const listName = 'تمدیدهای آزمایشی به ترتیب نزدیک‌ترین انقضا';
+      const cutoff = (): HTMLElement => screen.getByLabelText(/انقضا تا پایان روز/);
+      const enterCutoff = (value: string): void => {
+        fireEvent.change(cutoff(), { target: { value } });
+      };
+
+      it('includes the last Tehran millisecond, preserving duplicate-number links and search on clear', () => {
+        const last = another(5, {
+          policyNumber: tied.policyNumber,
+          insurerName: 'بیمهٔ نمونه ب',
+          validTo: '2027-01-10T20:29:59.999Z',
+        });
+        const blocked = another(6, {
+          policyNumber: tied.policyNumber,
+          validTo: last.validTo,
+          renewalEligible: false,
+        });
+        const policies = ok([tied, blocked, last, nearest]);
+        render(<AssetRecords {...renewalProps} policies={policies} renewal={undefined} />);
+        const url = window.location.href;
+        const ready = screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۳)' });
+        fireEvent.click(ready);
+        const links = (): (string | null)[] =>
+          within(screen.getByRole('list', { name: listName }))
+            .getAllByRole('link')
+            .map((link) => link.getAttribute('href'));
+        const href = ({ id }: InsurancePolicySummary): string =>
+          `/assets/AST-TEST?renewalPolicyId=${id}&ctx=pinned#insurance-quotes`;
+        expect(cutoff()).toBeVisible();
+        expect(cutoff().closest('form')).toBeNull();
+        enterCutoff('۱۴۰۵/۱۰/۲۰');
+        expect(links()).toEqual([href(nearest), href(last)]);
+        const search = screen.getByRole('searchbox', { name: 'جست‌وجوی شمارهٔ کامل بیمه‌نامه' });
+        fireEvent.change(search, { target: { value: tied.policyNumber } });
+        expect(ready).toHaveAccessibleName('آمادهٔ بررسی تمدید آزمایشی (۱)');
+        expect(links()).toEqual([href(last)]);
+        expect(
+          within(screen.getByRole('list', { name: listName })).getByRole('listitem'),
+        ).toHaveTextContent(last.insurerName);
+        fireEvent.click(screen.getByRole('button', { name: 'پاک کردن تاریخ انقضا' }));
+        expect(cutoff()).toHaveValue('');
+        expect(cutoff()).toHaveFocus();
+        expect(ready).toBeChecked();
+        expect(search).toHaveValue(tied.policyNumber);
+        expect(links()).toEqual([href(last), href(tied)]);
+        expect(window.location.href).toBe(url);
+      });
+
+      it('keeps empty and invalid cutoffs editable and scoped to the ready view', () => {
+        render(<AssetRecords {...renewalProps} policies={ok([tied])} renewal={undefined} />);
+        const ready = screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۱)' });
+        fireEvent.click(ready);
+        enterCutoff('۱۴۰۵/۱۰/۲۰');
+        expect(screen.getByText(/تا پایان این روز منقضی نمی‌شود/)).toBeVisible();
+        expect(screen.queryByRole('link')).toBeNull();
+        fireEvent.click(screen.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۱)' }));
+        expect(screen.getByRole('link')).toBeVisible();
+        fireEvent.click(ready);
+        enterCutoff('۱۴۰۵/۱۳/۲۰');
+        expect(cutoff()).toHaveAttribute('aria-invalid', 'true');
+        expect(screen.queryByRole('list', { name: listName })).toBeNull();
+        enterCutoff('');
+        expect(screen.getByRole('list', { name: listName })).toBeVisible();
+      });
 
       it.each([
         { history: [later, tied, nearest, opened] },

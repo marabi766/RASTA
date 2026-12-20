@@ -557,9 +557,10 @@ function PolicyList({
       renewals={
         quoteLinks
           ? {
-              ready: policyItems(ready, 'ready').map(({ id, number, item }) => ({
+              ready: policyItems(ready, 'ready').map(({ id, number, validTo, item }) => ({
                 id,
                 number,
+                validTo,
                 item,
               })),
               upcoming: upcomingRenewals(policies, now, continuity),
