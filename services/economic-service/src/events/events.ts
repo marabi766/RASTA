@@ -164,7 +164,10 @@ export const paymentCompletedPayload = z.object({
 /**
  * The payment failed.
  *
- * `reason` is a provider-supplied code, never a raw provider message: a
+ * Immediate compensation emits CAPTURE_COMPENSATED unless the more specific
+ * WALLET_BALANCE_LIMIT applies. Reconciliation emits CAPTURE_NOT_CREDITED
+ * alongside the UNCREDITED_REFUNDED resolution.
+ * `reason` is a failure code, never a raw provider message: a
  * message can contain a masked card number or an account reference, and this
  * payload is retained for seven days in a log every service can read
  * (AGENTS.md S-09).
