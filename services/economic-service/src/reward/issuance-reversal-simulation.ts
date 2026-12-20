@@ -1,0 +1,129 @@
+import { isoDateTime, organizationIdSchema, userIdSchema } from '@rasta/contracts';
+import { z } from 'zod';
+import { moduleSelected } from '../config/province-profile';
+import { createRewardRuleSchema } from './dto';
+import type { previewIssuancePoints } from './issuance-preview';
+import { canAccessPurchaseReservation } from './purchase-reservation.repository';
+
+type Owner = Pick<Parameters<typeof previewIssuancePoints>[1], 'profile' | 'readIssuance'>;
+const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+// Refuse sub-millisecond evidence that Date.parse would silently truncate.
+const instant = z
+  .string()
+  .check(isoDateTime())
+  .regex(/^[^.]+(?:\.\d{1,3})?Z$/);
+const scope = z.strictObject({
+  organizationId: organizationIdSchema,
+  issuanceId: identifier,
+  beneficiaryUserId: userIdSchema,
+});
+const command = scope.extend({ action: z.enum(['REVOKE', 'REPLAY_AWARD']) });
+const identity = scope.extend({
+  kind: z.enum(['NEW_SALE', 'RENEWAL']),
+  issuedAt: instant,
+});
+const award = identity.extend({
+  source: z.literal('FIXTURE'),
+  ruleId: identifier,
+  frozenPoints: createRewardRuleSchema.shape.points,
+});
+const confirmed = identity.extend({ verified: z.literal(true), simulated: z.literal(false) });
+const evidence = z.discriminatedUnion('status', [
+  confirmed.extend({ status: z.literal('REVOKED'), revokedAt: instant }),
+  confirmed.extend({ status: z.literal('ISSUED'), revokedAt: z.null() }),
+]);
+
+type Scope = z.infer<typeof scope>;
+type Offset = { issuanceId: string; ruleId: string; revokedAt: string; points: number };
+type Entry = { original: z.infer<typeof award>; offset?: Offset };
+type Result =
+  | { status: 'REFUSED'; reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE' }
+  | { status: 'SIMULATED' | 'REPLAY'; addedPoints: number };
+const refused = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
+const replay = Object.freeze({ status: 'REPLAY', addedPoints: 0 } as const);
+
+function enabled(owner: Owner): boolean {
+  return moduleSelected(owner.profile, 'insurance') && moduleSelected(owner.profile, 'rewards');
+}
+
+/** One tenant's frozen posting fixtures. No cap release, credit or ledger writes.
+ * The injected owner double models the authenticated lookup in ADR-061. */
+export class IssuanceReversalSimulation {
+  private constructor(
+    private readonly owner: Owner,
+    private readonly entries: ReadonlyMap<string, Entry>,
+  ) {}
+
+  static seed(owner: Owner, fixtures: unknown): IssuanceReversalSimulation | null {
+    const rows = award.array().nonempty().safeParse(fixtures).data;
+    if (!rows || !enabled(owner)) return null;
+    const entries = new Map<string, Entry>();
+    for (const original of rows) {
+      if (
+        !canAccessPurchaseReservation(original.organizationId) ||
+        entries.has(original.issuanceId)
+      )
+        return null;
+      entries.set(original.issuanceId, { original });
+    }
+    return new IssuanceReversalSimulation(owner, entries);
+  }
+
+  private lookup({ organizationId, issuanceId, beneficiaryUserId }: Scope): Entry | undefined {
+    if (!canAccessPurchaseReservation(organizationId) || !enabled(this.owner)) return;
+    const entry = this.entries.get(issuanceId);
+    if (
+      entry?.original.organizationId === organizationId &&
+      entry.original.beneficiaryUserId === beneficiaryUserId
+    )
+      return entry;
+  }
+
+  balance(input: unknown): { netPoints: number; offsets: Offset[] } | null {
+    const request = scope.safeParse(input).data;
+    const entry = request && this.lookup(request);
+    if (!entry) return null;
+    return {
+      netPoints: entry.original.frozenPoints + (entry.offset?.points ?? 0),
+      offsets: entry.offset ? [{ ...entry.offset }] : [],
+    };
+  }
+
+  async simulate(input: unknown, asOf: Date): Promise<Result> {
+    const request = command.safeParse(input).data;
+    if (!request) return refused;
+    const entry = this.lookup(request);
+    if (!entry) return refused;
+    const { organizationId, issuanceId, beneficiaryUserId, kind, issuedAt, ruleId, frozenPoints } =
+      entry.original;
+    const cutoff = asOf.getTime();
+    if (!(Date.parse(issuedAt) <= cutoff)) return refused;
+    let record: z.infer<typeof evidence> | undefined;
+    try {
+      record = evidence.safeParse(await this.owner.readIssuance(organizationId, issuanceId)).data;
+    } catch {
+      return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+    }
+    if (
+      !record ||
+      record.organizationId !== organizationId ||
+      record.issuanceId !== issuanceId ||
+      record.beneficiaryUserId !== beneficiaryUserId ||
+      record.kind !== kind ||
+      record.issuedAt !== issuedAt
+    )
+      return refused;
+
+    // Check terminal state AFTER the owner read, with no await through the offset.
+    // A delayed ISSUED response cannot reopen the original award.
+    if (request.action === 'REPLAY_AWARD')
+      return record.status === 'ISSUED' && !entry.offset ? replay : refused;
+    if (record.status !== 'REVOKED') return refused;
+    const { revokedAt } = record;
+    if (Date.parse(revokedAt) < Date.parse(issuedAt) || Date.parse(revokedAt) > cutoff)
+      return refused;
+    if (entry.offset) return entry.offset.revokedAt === revokedAt ? replay : refused;
+    entry.offset = { issuanceId, ruleId, revokedAt, points: -frozenPoints };
+    return { status: 'SIMULATED', addedPoints: -frozenPoints };
+  }
+}
