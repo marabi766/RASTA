@@ -27,6 +27,11 @@ const task = {
   escalatedAt,
 };
 const other = { ...task, paymentIntentId: otherPayment, id: 'PRT_' + '1'.repeat(26) };
+export const expectedTask = {
+  expectedTaskId: task.id,
+  expectedStatus: task.status,
+  expectedEscalatedAt: escalatedAt,
+};
 const detail = {
   ...task,
   createdAt,
@@ -69,9 +74,70 @@ const wallet = {
   updatedAt: createdAt,
 };
 const empty = { items: [], hasMore: false, nextCursor: null };
-interface Portal {
+export const walletPath = '/v1/wallets/me';
+export const paymentPath = `/v1/payment-intents/${payment}`;
+export const amountMinor = '9007199254740993';
+export const remainingMinor = '42017';
+export const creditId = 'TXN-A';
+const captured = {
+  id: payment,
+  walletId: wallet.id,
+  organizationId: BUYER,
+  amountMinor,
+  currency: wallet.currency,
+  createdAt,
+  capturedAt: createdAt,
+  transactionId: creditId,
+  simulated: true,
+  provider: 'mock',
+  providerReference: 'private-reference',
+  status: 'CAPTURED',
+  failureReason: 'REFUND_UNKNOWN',
+  refundedAt: null,
+};
+export const creditPath = `/v1/transactions/${captured.transactionId}`;
+const credit = {
+  id: captured.transactionId,
+  organizationId: BUYER,
+  counterpartyOrganizationId: null,
+  transactionType: 'WALLET_TOP_UP',
+  businessLine: null,
+  status: 'SETTLED',
+  grossAmountMinor: amountMinor,
+  commissionAmountMinor: '0',
+  netAmountMinor: amountMinor,
+  currency: wallet.currency,
+  occurredAt: createdAt,
+  sourceType: 'PAYMENT_INTENT',
+  sourceReference: payment,
+  disputedAt: null,
+  disputeReason: null,
+  disputeResolvedAt: null,
+  disputeResolution: null,
+  disputeId: null,
+  resolvedDisputeId: null,
+  settledAt: createdAt,
+  failureReason: null,
+  createdAt,
+  settlement: null,
+  createdBy: 'private-actor',
+};
+// ADR-064 separates provider confirmation from the ledger reversal. These are
+// pinned gateway reads, not a local implementation of a payment processor.
+const refundedAt = '2026-10-10T11:05:00.000Z';
+const snapshots = {
+  delayed: captured,
+  unknown: captured,
+  creditDenied: captured,
+  reversing: { ...captured, failureReason: 'REFUNDED_NOT_REVERSED' },
+  refunded: { ...captured, status: 'REFUNDED', failureReason: null, refundedAt },
+  denied: captured,
+};
+export interface Portal {
   origin: string;
   reads: string[];
+  paymentReads: string[];
+  pinPayment(snapshot: keyof typeof snapshots): void;
   writes: { path: string; key: string | undefined; body: unknown }[];
   committed: ReadonlyMap<string, string>;
   removeSelected(): void;
@@ -85,6 +151,8 @@ async function serve(
 ): Promise<void> {
   const secret = randomBytes(32).toString('hex');
   const reads: Portal['reads'] = [];
+  const paymentReads: string[] = [];
+  let snapshot: keyof typeof snapshots | undefined;
   const writes: Portal['writes'] = [];
   const committed = new Map<string, string>();
   let phase: 'original' | 'absent' | 'reopened' = 'original';
@@ -113,6 +181,12 @@ async function serve(
         !key ||
         !body ||
         typeof body !== 'object' ||
+        !('expectedTaskId' in body) ||
+        body.expectedTaskId !== expectedTask.expectedTaskId ||
+        !('expectedStatus' in body) ||
+        body.expectedStatus !== expectedTask.expectedStatus ||
+        !('expectedEscalatedAt' in body) ||
+        body.expectedEscalatedAt !== expectedTask.expectedEscalatedAt ||
         !('reason' in body) ||
         typeof body.reason !== 'string'
       )
@@ -127,10 +201,39 @@ async function serve(
       return reply(receipt);
     }
     if (path.includes('/reconciliation')) reads.push(path);
+    if (path === walletPath || /^\/v1\/(?:payment-intents|transactions)\/[^/]+$/.test(path))
+      paymentReads.push(path);
     if (!admin) return reply({}, 403);
     const current = phase === 'reopened' ? reopenedAt : escalatedAt;
+    if (snapshot) {
+      const intent = snapshots[snapshot];
+      const reversed = intent.status === 'REFUNDED';
+      switch (path) {
+        case walletPath:
+          if (snapshot === 'denied') return reply(wallet);
+          return reply({
+            ...wallet,
+            ledgerBalanceMinor: reversed
+              ? remainingMinor
+              : (BigInt(remainingMinor) + BigInt(amountMinor)).toString(),
+            pendingBalanceMinor: reversed ? '0' : amountMinor,
+            availableBalanceMinor: remainingMinor,
+            updatedAt: reversed ? refundedAt : createdAt,
+          });
+        case '/v1/payment-intents':
+          return reply({ items: snapshot === 'denied' ? [] : [intent] });
+        case paymentPath:
+          if (snapshot === 'delayed') return reply({}, 504);
+          if (snapshot === 'denied') return reply({ ...intent, message: 'private-denial' }, 403);
+          return reply(intent);
+        case creditPath:
+          if (snapshot === 'creditDenied')
+            return reply({ ...credit, message: 'private-denial' }, 403);
+          return reply(credit);
+      }
+    }
     switch (path) {
-      case '/v1/wallets/me':
+      case walletPath:
         return reply(wallet);
       case `/v1/wallets/${wallet.id}/holds`:
       case '/v1/payment-intents':
@@ -213,6 +316,15 @@ async function serve(
     await provide({
       origin,
       reads,
+      paymentReads,
+      pinPayment(next) {
+        if (
+          (next === 'reversing' || next === 'refunded') &&
+          (phase !== 'absent' || committed.size !== 1)
+        )
+          throw new Error('Expected one acknowledged requeue before reconciliation');
+        snapshot = next;
+      },
       writes,
       committed,
       removeSelected() {

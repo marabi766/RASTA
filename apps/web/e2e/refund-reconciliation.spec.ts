@@ -1,6 +1,15 @@
+import { formatMoney } from '../src/lib/format/money';
 import { expect, type Locator, type Page } from './expect';
 import {
   test,
+  type Portal,
+  amountMinor,
+  remainingMinor,
+  walletPath,
+  paymentPath,
+  creditPath,
+  creditId,
+  expectedTask,
   payment,
   otherPayment,
   queuePath,
@@ -54,25 +63,11 @@ async function send(page: Page, retry = false): Promise<void> {
     .click();
 }
 
-test('administrator retries a lost reply once and sees only the requeue time on renewed escalation', async ({
-  page,
-  portal,
-}) => {
-  await portal.signIn('admin');
-  await page.goto(portal.origin + '/wallet');
-  await page.getByRole('link', { name: 'صف رسیدگی به بازپرداخت‌ها' }).click();
-  await expect(page.getByRole('table')).toHaveAttribute('dir', 'rtl');
-  await expect(page.getByText(warning)).toBeVisible();
-  await expect(page.getByText(/حالت نمایشی/).first()).toBeVisible();
-  await openCase(page);
-  await page.reload();
-  await expect(page.getByText('پیشنهاد رد شده')).toBeVisible();
-  await expect(page.getByText('برای این مورد بازگشتی به صف ثبت نشده است.')).toBeVisible();
-  assertPrivate(await page.content());
+async function retryRequeue(page: Page, portal: Portal): Promise<void> {
   const submission = page.locator('input[name=submission]');
   const key = await submission.inputValue();
   expect(key).toBeTruthy();
-  const command = { path: requeuePath, key, body: { reason } };
+  const command = { path: requeuePath, key, body: { reason, ...expectedTask } };
   await send(page);
   await expect(page.getByRole('main').getByRole('alert')).toContainText(
     'نتیجهٔ درخواست مشخص نیست.',
@@ -90,6 +85,24 @@ test('administrator retries a lost reply once and sees only the requeue time on 
   await expect(submission).toHaveCount(0);
   expect(portal.writes).toEqual([command, command]);
   expect(portal.committed.size).toBe(1);
+}
+
+test('administrator retries a lost reply once and sees only the requeue time on renewed escalation', async ({
+  page,
+  portal,
+}) => {
+  await portal.signIn('admin');
+  await page.goto(portal.origin + '/wallet');
+  await page.getByRole('link', { name: 'صف رسیدگی به بازپرداخت‌ها' }).click();
+  await expect(page.getByRole('table')).toHaveAttribute('dir', 'rtl');
+  await expect(page.getByText(warning)).toBeVisible();
+  await expect(page.getByText(/حالت نمایشی/).first()).toBeVisible();
+  await openCase(page);
+  await page.reload();
+  await expect(page.getByText('پیشنهاد رد شده')).toBeVisible();
+  await expect(page.getByText('برای این مورد بازگشتی به صف ثبت نشده است.')).toBeVisible();
+  assertPrivate(await page.content());
+  await retryRequeue(page, portal);
 
   await page.goto(portal.origin + queue);
   await expect(details(page, otherPayment)).toBeVisible();
@@ -178,3 +191,142 @@ for (const [actor, refusal, denial] of [
     expect(portal.writes).toEqual([]);
   });
 }
+
+const posted = 'افزایش موجودی کیف پول بابت این پرداخت ثبت شد.';
+const completed = 'بازپرداخت تکمیل شد';
+const completionTime = /زمان تکمیل بازپرداخت/;
+
+async function expectBalances(page: Page, held: bigint): Promise<void> {
+  const available = BigInt(remainingMinor);
+  for (const [label, value] of [
+    ['قابل برداشت', available],
+    ['در وثیقه', held],
+    ['مجموع', available + held],
+  ] as const) {
+    await expect(page.getByText(label, { exact: true }).locator('+ span')).toHaveText(
+      formatMoney(value),
+    );
+  }
+}
+
+test('delayed payment recovers and replaying its wallet URL shows one reconciled refund', async ({
+  page,
+  portal,
+}) => {
+  test.slow();
+  await portal.signIn('admin');
+  portal.pinPayment('delayed');
+  await page.goto(portal.origin + '/wallet');
+  await page.getByRole('link', { name: `مشاهدهٔ پرداخت ${payment}`, exact: true }).click();
+  await expect(page.getByText('وضعیت فعلی پرداخت دریافت نشد')).toBeVisible();
+  expect(portal.paymentReads).toContain(paymentPath);
+  expect(portal.paymentReads.includes(creditPath)).toBe(false);
+  await expect(page.getByText(posted)).toHaveCount(0);
+  await expect(page.getByText(completed)).toHaveCount(0);
+
+  portal.pinPayment('unknown');
+  await page.getByRole('button', { name: 'تلاش دوباره برای دریافت وضعیت پرداخت' }).click();
+  const status = page.getByRole('status');
+  await expect(status.filter({ hasText: 'نتیجهٔ بازپرداخت هنوز مشخص نیست' })).toBeVisible();
+  await expect(page.getByText(posted)).toBeVisible();
+  await expectBalances(page, BigInt(amountMinor));
+  await expect(page.getByText(completionTime)).toHaveCount(0);
+  const paymentUrl = page.url();
+  expect(new URL(paymentUrl).searchParams.get('paymentId')).toBe(payment);
+  assertPrivate(paymentUrl);
+  assertPrivate(await page.content());
+
+  await page.goto(portal.origin + queue);
+  await openCase(page);
+  await retryRequeue(page, portal);
+  portal.pinPayment('reversing');
+  await page.goto(paymentUrl);
+  await expect(
+    status.filter({ hasText: 'بازپرداخت تأیید شد، در انتظار ثبت سند برگشت در دفتر کل' }),
+  ).toBeVisible();
+  await expectBalances(page, BigInt(amountMinor));
+  await expect(page.getByText(completed)).toHaveCount(0);
+  await expect(page.getByText(completionTime)).toHaveCount(0);
+
+  // The portal reads the reconciler's projection. Replay the same payment URL
+  // with fresh gateway reads, without issuing a second financial command.
+  portal.pinPayment('refunded');
+  for (let visit = 0; visit < 2; visit++) {
+    const mark = portal.paymentReads.length;
+    await page.reload();
+    await expect(status.filter({ hasText: completed })).toBeVisible();
+    expect(page.url() === paymentUrl).toBe(true);
+    expect(portal.paymentReads.slice(mark)).toEqual([walletPath, paymentPath, creditPath]);
+    const row = page.getByRole('row').filter({ hasText: payment });
+    await expect(row).toHaveCount(1);
+    await expect(row.getByText(formatMoney(amountMinor), { exact: true })).toBeVisible();
+    await expect(row.getByText(completed)).toBeVisible();
+    await expect(page.getByText(completionTime)).toHaveCount(1);
+    await expect(page.getByText(posted)).toHaveCount(1);
+    await expectBalances(page, 0n);
+    assertPrivate(await page.content());
+    expect(portal.writes).toHaveLength(2);
+    expect(portal.committed.size).toBe(1);
+  }
+
+  await portal.signIn('outsider');
+  const mark = portal.paymentReads.length;
+  await page.reload();
+  await expect(page.getByText('دسترسی ندارید', { exact: true }).first()).toBeVisible();
+  expect(portal.paymentReads.slice(mark)).toEqual([walletPath]);
+  await expect(page.getByText('مجموع', { exact: true })).toHaveCount(0);
+  assertNoPaymentEvidence(await page.content());
+  expect(portal.writes).toHaveLength(2);
+});
+
+test('a denied transaction cannot substantiate the original wallet credit', async ({
+  page,
+  portal,
+}) => {
+  await portal.signIn('admin');
+  portal.pinPayment('creditDenied');
+  await page.goto(portal.origin + '/wallet');
+  const mark = portal.paymentReads.length;
+  await page.getByRole('link', { name: `مشاهدهٔ پرداخت ${payment}`, exact: true }).click();
+  await expect(page.getByText('ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.')).toBeVisible();
+  expect(portal.paymentReads.slice(mark)).toEqual([walletPath, paymentPath, creditPath]);
+  const html = await page.content();
+  assertPrivate(html);
+  for (const value of [posted, completed, creditId]) expect(html.includes(value)).toBe(false);
+  expect(portal.writes).toEqual([]);
+});
+
+function assertNoPaymentEvidence(html: string): void {
+  assertPrivate(html);
+  for (const value of [
+    posted,
+    completed,
+    amountMinor,
+    formatMoney(amountMinor),
+    formatMoney(remainingMinor),
+    creditId,
+  ]) {
+    expect(html.includes(value)).toBe(false);
+  }
+  expect(completionTime.test(html)).toBe(false);
+}
+
+test('a forbidden payment lookup cannot fetch or expose wallet credit evidence', async ({
+  page,
+  portal,
+}) => {
+  await portal.signIn('admin');
+  portal.pinPayment('unknown');
+  await page.goto(portal.origin + '/wallet');
+  const href = await page
+    .getByRole('link', { name: `مشاهدهٔ پرداخت ${payment}`, exact: true })
+    .getAttribute('href');
+  if (!href?.startsWith('/wallet?')) throw new Error('Missing local wallet selection');
+  const mark = portal.paymentReads.length;
+  portal.pinPayment('denied');
+  await page.goto(portal.origin + href);
+  await expect(page.getByText('اطلاعات این پرداخت در دسترس نیست.')).toBeVisible();
+  expect(portal.paymentReads.slice(mark)).toEqual([walletPath, paymentPath]);
+  assertNoPaymentEvidence(await page.content());
+  expect(portal.writes).toEqual([]);
+});
