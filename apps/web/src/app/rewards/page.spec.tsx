@@ -1274,6 +1274,86 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
   ]);
 });
 
+const pendingPurchase = {
+  ...owner,
+  triggerEvent: 'ORDER_COMPLETED',
+  outcome: 'EVALUATED',
+  evaluatedAt: grant.grantedAt,
+  outstandingRuleCount: 2,
+  matchedGrantId: null,
+};
+
+it('shows grantless evaluations without an order ID and counts only points posted on each refresh', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  answer({
+    balance: null,
+    rewards: [],
+    outstandingPurchases: [pendingPurchase],
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
+  });
+  const empty = await render(query);
+  expect(empty).toContain('۲ قاعده بدون امتیاز ثبت‌شده');
+  expect(empty).toContain(pendingPurchase.evaluatedAt);
+  expect(empty).toContain('برای این ارزیابی هنوز امتیازی ثبت نشده است.');
+  expect(empty).not.toMatch(/موجودی فعلی امتیازهای من|detail=|private-/);
+  expect(String(gateway.mock.calls[0]?.[0])).toBe(purchasesUrl);
+
+  answer({
+    balance,
+    rewards: [purchaseGrant],
+    purchaseSummary: singlePurchase,
+    outstandingPurchases: [
+      { ...pendingPurchase, outstandingRuleCount: 1, matchedGrantId: purchaseGrant.id },
+    ],
+  });
+  const partial = await render(query);
+  expect(partial).toContain('۱ قاعده بدون امتیاز ثبت‌شده');
+  expect(partial).toContain('>۱٬۲۳۴</dd>');
+  expect(partial).toContain('>۱٬۲۰۰</dd>');
+  expect(partial).toContain('امتیازهای ثبت‌شدهٔ این خرید');
+  expect(detailToken(partial)).not.toBe(purchaseGrant.id);
+  expect(partial).not.toMatch(/private-|RWD_|USR-A|ORG-A|IRR/);
+
+  answer({
+    balance: { ...balance, totalPoints: 1249 },
+    purchaseSummary: twiceRewarded,
+    rewards: [
+      purchaseGrant,
+      { ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 15 },
+    ],
+    outstandingPurchases: [],
+  });
+  const complete = await render(query);
+  expect(complete).not.toContain('ارزیابی‌های اخیر خرید');
+  expect(complete).toContain('>۱٬۲۴۹</dd>');
+  expect(complete).toContain('>۱٬۲۱۵</dd>');
+});
+
+it('withholds the snapshot for foreign, non-evaluated or inconsistent outstanding purchases', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  for (const invalid of [
+    { organizationId: 'ORG-B' },
+    { userId: 'USR-B' },
+    { outcome: 'NO_RULE' },
+    { triggerEvent: 'USAGE_RECORDED' },
+    { outstandingRuleCount: 0 },
+    { evaluatedAt: 'private-time' },
+    { sourceReference: 'private-order' },
+    { matchedGrantId: rewardId(1) },
+    { points: 123 },
+  ]) {
+    answer({
+      balance,
+      rewards: [purchaseGrant],
+      purchaseSummary: singlePurchase,
+      outstandingPurchases: [pendingPurchase, { ...pendingPurchase, ...invalid }],
+    });
+    const page = await render(query);
+    expect(page).toContain('دریافت امتیازها ممکن نشد');
+    expect(page).not.toMatch(/۱٬۲۳۴|ارزیابی‌های اخیر خرید|private-|ORG-B|USR-B/);
+  }
+});
+
 it('shows outstanding rules separately from posted purchase points and omits unavailable counts', async () => {
   const session = member();
   const query = { ctx: pageContext(session), history: 'purchases' };
