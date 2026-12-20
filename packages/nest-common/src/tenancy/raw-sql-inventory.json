@@ -245,64 +245,106 @@
     "decision": "platform-wide: readiness checks a constant or runtime privileges; no tenant rows returned"
   },
   {
+    "file": "services/audit-service/src/audit/audit.repository.spec.ts",
+    "line": 97,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock simulates an invalid audit head update count. No database access."
+  },
+  {
+    "file": "services/audit-service/src/audit/audit.repository.spec.ts",
+    "line": 107,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock counts head initialization and advancement attempts. No database access."
+  },
+  {
+    "file": "services/audit-service/src/audit/audit.repository.spec.ts",
+    "line": 108,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock inspects the audit head update template. No database access."
+  },
+  {
+    "file": "services/audit-service/src/audit/audit.repository.spec.ts",
+    "line": 119,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock simulates an existing head with one successful advancement. No database access."
+  },
+  {
+    "file": "services/audit-service/src/audit/audit.repository.spec.ts",
+    "line": 127,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 4,
+    "decision": "platform-wide: Jest mock inspects the organization reference insert template. No database access."
+  },
+  {
+    "file": "services/audit-service/src/audit/audit.repository.spec.ts",
+    "line": 145,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 5,
+    "decision": "platform-wide: Jest mock checks that a duplicate marker skips writes. No database access."
+  },
+  {
     "file": "services/audit-service/src/audit/audit.repository.ts",
-    "line": 361,
+    "line": 370,
     "hash": "4f69adc41a90a7604a1ea05f3a280fb5d27c3011f65e011a35636b53bffb9aab",
     "occurrence": 0,
     "decision": "platform-wide: initializes an audit chain head for the event declared scope and organization, including the tenantless platform chain"
   },
   {
     "file": "services/audit-service/src/audit/audit.repository.ts",
-    "line": 381,
+    "line": 390,
     "hash": "b0c36e721074cbf107e85a13aad557ab8665cfbfc43138bbbbba35e5b7c810cd",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/audit-service/src/audit/audit.repository.ts",
-    "line": 506,
+    "line": 515,
     "hash": "8fd6c86dab3575c35da1347bb6b32230993a17c0265dc5fae2bb2f435995a3e3",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/audit-service/src/audit/audit.repository.ts",
-    "line": 614,
+    "line": 625,
     "hash": "f4ec554c6a68efdd6114029bce5bb714d26d8856d1623f0cca3011f0c2f86641",
     "occurrence": 0,
-    "decision": "platform-wide: audit ingestion or operational evidence metrics enumerate platform-held source evidence; public reads are separately authorized and scoped"
+    "decision": "platform-wide: counts reconciliation events missing audit evidence across tenants since a bound cutoff, returning only the count"
   },
   {
     "file": "services/audit-service/src/audit/audit.repository.ts",
-    "line": 642,
+    "line": 653,
     "hash": "4ac172b98d4be1814e10a66d26f0bd96e990905a91655aa089e1b80e53cbecb2",
     "occurrence": 0,
-    "decision": "platform-wide: audit ingestion or operational evidence metrics enumerate platform-held source evidence; public reads are separately authorized and scoped"
+    "decision": "platform-wide: reads current-schema audit partition estimates from PostgreSQL catalogs without reading tenant rows"
   },
   {
     "file": "services/audit-service/src/audit/audit.repository.ts",
-    "line": 706,
+    "line": 717,
     "hash": "be0114adb32b9118f885d43f438ab72d55cee7f457f96fbf034e31dc0f91c04e",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/audit-service/src/audit/audit.repository.ts",
-    "line": 1196,
+    "line": 1223,
     "hash": "69e3f3982e91633ce71cb12911eed7a088091d68a47ac88e89eb086e0c4da634",
     "occurrence": 0,
     "decision": "platform-wide: projects signed organization hierarchy events into the shared audit reference replica"
   },
   {
     "file": "services/audit-service/src/audit/audit.repository.ts",
-    "line": 1213,
+    "line": 1240,
     "hash": "749c79c7fffbdfd6076b604e7a99aaaf3e5dd17ced01105447f98ed12442fbe0",
     "occurrence": 0,
     "decision": "platform-wide: projects signed organization hierarchy events into the shared audit reference replica"
   },
   {
     "file": "services/audit-service/src/audit/audit.repository.ts",
-    "line": 1244,
+    "line": 1271,
     "hash": "6e597893ce38400c843f67a018be87c945da77b2eea33efca9b5614f343980f4",
     "occurrence": 0,
     "decision": "platform-wide: projects signed organization hierarchy events into the shared audit reference replica"
@@ -859,6 +901,48 @@
     "hash": "5ce0dc7fda5cfb7b72e7b29761918b93f098f44fb9d9ad3f084d225b6aad495f",
     "occurrence": 0,
     "decision": "platform-wide: financial pricing locks include nullable global scopes and the tenant subject; fixed reviewed database functions coordinate pricing and rule changes"
+  },
+  {
+    "file": "services/economic-service/src/commission/visibility.api.spec.ts",
+    "line": 325,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock resets the commission application clock. No database access."
+  },
+  {
+    "file": "services/economic-service/src/commission/visibility.api.spec.ts",
+    "line": 350,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock returns the locked rule dimensions for an edit. No database access."
+  },
+  {
+    "file": "services/economic-service/src/commission/visibility.api.spec.ts",
+    "line": 588,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock returns the live rule for deactivation. No database access."
+  },
+  {
+    "file": "services/economic-service/src/commission/visibility.api.spec.ts",
+    "line": 591,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock returns the live rule for reinstatement. No database access."
+  },
+  {
+    "file": "services/economic-service/src/commission/visibility.api.spec.ts",
+    "line": 638,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 4,
+    "decision": "platform-wide: Jest mock counts the lock read on a denied rule mutation. No database access."
+  },
+  {
+    "file": "services/economic-service/src/ledger/ledger.repository.ts",
+    "line": 234,
+    "hash": "6dd91af24b917a32fa8bf81468f2dc81873ec94d1881905694e86c4c16f6d986",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
@@ -2492,6 +2576,27 @@
     "decision": "platform-wide: transaction-local timeout, snapshot, planner or savepoint control; no tenant data result"
   },
   {
+    "file": "services/economic-service/src/shared/idempotent-routes.spec.ts",
+    "line": 806,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock supplies the database clock for a retry after expiry. No database access."
+  },
+  {
+    "file": "services/economic-service/src/transaction/order-provider.spec.ts",
+    "line": 264,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock counts the settlement savepoint write. No database access."
+  },
+  {
+    "file": "services/economic-service/src/transaction/order-provider.spec.ts",
+    "line": 1502,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock supplies the authorization timestamp. No database access."
+  },
+  {
     "file": "services/economic-service/src/transaction/resolved-dispute-backfill.ts",
     "line": 115,
     "hash": "bc4e9ef7538c0d8209ef8dd81cf543dfde199abf1f67eb15d89fe416b5b788c5",
@@ -2542,24 +2647,31 @@
   },
   {
     "file": "services/economic-service/src/wallet/wallet.repository.ts",
-    "line": 59,
-    "hash": "60961b9dcb7f6e29a1b191d46a3518ab581143d6b452e4925c31cbc58348d705",
+    "line": 75,
+    "hash": "d8c48a17882e9a19dd8fe13599b9813fc3318013875b6765a06bf264760371ba",
     "occurrence": 0,
-    "decision": "platform-wide: wallet repository coordinates both parties of a settlement and platform rewards; caller supplies a previously authorized wallet or organization"
+    "decision": "platform-wide: locks only ordered wallet IDs resolved by authorized commands across settlement parties, rewards and reversals. Payment paths also bind the organization"
   },
   {
     "file": "services/economic-service/src/wallet/wallet.repository.ts",
-    "line": 122,
+    "line": 138,
     "hash": "f4c01294280489c2e8a2894ce4acfd825f8cf482c8885b5cf2d8a0d2b9c1755f",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/wallet/wallet.repository.ts",
-    "line": 344,
+    "line": 382,
     "hash": "a05b8499e6c67b57da96b202f690f8f4458be74c7b5ca4844171a395bdac249a",
     "occurrence": 0,
     "decision": "platform-wide: by the id of a hold the caller's refund has already read, under that command's authority, payer or payee; answers only whether a journal funded that hold (wallet_hold_funded), which a refund decides from"
+  },
+  {
+    "file": "services/economic-service/src/wallet/wallet.repository.ts",
+    "line": 409,
+    "hash": "1f45e86a6c660d5fa281c054909a81a8d13a495798f39483ce52eadaac7035f7",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
   },
   {
     "file": "services/fleet-service/src/fleet/fleet.repository.ts",
@@ -4292,52 +4404,59 @@
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 159,
+    "line": 196,
     "hash": "fb249fe3dac5b48761658d7b5fd36538feab40572abb5c8babba21f5db3b29c1",
     "occurrence": 0,
     "decision": "platform-wide: processed-event inbox deduplicates dispatcher deliveries across all tenants by source event and consumer"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 219,
-    "hash": "5f455635719a9b8f6daaa5b91159c7501762e623ed9bb54793f210915c02c73b",
+    "line": 241,
+    "hash": "e070693a403661b2a0a8ffbfe20a21594bb41842d4a084d09f15179cf60004c7",
     "occurrence": 0,
-    "decision": "platform-wide: dispatcher dedupe stores the signed intent organization as a bound value; unique dedupe key is internal consumer state"
+    "decision": "has bound organization predicate"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 262,
+    "line": 327,
     "hash": "3bf87e7dfb821eb200c2b7c4493e57ce25b36cda525777b70ce2b02baa99cecc",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 298,
-    "hash": "211955e523ac01f919dc0d9d5ed5d8a8bab09b5a1d98f5d84eae7841da309da0",
+    "line": 363,
+    "hash": "2b06110e4f2ca6c5526ab91bf2bf62ac1dc6e6265fd84877e816f952d7521d80",
     "occurrence": 0,
-    "decision": "platform-wide: notification dispatcher and email sender claim or measure due deliveries across tenants using durable lease tokens"
+    "decision": "platform-wide: resolution worker leases pending intents across tenants, matching the candidate id and organization and returning both with the new token"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 681,
-    "hash": "dab01b08f1b585faa32b5e40b9f645b22cb5df831c4e68be9daa744633c19456",
+    "line": 752,
+    "hash": "114bac7a605fe22aefb0062b119e7fd3d4fa6c1166bbad7205e9624061785c33",
     "occurrence": 0,
-    "decision": "platform-wide: notification dispatcher and email sender claim or measure due deliveries across tenants using durable lease tokens"
+    "decision": "platform-wide: mail worker leases due deliveries across tenants, matching the intent and candidate organizations before returning id, organization and token"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 709,
-    "hash": "58053489d903887430407d7e121a789413b336fe012faf97d4525dacd624e0b7",
+    "line": 796,
+    "hash": "27c6c83a63ea8b4a2233f40530c29ec4adc6ebf1157868649c68489495aca662",
     "occurrence": 0,
-    "decision": "platform-wide: notification dispatcher and email sender claim or measure due deliveries across tenants using durable lease tokens"
+    "decision": "has bound organization predicate"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 864,
+    "line": 837,
+    "hash": "7b1d2bfde887b063f052431a0c95e815af68c417bbda6c150fb289fcced1dd80",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/notification-service/src/notification/notification.repository.ts",
+    "line": 1022,
     "hash": "20cf75b13ffa672ea48a2f2cbb0b2e79ca47dbc754eabab50a580071f0387343",
     "occurrence": 0,
-    "decision": "platform-wide: notification dispatcher and email sender claim or measure due deliveries across tenants using durable lease tokens"
+    "decision": "platform-wide: reports only the pending intent count and oldest age across tenants for queue monitoring"
   },
   {
     "file": "services/notification-service/src/preferences/preferences.repository.spec.ts",
