@@ -50,6 +50,16 @@ export function isPurchaseDiscrepancy(value: unknown): value is PurchaseDiscrepa
 }
 
 const purchaseTrigger = 'ORDER_COMPLETED';
+// Settlement evidence belongs to the requested grant. Validate it at the boundary
+// without projecting it into the points view or changing the member's balance.
+const purchaseReversal = z.union([
+  z.strictObject({ status: z.literal('PENDING'), hasPendingCase: z.literal(true) }),
+  z.strictObject({ status: z.literal('REJECTED'), hasPendingCase: z.literal(false) }),
+  z.strictObject({
+    status: z.enum(['PARTIALLY_APPLIED', 'APPLIED']),
+    hasPendingCase: z.boolean(),
+  }),
+]);
 const maxOutstandingPurchases = 5;
 const grantTrigger = z.enum([...participationTrigger.options, purchaseTrigger]);
 const grant = z.object({
@@ -419,6 +429,7 @@ export async function fetchMyRewards(
         outstandingPoints: z.number().int().nonnegative().safe().optional(),
         reservationShortfallPoints: z.number().int().nonnegative().safe().optional(),
         reservationExcessPoints: z.number().int().nonnegative().safe().optional(),
+        reversal: purchaseReversal.optional(),
         grants: z.array(
           grant
             .extend({
@@ -433,8 +444,10 @@ export async function fetchMyRewards(
         ),
       })
       .strict()
-      .refine(({ grossPoints, grants, outstandingRuleCount, outstandingPoints }) => {
+      .refine(({ grossPoints, grants, outstandingRuleCount, outstandingPoints, reversal }) => {
         if (!validOutstandingPoints(outstandingRuleCount, outstandingPoints)) return false;
+        if (reversal && !grants.some((row) => row.id === link.grantId && row.matchesEvaluation))
+          return false;
         if (
           grants.some(
             ({ matchesEvaluation, matchesReservationPoints, reservedPoints, points }) =>

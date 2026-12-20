@@ -2846,10 +2846,52 @@ it.each([
     ],
   });
   const page = await render({ ...query, detail });
+  expect(page).toContain('>۱٬۲۳۴</dd>');
   expect(page).toContain(`جمع کسری امتیاز</dt><dd>${posted < 10 ? '۲' : '۰'} امتیاز</dd>`);
   expect(page).toContain(`جمع امتیاز مازاد</dt><dd>${posted > 10 ? '۲' : '۰'} امتیاز</dd>`);
   expectNotDisclosed(page, [id, 'private-', 'IRR', balance.lifetimeCreditMinor]);
 });
+
+it.each([
+  { status: 'PENDING', hasPendingCase: true },
+  { status: 'REJECTED', hasPendingCase: false },
+  { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+  { status: 'APPLIED', hasPendingCase: false },
+])(
+  'keeps reservation totals and balance independent of settlement reversal status $status',
+  async (reversal) => {
+    const query = { ctx: pageContext(member()), history: 'purchases' };
+    answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+    const detail = detailToken(await render(query));
+    const { id, triggerEvent, grantedAt } = purchaseGrant;
+    const matched = {
+      ...owner,
+      triggerEvent,
+      grantedAt,
+      matchesEvaluation: true,
+      matchesReservationPoints: false,
+    };
+    answer({
+      ...owner,
+      totalPoints: 7,
+      grossPoints: 14,
+      outstandingRuleCount: 0,
+      reservationShortfallPoints: 4,
+      reservationExcessPoints: 3,
+      reversal,
+      grants: [
+        { ...matched, id, points: 6, reservedPoints: 10 },
+        { ...matched, id: rewardId(1), points: 8, reservedPoints: 5 },
+      ],
+    });
+    const page = await render({ ...query, detail });
+    expect(page).toContain('>۷</dd>');
+    expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱۴ امتیاز</);
+    expect(page).toContain('جمع کسری امتیاز</dt><dd>۴ امتیاز</dd>');
+    expect(page).toContain('جمع امتیاز مازاد</dt><dd>۳ امتیاز</dd>');
+    expectNotDisclosed(page, [id, reversal.status, 'hasPendingCase', 'private-', 'IRR']);
+  },
+);
 
 it('withholds purchase detail for unverified reservation totals even when differences cancel', async () => {
   const session = member();
@@ -2864,6 +2906,19 @@ it('withholds purchase detail for unverified reservation totals even when differ
   for (const change of [
     ...invalid.map((reservationShortfallPoints) => ({ reservationShortfallPoints })),
     ...invalid.map((reservationExcessPoints) => ({ reservationExcessPoints })),
+    { reversal: { status: 'PENDING', hasPendingCase: false } },
+    { reversal: { status: 'REJECTED', hasPendingCase: true } },
+    { reversal: { status: 'UNKNOWN', hasPendingCase: false } },
+    { reversal: { status: 'APPLIED' } },
+    { reversal: { status: 'APPLIED', hasPendingCase: false, amountMinor: '10' } },
+    {
+      reversal: { status: 'APPLIED', hasPendingCase: false },
+      grants: [
+        { ...row, matchesEvaluation: false },
+        { ...verified, id: rewardId(1) },
+      ],
+      grossPoints: points * 2,
+    },
     { grants: [row] },
     { grants: [{ ...row, matchesEvaluation: false }] },
     { grants: [verified, { ...matched, id: rewardId(1) }], grossPoints: points * 2 },
@@ -2929,6 +2984,7 @@ it('keeps excess and shortfall separate across all matched grants even when only
   expect(full.match(/اختلاف با رزرو/g)).toHaveLength(3);
   expect(filtered).not.toContain('اختلاف با رزرو');
   for (const html of [full, filtered]) {
+    expect(html).toContain('>۱٬۲۳۴</dd>');
     expect(html).toContain('جمع امتیاز مازاد</dt><dd>۴ امتیاز</dd>');
     expect(html).toContain('جمع کسری امتیاز</dt><dd>۴ امتیاز</dd>');
     expect(html).toContain('۱٬۲۰۰ از ۱٬۲۲۰ امتیاز');
