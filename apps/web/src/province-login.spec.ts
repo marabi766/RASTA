@@ -90,8 +90,8 @@ describe('post-login orders access', () => {
 
   it.each([
     [organizationId, 'role=SUPPLIER&limit=20&status=CONFIRMED&cursor=ORD-NEXT'],
-    ['ORG-OTHER', 'role=BUYER&limit=20'],
-  ])('resumes orders under the callback organization %s', async (active, expectedQuery) => {
+    ['ORG-OTHER', ''],
+  ])('checks order context on callback for %s', async (active, expectedQuery) => {
     configureProfile(['parts']);
     const { middleware } = await import('./middleware');
     const anonymous = await middleware(new NextRequest(origin + target));
@@ -111,11 +111,18 @@ describe('post-login orders access', () => {
     if (!session) throw new Error('Missing callback session');
     jest.mocked(currentSession).mockResolvedValueOnce(session);
     const read = jest.mocked(credentialFetch);
-    read.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
-    read.mockResolvedValueOnce(Response.json({ simulated: true }));
-    await orders({
+    if (active === organizationId) {
+      read.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+      read.mockResolvedValueOnce(Response.json({ simulated: true }));
+    }
+    const tree = await orders({
       searchParams: Promise.resolve(Object.fromEntries(request.nextUrl.searchParams)),
     });
+    if (active !== organizationId) {
+      expect(read).not.toHaveBeenCalled();
+      expect(tree.key).toBe(`organization:${active}`);
+      return;
+    }
     expect(read.mock.calls.map(([url]) => String(url))).toEqual([
       `http://gateway.test:3000/v1/orders?${expectedQuery}`,
       'http://gateway.test:3000/v1/wallets/provider/disclosure',

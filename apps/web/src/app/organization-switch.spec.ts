@@ -181,7 +181,7 @@ const offer = (id: string, supplier: string) => ({
   leadTimeDays: 5,
   minimumQuantity: 1,
   version: 1,
-  supplierQualification: 'UNAVAILABLE',
+  supplierQualification: 'QUALIFIED',
 });
 const PRODUCT = {
   id: 'PRD_1',
@@ -243,15 +243,27 @@ describe.each([
   });
 });
 
-it('the marketplace’s self-order filter is B’s: A’s offer is orderable, B’s own is not', async () => {
-  answer = (path) =>
-    path === '/v1/products/PRD_1/offers'
-      ? { status: 200, body: { items: [offer('OFR_A', A), offer('OFR_B', B)] } }
-      : path === '/v1/products/PRD_1'
-        ? { status: 200, body: PRODUCT }
-        : path === '/v1/wallets/provider/disclosure'
-          ? { status: 200, body: { simulated: false } }
-          : { status: 404, body: { code: 'NOT_FOUND' } };
+it.each([true, false])('B cannot order from itself (simulated=%s)', async (simulated) => {
+  const suppliers = [A, B].map((organizationId) => ({
+    id: 'SUP-' + organizationId,
+    organizationId,
+    displayName: organizationId,
+    status: 'ACTIVE',
+    capabilities: ['GOODS_SUPPLY'],
+    qualifiedFor: ['GOODS_SUPPLY'],
+    registeredAt: '2026-01-01T00:00:00Z',
+  }));
+  answer = (path) => {
+    if (path === '/v1/suppliers') {
+      return { status: 200, body: { items: suppliers, nextCursor: null, hasMore: false } };
+    }
+    if (path === '/v1/products/PRD_1/offers') {
+      return { status: 200, body: { items: [offer('OFR_A', A), offer('OFR_B', B)] } };
+    }
+    if (path === '/v1/products/PRD_1') return { status: 200, body: PRODUCT };
+    if (path === '/v1/wallets/provider/disclosure') return { status: 200, body: { simulated } };
+    return { status: 404, body: { code: 'NOT_FOUND' } };
+  };
 
   const tree = await run('./marketplace/[productId]/page', { productId: 'PRD_1' });
   const ordering = propsOf(tree, OffersScreen).ordering as {
@@ -267,7 +279,7 @@ it('the marketplace’s self-order filter is B’s: A’s offer is orderable, B�
     'react-dom/server',
   ) as typeof import('react-dom/server');
   const html = renderToStaticMarkup(tree);
-  expect(html).toMatch(/value="OFR_A"/);
+  expect(html.includes('value="OFR_A"')).toBe(simulated);
   expect(html).not.toMatch(/value="OFR_B"/);
 });
 
