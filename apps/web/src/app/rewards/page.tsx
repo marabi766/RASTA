@@ -27,6 +27,7 @@ import {
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
+  issuanceRefresh,
   isOutstandingStatus,
   isPurchaseDiscrepancy,
   purchaseDiscrepancies,
@@ -49,6 +50,7 @@ import {
   Section,
   TopBar,
 } from '@/ui';
+import { IssuanceRefresh } from './IssuanceRefresh';
 import { ReviewedPurchases } from './ReviewedPurchases';
 import { PurchaseLookup } from './PurchaseLookup';
 import { findPurchasePoints } from './actions';
@@ -1234,6 +1236,7 @@ export default async function RewardsPage({
     fetchMyRecognition(session),
     fetchMyIssuance(session),
   ]);
+  const refresh = issuance && issuanceRefresh(session, issuance);
   const rule =
     (result.kind === 'OK' || result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') &&
     typeof params.rule === 'string'
@@ -1396,6 +1399,13 @@ export default async function RewardsPage({
                 title="امتیازهای من از صدور بیمه‌نامه (شبیه‌سازی)"
                 description="این امتیازها آزمایشی‌اند و جدا از امتیاز خرید نمایش داده می‌شوند. قابل خرج یا تبدیل به اعتبار نیستند."
               >
+                {refresh && (
+                  <IssuanceRefresh
+                    key={refresh.scope}
+                    readId={refresh.readId}
+                    summary={refresh.summary}
+                  />
+                )}
                 <IssuanceDetails
                   result={issuance}
                   filter={

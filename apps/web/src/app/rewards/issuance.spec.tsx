@@ -8,7 +8,17 @@ import { pageContext } from '@/server/page-context';
 import { fetchMyIssuance } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { nonStandardSpelling } from '@/test/orthography';
-import { actingAccessToken } from '@/test/session-token';
+import {
+  issuanceUrl,
+  issued,
+  revoked,
+  summary,
+  fixture,
+  mixed,
+  empty,
+  member,
+  stubReads,
+} from './issuance-fixtures';
 import RewardsPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -24,54 +34,9 @@ jest.mock('@/server/credential-fetch', () => ({
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
 
 const gateway = jest.mocked(credentialFetch);
-const base = 'http://gateway.test:3000/v1/rewards/me';
-const issuanceUrl = base + '/issuance';
-const userId = 'USR-TEST';
-const issued = {
-  issuanceId: 'private-active',
-  originalPoints: 12345,
-  compensationPoints: 0,
-  remainingPoints: 12345,
-};
-const revoked = {
-  issuanceId: 'private-revoked',
-  originalPoints: 2001,
-  compensationPoints: -2001,
-  remainingPoints: 0,
-};
-const summary = { originalPoints: '14346', compensationPoints: '-2001', remainingPoints: '12345' };
-const fixture = { source: 'FIXTURE', history: [issued, revoked], summary };
-const mixed = {
-  source: 'FIXTURE',
-  history: [
-    issued,
-    revoked,
-    { ...issued, issuanceId: 'private-third', originalPoints: 55, remainingPoints: 55 },
-    { ...revoked, issuanceId: 'private-fourth', originalPoints: 99, compensationPoints: -99 },
-  ],
-  summary: { originalPoints: '14500', compensationPoints: '-2100', remainingPoints: '12400' },
-};
-const empty = {
-  source: 'FIXTURE',
-  history: [],
-  summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
-};
-
-function member(organizationId = 'ORG-A', roles = ['DRIVER']): WebSession {
-  return {
-    subject: 'subject',
-    username: 'test',
-    organizationId,
-    accessToken: actingAccessToken(organizationId, roles, { sub: 'subject', rasta_uid: userId }),
-    accessTokenExpiresAt: 1900000600,
-    refreshToken: 'refresh',
-    csrfToken: 'csrf',
-    issuedAt: 1900000000,
-  };
-}
-
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 beforeAll(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
@@ -87,41 +52,6 @@ beforeEach(() => {
   gateway.mockReset();
   jest.mocked(currentSession).mockReset();
 });
-
-function stubReads(
-  request: typeof gateway,
-  session: WebSession,
-  data: unknown,
-  status: number,
-): void {
-  request.mockImplementation(async (url) => {
-    if (String(url) === issuanceUrl) return Response.json(data, { status });
-    if (String(url) === base) {
-      const balance = {
-        organizationId: session.organizationId,
-        userId,
-        totalPoints: 57,
-        lifetimeCreditMinor: '990001',
-      };
-      const purchase = {
-        organizationId: session.organizationId,
-        userId,
-        id: 'RWD_' + String(1).padStart(26, '0'),
-        triggerEvent: 'ORDER_COMPLETED',
-        grantedAt: '2026-04-04T10:00:00.000Z',
-        points: 43,
-        ruleId: 'private-rule',
-        sourceReference: 'private-order',
-        monetised: false,
-        journalId: null,
-        creditAmountMinor: '0',
-        currency: 'IRR',
-      };
-      return Response.json({ balance, rewards: [purchase] });
-    }
-    return Response.json({}, { status: 403 });
-  });
-}
 
 async function render(
   session: WebSession,
