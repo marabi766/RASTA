@@ -137,6 +137,12 @@ describe('private supplier performance replay', () => {
         coverageBp: 0,
         eligibleSampleCount: 0,
         sourceEventIds: [],
+        provenance: {
+          kind: 'PRIVATE_REPLAY',
+          organizationId: SUPPLIER_ORG,
+          performanceEventIds: [],
+          concludedOutcomeEventIds: [],
+        },
       });
       expect(result).not.toHaveProperty('score');
     },
@@ -177,6 +183,14 @@ describe('private supplier performance replay', () => {
         fact('b', 'ORDER_CREATED', 'ON_TIME', { promisedAt: start, organizationId: OTHER_ORG }),
       ],
     );
+    expect(await asOwner(h.read)).toEqual({
+      status: 'UNAVAILABLE',
+      reason: 'INCOMPATIBLE_EVIDENCE',
+    });
+  });
+
+  it('withholds all evidence when a foreign completion shares a local order key', async () => {
+    const h = harness([{ ...completion('a'), organizationId: OTHER_ORG }], timed('a'));
     expect(await asOwner(h.read)).toEqual({
       status: 'UNAVAILABLE',
       reason: 'INCOMPATIBLE_EVIDENCE',
@@ -333,6 +347,12 @@ describe('private supplier performance replay', () => {
       score: '80.00',
       eligibleSampleCount: 3,
       sourceEventIds: ['ORDER_CANCELLED-b', 'ORDER_CANCELLED-c', 'done-a', 'later'],
+      provenance: {
+        kind: 'PRIVATE_REPLAY',
+        organizationId: SUPPLIER_ORG,
+        performanceEventIds: ['ORDER_CANCELLED-b', 'ORDER_CANCELLED-c', 'later'],
+        concludedOutcomeEventIds: ['done-a'],
+      },
       components: expect.arrayContaining([
         expect.objectContaining({
           component: 'DISPUTE_ABSENCE',

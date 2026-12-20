@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { getOrganizationId, RastaError } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { transactionNow } from '../shared/clock';
@@ -38,6 +39,29 @@ export interface ScoreSnapshotRow {
     sampleCount: number;
   }[];
   sourceEvents: { sourceEventId: string }[];
+  provenance: {
+    kind: 'LEGACY_EVENT_ONLY';
+    organizationId: string;
+    performanceEventIds: string[];
+    concludedOutcomeEventIds: null;
+  };
+}
+
+// A sealed row cannot prove even an empty set of completions. Never infer
+// historical membership from today's window, sample count or matching IDs.
+function withLegacyProvenance(
+  row: Omit<ScoreSnapshotRow, 'provenance'> | null,
+): ScoreSnapshotRow | null {
+  if (!row || row.organizationId !== getOrganizationId()) return null;
+  return {
+    ...row,
+    provenance: {
+      kind: 'LEGACY_EVENT_ONLY',
+      organizationId: row.organizationId,
+      performanceEventIds: row.sourceEvents.map((event) => event.sourceEventId),
+      concludedOutcomeEventIds: null,
+    },
+  };
 }
 
 const WITH_PROVENANCE = {
@@ -60,7 +84,27 @@ export class ScoreSnapshotRepository {
 
   /** Writes a snapshot and its provenance in the caller's transaction. Returns its id. */
   async insert(tx: ExtendedPrismaClient, input: ScoreSnapshotInput): Promise<string> {
+    const organizationId = getOrganizationId();
+    if (input.organizationId !== organizationId) {
+      throw RastaError.tenantMismatch(input.organizationId, [organizationId]);
+    }
     assertValidScoreSnapshot(input);
+    const sourceEventIds = [...input.sourceEventIds];
+    // Even a flattened source list can be ambiguous: the two stores
+    // enforce uniqueness separately. Never let a coincident event satisfy
+    // the FK for a completion. The FK still guards missing/foreign events.
+    if (sourceEventIds.length > 0) {
+      const completion = await tx.performanceConcludedOutcome.findFirst({
+        where: {
+          organizationId,
+          sourceEventId: { in: sourceEventIds },
+        },
+        select: { id: true },
+      });
+      if (completion) {
+        throw RastaError.businessRule('An event-only snapshot cannot cite a concluded outcome');
+      }
+    }
     const id = `PSS_${ulid()}`;
     // Prisma supplies @default(now()) on create instead of using the DB default.
     // ADR-052 § 8 / D-5 require the caller's stable database transaction clock.
@@ -69,7 +113,7 @@ export class ScoreSnapshotRepository {
     await tx.performanceScoreSnapshot.create({
       data: {
         id,
-        organizationId: input.organizationId,
+        organizationId,
         formulaVersionId: input.formulaVersionId,
         formulaVersion: input.formulaVersion,
         windowStart: input.windowStart,
@@ -84,7 +128,7 @@ export class ScoreSnapshotRepository {
     });
     await tx.performanceScoreComponent.createMany({
       data: input.components.map((row) => ({
-        organizationId: input.organizationId,
+        organizationId,
         snapshotId: id,
         component: row.component,
         configuredWeightBp: row.configuredWeightBp,
@@ -93,10 +137,10 @@ export class ScoreSnapshotRepository {
         sampleCount: row.sampleCount,
       })),
     });
-    if (input.sourceEventIds.length > 0) {
+    if (sourceEventIds.length > 0) {
       await tx.performanceScoreSourceEvent.createMany({
-        data: input.sourceEventIds.map((sourceEventId) => ({
-          organizationId: input.organizationId,
+        data: sourceEventIds.map((sourceEventId) => ({
+          organizationId,
           snapshotId: id,
           sourceEventId,
         })),
@@ -107,10 +151,11 @@ export class ScoreSnapshotRepository {
 
   /** One snapshot of the caller's tenant, with its provenance, or `null`. */
   async findById(id: string): Promise<ScoreSnapshotRow | null> {
-    return this.prisma.client.performanceScoreSnapshot.findFirst({
-      where: { id },
+    const row = await this.prisma.client.performanceScoreSnapshot.findFirst({
+      where: { id, organizationId: getOrganizationId() },
       include: WITH_PROVENANCE,
     });
+    return withLegacyProvenance(row);
   }
 
   /**
@@ -120,9 +165,11 @@ export class ScoreSnapshotRepository {
    * one millisecond would otherwise tie.
    */
   async findLatest(): Promise<ScoreSnapshotRow | null> {
-    return this.prisma.client.performanceScoreSnapshot.findFirst({
+    const row = await this.prisma.client.performanceScoreSnapshot.findFirst({
+      where: { organizationId: getOrganizationId() },
       orderBy: [{ calculatedAt: 'desc' }, { id: 'desc' }],
       include: WITH_PROVENANCE,
     });
+    return withLegacyProvenance(row);
   }
 }

@@ -35,7 +35,10 @@ export interface ScoreSnapshotInput {
   eligibleSampleCount: number;
   coverageBp: number;
   components: readonly ScoreComponentInput[];
+  /** Only performance_event references fit the legacy composite FK.
+   * Neither a private replay nor a historical read is a write command. */
   sourceEventIds: readonly string[];
+  provenance?: never;
   correlationId: string;
 }
 
@@ -158,6 +161,9 @@ export function scoreSnapshotProblems(input: ScoreSnapshotInput): ErrorDetail[] 
     problem('status', 'a PUBLISHED snapshot rests on at least one available component');
   }
 
+  if (input.provenance !== undefined) {
+    problem('provenance', 'read evidence cannot be written as an event-only snapshot');
+  }
   if (new Set(input.sourceEventIds).size !== input.sourceEventIds.length) {
     problem('sourceEventIds', 'names a source event twice');
   }

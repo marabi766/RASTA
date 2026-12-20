@@ -51,11 +51,13 @@ describe('private supplier performance (ADR-052)', () => {
           occurredAt,
           correlationId: ulid(),
         };
-        await outcomes.record(tx, {
+        const completion = {
           ...common,
           sourceEventId: done,
-          sourceEventName: 'ORDER_COMPLETED',
-        });
+          sourceEventName: 'ORDER_COMPLETED' as const,
+        };
+        expect(await outcomes.record(tx, completion)).toBe('RECORDED');
+        expect(await outcomes.record(tx, completion)).toBe('DUPLICATE');
         await events.record(tx, {
           ...common,
           sourceEventId: rating,
@@ -77,12 +79,24 @@ describe('private supplier performance (ADR-052)', () => {
       eligibleSampleCount: 1,
       coverageBp: 4500,
       sourceEventIds: [done, rating].sort(),
+      provenance: {
+        kind: 'PRIVATE_REPLAY',
+        organizationId: org,
+        performanceEventIds: [rating],
+        concludedOutcomeEventIds: [done],
+      },
     });
     expect(await asSupplier(other, () => read.readOwn(stranger.id))).toMatchObject({
       status: 'UNAVAILABLE',
       reason: 'INSUFFICIENT_DATA',
       eligibleSampleCount: 0,
       sourceEventIds: [],
+      provenance: {
+        kind: 'PRIVATE_REPLAY',
+        organizationId: other,
+        performanceEventIds: [],
+        concludedOutcomeEventIds: [],
+      },
     });
     await expect(asSupplier(other, () => read.readOwn(owner.id))).rejects.toMatchObject({
       code: 'NOT_FOUND',

@@ -1,4 +1,6 @@
 import { ulid } from 'ulid';
+import type { ConcludedOutcomeInput } from '../src/performance/concluded-outcome';
+import { ConcludedOutcomeRepository } from '../src/performance/concluded-outcome.repository';
 import type { PerformanceEventInput } from '../src/performance/performance-event';
 import { PerformanceEventRepository } from '../src/performance/performance-event.repository';
 import type { FormulaDraftInput } from '../src/performance/formula';
@@ -564,6 +566,48 @@ describe('score snapshots (ADR-052 step 4)', () => {
   });
 
   describe('tenant isolation', () => {
+    function completion(organizationId: string, sourceEventId: string): ConcludedOutcomeInput {
+      return {
+        organizationId,
+        sourceEventId,
+        sourceEventName: 'ORDER_COMPLETED',
+        outcomeKind: 'ORDER',
+        outcomeKey: ulid(),
+        occurredAt: published(organizationId).windowStart,
+        correlationId: ulid(),
+      };
+    }
+
+    it('treats a foreign completion like an unknown event and rolls back all snapshot rows', async () => {
+      const supplier = newOrganizationId();
+      const other = newOrganizationId();
+      const foreign = completion(other, ulid());
+      const outcomes = new ConcludedOutcomeRepository(prisma);
+      await asSupplier(other, () => prisma.transaction((tx) => outcomes.record(tx, foreign)));
+      for (const id of [foreign.sourceEventId, ulid()]) {
+        // Both reach the same tenant-scoped performance_event FK.
+        await expect(insert(published(supplier, [id]))).rejects.toMatchObject({ code: 'P2003' });
+        expect(await snapshotCount(supplier)).toBe(0);
+      }
+    });
+
+    it('rolls back a completion when an event-only snapshot would cite its ID', async () => {
+      const organizationId = newOrganizationId();
+      const sourceEventId = await fact(organizationId);
+      const input = published(organizationId, [sourceEventId]);
+      const outcomes = new ConcludedOutcomeRepository(prisma);
+      await asSupplier(organizationId, async () => {
+        await expect(
+          prisma.transaction(async (tx) => {
+            await outcomes.record(tx, completion(organizationId, sourceEventId));
+            return snapshots.insert(tx, input);
+          }),
+        ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+        expect(await outcomes.listInWindow(input.windowStart, input.windowEnd)).toEqual([]);
+      });
+      expect(await snapshotCount(organizationId)).toBe(0);
+    });
+
     it('refuses citing another supplier’s performance event', async () => {
       const a = newOrganizationId();
       const foreign = await fact(newOrganizationId());

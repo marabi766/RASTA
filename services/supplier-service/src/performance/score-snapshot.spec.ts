@@ -1,3 +1,5 @@
+import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
+import { asOwner, OTHER_ORG, SUPPLIER_ORG } from '../supplier/service-fakes';
 import {
   assertValidScoreSnapshot,
   effectiveWeightBp,
@@ -5,6 +7,7 @@ import {
   scoreSnapshotProblems,
   type ScoreSnapshotInput,
 } from './score-snapshot';
+import { ScoreSnapshotRepository } from './score-snapshot.repository';
 
 /**
  * Snapshot provenance rules (ADR-052 § 5, § 7, § 8).
@@ -228,5 +231,77 @@ describe('shape', () => {
     expect(() => assertValidScoreSnapshot({ ...PUBLISHED, scoreCentis: null })).toThrow(
       expect.objectContaining({ code: 'VALIDATION_FAILED' }),
     );
+  });
+});
+
+describe('sealed snapshot provenance (ADR-052 § 8)', () => {
+  const input = { ...PUBLISHED, organizationId: SUPPLIER_ORG };
+
+  it.each(['PRIVATE_REPLAY', 'LEGACY_EVENT_ONLY'])(
+    'refuses a %s read spread into a write command',
+    (kind) => {
+      const command = { ...input, provenance: { kind } };
+      // @ts-expect-error Read evidence is forbidden even before runtime validation.
+      expect(paths(command)).toEqual(['provenance']);
+    },
+  );
+
+  it('rejects a foreign tenant before looking up sources and rejects a local collision on every retry', async () => {
+    const findFirst = jest.fn(async () => ({ id: 'completion' }));
+    const create = jest.fn();
+    const tx = {
+      performanceConcludedOutcome: { findFirst },
+      performanceScoreSnapshot: { create },
+    } as unknown as ExtendedPrismaClient;
+    const snapshots = new ScoreSnapshotRepository({ client: tx } as unknown as PrismaService);
+    await asOwner(async () => {
+      await expect(
+        snapshots.insert(tx, { ...input, organizationId: OTHER_ORG }),
+      ).rejects.toMatchObject({
+        code: 'TENANT_MISMATCH',
+      });
+      expect(findFirst).not.toHaveBeenCalled();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(snapshots.insert(tx, input)).rejects.toMatchObject({
+          code: 'BUSINESS_RULE_VIOLATION',
+        });
+      }
+      expect(findFirst).toHaveBeenCalledTimes(2);
+      expect(findFirst).toHaveBeenCalledWith({
+        where: { organizationId: SUPPLIER_ORG, sourceEventId: { in: input.sourceEventIds } },
+        select: { id: true },
+      });
+      expect(create).not.toHaveBeenCalled();
+    });
+  });
+
+  it('reports only recorded links on both reads, never inferring completions from a sample count', async () => {
+    const { sourceEventIds, ...scalars } = input;
+    const row = {
+      ...scalars,
+      id: 'snapshot',
+      calculatedAt: input.windowEnd,
+      sourceEvents: sourceEventIds.map((sourceEventId) => ({ sourceEventId })),
+    };
+    const findFirst = jest.fn(async () => row);
+    const snapshots = new ScoreSnapshotRepository({
+      client: { performanceScoreSnapshot: { findFirst } },
+    } as unknown as PrismaService);
+    const expected = {
+      ...row,
+      provenance: {
+        kind: 'LEGACY_EVENT_ONLY',
+        organizationId: SUPPLIER_ORG,
+        performanceEventIds: sourceEventIds,
+        concludedOutcomeEventIds: null,
+      },
+    };
+    await asOwner(async () => {
+      expect(await snapshots.findById(row.id)).toEqual(expected);
+      expect(await snapshots.findLatest()).toEqual(expected);
+      findFirst.mockResolvedValue({ ...row, organizationId: OTHER_ORG });
+      expect(await snapshots.findById(row.id)).toBeNull();
+      expect(await snapshots.findLatest()).toBeNull();
+    });
   });
 });
