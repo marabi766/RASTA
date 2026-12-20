@@ -7,6 +7,7 @@ import { Test } from '@nestjs/testing';
 import {
   eventEnvelopeSchema,
   purchaseOrderApprovalActionPayloadSchema,
+  quotationRevisedPayloadSchema,
   quotationSubmittedPayloadSchema,
 } from '@rasta/contracts';
 import {
@@ -38,6 +39,18 @@ import { HOUR, startRfqApi, type RfqHarness } from './rfq-helpers';
 
 const unitPriceMinor = '9007199254740993';
 const answer = 'پاسخ محرمانه';
+const previousPrice = '9007199254741193';
+const previousAnswer = 'پاسخ اولیه';
+const rivalPrice = '9007199254740893';
+const rivalAnswer = 'پاسخ رقیب';
+const confidential = [
+  unitPriceMinor,
+  answer,
+  previousPrice,
+  previousAnswer,
+  rivalPrice,
+  rivalAnswer,
+];
 const role = 'ORGANIZATION_ADMIN';
 const label = 'بررسی سفارش';
 
@@ -105,62 +118,124 @@ async function evaluatedRfq(h: RfqHarness, suppliers: string[]) {
   const first = h.admin(organizationId, 'U1');
   const { id } = rfqViewSchema.parse((await first.issueRfq(aggregation.id, body).expect(201)).body);
   clock.set(null);
-  await request(api.app.getHttpServer())
-    .put('/v1/rfqs/' + id + '/quotations/mine')
-    .set('authorization', 'Bearer ' + actor(suppliers[0]!, ['SUPPLIER']))
-    .set('idempotency-key', key())
-    .send({ content: { unitPriceMinor, answers: [{ criterionCode: 'FIT', answer }] } })
-    .expect(200);
-  const bid = quotationSubmittedPayloadSchema.parse(
-    (await h.events(organizationId, 'QUOTATION_SUBMITTED'))[0],
+  expect(suppliers).toHaveLength(2);
+  const submit = (token: string, price: string, text: string, expectedRevision?: number) =>
+    request(api.app.getHttpServer())
+      .put('/v1/rfqs/' + id + '/quotations/mine')
+      .set('authorization', 'Bearer ' + token)
+      .set('idempotency-key', key())
+      .send({
+        expectedRevision,
+        content: { unitPriceMinor: price, answers: [{ criterionCode: 'FIT', answer: text }] },
+      })
+      .expect(200);
+  const winner = actor(suppliers[1]!, ['SUPPLIER']);
+  await submit(actor(suppliers[0]!, ['SUPPLIER']), rivalPrice, rivalAnswer);
+  await submit(winner, previousPrice, previousAnswer);
+  const submitted = (await h.events(organizationId, 'QUOTATION_SUBMITTED')).map((event) =>
+    quotationSubmittedPayloadSchema.parse(event),
   );
-  const { quotationId, revision } = bid;
+  expect(submitted).toMatchObject(
+    suppliers.map((supplierOrganizationId) => ({ supplierOrganizationId, revision: 1 })),
+  );
+  const rival = submitted[0]!;
+  const original = submitted[1]!;
+  await submit(winner, unitPriceMinor, answer, original.revision);
+  const revised = quotationRevisedPayloadSchema.parse(
+    (await h.events(organizationId, 'QUOTATION_REVISED'))[0],
+  );
+  expect(revised).toMatchObject({
+    quotationId: original.quotationId,
+    supplierOrganizationId: original.supplierOrganizationId,
+    revision: 2,
+  });
   jest.spyOn(api.get(RfqEvidenceClient), 'fetchChain').mockResolvedValue({
     rfqId: id,
-    genesis: bid.previousReceipt,
-    head: bid.receipt,
-    links: [
-      {
-        seq: 1,
-        quotationId,
-        revision,
-        receivedAt: bid.receivedAt,
-        contentCommitment: bid.contentCommitment,
-        ciphertextSha256: bid.ciphertextSha256,
-        previousReceipt: bid.previousReceipt,
-        receipt: bid.receipt,
-      },
-    ],
+    genesis: rival.previousReceipt,
+    head: revised.receipt,
+    links: [...submitted, revised].map((bid, index) => ({
+      seq: index + 1,
+      quotationId: bid.quotationId,
+      revision: bid.revision,
+      receivedAt: bid.receivedAt,
+      contentCommitment: bid.contentCommitment,
+      ciphertextSha256: bid.ciphertextSha256,
+      previousReceipt: bid.previousReceipt,
+      receipt: bid.receipt,
+    })),
   });
 
   // PostgreSQL independently enforces the closing time.
   while ((await clock.now(api.prisma.client)) < deadline) await delay(50);
   const closed = rfqViewSchema.parse((await first.closeRfq(id).expect(200)).body);
   const proposal = await first.openQuotations(id, { expectedVersion: closed.version }).expect(202);
+  const confirmation = { expectedVersion: closed.version, proposal: proposal.body };
+  const self = await first.openQuotations(id, confirmation).expect(403);
+  const sealed = await first
+    .quotations(id)
+    .expect('Cache-Control', 'private, no-store')
+    .expect(200);
+  expect(sealed.body).toStrictEqual({
+    rfqId: id,
+    opened: false,
+    count: 2,
+    items: [{ receivedAt: expect.any(String) }, { receivedAt: expect.any(String) }],
+  });
+  expectNotDisclosed(
+    [proposal.body, self.body, sealed.body],
+    [...suppliers, original.quotationId, rival.quotationId, ...confidential],
+  );
   await h
     .admin(organizationId, 'U2')
-    .openQuotations(id, { expectedVersion: closed.version, proposal: proposal.body })
-    .expect(200);
-  const evaluator = h.admin(organizationId, 'U3');
-  await evaluator
-    .recordEvaluation(id, { kind: 'QUALIFICATION', quotationId, qualified: true })
-    .expect(201);
-  await evaluator
-    .recordEvaluation(id, {
-      kind: 'SCORE',
-      quotationId,
-      criterionCode: 'FIT',
-      scoreScaled: 100,
-    })
-    .expect(201);
+    .openQuotations(id, confirmation)
+    .expect(200, {
+      rfqId: id,
+      status: 'EVALUATING',
+      version: closed.version + 1,
+    });
+  const evaluatorToken = actor(organizationId, [role], { rastaUserId: 'U3' });
+  const evaluator = client(api, evaluatorToken);
+  for (const { quotationId } of submitted) {
+    await evaluator
+      .recordEvaluation(id, { kind: 'QUALIFICATION', quotationId, qualified: true })
+      .expect(201);
+    await evaluator
+      .recordEvaluation(id, {
+        kind: 'SCORE',
+        quotationId,
+        criterionCode: 'FIT',
+        scoreScaled: quotationId === revised.quotationId ? 100 : 50,
+      })
+      .expect(201);
+  }
   const evaluated = rfqViewSchema.parse(
     (await evaluator.evaluate(id, { expectedVersion: closed.version + 1 }).expect(200)).body,
   );
+  await evaluator
+    .evaluation(id)
+    .expect('Cache-Control', 'private, no-store')
+    .expect(200, {
+      rfqId: id,
+      ready: true,
+      readinessBlockedBy: null,
+      ownScoring: [],
+      rows: [
+        { quotationId: revised.quotationId, totalScaled: '1000000', rank: 1, tied: false },
+        { quotationId: rival.quotationId, totalScaled: '500000', rank: 2, tied: false },
+      ],
+    });
   return {
     organizationId,
     id,
+    original,
+    rival,
+    evaluatorToken,
     rfqQuantity: evaluated.totalQuantity,
-    selection: { quotationId, expectedRevision: revision, expectedVersion: evaluated.version },
+    selection: {
+      quotationId: revised.quotationId,
+      expectedRevision: revised.revision,
+      expectedVersion: evaluated.version,
+    },
   };
 }
 
@@ -261,7 +336,7 @@ it('binds status refusal evidence to the caller and fails closed on write errors
   });
 });
 
-it('accepts one pending approval over HTTP, recovers it privately and issues no PO', async () => {
+it('binds one private pending approval to the selected final revision across HTTP retries without issuing a PO', async () => {
   const h = await startRfqApi({
     AUDIT_SERVICE_URL: 'http://audit.test',
     PROCUREMENT_RFQ_OPEN_FOUR_EYES: 'true',
@@ -271,7 +346,8 @@ it('accepts one pending approval over HTTP, recovers it privately and issues no 
   let app: INestApplication | undefined;
   try {
     const { api } = h;
-    const { organizationId, id, selection, rfqQuantity } = await evaluatedRfq(h, suppliers);
+    const { organizationId, id, selection, rfqQuantity, original, rival, evaluatorToken } =
+      await evaluatedRfq(h, suppliers);
     const amountMinor = (BigInt(unitPriceMinor) * BigInt(rfqQuantity)).toString();
     await activatePolicy(h, organizationId);
     const path = '/v1/rfqs/' + id + '/purchase-order';
@@ -286,7 +362,18 @@ it('accepts one pending approval over HTTP, recovers it privately and issues no 
       actor(organizationId, [role], { rastaUserId: 'USR_SELECTOR' }),
     );
     await request(app.getHttpServer()).post(path).send(selection).expect(401);
-    await client({ app }, buyer(organizationId)).post(path, selection).expect(403);
+    const forbidden = await client({ app }, buyer(organizationId))
+      .post(path, selection)
+      .expect(403);
+    const conflicted = await client({ app }, evaluatorToken).post(path, selection).expect(403);
+    expect(conflicted.body).toMatchObject({ details: [{ code: 'CONFLICT_OF_INTEREST' }] });
+    // A fresh key must reject the obsolete bid itself, independently of replay protection.
+    const superseded = { ...selection, expectedRevision: original.revision };
+    const stale = await requester.post(path, superseded, key()).expect(409);
+    expect(stale.body).toMatchObject({
+      code: 'CONFLICT',
+      details: [{ code: 'PURCHASE_ORDER_INPUT_CHANGED' }],
+    });
     await requester.get(status).expect(200, { items: [] });
     const accepted = await requester
       .post(path, selection, requestKey)
@@ -297,6 +384,30 @@ it('accepts one pending approval over HTTP, recovers it privately and issues no 
     });
     const { approvalId } = accepted.body as { approvalId: string };
     await requester.post(path, selection, requestKey).expect(202, { approvalId });
+    const wrongReceipt = await requester.post(receipt, superseded, requestKey).expect(404);
+    const alternative = {
+      expectedVersion: selection.expectedVersion,
+      quotationId: rival.quotationId,
+      expectedRevision: rival.revision,
+      justification: 'قیمت پیشنهادی کمتر',
+    };
+    const switched = await requester.post(path, alternative, requestKey).expect(409);
+    const competing = await requester.post(path, alternative, key()).expect(409);
+    expect(competing.body).toMatchObject({
+      code: 'CONFLICT',
+      details: [{ code: 'APPROVAL_STALE' }],
+    });
+    expectNotDisclosed(
+      [forbidden, conflicted, stale, wrongReceipt, switched, competing].map((r) => r.body),
+      [
+        approvalId,
+        ...suppliers,
+        ...confidential,
+        amountMinor,
+        alternative.justification,
+        requestKey,
+      ],
+    );
     await requester
       .post(receipt, selection, requestKey)
       .expect(200, { approvalId })
@@ -330,15 +441,27 @@ it('accepts one pending approval over HTTP, recovers it privately and issues no 
     ];
     const db = api.prisma.client;
     const requests = (tenant: string) => db.$queryRaw`
-      SELECT id, status, terms->'unitPriceMinor' AS price, terms->'amountMinor' AS amount
+      SELECT id, status, quotation_id, terms
       FROM purchase_order_approval_request
       WHERE organization_id=${tenant} AND rfq_id=${id}`;
     expect(await requests(organizationId)).toStrictEqual([
       {
         id: approvalId,
         status: 'PENDING',
-        price: unitPriceMinor,
-        amount: amountMinor,
+        quotation_id: selection.quotationId,
+        terms: expect.objectContaining({
+          organizationId,
+          rfqId: id,
+          rfqVersion: selection.expectedVersion,
+          quotationId: selection.quotationId,
+          supplierOrganizationId: original.supplierOrganizationId,
+          revision: selection.expectedRevision,
+          quantity: rfqQuantity,
+          rank: 1,
+          tied: false,
+          unitPriceMinor,
+          amountMinor,
+        }),
       },
     ]);
     expect(await requests(foreign)).toStrictEqual([]);
@@ -357,7 +480,14 @@ it('accepts one pending approval over HTTP, recovers it privately and issues no 
     const audit = purchaseOrderApprovalActionPayloadSchema.parse(
       eventEnvelopeSchema.parse(actions[0]!.payload).payload,
     );
-    expect(audit).toMatchObject({ approvalId, organizationId, rfqId: id, actorId: 'USR_SELECTOR' });
+    expect(audit).toMatchObject({
+      action: 'REQUESTED',
+      approvalId,
+      organizationId,
+      rfqId: id,
+      actorId: 'USR_SELECTOR',
+    });
+    expectNotDisclosed(actions, [...suppliers, ...confidential, amountMinor, requestKey]);
     const refusals = await events(foreign);
     expect(refusals).toMatchObject([
       { eventName: 'PURCHASE_ORDER_APPROVAL_DENIED', partitionKey: foreign },
@@ -375,11 +505,11 @@ it('accepts one pending approval over HTTP, recovers it privately and issues no 
       [
         organizationId,
         selection.quotationId,
+        rival.quotationId,
         approvalId,
         ...suppliers,
-        unitPriceMinor,
+        ...confidential,
         amountMinor,
-        answer,
         label,
         'USR_SELECTOR',
         requestKey,
