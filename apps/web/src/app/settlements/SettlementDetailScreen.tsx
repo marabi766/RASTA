@@ -21,7 +21,7 @@ import type { ReturnRefund } from '@/server/return-refund';
 export const RETURN_ID_PATTERN = /^RET_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 // A bare path drops ctx. Identify the source without forwarding any refund details.
-const TRANSACTION_NAVIGATION = { from: 'settlement' } as const;
+const SETTLEMENT_NAVIGATION = { from: 'settlement' } as const;
 
 interface RefundLookup {
   readonly context: string;
@@ -79,7 +79,25 @@ function RefundSection({ id, lookup }: { id: string; lookup: RefundLookup }): Re
         </Alert>
       )}
       {evidence && (
-        <Alert tone={evidence.refund.status === 'UNVERIFIED' ? 'warning' : 'info'} className="mt-3">
+        <Alert
+          tone={evidence.refund.status === 'UNVERIFIED' ? 'warning' : 'info'}
+          className="mt-3"
+          actions={
+            evidence.refund.status === 'APPLIED' ? (
+              <ButtonLink
+                tone="quiet"
+                referrerPolicy="no-referrer"
+                href={contextHref(
+                  lookup.context,
+                  `/returns/${encodeURIComponent(evidence.returnId)}`,
+                  SETTLEMENT_NAVIGATION,
+                )}
+              >
+                مشاهدهٔ درخواست بازگشت
+              </ButtonLink>
+            ) : null
+          }
+        >
           <p>
             درخواست بازگشت <Identifier>{evidence.returnId}</Identifier>
           </p>
@@ -175,7 +193,7 @@ export function SettlementDetailScreen({
                   href={contextHref(
                     transactionContext,
                     `/transactions/${encodeURIComponent(s.transactionId)}`,
-                    TRANSACTION_NAVIGATION,
+                    SETTLEMENT_NAVIGATION,
                   )}
                 >
                   مشاهدهٔ تراکنش و وضعیت اعتراض

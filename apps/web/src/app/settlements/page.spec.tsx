@@ -1,5 +1,7 @@
 import { render, screen } from '@testing-library/react';
+import { redirect } from 'next/navigation';
 
+import ReturnPage from '@/app/returns/[id]/page';
 import TransactionPage from '@/app/transactions/[id]/page';
 import { formatMoney } from '@/lib/format';
 import { CONTEXT_PARAM } from '@/lib/page-context';
@@ -119,6 +121,8 @@ const transaction: Transaction = {
 const credited = { ...transaction, status: 'PARTIALLY_REVERSED' };
 const transactionPath = `/v1/transactions/${transaction.id}`;
 const transactionLink = 'مشاهدهٔ تراکنش و وضعیت اعتراض';
+const returnLink = 'مشاهدهٔ درخواست بازگشت';
+const otherReturnId = 'RET_' + 'C'.repeat(26);
 const resolvedAt = '2026-10-12T08:00:00.000Z';
 const request = {
   ...AUTHORIZED,
@@ -153,6 +157,10 @@ const credit = formatMoney(reversal.outcome.grossMinor);
 const path = `/v1/settlements/${settlement.id}`;
 const formName = 'پیگیری بازپرداخت کالا';
 
+function expectNoReturnLink(): void {
+  expect(document.querySelector('a[href^="/returns/"]')).toBeNull();
+}
+
 function respond(...rows: unknown[]): void {
   for (const data of rows)
     jest.mocked(callGateway).mockResolvedValueOnce({ data, correlationId: 'fixture' });
@@ -169,6 +177,7 @@ async function submittedForm(): Promise<Record<string, string>> {
   respond(settlement, transaction);
   const view = render(await page());
   const form = screen.getByRole<HTMLFormElement>('form', { name: formName });
+  expectNoReturnLink();
   expect(form).toHaveAttribute('method', 'get');
   expect(form).toHaveAttribute('action', `/settlements/${settlement.id}`);
   const field = screen.getByRole<HTMLInputElement>('textbox', { name: 'شناسهٔ درخواست بازگشت' });
@@ -265,6 +274,7 @@ it.each(['bare', 'submitted'])(
         expect(signPayload).not.toHaveBeenCalled();
         expect(screen.queryByRole('form', { name: formName })).toBeNull();
         expect(view.container.querySelector('[name="lookup"]')).toBeNull();
+        expectNoReturnLink();
         expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
           path,
           transactionPath,
@@ -282,6 +292,7 @@ it('refreshes pending evidence into a single simulated partial credit for the su
   });
   const view = render(await page(query));
   expect(screen.getByText(/در انتظار تصمیم/)).toBeInTheDocument();
+  expectNoReturnLink();
   expect(screen.queryByText(credit)).toBeNull();
   expect(screen.queryByText(/به کیف پول خریدار برگشت/)).toBeNull();
   view.unmount();
@@ -304,6 +315,57 @@ it('refreshes pending evidence into a single simulated partial credit for the su
     ...reads,
     ...reads,
   ]);
+});
+
+it.each(['UNLINKED', 'REJECTED'])('offers no return link for a %s refund', async (status) => {
+  const query = await submittedForm();
+  respond(settlement, transaction, request, order, shipments, { ...reversal, outcome: { status } });
+  render(await page(query));
+  expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
+  expect(screen.queryByText(/قابل تأیید نیست/)).toBeNull();
+  expect(screen.queryByText(credit)).toBeNull();
+  expectNoReturnLink();
+});
+
+it('opens only the applied refund’s exact return and rejects the same link after switching parties', async () => {
+  const query = await submittedForm();
+  respond(settlement, credited, request, order, shipments, reversal);
+  const view = render(await page(query));
+  // Editing the next lookup must not retarget the credit already on screen.
+  screen.getByRole<HTMLInputElement>('textbox', { name: 'شناسهٔ درخواست بازگشت' }).value =
+    otherReturnId;
+  const link = screen.getByRole<HTMLAnchorElement>('link', { name: returnLink });
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(link).toHaveAttribute(
+    'href',
+    `/returns/${RETURN_ID}?from=settlement&${CONTEXT_PARAM}=${pageContext(session())}`,
+  );
+  const target = new URL(link.href);
+  view.unmount();
+
+  const follow = (): Promise<React.JSX.Element> =>
+    ReturnPage({
+      params: Promise.resolve({ id: target.pathname.slice('/returns/'.length) }),
+      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+    });
+  jest.mocked(callGateway).mockClear();
+  respond(request, order, shipments, reversal);
+  const detail = render(await follow());
+  expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
+  expect(screen.getByText(/در تسویهٔ نمایشی این سفارش/)).toHaveTextContent(credit);
+  expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
+    `/v1/returns/${RETURN_ID}`,
+    `/v1/orders/${order.id}`,
+    `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
+    `${path}/returns/${RETURN_ID}`,
+  ]);
+  detail.unmount();
+
+  jest.mocked(callGateway).mockClear();
+  jest.mocked(currentSession).mockResolvedValue(session(SUPPLIER));
+  await expect(follow()).rejects.toThrow('NEXT_REDIRECT');
+  expect(redirect).toHaveBeenLastCalledWith('/returns');
+  expect(callGateway).not.toHaveBeenCalled();
 });
 
 it('follows a simulated partial credit to its transaction and dispute only in the issuing organization', async () => {
@@ -389,6 +451,7 @@ it.each([403, 404, 503])(
 );
 
 it.each([
+  ['different return', [settlement, { ...request, id: otherReturnId }]],
   ['return supplier', [settlement, { ...request, supplierOrganizationId: STRANGER }]],
   [
     'return buyer',
@@ -409,6 +472,10 @@ it.each([
   [
     'wrong warehouse owner',
     [settlement, request, order, { items: [{ ...shipments.items[0], organizationId: STRANGER }] }],
+  ],
+  [
+    'other reversal return',
+    [settlement, request, order, shipments, { ...reversal, returnRequestId: otherReturnId }],
   ],
   [
     'other reversal party',
@@ -434,6 +501,7 @@ it.each([
   render(await page(query));
   expect(callGateway).toHaveBeenCalledTimes(rows.length + 1);
   expect(screen.getByText(/وضعیت بازپرداخت برای این تسویه قابل تأیید نیست/)).toBeInTheDocument();
+  expectNoReturnLink();
   expect(screen.queryByText(credit)).toBeNull();
   expect(screen.queryByText(/به کیف پول خریدار برگشت/)).toBeNull();
   expect(document.body).not.toHaveTextContent(STRANGER);
@@ -443,6 +511,7 @@ it.each([SUPPLIER, STRANGER])('offers no lookup to a non-payer (%s)', async (org
   jest.mocked(currentSession).mockResolvedValue(session(organization));
   respond(settlement, transaction);
   render(await page({ returnId: RETURN_ID }));
+  expectNoReturnLink();
   expect(screen.queryByRole('form', { name: formName })).toBeNull();
   expect(callGateway).toHaveBeenCalledTimes(organization === SUPPLIER ? 2 : 1);
   expect(Boolean(screen.queryByRole('link', { name: transactionLink }))).toBe(
@@ -457,6 +526,7 @@ it('ignores a previously valid form when the displayed settlement now names the 
     transaction,
   );
   render(await page(query));
+  expectNoReturnLink();
   expect(screen.queryByRole('form', { name: formName })).toBeNull();
   expect(screen.queryByRole('link', { name: transactionLink })).toBeNull();
   expect(callGateway).toHaveBeenCalledTimes(2);
@@ -495,6 +565,7 @@ it('honours loss of the settlement role before reading the return', async () => 
   const query = await submittedForm();
   jest.mocked(currentSession).mockResolvedValue(session(BUYER, ['PROCUREMENT_USER']));
   render(await page(query));
+  expectNoReturnLink();
   expect(screen.queryByRole('link', { name: transactionLink })).toBeNull();
   expect(screen.queryByRole('form', { name: formName })).toBeNull();
   expect(callGateway).not.toHaveBeenCalled();
@@ -507,6 +578,7 @@ it.each([{ returnId: 'private-input' }, { returnId: [RETURN_ID, RETURN_ID] }])(
     respond(settlement, transaction);
     const view = render(await page({ ...query, ...invalid }));
     expect(screen.getByText(/شناسهٔ درخواست بازگشت معتبر نیست/)).toBeInTheDocument();
+    expectNoReturnLink();
     expect(view.container.innerHTML).not.toContain('private-input');
     expect(callGateway).toHaveBeenCalledTimes(2);
   },
