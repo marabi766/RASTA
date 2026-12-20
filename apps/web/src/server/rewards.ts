@@ -36,6 +36,10 @@ export function rewardsEnabled(): boolean {
   }
 }
 
+// Counts can exceed one grant or an individual member's balance, but must
+// remain integers that can round-trip over JSON without losing precision.
+const positiveCount = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const nonnegativeCount = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 // Match the economic service's per-rule limit and cumulative integer ceiling.
 const maxGrantPoints = 1_000_000;
 const maxTotalPoints = 2_147_483_647;
@@ -112,9 +116,9 @@ const grant = z.object({
 });
 const ruleSubtotal = z
   .object({
-    grossPoints: z.number().int().positive().safe(),
+    grossPoints: positiveCount,
     ruleGrantId: grantCursor,
-    grantCount: z.number().int().positive().safe(),
+    grantCount: positiveCount,
   })
   .strict();
 
@@ -148,10 +152,10 @@ function validOutstandingPoints(count: number | undefined, points: number | unde
 
 const evaluationFields = z.strictObject({
   evaluation: z.enum(['NO_RULE', 'EVALUATED']),
-  outstandingRuleCount: z.number().int().positive().safe().optional(),
+  outstandingRuleCount: positiveCount.optional(),
 });
 const evaluationLink = evaluationFields.extend({ sealedPoints: z.string().optional() });
-const reservedTotal = z.number().int().positive().safe();
+const reservedTotal = positiveCount;
 const evaluationNotice = evaluationFields
   .extend({ outstandingPoints: reservedTotal.optional() })
   .refine(
@@ -990,11 +994,11 @@ export async function fetchMyRewards(
       .object({
         ...owner,
         totalPoints: z.number().int().nonnegative().max(maxTotalPoints),
-        grossPoints: z.number().int().positive().safe(),
-        outstandingRuleCount: z.number().int().nonnegative().safe().optional(),
-        outstandingPoints: z.number().int().nonnegative().safe().optional(),
-        reservationShortfallPoints: z.number().int().nonnegative().safe().optional(),
-        reservationExcessPoints: z.number().int().nonnegative().safe().optional(),
+        grossPoints: positiveCount,
+        outstandingRuleCount: nonnegativeCount.optional(),
+        outstandingPoints: nonnegativeCount.optional(),
+        reservationShortfallPoints: nonnegativeCount.optional(),
+        reservationExcessPoints: nonnegativeCount.optional(),
         reversal: purchaseReversal.optional(),
         grants: z.array(
           grant
@@ -1154,8 +1158,8 @@ export async function fetchMyRewards(
             .strictObject({
               ...owner,
               triggerEvent: z.literal(purchaseTrigger),
-              orderCount: z.number().int().nonnegative().safe(),
-              outstandingPoints: z.number().int().nonnegative().safe().nullable(),
+              orderCount: nonnegativeCount,
+              outstandingPoints: nonnegativeCount.nullable(),
             })
             .optional()
         : z.never().optional(),
@@ -1168,7 +1172,7 @@ export async function fetchMyRewards(
                   triggerEvent: z.literal(purchaseTrigger),
                   outcome: z.literal('EVALUATED'),
                   evaluatedAt: utcInstant,
-                  outstandingRuleCount: z.number().int().positive().safe(),
+                  outstandingRuleCount: positiveCount,
                   matchedGrantId: grantCursor.nullable(),
                   evaluationRef: evaluationRef.optional(),
                 })
@@ -1181,8 +1185,8 @@ export async function fetchMyRewards(
         .object({
           ...owner,
           triggerEvent: z.literal(purchaseTrigger),
-          grossPoints: z.number().int().nonnegative().safe(),
-          orderCount: z.number().int().nonnegative().safe(),
+          grossPoints: nonnegativeCount,
+          orderCount: nonnegativeCount,
           byRule: z.array(ruleSubtotal),
         })
         .optional(),
