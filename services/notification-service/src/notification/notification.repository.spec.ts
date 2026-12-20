@@ -195,13 +195,15 @@ describe('notification dedupe window', () => {
       const retry = { ...economic, topic: economic.topic + '.retry' };
       const a = refundEvents('org-a', 'PAY_1');
       const b = refundEvents('org-b', 'PAY_1');
-      for (const event of [a.capture, a.declined, a.nextDecline, a.refunded]) {
+      const c = refundEvents('org-c', 'PAY_1');
+      for (const event of [a.capture, a.declined, a.nextDecline, a.refunded, c.resolved]) {
         await expect(consumer.handle(event, economic)).resolves.toBeUndefined();
         await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
         await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
           'SKIPPED',
         );
       }
+      await expect(consumer.handle(c.capture, retry)).resolves.toBe('SKIPPED');
       await consumer.handle(a.pending, retry);
       await consumer.handle(
         {
@@ -230,6 +232,14 @@ describe('notification dedupe window', () => {
         ['org-a', 'payment.refund-failed', 'PENDING', null, {}],
         ['org-a', 'payment.refund-failed', 'PENDING', null, {}],
         ['org-a', 'payment.refunded', 'PENDING', null, {}],
+        [
+          'org-c',
+          'payment.reconciliation-resolved',
+          'PENDING',
+          null,
+          { resolution: 'UNCREDITED_REFUNDED' },
+        ],
+        ['org-c', 'payment.capture-unreconciled', 'DISCARDED', 'STALE_STREAM_SEQ', {}],
         ['org-a', 'payment.refund-unreconciled', 'DISCARDED', 'STALE_STREAM_SEQ', {}],
         ['org-b', 'payment.capture-unreconciled', 'PENDING', null, {}],
         ['org-b', 'payment.refund-unreconciled', 'PENDING', null, {}],
@@ -570,9 +580,16 @@ describe('notification dispatch transaction', () => {
     };
   }
 
-  it.each(['capture', 'declined', 'refunded'] as const)(
+  it.each([
+    ['capture', undefined],
+    ['declined', undefined],
+    ['refunded', undefined],
+    ['resolved', 'مبلغ پرداخت به پرداخت‌کننده بازگردانده شد.'],
+    ['uncreditedDeclined', 'درخواست بازپرداخت رد شد.'],
+    ['notReached', 'درخواست بازپرداخت به ارائه‌دهندهٔ خدمات پرداخت نرسید.'],
+  ] as const)(
     'routes the %s payment notice only to opted-in admin inboxes with zero email attempts',
-    async (outcome) => {
+    async (outcome, resolutionBody) => {
       const h = fixture();
       for (const recipient of h.recipients) {
         recipient.role = 'ORGANIZATION_ADMIN';
@@ -584,7 +601,8 @@ describe('notification dispatch transaction', () => {
           enabled: true,
         });
       }
-      if (outcome === 'capture') {
+      const muteSecond = outcome === 'capture' || resolutionBody !== undefined;
+      if (muteSecond) {
         h.preferences.push({
           userId: 'two',
           scope: 'CATEGORY',
@@ -610,21 +628,25 @@ describe('notification dispatch transaction', () => {
         }),
       );
       expect(h.inbox).toHaveBeenCalledTimes(1);
-      const eligible = outcome === 'capture' ? ['one'] : ['one', 'two'];
+      const eligible = muteSecond ? ['one'] : ['one', 'two'];
       expect(h.inbox).toHaveBeenCalledWith({
         data: eligible.map((userId) =>
           expect.objectContaining({
             organizationId: 'org-a',
             userId,
             actionPath: '/wallet',
-            ...(outcome === 'capture'
-              ? {
-                  ruleKey: 'payment.capture-unreconciled',
-                  severity: 'WARNING',
-                  title: 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد',
-                  body: 'واریز به کیف پول سازمان تأیید نشده است. برای پیگیری، گردش حساب را بررسی کنید.',
-                }
-              : { title: expect.stringContaining('شبیه‌سازی‌شده') }),
+            title: expect.stringContaining('شبیه‌سازی‌شده'),
+            ...(resolutionBody && {
+              ruleKey: 'payment.reconciliation-resolved',
+              title: 'نتیجهٔ بازپرداخت شبیه‌سازی‌شده',
+              body: resolutionBody,
+            }),
+            ...(outcome === 'capture' && {
+              ruleKey: 'payment.capture-unreconciled',
+              severity: 'WARNING',
+              title: 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد',
+              body: 'واریز به کیف پول سازمان تأیید نشده است. برای پیگیری، گردش حساب را بررسی کنید.',
+            }),
           }),
         ),
       });
@@ -1000,6 +1022,7 @@ describe('provincial notification claims', () => {
     'payment.refunded',
     'payment.refund-failed',
     'payment.capture-unreconciled',
+    'payment.reconciliation-resolved',
   ];
   it.each([
     { modules: ['parts'], keys: ['inspection.expiring', ...paymentKeys, 'order.fulfilled'] },

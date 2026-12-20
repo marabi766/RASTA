@@ -5,6 +5,8 @@ import type { Prisma } from '../generated/prisma';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import {
+  PAYMENT_CAPTURE_UNRECONCILED_RULE as capture,
+  PAYMENT_RECONCILIATION_RESOLVED_RULE as resolved,
   PAYMENT_REFUND_UNRECONCILED_RULE as pending,
   PAYMENT_REFUND_FAILED_RULE as declined,
   PAYMENT_REFUNDED_RULE as refunded,
@@ -59,6 +61,7 @@ describe('in-app deployment scope', () => {
         'payment.refunded',
         'payment.refund-failed',
         'payment.capture-unreconciled',
+        'payment.reconciliation-resolved',
         'order.fulfilled',
       ],
     },
@@ -443,7 +446,7 @@ describe('active refund warnings', () => {
 
   function deliver(
     id: string,
-    rule: typeof pending | typeof declined | typeof refunded,
+    rule: typeof capture | typeof resolved | typeof pending | typeof declined | typeof refunded,
     seq: number | null,
     {
       organizationId = actor.organizationId,
@@ -489,16 +492,20 @@ describe('active refund warnings', () => {
     }
   }
 
-  it.each([declined, refunded])(
-    'hides only the resolved warning for $eventName in either dispatch order',
-    async (terminal) => {
-      deliver('A', pending, 1, { payment: 'PAY_2' });
-      deliver('Z', pending, 1);
+  it.each([
+    [pending, declined],
+    [pending, refunded],
+    [capture, resolved],
+  ] as const)(
+    'hides only the resolved warning for %s and %s in either dispatch order',
+    async (warning, terminal) => {
+      deliver('A', warning, 1, { payment: 'PAY_2' });
+      deliver('Z', warning, 1);
       expect((await inbox.listPage({ actor, now, limit: 3 })).rows).toHaveLength(2);
       deliver('B', terminal, 2);
       deliver('C', terminal, 2, { payment: 'PAY_3' });
-      deliver('Y', pending, 1, { payment: 'PAY_3' });
-      expect(await inbox.listPage({ actor, now, limit: 1, ruleKey: pending.ruleKey })).toEqual({
+      deliver('Y', warning, 1, { payment: 'PAY_3' });
+      expect(await inbox.listPage({ actor, now, limit: 1, ruleKey: warning.ruleKey })).toEqual({
         rows: [{ id: 'A' }],
         hasMore: false,
       });
@@ -519,20 +526,44 @@ describe('active refund warnings', () => {
     },
   );
 
-  it('keeps warnings across tenants, recipients, other attempts and undelivered outcomes', async () => {
-    deliver('W', pending, 2);
-    deliver('A', refunded, 3, { organizationId: 'ORG_B' });
-    deliver('B', declined, 3, { userId: 'USR_B' });
-    deliver('C', declined, 1, { occurredAt: '2026-09-02' });
-    deliver('D', refunded, 3, { status: 'SUPPRESSED' });
-    deliver('E', declined, 3, { status: 'FAILED' });
-    deliver('F', refunded, 3, { channel: 'EMAIL' });
-    expect((await inbox.listPage({ actor, now, limit: 5 })).rows).toEqual([
-      { id: 'W' },
-      { id: 'C' },
-    ]);
-    expect(await inbox.unreadCount(actor, 5)).toBe(2);
-  });
+  it.each([
+    [pending, resolved],
+    [capture, refunded],
+    [capture, declined],
+  ] as const)(
+    'keeps %s after an unrelated outcome %s on the same payment',
+    async (warning, other) => {
+      deliver('A', warning, 1);
+      deliver('B', other, 2);
+      expect(await inbox.unreadCount(actor, 5)).toBe(2);
+      expect(
+        (await inbox.listPage({ actor, now, limit: 2, ruleKey: warning.ruleKey })).rows,
+      ).toEqual([{ id: 'A' }]);
+    },
+  );
+
+  it.each([
+    [pending, refunded, declined],
+    [capture, resolved, resolved],
+  ] as const)(
+    'keeps %s across tenants, recipients, other attempts and undelivered outcomes',
+    async (warning, success, failure) => {
+      deliver('W', warning, 2);
+      deliver('A', success, 3, { organizationId: 'ORG_B' });
+      deliver('B', failure, 3, { userId: 'USR_B' });
+      deliver('C', failure, 1, { occurredAt: '2026-09-02' });
+      deliver('D', success, 3, { status: 'SUPPRESSED' });
+      deliver('E', failure, 3, { status: 'FAILED' });
+      deliver('F', success, 3, { channel: 'EMAIL' });
+      deliver('G', success, 2);
+      expect((await inbox.listPage({ actor, now, limit: 5 })).rows).toEqual([
+        { id: 'W' },
+        { id: 'G' },
+        { id: 'C' },
+      ]);
+      expect(await inbox.unreadCount(actor, 5)).toBe(3);
+    },
+  );
 
   it('requires later source time for unsequenced evidence and retains dismissed history', async () => {
     deliver('A', pending, null);

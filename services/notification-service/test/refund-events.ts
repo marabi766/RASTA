@@ -9,6 +9,9 @@ export function refundEvents(
   paymentIntentId: string,
 ): {
   capture: PaymentEvent;
+  resolved: PaymentEvent;
+  uncreditedDeclined: PaymentEvent;
+  notReached: PaymentEvent;
   pending: PaymentEvent;
   declined: PaymentEvent;
   nextDecline: PaymentEvent;
@@ -27,7 +30,7 @@ export function refundEvents(
   function event(
     eventName: string,
     streamSeq: number,
-    fields: Record<string, string>,
+    fields: Record<string, unknown>,
   ): PaymentEvent {
     return {
       eventId: ulid(),
@@ -45,12 +48,35 @@ export function refundEvents(
       payload: { ...common, ...fields },
     };
   }
+  const reconciliation = {
+    kind: 'UNCREDITED_REFUND',
+    marker: 'CAPTURED_REFUND_UNKNOWN',
+    resolvedAt: occurredAt,
+    resolvedBy: 'USR_PRIVATE',
+    attempts: 1,
+    evidenceReference: 'REF_PRIVATE',
+  };
   const failure = { reason: 'PROVIDER_DECLINED', failedAt: occurredAt };
   return {
     capture: event('PAYMENT_CAPTURE_UNRECONCILED', 1, {
       reason: 'CAPTURE_NOT_CREDITED',
       providerRefund: 'UNKNOWN',
       detectedAt: occurredAt,
+    }),
+    resolved: event('PAYMENT_RECONCILIATION_RESOLVED', 2, {
+      ...reconciliation,
+      providerRefund: 'REFUNDED',
+      resolution: 'UNCREDITED_REFUNDED',
+    }),
+    uncreditedDeclined: event('PAYMENT_RECONCILIATION_RESOLVED', 2, {
+      ...reconciliation,
+      providerRefund: 'DECLINED',
+      resolution: 'UNCREDITED_DECLINED',
+    }),
+    notReached: event('PAYMENT_RECONCILIATION_RESOLVED', 2, {
+      ...reconciliation,
+      providerRefund: 'NOT_FOUND',
+      resolution: 'UNCREDITED_NOT_REACHED',
     }),
     pending: event('PAYMENT_REFUND_UNRECONCILED', 1, {
       reason: 'PROVIDER_DECLINED_RELEASE_PENDING',

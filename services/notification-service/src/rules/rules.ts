@@ -24,8 +24,8 @@ import { recordedDateSchema, type InAppTemplate } from './render';
  * ## What a rule decides, and what it does not
  *
  * A rule decides *how* to tell somebody: the subject, the recipients, the
- * severity, the dedupe bucket, the template. It never decides *whether* the
- * event matters — the producing service already did, by publishing it
+ * severity, the dedupe bucket, the template. For events carrying multiple
+ * outcomes, only variants covered by the rule produce an intent
  * (`docs/04` § 4.15, ADR § 14).
  *
  * ## Payload schemas are copied, not imported
@@ -73,6 +73,7 @@ export interface NotificationRule<TPayload = unknown> {
   readonly subjectProducer?: string;
   /** Validates the fields this rule reads. Failure is a poison event. */
   readonly payloadSchema: z.ZodType<TPayload>;
+  matches?(payload: TPayload): boolean;
   /** The recipient tenant in the validated payload must match the envelope. */
   organizationId(payload: TPayload): string;
   readonly subjectType: string;
@@ -331,6 +332,41 @@ const refundFailedPayload = simulatedPaymentPayload.extend({
   failedAt: z.iso.datetime(),
 });
 
+const uncreditedAnswers = new Map([
+  ['UNCREDITED_REFUNDED', 'REFUNDED'],
+  ['UNCREDITED_DECLINED', 'DECLINED'],
+  ['UNCREDITED_NOT_REACHED', 'NOT_FOUND'],
+]);
+const reconciliationResolvedPayload = simulatedPaymentPayload
+  .extend({
+    kind: z.enum(['REFUND', 'UNCREDITED_REFUND']),
+    marker: z.string().nullable(),
+    providerRefund: z.enum(['REFUNDED', 'DECLINED', 'NOT_FOUND']).nullable(),
+    resolution: z.enum([
+      'REFUNDED',
+      'REFUND_DECLINED',
+      'REFUND_NOT_REACHED',
+      'UNCREDITED_REFUNDED',
+      'UNCREDITED_DECLINED',
+      'UNCREDITED_NOT_REACHED',
+      'NOTHING_TO_RECONCILE',
+    ]),
+    resolvedAt: z.iso.datetime(),
+  })
+  .refine(
+    ({ kind, marker, resolution, providerRefund }) => {
+      if (resolution === 'NOTHING_TO_RECONCILE') return true;
+      const answer = uncreditedAnswers.get(resolution);
+      if (!answer) return kind === 'REFUND';
+      return (
+        kind === 'UNCREDITED_REFUND' &&
+        marker === 'CAPTURED_REFUND_UNKNOWN' &&
+        providerRefund === answer
+      );
+    },
+    { path: ['resolution'] },
+  );
+
 // No amount, wallet id, operator or provider diagnostics in context or links.
 const paymentScope = {
   organizationId: (payload: z.infer<typeof simulatedPaymentPayload>): string =>
@@ -418,6 +454,35 @@ export const PAYMENT_REFUND_FAILED_RULE: NotificationRule<z.infer<typeof refundF
   },
 };
 
+// Ordinary refunds already have dedicated events. A no-op cannot clear a capture warning.
+export const PAYMENT_RECONCILIATION_RESOLVED_RULE: NotificationRule<
+  z.infer<typeof reconciliationResolvedPayload>
+> = {
+  ...paymentScope,
+  ruleKey: 'payment.reconciliation-resolved',
+  eventName: 'PAYMENT_RECONCILIATION_RESOLVED',
+  payloadSchema: reconciliationResolvedPayload,
+  matches: ({ resolution }) => uncreditedAnswers.has(resolution),
+  dedupeBucket: ({ resolution }) => resolution,
+  severity: 'INFO',
+  contextAllowlist: ['resolution'],
+  template: {
+    ...walletTemplate,
+    key: 'payment.reconciliation-resolved.in-app',
+    requiredVariables: ['resolution'],
+    title: 'نتیجهٔ بازپرداخت شبیه‌سازی‌شده',
+    body: '{{resolution}}',
+    choice: {
+      variable: 'resolution',
+      labels: new Map([
+        ['UNCREDITED_REFUNDED', 'مبلغ پرداخت به پرداخت‌کننده بازگردانده شد.'],
+        ['UNCREDITED_DECLINED', 'درخواست بازپرداخت رد شد.'],
+        ['UNCREDITED_NOT_REACHED', 'درخواست بازپرداخت به ارائه‌دهندهٔ خدمات پرداخت نرسید.'],
+      ]),
+    },
+  },
+};
+
 /** Complete catalogue for historical lookups. Intake uses the deployment selection. */
 export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   string,
@@ -435,6 +500,10 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [
     PAYMENT_CAPTURE_UNRECONCILED_RULE.eventName,
     PAYMENT_CAPTURE_UNRECONCILED_RULE as NotificationRule,
+  ],
+  [
+    PAYMENT_RECONCILIATION_RESOLVED_RULE.eventName,
+    PAYMENT_RECONCILIATION_RESOLVED_RULE as NotificationRule,
   ],
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
 ]);

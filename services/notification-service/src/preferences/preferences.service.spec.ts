@@ -204,6 +204,7 @@ const paymentKeys = [
   'payment.refunded',
   'payment.refund-failed',
   'payment.capture-unreconciled',
+  'payment.reconciliation-resolved',
 ];
 describe.each(paymentKeys)('payment notice preferences for %s', (ruleKey) => {
   const optOut = { scope: 'RULE', scopeKey: ruleKey, channel: 'IN_APP', enabled: false } as const;
