@@ -1,8 +1,15 @@
-import { PROVINCE_MODULE_REGISTRY, type ProvinceModule } from '@rasta/config';
+import { createHash } from 'node:crypto';
+import {
+  PROVINCE_MODULE_REGISTRY,
+  provinceServices,
+  type ProvinceModule,
+  type ProvinceService,
+} from '@rasta/config';
 import type { ReactElement } from 'react';
 
 import { provinceProfile } from '@/server/province';
-import { Section, StatusBadge } from '@/ui';
+import { StatusBadge } from '@/ui';
+import { ProvincePlanner, type ModuleOption } from './ProvincePlanner';
 
 const labels: Record<ProvinceModule, string> = {
   parts: 'سفارش مستقیم قطعات',
@@ -20,11 +27,48 @@ const groups = [
   { title: 'خدمات', modules: ['rewards', 'insurance'] },
 ] as const satisfies readonly { title: string; modules: readonly ProvinceModule[] }[];
 
-// Server-only projection. Keep the profile out of the interactive board and the home page.
+const serviceLabels: Record<ProvinceService, string> = {
+  identity: 'هویت',
+  organization: 'سازمان‌ها',
+  asset: 'دارایی‌ها',
+  fleet: 'ناوگان',
+  maintenance: 'نگهداری',
+  marketplace: 'بازارگاه',
+  procurement: 'تدارکات',
+  supplier: 'تأمین‌کنندگان',
+  inventory: 'انبار',
+  construction: 'عمران',
+  contract: 'قراردادها',
+  economic: 'مالی',
+  notification: 'اعلان‌ها',
+  document: 'اسناد',
+  audit: 'ممیزی',
+  analytics: 'تحلیل داده',
+};
+
+// Keep deployment identifiers, service URLs and credentials on the server.
+// The fingerprint must use the same canonical input as scripts/province-start.mjs.
+// It detects an outdated or mismatched plan, never authorizes a change.
+
 export function ProvinceConfiguration(): ReactElement {
-  const enabled = new Set(provinceProfile().modules);
+  const profile = provinceProfile();
+  const enabled = new Set(profile.modules);
+  const source = createHash('sha256')
+    .update(JSON.stringify([profile.provinceId, [...enabled].sort()]))
+    .digest('hex');
+  const options: ModuleOption[] = groups.flatMap(({ modules }) =>
+    modules.map((id) => ({
+      id,
+      label: labels[id],
+      selected: enabled.has(id),
+      requires: PROVINCE_MODULE_REGISTRY[id],
+      services: [...provinceServices({ ...profile, modules: [id] })].map(
+        (service) => serviceLabels[service],
+      ),
+    })),
+  );
   return (
-    <Section headingId="province-configuration" title="پیکربندی استان">
+    <ProvincePlanner options={options} source={source} key={source}>
       <p className="text-sm text-content-muted">
         این وضعیت‌ها از تنظیمات وب خوانده می‌شوند. دسترسی هر کاربر به نقش و مجوزهای او بستگی دارد.
       </p>
@@ -58,6 +102,6 @@ export function ProvinceConfiguration(): ReactElement {
           </div>
         ))}
       </div>
-    </Section>
+    </ProvincePlanner>
   );
 }

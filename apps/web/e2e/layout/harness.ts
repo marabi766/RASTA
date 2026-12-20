@@ -30,7 +30,10 @@ const ROLES = [
   'WORKSHOP',
 ];
 
-function unsignedToken(): string {
+type LayoutRole = 'member' | 'platform' | 'platform-auditor';
+
+function unsignedToken(role: LayoutRole): string {
+  const roles = role === 'platform-auditor' ? [...ROLES, 'AUDITOR'] : ROLES;
   const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
   return [
     part({ alg: 'none', typ: 'JWT' }),
@@ -39,16 +42,20 @@ function unsignedToken(): string {
       preferred_username: 'layout.admin',
       org_id: LAYOUT_ORGANIZATION,
       org_ids: [LAYOUT_ORGANIZATION],
-      org_roles: ROLES.map((role) => `${LAYOUT_ORGANIZATION}:${role}`),
+      realm_access: { roles: role === 'member' ? [] : ['SYSTEM_ADMIN'] },
+      org_roles: roles.map((role) => `${LAYOUT_ORGANIZATION}:${role}`),
     }),
     'x',
   ].join('.');
 }
 
 /** Signs `context` in to the layout portal with a long-lived session. */
-export async function installLayoutSession(context: BrowserContext): Promise<void> {
+export async function installLayoutSession(
+  context: BrowserContext,
+  role: LayoutRole = 'member',
+): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
-  const token = unsignedToken();
+  const token = unsignedToken(role);
   const sealed = sealSession(
     {
       subject: 'layout-subject',
