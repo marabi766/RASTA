@@ -296,6 +296,16 @@ export const myPurchaseQuerySchema = z
   .strict();
 export type MyPurchaseQuery = z.infer<typeof myPurchaseQuerySchema>;
 
+export const MAX_PURCHASE_REVERSALS = 5;
+export const purchaseReversalsSchema = z.strictObject({
+  grantIds: z
+    .array(myPurchaseQuerySchema.shape.grantId)
+    .min(1)
+    .max(MAX_PURCHASE_REVERSALS)
+    .refine((ids) => new Set(ids).size === ids.length, 'Grant IDs must be distinct'),
+});
+export type PurchaseReversalsDto = z.infer<typeof purchaseReversalsSchema>;
+
 export const evaluationKeySchema = z.strictObject({
   evaluatedAt: z.iso.datetime({ precision: 3 }),
   evaluationRef: z.string().regex(/^[a-f0-9]{64}$/),

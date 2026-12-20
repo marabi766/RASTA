@@ -73,6 +73,9 @@ export interface OutstandingPurchase extends RewardOwner {
   matchedGrantId: string | null;
   evaluationRef?: string;
 }
+export interface PurchaseReversals extends RewardOwner {
+  items: { grantId: string; reversal?: PurchaseReversal }[];
+}
 export type PurchaseLookup = RewardOwner &
   (
     | { grantId: string; reversal?: PurchaseReversal }
@@ -1612,6 +1615,57 @@ export class RewardService {
           ...(rules && { outstandingRuleCount: rules.size }),
           ...(outstandingPoints !== undefined && { outstandingPoints }),
         };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
+  }
+
+  async myPurchaseReversals(grantIds: string[]): Promise<PurchaseReversals> {
+    const scope = this.standingReader();
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        const grants = await tx.reward.findMany({
+          where: { ...scope, triggerEvent: PURCHASE_TRIGGER, id: { in: grantIds } },
+          select: { ...purchaseIdentity, ruleId: true },
+        });
+        const owned = grants.filter(
+          (grant) =>
+            grant.organizationId === scope.organizationId &&
+            grant.userId === scope.userId &&
+            grant.triggerEvent === PURCHASE_TRIGGER &&
+            grantIds.includes(grant.id),
+        );
+        const evaluations = owned.length
+          ? await tx.rewardSourceEvaluation.findMany({
+              where: {
+                organizationId: scope.organizationId,
+                subjectUserId: scope.userId,
+                triggerEvent: PURCHASE_TRIGGER,
+                origin: 'EVENT',
+                outcome: 'EVALUATED',
+                sourceReference: { in: owned.map((grant) => grant.sourceReference) },
+              },
+              select: purchaseEvaluation,
+            })
+          : [];
+
+        // Preserve request positions even for unknown grants. A sibling on the
+        // same order cannot confer eligibility on a grant outside its frozen set.
+        const items: PurchaseReversals['items'] = [];
+        for (const grantId of grantIds) {
+          const grant = owned.find((row) => row.id === grantId);
+          const evaluation =
+            grant &&
+            evaluations.find((row) => matchesPurchaseEvaluation(row, scope, grant.sourceReference));
+          const reversal =
+            grant &&
+            evaluation?.outcome === 'EVALUATED' &&
+            frozenPurchaseRules(evaluation.ruleIds)?.has(grant.ruleId)
+              ? await readOwnedPurchaseReversal(tx, grantId, grant.sourceReference)
+              : null;
+          items.push({ grantId, ...(reversal && { reversal }) });
+        }
+        return { ...scope, items };
       },
       { isolationLevel: 'RepeatableRead' },
     );

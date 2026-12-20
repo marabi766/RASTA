@@ -43,6 +43,7 @@ import {
   type OutstandingSummary,
   type PurchaseDetail,
   type PurchaseLookup,
+  type PurchaseReversals,
   type PurchaseSummary,
   RewardService,
 } from './reward.service';
@@ -62,10 +63,12 @@ import {
   legacyCreateRewardRuleSchema,
   REWARD_FINGERPRINT_VERSION,
   listRewardRulesQuerySchema,
+  MAX_PURCHASE_REVERSALS,
   myParticipationQuerySchema,
   myRecognitionQuerySchema,
   myPurchaseQuerySchema,
   purchaseLookupSchema,
+  purchaseReversalsSchema,
   myRewardsQuerySchema,
   outstandingStatuses,
   purchaseDiscrepancies,
@@ -77,6 +80,7 @@ import {
   type ListRewardRulesQuery,
   type MyPurchaseQuery,
   type PurchaseLookupDto,
+  type PurchaseReversalsDto,
   type MyRewardsQuery,
   type RewardBalanceView,
   type RewardRuleApiView,
@@ -85,6 +89,7 @@ import {
 } from './dto';
 
 const issuanceQuery = z.strictObject({});
+const purchaseReversalsQuery = z.strictObject({});
 interface IssuanceView {
   source: 'FIXTURE';
   history: readonly IssuanceHistoryEntry[];
@@ -421,6 +426,67 @@ export class RewardController {
       'orderId' in body ? body.orderId : body,
       query.includeReservedPoints === 'true',
     );
+    assertOwnRewardRows([result]);
+    return result;
+  }
+
+  @Post('me/purchase/reversals')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @RequirePlatformUserId()
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
+  @ApiOperation({
+    summary: 'Review settlement reversals for the caller’s purchase grants',
+    description:
+      'Read only. One item per submitted ID in request order. Unknown, foreign and unverified grants return only the submitted ID.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['grantIds'],
+      properties: {
+        grantIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_REVERSALS,
+          uniqueItems: true,
+          items: { type: 'string', description: 'Purchase reward grant ID (RWD_…)' },
+        },
+      },
+    },
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['organizationId', 'userId', 'items'],
+      properties: {
+        organizationId: { type: 'string' },
+        userId: { type: 'string' },
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PURCHASE_REVERSALS,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['grantId'],
+            properties: { grantId: { type: 'string' }, reversal: purchaseReversalSchema },
+          },
+        },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid, duplicate or out-of-range grant list or unexpected fields.',
+  })
+  async purchaseReversals(
+    @Body(zodPipe(purchaseReversalsSchema)) body: PurchaseReversalsDto,
+    @Query(zodPipe(purchaseReversalsQuery)) _query: z.infer<typeof purchaseReversalsQuery>,
+  ): Promise<PurchaseReversals> {
+    this.assertAccess();
+    const result = await this.rewards.myPurchaseReversals(body.grantIds);
     assertOwnRewardRows([result]);
     return result;
   }
