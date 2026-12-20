@@ -11,6 +11,8 @@ import {
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { loadEconomicEnv, SERVICE_NAME } from '../src/config/env';
+import { ECONOMIC_EVENTS } from '../src/events/events';
+import { LedgerRepository } from '../src/ledger/ledger.repository';
 import { LedgerService } from '../src/ledger/ledger.service';
 import { LocalIntegrationModule, type LocalRewardAdapters } from '../src/local-integration.module';
 import { EconomicGaugeSampler } from '../src/observability/gauge-sampler';
@@ -19,6 +21,7 @@ import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliat
 import { type ExtendedPrismaClient, PrismaService } from '../src/prisma/prisma.service';
 import { RewardFixtureRecovery } from '../src/reward/fixture-recovery';
 import { IssuancePostingSimulation } from '../src/reward/issuance-posting-simulation';
+import { LocalPurchaseDispatcher } from '../src/reward/purchase-dispatcher';
 import { PurchasePostingSimulation } from '../src/reward/purchase-posting-simulation';
 import { RewardService } from '../src/reward/reward.service';
 import { LOGGER } from '../src/tokens';
@@ -345,6 +348,44 @@ function testEnvironment(profile = provinceJson('parts', 'insurance', 'rewards')
   });
 }
 
+function disabledEnvironments() {
+  return [
+    { ...testEnvironment(), NODE_ENV: 'production' as const },
+    { ...testEnvironment(), NODE_ENV: 'development' as const },
+    testEnvironment(provinceJson('parts', 'insurance')),
+    testEnvironment(provinceJson('insurance', 'rewards')),
+    testEnvironment(provinceJson('parts', 'rewards')),
+  ];
+}
+
+// Exercise the real economic producer with an isolated transaction sink.
+// The app's own financial writes and relay must remain untouched.
+async function completionRecord(app: INestApplication) {
+  const producer = new LedgerService(
+    app.get(LedgerRepository),
+    app.get(PrismaService),
+    testEnvironment(),
+    silentLogger,
+  );
+  const create = jest
+    .fn<Promise<void>, [{ data: { payload: Record<string, unknown> } }]>()
+    .mockResolvedValue(undefined);
+  const tx = {
+    $queryRawUnsafe: jest.fn().mockResolvedValue([{ allocated: 1n }]),
+    outboxMessage: { create },
+  } as unknown as ExtendedPrismaClient;
+  await runWithContext(system, () =>
+    producer.enqueue(tx, {
+      eventName: ECONOMIC_EVENTS.SETTLEMENT_COMPLETED,
+      aggregateId: settlementId,
+      organizationId,
+      payload: settled.payload,
+    }),
+  );
+  expect(create).toHaveBeenCalledTimes(1);
+  return create.mock.calls[0][0].data;
+}
+
 // Keep the real controllers, context middleware, guards and exception filter.
 async function start(adapters?: LocalRewardAdapters) {
   const env = testEnvironment();
@@ -465,13 +506,7 @@ describe('provincial reward statements through AppModule', () => {
 
   it('rejects local integration outside test or without both sources and rewards', () => {
     const { adapters } = rewardFixture();
-    for (const env of [
-      { ...testEnvironment(), NODE_ENV: 'production' as const },
-      { ...testEnvironment(), NODE_ENV: 'development' as const },
-      testEnvironment(provinceJson('parts', 'insurance')),
-      testEnvironment(provinceJson('insurance', 'rewards')),
-      testEnvironment(provinceJson('parts', 'rewards')),
-    ]) {
+    for (const env of disabledEnvironments()) {
       expect(() => AppModule.forLocalIntegration(env, adapters)).toThrow(
         'Local reward integration',
       );
@@ -728,22 +763,83 @@ describe('provincial reward statements through AppModule', () => {
     expect(commits).toHaveLength(1);
   });
 
+  it('rejects disabled, unauthorized and forged source deliveries before posting', async () => {
+    const { adapters, resolveSettlement, query, order, commits } = rewardFixture();
+    harness = await start(adapters);
+    const { app } = harness;
+    const simulation = app.get(PurchasePostingSimulation);
+    const record = await completionRecord(app);
+    const dispatcher = new LocalPurchaseDispatcher(simulation, testEnvironment());
+    const rejectBoth = async (local: LocalPurchaseDispatcher): Promise<void> => {
+      expect(await local.dispatch(record)).toBeNull();
+      expect(await local.dispatch(applied)).toBeNull();
+    };
+
+    await rejectBoth(dispatcher);
+    await runWithContext({ ...system, roles: [] }, () => rejectBoth(dispatcher));
+    await runWithContext({ ...system, callerService: 'marketplace-service' }, () =>
+      rejectBoth(dispatcher),
+    );
+    await runWithContext(system, async () => {
+      for (const env of disabledEnvironments()) {
+        await rejectBoth(new LocalPurchaseDispatcher(simulation, env));
+      }
+      const envelope = record.payload;
+      const wrongStream = 'TXN_00000000000000000000000002';
+      for (const bad of [
+        envelope,
+        { ...record, topic: 'unrelated' },
+        { ...record, organizationId: foreign },
+        { ...record, headers: {} },
+        { ...record, streamSeq: 2 },
+        { ...record, id: '00000000000000000000000001' },
+        { ...record, aggregateId: 'STL_00000000000000000000000002' },
+        { ...record, partitionKey: wrongStream, payload: { ...envelope, streamKey: wrongStream } },
+        { ...record, payload: { ...envelope, producer: 'marketplace-service' } },
+        { ...record, payload: { ...envelope, payload: { ...settled.payload, userId } } },
+        { ...applied, tenantId: foreign },
+        { ...applied, aggregateId: settlementId },
+        { ...applied, payload: { reversalId, status: 'PENDING' } },
+        { ...applied, payload: { ...applied.payload, userId } },
+      ]) {
+        expect(await dispatcher.dispatch(bad)).toBeNull();
+      }
+      expect(resolveSettlement).not.toHaveBeenCalled();
+      expect(order).not.toHaveBeenCalled();
+      expect(query).not.toHaveBeenCalled();
+
+      // A structurally valid delivery is still only a claim about the owner's facts.
+      const inflated = { ...settled.payload, grossAmountMinor: '110', netAmountMinor: '109' };
+      expect(
+        await dispatcher.dispatch({ ...record, payload: { ...envelope, payload: inflated } }),
+      ).toBeNull();
+      expect(resolveSettlement).toHaveBeenCalledWith(organizationId, settlementId);
+      query.mockResolvedValueOnce([{ ...target, status: 'OPEN' }]);
+      expect(await dispatcher.dispatch(applied)).toBeNull();
+      expect(query).toHaveBeenCalledTimes(1);
+    });
+    expect(commits).toHaveLength(0);
+    await post(app).send({ orderId }).expect(200, { source: 'FIXTURE', statement: null });
+  });
+
   it('posts and reverses both verified sources independently once in one app', async () => {
     const { adapters, readIssuance, query, order, commits } = rewardFixture();
     harness = await start(adapters);
     const { app } = harness;
     const simulation = app.get(PurchasePostingSimulation);
+    const dispatcher = new LocalPurchaseDispatcher(simulation, testEnvironment());
+    const record = await completionRecord(app);
     const purchase = { ...scope, settlementId };
     const otherTenant = { ...system, organizationId: foreign };
     await runWithContext(otherTenant, async () => {
-      expect(await simulation.deliver(settled)).toBeNull();
-      expect(await simulation.deliver(applied)).toBeNull();
+      expect(await dispatcher.dispatch(record)).toBeNull();
+      expect(await dispatcher.dispatch(applied)).toBeNull();
     });
     expect(query).not.toHaveBeenCalled();
     expect(order).not.toHaveBeenCalled();
     const grants = await runWithContext(system, async () => {
-      expect(await simulation.deliver(settled)).toEqual({ addedPoints: points });
-      expect(await simulation.deliver(settled)).toEqual({ addedPoints: 0 });
+      expect(await dispatcher.dispatch(record)).toEqual({ addedPoints: points });
+      expect(await dispatcher.dispatch(record)).toEqual({ addedPoints: 0 });
       return simulation.reversal(purchase)?.postedGrants(purchase);
     });
     expect(order).toHaveBeenCalledWith(organizationId, orderId);
@@ -825,7 +921,7 @@ describe('provincial reward statements through AppModule', () => {
             },
           },
         ]);
-      const result = await runWithContext(system, () => simulation.deliver(applied));
+      const result = await runWithContext(system, () => dispatcher.dispatch(applied));
       expect(result).toEqual(added === null ? null : { compensatedGrants: added });
       // Both case resolution and grant verification must run again on replay.
       expect(query.mock.calls.map(([, selection]) => selection)).toEqual([
@@ -849,7 +945,7 @@ describe('provincial reward statements through AppModule', () => {
 
     // Even a late duplicate with stale SETTLED evidence cannot reopen the award.
     await runWithContext(system, async () => {
-      expect(await simulation.deliver(settled)).toEqual({ addedPoints: 0 });
+      expect(await dispatcher.dispatch(record)).toEqual({ addedPoints: 0 });
       expect(simulation.reversal(purchase)?.postedGrants(purchase)).toEqual(grants);
     });
     expect(commits).toHaveLength(1);
