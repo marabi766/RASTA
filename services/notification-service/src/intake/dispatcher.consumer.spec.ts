@@ -1,10 +1,11 @@
 import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
-import { orderFulfilled, orderReceiptConfirmed } from '../../test/order-fulfilled';
+import { orderFailed, orderFulfilled, orderReceiptConfirmed } from '../../test/order-fulfilled';
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
 import {
+  ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   rulesForProfile,
@@ -118,11 +119,16 @@ describe('DispatcherConsumer.handle', () => {
     };
   }
 
-  describe('parts order fulfillment', () => {
+  describe('parts order notifications', () => {
     const buyer = 'ORG-BUYER';
     const supplier = 'ORG-SUPPLIER';
     const event = orderFulfilled(buyer, supplier);
     const receipt = orderReceiptConfirmed(event);
+    const failed = orderFailed(buyer, supplier);
+    const failure = {
+      ...failed,
+      payload: { ...failed.payload, refusalReason: 'PRIVATE-REFUSAL' },
+    };
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
     const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
 
@@ -235,11 +241,77 @@ describe('DispatcherConsumer.handle', () => {
       });
     });
 
+    it('links only the failed buyer order and deduplicates retries and reissued events', async () => {
+      const { consumer, ingest, logger } = setup();
+      await consumer.handle(failure, marketplace);
+      await consumer.handle(failure, retry);
+      await consumer.handle({ ...failure, eventId: ulid() }, retry);
+      await consumer.handle(orderFailed(buyer, supplier), marketplace);
+      const intent = ingest.mock.calls[0]![0];
+      const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
+      expect(keys.slice(0, 3)).toEqual(Array(3).fill(intent.dedupeKey));
+      expect(keys[3]).toBeDefined();
+      expect(keys[3]).not.toBe(intent.dedupeKey);
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.failed',
+        subjectType: 'Order',
+        subjectId: failure.aggregateId,
+        sourceTopic: marketplace.topic,
+        severity: 'WARNING',
+      });
+      expect(intent.contextData).toEqual({ orderId: failure.aggregateId });
+      expect(ORDER_FAILED_RULE.recipientRoles).toEqual(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_FAILED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject({
+        title: 'سفارش قطعات ناموفق بود',
+        body: 'رزرو وجه برای این سفارش انجام نشد. جزئیات را در صفحه سفارش ببینید.',
+        actionPath: '/orders/' + failure.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        ['PRIVATE-REFUSAL', supplier, '918273645', 'IRR'],
+        { input: failure.payload },
+      );
+    });
+
+    it('rejects misbound or malformed funding failures before storing an intent', async () => {
+      const { consumer, ingest, logger } = setup();
+      const invalidId = '../private';
+      for (const override of [
+        { tenantId: supplier },
+        { producer: 'economic-service' },
+        { aggregateType: 'Payment' },
+        { aggregateId: 'ORD_' + ulid() },
+        { streamKey: 'ORD_' + ulid() },
+        {
+          aggregateId: invalidId,
+          streamKey: invalidId,
+          payload: { ...failure.payload, orderId: invalidId },
+        },
+        { payload: { ...failure.payload, supplierOrganizationId: buyer } },
+        { payload: { ...failure.payload, totalAmountMinor: '1.50' } },
+        { payload: { ...failure.payload, currency: '' } },
+        { payload: { ...failure.payload, failedAt: null } },
+      ]) {
+        await expect(consumer.handle({ ...failure, ...override }, retry)).rejects.toBeInstanceOf(
+          PoisonEventError,
+        );
+      }
+      await expect(consumer.handle(failure, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, ['PRIVATE-REFUSAL', supplier, '918273645'], {
+        input: failure.payload,
+      });
+    });
+
     it('ignores live and retry deliveries without parts', async () => {
       const { consumer, ingest } = setup('rewards');
       for (const source of [marketplace, retry]) {
         await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(receipt, source)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle(failure, source)).resolves.toBe('SKIPPED');
       }
       expect(ingest).not.toHaveBeenCalled();
     });

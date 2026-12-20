@@ -285,10 +285,19 @@ const orderFulfilledPayload = orderParties
     path: ['receiptDueAt'],
   });
 
-const orderReceiptConfirmedPayload = orderParties
+const orderWithAmount = orderParties.extend({
+  totalAmountMinor: z.string().regex(/^\d{1,30}$/),
+  currency: plainText().min(3).max(8),
+});
+
+const orderFailedPayload = orderWithAmount
+  .extend({ failedAt: z.iso.datetime() })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  });
+
+const orderReceiptConfirmedPayload = orderWithAmount
   .extend({
-    totalAmountMinor: z.string().regex(/^\d{1,30}$/),
-    currency: plainText().min(3).max(8),
     confirmedBy: plainText().min(1).max(128),
     confirmedAt: z.iso.datetime(),
   })
@@ -343,6 +352,21 @@ export const ORDER_RECEIPT_CONFIRMED_RULE: NotificationRule<
     key: 'order.receipt-confirmed.in-app',
     title: 'دریافت سفارش قطعات تأیید شد',
     body: 'تأیید دریافت این سفارش ثبت شد. جزئیات را در صفحه سفارش ببینید.',
+  },
+};
+
+export const ORDER_FAILED_RULE: NotificationRule<z.infer<typeof orderFailedPayload>> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.failed',
+  eventName: 'ORDER_FAILED',
+  payloadSchema: orderFailedPayload,
+  severity: 'WARNING',
+  dedupeBucket: () => 'failed',
+  template: {
+    ...orderTemplate,
+    key: 'order.failed.in-app',
+    title: 'سفارش قطعات ناموفق بود',
+    body: 'رزرو وجه برای این سفارش انجام نشد. جزئیات را در صفحه سفارش ببینید.',
   },
 };
 
@@ -605,6 +629,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   ],
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
   [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
+  [ORDER_FAILED_RULE.eventName, ORDER_FAILED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;

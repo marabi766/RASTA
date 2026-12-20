@@ -2,10 +2,13 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseProvinceProfile } from '@rasta/config';
 import { z } from 'zod';
+import { CHANNEL_DEFAULTS } from '../preferences/defaults';
+import { resolvePreference } from '../preferences/precedence';
 import {
   INSPECTION_EXPIRING_RULE,
   INSURANCE_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
+  ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
@@ -52,6 +55,7 @@ const RULES = [
   INSURANCE_EXPIRING_RULE,
   INSPECTION_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
+  ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
@@ -73,11 +77,29 @@ const financeEvents = [
 ];
 
 describe('rule catalogue', () => {
+  it('honours the buyer’s ORDERS opt-out for failed orders', () => {
+    const disabled = {
+      scope: 'CATEGORY',
+      scopeKey: 'ORDERS',
+      channel: 'IN_APP',
+      enabled: false,
+    } as const;
+    expect(resolvePreference([], ORDER_FAILED_RULE, 'IN_APP', CHANNEL_DEFAULTS).enabled).toBe(true);
+    expect(
+      resolvePreference([disabled], ORDER_FAILED_RULE, 'IN_APP', CHANNEL_DEFAULTS),
+    ).toMatchObject({
+      enabled: false,
+      layer: 'CATEGORY',
+      suppressionReason: 'PREFERENCE_OPT_OUT',
+    });
+  });
+
   it('indexes each supported event and rule key once', () => {
     expect([...RULES_BY_EVENT.keys()].sort()).toEqual([
       'INSPECTION_EXPIRING',
       'INSURANCE_EXPIRING',
       'MAINTENANCE_DUE',
+      'ORDER_FAILED',
       'ORDER_FULFILLED',
       'ORDER_RECEIPT_CONFIRMED',
       'PAYMENT_CAPTURE_UNRECONCILED',
@@ -95,7 +117,7 @@ describe('rule catalogue', () => {
   it.each([
     {
       modules: ['parts'],
-      events: [...financeEvents, 'ORDER_FULFILLED', 'ORDER_RECEIPT_CONFIRMED'],
+      events: [...financeEvents, 'ORDER_FULFILLED', 'ORDER_RECEIPT_CONFIRMED', 'ORDER_FAILED'],
     },
     { modules: ['procurement', 'rfq'], events: financeEvents },
     { modules: ['rewards'], events: financeEvents },
@@ -295,7 +317,12 @@ describe('the producers still declare the fields the catalogue reads', () => {
       new RegExp(`export const ${schemaName} = z\\.object\\(\\{([\\s\\S]*?)\\}\\)`),
     );
     if (!block) throw new Error(`${schemaName} not found in producer source`);
-    return [...(block[1] as string).matchAll(/^\s*(\w+)[:,]/gm)].map((match) => match[1] as string);
+    const fields = (block[1] as string).replace('...orderParties,', () => {
+      const parties = source.match(/const orderParties = \{([\s\S]*?)\};/);
+      if (!parties) throw new Error('orderParties not found in producer source');
+      return parties[1] as string;
+    });
+    return [...fields.matchAll(/^\s*(\w+)[:,]/gm)].map((match) => match[1] as string);
   }
 
   it('INSURANCE_EXPIRING', () => {
@@ -321,6 +348,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
   });
 
   it.each([
+    ['orderFailedPayload', ORDER_FAILED_RULE],
     ['orderFulfilledPayload', ORDER_FULFILLED_RULE],
     ['orderReceiptConfirmedPayload', ORDER_RECEIPT_CONFIRMED_RULE],
   ] as const)('%s', (schema, rule) => {
