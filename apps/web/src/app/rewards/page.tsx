@@ -1488,7 +1488,7 @@ export default async function RewardsPage({
             <Section headingId="recognition" title="سطح و نشان‌های من">
               <RecognitionDetails
                 result={recognition}
-                retryHref={pageHref(session, '/rewards#recognition', {
+                retryHref={pageHref(session, '/rewards', {
                   ...historyParams(expanded, returnCursor),
                   review: undefined,
                 })}
