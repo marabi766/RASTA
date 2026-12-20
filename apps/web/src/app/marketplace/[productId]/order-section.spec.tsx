@@ -18,6 +18,7 @@ import { saveUnresolvedOrder } from '@/lib/unresolved-order';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 
 import { OffersScreen, type OffersScreenProps } from './OffersScreen';
+import MarketplacePage from '../page';
 import ProductOffersPage from './page';
 import { submitPlaceOrder } from './place-order-actions';
 import { bindingOf } from '@/test/unresolved-binding';
@@ -207,6 +208,106 @@ describe('the order section', () => {
     return { env, session };
   }
 
+  async function visit(query: Record<string, string>, ...items: Offer[]) {
+    const sellers = items.map((item) => qualified(item.supplierOrganizationId));
+    const gateway = jest.mocked(callGateway).mockClear();
+    gateway
+      .mockResolvedValueOnce({ data: PRODUCT, correlationId: 'product' })
+      .mockResolvedValueOnce({ data: { items }, correlationId: 'offers' })
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' })
+      .mockResolvedValueOnce({
+        data: { items: sellers, nextCursor: null, hasMore: false },
+        correlationId: 'directory',
+      });
+    const tree = await ProductOffersPage({
+      params: Promise.resolve({ productId: PRODUCT.id }),
+      searchParams: Promise.resolve(query),
+    });
+    cleanup();
+    const view = render(<>{(tree.props as { children: ReactNode }).children}</>);
+    expect(gateway.mock.calls[1]?.[0].path).toBe(`/v1/products/PRD_1/offers?sort=${query.sort}`);
+    for (const [request] of gateway.mock.calls) expect(request.method ?? 'GET').toBe('GET');
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+    const checkout = within(view.getByRole('form', { name: 'ثبت سفارش' }));
+    expect(checkout.getByRole('combobox')).toHaveValue('');
+    expect(checkout.getByRole('button')).toBeDisabled();
+    expect(checkout.getByRole('textbox')).toHaveValue(query.quantity);
+    const comparison = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
+    expect(comparison).toHaveValue(query.quantity);
+    return {
+      checkout,
+      comparison,
+      rows: within(view.getByRole('table')).getAllByRole('row').slice(1),
+      sort: view.getByRole('form', { name: 'ترتیب پیشنهادها' }) as HTMLFormElement,
+    };
+  }
+
+  it.each([
+    { input: '۰۰۵', quantity: '5', available: true },
+    { input: '٦', quantity: '6', available: false },
+  ])(
+    'matches catalogue terms to comparison for $input units',
+    async ({ input, quantity, available }) => {
+      const { env, session } = signedBuyer();
+      try {
+        jest.mocked(currentSession).mockResolvedValue(session);
+        const ctx = pageContext(session);
+        const sort = 'PRICE_ASC';
+        const items = [
+          {
+            ...OFFER('OFR_1', 'ORG-SMALL'),
+            unitPriceMinor: '100000',
+            availableQuantity: 4,
+            leadTimeDays: 1,
+          },
+          {
+            ...OFFER('OFR_2', 'ORG-BULK'),
+            unitPriceMinor: '200000',
+            minimumQuantity: 7,
+            leadTimeDays: 2,
+          },
+          { ...OFFER('OFR_3', 'ORG-EXACT'), minimumQuantity: 5, availableQuantity: 5 },
+        ];
+        const gateway = jest.mocked(callGateway).mockClear();
+        gateway
+          .mockResolvedValueOnce({
+            data: { items: [{ ...PRODUCT, offers: items }] },
+            correlationId: 'catalogue',
+          })
+          .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+        const tree = await MarketplacePage({
+          searchParams: Promise.resolve({ ctx, sort, quantity: input }),
+        });
+        const view = render(<>{(tree.props as { children: ReactNode }).children}</>);
+        expect(gateway.mock.calls[0]?.[0].path).toBe('/v1/products?sort=PRICE_ASC');
+        expect(view.getByRole('textbox', { name: /تعداد درخواستی/ })).toHaveValue(quantity);
+        const table = view.getByRole('table');
+        if (available) {
+          expect(table).toHaveTextContent(formatMoney(300000n));
+          expect(table).toHaveTextContent('۵ روز');
+        } else {
+          expect(table).toHaveTextContent('ناموجود برای سفارش');
+          expect(table).not.toHaveTextContent(/ریال|روز/);
+        }
+        const link = within(table).getByRole<HTMLAnchorElement>('link', { name: PRODUCT.name });
+        expect(link.pathname).toBe('/marketplace/PRD_1');
+        const query = Object.fromEntries(new URLSearchParams(link.search));
+        expect(query).toEqual({ ctx, sort, quantity });
+        const { rows } = await visit(query, ...items);
+        expect(rows[0]).toHaveTextContent('موجودی کافی نیست');
+        expect(rows[1]).toHaveTextContent('تعداد کمتر از حداقل سفارش است');
+        if (available) {
+          expect(rows[2]).toHaveTextContent(`جمع برآوردی: ${formatMoney(1500000n)}`);
+        } else {
+          expect(rows[2]).toHaveTextContent('موجودی کافی نیست');
+          for (const row of rows) expect(row).not.toHaveTextContent('جمع برآوردی');
+        }
+      } finally {
+        env.restore();
+      }
+    },
+  );
+
   it('carries repeat and edited counts through sorting and prices only the refreshed rows', async () => {
     const { env, session } = signedBuyer();
     try {
@@ -214,42 +315,6 @@ describe('the order section', () => {
       const ctx = pageContext(session);
       const cheaper = OFFER('OFR_1', 'ORG-SELLER');
       const second = { ...OFFER('OFR_2', 'ORG-FRESH'), unitPriceMinor: '9007199254740993' };
-
-      async function visit(query: Record<string, string>, ...items: Offer[]) {
-        const sellers = items.map((item) => qualified(item.supplierOrganizationId));
-        const gateway = jest.mocked(callGateway).mockClear();
-        gateway
-          .mockResolvedValueOnce({ data: PRODUCT, correlationId: 'product' })
-          .mockResolvedValueOnce({ data: { items }, correlationId: 'offers' })
-          .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' })
-          .mockResolvedValueOnce({
-            data: { items: sellers, nextCursor: null, hasMore: false },
-            correlationId: 'directory',
-          });
-        const tree = await ProductOffersPage({
-          params: Promise.resolve({ productId: PRODUCT.id }),
-          searchParams: Promise.resolve(query),
-        });
-        cleanup();
-        const view = render(<>{(tree.props as { children: ReactNode }).children}</>);
-        expect(gateway.mock.calls[1]?.[0].path).toBe(
-          `/v1/products/PRD_1/offers?sort=${query.sort}`,
-        );
-        for (const [request] of gateway.mock.calls) expect(request.method ?? 'GET').toBe('GET');
-        expect(submitPlaceOrder).not.toHaveBeenCalled();
-        const checkout = within(view.getByRole('form', { name: 'ثبت سفارش' }));
-        expect(checkout.getByRole('combobox')).toHaveValue('');
-        expect(checkout.getByRole('button')).toBeDisabled();
-        expect(checkout.getByRole('textbox')).toHaveValue(query.quantity);
-        const comparison = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
-        expect(comparison).toHaveValue(query.quantity);
-        return {
-          checkout,
-          comparison,
-          rows: within(view.getByRole('table')).getAllByRole('row').slice(1),
-          sort: view.getByRole('form', { name: 'ترتیب پیشنهادها' }) as HTMLFormElement,
-        };
-      }
 
       function apply(
         form: HTMLFormElement,

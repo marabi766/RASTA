@@ -110,7 +110,7 @@ describe('ranked marketplace results', () => {
     const submitted = Object.fromEntries(
       Array.from(new FormData(form), ([name, value]) => [name, String(value)] as const),
     );
-    expect(submitted).toEqual({ ...initial, limit });
+    expect(submitted).toEqual({ ...initial, limit, quantity: '' });
     view.rerender(await results(submitted));
 
     const [{ path, credential }] = jest.mocked(callGateway).mock.calls[1];
@@ -148,6 +148,64 @@ describe('ranked marketplace results', () => {
     },
   );
 
+  it('binds quantity alone and takes both minima only from eligible third parties', async () => {
+    const cheaper = { ...OFFER, unitPriceMinor: '100000', leadTimeDays: 1 };
+    const offers = [
+      OFFER,
+      { ...OFFER, id: 'FAST', unitPriceMinor: '400000', leadTimeDays: 2 },
+      { ...cheaper, id: 'OWN', supplierOrganizationId: buyer.organizationId },
+      { ...cheaper, id: 'UNKNOWN', supplierQualification: 'UNAVAILABLE' },
+    ];
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: { items: [{ ...PRODUCT, offers }] },
+      correlationId: 'quantity',
+    });
+    const query = boundQuery(buyer, { quantity: '۱۵' });
+    render(await results(query));
+    expect(screen.getByRole('table')).toHaveTextContent(formatMoney(300000n));
+    expect(screen.getByRole('table')).toHaveTextContent('۲ روز');
+    expect(screen.getByRole('link')).toHaveAttribute(
+      'href',
+      `/marketplace/PRD_1?quantity=15&ctx=${query.ctx}`,
+    );
+  });
+
+  it.each(['0', '1.2', '۱۰۰۰۰۰۱', ['1', '2']].map((quantity) => ({ quantity })))(
+    'withholds prices for invalid or ambiguous quantity $quantity',
+    async ({ quantity }) => {
+      render(await results(boundQuery(buyer, { quantity })));
+      expect(screen.getByRole('alert')).toHaveTextContent('تعداد درخواستی');
+      expect(screen.getByRole('textbox', { name: /تعداد درخواستی/ })).toBeInvalid();
+      expect(screen.queryByRole('table')).toBeNull();
+      expect(callGateway).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['PRICE_ASC', ['PRD_2', 'PRD_1', 'PRD_3']],
+    ['PRICE_DESC', ['PRD_1', 'PRD_2', 'PRD_3']],
+    ['LEAD_TIME_ASC', ['PRD_1', 'PRD_2', 'PRD_3']],
+  ] as const)(
+    'ranks the displayed terms for %s without rounding or exceeding the order cap',
+    async (sort, order) => {
+      const items = [
+        '9007199254740993',
+        '9007199254740992',
+        String(MAX_AMOUNT_MINOR / 2n + 1n),
+      ].map((unitPriceMinor, index) => {
+        const product = rankedProduct(index + 1);
+        return { ...product, offers: [{ ...product.offers[0]!, unitPriceMinor }] };
+      });
+      jest.mocked(callGateway).mockResolvedValueOnce({ data: { items }, correlationId: 'rank' });
+      const query = boundQuery(buyer, { sort, quantity: '2' });
+      render(await results(query));
+      expect(screen.getByText('ناموجود برای سفارش')).toBeVisible();
+      expect(screen.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
+        order.map((id) => `/marketplace/${id}?sort=${sort}&quantity=2&ctx=${query.ctx}`),
+      );
+    },
+  );
+
   it('discards the expanded search after switching organizations', async () => {
     const other = {
       ...buyer,
@@ -155,11 +213,13 @@ describe('ranked marketplace results', () => {
       accessToken: actingAccessToken('ORG_OTHER'),
     };
     jest.mocked(currentSession).mockResolvedValue(other);
-    render(await results(boundQuery(buyer, { ...filters, limit: '100' })));
+    render(await results(boundQuery(buyer, { ...filters, limit: '100', quantity: '5' })));
     const [{ path, credential }] = jest.mocked(callGateway).mock.calls[0];
     expect(path).toBe('/v1/products');
     expect(credentialHeaders(credential)['x-organization-id']).toBe('ORG_OTHER');
     expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue('25');
+    expect(screen.getByRole('textbox', { name: /تعداد درخواستی/ })).toHaveValue('');
+    expect(screen.getAllByRole('link')[0]).toHaveAttribute('href', '/marketplace/PRD_1');
   });
 
   it('withholds a response exceeding the requested window', async () => {
