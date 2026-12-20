@@ -129,14 +129,15 @@ export function decideIntake(
     (rule.subjectProducer !== undefined &&
       (envelope.producer !== rule.subjectProducer ||
         envelope.aggregateType !== rule.subjectType ||
-        envelope.aggregateId !== subjectId))
+        envelope.aggregateId !== subjectId ||
+        (envelope.streamKey !== undefined && envelope.streamKey !== subjectId)))
   ) {
     throw new PoisonEventError(
       POISON_REASONS.PAYLOAD_INVALID,
       `${envelope.eventName} ${envelope.eventId} source or aggregate mismatch`,
     );
   }
-  const bucket = rule.dedupeBucket(payload);
+  const bucket = rule.dedupeBucket(payload, envelope.streamSeq);
   const { context, dropped } = sanitiseContext(payload, rule.contextAllowlist);
 
   return {

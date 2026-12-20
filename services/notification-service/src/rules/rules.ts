@@ -68,7 +68,7 @@ export interface NotificationRule<TPayload = unknown> {
    * The coarse time bucket the dedupe key closes over (ADR § 3). Two events
    * with the same subject and the same bucket are one notification.
    */
-  dedupeBucket(payload: TPayload): string;
+  dedupeBucket(payload: TPayload, streamSeq?: number): string;
   /** The only payload keys that may enter `contextData` (ADR § 10). */
   readonly contextAllowlist: readonly string[];
   readonly severity: Severity;
@@ -248,38 +248,83 @@ const refundIdentifier = z
   .string()
   .max(128)
   .regex(/^[^\s|\p{Cc}]+$/u);
-const refundUnreconciledPayload = z.object({
+const refundPayload = z.object({
   organizationId: refundIdentifier,
   paymentIntentId: refundIdentifier,
   simulated: z.literal(true),
 });
+const refundedPayload = refundPayload.extend({
+  reversalJournalId: refundIdentifier,
+  refundedAt: z.iso.datetime(),
+});
+const refundFailedPayload = refundPayload.extend({
+  reason: z.literal('PROVIDER_DECLINED'),
+  failedAt: z.iso.datetime(),
+});
 
-// One warning per unresolved payment. No monetary details, identifiers or
-// provider diagnostics belong in the message, link or an email template.
-export const PAYMENT_REFUND_UNRECONCILED_RULE: NotificationRule<
-  z.infer<typeof refundUnreconciledPayload>
-> = {
-  ruleKey: 'payment.refund-unreconciled',
-  eventName: 'PAYMENT_REFUND_UNRECONCILED',
+// No amount, wallet id, operator or provider diagnostics in context or links.
+const refundScope = {
   topic: SOURCE_TOPICS.economic,
   subjectProducer: 'economic-service',
-  payloadSchema: refundUnreconciledPayload,
   subjectType: 'PaymentIntent',
-  subjectId: (payload) => payload.paymentIntentId,
-  dedupeBucket: () => 'pending',
+  subjectId: (payload: z.infer<typeof refundPayload>): string => payload.paymentIntentId,
   contextAllowlist: [],
-  severity: 'WARNING',
   classification: 'ROUTINE',
   category: 'FINANCE',
   mandatoryChannels: [],
   recipientRoles: ['ORGANIZATION_ADMIN'],
+} as const;
+const walletTemplate = {
+  version: TEMPLATE_CATALOGUE_VERSION,
+  requiredVariables: [],
+  actionPath: '/wallet',
+} as const;
+
+export const PAYMENT_REFUND_UNRECONCILED_RULE: NotificationRule<z.infer<typeof refundPayload>> = {
+  ...refundScope,
+  ruleKey: 'payment.refund-unreconciled',
+  eventName: 'PAYMENT_REFUND_UNRECONCILED',
+  payloadSchema: refundPayload,
+  dedupeBucket: () => 'pending',
+  severity: 'WARNING',
   template: {
+    ...walletTemplate,
     key: 'payment.refund-unreconciled.in-app',
-    version: TEMPLATE_CATALOGUE_VERSION,
     title: 'بازپرداخت شبیه‌سازی‌شده در انتظار بررسی است',
     body: 'نتیجهٔ بازپرداخت هنوز قطعی نیست. برای پیگیری، کیف پول سازمان را بررسی کنید.',
-    requiredVariables: [],
-    actionPath: '/wallet',
+  },
+};
+
+export const PAYMENT_REFUNDED_RULE: NotificationRule<z.infer<typeof refundedPayload>> = {
+  ...refundScope,
+  ruleKey: 'payment.refunded',
+  eventName: 'PAYMENT_REFUNDED',
+  payloadSchema: refundedPayload,
+  dedupeBucket: () => 'refunded',
+  severity: 'INFO',
+  template: {
+    ...walletTemplate,
+    key: 'payment.refunded.in-app',
+    title: 'بازپرداخت شبیه‌سازی‌شده انجام شد',
+    body: 'جزئیات بازپرداخت را در گردش حساب کیف پول سازمان ببینید.',
+  },
+};
+
+export const PAYMENT_REFUND_FAILED_RULE: NotificationRule<z.infer<typeof refundFailedPayload>> = {
+  ...refundScope,
+  ruleKey: 'payment.refund-failed',
+  eventName: 'PAYMENT_REFUND_FAILED',
+  payloadSchema: refundFailedPayload,
+  // ADR-064 § 9: distinct declines can share a timestamp. Only legacy
+  // envelopes without a stream position need the producer's failure time.
+  dedupeBucket: (payload, streamSeq) =>
+    streamSeq === undefined ? payload.failedAt : `attempt:${streamSeq}`,
+  severity: 'WARNING',
+  template: {
+    ...walletTemplate,
+    key: 'payment.refund-failed.in-app',
+    title: 'بازپرداخت شبیه‌سازی‌شده ناموفق بود',
+    body: 'درخواست بازپرداخت رد شد. برای پیگیری، کیف پول سازمان را بررسی کنید.',
   },
 };
 
@@ -295,6 +340,8 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
     PAYMENT_REFUND_UNRECONCILED_RULE.eventName,
     PAYMENT_REFUND_UNRECONCILED_RULE as NotificationRule,
   ],
+  [PAYMENT_REFUNDED_RULE.eventName, PAYMENT_REFUNDED_RULE as NotificationRule],
+  [PAYMENT_REFUND_FAILED_RULE.eventName, PAYMENT_REFUND_FAILED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
@@ -304,9 +351,9 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
   // Inspection notices share the insurance topic, independently of policy coverage.
   return new Map(
     [...RULES_BY_EVENT].filter(
-      ([event]) =>
+      ([event, rule]) =>
         event === INSPECTION_EXPIRING_RULE.eventName ||
-        (financeEnabled && event === PAYMENT_REFUND_UNRECONCILED_RULE.eventName) ||
+        (financeEnabled && rule.category === 'FINANCE') ||
         (event === INSURANCE_EXPIRING_RULE.eventName && profile.modules.includes('insurance')),
     ),
   );

@@ -3,6 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
+import { refundEvents } from '../../test/refund-events';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer } from '../intake/dispatcher.consumer';
 import { decideIntake, type IntentInput } from '../intake/intake';
@@ -176,6 +177,56 @@ describe('notification dedupe window', () => {
     } as unknown as PrismaService;
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
+
+  it('keeps one notice per recorded refund transition and discards late pending retries per tenant', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { repository, create } = dedupeRepository(db, () => start);
+      const consumer = new DispatcherConsumer(
+        () => {
+          throw new Error('Unexpected broker access');
+        },
+        repository,
+        1,
+        { info: jest.fn(), warn: jest.fn(), debug: jest.fn(), error: jest.fn() },
+        rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
+      );
+      const economic = { topic: 'rasta.economic.v1', partition: 0 };
+      const retry = { ...economic, topic: economic.topic + '.retry' };
+      const a = refundEvents('org-a', 'PAY_1');
+      const b = refundEvents('org-b', 'PAY_1');
+      for (const event of [a.declined, a.nextDecline, a.refunded]) {
+        await expect(consumer.handle(event, economic)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
+          'SKIPPED',
+        );
+      }
+      await consumer.handle(a.pending, retry);
+      await consumer.handle(b.pending, economic);
+      await consumer.handle(b.declined, economic);
+      await consumer.handle({ ...b.pending, eventId: ulid() }, retry);
+      expect(
+        create.mock.calls.map(([{ data }]) => [
+          data.organizationId,
+          data.ruleKey,
+          data.status,
+          data.terminalReason,
+          data.contextData,
+        ]),
+      ).toEqual([
+        ['org-a', 'payment.refund-failed', 'PENDING', null, {}],
+        ['org-a', 'payment.refund-failed', 'PENDING', null, {}],
+        ['org-a', 'payment.refunded', 'PENDING', null, {}],
+        ['org-a', 'payment.refund-unreconciled', 'DISCARDED', 'STALE_STREAM_SEQ', {}],
+        ['org-b', 'payment.refund-unreconciled', 'PENDING', null, {}],
+        ['org-b', 'payment.refund-failed', 'PENDING', null, {}],
+        ['org-b', 'payment.refund-unreconciled', 'DISCARDED', 'STALE_STREAM_SEQ', {}],
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 
   it('accepts one inspection per tenant across retries and repeated facts', async () => {
     const db = new DatabaseSync(':memory:');
@@ -434,12 +485,13 @@ describe('notification dispatch transaction', () => {
     });
     const updateMany = jest.fn().mockResolvedValue({ count: 1 });
     const inbox = jest.fn(table('inAppNotification').createMany);
+    const deliveries = jest.fn(table('notificationDelivery').createMany);
     const tx = {
       notificationIntent: { updateMany },
       notificationPreference: { findMany: async () => preferences },
       notificationQuietHours: { findMany: async () => [] },
       recipientResolution: table('recipientResolution'),
-      notificationDelivery: table('notificationDelivery'),
+      notificationDelivery: { createMany: deliveries },
       deliveryAttempt: table('deliveryAttempt'),
       inAppNotification: { createMany: inbox },
     };
@@ -453,9 +505,10 @@ describe('notification dispatch transaction', () => {
     const profile = parseProvinceProfile({ provinceId: 'example', modules: ['parts'] });
     const repository = new NotificationRepository(prisma, rulesForProfile(profile));
     const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
+    const resolve = jest.fn(async () => ({ recipients, truncated: false }));
     const worker = new ResolutionWorker(
       repository,
-      { resolve: async () => ({ recipients, truncated: false }) },
+      { resolve },
       {
         owner: 'resolution',
         batchSize: 1,
@@ -485,6 +538,10 @@ describe('notification dispatch transaction', () => {
       suppress: () => repository.suppress(intent, 'NO_ELIGIBLE_RECIPIENT'),
       dispatch,
       inbox,
+      deliveries,
+      resolve,
+      recipients,
+      preferences,
       intent,
       updateMany,
       transaction,
@@ -493,6 +550,64 @@ describe('notification dispatch transaction', () => {
       logger,
     };
   }
+
+  it.each(['declined', 'refunded'] as const)(
+    'routes the %s refund only to opted-in admin inboxes with zero email attempts',
+    async (outcome) => {
+      const h = fixture();
+      for (const recipient of h.recipients) {
+        recipient.role = 'ORGANIZATION_ADMIN';
+        h.preferences.push({
+          userId: recipient.userId,
+          scope: 'GLOBAL',
+          scopeKey: null,
+          channel: 'EMAIL',
+          enabled: true,
+        });
+      }
+      const event = refundEvents('org-a', 'PAY_1')[outcome];
+      const decision = decideIntake(
+        event,
+        { topic: 'rasta.economic.v1', partition: 0 },
+        rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
+      );
+      if (decision.kind !== 'INTENT') throw new Error('Expected a refund intent');
+      Object.assign(h.intent, decision.intent);
+      await h.run();
+      expect(h.resolve).toHaveBeenCalledWith(
+        expect.objectContaining({
+          organizationId: 'org-a',
+          roles: ['ORGANIZATION_ADMIN'],
+          correlationId: event.correlationId,
+        }),
+      );
+      expect(h.inbox).toHaveBeenCalledWith({
+        data: ['one', 'two'].map((userId) =>
+          expect.objectContaining({
+            organizationId: 'org-a',
+            userId,
+            actionPath: '/wallet',
+            title: expect.stringContaining('شبیه‌سازی‌شده'),
+          }),
+        ),
+      });
+      expect(h.deliveries).toHaveBeenCalledTimes(1);
+      expect(h.deliveries).toHaveBeenCalledWith({
+        data: expect.arrayContaining(
+          h.recipients.map(({ userId }) =>
+            expect.objectContaining({
+              userId,
+              channel: 'EMAIL',
+              status: 'SUPPRESSED',
+              attemptCount: 0,
+              suppressionReason: 'NO_EMAIL_TEMPLATE',
+            }),
+          ),
+        ),
+      });
+      expect(h.writes.notificationDelivery).toBe(2 * h.recipients.length);
+    },
+  );
 
   it.each([
     ['org-a', 'AST-SEED-1'],
@@ -843,11 +958,12 @@ describe('provincial notification claims', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  const refundKeys = ['payment.refund-unreconciled', 'payment.refunded', 'payment.refund-failed'];
   it.each([
-    { modules: ['parts'], keys: ['inspection.expiring', 'payment.refund-unreconciled'] },
+    { modules: ['parts'], keys: ['inspection.expiring', ...refundKeys] },
     {
       modules: ['parts', 'insurance'],
-      keys: ['insurance.expiring', 'inspection.expiring', 'payment.refund-unreconciled'],
+      keys: ['insurance.expiring', 'inspection.expiring', ...refundKeys],
     },
     { modules: ['procurement'], keys: ['inspection.expiring'] },
     { modules: [], keys: [] },
