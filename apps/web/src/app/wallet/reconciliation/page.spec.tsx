@@ -169,9 +169,16 @@ afterEach(() => {
     expect(init.method).toBe(write ? 'POST' : 'GET');
     expect(init.cache).toBe('no-store');
     if (write)
-      expect(JSON.parse(String(init.body))).toEqual({
-        reason: url.pathname === REJECT ? rejectionReason : reason,
-      });
+      expect(JSON.parse(String(init.body))).toEqual(
+        url.pathname === REJECT
+          ? { reason: rejectionReason }
+          : {
+              reason,
+              expectedTaskId: items[0]!.id,
+              expectedStatus: 'ESCALATED',
+              expectedEscalatedAt: escalatedAt,
+            },
+      );
     else expect(init.body).toBeUndefined();
     const headers = new Headers(init.headers);
     expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);

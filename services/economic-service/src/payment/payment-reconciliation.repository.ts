@@ -206,9 +206,12 @@ export class PaymentReconciliationRepository {
         runUnscoped('a fenced write names the task and its tenant', () =>
           tx.$executeRawUnsafe(
             `UPDATE payment_reconciliation_task
-                SET status = 'ESCALATED', escalated_at = (now() AT TIME ZONE 'UTC'), updated_at = (now() AT TIME ZONE 'UTC'),
+                SET status = 'ESCALATED', updated_at = clock.stamp,
+                    -- Even within one clock tick, never reuse a reviewed escalation.
+                    escalated_at = GREATEST(clock.stamp, escalated_at + interval '1 millisecond'),
                     attempts = attempts + $5::int, last_outcome = $4,
                     lease_until = NULL, lease_token = NULL
+               FROM (SELECT (now() AT TIME ZONE 'UTC') AS stamp) AS clock
               WHERE organization_id = $1 AND id = $2 AND lease_token = $3 AND status = 'PENDING'`,
             task.organizationId,
             task.id,
@@ -242,6 +245,7 @@ export class PaymentReconciliationRepository {
                 kind::text AS kind,
                 status::text AS status,
                 attempts,
+                escalated_at AS "escalatedAt",
                 (lease_until IS NOT NULL AND lease_until > (now() AT TIME ZONE 'UTC')) AS leased
            FROM payment_reconciliation_task
           WHERE organization_id = $1 AND payment_intent_id = $2 AND status <> 'DONE'
@@ -295,14 +299,14 @@ export class PaymentReconciliationRepository {
   }
 
   /**
-   * Puts an open task back for the sweeper, due now, its attempts reset
+   * Puts an escalated task back for the sweeper, due now, its attempts reset
    * (`REQUEUED`). Revoke the expired token here: until the next claim it
    * would still pass the sweeper's ownership check. Keep `escalated_at` as
    * history. Returns the rows moved: 1, or 0 when it was not free.
    */
   async requeue(
     tx: ExtendedPrismaClient,
-    task: { id: string; organizationId: string },
+    task: Pick<OpenTaskRow, 'id' | 'organizationId' | 'escalatedAt'>,
   ): Promise<number> {
     return runUnscoped('a guarded write names the task and its tenant', () =>
       tx.$executeRawUnsafe(
@@ -310,10 +314,11 @@ export class PaymentReconciliationRepository {
             SET status = 'PENDING', attempts = 0, next_attempt_at = date_trunc('milliseconds', now() AT TIME ZONE 'UTC'),
                 lease_until = NULL, lease_token = NULL,
                 last_outcome = 'REQUEUED', updated_at = (now() AT TIME ZONE 'UTC')
-          WHERE organization_id = $1 AND id = $2 AND status IN ('PENDING', 'ESCALATED')
+          WHERE organization_id = $1 AND id = $2 AND status = 'ESCALATED' AND escalated_at = ($3::timestamptz AT TIME ZONE 'UTC')
             AND (lease_until IS NULL OR lease_until <= (now() AT TIME ZONE 'UTC'))`,
         task.organizationId,
         task.id,
+        task.escalatedAt,
       ),
     );
   }
@@ -573,6 +578,7 @@ export interface OpenTaskRow {
   kind: PaymentReconciliationKind;
   status: 'PENDING' | 'ESCALATED';
   attempts: number;
+  escalatedAt: Date | null;
   /** A sweeper holds it now. */
   leased: boolean;
 }

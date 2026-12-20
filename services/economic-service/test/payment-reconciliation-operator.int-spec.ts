@@ -172,7 +172,20 @@ describe('the payment reconciliation operator path (real database)', () => {
         topUp.paymentIntentId,
       ),
     );
-    return { walletId: wallet.id, intentId: topUp.paymentIntentId };
+    const task = await as(organizationId, creator, () =>
+      prisma.client.paymentReconciliationTask.findFirstOrThrow({
+        where: { organizationId, paymentIntentId: topUp.paymentIntentId, status: 'ESCALATED' },
+      }),
+    );
+    return {
+      walletId: wallet.id,
+      intentId: topUp.paymentIntentId,
+      review: {
+        expectedTaskId: task.id,
+        expectedStatus: 'ESCALATED' as const,
+        expectedEscalatedAt: task.escalatedAt!.toISOString(),
+      },
+    };
   }
 
   /** The reconciler gives the task up to a person, as at its attempt or age limit. */
@@ -454,7 +467,7 @@ describe('the payment reconciliation operator path (real database)', () => {
           () => operator.propose(made.intentId, proposal('DECLINED')),
           () => operator.approve(made.intentId, proposed.id, 'Checked'),
           () => operator.reject(made.intentId, proposed.id, 'Checked'),
-          () => operator.requeue(made.intentId, 'Ask again'),
+          () => operator.requeue(made.intentId, { ...made.review, reason: 'Ask again' }),
         ]) {
           await expect(
             asActor({ organizationId, roles: ['SYSTEM_ADMIN'], ...actor }, attempt),
@@ -546,7 +559,7 @@ describe('the payment reconciliation operator path (real database)', () => {
           as(
             organizationId,
             'USR-ALICE',
-            () => operator.requeue(made.intentId, 'Try again'),
+            () => operator.requeue(made.intentId, { ...made.review, reason: 'Try again' }),
             roles,
           ),
         ).rejects.toMatchObject({ code: 'FORBIDDEN' });
@@ -789,7 +802,9 @@ describe('the payment reconciliation operator path (real database)', () => {
 
       // Nor can it be handed back to the sweeper while the proposal waits.
       await expect(
-        as(organizationId, 'USR-BOB', () => operator.requeue(made.intentId, 'Ask again')),
+        as(organizationId, 'USR-BOB', () =>
+          operator.requeue(made.intentId, { ...made.review, reason: 'Ask again' }),
+        ),
       ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
 
       // The second resolver decides it; only then is the task DONE.
@@ -907,7 +922,10 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 420n);
 
       const task = await as(organizationId, 'USR-ALICE', () =>
-        operatorWith().requeue(made.intentId, 'The provider has its records back'),
+        operatorWith().requeue(made.intentId, {
+          ...made.review,
+          reason: 'The provider has its records back',
+        }),
       );
 
       expect(task).toMatchObject({ status: 'PENDING', attempts: 0 });
@@ -958,9 +976,9 @@ describe('the payment reconciliation operator path (real database)', () => {
       ]);
     });
 
-    it('revokes an expired claim on requeue before another sweeper claims the task', async () => {
+    it('protects an intervening retry and requires a new review after re-escalation', async () => {
       const organizationId = `${org.c}-REQUEUE-EXPIRED`;
-      const { intentId } = await escalatedUnknown(organizationId);
+      const { intentId, review } = await escalatedUnknown(organizationId);
 
       // claimDue spans tenants. Roll the entire batch back and use one database
       // clock so neither expiry nor the live-lease check depends on timing.
@@ -978,12 +996,48 @@ describe('the payment reconciliation operator path (real database)', () => {
             return task!;
           };
 
-          await operator.requeue(intentId, 'Resume reconciliation');
+          const original = { ...review, reason: 'Resume reconciliation' };
+          await operator.requeue(intentId, original);
           const expired = await claim(-leaseSeconds, 'TEST-EXPIRED');
           const previous = tasks.ownershipOf(expired);
           expect(await previous.verify(db.client)).toBe(true);
 
-          await operator.requeue(intentId, 'Retry after the lease expired');
+          await expect(operator.requeue(intentId, original)).rejects.toMatchObject({
+            code: 'INVALID_STATE_TRANSITION',
+          });
+          expect(await previous.verify(db.client)).toBe(true);
+          expect(
+            await tasks.retryLater(expired, 'PROVIDER_OUTCOME_UNKNOWN', -leaseSeconds, true),
+          ).toBe(1);
+          await expect(operator.requeue(intentId, original)).rejects.toMatchObject({
+            code: 'INVALID_STATE_TRANSITION',
+          });
+          const where = { organizationId, id: expired.id };
+          expect(
+            await db.client.paymentReconciliationTask.findFirstOrThrow({ where }),
+          ).toMatchObject({
+            status: 'PENDING',
+            attempts: 1,
+            lastOutcome: 'PROVIDER_OUTCOME_UNKNOWN',
+          });
+          const retry = await claim(leaseSeconds, 'TEST-RETRY');
+          expect(
+            await tasks.ownershipOf(retry).escalate(db.client, 'PROVIDER_OUTCOME_UNKNOWN', true),
+          ).toBe(1);
+          const next = await db.client.paymentReconciliationTask.findFirstOrThrow({ where });
+          expect(next.escalatedAt!.getTime()).toBeGreaterThan(
+            Date.parse(review.expectedEscalatedAt),
+          );
+          await expect(operator.requeue(intentId, original)).rejects.toMatchObject({
+            code: 'INVALID_STATE_TRANSITION',
+          });
+          expect(
+            await db.client.paymentReconciliationRequeue.count({
+              where: { organizationId, paymentIntentId: intentId },
+            }),
+          ).toBe(1);
+          const current = { ...original, expectedEscalatedAt: next.escalatedAt!.toISOString() };
+          await operator.requeue(intentId, current);
           expect(await previous.verify(db.client)).toBe(false);
           expect(
             await tasks.retryLater(expired, 'PROVIDER_OUTCOME_UNKNOWN', leaseSeconds, true),
@@ -1001,10 +1055,12 @@ describe('the payment reconciliation operator path (real database)', () => {
 
           const fresh = await claim(leaseSeconds, 'TEST-FRESH');
           expect(fresh).toMatchObject({ id: expired.id, leaseToken: 'TEST-FRESH' });
-          await expect(operator.requeue(intentId, 'Racing the new owner')).rejects.toMatchObject({
+          await expect(operator.requeue(intentId, current)).rejects.toMatchObject({
             code: 'INVALID_STATE_TRANSITION',
           });
-          expect(await tasks.requeue(db.client, fresh)).toBe(0);
+          expect(await tasks.requeue(db.client, { ...fresh, escalatedAt: next.escalatedAt })).toBe(
+            0,
+          );
           expect(await tasks.ownershipOf(fresh).verify(db.client)).toBe(true);
         }),
       );
@@ -1018,7 +1074,9 @@ describe('the payment reconciliation operator path (real database)', () => {
         operator.propose(made.intentId, proposal('DECLINED')),
       );
       await expect(
-        as(organizationId, 'USR-BOB', () => operator.requeue(made.intentId, 'Ask again')),
+        as(organizationId, 'USR-BOB', () =>
+          operator.requeue(made.intentId, { ...made.review, reason: 'Ask again' }),
+        ),
       ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
       expect(await taskOf(made.intentId)).toMatchObject({ status: 'ESCALATED' });
     });
@@ -1031,7 +1089,12 @@ describe('the payment reconciliation operator path (real database)', () => {
       );
       await expect(
         as(organizationId, 'USR-ALICE', () =>
-          operatorWith().requeue(topUp.paymentIntentId, 'Nothing to requeue'),
+          operatorWith().requeue(topUp.paymentIntentId, {
+            expectedTaskId: 'PRT_missing',
+            expectedStatus: 'ESCALATED',
+            expectedEscalatedAt: new Date(0).toISOString(),
+            reason: 'Nothing to requeue',
+          }),
         ),
       ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
 
@@ -1046,7 +1109,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       );
       await expect(
         as(`${organizationId}-LEASED`, 'USR-ALICE', () =>
-          operatorWith().requeue(made.intentId, 'Racing the sweeper'),
+          operatorWith().requeue(made.intentId, { ...made.review, reason: 'Racing the sweeper' }),
         ),
       ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
     });
@@ -1067,7 +1130,7 @@ describe('the payment reconciliation operator path (real database)', () => {
         () => operator.propose(made.intentId, proposal('DECLINED')),
         () => operator.approve(made.intentId, proposed.id, 'Across tenants'),
         () => operator.reject(made.intentId, proposed.id, 'Across tenants'),
-        () => operator.requeue(made.intentId, 'Across tenants'),
+        () => operator.requeue(made.intentId, { ...made.review, reason: 'Across tenants' }),
       ]) {
         await expect(as(theirs, 'USR-MALLORY', attempt)).rejects.toMatchObject({
           code: 'NOT_FOUND',

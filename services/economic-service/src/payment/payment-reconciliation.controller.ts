@@ -28,6 +28,8 @@ import {
   listEscalatedReconciliationsQuerySchema,
   type ListEscalatedReconciliationsQuery,
   operatorDecisionSchema,
+  requeueSchema,
+  type RequeueDto,
   proposeResolutionSchema,
   type OperatorDecisionDto,
   type ProposeResolutionDto,
@@ -121,16 +123,16 @@ export class PaymentReconciliationController {
   @HttpCode(200)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN')
   @ApiOperation({
-    summary: 'Put an open reconciliation task back for the reconciler, due now',
+    summary: 'Put the reviewed escalation back for the reconciler, due now',
     description:
       'Attempts reset; the reconciler asks the provider again. Moves no money, so one ' +
       'resolver is enough. Refused (409) while the reconciler holds the task, while a ' +
-      'resolution awaits approval, or when there is no open task.',
+      'resolution awaits approval, or if the reviewed task or escalation has changed.',
   })
   async requeue(
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
-    @Body(canonicalBodyPipe(operatorDecisionSchema)) dto: OperatorDecisionDto,
+    @Body(canonicalBodyPipe(requeueSchema)) dto: RequeueDto,
   ): Promise<ReconciliationTaskView> {
     const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
     const receipt = await this.idempotency.run<RequeueReceipt, RequeueReceipt>(
@@ -138,9 +140,9 @@ export class PaymentReconciliationController {
       key,
       targeted(id, boundTo(actor, dto)),
       200,
-      (answer) => this.operator.requeue(id, dto.reason, answer),
+      (answer) => this.operator.requeue(id, dto, answer),
       reconciliationReceipt<RequeueReceipt>(actor, mayReplay, (stored) =>
-        this.operator.requeueEvidence(id, actor, dto.reason, stored),
+        this.operator.requeueEvidence(id, actor, dto, stored),
       ),
     );
     return receipt.task;

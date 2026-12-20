@@ -4,6 +4,7 @@ import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import type { WalletRepository } from '../wallet/wallet.repository';
+import { requeueSchema } from './dto';
 import { PaymentReconciliationController } from './payment-reconciliation.controller';
 import { PaymentReconciliationOperator } from './payment-reconciliation.operator';
 import type { PaymentReconciliationRepository } from './payment-reconciliation.repository';
@@ -19,6 +20,12 @@ const resolution = { id: resolutionId, paymentIntentId: id, organizationId };
 const routes = ['requeue', 'propose', 'approve', 'reject'] as const;
 const states = ['fresh', 'conflicting', 'retained'] as const;
 const reason = 'sample operator decision';
+const reviewed = {
+  reason,
+  expectedTaskId: 'PRT_' + '0'.repeat(26),
+  expectedStatus: 'ESCALATED',
+  expectedEscalatedAt: '2026-01-01T00:00:00.000Z',
+} as const;
 const key = 'sample-reconciliation-key';
 
 // Match just the predicates the real operator supplied. Dropping a tenant or
@@ -95,13 +102,14 @@ function fixture(
   const request = (
     role: 'SYSTEM_ADMIN' | 'UNION_ADMIN' = 'SYSTEM_ADMIN',
     requestKey = key,
+    userId = 'user-sample',
   ): Promise<unknown> =>
     runWithContext(
       createSystemContext({
         correlationId: 'sample-reconciliation',
         authType: 'USER',
         roles: [role],
-        userId: 'user-sample',
+        userId,
         platformUserId: true,
         issuer: 'https://issuer.test',
         subject: 'sample-subject',
@@ -109,7 +117,7 @@ function fixture(
         organizationIds: [organizationId],
       }),
       async () => {
-        if (route === 'requeue') return controller.requeue(id, requestKey, { reason });
+        if (route === 'requeue') return controller.requeue(id, requestKey, reviewed);
         if (route === 'propose') {
           return controller.propose(id, requestKey, {
             reason,
@@ -246,7 +254,7 @@ function readyCommand(route: (typeof routes)[number], fourEyes = true) {
   test.env.ECONOMIC_PAYMENT_RECONCILIATION_RESOLUTION_FOUR_EYES = fourEyes;
   const now = new Date('2026-01-01T00:00:00.000Z');
   const task = {
-    id: 'task',
+    id: reviewed.expectedTaskId,
     organizationId,
     paymentIntentId: id,
     kind: 'REFUND',
@@ -297,6 +305,64 @@ function readyCommand(route: (typeof routes)[number], fourEyes = true) {
   const record: Record<string, unknown> = route === 'requeue' ? requeueRow : proposal;
   return { ...test, task, record };
 }
+
+it.each([
+  { reason },
+  { ...reviewed, expectedStatus: 'PENDING' },
+  { ...reviewed, expectedTaskId: 'another' },
+  { ...reviewed, expectedEscalatedAt: '2026-01-01' },
+  { ...reviewed, organizationId },
+])('rejects invalid escalation review %#', (body) => {
+  expect(requeueSchema.safeParse(body).success).toBe(false);
+});
+
+it.each([
+  { status: 'PENDING', attempts: 0 },
+  { status: 'PENDING', attempts: 3 },
+  { id: 'PRT_replacement' },
+  { escalatedAt: new Date('2026-01-01T00:00:00.001Z') },
+  { escalatedAt: null },
+])('rejects stale review %# under lock before reset, audit or outbox', async (change) => {
+  const f = readyCommand('requeue');
+  f.lockOpenTask.mockResolvedValue({ ...f.task, leased: false, status: 'ESCALATED', ...change });
+  await expect(f.request()).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
+  expect(f.requeue).not.toHaveBeenCalled();
+  expect(f.client.paymentReconciliationRequeue.create).not.toHaveBeenCalled();
+  expect(f.enqueue).not.toHaveBeenCalled();
+});
+
+it('allows just one of two admins with distinct keys to consume the same escalation', async () => {
+  const f = readyCommand('requeue');
+  // Model the database serializing transactions on the same payment intent.
+  let previous: Promise<unknown> = Promise.resolve();
+  f.transaction.mockImplementation((work) => {
+    const current = previous.then(() => work(f.client));
+    previous = current.catch(() => undefined);
+    return current;
+  });
+  let status = 'ESCALATED';
+  f.lockOpenTask.mockImplementation(async () => ({ ...f.task, status, leased: false }));
+  f.requeue.mockImplementation(async () => {
+    status = 'PENDING';
+    return 1;
+  });
+  const results = await Promise.allSettled([
+    f.request('SYSTEM_ADMIN', 'first-review-key', 'admin-a'),
+    f.request('SYSTEM_ADMIN', 'second-review-key', 'admin-b'),
+  ]);
+  expect(results).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ status: 'fulfilled' }),
+      expect.objectContaining({
+        status: 'rejected',
+        reason: expect.objectContaining({ code: 'INVALID_STATE_TRANSITION' }),
+      }),
+    ]),
+  );
+  expect(f.requeue).toHaveBeenCalledTimes(1);
+  expect(f.client.paymentReconciliationRequeue.create).toHaveBeenCalledTimes(1);
+  expect(f.enqueue).toHaveBeenCalledTimes(1);
+});
 
 describe.each(routes)('%s reconciliation intent lock', (route) => {
   it.each([

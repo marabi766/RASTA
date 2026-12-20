@@ -470,30 +470,42 @@ describe('a failure after the commit of an idempotent economic command (HTTP)', 
   // The operator's requeue (its task was read back after the commit too)
   // ---------------------------------------------------------------------------
 
-  it('a requeue: one requeue; the same key replays it; another key is a new requeue', async () => {
+  it('a requeue: one requeue; the same key replays it; another key cannot reuse the review', async () => {
     const intentId = (await topUp('700')).body.paymentIntentId as string;
     provider.loseNextRefund = true;
     await refundTopUp(intentId, id('answer-lost'));
     await runUnscoped('the suite escalates the task', () =>
       harness.prisma.client.$executeRawUnsafe(
         `UPDATE payment_reconciliation_task
-            SET status = 'ESCALATED', escalated_at = now(), last_outcome = 'PROVIDER_OUTCOME_UNKNOWN'
-          WHERE payment_intent_id = $1 AND status = 'PENDING'`,
+            SET status = 'ESCALATED', escalated_at = (now() AT TIME ZONE 'UTC'), last_outcome = 'PROVIDER_OUTCOME_UNKNOWN'
+          WHERE payment_intent_id = $1 AND organization_id = $2 AND status = 'PENDING'`,
         intentId,
+        payer,
       ),
     );
     const requeues = () =>
       runUnscoped('the suite reads the requeues', () =>
         harness.prisma.client.paymentReconciliationRequeue.count({
-          where: { paymentIntentId: intentId },
+          where: { organizationId: payer, paymentIntentId: intentId },
         }),
       );
+    const {
+      body: { task },
+    } = await request(http)
+      .get('/v1/payment-intents/' + intentId + '/reconciliation')
+      .set('authorization', asResolver())
+      .expect(200);
     const requeue = (key: string) =>
       request(http)
         .post(`/v1/payment-intents/${intentId}/reconciliation/requeue`)
         .set('authorization', asResolver())
         .set('idempotency-key', key)
-        .send({ reason: 'The provider has answered the ticket' });
+        .send({
+          expectedTaskId: task.id,
+          expectedStatus: task.status,
+          expectedEscalatedAt: task.escalatedAt,
+          reason: 'The provider has answered the ticket',
+        });
     const key = id('answer-requeue');
 
     const fired = failAfterCommit(payer, 1);
@@ -505,14 +517,14 @@ describe('a failure after the commit of an idempotent economic command (HTTP)', 
 
     const replay = await requeue(key).expect(200);
     expect(replay.body).toMatchObject({ status: 'PENDING' });
-    expect(replay.body).toEqual(
+    expect(
       (await stored(payer, 'POST /v1/payment-intents/:id/reconciliation/requeue', key))!
         .responseBody,
-    );
+    ).toMatchObject({ task: replay.body });
     expect((await requeue(key).expect(200)).body).toEqual(replay.body);
     expect(await requeues()).toBe(1);
 
-    await requeue(id('other')).expect(200);
-    expect(await requeues()).toBe(2);
+    await requeue(id('other')).expect(409);
+    expect(await requeues()).toBe(1);
   });
 });
