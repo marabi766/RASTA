@@ -456,6 +456,98 @@ describe('semantic deduplication against PostgreSQL', () => {
     },
   );
 
+  it('delivers one private top-up failure per intent to opted-in admins of its tenant', async () => {
+    const organizationId = organization();
+    const foreign = organization();
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const admin = { userId: newUserId(), role: 'ORGANIZATION_ADMIN' };
+    const muted = { userId: newUserId(), role: 'ORGANIZATION_ADMIN' };
+    current.recipients.answers.set(organizationId, [admin, muted]);
+    current.recipients.answers.set(foreign, [{ userId: newUserId(), role: 'ORGANIZATION_ADMIN' }]);
+    const topic = SOURCE_TOPICS.economic;
+    const failures = ['PAY_' + ulid(), 'PAY_' + ulid()].map((id) => ({
+      ...refundEvents(organizationId, id).declined,
+      eventName: 'PAYMENT_FAILED',
+    }));
+    const first = failures[0]!;
+    await expect(deliver(current, { ...first, tenantId: foreign }, topic)).rejects.toBeInstanceOf(
+      PoisonEventError,
+    );
+    await expect(
+      deliver(current, { ...first, aggregateId: 'PAY_' + ulid() }, topic),
+    ).rejects.toBeInstanceOf(PoisonEventError);
+    expect((await rowsFor(w.prisma, organizationId)).intents).toHaveLength(0);
+
+    const userId = muted.userId;
+    const preference = await asUser(organizationId, userId, () =>
+      w.prisma.client.notificationPreference.create({
+        data: {
+          id: 'NPF_' + ulid(),
+          organizationId,
+          userId,
+          scope: 'RULE',
+          scopeKey: 'payment.failed',
+          channel: 'IN_APP',
+          enabled: false,
+          updatedBy: userId,
+        },
+      }),
+    );
+    try {
+      for (const event of failures) {
+        await deliver(current, event, topic);
+        await current.worker.tick();
+        for (const replay of [event, { ...event, eventId: ulid() }]) {
+          await expect(deliver(current, replay, topic + '.retry')).resolves.toBe('SKIPPED');
+        }
+      }
+      await current.worker.tick();
+    } finally {
+      await asUser(organizationId, userId, () =>
+        w.prisma.client.notificationPreference.deleteMany({
+          where: { organizationId, userId, id: preference.id },
+        }),
+      );
+    }
+
+    expect(current.recipients.queries).toEqual(
+      failures.map(() => expect.objectContaining({ organizationId, roles: [admin.role] })),
+    );
+    const rows = await rowsFor(w.prisma, organizationId);
+    expect(rows.intents).toHaveLength(2);
+    expect(rows.inApp.map((row) => row.subjectId).sort()).toEqual(
+      failures.map((event) => event.aggregateId).sort(),
+    );
+    for (const intent of rows.intents) {
+      expect(intent.contextData).toEqual({});
+      expect(
+        rows.deliveries.find((row) => row.intentId === intent.id && row.userId === userId),
+      ).toMatchObject({
+        status: 'SUPPRESSED',
+        suppressionReason: 'PREFERENCE_OPT_OUT',
+        attemptCount: 0,
+      });
+    }
+    for (const notice of rows.inApp) {
+      expect(notice).toMatchObject({
+        userId: admin.userId,
+        ruleKey: 'payment.failed',
+        subjectType: 'PaymentIntent',
+        actionPath: '/wallet',
+        title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود',
+        body: 'برای پیگیری، وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.',
+      });
+    }
+    expect(rows.emailDeliveries).toHaveLength(4);
+    for (const delivery of rows.emailDeliveries) {
+      expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+    }
+    expect((await rowsFor(w.prisma, foreign)).intents).toHaveLength(0);
+  });
+
   it('reopens the refund warning once for a new attempt within retention', async () => {
     const organizationId = organization();
     const admin = { userId: newUserId(), role: 'ORGANIZATION_ADMIN' };

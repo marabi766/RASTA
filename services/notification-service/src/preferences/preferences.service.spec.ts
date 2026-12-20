@@ -200,6 +200,7 @@ describe('parts-only preferences', () => {
 });
 
 const paymentKeys = [
+  'payment.failed',
   'payment.refund-unreconciled',
   'payment.refunded',
   'payment.refund-failed',

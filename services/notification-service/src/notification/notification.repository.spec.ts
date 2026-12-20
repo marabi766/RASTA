@@ -1223,6 +1223,7 @@ describe('provincial notification claims', () => {
   });
 
   const paymentKeys = [
+    'payment.failed',
     'payment.refund-unreconciled',
     'payment.refunded',
     'payment.refund-failed',
@@ -1255,6 +1256,7 @@ describe('provincial notification claims', () => {
       modules: ['parts', 'insurance'],
       keys: [
         'insurance.expiring',
+        'insurance.expired',
         'inspection.expiring',
         ...paymentKeys,
         'order.created',
