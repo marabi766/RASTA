@@ -565,6 +565,55 @@ describe('the stock of the chosen warehouse', () => {
     expect(screen.getByText('تمام موجودی رزروشده: ۱')).toBeInTheDocument();
   });
 
+  it('refreshes stock counts across warehouse pages while keeping the selected product', () => {
+    const filteredQuery = { ...query, productId: ITEM.productId };
+    const nextWarehouse = { ...WAREHOUSE, id: 'WHS_OTHER', name: 'انبار شمالی' };
+    const depleted = { ...ITEM, onHandQuantity: 0, reservedQuantity: 0, availableQuantity: 0 };
+    const { rerender } = render(
+      <InventoryScreen
+        warehouses={warehouses([WAREHOUSE], 'w2')}
+        selection={selection(OK_WAREHOUSE, stock([ITEM]))}
+        query={filteredQuery}
+      />,
+    );
+
+    expect(screen.getByText('دارای موجودی قابل‌استفاده: ۱')).toBeInTheDocument();
+    expect(screen.getByText('دارای رزرو: ۱')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'انبارهای بعدی' })).toHaveAttribute(
+      'href',
+      withContext(
+        TEST_CONTEXT,
+        `/inventory?warehouse=${WAREHOUSE_ID}&productId=${ITEM.productId}&wcursor=w2`,
+      ),
+    );
+
+    rerender(
+      <InventoryScreen
+        warehouses={warehouses([nextWarehouse], 'w3')}
+        selection={selection(OK_WAREHOUSE, stock([depleted]))}
+        query={{ ...filteredQuery, warehouseCursor: 'w2' }}
+      />,
+    );
+
+    expect(
+      screen.getByRole('heading', { name: `موجودی انبار ${WAREHOUSE.name}` }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('بدون موجودی قابل‌استفاده: ۱')).toBeInTheDocument();
+    expect(screen.getByText('دارای موجودی قابل‌استفاده: ۰')).toBeInTheDocument();
+    expect(screen.getByText('دارای رزرو: ۰')).toBeInTheDocument();
+    expect(screen.getByText('بدون موجودی فیزیکی: ۱')).toBeInTheDocument();
+    expect(screen.getByText('تمام موجودی رزروشده: ۰')).toBeInTheDocument();
+    expect(screen.queryByText('دارای موجودی قابل‌استفاده: ۱')).toBeNull();
+    expect(screen.queryByText('دارای رزرو: ۱')).toBeNull();
+    expect(screen.getByRole('link', { name: 'انبارهای بعدی' })).toHaveAttribute(
+      'href',
+      withContext(
+        TEST_CONTEXT,
+        `/inventory?warehouse=${WAREHOUSE_ID}&productId=${ITEM.productId}&wcursor=w3`,
+      ),
+    );
+  });
+
   it('shows on hand, reserved and available per item as Persian digits', () => {
     render(
       <InventoryScreen
