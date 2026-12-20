@@ -2,11 +2,20 @@
 
 import { useState } from 'react';
 import { formatMoney } from '@/lib/format';
-import { Button, Field, Identifier, IsolatedText, TableScroll, controlClassName } from '@/ui';
+import {
+  Button,
+  ButtonLink,
+  Field,
+  Identifier,
+  IsolatedText,
+  TableScroll,
+  controlClassName,
+} from '@/ui';
 
-// Only the fields already disclosed by the audited finalist table cross this boundary.
+// The server supplies only audited comparison fields and authorized review links.
 interface Finalist {
   quotationId: string;
+  selectionHref?: string;
   rank: string;
   total: string;
   difference: string;
@@ -173,6 +182,29 @@ export function FinalistComparison({
           </tbody>
         </table>
       </TableScroll>
+      {finalists.some((bid) => bid.selectionHref) && (
+        <div hidden={columns.length !== 2}>
+          <p className="mb-2 text-sm">
+            برای نوشتن دلیل انتخاب و پیش‌نمایش مراحل تأیید، یکی از دو پیشنهاد را باز کنید. مشاهده
+            ثبت می‌شود و سفارش خریدی صادر نمی‌شود.
+          </p>
+          <ul className="flex flex-wrap gap-2">
+            {finalists.map((bid) =>
+              bid.selectionHref ? (
+                <li key={bid.quotationId} hidden={pair && !pair.includes(bid)}>
+                  <ButtonLink
+                    className="flex-wrap wrap-anywhere"
+                    tone="secondary"
+                    href={bid.selectionHref}
+                  >
+                    بررسی پیشنهاد رتبه {bid.rank} <Identifier>{bid.quotationId}</Identifier>
+                  </ButtonLink>
+                </li>
+              ) : null,
+            )}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }
