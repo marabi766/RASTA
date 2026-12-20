@@ -31,6 +31,8 @@ jest.mock('@/server/env', () => ({
     API_GATEWAY_URL: 'http://gateway.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
+    WEB_INVENTORY_ROLES: ['ORGANIZATION_ADMIN'],
+    WEB_INVENTORY_READER_ROLES: ['OPERATOR'],
   }),
 }));
 jest.mock('@/server/gateway', () => ({
