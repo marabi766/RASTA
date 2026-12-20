@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 
 import { isFixtureSession, signIn } from './settlement-session';
+import type { Transaction } from '../../src/server/transactions';
 import {
   AUTHORIZED,
   BUYER,
@@ -38,11 +39,12 @@ const resolvedAt = '2026-10-12T08:00:00.000Z';
 const resolved = { status: 'RESOLVED', resolvedAt };
 export const detailPath = `/settlements/${settlement.id}`;
 export const settlementPath = '/v1' + detailPath;
+export const transactionPath = `/v1/transactions/${settlement.transactionId}`;
 const requestPath = `/v1/returns/${RETURN_ID}`;
 const orderPath = `/v1/orders/${COMPLETED_ORDER.id}`;
 const shipmentPath = `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`;
 const reversalPath = `${settlementPath}/returns/${RETURN_ID}`;
-export const evidencePaths = [settlementPath, requestPath, orderPath, shipmentPath, reversalPath];
+export const evidencePaths = [requestPath, orderPath, shipmentPath, reversalPath];
 
 type Evidence = 'PENDING' | 'MISMATCH' | 'APPLIED';
 
@@ -50,6 +52,32 @@ function payerResponse(path: string, evidence: Evidence): unknown {
   switch (path) {
     case settlementPath:
       return settlement;
+    case transactionPath:
+      return {
+        id: settlement.transactionId,
+        organizationId: settlement.payerOrganizationId,
+        counterpartyOrganizationId: settlement.payeeOrganizationId,
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        status: evidence === 'APPLIED' ? 'PARTIALLY_REVERSED' : 'SETTLED',
+        currency: settlement.currency,
+        grossAmountMinor: settlement.grossAmountMinor,
+        commissionAmountMinor: settlement.commissionAmountMinor,
+        netAmountMinor: settlement.netAmountMinor,
+        sourceType: 'ORDER',
+        sourceReference: COMPLETED_ORDER.id,
+        occurredAt: COMPLETED_ORDER.createdAt,
+        createdAt: COMPLETED_ORDER.createdAt,
+        disputedAt: null,
+        disputeId: null,
+        disputeReason: null,
+        resolvedDisputeId: null,
+        disputeResolvedAt: null,
+        disputeResolution: null,
+        failureReason: null,
+        settledAt: settlement.settledAt,
+        settlement: { id: settlement.id, settledAt: settlement.settledAt },
+      } satisfies Transaction;
     case requestPath:
       return { ...AUTHORIZED, ...resolved, returnShipmentId: INSPECTED_SHIPMENT.id };
     case orderPath:
