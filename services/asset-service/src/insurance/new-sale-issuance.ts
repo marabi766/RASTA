@@ -261,10 +261,13 @@ export abstract class FixtureIssuanceAdapter<
     let timer: NodeJS.Timeout | undefined;
     let reply: unknown;
     try {
-      const deadline = new Promise<typeof missingReply>((resolve) => {
+      const deadline = performance.now() + this.timeoutMs;
+      const timeout = new Promise<typeof missingReply>((resolve) => {
         timer = setTimeout(() => resolve(missingReply), this.timeoutMs);
       });
-      reply = await Promise.race([this.provider[operation](binding), deadline]);
+      reply = await Promise.race([this.provider[operation](binding), timeout]);
+      // A stalled event loop can resume the provider promise before the overdue timer.
+      if (performance.now() >= deadline) return missingReply;
     } catch {
       // The provider may have recorded the request before disconnecting.
       // Never retain or disclose transport error details.

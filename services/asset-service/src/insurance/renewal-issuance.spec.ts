@@ -99,6 +99,7 @@ function setup() {
     insurance,
     acknowledgements,
     provider,
+    dispatch,
     simulate,
     lookup,
     record,
@@ -150,6 +151,69 @@ describe('fixture renewal issuance', () => {
     expect(renewal.status).toBe('SIMULATED');
     expect(renewal).not.toEqual(first);
   });
+
+  it.each([
+    [
+      'new sale',
+      NewSaleIssuanceAdapter,
+      {
+        assetId: command.assetId,
+        idempotencyKey: command.idempotencyKey,
+        selection: { ...selection, window: fixtureSaleWindow(now) },
+      },
+    ],
+    ['renewal', RenewalIssuanceAdapter, command],
+  ] as const)(
+    'rejects late %s replies even when the timer has not run',
+    async (_, Adapter, input) => {
+      const { insurance, provider, store, dispatch, simulate, lookup, acknowledgements, record } =
+        setup();
+      const adapter = new Adapter(insurance, provider, timeoutMs, store);
+      const issue = () => runWithContext(actor, () => adapter.issue(input));
+      const status = () => runWithContext(actor, () => adapter.status(input));
+      const finish = jest.spyOn(store, 'finish');
+      const write = jest.spyOn(acknowledgements, 'recordIfAbsent');
+
+      // Let promise continuations run while the timer queue and wall clock stay frozen.
+      let elapsed = 0;
+      jest.spyOn(performance, 'now').mockImplementation(() => elapsed);
+      simulate.mockImplementationOnce((binding) => {
+        elapsed += timeoutMs + 1;
+        return dispatch(binding);
+      });
+      let lookupMs = timeoutMs + 1;
+      lookup.mockImplementation(async (binding) => {
+        const reply = await acknowledgements.lookup(binding);
+        elapsed += lookupMs;
+        return reply;
+      });
+
+      const uncertain = { status: 'UNVERIFIED' };
+      await expect(issue()).resolves.toEqual(uncertain);
+      await expect(issue()).resolves.toEqual(uncertain);
+      expect(lookup).not.toHaveBeenCalled();
+      await expect(status()).resolves.toEqual(uncertain);
+      lookupMs = timeoutMs;
+      await expect(status()).resolves.toEqual(uncertain);
+      await expect(issue()).resolves.toEqual(uncertain);
+      expect(finish.mock.calls.map((call) => call[2])).toEqual([{ status: 'TIMED_OUT' }]);
+
+      const original = write.mock.calls[0]![0];
+      const recovered = { status: 'SIMULATED', reference: `SIM-${original.reference}` };
+      lookupMs = timeoutMs - 1;
+      await expect(status()).resolves.toEqual(recovered);
+      await expect(issue()).resolves.toEqual(recovered);
+      expect(lookup.mock.calls).toEqual([
+        [original.binding],
+        [original.binding],
+        [original.binding],
+      ]);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(record).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
 
   it('rejects a different actor, selected sample, policy or ownership generation under one key', async () => {
     const { issue, simulate, policy, asset } = setup();
