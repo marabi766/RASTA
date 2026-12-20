@@ -4753,6 +4753,13 @@
     "decision": "platform-wide: operational worker backlog metric aggregates due work across tenants; no public domain-row response"
   },
   {
+    "file": "services/procurement-service/src/policy/policy.repository.ts",
+    "line": 170,
+    "hash": "fe63acc5f4bdd4dc42debaa309dbdfae6424a3968ca938e2e3d259fa6318acc4",
+    "occurrence": 0,
+    "decision": "platform-wide: ADR-070 transaction advisory lock serializes the workflow and governed organization even before a policy exists. No tenant rows read."
+  },
+  {
     "file": "services/procurement-service/src/prisma/prisma.service.ts",
     "line": 121,
     "hash": "c04412b69a8acbac90fba9b921c9619156c149e22629046812a6658798fd1919",
@@ -4761,8 +4768,92 @@
   },
   {
     "file": "services/procurement-service/src/purchase-order/approval-decision-prepare.ts",
+    "line": 75,
+    "hash": "38f2a59e3e124f26a14115fa346941f330473454018038c158b70aed193374e9",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-decision-prepare.ts",
     "line": 142,
     "hash": "0c4e6d8cf2beb2b6e639f59a98047c3c7337f3703ac8dd29eb531a3941da401d",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-decision-store.ts",
+    "line": 40,
+    "hash": "e4eb7ee15be5dc09d19aa052dfd981b060a8264dff9bbddef420270f2df98999",
+    "occurrence": 0,
+    "decision": "platform-wide: INSERT binds buyer, RFQ and approval to the locked step, signed authority, role, actor and trace IDs."
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-decision-store.ts",
+    "line": 94,
+    "hash": "d3cbe125b8d933a65e220833801c48f77ef8958bfabd96570ff7716b06de1dca",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-decision-store.ts",
+    "line": 137,
+    "hash": "ba28bb9b25795435a51352b80f36345396578161a76a3e70b7568717cba1daa8",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-observation.repository.ts",
+    "line": 82,
+    "hash": "cc62c27439efd881b98550996ee1535ce67d90cf60defcdc1fb973a689715929",
+    "occurrence": 0,
+    "decision": "platform-wide: ADR-070 cross-buyer observation recovery binds signed authority, actor, roles, approval and key hash. Buyer-scoped joins verify the observed step and terms under shared RFQ and request locks."
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-observation.repository.ts",
+    "line": 139,
+    "hash": "0c51640405e2b3a23efc74b6bb76d7fc0f70f8e422cc07f7007eeb549cae3c00",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-observation.repository.ts",
+    "line": 144,
+    "hash": "131979a5b3f8a368b39629fb41c2cc05055636f21718a60f3d9622c27923dc58",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-observation.repository.ts",
+    "line": 159,
+    "hash": "0cc12dd39fb7fc56a474edde0f79286a0e9dfbca6c68420186bfc9d9cb14bdbf",
+    "occurrence": 0,
+    "decision": "platform-wide: INSERT binds the locked buyer RFQ and approval to the key hash, signed authority, actor, roles and verified step."
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-request.ts",
+    "line": 94,
+    "hash": "fe939d2e8ce8c88aad00b5a3fbb1995e3b938bb8d8b9600c50299c6fbedc8624",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-request.ts",
+    "line": 174,
+    "hash": "e566cfd7002e94ab303469f93af89a592d47ce6baf9b94df8f78dbabd503133a",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-request.ts",
+    "line": 197,
+    "hash": "f42adb7d2c1e078bd44840800827bd7381fb0fb500eaff1406ca7f465c2e7667",
+    "occurrence": 0,
+    "decision": "platform-wide: INSERT binds buyer, approval, RFQ, selected quotation, requester, terms and frozen policy under the RFQ lock."
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-status.ts",
+    "line": 88,
+    "hash": "804e7368d529e825e91fc6399e2d8dfd76417ff45a9445ea1736248c67c94516",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },

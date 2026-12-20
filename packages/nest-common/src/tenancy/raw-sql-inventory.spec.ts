@@ -530,6 +530,189 @@ describe('ADR-070 demand, RFQ and sealed quotation SQL', () => {
     expect(unclassified(mutated, inventory)).toEqual(changed);
   });
 });
+describe('ADR-070 approval and policy SQL', () => {
+  const procurement = 'services/procurement-service/src/';
+  const policy = 'policy/policy.repository.ts';
+  const prepare = 'purchase-order/approval-decision-prepare.ts';
+  const store = 'purchase-order/approval-decision-store.ts';
+  const observation = 'purchase-order/approval-observation.repository.ts';
+  const request = 'purchase-order/approval-request.ts';
+  const status = 'purchase-order/approval-status.ts';
+  const buyer = /^has bound organization predicate$/;
+  const insert = /^platform-wide: INSERT binds /;
+
+  it.each<[string, RegExp[]]>([
+    [policy, [/^platform-wide: ADR-070 transaction advisory lock /]],
+    [prepare, [buyer]], // History has its own review below.
+    [store, [insert, buyer, buyer]],
+    [
+      observation,
+      [/^platform-wide: ADR-070 cross-buyer observation recovery /, buyer, buyer, insert],
+    ],
+    [request, [buyer, buyer, insert]],
+    [status, [buyer]],
+  ])('matches reviewed decisions to live calls in %s', (name, decisions) => {
+    const file = procurement + name;
+    const actual = sites(readFileSync(join(root, file), 'utf8'), file);
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(actual.map(key));
+    decisions.forEach((decision, index) => expect(reviewed[index]!.decision).toMatch(decision));
+  });
+
+  it.each<[string, string, string?, number?]>([
+    [policy, 'pg_advisory_xact_lock', 'pg_advisory_lock'],
+    [policy, '${slot}', '${WORKFLOW}'],
+    [prepare, 'r.organization_id = ${organizationId} AND r.rfq_id = ${rfqId} AND r.id = ${id}'],
+    [prepare, 'f.organization_id = r.organization_id AND f.id = r.rfq_id'],
+    [prepare, 'q.organization_id = r.organization_id AND q.rfq_id = r.rfq_id'],
+    [prepare, 'c.organization_id = q.organization_id AND c.rfq_id = q.rfq_id'],
+    [prepare, 'c.revision = q.revision AND c.content_commitment = q.content_commitment'],
+    [prepare, "s.item->'stepOrder' = to_jsonb(${currentStepOrder}::int)"],
+    [prepare, "s.item->>'authorityOrganizationId' = ${authorityOrganizationId}"],
+    [prepare, "s.item->>'role' = ANY(${roles}::text[])"],
+    [prepare, 'FOR UPDATE OF r', 'FOR SHARE OF r'],
+    [store, '${evidence.organizationId}', '${evidence.authorityOrganizationId}'],
+    [store, '${evidence.rfqId}', '${evidence.approvalId}'],
+    [store, '${evidence.role}', 'NULL'],
+    [store, '${JSON.stringify(evidence.actor)}', 'NULL'],
+    [store, 'r.organization_id = ${organizationId} AND r.rfq_id = ${rfqId} AND r.id = ${id}'],
+    [store, "r.status = 'PENDING' AND r.current_step_order = ${currentStepOrder}"],
+    [store, "candidate.item -> 'stepOrder' = s.item -> 'stepOrder'"],
+    [store, "s.item ->> 'authorityOrganizationId' = ${authorityOrganizationId}"],
+    [store, "s.item ->> 'role' = ANY(${allowed}::text[])"],
+    [store, 'FOR UPDATE OF r', 'FOR SHARE OF r'],
+    [store, 'organization_id = ${organizationId} AND rfq_id = ${rfqId} AND id = ${id}'],
+    [store, "status = 'PENDING' AND current_step_order = ${currentStepOrder}"],
+    [
+      store,
+      'steps @> ${JSON.stringify([{ stepOrder, authorityOrganizationId, role: locked.role }])}::jsonb',
+    ],
+    [store, 'd.organization_id = r.organization_id AND d.rfq_id = r.rfq_id'],
+    [store, 'd.approval_id = r.id AND d.step_order = r.current_step_order'],
+    [
+      store,
+      'd.authority_organization_id = ${authorityOrganizationId} AND d.step_role = ${locked.role}',
+    ],
+    [store, 'd.actor = ${JSON.stringify(actor)}::jsonb AND d.decision = ${decision}'],
+    [store, 'd.request_id = ${requestId} AND d.correlation_id = ${correlationId}'],
+    [observation, 'f.organization_id = o.organization_id AND f.id = o.rfq_id'],
+    [observation, 'r.organization_id = o.organization_id'],
+    [observation, 'r.id = o.approval_id AND r.rfq_id = o.rfq_id'],
+    [observation, '${termsHash} = o.terms_hash'],
+    [observation, 'o.authority_organization_id = ${scope.authorityOrganizationId}'],
+    [observation, 'o.approval_id = ${scope.id} AND o.key_hash = ${keyHash(scope)}'],
+    [observation, 'o.actor = ${JSON.stringify(scope.actor)}::jsonb'],
+    [observation, 'o.roles = ${JSON.stringify(scope.roles)}::jsonb'],
+    [observation, "s.item->'stepOrder' = to_jsonb(o.step_order)"],
+    [observation, "s.item->>'authorityOrganizationId' = o.authority_organization_id"],
+    [observation, "s.item->>'role' = o.step_role"],
+    [observation, 'FOR SHARE OF f, r', 'FOR KEY SHARE OF f, r'],
+    [observation, 'LIMIT 2', 'LIMIT 1'],
+    [observation, '${uniqueOrdinal}', 'TRUE', 2],
+    [observation, 'organization_id = ${organizationId} AND id = ${rfqId}'],
+    [
+      observation,
+      "status = 'EVALUATED' AND version = ${rfqVersion} AND total_quantity = ${quantity}",
+    ],
+    [observation, 'cancelled_at IS NULL FOR UPDATE', 'cancelled_at IS NULL'],
+    [
+      observation,
+      'r.organization_id = ${organizationId} AND r.rfq_id = ${rfqId} AND r.id = ${scope.id}',
+    ],
+    [observation, "r.status = 'PENDING' AND r.current_step_order = ${currentStepOrder}"],
+    [observation, 'r.quotation_id = ${quotationId} AND r.terms = ${JSON.stringify(terms)}::jsonb'],
+    [observation, "s.item->>'authorityOrganizationId' = ${scope.authorityOrganizationId}"],
+    [observation, "s.item->>'role' = ANY(${scope.roles}::text[])"],
+    [observation, 'FOR UPDATE OF r', 'FOR SHARE OF r'],
+    [
+      observation,
+      'VALUES (${organizationId}, ${rfqId}',
+      'VALUES (${scope.authorityOrganizationId}, ${rfqId}',
+    ],
+    [observation, '${scope.id}, ${keyHash(scope)}', '${scope.id}, NULL'],
+    [observation, '${actor}::jsonb, ${roles}::jsonb', 'NULL, NULL'],
+    [observation, '${lockedRow.termsHash}', 'NULL'],
+    [observation, 'ON CONFLICT (approval_id, key_hash) DO NOTHING', ''],
+    [request, 'a.organization_id = k.organization_id'],
+    [request, 'k.organization_id = ${organizationId} AND k.endpoint = ${APPROVAL_ENDPOINT}'],
+    [request, 'k.key = ${key} AND k.request_hash = ${hash}'],
+    [request, "k.state = 'COMPLETED' AND k.response_status = ${HttpStatus.ACCEPTED}"],
+    [request, 'a.organization_id = ${organizationId} AND a.rfq_id = ${rfqId}'],
+    [
+      request,
+      'a.quotation_id = ${parsed.data.quotationId} AND a.requester = ${JSON.stringify(actor)}::jsonb',
+    ],
+    [request, 'q.organization_id = a.organization_id AND q.rfq_id = a.rfq_id'],
+    [request, 'q.supplier_organization_id = ANY(${organizations}::text[])'],
+    [request, 'organization_id = ${organizationId} AND rfq_id = ${rfqId}'],
+    [request, 'requester = ${requester}::jsonb AND terms = ${frozen}::jsonb'],
+    [request, 'policy_snapshot = ${snapshot}::jsonb AND steps = ${ordered}::jsonb'],
+    [request, 'FOR UPDATE', 'FOR SHARE'],
+    [request, 'VALUES (${organizationId}, ${approvalId}', 'VALUES (${rfqId}, ${approvalId}'],
+    [request, '${first.stepOrder}', 'NULL'],
+    [request, '${frozen}::jsonb, ${snapshot}::jsonb', 'NULL, NULL'],
+    [status, 'a.organization_id = r.organization_id AND a.rfq_id = r.id'],
+    [status, 'r.organization_id = ${organizationId} AND r.id = ${rfqId}'],
+    [status, 'q.organization_id = r.organization_id AND q.rfq_id = r.id'],
+    [status, 'q.supplier_organization_id = ANY(${organizations}::text[])'],
+    [status, 'CASE WHEN ${canReadTerms}::boolean', 'CASE WHEN TRUE'],
+    [status, "a.terms->'quantity' = to_jsonb(r.total_quantity)"],
+  ])('rejects changes in %s to %s', (name, guard, replacement = 'TRUE', count = 1) => {
+    const file = procurement + name;
+    const source = readFileSync(join(root, file), 'utf8');
+    const original = sites(source, file);
+    const mutated = sites(source.replaceAll(guard, replacement), file);
+    expect(mutated).toHaveLength(original.length);
+    const changed = mutated.filter((site, index) => site.hash !== original[index]!.hash);
+    expect(changed).toHaveLength(count);
+    expect(unclassified(mutated, inventory)).toEqual(changed);
+  });
+
+  // A raw call hash covers interpolated names, but not the expressions that supply them.
+  // Match executable declarations and assignments so comments cannot preserve a review.
+  const conflicts =
+    'organizations = [ ...new Set([...getContext().organizationIds, ...live.memberships.map((m) => m.organizationId)]), ]';
+  it.each<[string, string, number?]>([
+    [policy, 'slot = JSON.stringify([WORKFLOW, organizationId])'],
+    [prepare, 'signed = context.roles.filter((role) => input.roles.includes(role))'],
+    [prepare, 'grant = live.memberships.find((m) => m.organizationId === authorityOrganizationId)'],
+    [prepare, 'roles = signed.filter((role) => grant?.roles.includes(role))'],
+    [prepare, 'request = await readRequest(tx, scope, true)'],
+    [store, 'allowed = roles.filter((role) => scope.roles.includes(role))'],
+    [observation, 'scope = signedScope(input)', 2],
+    [observation, 'signedRoles = [...new Set(roles)].sort()'],
+    [
+      observation,
+      "termsHash = Prisma.sql`encode(sha256(convert_to(r.terms::text, 'UTF8')), 'hex')`",
+    ],
+    [
+      observation,
+      "uniqueOrdinal = Prisma.sql`(SELECT count(*) FROM jsonb_array_elements(r.steps) AS candidate(item) WHERE candidate.item->'stepOrder' = s.item->'stepOrder') = 1`",
+    ],
+    [request, conflicts],
+    [status, conflicts],
+    [
+      status,
+      'canReadTerms = [getContext().roles, roles].every((grants) => env.PROCUREMENT_RFQ_OPEN_ROLES.some((role) => grants.includes(role)), )',
+    ],
+  ])('pins the binding in %s for %s', (name, binding, count = 1) => {
+    const file = procurement + name;
+    const source = readFileSync(join(root, file), 'utf8');
+    const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+    const bindings: string[] = [];
+    function visit(node: ts.Node): void {
+      if (
+        ts.isVariableDeclaration(node) ||
+        (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+      ) {
+        bindings.push(node.getText(parsed).replace(/\s+/g, ' '));
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(parsed);
+    expect(bindings.filter((text) => text === binding)).toHaveLength(count);
+  });
+});
 describe('ADR-070 approver inbox', () => {
   const file = 'services/procurement-service/src/purchase-order/approver-inbox.ts';
   const source = readFileSync(join(root, file), 'utf8');
