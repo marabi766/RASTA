@@ -289,10 +289,12 @@ const CEILINGS = [
 type Limits = Record<(typeof CEILINGS)[number][0], string> & { fromPolicy?: boolean };
 const EMPTY_LIMITS: Limits = { premium: '', deductible: '' };
 const MAX_CEILING_LENGTH = formatMoney(MAX_AMOUNT_MINOR, undefined, { withLabel: false }).length;
-type Comparison = {
+type ParsedLimits = {
   premium: bigint | null | undefined;
   deductible: bigint | null | undefined;
   active: boolean;
+};
+type Comparison = ParsedLimits & {
   matches: (keyof Labels)[];
   excesses: { id: keyof Labels; premium: bigint; deductible: bigint }[];
 };
@@ -314,10 +316,15 @@ function ceilingExcess(amount: string, limit: bigint | undefined): bigint {
   return difference > 0n ? difference : 0n;
 }
 
-function compareOffers(offers: Preview['offers'] | undefined, limits: Limits): Comparison {
+function parseLimits(limits: Limits): ParsedLimits {
   const premium = ceiling(limits.premium);
   const deductible = ceiling(limits.deductible);
   const active = premium !== undefined || deductible !== undefined;
+  return { premium, deductible, active };
+}
+
+function compareOffers(offers: Preview['offers'] | undefined, limits: Limits): Comparison {
+  const { premium, deductible, active } = parseLimits(limits);
   const matches: Comparison['matches'] = [];
   const excesses: Comparison['excesses'] = [];
   if (premium !== null && deductible !== null) {
@@ -335,25 +342,29 @@ function compareOffers(offers: Preview['offers'] | undefined, limits: Limits): C
 
 const EXCESS_CAPTION = 'مبلغ مازاد بر سقف‌ها برای هر پیشنهاد';
 
-function OfferCeilings({
-  limits,
-  comparison,
-  samples,
-  recordedPremium = null,
-  onChange,
-  disabled,
-}: {
+type CeilingControls = {
   limits: Limits;
-  comparison: Comparison;
-  samples: Labels;
   recordedPremium?: string | null;
   onChange: (limits: Limits) => void;
   disabled?: boolean;
+};
+
+function CeilingFields({
+  limits,
+  comparison,
+  recordedPremium = null,
+  onChange,
+  disabled,
+  legend,
+  children,
+}: CeilingControls & {
+  comparison: ParsedLimits;
+  legend: string;
+  children: ReactElement;
 }): ReactElement {
-  const { active, matches, premium, deductible, excesses } = comparison;
   return (
     <fieldset dir="rtl" disabled={disabled} className="flex min-w-0 flex-col gap-2 text-sm">
-      <legend className="mb-1 font-medium">سقف‌های اختیاری برای مقایسهٔ پیشنهادها</legend>
+      <legend className="mb-1 font-medium">{legend}</legend>
       <p className="text-content-muted">
         مبلغ برابر با سقف هم پذیرفته می‌شود. برای برداشتن هر محدودیت، کادر آن را خالی بگذارید.
       </p>
@@ -409,6 +420,63 @@ function OfferCeilings({
         ))}
       </div>
       <div aria-live="polite" aria-atomic="true">
+        {children}
+      </div>
+    </fieldset>
+  );
+}
+
+function ReceiptCeilings({
+  offer,
+  ...controls
+}: CeilingControls & { offer: OfferAmounts }): ReactElement {
+  const comparison = parseLimits(controls.limits);
+  return (
+    <CeilingFields {...controls} comparison={comparison} legend="مقایسهٔ رسید تمدید با سقف‌ها">
+      <ReceiptExcesses offer={offer} comparison={comparison} />
+    </CeilingFields>
+  );
+}
+
+function ReceiptExcesses({
+  offer,
+  comparison,
+}: {
+  offer: OfferAmounts;
+  comparison: ParsedLimits;
+}): ReactElement | null {
+  const { active, premium, deductible } = comparison;
+  if (!active || premium === null || deductible === null) return null;
+  const premiumExcess = ceilingExcess(offer.premiumMinor, premium);
+  const deductibleExcess = ceilingExcess(offer.deductibleMinor, deductible);
+  return (
+    <div className="flex flex-col gap-1 break-words">
+      <p className="font-medium">
+        {premiumExcess === 0n && deductibleExcess === 0n
+          ? 'مبالغ رسید تمدید در محدودهٔ سقف‌های واردشده است.'
+          : 'مبالغ رسید تمدید از یک یا هر دو سقف واردشده بیشتر است.'}
+      </p>
+      <p>مازاد حق بیمهٔ رسید {premium === undefined ? 'بدون سقف' : formatMoney(premiumExcess)}</p>
+      <p>
+        مازاد فرانشیز رسید {deductible === undefined ? 'بدون سقف' : formatMoney(deductibleExcess)}
+      </p>
+    </div>
+  );
+}
+
+function OfferCeilings({
+  comparison,
+  samples,
+  ...controls
+}: CeilingControls & { comparison: Comparison; samples: Labels }): ReactElement {
+  const { active, matches, premium, deductible, excesses } = comparison;
+  return (
+    <CeilingFields
+      {...controls}
+      comparison={comparison}
+      legend="سقف‌های اختیاری برای مقایسهٔ پیشنهادها"
+    >
+      <>
         {active &&
           premium !== null &&
           deductible !== null &&
@@ -450,8 +518,8 @@ function OfferCeilings({
             </table>
           </TableScroll>
         )}
-      </div>
-    </fieldset>
+      </>
+    </CeilingFields>
   );
 }
 
@@ -516,10 +584,19 @@ function ScopedReview(props: ReviewProps): ReactElement {
   );
   // Invalidate a copied ceiling without remounting a pending review or a recovered receipt.
   const { limits } = selection;
-  if (limits?.fromPolicy && limits.premium !== props.review.preview?.current.premiumMinor) {
+  const recordedPremium = (props.source ?? props.review.preview?.current)?.premiumMinor ?? null;
+  if (limits?.fromPolicy && limits.premium !== recordedPremium) {
     select({ premium: '', deductible: limits.deductible });
   }
-  return <OfferReview key={selection.revision} {...props} {...selection} select={select} />;
+  return (
+    <OfferReview
+      key={selection.revision}
+      recordedPremium={recordedPremium}
+      {...props}
+      {...selection}
+      select={select}
+    />
+  );
 }
 
 function recoverySlot(key: string): string {
@@ -870,6 +947,7 @@ function OfferTerms({
   renewal,
   source,
   quote,
+  eligibleSamples,
   salePolicies,
 }: {
   state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
@@ -877,12 +955,13 @@ function OfferTerms({
   renewal: boolean;
   source: RenewalSource | undefined;
   quote: Quote | undefined;
+  eligibleSamples: readonly (keyof Labels)[];
   salePolicies: ReviewProps['salePolicies'];
 }): ReactElement {
   const simulated = state.kind === 'SIMULATED';
   const comparable =
     simulated && quote?.window.coverage === state.window.coverage ? quote : undefined;
-  const available = SAMPLES.flatMap((sample) => {
+  const available = eligibleSamples.flatMap((sample) => {
     const fresh = comparable?.offers[sample];
     return fresh?.status === 'AVAILABLE' ? [{ sample, fresh }] : [];
   });
@@ -1077,6 +1156,10 @@ function ReceiptHistory({
   references,
 }: HistoryProps & { references: string[] }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
+  const [limits, setLimits] = useState(EMPTY_LIMITS);
+  if (limits.fromPolicy && limits.premium !== source?.premiumMinor) {
+    setLimits({ premium: '', deductible: limits.deductible });
+  }
   const renewal = review.renewalPolicyId !== null;
   const label = renewal ? 'نمایش رسید شبیه‌سازی تمدید' : 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید';
   const active = useRef(false);
@@ -1172,14 +1255,25 @@ function ReceiptHistory({
         return (
           <div key={reference} className="flex min-w-0 max-w-full flex-col items-start gap-2">
             {result?.kind === 'SIMULATED' ? (
-              <OfferTerms
-                state={result}
-                samples={samples}
-                renewal={renewal}
-                source={source}
-                quote={renewal ? undefined : newSale}
-                salePolicies={salePolicies}
-              />
+              <>
+                <OfferTerms
+                  state={result}
+                  eligibleSamples={SAMPLES}
+                  samples={samples}
+                  renewal={renewal}
+                  source={source}
+                  quote={renewal ? undefined : newSale}
+                  salePolicies={salePolicies}
+                />
+                {renewal && (
+                  <ReceiptCeilings
+                    offer={result.offer}
+                    limits={limits}
+                    onChange={setLimits}
+                    recordedPremium={source?.premiumMinor ?? null}
+                  />
+                )}
+              </>
             ) : (
               <>
                 <Button
@@ -1312,9 +1406,11 @@ function OfferReview({
   limits,
   focus,
   returnedFromReceipt,
+  recordedPremium,
   select,
 }: ReviewProps &
   Selection & {
+    recordedPremium: string | null;
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
   const slot = review.recoveryKey && recoverySlot(review.recoveryKey);
@@ -1415,7 +1511,7 @@ function OfferReview({
         (choices.length > 0 || comparison.active) && (
           <OfferCeilings
             limits={limits ?? EMPTY_LIMITS}
-            recordedPremium={renewal ? (preview?.current.premiumMinor ?? null) : null}
+            recordedPremium={renewal ? recordedPremium : null}
             comparison={comparison}
             samples={samples}
             onChange={select}
@@ -1541,9 +1637,18 @@ function OfferReview({
             renewal={renewal}
             source={restored ? (source ?? preview?.current) : undefined}
             quote={restored ? quote : undefined}
+            eligibleSamples={renewal ? choices : SAMPLES}
             salePolicies={reopened ? salePolicies : undefined}
           />
         ) : null}
+        {!pending && reopened && renewal && (
+          <ReceiptCeilings
+            offer={state.offer}
+            limits={limits ?? EMPTY_LIMITS}
+            onChange={select}
+            recordedPremium={recordedPremium}
+          />
+        )}
         {!pending && confirmation && (
           <form action={action} className="mt-3 flex flex-col gap-2">
             <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
@@ -1568,16 +1673,19 @@ function OfferReview({
             </Button>
           </form>
         )}
-        {!pending && (reviewed || (reopened && (choices.length > 0 || comparison.active))) && (
-          <Button
-            type="button"
-            tone="secondary"
-            className="mt-2 w-full"
-            onClick={() => select(reopened ? 'LEAVE_RECEIPT' : undefined)}
-          >
-            {reopened ? 'بازگشت به انتخاب پیشنهاد' : 'کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد'}
-          </Button>
-        )}
+        {!pending &&
+          (reviewed || (reopened && (choices.length > 0 || (comparison.active && quote)))) && (
+            <Button
+              type="button"
+              tone="secondary"
+              className="mt-2 w-full"
+              onClick={() => select(reopened ? 'LEAVE_RECEIPT' : undefined)}
+            >
+              {reopened
+                ? 'بازگشت به انتخاب پیشنهاد'
+                : 'کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد'}
+            </Button>
+          )}
       </div>
     </div>
   );
