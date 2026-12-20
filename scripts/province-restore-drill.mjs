@@ -17,6 +17,8 @@ import { DATABASES_SQL, matchRestoreTargets } from './backup-restore-drill-lib.m
  * @typedef {{service: string, database: string}} Target
  * @typedef {(command: string, argv: string[], options: {input: string | Buffer, database: string, privateOutput: true}) => Promise<string>} DrillRun
  * @typedef {(command: string, argv: string[], options: {input: string, env: NodeJS.ProcessEnv, timeout: number, privateOutput: true}) => Promise<string>} PlannerRun
+ * @typedef {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>}} Drill
+ * @typedef {{pin: string, profileDigest: string}} Binding
  */
 
 const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.url));
@@ -100,12 +102,26 @@ async function pinDump(directory, { database, bytes, sha256 }) {
  * (organization_id text, marker text) belong here. The expected marker for
  * each of the two fixture tenants is "<database>/<organization_id>".
  * @param {Bundle} bundle
- * @param {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>}} drill
+ * @param {Drill} drill
  * @returns {Promise<{databases: string[]}>}
  */
-export async function restoreProvinceDrill(
+export async function restoreProvinceDrill(bundle, drill) {
+  const { databases } = await restoreProvinceFixtures(bundle, drill);
+  return { databases };
+}
+
+/**
+ * Keep the readback and runner private to this process. A combined drill must
+ * use a fresh destination and the profile pinned before assembling the runtime.
+ * @param {Bundle} bundle
+ * @param {Drill} drill
+ * @param {Binding} [binding]
+ * @returns {Promise<{databases: string[], markerDigest: string, recheck: () => Promise<void>}>}
+ */
+export async function restoreProvinceFixtures(
   { profile, directory, restoreManifest, dumpManifest },
   { project, run, runPlanner, startFresh },
+  binding,
 ) {
   let phase = 'preflight';
   try {
@@ -128,7 +144,15 @@ export async function restoreProvinceDrill(
       dumpManifest,
       runPlanner,
     );
-    if (!isDeepStrictEqual(targets, checked)) throw new Error();
+    if (!targets.length || !isDeepStrictEqual(targets, checked)) throw new Error();
+    if (
+      binding !== undefined &&
+      (typeof startFresh !== 'function' ||
+        !/^[a-f0-9]{64}$/.test(binding.pin) ||
+        JSON.parse(restoreManifest).profileDigest !== binding.profileDigest ||
+        JSON.parse(dumpManifest).profileDigest !== binding.profileDigest)
+    )
+      throw new Error();
     /** @type {Dump[]} */
     const dumps = JSON.parse(dumpManifest).dumps;
     if (dumps.reduce((sum, dump) => sum + dump.bytes, 0) > MAX_FIXTURE_BYTES) throw new Error();
@@ -186,14 +210,25 @@ export async function restoreProvinceDrill(
       }
     }
     phase = 'destination check';
-    matchRestoreTargets(
-      targets.map(({ service }) => service),
-      await query('postgres', DATABASES_SQL),
-    );
+    const checkInventory = async () =>
+      matchRestoreTargets(
+        targets.map(({ service }) => service),
+        await query('postgres', DATABASES_SQL),
+      );
+    await checkInventory();
     for (const { database } of targets) {
       if (!isDeepStrictEqual(await query(database, EMPTY_SQL), [database, true])) throw new Error();
     }
 
+    /** @param {string} database @returns {Promise<unknown>} */
+    async function readMarkers(database) {
+      const actual = await query(database, MARKERS_SQL);
+      const expected = ['ORG-DRILL-A', 'ORG-DRILL-B'].map((id) => [id, database + '/' + id]);
+      if (!isDeepStrictEqual(actual, [database, expected])) throw new Error();
+      return actual;
+    }
+
+    const markers = [];
     for (const { database, input } of archives) {
       phase = 'archive restore';
       await run(
@@ -216,11 +251,22 @@ export async function restoreProvinceDrill(
         { database, input, privateOutput: true },
       );
       phase = 'tenant marker check';
-      const expected = ['ORG-DRILL-A', 'ORG-DRILL-B'].map((id) => [id, database + '/' + id]);
-      if (!isDeepStrictEqual(await query(database, MARKERS_SQL), [database, expected]))
-        throw new Error();
+      markers.push(await readMarkers(database));
     }
-    return { databases: targets.map(({ database }) => database) };
+    return {
+      databases: targets.map(({ database }) => database),
+      markerDigest: createHash('sha256')
+        .update(JSON.stringify([binding, markers]))
+        .digest('hex'),
+      async recheck() {
+        try {
+          await checkInventory();
+          for (const { database } of targets) await readMarkers(database);
+        } catch {
+          throw new Error('Province restore drill failed during tenant marker recheck.');
+        }
+      },
+    };
   } catch {
     // Child output, paths, marker values and manifest contents stay private.
     throw new Error(`Province restore drill failed during ${phase}.`);
