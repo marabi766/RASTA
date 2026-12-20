@@ -139,6 +139,7 @@ describe('completed-order reward terms', () => {
   const asOf = '2026-06-01T13:30';
   const nextStart = '2026-06-01T10:00:00.001Z';
   const scheduled = { ...order, validFrom: nextStart, validTo: null, points: 15 };
+  const noChange = 'طبق این فهرست، تغییر دیگری در اعتبار قواعد تکمیل سفارش پیش‌بینی نمی‌شود';
   const filter = (): Record<string, string> => ({
     trigger: order.triggerEvent,
     ctx: pageContext(member()),
@@ -182,6 +183,9 @@ describe('completed-order reward terms', () => {
     expect(form).toContain(`href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${filter().ctx}"`);
     expect(html).toContain(`پیش‌نمایش اعتبار در <time dir="ltr" dateTime="${order.validTo}"`);
     expect(html).toContain('۱۴۰۵/۰۳/۱۱ ۱۳:۳۰:۰۰.۰۰۱');
+    expect(html).toContain(`تغییر بعدی در <time dir="ltr" dateTime="${nextStart}"`);
+    expect(html).toContain('اعتبار ۱ قاعده آغاز می‌شود و اعتبار ۱ قاعده پایان می‌یابد');
+    expect(html).toContain('در آن لحظه ۱ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان معتبر است');
     expect(html).toContain('۱ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان');
     expect(html).toContain('هم‌پوشانی دارند');
     expect(html).toContain('دریافت امتیاز را تضمین نمی‌کند');
@@ -202,9 +206,14 @@ describe('completed-order reward terms', () => {
     const gap = 'در زمان انتخابی هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست';
     const html = await render({ ...effective(), asOf });
     expect(html).toContain(gap);
+    expect(html).toContain(`تغییر بعدی در <time dir="ltr" dateTime="${nextStart}"`);
+    expect(html).toContain(
+      'اعتبار ۱ قاعده آغاز می‌شود. در آن لحظه ۰ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان معتبر است',
+    );
     expect(html).not.toMatch(/۳۷ امتیاز|۱۵ امتیاز|هم‌پوشانی/);
     const all = await render({ ...filter(), asOf });
     expect(all).toContain(gap);
+    expect(all).toContain(`تغییر بعدی در <time dir="ltr" dateTime="${nextStart}"`);
     expect(all.match(/(?:معتبر|زمان‌بندی‌شده|منقضی|غیرفعال)(?=<\/span>)/gu)).toEqual([
       'منقضی',
       'زمان‌بندی‌شده',
@@ -216,7 +225,63 @@ describe('completed-order reward terms', () => {
     expect(later).toContain('۱۴۰۵/۰۳/۱۱ ۱۳:۳۰:۰۱');
     expect(later).toContain('۰ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان');
     expect(later).toContain('۱۵ امتیاز');
+    expect(later).toContain(noChange);
     expect(later).not.toMatch(/۳۷ امتیاز|هم‌پوشانی/);
+  });
+
+  it('groups simultaneous starts and expiries across scopes without enabling writes', async () => {
+    const admin = member(['DRIVER'], system);
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    const boundary = '2026-06-01T10:00:02.500Z';
+    const ending = { ...order, validTo: boundary };
+    const starting = { ...scheduled, organizationId: null, validFrom: boundary };
+    const items = [
+      { ...scheduled, validFrom: '2026-06-01T10:00:03.000Z' },
+      ending,
+      { ...starting, points: 16 },
+      { ...platform, validTo: nextStart },
+      { ...scheduled, status: 'INACTIVE' },
+      { ...ending, organizationId: null, points: 13 },
+      starting,
+      { ...order, validTo: null, points: 12 },
+    ];
+    grants.mockResolvedValueOnce(Response.json({ items, orderRuleCreationAvailable: false }));
+    const html = await render({ ...effective(), ctx: pageContext(admin), asOf });
+    expect(html).toContain(`تغییر بعدی در <time dir="ltr" dateTime="${boundary}"`);
+    expect(html).toContain('۱۴۰۵/۰۳/۱۱ ۱۳:۳۰:۰۲.۵۰۰');
+    expect(html).toContain('اعتبار ۲ قاعده آغاز می‌شود و اعتبار ۲ قاعده پایان می‌یابد');
+    expect(html).toContain('در آن لحظه ۲ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان معتبر است');
+    expect(html).toContain('تا زمان تأیید رویداد تکمیل سفارش');
+    expect(html).not.toMatch(/name="(points|submission|replay)"|۱۵ امتیاز|۱۶ امتیاز/);
+    expect(gateway).toHaveBeenCalledTimes(ruleUrls.length);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', body: undefined });
+      expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-A');
+    }
+  });
+
+  it('shows a coverage gap at the next expiry even when a later rule is scheduled', async () => {
+    grants.mockResolvedValueOnce(Response.json({ items: [scheduled, order] }));
+    const html = await render(effective());
+    expect(html).toContain(`تغییر بعدی در <time dir="ltr" dateTime="${order.validTo}"`);
+    expect(html).toContain(
+      'اعتبار ۱ قاعده پایان می‌یابد. در آن لحظه هیچ‌یک از قواعد قابل مشاهدهٔ تکمیل سفارش معتبر نیست',
+    );
+    expect(html).not.toMatch(/آغاز می‌شود|۱۵ امتیاز/);
+  });
+
+  it('ignores inactive boundaries and other triggers when no further change is scheduled', async () => {
+    const items = [
+      { ...order, validTo: null },
+      { ...order, status: 'INACTIVE', validTo: nextStart },
+      { ...scheduled, status: 'INACTIVE' },
+      { ...platform, validFrom: nextStart },
+      order,
+    ];
+    grants.mockResolvedValueOnce(Response.json({ items }));
+    const html = await render({ ...effective(), asOf });
+    expect(html).toContain(noChange);
+    expect(html).not.toMatch(/تغییر بعدی|۱۳:۳۰:۰۰\.۰۰۱/);
   });
 
   it.each([
@@ -231,7 +296,9 @@ describe('completed-order reward terms', () => {
       grants.mockResolvedValueOnce(Response.json({ items: [order] }));
       const html = await render({ ...effective(), asOf: invalid });
       expect(html).toContain('تاریخ و ساعت معتبر وارد کنید');
-      expect(html).not.toMatch(/private-input|۳۷ امتیاز|هیچ قاعده‌ای|پیش‌نمایش اعتبار|asOf=/);
+      expect(html).not.toMatch(
+        /private-input|۳۷ امتیاز|هیچ قاعده‌ای|پیش‌نمایش اعتبار|asOf=|تغییر بعدی|تغییر دیگری/,
+      );
     },
   );
 
@@ -244,7 +311,7 @@ describe('completed-order reward terms', () => {
     expect(html).toContain(
       `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;asOf=2026-06-01T13%3A30&amp;ctx=${filter().ctx}"`,
     );
-    expect(html).not.toMatch(/هیچ قاعده‌ای|۳۷ امتیاز|هم‌پوشانی/);
+    expect(html).not.toMatch(/هیچ قاعده‌ای|۳۷ امتیاز|هم‌پوشانی|تغییر بعدی|تغییر دیگری/);
   });
 
   it.each([
@@ -383,7 +450,7 @@ describe('completed-order reward terms', () => {
       const html = await render(query);
       expect(html).toContain('تکمیل تعمیر و نگهداری');
       expect(html).not.toContain(filter().ctx);
-      expect(html).not.toMatch(/validity=|asOf|پیش‌نمایش اعتبار/);
+      expect(html).not.toMatch(/validity=|asOf|پیش‌نمایش اعتبار|تغییر بعدی|تغییر دیگری/);
       expect(html).toContain(`href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${ctx}"`);
       expect(html).toContain(`وضعیت اعتبار در <time dir="ltr" dateTime="${now}"`);
       expect(gateway).toHaveBeenCalledTimes(ruleUrls.length);

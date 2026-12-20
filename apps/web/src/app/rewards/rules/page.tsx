@@ -55,10 +55,14 @@ const validityLabels = {
   EFFECTIVE: 'معتبر',
 };
 
-function ruleValidity(
-  rule: { status: 'ACTIVE' | 'INACTIVE'; validFrom: string; validTo: string | null },
-  asOf: number,
-): keyof typeof validityLabels {
+type RuleWindow = {
+  status: 'ACTIVE' | 'INACTIVE';
+  validFrom: string;
+  validTo: string | null;
+  platform: boolean;
+};
+
+function ruleValidity(rule: RuleWindow, asOf: number): keyof typeof validityLabels {
   if (rule.status === 'INACTIVE') return 'INACTIVE';
   if (asOf < Date.parse(rule.validFrom)) return 'SCHEDULED';
   if (rule.validTo !== null && asOf >= Date.parse(rule.validTo)) return 'EXPIRED';
@@ -138,6 +142,54 @@ function instant(value: string, precise = false): React.JSX.Element {
     <time dir="ltr" dateTime={value} title={formatGregorianUtc(value)}>
       {label}
     </time>
+  );
+}
+
+function NextOrderChange({
+  rules,
+}: {
+  rules: { rule: RuleWindow; validity: keyof typeof validityLabels }[];
+}): React.JSX.Element {
+  let next = Infinity;
+  for (const { rule, validity } of rules) {
+    if (validity === 'SCHEDULED') next = Math.min(next, Date.parse(rule.validFrom));
+    if (validity === 'EFFECTIVE' && rule.validTo !== null)
+      next = Math.min(next, Date.parse(rule.validTo));
+  }
+  if (next === Infinity) {
+    return (
+      <p className="text-sm text-content-muted">
+        طبق این فهرست، تغییر دیگری در اعتبار قواعد تکمیل سفارش پیش‌بینی نمی‌شود.
+      </p>
+    );
+  }
+
+  // Evaluate the whole set at the boundary so adjacent windows never create a transient gap.
+  let starts = 0;
+  let ends = 0;
+  let platform = 0;
+  let organization = 0;
+  for (const { rule, validity } of rules) {
+    if (ruleValidity(rule, next) === 'EFFECTIVE') {
+      if (validity === 'SCHEDULED') starts++;
+      if (rule.platform) platform++;
+      else organization++;
+    } else if (validity === 'EFFECTIVE') {
+      ends++;
+    }
+  }
+  const changes = [
+    starts && `اعتبار ${digits(starts)} قاعده آغاز می‌شود`,
+    ends && `اعتبار ${digits(ends)} قاعده پایان می‌یابد`,
+  ].filter(Boolean);
+  return (
+    <p className="text-sm text-content-muted">
+      تغییر بعدی در {instant(new Date(next).toISOString(), true)} به وقت تهران.{' '}
+      {changes.join(' و ')}.{' '}
+      {platform + organization === 0
+        ? 'در آن لحظه هیچ‌یک از قواعد قابل مشاهدهٔ تکمیل سفارش معتبر نیست.'
+        : `در آن لحظه ${digits(platform)} قاعدهٔ سراسری و ${digits(organization)} قاعدهٔ ویژهٔ این سازمان معتبر است.`}
+    </p>
   );
 }
 
@@ -317,6 +369,9 @@ export default async function RewardRulesPage({
                 organizationCount > 0 &&
                 ' قواعد سراسری و سازمانی هم‌پوشانی دارند.'}
             </p>
+          )}
+          {ordersOnly && preview !== null && result.kind === 'OK' && (
+            <NextOrderChange rules={rules} />
           )}
           {result.kind !== 'OK' ? (
             <RulesError
