@@ -48,6 +48,13 @@ interface IssuanceHistoryEntry {
   readonly remainingPoints: number;
 }
 
+interface IssuanceSummary {
+  readonly originalPoints: bigint;
+  /** Signed sum of the confirmed fixture offsets. */
+  readonly compensationPoints: bigint;
+  readonly remainingPoints: bigint;
+}
+
 const conflict = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const;
 const exhausted = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const;
 
@@ -99,6 +106,24 @@ export class IssuancePostingFixtureStore {
       });
     }
     return rows;
+  }
+
+  /** Across all rules and periods. Opening usage is a cap input, never an award. */
+  summary(input: unknown): IssuanceSummary | null {
+    const rows = this.history(input);
+    if (!rows) return null;
+
+    let originalPoints = 0n;
+    let compensationPoints = 0n;
+    for (const row of rows) {
+      originalPoints += BigInt(row.originalPoints);
+      compensationPoints += BigInt(row.compensationPoints);
+    }
+    return {
+      originalPoints,
+      compensationPoints,
+      remainingPoints: originalPoints + compensationPoints,
+    };
   }
 
   [record](
@@ -171,6 +196,10 @@ export class IssuancePostingSimulation {
 
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {
     return this.store.history(input);
+  }
+
+  summary(input: unknown): IssuanceSummary | null {
+    return this.store.summary(input);
   }
 
   async simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
