@@ -565,8 +565,8 @@ export class Quiet extends EventConsumer {}
     it('audit’s derived topics drifting from its declaration', () => {
       // An extra topic added to the derived list …
       const text = read(AUDIT_MODULE).replace(
-        'topics: [...DOMAIN_TOPICS]',
-        "topics: [...DOMAIN_TOPICS, 'rasta.analytics.v1']",
+        'topics: projectorTopics(env)',
+        "topics: [...projectorTopics(env), 'rasta.analytics.v1']",
       );
       expect(text).toContain("'rasta.analytics.v1'");
       const result = mutate('audit-service', { [AUDIT_MODULE]: text });

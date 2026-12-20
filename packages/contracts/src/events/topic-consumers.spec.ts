@@ -55,7 +55,7 @@ describe('TOPIC_CONSUMERS', () => {
       },
       'notification-service': {
         groups: ['notification-service.dispatcher'],
-        subscribes: ['rasta.insurance.v1', 'rasta.maintenance.v1'],
+        subscribes: ['rasta.insurance.v1', 'rasta.maintenance.v1', 'rasta.marketplace.v1'],
         deadLetterTopic: 'rasta.notification.v1.dlq',
       },
       // Q-83: an ORGANIZATION_MOVED re-checks the policies unions wrote. CON-002:
@@ -152,6 +152,45 @@ describe('consumerGroupService', () => {
 });
 
 describe('consumerDeclarationProblem', () => {
+  const dispatcher = {
+    groupId: 'notification-service.dispatcher',
+    topics: ['rasta.marketplace.v1', 'rasta.marketplace.v1.retry'],
+    deadLetterTopic: 'rasta.notification.v1.dlq',
+  };
+
+  it('accepts marketplace deliveries and replays for the notification dispatcher', () => {
+    expect(consumerDeclarationProblem('notification-service', dispatcher)).toBeUndefined();
+  });
+
+  it.each([
+    'rasta.procurement.v1',
+    'rasta.procurement.v1.retry',
+    'rasta.marketplace.v1.dlq',
+    'rasta.marketplace.v1.retry.retry',
+  ])('refuses the dispatcher if its marketplace subscription also includes %s', (topic) => {
+    expect(
+      consumerDeclarationProblem('notification-service', {
+        ...dispatcher,
+        topics: [...dispatcher.topics, topic],
+      }),
+    ).toBe(`notification-service does not declare a subscription to ${topic}`);
+  });
+
+  it('keeps marketplace notifications in the notification group namespace and DLQ', () => {
+    expect(
+      consumerDeclarationProblem('notification-service', {
+        ...dispatcher,
+        groupId: 'marketplace-service.return-mirror',
+      }),
+    ).toMatch(/outside notification-service's namespace/);
+    expect(
+      consumerDeclarationProblem('notification-service', {
+        ...dispatcher,
+        deadLetterTopic: 'rasta.marketplace.v1.dlq',
+      }),
+    ).toMatch(/dead-letters to rasta\.notification\.v1\.dlq/);
+  });
+
   const fleet = {
     groupId: 'fleet-service.asset-sync',
     topics: ['rasta.asset.v1', 'rasta.insurance.v1', 'rasta.maintenance.v1'],

@@ -97,7 +97,11 @@ export const TOPIC_CONSUMERS = Object.freeze({
   }),
   'notification-service': Object.freeze({
     groups: Object.freeze(['notification-service.dispatcher'] as const),
-    subscribes: Object.freeze(['rasta.insurance.v1', 'rasta.maintenance.v1'] as const),
+    subscribes: Object.freeze([
+      'rasta.insurance.v1',
+      'rasta.maintenance.v1',
+      'rasta.marketplace.v1',
+    ] as const),
     deadLetterTopic: 'rasta.notification.v1.dlq',
   }),
   // ADR-052 step 5 (#126): scores suppliers on marketplace outcomes. Its
