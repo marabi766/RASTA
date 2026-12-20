@@ -295,6 +295,16 @@
               "type": "string",
               "enum": ["SUBMITTED", "WITHDRAWN", "REFERRED", "LAPSED"]
             }
+          },
+          {
+            "name": "aggregationId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^AGG[_-][A-Za-z0-9][A-Za-z0-9_-]*$",
+              "description": "Only contributions to this window. Excludes withdrawn demands even when filtering by status."
+            }
           }
         ],
         "responses": {

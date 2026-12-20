@@ -104,7 +104,16 @@ export const cancelAggregationSchema = z
 export type CancelAggregationDto = z.infer<typeof cancelAggregationSchema>;
 
 export const listDemandsQuerySchema = cursorPaginationSchema
-  .extend({ status: z.enum(DEMAND_STATES).optional() })
+  .extend({
+    status: z.enum(DEMAND_STATES).optional(),
+    aggregationId: z
+      .string()
+      .regex(/^AGG[_-][A-Za-z0-9][A-Za-z0-9_-]*$/u)
+      .describe(
+        'Only contributions to this window. Excludes withdrawn demands even when filtering by status.',
+      )
+      .optional(),
+  })
   .strict();
 export type ListDemandsQuery = z.infer<typeof listDemandsQuerySchema>;
 

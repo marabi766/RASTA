@@ -14,6 +14,7 @@ import type {
 /** A page of rows, newest first by id (a ULID), with one more fetched to tell whether there is more. */
 export interface PageFilter<S extends string> {
   readonly status?: S;
+  readonly aggregationId?: string;
   readonly cursor?: string;
   readonly limit: number;
 }
@@ -498,6 +499,9 @@ export class DemandRepository {
   listDemands(filter: PageFilter<DemandStateName>): Promise<DemandRequest[]> {
     return this.prisma.client.demandRequest.findMany({
       where: {
+        ...(filter.aggregationId !== undefined
+          ? { aggregationId: filter.aggregationId, NOT: { status: 'WITHDRAWN' as const } }
+          : {}),
         ...(filter.status ? { status: filter.status } : {}),
         ...(filter.cursor ? { id: { lt: filter.cursor } } : {}),
       },
