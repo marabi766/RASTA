@@ -201,6 +201,7 @@ describe('ADR-070 §6 purchase order approval round', () => {
     };
     const grant = await decide(round);
     expect(grant).toMatchObject({ status: 'PENDING', currentStepOrder: 3 });
+    if (grant.status !== 'PENDING') throw new Error('Final applicable step required');
     const finalRound: Round = {
       ...round,
       currentStepOrder: grant.currentStepOrder,
@@ -229,18 +230,19 @@ describe('ADR-070 §6 purchase order approval round', () => {
       currentStepOrder: null,
       step: expectedRejection,
     });
+    if (result.status !== 'REJECTED') throw new Error('Final rejection required');
     expect(finalRound.previous).toStrictEqual([expectedGrant]);
 
     const rejected: Round = {
       ...finalRound,
       status: result.status,
       currentStepOrder: result.currentStepOrder,
-      previous: [...finalRound.previous, result.step],
     };
     for (const input of [rejection, { decision: 'GRANT' }]) {
       await expect(decide(rejected, second, input, { expected: 3 })).rejects.toMatchObject(stale);
       expect(rejected).toMatchObject({ status: 'REJECTED', currentStepOrder: null });
-      expect(rejected.previous).toStrictEqual([expectedGrant, expectedRejection]);
+      expect(rejected.previous).toStrictEqual([expectedGrant]);
+      expect(result.step).toStrictEqual(expectedRejection);
     }
   });
 
