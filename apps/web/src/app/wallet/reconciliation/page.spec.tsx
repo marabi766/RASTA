@@ -790,6 +790,106 @@ describe('admin requeue', () => {
     return form;
   }
 
+  const record = { ...requeue, reason, requestedBy: 'USR-SECOND', createdAt: decidedAt };
+  const recorded = { ...detail(), task: receipt, resolutions: [], requeues: [record] };
+
+  async function timedOutRequeue() {
+    actor = asResolver();
+    const form = await offeredForm();
+    onRequeue = jest.fn(() => new Response(null, { status: 504 }));
+    const lost = await submitRequeue(idle, form);
+    expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    response = empty;
+    detailResponse = recorded;
+    form.delete('confirm');
+    form.set('checkRequeue', '1');
+    return { lost, form };
+  }
+
+  it('reads the matching history after timeout without replaying or claiming a POST receipt', async () => {
+    const { lost, form } = await timedOutRequeue();
+    const before = requests.length;
+    detailResponse = {
+      ...recorded,
+      requeues: [{ ...requeue, id: 'PRQ_' + '2'.repeat(26) }, record],
+    };
+    expect(await submitRequeue(lost, form)).toEqual({
+      kind: 'REQUEUE_RECORDED',
+      recordedAt: decidedAt,
+      submissionId: form.get('submission'),
+    });
+    expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+      DISCLOSURE,
+      detailPath(0),
+    ]);
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['replacement task', { task: { ...receipt, id: items[1]!.id } }],
+    ['new escalation', { task: { ...receipt, escalatedAt: proposedAt } }],
+    ['different creation', { task: { ...receipt, createdAt: requeue.createdAt } }],
+    ['another payment', { paymentIntentId: items[1]!.paymentIntentId }],
+    ['unsettled task', { task: detail().task }],
+    ['pending proposal', { resolutions: [pending] }],
+    ['no history', { requeues: [] }],
+    ['another task history', { requeues: [{ ...record, taskId: items[1]!.id }] }],
+    ['another actor', { requeues: [{ ...record, requestedBy: 'private-other' }] }],
+    ['another reason', { requeues: [{ ...record, reason: 'private-other' }] }],
+    ['earlier escalation', { requeues: [{ ...record, createdAt: requeue.createdAt }] }],
+    ['invalid history id', { requeues: [{ ...record, id: 'private' }] }],
+    ['duplicate history', { requeues: [record, record] }],
+    ['conflicting history', { requeues: [record, { ...record, id: 'PRQ_' + '2'.repeat(26) }] }],
+    ['malformed history', { requeues: [null] }],
+  ])('keeps the original send unresolved after %s', async (_label, change) => {
+    const { lost, form } = await timedOutRequeue();
+    detailResponse = { ...recorded, ...change };
+    expect(await submitRequeue(lost, form)).toEqual({ ...lost, checked: true });
+    expect(requests.at(-1)?.url.pathname).toBe(detailPath(0));
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not disclose a denied detail or drop the held key, even across repeated checks', async () => {
+    const { lost, form } = await timedOutRequeue();
+    detailStatus = 403;
+    const denied = await submitRequeue(lost, form);
+    expect(denied).toEqual({ ...lost, checked: true });
+    expect(requests.at(-1)?.url.pathname).toBe(detailPath(0));
+    detailStatus = 200;
+    expect(await submitRequeue(denied, form)).toMatchObject({ kind: 'REQUEUE_RECORDED' });
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks the held key, CSRF, ticket, identity, tenant, role and disclosure before detail', async () => {
+    const { lost, form } = await timedOutRequeue();
+    const before = requests.length;
+    const unresolved = { ...lost, checked: true };
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'INVALID' });
+    for (const field of ['submission', 'csrf', 'ticket', 'checkRequeue', 'confirm']) {
+      const original = form.get(field);
+      form.set(field, field === 'confirm' ? 'requeue' : 'invalid');
+      expect(await submitRequeue(lost, form)).toEqual(unresolved);
+      if (original === null) form.delete(field);
+      else form.set(field, original);
+    }
+    for (actor of [
+      asResolver('USR-OTHER'),
+      asResolver('USR-SECOND', 'ORG-B'),
+      asResolver('USR-SECOND', 'ORG-A', []),
+      { ...asResolver(), csrfToken: 'new-login' },
+    ]) {
+      form.set('csrf', actor.csrfToken);
+      expect(await submitRequeue(lost, form)).toEqual(unresolved);
+    }
+    expect(requests).toHaveLength(before);
+    actor = asResolver();
+    form.set('csrf', actor.csrfToken);
+    disclosure = { simulated: false };
+    expect(await submitRequeue(lost, form)).toEqual(unresolved);
+    expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([DISCLOSURE]);
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
   it('withholds requeue if the displayed claim changes on the same rejection', async () => {
     detailResponse = { ...detail(), resolutions: [rejected] };
     const form = decisionForm(await render(selected(await render()), true));
