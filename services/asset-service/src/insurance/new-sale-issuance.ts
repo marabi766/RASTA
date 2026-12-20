@@ -59,24 +59,39 @@ export interface FixtureAcknowledgementStore {
 const maxFixtureReplies = 1024;
 
 export class InMemoryFixtureAcknowledgements implements FixtureAcknowledgementStore {
-  private readonly replies = new Map<string, FixtureReply>();
+  // Keep the one-shot outage with its acknowledgement across provider replacements.
+  // Eviction removes both, and a duplicate dispatch cannot rearm the outage.
+  private readonly replies = new Map<string, { reply: FixtureReply; failNextLookup: boolean }>();
+
+  constructor(
+    private readonly lookupScenario:
+      'AVAILABLE' | 'FAIL_FIRST_LOOKUP_AFTER_ACCEPTANCE' = 'AVAILABLE',
+  ) {}
 
   recordIfAbsent(candidate: FixtureReply): Promise<FixtureReply> {
     const { data } = replySchema.safeParse(candidate);
     if (!data) return Promise.reject(RastaError.validation([], 'Invalid fixture acknowledgement'));
     const reply = Object.freeze(data);
     const existing = this.replies.get(reply.binding);
-    if (existing) return Promise.resolve(existing);
+    if (existing) return Promise.resolve(existing.reply);
     if (this.replies.size >= maxFixtureReplies) {
       const oldest = this.replies.keys().next();
       if (!oldest.done) this.replies.delete(oldest.value);
     }
-    this.replies.set(reply.binding, reply);
+    this.replies.set(reply.binding, {
+      reply,
+      failNextLookup: this.lookupScenario === 'FAIL_FIRST_LOOKUP_AFTER_ACCEPTANCE',
+    });
     return Promise.resolve(reply);
   }
 
   lookup(binding: string): Promise<unknown> {
-    return Promise.resolve(this.replies.get(binding));
+    const entry = this.replies.get(binding);
+    if (entry?.failNextLookup) {
+      entry.failNextLookup = false;
+      return Promise.reject(RastaError.upstreamUnavailable('insurance-fixture'));
+    }
+    return Promise.resolve(entry?.reply);
   }
 }
 
