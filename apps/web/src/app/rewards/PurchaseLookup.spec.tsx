@@ -1,4 +1,5 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { PurchaseStatementResult } from '@/server/rewards';
 import { findPurchasePoints } from './actions';
 import { PurchaseLookup } from './PurchaseLookup';
@@ -10,10 +11,20 @@ const statementAction: (form: FormData, intent: 'statement') => Promise<Purchase
 const lookup = jest.mocked(statementAction);
 const orderId = 'ORD_' + '1'.repeat(26);
 const label = 'صورت‌حساب امتیاز آزمایشی';
+const csrf = 'test-csrf';
+const submission = 'test-submission';
 
-function openStatement(): HTMLElement {
+function expectOrderForm(form: FormData): void {
+  expect(form.getAll('orderId')).toEqual([orderId]);
+  expect(form.getAll(CSRF_FIELD)).toEqual([csrf]);
+  expect(form.getAll(SUBMISSION_FIELD)).toEqual([submission]);
+}
+
+function enterOrder(): HTMLElement {
   render(
-    <form dir="rtl">
+    <form dir="rtl" action={findPurchasePoints}>
+      <input type="hidden" name={CSRF_FIELD} value={csrf} />
+      <input type="hidden" name={SUBMISSION_FIELD} value={submission} />
       <PurchaseLookup statements>
         <p>نتیجهٔ جست‌وجوی پیشین</p>
       </PurchaseLookup>
@@ -21,12 +32,31 @@ function openStatement(): HTMLElement {
   );
   const input = screen.getByRole('textbox');
   fireEvent.change(input, { target: { value: orderId } });
+  return input;
+}
+
+function openStatement(): HTMLElement {
+  const input = enterOrder();
   fireEvent.click(screen.getByRole('button', { name: label }));
   return input;
 }
 
 beforeEach(() => {
   lookup.mockReset();
+});
+
+it('submits ordinary lookup without requesting a statement', async () => {
+  const ordinaryLookup = jest.mocked(findPurchasePoints);
+  ordinaryLookup.mockResolvedValueOnce(undefined);
+  enterOrder();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'جست‌وجوی امتیاز خرید' }));
+  });
+  expect(ordinaryLookup).toHaveBeenCalledTimes(1);
+  expect(ordinaryLookup).toHaveBeenCalledWith(expect.any(FormData));
+  for (const [form] of ordinaryLookup.mock.calls) expectOrderForm(form);
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(window.location.href).not.toContain(orderId);
 });
 
 it('retains the input for retry, separates simulated points and removes stale totals on edit', async () => {
@@ -45,6 +75,7 @@ it('retains the input for retry, separates simulated points and removes stale to
   expect(screen.queryByRole('alert')).toBeNull();
   expect(lookup).toHaveBeenCalledTimes(2);
   for (const [form, intent] of lookup.mock.calls) {
+    expectOrderForm(form);
     expect(form.get('orderId')).toBe(orderId);
     expect(intent).toBe('statement');
   }
@@ -52,6 +83,35 @@ it('retains the input for retry, separates simulated points and removes stale to
   fireEvent.change(input, { target: { value: '' } });
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.queryByText('نتیجهٔ جست‌وجوی پیشین')).toBeNull();
+});
+
+it('clears stale totals on failed refresh and shows zero after a full reversal on retry', async () => {
+  lookup
+    .mockResolvedValueOnce({
+      kind: 'found',
+      totals: { originalPoints: '5', compensationPoints: '0', netPoints: '5' },
+    })
+    .mockRejectedValueOnce(new Error('statement unavailable'))
+    .mockResolvedValueOnce({
+      kind: 'found',
+      totals: { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+    });
+  const input = openStatement();
+  expect((await screen.findByText('امتیاز خالص')).nextElementSibling).toHaveTextContent(/^۵$/);
+  fireEvent.click(screen.getByRole('button', { name: label }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('دریافت صورت‌حساب');
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(input).toHaveValue(orderId);
+  fireEvent.click(screen.getByRole('button', { name: /تلاش دوباره/ }));
+  expect((await screen.findByText('امتیاز خالص')).nextElementSibling).toHaveTextContent(/^۰$/);
+  expect(screen.getByText('−۵')).toBeVisible();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(lookup).toHaveBeenCalledTimes(3);
+  for (const [form, intent] of lookup.mock.calls) {
+    expectOrderForm(form);
+    expect(intent).toBe('statement');
+  }
+  expect(window.location.href).not.toContain(orderId);
 });
 
 it('groups large totals without rounding', async () => {
