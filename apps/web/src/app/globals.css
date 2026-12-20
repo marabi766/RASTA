@@ -464,6 +464,15 @@
 }
 
 @media (max-width: 47.99rem) {
+  /* Keep the entire tenant visible below the controls, even on a narrow phone. */
+  [data-workspace-tenant] {
+    padding: var(--spacing) calc(var(--spacing) * 2);
+    border-radius: var(--radius-md);
+    background: var(--workspace-tint);
+    font-weight: 550;
+    text-align: start;
+    line-height: 1.55;
+  }
   [data-rasta-workspace] nav[data-rail] > button[aria-expanded] {
     min-block-size: calc(var(--spacing) * 11);
     background: var(--workspace-tint);

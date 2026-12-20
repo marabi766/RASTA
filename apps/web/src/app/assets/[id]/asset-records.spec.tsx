@@ -2703,6 +2703,9 @@ describe('fixture comparison', () => {
           const action = jest.mocked(submitInsuranceReview).mockClear();
           const { rerender } = render(<AssetRecords {...history} />);
           compare();
+          const scroller = screen.getByRole('group', { name: 'مقایسهٔ سوابق بیمه' });
+          expect(scroller).toHaveAttribute('tabindex', '0');
+          expect(scroller).toContainElement(table());
           const row = within(table()).getByRole('row', { name: /پیشنهادهای آزمایشی/ });
           const cell = within(row).getAllByRole('cell')[column]!;
           const link = within(cell).getByRole<HTMLAnchorElement>('link', { name: label });

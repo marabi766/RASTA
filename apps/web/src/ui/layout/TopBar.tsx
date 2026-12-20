@@ -33,30 +33,30 @@ export function TopBar({
     <header
       data-workspace-topbar
       className={cn(
-        'flex items-center justify-between gap-2 border-b border-border bg-surface-raised px-4 py-3 sm:gap-4',
+        'flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-raised px-4 py-3 md:flex-nowrap md:gap-3',
         className,
       )}
     >
-      <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+      <div className="flex shrink-0 items-center gap-2 md:gap-3">
         <RastaMark size={34} />
         <span data-workspace-brand className="shrink-0 text-base font-bold text-content">
           رستا
         </span>
         {organizationName ? (
-          <>
-            <span aria-hidden="true" className="text-content-subtle">
-              /
-            </span>
-            <span
-              data-workspace-tenant
-              className="min-w-0 wrap-anywhere text-sm text-content-muted"
-            >
-              {organizationName}
-            </span>
-          </>
+          <span aria-hidden="true" className="hidden text-content-subtle md:inline">
+            /
+          </span>
         ) : null}
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      {organizationName ? (
+        <span
+          data-workspace-tenant
+          className="order-last min-w-0 basis-full wrap-anywhere text-sm text-content-muted md:order-none md:basis-auto"
+        >
+          {organizationName}
+        </span>
+      ) : null}
+      <div className="ms-auto flex flex-wrap items-center gap-2 md:shrink-0">
         {logoutCsrfToken !== undefined ? <PortalGlobalSearch /> : null}
         <ThemeSwitch iconOnly />
         {children}

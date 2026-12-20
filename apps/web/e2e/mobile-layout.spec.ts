@@ -350,6 +350,19 @@ for (const width of PHONES) {
       await expect(toggle).toHaveAttribute('aria-expanded', 'false');
       await expect(nav.getByRole('link')).toHaveCount(0);
 
+      const tenant = page.locator('[data-workspace-tenant]');
+      await expect(tenant).toHaveText('شرکت پشتیبانی ماشین‌آلات راهسازی و خدمات عمرانی');
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const bounds = await tenant.evaluate((el) => ({
+        width: el.clientWidth,
+        height: el.clientHeight,
+        lineHeight: parseFloat(getComputedStyle(el).lineHeight),
+        overflow: el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight,
+      }));
+      expect(bounds.width).toBeGreaterThan(width * 0.8);
+      expect(bounds.height).toBeLessThanOrEqual(bounds.lineHeight * 2 + 10);
+      expect(bounds.overflow).toBe(false);
+
       // The page's own heading is on the first screen, not pushed below sixteen links.
       const heading = await page.getByRole('heading', { level: 1 }).boundingBox();
       expect(heading).not.toBeNull();

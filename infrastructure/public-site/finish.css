@@ -105,3 +105,24 @@ html[data-rasta-theme='dark'] body :is(#groups, #reader select, .library-tools s
     height: clamp(76px, 20vw, 130px);
   }
 }
+
+#story .company-register {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px clamp(28px, 4vw, 64px);
+  margin: 20px 0 0;
+}
+#story .company-register dt {
+  color: var(--muted, #385954);
+  font-size: 0.875rem;
+  font-weight: 550;
+}
+#story .company-register dd {
+  margin: 2px 0 0;
+  color: var(--ink);
+  font-size: 1.125rem;
+  font-weight: 720;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.55;
+  user-select: all;
+}
