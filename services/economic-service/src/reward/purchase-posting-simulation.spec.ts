@@ -176,6 +176,128 @@ function reversed(purchase: Purchase) {
 }
 
 describe('isolated purchase posting simulation', () => {
+  const caseId = `SRV_${'3'.repeat(26)}`;
+  const applied = {
+    reversalId: caseId,
+    orderId: first.orderId,
+    settlementId: first.orderId.replace('ORD', 'STL'),
+    status: 'APPLIED',
+  };
+  const beforePosting = {
+    status: 'REVERSED',
+    cases: ['APPLIED', 'REJECTED'],
+    fullyReversed: true,
+    grants: [],
+    evaluation: null,
+  };
+
+  it('retains a verified case across duplicate delivery and stale clearance in this tenant only', () =>
+    runWithContext(principal, async () => {
+      const frozen = await reserve(first, 15n);
+      const purchase = { ...first, settlementId: frozen.settlementId };
+      const read = jest.fn().mockResolvedValue(frozen);
+      const query = jest.fn();
+      query.mockImplementation(async (_sql: unknown, { values }: { values: unknown[] }) => {
+        if (!values.includes(organizationId)) return [];
+        if (values.includes(caseId)) return [applied];
+        if (values.includes(first.orderId) && values.includes(frozen.settlementId))
+          return [beforePosting];
+        return [];
+      });
+      const store = new PurchasePostingFixtureStore({ $queryRaw: query });
+      const handler = () => new PurchasePostingSimulation(read, clear, store);
+      const deliver = () => handler().compensate(organizationId, caseId);
+      expect(await Promise.all([deliver(), deliver()])).toEqual([0, 0]);
+      expect(read).not.toHaveBeenCalled();
+      query.mockResolvedValueOnce([applied]).mockResolvedValueOnce([]);
+      expect(await deliver()).toBeNull();
+      expect(await handler().simulate(first)).toBe(0);
+      expect(await deliver()).toBe(0);
+      expect(await handler().simulate(first)).toBe(0);
+      expect(handler().postedPoints(first, ruleId)).toBeUndefined();
+      expect(handler().statement(purchase)).toBeNull();
+      expect(handler().reversal(purchase)).toBeNull();
+
+      const tenant = { ...first, organizationId: 'ORG-TEST-SECOND-BUYER' };
+      await runWithContext({ ...principal, organizationId: tenant.organizationId }, async () => {
+        read.mockResolvedValueOnce(await reserve(tenant, 15n));
+        expect(await handler().simulate(tenant)).toBe(5);
+      });
+    }));
+
+  it('rechecks the posting after reading settlement totals and offsets a racing award once', () =>
+    runWithContext(principal, async () => {
+      const frozen = await reserve(first, 15n);
+      const purchase = { ...first, settlementId: frozen.settlementId };
+      const db = { $queryRaw: jest.fn() };
+      const store = new PurchasePostingFixtureStore(db);
+      const handler = () => new PurchasePostingSimulation(async () => frozen, clear, store);
+      const deliver = () => handler().compensate(organizationId, caseId);
+      let awarded: number | null = null;
+      db.$queryRaw
+        .mockResolvedValueOnce([applied])
+        .mockImplementationOnce(async () => {
+          // A separate handler posts while the pre-posting snapshot is in flight.
+          awarded = await handler().simulate(first);
+          return [beforePosting];
+        })
+        .mockImplementation(async (_sql: unknown, { values }: { values: unknown[] }) => {
+          if (values.includes(caseId)) return [applied];
+          return [
+            {
+              ...beforePosting,
+              grants: handler()
+                .reversal(purchase)
+                ?.postedGrants(purchase)
+                ?.map((grant) => ({
+                  ...grant,
+                  userId,
+                })),
+              evaluation: { userId, rules: [{ ruleId, reservedPoints: 5 }] },
+            },
+          ];
+        });
+      expect(await deliver()).toBe(1);
+      expect(awarded).toBe(5);
+      expect(await deliver()).toBe(0);
+      expect(handler().statement(purchase)).toMatchObject({
+        awardedPoints: 5n,
+        compensationPoints: -5n,
+        netPoints: 0n,
+      });
+    }));
+
+  it('does not suppress a valid award for partial, pending, inconsistent or foreign evidence', () =>
+    runWithContext(principal, async () => {
+      const frozen = await reserve(first, 15n);
+      const db = { $queryRaw: jest.fn() };
+      const handler = new PurchasePostingSimulation(async () => frozen, clear, db);
+      const deliver = () => handler.compensate(organizationId, caseId);
+      await runWithContext({ ...principal, organizationId: supplier }, async () => {
+        expect(await deliver()).toBeNull();
+      });
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+      for (const rows of [
+        [],
+        [{ ...beforePosting, status: 'PARTIALLY_REVERSED', fullyReversed: false }],
+        [{ ...beforePosting, cases: ['APPLIED', 'OPEN'] }],
+        [{ ...beforePosting, cases: ['APPLIED', 'PROPOSED'] }],
+        [{ ...beforePosting, fullyReversed: false }],
+      ]) {
+        db.$queryRaw.mockResolvedValueOnce([applied]).mockResolvedValueOnce(rows);
+        expect(await deliver()).toBeNull();
+      }
+      for (const target of [
+        { ...applied, orderId: second.orderId },
+        { ...applied, settlementId: `STL_${'9'.repeat(26)}` },
+      ]) {
+        db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([beforePosting]);
+        expect(await deliver()).toBe(0);
+      }
+      expect(await handler.simulate(first)).toBe(5);
+      expect(handler.postedPoints(first, ruleId)).toBe(5);
+    }));
+
   it('recovers by case ID and offsets each frozen grant once across concurrent applied siblings', () =>
     runWithContext(principal, async () => {
       const bonus = `RWR_${'2'.repeat(26)}`;
@@ -291,7 +413,6 @@ describe('isolated purchase posting simulation', () => {
         [],
         [{ ...target, status: 'OPEN' }],
         [{ ...target, status: 'PROPOSED' }],
-        [{ ...target, orderId: second.orderId }],
         [{ ...target, settlementId: `STL_${'9'.repeat(26)}` }],
         [{ ...target, reversalId: `SRV_${'2'.repeat(26)}` }],
       ]) {
@@ -299,6 +420,10 @@ describe('isolated purchase posting simulation', () => {
         expect(await compensate()).toBeNull();
         expect(db.$queryRaw).toHaveBeenCalledTimes(1);
       }
+      db.$queryRaw
+        .mockResolvedValueOnce([{ ...target, orderId: second.orderId }])
+        .mockResolvedValueOnce([]);
+      expect(await compensate()).toBeNull();
       db.$queryRaw
         .mockResolvedValueOnce([target])
         .mockResolvedValueOnce([{ ...target, status: 'OPEN' }]);

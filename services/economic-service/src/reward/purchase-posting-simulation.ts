@@ -11,7 +11,7 @@ import { settlementIdSchema } from '../settlement/dto';
 import { createRewardRuleSchema } from './dto';
 import type { PurchasePointsDecision } from './purchase-points';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
-import { readPurchaseReversalCase } from './purchase-reversal';
+import { readPurchaseReversalCase, readPurchaseReversalGrants } from './purchase-reversal';
 import {
   type PurchasePointsStatement,
   PurchaseReversalSimulation,
@@ -110,6 +110,10 @@ function postingState(purchase: Purchase, read: ReadReversal): 'CLEAR' | 'REVERS
 
 type Rules = ReadonlyMap<string, z.infer<typeof detail>>;
 
+function settlementKey(organizationId: string, orderId: string, settlementId: string): string {
+  return JSON.stringify([organizationId, orderId, settlementId]);
+}
+
 function matches(rules: Rules, rows: readonly z.infer<typeof detail>[]): boolean {
   if (new Set(rows.map((row) => row.ruleId)).size !== rules.size || rows.length !== rules.size)
     return false;
@@ -122,6 +126,9 @@ function matches(rules: Rules, rows: readonly z.infer<typeof detail>[]): boolean
 /** In-memory lifetime of one fixture. Keep each seeded reversal and its
  * read-only evidence source together across handler replacements. */
 export class PurchasePostingFixtureStore {
+  // A case can precede both the buyer evaluation and the simulated grant IDs.
+  private readonly reversedSettlements = new Set<string>();
+
   // A tenant/order has exactly one frozen buyer. Bind that buyer and the entire
   // rule map in one insertion so a retry cannot switch subjects or append rules.
   private readonly orders = new Map<
@@ -165,13 +172,40 @@ export class PurchasePostingFixtureStore {
     try {
       const target = await readPurchaseReversalCase(this.reversalDb, organizationId, reversalId);
       if (target?.status !== 'APPLIED') return null;
-      const { orderId } = target;
-      const order = this.orders.get(JSON.stringify([organizationId, orderId]));
-      if (!order?.reversal || order.settlementId !== target.settlementId) return null;
+      const { orderId, settlementId } = target;
+      const key = JSON.stringify([organizationId, orderId]);
+      let order = this.orders.get(key);
+      if (order && order.settlementId !== settlementId) return null;
+      if (!order?.posted) {
+        // APPLIED describes one case. Verify aggregate coverage and all siblings
+        // before retaining a settlement with no posting to compensate.
+        const snapshot = await readPurchaseReversalGrants(
+          this.reversalDb,
+          organizationId,
+          orderId,
+          settlementId,
+        );
+        if (
+          snapshot?.status !== 'APPLIED' ||
+          snapshot.hasPendingCase ||
+          !canAccessPurchaseReservation(organizationId)
+        )
+          return null;
+
+        // record() may have won the race during the snapshot read. Check and
+        // retain synchronously or reconcile the actual grants below.
+        order = this.orders.get(key);
+        if (order && order.settlementId !== settlementId) return null;
+        if (!order?.posted) {
+          this.reversedSettlements.add(settlementKey(organizationId, orderId, settlementId));
+          return 0;
+        }
+      }
 
       // The first read only routes the case. Revalidate it against the frozen
       // purchase and all grants before touching shared compensation state.
-      const { userId, settlementId } = order;
+      if (!order.reversal) return null;
+      const { userId } = order;
       return order.reversal.simulate({ organizationId, orderId, userId, settlementId }, reversalId);
     } catch {
       return null;
@@ -210,6 +244,9 @@ export class PurchasePostingFixtureStore {
 
     const state = postingState({ ...authorized, settlementId }, readReversal);
     if (!state) return null;
+    const posted =
+      state === 'CLEAR' &&
+      !this.reversedSettlements.has(settlementKey(organizationId, orderId, settlementId));
     const key = JSON.stringify([organizationId, orderId]);
     const prior = this.orders.get(key);
     if (prior) {
@@ -217,14 +254,13 @@ export class PurchasePostingFixtureStore {
         prior.userId !== userId ||
         prior.settlementId !== settlementId ||
         !matches(prior.rules, details) ||
-        (!prior.posted && state === 'CLEAR')
+        (!prior.posted && posted)
       )
         return null;
       return 0;
     }
     // Generate simulated identities once, from the validated frozen rows.
     // Never reconstruct the opening balance from a later reversal snapshot.
-    const posted = state === 'CLEAR';
     let reversal: PurchaseReversalSimulation | null = null;
     if (posted && this.reversalDb) {
       reversal = PurchaseReversalSimulation.seed(
