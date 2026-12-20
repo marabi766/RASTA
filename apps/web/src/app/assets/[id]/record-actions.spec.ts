@@ -4,7 +4,11 @@
 import { insurancePolicyReceiptProof } from '@rasta/contracts';
 import type { RecordNotice } from '@/lib/asset-record-fields';
 import { BASELINE_FIELD } from '@/lib/form-fields';
-import { sealAssetRecordBaseline, type AssetRecordKind } from '@/server/asset-records';
+import {
+  recordPolicyFormValues,
+  sealAssetRecordBaseline,
+  type AssetRecordKind,
+} from '@/server/asset-records';
 import { CSRF_FIELD } from '@/server/csrf';
 import { readFlash } from '@/server/flash';
 import { pageContext } from '@/server/page-context';
@@ -59,7 +63,7 @@ const SESSION = {
   subject: 'user-1',
   username: 'manager',
   organizationId: 'ORG-DEH-0001',
-  accessToken: actingAccessToken('ORG-DEH-0001'),
+  accessToken: actingAccessToken('ORG-DEH-0001', ['FLEET_MANAGER']),
   accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf-token-for-this-session',
@@ -387,6 +391,7 @@ describe.each(CASES)('$name', (testCase) => {
         const expected =
           testCase.record === 'policy' ? { ...state, values: testCase.valid } : state;
         expect(first).toEqual(expected);
+        if (testCase.record === 'policy') form.set('policyIntent', 'retry');
         const retry =
           testCase.record === 'policy'
             ? actions.submitRecordPolicy(
@@ -576,6 +581,8 @@ describe('manual policy replay', () => {
     const gateway =
       jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
     const submission = mintSubmissionId(SESSION);
+    const values = { ...policy.valid, premium: '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳' };
+    const expectedBody = { ...POLICY_BODY, premiumMinor: '9007199254740993' };
     const requests: { key: string; body: string }[] = [];
     const recorded = new Map<string, string>();
     const fetchImpl: typeof fetch = async (_url, init) => {
@@ -585,7 +592,7 @@ describe('manual policy replay', () => {
       const stored = recorded.get(key);
       if (stored === undefined) {
         const view = {
-          ...POLICY_BODY,
+          ...expectedBody,
           id: 'INS_01J',
           insuredValueMinor: null,
           status: 'ACTIVE' as const,
@@ -610,21 +617,77 @@ describe('manual policy replay', () => {
     const first = await actions.submitRecordPolicy(
       ASSET_ID,
       IDLE_RECORD_FORM,
-      formData(policy, policy.valid, { submission }),
+      formData(policy, values, { submission }),
     );
     expect(first).toMatchObject({
       kind: 'UNCONFIRMED',
       submissionId: submission,
-      values: policy.valid,
+      values,
     });
     expect(redirect).not.toHaveBeenCalled();
     expect(requests).toHaveLength(1);
-    expect(JSON.parse(requests[0]!.body)).toEqual(policy.body);
+    expect(JSON.parse(requests[0]!.body)).toEqual(expectedBody);
     if (first.kind !== 'UNCONFIRMED' || !first.values || !first.submissionId) {
       throw new Error('Missing retry data');
     }
     const replay = formData(policy, first.values, { submission: first.submissionId });
-    const target = await redirectedTo(actions.submitRecordPolicy(ASSET_ID, first, replay));
+    replay.set('policyIntent', 'refresh');
+    const row = {
+      ...expectedBody,
+      id: 'INS_01J00000000000000000000001',
+      insuredValueMinor: null,
+      status: 'ACTIVE',
+      daysUntilExpiry: 362,
+      verification: { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' },
+    };
+    const read = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'));
+    let checked: Awaited<ReturnType<typeof actions.submitRecordPolicy>> = first;
+    try {
+      for (const [response, history] of [
+        [Response.json([row]), 'MATCH'],
+        [Response.json([{ ...row, premiumMinor: '9007199254740992' }]), 'CONFLICT'],
+        [Response.json([{ ...row, insuredValueMinor: '0' }]), 'CONFLICT'],
+        [Response.json([{ ...row, validTo: POLICY_BODY.validFrom }]), 'CONFLICT'],
+        [Response.json([{ ...row, coverage: 'BODY' }]), 'CONFLICT'],
+        [Response.json([row, { ...row, id: 'INS_01J00000000000000000000002' }]), 'CONFLICT'],
+        [
+          Response.json([
+            { ...row, insurerName: 'دیگر' },
+            { ...row, id: 'INS_01J00000000000000000000002', policyNumber: 'OTHER' },
+          ]),
+          'ABSENT',
+        ],
+        [Response.json([{ ...row, verification: undefined }]), 'ABSENT'],
+        [Response.json([]), 'ABSENT'],
+        [Response.json([row]), 'MATCH'],
+        [Response.json([row, row]), 'UNAVAILABLE'],
+        [Response.json([{ ...row, insuredValueMinor: undefined }]), 'UNAVAILABLE'],
+        [new Response(null, { status: 403 }), 'UNAVAILABLE'],
+        [new Response(null, { status: 404 }), 'UNAVAILABLE'],
+        [new Response(null, { status: 503 }), 'UNAVAILABLE'],
+      ] as const) {
+        read.mockResolvedValueOnce(response);
+        checked = await actions.submitRecordPolicy(ASSET_ID, checked, replay);
+        expect(checked).toEqual({ ...first, history });
+        expect(read).toHaveBeenCalledTimes(1);
+        const [url, init] = read.mock.calls[0]!;
+        expect(String(url)).toBe(
+          `http://gateway.test:3000/v1/assets/${ASSET_ID}/insurance-policies`,
+        );
+        expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+        expect(init?.body).toBeUndefined();
+        const headers = new Headers(init?.headers);
+        expect(headers.get('Authorization')).toBe(`Bearer ${SESSION.accessToken}`);
+        expect(headers.has('Idempotency-Key')).toBe(false);
+        read.mockClear();
+        expect(requests).toHaveLength(1);
+        expect(redirect).not.toHaveBeenCalled();
+      }
+    } finally {
+      read.mockRestore();
+    }
+    replay.set('policyIntent', 'retry');
+    const target = await redirectedTo(actions.submitRecordPolicy(ASSET_ID, checked, replay));
     expect(requests[0]!.key).toBe(submission);
     expect(requests).toEqual([requests[0], requests[0]]);
     expect(recorded.size).toBe(1);
@@ -632,6 +695,49 @@ describe('manual policy replay', () => {
     expect(readFlash(SESSION, target.searchParams.get('flash'), ASSET_ID, [policy.notice])).toBe(
       policy.notice,
     );
+  });
+
+  it('refuses ambiguous intents and stale or changed history requests before any gateway call', async () => {
+    const submission = mintSubmissionId(SESSION);
+    const values = { ...policy.valid, insuredValue: '9007199254740993' };
+    const held = {
+      kind: 'UNCONFIRMED',
+      correlationId: 'lost',
+      submissionId: submission,
+      values: recordPolicyFormValues(formData(policy, values)),
+    } as const;
+    const read = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'));
+    try {
+      const valid = formData(policy, values, { submission });
+      const unavailable = { ...held, history: 'UNAVAILABLE' };
+      expect(await actions.submitRecordPolicy(ASSET_ID, held, valid)).toEqual(unavailable);
+      valid.set('policyIntent', 'refresh');
+      expect(await actions.submitRecordPolicy(ASSET_ID, IDLE_RECORD_FORM, valid)).toEqual({
+        kind: 'REFUSED',
+        reason: 'SUBMISSION',
+      });
+      const ambiguous = formData(policy, values, { submission });
+      ambiguous.set('policyIntent', 'retry');
+      for (const form of [
+        ambiguous,
+        formData(policy, values, { submission, csrf: null }),
+        formData(policy, values, { submission, baseline: baselineFor(policy, OTHER_ASSET_ID) }),
+        formData(policy, values),
+        formData(policy, { ...values, insuredValue: '9007199254740992' }, { submission }),
+      ]) {
+        form.append('policyIntent', 'refresh');
+        expect(await actions.submitRecordPolicy(ASSET_ID, held, form)).toEqual(unavailable);
+      }
+      currentSession.mockResolvedValue({
+        ...SESSION,
+        accessToken: actingAccessToken(SESSION.organizationId),
+      });
+      expect(await actions.submitRecordPolicy(ASSET_ID, held, valid)).toEqual(unavailable);
+      expect(read).not.toHaveBeenCalled();
+      expect(sent()).toEqual([]);
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it('keeps the unresolved policy without sending a changed amount or a fresh key', async () => {
@@ -646,6 +752,7 @@ describe('manual policy replay', () => {
       formData(policy, { ...policy.valid, premium: '1' }, { submission }),
       formData(policy),
     ]) {
+      form.set('policyIntent', 'retry');
       expect(await actions.submitRecordPolicy(ASSET_ID, first, form)).toEqual(first);
     }
     expect(recordInsurancePolicy).toHaveBeenCalledTimes(1);
@@ -673,10 +780,13 @@ describe('manual policy replay', () => {
         csrf: other.csrfToken,
         baseline: sealAssetRecordBaseline(other, { assetId: ASSET_ID, record: 'policy' }),
       });
-      expect(await actions.submitRecordPolicy(ASSET_ID, first, form)).toEqual({
-        kind: 'UNCONFIRMED',
-        correlationId: 'lost',
-      });
+      for (const intent of ['refresh', 'retry']) {
+        form.set('policyIntent', intent);
+        expect(await actions.submitRecordPolicy(ASSET_ID, first, form)).toEqual({
+          kind: 'UNCONFIRMED',
+          correlationId: 'lost',
+        });
+      }
     }
     expect(recordInsurancePolicy).toHaveBeenCalledTimes(1);
     expect(redirect).not.toHaveBeenCalled();
