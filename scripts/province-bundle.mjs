@@ -37,6 +37,8 @@ const REQUIRED_MODULE_PATHS = {
     '/marketplace/products/new/page',
     '/orders/page',
     '/orders/[id]/page',
+    '/returns/page',
+    '/returns/[id]/page',
   ],
   procurement: [
     '/procurement/demands/page',
@@ -45,6 +47,7 @@ const REQUIRED_MODULE_PATHS = {
     '/procurement/discovery/aggregations/[id]/page',
   ],
   rfq: ['/procurement/discovery/[id]/page'],
+  rewards: ['/rewards/page', '/rewards/rules/page'],
 };
 
 /** @param {string} root @param {string} path */

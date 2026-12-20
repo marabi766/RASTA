@@ -29,6 +29,14 @@ const sellerPages = {
   '/marketplace/offers/page': 'app/marketplace/offers/page.js',
   '/marketplace/products/new/page': 'app/marketplace/products/new/page.js',
 };
+const returnPages = {
+  '/returns/page': 'app/returns/page.js',
+  '/returns/[id]/page': 'app/returns/[id]/page.js',
+};
+const rewardPages = {
+  '/rewards/page': 'app/rewards/page.js',
+  '/rewards/rules/page': 'app/rewards/rules/page.js',
+};
 const rfqRoute = '/procurement/discovery/[id]/page';
 const rfqPage = 'app/procurement/discovery/[id]/page.js';
 const routeCode = 'throw Error("must not load route");';
@@ -46,7 +54,7 @@ function appPathsFor(modules) {
   if (modules.includes('parts')) {
     paths['/marketplace/page'] = 'app/marketplace/page.js';
     paths['/marketplace/[productId]/page'] = 'app/marketplace/[productId]/page.js';
-    Object.assign(paths, sellerPages);
+    Object.assign(paths, sellerPages, returnPages);
     paths['/orders/page'] = ordersPage;
     paths['/orders/[id]/page'] = 'app/orders/[id]/page.js';
   }
@@ -58,6 +66,7 @@ function appPathsFor(modules) {
       'app/procurement/discovery/aggregations/[id]/page.js';
   }
   if (modules.includes('rfq')) paths[rfqRoute] = rfqPage;
+  if (modules.includes('rewards')) Object.assign(paths, rewardPages);
   return paths;
 }
 
@@ -220,6 +229,10 @@ for (const [modules, services] of [
     [...shared, 'economic', 'procurement', 'supplier'],
   ],
   [['parts'], [...shared, 'economic', 'marketplace', 'supplier']],
+  [
+    ['parts', 'rewards'],
+    [...shared, 'economic', 'marketplace', 'supplier'],
+  ],
   [['rfq', 'procurement', 'parts'], combined],
 ]) {
   test(modules.join('+') + ' ships only selected applications and splits settings', (t) => {
@@ -284,11 +297,11 @@ for (const [modules, services] of [
 }
 
 for (const { change, modules, provinceId } of [
-  { change: 'province', modules: ['parts'], provinceId: marker },
-  { change: 'modules', modules: ['parts', 'rewards'] },
+  { change: 'province', modules: ['parts', 'rewards'], provinceId: marker },
+  { change: 'modules', modules: ['parts'] },
 ]) {
   test('a change of ' + change + ' invalidates the pin even with identical services', (t) => {
-    const { pack, stage, output, pin } = fixture(t, ['parts']);
+    const { pack, stage, output, pin } = fixture(t, ['parts', 'rewards']);
     const changed = measure(stage, profile(modules, provinceId));
     assert.notEqual(changed, pin);
     const result = pack(modules, pin, provinceId);
@@ -562,7 +575,7 @@ for (const [app, dependency] of [
   }
 }
 
-for (const modules of [['parts'], ['procurement'], ['parts', 'procurement', 'rfq']]) {
+for (const modules of [['parts'], ['rewards'], ['procurement'], ['parts', 'procurement', 'rfq']]) {
   for (const route of Object.keys(appPathsFor(modules))) {
     test(`${modules.join('+')} rejects a pinned manifest missing ${route}`, (t) => {
       const { pack, output } = fixture(t, modules, (build) => {
@@ -580,39 +593,36 @@ for (const modules of [['parts'], ['procurement'], ['parts', 'procurement', 'rfq
   }
 }
 
-for (const page of Object.values(sellerPages)) {
-  test(`parts rejects a pinned manifest without the compiled file ${page}`, (t) => {
-    const { pack, output } = fixture(t, ['parts'], (build) => {
-      rmSync(join(build, dirname(appPathsManifest), page));
-    });
-    const result = pack();
-    assert.equal(result.status, 1);
-    assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
-    assert.equal(existsSync(output), false);
-  });
-}
-
-for (const problem of ['missing', 'swapped']) {
-  test(`RFQ rejects a pinned build with a ${problem} compiled discovery detail page`, (t) => {
-    const modules = ['procurement', 'rfq'];
-    const { pack, output } = fixture(t, modules, (build) => {
-      const server = join(build, dirname(appPathsManifest));
-      if (problem === 'missing') {
-        rmSync(join(server, rfqPage));
-        return;
-      }
-      // Orders is optional here, so only the RFQ route check can detect this swap.
-      put(join(server, ordersPage), routeCode);
-      const paths = { ...appPathsFor(modules), [rfqRoute]: ordersPage, '/orders/page': rfqPage };
-      put(join(build, appPathsManifest), JSON.stringify(paths));
-    });
-    const result = pack();
-    assert.equal(result.status, 1);
-    assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
-    assert.equal(existsSync(output), false);
-  });
+for (const { modules, pages } of [
+  { modules: ['parts'], pages: { ...sellerPages, ...returnPages } },
+  { modules: ['parts', 'rewards'], pages: rewardPages },
+  { modules: ['procurement', 'rfq'], pages: { [rfqRoute]: rfqPage } },
+]) {
+  for (const [route, page] of Object.entries(pages)) {
+    for (const problem of ['missing', 'swapped']) {
+      test(`${modules.join('+')} rejects a pinned build with a ${problem} ${page}`, (t) => {
+        const { pack, output } = fixture(t, modules, (build) => {
+          const server = join(build, dirname(appPathsManifest));
+          if (problem === 'missing') {
+            rmSync(join(server, page));
+            return;
+          }
+          // Swap with an unselected page so only the required route can catch the mismatch.
+          const paths = appPathsFor(modules);
+          const optional = modules.includes('parts') ? '/procurement/demands/page' : '/orders/page';
+          paths[route] = `app${optional}.js`;
+          paths[optional] = page;
+          put(join(server, paths[route]), routeCode);
+          put(join(build, appPathsManifest), JSON.stringify(paths));
+        });
+        const result = pack();
+        assert.equal(result.status, 1);
+        assert.equal(result.stdout, '');
+        assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+        assert.equal(existsSync(output), false);
+      });
+    }
+  }
 }
 
 /** @param {unknown} target @returns {string} */
