@@ -4,7 +4,9 @@ import {
   startTransition,
   useActionState,
   useId,
+  useLayoutEffect,
   useReducer,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactElement,
@@ -458,20 +460,23 @@ function subscribeToReceipts(refresh: () => void): () => void {
 
 function receiptSnapshot(slot: string | undefined): string | null {
   try {
-    return slot && !sessionStorage.getItem(slot) ? sessionStorage.getItem(receiptSlot(slot)) : null;
+    // An empty history can still show an expiry notice. Pending recovery must unmount it.
+    return slot && !sessionStorage.getItem(slot)
+      ? (sessionStorage.getItem(receiptSlot(slot)) ?? '')
+      : null;
   } catch {
     return null;
   }
 }
 
-function useSavedReferences(slot: string | undefined): string[] {
+function useSavedReferences(slot: string | undefined): string[] | null {
   // Subscribe to a stable primitive, then decode outside getSnapshot.
   const raw = useSyncExternalStore(
     slot ? subscribeToReceipts : subscribe,
     () => receiptSnapshot(slot),
     () => null,
   );
-  return receiptReferences(raw);
+  return raw === null ? null : receiptReferences(raw);
 }
 
 export function RenewalLink({
@@ -507,6 +512,7 @@ async function reopenReceipt(
   review: ReceiptScope,
   slot: string,
   reference: string,
+  isActive?: () => boolean,
 ): Promise<LocalState> {
   // Storage is untrusted. Only the scoped status action can supply receipt terms.
   if (!receiptReferences(receiptSnapshot(slot)).includes(reference))
@@ -529,6 +535,8 @@ async function reopenReceipt(
   } catch {
     return retry;
   }
+  // Ignore responses for a discarded scope before changing its saved references.
+  if (isActive && !isActive()) return retry;
   if (result.kind === 'REFUSED') return result;
   if (result.kind === 'SIMULATED')
     return { ...result, reopened: true, recoveryReference: reference };
@@ -668,42 +676,170 @@ function OfferTerms({
   );
 }
 
-export function HistoryReceipt({
-  review,
-  recoveryKey,
-  policyNumber,
-  source,
+type SavedReceipt = Extract<InsuranceReviewState, { kind: 'SIMULATED' }>;
+type ReceiptLookup =
+  | { kind: 'SINGLE'; reference: string; result: LocalState }
+  | { kind: 'PAIR'; references: [string, string]; receipts: [SavedReceipt, SavedReceipt] };
+
+function SavedReceiptComparison({
+  pair,
+  references,
   samples,
-  newSale,
+  renewal,
 }: {
+  pair: Extract<ReceiptLookup, { kind: 'PAIR' }>;
+  references: string[];
+  samples: Labels;
+  renewal: boolean;
+}): ReactElement {
+  const caption = 'مقایسهٔ دو رسید شبیه‌سازی';
+  const rows = [
+    ['پیشنهاد', (receipt: SavedReceipt) => samples[receipt.sample]],
+    ['پوشش پیشنهادی', (receipt: SavedReceipt) => policyCoverageLabel(receipt.window.coverage)],
+    ['حق بیمهٔ نمونه', (receipt: SavedReceipt) => formatMoney(receipt.offer.premiumMinor)],
+    ['شروع پوشش', (receipt: SavedReceipt) => formatJalaliDateTime(receipt.window.validFrom)],
+    ['پایان پوشش', (receipt: SavedReceipt) => formatJalaliDateTime(receipt.window.validTo)],
+  ] as const;
+  return (
+    <div className="flex min-w-0 max-w-full flex-col gap-2 text-sm">
+      <TableScroll label={caption}>
+        <table className="w-full text-start">
+          <caption className="pb-2 text-start font-bold">{caption}</caption>
+          <thead>
+            <tr>
+              <th scope="col" className="p-2 text-start">
+                مورد
+              </th>
+              {pair.references.map((reference) => (
+                <th scope="col" key={reference} className="p-2 text-start">
+                  رسید شمارهٔ {toPersianDigits(String(references.indexOf(reference) + 1))}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(([label, value]) => (
+              <tr key={label} className="border-t border-border">
+                <th scope="row" className="p-2 text-start font-medium">
+                  {label}
+                </th>
+                {pair.receipts.map((receipt, index) => (
+                  <td key={pair.references[index]} className="p-2">
+                    <bdi>{value(receipt)}</bdi>
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </TableScroll>
+      <p>زمان‌ها به وقت تهران است. هنگام مقایسهٔ حق بیمه، نوع و دورهٔ پوشش را هم در نظر بگیرید.</p>
+      <Alert tone="info">
+        هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.
+        {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
+      </Alert>
+    </div>
+  );
+}
+
+type HistoryProps = {
   review: ReceiptScope;
   recoveryKey: string;
   policyNumber?: string;
   source?: RenewalSource;
   samples: Labels;
   newSale?: Quote | undefined;
-}): ReactElement | null {
+};
+
+export function HistoryReceipt(props: HistoryProps): ReactElement | null {
+  const references = useSavedReferences(recoverySlot(props.recoveryKey));
+  if (!references) return null;
+  const { assetId, renewalPolicyId } = props.review;
+  return (
+    <ReceiptHistory
+      key={JSON.stringify([props.recoveryKey, assetId, renewalPolicyId])}
+      {...props}
+      references={references}
+    />
+  );
+}
+
+function ReceiptHistory({
+  review,
+  recoveryKey,
+  policyNumber,
+  source,
+  samples,
+  newSale,
+  references,
+}: HistoryProps & { references: string[] }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
-  const references = useSavedReferences(slot);
   const renewal = review.renewalPolicyId !== null;
   const label = renewal ? 'نمایش رسید شبیه‌سازی تمدید' : 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید';
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
   const [lookup, check, pending] = useActionState(
-    async (_previous: unknown, reference: string) => ({
-      reference,
-      result: await reopenReceipt(review, slot, reference),
-    }),
+    async (
+      _previous: unknown,
+      selection: [string, string?] | null,
+    ): Promise<ReceiptLookup | null> => {
+      const isActive = (): boolean => active.current;
+      if (!selection || !isActive()) return null;
+      const [reference, other] = selection;
+      if (other === reference) return null;
+      // Recheck both sides. A previously displayed receipt may have expired or lost access.
+      const result = await reopenReceipt(review, slot, reference, isActive);
+      if (!other || result.kind !== 'SIMULATED') return { kind: 'SINGLE', reference, result };
+      const second = await reopenReceipt(review, slot, other, isActive);
+      if (second.kind !== 'SIMULATED') return { kind: 'SINGLE', reference: other, result: second };
+      return { kind: 'PAIR', references: [reference, other], receipts: [result, second] };
+    },
     null,
   );
-  const unavailable = !pending && lookup?.result.kind === 'RECEIPT_UNAVAILABLE';
+  const single = !pending && lookup?.kind === 'SINGLE' ? lookup : null;
+  const opened =
+    single?.result.kind === 'SIMULATED' && references.includes(single.reference)
+      ? single.reference
+      : null;
+  const pair =
+    !pending &&
+    lookup?.kind === 'PAIR' &&
+    lookup.references.every((ref) => references.includes(ref))
+      ? lookup
+      : null;
+  const unavailable = single?.result.kind === 'RECEIPT_UNAVAILABLE';
   if (!references.length && !unavailable) return null;
+  const policyLabel = policyNumber ? ' برای بیمه‌نامهٔ ' + policyNumber : '';
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {unavailable && <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>}
+      {pair && (
+        <>
+          <SavedReceiptComparison
+            pair={pair}
+            references={references}
+            samples={samples}
+            renewal={renewal}
+          />
+          <Button type="button" tone="secondary" onClick={() => startTransition(() => check(null))}>
+            بستن مقایسهٔ رسیدها
+          </Button>
+        </>
+      )}
       {references.length > 1 && <p>رسیدهای این زبانه از تازه‌ترین به قدیمی‌ترین</p>}
+      {references.length > 1 && !opened && !pending && !pair && (
+        <p>برای مقایسه، ابتدا یکی از رسیدها را باز کنید.</p>
+      )}
       {references.map((reference, index) => {
-        const title =
-          references.length > 1 ? label + ' شمارهٔ ' + toPersianDigits(String(index + 1)) : label;
-        const result = !pending && lookup?.reference === reference ? lookup.result : undefined;
+        const number = toPersianDigits(String(index + 1));
+        const title = references.length > 1 ? label + ' شمارهٔ ' + number : label;
+        const result = single?.reference === reference ? single.result : undefined;
+        const compare = 'مقایسه با رسید شمارهٔ ' + number;
         return (
           <div key={reference} className="flex min-w-0 max-w-full flex-col items-start gap-2">
             {result?.kind === 'SIMULATED' ? (
@@ -715,15 +851,27 @@ export function HistoryReceipt({
                 quote={renewal ? undefined : newSale}
               />
             ) : (
-              <Button
-                type="button"
-                tone="secondary"
-                disabled={pending}
-                onClick={() => startTransition(() => check(reference))}
-                aria-label={policyNumber ? title + ' برای بیمه‌نامهٔ ' + policyNumber : title}
-              >
-                {title}
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  tone="secondary"
+                  disabled={pending}
+                  onClick={() => startTransition(() => check([reference]))}
+                  aria-label={title + policyLabel}
+                >
+                  {title}
+                </Button>
+                {opened && (
+                  <Button
+                    type="button"
+                    tone="secondary"
+                    onClick={() => startTransition(() => check([opened, reference]))}
+                    aria-label={compare + policyLabel}
+                  >
+                    {compare}
+                  </Button>
+                )}
+              </>
             )}
             {result?.kind === 'RECEIPT_RETRY' && <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>}
             {result?.kind === 'REFUSED' && <Alert tone="info">{reviewMessage(result)}</Alert>}
@@ -837,7 +985,7 @@ function OfferReview({
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
   const slot = review.recoveryKey && recoverySlot(review.recoveryKey);
-  const saved = useSavedReferences(slot);
+  const saved = useSavedReferences(slot) ?? [];
   const [initial] = useState(() => restore(slot));
   const [response, action, pending] = useActionState(
     submitWithRecovery.bind(null, review, slot),
