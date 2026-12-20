@@ -69,6 +69,57 @@ describe('bounded tenant fixture recovery', () => {
       expectRecovered(fixture);
     }));
 
+  it('defers post-cutoff revocations across budget and retry resumes until a fresh scan', () =>
+    runWithContext(system, async () => {
+      const fixture = await setup(backlog);
+      const { recovery, query, issuances } = fixture;
+      // The owner reports revocation at midnight, one millisecond after this scan.
+      const cutoff = new Date('2026-03-31T23:59:59.999Z');
+      const first = await recovery.runTenant({ ...start, purchaseLimit: 2 }, cutoff, 1);
+      expect(first?.stopReason).toBe('BUDGET_EXHAUSTED');
+      cutoff.setTime(asOf.getTime());
+
+      query.mockRejectedValueOnce(new Error('unavailable'));
+      const paused = await recovery.runTenant(first?.next, asOf, 2);
+      expect(paused?.stopReason).toBe('RETRY');
+      const resumed = await recovery.reconcileTenant(paused?.next, asOf);
+      const refused = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+      expect(paused?.pages[0].issuances).toEqual([
+        { issuanceId: backlog[1].award.issuanceId, ...refused },
+      ]);
+      expect(resumed?.issuances).toEqual([{ issuanceId: backlog[2].award.issuanceId, ...refused }]);
+      expect(resumed?.purchases).toMatchObject([
+        { orderId: backlog[2].purchase.orderId, status: 'COMPENSATED' },
+      ]);
+      expect(resumed?.next).toBeNull();
+      for (const { award } of backlog) {
+        expect(issuances.reversal(award)?.balance(award)).toEqual({
+          netPoints: points,
+          offsets: [],
+        });
+      }
+
+      const fresh = await recovery.runTenant(start, asOf, backlog.length);
+      expect(fresh?.stopReason).toBe('EXHAUSTED');
+      expect(fresh?.pages.map((page) => page.issuances?.[0])).toEqual(
+        backlog.map(({ award }) => ({
+          issuanceId: award.issuanceId,
+          status: 'SIMULATED',
+          addedPoints: -points,
+        })),
+      );
+      expectRecovered(fixture);
+      const replay = await recovery.runTenant(start, asOf, backlog.length);
+      expect(replay?.pages.map((page) => page.issuances?.[0])).toEqual(
+        backlog.map(({ award }) => ({
+          issuanceId: award.issuanceId,
+          status: 'REPLAY',
+          addedPoints: 0,
+        })),
+      );
+      expectRecovered(fixture);
+    }));
+
   it('stops after one unavailable purchase read and preserves issuance progress', () =>
     runWithContext(system, async () => {
       const fixture = await setup(backlog);
@@ -148,6 +199,8 @@ describe('bounded tenant fixture recovery', () => {
     );
     const first = await runWithContext(system, () => recovery.runTenant(start, asOf, 1));
     expect(first?.next).toBeTruthy();
+    const purchasePages = jest.spyOn(purchases, 'reconcileTenant');
+    const issuancePages = jest.spyOn(issuances, 'reconcileTenant');
     query.mockClear();
     readIssuance.mockClear();
     const foreign = { ...system, organizationId: 'ORG-TEST-OTHER' };
@@ -167,10 +220,14 @@ describe('bounded tenant fixture recovery', () => {
         expect(await recovery.runTenant(start, asOf, budget)).toBeNull();
       }
       expect(await recovery.runTenant(start, new Date(NaN), 1)).toBeNull();
+      expect(await recovery.runTenant(first?.next, new Date(NaN), 1)).toBeNull();
       expect(await recovery.runTenant({ ...first?.next }, asOf, 1)).toBeNull();
       const other = new RewardFixtureRecovery(purchases, issuances);
       expect(await other.runTenant(first?.next, asOf, 1)).toBeNull();
+      expect(await other.reconcileTenant(first?.next, asOf)).toBeNull();
     });
+    expect(purchasePages).not.toHaveBeenCalled();
+    expect(issuancePages).not.toHaveBeenCalled();
     expect(query).not.toHaveBeenCalled();
     expect(readIssuance).not.toHaveBeenCalled();
   });
