@@ -3137,6 +3137,152 @@ it.each([
   expectNotDisclosed(page, [id, 'private-', 'IRR', balance.lifetimeCreditMinor]);
 });
 
+describe('selected purchase reversal recheck', () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  const pending = { status: 'PENDING', hasPendingCase: true };
+  const applied = { status: 'APPLIED', hasPendingCase: false };
+  const { id, triggerEvent, grantedAt, points } = purchaseGrant;
+  const posted = {
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: points,
+    outstandingRuleCount: 0,
+    grants: [{ ...owner, id, triggerEvent, grantedAt, points, matchesEvaluation: true }],
+  };
+  const changedLabel = 'وضعیت برگشت نسبت به بررسی قبلی تغییر کرده است.';
+  const unchangedLabel = 'وضعیت برگشت نسبت به بررسی قبلی تغییری نکرده است.';
+  const pendingLabel = 'درخواست برگشت در دست بررسی است.';
+  type Selection = Record<string, string> & { reversalRef: string };
+
+  function refreshFields(html: string): Selection {
+    const form = html
+      .match(/<form\b[^>]*>.*?<\/form>/g)
+      ?.find((item) => item.includes('بررسی دوبارهٔ این خرید'));
+    expect(form).toContain('method="get"');
+    const fields = Object.fromEntries(
+      Array.from((form ?? '').matchAll(/name="([^"]+)" value="([^"]+)"/g), ([, name, value]) => [
+        name,
+        value,
+      ]),
+    );
+    const ref = fields.reversalRef;
+    if (typeof ref !== 'string') throw new Error('Missing comparison reference');
+    return { ...fields, reversalRef: ref };
+  }
+
+  async function selection(): Promise<Selection> {
+    answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+    const detail = detailToken(await render(query));
+    answer({ ...posted, reversal: pending });
+    const page = await render({ ...query, detail });
+    expect(page).toContain(pendingLabel);
+    expectNotDisclosed(page, [changedLabel, unchangedLabel]);
+    const fields = refreshFields(page);
+    expect(fields.detail).toBe(detail);
+    const body = Buffer.from(fields.reversalRef.split('.')[0] ?? '', 'base64url').toString('utf8');
+    expect(JSON.parse(body)).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+    expectNotDisclosed([page, body], [id, 'PENDING', 'hasPendingCase', 'private-']);
+    gateway.mockClear();
+    return fields;
+  }
+
+  it('compares with the last displayed state using one authenticated detail GET per click', async () => {
+    const fields = await selection();
+    answer({ ...posted, reversal: applied });
+    const changed = await render(fields);
+    expect(changed).toContain(changedLabel);
+    expect(changed).toContain(pendingLabel);
+    const next = refreshFields(changed);
+    expect(next.reversalRef).toHaveLength(fields.reversalRef.length);
+    const unchanged = await render(next);
+    expect(unchanged).toContain(unchangedLabel);
+    expect(unchanged).not.toContain(pendingLabel);
+    answer({ ...posted, reversal: { ...applied, hasPendingCase: true } });
+    const sibling = await render(refreshFields(unchanged));
+    expect(sibling).toContain(changedLabel);
+    expect(sibling).toContain('درخواست دیگری هم در دست بررسی است.');
+    for (const html of [changed, unchanged, sibling]) {
+      expect(html).toContain('برگشت کل مبلغ تسویه ثبت شده است.');
+      expect(html).toContain('این وضعیت به معنی کسر امتیاز نیست.');
+      expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱٬۲۰۰ امتیاز</);
+      expect(html).toContain('>۱٬۲۳۴</dd>');
+      expectNotDisclosed(html, [id, 'APPLIED', 'PENDING', 'private-']);
+    }
+    const reads = [
+      rewardsUrl + '/purchase?grantId=' + id + '&includeReservedPoints=true',
+      rewardsUrl + '/participation',
+      rewardsUrl + '/recognition',
+    ];
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([...reads, ...reads, ...reads]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+      expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+    }
+  });
+
+  it('does not infer a change or reissue the baseline when evidence disappears', async () => {
+    const fields = await selection();
+    answer(posted);
+    const page = await render(fields);
+    expect(page).toContain('مقایسه با بررسی قبلی ممکن نیست.');
+    expectNotDisclosed(page, [pendingLabel, changedLabel, unchangedLabel, 'name="reversalRef"']);
+  });
+
+  it('withholds both states for a foreign response', async () => {
+    const fields = await selection();
+    answer({ ...posted, userId: 'USR-B', reversal: applied });
+    const page = await render(fields);
+    expectNotDisclosed(page, [
+      pendingLabel,
+      changedLabel,
+      unchangedLabel,
+      'برگشت کل مبلغ تسویه ثبت شده است.',
+      'USR-B',
+      'name="reversalRef"',
+    ]);
+  });
+
+  it.each([
+    'expired',
+    'tampered',
+    'duplicate',
+    'missing detail',
+    'other purchase',
+    'other buyer',
+    'other organization',
+  ])('rejects %s comparisons before any purchase read', async (kind) => {
+    const fields = await selection();
+    const params: Record<string, string | string[] | undefined> = { ...fields };
+    if (kind === 'expired') jest.spyOn(Date, 'now').mockReturnValue(Date.parse(asOf) + 301_000);
+    if (kind === 'tampered') params.reversalRef = fields.reversalRef + 'x';
+    if (kind === 'duplicate') params.reversalRef = [fields.reversalRef, fields.reversalRef];
+    if (kind === 'missing detail') params.detail = undefined;
+    if (kind.startsWith('other')) {
+      let session = member();
+      if (kind === 'other buyer') session = member(['DRIVER'], { rasta_uid: 'USR-B' });
+      if (kind === 'other organization')
+        session = {
+          ...session,
+          organizationId: 'ORG-B',
+          accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+            sub: session.subject,
+            rasta_uid: owner.userId,
+          }),
+        };
+      jest.mocked(currentSession).mockResolvedValue(session);
+      params.ctx = pageContext(session);
+      const grantId = kind === 'other purchase' ? rewardId(2) : id;
+      params.detail = signPayload(session, 'reward-purchase', { grantId }, 3600);
+    }
+    const page = await render(params);
+    expect(page).toContain('پیوند سابقه امتیازها معتبر نیست');
+    expectNotDisclosed(page, [fields.reversalRef, pendingLabel, changedLabel, unchangedLabel]);
+    expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase?'))).toBe(false);
+  });
+});
+
 describe('current page purchase reversal review', () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };
   const launch = 'بررسی برگشت تسویهٔ خریدهای این صفحه';

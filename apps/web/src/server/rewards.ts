@@ -59,6 +59,22 @@ const purchaseReversal = z.union([
     hasPendingCase: z.boolean(),
   }),
 ]);
+const reversalComparisonSeconds = 5 * 60;
+const comparisonReference = z.object({ sealed: z.string() });
+const reversalSnapshot = z.strictObject({ reversal: purchaseReversal, padding: z.string() });
+// A signed GET parameter is readable. Hide both the evidence and its variable length.
+const snapshotWidth = JSON.stringify({ status: 'PARTIALLY_APPLIED', hasPendingCase: false }).length;
+
+function signReversal(
+  session: WebSession,
+  scope: string,
+  reversal: z.infer<typeof purchaseReversal>,
+): string {
+  const padding = ' '.repeat(snapshotWidth - JSON.stringify(reversal).length);
+  const sealed = seal({ reversal, padding }, webServerEnv().WEB_SESSION_SECRET);
+  return signPayload(session, scope, { sealed }, reversalComparisonSeconds);
+}
+
 const maxOutstandingPurchases = 5;
 const reviewBatchSize = 5;
 const reviewLink = z.object({ start: z.int().nonnegative() });
@@ -129,6 +145,7 @@ function purchaseRuleToken(session: WebSession, grantId: string): string {
 export interface PurchaseGroup {
   readonly detailToken?: string;
   readonly reversal?: z.infer<typeof purchaseReversal>;
+  readonly previousReversal?: z.infer<typeof purchaseReversal>;
   readonly outstandingRuleCount?: number;
   readonly outstandingPoints?: number;
   subtotal: number;
@@ -153,6 +170,7 @@ export interface ReversalReview {
 
 interface MyRewards {
   readonly review?: ReversalReview;
+  readonly reversalRef?: string;
   readonly balance: number | null;
   readonly outstandingSummary?: { orderCount: number; outstandingPoints: number | null };
   readonly nextOutstandingCursor?: string;
@@ -408,9 +426,11 @@ export async function fetchMyRewards(
   outstandingStatus?: string | string[],
   comparison?: ReturnType<typeof comparisonRange>,
   review?: string | string[],
+  reversalRef?: string | string[],
 ): Promise<HistoryRead> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
+  if (reversalRef !== undefined && typeof detail !== 'string') return { kind: 'INVALID_HISTORY' };
   const dates = grantRange.safeParse(range);
   if (!dates.success) return { kind: detail === undefined ? 'INVALID_RANGE' : 'INVALID_HISTORY' };
   const { grantedFrom, grantedThrough } = dates.data;
@@ -477,6 +497,17 @@ export async function fetchMyRewards(
   const readDetail = async (token: string | string[]): Promise<HistoryRead> => {
     const link = purchases && verifyPayload(session, purpose, token, purchaseLink);
     if (!link) return { kind: 'INVALID_HISTORY' };
+    // Bind to the exact signed selection (including its return filters) and buyer.
+    // Verification never extends the original detail link or authorizes another read.
+    const scope = 'reward-reversal-comparison:' + JSON.stringify([owner.userId.value, token]);
+    let previousReversal: z.infer<typeof purchaseReversal> | undefined;
+    if (reversalRef !== undefined) {
+      const ref = verifyPayload(session, scope, reversalRef, comparisonReference);
+      if (!ref) return { kind: 'INVALID_HISTORY' };
+      const snapshot = open(ref.sealed, webServerEnv().WEB_SESSION_SECRET, reversalSnapshot);
+      if (!snapshot) return { kind: 'INVALID_HISTORY' };
+      previousReversal = snapshot.reversal;
+    }
     const detailSchema = z
       .object({
         ...owner,
@@ -573,10 +604,15 @@ export async function fetchMyRewards(
       data: {
         balance: totalPoints,
         rewards,
+        ...(detail !== undefined &&
+          result.data.reversal && {
+            reversalRef: signReversal(session, scope, result.data.reversal),
+          }),
         purchaseGroups: [
           {
             subtotal: grossPoints,
             reversal: result.data.reversal,
+            previousReversal,
             outstandingRuleCount,
             outstandingPoints,
             grants: grants.map(
