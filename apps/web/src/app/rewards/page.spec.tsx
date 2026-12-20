@@ -576,8 +576,8 @@ describe('Tehran purchase period comparison', () => {
   };
   const secondUrl = rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true';
 
-  function answerPeriods(data: unknown, status = 200): void {
-    answer(first);
+  function answerPeriods(data: unknown, status = 200, primary: unknown = first): void {
+    answer(primary);
     const fallback = gateway.getMockImplementation();
     if (!fallback) throw new Error('Missing gateway fixture');
     gateway.mockImplementation(async (...args) =>
@@ -636,6 +636,98 @@ describe('Tehran purchase period comparison', () => {
     const section = comparisonSection(await render(query));
     expect(section.match(/>۰<\/dd>/g)).toHaveLength(4);
     expect(section).not.toContain('role="alert"');
+    expect(section).not.toContain('نمایش خریدهای قاعده');
+  });
+
+  it('keeps an empty period independent of the other period’s rule ranks', async () => {
+    answerPeriods(empty);
+    const section = comparisonSection(await render(query));
+    expect(section).toContain('نمایش خریدهای قاعدهٔ ۱ در بازهٔ اول');
+    expect(section).toContain('در بازهٔ دوم پاداشی با این فیلترها ثبت نشده است');
+    expect(section).not.toContain('نمایش خریدهای قاعدهٔ ۱ در بازهٔ دوم');
+
+    answerPeriods(second, 200, empty);
+    const reversed = comparisonSection(await render(query));
+    expect(reversed).not.toContain('نمایش خریدهای قاعدهٔ ۱ در بازهٔ اول');
+    expect(reversed).toContain('نمایش خریدهای قاعدهٔ ۱ در بازهٔ دوم');
+  });
+
+  it('retries in place, opens the second period’s own signed rule from page one and returns', async () => {
+    const filters = { limit: '100', discrepancy: 'points' };
+    const paged = { ...query, ...filters, cursor: rewardId(501) };
+    const anchor = rewardId(4);
+    const otherRule = {
+      ...second,
+      purchaseSummary: {
+        ...second.purchaseSummary,
+        byRule: [{ ruleGrantId: anchor, grossPoints: 47, grantCount: 2 }],
+      },
+      rewards: [{ ...purchaseGrant, id: anchor, ruleId: 'private-other-rule', points: 17 }],
+    };
+    answerPeriods(otherRule, 503, filteredPage);
+    const failed = comparisonSection(await render(paged));
+    expect(failed).toContain('دریافت آمار بازهٔ دوم ممکن نشد');
+    expect(failed).not.toContain('نمایش خریدهای قاعدهٔ ۱ در بازهٔ دوم');
+    const retry = purchaseFilterQuery(failed, 'تلاش دوباره');
+    expect(retry).toEqual(paged);
+
+    answerPeriods(otherRule, 200, filteredPage);
+    const section = comparisonSection(await render(retry));
+    expect(section).toMatch(/ناخالص.*تفکیک قاعده در بازهٔ اول.*۱٬۲۱۰ امتیاز.*۲ پاداش/);
+    expect(section).toMatch(/ناخالص.*تفکیک قاعده در بازهٔ دوم.*۴۷ امتیاز.*۲ پاداش/);
+    expect(section).not.toMatch(/۸٬۷۶۵|private-|RWD_|ORG-A|USR-A/);
+    const original = purchaseFilterQuery(section, 'نمایش خریدهای قاعدهٔ ۱ در بازهٔ اول');
+    expect(original).toEqual({ ...query, ...filters, rule: expect.any(String) });
+    const selected = purchaseFilterQuery(section, 'نمایش خریدهای قاعدهٔ ۱ در بازهٔ دوم');
+    const swapped = {
+      ctx: query.ctx,
+      history: query.history,
+      ...filters,
+      grantedFrom: query.compareFrom,
+      grantedThrough: query.compareThrough,
+      compareFrom: query.grantedFrom,
+      compareThrough: query.grantedThrough,
+    };
+    expect(selected).toEqual({ ...swapped, rule: expect.any(String) });
+    expect(selected.rule).not.toBe(original.rule);
+
+    const older = {
+      ...otherRule.rewards[0],
+      id: rewardId(3),
+      sourceReference: 'private-older-order',
+      grantedAt: '2026-04-02T10:00:00.000Z',
+      points: 30,
+    };
+    gateway.mockClear();
+    answerPeriods(empty, 200, {
+      ...otherRule,
+      nextCursor: undefined,
+      rewards: [...otherRule.rewards, older],
+      balance: { ...balance, totalPoints: 7 },
+    });
+    const opened = await render(selected);
+    expect(
+      gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.includes('?')),
+    ).toEqual([
+      expandedPurchasesUrl +
+        '&discrepancy=points&grantedFrom=2026-04-01&grantedThrough=2026-04-07&ruleGrantId=' +
+        anchor,
+      secondUrl +
+        '&discrepancy=points&grantedFrom=2026-03-01&grantedThrough=2026-03-01&ruleGrantId=' +
+        anchor,
+    ]);
+    expect(opened).toContain('>۷</dd>');
+    expect(comparisonSection(opened)).toContain('>۴۷</dd>');
+    expect(opened).toContain('۳۰ امتیاز');
+    expect(opened).not.toMatch(/به تفکیک قاعده|private-|RWD_|ORG-A|USR-A/);
+    expect(purchaseFilterQuery(opened, 'نمایش همهٔ قواعد')).toEqual(swapped);
+    const back = purchaseFilterQuery(opened, 'جابه‌جایی بازه‌ها');
+    expect(back).toEqual({ ...query, ...filters, rule: selected.rule });
+    answerPeriods(otherRule, 200, empty);
+    expect(purchaseFilterQuery(await render(back), 'نمایش همهٔ قواعد')).toEqual({
+      ...query,
+      ...filters,
+    });
   });
 
   it('counts one distinct order when two rules grant points on the same purchase', async () => {
@@ -650,6 +742,7 @@ describe('Tehran purchase period comparison', () => {
     const section = comparisonSection(await render(query));
     expect(section).toContain('۱٬۲۱۵');
     expect(section.match(/>۱<\/dd>/g)).toHaveLength(2);
+    expect(section).toMatch(/قاعدهٔ ۲<.*۱۵ امتیاز.*۱ پاداش.*نمایش خریدهای قاعدهٔ ۲ در بازهٔ دوم/);
     expect(section).not.toMatch(/private-|RWD_|ORG-A|USR-A/);
   });
 
@@ -734,6 +827,12 @@ describe('Tehran purchase period comparison', () => {
 
   it('drops stale comparison state and refuses a replayed rule after an organization switch', async () => {
     const rule = await selectedRule();
+    answerPeriods(second);
+    const drillDown = purchaseFilterQuery(
+      await render(query),
+      'نمایش خریدهای قاعدهٔ ۱ در بازهٔ دوم',
+    );
+    gateway.mockClear();
     const switched = {
       ...member(),
       organizationId: 'ORG-B',
@@ -744,10 +843,12 @@ describe('Tehran purchase period comparison', () => {
     };
     jest.mocked(currentSession).mockResolvedValue(switched);
     answer({ balance: null, rewards: [] });
-    for (const ctx of [query.ctx, pageContext(switched)]) {
-      const html = await render({ ...query, ctx, rule });
-      expect(html).not.toContain(rule);
-      expect(html).not.toMatch(/مقایسهٔ امتیاز خرید|compareFrom|۱٬۲۰۰|ORG-A/);
+    for (const selection of [{ ...query, rule }, drillDown]) {
+      for (const ctx of [query.ctx, pageContext(switched)]) {
+        const html = await render({ ...selection, ctx });
+        expect(html).not.toContain(selection.rule);
+        expect(html).not.toMatch(/مقایسهٔ امتیاز خرید|compareFrom|۱٬۲۰۰|ORG-A/);
+      }
     }
     expect(gateway.mock.calls.some(([url]) => String(url).includes('triggerEvent='))).toBe(false);
   });
