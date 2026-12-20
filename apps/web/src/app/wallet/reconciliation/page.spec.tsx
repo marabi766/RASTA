@@ -6,7 +6,7 @@ import { pageContext } from '@/server/page-context';
 import { fetchRefundQueue } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
-import { submitRejection, submitRequeue } from './actions';
+import { submitProposal, submitRejection, submitRequeue } from './actions';
 import ReconciliationPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -123,6 +123,13 @@ let disclosure: unknown;
 let detailResponse: unknown;
 let detailStatus: number;
 const REQUEUE = detailPath(0) + '/requeue';
+const PROPOSE = detailPath(0) + '/resolutions';
+const observation = {
+  providerOutcome: pending.providerOutcome,
+  evidenceReference: pending.evidenceReference,
+  reason: pending.reason,
+};
+let onPropose: ((init: RequestInit) => Response) | undefined;
 const REJECT = detailPath(0) + '/resolutions/' + pending.id + '/reject';
 const rejectionReason = 'مدرک ارائه‌شده برای تصمیم کافی نیست';
 let onReject: ((init: RequestInit) => Response) | undefined;
@@ -141,10 +148,12 @@ beforeEach(() => {
   detailStatus = 200;
   onRequeue = undefined;
   onReject = undefined;
+  onPropose = undefined;
   jest.mocked(currentSession).mockImplementation(async () => actor);
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(String(input));
     requests.push({ url, init, session: actor });
+    if (url.pathname === PROPOSE && onPropose) return onPropose(init);
     if (url.pathname === REJECT && onReject) return onReject(init);
     if (url.pathname === REQUEUE && onRequeue) return onRequeue(init);
     if (url.pathname === DISCLOSURE) return Response.json(disclosure);
@@ -162,6 +171,7 @@ afterEach(() => {
   else process.env.RASTA_PROVINCE_PROFILE = originalProfile;
   for (const { url, init, session } of requests) {
     const write =
+      (url.pathname === PROPOSE && onPropose !== undefined) ||
       (url.pathname === REQUEUE && onRequeue !== undefined) ||
       (url.pathname === REJECT && onReject !== undefined);
     if (!write) expect([QUEUE, DISCLOSURE, detailPath(0), detailPath(1)]).toContain(url.pathname);
@@ -170,14 +180,16 @@ afterEach(() => {
     expect(init.cache).toBe('no-store');
     if (write)
       expect(JSON.parse(String(init.body))).toEqual(
-        url.pathname === REJECT
-          ? { reason: rejectionReason }
-          : {
-              reason,
-              expectedTaskId: items[0]!.id,
-              expectedStatus: 'ESCALATED',
-              expectedEscalatedAt: escalatedAt,
-            },
+        url.pathname === PROPOSE
+          ? observation
+          : url.pathname === REJECT
+            ? { reason: rejectionReason }
+            : {
+                reason,
+                expectedTaskId: items[0]!.id,
+                expectedStatus: 'ESCALATED',
+                expectedEscalatedAt: escalatedAt,
+              },
       );
     else expect(init.body).toBeUndefined();
     const headers = new Headers(init.headers);
@@ -196,7 +208,10 @@ async function render(
   // Exclude the shared top bar's sign-out form.
   const html = renderToStaticMarkup(shell.props.children);
   if (!writable) expect(html).not.toMatch(/method="post"|formAction=|name="ticket"/i);
-  expect(html).not.toMatch(/private-|PRR_|PRQ_|NOT_REACHED|REFUNDED|DECLINED/i);
+  // Static select choices are public. No recorded outcome belongs in the markup.
+  expect(html.replace(/<option value="(?:NOT_REACHED|REFUNDED|DECLINED)"/g, '')).not.toMatch(
+    /private-|PRR_|PRQ_|NOT_REACHED|REFUNDED|DECLINED/i,
+  );
   return html;
 }
 
@@ -864,17 +879,21 @@ describe('admin requeue', () => {
   });
 });
 
+function asResolver(
+  uid = 'USR-SECOND',
+  organization = 'ORG-A',
+  roles = ['UNION_ADMIN'],
+): WebSession {
+  return {
+    ...session(organization, roles),
+    accessToken: actingAccessToken(organization, roles, { rasta_uid: uid }),
+  };
+}
+
 describe('second resolver rejection', () => {
   const resolver = 'USR-SECOND';
   const idle = { kind: 'IDLE' } as const;
   const receipt = { ...rejected, decidedBy: resolver, decisionReason: rejectionReason };
-
-  function asResolver(uid = resolver, organization = 'ORG-A', roles = ['UNION_ADMIN']): WebSession {
-    return {
-      ...session(organization, roles),
-      accessToken: actingAccessToken(organization, roles, { rasta_uid: uid }),
-    };
-  }
 
   beforeEach(() => {
     actor = asResolver();
@@ -1019,5 +1038,209 @@ describe('second resolver rejection', () => {
     const form = await rejectionForm();
     onReject = () => Response.json({ ...receipt, ...change });
     expect(await submitRejection(idle, form)).toMatchObject({ kind: 'UNCONFIRMED' });
+  });
+});
+
+describe('simulated refund proposal', () => {
+  const idle = { kind: 'IDLE' } as const;
+  const resolver = 'USR-FIRST';
+  const open = { ...detail(), failureReason: 'REFUND_UNKNOWN', resolutions: [] };
+  const receipt = { ...pending, proposedBy: resolver };
+  const label = 'ثبت پیشنهاد بازپرداخت';
+
+  beforeEach(() => {
+    actor = asResolver(resolver);
+    detailResponse = open;
+  });
+
+  async function proposalForm(): Promise<FormData> {
+    const html = await render(selected(await render()), true);
+    const markup =
+      html.match(/<form[^>]*aria-label="ثبت پیشنهاد بازپرداخت"[\s\S]*?<\/form>/)?.[0] ?? '';
+    expect(markup).toContain('شناسهٔ مدرک');
+    expect(markup).toMatch(/<input(?=[^>]*name="evidenceReference")[^>]* required=/);
+    expect(markup).toMatch(/<select(?=[^>]*name="providerOutcome")[^>]* required=/);
+    expect(markup).not.toContain(resolver);
+    const form = decisionForm(markup);
+    form.set('confirm', 'propose');
+    for (const [field, value] of Object.entries(observation)) form.set(field, ' ' + value + ' ');
+    form.set('providerOutcome', observation.providerOutcome);
+    return form;
+  }
+
+  it('creates only one pending proposal across tabs, with no approval, balance write or evidence echo', async () => {
+    const form = await proposalForm();
+    const tab = await proposalForm();
+    expect(tab.get('submission')).toBe(form.get('submission'));
+    form.set('paymentIntentId', items[1]!.paymentIntentId);
+    form.set('fourEyes', 'false');
+    onPropose = jest.fn(() => {
+      detailResponse = { ...open, resolutions: [receipt] };
+      return Response.json(receipt);
+    });
+    expect(await submitProposal(idle, form)).toEqual({ kind: 'CONFIRMED' });
+    expect(await submitProposal(idle, tab)).toEqual({ kind: 'CONFIRMED' });
+    tab.set('evidenceReference', 'private-other');
+    expect(await submitProposal(idle, tab)).toEqual({ kind: 'CONFLICT' });
+    expect(onPropose).toHaveBeenCalledTimes(1);
+    const history = await render(selected(await render()));
+    expect(history).toContain('در انتظار تأیید');
+    expect(history).not.toContain(label);
+  });
+
+  it('replays the same key and body when the first request did not reach economic', async () => {
+    const form = await proposalForm();
+    const keys: (string | null)[] = [];
+    onPropose = (init) => {
+      keys.push(new Headers(init.headers).get('idempotency-key'));
+      return keys.length === 1 ? new Response(null, { status: 504 }) : Response.json(receipt);
+    };
+    const lost = await submitProposal(idle, form);
+    expect(lost.kind).toBe('UNCONFIRMED');
+    expect(await submitProposal(lost, form)).toEqual({
+      kind: 'CONFIRMED',
+      submissionId: form.get('submission'),
+    });
+    expect(keys).toEqual([form.get('submission'), form.get('submission')]);
+  });
+
+  it('reconciles a lost reply only with the same pending observation from this resolver', async () => {
+    const form = await proposalForm();
+    onPropose = jest.fn(() => {
+      throw new Error('lost reply');
+    });
+    const lost = await submitProposal(idle, form);
+    expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    for (const mismatch of [
+      pending,
+      { ...receipt, reason: 'private-other' },
+      { ...receipt, providerOutcome: 'DECLINED' },
+    ]) {
+      detailResponse = { ...open, resolutions: [mismatch] };
+      expect(await submitProposal(lost, form)).toEqual(lost);
+    }
+    detailResponse = { ...open, resolutions: [receipt] };
+    expect(await submitProposal(lost, form)).toEqual({
+      kind: 'CONFIRMED',
+      submissionId: form.get('submission'),
+    });
+    expect(onPropose).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [403, 'INSUFFICIENT_ROLE', { kind: 'REFUSED', reason: 'ACCESS' }],
+    [409, 'INVALID_STATE_TRANSITION', { kind: 'CONFLICT' }],
+    [422, 'BUSINESS_RULE_VIOLATION', { kind: 'CONFLICT' }],
+  ] as const)(
+    'does not disclose the owner refusal or evidence on %i',
+    async (code, problem, expected) => {
+      const form = await proposalForm();
+      onPropose = jest.fn(() =>
+        Response.json({ code: problem, message: observation.evidenceReference }, { status: code }),
+      );
+      expect(await submitProposal(idle, form)).toEqual(expected);
+      expect(onPropose).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('withholds the offer for real, unknown, already answered and non-resolver cases', async () => {
+    const params = selected(await render());
+    for (disclosure of [{ simulated: false }, {}])
+      expect(await render(params, true)).not.toContain(label);
+    disclosure = { simulated: true };
+    for (const failureReason of [
+      null,
+      'REFUNDED_NOT_REVERSED',
+      'REFUND_DECLINED_RELEASE_PENDING',
+      'CAPTURED_REFUND_UNKNOWN',
+    ]) {
+      detailResponse = { ...open, failureReason };
+      expect(await render(params, true)).not.toContain(label);
+    }
+    detailResponse = { ...open, resolutions: [pending] };
+    expect(await render(params, true)).not.toContain(label);
+    detailResponse = open;
+    actor = session();
+    expect(await render(params, true)).not.toContain(label);
+  });
+
+  it('binds the actor, organization, permission, mode, task and previous decisions', async () => {
+    const form = await proposalForm();
+    for (actor of [asResolver(resolver, 'ORG-B'), asResolver('USR-OTHER')])
+      expect(await submitProposal(idle, form)).toEqual({ kind: 'STALE' });
+    for (actor of [session(), asResolver(resolver, 'ORG-A', ['AUDITOR'])])
+      expect(await submitProposal(idle, form)).toEqual({ kind: 'REFUSED', reason: 'ACCESS' });
+    actor = asResolver(resolver);
+    disclosure = { simulated: false };
+    expect(await submitProposal(idle, form)).toEqual({ kind: 'STALE' });
+    disclosure = { simulated: true };
+    for (detailResponse of [
+      { ...open, task: { ...open.task, id: items[1]!.id } },
+      { ...open, failureReason: 'REFUND_REQUESTED' },
+      { ...open, resolutions: [rejected] },
+    ])
+      expect(await submitProposal(idle, form)).toEqual({ kind: 'STALE' });
+    expect((await proposalForm()).get('submission')).not.toBe(form.get('submission'));
+  });
+
+  it('rejects forged, duplicate or incomplete form inputs before gateway access', async () => {
+    const form = await proposalForm();
+    requests = [];
+    for (const field of [
+      'csrf',
+      'ticket',
+      'submission',
+      'evidenceReference',
+      'providerOutcome',
+      'reason',
+      'confirm',
+    ]) {
+      const original = String(form.get(field));
+      form.append(field, original);
+      expect((await submitProposal(idle, form)).kind).toBe(
+        field === 'csrf' ? 'REFUSED' : 'INVALID',
+      );
+      form.delete(field);
+      expect((await submitProposal(idle, form)).kind).toBe(
+        field === 'csrf' ? 'REFUSED' : 'INVALID',
+      );
+      form.set(field, original);
+    }
+    for (const value of ['  ', 'ab', '-bad', 'bad value', 'a'.repeat(129)]) {
+      form.set('evidenceReference', value);
+      expect(await submitProposal(idle, form)).toEqual({ kind: 'INVALID' });
+    }
+    form.set('evidenceReference', observation.evidenceReference);
+    form.set('providerOutcome', 'APPROVED');
+    expect(await submitProposal(idle, form)).toEqual({ kind: 'INVALID' });
+    form.set('providerOutcome', observation.providerOutcome);
+    for (const field of ['ticket', 'submission']) {
+      const original = String(form.get(field));
+      form.set(field, original + 'x');
+      expect(await submitProposal(idle, form)).toEqual({ kind: 'STALE' });
+      form.set(field, original);
+    }
+    expect(requests).toEqual([]);
+  });
+
+  it.each([
+    { status: 'APPROVED' },
+    { fourEyes: false },
+    { decidedBy: resolver },
+    { decidedAt: proposedAt },
+    { decisionReason: 'private-other' },
+    { proposedBy: 'private-other' },
+    { proposedAt: open.task.createdAt },
+    { providerOutcome: 'DECLINED' },
+    { reason: 'private-other' },
+    { evidenceReference: 'private-other' },
+    { taskId: items[1]!.id },
+    { paymentIntentId: items[1]!.paymentIntentId },
+  ])('does not confirm a mismatched receipt %#', async (patch) => {
+    const form = await proposalForm();
+    onPropose = () => Response.json({ ...receipt, ...patch });
+    const result = await submitProposal(idle, form);
+    expect(result.kind).toBe('UNCONFIRMED');
+    expect(JSON.stringify(result)).not.toContain('private-');
   });
 });

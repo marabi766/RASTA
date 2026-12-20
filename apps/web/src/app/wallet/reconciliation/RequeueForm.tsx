@@ -5,22 +5,30 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { ReconciliationState } from '@/server/refund-reconciliation';
 import { Button, controlClassName, Field } from '@/ui';
-import { submitRejection, submitRequeue } from './actions';
+import { submitProposal, submitRejection, submitRequeue } from './actions';
 
-function message(state: ReconciliationState, rejecting: boolean): string {
+type Operation = 'propose' | 'reject' | 'requeue';
+
+function message(state: ReconciliationState, operation: Operation): string {
+  const proposing = operation === 'propose';
+  const rejecting = operation === 'reject';
   switch (state.kind) {
     case 'IDLE':
       return '';
     case 'CONFIRMED':
+      if (proposing)
+        return 'پیشنهاد ثبت شد و در انتظار تأیید بررسی‌کنندهٔ دیگری است. ثبت پیشنهاد موجودی و مسدودی را تغییر نمی‌دهد. صف را تازه کنید.';
       if (rejecting)
         return 'پیشنهاد رد شد. وجهی جابه‌جا نشد و وضعیت مسدودی تغییر نکرد. صف را تازه کنید.';
       return 'درخواست بررسی دوباره ثبت شد. این به معنی تکمیل بازپرداخت نیست. صف را تازه کنید.';
     case 'CONFLICT':
+      if (proposing) return 'ثبت پیشنهاد ممکن نشد. صف را تازه کنید و وضعیت پرونده را بررسی کنید.';
       if (rejecting) return 'رد پیشنهاد ممکن نشد. صف را تازه کنید و وضعیت پیشنهاد را بررسی کنید.';
       return 'بازگرداندن به صف ممکن نشد. ممکن است بررسی در جریان باشد یا پیشنهادی در انتظار تأیید باشد. صف را تازه کنید.';
     case 'STALE':
       return 'وضعیت یا اعتبار انتخاب تغییر کرده است. صف را تازه کنید و جزئیات را دوباره بخوانید.';
     case 'INVALID':
+      if (proposing) return 'نتیجه، شناسهٔ مدرک و دلیل را بررسی و ثبت پیشنهاد را تأیید کنید.';
       if (rejecting) return 'دلیل را با ۳ تا ۵۰۰ نویسه بنویسید و رد پیشنهاد را تأیید کنید.';
       return 'دلیل را با ۳ تا ۵۰۰ نویسه بنویسید و بازگرداندن به صف را تأیید کنید.';
     case 'UNAVAILABLE':
@@ -32,9 +40,11 @@ function message(state: ReconciliationState, rejecting: boolean): string {
         ? SESSION_REFUSAL_MESSAGES[state.reason]
         : state.reason === 'CSRF'
           ? 'اعتبار فرم پایان یافته است. صفحه را تازه کنید.'
-          : rejecting
-            ? 'اجازهٔ رد این پیشنهاد را ندارید.'
-            : 'اجازهٔ بازگرداندن این مورد به صف را ندارید.';
+          : proposing
+            ? 'اجازهٔ ثبت پیشنهاد برای این مورد را ندارید.'
+            : rejecting
+              ? 'اجازهٔ رد این پیشنهاد را ندارید.'
+              : 'اجازهٔ بازگرداندن این مورد به صف را ندارید.';
   }
 }
 
@@ -44,15 +54,22 @@ export function ReconciliationForm({
   ticket,
   submissionId,
 }: {
-  operation: 'reject' | 'requeue';
+  operation: Operation;
   csrfToken: string;
   ticket: string;
   submissionId: string;
 }): JSX.Element {
   const rejecting = operation === 'reject';
-  const label = rejecting ? 'رد پیشنهاد' : 'بازگرداندن به صف بررسی';
-  const submit = rejecting ? submitRejection : submitRequeue;
+  const proposing = operation === 'propose';
+  const label = proposing
+    ? 'ثبت پیشنهاد بازپرداخت'
+    : rejecting
+      ? 'رد پیشنهاد'
+      : 'بازگرداندن به صف بررسی';
+  const submit = proposing ? submitProposal : rejecting ? submitRejection : submitRequeue;
   const confirmId = useId();
+  const [outcome, setOutcome] = useState('');
+  const [evidence, setEvidence] = useState('');
   const [reason, setReason] = useState('');
   const [state, send, busy] = useActionState<ReconciliationState, FormData>(
     async (previous, form) => {
@@ -72,15 +89,65 @@ export function ReconciliationForm({
   return (
     <div dir="rtl" className="mt-4 space-y-3 border-t border-border pt-4 text-sm">
       {state.kind !== 'IDLE' && (
-        <p role={state.kind === 'CONFIRMED' ? 'status' : 'alert'}>{message(state, rejecting)}</p>
+        <p role={state.kind === 'CONFIRMED' ? 'status' : 'alert'}>{message(state, operation)}</p>
       )}
       {canSend && (
         <form action={send} className="space-y-3" aria-label={label}>
           <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
           <input type="hidden" name="ticket" value={ticket} />
           <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
+          {proposing && (
+            <>
+              <Field label="نتیجهٔ اعلام‌شده از سوی ارائه‌دهنده" required>
+                {(props) => (
+                  <select
+                    {...props}
+                    className={controlClassName}
+                    name="providerOutcome"
+                    required
+                    value={outcome}
+                    disabled={busy || retry}
+                    onChange={(event) => setOutcome(event.target.value)}
+                  >
+                    <option value="" disabled>
+                      نتیجه را انتخاب کنید
+                    </option>
+                    <option value="REFUNDED">وجه بازپرداخت شده است</option>
+                    <option value="DECLINED">ارائه‌دهنده بازپرداخت را رد کرده است</option>
+                    <option value="NOT_REACHED">درخواست به ارائه‌دهنده نرسیده است</option>
+                  </select>
+                )}
+              </Field>
+              {retry && <input type="hidden" name="providerOutcome" value={outcome} />}
+              <Field
+                label="شناسهٔ مدرک"
+                required
+                hint="فقط شناسهٔ پیگیری را وارد کنید. از ۳ تا ۱۲۸ نویسه با حروف لاتین یا عدد شروع کنید. نقطه، زیرخط، دونقطه، ممیز و خط تیره نیز مجازند. اطلاعات شخصی یا بانکی وارد نکنید."
+              >
+                {(props) => (
+                  <input
+                    {...props}
+                    className={controlClassName}
+                    name="evidenceReference"
+                    dir="ltr"
+                    required
+                    autoComplete="off"
+                    spellCheck={false}
+                    minLength={3}
+                    maxLength={128}
+                    pattern="[A-Za-z0-9][A-Za-z0-9._:\/\-]{2,127}"
+                    readOnly={busy || retry}
+                    value={evidence}
+                    onChange={(event) => setEvidence(event.target.value)}
+                  />
+                )}
+              </Field>
+            </>
+          )}
           <Field
-            label={rejecting ? 'دلیل رد پیشنهاد' : 'دلیل بازگرداندن به صف'}
+            label={
+              proposing ? 'دلیل پیشنهاد' : rejecting ? 'دلیل رد پیشنهاد' : 'دلیل بازگرداندن به صف'
+            }
             required
             hint="۳ تا ۵۰۰ نویسه بنویسید. اطلاعات بانکی یا شخصی وارد نکنید."
           >
@@ -109,9 +176,11 @@ export function ReconciliationForm({
               required
               disabled={busy}
             />
-            {rejecting
-              ? 'تأیید می‌کنم که فقط این پیشنهاد رد شود. وجهی جابه‌جا نمی‌شود و وضعیت مسدودی تغییر نمی‌کند.'
-              : 'تأیید می‌کنم که تعداد تلاش‌ها صفر شود و وضعیت این بازپرداخت دوباره از ارائه‌دهنده پرسیده شود.'}
+            {proposing
+              ? 'تأیید می‌کنم که فقط پیشنهاد بررسی بازپرداخت شبیه‌سازی‌شده ثبت شود. تصمیم نهایی با بررسی‌کنندهٔ دیگری است.'
+              : rejecting
+                ? 'تأیید می‌کنم که فقط این پیشنهاد رد شود. وجهی جابه‌جا نمی‌شود و وضعیت مسدودی تغییر نمی‌کند.'
+                : 'تأیید می‌کنم که تعداد تلاش‌ها صفر شود و وضعیت این بازپرداخت دوباره از ارائه‌دهنده پرسیده شود.'}
           </label>
           <Button type="submit" disabled={busy}>
             {busy ? 'در حال ارسال…' : retry ? 'ارسال دوبارهٔ همین درخواست' : label}

@@ -11,6 +11,7 @@ import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import {
   fetchRefundQueue,
+  proposalOffer,
   reconciliationOffer,
   type RefundDetail,
   type RefundQueue,
@@ -237,6 +238,7 @@ export default async function ReconciliationPage({
   const page = await pageParamsWithContext(session, searchParams);
   const result = await fetchRefundQueue(session, page);
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : 'UNKNOWN';
+  const proposal = proposalOffer(session, page, result, mode);
   const offer = reconciliationOffer(session, page, result, mode);
   const context = pageContext(session);
   const awaitingReview = page.params.awaitingReview === 'true';
@@ -292,9 +294,18 @@ export default async function ReconciliationPage({
       )}
       <Queue
         action={
-          offer && (
-            <ReconciliationForm key={offer.ticket} {...offer} csrfToken={session.csrfToken} />
-          )
+          <>
+            {proposal && (
+              <ReconciliationForm
+                key={proposal.ticket}
+                {...proposal}
+                csrfToken={session.csrfToken}
+              />
+            )}
+            {offer && (
+              <ReconciliationForm key={offer.ticket} {...offer} csrfToken={session.csrfToken} />
+            )}
+          </>
         }
         result={result}
         mode={mode}
