@@ -48,6 +48,8 @@ import {
   listRewardRulesQuerySchema,
   myParticipationQuerySchema,
   myRecognitionQuerySchema,
+  myPurchaseQuerySchema,
+  purchaseLookupSchema,
   myRewardsQuerySchema,
   updateRewardRuleSchema,
 } from '../reward/dto';
@@ -104,6 +106,7 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
   'POST /v1/ledger/journals/{id}/reverse': toJsonSchema(reverseJournalSchema),
   'POST /v1/commissions/rules': toJsonSchema(createCommissionRuleSchema),
   'PATCH /v1/commissions/rules/{id}': toJsonSchema(updateCommissionRuleSchema),
+  'POST /v1/rewards/me/purchase/lookup': toJsonSchema(purchaseLookupSchema),
   'POST /v1/rewards/rules': toJsonSchema(createRewardRuleSchema),
   'PATCH /v1/rewards/rules/{id}': toJsonSchema(updateRewardRuleSchema),
   'POST /v1/rewards/participation-rules': toJsonSchema(createParticipationRuleSchema),
@@ -127,6 +130,7 @@ const QUERY_SCHEMAS: Record<string, JsonSchema> = {
   'GET /v1/ledger/trial-balance': toJsonSchema(trialBalanceQuerySchema),
   'GET /v1/commissions': toJsonSchema(listCommissionsQuerySchema),
   'GET /v1/commissions/rules': toJsonSchema(listCommissionRulesQuerySchema),
+  'GET /v1/rewards/me/purchase': toJsonSchema(myPurchaseQuerySchema),
   'GET /v1/rewards/me': toJsonSchema(myRewardsQuerySchema),
   'GET /v1/rewards/rules': toJsonSchema(listRewardRulesQuerySchema),
   'GET /v1/rewards/me/participation': toJsonSchema(myParticipationQuerySchema),
@@ -222,6 +226,8 @@ const ERRORS: Record<string, readonly number[]> = {
   'POST /v1/commissions/rules': WRITE,
   'PATCH /v1/commissions/rules/{id}': WRITE,
   'GET /v1/rewards/me': LIST,
+  'GET /v1/rewards/me/purchase': [...COMMON, 400],
+  'POST /v1/rewards/me/purchase/lookup': [...COMMON, 400],
   'GET /v1/rewards/rules': COMMON,
   'POST /v1/rewards/rules': WRITE,
   'PATCH /v1/rewards/rules/{id}': WRITE,
@@ -372,6 +378,40 @@ const OTHER_VIEW_SCHEMAS: Record<string, JsonSchema> = {
       },
     },
   },
+  PurchaseDetail: {
+    type: 'object',
+    required: ['organizationId', 'userId', 'totalPoints', 'grossPoints', 'grants'],
+    properties: {
+      organizationId: { type: 'string' },
+      userId: { type: 'string' },
+      totalPoints: { type: 'integer' },
+      grossPoints: { type: 'integer' },
+      grants: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['organizationId', 'userId', 'id', 'triggerEvent', 'points', 'grantedAt'],
+          properties: {
+            organizationId: { type: 'string' },
+            userId: { type: 'string' },
+            id: { type: 'string' },
+            triggerEvent: { type: 'string', enum: ['ORDER_COMPLETED'] },
+            points: { type: 'integer' },
+            grantedAt: { type: 'string', format: 'date-time' },
+          },
+        },
+      },
+    },
+  },
+  PurchaseLookup: {
+    type: 'object',
+    required: ['organizationId', 'userId', 'grantId'],
+    properties: {
+      organizationId: { type: 'string' },
+      userId: { type: 'string' },
+      grantId: { type: 'string', nullable: true },
+    },
+  },
   PaymentDisclosure: {
     type: 'object',
     required: ['simulated'],
@@ -389,6 +429,8 @@ const OTHER_VIEW_SCHEMAS: Record<string, JsonSchema> = {
 const OTHER_RESPONSES: Record<string, string> = {
   'GET /v1/settlements/{id}/returns/{returnRequestId}': 'ReturnReversal',
   'GET /v1/wallets/provider/disclosure': 'PaymentDisclosure',
+  'GET /v1/rewards/me/purchase': 'PurchaseDetail',
+  'POST /v1/rewards/me/purchase/lookup': 'PurchaseLookup',
   'GET /v1/transactions/capabilities': 'TransactionCapabilities',
 };
 

@@ -221,6 +221,7 @@ export class RewardController {
     required: true,
     description: 'An owned ORDER_COMPLETED reward ID from /me.',
   })
+  @ApiOkResponse({ description: 'Purchase grant history and current point balance.' })
   @ApiBadRequestResponse({ description: 'Invalid grant or outside the caller’s purchase history.' })
   async purchase(
     @Query(zodPipe(myPurchaseQuerySchema)) query: MyPurchaseQuery,

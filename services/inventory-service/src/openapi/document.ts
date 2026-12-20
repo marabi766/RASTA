@@ -4,6 +4,10 @@ import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swag
 import { spawnSync } from 'node:child_process';
 import { z } from 'zod';
 import {
+  returnShipmentReceivedPayloadSchema,
+  returnShipmentResolvedPayloadSchema,
+} from '@rasta/contracts';
+import {
   applyOperationSecurity,
   isOptionalField,
   objectShapeOf,
@@ -131,6 +135,15 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'POST /v1/return-shipments/{id}/inspection': { status: '200', schema: returnShipmentViewSchema },
   'POST /v1/return-shipments/{id}/resolution': { status: '200', schema: returnShipmentViewSchema },
   // Internal (Q-133 (9)): marketplace-service asks before a cancellation and a release.
+  'GET /v1/internal/return-requests/{id}/return-mirror': {
+    status: '200',
+    schema: z
+      .object({
+        receipt: returnShipmentReceivedPayloadSchema.nullable(),
+        resolution: returnShipmentResolvedPayloadSchema.nullable(),
+      })
+      .strict(),
+  },
   'GET /v1/internal/return-requests/{id}/return-shipment': {
     status: '200',
     schema: returnRequestShipmentViewSchema,
@@ -148,6 +161,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
  * enforced in the service (`dispatch-fence.ts`) — and must match the decorators exactly.
  */
 export const SERVICE_ROUTES: Readonly<Record<string, ServiceRouteUsers>> = {
+  'GET /v1/internal/return-requests/{id}/return-mirror': 'users-refused',
   'GET /v1/internal/return-requests/{id}/return-shipment': 'users-refused',
   'POST /v1/internal/return-requests/{id}/dispatch-withdrawal': 'users-refused',
 };
