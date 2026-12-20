@@ -2,6 +2,7 @@ import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import {
   readAppliedPurchaseReversalCases,
   readAppliedPurchaseReversals,
+  readPendingPurchaseReversalCases,
   readPurchaseReversalWorklist,
 } from './purchase-reversal';
 import {
@@ -46,6 +47,7 @@ const reviews = [
   readPurchaseReversalRuleBreakdown,
 ];
 const lists = [readPurchaseReversalWorklist, readAppliedPurchaseReversals];
+const caseReaders = [readAppliedPurchaseReversalCases, readPendingPurchaseReversalCases];
 
 describe('internal purchase reversal impact', () => {
   it.each([
@@ -57,9 +59,10 @@ describe('internal purchase reversal impact', () => {
     { ...principal, organizationId: 'test-foreign' },
   ])('refuses unauthorized member disclosure before reading (case %#)', async (caller) => {
     const db = { $queryRaw: jest.fn() };
-    const cases = (): Promise<unknown> =>
-      readAppliedPurchaseReversalCases(db, buyer, order, settlement);
-    await expect(caller ? runWithContext(caller, cases) : cases()).resolves.toBeNull();
+    for (const cases of caseReaders) {
+      const read = (): Promise<unknown> => cases(db, buyer, order, settlement);
+      await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
+    }
     for (const list of lists) {
       const read = (): Promise<unknown> => list(db, buyer);
       await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
@@ -581,11 +584,11 @@ describe('internal purchase reversal worklist', () => {
     { limit: 1, organizationId: 'test-foreign' },
   ])('rejects invalid page inputs before reading (case %#)', async (query) => {
     const db = { $queryRaw: jest.fn() };
-    await expect(
-      runWithContext(principal, () =>
-        readAppliedPurchaseReversalCases(db, buyer, order, settlement, query),
-      ),
-    ).resolves.toBeNull();
+    for (const cases of caseReaders) {
+      await expect(
+        runWithContext(principal, async () => cases(db, buyer, order, settlement, query)),
+      ).resolves.toBeNull();
+    }
     for (const list of lists) {
       await expect(runWithContext(principal, () => list(db, buyer, query))).resolves.toBeNull();
     }
@@ -595,13 +598,39 @@ describe('internal purchase reversal worklist', () => {
   it('requires both identifiers and rejects settlement cursors before reading cases', async () => {
     const db = { $queryRaw: jest.fn() };
     await runWithContext(principal, async () => {
-      await expect(readAppliedPurchaseReversalCases(db, buyer, '', settlement)).resolves.toBeNull();
-      await expect(readAppliedPurchaseReversalCases(db, buyer, order, '')).resolves.toBeNull();
-      await expect(
-        readAppliedPurchaseReversalCases(db, buyer, order, settlement, { cursor: settlement }),
-      ).resolves.toBeNull();
+      for (const cases of caseReaders) {
+        await expect(cases(db, buyer, '', settlement)).resolves.toBeNull();
+        await expect(cases(db, buyer, order, '')).resolves.toBeNull();
+        await expect(
+          cases(db, buyer, order, settlement, { cursor: settlement }),
+        ).resolves.toBeNull();
+      }
     });
     expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('returns only pending IDs and statuses and never masks missing or unavailable evidence', async () => {
+    const open = { reversalId: `SRV_${'1'.repeat(26)}`, status: 'OPEN' };
+    const proposed = { reversalId: `SRV_${'2'.repeat(26)}`, status: 'PROPOSED' };
+    const db = {
+      $queryRaw: jest
+        .fn()
+        .mockResolvedValueOnce([{ ...open, reason: 'private' }, proposed])
+        .mockResolvedValueOnce([{ ...proposed, grossMinor: 5n, userId: 'private' }])
+        .mockResolvedValueOnce([{ reversalId: null, status: null }])
+        .mockResolvedValueOnce([])
+        .mockRejectedValueOnce(new Error('unavailable')),
+    };
+    await runWithContext(principal, async () => {
+      const read = (cursor?: string) =>
+        readPendingPurchaseReversalCases(db, buyer, order, settlement, { limit: 1, cursor });
+      await expect(read()).resolves.toStrictEqual({ items: [open], nextCursor: open.reversalId });
+      await expect(read(open.reversalId)).resolves.toStrictEqual({ items: [proposed] });
+      await expect(read(proposed.reversalId)).resolves.toStrictEqual({ items: [] });
+      await expect(read()).resolves.toBeNull();
+      await expect(read()).rejects.toThrow('unavailable');
+    });
+    expect(db.$queryRaw).toHaveBeenCalledTimes(5);
   });
 
   it('projects only exact case amounts and distinguishes exhaustion from missing evidence', async () => {

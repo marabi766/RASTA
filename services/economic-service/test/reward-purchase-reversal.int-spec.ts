@@ -3,6 +3,7 @@ import { type Prisma, PrismaClient, type TransactionStatus } from '../src/genera
 import {
   readAppliedPurchaseReversalCases,
   readAppliedPurchaseReversals,
+  readPendingPurchaseReversalCases,
   readPurchaseReversal,
   readPurchaseReversalWorklist,
 } from '../src/reward/purchase-reversal';
@@ -1028,6 +1029,97 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it.each([
+    ['SETTLED', 0n],
+    ['PARTIALLY_REVERSED', gross - 1n],
+    ['REVERSED', gross],
+  ] as const)(
+    'pages only pending siblings through resolution and replay for %s',
+    async (status, amount) => {
+      await check(status, async (tx) => {
+        const open = `SRV_${'1'.repeat(26)}`;
+        const proposed = `SRV_${'3'.repeat(26)}`;
+        if (amount) await applied(tx, amount, 1n, { reversalId: `SRV_${'2'.repeat(26)}` });
+        await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
+          status, gross_minor, commission_minor, net_minor)
+        VALUES (${proposed}, ${buyer}, ${transaction}, ${settlement}, 'PROPOSED', 1, 0, 1),
+               (${id('SRV')}, ${buyer}, ${transaction}, ${settlement}, 'REJECTED', NULL, NULL, NULL),
+               (${open}, ${buyer}, ${transaction}, ${settlement}, 'OPEN', NULL, NULL, NULL),
+               (${id('SRV')}, ${foreign}, ${transaction}, ${settlement}, 'OPEN', NULL, NULL, NULL)
+      `;
+        const read = (cursor?: string, tenant = buyer) =>
+          runWithContext(reviewer(tenant), () =>
+            readPendingPurchaseReversalCases(tx, tenant, order, settlement, { limit: 1, cursor }),
+          );
+        const first = { items: [{ reversalId: open, status: 'OPEN' }], nextCursor: open };
+        const last = { items: [{ reversalId: proposed, status: 'PROPOSED' }] };
+        const totals = (hasPendingCase: boolean) => ({
+          items: amount
+            ? [
+                {
+                  orderId: order,
+                  settlementId: settlement,
+                  hasPendingCase,
+                  status: amount === gross ? 'APPLIED' : 'PARTIALLY_APPLIED',
+                  appliedGrossMinor: amount,
+                  remainingGrossMinor: gross - amount,
+                },
+              ]
+            : [],
+        });
+        const before = await writes(tx);
+        await expect(applications(tx)).resolves.toStrictEqual(totals(true));
+        await expect(read()).resolves.toStrictEqual(first);
+        await expect(read(open)).resolves.toStrictEqual(last);
+        await expect(read()).resolves.toStrictEqual(first);
+        await expect(read(open)).resolves.toStrictEqual(last);
+        await expect(read(proposed)).resolves.toStrictEqual({ items: [] });
+        await expect(read(undefined, foreign)).resolves.toBeNull();
+        await runWithContext(reviewer(buyer), async () => {
+          await expect(
+            readPendingPurchaseReversalCases(tx, buyer, order, id('STL')),
+          ).resolves.toBeNull();
+          await expect(
+            readPendingPurchaseReversalCases(tx, buyer, id('ORD'), settlement),
+          ).resolves.toBeNull();
+        });
+        await expect(applications(tx)).resolves.toStrictEqual(totals(true));
+        expect(await writes(tx)).toBe(before);
+
+        for (const resolved of [open, proposed]) {
+          await tx.$executeRaw`
+          UPDATE pg_temp.settlement_reversal SET status = 'REJECTED'
+          WHERE organization_id = ${buyer} AND transaction_id = ${transaction}
+            AND settlement_id = ${settlement} AND id = ${resolved}
+        `;
+          const after = await writes(tx);
+          const remaining = resolved === open ? last : { items: [] };
+          await expect(read(open)).resolves.toStrictEqual(remaining);
+          await expect(read()).resolves.toStrictEqual(remaining);
+          await expect(applications(tx)).resolves.toStrictEqual(totals(resolved === open));
+          expect(await writes(tx)).toBe(after);
+        }
+      });
+    },
+  );
+
+  it('rejects invalid pending IDs even before the cursor', async () => {
+    await check('SETTLED', async (tx) => {
+      const cursor = `SRV_${'1'.repeat(26)}`;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id, status)
+        VALUES ('SRV_0', ${buyer}, ${transaction}, ${settlement}, 'OPEN'),
+               (${id('SRV')}, ${buyer}, ${transaction}, ${settlement}, 'PROPOSED')
+      `;
+      await runWithContext(reviewer(buyer), async () => {
+        await expect(
+          readPendingPurchaseReversalCases(tx, buyer, order, settlement, { cursor }),
+        ).resolves.toBeNull();
+      });
+    });
+  });
+
   it('reconciles partial cases in ID order across replayed pages without identities or writes', async () => {
     const purchaseGross = gross + 30n;
     await check(
@@ -1100,6 +1192,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         for (const cursor of [undefined, a]) {
           await expect(
             readAppliedPurchaseReversalCases(tx, buyer, order, settlement, { limit: 1, cursor }),
+          ).resolves.toBeNull();
+          await expect(
+            readPendingPurchaseReversalCases(tx, buyer, order, settlement, { limit: 1, cursor }),
           ).resolves.toBeNull();
         }
       });
