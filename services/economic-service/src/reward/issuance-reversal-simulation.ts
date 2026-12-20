@@ -46,6 +46,29 @@ function enabled(owner: Owner): boolean {
   return moduleSelected(owner.profile, 'insurance') && moduleSelected(owner.profile, 'rewards');
 }
 
+/** Use the same owner identity and time checks before and after the first award. */
+export function parseIssuanceEvidence(
+  input: unknown,
+  scope: Scope,
+  cutoff: number,
+): z.infer<typeof evidence> | undefined {
+  const record = evidence.safeParse(input).data;
+  if (
+    !record ||
+    record.organizationId !== scope.organizationId ||
+    record.issuanceId !== scope.issuanceId ||
+    record.beneficiaryUserId !== scope.beneficiaryUserId
+  )
+    return;
+  const issuedAt = Date.parse(record.issuedAt);
+  if (!(issuedAt <= cutoff)) return;
+  if (record.status === 'REVOKED') {
+    const revokedAt = Date.parse(record.revokedAt);
+    if (!(issuedAt <= revokedAt && revokedAt <= cutoff)) return;
+  }
+  return record;
+}
+
 /** One tenant's frozen posting fixtures. No cap release, credit or ledger writes.
  * The injected owner double models the authenticated lookup in ADR-061. */
 export class IssuanceReversalSimulation {
@@ -94,25 +117,21 @@ export class IssuanceReversalSimulation {
     if (!request) return refused;
     const entry = this.lookup(request);
     if (!entry) return refused;
-    const { organizationId, issuanceId, beneficiaryUserId, kind, issuedAt, ruleId, frozenPoints } =
-      entry.original;
+    const { organizationId, issuanceId, kind, issuedAt, ruleId, frozenPoints } = entry.original;
     const cutoff = asOf.getTime();
     const issuedAtMs = Date.parse(issuedAt);
     if (!(issuedAtMs <= cutoff)) return refused;
     let record: z.infer<typeof evidence> | undefined;
     try {
-      record = evidence.safeParse(await this.owner.readIssuance(organizationId, issuanceId)).data;
+      record = parseIssuanceEvidence(
+        await this.owner.readIssuance(organizationId, issuanceId),
+        request,
+        cutoff,
+      );
     } catch {
       return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
     }
-    if (
-      !record ||
-      record.organizationId !== organizationId ||
-      record.issuanceId !== issuanceId ||
-      record.beneficiaryUserId !== beneficiaryUserId ||
-      record.kind !== kind ||
-      Date.parse(record.issuedAt) !== issuedAtMs
-    )
+    if (!record || record.kind !== kind || Date.parse(record.issuedAt) !== issuedAtMs)
       return refused;
 
     // Recheck access and terminal state after the owner read, with no await through the offset.
@@ -123,7 +142,6 @@ export class IssuanceReversalSimulation {
     if (record.status !== 'REVOKED') return refused;
     const { revokedAt } = record;
     const revokedAtMs = Date.parse(revokedAt);
-    if (!(issuedAtMs <= revokedAtMs && revokedAtMs <= cutoff)) return refused;
     if (entry.offset) return Date.parse(entry.offset.revokedAt) === revokedAtMs ? replay : refused;
     entry.offset = { issuanceId, ruleId, revokedAt, points: -frozenPoints };
     return { status: 'SIMULATED', addedPoints: -frozenPoints };

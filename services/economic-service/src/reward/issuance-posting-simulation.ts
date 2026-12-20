@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
 import { previewIssuancePoints } from './issuance-preview';
-import { issuanceReversalScope, IssuanceReversalSimulation } from './issuance-reversal-simulation';
+import {
+  issuanceReversalScope,
+  IssuanceReversalSimulation,
+  parseIssuanceEvidence,
+} from './issuance-reversal-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
 type Dependencies = Parameters<typeof previewIssuancePoints>[1];
@@ -58,17 +62,23 @@ interface IssuanceSummary {
 const conflict = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const;
 const exhausted = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const;
 
-// Only the handler below can submit an owner-confirmed preview.
-const record = Symbol('record');
-
 /** One in-memory fixture run. Keep the owner double with the seeded reversals
  * so a replacement handler cannot switch their evidence source (ADR-061). */
 export class IssuancePostingFixtureStore {
   private readonly awardsByOrganization = new Map<string, Map<string, Award>>();
+  private readonly revokedBeforeAward = new Set<string>();
   private readonly ruleTerms = new Map<string, string>();
   private readonly periods = new Map<string, Period>();
 
   constructor(readonly owner: Owner) {}
+
+  private canAccess(organizationId: string): boolean {
+    return (
+      canAccessPurchaseReservation(organizationId) &&
+      moduleSelected(this.owner.profile, 'insurance') &&
+      moduleSelected(this.owner.profile, 'rewards')
+    );
+  }
 
   /** All deliveries for one award share its offset, independent of period usage. */
   reversal(input: unknown): IssuanceReversalSimulation | null {
@@ -83,13 +93,7 @@ export class IssuancePostingFixtureStore {
   /** Detached snapshot in posting order. A denied read is distinct from an empty history. */
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {
     const scope = historyScope.safeParse(input).data;
-    if (
-      !scope ||
-      !canAccessPurchaseReservation(scope.organizationId) ||
-      !moduleSelected(this.owner.profile, 'insurance') ||
-      !moduleSelected(this.owner.profile, 'rewards')
-    )
-      return null;
+    if (!scope || !this.canAccess(scope.organizationId)) return null;
 
     const rows: IssuanceHistoryEntry[] = [];
     const awards = this.awardsByOrganization.get(scope.organizationId);
@@ -126,14 +130,50 @@ export class IssuancePostingFixtureStore {
     };
   }
 
-  [record](
+  async simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
+    const terms = fixtureSchema.safeParse(fixture).data;
+    if (!terms) return exhausted;
+    const scope = issuanceReversalScope.safeParse(input).data;
+    if (!scope) return conflict;
+    const cutoff = asOf.getTime();
+    const preview = await previewIssuancePoints(
+      scope,
+      {
+        ...terms,
+        profile: this.owner.profile,
+        readIssuance: async (tenant, issuance) => {
+          const evidence = parseIssuanceEvidence(
+            await this.owner.readIssuance(tenant, issuance),
+            scope,
+            cutoff,
+          );
+          // Preview refuses REVOKED. Remember it before returning, without seeding
+          // an award or an offset. Existing awards use the explicit reversal path.
+          if (
+            evidence?.status === 'REVOKED' &&
+            evidence.kind === terms.rule.kind &&
+            this.canAccess(tenant) &&
+            !this.awardsByOrganization.get(tenant)?.has(issuance)
+          )
+            this.revokedBeforeAward.add(JSON.stringify([tenant, issuance]));
+          return evidence;
+        },
+      },
+      asOf,
+    );
+    if (!preview.eligible) return { status: 'REFUSED', reason: preview.reason };
+    return this.#record(preview, terms);
+  }
+
+  #record(
     preview: Extract<Preview, { eligible: true }>,
     terms: z.infer<typeof fixtureSchema>,
   ): SimulationResult {
     const { organizationId, issuanceId } = preview.replayIdentity;
     const { ruleId, beneficiaryUserId, periodKey, kind, issuedAt } = preview;
-    if (!canAccessPurchaseReservation(organizationId)) return conflict;
+    if (!this.canAccess(organizationId)) return conflict;
     // No await from the first state read through the award.
+    if (this.revokedBeforeAward.has(JSON.stringify([organizationId, issuanceId]))) return conflict;
     const awards = this.awardsByOrganization.get(organizationId) ?? new Map<string, Award>();
     const ruleKey = JSON.stringify([organizationId, ruleId]);
     const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
@@ -202,20 +242,7 @@ export class IssuancePostingSimulation {
     return this.store.summary(input);
   }
 
-  async simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
-    const terms = fixtureSchema.safeParse(fixture).data;
-    if (!terms) return exhausted;
-    const { owner } = this.store;
-    const preview = await previewIssuancePoints(
-      input,
-      {
-        ...terms,
-        profile: owner.profile,
-        readIssuance: (tenant, issuance) => owner.readIssuance(tenant, issuance),
-      },
-      asOf,
-    );
-    if (!preview.eligible) return { status: 'REFUSED', reason: preview.reason };
-    return this.store[record](preview, terms);
+  simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
+    return this.store.simulate(input, fixture, asOf);
   }
 }
