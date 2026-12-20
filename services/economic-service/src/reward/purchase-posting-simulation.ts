@@ -4,12 +4,14 @@ import {
   prefixedIdSchema,
   userIdSchema,
 } from '@rasta/contracts';
+import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { SettlementReversalStatus, TransactionStatus } from '../generated/prisma';
 import { settlementIdSchema } from '../settlement/dto';
 import { createRewardRuleSchema } from './dto';
 import type { PurchasePointsDecision } from './purchase-points';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
+import { PurchaseReversalSimulation, type ReversalReader } from './purchase-reversal-simulation';
 
 const scopeSchema = z.strictObject({
   organizationId: organizationIdSchema,
@@ -112,18 +114,26 @@ function matches(rules: Rules, rows: readonly z.infer<typeof detail>[]): boolean
   });
 }
 
-/** Per-fixture points only. No grant, wallet, journal, outbox or persistence adapter. */
+/** Per-fixture points only. An optional read-only snapshot source enables
+ * compensation. No grant, wallet, journal or outbox writes. */
 export class PurchasePostingSimulation {
   // A tenant/order has exactly one frozen buyer. Bind that buyer and the entire
   // rule map in one insertion so a retry cannot switch subjects or append rules.
   private readonly orders = new Map<
     string,
-    { userId: string; settlementId: string; rules: Rules; posted: boolean }
+    {
+      userId: string;
+      settlementId: string;
+      rules: Rules;
+      posted: boolean;
+      reversal: PurchaseReversalSimulation | null;
+    }
   >();
 
   constructor(
     private readonly readFixture: ReadFixture,
     private readonly readReversal: ReadReversal,
+    private readonly reversalDb?: ReversalReader,
   ) {}
 
   postedPoints(scope: Scope, ruleId: string): number | undefined {
@@ -132,6 +142,15 @@ export class PurchasePostingSimulation {
     const { organizationId, userId, orderId } = authorized;
     const order = this.orders.get(JSON.stringify([organizationId, orderId]));
     return order?.posted && order.userId === userId ? order.rules.get(ruleId)?.points : undefined;
+  }
+
+  /** All deliveries for a posting share its original compensation state. */
+  reversal(scope: Purchase): PurchaseReversalSimulation | null {
+    const parsed = purchaseSchema.safeParse(scope);
+    if (!parsed.success || !canAccessPurchaseReservation(parsed.data.organizationId)) return null;
+    const { organizationId, userId, orderId, settlementId } = parsed.data;
+    const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+    return order?.userId === userId && order.settlementId === settlementId ? order.reversal : null;
   }
 
   /** Added fixture points, zero on replay or full reversal, null if unresolved. */
@@ -183,10 +202,24 @@ export class PurchasePostingSimulation {
         return null;
       return 0;
     }
-    // Remember a reversed purchase without issuing points. Stale clearance
-    // cannot reopen it. Previously posted points belong to reversal simulation.
+    // Generate simulated identities once, from the validated frozen rows.
+    // Never reconstruct the opening balance from a later reversal snapshot.
     const posted = state === 'CLEAR';
-    this.orders.set(key, { userId, settlementId, rules, posted });
+    let reversal: PurchaseReversalSimulation | null = null;
+    if (posted && this.reversalDb) {
+      reversal = PurchaseReversalSimulation.seed(
+        this.reversalDb,
+        { ...authorized, settlementId },
+        details.map(({ ruleId, points }) => ({
+          id: `${ID_PREFIXES.reward}_${ulid()}`,
+          ruleId,
+          points,
+        })),
+      );
+      if (!reversal) return null;
+    }
+    // Remember reversal-first delivery so stale clearance cannot reopen it.
+    this.orders.set(key, { userId, settlementId, rules, posted, reversal });
     if (!posted) return 0;
     return details.reduce((sum, row) => sum + row.points, 0);
   }

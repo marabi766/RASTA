@@ -25,7 +25,7 @@ const grantSchema = z.strictObject({
 });
 type Scope = z.infer<typeof scopeSchema>;
 type Grant = z.infer<typeof grantSchema>;
-type Reader = Pick<Prisma.TransactionClient, '$queryRaw'>;
+export type ReversalReader = Pick<Prisma.TransactionClient, '$queryRaw'>;
 type Balance = {
   netPoints: bigint;
   compensations: { grantId: string; points: bigint }[];
@@ -38,19 +38,19 @@ function authorized(scope: Scope): Scope | null {
     : null;
 }
 
-/** One independently seeded purchase per simulation. Only points in this
- * fixture can be offset. Reversal evidence can never supply an opening balance. */
+/** Only the original posting can supply the opening balance. The reversal
+ * snapshot must independently confirm every grant before compensation. */
 export class PurchaseReversalSimulation {
   private compensations = new Map<string, bigint>();
 
   private constructor(
-    private readonly db: Reader,
+    private readonly db: ReversalReader,
     private readonly purchase: Scope,
     private readonly grants: Grant[],
   ) {}
 
   static seed(
-    db: Reader,
+    db: ReversalReader,
     scope: Scope,
     grants: readonly Grant[],
   ): PurchaseReversalSimulation | null {
@@ -75,6 +75,11 @@ export class PurchaseReversalSimulation {
       caller.orderId === this.purchase.orderId &&
       caller.settlementId === this.purchase.settlementId
     );
+  }
+
+  /** Detached rows for the fixture's grant projection, including the original IDs. */
+  postedGrants(scope: Scope): Grant[] | null {
+    return this.permits(scope) ? this.grants.map((grant) => ({ ...grant })) : null;
   }
 
   balance(scope: Scope): Balance | null {
@@ -115,7 +120,7 @@ export class PurchaseReversalSimulation {
     )
       return false;
 
-    // Require a bijection across seed, actual grants and frozen reservations.
+    // Require a bijection across posting, actual grants and frozen reservations.
     // Equal totals cannot justify offsetting a different grant or rule.
     const posted = new Map(snapshot.grants.map((grant) => [grant.id, grant]));
     const frozen = new Map(
