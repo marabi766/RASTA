@@ -1470,7 +1470,7 @@ export default async function RewardsPage({
             >
               <ParticipationDetails
                 result={participation}
-                retryHref={pageHref(session, '/rewards#participation', {
+                retryHref={pageHref(session, '/rewards', {
                   ...historyParams(expanded, returnCursor),
                   review: undefined,
                 })}
