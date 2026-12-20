@@ -59,6 +59,45 @@ it('submits ordinary lookup without requesting a statement', async () => {
   expect(window.location.href).not.toContain(orderId);
 });
 
+it('submits the corrected ordinary order after clearing a prior result with statements disabled', async () => {
+  const ordinaryLookup = jest.mocked(findPurchasePoints);
+  const correctedOrderId = 'ORD_' + '2'.repeat(26);
+  const priorResult = 'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.';
+  render(
+    <form dir="rtl" action={findPurchasePoints}>
+      <input type="hidden" name={CSRF_FIELD} value={csrf} />
+      <input type="hidden" name={SUBMISSION_FIELD} value={submission} />
+      <PurchaseLookup statements={false}>
+        <p role="status">{priorResult}</p>
+      </PurchaseLookup>
+    </form>,
+  );
+  const input = screen.getByRole('textbox', { name: 'شناسهٔ سفارش' });
+  const submit = screen.getByRole('button', { name: 'جست‌وجوی امتیاز خرید' });
+  expect(screen.getByRole('status')).toHaveTextContent(priorResult);
+  expect(screen.getAllByRole('button')).toEqual([submit]);
+
+  fireEvent.change(input, { target: { value: orderId } });
+  expect(screen.queryByText(priorResult)).toBeNull();
+  fireEvent.change(input, { target: { value: correctedOrderId } });
+  expect(input).toHaveValue(correctedOrderId);
+  expect(screen.getAllByRole('button')).toEqual([submit]);
+  expect(ordinaryLookup).not.toHaveBeenCalled();
+
+  await act(async () => {
+    fireEvent.click(submit);
+  });
+  expect(ordinaryLookup).toHaveBeenCalledTimes(1);
+  expect(ordinaryLookup).toHaveBeenCalledWith(expect.any(FormData));
+  const [[form]] = ordinaryLookup.mock.calls;
+  expect(form.getAll('orderId')).toEqual([correctedOrderId]);
+  expect(form.getAll(CSRF_FIELD)).toEqual([csrf]);
+  expect(form.getAll(SUBMISSION_FIELD)).toEqual([submission]);
+  expect(screen.getAllByRole('button')).toEqual([submit]);
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(window.location.href).not.toContain(correctedOrderId);
+});
+
 it('retains the input for retry, separates simulated points and removes stale totals on edit', async () => {
   lookup.mockResolvedValueOnce({ kind: 'unavailable' }).mockResolvedValueOnce({
     kind: 'found',
