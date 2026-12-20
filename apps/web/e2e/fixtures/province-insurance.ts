@@ -10,7 +10,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { INSURANCE_FIXTURE_DAYS } from '@rasta/contracts/dist/common/insurance-quotes';
 import { BUYER, STRANGER } from '../../src/test/return-fixtures';
 import type { BrowserContext } from '../expect';
-import { isFixtureSession, signIn } from './settlement-session';
+import { customer, isCustomer, replayAsStranger, userId } from './province-insurance-session';
+import { signInMember } from './settlement-session';
+
+type Lookup = 'NEW_SALE_STATUS' | 'RENEWAL_STATUS';
 
 const assetId = 'AST-TEST-1';
 const path = '/assets/' + assetId;
@@ -107,11 +110,16 @@ function contract() {
     ['insurance-quotes?renewalPolicyId=' + policyId + '&bindOwnership=true', renewal],
   ]);
   const receipts = new Map<string, { reference: string; operation: string }>();
+  const lookups = new Map<Lookup, { key: string; body: unknown }>();
   const evidence = {
     calls: [] as string[],
     denied: [] as string[],
     historyReads: 0,
     issued: [] as string[],
+    originals: [] as string[],
+    resolved: [] as string[],
+    rewardReads: 0,
+    issuanceReads: 0,
   };
 
   // Match the exact reviewed terms for each call. A status lookup cannot mint a receipt.
@@ -134,7 +142,9 @@ function contract() {
         if (isDeepStrictEqual(body, { ...terms, ...(renew && { operation }) })) {
           evidence.calls.push(operation);
           if (saved) return respond(res, 409);
-          receipts.set(key, { operation, reference: 'SIM-' + randomUUID() });
+          const reference = 'SIM-' + randomUUID();
+          receipts.set(key, { operation, reference });
+          evidence.originals.push(reference);
           evidence.issued.push(operation);
           // The simulated issuance survives the transport loss. No policy or payment is created.
           res.destroy();
@@ -145,6 +155,8 @@ function contract() {
           isDeepStrictEqual(body, { ...terms, operation: status })
         ) {
           evidence.calls.push(status);
+          evidence.resolved.push(saved.reference);
+          lookups.set(status, { key, body });
           const receiptProof = createHmac('sha256', token)
             .update(
               JSON.stringify([
@@ -178,9 +190,31 @@ function contract() {
 
   function handle(req: IncomingMessage, res: ServerResponse): void {
     const org = req.headers['x-organization-id'];
-    if (!isFixtureSession(org, req.headers.authorization)) {
+    if (!isCustomer(org, req.headers.authorization)) {
       evidence.calls.push('invalid session');
       return respond(res, 401);
+    }
+    if (
+      req.method !== 'GET' &&
+      (req.method !== 'POST' || req.url !== api + 'insurance-simulations')
+    ) {
+      evidence.calls.push('unexpected mutation');
+      return respond(res, 405);
+    }
+    if (org === BUYER && req.url === '/v1/rewards/me') {
+      evidence.rewardReads++;
+      return respond(res, 200, {
+        balance: { organizationId: BUYER, userId, totalPoints: 0, lifetimeCreditMinor: '0' },
+        rewards: [],
+      });
+    }
+    if (org === BUYER && req.url === '/v1/rewards/me/issuance') {
+      evidence.issuanceReads++;
+      return respond(res, 200, {
+        source: 'FIXTURE',
+        history: [],
+        summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
+      });
     }
     if (!req.url?.startsWith(api)) return respond(res, 404);
     const resource = req.url.slice(api.length);
@@ -192,10 +226,6 @@ function contract() {
       if (resource === 'insurance-policies') evidence.historyReads++;
       const data = reads.get(resource);
       return respond(res, data === undefined ? 404 : 200, data);
-    }
-    if (req.method !== 'POST' || resource !== 'insurance-simulations') {
-      evidence.calls.push('unexpected mutation');
-      return respond(res, 405);
     }
     let raw = '';
     req.setEncoding('utf8');
@@ -213,7 +243,13 @@ function contract() {
       simulate(req, res, body);
     });
   }
-  return { evidence, handle };
+  // Replay only requests already accepted for the customer, changing the tenant authority.
+  async function foreignLookup(origin: string, operation: Lookup): Promise<Response> {
+    const lookup = lookups.get(operation);
+    if (!lookup) throw new Error('Missing successful status lookup');
+    return replayAsStranger(origin + api + 'insurance-simulations', lookup);
+  }
+  return { evidence, handle, foreignLookup };
 }
 
 function respond(res: ServerResponse, status: number, body: unknown = { code: 'NOT_FOUND' }): void {
@@ -228,13 +264,14 @@ interface InsurancePortal {
   url: string;
   evidence: ReturnType<typeof contract>['evidence'];
   switchTenant: () => Promise<void>;
+  foreignLookup: (operation: Lookup) => Promise<Response>;
 }
 
 export async function withInsurancePortal(
   context: BrowserContext,
   run: (portal: InsurancePortal) => Promise<void>,
 ): Promise<void> {
-  const { handle, evidence } = contract();
+  const { handle, evidence, foreignLookup } = contract();
   const gateway = createServer(handle);
   const secret = randomBytes(32).toString('hex');
   let child: ChildProcess | undefined;
@@ -260,7 +297,7 @@ export async function withInsurancePortal(
         API_GATEWAY_URL: origin,
         RASTA_PROVINCE_PROFILE: JSON.stringify({
           provinceId: 'insurance-fixture',
-          modules: ['parts', 'insurance'],
+          modules: ['parts', 'insurance', 'rewards'],
         }),
       },
     });
@@ -276,11 +313,12 @@ export async function withInsurancePortal(
     channel.close();
     if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url))
       throw new Error('Invalid portal origin');
-    await signIn(context, url, secret, BUYER);
+    await signInMember(context, url, secret, customer(BUYER));
     await run({
       url: url + path,
       evidence,
-      switchTenant: () => signIn(context, url, secret, STRANGER),
+      switchTenant: () => signInMember(context, url, secret, customer(STRANGER)),
+      foreignLookup: (operation) => foreignLookup(origin, operation),
     });
   } finally {
     if (child?.connected) child.disconnect();
