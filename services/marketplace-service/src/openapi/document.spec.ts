@@ -1,3 +1,4 @@
+import { WITHOUT_BIDI_CONTROL } from '@rasta/contracts';
 import { enrichOpenApiDocument } from './document';
 import type { OpenAPIObject } from '@nestjs/swagger';
 
@@ -29,22 +30,35 @@ describe('enrichOpenApiDocument', () => {
   /** The default the environment schema carries, unless a test names another. */
   const OPTIONS = { idempotencyTtlHours: 24 };
 
-  it('documents the seller cursor, bounded limit and nullable continuation', () => {
+  it('documents seller offer filters, cursor, bounded limit and nullable continuation', () => {
     const document = emptyDocument();
     document.paths = { '/v1/offers': { get: { responses: {} } } };
     const operation = enrichOpenApiDocument(document, OPTIONS).paths['/v1/offers']?.get;
-    expect(operation?.parameters).toMatchObject([
+    const catalogueId = { type: 'string', maxLength: 64, pattern: '^[A-Za-z0-9_-]+$' };
+    expect(operation?.parameters).toEqual([
       {
         name: 'status',
+        in: 'query',
         required: false,
         schema: {
           type: 'string',
           enum: ['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN', 'LOW_STOCK'],
         },
       },
-      { name: 'q', required: false, schema: { type: 'string' } },
-      { name: 'cursor', required: false, schema: { type: 'string' } },
-      { name: 'limit', required: false, schema: { type: 'integer', minimum: 1, maximum: 100 } },
+      expect.objectContaining({
+        name: 'q',
+        in: 'query',
+        required: false,
+        schema: expect.objectContaining({ type: 'string', pattern: WITHOUT_BIDI_CONTROL.source }),
+      }),
+      { name: 'productId', in: 'query', required: false, schema: catalogueId },
+      { name: 'cursor', in: 'query', required: false, schema: catalogueId },
+      {
+        name: 'limit',
+        in: 'query',
+        required: false,
+        schema: { type: 'integer', minimum: 1, maximum: 100, default: 100 },
+      },
     ]);
     expect(operation?.responses['400']).toBeDefined();
     expect(operation?.responses['200']).toMatchObject({
