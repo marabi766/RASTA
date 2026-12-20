@@ -514,6 +514,7 @@ describe('DispatcherConsumer.handle', () => {
     });
 
     it.each([
+      ['pending refund', pending, 'detectedAt'],
       ['decline', declined, 'failedAt'],
       ['ordinary escalation', escalated, 'escalatedAt'],
       ['uncredited escalation', uncreditedEscalated, 'escalatedAt'],
@@ -536,6 +537,18 @@ describe('DispatcherConsumer.handle', () => {
         expect(keys).toHaveLength(3);
         expect(keys[1]).toBe(keys[0]);
         expect(keys[2]).not.toBe(keys[0]);
+      },
+    );
+
+    it.each([undefined, 'invalid', '2026-02-30T06:00:00Z'])(
+      'rejects a legacy refund warning with invalid detectedAt %s',
+      async (detectedAt) => {
+        const { consumer, ingest } = setup();
+        const { streamSeq: _seq, streamKey: _key, ...legacy } = pending;
+        await expect(
+          consumer.handle({ ...legacy, payload: { ...legacy.payload, detectedAt } }, retry),
+        ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
+        expect(ingest).not.toHaveBeenCalled();
       },
     );
 

@@ -604,6 +604,19 @@ describe('active order prompts and refund warnings', () => {
     },
   );
 
+  it('keeps only the new pending refund after a recipient-specific resolution', async () => {
+    const context = { resolution: 'REFUND_NOT_REACHED' };
+    const warnings = () => inbox.listPage({ actor, now, limit: 1, ruleKey: pending.ruleKey });
+    deliver('first', pending, 1);
+    deliver('closed', resolved, 2, { context });
+    expect((await warnings()).rows).toEqual([]);
+    deliver('next', pending, 3);
+    deliver('other-user', resolved, 4, { context, userId: 'USR_B' });
+    deliver('other-org', resolved, 4, { context, organizationId: 'ORG_B' });
+    expect(await warnings()).toEqual({ rows: [{ id: 'next' }], hasMore: false });
+    expect(await inbox.unreadCount(actor, 5)).toBe(2);
+  });
+
   it.each([
     [pending, declined],
     [pending, refunded],
