@@ -22,6 +22,29 @@ const gross = 9007199254740993n;
 const rewardIds = [id('RWD'), id('RWD')].sort();
 
 describe('purchase reversal review boundary', () => {
+  it('accepts the outstanding filter only as a boolean for this tenant’s SYSTEM reviewer', async () => {
+    const db = { $queryRaw: jest.fn().mockResolvedValue([]) };
+    const query = { outstandingOnly: true };
+    await asActor({ organizationId: buyer }, async () => {
+      await expect(readAppliedPurchaseReversals(db, buyer, query)).resolves.toBeNull();
+    });
+    await runWithContext(reviewer(buyer), async () => {
+      await expect(readAppliedPurchaseReversals(db, foreign, query)).resolves.toBeNull();
+      await expect(
+        // @ts-expect-error Reject string flags at the runtime boundary too.
+        readAppliedPurchaseReversals(db, buyer, { outstandingOnly: 'false' }),
+      ).resolves.toBeNull();
+      await expect(
+        readPurchaseReversalWorklist(db, buyer, { ...query, limit: 1 }),
+      ).resolves.toBeNull();
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+      await expect(readAppliedPurchaseReversals(db, buyer, query)).resolves.toStrictEqual({
+        items: [],
+      });
+      expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('refuses another tenant or incomplete keys before reading', async () => {
     const db = { $queryRaw: jest.fn() };
     await asActor({ organizationId: foreign }, async () => {
@@ -463,7 +486,23 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         ],
       };
       const partial = { ...byRule, status: 'PARTIALLY_APPLIED' };
+      const filter = { outstandingOnly: true, limit: 1 };
+      const application = {
+        orderId: order,
+        settlementId: settlement,
+        status: partial.status,
+        hasPendingCase: false,
+        appliedGrossMinor: gross - 1n,
+        remainingGrossMinor: 1n,
+      };
       const beforePartial = await writes(tx);
+      await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({
+        items: [application],
+      });
+      await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({
+        items: [application],
+      });
+      await expect(applications(tx, foreign, filter)).resolves.toStrictEqual({ items: [] });
       await expect(summary(tx)).resolves.toStrictEqual({ ...review, status: partial.status });
       await expect(breakdown(tx, foreign)).resolves.toBeNull();
       await expect(breakdown(tx)).resolves.toStrictEqual(partial);
@@ -476,6 +515,13 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         WHERE organization_id = ${buyer} AND id = ${transaction}
       `;
       const before = await writes(tx);
+      const full = {
+        ...application,
+        status: 'APPLIED',
+        appliedGrossMinor: gross,
+        remainingGrossMinor: 0n,
+      };
+      await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({ items: [full] });
       const outstanding = {
         status: 'APPLIED',
         members,
@@ -501,6 +547,10 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         VALUES (${id('RWD')}, ${buyer}, 'waiting', 'ORDER_COMPLETED', ${order}, 4, false, 0, NULL, 'IRR', 'member-a')
       `;
       const after = await writes(tx);
+      await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({ items: [] });
+      await expect(applications(tx, buyer, { outstandingOnly: false })).resolves.toStrictEqual({
+        items: [full],
+      });
       const posted = {
         status: 'APPLIED',
         members: [{ userId: 'member-a', points: 12n }, members[1]],
@@ -920,6 +970,61 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         items: [{ ...second, orderId: partial.orderId, settlementId: other.settlementId }],
       });
       expect(await writes(tx)).toBe(before);
+
+      // The first verified purchase has no eligible evaluation. The quarantined
+      // purchase does, and the next verified purchase has two distinct gaps.
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_source_evaluation
+          (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids, subject_user_id)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${partial.orderId}, 'EVENT', ${id('EVT')}, 'NO_RULE', ARRAY['local'], 'member-a'),
+               (${foreign}, 'ORDER_COMPLETED', ${partial.orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED', ARRAY['global'], 'member-a'),
+               (${buyer}, 'ORDER_COMPLETED', ${invalid.orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED', ARRAY['local'], 'member-a'),
+               (${buyer}, 'ORDER_COMPLETED', ${full.orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED', ARRAY['global', 'local'], 'member-a'),
+               (${buyer}, 'ORDER_COMPLETED', ${mixed.orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED', ARRAY['global'], 'member-a')
+      `;
+      const filter = { outstandingOnly: true, limit: 1 };
+      const beforeFilter = await writes(tx);
+      await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({
+        items: [second],
+        nextCursor: full.settlementId,
+      });
+      await expect(
+        applications(tx, buyer, { ...filter, cursor: full.settlementId }),
+      ).resolves.toStrictEqual({
+        items: [last],
+      });
+      await expect(applications(tx, foreign, filter)).resolves.toStrictEqual({
+        items: [{ ...second, orderId: partial.orderId, settlementId: other.settlementId }],
+      });
+      expect(await writes(tx)).toBe(beforeFilter);
+
+      // Replaying the same grant cannot cover a second rule. An ineligible
+      // grant for the partial reversal must not remove it from the next page.
+      const replayId = id('RWD');
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${replayId}, ${buyer}, 'global', 'ORDER_COMPLETED', ${full.orderId}, 3, false, 0, NULL, 'IRR', 'member-a'),
+               (${id('RWD')}, ${buyer}, 'global', 'ORDER_COMPLETED', ${mixed.orderId}, 3, true, 1, NULL, 'IRR', 'member-a')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward SELECT * FROM pg_temp.reward
+        WHERE organization_id = ${buyer} AND id = ${replayId}
+      `;
+      const afterReplay = await writes(tx);
+      await expect(applications(tx, buyer, { outstandingOnly: true })).resolves.toStrictEqual({
+        items: [second, last],
+      });
+      expect(await writes(tx)).toBe(afterReplay);
+
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${id('RWD')}, ${buyer}, 'global', 'ORDER_COMPLETED', ${mixed.orderId}, 3, false, 0, NULL, 'IRR', 'member-a')
+      `;
+      const afterGrant = await writes(tx);
+      await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({ items: [second] });
+      expect(await writes(tx)).toBe(afterGrant);
     });
   });
 

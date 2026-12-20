@@ -108,6 +108,47 @@ const appliedCoverage = Prisma.sql`('APPLIED' = ANY(cases) AND
   ((status = 'REVERSED' AND "fullyReversed")
     OR (status = 'PARTIALLY_REVERSED' AND NOT "fullyReversed")))`;
 
+const applicationsQuery = worklistQuery.extend({
+  outstandingOnly: z.boolean().optional(),
+});
+
+// Keep discovery and the per-settlement breakdown on the same evidence.
+function purchaseEvaluation(organizationId: string): Prisma.Sql {
+  return Prisma.sql`e.organization_id = ${organizationId} AND e.source_reference = t.source_reference
+    AND e.trigger_event = 'ORDER_COMPLETED' AND e.origin = 'EVENT'
+    AND e.outcome = 'EVALUATED' AND e.subject_user_id IS NOT NULL`;
+}
+
+function frozenRule(organizationId: string): Prisma.Sql {
+  return Prisma.sql`rule.id = ANY(e.rule_ids)
+    AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
+    AND rule.trigger_event = e.trigger_event
+    AND rule.reward_type = 'POINTS' AND rule.credit_per_point_minor IS NULL`;
+}
+
+function purchaseGrant(organizationId: string): Prisma.Sql {
+  return Prisma.sql`g.organization_id = ${organizationId}
+    AND g.trigger_event = 'ORDER_COMPLETED' AND g.source_reference = t.source_reference
+    AND g.points > 0 AND NOT g.monetised AND g.credit_amount_minor = 0
+    AND g.journal_id IS NULL AND g.currency = t.currency`;
+}
+
+// One settlement even for multiple gaps. Reservation amounts affect discrepancy
+// reporting only. A posted grant for the frozen member and rule closes the gap.
+function outstandingFrozenRule(organizationId: string): Prisma.Sql {
+  return Prisma.sql`AND EXISTS (
+    SELECT 1 FROM reward_source_evaluation e
+    JOIN reward_rule rule ON ${frozenRule(organizationId)}
+    WHERE ${purchaseEvaluation(organizationId)}
+      AND btrim(e.subject_user_id) <> '' AND btrim(rule.id) <> ''
+      AND NOT EXISTS (
+        SELECT 1 FROM reward g
+        WHERE ${purchaseGrant(organizationId)}
+          AND g.rule_id = rule.id AND g.user_id = e.subject_user_id
+      )
+  )`;
+}
+
 /** SYSTEM review of verified applications, including those with no pending
  * siblings. Gross IRR coverage uses the same verified sum as the status.
  * Keep PostgreSQL's numeric sums exact until bounded by the bigint settlement.
@@ -115,12 +156,12 @@ const appliedCoverage = Prisma.sql`('APPLIED' = ANY(cases) AND
 export async function readAppliedPurchaseReversals(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
-  query: z.input<typeof worklistQuery> = {},
+  query: z.input<typeof applicationsQuery> = {},
 ): Promise<Page<AppliedItem> | null> {
   if (!canReviewPurchases(organizationId)) return null;
-  const parsed = worklistQuery.safeParse(query);
+  const parsed = applicationsQuery.safeParse(query);
   if (!parsed.success) return null;
-  const { limit, cursor } = parsed.data;
+  const { limit, cursor, outstandingOnly } = parsed.data;
   const rows = await db.$queryRaw<AppliedItem[]>`
     ${verifiedPurchases(organizationId, { cursor, view: 'applied' })}
     SELECT source_reference AS "orderId", settlement_id AS "settlementId",
@@ -128,8 +169,9 @@ export async function readAppliedPurchaseReversals(
            ('OPEN' = ANY(cases) OR 'PROPOSED' = ANY(cases)) AS "hasPendingCase",
            applied_gross::bigint AS "appliedGrossMinor",
            (gross_amount_minor - applied_gross)::bigint AS "remainingGrossMinor"
-    FROM verified
+    FROM verified t
     WHERE ${appliedCoverage}
+      ${outstandingOnly ? outstandingFrozenRule(organizationId) : Prisma.empty}
     ORDER BY settlement_id ASC
     LIMIT ${limit + 1}
   `;
@@ -335,10 +377,7 @@ async function readPurchaseReversalSnapshot(
               AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
               AND rule.trigger_event = g.trigger_event
               AND rule.reward_type = 'POINTS' AND rule.credit_per_point_minor IS NULL
-             WHERE g.organization_id = ${organizationId}
-               AND g.trigger_event = 'ORDER_COMPLETED' AND g.source_reference = t.source_reference
-               AND g.points > 0 AND NOT g.monetised AND g.credit_amount_minor = 0
-               AND g.journal_id IS NULL AND g.currency = t.currency
+             WHERE ${purchaseGrant(organizationId)}
            ) AS grants,
            CASE WHEN ${includeMembers} THEN (
              SELECT jsonb_build_object('userId', e.subject_user_id, 'rules', ARRAY(
@@ -347,16 +386,11 @@ async function readPurchaseReversalSnapshot(
                  LEFT JOIN reward_purchase_reservation_detail d
                    ON d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
                   AND d.source_reference = e.source_reference AND d.rule_id = rule.id
-                WHERE rule.id = ANY(e.rule_ids)
-                  AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
-                  AND rule.trigger_event = e.trigger_event
-                  AND rule.reward_type = 'POINTS' AND rule.credit_per_point_minor IS NULL
+                WHERE ${frozenRule(organizationId)}
                 ORDER BY rule.id
              ))
              FROM reward_source_evaluation e
-             WHERE e.organization_id = ${organizationId} AND e.source_reference = t.source_reference
-               AND e.trigger_event = 'ORDER_COMPLETED' AND e.origin = 'EVENT'
-               AND e.outcome = 'EVALUATED' AND e.subject_user_id IS NOT NULL
+             WHERE ${purchaseEvaluation(organizationId)}
            ) END AS evaluation
     FROM verified t
   `;
