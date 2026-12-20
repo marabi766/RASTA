@@ -538,6 +538,10 @@ describe('isolated purchase posting simulation', () => {
         items: [{ orderId: third.orderId, ...awarded }],
         nextCursor: third.orderId,
       });
+      for (const limit of [0, 1.5, 101]) {
+        expect(() => history({ limit })).toThrow('Request validation failed');
+      }
+      expect(history({ limit: 1 })).toStrictEqual(page);
       for (const cursor of [peer.orderId, suppressed.orderId])
         expect(() => history({ cursor })).toThrow();
       const foreign = { ...buyer, organizationId: supplier };
