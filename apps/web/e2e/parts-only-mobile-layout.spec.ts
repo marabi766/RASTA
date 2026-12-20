@@ -26,7 +26,10 @@ test('parts-only mobile portal keeps direct orders discoverable without grouped 
   await page.goto('/');
   await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
   const main = page.getByRole('main');
-  await expectPartsOnly(main);
+  // The shortcut and the complete action list are distinct entry points.
+  await expectPartsOnly(main.getByRole('region', { name: 'دسترسی سریع' }));
+  await expect(main.locator('#organization-actions')).toBeVisible();
+  await expect(main.locator(disabledDestinations)).toHaveCount(0);
 
   const nav = page.getByRole('navigation', { name: 'ناوبری اصلی' });
   const toggle = nav.getByRole('button', { name: 'منوی ناوبری' });
