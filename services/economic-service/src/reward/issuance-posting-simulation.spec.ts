@@ -255,9 +255,97 @@ describe('SYSTEM issuance revocation delivery', () => {
 });
 
 describe('beneficiary issuance reconciliation', () => {
-  const unchanged = { issuanceId: nextIssuance.issuanceId, ...refused };
+  const active = { status: 'ACTIVE', addedPoints: 0 };
+  const unchanged = { issuanceId: nextIssuance.issuanceId, ...active };
   const offset = { issuanceId, status: 'SIMULATED', addedPoints: -30 };
   const duplicate = { issuanceId, status: 'REPLAY', addedPoints: 0 };
+
+  it('retries a mixed page without duplicating the frozen offset or touching another tenant', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, simulation, readIssuance, recreate } = setup();
+      const foreign = { ...request, organizationId: otherTenant };
+      readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
+      await expect(
+        simulate(foreign, {
+          rule: { ...rule, organizationId: otherTenant },
+          usage: { ...usage, organizationId: otherTenant },
+        }),
+      ).resolves.toStrictEqual(first);
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(first);
+      await expect(simulate()).resolves.toStrictEqual(partial);
+      const mismatch = 'test-mismatch';
+      const unavailable = 'test-unavailable';
+      const beyond = 'test-next-page';
+      const otherRule = { ...rule, ruleId: 'test-other-rule', periodCap: 200 };
+      for (const id of [mismatch, unavailable, beyond]) {
+        await expect(
+          simulate(
+            { ...request, issuanceId: id },
+            {
+              rule: otherRule,
+              usage: { ...usage, ruleId: otherRule.ruleId },
+            },
+          ),
+        ).resolves.toStrictEqual(first);
+      }
+
+      const page = { ...historyScope, limit: 4 };
+      const before = simulation.history(historyScope)!;
+      const reads = [nextIssuance.issuanceId, issuanceId, mismatch, unavailable].map((id) => [
+        organizationId,
+        id,
+      ]);
+      readIssuance
+        .mockClear()
+        .mockResolvedValueOnce({ ...issued, ...nextIssuance })
+        .mockResolvedValueOnce(revoked)
+        .mockResolvedValueOnce({ ...issued, issuanceId: mismatch, kind: 'RENEWAL' })
+        .mockRejectedValueOnce(new Error('private owner failure'));
+      await expect(simulation.reconcile(page, asOf)).resolves.toStrictEqual({
+        items: [
+          unchanged,
+          offset,
+          { issuanceId: mismatch, ...refused },
+          { issuanceId: unavailable, status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' },
+        ],
+        nextCursor: unavailable,
+      });
+      expect(readIssuance.mock.calls).toStrictEqual(reads);
+      const after = [
+        before[0],
+        { issuanceId, originalPoints: 30, compensationPoints: -30, remainingPoints: 0 },
+        ...before.slice(2),
+      ];
+      expect(simulation.history(historyScope)).toStrictEqual(after);
+
+      readIssuance
+        .mockClear()
+        .mockResolvedValueOnce({ ...issued, ...nextIssuance })
+        .mockResolvedValueOnce(revoked);
+      const retry = recreate();
+      await expect(retry.reconcile(page, asOf)).resolves.toStrictEqual({
+        items: [
+          unchanged,
+          duplicate,
+          { issuanceId: mismatch, ...active },
+          { issuanceId: unavailable, ...active },
+        ],
+        nextCursor: unavailable,
+      });
+      expect(retry.history(historyScope)).toStrictEqual(after);
+      expect(retry.reversal(request)?.balance(request)).toStrictEqual({
+        netPoints: 0,
+        offsets: [{ issuanceId, ruleId: rule.ruleId, revokedAt: revoked.revokedAt, points: -30 }],
+      });
+      await runWithContext(principal(otherTenant), async () => {
+        await expect(retry.reconcile(page, asOf)).resolves.toBeNull();
+        expect(retry.reversal(foreign)?.balance(foreign)).toStrictEqual({
+          netPoints: 50,
+          offsets: [],
+        });
+      });
+      expect(readIssuance.mock.calls).toStrictEqual(reads);
+    }));
 
   it('offsets only the capped revoked award and keeps the full period consumed', () =>
     runWithContext(principal(), async () => {

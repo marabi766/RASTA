@@ -45,6 +45,40 @@ function setup(rows = [award]) {
 }
 
 describe('isolated issuance reversal', () => {
+  it('reports ACTIVE only for reconciliation and never accepts a caller-supplied action', () =>
+    runWithContext(principal, async () => {
+      const { simulation, readIssuance } = setup();
+      readIssuance.mockResolvedValue(issued);
+      expect(await simulation.reconcile(revoke, asOf)).toStrictEqual(refused);
+      expect(await simulation.simulate({ ...scope, action: 'RECONCILE' }, asOf)).toStrictEqual(
+        refused,
+      );
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(await simulation.reconcile(scope, asOf)).toStrictEqual({
+        status: 'ACTIVE',
+        addedPoints: 0,
+      });
+      expect(await simulation.simulate(revoke, asOf)).toStrictEqual(refused);
+      expect(await simulation.simulate(replayAward, asOf)).toStrictEqual(replay);
+      expect(simulation.balance(scope)).toStrictEqual(opening);
+    }));
+
+  it('refuses a stale active response after an overlapping revocation', () =>
+    runWithContext(principal, async () => {
+      const { simulation, readIssuance } = setup();
+      let release!: (value: unknown) => void;
+      readIssuance.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      const delayed = simulation.reconcile(scope, asOf);
+      expect(await simulation.simulate(revoke, asOf)).toStrictEqual(offset);
+      release(issued);
+      expect(await delayed).toStrictEqual(refused);
+      expect(simulation.balance(scope)).toStrictEqual(closed);
+    }));
+
   it('offsets only the frozen partial award once across races and retries', () =>
     runWithContext(principal, async () => {
       const row = { ...award };
@@ -159,6 +193,7 @@ describe('isolated issuance reversal', () => {
     const { simulation, readIssuance } = runWithContext(principal, () => setup());
     const denied = async (target = scope): Promise<void> => {
       expect(simulation.balance(target)).toBeNull();
+      expect(await simulation.reconcile(target, asOf)).toStrictEqual(refused);
       expect(await simulation.simulate({ ...revoke, ...target }, asOf)).toStrictEqual(refused);
     };
     await denied();

@@ -44,6 +44,7 @@ type Entry = { original: z.infer<typeof award>; offset?: Offset };
 type Result =
   | { status: 'REFUSED'; reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE' }
   | { status: 'SIMULATED' | 'REPLAY'; addedPoints: number };
+type ReconciliationResult = Result | { status: 'ACTIVE'; addedPoints: 0 };
 const refused = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
 const replay = Object.freeze({ status: 'REPLAY', addedPoints: 0 } as const);
 
@@ -196,14 +197,29 @@ export class IssuanceReversalSimulation {
     const target = resolve(Object.freeze(record));
     if (target === 'RETAINED') return { status: 'RETAINED', addedPoints: 0 };
     if (target === 'REPLAY') return replay;
-    return target?.owner === owner ? target.#apply(record, 'REVOKE') : refused;
+    return target?.owner === owner ? target.#revoke(record) : refused;
   }
 
   async simulate(input: unknown, asOf: Date): Promise<Result> {
     const request = command.safeParse(input).data;
     if (!request) return refused;
+    const result = await this.#resolve(request, asOf, request.action);
+    if (result.status !== 'ACTIVE') return result;
+    return request.action === 'REPLAY_AWARD' ? replay : refused;
+  }
+
+  async reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult> {
+    const scope = issuanceReversalScope.safeParse(input).data;
+    return scope ? this.#resolve(scope, asOf, 'RECONCILE') : refused;
+  }
+
+  async #resolve(
+    request: Scope,
+    asOf: Date,
+    action: z.infer<typeof command>['action'] | 'RECONCILE',
+  ): Promise<ReconciliationResult> {
     const entry = this.lookup(request);
-    if (!entry) return refused;
+    if (!entry || !(asOf instanceof Date)) return refused;
     const { organizationId, issuanceId, issuedAt } = entry.original;
     const cutoff = asOf.getTime();
     const issuedAtMs = Date.parse(issuedAt);
@@ -218,10 +234,14 @@ export class IssuanceReversalSimulation {
     } catch {
       return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
     }
-    return record ? this.#apply(record, request.action) : refused;
+    if (!record) return refused;
+    if (record.status === 'REVOKED')
+      return action === 'REPLAY_AWARD' ? refused : this.#revoke(record);
+    const current = this.#confirmedEntry(record);
+    return current && !current.offset ? { status: 'ACTIVE', addedPoints: 0 } : refused;
   }
 
-  #apply(record: z.infer<typeof evidence>, action: z.infer<typeof command>['action']): Result {
+  #confirmedEntry(record: z.infer<typeof evidence>): Entry | undefined {
     // Recheck access and terminal state after the owner read, with no await through the offset.
     const entry = this.lookup(record);
     if (
@@ -229,10 +249,13 @@ export class IssuanceReversalSimulation {
       entry.original.kind !== record.kind ||
       Date.parse(entry.original.issuedAt) !== Date.parse(record.issuedAt)
     )
-      return refused;
-    if (action === 'REPLAY_AWARD')
-      return record.status === 'ISSUED' && !entry.offset ? replay : refused;
-    if (record.status !== 'REVOKED') return refused;
+      return;
+    return entry;
+  }
+
+  #revoke(record: ConfirmedRevocation): Result {
+    const entry = this.#confirmedEntry(record);
+    if (!entry) return refused;
     const { issuanceId, ruleId, frozenPoints } = entry.original;
     const { revokedAt } = record;
     const revokedAtMs = Date.parse(revokedAt);
