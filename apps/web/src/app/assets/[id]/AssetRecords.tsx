@@ -142,6 +142,16 @@ function Pair({ term, children }: { term: string; children: ReactNode }) {
   );
 }
 
+function policyRecordHref(
+  links: AssetRecordsProps['quoteLinks'],
+  anchor: InsurancePolicySummary['historyAnchor'],
+): string | undefined {
+  if (!links || !anchor) return undefined;
+  return contextHref(links.context, `/assets/${encodeURIComponent(links.assetId)}#${anchor}`, {
+    policyFocus: anchor,
+  });
+}
+
 function renewalSource({
   premiumMinor,
   validTo,
@@ -518,6 +528,7 @@ function PolicyList({
               review={{ ...recovery, renewalPolicyId: policy.id }}
               policyNumber={policy.policyNumber}
               source={renewalSource(policy)}
+              renewalHref={policyRecordHref(quoteLinks, policy.historyAnchor)}
               samples={samples}
             />
           )}
@@ -975,13 +986,7 @@ export function AssetRecords({
             end: Date.parse(validTo),
             insurerName,
             policyNumber,
-            href: historyAnchor
-              ? contextHref(
-                  quoteLinks.context,
-                  `/assets/${encodeURIComponent(historyRecovery.assetId)}#${historyAnchor}`,
-                  { policyFocus: historyAnchor },
-                )
-              : undefined,
+            href: policyRecordHref(quoteLinks, historyAnchor),
           }))
       : undefined;
   const baseline =
@@ -1139,6 +1144,7 @@ export function AssetRecords({
               newSale={newSale}
               salePolicies={salePolicies}
               source={renewal ? renewalSource(renewal) : undefined}
+              renewalHref={policyRecordHref(quoteLinks, renewal?.historyAnchor)}
               review={review}
               samples={samples}
             />

@@ -114,6 +114,30 @@ function expectNoReceipt(renewalPolicyId: string | null): void {
 }
 
 const policyId = 'INS-TEST';
+const renewalRecord = { name: 'مشاهدهٔ سابقهٔ بیمه‌نامهٔ فعلی' };
+const renewalHref = '/assets/AST-TEST?policyFocus=policy-source&ctx=org-a#policy-source';
+const overlapHref = '/assets/AST-TEST?policyFocus=policy-other&ctx=org-a#policy-other';
+const receiptProps = {
+  ...choiceProps,
+  renewalHref,
+  salePolicies: [
+    {
+      coverage: coverageWindow.coverage,
+      start: Date.parse(coverageWindow.validFrom),
+      end: Date.parse(coverageWindow.validTo),
+      insurerName: 'نمونه',
+      policyNumber: 'test-overlap',
+      href: overlapHref,
+    },
+  ],
+};
+
+function expectReceiptRecord(renewalPolicyId: string | null): void {
+  const link = screen.getByRole('link');
+  expect(link).toHaveAccessibleName(renewalPolicyId ? renewalRecord.name : /test-overlap/);
+  expect(link).toHaveAttribute('href', renewalPolicyId ? renewalHref : overlapHref);
+}
+
 const review = {
   assetId: 'AST-TEST',
   csrfToken: 'test-csrf',
@@ -1243,7 +1267,7 @@ it.each([
     const recoveryReference = 'opaque-reference';
     const slot = 'rasta:insurance:' + recoveryKey;
     const props = { ...review, recoveryKey, renewalPolicyId, ...(renewalPolicyId && { preview }) };
-    const page = <InsuranceReview {...choiceProps} requireSelection review={props} />;
+    const page = <InsuranceReview {...receiptProps} requireSelection review={props} />;
     const terms = {
       sample: 'sampleB',
       window: coverageWindow,
@@ -1269,8 +1293,10 @@ it.each([
     fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
     const dispatch = await screen.findByRole('button', confirm);
     expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
     fireEvent.click(dispatch);
     expect(await screen.findByRole('button', status)).toBeVisible();
+    expect(screen.queryByRole('link')).toBeNull();
     expect(savedAtDispatch).toBe(recoveryReference);
     expect(sessionStorage.length).toBe(1);
     first.unmount();
@@ -1284,6 +1310,7 @@ it.each([
     fireEvent.click(check);
     expect(await screen.findByText(/پاسخ شبیه‌ساز تأیید نشد/)).toBeVisible();
     expect(sessionStorage.getItem(slot)).toBe(recoveryReference);
+    expect(screen.queryByRole('link')).toBeNull();
     second.unmount();
 
     const third = render(page);
@@ -1293,6 +1320,7 @@ it.each([
     ).toBeVisible();
     expect(screen.getByText(/حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال/)).toBeVisible();
     expect(sessionStorage.getItem(slot)).toBeNull();
+    expectReceiptRecord(renewalPolicyId);
     expect(action).toHaveBeenCalledTimes(4);
     expect(action.mock.calls[1]?.[3].get(SUBMISSION_FIELD)).toBe('dispatch');
     for (const [asset, policy, , form] of action.mock.calls.slice(2)) {
@@ -1457,6 +1485,7 @@ describe('saved renewal simulation against its source policy', () => {
     ...preview.current,
     id: 'INS_01J00000000000000000000001',
     policyNumber: 'test-source',
+    historyAnchor: 'policy-source',
     insurerName: 'نمونه',
     status: 'ACTIVE' as const,
     daysUntilExpiry: 1,
@@ -1475,6 +1504,7 @@ describe('saved renewal simulation against its source policy', () => {
       ...source,
       id: 'INS_01J00000000000000000000002',
       policyNumber: 'other',
+      historyAnchor: 'policy-other',
       renewalRecoveryKey: 'other',
     };
     return (
@@ -1512,6 +1542,7 @@ describe('saved renewal simulation against its source policy', () => {
         screen.getByRole('button', history ? { name: /نمایش رسید شبیه‌سازی تمدید/ } : reopen),
       );
       const limits = await screen.findByRole('group', receiptLimits);
+      expect(screen.getByRole('link', renewalRecord)).toHaveAttribute('href', renewalHref);
       expect(limits).not.toHaveTextContent(/مازاد/);
       fireEvent.click(within(limits).getByRole('button', usePremium));
       expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید ۱ ریال');
@@ -2714,7 +2745,7 @@ it.each([
     const recoveryKey = 'scope';
     const reference = 'opaque-status';
     const scope = { ...review, recoveryKey, renewalPolicyId, ...(renewalPolicyId && { preview }) };
-    const page = <InsuranceReview {...choiceProps} requireSelection review={scope} />;
+    const page = <InsuranceReview {...receiptProps} requireSelection review={scope} />;
     const terms = {
       sample: 'sampleB',
       window: coverageWindow,
@@ -2737,6 +2768,7 @@ it.each([
     expect(await screen.findByText(receipt)).toBeVisible();
     expect(screen.queryByRole('table', receiptComparison)).toBeNull();
     expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
+    expectReceiptRecord(renewalPolicyId);
     first.unmount();
     expect({ ...sessionStorage }).toEqual({
       'rasta:insurance:scope:receipt': JSON.stringify([reference]),
@@ -2744,10 +2776,12 @@ it.each([
 
     const next = render(page);
     expectNoReceipt(renewalPolicyId);
+    expect(screen.queryByRole('link')).toBeNull();
     expect(action).toHaveBeenCalledTimes(2);
     expect(screen.getByRole('radio', { name: samples.sampleA })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', reopen));
     expect(await screen.findByText(receipt)).toBeVisible();
+    expectReceiptRecord(renewalPolicyId);
     const table = within(screen.getByRole('table', receiptComparison));
     expect(table.getAllByText('بدون تغییر')).toHaveLength(2);
     expect(screen.getByRole('table', alternativeComparison)).toHaveTextContent('۱۰٬۰۰۰ ریال کاهش');

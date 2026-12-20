@@ -276,6 +276,7 @@ type ActivePolicy = {
 type ReviewProps = {
   review: InsuranceReviewForm;
   source?: RenewalSource | undefined;
+  renewalHref?: string | undefined;
   newSale: Quote | undefined;
   salePolicies?: readonly ActivePolicy[] | undefined;
   samples: Labels;
@@ -1020,6 +1021,7 @@ function OfferTerms({
   state,
   samples,
   renewal,
+  renewalHref,
   source,
   quote,
   eligibleSamples,
@@ -1028,6 +1030,7 @@ function OfferTerms({
   state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
   samples: Labels;
   renewal: boolean;
+  renewalHref: string | undefined;
   source: RenewalSource | undefined;
   quote: Quote | undefined;
   eligibleSamples: readonly (keyof Labels)[];
@@ -1052,6 +1055,11 @@ function OfferTerms({
           هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.
           {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
         </Alert>
+      )}
+      {simulated && renewal && renewalHref && (
+        <a href={renewalHref} className="self-start underline underline-offset-4">
+          مشاهدهٔ سابقهٔ بیمه‌نامهٔ فعلی
+        </a>
       )}
       <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
       {shifted ? (
@@ -1202,6 +1210,7 @@ type HistoryProps = {
   recoveryKey: string;
   policyNumber?: string;
   source?: RenewalSource;
+  renewalHref?: string | undefined;
   samples: Labels;
   newSale?: Quote | undefined;
   salePolicies?: ReviewProps['salePolicies'];
@@ -1224,6 +1233,7 @@ function ReceiptHistory({
   review,
   recoveryKey,
   policyNumber,
+  renewalHref,
   source,
   samples,
   newSale,
@@ -1331,6 +1341,7 @@ function ReceiptHistory({
                   eligibleSamples={SAMPLES}
                   samples={samples}
                   renewal={renewal}
+                  renewalHref={renewalHref}
                   source={source}
                   quote={renewal ? undefined : newSale}
                   salePolicies={salePolicies}
@@ -1467,6 +1478,7 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
+  renewalHref,
   source,
   newSale,
   salePolicies,
@@ -1707,10 +1719,11 @@ function OfferReview({
             state={state}
             samples={samples}
             renewal={renewal}
+            renewalHref={renewalHref}
             source={restored ? (source ?? preview?.current) : undefined}
             quote={restored ? quote : undefined}
             eligibleSamples={renewal ? choices : SAMPLES}
-            salePolicies={reopened ? salePolicies : undefined}
+            salePolicies={salePolicies}
           />
         ) : null}
         {!pending && reopened && (
