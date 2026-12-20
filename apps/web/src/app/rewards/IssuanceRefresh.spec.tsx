@@ -15,7 +15,7 @@ import {
   mixed,
   revoked,
   stubReads,
-} from './issuance-fixtures';
+} from './issuance.fixtures';
 import RewardsPage from './page';
 
 const mockRefresh = jest.fn();

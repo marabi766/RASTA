@@ -21,7 +21,7 @@ import {
   empty,
   member,
   stubReads,
-} from './issuance-fixtures';
+} from './issuance.fixtures';
 import RewardsPage from './page';
 
 jest.mock('@/server/current-session', () => ({
