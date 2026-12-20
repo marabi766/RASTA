@@ -1388,7 +1388,7 @@ describe('provincial notification claims', () => {
         'return.resolved',
       ],
     },
-    { modules: ['rewards'], keys: ['inspection.expiring', ...paymentKeys] },
+    { modules: ['rewards'], keys: ['inspection.expiring', ...paymentKeys, 'reward.granted'] },
     { modules: ['procurement'], keys: ['inspection.expiring'] },
     { modules: [], keys: [] },
   ])('limits both candidate sets before leasing rows for $modules', async ({ modules, keys }) => {

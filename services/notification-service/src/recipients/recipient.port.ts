@@ -37,6 +37,8 @@ export interface RecipientResolution {
 export interface RecipientQuery {
   /** Recheck active membership for sensitive notices. */
   readonly fresh?: boolean;
+  /** Select a single personal recipient before applying the fan-out limit. */
+  readonly matchesUser?: (userId: string, roles: readonly string[]) => boolean;
   readonly organizationId: string;
   readonly roles: readonly string[];
   /** Hard ceiling on the merged list (`NOTIFICATION_MAX_RECIPIENTS_PER_INTENT`). */

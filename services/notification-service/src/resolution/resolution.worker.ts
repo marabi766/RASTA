@@ -212,12 +212,14 @@ export class ResolutionWorker implements OnApplicationShutdown {
       return;
     }
 
+    const matchesUser = rule.matchesRecipient?.bind(rule, intent);
     let resolved;
     try {
       resolved = await workerOperation(() =>
         this.recipients.resolve({
           organizationId: intent.organizationId,
           roles: rule.recipientRoles,
+          ...(matchesUser ? { matchesUser } : {}),
           ...(rule.requiresScopedOptIn ? { fresh: true } : {}),
           limit: this.options.maxRecipients,
           correlationId: intent.correlationId,
@@ -236,7 +238,11 @@ export class ResolutionWorker implements OnApplicationShutdown {
       );
     }
 
-    const candidates = resolved.recipients.filter(({ role }) => rule.recipientRoles.includes(role));
+    const eligible = resolved.recipients.filter(({ role }) => rule.recipientRoles.includes(role));
+    // Recheck at the dispatch boundary even if the directory ignores the selector.
+    const candidates = matchesUser
+      ? eligible.filter(({ userId, role }) => matchesUser(userId, [role])).slice(0, 1)
+      : eligible;
     if (candidates.length === 0) {
       await this.suppress(intent, SUPPRESSION_REASONS.NO_ELIGIBLE_RECIPIENT);
       return;
