@@ -988,8 +988,10 @@ function IssuanceDetails({
 
 function ParticipationDetails({
   result,
+  retryHref,
 }: {
   result: Awaited<ReturnType<typeof fetchMyParticipation>>;
+  retryHref: string;
 }): React.JSX.Element {
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
     return <p>شاخص مشارکت در دسترس نیست.</p>;
@@ -997,7 +999,7 @@ function ParticipationDetails({
     return (
       <div className="space-y-3">
         <ErrorState title="دریافت شاخص مشارکت ممکن نشد" correlationId={result.correlationId} />
-        <ButtonLink href="/rewards" tone="quiet">
+        <ButtonLink href={retryHref} tone="quiet">
           تلاش دوباره
         </ButtonLink>
       </div>
@@ -1452,7 +1454,13 @@ export default async function RewardsPage({
               title="شاخص مشارکت من"
               description="این شاخص جدا از امتیازهای پاداش است و قابل خرج یا تبدیل به اعتبار نیست."
             >
-              <ParticipationDetails result={participation} />
+              <ParticipationDetails
+                result={participation}
+                retryHref={pageHref(session, '/rewards#participation', {
+                  ...historyParams(expanded, returnCursor),
+                  review: undefined,
+                })}
+              />
             </Section>
             <Section headingId="recognition" title="سطح و نشان‌های من">
               <RecognitionDetails result={recognition} />
