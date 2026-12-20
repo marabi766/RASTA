@@ -370,6 +370,7 @@ async function readInsuranceQuotes(
   );
 }
 
+const HTTP_UNAUTHORIZED = 401;
 const REVIEW_PURPOSE = 'insurance-fixture-review';
 const SIMULATION_PURPOSE = 'insurance-fixture-simulation';
 const RECOVERY_MAX_LENGTH = 2048;
@@ -576,25 +577,43 @@ export async function fetchInsuranceQuotes(
   renewal?: InsurancePolicySummary,
 ): Promise<InsuranceQuoteRead | undefined> {
   const result = await readInsuranceQuotes(session, assetId, renewal);
-  if (result?.kind !== 'OK') return result;
+  if (
+    !result ||
+    result.kind === 'FORBIDDEN' ||
+    result.kind === 'NOT_FOUND' ||
+    (result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED)
+  )
+    return result;
+
+  // A pending status check needs the same tab slot even when no fresh offer can be signed.
+  const renewalPolicyId = renewal?.id ?? null;
+  const review: InsuranceReviewForm | undefined =
+    assetIdSchema.safeParse(assetId).success &&
+    canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
+      ? {
+          recoveryKey: insuranceDigest('slot', session, assetId, renewalPolicyId).toString(
+            'base64url',
+          ),
+          assetId,
+          renewalPolicyId,
+          csrfToken: session.csrfToken,
+          tokens: {},
+        }
+      : undefined;
+  if (result.kind !== 'OK') return review ? { ...result, review } : result;
+
   // The binding stays on the server. Only its digest belongs in a signed form.
   const { source, window, offers, coverageOverlap } = result.data;
   const comparison = {
     ...result,
     data: { source, window, offers, ...(coverageOverlap && { coverageOverlap }) },
   };
-  if (
-    !assetIdSchema.safeParse(assetId).success ||
-    !canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
-  )
-    return comparison;
+  if (!review) return comparison;
 
-  const renewalPolicyId = renewal?.id ?? null;
-  const tokens: InsuranceReviewForm['tokens'] = {};
   for (const sample of reviewSelection.shape.sample.options) {
     const offer = result.data.offers[sample];
     if (offer.status !== 'AVAILABLE') continue;
-    tokens[sample] = signPayload(
+    review.tokens[sample] = signPayload(
       session,
       REVIEW_PURPOSE,
       {
@@ -608,17 +627,10 @@ export async function fetchInsuranceQuotes(
       webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
     );
   }
-  if (!Object.keys(tokens).length) return comparison;
+  if (!renewal || !Object.keys(review.tokens).length) return { ...comparison, review };
   return {
     ...comparison,
-    review: {
-      recoveryKey: insuranceDigest('slot', session, assetId, renewalPolicyId).toString('base64url'),
-      assetId,
-      renewalPolicyId,
-      csrfToken: session.csrfToken,
-      tokens,
-      ...(renewal && { preview: { current: currentTerms(renewal), window, offers } }),
-    },
+    review: { ...review, preview: { current: currentTerms(renewal), window, offers } },
   };
 }
 
