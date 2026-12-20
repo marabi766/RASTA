@@ -1,6 +1,6 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
-import type { ReactNode } from 'react';
+import { Children, isValidElement, type ComponentType, type ReactNode } from 'react';
 
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { REASON_FIELD, quantityField } from '@/lib/return-fields';
@@ -28,6 +28,8 @@ import {
 } from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
 
+import { OrderDetailScreen } from '../orders/[id]/OrderDetailScreen';
+import { OrderReturns } from '../orders/[id]/OrderReturns';
 import OrderPage from '../orders/[id]/page';
 import { ReturnCommandForm } from './ReturnCommandForm';
 import { ReturnCommands } from './ReturnCommands';
@@ -148,6 +150,20 @@ function stored(key = ORDER_SLOT): Record<string, unknown> | null {
   return raw === null ? null : (JSON.parse(raw) as Record<string, unknown>);
 }
 
+// Walk the page's layout wrappers so the async returns panel can resolve on the
+// server side of the test before jsdom mounts the interactive form.
+function componentProps<P extends object>(tree: ReactNode, component: ComponentType<P>): P {
+  const pending = Children.toArray(tree);
+  while (pending.length > 0) {
+    const node = pending.shift();
+    if (isValidElement<P>(node) && node.type === component) return node.props;
+    if (isValidElement<{ children?: ReactNode }>(node)) {
+      pending.push(...Children.toArray(node.props.children));
+    }
+  }
+  throw new Error(`Missing ${component.name} on the order page`);
+}
+
 beforeEach(() => {
   request.mockReset();
   command.mockReset();
@@ -158,13 +174,15 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  jest.mocked(currentSession).mockReset();
+  jest.mocked(callGateway).mockReset();
   jest.restoreAllMocks();
   markReturnsOpen();
 });
 
 describe('a return request sent and not confirmed', () => {
   it('distinguishes identical lines on a completed order and retries only the second line at its remaining limit', async () => {
-    jest.mocked(currentSession).mockResolvedValueOnce({
+    const session = {
       subject: 'USR_TEST',
       username: 'test',
       organizationId: BUYER,
@@ -173,7 +191,8 @@ describe('a return request sent and not confirmed', () => {
       refreshToken: 'test-refresh',
       csrfToken: 'test-csrf',
       issuedAt: 1_900_000_000,
-    });
+    };
+    jest.mocked(currentSession).mockResolvedValue(session);
     const [first, second] = COMPLETED_ORDER.lines;
     const order = {
       ...COMPLETED_ORDER,
@@ -185,10 +204,7 @@ describe('a return request sent and not confirmed', () => {
     };
     const previous = {
       ...REQUESTED,
-      lines: [
-        ...REQUESTED.lines,
-        { orderLineId: LINE_B, productId: second.productId, quantity: 3 },
-      ],
+      lines: [{ orderLineId: LINE_B, productId: second.productId, quantity: 3 }],
     };
     jest
       .mocked(callGateway)
@@ -202,48 +218,51 @@ describe('a return request sent and not confirmed', () => {
       params: Promise.resolve({ id: ORDER_ID }),
       searchParams: Promise.resolve({}),
     });
-    const { children } = page.props as { children: ReactNode };
-    render(<>{children}</>);
+    const detail = OrderDetailScreen(componentProps(page, OrderDetailScreen));
+    const panel = componentProps(detail, OrderReturns);
+    render(await OrderReturns(panel));
+    const form = await screen.findByRole('form', { name: 'درخواست بازگشت کالا' });
     const quantity = (product: string, offer: string) =>
-      screen.getByRole('textbox', {
+      within(form).getByRole('textbox', {
         name: `تعداد بازگشتی — شن و ماسه شناسهٔ محصول ${product} شناسهٔ پیشنهاد ${offer}`,
       });
     const target = quantity('PRD_B', 'OFR_B');
-    for (const field of [quantity('PRD_A', 'OFR_A'), target]) {
-      expect(field).toHaveAccessibleDescription('فروخته‌شده: ۱۰ · قابل بازگشت: ۷');
-    }
+    expect(quantity('PRD_A', 'OFR_A')).toHaveAccessibleDescription(
+      'فروخته‌شده: ۱۰ · قابل بازگشت: ۱۰',
+    );
+    expect(target).toHaveAccessibleDescription('فروخته‌شده: ۱۰ · قابل بازگشت: ۷');
     const reason = 'هفت کیسه از شن رسیده خیس بود.';
-    fireEvent.change(screen.getByRole('textbox', { name: 'دلیل بازگشت' }), {
+    fireEvent.change(within(form).getByRole('textbox', { name: 'دلیل بازگشت' }), {
       target: { value: reason },
     });
     fireEvent.change(target, { target: { value: '۸' } });
-    await submit(target.closest('form'));
+    await submit(form);
     expect(request).not.toHaveBeenCalled();
     expect(quantity('PRD_B', 'OFR_B')).toHaveAccessibleDescription(/حداکثر ۷ واحد/);
 
     request.mockRejectedValue(lostResponse());
     const corrected = quantity('PRD_B', 'OFR_B');
     fireEvent.change(corrected, { target: { value: '۷' } });
-    await submit(corrected.closest('form'));
+    await submit(form);
     const retry = await screen.findByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' });
     await submit(retry.closest('form'));
 
     expect(request).toHaveBeenCalledTimes(2);
-    const original = request.mock.calls[0]![2];
-    for (const [orderId, , form] of request.mock.calls) {
+    const { submission } = panel.offered[0]!;
+    expect(submission.id).toBeTruthy();
+    expect(submission.replay.token).toBeTruthy();
+    for (const [orderId, , payload] of request.mock.calls) {
       expect(orderId).toBe(ORDER_ID);
-      expect(form.get(CSRF_FIELD)).toBe('test-csrf');
-      expect(parseReturnRequest(returnRequestFormValues(form), null)).toEqual({
+      expect(payload.getAll(CSRF_FIELD)).toEqual([session.csrfToken]);
+      expect(payload.getAll(SUBMISSION_FIELD)).toEqual([submission.id]);
+      expect(payload.getAll(REPLAY_FIELD)).toEqual([submission.replay.token]);
+      expect(parseReturnRequest(returnRequestFormValues(payload), null)).toEqual({
         ok: true,
         body: { reason, lines: [{ orderLineId: LINE_B, quantity: 7 }] },
       });
     }
     const replay = request.mock.calls[1]![2];
     expect(replay.has(quantityField(LINE_A))).toBe(false);
-    for (const field of [SUBMISSION_FIELD, REPLAY_FIELD]) {
-      expect(original.get(field)).toBeTruthy();
-      expect(replay.get(field)).toBe(original.get(field));
-    }
   });
 
   it('is remembered before it leaves, with the body it sends', async () => {
