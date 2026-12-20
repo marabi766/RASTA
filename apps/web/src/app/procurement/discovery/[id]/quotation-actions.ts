@@ -6,6 +6,7 @@ import { webServerEnv } from '@/server/env';
 import {
   checkReceipt,
   writeQuotation,
+  type QuotationRefusal,
   type QuotationResult,
   type ReceiptCheck,
 } from '@/server/rfq-quotation';
@@ -13,7 +14,10 @@ import { isUnresolvedState } from '@/server/unconfirmed-retry';
 
 const CORRELATION_ID = /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|COR-[A-Z0-9-]{1,64})$/;
 const RETRY_SEAL = /^[a-f0-9]{64}$/;
-type Unconfirmed = Extract<QuotationResult, { kind: 'UNCONFIRMED' }> & { seal?: string };
+type Unconfirmed = Extract<QuotationResult, { kind: 'UNCONFIRMED' }> & {
+  seal?: string;
+  refusal?: QuotationRefusal;
+};
 export type QuotationActionResult = Exclude<QuotationResult, { kind: 'UNCONFIRMED' }> | Unconfirmed;
 
 function unresolved(previous: unknown): Unconfirmed | null {
@@ -30,9 +34,10 @@ function unresolved(previous: unknown): Unconfirmed | null {
 async function inspect(input: unknown): Promise<ReceiptCheck> {
   try {
     const session = await currentSession();
-    if (session) return await checkReceipt(session, input);
+    if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+    return await checkReceipt(session, input);
   } catch {
-    // Keep transport details and the reason for an access denial private.
+    // Keep transport details private.
   }
   return { kind: 'UNAVAILABLE' };
 }
@@ -83,6 +88,7 @@ export async function submitQuotation(
     return held;
 
   const result = await attempt(form);
+  if (held && result.kind === 'REFUSED') return { ...held, refusal: result.reason };
   if (held && result.kind !== 'CONFIRMED') return held;
   return result.kind === 'UNCONFIRMED' ? { ...result, seal } : result;
 }

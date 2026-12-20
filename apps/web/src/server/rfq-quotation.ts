@@ -51,10 +51,17 @@ export interface QuotationFields {
   baseline: string;
   totalQuantity: number;
 }
+export type QuotationRefusal = SessionRefusal | 'STALE_FORM' | 'WINDOW_CLOSED';
+type Refused = { kind: 'REFUSED'; reason: QuotationRefusal };
+const staleForm = { kind: 'REFUSED', reason: 'STALE_FORM' } as const;
+const closedWindow = { kind: 'REFUSED', reason: 'WINDOW_CLOSED' } as const;
+const noSession = { kind: 'REFUSED', reason: 'NO_SESSION' } as const;
+const unavailable = { kind: 'UNAVAILABLE' } as const;
+
 export type QuotationResult =
   | { kind: 'CONFIRMED'; receipt: QuotationReceipt; next: QuotationFields | null }
   | { kind: 'UNAVAILABLE' | 'INVALID' | 'REJECTED' }
-  | { kind: 'REFUSED'; reason: SessionRefusal }
+  | Refused
   | { kind: 'UNCONFIRMED'; correlationId: string };
 
 function terms(rfq: RfqDetail): string {
@@ -228,13 +235,14 @@ export async function readQuotation(
   rfq: RfqDetail,
 ): Promise<QuotationSnapshot | null> {
   const snapshot = await readReceipt(session, rfq);
-  return snapshot && { ...snapshot, fields: mintQuotation(session, rfq, snapshot.receipt) };
+  if (!snapshot || 'kind' in snapshot) return null;
+  return { ...snapshot, fields: mintQuotation(session, rfq, snapshot.receipt) };
 }
 
 async function readReceipt(
   session: WebSession,
   rfq: RfqDetail,
-): Promise<Pick<QuotationSnapshot, 'receipt'> | null> {
+): Promise<Pick<QuotationSnapshot, 'receipt'> | Refused | null> {
   const org = actingOrganizationId(session);
   if (!org || org === rfq.organizationId || !canAccessQuotation(session)) return null;
   try {
@@ -248,7 +256,11 @@ async function readReceipt(
     if (!parsed.success || !validSnapshot(parsed.data, rfq)) return null;
     return { receipt: parsed.data };
   } catch (error) {
-    if (error instanceof GatewayRequestError) return null;
+    if (error instanceof GatewayRequestError) {
+      if (error.status === 401) return noSession;
+      if (error.status === 403) return staleForm;
+      return null;
+    }
     throw error;
   }
 }
@@ -317,21 +329,32 @@ function boundBaseline(
 
 const checkSchema = z.strictObject({ baseline: z.string(), csrfToken: z.string().min(1) });
 export type ReceiptCheck =
-  { kind: 'UNAVAILABLE' | 'ABSENT' } | { kind: 'UNCHANGED' | 'UPDATED'; receipt: QuotationReceipt };
+  | Refused
+  | { kind: 'UNAVAILABLE' | 'ABSENT' }
+  | { kind: 'UNCHANGED' | 'UPDATED'; receipt: QuotationReceipt };
+
+function readFailure(
+  result: Exclude<Awaited<ReturnType<typeof fetchRfq>>, { kind: 'OK' }>,
+): Refused | typeof unavailable {
+  if (result.kind === 'FORBIDDEN') return staleForm;
+  if (result.kind === 'UNAVAILABLE' && result.status === 401) return noSession;
+  return unavailable;
+}
 
 // A READ tag authenticates the supplier's record, never the held command. The signed
 // baseline can still identify the RFQ after closing, without extending the write window.
 export async function checkReceipt(session: WebSession, input: unknown): Promise<ReceiptCheck> {
-  const unavailable = { kind: 'UNAVAILABLE' } as const;
   const request = checkSchema.safeParse(input);
-  if (!request.success || !csrfMatches(session.csrfToken, request.data.csrfToken))
-    return unavailable;
+  if (!request.success) return unavailable;
+  if (!csrfMatches(session.csrfToken, request.data.csrfToken)) return staleForm;
   const stamp = boundBaseline(session, request.data.baseline, Date.now());
-  if (!stamp || !canAccessQuotation(session)) return unavailable;
+  if (!stamp || !canAccessQuotation(session)) return staleForm;
   const detail = await fetchRfq(session, stamp.id, 'SUPPLIER');
-  if (detail.kind !== 'OK' || !validPrevious(stamp.previous, detail.data)) return unavailable;
+  if (detail.kind !== 'OK') return readFailure(detail);
+  if (!validPrevious(stamp.previous, detail.data)) return unavailable;
   const snapshot = await readReceipt(session, detail.data);
   if (!snapshot) return unavailable;
+  if ('kind' in snapshot) return snapshot;
   const { receipt } = snapshot;
   const { previous } = stamp;
   if (!receipt) return previous ? unavailable : { kind: 'ABSENT' };
@@ -359,19 +382,20 @@ export async function writeQuotation(
     !verifyCsrf(session, form).ok ||
     form.getAll(BASELINE_FIELD).length !== 1
   )
-    return { kind: 'UNAVAILABLE' };
+    return staleForm;
   const stamp = boundBaseline(session, form.get(BASELINE_FIELD), now);
-  if (!stamp) return { kind: 'UNAVAILABLE' };
+  if (!stamp || !canAccessQuotation(session)) return staleForm;
   const replayDeadline = Math.min(
     stamp.deadline,
     stamp.issuedAt + demandReplayWindowSeconds() * 1000,
   );
-  if (now >= replayDeadline || !canAccessQuotation(session)) return { kind: 'UNAVAILABLE' };
+  if (now >= replayDeadline) return closedWindow;
 
   // Check current roles and invitation again. Procurement still owns the locked clock and CAS.
   const read = await fetchRfq(session, stamp.id, 'SUPPLIER');
+  if (read.kind !== 'OK') return readFailure(read);
+  if (read.data.status !== 'PUBLISHED' || Date.now() >= replayDeadline) return closedWindow;
   if (
-    read.kind !== 'OK' ||
     !open(read.data, Date.now()) ||
     terms(read.data) !== stamp.terms ||
     !validPrevious(stamp.previous, read.data)
@@ -379,7 +403,7 @@ export async function writeQuotation(
     return { kind: 'UNAVAILABLE' };
   const request = command(form, read.data, stamp.previous);
   if (!request) return { kind: 'INVALID' };
-  if (Date.now() >= replayDeadline) return { kind: 'UNAVAILABLE' };
+  if (Date.now() >= replayDeadline) return closedWindow;
   const result = await writeThroughGateway(session, {
     path: `/v1/rfqs/${encodeURIComponent(stamp.id)}/quotations/mine${request.withdraw ? '/withdraw' : ''}`,
     method: request.withdraw ? 'POST' : 'PUT',
@@ -392,7 +416,11 @@ export async function writeQuotation(
     }).refine((value) =>
       matches(value, read.data, stamp.previous, request.withdraw, request.body.expectedRevision),
     ),
-    mapping: { paths: {}, fallback: 'درخواست پذیرفته نشد.' },
+    mapping: {
+      paths: {},
+      byDetailCode: { QUOTATION_WINDOW_CLOSED: closedWindow.reason },
+      fallback: 'درخواست پذیرفته نشد.',
+    },
   });
   // Never return a problem document, echoed field, raw transport error or unverified receipt.
   switch (result.kind) {
@@ -406,8 +434,13 @@ export async function writeQuotation(
     case 'IN_PROGRESS':
       return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
     case 'INVALID':
-      return { kind: 'REJECTED' };
+      return result.message === closedWindow.reason ? closedWindow : { kind: 'REJECTED' };
+    case 'FORBIDDEN':
+      return staleForm;
+    case 'UNAVAILABLE':
+      if (result.replayWindowClosed) return closedWindow;
+      return result.status === 401 ? noSession : unavailable;
     default:
-      return { kind: 'UNAVAILABLE' };
+      return unavailable;
   }
 }
