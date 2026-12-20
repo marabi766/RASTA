@@ -6,8 +6,19 @@ import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { invalidAmounts } from '@/test/finance-amounts';
 import { fetchReturnReversal, fetchSettlement, fetchSettlements, SETTLEMENTS_PER_PAGE } from './settlements';
 import type { WebSession } from './session';
-import { UnresolvedSessionOrganization } from './session-organization';
+import {
+  NoActingOrganization,
+  tenantCredential,
+  UnresolvedSessionOrganization,
+} from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
+
+jest.mock('./session-organization', () => {
+  const actual = jest.requireActual<typeof import('./session-organization')>(
+    './session-organization',
+  );
+  return { ...actual, tenantCredential: jest.fn(actual.tenantCredential) };
+});
 
 /** A token that grants the session's pinned organization a role (task 118). */
 const ACCESS_TOKEN_VALUE = actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN']);
@@ -85,32 +96,49 @@ describe('settlement reads', () => {
   it.each([
     ['operator', actingAccessToken('ORG-A', ['OPERATOR'])],
     [
+      'administrator elsewhere',
+      actingAccessToken('ORG-B', ['ORGANIZATION_ADMIN'], {
+        org_ids: ['ORG-A', 'ORG-B'],
+        org_roles: ['ORG-A:OPERATOR', 'ORG-B:ORGANIZATION_ADMIN'],
+      }),
+    ],
+    [
       'auditor',
       actingAccessToken('ORG-A', ['AUDITOR', 'ORGANIZATION_ADMIN'], {
         realm_access: { roles: ['SYSTEM_ADMIN'] },
       }),
     ],
-  ])('refuses an %s before either gateway call', async (_, accessToken) => {
+  ])('refuses an %s before minting a settlement credential', async (_, accessToken) => {
     const session = { ...SESSION, accessToken };
     const { impl, urls } = answering({});
     await withFetch(impl, async () => {
       expect(await fetchSettlement(session, settlementId(1))).toEqual({ kind: 'FORBIDDEN' });
       expect(await fetchSettlements(session, { view: 'PAID' })).toEqual({ kind: 'FORBIDDEN' });
+      expect(await fetchSettlements(session, { view: 'RECEIVED' })).toEqual({ kind: 'FORBIDDEN' });
+      expect(await fetchReturnReversal(session, settlementId(1), 'RET_' + 'B'.repeat(26))).toEqual({
+        kind: 'FORBIDDEN',
+      });
     });
     expect(urls).toEqual([]);
+    expect(tenantCredential).not.toHaveBeenCalled();
   });
 
-  it('refuses an organization outside the token before either gateway call', async () => {
-    const session = { ...SESSION, organizationId: 'ORG-B' };
+  it.each([
+    {
+      session: { ...SESSION, organizationId: 'ORG-B' },
+      error: UnresolvedSessionOrganization,
+    },
+    {
+      session: { ...SESSION, organizationId: null, accessToken: actingAccessToken(null) },
+      error: NoActingOrganization,
+    },
+  ])('refuses an unresolved or absent settlement pin %#', async ({ session, error }) => {
     const { impl, urls } = answering({});
     await withFetch(impl, async () => {
-      await expect(fetchSettlement(session, settlementId(1))).rejects.toThrow(
-        UnresolvedSessionOrganization,
-      );
-      await expect(fetchSettlements(session, { view: 'PAID' })).rejects.toThrow(
-        UnresolvedSessionOrganization,
-      );
+      await expect(fetchSettlement(session, settlementId(1))).rejects.toThrow(error);
+      await expect(fetchSettlements(session, { view: 'PAID' })).rejects.toThrow(error);
     });
+    expect(tenantCredential).not.toHaveBeenCalled();
     expect(urls).toEqual([]);
   });
 
@@ -289,6 +317,13 @@ describe('fetchSettlements', () => {
 });
 
 describe('fetchSettlement', () => {
+  it('withholds detail belonging only to the token’s active organization after a switch', async () => {
+    const { impl } = answering(row(1, { payerOrganizationId: 'ORG-C' }));
+    const result = await withFetch(impl, () => fetchSettlement(refreshed, settlementId(1)));
+    expect(tenantCredential).toHaveBeenCalledWith(refreshed);
+    expect(result).toStrictEqual(malformed);
+  });
+
   it('reads the requested detail for either party', async () => {
     for (const organizationId of ['ORG-A', 'ORG-B']) {
       const session = {
@@ -481,6 +516,13 @@ describe('fetchReturnReversal', () => {
     grossAmountMinor: MAX,
     outcome: { status: 'APPLIED', grossMinor: MAX },
   };
+
+  it('rejects a reversal payable by the active token organization after switching away', async () => {
+    const result = await withFetch(answering({ ...reversal, ...reversed }).impl, () =>
+      fetchReturnReversal(refreshed, settlementId, returnRequestId),
+    );
+    expect(result).toStrictEqual(malformed);
+  });
 
   it('accepts the largest storable reversal', async () => {
     const result = await withFetch(answering(reversal).impl, () =>

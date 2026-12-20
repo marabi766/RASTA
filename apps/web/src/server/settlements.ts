@@ -13,7 +13,13 @@ import { callGateway, GatewayRequestError } from './gateway';
 import { positiveMinor } from './finance-amounts';
 import { utcInstant } from './instant';
 import { rolesGuardAdmits } from './roles-guard';
-import { actingOrganizationId, sessionRoles, tenantCredential } from './session-organization';
+import {
+  actingOrganizationId,
+  NoActingOrganization,
+  sessionAuthority,
+  tenantCredential,
+  UnresolvedSessionOrganization,
+} from './session-organization';
 import { webServerEnv } from './env';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
@@ -111,14 +117,16 @@ async function read<S extends z.ZodTypeAny>(
   schema: S,
 ): Promise<ReadResult<z.infer<S>>> {
   try {
-    const credential = tenantCredential(session);
-    if (!rolesGuardAdmits(sessionRoles(session) ?? [], SETTLEMENT_READ_ROLES)) {
+    const authority = sessionAuthority(session);
+    if (!authority) throw new UnresolvedSessionOrganization();
+    if (authority.organizationId === null) throw new NoActingOrganization();
+    if (!rolesGuardAdmits(authority.roles, SETTLEMENT_READ_ROLES)) {
       return { kind: 'FORBIDDEN' };
     }
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
       path,
-      credential,
+      credential: tenantCredential(session),
     });
 
     const parsed = schema.safeParse(response.data);
