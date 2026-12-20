@@ -77,7 +77,9 @@ export type StockItemSummary = z.infer<typeof stockItemSchema>;
 const stockIdentity = stockItemSchema.pick({ warehouseId: true }).extend({
   organizationId: warehouseIdentity.shape.organizationId,
 });
-const stockPageIdentity = z.object({ items: z.array(stockIdentity) });
+const stockPageIdentity = z.object({
+  items: z.array(stockIdentity.extend({ productId: stockItemSchema.shape.productId })),
+});
 // MovementView carries the warehouse but omits its owner. Reject a conflicting
 // owner if supplied, and never expose either field in the ledger projection.
 const movementPageIdentity = z.object({
@@ -333,16 +335,22 @@ export function fetchStock(
   session: WebSession,
   warehouseId: string,
   cursor?: string,
+  productId?: string,
 ): Promise<ReadResult<StockPage>> {
   const search = new URLSearchParams({ limit: String(STOCK_PER_PAGE), warehouseId });
-  if (cursor) search.set('cursor', cursor);
+  // One balance per warehouse and product. Never seek past it with a list cursor.
+  if (productId !== undefined) search.set('productId', productId);
+  else if (cursor) search.set('cursor', cursor);
   const path = `/v1/stock?${search.toString()}`;
   return read('warehouse', session, path, stockPageSchema, (body, tenant) => {
     const page = stockPageIdentity.safeParse(body);
     return (
       page.success &&
       page.data.items.every(
-        (item) => item.organizationId === tenant && item.warehouseId === warehouseId,
+        (item) =>
+          item.organizationId === tenant &&
+          item.warehouseId === warehouseId &&
+          (productId === undefined || item.productId === productId),
       )
     );
   });

@@ -2,8 +2,12 @@ import { redirect } from 'next/navigation';
 
 import { AppShell, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
-import { withContext } from '@/lib/page-context';
-import { INVENTORY_COMMANDS, type InventoryScope } from '@/lib/inventory-commands';
+import { contextHref } from '@/lib/page-context';
+import {
+  INVENTORY_COMMANDS,
+  PRODUCT_ID_PATTERN,
+  type InventoryScope,
+} from '@/lib/inventory-commands';
 import { isWarehouseId } from '@/lib/inventory-fields';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
@@ -62,12 +66,18 @@ export default async function InventoryPage({
 
   const params = await pageParams(session, searchParams);
   const chosen = one(params.warehouse);
+  const productId = params.productId;
+  const invalidProduct =
+    productId !== undefined &&
+    (typeof productId !== 'string' || !PRODUCT_ID_PATTERN.test(productId));
   // A warehouse id the service could not have issued is dropped, not forwarded
   // to earn a refusal the person cannot act on.
   const query: InventoryQuery = {
-    warehouse: isWarehouseId(chosen) ? chosen : undefined,
+    // A malformed or repeated product must never open unrelated stock.
+    warehouse: !invalidProduct && isWarehouseId(chosen) ? chosen : undefined,
+    productId: invalidProduct ? undefined : productId,
     warehouseCursor: one(params.wcursor),
-    cursor: one(params.cursor),
+    cursor: productId === undefined ? one(params.cursor) : undefined,
     movementCursor: one(params.mcursor),
     shipmentCursor: one(params.scursor),
   };
@@ -121,7 +131,7 @@ async function readSelection(
   if (!query.warehouse) return null;
   const [warehouse, stock, movements] = await Promise.all([
     fetchWarehouse(session, query.warehouse),
-    fetchStock(session, query.warehouse, query.cursor),
+    fetchStock(session, query.warehouse, query.cursor, query.productId),
     fetchMovements(session, query.warehouse, query.movementCursor),
   ]);
   // The warehouse is the gate: another organization's is 404 there, and its
@@ -171,11 +181,9 @@ function writeView(
     warehouseForms,
     selectionForms,
     notice,
-    pageHref: query.warehouse
-      ? withContext(
-          pageContext(session),
-          `/inventory?warehouse=${encodeURIComponent(query.warehouse)}`,
-        )
-      : '/inventory',
+    pageHref: contextHref(pageContext(session), '/inventory', {
+      warehouse: query.warehouse,
+      productId: query.productId,
+    }),
   };
 }

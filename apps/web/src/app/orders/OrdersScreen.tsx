@@ -24,8 +24,16 @@ import {
 } from '@/lib/order-fields';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
+import { PRODUCT_ID_PATTERN } from '@/lib/inventory-commands';
+import { currentSession } from '@/server/current-session';
+import { webServerEnv } from '@/server/env';
+import { inventoryReadAccess } from '@/server/inventory-access';
 import type { Order, OrderListQuery, OrderPage, ReadResult } from '@/server/orders';
-import type { PageParams } from '@/server/page-context';
+import { pageContext, type PageParams } from '@/server/page-context';
+import { hasSellerRole } from '@/server/portal-nav';
+import { provincePageEnabled } from '@/server/province';
+import type { WebSession } from '@/server/session';
+import { sessionAuthority } from '@/server/session-organization';
 import { contextHref, type InContext } from '@/lib/page-context';
 import { OrderLookup } from './OrderLookup';
 
@@ -188,7 +196,13 @@ function orderTitleId(id: string): string {
   return `order-${encodeURIComponent(id)}`;
 }
 
-function PickingSummary({ orders }: { orders: Order[] }): React.JSX.Element | null {
+function PickingSummary({
+  orders,
+  stockContext,
+}: {
+  orders: Order[];
+  stockContext: string | null;
+}): React.JSX.Element | null {
   const groups = new Map<string, PickingGroup>();
   for (const order of orders) {
     for (const { productId, offerId, productName, quantity } of order.lines) {
@@ -218,6 +232,14 @@ function PickingSummary({ orders }: { orders: Order[] }): React.JSX.Element | nu
             </div>
             <ItemIds item={group} />
             <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+              {stockContext && PRODUCT_ID_PATTERN.test(group.productId) ? (
+                <Link
+                  className="font-medium text-accent-on-surface underline"
+                  href={contextHref(stockContext, '/inventory', { productId: group.productId })}
+                >
+                  بررسی موجودی محصول در انبار
+                </Link>
+              ) : null}
               {Array.from(group.orders, ([id, quantity]) => (
                 <a key={id} href={`#${orderTitleId(id)}`} className="underline">
                   سفارش <Identifier>{id}</Identifier>، تعداد: {toPersianDigits(String(quantity))}
@@ -370,12 +392,44 @@ function OrderRow({
   );
 }
 
-export function OrdersScreen({ result, query, demoMode }: OrdersScreenProps): React.JSX.Element {
+export function OrdersScreen(
+  props: OrdersScreenProps,
+): React.JSX.Element | Promise<React.JSX.Element> {
+  if (
+    typeof window === 'undefined' &&
+    props.query.role === 'SUPPLIER' &&
+    props.result.kind === 'OK' &&
+    props.result.data.items.length > 0
+  ) {
+    return currentSession().then((session) => ordersView(props, session));
+  }
+  return ordersView(props, null);
+}
+
+export function ordersView(
+  { result, query, demoMode }: OrdersScreenProps,
+  session: WebSession | null,
+): React.JSX.Element {
+  // Fulfilment and consignee shipment access grant no warehouse read permission.
+  const authority = session && sessionAuthority(session);
+  const canCheckStock =
+    session &&
+    authority?.organizationId &&
+    query.role === 'SUPPLIER' &&
+    pageContext(session) === query.context &&
+    hasSellerRole(authority.roles) &&
+    provincePageEnabled('/inventory') &&
+    inventoryReadAccess(authority.roles, webServerEnv()).origin;
   return (
     <div className="flex flex-col gap-4">
       <DemoModeNotice mode={demoMode} />
       <SideTabs query={query} />
-      <OrdersBody result={result} query={query} demoMode={demoMode} />
+      <OrdersBody
+        result={result}
+        query={query}
+        demoMode={demoMode}
+        stockContext={canCheckStock ? query.context : null}
+      />
     </div>
   );
 }
@@ -419,7 +473,12 @@ function EmptyOrders({ query }: Pick<OrdersScreenProps, 'query'>): React.JSX.Ele
   );
 }
 
-function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.Element {
+function OrdersBody({
+  result,
+  query,
+  demoMode,
+  stockContext,
+}: OrdersScreenProps & { stockContext: string | null }): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="فهرست سفارش‌های این سازمان در اختیار شما نیست." />;
   }
@@ -455,7 +514,7 @@ function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.E
       <StatusFilters query={query} />
       <OrderLookup key={query.context} query={detailQuery} />
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
-      <PickingSummary orders={pickingOrders} />
+      <PickingSummary orders={pickingOrders} stockContext={stockContext} />
       {page.items.length === 0 ? (
         <EmptyOrders query={query} />
       ) : (

@@ -28,7 +28,8 @@ import {
 
 import ProductOffersPage from '../marketplace/[productId]/page';
 import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
-import { OrdersScreen, formatOrderAmount } from './OrdersScreen';
+import { provincePageEnabled } from '@/server/province';
+import { OrdersScreen, formatOrderAmount, ordersView } from './OrdersScreen';
 import { OrderDetailScreen } from './[id]/OrderDetailScreen';
 import { submitOrderCommand } from './[id]/actions';
 import OrderDetailPage from './[id]/page';
@@ -53,6 +54,10 @@ import { withContext } from '@/lib/page-context';
 let currentState: OrderCommandFormState = { kind: 'IDLE' };
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/province', () => ({
+  ...jest.requireActual('@/server/province'),
+  provincePageEnabled: jest.fn(() => true),
+}));
 jest.mock('@/server/orders', () => ({
   ...jest.requireActual<typeof import('@/server/orders')>('@/server/orders'),
   issueOrderCommand: jest.fn(),
@@ -69,6 +74,8 @@ jest.mock('@/server/env', () => ({
     API_GATEWAY_URL: 'http://gateway.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
+    WEB_INVENTORY_ROLES: ['OPERATOR'],
+    WEB_INVENTORY_READER_ROLES: ['SUPPLIER'],
   }),
 }));
 
@@ -815,6 +822,59 @@ describe('the list', () => {
     beforeEach(() => {
       gateway.mockReset();
       jest.mocked(currentSession).mockReset();
+    });
+
+    it('links distinct picks to one product balance only for the current warehouse reader', () => {
+      const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
+      const first = { ...ORDER.lines[0], productId };
+      const props = {
+        result: page([
+          {
+            ...ORDER,
+            status: 'CONFIRMED',
+            fulfilledAt: null,
+            availableActions: ['FULFILL'],
+            lines: [first, { ...first, id: 'OLN_2', offerId: 'OFR_2', quantity: 3 }],
+          },
+        ]),
+        query: { context: pageContext(supplier), role: 'SUPPLIER' },
+        demoMode: 'UNKNOWN',
+      } as const;
+      const { rerender } = render(ordersView(props, supplier));
+      const toggle = screen.getByText('جمع اقلام برای ارسال در این صفحه', { selector: 'summary' });
+      fireEvent.click(toggle);
+      const groups = within(toggle.closest('details')!).getAllByRole('listitem');
+      expect(groups).toHaveLength(2);
+      expect(groups[0]).toHaveTextContent('تعداد کل: ۲');
+      expect(groups[1]).toHaveTextContent('تعداد کل: ۳');
+      const name = 'بررسی موجودی محصول در انبار';
+      for (const group of groups) {
+        expect(within(group).getByRole('link', { name })).toHaveAttribute(
+          'href',
+          pageHref(supplier, '/inventory', { productId }),
+        );
+      }
+
+      for (const roles of [['ORGANIZATION_ADMIN'], ['SUPPLIER', 'AUDITOR'], ['OPERATOR']]) {
+        rerender(
+          ordersView(props, {
+            ...supplier,
+            accessToken: actingAccessToken(supplier.organizationId, roles),
+          }),
+        );
+        expect(screen.queryByText(name)).toBeNull();
+      }
+      rerender(
+        ordersView(props, {
+          ...supplier,
+          organizationId: 'ORG_OTHER',
+          accessToken: actingAccessToken('ORG_OTHER', ['SUPPLIER']),
+        }),
+      );
+      expect(screen.queryByText(name)).toBeNull();
+      jest.mocked(provincePageEnabled).mockReturnValueOnce(false);
+      rerender(ordersView(props, supplier));
+      expect(screen.queryByText(name)).toBeNull();
     });
 
     async function followLookup(session: WebSession, role: 'BUYER' | 'SUPPLIER'): Promise<void> {

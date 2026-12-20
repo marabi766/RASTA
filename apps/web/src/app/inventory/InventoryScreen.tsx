@@ -64,6 +64,8 @@ import { InventoryCommands, type OfferedInventoryCommand } from './InventoryComm
 export interface InventoryQuery {
   /** The chosen warehouse, already checked to be shaped like a warehouse id. */
   readonly warehouse?: string;
+  /** One shared stock balance across all offers for this product. */
+  readonly productId?: string;
   /** Paging of the warehouse list. */
   readonly warehouseCursor?: string;
   /** Paging of the stock of the chosen warehouse. */
@@ -123,8 +125,9 @@ export function inventoryHref(
   }
   const params = new URLSearchParams();
   if (merged.warehouse) params.set('warehouse', merged.warehouse);
+  if (merged.productId) params.set('productId', merged.productId);
   if (merged.warehouseCursor) params.set('wcursor', merged.warehouseCursor);
-  if (merged.cursor) params.set('cursor', merged.cursor);
+  if (merged.cursor && !merged.productId && !query.productId) params.set('cursor', merged.cursor);
   if (merged.movementCursor) params.set('mcursor', merged.movementCursor);
   if (merged.shipmentCursor) params.set('scursor', merged.shipmentCursor);
   const text = params.toString();
@@ -162,6 +165,24 @@ export function inventoryView(
   return (
     <div className="flex flex-col gap-6">
       {write?.notice ? <Alert tone="success">{INVENTORY_DONE_MESSAGES[write.notice]}</Alert> : null}
+      {query.productId && (warehouses.kind === 'OK' || selection?.warehouse.kind === 'OK') ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface-raised p-4 text-sm">
+          <div className="min-w-0 wrap-anywhere">
+            <p className="font-medium">
+              بررسی موجودی محصول <Identifier>{query.productId}</Identifier>
+            </p>
+            <p className="mt-1 text-content-muted">
+              {query.warehouse
+                ? 'این فیلتر فقط روی جدول موجودی اعمال می‌شود.'
+                : 'انبار را انتخاب کنید.'}{' '}
+              موجودی محصول بین همهٔ پیشنهادهای فروش آن مشترک است.
+            </p>
+          </div>
+          <ButtonLink tone="secondary" href={inventoryHref(query, { productId: undefined })}>
+            حذف فیلتر محصول
+          </ButtonLink>
+        </div>
+      ) : null}
       <WarehousesSection result={warehouses} query={query} write={write} />
       {selection ? (
         <StockSection
@@ -305,7 +326,7 @@ function StockSection({
     <Section headingId="stock" title={<>موجودی انبار {title}</>}>
       {write && items ? (
         <div className="mb-4 flex flex-col gap-2">
-          {items.length === 0 && write.canOperate ? (
+          {items.length === 0 && !query.productId && write.canOperate ? (
             <p className="text-sm text-content-muted">{INVENTORY_NO_STOCK_FOR_ADJUSTMENT}</p>
           ) : null}
           <CommandsOrNote
@@ -571,6 +592,14 @@ function StockBody({
   const page = stock.data;
 
   if (page.items.length === 0) {
+    if (query.productId) {
+      return (
+        <EmptyState
+          title="موجودی این محصول ثبت نشده است"
+          description="برای این محصول در انبار انتخاب‌شده رکوردی وجود ندارد. انبار دیگری را بررسی کنید."
+        />
+      );
+    }
     return (
       <EmptyState title="موجودی‌ای نیست" description="در این انبار هنوز کالایی ثبت نشده است." />
     );
@@ -628,7 +657,7 @@ function StockBody({
         </table>
       </TableScroll>
 
-      {page.nextCursor ? (
+      {page.nextCursor && !query.productId ? (
         <div className="mt-4">
           <ButtonLink href={inventoryHref(query, { cursor: page.nextCursor })} tone="secondary">
             صفحهٔ بعد
