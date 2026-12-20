@@ -72,6 +72,25 @@ describe('isolated issuance reversal', () => {
       expect(simulation.balance(scope)).toStrictEqual(closed);
     }));
 
+  it('replays equivalent UTC issuance instants against the original award', () =>
+    runWithContext(principal, async () => {
+      const { simulation, readIssuance } = setup();
+      readIssuance.mockResolvedValueOnce({ ...issued, issuedAt: '2026-03-31T23:59:59.000Z' });
+      expect(await simulation.simulate(replayAward, asOf)).toStrictEqual(replay);
+      expect(simulation.balance(scope)).toStrictEqual(opening);
+    }));
+
+  it('replays equivalent UTC revocation instants but refuses a one millisecond change', () =>
+    runWithContext(principal, async () => {
+      const { simulation, readIssuance } = setup();
+      expect(await simulation.simulate(revoke, asOf)).toStrictEqual(offset);
+      readIssuance.mockResolvedValueOnce({ ...revoked, revokedAt: '2026-04-01T00:00:00.000Z' });
+      expect(await simulation.simulate(revoke, asOf)).toStrictEqual(replay);
+      readIssuance.mockResolvedValueOnce({ ...revoked, revokedAt: '2026-04-01T00:00:00.001Z' });
+      expect(await simulation.simulate(revoke, asOf)).toStrictEqual(refused);
+      expect(simulation.balance(scope)).toStrictEqual(closed);
+    }));
+
   it('never restores points when an earlier ISSUED lookup completes after revocation', () =>
     runWithContext(principal, async () => {
       const { simulation, readIssuance } = setup();
@@ -98,6 +117,7 @@ describe('isolated issuance reversal', () => {
     { ...revoked, issuanceId: 'test-other' },
     { ...revoked, kind: 'RENEWAL' },
     { ...revoked, issuedAt: '2026-03-30T00:00:00Z' },
+    { ...revoked, issuedAt: '2026-03-31T23:59:59.001Z' },
     { ...revoked, verified: false },
     { ...revoked, simulated: true },
     { ...revoked, revokedAt: null },
