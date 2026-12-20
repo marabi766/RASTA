@@ -112,6 +112,7 @@ const settledOrApplied = Prisma.sql`(status = 'SETTLED' AND NOT ('APPLIED' = ANY
 
 const applicationsQuery = worklistQuery.extend({
   outstandingOnly: z.boolean().optional(),
+  reservationPointMismatchOnly: z.boolean().optional(),
 });
 
 // Keep discovery and the per-settlement breakdown on the same evidence.
@@ -135,19 +136,30 @@ function purchaseGrant(organizationId: string): Prisma.Sql {
     AND g.journal_id IS NULL AND g.currency = t.currency`;
 }
 
-// One settlement even for multiple gaps. Reservation amounts affect discrepancy
-// reporting only. A posted grant for the frozen member and rule closes the gap.
-function outstandingFrozenRule(organizationId: string): Prisma.Sql {
+const reservationDetailKey = Prisma.sql`d.organization_id = e.organization_id
+  AND d.trigger_event = e.trigger_event AND d.source_reference = e.source_reference
+  AND d.rule_id = rule.id`;
+
+// Each filter can match a different rule on the same settlement. A posted
+// grant closes its gap even when its points differ from the frozen amount.
+function frozenRuleIssue(organizationId: string, issue: 'outstanding' | 'mismatch'): Prisma.Sql {
+  const grant = Prisma.sql`${purchaseGrant(organizationId)}
+    AND g.rule_id = rule.id AND g.user_id = e.subject_user_id`;
+  const condition =
+    issue === 'outstanding'
+      ? Prisma.sql`NOT EXISTS (SELECT 1 FROM reward g WHERE ${grant})`
+      : Prisma.sql`EXISTS (
+          SELECT 1 FROM reward g
+          JOIN reward_purchase_reservation_detail d ON d.rule_id = g.rule_id
+          WHERE ${grant} AND ${reservationDetailKey}
+            AND d.points > 0 AND g.points <> d.points
+        )`;
   return Prisma.sql`AND EXISTS (
     SELECT 1 FROM reward_source_evaluation e
     JOIN reward_rule rule ON ${frozenRule(organizationId)}
     WHERE ${purchaseEvaluation(organizationId)}
       AND btrim(e.subject_user_id) <> '' AND btrim(rule.id) <> ''
-      AND NOT EXISTS (
-        SELECT 1 FROM reward g
-        WHERE ${purchaseGrant(organizationId)}
-          AND g.rule_id = rule.id AND g.user_id = e.subject_user_id
-      )
+      AND ${condition}
   )`;
 }
 
@@ -163,7 +175,7 @@ export async function readAppliedPurchaseReversals(
   if (!canReviewPurchases(organizationId)) return null;
   const parsed = applicationsQuery.safeParse(query);
   if (!parsed.success) return null;
-  const { limit, cursor, outstandingOnly } = parsed.data;
+  const { limit, cursor, outstandingOnly, reservationPointMismatchOnly } = parsed.data;
   const rows = await db.$queryRaw<AppliedItem[]>`
     ${verifiedPurchases(organizationId, { cursor, view: 'applied' })}
     SELECT source_reference AS "orderId", settlement_id AS "settlementId",
@@ -173,7 +185,8 @@ export async function readAppliedPurchaseReversals(
            (gross_amount_minor - applied_gross)::bigint AS "remainingGrossMinor"
     FROM verified t
     WHERE ${appliedCoverage}
-      ${outstandingOnly ? outstandingFrozenRule(organizationId) : Prisma.empty}
+      ${outstandingOnly ? frozenRuleIssue(organizationId, 'outstanding') : Prisma.empty}
+      ${reservationPointMismatchOnly ? frozenRuleIssue(organizationId, 'mismatch') : Prisma.empty}
     ORDER BY settlement_id ASC
     LIMIT ${limit + 1}
   `;
@@ -429,9 +442,7 @@ async function readPurchaseReversalSnapshot(
              SELECT jsonb_build_object('userId', e.subject_user_id, 'rules', ARRAY(
                SELECT jsonb_build_object('ruleId', rule.id, 'reservedPoints', d.points)
                  FROM reward_rule rule
-                 LEFT JOIN reward_purchase_reservation_detail d
-                   ON d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
-                  AND d.source_reference = e.source_reference AND d.rule_id = rule.id
+                 LEFT JOIN reward_purchase_reservation_detail d ON ${reservationDetailKey}
                 WHERE ${frozenRule(organizationId)}
                 ORDER BY rule.id
              ))
