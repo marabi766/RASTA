@@ -831,6 +831,9 @@ describe('invited supplier quotation', () => {
       expect(await checkQuotationReceipt(input)).toEqual({ kind: 'REFUSED', reason });
     }
     answer(rfq);
+    answer({ detail: privateText }, 503);
+    expect(await checkQuotationReceipt(input)).toEqual(unavailable);
+    answer(rfq);
     gateway.mockResolvedValueOnce(Response.json(quote));
     expect(await checkQuotationReceipt(input)).toEqual(unavailable);
     answer(rfq);

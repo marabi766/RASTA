@@ -61,7 +61,7 @@ import { RfqSelectionDraft } from './RfqSelectionDraft';
 import { mintOpening } from '@/server/rfq-opening';
 import { RfqOpeningForm } from './RfqOpeningForm';
 import { RfqCloseForm } from './RfqCloseForm';
-import { readQuotation, type QuotationSnapshot } from '@/server/rfq-quotation';
+import { readQuotation, type QuotationRead } from '@/server/rfq-quotation';
 import { QuotationForm } from './QuotationForm';
 
 export const dynamic = 'force-dynamic';
@@ -801,7 +801,7 @@ function RfqDetails({
 }: {
   cancelOptions: RfqCancelOptions | null;
   closeFields: RfqCloseFields | null;
-  quotation: QuotationSnapshot | null | undefined;
+  quotation: QuotationRead | undefined;
   rfq: RfqDetail;
   showWindow: boolean;
 }): React.JSX.Element {
@@ -883,10 +883,10 @@ function RfqDetails({
       )}
       {quotation !== undefined && (
         <Section headingId="rfq-quotation" title="پیشنهاد محرمانه">
-          {quotation === null ? (
+          {quotation === null || 'kind' in quotation ? (
             <ProcurementReadError
               description="وضعیت پیشنهاد خوانده نشد. دسترسی خود را بررسی کنید و دوباره تلاش کنید."
-              correlationId="در دسترس نیست"
+              correlationId={quotation?.correlationId ?? 'در دسترس نیست'}
             />
           ) : quotation.fields || quotation.receipt ? (
             <QuotationForm

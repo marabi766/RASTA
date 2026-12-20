@@ -113,8 +113,9 @@ it.each([
 ])('reads precise instants without rounding (case %#)', async (receipt) => {
   gateway.mockImplementationOnce(async (_, init) => Response.json(taggedReceipt(receipt, init)));
   const snapshot = await readQuotation(supplier, detail);
-  expect(snapshot?.receipt).toEqual(receipt);
-  expect(snapshot?.fields === null).toBe(receipt.status === 'WITHDRAWN');
+  if (!snapshot || 'kind' in snapshot) throw new Error('Expected a verified quotation');
+  expect(snapshot.receipt).toEqual(receipt);
+  expect(snapshot.fields === null).toBe(receipt.status === 'WITHDRAWN');
 });
 
 it('does not authorize a quotation on an impossible published version', () => {
