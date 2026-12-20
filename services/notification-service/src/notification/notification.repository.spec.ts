@@ -3,7 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
-import { orderFailed, orderSettlementFailed } from '../../test/order-fulfilled';
+import { orderDisputes, orderFailed, orderSettlementFailed } from '../../test/order-fulfilled';
 import { refundEvents } from '../../test/refund-events';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer } from '../intake/dispatcher.consumer';
@@ -88,9 +88,14 @@ function inspectionEvent(organizationId: string, assetId: string): EventEnvelope
   };
 }
 
-const orderFailures = [
-  { ruleKey: 'order.failed', makeEvent: orderFailed },
-  { ruleKey: 'order.settlement-failed', makeEvent: orderSettlementFailed },
+const orderWarnings = [
+  { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
+  {
+    scenario: 'settlement failure',
+    ruleKey: 'order.settlement-failed',
+    makeEvent: orderSettlementFailed,
+  },
+  ...orderDisputes,
 ];
 
 describe('notification dedupe window', () => {
@@ -184,7 +189,7 @@ describe('notification dedupe window', () => {
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
 
-  it.each(orderFailures)('deduplicates $ruleKey per attempt', async ({ makeEvent }) => {
+  it.each(orderWarnings)('deduplicates $scenario replays', async ({ makeEvent }) => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
@@ -202,6 +207,18 @@ describe('notification dedupe window', () => {
       expect(await ingest(event)).toBe('DUPLICATE_EVENT');
       expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
       expect(create).toHaveBeenCalledTimes(1);
+      if (event.eventName === 'ORDER_DISPUTED') {
+        expect(await ingest({ ...event, eventId: ulid(), streamSeq: 2 })).toBe('DEDUPED');
+        const next = {
+          ...event,
+          eventId: ulid(),
+          streamSeq: 3,
+          payload: { ...event.payload, disputeId: 'DSP_' + ulid() },
+        };
+        expect(await ingest(next)).toBe('CREATED');
+        expect(await ingest({ ...next, eventId: ulid() })).toBe('DEDUPED');
+        expect(create).toHaveBeenCalledTimes(2);
+      }
       if (event.eventName === 'ORDER_SETTLEMENT_FAILED') {
         const next = { ...event, eventId: ulid(), streamSeq: 2 };
         expect(await ingest(next)).toBe('CREATED');
@@ -664,8 +681,8 @@ describe('notification dispatch transaction', () => {
     };
   }
 
-  it.each(orderFailures)(
-    'limits $ruleKey to eligible buyer inboxes',
+  it.each(orderWarnings)(
+    'limits $scenario to eligible buyer inboxes',
     async ({ makeEvent, ruleKey }) => {
       const h = fixture();
       for (const recipient of h.recipients) {
@@ -1184,6 +1201,7 @@ describe('provincial notification claims', () => {
         'order.receipt-confirmed',
         'order.failed',
         'order.settlement-failed',
+        'order.disputed',
       ],
     },
     {
@@ -1196,6 +1214,7 @@ describe('provincial notification claims', () => {
         'order.receipt-confirmed',
         'order.failed',
         'order.settlement-failed',
+        'order.disputed',
       ],
     },
     { modules: ['rewards'], keys: ['inspection.expiring', ...paymentKeys] },
