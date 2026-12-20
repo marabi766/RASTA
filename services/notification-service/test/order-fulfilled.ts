@@ -51,6 +51,16 @@ export function orderFailed(
   };
 }
 
+export function orderSettlementFailed(
+  buyerOrganizationId: string,
+  supplierOrganizationId: string,
+): ReturnType<typeof orderFailed> {
+  return {
+    ...orderFailed(buyerOrganizationId, supplierOrganizationId),
+    eventName: 'ORDER_SETTLEMENT_FAILED',
+  };
+}
+
 export function orderReceiptConfirmed(
   fulfilled: ReturnType<typeof orderFulfilled>,
 ): ReturnType<typeof orderFulfilled> {

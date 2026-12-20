@@ -4,7 +4,7 @@ import type { EventPublisher } from '../src/events/publisher';
 import { NotificationRepository } from '../src/notification/notification.repository';
 import { RULES_BY_EVENT, rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import { refundEvents } from './refund-events';
-import { orderFulfilled, orderReceiptConfirmed } from './order-fulfilled';
+import { orderFulfilled, orderReceiptConfirmed, orderSettlementFailed } from './order-fulfilled';
 import { setTenantEligibilityFixture } from '@rasta/testing';
 import { runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
@@ -103,6 +103,40 @@ describe('semantic deduplication against PostgreSQL', () => {
       expect(JSON.stringify(notice)).not.toContain('PRIVATE-TRACK');
     }
     expect((await rowsFor(w.prisma, supplier)).inApp).toHaveLength(0);
+  });
+
+  it('delivers one buyer warning for each failed settlement attempt across replays', async () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    organizations.push(buyer, supplier);
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const recipient = { userId: newUserId(), role: 'PROCUREMENT_USER' };
+    current.recipients.answers.set(buyer, [recipient]);
+    current.recipients.answers.set(supplier, [{ userId: newUserId(), role: 'ORGANIZATION_ADMIN' }]);
+    const first = orderSettlementFailed(buyer, supplier);
+    for (const event of [first, { ...first, eventId: ulid(), streamSeq: 2 }]) {
+      await deliver(current, event, SOURCE_TOPICS.marketplace);
+      for (const replay of [event, { ...event, eventId: ulid() }]) {
+        await expect(deliver(current, replay, SOURCE_TOPICS.marketplace + '.retry')).resolves.toBe(
+          'SKIPPED',
+        );
+      }
+      await current.worker.tick();
+    }
+    const rows = await rowsFor(w.prisma, buyer);
+    expect(rows.dedupe).toHaveLength(2);
+    expect(rows.inApp).toHaveLength(2);
+    for (const notice of rows.inApp) {
+      expect(notice).toMatchObject({
+        userId: recipient.userId,
+        ruleKey: 'order.settlement-failed',
+        actionPath: '/orders/' + first.aggregateId,
+      });
+    }
+    expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
   });
 
   it.each([true, false])(

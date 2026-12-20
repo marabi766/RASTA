@@ -11,6 +11,7 @@ import {
   ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
+  ORDER_SETTLEMENT_FAILED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_RECONCILIATION_ESCALATED_RULE,
   PAYMENT_RECONCILIATION_RESOLVED_RULE,
@@ -58,6 +59,7 @@ const RULES = [
   ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
+  ORDER_SETTLEMENT_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_RECONCILIATION_ESCALATED_RULE,
@@ -102,6 +104,7 @@ describe('rule catalogue', () => {
       'ORDER_FAILED',
       'ORDER_FULFILLED',
       'ORDER_RECEIPT_CONFIRMED',
+      'ORDER_SETTLEMENT_FAILED',
       'PAYMENT_CAPTURE_UNRECONCILED',
       'PAYMENT_RECONCILIATION_ESCALATED',
       'PAYMENT_RECONCILIATION_RESOLVED',
@@ -117,7 +120,13 @@ describe('rule catalogue', () => {
   it.each([
     {
       modules: ['parts'],
-      events: [...financeEvents, 'ORDER_FULFILLED', 'ORDER_RECEIPT_CONFIRMED', 'ORDER_FAILED'],
+      events: [
+        ...financeEvents,
+        'ORDER_FULFILLED',
+        'ORDER_RECEIPT_CONFIRMED',
+        'ORDER_FAILED',
+        'ORDER_SETTLEMENT_FAILED',
+      ],
     },
     { modules: ['procurement', 'rfq'], events: financeEvents },
     { modules: ['rewards'], events: financeEvents },
@@ -351,6 +360,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
     ['orderFailedPayload', ORDER_FAILED_RULE],
     ['orderFulfilledPayload', ORDER_FULFILLED_RULE],
     ['orderReceiptConfirmedPayload', ORDER_RECEIPT_CONFIRMED_RULE],
+    ['orderSettlementFailedPayload', ORDER_SETTLEMENT_FAILED_RULE],
   ] as const)('%s', (schema, rule) => {
     const upstream = fieldsOf(producerSource('marketplace-service/src/events/events.ts'), schema);
     for (const key of declaredKeys(rule)) expect(upstream).toContain(key);
