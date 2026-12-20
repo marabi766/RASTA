@@ -117,13 +117,14 @@ async function reserve({ orderId, userId }: typeof first, used: bigint, returnCl
   };
   const profile = { provinceId: 'test', modules: ['parts', 'rewards'] };
   const decision = await reservePurchasePoints(event, { marketplace, db, profile }, at);
-  if (!decision.eligible) return { decision, evaluation: null, details: [] };
+  if (!decision.eligible) return { settlementId, decision, evaluation: null, details: [] };
   const [, tenant, trigger, reference, , outcome, ruleIds, subjectUserId] =
     tx.$executeRaw.mock.calls[1];
   const [, detailTenant, detailTrigger, detailOrder, ids, points, periods] =
     tx.$executeRaw.mock.calls[2];
   expect([detailTenant, detailTrigger, detailOrder]).toEqual([tenant, trigger, reference]);
   return {
+    settlementId,
     decision,
     evaluation: {
       organizationId: tenant,
@@ -142,12 +143,125 @@ async function reserve({ orderId, userId }: typeof first, used: bigint, returnCl
   };
 }
 
+type Purchase = typeof first & { settlementId: string };
+
+function clear(purchase: Purchase) {
+  return { ...purchase, status: 'SETTLED', cases: [], fullyReversed: false } as const;
+}
+
+function reversed(purchase: Purchase) {
+  return {
+    ...purchase,
+    status: 'REVERSED',
+    cases: ['REJECTED', 'APPLIED'],
+    fullyReversed: true,
+  } as const;
+}
+
 describe('isolated purchase posting simulation', () => {
+  it('suppresses reversal-first delivery and retries while posting the eligible control once', () =>
+    runWithContext(principal, async () => {
+      const reservations = new Map([
+        [first.orderId, await reserve(first, 0n)],
+        [second.orderId, await reserve(second, 15n)],
+      ]);
+      const reversal = jest.fn((purchase: Purchase) =>
+        purchase.orderId === second.orderId ? reversed(purchase) : clear(purchase),
+      );
+      const ledger = new PurchasePostingSimulation(
+        async ({ orderId }) => reservations.get(orderId) ?? null,
+        reversal,
+      );
+      const balance = () =>
+        (ledger.postedPoints(first, ruleId) ?? 0) + (ledger.postedPoints(second, ruleId) ?? 0);
+      expect(await ledger.simulate(second)).toBe(0);
+      expect(balance()).toBe(0);
+      const controls = await Promise.all([ledger.simulate(first), ledger.simulate(first)]);
+      expect(controls.sort()).toEqual([0, 15]);
+      expect(await ledger.simulate(second)).toBe(0);
+      expect(ledger.postedPoints(second, ruleId)).toBeUndefined();
+      expect(balance()).toBe(15);
+      reversal.mockImplementationOnce(clear);
+      expect(await ledger.simulate(second)).toBeNull();
+      expect(balance()).toBe(15);
+    }));
+
+  it('checks reversal completion after a delayed reservation read', () =>
+    runWithContext(principal, async () => {
+      const frozen = await reserve(first, 0n);
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const read = jest.fn(async () => {
+        await blocked;
+        return frozen;
+      });
+      let completed = false;
+      const reversal = jest.fn((purchase: Purchase) =>
+        completed ? reversed(purchase) : clear(purchase),
+      );
+      const ledger = new PurchasePostingSimulation(read, reversal);
+      const pending = ledger.simulate(first);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(reversal).not.toHaveBeenCalled();
+      completed = true;
+      release();
+      expect(await pending).toBe(0);
+      expect(reversal).toHaveBeenCalledWith({ ...first, settlementId: frozen.settlementId });
+      expect(await ledger.simulate(first)).toBe(0);
+      expect(ledger.postedPoints(first, ruleId)).toBeUndefined();
+    }));
+
+  it('leaves partial, pending, unavailable and conflicting evidence unresolved', () =>
+    runWithContext(principal, async () => {
+      const frozen = await reserve(first, 0n);
+      const purchase = { ...first, settlementId: frozen.settlementId };
+      const settled = clear(purchase);
+      const full = reversed(purchase);
+      const reversal = jest.fn().mockReturnValue({ ...settled, cases: ['REJECTED'] });
+      const read = jest.fn().mockResolvedValue(frozen);
+      const ledger = new PurchasePostingSimulation(read, reversal);
+      reversal.mockImplementationOnce(() => {
+        throw new Error('private reversal evidence');
+      });
+      expect(await ledger.simulate(first)).toBeNull();
+      for (const invalid of [
+        null,
+        { ...settled, cases: undefined },
+        { ...settled, cases: ['OPEN'] },
+        { ...settled, cases: ['PROPOSED'] },
+        { ...settled, cases: ['APPLIED'], status: 'PARTIALLY_REVERSED' },
+        { ...settled, cases: ['APPLIED'] },
+        { ...full, cases: ['APPLIED', 'OPEN'] },
+        { ...full, cases: ['REJECTED'] },
+        { ...full, fullyReversed: false },
+        { ...full, status: 'SETTLED' },
+        { ...full, cases: ['APPLIED', 'APPLIED'] },
+        { ...settled, organizationId: supplier },
+        { ...settled, userId: 'USR-TEST-OTHER' },
+        { ...settled, orderId: second.orderId },
+        { ...settled, settlementId: second.orderId.replace('ORD', 'STL') },
+      ]) {
+        reversal.mockReturnValueOnce(invalid);
+        expect(await ledger.simulate(first)).toBeNull();
+        expect(ledger.postedPoints(first, ruleId)).toBeUndefined();
+      }
+      expect(await ledger.simulate(first)).toBe(15);
+      read.mockResolvedValueOnce({ ...frozen, settlementId: second.orderId.replace('ORD', 'STL') });
+      reversal.mockImplementationOnce(clear);
+      expect(await ledger.simulate(first)).toBeNull();
+      reversal.mockReturnValueOnce(full);
+      expect(await ledger.simulate(first)).toBe(0);
+      expect(ledger.postedPoints(first, ruleId)).toBe(15);
+    }));
+
   it('adds only the frozen five under cap 20 during concurrent retries of both orders', () =>
     runWithContext(principal, async () => {
       const fixture = new Map([[first.orderId, await reserve(first, 0n)]]);
       const ledger = new PurchasePostingSimulation(
         async ({ orderId }) => fixture.get(orderId) ?? null,
+        clear,
       );
       expect(await ledger.simulate(first)).toBe(15);
       const posted = ledger.postedPoints(first, ruleId);
@@ -176,7 +290,7 @@ describe('isolated purchase posting simulation', () => {
       const refused = await reserve(second, 15n, false);
       expect(refused.decision).toEqual({ eligible: false, reason: 'SOURCE_UNCONFIRMED' });
       const read = jest.fn().mockResolvedValue(evidence);
-      const ledger = new PurchasePostingSimulation(read);
+      const ledger = new PurchasePostingSimulation(read, clear);
       read.mockRejectedValueOnce(new Error('private owner response'));
       expect(await ledger.simulate(second)).toBeNull();
       for (const invalid of [
@@ -216,12 +330,13 @@ describe('isolated purchase posting simulation', () => {
       const extra = { ruleId: 'bonus', points: 2, periodKey: '2026-03' };
       const candidates = [...single.decision.candidates, extra];
       const both = {
+        settlementId: single.settlementId,
         decision: { ...single.decision, candidates },
         evaluation: { ...single.evaluation, ruleIds: [ruleId, extra.ruleId] },
         details: [extra, ...single.details],
       };
       const read = jest.fn().mockResolvedValue(both);
-      const ledger = new PurchasePostingSimulation(read);
+      const ledger = new PurchasePostingSimulation(read, clear);
       read.mockResolvedValueOnce({ ...both, details: single.details });
       expect(await ledger.simulate(first)).toBeNull();
       expect(ledger.postedPoints(first, ruleId)).toBeUndefined();
@@ -237,9 +352,11 @@ describe('isolated purchase posting simulation', () => {
   it('isolates callers, buyers, orders and simulation instances', () =>
     runWithContext(principal, async () => {
       const read = jest.fn().mockResolvedValue(await reserve(first, 0n));
-      const ledger = new PurchasePostingSimulation(read);
+      const reversal = jest.fn(clear);
+      const ledger = new PurchasePostingSimulation(read, reversal);
       expect(await ledger.simulate(first)).toBe(15);
       read.mockClear();
+      reversal.mockClear();
       for (const caller of [
         { ...principal, organizationId: supplier },
         { ...principal, roles: [] },
@@ -251,6 +368,7 @@ describe('isolated purchase posting simulation', () => {
         });
       }
       expect(read).not.toHaveBeenCalled();
+      expect(reversal).not.toHaveBeenCalled();
       const other = { ...first, userId: 'USR-TEST-OTHER' };
       for (const scope of [second, other]) {
         expect(await ledger.simulate(scope)).toBeNull();
@@ -259,7 +377,9 @@ describe('isolated purchase posting simulation', () => {
       read.mockResolvedValueOnce(await reserve(other, 0n));
       expect(await ledger.simulate(other)).toBeNull();
       expect(ledger.postedPoints(other, ruleId)).toBeUndefined();
-      expect(new PurchasePostingSimulation(read).postedPoints(first, ruleId)).toBeUndefined();
+      expect(
+        new PurchasePostingSimulation(read, clear).postedPoints(first, ruleId),
+      ).toBeUndefined();
       expect(ledger.postedPoints(first, ruleId)).toBe(15);
     }));
 });
