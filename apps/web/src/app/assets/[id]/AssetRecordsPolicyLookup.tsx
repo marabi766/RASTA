@@ -2,18 +2,19 @@
 
 import { TZDate } from '@date-fns/tz';
 import {
-  Fragment,
   createContext,
   useCallback,
   useContext,
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { POLICY_COVERAGES } from '@/lib/asset-record-fields';
 import {
   DISPLAY_TIME_ZONE,
@@ -56,6 +57,7 @@ export interface PolicyCard {
 }
 
 interface PolicyItem extends PolicyCard {
+  readonly receipt?: ReactNode;
   readonly blockers: readonly { id: string; start: number; end: number }[];
   readonly historyAnchor: string | undefined;
   readonly mismatch: boolean;
@@ -720,8 +722,30 @@ function HistoryByDate({
   );
 }
 
-function policyItems(items: readonly PolicyCard[]): ReactNode {
-  return items.map(({ id, item }) => <Fragment key={id}>{item}</Fragment>);
+// Both lists stay mounted. Move the same receipt DOM between cards so a view
+// switch cannot start a second lookup or lose an in-flight status reply.
+const ReceiptHost = createContext<HTMLElement | undefined>(undefined);
+
+export function PolicyReceiptSlot(): ReactNode {
+  const host = useContext(ReceiptHost);
+  const slot = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!host || !slot.current) return;
+    slot.current.append(host);
+    return () => host.remove();
+  }, [host]);
+  return host ? <div ref={slot} className="contents" /> : null;
+}
+
+function policyItems(
+  items: readonly PolicyCard[],
+  hosts?: ReadonlyMap<string, HTMLElement>,
+): ReactNode {
+  return items.map(({ id, item }) => (
+    <ReceiptHost.Provider key={id} value={hosts?.get(id)}>
+      {item}
+    </ReceiptHost.Provider>
+  ));
 }
 
 type View = 'all' | 'ready' | 'upcoming' | 'mismatch' | 'unavailable';
@@ -822,6 +846,17 @@ export function AssetRecordsPolicyLookup({
     () => true,
     () => false,
   );
+  const receiptHosts = useMemo(() => {
+    const hosts = new Map<string, HTMLElement>();
+    if (hydrated && renewals) {
+      for (const { id } of renewals.ready) {
+        const host = document.createElement('div');
+        host.className = 'contents';
+        hosts.set(id, host);
+      }
+    }
+    return hosts;
+  }, [hydrated, renewals]);
   const { controls, comparison } = useHistoryComparison(history);
   const searching = query.trim() !== '';
   const number = canonicalNumber(query);
@@ -892,7 +927,7 @@ export function AssetRecordsPolicyLookup({
       }`}
       data-testid="policy-list"
     >
-      {policyItems(rows)}
+      {policyItems(rows, view === 'ready' ? undefined : receiptHosts)}
     </ul>
   );
   const filters =
@@ -937,6 +972,10 @@ export function AssetRecordsPolicyLookup({
   const resetHint = 'برای بررسی وضعیت هر بیمه‌نامه، «همهٔ بیمه‌نامه‌ها» را انتخاب کنید.';
   return (
     <>
+      {rows.map(({ id, receipt }) => {
+        const host = receiptHosts.get(id);
+        return host && receipt ? createPortal(receipt, host, id) : null;
+      })}
       {hydrated && controls}
       {hydrated && <HistoryByDate history={history} comparison={comparison} onReveal={reveal} />}
       {lookup}
@@ -987,7 +1026,7 @@ export function AssetRecordsPolicyLookup({
                 تمدیدهای آزمایشی به ترتیب نزدیک‌ترین انقضا
               </h3>
               <ol aria-labelledby="renewal-order" className="flex flex-col gap-4">
-                {policyItems(ready)}
+                {policyItems(ready, view === 'ready' ? receiptHosts : undefined)}
               </ol>
             </div>
           ) : renewals && matchingReady.length === 0 ? (
