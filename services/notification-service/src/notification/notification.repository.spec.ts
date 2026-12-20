@@ -13,6 +13,7 @@ import {
   orderFulfilled,
   orderFundsHolds,
   orderSettlementFailed,
+  orderSettlementStarted,
 } from '../../test/order-fulfilled';
 import { refundEvents } from '../../test/refund-events';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
@@ -110,6 +111,11 @@ const orderNotifications = [
       orderCancelled(orderFulfilled(buyer, supplier)),
   },
   { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
+  {
+    scenario: 'settlement start',
+    ruleKey: 'order.settlement-started',
+    makeEvent: orderSettlementStarted,
+  },
   {
     scenario: 'settlement failure',
     ruleKey: 'order.settlement-failed',
@@ -240,7 +246,10 @@ describe('notification dedupe window', () => {
         expect(await ingest({ ...next, eventId: ulid() })).toBe('DEDUPED');
         expect(create).toHaveBeenCalledTimes(2);
       }
-      if (event.eventName === 'ORDER_SETTLEMENT_FAILED') {
+      if (
+        event.eventName === 'ORDER_SETTLEMENT_STARTED' ||
+        event.eventName === 'ORDER_SETTLEMENT_FAILED'
+      ) {
         const next = { ...event, eventId: ulid(), streamSeq: 2 };
         expect(await ingest(next)).toBe('CREATED');
         expect(await ingest({ ...next, eventId: ulid() })).toBe('DEDUPED');
@@ -1235,6 +1244,7 @@ describe('provincial notification claims', () => {
         'order.cancelled',
         'order.completed',
         'order.failed',
+        'order.settlement-started',
         'order.settlement-failed',
         'order.disputed',
         'order.dispute-resolved',
@@ -1255,6 +1265,7 @@ describe('provincial notification claims', () => {
         'order.cancelled',
         'order.completed',
         'order.failed',
+        'order.settlement-started',
         'order.settlement-failed',
         'order.disputed',
         'order.dispute-resolved',

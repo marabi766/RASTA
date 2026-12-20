@@ -90,6 +90,7 @@ describe('in-app deployment scope', () => {
         'order.cancelled',
         'order.completed',
         'order.failed',
+        'order.settlement-started',
         'order.settlement-failed',
         'order.disputed',
         'order.dispute-resolved',
@@ -119,12 +120,15 @@ describe('in-app deployment scope', () => {
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.fulfilled' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.completed' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.fulfilled' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'order.settlement-started' },
+      { ...actor, userId: 'USR_B', ruleKey: 'order.settlement-started' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.settlement-failed' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.settlement-failed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.disputed' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.disputed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.dispute-resolved' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved' },
+      { ...actor, id: 'NTN_11', ruleKey: 'order.settlement-started' },
       { ...actor, id: 'NTN_10', ruleKey: 'order.funds-held' },
       { ...actor, id: 'NTN_9', ruleKey: 'order.dispute-resolved' },
       { ...actor, id: 'NTN_8', ruleKey: 'order.disputed' },
@@ -145,8 +149,8 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    expect(await listPage({ actor, now, limit: 10 })).toEqual({
-      rows: rows.slice(-10),
+    expect(await listPage({ actor, now, limit: 11 })).toEqual({
+      rows: rows.slice(-11),
       hasMore: false,
     });
     expect(
@@ -156,7 +160,7 @@ describe('in-app deployment scope', () => {
       rows: rows.slice(-1),
       hasMore: false,
     });
-    expect(await unreadCount(actor, 11)).toBe(10);
+    expect(await unreadCount(actor, 12)).toBe(11);
   });
 
   it('cannot expand the deployment scope with a disabled rule', async () => {

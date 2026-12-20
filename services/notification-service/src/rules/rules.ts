@@ -373,6 +373,12 @@ const orderFundsHeldPayload = orderWithAmount
     path: ['supplierOrganizationId'],
   });
 
+const orderSettlementStartedPayload = orderWithAmount
+  .extend({ startedAt: z.iso.datetime() })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  });
+
 const orderFailurePayload = orderWithAmount
   .extend({ failedAt: z.iso.datetime() })
   .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
@@ -636,15 +642,35 @@ export const ORDER_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayl
   },
 };
 
+// Distinct attempts can share a timestamp. Prefer the order stream position when available.
+function settlementAttemptBucket(timestamp: string, streamSeq?: number): string {
+  return streamSeq === undefined ? timestamp : `attempt:${streamSeq}`;
+}
+
+export const ORDER_SETTLEMENT_STARTED_RULE: NotificationRule<
+  z.infer<typeof orderSettlementStartedPayload>
+> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.settlement-started',
+  eventName: 'ORDER_SETTLEMENT_STARTED',
+  eventVersion: 1,
+  payloadSchema: orderSettlementStartedPayload,
+  dedupeBucket: ({ startedAt }, streamSeq) => settlementAttemptBucket(startedAt, streamSeq),
+  template: {
+    ...orderTemplate,
+    key: 'order.settlement-started.in-app',
+    title: 'تلاش برای تسویهٔ سفارش قطعات آغاز شد',
+    body: 'برای بررسی نتیجه، جزئیات سفارش را ببینید.',
+  },
+};
+
 export const ORDER_SETTLEMENT_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayload>> = {
   ...buyerOrderRule,
   ruleKey: 'order.settlement-failed',
   eventName: 'ORDER_SETTLEMENT_FAILED',
   payloadSchema: orderFailurePayload,
   severity: 'WARNING',
-  // Distinct attempts can share a timestamp. Prefer the order stream position when available.
-  dedupeBucket: ({ failedAt }, streamSeq) =>
-    streamSeq === undefined ? failedAt : `attempt:${streamSeq}`,
+  dedupeBucket: ({ failedAt }, streamSeq) => settlementAttemptBucket(failedAt, streamSeq),
   template: {
     ...orderTemplate,
     key: 'order.settlement-failed.in-app',
@@ -925,6 +951,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_CANCELLED_RULE.eventName, ORDER_CANCELLED_RULE as NotificationRule],
   [ORDER_COMPLETED_RULE.eventName, ORDER_COMPLETED_RULE as NotificationRule],
   [ORDER_FAILED_RULE.eventName, ORDER_FAILED_RULE as NotificationRule],
+  [ORDER_SETTLEMENT_STARTED_RULE.eventName, ORDER_SETTLEMENT_STARTED_RULE as NotificationRule],
   [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],
   [ORDER_DISPUTED_RULE.eventName, ORDER_DISPUTED_RULE as NotificationRule],
   [ORDER_DISPUTE_RESOLVED_RULE.eventName, ORDER_DISPUTE_RESOLVED_RULE as NotificationRule],

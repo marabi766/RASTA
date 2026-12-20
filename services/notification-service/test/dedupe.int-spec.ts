@@ -11,6 +11,7 @@ import {
   orderFulfilled,
   orderReceiptConfirmed,
   orderSettlementFailed,
+  orderSettlementStarted,
 } from './order-fulfilled';
 import { setTenantEligibilityFixture } from '@rasta/testing';
 import { runUnscoped } from '@rasta/nest-common';
@@ -112,7 +113,10 @@ describe('semantic deduplication against PostgreSQL', () => {
     expect((await rowsFor(w.prisma, supplier)).inApp).toHaveLength(0);
   });
 
-  it('delivers one buyer warning for each failed settlement attempt across replays', async () => {
+  it.each([
+    { ruleKey: 'order.settlement-started', makeEvent: orderSettlementStarted },
+    { ruleKey: 'order.settlement-failed', makeEvent: orderSettlementFailed },
+  ])('deduplicates $ruleKey per attempt', async ({ ruleKey, makeEvent }) => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -123,7 +127,7 @@ describe('semantic deduplication against PostgreSQL', () => {
     const recipient = { userId: newUserId(), role: 'PROCUREMENT_USER' };
     current.recipients.answers.set(buyer, [recipient]);
     current.recipients.answers.set(supplier, [{ userId: newUserId(), role: 'ORGANIZATION_ADMIN' }]);
-    const first = orderSettlementFailed(buyer, supplier);
+    const first = makeEvent(buyer, supplier);
     for (const event of [first, { ...first, eventId: ulid(), streamSeq: 2 }]) {
       await deliver(current, event, SOURCE_TOPICS.marketplace);
       for (const replay of [event, { ...event, eventId: ulid() }]) {
@@ -139,11 +143,13 @@ describe('semantic deduplication against PostgreSQL', () => {
     for (const notice of rows.inApp) {
       expect(notice).toMatchObject({
         userId: recipient.userId,
-        ruleKey: 'order.settlement-failed',
+        ruleKey,
         actionPath: '/orders/' + first.aggregateId,
       });
     }
-    expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
+    const foreign = await rowsFor(w.prisma, supplier);
+    expect(foreign.intents).toHaveLength(0);
+    expect(foreign.inApp).toHaveLength(0);
   });
 
   it('keeps receipt and one completion per order in the buyer inbox across retries', async () => {
