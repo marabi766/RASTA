@@ -1,5 +1,6 @@
 """Public Rasta site. Access through the local TLS reverse proxy only."""
 from contextlib import closing
+from datetime import date
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -26,12 +27,22 @@ MIME = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
         '.js':'text/javascript; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml'}
 DEFAULT = {'headline':'','description':'','about':''}
 STATES = ('new','following','closed')
+PAGE_SIZE = 20
 DIGITS = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩يك','01234567890123456789یک')
+# Match one host-only portal cookie per field. Expires contains a comma, so
+# splitting on commas would corrupt deletions. Reject folded or combined fields.
+SESSION_UPDATE = re.compile(
+    r'rasta_session=[A-Za-z0-9_-]*'
+    r'(?:; *(?i:Path=/|Max-Age=-?[0-9]+|Secure|HttpOnly|SameSite=(?:Strict|Lax|None)'
+    r'|Expires=[a-z]{3}, [0-9]{2} [a-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT))*',
+    re.ASCII,
+)
 
 
 def connect():
     db = sqlite3.connect(DB)
     db.row_factory = sqlite3.Row
+    db.execute('PRAGMA foreign_keys = ON')
     return db
 
 
@@ -41,6 +52,11 @@ def init():
         CREATE TABLE IF NOT EXISTS inquiries(id INTEGER PRIMARY KEY, created INTEGER NOT NULL,
           name TEXT NOT NULL, phone TEXT NOT NULL, organization TEXT, message TEXT,
           status TEXT NOT NULL DEFAULT 'new');
+        -- No binding for legacy inquiries. Never infer ownership from contact data.
+        CREATE TABLE IF NOT EXISTS inquiry_hosts(
+          inquiry_id INTEGER PRIMARY KEY REFERENCES inquiries(id) ON DELETE CASCADE,
+          host TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS inquiries_by_host ON inquiry_hosts(host, inquiry_id DESC);
         CREATE TABLE IF NOT EXISTS content(id INTEGER PRIMARY KEY, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS limits(address TEXT,stamp INTEGER);
         CREATE TABLE IF NOT EXISTS documents(
@@ -55,23 +71,6 @@ def init():
         """)
 
 
-def is_admin(host, cookie):
-    match = re.search(r'(?:^|; *)rasta_session=([^;\s]+)',cookie)
-    if not match:
-        return False
-    with closing(HTTPConnection('127.0.0.1', HOSTS[host], timeout=10)) as client:
-        client.request('GET','/platform',headers={'Host':host,'X-Forwarded-Host':host,
-            'X-Forwarded-Proto':'https','X-Forwarded-Port':'443','Accept':'text/html',
-            'Cookie':'rasta_session='+match[1]})
-        response = client.getresponse()
-        if response.status != 200 or response.headers.get_content_type() != 'text/html':
-            return False
-        page = response.read(4_000_001).decode()
-        return (len(page) < 4_000_000 and 'NEXT_HTTP_ERROR_FALLBACK;404' not in page
-                and 'NEXT_REDIRECT' not in page and 'href="/platform/organizations"' in page
-                and bool(re.search(r'<h1\b[^>]*>مدیریت سامانه</h1>',page)))
-
-
 def clean(data,key,size):
     value = data.get(key,'')
     if not isinstance(value,str):
@@ -83,7 +82,6 @@ def clean(data,key,size):
     return value
 
 
-from datetime import date
 
 CMS_PATHS = {
     '/site/forms': 'forms', '/site/manage-forms': 'forms',
@@ -104,16 +102,20 @@ UPLOAD_LOCK = threading.Lock()
 MAX_IMAGE = 3 * 1024**2
 
 
-def stored_media(path):
+def media_directory(host):
+    return Path(DB).parent / 'media' / hashlib.sha256(host.encode()).hexdigest()
+
+
+def stored_media(host, path):
     match = MEDIA_NAME.fullmatch(path) if isinstance(path, str) else None
     if match:
-        file = Path(DB).parent / 'media' / match[1]
+        file = media_directory(host) / match[1]
         if file.is_file():
             return file
     return None
 
 
-def save_media(data):
+def save_media(host, data):
     value = data.get('data')
     prefix = re.match(r'data:image/(png|jpeg|webp);base64,',value) if isinstance(value,str) else None
     if not prefix:
@@ -130,8 +132,8 @@ def save_media(data):
     image = result.stdout
     if result.returncode or not image.startswith(b'RIFF') or image[8:12]!=b'WEBP' or len(image)>MAX_IMAGE:
         raise ValueError
-    directory = Path(DB).parent/'media'
-    directory.mkdir(exist_ok=True,mode=0o700)
+    directory = media_directory(host)
+    directory.mkdir(parents=True,exist_ok=True,mode=0o700)
     name = hashlib.sha256(image).hexdigest()+'.webp'
     if not (directory/name).exists():
         with tempfile.NamedTemporaryFile(dir=directory,delete=False) as tmp:
@@ -157,13 +159,19 @@ def required(obj, key, size):
     return result
 
 
-def cms_document(kind, data):
+def document_key(host, kind):
+    # Only use a validated host and a server-defined kind. Unbound legacy
+    # documents must never make their responses visible on either portal.
+    return f'{host}/{kind}'
+
+
+def cms_document(host, kind, data):
     obj = {'title': required(data, 'title', 160), 'published': data.get('published')}
     if type(obj['published']) is not bool:
         raise ValueError
     if kind == 'articles':
         image = data.get('image', 'road')
-        if image not in IMAGES and not stored_media(image):
+        if image not in IMAGES and not stored_media(host, image):
             raise ValueError
         return dict(obj, image=image, body=required(data, 'body', 20000))
 
@@ -242,6 +250,32 @@ class Site(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
+    def is_admin(self, host):
+        sessions = [item.strip() for header in self.headers.get_all('Cookie', [])
+                    for item in header.split(';') if item.strip().startswith('rasta_session=')]
+        if len(sessions) != 1 or not re.fullmatch(r'rasta_session=[A-Za-z0-9_-]+', sessions[0]):
+            return False
+        with closing(HTTPConnection('127.0.0.1', HOSTS[host], timeout=10)) as client:
+            client.request('GET','/platform',headers={'Host':host,'X-Forwarded-Host':host,
+                'X-Forwarded-Proto':'https','X-Forwarded-Port':'443','Accept':'text/html',
+                'Cookie':sessions[0]})
+            response = client.getresponse()
+            # Middleware may have spent the refresh token before the page
+            # redirects, denies access, or fails while streaming its body.
+            self.session_updates = [
+                field for field in response.headers.get_all('Set-Cookie', [])
+                if SESSION_UPDATE.fullmatch(field)
+            ]
+            if response.status != 200 or response.headers.get_content_type() != 'text/html':
+                return False
+            body = response.read(4_000_000)
+            if len(body) >= 4_000_000 or response.length:
+                return False
+            page = body.decode()
+            return ('NEXT_HTTP_ERROR_FALLBACK;' not in page
+                    and 'NEXT_REDIRECT' not in page and 'data-workspace-page-header' in page
+                    and bool(re.search(r'<h1\b[^>]*>مدیریت سامانه</h1>',page)))
+
     def send(self,data,code=200,mime='application/json; charset=utf-8'):
         if not isinstance(data,bytes):
             data=json.dumps(data,ensure_ascii=False).encode()
@@ -249,6 +283,8 @@ class Site(BaseHTTPRequestHandler):
         self.send_header('Content-Type',mime)
         self.send_header('Content-Length',str(len(data)))
         self.send_header('Cache-Control','no-store')
+        for field in self.session_updates:
+            self.send_header('Set-Cookie', field)
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('Content-Security-Policy',"default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
         self.send_header('Referrer-Policy','same-origin')
@@ -260,6 +296,7 @@ class Site(BaseHTTPRequestHandler):
         self.send({'error':msg},code)
 
     def handle_site(self):
+        self.session_updates = []
         try:
             self.dispatch()
         except (ValueError,TypeError,RecursionError):
@@ -273,16 +310,16 @@ class Site(BaseHTTPRequestHandler):
         host=self.headers.get('Host')
         path=urlsplit(self.path).path
         write=self.command=='POST'
-        if host not in HOSTS or (write and self.headers.get('Origin')!='https://'+host):
+        if (host not in HOSTS or self.headers.get_all('Host') != [host]
+                or (write and self.headers.get_all('Origin') != ['https://' + host])):
             return self.error(403,'مبدأ نامعتبر است.')
         if path in ADMIN_PATHS or (write and path=='/site/content') or (not write and path=='/site/answers'):
-            cookie=self.headers.get('Cookie','')
-            if not is_admin(host,cookie):
+            if not self.is_admin(host):
                 if path=='/site/manage':
                     return self.send(('<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/site/admin.css"><title>ورود مدیر</title><main><h1>مدیریت وب‌سایت رستا</h1><p>برای مدیریت مطالب و فرم‌ها، با حساب مدیر سامانه وارد شوید.</p><a href="/auth/login?returnTo=%2Fsite%2Fmanage">ورود به مدیریت محتوا</a> · <a href="/site/">صفحهٔ اصلی</a></main></html>').encode(),403,MIME['.html'])
                 return self.error(403,'دسترسی مدیر سامانه لازم است.')
         if not write and path.startswith('/site/media/'):
-            media = stored_media(path)
+            media = stored_media(host, path)
             if not media:
                 return self.error(404,'تصویر پیدا نشد.')
             return self.send(media.read_bytes(),200,'image/webp')
@@ -296,7 +333,7 @@ class Site(BaseHTTPRequestHandler):
                 data=json.loads(self.rfile.read(length))
                 if not isinstance(data,dict):
                     raise ValueError
-                return self.send({'ok':True,'image':save_media(data)})
+                return self.send({'ok':True,'image':save_media(host, data)})
             except ValueError:
                 return self.error(400,'تصویر ثابت JPG، PNG یا WebP تا ۳ مگابایت و ۸ مگاپیکسل انتخاب کنید.')
             finally:
@@ -312,25 +349,36 @@ class Site(BaseHTTPRequestHandler):
             if not isinstance(data,dict):
                 raise ValueError
         with closing(connect()) as db:
+            forms = document_key(host, 'forms')
             if path=='/site/summary' and not write:
-                return self.send(dict(db.execute("SELECT kind, COUNT(*) FROM documents WHERE published=1 GROUP BY kind UNION ALL SELECT 'contacts',COUNT(*) FROM inquiries WHERE status='new' UNION ALL SELECT 'answers',COUNT(*) FROM submissions WHERE status='new'")))
+                counts = db.execute("""
+                    SELECT
+                      (SELECT COUNT(*) FROM documents WHERE kind=? AND published=1) AS forms,
+                      (SELECT COUNT(*) FROM documents WHERE kind=? AND published=1) AS articles,
+                      (SELECT COUNT(*) FROM inquiries i JOIN inquiry_hosts h ON h.inquiry_id=i.id
+                       WHERE h.host=? AND i.status='new') AS contacts,
+                      (SELECT COUNT(*) FROM submissions s JOIN documents d ON d.id=s.form_id
+                       WHERE d.kind=? AND s.status='new') AS answers
+                    """, (forms, document_key(host, 'articles'), host, forms)).fetchone()
+                return self.send(dict(counts))
             if path in CMS_PATHS:
                 kind = CMS_PATHS[path]
+                scoped_kind = document_key(host, kind)
                 management = path in ADMIN_PATHS
                 if not write:
                     rows = db.execute('SELECT id,data FROM documents WHERE kind=? AND (? OR published=1) ORDER BY id DESC',
-                                      (kind,management))
+                                      (scoped_kind,management))
                     return self.send({kind:[dict(json.loads(r['data']),id=r['id']) for r in rows]})
                 if not management:
                     return self.error(405,'روش درخواست مجاز نیست.')
-                doc = cms_document(kind,data)
+                doc = cms_document(host,kind,data)
                 saved = json.dumps(doc, ensure_ascii=False)
                 key = data.get('id')
                 if key is None:
                     key = db.execute('INSERT INTO documents(kind,published,data) VALUES (?,?,?)',
-                                     (kind,doc['published'],saved)).lastrowid
+                                     (scoped_kind,doc['published'],saved)).lastrowid
                 elif not db.execute('UPDATE documents SET published=?,data=? WHERE id=? AND kind=?',
-                                    (doc['published'],saved,identifier(key),kind)).rowcount:
+                                    (doc['published'],saved,identifier(key),scoped_kind)).rowcount:
                     return self.error(404,'این مورد پیدا نشد.')
                 db.commit()
                 return self.send({'ok':True,'id':key})
@@ -339,8 +387,8 @@ class Site(BaseHTTPRequestHandler):
                     raise ValueError
                 form_id = identifier(data.get('formId'))
                 db.execute('BEGIN IMMEDIATE')
-                row = db.execute("SELECT data FROM documents WHERE kind='forms' AND id=? AND published=1",
-                                 (form_id,)).fetchone()
+                row = db.execute("SELECT data FROM documents WHERE kind=? AND id=? AND published=1",
+                                 (forms,form_id)).fetchone()
                 if not row:
                     return self.error(404,'فرم مورد نظر در دسترس نیست.')
                 form = dict(json.loads(row['data']),id=form_id)
@@ -355,28 +403,43 @@ class Site(BaseHTTPRequestHandler):
             if path=='/site/answers' and not write:
                 query = parse_qs(urlsplit(self.path).query)
                 page = max(1,min(1000000,int(query.get('page',['1'])[0])))
-                args = []
-                query_sql = 'SELECT id,created,status,form,answers FROM submissions'
-                if 'formId' in query:
-                    query_sql += ' WHERE form_id=?'
-                    args.append(identifier(int(query['formId'][0])))
-                rows = db.execute(query_sql+' ORDER BY id DESC LIMIT 21 OFFSET ?',(*args,(page-1)*20)).fetchall()
+                form_id = identifier(int(query['formId'][0])) if 'formId' in query else None
+                rows = db.execute("""
+                    SELECT s.id,s.created,s.status,s.form,s.answers
+                    FROM submissions s JOIN documents d ON d.id=s.form_id
+                    WHERE d.kind=? AND (? IS NULL OR s.form_id=?)
+                    ORDER BY s.id DESC LIMIT ? OFFSET ?
+                    """, (forms, form_id, form_id, PAGE_SIZE + 1, (page-1)*PAGE_SIZE)).fetchall()
                 return self.send({'rows':[dict(r,form=json.loads(r['form']),answers=json.loads(r['answers']))
-                                          for r in rows[:20]],'more':len(rows)>20})
+                                          for r in rows[:PAGE_SIZE]],'more':len(rows)>PAGE_SIZE})
             if path=='/site/answer-status' and write:
                 key = identifier(data.get('id'))
                 if data.get('status') not in STATES:
                     raise ValueError
-                if not db.execute('UPDATE submissions SET status=? WHERE id=?',(data['status'],key)).rowcount:
+                updated = db.execute("""
+                    UPDATE submissions SET status=? WHERE id=? AND EXISTS (
+                        SELECT 1 FROM documents WHERE id=submissions.form_id AND kind=?
+                    )
+                    """, (data['status'], key, forms))
+                if updated.rowcount != 1:
                     return self.error(404,'پاسخ پیدا نشد.')
                 db.commit()
                 return self.send({'ok':True})
             if path=='/site/content':
+                homepage = document_key(host, 'homepage')
                 if write:
                     value={k:clean(data,k,n) for k,n in zip(DEFAULT,(100,320,1600))}
-                    db.execute('INSERT OR REPLACE INTO content VALUES (1,?)',(json.dumps(value),))
+                    saved = json.dumps(value)
+                    db.execute('BEGIN IMMEDIATE')
+                    if not db.execute('UPDATE documents SET data=? WHERE kind=?', (saved, homepage)).rowcount:
+                        db.execute('INSERT INTO documents(kind,published,data) VALUES (?,1,?)',
+                                   (homepage, saved))
                     db.commit()
-                row=db.execute('SELECT data FROM content WHERE id=1').fetchone()
+                    return self.send(value)
+                row = db.execute('SELECT data FROM documents WHERE kind=?', (homepage,)).fetchone()
+                if row is None:
+                    # The original shared public landing copy is a read-only default.
+                    row = db.execute('SELECT data FROM content WHERE id=1').fetchone()
                 return self.send(json.loads(row[0]) if row else DEFAULT)
             if path=='/site/contact' and write:
                 if data.get('website'):
@@ -392,17 +455,30 @@ class Site(BaseHTTPRequestHandler):
                 addr=self.headers.get('X-Real-IP',self.client_address[0])
                 if not allow_submission(db,addr,now):
                     return self.error(429,'تعداد درخواست‌ها زیاد است. ۱۵ دقیقه دیگر تلاش کنید.')
-                db.execute('INSERT INTO inquiries(created,name,phone,organization,message) VALUES (?,?,?,?,?)',(now,name,phone,org,msg))
+                inquiry = db.execute(
+                    'INSERT INTO inquiries(created,name,phone,organization,message) VALUES (?,?,?,?,?)',
+                    (now, name, phone, org, msg))
+                db.execute('INSERT INTO inquiry_hosts(inquiry_id,host) VALUES (?,?)',
+                           (inquiry.lastrowid, host))
                 db.commit()
                 return self.send({'ok':True},201)
             if path=='/site/requests' and not write:
                 page=max(1,min(1000000,int(parse_qs(urlsplit(self.path).query).get('page',['1'])[0])))
-                rows=db.execute('SELECT * FROM inquiries ORDER BY id DESC LIMIT 21 OFFSET ?',((page-1)*20,)).fetchall()
-                return self.send({'rows':[dict(r) for r in rows[:20]],'more':len(rows)>20})
+                rows = db.execute("""
+                    SELECT i.id, i.created, i.name, i.phone, i.organization, i.message, i.status
+                    FROM inquiry_hosts h JOIN inquiries i ON i.id = h.inquiry_id
+                    WHERE h.host = ? ORDER BY h.inquiry_id DESC LIMIT ? OFFSET ?
+                    """, (host, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE)).fetchall()
+                return self.send({'rows': [dict(r) for r in rows[:PAGE_SIZE]], 'more': len(rows) > PAGE_SIZE})
             if path=='/site/status' and write:
                 if type(data.get('id'))!=int or not 0<data['id']<2**63 or data.get('status') not in STATES:
                     raise ValueError
-                if not db.execute('UPDATE inquiries SET status=? WHERE id=?',(data['status'],data['id'])).rowcount:
+                updated = db.execute("""
+                    UPDATE inquiries SET status = ? WHERE id = ? AND EXISTS (
+                        SELECT 1 FROM inquiry_hosts WHERE inquiry_id = inquiries.id AND host = ?
+                    )
+                    """, (data['status'], data['id'], host))
+                if updated.rowcount != 1:
                     raise ValueError
                 db.commit()
                 return self.send({'ok':True})
