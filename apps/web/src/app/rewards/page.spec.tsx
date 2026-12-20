@@ -1164,6 +1164,44 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
   ]);
 });
 
+it('shows outstanding rules separately from posted purchase points and omits unavailable counts', async () => {
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const history = await render(query);
+  const label = 'تعداد قواعدی که هنوز امتیازشان ثبت نشده است';
+  expect(history).not.toContain(label);
+  const detail = detailToken(history);
+  const read = () => render({ ...query, detail });
+  const { id, triggerEvent, points, grantedAt } = purchaseGrant;
+  const row = { ...owner, id, triggerEvent, points, grantedAt };
+  const posted = { ...owner, totalPoints: 1234, grossPoints: 1200, grants: [row] };
+  answer({ ...posted, outstandingRuleCount: 1 });
+  for (const page of [await read(), await read()]) {
+    expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۱٬۲۰۰ امتیاز.*تعداد قواعدی.*>۱<\/strong>/);
+    expect(page).toContain('>۱٬۲۳۴</dd>');
+    expect(page).not.toContain('۱۵ امتیاز');
+  }
+  answer({
+    ...posted,
+    totalPoints: 1249,
+    grossPoints: 1215,
+    grants: [{ ...row, id: rewardId(1), points: 15 }, row],
+    outstandingRuleCount: 0,
+  });
+  for (const page of [await read(), await read()]) {
+    expect(page).toMatch(
+      /جمع ناخالص امتیازهای این خرید.*۱٬۲۱۵ امتیاز.*تعداد قواعدی.*>۰<\/strong>.*۱۵ امتیاز.*۱٬۲۰۰ امتیاز/,
+    );
+    expect(page).toContain('>۱٬۲۴۹</dd>');
+    expectNotDisclosed(page, ['private-', 'IRR', id]);
+  }
+  answer(posted);
+  const unknown = await read();
+  expect(unknown).toContain('۱٬۲۰۰ امتیاز');
+  expect(unknown).not.toContain(label);
+});
+
 it('rejects invalid purchase links, mismatched owners, missing anchors and inexact totals', async () => {
   const session = member();
   const query = { ctx: pageContext(session), history: 'purchases' };
@@ -1194,12 +1232,25 @@ it('rejects invalid purchase links, mismatched owners, missing anchors and inexa
     { grants: [row, row], grossPoints: 2400 },
     { grants: [{ ...row, triggerEvent: grant.triggerEvent }] },
     { grossPoints: 1201 },
+    { outstandingRuleCount: -1 },
+    { outstandingRuleCount: 0.5 },
+    { outstandingRuleCount: null },
+    { outstandingRuleCount: '1' },
+    { outstandingRuleCount: Number.MAX_SAFE_INTEGER + 1 },
+    { evaluation: { subjectUserId: 'USR-B', ruleIds: ['private-rule'] } },
     { grants: [{ ...row, sourceReference: purchaseGrant.sourceReference }] },
   ]) {
-    answer({ ...owner, totalPoints: 1234, grossPoints: 1200, grants: [row], ...change });
+    answer({
+      ...owner,
+      totalPoints: 1234,
+      grossPoints: 1200,
+      grants: [row],
+      outstandingRuleCount: 1,
+      ...change,
+    });
     const page = await render({ ...query, detail });
     expect(page).toContain('دریافت امتیازها ممکن نشد');
-    expectNotDisclosed(page, ['private-', '۱٬۲۰۰', '۱٬۲۳۴', 'ORG-B', 'USR-B']);
+    expectNotDisclosed(page, ['private-', '۱٬۲۰۰', '۱٬۲۳۴', 'ORG-B', 'USR-B', 'تعداد قواعدی']);
   }
   answer({ message: 'private-error' }, 400);
   const denied = await render({ ...query, detail });

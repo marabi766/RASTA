@@ -62,9 +62,33 @@ const purchaseIdentity = {
   sourceReference: true,
 } as const;
 
+const evaluationIdentity = {
+  organizationId: true,
+  subjectUserId: true,
+  triggerEvent: true,
+  sourceReference: true,
+  origin: true,
+  outcome: true,
+} as const;
+
+function matchesPurchaseEvaluation(
+  row: Prisma.RewardSourceEvaluationGetPayload<{ select: typeof evaluationIdentity }>,
+  scope: RewardOwner,
+  orderId: string,
+): boolean {
+  return (
+    row.organizationId === scope.organizationId &&
+    row.subjectUserId === scope.userId &&
+    row.triggerEvent === PURCHASE_TRIGGER &&
+    row.sourceReference === orderId &&
+    row.origin === 'EVENT'
+  );
+}
+
 export interface PurchaseDetail extends RewardOwner {
   totalPoints: number;
   grossPoints: number;
+  outstandingRuleCount?: number;
   grants: (RewardOwner & {
     id: string;
     triggerEvent: typeof PURCHASE_TRIGGER;
@@ -1146,22 +1170,11 @@ export class RewardService {
 
         const evaluation = await tx.rewardSourceEvaluation.findFirst({
           where: { ...source, subjectUserId: scope.userId, origin: 'EVENT' },
-          select: {
-            organizationId: true,
-            subjectUserId: true,
-            triggerEvent: true,
-            sourceReference: true,
-            origin: true,
-            outcome: true,
-          },
+          select: evaluationIdentity,
         });
         if (
           !evaluation ||
-          evaluation.organizationId !== scope.organizationId ||
-          evaluation.subjectUserId !== scope.userId ||
-          evaluation.triggerEvent !== PURCHASE_TRIGGER ||
-          evaluation.sourceReference !== orderId ||
-          evaluation.origin !== 'EVENT' ||
+          !matchesPurchaseEvaluation(evaluation, scope, orderId) ||
           (evaluation.outcome !== 'NO_RULE' && evaluation.outcome !== 'EVALUATED')
         )
           return missing;
@@ -1198,7 +1211,7 @@ export class RewardService {
         const rows = await tx.reward.findMany({
           where: { ...history, sourceReference: anchor.sourceReference },
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-          select: { ...purchaseIdentity, points: true, grantedAt: true },
+          select: { ...purchaseIdentity, ruleId: true, points: true, grantedAt: true },
         });
         const balance = await tx.rewardBalance.findUnique({
           where: { organizationId_userId: scope },
@@ -1223,7 +1236,31 @@ export class RewardService {
           },
         );
         if (!Number.isSafeInteger(grossPoints)) throw RastaError.forbidden();
-        return { ...scope, totalPoints: balance.totalPoints, grossPoints, grants };
+        const detail = { ...scope, totalPoints: balance.totalPoints, grossPoints, grants };
+        const evaluation = await tx.rewardSourceEvaluation.findFirst({
+          where: {
+            organizationId: scope.organizationId,
+            subjectUserId: scope.userId,
+            triggerEvent: PURCHASE_TRIGGER,
+            sourceReference: anchor.sourceReference,
+            origin: 'EVENT',
+            outcome: 'EVALUATED',
+          },
+          select: { ...evaluationIdentity, ruleIds: true },
+        });
+        if (
+          !evaluation ||
+          !matchesPurchaseEvaluation(evaluation, scope, anchor.sourceReference) ||
+          evaluation.outcome !== 'EVALUATED' ||
+          !evaluation.ruleIds.length ||
+          evaluation.ruleIds.some((id) => !id || /\s/u.test(id))
+        )
+          return detail;
+
+        // Legacy grants outside the frozen set cannot satisfy a different rule.
+        const outstanding = new Set(evaluation.ruleIds);
+        for (const row of rows) outstanding.delete(row.ruleId);
+        return { ...detail, outstandingRuleCount: outstanding.size };
       },
       { isolationLevel: 'RepeatableRead' },
     );

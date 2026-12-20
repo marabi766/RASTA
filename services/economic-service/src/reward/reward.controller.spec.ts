@@ -813,6 +813,102 @@ describe('reward module selection', () => {
       expect(tx.rewardSourceEvaluation.findFirst).not.toHaveBeenCalled();
     });
 
+    const frozenSource = {
+      organizationId: owner.organizationId,
+      subjectUserId: owner.userId,
+      triggerEvent: purchase.triggerEvent,
+      sourceReference: purchase.sourceReference,
+      origin: 'EVENT',
+      outcome: 'EVALUATED',
+    };
+
+    it('counts unmatched frozen rules with posted points in one repeatable purchase snapshot', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db, tx, enqueue } = harness;
+      const read = () => api('driver').get(purchasePath).query({ grantId }).expect(200);
+      const second = { ...purchase, id: rewardId(3), ruleId: 'RWR_private', points: 5 };
+      tx.reward.findFirst.mockResolvedValue(purchase);
+      tx.reward.findMany.mockResolvedValue([purchase]);
+      tx.rewardBalance.findUnique.mockResolvedValue(storedBalance);
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValue({
+        ...frozenSource,
+        ruleIds: [purchase.ruleId, second.ruleId],
+      });
+      const row = {
+        ...owner,
+        id: grantId,
+        triggerEvent: purchase.triggerEvent,
+        points: 3,
+        grantedAt: at.toISOString(),
+      };
+      const partial = (await read()).body;
+      expect(partial).toEqual({
+        ...owner,
+        totalPoints: 3,
+        grossPoints: 3,
+        outstandingRuleCount: 1,
+        grants: [row],
+      });
+      expect(db.$transaction).toHaveBeenCalledTimes(1);
+      expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+      expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenCalledWith({
+        where: frozenSource,
+        select: expect.objectContaining({ ruleIds: true }),
+      });
+      expect(tx.reward.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ select: expect.objectContaining({ ruleId: true }) }),
+      );
+      expect((await read()).body).toEqual(partial);
+
+      tx.reward.findMany.mockResolvedValue([second, purchase]);
+      tx.rewardBalance.findUnique.mockResolvedValue({ ...storedBalance, totalPoints: 8 });
+      const complete = (await read()).body;
+      expect(complete).toEqual({
+        ...owner,
+        totalPoints: 8,
+        grossPoints: 8,
+        outstandingRuleCount: 0,
+        grants: [{ ...row, id: second.id, points: 5 }, row],
+      });
+      expect((await read()).body).toEqual(complete);
+      tx.reward.findMany.mockResolvedValueOnce([{ ...second, ruleId: 'RWR_legacy' }, purchase]);
+      expect((await read()).body).toEqual({ ...complete, outstandingRuleCount: 1 });
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    it('omits the count unless the frozen evaluation belongs to this member and purchase', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const read = () => api('driver').get(purchasePath).query({ grantId }).expect(200);
+      tx.reward.findFirst.mockResolvedValue(purchase);
+      tx.reward.findMany.mockResolvedValue([purchase]);
+      tx.rewardBalance.findUnique.mockResolvedValue(storedBalance);
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce(null);
+      const absent = (await read()).body;
+      expect(absent).not.toHaveProperty('outstandingRuleCount');
+      expect(absent.grossPoints).toBe(3);
+      for (const change of [
+        { organizationId: tenantB },
+        { subjectUserId: 'USR_peer' },
+        { subjectUserId: null },
+        { triggerEvent: grant.triggerEvent },
+        { sourceReference: orderId },
+        { origin: 'BACKFILL' },
+        { outcome: 'NO_RULE' },
+        { ruleIds: [] },
+        { ruleIds: [' '] },
+      ]) {
+        tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({
+          ...frozenSource,
+          ruleIds: [purchase.ruleId, 'RWR_private'],
+          ...change,
+        });
+        expect((await read()).body).toEqual(absent);
+      }
+    });
+
     it('reads all siblings independent of page limits and balance, without credit or order metadata', async () => {
       harness = await start(profile('rewards'));
       const { api, tx } = harness;

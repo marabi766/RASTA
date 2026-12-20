@@ -66,6 +66,7 @@ function purchaseToken(session: WebSession, grantId: string): string {
 
 export interface PurchaseGroup {
   readonly detailToken?: string;
+  readonly outstandingRuleCount?: number;
   subtotal: number;
   grants: { points: number; grantedAt: string }[];
 }
@@ -237,6 +238,7 @@ export async function fetchMyRewards(
         ...owner,
         totalPoints: z.number().int().nonnegative().max(maxTotalPoints),
         grossPoints: z.number().int().positive().safe(),
+        outstandingRuleCount: z.number().int().nonnegative().safe().optional(),
         grants: z.array(
           grant
             .extend({ ...owner, id: grantCursor, triggerEvent: z.literal(purchaseTrigger) })
@@ -260,7 +262,7 @@ export async function fetchMyRewards(
     if (result.kind === 'UNAVAILABLE' && result.status === 400)
       return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
     if (result.kind !== 'OK') return result;
-    const { totalPoints, grossPoints, grants } = result.data;
+    const { totalPoints, grossPoints, outstandingRuleCount, grants } = result.data;
     const rewards = grants.map(({ points, grantedAt, triggerEvent }) => ({
       points,
       grantedAt,
@@ -271,7 +273,7 @@ export async function fetchMyRewards(
       data: {
         balance: totalPoints,
         rewards,
-        purchaseGroups: [{ subtotal: grossPoints, grants: rewards }],
+        purchaseGroups: [{ subtotal: grossPoints, grants: rewards, outstandingRuleCount }],
       },
     };
   }

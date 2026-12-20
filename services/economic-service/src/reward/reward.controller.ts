@@ -227,7 +227,7 @@ export class RewardController {
   @ApiOperation({
     summary: 'All of the caller’s completed-purchase grants for one order',
     description:
-      'Returns every matching grant newest first across all pages. grossPoints sums these grants. totalPoints is the independent current balance. No order reference or credit amounts are returned.',
+      'Returns every matching grant newest first across all pages. grossPoints sums posted grants. totalPoints is the independent current balance. When the member has a frozen evaluation, outstandingRuleCount counts distinct evaluated rules without a posted grant, including zero when all matched. Otherwise it is omitted. No order reference, rule IDs or credit amounts are returned.',
   })
   @ApiQuery({
     name: 'grantId',
