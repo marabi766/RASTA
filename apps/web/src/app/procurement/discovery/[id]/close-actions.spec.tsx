@@ -832,6 +832,7 @@ describe('invited supplier quotation', () => {
       expect(await submitQuotation(null, form)).toEqual({
         kind: 'UNCONFIRMED',
         correlationId: expect.any(String),
+        seal: expect.stringMatching(/^[a-f0-9]{64}$/),
       });
     }
     answer(target);
@@ -851,6 +852,7 @@ describe('invited supplier quotation', () => {
     expect(await submitQuotation(null, form)).toEqual({
       kind: 'UNCONFIRMED',
       correlationId: expect.any(String),
+      seal: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
   });
 
@@ -1031,6 +1033,63 @@ describe('invited supplier quotation', () => {
     expect(await submitQuotation(null, form)).toEqual({ kind: 'REJECTED' });
   });
 
+  it('rejects changed quotation terms or a different signed submission after a lost reply', async () => {
+    const form = await draft();
+    const other = await draft();
+    answer(rfq);
+    gateway.mockRejectedValueOnce(new Error(privateText));
+    const lost = await submitQuotation(null, form);
+    if (lost.kind !== 'UNCONFIRMED') throw new Error('Expected a lost reply');
+    expect(gateway.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'PUT']);
+
+    answer(rfq);
+    answer(quote);
+    expect(await checkQuotationReceipt(lost, reference(form))).toEqual({
+      ...lost,
+      check: { kind: 'UPDATED', receipt: quote },
+    });
+    expect(gateway.mock.calls.map(([, init]) => init?.method)).toEqual([
+      'GET',
+      'PUT',
+      'GET',
+      'GET',
+    ]);
+    // @ts-expect-error A malformed client state must not start a fresh submission.
+    expect(await submitQuotation({ kind: 'UNKNOWN' }, form)).toEqual({ kind: 'INVALID' });
+    const unsealed = { kind: lost.kind, correlationId: lost.correlationId } as const;
+    expect(await submitQuotation(unsealed, form)).toEqual(unsealed);
+    const tampered = { ...lost, seal: '0'.repeat(64) };
+    expect(await submitQuotation(tampered, form)).toEqual(tampered);
+    form.append('unitPriceMinor', '۱۲۳');
+    expect(await submitQuotation(lost, form)).toEqual(lost);
+    form.set('unitPriceMinor', '۳۰۷۴۴۵۷۳۴۵۶۱۸۲۵۸۶۰۲');
+    expect(gateway).toHaveBeenCalledTimes(4);
+    for (const [field, value] of [
+      ['unitPriceMinor', '۱۲۳'],
+      ['answer.QUALITY', 'جایگزین'],
+      ['note', 'تغییر'],
+      ['operation', 'REVISE'],
+      ['expectedRevision', '2'],
+      [CSRF_FIELD, 'invalid'],
+      [BASELINE_FIELD, String(other.get(BASELINE_FIELD))],
+    ] as const) {
+      const changed = new FormData();
+      for (const [key, entry] of form) changed.append(key, entry);
+      changed.set(field, value);
+      expect(await submitQuotation(lost, changed)).toEqual(lost);
+      expect(gateway).toHaveBeenCalledTimes(4);
+    }
+    answer(rfq);
+    answer(quote);
+    expect(await submitQuotation(lost, form)).toMatchObject({ kind: 'CONFIRMED' });
+    const writes = gateway.mock.calls.filter(([, init]) => init?.method === 'PUT');
+    expect(writes).toHaveLength(2);
+    expect(writes[1][1]?.body).toEqual(writes[0][1]?.body);
+    expect(new Headers(writes[1][1]?.headers).get('idempotency-key')).toEqual(
+      new Headers(writes[0][1]?.headers).get('idempotency-key'),
+    );
+  });
+
   it('replays the exact request after uncertainty and never echoes private data into URLs, errors or logs', async () => {
     const form = await draft();
     const logs = [
@@ -1078,13 +1137,10 @@ describe('invited supplier quotation', () => {
         logs.map((log) => log.mock.calls),
       ]);
       expect(visible).not.toContain(privateText);
-      expect(
-        JSON.stringify([
-          first,
-          gateway.mock.calls.map(([url]) => String(url)),
-          logs.map((log) => log.mock.calls),
-        ]),
-      ).not.toContain(unit);
+      expectNotDisclosed(
+        [first, gateway.mock.calls.map(([url]) => String(url)), logs.map((log) => log.mock.calls)],
+        [unit, '۳۰۷۴۴۵۷۳۴۵۶۱۸۲۵۸۶۰۲'],
+      );
     } finally {
       for (const log of logs) log.mockRestore();
     }

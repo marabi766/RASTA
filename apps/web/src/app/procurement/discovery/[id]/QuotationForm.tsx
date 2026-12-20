@@ -5,15 +5,14 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { formatMoney, toLatinDigits } from '@/lib/format';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type {
-  QuotationFields,
-  QuotationReceipt,
-  QuotationResult,
-  ReceiptCheck,
-} from '@/server/rfq-quotation';
+import type { QuotationFields, QuotationReceipt, ReceiptCheck } from '@/server/rfq-quotation';
 import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
-import { checkQuotationReceipt, submitQuotation } from './quotation-actions';
+import {
+  checkQuotationReceipt,
+  submitQuotation,
+  type QuotationActionResult,
+} from './quotation-actions';
 
 function Receipt({
   value,
@@ -129,9 +128,10 @@ export function QuotationForm({
   const [receipt, setReceipt] = useState<QuotationReceipt | null>(initialReceipt);
   const [operation, setOperation] = useState<Operation>(initialReceipt ? 'REVISE' : 'NEW');
   const [total, setTotal] = useState<Preview>(null);
-  const [failure, setFailure] = useState<Exclude<QuotationResult, { kind: 'CONFIRMED' }> | null>(
-    null,
-  );
+  const [failure, setFailure] = useState<Exclude<
+    QuotationActionResult,
+    { kind: 'CONFIRMED' }
+  > | null>(null);
   const [pending, setPending] = useState(false);
   const [review, setReview] = useState<ReturnType<typeof prepareReview>>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -141,14 +141,15 @@ export function QuotationForm({
   const busy = useRef(false);
   const [check, setCheck] = useState<ReceiptCheck | 'CHECKING' | null>(null);
   const checking = check === 'CHECKING';
+  const [retryBlocked, setRetryBlocked] = useState(false);
   // Only the mounted form retains an uncertain post. Its key and bytes must travel together.
-  const held = useRef<FormData | null>(null);
+  const held = useRef<{ post: FormData; entries: [string, FormDataEntryValue][] } | null>(null);
   const retry = failure?.kind === 'UNCONFIRMED';
   function prepare(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     if (!ready || busy.current || !current || review) return;
     if (retry) {
-      if (held.current) void send(held.current);
+      if (held.current) void send(held.current.post);
       return;
     }
     const post = new FormData(event.currentTarget);
@@ -172,8 +173,13 @@ export function QuotationForm({
     busy.current = true;
     setCheck('CHECKING');
     try {
-      const { csrfToken, baseline } = current;
-      setCheck(await checkQuotationReceipt({ csrfToken, baseline }));
+      const { entries } = held.current;
+      const fields = new Map(entries);
+      const result = await checkQuotationReceipt(failure, {
+        csrfToken: fields.get(CSRF_FIELD),
+        baseline: fields.get(BASELINE_FIELD),
+      });
+      setCheck(result.kind === 'UNCONFIRMED' ? result.check : result);
     } catch {
       setCheck({ kind: 'UNAVAILABLE' });
     } finally {
@@ -182,13 +188,33 @@ export function QuotationForm({
   }
 
   async function send(post: FormData): Promise<void> {
-    if (busy.current) return;
+    if (busy.current || retryBlocked) return;
+    const entries = Array.from(post.entries());
+    const original = held.current;
+    if (
+      retry &&
+      (!original ||
+        original.entries.length !== entries.length ||
+        original.entries.some(
+          ([key, value], i) => entries[i][0] !== key || entries[i][1] !== value,
+        ))
+    ) {
+      setRetryBlocked(true);
+      return;
+    }
     busy.current = true;
     setCheck(null);
     setPending(true);
     try {
-      const result = await submitQuotation(retry ? failure : null, post);
-      held.current = result.kind === 'UNCONFIRMED' ? post : null;
+      // A lost browser response leaves no server seal. Replay only the identical
+      // original call and keep uncertainty through every refusal or failed retry.
+      const result = await submitQuotation(retry && failure.seal ? failure : null, post);
+      if (retry && result.kind !== 'CONFIRMED') {
+        if (!failure.seal && result.kind === 'UNCONFIRMED' && result.seal)
+          setFailure({ ...failure, seal: result.seal });
+        return;
+      }
+      held.current = result.kind === 'UNCONFIRMED' ? { post, entries } : null;
       if (result.kind === 'CONFIRMED' || result.kind === 'UNCONFIRMED') setTotal(null);
       if (result.kind === 'CONFIRMED') {
         setReceipt(result.receipt);
@@ -197,7 +223,7 @@ export function QuotationForm({
         setFailure(null);
       } else setFailure(result);
     } catch {
-      held.current = post;
+      held.current = original ?? { post, entries };
       setTotal(null);
       setFailure(retry ? failure : { kind: 'UNCONFIRMED', correlationId: '-' });
     } finally {
@@ -367,6 +393,11 @@ export function QuotationForm({
                 تازه‌سازی صفحه پیش‌نویس پاک می‌شود. فقط پیش از پایان مهلت می‌توانید همان درخواست را
                 تکرار کنید.
               </Alert>
+              {retryBlocked && (
+                <Alert tone="danger">
+                  اطلاعات درخواست تغییر کرده است. ارسال دوباره متوقف شد. آخرین رسید را بررسی کنید.
+                </Alert>
+              )}
               <Button type="button" disabled={pending || checking} onClick={inspectReceipt}>
                 {checking ? 'در حال بررسی رسید…' : 'بررسی آخرین رسید بدون ارسال دوباره'}
               </Button>
@@ -445,6 +476,7 @@ export function QuotationForm({
                   !ready ||
                   pending ||
                   checking ||
+                  retryBlocked ||
                   (!retry && operation !== 'WITHDRAW' && typeof total !== 'bigint')
                 }
               >
