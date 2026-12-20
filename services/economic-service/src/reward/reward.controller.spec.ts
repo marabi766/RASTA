@@ -604,11 +604,11 @@ describe('GET /v1/rewards/me/issuance', () => {
     ).resolves.toMatchObject({ status: 'SIMULATED' });
   }
 
-  it('returns only own awards with one signed offset after duplicate revocation', async () => {
+  it('keeps the cursor stable and refreshes full totals after duplicate revocation', async () => {
     harness = await start(enabled, RewardService, simulation);
+    await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
     await award(scope);
     await award({ ...scope, issuanceId: 'test-second' });
-    await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
     await award({ ...scope, organizationId: tenantB, issuanceId: 'test-foreign' });
     const buyer = harness.api('buyer');
     const first = {
@@ -623,6 +623,17 @@ describe('GET /v1/rewards/me/issuance', () => {
       compensationPoints: 0,
       remainingPoints: 30,
     };
+    const head = await buyer
+      .get(path)
+      .query({ limit: 1 })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200);
+    expect(head.body).toStrictEqual({
+      source: 'FIXTURE',
+      history: [first],
+      nextCursor: first.issuanceId,
+      summary: { originalPoints: '80', compensationPoints: '0', remainingPoints: '80' },
+    });
     await buyer
       .get(path)
       .expect('Cache-Control', 'private, no-store')
@@ -648,34 +659,71 @@ describe('GET /v1/rewards/me/issuance', () => {
       history: [{ ...first, compensationPoints: -50, remainingPoints: 0 }, second],
       summary: { originalPoints: '80', compensationPoints: '-50', remainingPoints: '30' },
     });
+    const summary = { originalPoints: '80', compensationPoints: '-50', remainingPoints: '30' };
+    await buyer
+      .get(path)
+      .query({ cursor: head.body.nextCursor, limit: 1 })
+      .expect(200, {
+        source: 'FIXTURE',
+        history: [second],
+        summary,
+      });
+    await buyer.get(path).query({ cursor: second.issuanceId }).expect(200, {
+      source: 'FIXTURE',
+      history: [],
+      summary,
+    });
     expect(readIssuance).toHaveBeenCalledTimes(6);
     expect(harness.storage).not.toHaveBeenCalled();
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
-  it('rejects unauthorized callers and scope overrides before touching the adapter', async () => {
-    const history = jest.spyOn(simulation, 'history');
-    const summary = jest.spyOn(simulation, 'summary');
+  it('gives peer, foreign and missing anchors the same non-disclosing refusal', async () => {
+    harness = await start(enabled, RewardService, simulation);
+    await award(scope);
+    await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
+    await award({ ...scope, organizationId: tenantB, issuanceId: 'test-foreign' });
+    for (const cursor of ['test-peer', 'test-foreign', 'test-missing']) {
+      const response = await harness.api('buyer').get(path).query({ cursor, limit: 1 }).expect(400);
+      expect(response.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+      });
+      expect(response.text).not.toContain(cursor);
+      expect(response.body).not.toHaveProperty('summary');
+      expect(response.body).not.toHaveProperty('history');
+    }
+    expect(readIssuance).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects unauthorized callers, scope overrides and malformed pages before the adapter', async () => {
+    const history = jest.spyOn(simulation, 'historyPage');
     harness = await start(enabled, RewardService, simulation);
     await request(harness.app.getHttpServer()).get(path).expect(401);
     for (const actor of ['supplier', 'auditor', 'no-id']) {
       await harness.api(actor).get(path).expect(403);
+      await harness.api(actor).get(path).query({ limit: 1, cursor: scope.issuanceId }).expect(403);
     }
     for (const query of [
       { organizationId: tenantB },
       { beneficiaryUserId: 'USR-PEER' },
       { issuanceId: 'other' },
+      { limit: 1, beneficiaryUserId: 'USR-PEER' },
+      { limit: [1, 2] },
+      { cursor: ['first', 'second'] },
+      ...['', '0', '-1', '1.5', '01', '1e1', ' 2', '101'].map((limit) => ({ limit })),
+      ...['', 'bad/id', 'x'.repeat(129)].map((cursor) => ({ cursor })),
     ]) {
       await harness.api('buyer').get(path).query(query).expect(400);
     }
     expect(history).not.toHaveBeenCalled();
-    expect(summary).not.toHaveBeenCalled();
   });
 
   it.each(['insurance', 'rewards'])('denies access with only %s selected', async (selected) => {
-    const history = jest.spyOn(simulation, 'history');
+    const history = jest.spyOn(simulation, 'historyPage');
     harness = await start(profile(selected), RewardService, simulation);
     await harness.api('buyer').get(path).expect(403);
+    await harness.api('buyer').get(path).query({ limit: 1 }).expect(403);
     expect(history).not.toHaveBeenCalled();
   });
 
@@ -702,7 +750,7 @@ describe('GET /v1/rewards/me/issuance', () => {
         });
     }
     modules.pop();
-    await harness.api('buyer').get(path).expect(403);
+    await harness.api('buyer').get(path).query({ limit: 100 }).expect(403);
   });
 });
 

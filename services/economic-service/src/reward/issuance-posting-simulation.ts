@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
+import { invalidCursor } from '../shared/cursor';
 import { previewIssuancePoints } from './issuance-preview';
 import {
   canReadIssuanceHistory,
@@ -48,9 +49,16 @@ interface Award {
 }
 
 const historyScope = issuanceReversalScope.omit({ issuanceId: true });
-const reconciliationPage = historyScope.extend({
-  limit: z.number().int().min(1).max(100).prefault(25),
+export const issuanceHistoryDefaultLimit = 25;
+export const issuanceHistoryMaxLimit = 100;
+const pageSize = z.number().int().min(1).max(issuanceHistoryMaxLimit);
+export const issuanceHistoryRequest = z.strictObject({
+  limit: pageSize.optional(),
   cursor: issuanceReversalScope.shape.issuanceId.optional(),
+});
+const reconciliationPage = historyScope.extend({
+  ...issuanceHistoryRequest.shape,
+  limit: pageSize.prefault(issuanceHistoryDefaultLimit),
 });
 const tenantReconciliationPage = reconciliationPage.omit({ beneficiaryUserId: true });
 
@@ -82,6 +90,12 @@ interface IssuanceSummary {
   /** Signed sum of the confirmed fixture offsets. */
   readonly compensationPoints: bigint;
   readonly remainingPoints: bigint;
+}
+
+interface IssuanceHistoryPage {
+  readonly history: readonly IssuanceHistoryEntry[];
+  readonly summary: IssuanceSummary;
+  readonly nextCursor?: string;
 }
 
 const conflict = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const;
@@ -199,41 +213,64 @@ export class IssuancePostingFixtureStore {
 
   /** Detached snapshot in posting order. A denied read is distinct from an empty history. */
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {
-    const scope = historyScope.safeParse(input).data;
-    if (!scope || !canReadIssuanceHistory(this.owner, scope)) return null;
-
-    const rows: IssuanceHistoryEntry[] = [];
-    const awards = this.awardsByOrganization.get(scope.organizationId);
-    if (!awards) return rows;
-    for (const [issuanceId, award] of awards) {
-      if (award.beneficiaryUserId !== scope.beneficiaryUserId) continue;
-      const compensationPoints = award.reversal.compensationPoints({ ...scope, issuanceId });
-      if (compensationPoints === null) return null;
-      rows.push({
-        issuanceId,
-        originalPoints: award.frozenPoints,
-        compensationPoints,
-        remainingPoints: award.frozenPoints + compensationPoints,
-      });
-    }
-    return rows;
+    return this.historyPage(input, {})?.history ?? null;
   }
 
   /** Across all rules and periods. Opening usage is a cap input, never an award. */
   summary(input: unknown): IssuanceSummary | null {
-    const rows = this.history(input);
-    if (!rows) return null;
+    return this.historyPage(input, {})?.summary ?? null;
+  }
 
+  /** The index is append-only. Compensation changes totals, never the position
+   * of an award. Read all offsets once but materialize only the requested rows. */
+  historyPage(input: unknown, request: unknown): IssuanceHistoryPage | null {
+    const scope = historyScope.safeParse(input).data;
+    if (!scope || !canReadIssuanceHistory(this.owner, scope)) return null;
+    const page = issuanceHistoryRequest.safeParse(request).data;
+    if (!page) return null;
+
+    const ids = this.issuanceIdsByBeneficiary.get(beneficiaryKey(scope)) ?? [];
+    const awards = this.awardsByOrganization.get(scope.organizationId);
+    const { cursor, limit } = page;
+    let start = 0;
+    if (cursor !== undefined) {
+      const anchor = awards?.get(cursor);
+      if (
+        anchor?.beneficiaryUserId !== scope.beneficiaryUserId ||
+        ids[anchor.beneficiaryPosition] !== cursor
+      )
+        throw invalidCursor();
+      start = anchor.beneficiaryPosition + 1;
+    }
+    const size = limit ?? (cursor === undefined ? ids.length : issuanceHistoryDefaultLimit);
+    const end = start + size;
+    const history: IssuanceHistoryEntry[] = [];
     let originalPoints = 0n;
     let compensationPoints = 0n;
-    for (const row of rows) {
-      originalPoints += BigInt(row.originalPoints);
-      compensationPoints += BigInt(row.compensationPoints);
+    for (const [position, issuanceId] of ids.entries()) {
+      const award = awards?.get(issuanceId);
+      if (!award || award.beneficiaryUserId !== scope.beneficiaryUserId) return null;
+      const offset = award.reversal.compensationPoints({ ...scope, issuanceId });
+      if (offset === null) return null;
+      originalPoints += BigInt(award.frozenPoints);
+      compensationPoints += BigInt(offset);
+      if (position < start || position >= end) continue;
+      history.push({
+        issuanceId,
+        originalPoints: award.frozenPoints,
+        compensationPoints: offset,
+        remainingPoints: award.frozenPoints + offset,
+      });
     }
+    const last = history.at(-1);
     return {
-      originalPoints,
-      compensationPoints,
-      remainingPoints: originalPoints + compensationPoints,
+      history,
+      summary: {
+        originalPoints,
+        compensationPoints,
+        remainingPoints: originalPoints + compensationPoints,
+      },
+      ...(last && end < ids.length ? { nextCursor: last.issuanceId } : {}),
     };
   }
 
@@ -375,6 +412,10 @@ export class IssuancePostingSimulation {
 
   summary(input: unknown): IssuanceSummary | null {
     return this.store.summary(input);
+  }
+
+  historyPage(input: unknown, request: unknown): IssuanceHistoryPage | null {
+    return this.store.historyPage(input, request);
   }
 
   simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
