@@ -22,6 +22,7 @@ type Snapshot = {
   grants: Grant[];
   evaluation: Evaluation | null;
 };
+type SnapshotLookup = { orderId: string; settlementId: string | undefined } | { grantId: string };
 
 type Evidence = {
   status: TransactionStatus;
@@ -47,8 +48,7 @@ export async function readPurchaseReversal(
   const snapshot = await readPurchaseReversalSnapshot(
     db,
     organizationId,
-    orderId,
-    settlementId,
+    { orderId, settlementId },
     false,
   );
   if (!snapshot) return null;
@@ -67,7 +67,21 @@ export async function readPurchaseReversalGrants(
   settlementId?: string,
 ): Promise<Snapshot | null> {
   if (!canReviewPurchases(organizationId)) return null;
-  return readPurchaseReversalSnapshot(db, organizationId, orderId, settlementId, true);
+  return readPurchaseReversalSnapshot(db, organizationId, { orderId, settlementId }, true);
+}
+
+const grantIdSchema = prefixedIdSchema(ID_PREFIXES.reward);
+
+/** Economic SYSTEM only. A shared order reference is insufficient: the requested
+ * grant must itself survive the purchase filters and reversal verification. */
+export async function readPurchaseReversalByGrant(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  grantId: string,
+): Promise<Snapshot | null> {
+  if (!canReviewPurchases(organizationId) || !grantIdSchema.safeParse(grantId).success) return null;
+  const snapshot = await readPurchaseReversalSnapshot(db, organizationId, { grantId }, true);
+  return snapshot?.grants.some(({ id }) => id === grantId) ? snapshot : null;
 }
 
 function canReviewPurchases(organizationId: string): boolean {
@@ -456,7 +470,7 @@ function casePage<T extends { reversalId: string }>(
 function verifiedPurchases(
   organizationId: string,
   lookup:
-    | { orderId: string; settlementId: string | undefined; caseView?: 'applied' | 'pending' }
+    | (SnapshotLookup & { caseView?: 'applied' | 'pending' })
     | { reversalId: string }
     | { cursor: string | undefined; view: 'applied' }
     | { cursor: string | undefined; view: 'pending'; postedGrantsOnly: boolean | undefined },
@@ -492,6 +506,14 @@ function verifiedPurchases(
   let selection: Prisma.Sql;
   if (exact) {
     selection = validIds;
+  } else if ('grantId' in lookup) {
+    // Count all tenant-local rows before eligibility checks. A duplicate ID
+    // must not resolve even if only one of its orders has a reversal.
+    selection = Prisma.sql`AND t.source_reference = (
+      SELECT min(anchor.source_reference) FROM reward anchor
+      WHERE anchor.organization_id = ${organizationId} AND anchor.id = ${lookup.grantId}
+      HAVING count(*) = 1
+    )`;
   } else if (detail) {
     selection = Prisma.sql`AND t.source_reference = ${lookup.orderId}
         AND (${lookup.settlementId === undefined} OR s.id = ${lookup.settlementId ?? null})`;
@@ -565,6 +587,7 @@ function verifiedPurchases(
                ELSE FALSE END) IS TRUE)
       ) evidence
       WHERE ${detail ? Prisma.sql`t.matches = 1 AND` : Prisma.empty} btrim(t.settlement_id) <> ''
+        ${'grantId' in lookup ? Prisma.sql`AND t.source_reference ~ ${orderPattern} AND t.settlement_id ~ ${settlementPattern}` : Prisma.empty}
         AND evidence.gross <= t.gross_amount_minor AND evidence.net <= t.net_amount_minor
         AND evidence.commission <= t.commission_amount_minor
     )
@@ -575,20 +598,20 @@ function verifiedPurchases(
 async function readPurchaseReversalSnapshot(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
-  orderId: string,
-  settlementId: string | undefined,
+  lookup: SnapshotLookup,
   includeMembers: boolean,
 ): Promise<Snapshot | null> {
   if (
     !organizationId?.trim() ||
-    !orderId?.trim() ||
-    (settlementId !== undefined && !settlementId?.trim()) ||
+    ('orderId' in lookup &&
+      (!lookup.orderId?.trim() ||
+        (lookup.settlementId !== undefined && !lookup.settlementId?.trim()))) ||
     getOrganizationId() !== organizationId
   )
     return null;
 
   const rows = await db.$queryRaw<Evidence[]>`
-    ${verifiedPurchases(organizationId, { orderId, settlementId })}
+    ${verifiedPurchases(organizationId, lookup)}
     SELECT t.status, t.cases, t."fullyReversed",
            (
              SELECT COALESCE(jsonb_agg(
