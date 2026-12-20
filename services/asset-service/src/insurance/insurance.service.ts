@@ -500,6 +500,9 @@ export class InsuranceService {
   async listPolicies(assetId: string): Promise<ListedPolicy[]> {
     this.assertInsuranceEnabled();
     const { organizationId, ownershipGeneration, status } = await this.ownedAsset(assetId);
+    if (!Number.isSafeInteger(ownershipGeneration) || ownershipGeneration < 0) {
+      throw RastaError.notFound('Asset', assetId);
+    }
 
     const rows = await this.repository.client.insurancePolicy.findMany({
       where: { assetId, organizationId, deletedAt: null },
@@ -518,18 +521,34 @@ export class InsuranceService {
         throw RastaError.notFound('Asset', assetId);
       }
     }
+    // History is broader than comparison access. Never consult fixtures for a prior owner.
+    const mayVerify = status !== 'DECOMMISSIONED' && this.canCompare();
+    const checks = await Promise.all(
+      rows.map((row) =>
+        mayVerify && row.ownershipGeneration === ownershipGeneration
+          ? verifyPolicy(this.verification, row)
+          : undefined,
+      ),
+    );
+
+    // A transfer and return can leave the tenant unchanged. Withhold the entire stale dossier.
+    const current = await this.ownedAsset(assetId);
+    if (
+      current.organizationId !== organizationId ||
+      current.ownershipGeneration !== ownershipGeneration
+    ) {
+      throw RastaError.notFound('Asset', assetId);
+    }
     const now = new Date();
-    const canCompare = status !== 'DECOMMISSIONED' && this.canCompare();
-    return rows.map((row) => {
+    const canCompare = mayVerify && current.status !== 'DECOMMISSIONED' && this.canCompare();
+    return rows.map((row, index) => {
+      const verification = checks[index];
       const decision = canCompare
         ? this.renewalDecision(ownershipGeneration, row, rows, now)
         : undefined;
       return {
         ...toPolicyView(row, now.getTime()),
-        // History is broader than comparison access. Never consult fixtures for a prior owner.
-        ...(canCompare && row.ownershipGeneration === ownershipGeneration
-          ? { verification: verifyPolicy(this.verification, row) }
-          : {}),
+        ...(canCompare && verification ? { verification } : {}),
         renewalEligible: decision?.eligible === true,
         ...(decision?.opensAt ? { renewalOpensAt: decision.opensAt } : {}),
         ...(decision && !decision.eligible ? { renewalUnavailableReason: decision.reason } : {}),
