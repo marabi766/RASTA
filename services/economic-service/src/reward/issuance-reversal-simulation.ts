@@ -44,6 +44,10 @@ type Entry = { original: z.infer<typeof award>; offset?: Offset };
 type Result =
   | { status: 'REFUSED'; reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE' }
   | { status: 'SIMULATED' | 'REPLAY'; addedPoints: number };
+type RevocationResult = Result | { status: 'RETAINED'; addedPoints: 0 };
+export type ResolveRevocation = (
+  record: ConfirmedRevocation,
+) => IssuanceReversalSimulation | 'RETAINED' | 'REPLAY' | null;
 type ReconciliationResult = Result | { status: 'ACTIVE'; addedPoints: 0 };
 const refused = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
 const replay = Object.freeze({ status: 'REPLAY', addedPoints: 0 } as const);
@@ -162,16 +166,24 @@ export class IssuanceReversalSimulation {
     };
   }
 
-  /** Resolve the award only after the owner responds. Only this class can apply
-   * evidence, and only to a reversal seeded with the same owner. */
   static async deliverRevocation(
     owner: Owner,
     input: unknown,
     asOf: Date,
-    resolve: (
-      record: ConfirmedRevocation,
-    ) => IssuanceReversalSimulation | 'RETAINED' | 'REPLAY' | null,
-  ): Promise<Result | { status: 'RETAINED'; addedPoints: 0 }> {
+    resolve: ResolveRevocation,
+  ): Promise<RevocationResult> {
+    const result = await this.resolveDelivery(owner, input, asOf, resolve);
+    return result.status === 'ISSUED' ? refused : result;
+  }
+
+  /** One authenticated read for either delivery. Only this class can apply a
+   * revocation, and only to a reversal seeded with the same owner. */
+  static async resolveDelivery(
+    owner: Owner,
+    input: unknown,
+    asOf: Date,
+    resolve: ResolveRevocation,
+  ): Promise<RevocationResult | Extract<z.infer<typeof evidence>, { status: 'ISSUED' }>> {
     const scope = delivery.safeParse(input).data;
     const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
     if (!scope || !Number.isFinite(cutoff)) return refused;
@@ -187,12 +199,8 @@ export class IssuanceReversalSimulation {
     } catch {
       return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
     }
-    if (
-      record?.status !== 'REVOKED' ||
-      !canAccessPurchaseReservation(organizationId) ||
-      !enabled(owner)
-    )
-      return refused;
+    if (!record || !canAccessPurchaseReservation(organizationId) || !enabled(owner)) return refused;
+    if (record.status === 'ISSUED') return record;
 
     const target = resolve(Object.freeze(record));
     if (target === 'RETAINED') return { status: 'RETAINED', addedPoints: 0 };

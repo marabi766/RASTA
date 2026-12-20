@@ -133,6 +133,109 @@ describe('SYSTEM issuance delivery', () => {
     }),
   );
 
+  it.each(['NEW_SALE', 'RENEWAL'])(
+    'recovers a missed %s revocation once on duplicate issuance deliveries without releasing capacity',
+    (kind) =>
+      runWithContext(principal(), async () => {
+        const terms = { rule: { ...rule, kind }, usage };
+        const resolve = jest.fn(() => terms);
+        const { readIssuance, recreate, simulate, simulation } = setup(undefined, resolve);
+        const deliver = () => recreate().deliverIssuance(key, asOf);
+        readIssuance.mockResolvedValueOnce({ ...issued, ...nextIssuance, kind });
+        await expect(simulate(nextIssuance, terms)).resolves.toStrictEqual(first);
+        readIssuance.mockResolvedValueOnce({ ...issued, kind });
+        await expect(deliver()).resolves.toStrictEqual(partial);
+
+        readIssuance.mockClear().mockResolvedValue({ ...revoked, kind });
+        // Both issuance attempts are refused. The existing grant is compensated once.
+        await expect(Promise.all([deliver(), deliver()])).resolves.toStrictEqual([
+          refused,
+          refused,
+        ]);
+        expect(readIssuance.mock.calls).toStrictEqual(Array(2).fill([organizationId, issuanceId]));
+        expect(resolve).toHaveBeenCalledTimes(1);
+        expect(simulation.reversal(request)?.balance(request)).toStrictEqual({
+          netPoints: 0,
+          offsets: [{ issuanceId, ruleId: rule.ruleId, revokedAt: revoked.revokedAt, points: -30 }],
+        });
+        await expect(recreate().deliverRevocation(key, asOf)).resolves.toStrictEqual({
+          status: 'REPLAY',
+          addedPoints: 0,
+        });
+        readIssuance.mockResolvedValueOnce({ ...issued, kind });
+        await expect(deliver()).resolves.toStrictEqual(refused);
+        const third = { ...request, issuanceId: 'test-third' };
+        readIssuance.mockResolvedValueOnce({ ...issued, ...third, kind });
+        await expect(simulate(third, terms)).resolves.toStrictEqual(exhausted);
+        expect(simulation.summary(historyScope)).toStrictEqual({
+          originalPoints: 80n,
+          compensationPoints: -30n,
+          remainingPoints: 50n,
+        });
+      }),
+  );
+
+  it('offsets an award posted during the read only in the authenticated tenant', () =>
+    runWithContext(principal(), async () => {
+      const { simulation, readIssuance, simulate } = setup(undefined, () => fixture);
+      const foreign = { ...request, organizationId: otherTenant };
+      readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
+      await expect(
+        simulate(foreign, {
+          rule: { ...rule, organizationId: otherTenant },
+          usage: { ...usage, organizationId: otherTenant },
+        }),
+      ).resolves.toStrictEqual(first);
+      let release!: (value: unknown) => void;
+      readIssuance.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      const pending = simulation.deliverIssuance(key, asOf);
+      await expect(simulate()).resolves.toStrictEqual(first);
+      release(revoked);
+      await expect(pending).resolves.toStrictEqual(refused);
+      expect(simulation.reversal(request)?.balance(request)?.netPoints).toBe(0);
+      expect(
+        runWithContext(principal(otherTenant), () =>
+          simulation.reversal(foreign)?.balance(foreign),
+        ),
+      ).toStrictEqual({ netPoints: 50, offsets: [] });
+    }));
+
+  it('leaves the posted grant intact on outage or conflicting revocation evidence', () =>
+    runWithContext(principal(), async () => {
+      const resolve = jest.fn(() => fixture);
+      const { simulation, readIssuance } = setup(undefined, resolve);
+      const deliver = () => simulation.deliverIssuance(key, asOf);
+      await expect(deliver()).resolves.toStrictEqual(first);
+      readIssuance.mockRejectedValueOnce(new Error('private owner failure'));
+      await expect(deliver()).resolves.toStrictEqual(unavailable);
+      for (const change of [
+        { beneficiaryUserId: otherUser },
+        { organizationId: otherTenant },
+        { issuanceId: nextIssuance.issuanceId },
+        { kind: 'RENEWAL' },
+        { issuedAt: revoked.revokedAt },
+        { verified: false },
+        { simulated: true },
+        { revokedAt: '2026-04-03T00:00:00Z' },
+      ]) {
+        readIssuance.mockResolvedValueOnce({ ...revoked, ...change });
+        await expect(deliver()).resolves.toStrictEqual(refused);
+      }
+      expect(resolve).toHaveBeenCalledTimes(1);
+      expect(simulation.reversal(request)?.balance(request)).toStrictEqual({
+        netPoints: 50,
+        offsets: [],
+      });
+      expect(simulation.history({ organizationId, beneficiaryUserId: otherUser })).toStrictEqual(
+        [],
+      );
+      await expect(deliver()).resolves.toStrictEqual(replay);
+    }));
+
   it('retains a revoked-first receipt even against a delayed active read and a manual retry', () =>
     runWithContext(principal(), async () => {
       const resolve = jest.fn(() => fixture);
@@ -144,6 +247,8 @@ describe('SYSTEM issuance delivery', () => {
         }),
       );
       const pending = simulation.deliverIssuance(key, asOf);
+      readIssuance.mockResolvedValueOnce(revoked);
+      await expect(recreate().deliverIssuance(key, asOf)).resolves.toStrictEqual(refused);
       readIssuance.mockResolvedValueOnce(revoked);
       await expect(recreate().deliverIssuance(key, asOf)).resolves.toStrictEqual(refused);
       expect(resolve).not.toHaveBeenCalled();
