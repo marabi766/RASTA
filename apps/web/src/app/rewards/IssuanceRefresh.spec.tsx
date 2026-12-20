@@ -218,6 +218,74 @@ it.each([401, 403, 404])(
   },
 );
 
+it('rechecks equal awards by original identity after filtering and keeps later offsets out of both totals', async () => {
+  const third = { ...issued, issuanceId: 'private-third' };
+  const history = {
+    source: 'FIXTURE',
+    history: [issued, revoked, third],
+    summary: { originalPoints: '26691', compensationPoints: '-2001', remainingPoints: '24690' },
+  };
+  const view = render(await page(history));
+  const section = screen.getByRole('region', { name: /امتیازهای من از صدور بیمه‌نامه/ });
+  const [first, last] = within(section).getAllByRole('listitem');
+  if (!first || !last) throw new Error('Expected both retained awards');
+  const checkThird = within(last).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۳' });
+  const reversal = { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' };
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedStatement }))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversal }))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedStatement }));
+  fireEvent.click(checkThird);
+  expect(checkThird).toBeDisabled();
+  expect(await within(last).findByRole('status')).toHaveTextContent('امتیاز باقی‌مانده۱۲٬۳۴۵');
+  fireEvent.click(checkThird);
+  expect(within(last).queryByRole('status')).toBeNull();
+  const latest = await within(last).findByRole('status');
+  expect(latest).toHaveTextContent('نتیجهٔ بررسی دوبارهٔ صدور ۳');
+  expect(latest).toHaveTextContent('به‌روزرسانی سابقهٔ صدور');
+  expect(within(first).queryByRole('status')).toBeNull();
+  const statements = Array.from(section.querySelectorAll('dl'), (list) =>
+    Array.from(list.querySelectorAll('dd'), (node) => node.textContent),
+  );
+  expect(statements).toEqual([
+    ['۲۶٬۶۹۱', '−۲٬۰۰۱', '۲۴٬۶۹۰'],
+    ['۲۴٬۶۹۰', '۰', '۲۴٬۶۹۰'],
+    ['۱۲٬۳۴۵', '۰', '۱۲٬۳۴۵'],
+    ['۱۲٬۳۴۵', '۰', '۱۲٬۳۴۵'],
+    ['۱۲٬۳۴۵', '−۱۲٬۳۴۵', '۰'],
+  ]);
+  fireEvent.click(within(first).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۱' }));
+  expect(await within(first).findByRole('status')).toHaveTextContent('امتیاز باقی‌مانده۱۲٬۳۴۵');
+  expect(latest).toBeVisible();
+  expect(mockRefresh).not.toHaveBeenCalled();
+  expect(gateway.mock.calls).toHaveLength(3);
+  gateway.mock.calls.forEach(([url, init], index) => {
+    expect(String(url)).toBe(issuanceUrl + '/statement');
+    expect(init).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ issuanceId: index === 2 ? issued.issuanceId : third.issuanceId }),
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe(member().organizationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+  });
+  expect(section.innerHTML).not.toMatch(/private-|issuanceId|recheckRef|990001|۹۹۰٬۰۰۱|ریال/);
+  expect(nonStandardSpelling(section.innerHTML)).toBeNull();
+  expect(window.location.href).not.toMatch(/private-|issuanceId|recheckRef/);
+
+  jest.mocked(currentSession).mockResolvedValue({ ...member(), issuedAt: member().issuedAt + 1 });
+  fireEvent.click(checkThird);
+  expect(await within(last).findByRole('alert')).toHaveTextContent('تأیید نشد');
+  expect(within(last).queryByRole('status')).toBeNull();
+  expect(checkThird).not.toBeInTheDocument();
+  expect(gateway.mock.calls).toHaveLength(3);
+  view.rerender(await page(history, member('ORG-B')));
+  expect(screen.queryByText(/نتیجهٔ بررسی دوباره/)).toBeNull();
+});
+
 it('retries only the private statement without fetching history and clears it on access loss', async () => {
   const view = render(await page(fixture));
   const input = screen.getByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' });

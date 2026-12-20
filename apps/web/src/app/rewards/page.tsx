@@ -38,6 +38,7 @@ import {
   rewardsEnabled,
 } from '@/server/rewards';
 import { canReadRewardRules } from '@/server/rewards-rules';
+import type { WebSession } from '@/server/session';
 import { actingScope, sessionOrganization } from '@/server/session-organization';
 import { mintSubmissionId } from '@/server/submission';
 import {
@@ -873,10 +874,12 @@ function PurchaseHistory({
 type IssuanceFilter = 'retained' | 'compensated';
 
 function IssuanceDetails({
+  session,
   result,
   filter,
   href,
 }: {
+  session: WebSession;
   result: NonNullable<Awaited<ReturnType<typeof fetchMyIssuance>>>;
   filter: IssuanceFilter | undefined;
   href: (filter?: IssuanceFilter) => string;
@@ -953,6 +956,12 @@ function IssuanceDetails({
                   {row.compensationPoints < 0 && ' (باطل‌شده)'}
                 </h4>
                 <IssuancePoints values={row} />
+                <IssuanceLookup
+                  key={row.recheckRef}
+                  csrf={session.csrfToken}
+                  submission={mintSubmissionId(session)}
+                  row={{ number: points(number), recheckRef: row.recheckRef }}
+                />
               </li>
             ))}
           </ol>
@@ -1454,6 +1463,7 @@ export default async function RewardsPage({
                   />
                 )}
                 <IssuanceDetails
+                  session={session}
                   result={issuance}
                   filter={
                     params.issuance === 'retained' || params.issuance === 'compensated'
