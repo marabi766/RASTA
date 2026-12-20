@@ -263,6 +263,62 @@ describe('provincial reward grants', () => {
     }
   });
 
+  // No provincial profile enables the legacy engine. Inject its test control
+  // and vary the owner URLs after validation to isolate the factory's guards.
+  it.each([
+    {
+      owners: 'fleet',
+      urls: { FLEET_SERVICE_URL: legacyUrls.FLEET_SERVICE_URL },
+      topics: ['rasta.fleet.v1'],
+    },
+    {
+      owners: 'maintenance',
+      urls: { MAINTENANCE_SERVICE_URL: legacyUrls.MAINTENANCE_SERVICE_URL },
+      topics: ['rasta.maintenance.v1'],
+    },
+    {
+      owners: 'both',
+      urls: legacyUrls,
+      topics: ['rasta.fleet.v1', 'rasta.maintenance.v1'],
+    },
+    {
+      owners: 'neither',
+      urls: { CONTRACT_SERVICE_URL: legacyUrls.CONTRACT_SERVICE_URL },
+      topics: [],
+    },
+  ])('limits the legacy reward group to configured owners ($owners)', async ({ urls, topics }) => {
+    const { env, prisma, rewards, sources } = fixture(
+      profile('rewards'),
+      storage(),
+      LegacyRewardService,
+    );
+    expect(rewards.grantsEnabled).toBe(true);
+    const providers: FactoryProvider<RewardTriggerConsumer | null>[] = Reflect.getMetadata(
+      MODULE_METADATA.PROVIDERS,
+      AppModule,
+    );
+    const provider = providers.find((entry) => entry.provide === RewardTriggerConsumer);
+    if (!provider) throw new Error('Missing reward consumer factory');
+    const configured = { ...env, ...urls };
+    const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
+    try {
+      expect(await provider.useFactory(configured, {}, prisma, rewards, null)).toBeNull();
+      const instance = await provider.useFactory(configured, {}, prisma, rewards, sources);
+      if (topics.length === 0) {
+        expect(instance).toBeNull();
+        expect(start).not.toHaveBeenCalled();
+        return;
+      }
+      await instance?.onModuleInit();
+      expect(start).toHaveBeenCalledTimes(1);
+      const worker = start.mock.contexts[0];
+      expect(worker).toHaveProperty('options.groupId', RewardTriggerConsumer.CONSUMER_NAME);
+      expect(worker).toHaveProperty('options.topics', topics);
+    } finally {
+      start.mockRestore();
+    }
+  });
+
   it.each([profile('parts'), profile('rewards')])(
     'starts only configured settlement providers (%#)',
     async (raw) => {
