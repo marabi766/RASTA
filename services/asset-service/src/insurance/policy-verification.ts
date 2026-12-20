@@ -35,7 +35,8 @@ export interface PolicyVerificationAdapter {
 
 const FIXTURE_VERIFICATION_TIMEOUT_MS = 1_000;
 const comparedFields = ['policyNumber', 'insurerName', 'coverage'] as const;
-type ComparedField = (typeof comparedFields)[number] | 'validFrom' | 'validTo';
+export const POLICY_COMPARISON_FIELDS = [...comparedFields, 'validFrom', 'validTo'] as const;
+type ComparedField = (typeof POLICY_COMPARISON_FIELDS)[number];
 
 export type PolicyVerification = {
   readonly source: 'FIXTURE';

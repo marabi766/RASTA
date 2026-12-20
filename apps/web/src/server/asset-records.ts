@@ -177,7 +177,13 @@ const policyAmount = z
   .nullable()
   .prefault(null);
 
-export const POLICY_COMPARISON_FIELDS = ['policyNumber', 'insurerName', 'coverage'] as const;
+export const POLICY_COMPARISON_FIELDS = [
+  'policyNumber',
+  'insurerName',
+  'coverage',
+  'validFrom',
+  'validTo',
+] as const;
 
 const verificationSchema = z
   .strictObject({

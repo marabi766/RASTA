@@ -2592,12 +2592,43 @@ describe('reading', () => {
     });
   });
 
+  it('keeps mixed policy history and renewal decisions when fixture dates differ', async () => {
+    const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' };
+    const rows = [
+      { ...POLICY, renewalEligible: true, verification: { ...fixture, result: 'MATCH' } },
+      {
+        ...POLICY,
+        id: 'INS_2',
+        policyNumber: 'POL-2',
+        renewalEligible: false,
+        verification: { ...fixture, result: 'MISMATCH', mismatchedFields: ['validTo'] },
+      },
+      {
+        ...POLICY,
+        id: 'INS_3',
+        policyNumber: 'POL-3',
+        renewalEligible: true,
+        verification: { ...fixture, result: 'MISMATCH', mismatchedFields: ['validFrom'] },
+      },
+    ];
+    const { impl } = answering(rows);
+    const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
+    expect(result).toMatchObject({
+      kind: 'OK',
+      data: rows.map(({ id, renewalEligible, verification }) => ({
+        id,
+        renewalEligible,
+        verification,
+      })),
+    });
+  });
+
   it('preserves only allowed comparison fields on a fixture mismatch', async () => {
     const verification = {
       source: 'FIXTURE',
       result: 'MISMATCH',
       live: 'UNCONFIRMED',
-      mismatchedFields: ['policyNumber', 'insurerName', 'coverage'],
+      mismatchedFields: ['policyNumber', 'insurerName', 'coverage', 'validFrom', 'validTo'],
     };
     const { impl } = answering([{ ...POLICY, verification }]);
     expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
@@ -2615,6 +2646,8 @@ describe('reading', () => {
     { result: 'UNAVAILABLE', mismatchedFields: ['policyNumber'] },
     { result: 'MISMATCH', mismatchedFields: [] },
     { result: 'MISMATCH', mismatchedFields: ['coverage', 'coverage'] },
+    { result: 'MISMATCH', mismatchedFields: ['validFrom', 'validFrom'] },
+    { result: 'MISMATCH', mismatchedFields: ['validTo', 'referenceValidTo'] },
     { result: 'MISMATCH', mismatchedFields: ['policyNumber', 'premiumMinor'] },
     { result: 'MISMATCH', mismatchedFields: ['private-test-marker'] },
     { result: 'MISMATCH', mismatchedFields: ['coverage'], reference: { organizationId: 'ORG_B' } },

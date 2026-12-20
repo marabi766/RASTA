@@ -222,6 +222,51 @@ describe('POST /v1/assets in the served document (#169)', () => {
   });
 });
 
+it('publishes a closed set of fixture differences for mixed policy histories', async () => {
+  const document = await buildDocument();
+  const response = document.paths['/v1/assets/{id}/insurance-policies']?.get?.responses['200'];
+  const schema =
+    response && 'content' in response ? response.content?.['application/json']?.schema : undefined;
+  if (!schema) throw new Error('Missing insurance policy list response schema');
+  const ajv = new Ajv({ strict: true });
+  addFormats(ajv);
+  const accepts = ajv.compile(schema);
+  const policy = {
+    id: 'INS-TEST-1',
+    policyNumber: 'POL-TEST-1',
+    insurerName: 'بیمه نمونه',
+    coverage: 'THIRD_PARTY',
+    validFrom: '2027-03-01T00:00:00Z',
+    validTo: '2028-03-01T00:00:00Z',
+    premiumMinor: '9007199254740993',
+    insuredValueMinor: null,
+    status: 'ACTIVE',
+    daysUntilExpiry: 1,
+    renewalEligible: true,
+  };
+  const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' };
+  const mismatch = { ...fixture, result: 'MISMATCH', mismatchedFields: ['validFrom', 'validTo'] };
+  expect(
+    accepts([
+      { ...policy, verification: mismatch },
+      {
+        ...policy,
+        id: 'INS-TEST-2',
+        renewalEligible: false,
+        verification: { ...fixture, result: 'MATCH' },
+      },
+    ]),
+  ).toBe(true);
+  for (const verification of [
+    { ...mismatch, mismatchedFields: ['validTo', 'premiumMinor'] },
+    { ...mismatch, mismatchedFields: ['validFrom', 'validFrom'] },
+    { ...mismatch, result: 'MATCH' },
+    { ...mismatch, reference: { validTo: policy.validTo } },
+  ]) {
+    expect(accepts([{ ...policy, verification }])).toBe(false);
+  }
+});
+
 it('requires a scoped receipt on insurance policy writes without exposing raw identifiers', async () => {
   const document = await buildDocument();
   const response = document.paths['/v1/assets/{id}/insurance-policies']?.post?.responses['201'];
