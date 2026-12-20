@@ -21,6 +21,13 @@ const principal = createSystemContext({
   callerService: 'economic-service',
   correlationId: 'test-posting',
 });
+const buyer = {
+  ...principal,
+  authType: 'USER' as const,
+  roles: ['DRIVER'],
+  userId,
+  platformUserId: true,
+};
 
 // Run the reservation path with synthetic owner/settlement responses. Capture
 // the actual evaluation and detail insert parameters independently of its return.
@@ -430,6 +437,48 @@ describe('isolated purchase posting simulation', () => {
       expect(handler.postedPoints(first, ruleId)).toBe(5);
     }));
 
+  it('binds personal totals to the authenticated tenant and buyer without granting service rights', () =>
+    runWithContext(principal, async () => {
+      const db = { $queryRaw: jest.fn() };
+      const read = jest.fn().mockResolvedValue(await reserve(first, 15n));
+      const simulation = new PurchasePostingSimulation(read, clear, db);
+      const personal = () => simulation.myStatement(first.orderId);
+      expect(await simulation.simulate(first)).toBe(5);
+      const purchase = { ...first, settlementId: applied.settlementId };
+      const reversal = simulation.reversal(purchase);
+      expect(reversal).not.toBeNull();
+      expect(personal).toThrow();
+      for (const change of [
+        { roles: ['SUPPLIER'] },
+        { roles: ['AUDITOR', 'DRIVER'] },
+        { platformUserId: false },
+      ]) {
+        expect(() => runWithContext({ ...buyer, ...change }, personal)).toThrow();
+      }
+      expect(runWithContext({ ...buyer, organizationId: supplier }, personal)).toBeNull();
+      expect(runWithContext({ ...buyer, userId: 'USR-OTHER' }, personal)).toBeNull();
+      await runWithContext(buyer, async () => {
+        expect(simulation.myStatement(second.orderId)).toBeNull();
+        const copy = personal();
+        if (!copy) throw new Error('Missing fixture statement');
+        copy.netPoints = '0';
+        expect(await simulation.simulate(first)).toBeNull();
+        expect(await simulation.compensate(organizationId, caseId)).toBeNull();
+        expect(await simulation.reconcile({ organizationId, userId })).toBeNull();
+        expect(simulation.statement(purchase)).toBeNull();
+        expect(simulation.reversal(purchase)).toBeNull();
+        expect(await reversal?.simulate(purchase, caseId)).toBeNull();
+        expect(await reversal?.reconcile(purchase)).toBeNull();
+        expect(personal()).toStrictEqual({
+          originalPoints: '5',
+          compensationPoints: '0',
+          netPoints: '5',
+        });
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+    }));
+
   it('recovers by case ID and offsets each frozen grant once across concurrent applied siblings', () =>
     runWithContext(principal, async () => {
       const bonus = `RWR_${'2'.repeat(26)}`;
@@ -440,6 +489,9 @@ describe('isolated purchase posting simulation', () => {
       const read = jest.fn().mockResolvedValueOnce(frozen);
       const handler = () => new PurchasePostingSimulation(read, clear, store);
       expect(await handler().simulate(first)).toBe(16);
+      const personal = () => runWithContext(buyer, () => handler().myStatement(first.orderId));
+      const awarded = { originalPoints: '16', compensationPoints: '0', netPoints: '16' };
+      expect(personal()).toStrictEqual(awarded);
       const opening = handler().statement(purchase);
       if (!opening) throw new Error('Expected seeded posting');
       const reversalId = `SRV_${'1'.repeat(26)}`;
@@ -489,10 +541,12 @@ describe('isolated purchase posting simulation', () => {
       expect(await compensate(reversalId)).toBeNull();
       expect(handler().statement(purchase)).toEqual(opening);
 
+      expect(personal()).toStrictEqual(awarded);
       snapshot = full;
       const results = await Promise.all([reversalId, sibling, reversalId].map(compensate));
       expect(results.sort()).toEqual([0, 0, 2]);
       expect(await compensate(sibling)).toBe(0);
+      expect(personal()).toStrictEqual({ ...awarded, compensationPoints: '-16', netPoints: '0' });
       const closing = {
         ...opening,
         compensationPoints: -16n,
@@ -644,6 +698,11 @@ describe('isolated purchase posting simulation', () => {
       for (const added of [2, 0]) {
         db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([full]);
         expect(await handler().reversal(purchase)?.simulate(purchase, reversalId)).toBe(added);
+        expect(runWithContext(buyer, () => handler().myStatement(first.orderId))).toStrictEqual({
+          originalPoints: '16',
+          compensationPoints: '-16',
+          netPoints: '0',
+        });
         expect(await handler().simulate(first)).toBe(0);
         expect(handler().statement(purchase)).toEqual(closing);
         expect(handler().statement(otherBuyer)).toBeNull();
@@ -944,6 +1003,8 @@ describe('isolated purchase posting simulation', () => {
       expect(deltas.sort()).toEqual([0, 0, 0, 0, 0, 5]);
       expect(ledger.postedPoints(first, ruleId)).toBe(15);
       expect(ledger.postedPoints(second, ruleId)).toBe(5);
+      // This fixture has no grant identities for verifying offsets.
+      expect(runWithContext(buyer, () => ledger.myStatement(second.orderId))).toBeNull();
       const exhausted = await reserve(third, 20n);
       expect(exhausted.decision).toEqual({ eligible: false, reason: 'NO_ELIGIBLE_RULE' });
       fixture.set(third.orderId, exhausted);
