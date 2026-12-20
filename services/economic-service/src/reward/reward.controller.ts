@@ -281,6 +281,11 @@ export class RewardController {
                 description:
                   'Whether the grant rule belongs to the frozen evaluation. Present on every grant only when outstandingRuleCount is available.',
               },
+              matchesReservationPoints: {
+                type: 'boolean',
+                description:
+                  'Whether posted points equal the frozen reservation after caps. Omitted unless the rule matched and reservation detail exists.',
+              },
             },
           },
         },

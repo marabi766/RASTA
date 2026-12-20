@@ -112,6 +112,7 @@ export interface PurchaseDetail extends RewardOwner {
     id: string;
     triggerEvent: typeof PURCHASE_TRIGGER;
     matchesEvaluation?: boolean;
+    matchesReservationPoints?: boolean;
     points: number;
     grantedAt: string;
   })[];
@@ -156,6 +157,36 @@ function grantBoundary(day: string, edge: 'start' | 'end'): Date {
 
 function inGrantRange(at: Date, bounds: GrantBounds): boolean {
   return (!bounds.gte || at >= bounds.gte) && (!bounds.lt || at < bounds.lt);
+}
+
+// Only frozen detail records the amount after clipping. Legacy evaluations
+// can establish rule membership without establishing the number of points.
+async function purchaseReservationPoints(
+  tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
+  owner: RewardOwner,
+  orderId: string,
+  frozen: ReadonlySet<string>,
+): Promise<Map<string, number>> {
+  type Row = RewardOwner & { ruleId: string; points: number };
+  const rows = await tx.$queryRaw<Row[]>(Prisma.sql`
+    SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
+           d.rule_id AS "ruleId", d.points
+    FROM reward_source_evaluation e
+    JOIN reward_purchase_reservation_detail d
+      ON d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
+     AND d.source_reference = e.source_reference AND d.rule_id = ANY(e.rule_ids)
+    WHERE e.organization_id = ${owner.organizationId} AND e.subject_user_id = ${owner.userId}
+      AND e.trigger_event = ${PURCHASE_TRIGGER} AND e.source_reference = ${orderId}
+      AND e.origin = 'EVENT' AND e.outcome = 'EVALUATED'
+  `);
+  assertOwnRewardRows(rows);
+  const reserved = new Map<string, number>();
+  for (const { ruleId, points } of rows) {
+    if (!frozen.has(ruleId) || reserved.has(ruleId) || !Number.isSafeInteger(points) || points <= 0)
+      throw RastaError.forbidden();
+    reserved.set(ruleId, points);
+  }
+  return reserved;
 }
 
 // Start with the frozen decisions, including those with no grant. Apply the
@@ -1350,18 +1381,28 @@ export class RewardService {
         const frozen = frozenPurchaseRules(evaluation.ruleIds);
         if (!frozen) return detail;
         const outstanding = new Set(frozen);
-        const matchedGrants = new Set<string>();
+        const matchedGrants = new Map<string, string>();
         for (const { id, ruleId } of rows) {
-          if (frozen.has(ruleId)) matchedGrants.add(id);
+          if (frozen.has(ruleId)) matchedGrants.set(id, ruleId);
           outstanding.delete(ruleId);
         }
+        const reserved = matchedGrants.size
+          ? await purchaseReservationPoints(tx, scope, anchor.sourceReference, frozen)
+          : undefined;
         return {
           ...detail,
           outstandingRuleCount: outstanding.size,
-          grants: grants.map((grant) => ({
-            ...grant,
-            matchesEvaluation: matchedGrants.has(grant.id),
-          })),
+          grants: grants.map((grant) => {
+            const ruleId = matchedGrants.get(grant.id);
+            const expected = ruleId === undefined ? undefined : reserved?.get(ruleId);
+            return {
+              ...grant,
+              matchesEvaluation: ruleId !== undefined,
+              ...(expected !== undefined && {
+                matchesReservationPoints: grant.points === expected,
+              }),
+            };
+          }),
         };
       },
       { isolationLevel: 'RepeatableRead' },

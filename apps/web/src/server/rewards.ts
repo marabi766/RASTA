@@ -80,7 +80,13 @@ export interface PurchaseGroup {
   readonly detailToken?: string;
   readonly outstandingRuleCount?: number;
   subtotal: number;
-  grants: { points: number; grantedAt: string; ruleToken?: string; matchesEvaluation?: boolean }[];
+  grants: {
+    points: number;
+    grantedAt: string;
+    ruleToken?: string;
+    matchesEvaluation?: boolean;
+    matchesReservationPoints?: boolean;
+  }[];
 }
 
 interface MyRewards {
@@ -271,12 +277,19 @@ export async function fetchMyRewards(
               id: grantCursor,
               triggerEvent: z.literal(purchaseTrigger),
               matchesEvaluation: z.boolean().optional(),
+              matchesReservationPoints: z.boolean().optional(),
             })
             .strict(),
         ),
       })
       .strict()
       .refine(({ grossPoints, grants, outstandingRuleCount }) => {
+        if (
+          grants.some(
+            (row) => row.matchesReservationPoints !== undefined && row.matchesEvaluation !== true,
+          )
+        )
+          return false;
         // Older responses may include only the count. Never infer a grant match from it.
         if (grants.some((row) => row.matchesEvaluation !== undefined)) {
           if (
@@ -317,12 +330,15 @@ export async function fetchMyRewards(
           {
             subtotal: grossPoints,
             outstandingRuleCount,
-            grants: grants.map(({ id, points, grantedAt, matchesEvaluation }) => ({
-              points,
-              grantedAt,
-              matchesEvaluation,
-              ruleToken: purchaseRuleToken(session, id),
-            })),
+            grants: grants.map(
+              ({ id, points, grantedAt, matchesEvaluation, matchesReservationPoints }) => ({
+                points,
+                grantedAt,
+                matchesEvaluation,
+                matchesReservationPoints,
+                ruleToken: purchaseRuleToken(session, id),
+              }),
+            ),
           },
         ],
       },
