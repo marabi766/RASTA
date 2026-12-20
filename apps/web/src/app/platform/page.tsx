@@ -7,12 +7,13 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { roleLabel } from '@/lib/organization-fields';
 import { currentSession } from '@/server/current-session';
 import { fetchCurrentUser } from '@/server/identity';
-import { fetchProvinceSnapshot } from '@/server/province-overview';
+import { fetchProvinceAdministration } from '@/server/province-overview';
 import { globalRealmRoles } from '@/server/realm-roles';
 import { actingScope, workReportScope } from '@/server/session-organization';
 import { AppShell, ButtonLink, PageHeader, Section, TopBar } from '@/ui';
 
 import { ProvinceBoard } from './ProvinceBoard';
+import { ProvinceConfiguration } from './ProvinceConfiguration';
 
 export const metadata = { title: 'مدیریت سامانه | رستا' };
 
@@ -21,8 +22,8 @@ export default async function PlatformPage() {
   if (!session) redirect('/login?returnTo=/platform');
   if (!globalRealmRoles(session.accessToken).includes('SYSTEM_ADMIN')) notFound();
 
-  const [province, identity] = await Promise.all([
-    fetchProvinceSnapshot(session),
+  const [{ board, canViewConfiguration }, identity] = await Promise.all([
+    fetchProvinceAdministration(session),
     fetchCurrentUser(session),
   ]);
 
@@ -33,7 +34,10 @@ export default async function PlatformPage() {
       sidebar={<PortalSidebar session={session} currentHref="/platform" />}
     >
       <PageHeader actions={<Presentation />} title="مدیریت سامانه" description="سازمان‌ها، حدود دسترسی و رویدادهای ثبت‌شدهٔ رستا." />
-      <ProvinceBoard data={province} />
+      {canViewConfiguration && identity.kind === 'USER' && identity.user.status === 'ACTIVE' && (
+        <ProvinceConfiguration />
+      )}
+      <ProvinceBoard data={board} />
       <div className="grid gap-4 lg:grid-cols-2">
         {workReportScope(session) === 'platform' && (
           <Section headingId="platform-reports" title="گزارش کار">

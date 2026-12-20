@@ -83,6 +83,7 @@ it('remounts the platform shell with the pinned organization and its Persian lab
     keys.push(shell.key);
     const { labels, html } = await renderTenantPage(shell);
     expect(labels).toEqual([organization.name]);
+    expect(html.includes('پیکربندی استان')).toBe(organization.id === first.id);
     expect(html).toContain('/platform/organizations/' + first.id + '/members');
     expect(html).toContain('href="/work-report"');
     expect(gateway).toHaveBeenCalledWith(
@@ -101,13 +102,14 @@ it('refuses an organization admin without a global admin role before any directo
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it('omits the platform report for admins acting with the auditor role', async () => {
+it('omits configuration and the platform report for admins acting with the auditor role', async () => {
   jest.mocked(currentSession).mockResolvedValue({
     ...session(first.id, ['SYSTEM_ADMIN']),
     accessToken: actingAccessToken(first.id, ['AUDITOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
   });
   gateway.mockImplementation(async ({ path }) => {
-    if (path === '/v1/organizations?limit=100') return page([]);
+    if (path === '/v1/organizations?limit=100') return page([office]);
+    if (path === pendingPath) return page([]);
     if (path === '/v1/organizations/' + first.id) return { correlationId: 'org', data: first };
     if (path === '/v1/users/me') {
       return { correlationId: 'profile', data: { id: 'test-reader', username: 'test-reader', status: 'ACTIVE' } };
@@ -116,6 +118,63 @@ it('omits the platform report for admins acting with the auditor role', async ()
   });
   const { html } = await renderTenantPage(await PlatformPage());
   expect(html).not.toContain('href="/work-report"');
+  expect(html).not.toContain('پیکربندی استان');
+});
+
+it.each([
+  { provinceId: 'other', status: 'ACTIVE', complete: true },
+  { provinceId: 'TEST', status: 'ACTIVE', complete: true },
+  { provinceId: undefined, status: 'ACTIVE', complete: true },
+  { provinceId: 'test', status: 'INACTIVE', complete: true },
+  { provinceId: 'test', status: 'ACTIVE', complete: false },
+])(
+  'withholds configuration without verified local scope and identity (%#)',
+  async ({ provinceId, status, complete }) => {
+    // The token still names the local office. Only the session pin counts.
+    jest.mocked(currentSession).mockResolvedValue(session(second.id, ['SYSTEM_ADMIN']));
+    const pinned = {
+      ...second,
+      type: 'DEHYARI',
+      metadata: { provinceId, directoryCounty: 'شهرستان دیگر، استان test' },
+    };
+    gateway.mockImplementation(async ({ path }) => {
+      if (path === '/v1/organizations?limit=100') {
+        return page([office, pinned], complete ? null : second.id);
+      }
+      if (path === pendingPath) return page([]);
+      if (path === '/v1/organizations/' + second.id) return { correlationId: 'org', data: second };
+      if (path === '/v1/users/me') {
+        return {
+          correlationId: 'profile',
+          data: { id: 'test-reader', username: 'test-reader', status },
+        };
+      }
+      throw new Error('Unexpected read');
+    });
+    const { html } = await renderTenantPage(await PlatformPage());
+    expect(html).not.toContain('پیکربندی استان');
+    expect(html).not.toContain('سفارش مستقیم قطعات');
+  },
+);
+
+it('withholds deployment configuration when an unpinned token gains an active organization', async () => {
+  jest.mocked(currentSession).mockResolvedValue({
+    ...session(first.id, ['SYSTEM_ADMIN']),
+    organizationId: null,
+  });
+  gateway.mockImplementation(async ({ path }) => {
+    if (path === '/v1/organizations?limit=100') return page([office]);
+    if (path === pendingPath) return page([]);
+    if (path === '/v1/users/me') {
+      return {
+        correlationId: 'profile',
+        data: { id: 'test-reader', username: 'test-reader', status: 'ACTIVE' },
+      };
+    }
+    throw new Error('Unexpected read');
+  });
+  const { html } = await renderTenantPage(await PlatformPage());
+  expect(html).not.toContain('پیکربندی استان');
 });
 
 it('reads the compact board only on an unpinned global admin home', async () => {
@@ -140,6 +199,8 @@ it('reads the compact board only on an unpinned global admin home', async () => 
   expect(html).toContain('نمای دهیاری‌های استان');
   expect(html).toContain('نمونه');
   expect(html).not.toContain('/members');
+  expect(html).not.toContain('پیکربندی استان');
+  expect((await renderTenantPage(await PlatformPage())).html).toContain('پیکربندی استان');
 });
 
 it('limits both cursor chains to authorized GETs and projects only local aggregates', async () => {
