@@ -196,7 +196,13 @@ describe('SYSTEM issuance delivery', () => {
       await expect(simulate()).resolves.toStrictEqual(first);
       release(revoked);
       await expect(pending).resolves.toStrictEqual(refused);
-      expect(simulation.reversal(request)?.balance(request)?.netPoints).toBe(0);
+      expect(simulation.history(historyScope)).toStrictEqual([
+        { issuanceId, originalPoints: 50, compensationPoints: -50, remainingPoints: 0 },
+      ]);
+      expect(simulation.reversal(request)?.balance(request)).toStrictEqual({
+        netPoints: 0,
+        offsets: [{ issuanceId, ruleId: rule.ruleId, revokedAt: revoked.revokedAt, points: -50 }],
+      });
       expect(
         runWithContext(principal(otherTenant), () =>
           simulation.reversal(foreign)?.balance(foreign),
