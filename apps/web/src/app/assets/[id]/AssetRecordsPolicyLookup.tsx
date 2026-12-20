@@ -342,16 +342,43 @@ interface Interval {
   readonly until: number;
 }
 
-function missingPeriods(range: Interval, periods: readonly Interval[]): Interval[] {
+interface Contributor {
+  readonly policy: PolicyItem;
+  readonly index: number;
+}
+
+interface Overlap extends Interval {
+  readonly contributors: readonly Contributor[];
+}
+
+function recordedPeriods(
+  range: Interval,
+  periods: readonly (Interval & { policy: PolicyItem })[],
+): { gaps: Interval[]; overlaps: Overlap[] } {
   const gaps: Interval[] = [];
+  const overlaps: Overlap[] = [];
+  const boundaries = periods.flatMap(({ from, until, policy }, index) => {
+    const record = { policy, index };
+    return [
+      { at: from, record, starts: true },
+      { at: until, record, starts: false },
+    ];
+  });
+  const active = new Set<Contributor>();
   let cursor = range.from;
-  // Periods are clipped to the range. Nested or touching records cannot reopen a gap.
-  for (const { from, until } of [...periods].sort((a, b) => a.from - b.from)) {
-    if (cursor < from) gaps.push({ from: cursor, until: from });
-    cursor = Math.max(cursor, until);
+  // Matches are clipped and half-open. All changes at the same instant take
+  // effect before the next span, so touching records never overlap.
+  for (const { at, record, starts } of boundaries.sort((a, b) => a.at - b.at)) {
+    if (cursor < at) {
+      if (!active.size) gaps.push({ from: cursor, until: at });
+      if (active.size > 1) overlaps.push({ from: cursor, until: at, contributors: [...active] });
+    }
+    if (starts) active.add(record);
+    else active.delete(record);
+    cursor = at;
   }
   if (cursor < range.until) gaps.push({ from: cursor, until: range.until });
-  return gaps;
+  return { gaps, overlaps };
 }
 
 // Each endpoint is a Tehran calendar boundary. Historical days can be shorter or longer than 24h.
@@ -448,7 +475,7 @@ function HistoryByDate({
         return from < until ? [{ policy, from, until }] : [];
       })
     : [];
-  const gaps = range && coverage ? missingPeriods(range, matches) : null;
+  const periods = range && coverage ? recordedPeriods(range, matches) : null;
   // Only offer pairs within these results. Never retain policy data across a history refresh.
   const choices = comparison ? comparablePolicies(matches.map(({ policy }) => policy)) : [];
   const scope = JSON.stringify([
@@ -495,7 +522,7 @@ function HistoryByDate({
       <legend className="px-1 font-medium">جست‌وجو در سوابق بیمه بر اساس تاریخ</legend>
       <p className="text-content-muted">
         برای بررسی یک روز، فقط تاریخ آغاز را وارد کنید. بازه شامل روز پایان هم می‌شود. برای دیدن
-        فاصله‌های زمانی در سوابق، نوع پوشش را انتخاب کنید.
+        فاصله‌ها و هم‌پوشانی‌های زمانی در سوابق، نوع پوشش را انتخاب کنید.
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
         <HistoryDateField
@@ -578,16 +605,16 @@ function HistoryByDate({
           پوشش بیمه یا استعلام زنده از بیمه‌گر را تأیید نمی‌کند.
         </p>
       )}
-      {gaps && (
+      {periods && (
         <section aria-label="فاصله‌های زمانی در سوابق" aria-live="polite" className="space-y-1">
           <p>این بررسی شامل سوابق قابل مشاهدهٔ همین نوع پوشش، حتی بیمه‌نامه‌های لغوشده، است.</p>
-          {gaps.length ? (
+          {periods.gaps.length ? (
             <>
               <p className="font-medium">
                 بازه‌های بدون سابقهٔ {policyCoverageLabel(coverage)} به وقت تهران
               </p>
               <ul className="list-inside list-disc">
-                {gaps.map(({ from, until }) => (
+                {periods.gaps.map(({ from, until }) => (
                   <li key={from}>
                     از {comparisonTime(new Date(from).toISOString())} تا پیش از{' '}
                     {comparisonTime(new Date(until).toISOString())}
@@ -603,6 +630,40 @@ function HistoryByDate({
           )}
         </section>
       )}
+      {periods && (
+        <section aria-label="هم‌پوشانی‌های زمانی در سوابق" className="space-y-1">
+          <p aria-live="polite" className="font-medium">
+            {periods.overlaps.length
+              ? `هم‌پوشانی دوره‌های ثبت‌شدهٔ ${policyCoverageLabel(coverage)} به وقت تهران`
+              : `در سوابق قابل مشاهدهٔ ${policyCoverageLabel(coverage)} برای این بازه هم‌پوشانی پیدا نشد.`}
+          </p>
+          {periods.overlaps.length > 0 && (
+            <ol className="divide-y divide-border [overflow-wrap:anywhere]">
+              {periods.overlaps.map(({ from, until, contributors }) => (
+                <li key={from} className="py-2">
+                  از {comparisonTime(new Date(from).toISOString())} تا پیش از{' '}
+                  {comparisonTime(new Date(until).toISOString())}
+                  {contributors.map(({ policy, index }) => (
+                    <a
+                      key={policy.id}
+                      className="block py-2 underline underline-offset-4"
+                      href={`#${policy.historyAnchor ?? `${resultPrefix}-${index}`}`}
+                      onClick={(event) => {
+                        if (!policy.historyAnchor) return;
+                        event.preventDefault();
+                        onReveal(policy.historyAnchor);
+                      }}
+                    >
+                      سابقهٔ {fa(index + 1)} — <Identifier>{policy.number}</Identifier> —{' '}
+                      <IsolatedText>{policy.insurer}</IsolatedText>
+                    </a>
+                  ))}
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+      )}
       {choices.length > 0 && (
         <p>برای مقایسه، دو بیمه‌نامه با پوشش یکسان را به ترتیب دلخواه انتخاب کنید.</p>
       )}
@@ -610,7 +671,11 @@ function HistoryByDate({
         <ul className="divide-y divide-border [overflow-wrap:anywhere]">
           {matches.map(({ policy: p }, index) => (
             <li key={p.id} className="space-y-1 py-2">
-              <div id={`${resultPrefix}-${index}`} className="space-y-1">
+              <div
+                id={`${resultPrefix}-${index}`}
+                tabIndex={-1}
+                className="scroll-mt-24 space-y-1 target:ring-2 target:ring-accent"
+              >
                 <p className="font-medium">
                   <Identifier>{p.number}</Identifier> — <IsolatedText>{p.insurer}</IsolatedText> —{' '}
                   {policyCoverageLabel(p.coverage)}
