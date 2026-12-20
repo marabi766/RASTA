@@ -196,6 +196,49 @@ function reservationLabel(matches: boolean | undefined): string {
     : 'امتیاز ثبت‌شده با مقدار رزروشده مغایرت دارد';
 }
 
+function GrantFacts({
+  grant,
+  detail,
+}: {
+  grant: PurchaseGroup['grants'][number];
+  detail: boolean;
+}): React.JSX.Element {
+  const { grantedAt, matchesEvaluation, matchesReservationPoints, reservedPoints } = grant;
+  const reserved = detail && matchesEvaluation ? reservedPoints : undefined;
+  return (
+    <>
+      <time className="text-content-muted" dateTime={grantedAt}>
+        {formatJalaliDateTime(grantedAt)}
+      </time>
+      <div>
+        {detail && reserved === undefined && (
+          <span className="text-xs text-content-muted">ثبت‌شده </span>
+        )}
+        <GrantPoints posted={grant.points} reserved={reserved} />
+        {detail && (
+          <p className="text-xs text-content-muted">{evaluationLabel(matchesEvaluation)}</p>
+        )}
+        {detail && matchesEvaluation && (
+          <>
+            {reserved === undefined && (
+              <p className="text-xs text-content-muted">مقدار امتیاز رزروشده نامشخص است</p>
+            )}
+            <p
+              className={
+                matchesReservationPoints === false
+                  ? 'text-xs font-medium'
+                  : 'text-xs text-content-muted'
+              }
+            >
+              {reservationLabel(matchesReservationPoints)}
+            </p>
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
 interface GrantView {
   visible: PurchaseGroup['grants'];
   active?: GrantFilter;
@@ -547,11 +590,25 @@ function ComparePurchases({
           </dl>
           <div className="grid grid-cols-2 gap-3">
             {columns.map(({ index, detail }) => (
-              <div key={index}>
+              <div key={index} className="min-w-0">
                 <span className="sr-only">خرید {points(index + 1)}</span>
                 <ReversalStatus
                   evidence={detail ? (detail.reversal ?? 'MISSING') : 'UNAVAILABLE'}
                 />
+                {detail && (
+                  <details className="mt-2 rounded-md border border-border px-2 text-sm">
+                    <summary className="cursor-pointer py-3 font-medium text-accent-on-surface">
+                      پاداش‌های خرید {points(index + 1)} ({points(detail.grants.length)})
+                    </summary>
+                    <ul className="divide-y divide-border border-t border-border">
+                      {detail.grants.map((grant, position) => (
+                        <li key={position} className="space-y-1 py-2">
+                          <GrantFacts grant={grant} detail />
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
               </div>
             ))}
           </div>
@@ -692,59 +749,23 @@ function PurchaseHistory({
               </div>
             )}
             <ul className="mt-3 divide-y divide-border border-t border-border">
-              {(grantView?.visible ?? grants).map(
-                (
-                  {
-                    points: value,
-                    grantedAt,
-                    ruleToken,
-                    matchesEvaluation,
-                    matchesReservationPoints,
-                    reservedPoints,
-                  },
-                  component,
-                ) => (
-                  <li
-                    key={component}
-                    className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
-                  >
-                    <time className="text-content-muted" dateTime={grantedAt}>
-                      {formatJalaliDateTime(grantedAt)}
-                    </time>
-                    <div>
-                      <GrantPoints
-                        posted={value}
-                        reserved={detail && matchesEvaluation ? reservedPoints : undefined}
-                      />
-                      {detail && (
-                        <p className="text-xs text-content-muted">
-                          {evaluationLabel(matchesEvaluation)}
-                        </p>
-                      )}
-                      {detail && matchesEvaluation && (
-                        <p
-                          className={
-                            matchesReservationPoints === false
-                              ? 'text-xs font-medium'
-                              : 'text-xs text-content-muted'
-                          }
-                        >
-                          {reservationLabel(matchesReservationPoints)}
-                        </p>
-                      )}
-                    </div>
-                    {detail && ruleToken && (
-                      <ButtonLink
-                        tone="quiet"
-                        href={ruleHref(ruleToken)}
-                        aria-label={`خریدهای مشمول همین قاعده برای پاداش ${points(component + 1)}`}
-                      >
-                        خریدهای مشمول همین قاعده
-                      </ButtonLink>
-                    )}
-                  </li>
-                ),
-              )}
+              {(grantView?.visible ?? grants).map((grant, component) => (
+                <li
+                  key={component}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
+                >
+                  <GrantFacts grant={grant} detail={detail} />
+                  {detail && grant.ruleToken && (
+                    <ButtonLink
+                      tone="quiet"
+                      href={ruleHref(grant.ruleToken)}
+                      aria-label={`خریدهای مشمول همین قاعده برای پاداش ${points(component + 1)}`}
+                    >
+                      خریدهای مشمول همین قاعده
+                    </ButtonLink>
+                  )}
+                </li>
+              ))}
             </ul>
             {detailToken && (
               <ButtonLink href={detailHref(detailToken)} tone="quiet">

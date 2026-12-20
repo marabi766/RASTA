@@ -3378,7 +3378,8 @@ describe('current page purchase review and comparison', () => {
     organizationId = owner.organizationId,
     failure = 503,
     rows = purchases,
-    conflicting?: 'overlap' | 'wrong subtotal' | 'wrong owner' | 'partial reservation',
+    conflicting?:
+      'overlap' | 'wrong subtotal' | 'wrong owner' | 'partial reservation' | 'unmatched',
   ): string[] {
     const historyPage = (priorOrders: number) => ({
       balance: { ...balance, organizationId },
@@ -3423,21 +3424,23 @@ describe('current page purchase review and comparison', () => {
       if (!row) throw new Error('Unexpected detail');
       const items = [row, extra].filter((item) => item.sourceReference === row.sourceReference);
       // One grant is outside the visible history page.
-      if (index === 0) items.push({ ...extra, id: rewardId(8), points: 2 });
+      if (index === 0)
+        items.push({ ...extra, id: rewardId(8), points: 2, grantedAt: '2026-04-03T10:00:00.000Z' });
       if (index === 1 && conflicting === 'overlap') items.push(extra);
-      const grants = items.map(({ id, triggerEvent, grantedAt, points }) => ({
-        ...owner,
-        id,
-        triggerEvent,
-        grantedAt,
-        points,
-        matchesEvaluation: true,
-        ...(index < 2 &&
-          !(conflicting === 'partial reservation' && id === extra.id) && {
-            reservedPoints: index === 0 ? 8 : 13,
-            matchesReservationPoints: false,
-          }),
-      }));
+      const grants = items.map(({ id, triggerEvent, grantedAt, points }) => {
+        const grant = { ...owner, id, triggerEvent, grantedAt, points };
+        if (conflicting === 'unmatched' && id === extra.id)
+          return { ...grant, matchesEvaluation: false };
+        const matched = { ...grant, matchesEvaluation: true };
+        if (index >= 2) return matched;
+        if (conflicting === 'partial reservation' && id === extra.id)
+          return { ...matched, matchesReservationPoints: false };
+        return {
+          ...matched,
+          reservedPoints: index === 0 ? 8 : 13,
+          matchesReservationPoints: false,
+        };
+      });
       return Response.json({
         ...owner,
         ...(index === 1 && conflicting === 'wrong owner' && { organizationId: 'ORG-B' }),
@@ -3470,11 +3473,19 @@ describe('current page purchase review and comparison', () => {
     return table?.match(/[۰-۹]+ امتیاز|نامشخص/g) ?? [];
   }
 
+  function grantDetails(html: string): string[] {
+    const section = html.split('id="purchase-comparison"')[1]?.split('</form>')[1] ?? '';
+    return (section.match(/<details\b.*?<\/details>/gs) ?? []).filter((item) =>
+      item.includes('پاداش‌های خرید'),
+    );
+  }
+
   it('compares only the two selected complete details in buyer order without inferring debits', async () => {
     const reads = fixture();
     const history = await render(query);
     expect(history).toContain('>خرید ۶</span>');
     const pair = choices(history).slice(0, 2).reverse();
+    expect(grantDetails(history)).toEqual([]);
     expect(reads).toEqual([]);
     pair.forEach((value, position) => {
       expect(JSON.parse(Buffer.from(value.split('.')[0] ?? '', 'base64url').toString())).toEqual({
@@ -3500,7 +3511,32 @@ describe('current page purchase review and comparison', () => {
     expect(page).toContain('برگشت بخشی از مبلغ تسویه ثبت شده است.');
     expect(page).toContain('درخواست برگشت در دست بررسی است.');
     expect(page).toContain('این وضعیت به معنی کسر امتیاز نیست.');
+    const details = grantDetails(page);
+    expect(details).toHaveLength(2);
+    expect(details[0]).toContain('پاداش‌های خرید ۲ (۱)');
+    expect(details[1]).toContain('پاداش‌های خرید ۱ (۳)');
+    const rows = details.map((section) => section.match(/<li\b.*?<\/li>/gs) ?? []);
+    expect(rows[0]).toHaveLength(1);
+    expect(rows[1]).toHaveLength(3);
+    expect(rows[0]?.[0]).toMatch(/۱۰ امتیاز.*<dd>۱۳<.*>−۳<.*مغایرت دارد/);
+    expect(rows[1]?.[0]).toMatch(/۱۰ امتیاز.*<dd>۸<.*>\+۲<.*مغایرت دارد/);
+    expect(rows[1]?.[1]).toMatch(/۵ امتیاز.*<dd>۸<.*>−۳</);
+    expect(rows[1]?.[2]).toMatch(
+      /2026-04-03T10:00:00.000Z">۱۴۰۵\/۰۱\/۱۴ ۱۳:۳۰<.*۲ امتیاز.*<dd>۸<.*>−۶</,
+    );
+    expectNotDisclosed(details, ['href=', 'ruleToken', 'USR-A', 'ORG-A', 'private-', 'RWD_']);
     expectNotDisclosed(page, ['private-', 'RWD_', 'APPLIED', '۹۹۹', 'ORG-A']);
+  });
+
+  it('keeps unmatched grants in their purchase without implying a reservation', async () => {
+    fixture(owner.organizationId, 503, purchases, 'unmatched');
+    const page = await render({ ...query, pair: choices(await render(query)).slice(0, 2) });
+    expect(amounts(page).slice(2, 4)).toEqual(['۱۶ امتیاز', '۱۳ امتیاز']);
+    const [first, second] = grantDetails(page);
+    const unmatched = first?.match(/<li\b.*?<\/li>/gs)?.[1];
+    expect(unmatched).toMatch(/ثبت‌شده.*۵ امتیاز.*خارج از قواعد ارزیابی اولیه/);
+    expect(unmatched).not.toMatch(/رزرو|<bdi/);
+    expect(second).not.toContain('خارج از قواعد ارزیابی اولیه');
   });
 
   it('distinguishes missing reservation and reversal evidence from an unavailable purchase', async () => {
@@ -3509,6 +3545,22 @@ describe('current page purchase review and comparison', () => {
     expect(amounts(page)).toEqual(['۱۰ امتیاز', ...Array<string>(5).fill('نامشخص')]);
     expect(page).toContain('وضعیت برگشت برای این خرید گزارش نشده است.');
     expect(page).toContain('جزئیات این خرید در دسترس نیست.');
+    expect(grantDetails(page)).toEqual([expect.stringContaining('پاداش‌های خرید ۴ (۱)')]);
+    expect(grantDetails(page)[0]).toContain('تطبیق امتیاز با مقدار رزروشده نامشخص است');
+    expectNotDisclosed(page, ['private-', 'RWD_']);
+  });
+
+  it('retains the second column when the first detail is unavailable', async () => {
+    fixture();
+    const page = await render({
+      ...query,
+      pair: choices(await render(query))
+        .slice(3, 5)
+        .reverse(),
+    });
+    expect(amounts(page).slice(0, 2)).toEqual(['نامشخص', '۱۰ امتیاز']);
+    expect(page).toMatch(/خرید ۵<\/span>.*جزئیات این خرید در دسترس نیست.*خرید ۴<\/span>/);
+    expect(grantDetails(page)).toEqual([expect.stringContaining('پاداش‌های خرید ۴ (۱)')]);
     expectNotDisclosed(page, ['private-', 'RWD_']);
   });
 
@@ -3516,6 +3568,11 @@ describe('current page purchase review and comparison', () => {
     fixture(owner.organizationId, 503, purchases, 'partial reservation');
     const page = await render({ ...query, pair: choices(await render(query)).slice(0, 2) });
     expect(amounts(page).slice(2, 4)).toEqual(['نامشخص', '۱۳ امتیاز']);
+    const rows = grantDetails(page)[0]?.match(/<li\b.*?<\/li>/gs);
+    expect(rows?.[0]).toContain('<dd>۸</dd>');
+    expect(rows?.[1]).toMatch(/۵ امتیاز.*مقدار امتیاز رزروشده نامشخص است.*مغایرت دارد/);
+    expect(rows?.[1]).not.toMatch(/اختلاف با رزرو|<bdi/);
+    expect(rows?.[2]).toContain('<dd>۸</dd>');
   });
 
   it.each(['wrong subtotal', 'wrong owner'] as const)(
@@ -3532,6 +3589,8 @@ describe('current page purchase review and comparison', () => {
         'نامشخص',
       ]);
       expect(page).not.toContain('برگشت بخشی از مبلغ تسویه ثبت شده است.');
+      expect(grantDetails(page)).toEqual([expect.stringContaining('پاداش‌های خرید ۱ (۳)')]);
+      expectNotDisclosed(page, ['ORG-B', 'private-', 'RWD_']);
     },
   );
 
