@@ -3479,6 +3479,48 @@
     "decision": "platform-wide: obtains the database clock; no domain rows accessed"
   },
   {
+    "file": "services/inventory-service/src/shared/command-authorization.spec.ts",
+    "line": 439,
+    "hash": "b6aaf50712aaeeed699b158e38e334f0ebdab648ec29106e68cf2f25e3ce5315",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock returns the held lock for the shipment command. No database access."
+  },
+  {
+    "file": "services/inventory-service/src/shared/command-authorization.spec.ts",
+    "line": 440,
+    "hash": "c0ef9796f4eed95cc3d613174efddc501d59b45b568544df6924ac24371b28c8",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock supplies a fixed clock for the shipment command. No database access."
+  },
+  {
+    "file": "services/inventory-service/src/shared/command-authorization.spec.ts",
+    "line": 1116,
+    "hash": "b6aaf50712aaeeed699b158e38e334f0ebdab648ec29106e68cf2f25e3ce5315",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock returns the held lock for warehouse creation. No database access."
+  },
+  {
+    "file": "services/inventory-service/src/shared/command-authorization.spec.ts",
+    "line": 1117,
+    "hash": "c0ef9796f4eed95cc3d613174efddc501d59b45b568544df6924ac24371b28c8",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock supplies the warehouse creation time. No database access."
+  },
+  {
+    "file": "services/inventory-service/src/shared/command-authorization.spec.ts",
+    "line": 1383,
+    "hash": "b6aaf50712aaeeed699b158e38e334f0ebdab648ec29106e68cf2f25e3ce5315",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock returns the held lock for the reservation command. No database access."
+  },
+  {
+    "file": "services/inventory-service/src/shared/command-authorization.spec.ts",
+    "line": 1589,
+    "hash": "b6aaf50712aaeeed699b158e38e334f0ebdab648ec29106e68cf2f25e3ce5315",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock returns the held lock for the stock command. No database access."
+  },
+  {
     "file": "services/inventory-service/src/shared/command.ts",
     "line": 54,
     "hash": "6b0ef4da284e59bc8c55a180a320ffeaa87b228d90f4140c5ea9286b382aff4c",
@@ -3582,6 +3624,13 @@
     "hash": "e10c02aa3eced6fdcd07ba3f74f527813d7aab9312631f3ad071f72a7d8f336b",
     "occurrence": 0,
     "decision": "platform-wide: shipment is visible to its owner and consignee or buyer; bound visible SQL fragment encodes these party predicates before returning data"
+  },
+  {
+    "file": "services/inventory-service/src/stock/stock.repository.spec.ts",
+    "line": 119,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock inspects movement bindings and returns a synthetic stock movement. No database access."
   },
   {
     "file": "services/inventory-service/src/stock/stock.repository.ts",
@@ -3809,10 +3858,171 @@
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
-    "line": 239,
-    "hash": "ea169cf317fa0b3ee248a74d8688a7a5408115f92616ed5ce6f895f7b33ab71b",
+    "line": 262,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
     "occurrence": 0,
-    "decision": "platform-wide: unit fixture inspects or stubs a recorded raw method; it never sends this reference to a live database"
+    "decision": "platform-wide: Jest mock supplies rejected product lock results for offer creation. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 266,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock assertion counts product locks on failed creation. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 343,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock supplies rejected offer lock results for an edit. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 351,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock assertion counts offer locks on failed edits. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 364,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 4,
+    "decision": "platform-wide: Jest mock supplies the original locked target before a mismatched reread. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 398,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 5,
+    "decision": "platform-wide: Jest mock assertion checks the operator correction lock arguments. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 814,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 6,
+    "decision": "platform-wide: Jest mock assertion counts shared product locks during offer creation. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 815,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 7,
+    "decision": "platform-wide: Jest mock assertion checks shared product lock arguments. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 823,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 8,
+    "decision": "platform-wide: Jest mock records product lock order relative to creation. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 988,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 9,
+    "decision": "platform-wide: Jest mock assertion checks the offer lock before snapshot comparison. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 997,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 10,
+    "decision": "platform-wide: Jest mock records offer lock order relative to snapshot loading. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 1048,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 11,
+    "decision": "platform-wide: Jest mock simulates publication while waiting for the draft lock. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 1089,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 12,
+    "decision": "platform-wide: Jest mock changes the offer reread under the simulated lock. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 1155,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 13,
+    "decision": "platform-wide: Jest mock assertion counts offer locks across command replays. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.audit.spec.ts",
+    "line": 1194,
+    "hash": "ec27d7be7e1f8847f9e356caee4f1163684e5f1cb2b8cabae0dca77c3e34ee21",
+    "occurrence": 14,
+    "decision": "platform-wide: Jest mock simulates a competing price or version change under lock. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 113,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock binding supplies a ranked id for inconsistent comparison rows. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 120,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock binding checks literal substring parameters in ranking. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 139,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock binding supplies product order for ranked group loading. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 211,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock binding supplies rankings for direct order priority comparisons. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 236,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 4,
+    "decision": "platform-wide: Jest mock binding supplies rankings for spare comparison slots. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 279,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 5,
+    "decision": "platform-wide: Jest mock binding supplies rankings when stock is insufficient. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 293,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 6,
+    "decision": "platform-wide: Jest mock binding supplies an empty ranked page. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 300,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 7,
+    "decision": "platform-wide: Jest mock binding checks eligible seller parameters after candidate checks. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 337,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 8,
+    "decision": "platform-wide: Jest mock binding checks rankings after seller approval lapses. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.service.ts",
@@ -3841,6 +4051,27 @@
     "hash": "5974cfa48165b9bb217bc49dd32b33b7ce762f146021f177142f54cc1ff8f520",
     "occurrence": 0,
     "decision": "platform-wide: Offer update locks the bound id FOR UPDATE with tenant scope except for platform operators. assertOfferOwner and an owner-scoped reread precede edits."
+  },
+  {
+    "file": "services/marketplace-service/src/order/order.controller.spec.ts",
+    "line": 1018,
+    "hash": "ea169cf317fa0b3ee248a74d8688a7a5408115f92616ed5ce6f895f7b33ab71b",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock stages offer debits on a copy of the stock fixture. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/order/order.controller.spec.ts",
+    "line": 1042,
+    "hash": "ea169cf317fa0b3ee248a74d8688a7a5408115f92616ed5ce6f895f7b33ab71b",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock assertion counts debit attempts before rollback. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/order/order.controller.spec.ts",
+    "line": 1054,
+    "hash": "ea169cf317fa0b3ee248a74d8688a7a5408115f92616ed5ce6f895f7b33ab71b",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock assertion counts debit attempts after retry. No database access."
   },
   {
     "file": "services/marketplace-service/src/order/order.repository.ts",

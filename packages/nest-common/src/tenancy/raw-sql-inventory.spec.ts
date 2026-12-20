@@ -196,6 +196,42 @@ describe('marketplace and inventory SQL', () => {
     expect(readFileSync(join(root, file), 'utf8').replace(/\s+/g, ' ')).toContain(fragment);
   });
 });
+describe('marketplace and inventory Jest references', () => {
+  const market = 'services/marketplace-service/src/';
+  const stock = 'services/inventory-service/src/';
+  const commands = stock + 'shared/command-authorization.spec.ts';
+
+  it.each<[string, RegExp, number]>([
+    [commands, /p\.tx\.\$queryRaw\b/g, 4],
+    [commands, /p\.tx\.\$queryRawUnsafe\b/g, 2],
+    [stock + 'stock/stock.repository.spec.ts', /tx\.\$queryRaw\b/g, 1],
+    [market + 'order/order.controller.spec.ts', /h\.tx\.\$executeRaw\b/g, 3],
+    [market + 'offer/catalogue.audit.spec.ts', /h\.tx\.\$queryRaw\b/g, 15],
+  ])('does not authorize executing %s mock %s', (file, method, count) => {
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    for (const row of reviewed) {
+      expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
+    }
+    const changed = sites(source.replace(method, '$&(sql)'), file);
+    expect(unclassified(changed, reviewed)).toHaveLength(count);
+  });
+
+  it('limits each search binding to the catalogue mock and rejects aliases', () => {
+    const file = market + 'offer/catalogue.search.spec.ts';
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    expect(reviewed).toHaveLength(9);
+    expect(source).toContain('const $queryRaw = jest.fn()');
+    const changed = source.replace(
+      /(const \{[^}]*?)\$queryRaw(?=[^}]*\}\s*=\s*catalogue\()/g,
+      '$1$queryRaw: execute',
+    );
+    expect(unclassified(sites(changed, file), reviewed)).toHaveLength(reviewed.length);
+  });
+});
 describe('asset insurance', () => {
   const insurance = 'services/asset-service/src/insurance/';
 
