@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { isDeepStrictEqual } from 'node:util';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -20,6 +21,11 @@ import { WORKFLOW } from '../policy/policy.state-machine';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RfqKeyProvider } from '../rfq/key-provider';
 import { ENV } from '../tokens';
+import {
+  createResolveApprovalDecisionTarget,
+  type ReadApprovalDecisionObservations,
+} from './approval-decision-target';
+import { APPROVAL_OBSERVATIONS, type ApprovalObservationRepository } from './approval-observation';
 import type { ApproverInboxDependencies } from './approver-inbox';
 import { APPROVER_INBOX_DEPENDENCIES, ApproverInboxController } from './approver-inbox.controller';
 
@@ -67,6 +73,14 @@ const first = Array.from({ length: pageSize }, (_, index) => round(index + 1));
 const last = round(pageSize, 'ORG-SECOND');
 const cursor = { approvalId: last.approvalId, organizationId: buyer };
 const target = first[0]!;
+const reviewed = {
+  approvalId: target.approvalId,
+  currentStepOrder: target.currentStepOrder,
+  terms: target.terms,
+};
+const key = 'review-key-001';
+type Observation = Awaited<ReturnType<ReadApprovalDecisionObservations>>[number];
+type Append = ApprovalObservationRepository['appendOnce'];
 const detailPath = path + '/' + target.approvalId;
 
 describe('isolated purchase order approver inbox', () => {
@@ -116,6 +130,48 @@ describe('isolated purchase order approver inbox', () => {
     clock: { now: async () => now },
     prisma: { transaction: async (run) => run(tx) },
   };
+  let original: Observation | undefined;
+  const inserted = jest.fn();
+  const observations: ReadApprovalDecisionObservations = async (scope) =>
+    original && isDeepStrictEqual(original.scope, scope) ? [original] : [];
+  const appendOnce = jest.fn<ReturnType<Append>, Parameters<Append>>(
+    async (_tx, scope, detail, trace) => {
+      const { issuer, subject, userId } = scope.actor;
+      if (!issuer || !subject) return [];
+      // Emulate the unique insert, including a yield before contention.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (!original) {
+        original = {
+          scope: { ...scope, actor: { issuer, subject, userId }, roles: [role] },
+          detail,
+          request: {
+            id: scope.id,
+            organizationId: target.terms.organizationId,
+            rfqId: target.terms.rfqId,
+            terms: target.terms,
+            step: { stepOrder: step.stepOrder, authorityOrganizationId: authority, role },
+          },
+        };
+        inserted(trace);
+      }
+      return observations(scope);
+    },
+  );
+  const repository: ApprovalObservationRepository = { appendOnce, read: observations };
+  const resolve = createResolveApprovalDecisionTarget(repository.read);
+  const scope = {
+    id: target.approvalId,
+    key,
+    authorityOrganizationId: authority,
+    roles: [role],
+    actor: { issuer: 'test', subject: 'approver', userId: 'USR-APPROVER' },
+  };
+  const observe = (body: object = reviewed, token = role): request.Test =>
+    request(app.getHttpServer())
+      .post(detailPath + '/observation')
+      .set('Authorization', 'Bearer ' + token)
+      .set('Idempotency-Key', key)
+      .send(body);
   const get = (token = role, route = path): request.Test =>
     request(app.getHttpServer())
       .get(route)
@@ -126,11 +182,14 @@ describe('isolated purchase order approver inbox', () => {
     const tokenVerifier = {
       async verifyUserToken(token: string) {
         const organizationId = token === 'foreign' ? 'ORG-OTHER' : authority;
-        const localRole = ['foreign', 'unlinked', 'SYSTEM_ADMIN'].includes(token) ? role : token;
+        const localRole = ['foreign', 'unlinked', 'SYSTEM_ADMIN', 'peer'].includes(token)
+          ? role
+          : token;
         return {
-          sub: 'approver',
+          sub: token === 'peer' ? 'peer' : 'approver',
           issuer: 'test',
-          rastaUserId: token === 'unlinked' ? undefined : 'USR-APPROVER',
+          rastaUserId:
+            token === 'unlinked' ? undefined : token === 'peer' ? 'USR-PEER' : 'USR-APPROVER',
           organizationId,
           organizationIds: [organizationId],
           organizationRoles: [organizationId + ':' + localRole],
@@ -146,6 +205,7 @@ describe('isolated purchase order approver inbox', () => {
     const module = await Test.createTestingModule({
       controllers: [ApproverInboxController],
       providers: [
+        { provide: APPROVAL_OBSERVATIONS, useValue: repository },
         { provide: APPROVER_INBOX_DEPENDENCIES, useValue: dependencies },
         { provide: ENV, useValue: env },
         {
@@ -171,6 +231,7 @@ describe('isolated purchase order approver inbox', () => {
 
   beforeEach(() => {
     profile.modules = ['procurement', 'rfq'];
+    original = undefined;
     jest.clearAllMocks();
     audit.mockResolvedValue(undefined);
   });
@@ -178,6 +239,132 @@ describe('isolated purchase order approver inbox', () => {
 
   it('stays out of the production module', () => {
     expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(ApproverInboxController);
+  });
+
+  it('binds concurrent reviews once and resolves the original after the inbox advances', async () => {
+    await Promise.all(
+      [observe(), observe()].map((call) =>
+        call.expect('Cache-Control', 'private, no-store').expect(204, ''),
+      ),
+    );
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(appendOnce).toHaveBeenCalledTimes(2);
+    expect(inserted).toHaveBeenCalledTimes(1);
+    expect(inserted).toHaveBeenCalledWith({
+      requestId: expect.any(String),
+      correlationId: expect.any(String),
+    });
+    expect(original?.detail).toEqual(reviewed);
+    expect(original?.scope).toEqual(scope);
+    query.mockResolvedValueOnce([]);
+    await denied(observe(), 404);
+    expect(appendOnce).toHaveBeenCalledTimes(2);
+    const resolved = {
+      id: scope.id,
+      organizationId: buyer,
+      rfqId: target.terms.rfqId,
+      currentStepOrder: 1,
+    };
+    await expect(Promise.all([resolve(scope), resolve(scope)])).resolves.toEqual([
+      resolved,
+      resolved,
+    ]);
+    expect(audit).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires an authenticated platform user, exact body, empty query and valid key', async () => {
+    await denied(observe().unset('Authorization'), 401);
+    await denied(observe(reviewed, 'unlinked'), 403);
+    await denied(observe().unset('Idempotency-Key'), 400);
+    await denied(observe().set('Idempotency-Key', 'short'), 400);
+    await denied(observe().query({ organizationId: buyer }), 400);
+    await denied(observe({ ...reviewed, actor: scope.actor }), 400);
+    expect(read).not.toHaveBeenCalled();
+    expect(appendOnce).not.toHaveBeenCalled();
+  });
+
+  it('rejects changed review fields and revoked standing before append', async () => {
+    const { terms } = reviewed;
+    for (const body of [
+      { ...reviewed, approvalId: cursor.approvalId },
+      { ...reviewed, currentStepOrder: 2 },
+      { ...reviewed, terms: { ...terms, justification: null } },
+      {
+        ...reviewed,
+        terms: { ...terms, amountMinor: (BigInt(terms.amountMinor) + 1n).toString() },
+      },
+    ])
+      await denied(observe(body), 404);
+    read.mockResolvedValueOnce({ asOf: now.toISOString(), memberships: [] });
+    await denied(observe(), 404);
+    expect(appendOnce).not.toHaveBeenCalled();
+    expect(audit).toHaveBeenCalledTimes(5);
+  });
+
+  it('cannot rebind the key to different live terms, a peer or a different live authority', async () => {
+    await observe().expect(204);
+    const winner = original;
+    const terms = { ...reviewed.terms, revision: reviewed.terms.revision + 1 };
+    query.mockResolvedValueOnce([{ ...target, terms }]);
+    await denied(observe({ ...reviewed, terms }), 404);
+    await denied(observe(reviewed, 'peer'), 404);
+    const foreign = 'ORG-OTHER';
+    const steps = [{ ...step, authorityOrganizationId: foreign }];
+    read.mockResolvedValueOnce({
+      asOf: now.toISOString(),
+      memberships: [{ organizationId: foreign, roles: [role] }],
+    });
+    query.mockResolvedValueOnce([{ ...target, steps, policy: { ...target.policy, steps } }]);
+    await denied(observe(reviewed, 'foreign'), 404);
+    expect(appendOnce).toHaveBeenCalledTimes(4);
+    expect(original).toBe(winner);
+    expect(inserted).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledTimes(3);
+    await expect(resolve({ ...scope, authorityOrganizationId: foreign })).resolves.toBeNull();
+    await expect(
+      resolve({ ...scope, actor: { ...scope.actor, userId: 'USR-PEER', subject: 'peer' } }),
+    ).resolves.toBeNull();
+    await expect(resolve(scope)).resolves.toMatchObject({ id: scope.id, currentStepOrder: 1 });
+  });
+
+  it('rejects ambiguous or cross-scope winners and rechecks the deadline after contention', async () => {
+    await observe().expect(204);
+    const winner = original!;
+    appendOnce
+      .mockResolvedValueOnce([winner, winner])
+      .mockResolvedValueOnce([
+        {
+          ...winner,
+          scope: { ...winner.scope, actor: { ...winner.scope.actor, subject: 'different' } },
+        },
+      ]);
+    await denied(observe(), 404);
+    await denied(observe(), 404);
+    const clock = jest.spyOn(dependencies.clock, 'now');
+    try {
+      appendOnce.mockImplementationOnce(async () => {
+        clock.mockResolvedValueOnce(new Date(now.getTime() + 1));
+        return [winner];
+      });
+      await denied(observe().set('Idempotency-Replay-Deadline', String(now.getTime())), 409);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(inserted).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledTimes(3);
+  });
+
+  it('refuses expired attempts and suppresses storage and audit error details', async () => {
+    await denied(observe().set('Idempotency-Replay-Deadline', String(now.getTime() - 1)), 409);
+    expect(appendOnce).not.toHaveBeenCalled();
+    appendOnce.mockRejectedValueOnce(new Error(justification + key));
+    await denied(observe(), 500);
+    audit.mockRejectedValueOnce(new Error(unitPriceMinor));
+    appendOnce.mockResolvedValueOnce([]);
+    await denied(observe(), 500);
+    expect(audit).toHaveBeenCalledTimes(3);
+    expectNotDisclosed(audit.mock.calls, [key, buyer, justification, unitPriceMinor]);
+    expect(original).toBeUndefined();
   });
 
   it('returns each authorized pair exactly once with exact monetary strings and no internal fields', async () => {
