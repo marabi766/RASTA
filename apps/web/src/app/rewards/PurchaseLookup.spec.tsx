@@ -165,6 +165,17 @@ it('groups large totals without rounding', async () => {
   openStatement();
   expect(await screen.findByText('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳')).toBeVisible();
   expect(screen.getByText('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۷')).toBeVisible();
+  expect(screen.getByText('امتیاز اولیه').nextElementSibling).toHaveTextContent(
+    /^۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۷$/,
+  );
+  expect(screen.getByText('اصلاح امتیاز').nextElementSibling).toHaveTextContent(/^−۴$/);
+  expect(screen.getByText('−۴')).toBeVisible();
+  expect(screen.getByText('−۴')).toHaveAttribute('dir', 'ltr');
+  expect(screen.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent(
+    /^۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳$/,
+  );
+  expect(screen.getByRole('status')).not.toHaveTextContent('کامل');
+  expect(window.location.href).not.toContain(orderId);
 });
 
 it.each(['missing', 'forbidden'] as const)('shows no totals for %s', async (kind) => {
