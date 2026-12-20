@@ -30,6 +30,7 @@ type Continuation = Readonly<{
   purchases: Page | null;
   issuances: Page | null;
 }>;
+type RecoveryRequest = Readonly<{ position: Continuation; cutoff: number }>;
 type PageItems = {
   purchases: PurchaseResult['items'] | null;
   issuances: IssuanceResult['items'] | null;
@@ -49,35 +50,41 @@ function advance(page: Page, result: PurchaseResult | IssuanceResult): Page | nu
 }
 
 /** Local points fixtures only. Pass next back unchanged to this instance.
+ * Both cursors resume the original scan. Only a fresh start sets a new cutoff.
  * A null stream is exhausted. If either store refuses a page, no continuation
  * is issued. Retrying the same input is safe even if its sibling already ran. */
 export class RewardFixtureRecovery {
   // Validate both positions before either store can offset points. Frozen local
   // continuations cannot be spliced across tenants or unrelated fixture stores.
-  readonly #continuations = new WeakSet<object>();
+  readonly #continuations = new WeakMap<object, RecoveryRequest>();
 
   constructor(
     private readonly purchases: Purchases,
     private readonly issuances: Issuances,
   ) {}
 
-  private request(input: unknown): Continuation | null {
+  #request(input: unknown, asOf: Date): RecoveryRequest | null {
     if (!input || typeof input !== 'object') return null;
-    if (this.#continuations.has(input)) return input as Continuation;
+    const cutoff = z.date().safeParse(asOf).data?.getTime();
+    if (cutoff === undefined) return null;
+    const saved = this.#continuations.get(input);
+    if (saved) return saved;
     const initial = start.safeParse(input).data;
     if (!initial) return null;
     return {
-      organizationId: initial.organizationId,
-      purchases: { limit: initial.purchaseLimit },
-      issuances: { limit: initial.issuanceLimit },
+      cutoff,
+      position: {
+        organizationId: initial.organizationId,
+        purchases: { limit: initial.purchaseLimit },
+        issuances: { limit: initial.issuanceLimit },
+      },
     };
   }
 
   async reconcileTenant(input: unknown, asOf: Date): Promise<Recovery | null> {
-    const request = this.request(input);
-    const cutoff = z.date().safeParse(asOf).data?.getTime();
-    if (!request || cutoff === undefined) return null;
-    const result = await this.#reconcilePage(request, cutoff);
+    const request = this.#request(input, asOf);
+    if (!request) return null;
+    const result = await this.#reconcilePage(request.position, request.cutoff);
     return result?.page ?? null;
   }
 
@@ -85,14 +92,13 @@ export class RewardFixtureRecovery {
    * ends the run immediately, even when it also consumes the last unit. */
   async runTenant(input: unknown, asOf: Date, maxPages: number): Promise<RecoveryRun | null> {
     const budget = pageBudget.safeParse(maxPages).data;
-    const request = this.request(input);
-    const cutoff = z.date().safeParse(asOf).data?.getTime();
-    if (!budget || !request || cutoff === undefined) return null;
+    const request = this.#request(input, asOf);
+    if (!budget || !request) return null;
 
     const pages: PageItems[] = [];
-    let position = request;
+    let position = request.position;
     while (pages.length < budget) {
-      const result = await this.#reconcilePage(position, cutoff);
+      const result = await this.#reconcilePage(position, request.cutoff);
       if (!result) return null;
       const { next, ...items } = result.page;
       pages.push(items);
@@ -127,7 +133,7 @@ export class RewardFixtureRecovery {
       nextOrders || nextAwards
         ? Object.freeze({ organizationId, purchases: nextOrders, issuances: nextAwards })
         : null;
-    if (next) this.#continuations.add(next);
+    if (next) this.#continuations.set(next, { position: next, cutoff });
     return {
       page: { purchases: orders?.items ?? null, issuances: awards?.items ?? null, next },
       retry: !!(orders?.retryPage || awards?.retryPage),
