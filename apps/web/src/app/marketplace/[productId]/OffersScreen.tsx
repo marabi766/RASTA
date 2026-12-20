@@ -3,6 +3,7 @@ import { supplierRecordHref, type SupplierRecordScope } from '@/app/suppliers/su
 import {
   Alert,
   Button,
+  ButtonLink,
   EmptyState,
   ErrorState,
   IsolatedText,
@@ -22,6 +23,7 @@ import {
   type OfferSupplierState,
 } from '@/lib/offer-supplier-standing';
 import { formatMoney, toPersianDigits } from '@/lib/format';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import type { SupplierSummary } from '@/server/suppliers';
 
@@ -336,6 +338,21 @@ export function OffersScreen({
   ordering,
   demoMode,
 }: OffersScreenProps) {
+  // Keep the organization tag even when there are no filters. A bare retry
+  // would otherwise read this product under a newly switched organization.
+  const query = new URLSearchParams({ [CONTEXT_PARAM]: context });
+  if (sort) query.set('sort', sort);
+  if (ordering?.initialQuantity) query.set('quantity', ordering.initialQuantity);
+  const retry = (
+    <ButtonLink
+      href={`/marketplace/${encodeURIComponent(productId)}?${query}`}
+      tone="secondary"
+      referrerPolicy="no-referrer"
+    >
+      تلاش دوباره برای مشاهدهٔ پیشنهادها
+    </ButtonLink>
+  );
+
   if (
     product.kind === 'OK' &&
     (product.data.id !== productId ||
@@ -346,6 +363,7 @@ export function OffersScreen({
         <PageHeader title="مقایسهٔ پیشنهادها" />
         <DemoModeNotice mode={demoMode} />
         <Alert tone="warning">اطلاعات پیشنهادها معتبر نیست. صفحه را تازه کنید.</Alert>
+        {retry}
       </>
     );
   }
@@ -396,12 +414,17 @@ export function OffersScreen({
 
       {product.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
 
-      {product.kind === 'UNAVAILABLE' ? (
-        <ErrorState correlationId={product.correlationId} code={`UPSTREAM_${product.status}`} />
-      ) : null}
-
-      {product.kind === 'MALFORMED' ? (
-        <ErrorState correlationId={product.correlationId} code="CONTRACT_MISMATCH" />
+      {product.kind === 'UNAVAILABLE' || product.kind === 'MALFORMED' ? (
+        <div className="space-y-3">
+          <ErrorState
+            title="اطلاعات کالا یا خدمت دریافت نشد"
+            correlationId={product.correlationId}
+            code={
+              product.kind === 'UNAVAILABLE' ? `UPSTREAM_${product.status}` : 'CONTRACT_MISMATCH'
+            }
+          />
+          {retry}
+        </div>
       ) : null}
 
       {product.kind === 'OK' ? (
@@ -410,11 +433,17 @@ export function OffersScreen({
           {orderable.length > 0 && <ComparisonQuantity />}
 
           {offers.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
-          {offers.kind === 'UNAVAILABLE' ? (
-            <ErrorState correlationId={offers.correlationId} code={`UPSTREAM_${offers.status}`} />
-          ) : null}
-          {offers.kind === 'MALFORMED' ? (
-            <ErrorState correlationId={offers.correlationId} code="CONTRACT_MISMATCH" />
+          {offers.kind === 'UNAVAILABLE' || offers.kind === 'MALFORMED' ? (
+            <div className="space-y-3">
+              <ErrorState
+                title="پیشنهادهای تأمین‌کنندگان دریافت نشد"
+                correlationId={offers.correlationId}
+                code={
+                  offers.kind === 'UNAVAILABLE' ? `UPSTREAM_${offers.status}` : 'CONTRACT_MISMATCH'
+                }
+              />
+              {retry}
+            </div>
           ) : null}
           {offers.kind === 'NOT_FOUND' ? (
             <EmptyState title="پیشنهادی یافت نشد" description="این مسیر در بازار پاسخی نداشت." />
