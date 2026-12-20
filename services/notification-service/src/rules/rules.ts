@@ -332,20 +332,39 @@ const refundFailedPayload = simulatedPaymentPayload.extend({
   failedAt: z.iso.datetime(),
 });
 
+const reconciliationKind = z.enum(['REFUND', 'UNCREDITED_REFUND']);
+const reconciliationEscalatedPayload = simulatedPaymentPayload.extend({
+  kind: reconciliationKind,
+  marker: z
+    .enum([
+      'REFUND_REQUESTED',
+      'REFUND_UNKNOWN',
+      'REFUNDED_NOT_REVERSED',
+      'REFUND_DECLINED_RELEASE_PENDING',
+      'CAPTURED_REFUND_UNKNOWN',
+    ])
+    .nullable(),
+  lastOutcome: z.string().regex(/^[A-Z][A-Z_]{0,63}$/),
+  attempts: z.number().int().nonnegative(),
+  escalatedAt: z.iso.datetime(),
+});
+
 const uncreditedAnswers = new Map([
   ['UNCREDITED_REFUNDED', 'REFUNDED'],
   ['UNCREDITED_DECLINED', 'DECLINED'],
   ['UNCREDITED_NOT_REACHED', 'NOT_FOUND'],
 ]);
+export const UNCREDITED_RESOLUTIONS = [...uncreditedAnswers.keys()];
+export const REFUND_NOT_REACHED = 'REFUND_NOT_REACHED';
 const reconciliationResolvedPayload = simulatedPaymentPayload
   .extend({
-    kind: z.enum(['REFUND', 'UNCREDITED_REFUND']),
+    kind: reconciliationKind,
     marker: z.string().nullable(),
     providerRefund: z.enum(['REFUNDED', 'DECLINED', 'NOT_FOUND']).nullable(),
     resolution: z.enum([
       'REFUNDED',
       'REFUND_DECLINED',
-      'REFUND_NOT_REACHED',
+      REFUND_NOT_REACHED,
       'UNCREDITED_REFUNDED',
       'UNCREDITED_DECLINED',
       'UNCREDITED_NOT_REACHED',
@@ -356,6 +375,13 @@ const reconciliationResolvedPayload = simulatedPaymentPayload
   .refine(
     ({ kind, marker, resolution, providerRefund }) => {
       if (resolution === 'NOTHING_TO_RECONCILE') return true;
+      if (resolution === REFUND_NOT_REACHED) {
+        return (
+          kind === 'REFUND' &&
+          providerRefund === 'NOT_FOUND' &&
+          (marker === 'REFUND_UNKNOWN' || marker === 'REFUND_REQUESTED')
+        );
+      }
       const answer = uncreditedAnswers.get(resolution);
       if (!answer) return kind === 'REFUND';
       return (
@@ -454,7 +480,34 @@ export const PAYMENT_REFUND_FAILED_RULE: NotificationRule<z.infer<typeof refundF
   },
 };
 
-// Ordinary refunds already have dedicated events. A no-op cannot clear a capture warning.
+export const PAYMENT_RECONCILIATION_ESCALATED_RULE: NotificationRule<
+  z.infer<typeof reconciliationEscalatedPayload>
+> = {
+  ...paymentScope,
+  ruleKey: 'payment.reconciliation-escalated',
+  eventName: 'PAYMENT_RECONCILIATION_ESCALATED',
+  payloadSchema: reconciliationEscalatedPayload,
+  dedupeBucket: ({ kind, escalatedAt }, streamSeq) => `${kind}:${streamSeq ?? escalatedAt}`,
+  severity: 'WARNING',
+  contextAllowlist: ['kind'],
+  template: {
+    ...walletTemplate,
+    key: 'payment.reconciliation-escalated.in-app',
+    requiredVariables: ['kind'],
+    title: 'بازپرداخت شبیه‌سازی‌شده به بررسی انسانی ارجاع شد',
+    body: '{{kind}} این ارجاع به معنی آزاد شدن وجه نیست.',
+    choice: {
+      variable: 'kind',
+      labels: new Map([
+        ['REFUND', 'بررسی بازپرداخت عادی هنوز کامل نشده است.'],
+        ['UNCREDITED_REFUND', 'بازپرداخت مربوط به پرداختی است که به کیف پول واریز نشده است.'],
+      ]),
+    },
+  },
+};
+
+// Completed and declined refunds have dedicated events. A request that never
+// reached the provider has only the resolution event. Ignore no-op resolutions.
 export const PAYMENT_RECONCILIATION_RESOLVED_RULE: NotificationRule<
   z.infer<typeof reconciliationResolvedPayload>
 > = {
@@ -462,8 +515,10 @@ export const PAYMENT_RECONCILIATION_RESOLVED_RULE: NotificationRule<
   ruleKey: 'payment.reconciliation-resolved',
   eventName: 'PAYMENT_RECONCILIATION_RESOLVED',
   payloadSchema: reconciliationResolvedPayload,
-  matches: ({ resolution }) => uncreditedAnswers.has(resolution),
-  dedupeBucket: ({ resolution }) => resolution,
+  matches: ({ resolution }) =>
+    resolution === REFUND_NOT_REACHED || uncreditedAnswers.has(resolution),
+  dedupeBucket: ({ resolution, resolvedAt }, streamSeq) =>
+    resolution === REFUND_NOT_REACHED ? `${resolution}:${streamSeq ?? resolvedAt}` : resolution,
   severity: 'INFO',
   contextAllowlist: ['resolution'],
   template: {
@@ -475,6 +530,7 @@ export const PAYMENT_RECONCILIATION_RESOLVED_RULE: NotificationRule<
     choice: {
       variable: 'resolution',
       labels: new Map([
+        [REFUND_NOT_REACHED, 'درخواست بازپرداخت عادی به مقصد نرسید.'],
         ['UNCREDITED_REFUNDED', 'مبلغ پرداخت به پرداخت‌کننده بازگردانده شد.'],
         ['UNCREDITED_DECLINED', 'درخواست بازپرداخت رد شد.'],
         ['UNCREDITED_NOT_REACHED', 'درخواست بازپرداخت به ارائه‌دهندهٔ خدمات پرداخت نرسید.'],
@@ -504,6 +560,10 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [
     PAYMENT_RECONCILIATION_RESOLVED_RULE.eventName,
     PAYMENT_RECONCILIATION_RESOLVED_RULE as NotificationRule,
+  ],
+  [
+    PAYMENT_RECONCILIATION_ESCALATED_RULE.eventName,
+    PAYMENT_RECONCILIATION_ESCALATED_RULE as NotificationRule,
   ],
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
 ]);

@@ -7,10 +7,13 @@ import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
 import {
   PAYMENT_CAPTURE_UNRECONCILED_RULE as capture,
+  PAYMENT_RECONCILIATION_ESCALATED_RULE as escalated,
   PAYMENT_RECONCILIATION_RESOLVED_RULE as resolved,
   PAYMENT_REFUND_UNRECONCILED_RULE as pending,
   PAYMENT_REFUND_FAILED_RULE as declined,
   PAYMENT_REFUNDED_RULE as refunded,
+  REFUND_NOT_REACHED,
+  UNCREDITED_RESOLUTIONS,
   rulesForProfile,
   type ActiveRules,
 } from '../rules/rules';
@@ -122,7 +125,7 @@ export class InAppRepository {
   // occurrence time only for unsequenced events (ADR-064 § 9).
   private activeRefundFilter(): Prisma.Sql {
     return Prisma.sql`AND (
-      rule_key NOT IN (${pending.ruleKey}, ${capture.ruleKey}) OR subject_type <> ${pending.subjectType}
+      rule_key NOT IN (${pending.ruleKey}, ${capture.ruleKey}, ${escalated.ruleKey}) OR subject_type <> ${pending.subjectType}
       OR NOT EXISTS (
         SELECT 1
         FROM notification_intent warning
@@ -143,13 +146,26 @@ export class InAppRepository {
           AND warning.source_partition_key = warning.subject_id
           AND warning.source_topic = ${pending.topic}
           AND warning.status = 'DISPATCHED' AND outcome.status = 'DISPATCHED'
-          AND (
-            (warning.rule_key = ${capture.ruleKey} AND warning.source_event_name = ${capture.eventName}
-             AND outcome.rule_key = ${resolved.ruleKey} AND outcome.source_event_name = ${resolved.eventName})
-            OR (warning.rule_key = ${pending.ruleKey} AND warning.source_event_name = ${pending.eventName}
-             AND ((outcome.rule_key = ${refunded.ruleKey} AND outcome.source_event_name = ${refunded.eventName})
-                OR (outcome.rule_key = ${declined.ruleKey} AND outcome.source_event_name = ${declined.eventName})))
-          )
+          AND CASE
+            WHEN warning.rule_key = ${capture.ruleKey} AND warning.source_event_name = ${capture.eventName}
+              THEN 'UNCREDITED_REFUND'
+            WHEN warning.rule_key = ${pending.ruleKey} AND warning.source_event_name = ${pending.eventName}
+              THEN 'REFUND'
+            WHEN warning.rule_key = ${escalated.ruleKey} AND warning.source_event_name = ${escalated.eventName}
+              THEN warning.context_data ->> 'kind'
+          END = CASE
+            WHEN outcome.rule_key = ${escalated.ruleKey} AND outcome.source_event_name = ${escalated.eventName}
+              THEN outcome.context_data ->> 'kind'
+            WHEN outcome.rule_key = ${resolved.ruleKey} AND outcome.source_event_name = ${resolved.eventName}
+              THEN CASE
+                WHEN outcome.context_data ->> 'resolution' IN (${Prisma.join(UNCREDITED_RESOLUTIONS)}) THEN 'UNCREDITED_REFUND'
+                WHEN outcome.context_data ->> 'resolution' = ${REFUND_NOT_REACHED} THEN 'REFUND'
+              END
+            WHEN outcome.rule_key = ${refunded.ruleKey} AND outcome.source_event_name = ${refunded.eventName}
+              THEN 'REFUND'
+            WHEN outcome.rule_key = ${declined.ruleKey} AND outcome.source_event_name = ${declined.eventName}
+              THEN 'REFUND'
+          END
           AND delivery.user_id = in_app_notification.user_id
           AND delivery.channel = 'IN_APP' AND delivery.status = 'SENT'
           AND (outcome.source_stream_seq > warning.source_stream_seq
@@ -166,7 +182,8 @@ export class InAppRepository {
     state?: InAppState,
   ): Prisma.Sql {
     const active =
-      state !== 'DISMISSED' && (keys.includes(pending.ruleKey) || keys.includes(capture.ruleKey));
+      state !== 'DISMISSED' &&
+      [pending, capture, escalated].some((rule) => keys.includes(rule.ruleKey));
     return Prisma.sql`organization_id = ${actor.organizationId} AND user_id = ${actor.userId}
         AND expires_at > ${now.toISOString()}::timestamptz
         AND rule_key IN (${Prisma.join(keys)})

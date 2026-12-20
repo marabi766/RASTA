@@ -105,6 +105,9 @@ describe('semantic deduplication against PostgreSQL', () => {
   it.each([
     ['declined', 'pending', 'payment.refund-failed'],
     ['refunded', 'pending', 'payment.refunded'],
+    ['resolved', 'uncreditedEscalated', 'payment.reconciliation-resolved'],
+    ['refundNotReached', 'escalated', 'payment.reconciliation-resolved'],
+    ['declined', 'escalated', 'payment.refund-failed'],
     ['resolved', 'capture', 'payment.reconciliation-resolved'],
     ['uncreditedDeclined', 'capture', 'payment.reconciliation-resolved'],
     ['notReached', 'capture', 'payment.reconciliation-resolved'],
@@ -128,7 +131,12 @@ describe('semantic deduplication against PostgreSQL', () => {
       const warning = await asUser(organizationId, userId, async () => {
         const page = await inbox.listPage({ actor, now: new Date(), limit: 1 });
         expect(page.rows[0]?.ruleKey).toBe(
-          previous === 'capture' ? 'payment.capture-unreconciled' : 'payment.refund-unreconciled',
+          {
+            capture: 'payment.capture-unreconciled',
+            pending: 'payment.refund-unreconciled',
+            escalated: 'payment.reconciliation-escalated',
+            uncreditedEscalated: 'payment.reconciliation-escalated',
+          }[previous],
         );
         return page.rows[0]!.id;
       });
