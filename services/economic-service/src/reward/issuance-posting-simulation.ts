@@ -1,3 +1,4 @@
+import type { FactoryProvider } from '@nestjs/common';
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
 import { invalidCursor } from '../shared/cursor';
@@ -421,4 +422,18 @@ export class IssuancePostingSimulation {
   simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
     return this.store.simulate(input, fixture, asOf);
   }
+}
+
+/**
+ * Register once with a tenant-bound, authenticated issuance reader. SYSTEM
+ * posting, revocation delivery and the beneficiary controller all inject
+ * IssuancePostingSimulation. Each Nest app starts with its own empty store.
+ */
+export function issuancePostingFixtureProvider(
+  owner: Owner,
+): FactoryProvider<IssuancePostingSimulation> {
+  return {
+    provide: IssuancePostingSimulation,
+    useFactory: () => new IssuancePostingSimulation(new IssuancePostingFixtureStore(owner)),
+  };
 }

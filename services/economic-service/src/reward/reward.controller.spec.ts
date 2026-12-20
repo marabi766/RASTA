@@ -30,7 +30,10 @@ import {
   legacyCreateRewardRuleSchema,
   type UpdateRewardRuleDto,
 } from './dto';
-import { IssuancePostingSimulation } from './issuance-posting-simulation';
+import {
+  issuancePostingFixtureProvider,
+  IssuancePostingSimulation,
+} from './issuance-posting-simulation';
 import { scoreParticipation } from './participation';
 import { ParticipationService } from './participation.service';
 import { PurchasePostingSimulation } from './purchase-posting-simulation';
@@ -72,7 +75,7 @@ const profile = (...modules: string[]): string => JSON.stringify({ provinceId: '
 async function start(
   raw?: string,
   Service: typeof RewardService = RewardService,
-  issuance?: IssuancePostingSimulation,
+  issuance?: ReturnType<typeof issuancePostingFixtureProvider>,
   purchase?: PurchasePostingSimulation,
 ) {
   // Probe the controller's fail-closed behavior even if boot validation is bypassed.
@@ -246,7 +249,7 @@ async function start(
   const module = await Test.createTestingModule({
     controllers: [RewardController],
     providers: [
-      ...(issuance ? [{ provide: IssuancePostingSimulation, useValue: issuance }] : []),
+      ...(issuance ? [issuance] : []),
       ...(purchase ? [{ provide: PurchasePostingSimulation, useValue: purchase }] : []),
       { provide: RewardService, useClass: Service },
       ParticipationService,
@@ -564,17 +567,20 @@ describe('GET /v1/rewards/me/issuance', () => {
     });
   let harness: Awaited<ReturnType<typeof start>>;
   const readIssuance = jest.fn<Promise<unknown>, [string, string]>();
-  let simulation: IssuancePostingSimulation;
+  const provider = issuancePostingFixtureProvider({ profile: enabled, readIssuance });
 
   beforeEach(() => {
     readIssuance.mockReset();
-    simulation = new IssuancePostingSimulation({ profile: enabled, readIssuance });
   });
   afterEach(async () => {
     await harness.app.close();
   });
 
-  async function award(target: typeof scope): Promise<void> {
+  async function award(
+    target: typeof scope,
+    status: 'SIMULATED' | 'REPLAY' = 'SIMULATED',
+  ): Promise<void> {
+    const simulation = harness.app.get(IssuancePostingSimulation);
     const { organizationId, beneficiaryUserId } = target;
     const ruleId = 'test-rule';
     const rule = {
@@ -601,11 +607,72 @@ describe('GET /v1/rewards/me/issuance', () => {
       runWithContext(principal(organizationId), () =>
         simulation.simulate(target, { rule, usage }, asOf),
       ),
-    ).resolves.toMatchObject({ status: 'SIMULATED' });
+    ).resolves.toMatchObject({ status });
   }
 
+  it('shares one award and compensation across deliveries and private reads only within one app', async () => {
+    harness = await start(enabled, RewardService, provider);
+    await award(scope);
+    await award(scope, 'REPLAY');
+    const delivery = { organizationId: tenantA, issuanceId: scope.issuanceId };
+    const simulation = harness.app.get(IssuancePostingSimulation);
+    await runWithContext(principal(tenantB), async () => {
+      expect(simulation.history(owner)).toBeNull();
+      expect(simulation.reversal(scope)).toBeNull();
+      await expect(simulation.deliverRevocation(delivery, asOf)).resolves.toStrictEqual({
+        status: 'REFUSED',
+        reason: 'SOURCE_UNCONFIRMED',
+      });
+    });
+    expect(readIssuance).toHaveBeenCalledTimes(2);
+    readIssuance.mockResolvedValue({
+      ...issued,
+      status: 'REVOKED',
+      revokedAt: '2026-04-01T00:00:00Z',
+    });
+    await runWithContext(principal(tenantA), async () => {
+      const revoke = () => simulation.deliverRevocation(delivery, asOf);
+      await expect(revoke()).resolves.toStrictEqual({ status: 'SIMULATED', addedPoints: -50 });
+      await expect(revoke()).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
+      expect(simulation.reversal(scope)?.balance(scope)?.offsets).toHaveLength(1);
+    });
+    await harness
+      .api('buyer')
+      .get(path)
+      .expect(200, {
+        source: 'FIXTURE',
+        history: [
+          {
+            issuanceId: scope.issuanceId,
+            originalPoints: 50,
+            compensationPoints: -50,
+            remainingPoints: 0,
+          },
+        ],
+        summary: { originalPoints: '50', compensationPoints: '-50', remainingPoints: '0' },
+      });
+    expect(readIssuance.mock.calls).toStrictEqual(Array(4).fill([tenantA, scope.issuanceId]));
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+
+    const isolated = await start(enabled, RewardService, provider);
+    try {
+      await isolated
+        .api('buyer')
+        .get(path)
+        .expect(200, {
+          source: 'FIXTURE',
+          history: [],
+          summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
+        });
+    } finally {
+      await isolated.app.close();
+    }
+  });
+
   it('keeps the cursor stable and refreshes full totals after duplicate revocation', async () => {
-    harness = await start(enabled, RewardService, simulation);
+    harness = await start(enabled, RewardService, provider);
+    const simulation = harness.app.get(IssuancePostingSimulation);
     await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
     await award(scope);
     await award({ ...scope, issuanceId: 'test-second' });
@@ -679,7 +746,7 @@ describe('GET /v1/rewards/me/issuance', () => {
   });
 
   it('gives peer, foreign and missing anchors the same non-disclosing refusal', async () => {
-    harness = await start(enabled, RewardService, simulation);
+    harness = await start(enabled, RewardService, provider);
     await award(scope);
     await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
     await award({ ...scope, organizationId: tenantB, issuanceId: 'test-foreign' });
@@ -697,8 +764,8 @@ describe('GET /v1/rewards/me/issuance', () => {
   });
 
   it('rejects unauthorized callers, scope overrides and malformed pages before the adapter', async () => {
-    const history = jest.spyOn(simulation, 'historyPage');
-    harness = await start(enabled, RewardService, simulation);
+    harness = await start(enabled, RewardService, provider);
+    const history = jest.spyOn(harness.app.get(IssuancePostingSimulation), 'historyPage');
     await request(harness.app.getHttpServer()).get(path).expect(401);
     for (const actor of ['supplier', 'auditor', 'no-id']) {
       await harness.api(actor).get(path).expect(403);
@@ -720,8 +787,8 @@ describe('GET /v1/rewards/me/issuance', () => {
   });
 
   it.each(['insurance', 'rewards'])('denies access with only %s selected', async (selected) => {
-    const history = jest.spyOn(simulation, 'historyPage');
-    harness = await start(profile(selected), RewardService, simulation);
+    harness = await start(profile(selected), RewardService, provider);
+    const history = jest.spyOn(harness.app.get(IssuancePostingSimulation), 'historyPage');
     await harness.api('buyer').get(path).expect(403);
     await harness.api('buyer').get(path).query({ limit: 1 }).expect(403);
     expect(history).not.toHaveBeenCalled();
@@ -734,7 +801,7 @@ describe('GET /v1/rewards/me/issuance', () => {
 
   it('distinguishes an empty history from a disabled fixture', async () => {
     const modules = ['insurance', 'rewards'];
-    const adapter = new IssuancePostingSimulation({
+    const adapter = issuancePostingFixtureProvider({
       profile: { provinceId: 'test', modules },
       readIssuance,
     });
