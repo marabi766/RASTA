@@ -17,7 +17,7 @@ import { fetchAssets } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
 import { fetchProjects } from '@/server/projects';
 import { fetchReturns } from '@/server/returns';
-import { fetchMyRewards, POINT_DISCREPANCY, PURCHASE_HISTORY } from '@/server/rewards';
+import { EVALUATION_DISCREPANCY, fetchMyRewards, POINT_DISCREPANCY, PURCHASE_HISTORY } from '@/server/rewards';
 import { roleLabel, userStatusLabel } from '@/lib/organization-fields';
 import { displayName, fetchCurrentUser, membershipIn } from '@/server/identity';
 import { Presentation } from '@/app/Presentation';
@@ -56,12 +56,17 @@ const EVALUATED_RFQS = 'evaluated-rfqs';
 const PUBLISHED_INVITATIONS = 'published-invitations';
 const OUTSTANDING_PURCHASES = 'outstanding-purchases';
 const PURCHASE_DISCREPANCIES = 'purchase-discrepancies';
+const OUTSIDE_EVALUATION = 'outside-evaluation';
 const DISCREPANCY_PROBE_LIMIT = 1;
+const PURCHASE_FILTERS = [
+  { destination: PURCHASE_DISCREPANCIES, discrepancy: POINT_DISCREPANCY, label: 'خریدهای دارای مغایرت امتیاز' },
+  { destination: OUTSIDE_EVALUATION, discrepancy: EVALUATION_DISCREPANCY, label: 'خریدهای دارای پاداش خارج از ارزیابی' },
+] as const;
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, EVALUATED_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
-  PURCHASE_REWARDS, OUTSTANDING_PURCHASES, PURCHASE_DISCREPANCIES,
+  PURCHASE_REWARDS, OUTSTANDING_PURCHASES, ...PURCHASE_FILTERS.map(filter => filter.destination),
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
@@ -93,6 +98,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [PURCHASE_REWARDS]: 'مشاهدهٔ امتیازهای شما به تفکیک خرید در این سازمان',
   [OUTSTANDING_PURCHASES]: 'بررسی ارزیابی‌های اخیر شما در این سازمان. دریافت امتیاز قطعی نیست.',
   [PURCHASE_DISCREPANCIES]: 'بررسی خریدهایی که امتیاز ثبت‌شده با امتیاز رزروشده تفاوت دارد',
+  [OUTSIDE_EVALUATION]: 'بررسی خریدهایی که برای آن‌ها پاداشی خارج از قواعد ارزیابی اولیه ثبت شده است',
   '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
   '/returns': 'پیگیری درخواست‌های بازگشت کالا',
   '/maintenance': 'برنامه و سوابق نگهداری',
@@ -145,13 +151,16 @@ export default async function HomePage() {
     canReadPurchaseRewards
       ? fetchMyRewards(session, undefined, undefined, PURCHASE_HISTORY)
       : null,
-    // Outstanding evaluations only come with unfiltered history. Check for one posted match separately.
+    // Each filter needs its own posted match, independent of outstanding evaluations.
     canReadPurchaseRewards
-      ? fetchMyRewards(
-          session, DISCREPANCY_PROBE_LIMIT, undefined, PURCHASE_HISTORY,
-          undefined, {}, undefined, undefined, POINT_DISCREPANCY,
-        )
-      : null,
+      ? Promise.all(PURCHASE_FILTERS.map(async filter => {
+          const match = await fetchMyRewards(
+            session, DISCREPANCY_PROBE_LIMIT, undefined, PURCHASE_HISTORY,
+            undefined, {}, undefined, undefined, filter.discrepancy,
+          );
+          return match.kind === 'OK' && match.data.purchaseGroups?.length ? filter : null;
+        }))
+      : [],
   ]);
   const membership =
     result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
@@ -216,10 +225,11 @@ export default async function HomePage() {
       label: 'ارزیابی‌های خرید با امتیاز ثبت‌نشده',
     });
   }
-  if (discrepancies?.kind === 'OK' && discrepancies.data.purchaseGroups?.length) {
-    queues.set(PURCHASE_DISCREPANCIES, {
-      href: pageHref(session, PURCHASE_REWARDS, { history: PURCHASE_HISTORY, discrepancy: POINT_DISCREPANCY }),
-      label: 'خریدهای دارای مغایرت امتیاز',
+  for (const filter of discrepancies) {
+    if (!filter) continue;
+    queues.set(filter.destination, {
+      href: pageHref(session, PURCHASE_REWARDS, { history: PURCHASE_HISTORY, discrepancy: filter.discrepancy }),
+      label: filter.label,
     });
   }
   // Filtered queues must not displace the full RFQ lists or other shortcuts.
