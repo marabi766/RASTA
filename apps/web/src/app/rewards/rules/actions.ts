@@ -1,5 +1,6 @@
 'use server';
 
+import { revalidatePath } from 'next/cache';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import { currentSession, missingSessionReason } from '@/server/current-session';
@@ -46,5 +47,7 @@ export async function submitRewardRule(previous: RuleState, form: FormData): Pro
             ...(attempt.kind === 'EXPIRED' && { expired: true }),
           },
   );
-  return result.kind === 'CREATED' ? { kind: 'CREATED' } : result;
+  if (result.kind !== 'CREATED') return result;
+  revalidatePath('/rewards/rules');
+  return { kind: 'CREATED' };
 }
