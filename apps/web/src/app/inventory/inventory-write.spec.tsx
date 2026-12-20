@@ -337,6 +337,58 @@ describe('the ledger', () => {
 });
 
 describe('the shipments', () => {
+  it('keeps direction when paging and resets only shipment paging when switching or clearing', () => {
+    render(
+      <InventoryScreen
+        {...props({
+          write: undefined,
+          shipmentSides: ['consignee', 'origin'],
+          shipments: shipments([SHIPMENT], 'SHP_2'),
+          query: {
+            context: TEST_CONTEXT,
+            warehouse: WAREHOUSE_ID,
+            cursor: 'c',
+            movementCursor: 'm',
+            shipmentSide: 'origin',
+            shipmentCursor: 'SHP_1',
+          },
+        })}
+      />,
+    );
+    const base = `/inventory?warehouse=${WAREHOUSE_ID}&cursor=c&mcursor=m`;
+    expect(screen.getByRole('link', { name: 'خروجی' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('link', { name: 'ورودی' })).toHaveAttribute(
+      'href',
+      `${base}&side=consignee&ctx=${TEST_CONTEXT}`,
+    );
+    expect(screen.getByRole('link', { name: 'همهٔ محموله‌ها' })).toHaveAttribute(
+      'href',
+      `${base}&ctx=${TEST_CONTEXT}`,
+    );
+    expect(screen.getByRole('link', { name: 'محموله‌های بعدی' })).toHaveAttribute(
+      'href',
+      `${base}&side=origin&scursor=SHP_2&ctx=${TEST_CONTEXT}`,
+    );
+  });
+
+  it('offers only permitted directions after a refusal', () => {
+    render(
+      <InventoryScreen
+        {...props({
+          write: undefined,
+          shipmentSides: ['consignee'],
+          shipments: { kind: 'FORBIDDEN' },
+        })}
+      />,
+    );
+    expect(screen.getByRole('link', { name: 'ورودی' })).toHaveAttribute(
+      'referrerpolicy',
+      'no-referrer',
+    );
+    expect(screen.queryByRole('link', { name: 'خروجی' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'محموله‌های بعدی' })).toBeNull();
+  });
+
   it('lists each with a link to its page, its status in words, and the two ends', () => {
     render(<InventoryScreen {...props({ write: undefined })} />);
     const link = screen.getByRole('link', { name: SHIPMENT_ID });
@@ -398,7 +450,10 @@ describe('accessibility', () => {
     ['ledger empty', props({ selection: chosen(stock([ITEM]), movements([])) })],
     ['ledger refused', props({ selection: chosen(stock([ITEM]), { kind: 'FORBIDDEN' }) })],
     ['ledger unavailable', props({ selection: chosen(stock([ITEM]), UNAVAILABLE) })],
-    ['shipments empty', props({ shipments: shipments([]) })],
+    [
+      'shipments empty',
+      props({ shipments: shipments([]), shipmentSides: ['consignee', 'origin'] }),
+    ],
     ['shipments refused', props({ shipments: { kind: 'FORBIDDEN' } })],
     ['shipments unavailable', props({ shipments: UNAVAILABLE })],
     ['shipments malformed', props({ shipments: MALFORMED })],

@@ -144,7 +144,9 @@ const shipmentSchema = z.object({
 
 export type ShipmentSummary = z.infer<typeof shipmentSchema>;
 
-type ShipmentSide = 'origin' | 'consignee';
+const shipmentSides = ['consignee', 'origin'] as const;
+const shipmentSideSchema = z.enum(shipmentSides);
+export type ShipmentSide = z.infer<typeof shipmentSideSchema>;
 type ShipmentVisibility = Readonly<Record<ShipmentSide, boolean>>;
 
 function shipmentVisibility(
@@ -156,6 +158,24 @@ function shipmentVisibility(
     origin: access.origin && (side === undefined || side === 'origin'),
     consignee: access.consignee && (side === undefined || side === 'consignee'),
   };
+}
+
+/** Only an omitted side means all permitted shipments. Never widen a rejected filter. */
+export function shipmentFilter(
+  session: WebSession,
+  requested: unknown,
+): {
+  readonly sides: readonly ShipmentSide[];
+  readonly side: ShipmentSide | undefined | null;
+} {
+  const authority = sessionAuthority(session);
+  const visibility = shipmentVisibility(authority?.organizationId ? authority.roles : null);
+  const sides = shipmentSides.filter((side) => visibility[side]);
+  const parsed = shipmentSideSchema.optional().safeParse(requested);
+  if (!parsed.success || !sides.length || (parsed.data && !visibility[parsed.data])) {
+    return { sides, side: null };
+  }
+  return { sides, side: parsed.data };
 }
 
 const shipmentIdentity = shipmentSchema.pick({

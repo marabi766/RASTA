@@ -9,6 +9,7 @@ import {
   fetchStock,
   fetchWarehouse,
   fetchWarehouses,
+  shipmentFilter,
 } from './inventory';
 import type { WebSession } from './session';
 import {
@@ -466,6 +467,12 @@ const INCOMING = {
   version: 1,
 };
 const UNRELATED = { ...INCOMING, consigneeOrganizationId: 'ORG_THIRD' };
+const OUTGOING = {
+  ...INCOMING,
+  organizationId: WAREHOUSE.organizationId,
+  originWarehouseId: WAREHOUSE_ID,
+  consigneeOrganizationId: OTHER_WAREHOUSE.organizationId,
+};
 const TRACKING = {
   shipmentId: INCOMING.id,
   originWarehouseId: INCOMING.originWarehouseId,
@@ -544,6 +551,57 @@ describe('inventory response binding', () => {
     );
   });
 
+  it('limits filters to the acting organization and never treats denied input as omitted', () => {
+    const recipient = {
+      ...SESSION,
+      accessToken: actingAccessToken(SESSION.organizationId, ['PROCUREMENT_USER']),
+    };
+    expect(shipmentFilter(SESSION, 'consignee')).toEqual({ sides: ['origin'], side: null });
+    expect(shipmentFilter(recipient, 'origin')).toEqual({ sides: ['consignee'], side: null });
+    expect(shipmentFilter(admin, undefined)).toStrictEqual({
+      sides: ['consignee', 'origin'],
+      side: undefined,
+    });
+    expect(shipmentFilter(admin, ['origin', 'origin']).side).toBeNull();
+    const restricted = {
+      ...SESSION,
+      accessToken: actingAccessToken(SESSION.organizationId, ['ORGANIZATION_ADMIN', 'AUDITOR']),
+    };
+    expect(shipmentFilter(restricted, undefined)).toEqual({ sides: [], side: null });
+  });
+
+  it.each(['origin', 'consignee'] as const)(
+    'binds the second %s page to its side, including the cursor',
+    async (side) => {
+      const row = side === 'origin' ? OUTGOING : INCOMING;
+      const opposite = side === 'origin' ? INCOMING : OUTGOING;
+      const first = answering(page([row], row.id));
+      const result = await withFetch(first.impl, () => fetchShipments(admin, { side }));
+      if (result.kind !== 'OK' || !result.data.nextCursor)
+        throw new Error('Expected shipment cursor');
+      const query = { side, cursor: result.data.nextCursor };
+      const delivery = {
+        ...row,
+        id: 'SHP_2',
+        status: 'DELIVERED',
+        dispatchedAt: '2026-09-20T08:00:00.000Z',
+        deliveredAt: '2026-09-21T08:00:00.000Z',
+      };
+      const second = answering(page([delivery]));
+      expect(await withFetch(second.impl, () => fetchShipments(admin, query))).toMatchObject({
+        kind: 'OK',
+        data: page([delivery]),
+      });
+      expect(second.urls).toEqual([
+        `http://gateway.test:3000/v1/shipments?limit=20&side=${side}&cursor=${row.id}`,
+      ]);
+      const mixed = answering(page([delivery, opposite], 'CUR_PRIVATE'));
+      expect(await withFetch(mixed.impl, () => fetchShipments(admin, query))).toStrictEqual(
+        withheld,
+      );
+    },
+  );
+
   it('allows the recipient to read incoming shipments and tracking without extra fields', async () => {
     const { impl } = answering(page([INCOMING]));
     expect(await withFetch(impl, () => fetchShipments(admin, { side: 'consignee' }))).toMatchObject(
@@ -592,13 +650,7 @@ describe('inventory response binding', () => {
   it.each(['origin', 'consignee'] as const)(
     'enforces the original %s filter even if changed in flight',
     async (side) => {
-      const outgoing = {
-        ...INCOMING,
-        organizationId: WAREHOUSE.organizationId,
-        originWarehouseId: WAREHOUSE_ID,
-        consigneeOrganizationId: OTHER_WAREHOUSE.organizationId,
-      };
-      const { impl } = answering(page([side === 'origin' ? INCOMING : outgoing]));
+      const { impl } = answering(page([side === 'origin' ? INCOMING : OUTGOING]));
       const query = { side };
       const result = await withFetch(impl, () => {
         const pending = fetchShipments(admin, query);
