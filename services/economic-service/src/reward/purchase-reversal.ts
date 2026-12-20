@@ -111,6 +111,7 @@ function settlementPage<T extends WorklistItem>(rows: T[], limit: number): Page<
 const appliedCoverage = Prisma.sql`('APPLIED' = ANY(cases) AND
   ((status = 'REVERSED' AND "fullyReversed")
     OR (status = 'PARTIALLY_REVERSED' AND NOT "fullyReversed")))`;
+const hasPendingSibling = Prisma.sql`('OPEN' = ANY(cases) OR 'PROPOSED' = ANY(cases))`;
 const settledOrApplied = Prisma.sql`(status = 'SETTLED' AND NOT ('APPLIED' = ANY(cases)))
   OR ${appliedCoverage}`;
 
@@ -119,6 +120,7 @@ const pendingQuery = worklistQuery.extend({
 });
 
 const applicationsQuery = worklistQuery.extend({
+  pendingCaseOnly: z.boolean().optional(),
   outstandingOnly: z.boolean().optional(),
   reservationPointMismatchOnly: z.boolean().optional(),
   missingReservationDetailOnly: z.boolean().optional(),
@@ -224,6 +226,7 @@ export async function readAppliedPurchaseReversals(
   const {
     limit,
     cursor,
+    pendingCaseOnly,
     outstandingOnly,
     reservationPointMismatchOnly,
     missingReservationDetailOnly,
@@ -233,7 +236,7 @@ export async function readAppliedPurchaseReversals(
     ${verifiedPurchases(organizationId, { cursor, view: 'applied' })}
     SELECT source_reference AS "orderId", settlement_id AS "settlementId",
            CASE status WHEN 'REVERSED' THEN 'APPLIED' ELSE 'PARTIALLY_APPLIED' END AS status,
-           ('OPEN' = ANY(cases) OR 'PROPOSED' = ANY(cases)) AS "hasPendingCase",
+           ${hasPendingSibling} AS "hasPendingCase",
            applied_gross::bigint AS "appliedGrossMinor",
            applied_net::bigint AS "appliedNetMinor",
            applied_commission::bigint AS "appliedCommissionMinor",
@@ -242,6 +245,7 @@ export async function readAppliedPurchaseReversals(
            (commission_amount_minor - applied_commission)::bigint AS "remainingCommissionMinor"
     FROM verified t
     WHERE ${appliedCoverage}
+      ${pendingCaseOnly ? Prisma.sql`AND ${hasPendingSibling}` : Prisma.empty}
       ${outstandingOnly ? frozenRuleIssue(organizationId, 'outstanding') : Prisma.empty}
       ${reservationPointMismatchOnly ? frozenRuleIssue(organizationId, 'mismatch') : Prisma.empty}
       ${missingReservationDetailOnly ? frozenRuleIssue(organizationId, 'missingDetail') : Prisma.empty}

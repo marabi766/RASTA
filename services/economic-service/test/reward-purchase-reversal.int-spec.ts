@@ -25,6 +25,7 @@ const rewardIds = [id('RWD'), id('RWD')].sort();
 
 describe('purchase reversal review boundary', () => {
   it.each([
+    { query: { pendingCaseOnly: true }, invalid: { pendingCaseOnly: 'false' } },
     { query: { outstandingOnly: true }, invalid: { outstandingOnly: 'false' } },
     { query: { outsideFrozenSetOnly: true }, invalid: { outsideFrozenSetOnly: 'false' } },
     {
@@ -1234,6 +1235,82 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it('pages verified applications with pending siblings until the last sibling closes', async () => {
+    await check('SETTLED', async (tx) => {
+      const closed = await seedWorklistPurchase(tx, '1', 'REVERSED');
+      const mixed = await seedWorklistPurchase(tx, '2', 'PARTIALLY_REVERSED');
+      const invalid = await seedWorklistPurchase(tx, '3', 'PARTIALLY_REVERSED');
+      const full = await seedWorklistPurchase(tx, '4', 'REVERSED');
+      await applied(tx, gross, 1n, closed);
+      await applied(tx, 7n, 1n, mixed);
+      await applied(tx, 3n, 0n, mixed);
+      await applied(tx, 1n, 0n, invalid);
+      await applied(tx, 2n, 0n, { ...invalid, journalOwner: foreign });
+      await applied(tx, gross, 1n, full);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal
+          (organization_id, transaction_id, settlement_id, status, gross_minor, commission_minor, net_minor)
+        VALUES (${buyer}, ${transaction}, ${settlement}, 'OPEN', 5, 0, 5),
+               (${buyer}, ${closed.transactionId}, ${closed.settlementId}, 'REJECTED', 8, 0, 8),
+               (${foreign}, ${closed.transactionId}, ${closed.settlementId}, 'OPEN', 9, 0, 9),
+               (${buyer}, ${mixed.transactionId}, ${mixed.settlementId}, 'OPEN', 11, 0, 11),
+               (${buyer}, ${mixed.transactionId}, ${mixed.settlementId}, 'PROPOSED', 12, 0, 12),
+               (${buyer}, ${invalid.transactionId}, ${invalid.settlementId}, 'OPEN', 13, 0, 13),
+               (${buyer}, ${full.transactionId}, ${full.settlementId}, 'OPEN', 14, 0, 14)
+      `;
+
+      const first = {
+        orderId: mixed.orderId,
+        settlementId: mixed.settlementId,
+        status: 'PARTIALLY_APPLIED',
+        hasPendingCase: true,
+        ...expectedAmounts(10n, 1n),
+      };
+      const last = {
+        orderId: full.orderId,
+        settlementId: full.settlementId,
+        status: 'APPLIED',
+        hasPendingCase: true,
+        ...expectedAmounts(gross, 1n),
+      };
+      const filter = { pendingCaseOnly: true, limit: 1 };
+      const before = await writes(tx);
+      const page = await applications(tx, buyer, filter);
+      expect(page).toStrictEqual({ items: [first], nextCursor: mixed.settlementId });
+      const continuation = { ...filter, cursor: page?.nextCursor };
+      await expect(applications(tx, buyer, continuation)).resolves.toStrictEqual({ items: [last] });
+      await expect(applications(tx, buyer, { pendingCaseOnly: true })).resolves.toStrictEqual({
+        items: [first, last],
+      });
+      await expect(applications(tx, foreign, filter)).resolves.toStrictEqual({ items: [] });
+      await expect(applications(tx, buyer, { pendingCaseOnly: false })).resolves.toStrictEqual(
+        await applications(tx),
+      );
+      expect(await writes(tx)).toBe(before);
+
+      await tx.$executeRaw`
+        UPDATE pg_temp.settlement_reversal SET status = 'REJECTED'
+        WHERE organization_id = ${buyer} AND transaction_id = ${mixed.transactionId}
+          AND settlement_id = ${mixed.settlementId} AND status = 'OPEN'
+      `;
+      await expect(applications(tx, buyer, filter)).resolves.toStrictEqual(page);
+      await tx.$executeRaw`
+        UPDATE pg_temp.settlement_reversal SET status = 'REJECTED'
+        WHERE organization_id = ${buyer} AND transaction_id = ${mixed.transactionId}
+          AND settlement_id = ${mixed.settlementId} AND status = 'PROPOSED'
+      `;
+      const after = await writes(tx);
+      await expect(applications(tx, buyer, filter)).resolves.toStrictEqual({ items: [last] });
+      await expect(applications(tx, buyer, continuation)).resolves.toStrictEqual({ items: [last] });
+      await expect(applications(tx, buyer, { cursor: closed.settlementId })).resolves.toStrictEqual(
+        {
+          items: [{ ...first, hasPendingCase: false }, last],
+        },
+      );
+      expect(await writes(tx)).toBe(after);
+    });
+  });
+
   it('pages only verified applications once per settlement across partial, full and mixed cases', async () => {
     await check('SETTLED', async (tx) => {
       const mixed = await seedWorklistPurchase(tx, '5', 'PARTIALLY_REVERSED');
@@ -1318,6 +1395,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         items: [second],
         nextCursor: full.settlementId,
       });
+      await expect(
+        applications(tx, buyer, { ...filter, pendingCaseOnly: true }),
+      ).resolves.toStrictEqual({ items: [last] });
       await expect(
         applications(tx, buyer, { ...filter, cursor: full.settlementId }),
       ).resolves.toStrictEqual({
