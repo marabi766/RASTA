@@ -8,7 +8,7 @@ import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
 import { mintDisputeSubmission } from '@/server/dispute-replay';
-import { pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
@@ -73,6 +73,7 @@ export default async function TransactionPage({
     session,
     <TransactionDetailScreen
       result={result}
+      context={pageContext(session)}
       commands={commands}
       csrfToken={session.csrfToken}
       mintSubmission={(target) => mintDisputeSubmission(session, target)}

@@ -3,6 +3,7 @@ import { axe } from 'jest-axe';
 
 import { EMPTY_DISPUTE_FORM, type DisputeCommand } from '@/lib/transaction-dispute-fields';
 import type { ReadResult, Transaction } from '@/server/transactions';
+import { TEST_CONTEXT } from '@/test/page-context';
 
 import { TransactionDetailScreen } from './[id]/TransactionDetailScreen';
 import { DisputeCommandForm } from './[id]/DisputeCommandForm';
@@ -126,6 +127,7 @@ function renderScreen(
   return render(
     <TransactionDetailScreen
       result={result}
+      context={TEST_CONTEXT}
       commands={commands}
       csrfToken={CSRF}
       mintSubmission={() => ({ id: SUBMISSION, replay: STAMP })}
@@ -170,7 +172,10 @@ describe('the transaction', () => {
         settlement: { id: 'SET_1', settledAt: '2026-10-03T09:00:00.000Z' },
       }),
     );
-    expect(getByRole('link', { name: 'SET_1' })).toHaveAttribute('href', '/settlements/SET_1');
+    expect(getByRole('link', { name: 'SET_1' })).toHaveAttribute(
+      'href',
+      `/settlements/SET_1?from=transaction&ctx=${TEST_CONTEXT}`,
+    );
     expect(container.textContent).toContain('ثبت نشده');
     await expectAccessible(container);
   });
@@ -222,6 +227,7 @@ describe('the dispute state, as the record says it', () => {
     render(
       <TransactionDetailScreen
         result={ok(DISPUTED)}
+        context={TEST_CONTEXT}
         commands={['RESOLVE_DISPUTE']}
         csrfToken={CSRF}
         mintSubmission={mint}
@@ -245,6 +251,7 @@ describe('the dispute state, as the record says it', () => {
     render(
       <TransactionDetailScreen
         result={ok({ ...DISPUTED, status: 'PENDING_SETTLEMENT' })}
+        context={TEST_CONTEXT}
         commands={['DISPUTE']}
         csrfToken={CSRF}
         mintSubmission={mint}
