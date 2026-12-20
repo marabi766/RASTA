@@ -321,6 +321,169 @@ test('approval policy rollback locks and checks both histories before dropping a
   assert.deepEqual(ledgerDeletes(down), [migration]);
 });
 
+const REQUEST_MIGRATION = '20261219170000_purchase_order_approval_request';
+const checkRequest = EXPECTED.procurement.migrationContracts[REQUEST_MIGRATION];
+const REQUEST_UP = `
+  CREATE TABLE purchase_order_approval_request (
+    organization_id TEXT NOT NULL, id TEXT NOT NULL,
+    rfq_id TEXT NOT NULL, quotation_id TEXT NOT NULL,
+    status TEXT NOT NULL, current_step_order INTEGER NOT NULL,
+    requester JSONB NOT NULL, terms JSONB NOT NULL,
+    policy_snapshot JSONB NOT NULL, steps JSONB NOT NULL,
+    requested_at TIMESTAMPTZ(3) NOT NULL, request_id TEXT NOT NULL, correlation_id TEXT NOT NULL,
+    PRIMARY KEY (organization_id, id),
+    FOREIGN KEY (organization_id, rfq_id, quotation_id)
+      REFERENCES quotation (organization_id, rfq_id, id) ON DELETE RESTRICT
+  );
+  CREATE FUNCTION preserve_request() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN RAISE EXCEPTION 'immutable'; END $$;
+  CREATE TRIGGER preserve_request BEFORE DELETE OR UPDATE ON purchase_order_approval_request
+    FOR EACH ROW EXECUTE FUNCTION preserve_request();`;
+const REQUEST_DOWN = `
+  LOCK TABLE purchase_order_approval_request IN ACCESS EXCLUSIVE MODE;
+  DO $guard$ BEGIN
+    IF EXISTS (SELECT 1 FROM purchase_order_approval_request) THEN
+      RAISE EXCEPTION 'request history exists';
+    END IF;
+  END $guard$;
+  DROP TABLE purchase_order_approval_request;
+  DROP FUNCTION preserve_request();
+  DELETE FROM "_prisma_migrations" WHERE "migration_name" = '${REQUEST_MIGRATION}';`;
+
+test('approval request checks storage on deploy and reversal and permissions only on deploy', () => {
+  const up = assertionScript(EXPECTED.procurement, true, SCHEMA);
+  const down = assertionScript(EXPECTED.procurement, false, SCHEMA);
+  assert.match(up, /table % is missing', 'purchase_order_approval_request'/);
+  assert.match(down, /table % is still present', 'purchase_order_approval_request'/);
+  assert.match(
+    up,
+    /FOREIGN KEY \(organization_id, rfq_id, quotation_id\) REFERENCES quotation\(organization_id, rfq_id, id\)/,
+  );
+  assert.match(
+    up,
+    /has_table_privilege\('rasta_procurement', requests, 'TRUNCATE, REFERENCES, TRIGGER'\)/,
+  );
+  assert.match(up, /acl\.is_grantable/);
+  assert.match(up, /attacl IS NOT NULL/);
+  assert.doesNotMatch(down, /\$probe\$/);
+});
+
+test('approval request accepts the guarded pair with default or explicit runtime DML', () => {
+  assert.deepEqual(checkRequest(REQUEST_UP, REQUEST_DOWN), []);
+  const grant =
+    'REVOKE ALL ON purchase_order_approval_request FROM PUBLIC;' +
+    'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE purchase_order_approval_request TO rasta_procurement;';
+  assert.deepEqual(
+    checkRequest(REQUEST_UP + grant + '\n-- GRANT ALL TO PUBLIC;', REQUEST_DOWN),
+    [],
+  );
+});
+
+for (const [label, from, to, problem] of [
+  ['missing storage', REQUEST_UP, `/* ${REQUEST_UP} */`, 'missing approval request storage'],
+  ['missing terms', 'terms JSONB NOT NULL,', '', 'missing or nullable terms'],
+  [
+    'nullable tenant',
+    'organization_id TEXT NOT NULL',
+    'organization_id TEXT',
+    'missing or nullable organization_id',
+  ],
+  [
+    'global key',
+    'PRIMARY KEY (organization_id, id)',
+    'PRIMARY KEY (id)',
+    'missing tenant primary key',
+  ],
+  [
+    'other buyer',
+    /organization_id, rfq_id, quotation_id\)\s+REFERENCES quotation \(organization_id, rfq_id, id/,
+    'rfq_id, quotation_id) REFERENCES quotation (rfq_id, id',
+    'missing tenant and RFQ quotation binding',
+  ],
+  [
+    'other RFQ',
+    /organization_id, rfq_id, quotation_id\)\s+REFERENCES quotation \(organization_id, rfq_id, id/,
+    'organization_id, quotation_id) REFERENCES quotation (organization_id, id',
+    'missing tenant and RFQ quotation binding',
+  ],
+]) {
+  test(`approval request rejects ${label}`, () => {
+    assert.ok(
+      checkRequest(
+        REQUEST_UP.replace(from, () => to),
+        REQUEST_DOWN,
+      ).includes(problem),
+    );
+  });
+}
+
+for (const statement of [
+  'ALTER TABLE purchase_order_approval_request OWNER TO rasta_procurement',
+  'REVOKE SELECT ON purchase_order_approval_request FROM rasta_procurement',
+  'DO $$ BEGIN GRANT ALL ON purchase_order_approval_request TO PUBLIC; END $$',
+]) {
+  test(`approval request refuses unexpected permission change via ${statement.split(' ')[0]}`, () => {
+    assert.deepEqual(checkRequest(REQUEST_UP + statement + ';', REQUEST_DOWN), [
+      'unexpected approval request privilege change',
+    ]);
+  });
+}
+
+for (const grant of [
+  'ALL PRIVILEGES ON purchase_order_approval_request TO rasta_procurement',
+  'SELECT, TRUNCATE ON purchase_order_approval_request TO rasta_procurement',
+  'SELECT ON purchase_order_approval_request TO PUBLIC',
+  'SELECT ON purchase_order_approval_request TO rasta_procurement WITH GRANT OPTION',
+  'SELECT (terms) ON purchase_order_approval_request TO another_role',
+]) {
+  test(`approval request rejects GRANT ${grant}`, () => {
+    const up = REQUEST_UP + 'GRANT SELECT ON purchase_order_approval_request TO rasta_procurement;';
+    assert.deepEqual(checkRequest(`${up} GRANT ${grant};`, REQUEST_DOWN), [
+      'excessive approval request grant',
+    ]);
+  });
+}
+
+for (const [label, from, to, problem] of [
+  ['weak lock', 'ACCESS EXCLUSIVE', 'ACCESS SHARE', 'missing exclusive approval request lock'],
+  [
+    'unprotected history',
+    'RAISE EXCEPTION',
+    'RAISE NOTICE',
+    'missing nonempty approval request refusal',
+  ],
+  ['missing drop', 'DROP TABLE', '-- DROP TABLE', 'missing restrictive approval request drop'],
+  [
+    'cascade',
+    'approval_request;',
+    'approval_request CASCADE;',
+    'missing restrictive approval request drop',
+  ],
+  [
+    'leftover guard',
+    'DROP FUNCTION',
+    '-- DROP FUNCTION',
+    'incomplete approval request function cleanup',
+  ],
+  [
+    'missing ledger cleanup',
+    'DELETE FROM',
+    '-- DELETE FROM',
+    'incorrect approval request ledger cleanup',
+  ],
+  [
+    'wrong ledger row',
+    REQUEST_MIGRATION,
+    APPROVAL_POLICY,
+    'incorrect approval request ledger cleanup',
+  ],
+  ['partial rollback', 'DROP TABLE', 'COMMIT; DROP TABLE', 'invalid rollback transaction'],
+]) {
+  test(`approval request rejects rollback with ${label}`, () => {
+    assert.deepEqual(checkRequest(REQUEST_UP, REQUEST_DOWN.replace(from, to)), [problem]);
+  });
+}
+
 const PURCHASE_DETAIL = '20261217170000_purchase_reward_reservation_detail';
 const PURCHASE_DOWN = join(
   ROOT,
@@ -557,6 +720,12 @@ test('no expected object names an object no migration creates', () => {
         sql.includes(name),
         `${service}-service: "${name}" is asserted by the verifier but appears in no migration`,
       );
+    }
+    for (const [migration, check] of Object.entries(expected.migrationContracts ?? {})) {
+      const dir = join(ROOT, 'services', `${service}-service`, 'prisma', 'migrations', migration);
+      const forward = readFileSync(join(dir, 'migration.sql'), 'utf8');
+      const down = readFileSync(join(dir, 'down.sql'), 'utf8');
+      assert.deepEqual(check(forward, down), [], migration);
     }
   }
 });
