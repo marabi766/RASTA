@@ -2701,6 +2701,168 @@ BEGIN
   END IF;
 END`;
 
+const APPROVAL_REQUEST = 'purchase_order_approval_request';
+const APPROVAL_MIGRATION = '20261219170000_purchase_order_approval_request';
+const APPROVAL_COLUMNS = [
+  'organization_id',
+  'id',
+  'rfq_id',
+  'quotation_id',
+  'status',
+  'current_step_order',
+  'requester',
+  'terms',
+  'policy_snapshot',
+  'steps',
+  'requested_at',
+  'request_id',
+  'correlation_id',
+];
+const PROCUREMENT_DML = ['select', 'insert', 'update', 'delete'];
+
+// Static checks for the procurement pair, independent of PostgreSQL. Only
+// consider top-level statements. The catalog probe checks the resulting state.
+function approvalStatement(statement) {
+  return statement
+    .replace(/"([a-z_][a-z0-9_]*)"/g, '$1')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([(),=])\s*/g, '$1');
+}
+
+function approvalRequestProblems(upSql, downSql) {
+  const problems = [];
+  const up = lexSql(upSql);
+  if (up.problems.length || up.metaCommands.length) problems.push('invalid forward SQL');
+  const statements = up.statements.map(approvalStatement);
+  const create = statements.filter((s) => s.startsWith(`create table ${APPROVAL_REQUEST}(`));
+  if (create.length !== 1) {
+    problems.push('missing approval request storage');
+  } else {
+    for (const column of APPROVAL_COLUMNS) {
+      if (!new RegExp(`[(,]${column} [^,]*\\bnot null\\b`).test(create[0])) {
+        problems.push(`missing or nullable ${column}`);
+      }
+    }
+    const keys = [
+      ...create,
+      ...statements.filter((s) => s.startsWith(`alter table ${APPROVAL_REQUEST} add `)),
+    ];
+    if (!keys.some((s) => s.includes('primary key(organization_id,id)'))) {
+      problems.push('missing tenant primary key');
+    }
+    const binding =
+      'foreign key(organization_id,rfq_id,quotation_id)references quotation(organization_id,rfq_id,id)';
+    if (!keys.some((s) => s.includes(binding) && !s.includes('not valid'))) {
+      problems.push('missing tenant and RFQ quotation binding');
+    }
+  }
+
+  // The bootstrap grants runtime DML by default in schema public. An explicit grant must
+  // stay within that set and cannot delegate access to any other principal.
+  for (const statement of statements) {
+    if (
+      /^revoke all(?: privileges)? on (?:table )?purchase_order_approval_request from public$/.test(
+        statement,
+      )
+    ) {
+      continue;
+    }
+    if (/^grant\b/.test(statement)) {
+      const grant =
+        /^grant ([a-z,]+) on (?:table )?purchase_order_approval_request to rasta_procurement$/.exec(
+          statement,
+        );
+      if (!grant || !grant[1].split(',').every((p) => PROCUREMENT_DML.includes(p))) {
+        problems.push('excessive approval request grant');
+      }
+    } else if (/^(?:revoke|alter default privileges|do)\b|\bowner to\b/.test(statement)) {
+      problems.push('unexpected approval request privilege change');
+    }
+  }
+  return [...problems, ...approvalRequestRollbackProblems(statements, downSql)];
+}
+
+function approvalRequestRollbackProblems(forward, sql) {
+  const { mode, problems } = downFileMode(sql);
+  if (mode !== 'single-transaction' || problems.length) return ['invalid rollback transaction'];
+
+  const [lock, guard, drop, ...cleanup] = splitSql(sql, true).statements;
+  if (approvalStatement(lock ?? '') !== `lock table ${APPROVAL_REQUEST} in access exclusive mode`) {
+    return ['missing exclusive approval request lock'];
+  }
+  const body = /^DO\s+(\$\w*\$)([\s\S]*)\1$/i.exec(guard ?? '')?.[2] ?? '';
+  const block = lexSql(body);
+  const refusal = `begin if exists(select 1 from ${APPROVAL_REQUEST})then raise exception ''`;
+  if (
+    block.problems.length ||
+    block.metaCommands.length ||
+    block.statements.map(approvalStatement).join(';') !== `${refusal};end if;end`
+  ) {
+    return ['missing nonempty approval request refusal'];
+  }
+  if (approvalStatement(drop ?? '') !== `drop table ${APPROVAL_REQUEST}`) {
+    return ['missing restrictive approval request drop'];
+  }
+  const ledger = cleanup.pop() ?? '';
+  if (
+    !ledger.endsWith(`'${APPROVAL_MIGRATION}'`) ||
+    approvalStatement(ledger) !==
+      `delete from _prisma_migrations where migration_name='${APPROVAL_MIGRATION}'`
+  ) {
+    return ['incorrect approval request ledger cleanup'];
+  }
+  const functions = forward.flatMap((s) => {
+    const name = /^create (?:or replace )?function (\w+)\(\)/.exec(s)?.[1];
+    return name ? [`drop function ${name}()`] : [];
+  });
+  if (functions.sort().join(';') !== cleanup.map(approvalStatement).sort().join(';')) {
+    return ['incomplete approval request function cleanup'];
+  }
+  return [];
+}
+
+// Check the actual keys on both deployments. A constraint name alone says
+// nothing about the buyer or whether the quotation belongs to this RFQ.
+const APPROVAL_REQUEST_PROBE = `
+DECLARE
+  requests CONSTANT regclass := 'purchase_order_approval_request'::regclass;
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM unnest(ARRAY['${APPROVAL_COLUMNS.join("', '")}']) AS required(col)
+    WHERE NOT EXISTS (SELECT FROM pg_attribute
+      WHERE attrelid = requests AND attname = required.col AND attnotnull AND NOT attisdropped)
+  ) THEN
+    RAISE EXCEPTION 'missing or nullable approval request column';
+  END IF;
+  IF NOT EXISTS (
+    SELECT FROM pg_constraint c
+    WHERE c.conrelid = requests AND c.contype = 'p'
+      AND pg_get_constraintdef(c.oid) = 'PRIMARY KEY (organization_id, id)'
+  ) OR NOT EXISTS (
+    SELECT FROM pg_constraint c
+    WHERE c.conrelid = requests AND c.contype = 'f' AND c.convalidated
+      AND c.confrelid = 'quotation'::regclass
+      AND starts_with(pg_get_constraintdef(c.oid),
+        'FOREIGN KEY (organization_id, rfq_id, quotation_id) REFERENCES quotation(organization_id, rfq_id, id)')
+  ) THEN
+    RAISE EXCEPTION 'missing tenant or RFQ binding on approval request';
+  END IF;
+  -- The bootstrap's default DML grants apply only in public. In the scratch
+  -- schema check the ceiling, including PUBLIC, grant options and column ACLs.
+  IF has_table_privilege('rasta_procurement', requests, 'TRUNCATE, REFERENCES, TRIGGER')
+  OR EXISTS (
+    SELECT FROM pg_class t, LATERAL aclexplode(t.relacl) acl
+    WHERE t.oid = requests AND acl.grantee <> t.relowner
+      AND (acl.grantee <> 'rasta_procurement'::regrole OR acl.is_grantable
+           OR lower(acl.privilege_type) NOT IN ('${PROCUREMENT_DML.join("', '")}'))
+  ) OR EXISTS (
+    SELECT FROM pg_attribute WHERE attrelid = requests AND attacl IS NOT NULL
+  ) THEN
+    RAISE EXCEPTION 'excessive approval request privileges';
+  END IF;
+END`;
+
 /**
  * What each service's schema must contain after `up`, and must not contain
  * after `down`.
@@ -2712,6 +2874,8 @@ END`;
  *
  * `upProbe` is an optional PL/pgSQL block run inside a rolled-back transaction
  * after both forward deployments.
+ * `migrationContracts` maps migration names to static checks of both SQL files
+ * run by the repository tests before a database is needed.
  * `dataRollback` is optional and describes a rollback that has to be tested
  * against **rows**, not just against an empty schema.
  */
@@ -4383,6 +4547,8 @@ export const EXPECTED = {
     // D-045: the runtime role owns nothing and lost CREATEDB, so the scratch schema is
     // created — and migrated — as the migrator, which owns rasta_procurement.
     connectAs: 'migrator',
+    upProbe: APPROVAL_REQUEST_PROBE,
+    migrationContracts: { [APPROVAL_MIGRATION]: approvalRequestProblems },
     dataRollback: {
       migration: '20261217090000_approval_policy',
       label: 'a draft approval policy and its audit history',
@@ -4421,6 +4587,7 @@ export const EXPECTED = {
       'quotation_receipt',
       'approval_policy',
       'approval_policy_audit',
+      APPROVAL_REQUEST,
     ],
     types: [],
     triggers: [
@@ -5976,6 +6143,12 @@ const DOLLAR_QUOTE_OPEN = /\$(?:[A-Za-z_\u0080-￿][A-Za-z0-9_\u0080-￿]*)?\$/y
  * identifier, comment or dollar quote). A script with a problem is never to be run.
  */
 export function lexSql(sql) {
+  return splitSql(sql, false);
+}
+
+// The rollback contract also needs the actual ledger literal and DO body.
+// Retain them only there, without changing how statements are separated.
+function splitSql(sql, keepLiterals) {
   const statements = [];
   const metaCommands = [];
   const problems = [];
@@ -6021,6 +6194,7 @@ export function lexSql(sql) {
     }
 
     if (c === "'") {
+      const start = i;
       const escapes = /[eE]/.test(sql[i - 1] ?? '') && !continuesIdentifier(i - 2);
       let closed = false;
       let backslash = false;
@@ -6048,7 +6222,7 @@ export function lexSql(sql) {
             'meaning of a plain string depends on standard_conforming_strings)',
         );
       }
-      current += "''";
+      current += keepLiterals ? sql.slice(start, i) : "''";
       continue;
     }
 
@@ -6079,6 +6253,7 @@ export function lexSql(sql) {
       DOLLAR_QUOTE_OPEN.lastIndex = i;
       const open = DOLLAR_QUOTE_OPEN.exec(sql);
       if (open) {
+        const start = i;
         const end = sql.indexOf(open[0], i + open[0].length);
         if (end < 0) {
           problems.push(`an unterminated ${open[0]} quote`);
@@ -6087,7 +6262,7 @@ export function lexSql(sql) {
           i = end + open[0].length;
         }
         dollarEnd = i;
-        current += '$$';
+        current += keepLiterals ? sql.slice(start, i) : '$$';
         continue;
       }
     }
