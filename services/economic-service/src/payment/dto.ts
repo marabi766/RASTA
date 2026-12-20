@@ -105,9 +105,15 @@ const optionalQueryFlag = z
   .transform((value) => value === 'true')
   .optional();
 
-export const listPaymentsQuerySchema = paymentPageSchema.extend({
-  unresolved: optionalQueryFlag,
-});
+export const listPaymentsQuerySchema = paymentPageSchema
+  .extend({
+    unresolved: optionalQueryFlag,
+    pendingRefund: optionalQueryFlag,
+  })
+  .refine(({ unresolved, pendingRefund }) => !(unresolved && pendingRefund), {
+    path: ['pendingRefund'],
+    message: 'Choose either pendingRefund or unresolved',
+  });
 
 export type ListPaymentsQuery = z.infer<typeof listPaymentsQuerySchema>;
 

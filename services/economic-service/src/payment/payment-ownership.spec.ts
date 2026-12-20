@@ -8,6 +8,7 @@ import { WalletController } from '../wallet/wallet.controller';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
 import { mockAuthorizationTerms, MockPaymentProvider } from './mock.provider';
+import { listPaymentsQuerySchema } from './dto';
 import type { PaymentReconciliationRepository } from './payment-reconciliation.repository';
 import { PaymentController } from './payment.controller';
 import { PaymentService } from './payment.service';
@@ -28,7 +29,7 @@ function fixture(
   instrument?: string,
 ) {
   const wallet = { findUnique: jest.fn() };
-  const paymentIntent = { findUnique: jest.fn() };
+  const paymentIntent = { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() };
   const transaction = { findFirst: jest.fn() };
   const journal = { findMany: jest.fn() };
   const writeTransaction = jest.fn();
@@ -90,6 +91,10 @@ function fixture(
     });
   const execute = jest.spyOn(payments, route);
   return {
+    list: (query: unknown) =>
+      runWithContext(context, () =>
+        new PaymentController(payments, store).list(listPaymentsQuerySchema.parse(query)),
+      ),
     request,
     read,
     id,
@@ -104,6 +109,55 @@ function fixture(
     execute,
   };
 }
+
+it('uses the same pending refund scope for the boundary and both keyset branches', async () => {
+  const { list, paymentIntent, writeTransaction } = fixture('refund', 'fresh');
+  const cursor = 'PAY-PREVIOUS';
+  const createdAt = new Date('2026-10-10T09:00:00Z');
+  const scope = {
+    organizationId,
+    AND: {
+      status: 'CAPTURED',
+      refundedAt: null,
+      failureReason: {
+        in: [
+          'REFUND_REQUESTED',
+          'REFUND_UNKNOWN',
+          'REFUNDED_NOT_REVERSED',
+          'REFUND_DECLINED_RELEASE_PENDING',
+        ],
+      },
+    },
+  };
+  const query = { pendingRefund: 'true', unresolved: 'false', cursor, limit: '2' };
+  paymentIntent.findFirst.mockResolvedValueOnce({ id: cursor, createdAt }).mockResolvedValue(null);
+  paymentIntent.findMany.mockResolvedValue([]);
+  await expect(list(query)).resolves.toEqual({ items: [] });
+  expect(paymentIntent.findFirst).toHaveBeenCalledWith({
+    where: { ...scope, id: cursor },
+    select: { id: true, createdAt: true },
+  });
+  expect(paymentIntent.findMany).toHaveBeenCalledWith({
+    where: { ...scope, OR: [{ createdAt: { lt: createdAt } }, { createdAt, id: { lt: cursor } }] },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    take: 2,
+  });
+  await expect(list(query)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+  expect(paymentIntent.findMany).toHaveBeenCalledTimes(1);
+  expect(writeTransaction).not.toHaveBeenCalled();
+});
+
+it.each([
+  { unresolved: 'true' },
+  { pendingRefund: '1' },
+  { pendingRefund: ['true', 'false'] },
+  { walletId: 'WLT-OTHER' },
+  { organizationId: foreign.organizationId },
+])('rejects invalid pending refund queries %#', (params) => {
+  expect(listPaymentsQuerySchema.safeParse({ pendingRefund: 'true', ...params }).success).toBe(
+    false,
+  );
+});
 
 it.each(routes)(
   'conceals a substituted %s target in the same organization before claiming a key',

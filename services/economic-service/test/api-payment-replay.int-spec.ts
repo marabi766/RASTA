@@ -99,19 +99,29 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
       .set('authorization', authorization)
       .query({ unresolved: 'true', ...page });
 
+  const pendingRefunds = (authorization: string, page: { limit?: number; cursor?: string } = {}) =>
+    request(http)
+      .get('/v1/payment-intents')
+      .set('authorization', authorization)
+      .query({ pendingRefund: 'true', ...page });
+
+  async function loseRefund(organization: string, refundId: string): Promise<void> {
+    provider.loseNextRefund = true;
+    await request(http)
+      .post(`/v1/payment-intents/${refundId}/refund`)
+      .set('authorization', asPlatform(organization))
+      .set('idempotency-key', id('lost-refund'))
+      .send({ reason: 'lost provider response' })
+      .expect(500);
+  }
+
   it('pages only unresolved intents, even across intervening completed payments', async () => {
     const created = await interruptedTopUp(historyOrg, 'authorize');
     const settled = await topUp(id('settled'), historyOrg);
     const refundKey = id('lost');
     const captured = await topUp(refundKey, historyOrg);
     const refundId = captured.body.paymentIntentId as string;
-    provider.loseNextRefund = true;
-    await request(http)
-      .post(`/v1/payment-intents/${refundId}/refund`)
-      .set('authorization', asPlatform(historyOrg))
-      .set('idempotency-key', id('lost-refund'))
-      .send({ reason: 'lost provider response' })
-      .expect(500);
+    await loseRefund(historyOrg, refundId);
     expect((await topUp(refundKey, historyOrg)).body).toEqual(captured.body);
     const failed = await topUp(id('declined'), historyOrg, {
       instrument: 'fail:INSUFFICIENT_FUNDS',
@@ -171,11 +181,40 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
       .get('/v1/payment-intents?unresolved=false')
       .set('authorization', auth)
       .expect(200, all.body);
+
+    await loseRefund(historyOrg, newest.body.paymentIntentId);
+    const other = await topUp(id('other'), foreignOrg);
+    await loseRefund(foreignOrg, other.body.paymentIntentId);
+    const latest = await pendingRefunds(auth, { limit: 1 }).expect(200);
+    expect(latest.body.items).toMatchObject([
+      { id: newest.body.paymentIntentId, organizationId: historyOrg },
+    ]);
+    const older = await pendingRefunds(auth, {
+      limit: 1,
+      cursor: newest.body.paymentIntentId,
+    }).expect(200);
+    expect(older.body.items).toMatchObject([{ id: refundId, organizationId: historyOrg }]);
+    await pendingRefunds(auth, { cursor: refundId }).expect(200, { items: [] });
+    for (const cursor of [
+      other.body.paymentIntentId,
+      created,
+      authorized,
+      settled.body.paymentIntentId,
+    ]) {
+      const refused = await pendingRefunds(auth, { cursor }).expect(400);
+      expect(refused.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor', message: INVALID_CURSOR_MESSAGE }],
+      });
+    }
   });
 
   it('keeps the filter restricted to payment history and its authorized roles', async () => {
     await request(http).get('/v1/payment-intents?unresolved=true').expect(401);
+    await request(http).get('/v1/payment-intents?pendingRefund=true').expect(401);
+    await pendingRefunds(asOrg()).query({ unresolved: 'true' }).expect(400);
     for (const roles of [['DRIVER'], ['AUDITOR'], ['ORGANIZATION_ADMIN', 'AUDITOR']]) {
+      await pendingRefunds(`Bearer ${admin(org, roles)}`).expect(403);
       await unresolved(`Bearer ${admin(org, roles)}`).expect(403);
     }
     await request(http)
@@ -303,6 +342,7 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
         failureReason: 'REFUNDED_NOT_REVERSED',
       });
       const waiting = await unresolved(auth).expect(200);
+      await pendingRefunds(auth).expect(200, waiting.body);
       expect(waiting.body.items).toMatchObject([
         { id: intentId, failureReason: 'REFUNDED_NOT_REVERSED' },
       ]);
@@ -331,6 +371,8 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
         failureReason: null,
       });
       await unresolved(auth).expect(200, { items: [] });
+      await pendingRefunds(auth).expect(200, { items: [] });
+      await pendingRefunds(auth, { cursor: intentId }).expect(400);
       await unresolved(auth, { cursor: intentId }).expect(400);
     });
   });
@@ -356,6 +398,10 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
         failureReason: marker,
       });
       const current = await unresolved(asOrg()).expect(200);
+      const filtered = await pendingRefunds(asOrg()).expect(200);
+      expect(filtered.body.items).toContainEqual(
+        expect.objectContaining({ id: first.body.paymentIntentId, failureReason: marker }),
+      );
       expect(current.body.items).toContainEqual(
         expect.objectContaining({ id: first.body.paymentIntentId, failureReason: marker }),
       );

@@ -57,7 +57,7 @@ import {
   type RefundSource,
 } from './payment-replay';
 import { REFUND_MARKERS } from './payment-reconciliation.decision';
-import type { TopUpDto } from './dto';
+import type { ListPaymentsQuery, TopUpDto } from './dto';
 import {
   TerminalRefusalError,
   type IdempotentAnswer,
@@ -1768,16 +1768,23 @@ export class PaymentService {
   /** This organization's intents, newest first. The cursor is resolved in the
    *  same scope as the page, so it cannot probe another tenant's intents
    *  (shared/cursor.ts). */
-  async list(limit: number, cursor?: string, unresolved = false): Promise<PaymentIntent[]> {
+  async list({
+    limit,
+    cursor,
+    unresolved,
+    pendingRefund,
+  }: ListPaymentsQuery): Promise<PaymentIntent[]> {
     const scope: Prisma.PaymentIntentWhereInput = { organizationId: getOrganizationId() };
-    if (unresolved) {
-      // Keep this disjunction separate from the keyset's own OR on later pages.
-      scope.AND = {
-        OR: [
-          { status: { in: ['CREATED', 'AUTHORIZED'] } },
-          { status: 'CAPTURED', failureReason: { in: [...REFUND_MARKERS] } },
-        ],
+    if (unresolved || pendingRefund) {
+      const refund: Prisma.PaymentIntentWhereInput = {
+        status: 'CAPTURED',
+        failureReason: { in: [...REFUND_MARKERS] },
+        refundedAt: null,
       };
+      // Keep this disjunction separate from the keyset's own OR on later pages.
+      scope.AND = pendingRefund
+        ? refund
+        : { OR: [{ status: { in: ['CREATED', 'AUTHORIZED'] } }, refund] };
     }
     const boundary = await resolveCursor(cursor, (id) =>
       this.prisma.client.paymentIntent

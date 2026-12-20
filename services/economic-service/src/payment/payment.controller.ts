@@ -56,14 +56,15 @@ export class PaymentController {
       'Every intent carries the provider that handled it and whether that provider was ' +
       'simulated, so a historical payment still says what it was after the platform switches ' +
       'providers. Set unresolved=true to list only CREATED or AUTHORIZED intents and ' +
-      'CAPTURED intents with an unfinished refund. If a cursor has since resolved, ' +
+      'CAPTURED intents with an unfinished refund. Set pendingRefund=true for just those ' +
+      'unfinished refunds. Only one filter may be true. If a cursor has since resolved, ' +
       'restart the filtered list without a cursor.',
   })
   async list(
     @Query(zodPipe(listPaymentsQuerySchema)) query: ListPaymentsQuery,
   ): Promise<{ items: PaymentIntentView[] }> {
     assertNotAuditor();
-    const rows = await this.payments.list(query.limit, query.cursor, query.unresolved);
+    const rows = await this.payments.list(query);
     return { items: rows.map(toPaymentIntentView) };
   }
 
