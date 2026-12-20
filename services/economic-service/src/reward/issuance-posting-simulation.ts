@@ -111,6 +111,24 @@ interface IssuanceHistoryPage {
 const conflict = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
 const exhausted = Object.freeze({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const);
 
+function replayAward(
+  prior: Award,
+  source: Pick<Issued, 'organizationId' | 'issuanceId' | 'beneficiaryUserId' | 'kind' | 'issuedAt'>,
+): SimulationResult {
+  const { organizationId, issuanceId, beneficiaryUserId, kind, issuedAt } = source;
+  if (
+    prior.beneficiaryUserId !== beneficiaryUserId ||
+    prior.kind !== kind ||
+    prior.issuedAtMs !== Date.parse(issuedAt)
+  )
+    return conflict;
+
+  // An ISSUED lookup may have started before a confirmed revocation.
+  const balance = prior.reversal.balance({ organizationId, issuanceId, beneficiaryUserId });
+  if (!balance || balance.offsets.length) return conflict;
+  return { status: 'REPLAY', addedPoints: 0, frozenPoints: prior.frozenPoints };
+}
+
 /** One in-memory fixture run. Keep the owner double with the seeded reversals
  * so a replacement handler cannot switch their evidence source (ADR-061). */
 export class IssuancePostingFixtureStore {
@@ -345,6 +363,11 @@ export class IssuancePostingFixtureStore {
     // authorize an issuance, including a replay of the compensated award.
     if (record.status !== 'ISSUED' || !this.canAccess(organizationId)) return conflict;
 
+    // Only a new award needs terms. Recheck the owner on every delivery, but
+    // never reprice a frozen award against a later rule or usage snapshot.
+    const prior = this.awardsByOrganization.get(organizationId)?.get(key.issuanceId);
+    if (prior) return replayAward(prior, record);
+
     const issued = Object.freeze(record);
     let terms: z.infer<typeof fixtureSchema> | undefined;
     try {
@@ -411,14 +434,9 @@ export class IssuancePostingFixtureStore {
     const awards = this.awardsByOrganization.get(organizationId) ?? new Map<string, Award>();
     const ruleKey = JSON.stringify([organizationId, ruleId]);
     const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
-    const issuedAtMs = Date.parse(issuedAt);
-    // Keep the lookup key stable. A changed owner record must never create a second award.
+    // Another delivery may have posted while the preview was in flight.
     const prior = awards.get(issuanceId);
-    if (
-      prior &&
-      (prior.bucket !== bucket || prior.kind !== kind || prior.issuedAtMs !== issuedAtMs)
-    )
-      return conflict;
+    if (prior && prior.bucket !== bucket) return conflict;
 
     const { validFrom, points, periodType, periodCap } = terms.rule;
     const signature = JSON.stringify([kind, Date.parse(validFrom), points, periodType, periodCap]);
@@ -429,12 +447,7 @@ export class IssuancePostingFixtureStore {
     const period = this.periods.get(bucket) ?? { opening, remaining: periodCap - opening };
     if (period.opening !== opening) return conflict;
     const scope = { organizationId, issuanceId, beneficiaryUserId };
-    if (prior) {
-      // An ISSUED lookup may have started before a confirmed revocation.
-      const balance = prior.reversal.balance(scope);
-      if (!balance || balance.offsets.length) return conflict;
-      return { status: 'REPLAY', addedPoints: 0, frozenPoints: balance.netPoints };
-    }
+    if (prior) return replayAward(prior, { ...scope, kind, issuedAt });
 
     const frozenPoints = Math.min(preview.points, period.remaining);
     if (frozenPoints <= 0) return exhausted;
@@ -456,7 +469,7 @@ export class IssuancePostingFixtureStore {
       tenantPosition: tenantIds.length,
       frozenPoints,
       kind,
-      issuedAtMs,
+      issuedAtMs: Date.parse(issuedAt),
       reversal,
     });
     ids.push(issuanceId);
