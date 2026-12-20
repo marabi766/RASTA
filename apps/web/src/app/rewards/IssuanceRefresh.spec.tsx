@@ -227,25 +227,31 @@ it('retries a private lookup across the entire history and clears the result on 
   }
 });
 
-it.each(['result', 'draft'])(
+it.each(['result', 'draft', 'missing'])(
   'drops the private lookup %s when switching organizations',
   async (state) => {
     const view = render(await page(fixture));
     const field = { name: 'شناسهٔ صدور بیمه‌نامه' };
     const submit = { name: 'جست‌وجوی امتیاز صدور' };
-    fireEvent.change(screen.getByRole('textbox', field), { target: { value: issued.issuanceId } });
+    const reference = state === 'missing' ? issued.issuanceId.toUpperCase() : issued.issuanceId;
+    fireEvent.change(screen.getByRole('textbox', field), { target: { value: reference } });
     if (state === 'result') {
       fireEvent.click(screen.getByRole('button', submit));
       expect(await screen.findByText('امتیاز آزمایشی این صدور')).toBeVisible();
+    } else if (state === 'missing') {
+      fireEvent.click(screen.getByRole('button', submit));
+      expect(await screen.findByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
+      expect(screen.getByRole('textbox', field)).toHaveValue(reference);
     }
     view.rerender(await page(empty, member('ORG-B')));
     expect(screen.queryByText('امتیاز آزمایشی این صدور')).toBeNull();
+    expect(screen.queryByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeNull();
     const next = screen.getByRole('textbox', field);
     expect(next).toHaveValue('');
     fireEvent.change(next, { target: { value: issued.issuanceId } });
     fireEvent.click(screen.getByRole('button', submit));
     expect(await screen.findByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
-    expect(next).toHaveValue('');
+    expect(next).toHaveValue(issued.issuanceId);
     expect(view.container.innerHTML).not.toMatch(/private-active|۱۲٬۳۴۵/);
   },
 );
