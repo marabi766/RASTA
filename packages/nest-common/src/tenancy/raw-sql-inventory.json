@@ -4536,16 +4536,86 @@
     "decision": "platform-wide: readiness checks a constant or runtime privileges; no tenant rows returned"
   },
   {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 882,
+    "hash": "8c60824bb342b63986e26605d1443b1dbf4ba22ff759c2c209d4a2e28be41f05",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock returns a held claim for the demand submission fixture. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 908,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock simulates the open window selection and claim lock. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 963,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock call history isolates open window locks for assertions. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 1666,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock returns fixture rows for window and demand locks. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 1711,
+    "hash": "8c60824bb342b63986e26605d1443b1dbf4ba22ff759c2c209d4a2e28be41f05",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock returns a held claim for withdrawal. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2022,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock call history selects the demand lock to check its bound arguments. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2033,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 4,
+    "decision": "platform-wide: Jest mock call history locates the withdrawal lock invocation. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2034,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 5,
+    "decision": "platform-wide: Jest mock invocation order checks the demand lock precedes the reread. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2093,
+    "hash": "8c60824bb342b63986e26605d1443b1dbf4ba22ff759c2c209d4a2e28be41f05",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock returns a held claim for cancellation. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/demand/aggregation-read.spec.ts",
+    "line": 2391,
+    "hash": "07c63685458157a469265e7da2e9b9d2254830c64f3f0577ca5787b3b837765d",
+    "occurrence": 6,
+    "decision": "platform-wide: Jest mock returns a held claim for successive submission windows. No database access."
+  },
+  {
     "file": "services/procurement-service/src/demand/demand.repository.ts",
-    "line": 40,
-    "hash": "3f6fb294c9c24d51d33637b758e55a0720c1607466899e675904698a6c5d0792",
+    "line": 43,
+    "hash": "5d2345b1a8053a57f8d489c40306e3ea8f5e0ea43b2491cd440cc4614f92650b",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/procurement-service/src/demand/demand.repository.ts",
-    "line": 55,
-    "hash": "6840cdbdc0a5b5af981dcbc2746b758d30f6e8542fa5ef1bf540180859d1be35",
+    "line": 83,
+    "hash": "246dceb2f5c2a283fca8eaa75e857aae8d8dff2af7b5a4920f5a4e7bab6778c9",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
@@ -4621,15 +4691,15 @@
   },
   {
     "file": "services/procurement-service/src/demand/demand.repository.ts",
-    "line": 319,
-    "hash": "bead138fe5988bb079db011f9e04df361d4145a4e0954dcde696c5db168ab630",
+    "line": 399,
+    "hash": "47d61a77fe270a96ce5910e52415d36da444cfc0fb51dc042673429d74273123",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/procurement-service/src/demand/demand.repository.ts",
-    "line": 368,
-    "hash": "b572471639bb2a64cf6de6da6d10f1dab30583b98956d1bb4ea1456352770def",
+    "line": 450,
+    "hash": "d8fd49b7fec281b838b413778f3f64eb9a8a59b8933da03b3e3055e66fb6d36b",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
@@ -4649,8 +4719,8 @@
   },
   {
     "file": "services/procurement-service/src/demand/window-sweep.repository.ts",
-    "line": 94,
-    "hash": "6840cdbdc0a5b5af981dcbc2746b758d30f6e8542fa5ef1bf540180859d1be35",
+    "line": 98,
+    "hash": "ba2769442a6b37d6f8ebda148d89397f0d32e6aae06ab3c3548aff4489fb17d1",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
@@ -4711,16 +4781,142 @@
     "decision": "platform-wide: ADR-070 §6 cross-buyer inbox requires a pending request with exactly one step at the current ordinal matching the signed authority organization and a role in both the token and live membership. The chosen quotation is bound to the buyer and RFQ."
   },
   {
-    "file": "services/procurement-service/src/quotation/quotation.repository.ts",
-    "line": 52,
-    "hash": "88327ddf15c3b94282545225c756e3dbb0853a7f2481fff6e2136d058692b7a0",
+    "file": "services/procurement-service/src/quotation/opening.ts",
+    "line": 38,
+    "hash": "78f41fcaf71a046904512307e73d326eb7d418f2011f7b4e2d962107ea109991",
     "occurrence": 0,
-    "decision": "platform-wide: invitations are owned by buyers; an invited supplier share-locks the buyer RFQ only through the join to its own invitation, binding supplier_organization_id from the token"
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/quotation/opening.ts",
+    "line": 39,
+    "hash": "cc63bb6f8fb8bced02443951797b4e09a7ec8d02c05ba35bc1d44aa9d01b67d8",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/quotation/opening.ts",
+    "line": 40,
+    "hash": "2ccfde76c0d7ccd944aa63f4b46c79574bda21132a19c6d2d45f226b680af9af",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/quotation/opening.ts",
+    "line": 42,
+    "hash": "db29a039b0309d861c4a2137e27c7c3912b31826266578639ddc2a396a52d4f1",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 180,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock write spy is included in the no-effects assertions. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 526,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock assertion checks inconsistent receipt blocks the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 559,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock invocation order checks the write lock precedes the receipt read. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 627,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock assertion checks RFQ mismatch blocks the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 634,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock assertion checks an out-of-window command skips the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 651,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock simulates refusal by the quotation write guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 653,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 4,
+    "decision": "platform-wide: Jest mock assertion checks one guard attempt on refusal. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 697,
+    "hash": "c33c102a9baa1e2d32168e976d9f96a72d5529272638d6f85dca85e6c9505883",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock assertion checks inconsistent quotation reread stops further writes. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 912,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 5,
+    "decision": "platform-wide: Jest mock assertion checks a mismatched locked quotation blocks the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 920,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 6,
+    "decision": "platform-wide: Jest mock assertion checks receipt rollback blocks the guard. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation-window.spec.ts",
+    "line": 927,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 7,
+    "decision": "platform-wide: Jest mock assertion checks submission before issuance blocks the guard. No database access."
   },
   {
     "file": "services/procurement-service/src/quotation/quotation.repository.ts",
-    "line": 69,
-    "hash": "b47ee6c994ffc09c71f845457dea6e8d3c4b48fd219352314b9d202b1971f48f",
+    "line": 90,
+    "hash": "199538e53fce5af3530819edaaa2d13c89a8efe1198210520f2faf88dc97dfee",
+    "occurrence": 0,
+    "decision": "platform-wide: ADR-070 receipt snapshot binds the caller as buyer or invited supplier. Only an authorized non-buyer invitation joins its own quotation, matching receipt and withdrawal proof."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation.repository.ts",
+    "line": 131,
+    "hash": "a74b8286560bef8cafd7225d008415796df0bfb48b57a91ba63413d6612cd98e",
+    "occurrence": 0,
+    "decision": "platform-wide: ADR-070 supplier share-locks the requested buyer RFQ through its invitation, binding the signed supplier organization and joining on buyer and RFQ id."
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation.repository.ts",
+    "line": 153,
+    "hash": "d7486e5f7c37dc42599bad8b1a5129a34dd3c2c3fd89a7ad6ff83c70e82f3d4b",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation.repository.ts",
+    "line": 168,
+    "hash": "6af30fa9acb30c0a8d53d4dc5086e69cfd437a30aff60e166467508fab87c99a",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/quotation/quotation.repository.ts",
+    "line": 224,
+    "hash": "de361e243e20ce52603bb5b3462c190d285bb16bba2dda1b333dfd87e90b8ed4",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
@@ -4732,18 +4928,46 @@
     "decision": "platform-wide: transaction-scoped advisory lock keyed by the RFQ id the caller already share-locked through its own invitation; reads and returns no row"
   },
   {
+    "file": "services/procurement-service/src/rfq/opening.service.spec.ts",
+    "line": 456,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock resets the opening lock spy and supplies invalid lock rows. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/rfq/opening.service.spec.ts",
+    "line": 463,
+    "hash": "b9ac2e3a79abefe5466d73a4aa4628ba4de25e6f820f4e7ce2cb964dfcc70bb9",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock assertion checks only the initial lock was attempted. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/rfq/rfq-enabled.guard.spec.ts",
+    "line": 1635,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock supplies inconsistent invitation rows to test rejection. No database access."
+  },
+  {
+    "file": "services/procurement-service/src/rfq/rfq-enabled.guard.spec.ts",
+    "line": 1690,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock supplies the next page of supplier invitations. No database access."
+  },
+  {
     "file": "services/procurement-service/src/rfq/rfq.repository.ts",
-    "line": 136,
-    "hash": "bcaea0a38c62cb337c146f1b69238f796e5af005a88f8a1e2f12ca76917c9bb7",
+    "line": 151,
+    "hash": "100d2927b9fafad13dfd2950e4a86c187befd390aca17fd8776d21c4f5bdd823",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/procurement-service/src/rfq/rfq.repository.ts",
-    "line": 231,
-    "hash": "1c7a75d2f06d530d430c4fa56ba3ce666ff23d8f11a5c69af5fa2a55b7b91605",
+    "line": 265,
+    "hash": "9e2dffd4c9d416fa56cf50098a2f9c0858d32ad13abc9b9139054bd6e6f15512",
     "occurrence": 0,
-    "decision": "platform-wide: invitations are owned by buyers; supplier view binds supplier_organization_id and joins invitation to its buyer RFQ"
+    "decision": "platform-wide: ADR-070 supplier listing binds the signed supplier organization to its invitations and joins each buyer RFQ on both organization and RFQ id."
   },
   {
     "file": "services/procurement-service/src/rfq/rfq.repository.ts",
