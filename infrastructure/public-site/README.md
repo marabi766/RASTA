@@ -1,9 +1,11 @@
 # Public Rasta site
 
 Install under /opt/rasta-public with the supplied systemd unit. Copy apps/web/src/app/fonts/vazirmatn-arabic.woff2 to font.woff2 with its OFL license. The portal serves /brand/rasta.svg.
-Add the example locations inside the HTTPS virtual host, substituting port 3201 for 3200 on the IP host. Inherit Host, X-Real-IP and HTTPS headers. Verify nginx configuration before reload.
+For the iranrasta.com HTTPS virtual host, replace the corresponding locations (including the old exact /auth/callback block) with nginx.conf.example. Preserve inherited Host, X-Real-IP, forwarding headers, default portal location and issuer routes. Keep the IP host independent. These redirects intentionally name only the domain. Run the isolated routing test in a private network namespace and verify nginx configuration before reload.
 
-Session visitors keep the dashboard at / and can visit /site/ explicitly. Run the service with python3-jwt and python3-cryptography. Mount rasta-cms-1 as a Keycloak theme. In the rasta realm configure the public client rasta-content with standard flow only, PKCE S256, the exact HTTPS /site/callback on each served host and this login theme. Map the CONTENT_MANAGER client role to authorized editors only. The login at /admin uses its own HttpOnly cookie. Restarting the process clears these sessions. Do not expose Keycloak administration via the public proxy.
+A normal visit to / serves the public home, even with an existing portal cookie. /site/ remains an explicit public alias. /portal serves the authenticated dashboard. The existing /login and /auth/callback only redirect the exact default destination to /portal. Links with an explicit deeper return path retain it. Traditional Home links inside the old portal also lead to /portal. Its server actions and React server requests still reach the portal at /. None of these routing hints confer access. The portal authenticates requests as before.
+
+Run the service with python3-jwt and python3-cryptography. Mount rasta-cms-1 as a Keycloak theme. In the rasta realm configure the public client rasta-content with standard flow only, PKCE S256, the exact HTTPS /site/callback on each served host and this login theme. Map the CONTENT_MANAGER client role to authorized editors only. The login at /admin uses its own HttpOnly cookie. Restarting the process clears these sessions. Do not expose Keycloak administration via the public proxy.
 
 Users can share the membership code from /my-forms with an editor for direct inclusion in a custom group. Authenticated answers have a private tracking reference scoped to the current account, organization and site. Anonymous answers are never claimed by matching personal information.
 
