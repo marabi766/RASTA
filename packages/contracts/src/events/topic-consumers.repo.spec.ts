@@ -470,6 +470,19 @@ describe('every Kafka consumer in the repository is a declared EventConsumer', (
     expect(projector?.topics).not.toContain('rasta.audit.trail.v1');
   });
 
+  it.each([
+    ['economic-service.reward-trigger', ['rasta.fleet.v1', 'rasta.maintenance.v1']],
+    [
+      'asset-service.timeline',
+      ['rasta.fleet.v1', 'rasta.maintenance.v1', 'rasta.marketplace.v1', 'rasta.construction.v1'],
+    ],
+  ] as const)('resolves every possible profile input for %s', (groupId, topics) => {
+    const matches = scan.consumers.filter((consumer) => consumer.groupId === groupId);
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.topics?.slice().sort()).toEqual([...topics].sort());
+    expect(problemsOf(matches)).toEqual([]);
+  });
+
   /**
    * Mutation checks (#128 review, finding 2): each escape the old text scan
    * missed, made in memory against a real service, must be caught.
@@ -561,6 +574,23 @@ export class Quiet extends EventConsumer {}
       const result = mutate('fleet-service', { 'services/fleet-service/src/quiet.ts': text });
       expect(result.violations.join('\n')).toMatch(/quiet\.ts:2: extends EventConsumer/);
     }, 60_000);
+
+    it.each([
+      ['economic-service', 'app.module.ts', 'economic-service.reward-trigger'],
+      ['asset-service', 'asset/timeline-sources.ts', 'asset-service.timeline'],
+    ])(
+      'rejects an undeclared topic on a conditional %s input',
+      (service, file, groupId) => {
+        const path = `services/${service}/src/${file}`;
+        const text = read(path).replace("'rasta.fleet.v1'", "'rasta.analytics.v1'");
+        const result = mutate(service, { [path]: text });
+        const matches = result.consumers.filter((consumer) => consumer.groupId === groupId);
+        expect(problemsOf(matches).join('\n')).toMatch(
+          /does not declare a subscription to rasta\.analytics\.v1/,
+        );
+      },
+      60_000,
+    );
 
     it('audit’s derived topics drifting from its declaration', () => {
       // An extra topic added to the derived list …

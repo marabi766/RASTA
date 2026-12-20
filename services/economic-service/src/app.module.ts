@@ -86,9 +86,10 @@ import { ECONOMIC_DLQ_TOPIC, moduleSelected, SERVICE_NAME, type EconomicEnv } fr
 // Distinct groups isolate approval and reward offsets (docs/07 § 7.10).
 // Nest starts each non-null provider on init. Never construct a consumer
 // for a topic whose owner the validated provincial configuration excludes.
-const MAINTENANCE_TOPICS = ['rasta.maintenance.v1'];
+// Keep the conditional reward subscription's element type finite for the topic scanner.
+const MAINTENANCE_TOPICS = ['rasta.maintenance.v1'] as const;
 const CONTRACT_TOPICS = ['rasta.contract.v1'];
-const FLEET_TOPICS = ['rasta.fleet.v1'];
+const FLEET_TOPICS = ['rasta.fleet.v1'] as const;
 
 /**
  * The service's logger, as `LOGGER` provides it. A function so the suite that
@@ -259,7 +260,7 @@ export function economicLogger(
               {
                 ...kafkaConnection(env, `${env.KAFKA_CLIENT_ID}-settlement-authority`),
                 groupId: 'economic-service.settlement-authority',
-                topics: MAINTENANCE_TOPICS,
+                topics: [...MAINTENANCE_TOPICS],
                 deadLetterTopic: ECONOMIC_DLQ_TOPIC,
                 fromBeginning: true,
               },
