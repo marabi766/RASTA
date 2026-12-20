@@ -290,12 +290,14 @@ const orderFulfilledPayload = orderParties
     path: ['receiptDueAt'],
   });
 
+const disputeIdSchema = z
+  .string()
+  .startsWith(DISPUTE_PREFIX)
+  .refine((id) => ULID_REGEX.test(id.slice(DISPUTE_PREFIX.length)));
+
 const orderDisputedPayload = orderParties
   .extend({
-    disputeId: z
-      .string()
-      .startsWith(DISPUTE_PREFIX)
-      .refine((id) => ULID_REGEX.test(id.slice(DISPUTE_PREFIX.length))),
+    disputeId: disputeIdSchema,
     // Escalations carry economic-service's original text. Validate its bounds and discard it.
     reason: keptTextWithin(z.string().trim(), TRANSACTION_TEXT_BOUNDS.disputeReason),
     raisedBy: plainText().min(1).max(128),
@@ -304,6 +306,33 @@ const orderDisputedPayload = orderParties
   .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
     path: ['supplierOrganizationId'],
   });
+
+const orderDisputeResolvedPayload = orderParties
+  .extend({
+    disputeId: disputeIdSchema,
+    outcome: z.enum(['SETTLE', 'REFUND']),
+    // Pre-D-083 events have no orderStatus. Never infer receipt from a decision.
+    orderStatus: z
+      .enum([
+        'FUNDS_HELD',
+        'CONFIRMED',
+        'AWAITING_RECEIPT_CONFIRMATION',
+        'RECEIPT_CONFIRMED',
+        'CANCELLING',
+      ])
+      .optional(),
+    responsibility: z.enum(['SUPPLIER', 'BUYER', 'PLATFORM', 'UNDETERMINED']),
+    resolvedBy: plainText().min(1).max(128),
+    resolvedAt: z.iso.datetime(),
+  })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  })
+  .refine(
+    ({ outcome, orderStatus }) =>
+      orderStatus === undefined || (outcome === 'REFUND') === (orderStatus === 'CANCELLING'),
+    { path: ['orderStatus'] },
+  );
 
 const orderWithAmount = orderParties.extend({
   totalAmountMinor: z.string().regex(/^\d{1,30}$/),
@@ -417,6 +446,32 @@ export const ORDER_DISPUTED_RULE: NotificationRule<z.infer<typeof orderDisputedP
     key: 'order.disputed.in-app',
     title: 'برای سفارش قطعات اختلاف ثبت شد',
     body: 'برای بررسی وضعیت اختلاف، جزئیات سفارش را ببینید.',
+  },
+};
+
+export const ORDER_DISPUTE_RESOLVED_RULE: NotificationRule<
+  z.infer<typeof orderDisputeResolvedPayload>
+> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.dispute-resolved',
+  eventName: 'ORDER_DISPUTE_RESOLVED',
+  eventVersion: 1,
+  payloadSchema: orderDisputeResolvedPayload,
+  dedupeBucket: ({ disputeId }) => disputeId,
+  contextAllowlist: ['orderId', 'outcome'],
+  template: {
+    ...orderTemplate,
+    key: 'order.dispute-resolved.in-app',
+    requiredVariables: ['orderId', 'outcome'],
+    title: 'نتیجهٔ رسیدگی به اختلاف سفارش قطعات ثبت شد',
+    body: '{{outcome}} برای پیگیری، جزئیات سفارش را ببینید.',
+    choice: {
+      variable: 'outcome',
+      labels: new Map([
+        ['SETTLE', 'روند انجام سفارش از سر گرفته شد.'],
+        ['REFUND', 'فرایند لغو سفارش آغاز شد. این پیام تأیید بازگشت وجه نیست.'],
+      ]),
+    },
   },
 };
 
@@ -722,6 +777,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_FAILED_RULE.eventName, ORDER_FAILED_RULE as NotificationRule],
   [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],
   [ORDER_DISPUTED_RULE.eventName, ORDER_DISPUTED_RULE as NotificationRule],
+  [ORDER_DISPUTE_RESOLVED_RULE.eventName, ORDER_DISPUTE_RESOLVED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;

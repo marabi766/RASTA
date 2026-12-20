@@ -12,7 +12,13 @@ import {
   wire,
   type Wiring,
 } from './helpers';
-import { orderCompleted, orderDisputes, orderFailed, orderFulfilled } from './order-fulfilled';
+import {
+  disputeResolutions,
+  orderCompleted,
+  orderDisputes,
+  orderFailed,
+  orderFulfilled,
+} from './order-fulfilled';
 
 /**
  * `NTF-003` — a preference actually suppresses a delivery.
@@ -83,6 +89,7 @@ describe('preferences decide who is told', () => {
         orderCompleted(orderFulfilled(buyer, supplier)),
     },
     ...orderDisputes,
+    ...disputeResolutions,
   ];
   it.each(cases)('delivers $scenario once per opted-in buyer, in-app only', async (testCase) => {
     const buyer = 'ORG_' + ulid();
@@ -102,6 +109,17 @@ describe('preferences decide who is told', () => {
       { userId: muted, role: 'PROCUREMENT_USER' },
     ]);
     current.recipients.answers.set(supplier, [{ userId: newUserId(), role: 'ORGANIZATION_ADMIN' }]);
+    // Exercise the missing email template even for INFO, where email defaults off.
+    for (const userId of [...recipients.map((recipient) => recipient.userId), muted]) {
+      await storePreference({
+        organizationId: buyer,
+        userId,
+        scope: 'CATEGORY',
+        scopeKey: 'ORDERS',
+        channel: 'EMAIL',
+        enabled: true,
+      });
+    }
     await storePreference({
       organizationId: buyer,
       userId: muted,
@@ -125,7 +143,10 @@ describe('preferences decide who is told', () => {
     ]);
     const rows = await rowsFor(w.prisma, buyer);
     expect(rows.intents).toHaveLength(1);
-    expect(rows.intents[0]?.contextData).toEqual({ orderId: event.aggregateId });
+    expect(rows.intents[0]?.contextData).toEqual({
+      orderId: event.aggregateId,
+      ...(event.eventName === 'ORDER_DISPUTE_RESOLVED' ? { outcome: event.payload.outcome } : {}),
+    });
     expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(
       recipients.map(({ userId }) => userId).sort(),
     );
@@ -135,6 +156,12 @@ describe('preferences decide who is told', () => {
         subjectId: event.aggregateId,
         actionPath: '/orders/' + event.aggregateId,
       });
+      if (event.eventName === 'ORDER_DISPUTE_RESOLVED') {
+        const stored = JSON.stringify(notice);
+        for (const key of ['resolvedBy', 'responsibility', 'disputeId', 'reason', 'resolution']) {
+          expect(stored).not.toContain(String(event.payload[key]));
+        }
+      }
       if (event.eventName === 'ORDER_DISPUTED') {
         const stored = JSON.stringify(notice);
         expect(stored).not.toContain(String(event.payload.reason));

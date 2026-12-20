@@ -2,6 +2,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import {
+  disputeResolutions,
   orderCompleted,
   orderDisputes,
   orderFailed,
@@ -13,6 +14,7 @@ import { renderInApp } from '../rules/render';
 import {
   ORDER_COMPLETED_RULE,
   ORDER_DISPUTED_RULE,
+  ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_FULFILLED_RULE,
@@ -535,6 +537,112 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
+    const resumedStatuses = [
+      'FUNDS_HELD',
+      'CONFIRMED',
+      'AWAITING_RECEIPT_CONFIRMATION',
+      'RECEIPT_CONFIRMED',
+    ];
+
+    it.each(disputeResolutions)(
+      'renders only the order link and decision for current and legacy $scenario',
+      async ({ makeEvent, outcome }) => {
+        const candidate = makeEvent(buyer, supplier);
+        const legacy = { ...candidate.payload };
+        delete legacy.orderStatus;
+        const statuses = outcome === 'SETTLE' ? resumedStatuses : ['CANCELLING'];
+        for (const payload of [
+          legacy,
+          ...statuses.map((orderStatus) => ({ ...legacy, orderStatus })),
+        ]) {
+          const { consumer, ingest, logger } = setup();
+          await consumer.handle({ ...candidate, payload }, marketplace);
+          expect(ingest).toHaveBeenCalledTimes(1);
+          const intent = ingest.mock.calls[0]![0];
+          expect(intent).toMatchObject({
+            organizationId: buyer,
+            ruleKey: 'order.dispute-resolved',
+            subjectType: 'Order',
+            subjectId: candidate.aggregateId,
+            severity: 'INFO',
+          });
+          expect(intent.contextData).toEqual({ orderId: candidate.aggregateId, outcome });
+          expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+          const notice = renderInApp(ORDER_DISPUTE_RESOLVED_RULE.template, intent.contextData);
+          const decision =
+            outcome === 'SETTLE'
+              ? 'روند انجام سفارش از سر گرفته شد.'
+              : 'فرایند لغو سفارش آغاز شد. این پیام تأیید بازگشت وجه نیست.';
+          expect(notice).toMatchObject({
+            title: 'نتیجهٔ رسیدگی به اختلاف سفارش قطعات ثبت شد',
+            body: decision + ' برای پیگیری، جزئیات سفارش را ببینید.',
+            actionPath: '/orders/' + candidate.aggregateId,
+          });
+          const { reason, resolution, resolvedBy, disputeId, responsibility } = legacy;
+          expectNotDisclosed(
+            [
+              { ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() },
+              notice,
+              logger.lines,
+            ],
+            [
+              String(reason),
+              String(resolution),
+              String(resolvedBy),
+              String(disputeId),
+              String(responsibility),
+              supplier,
+            ],
+            { input: payload },
+          );
+        }
+      },
+    );
+
+    it.each(disputeResolutions)(
+      'rejects incompatible statuses and malformed or misbound $scenario on retry',
+      async ({ makeEvent, outcome }) => {
+        const { consumer, ingest, logger } = setup();
+        const candidate = makeEvent(buyer, supplier);
+        const { payload } = candidate;
+        const incompatible = outcome === 'SETTLE' ? ['CANCELLING'] : resumedStatuses;
+        for (const override of [
+          ...[...incompatible, 'COMPLETED', null].map((orderStatus) => ({
+            payload: { ...payload, orderStatus },
+          })),
+          { eventVersion: 2 },
+          { tenantId: supplier },
+          { tenantId: 'ORG-OTHER' },
+          { producer: 'economic-service' },
+          { aggregateType: 'Payment' },
+          { aggregateId: 'ORD_' + ulid() },
+          { streamKey: 'ORD_' + ulid() },
+          { payload: { ...payload, supplierOrganizationId: buyer } },
+          { payload: { ...payload, disputeId: 'DSP_invalid' } },
+          { payload: { ...payload, outcome: 'UNKNOWN' } },
+          { payload: { ...payload, responsibility: 'UNKNOWN' } },
+          { payload: { ...payload, resolvedBy: '' } },
+          { payload: { ...payload, resolvedAt: null } },
+        ]) {
+          await expect(
+            consumer.handle({ ...candidate, ...override }, retry),
+          ).rejects.toBeInstanceOf(PoisonEventError);
+        }
+        await expect(consumer.handle(candidate, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+        expect(ingest).not.toHaveBeenCalled();
+        expectNotDisclosed(
+          logger.lines,
+          [
+            String(payload.reason),
+            String(payload.resolution),
+            String(payload.resolvedBy),
+            supplier,
+          ],
+          { input: payload },
+        );
+      },
+    );
+
     it('ignores live and retry deliveries without parts', async () => {
       const { consumer, ingest } = setup('rewards');
       for (const source of [marketplace, retry]) {
@@ -543,7 +651,7 @@ describe('DispatcherConsumer.handle', () => {
         await expect(consumer.handle(completion, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(failure, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(settlement, source)).resolves.toBe('SKIPPED');
-        for (const { makeEvent } of orderDisputes) {
+        for (const { makeEvent } of [...orderDisputes, ...disputeResolutions]) {
           await expect(consumer.handle(makeEvent(buyer, supplier), source)).resolves.toBe(
             'SKIPPED',
           );

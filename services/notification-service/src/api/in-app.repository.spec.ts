@@ -87,6 +87,7 @@ describe('in-app deployment scope', () => {
         'order.failed',
         'order.settlement-failed',
         'order.disputed',
+        'order.dispute-resolved',
       ],
     },
   };
@@ -112,6 +113,9 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'order.settlement-failed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.disputed' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.disputed' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'order.dispute-resolved' },
+      { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved' },
+      { ...actor, id: 'NTN_9', ruleKey: 'order.dispute-resolved' },
       { ...actor, id: 'NTN_8', ruleKey: 'order.disputed' },
       { ...actor, id: 'NTN_7', ruleKey: 'order.settlement-failed' },
       { ...actor, id: 'NTN_6', ruleKey: 'order.fulfilled' },
@@ -130,8 +134,8 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    expect(await listPage({ actor, now, limit: 8 })).toEqual({
-      rows: rows.slice(-8),
+    expect(await listPage({ actor, now, limit: 9 })).toEqual({
+      rows: rows.slice(-9),
       hasMore: false,
     });
     expect(
@@ -141,7 +145,7 @@ describe('in-app deployment scope', () => {
       rows: rows.slice(-1),
       hasMore: false,
     });
-    expect(await unreadCount(actor, 9)).toBe(8);
+    expect(await unreadCount(actor, 10)).toBe(9);
   });
 
   it('cannot expand the deployment scope with a disabled rule', async () => {
