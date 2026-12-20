@@ -7,7 +7,11 @@ import { AllExceptionsFilter, RolesGuard } from '@rasta/nest-common';
 import { AssetController } from '../src/asset/asset.controller';
 import { IdempotencyStore } from '../src/asset/idempotency';
 import { ClaimService } from '../src/insurance/claim.service';
-import { FixtureInsuranceComparison, fixtureWindow } from '../src/insurance/insurance-quotes';
+import {
+  FixtureInsuranceComparison,
+  fixtureWindow,
+  insuranceQuoteResponseSchema,
+} from '../src/insurance/insurance-quotes';
 import { attemptDelegate } from './insurance-attempt-store';
 import { recordTestContext } from './record-context';
 import { AssetRepository } from '../src/asset/asset.repository';
@@ -23,6 +27,35 @@ const dayMs = 86_400_000;
 const timeoutMs = 100;
 const unverified = { status: 'UNVERIFIED' };
 
+async function renewalApp({
+  repository,
+  assets,
+  insurance,
+}: {
+  repository: AssetRepository;
+  assets: AssetService;
+  insurance: InsuranceService;
+}): Promise<INestApplication> {
+  const moduleRef = await Test.createTestingModule({
+    controllers: [AssetController],
+    providers: [
+      { provide: AssetRepository, useValue: repository },
+      { provide: AssetService, useValue: assets },
+      { provide: InsuranceService, useValue: insurance },
+      { provide: ClaimService, useValue: {} },
+      { provide: IdempotencyStore, useValue: {} },
+    ],
+  }).compile();
+  const app = moduleRef.createNestApplication();
+  app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+  app.use(recordTestContext);
+  app.useGlobalGuards(new RolesGuard(new Reflector()));
+  const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
+  app.useGlobalFilters(new AllExceptionsFilter(logger as never));
+  await app.init();
+  return app;
+}
+
 describe('durable fixture renewal', () => {
   let first: ReturnType<typeof newPrisma>;
   let second: ReturnType<typeof newPrisma>;
@@ -34,6 +67,15 @@ describe('durable fixture renewal', () => {
   });
   afterAll(async () => {
     await Promise.all([first?.stop(), second?.stop(), restarted?.stop()]);
+  });
+
+  const completedAttempt = (binding: string) => ({
+    endpoint: 'insurance:renewal:fixture:v1',
+    key: expect.stringMatching(/^[a-f0-9]{64}$/),
+    requestHash: binding,
+    state: 'COMPLETED',
+    claimToken: expect.stringMatching(/^[a-f0-9]{64}$/),
+    responseStatus: 200,
   });
 
   async function setup(reply: 'lost' | 'malformed' | 'valid' = 'lost') {
@@ -164,6 +206,97 @@ describe('durable fixture renewal', () => {
     };
   }
 
+  it('keeps the active policy and original attempt after incomplete HTTP renewal evidence', async () => {
+    const { org, actor, policy, command, replicas, attempts } = await setup();
+    expect(policy.status).toBe('ACTIVE');
+    const app = await renewalApp(replicas[0]);
+    try {
+      const http = request(app.getHttpServer());
+      const headers = {
+        'test-org': actor.organizationId,
+        'test-user': actor.userId,
+        'test-role': 'FLEET_MANAGER',
+        Authorization: 'Bearer synthetic-renewal-test',
+      };
+      const path = `/v1/assets/${policy.assetId}`;
+      const quote = await http
+        .get(`${path}/insurance-quotes`)
+        .set(headers)
+        .query({ renewalPolicyId: policy.id, bindOwnership: 'true' })
+        .expect(200);
+      const { window, offers, ownershipBinding } = insuranceQuoteResponseSchema.parse(quote.body);
+      expect(ownershipBinding).toBeDefined();
+      expect(offers.sampleA.status).toBe('AVAILABLE');
+      const review = {
+        renewalPolicyId: policy.id,
+        ownershipBinding,
+        receipt: 'BOUND_V1',
+        selection: { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA },
+      };
+      const issue = { ...review, operation: 'RENEWAL_SIMULATION' };
+      const status = { ...review, operation: 'RENEWAL_STATUS' };
+      const post = (): request.Test =>
+        http
+          .post(`${path}/insurance-simulations`)
+          .set(headers)
+          .set('Idempotency-Key', command.idempotencyKey);
+
+      const simulate = jest
+        .spyOn(FixtureNewSaleProvider.prototype, 'simulate')
+        .mockRejectedValueOnce(new Error('synthetic transport error'));
+      // A matching binding alone cannot establish a receipt without a reference.
+      const lookup = jest
+        .spyOn(FixtureNewSaleProvider.prototype, 'lookup')
+        .mockImplementationOnce(async (binding) => ({ source: 'FIXTURE', binding }));
+      const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+      const expectUnverified = async (body: typeof issue): Promise<void> => {
+        await post()
+          .send(body)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, unverified);
+        expect(audit).toHaveBeenLastCalledWith({
+          action: 'insurance.renewal.simulation',
+          operation: body.operation,
+          ...actor,
+          assetId: policy.assetId,
+          requestId: 'req-sample',
+          correlationId: 'corr-sample',
+          status: 'UNVERIFIED',
+        });
+        await asActor(actor, async () => {
+          const where = { organizationId: org.a };
+          await expect(second.client.insurancePolicy.findMany({ where })).resolves.toEqual([
+            policy,
+          ]);
+          await expect(second.client.outboxMessage.count({ where })).resolves.toBe(0);
+        });
+      };
+
+      await expectUnverified(issue);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+      const binding = simulate.mock.calls[0][0];
+      expect(binding).toMatch(/^[a-f0-9]{64}$/);
+      const original = await attempts();
+      expect(original).toEqual([
+        { ...completedAttempt(binding), responseBody: { status: 'TIMED_OUT' } },
+      ]);
+
+      await post().set('test-role', 'DRIVER').send(status).expect(403);
+      await post().set('test-org', org.b).send(status).expect(404);
+      expect(lookup).not.toHaveBeenCalled();
+      for (const body of [status, issue]) {
+        await expectUnverified(body);
+        expect(lookup.mock.calls).toEqual([[binding]]);
+        expect(simulate.mock.calls).toEqual([[binding]]);
+        await expect(attempts()).resolves.toEqual(original);
+      }
+    } finally {
+      jest.restoreAllMocks();
+      await app.close();
+    }
+  });
+
   it.each(['lost', 'malformed'] as const)('recovers a %s renewal reply once', async (failure) => {
     const {
       actor,
@@ -196,14 +329,7 @@ describe('durable fixture renewal', () => {
     await expect(asActor(actor, () => adapter.issue(command))).resolves.toEqual(unverified);
     const binding = simulate.mock.calls[0][0];
     expect(binding).toMatch(/^[a-f0-9]{64}$/);
-    const row = {
-      endpoint: 'insurance:renewal:fixture:v1',
-      key: expect.stringMatching(/^[a-f0-9]{64}$/),
-      requestHash: binding,
-      state: 'COMPLETED',
-      claimToken: expect.stringMatching(/^[a-f0-9]{64}$/),
-      responseStatus: 200,
-    };
+    const row = completedAttempt(binding);
     await expect(attempts()).resolves.toEqual([{ ...row, responseBody: { status: 'TIMED_OUT' } }]);
     await expectRestrictedLookup(adapter);
 
@@ -378,23 +504,7 @@ describe('HTTP fixture renewal', () => {
         ? { provinceId: 'sample', modules: ['insurance'] }
         : undefined,
     });
-    const moduleRef = await Test.createTestingModule({
-      controllers: [AssetController],
-      providers: [
-        { provide: AssetRepository, useValue: repository },
-        { provide: AssetService, useValue: assets },
-        { provide: InsuranceService, useValue: insurance },
-        { provide: ClaimService, useValue: {} },
-        { provide: IdempotencyStore, useValue: {} },
-      ],
-    }).compile();
-    app = moduleRef.createNestApplication();
-    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
-    app.use(recordTestContext);
-    app.useGlobalGuards(new RolesGuard(new Reflector()));
-    const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
-    app.useGlobalFilters(new AllExceptionsFilter(logger as never));
-    await app.init();
+    app = await renewalApp({ repository, assets, insurance });
 
     const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
