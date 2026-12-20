@@ -43,10 +43,10 @@ describe('in-app deployment scope', () => {
   const scope = {
     ...actor,
     expiresAt: { gt: now },
-    ruleKey: { in: ['inspection.expiring'] },
+    ruleKey: { in: ['inspection.expiring', 'payment.refund-unreconciled'] },
   };
 
-  it('keeps only owned inspections on the page even behind newer hidden notices', async () => {
+  it('keeps only owned inspections and refunds on the page behind newer hidden notices', async () => {
     const { repository, findMany, query, listPage } = harness(parts);
     // Newest first, all unexpired and unread. Apply the requested scope before take.
     const rows = [
@@ -54,7 +54,9 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'inspection.expiring' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'inspection.expiring' },
       { ...actor, ruleKey: 'maintenance.due' },
-      { ...actor, id: 'NTN_2', ruleKey: 'inspection.expiring' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'payment.refund-unreconciled' },
+      { ...actor, userId: 'USR_B', ruleKey: 'payment.refund-unreconciled' },
+      { ...actor, id: 'NTN_2', ruleKey: 'payment.refund-unreconciled' },
       { ...actor, id: 'NTN_1', ruleKey: 'inspection.expiring' },
     ];
     findMany.mockImplementation(async ({ where, take }: { where: typeof scope; take: number }) =>
@@ -68,14 +70,16 @@ describe('in-app deployment scope', () => {
         .slice(0, take),
     );
     query.mockImplementation(async ({ values }: Prisma.Sql) => {
-      const [org, user, expiry, rule, take] = values;
+      const [org, user, expiry, ...rest] = values;
+      const take = rest.pop();
+      expect(rest).toEqual(scope.ruleKey.in);
       expect(expiry).toBe(now.toISOString());
       return rows
-        .filter((r) => r.organizationId === org && r.userId === user && r.ruleKey === rule)
+        .filter((r) => r.organizationId === org && r.userId === user && rest.includes(r.ruleKey))
         .slice(0, Number(take));
     });
     expect(await listPage({ actor, now, limit: 2 })).toEqual({
-      rows: rows.slice(4),
+      rows: rows.slice(-2),
       hasMore: false,
     });
     expect(await repository.unreadCount(actor, 3, now)).toBe(2);
@@ -115,7 +119,7 @@ describe('in-app deployment scope', () => {
         actor.organizationId,
         actor.userId,
         now.toISOString(),
-        'inspection.expiring',
+        ...scope.ruleKey.in,
         cursor.createdAtUtc,
         cursor.id,
         2,
@@ -124,7 +128,7 @@ describe('in-app deployment scope', () => {
         `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAtUtc"`,
       );
       expect(sql.sql.replace(/\s+/g, ' ').trim()).toContain(
-        'WHERE organization_id = ? AND user_id = ? AND expires_at > ?::timestamptz AND rule_key IN (?) AND ' +
+        'WHERE organization_id = ? AND user_id = ? AND expires_at > ?::timestamptz AND rule_key IN (?,?) AND ' +
           predicate +
           ' AND (created_at, id COLLATE "C") < (?::timestamptz, ?) ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT ?',
       );

@@ -19,7 +19,7 @@ import {
  * Three outcomes, and they are answered in this order:
  *
  *   IGNORED   no rule for this event name. `INSURANCE_RECORDED`,
- *             `MAINTENANCE_CREATED` and the rest of the two topics are simply
+ *             `MAINTENANCE_CREATED` and other events on subscribed topics are simply
  *             not this service's concern yet; nothing is written.
  *   POISON    the envelope carries no tenant, the payload fails the rule's
  *             schema, or the payload's organization disagrees with the
@@ -123,6 +123,19 @@ export function decideIntake(
 
   const organizationId = envelope.tenantId;
   const subjectId = rule.subjectId(payload);
+  const sourceTopic = originalDelivery(delivery).topic;
+  if (
+    sourceTopic !== rule.topic ||
+    (rule.subjectProducer !== undefined &&
+      (envelope.producer !== rule.subjectProducer ||
+        envelope.aggregateType !== rule.subjectType ||
+        envelope.aggregateId !== subjectId))
+  ) {
+    throw new PoisonEventError(
+      POISON_REASONS.PAYLOAD_INVALID,
+      `${envelope.eventName} ${envelope.eventId} source or aggregate mismatch`,
+    );
+  }
   const bucket = rule.dedupeBucket(payload);
   const { context, dropped } = sanitiseContext(payload, rule.contextAllowlist);
 
@@ -137,7 +150,7 @@ export function decideIntake(
       // A replay arrives on `<topic>.retry` but is the same stream: the
       // staleness check below the intake compares within one source topic, so
       // the retry twin must not open a stream of its own (D-039).
-      sourceTopic: originalDelivery(delivery).topic,
+      sourceTopic,
       // The stream is `topic + partitionKey` (ADR-051 § C-7). The envelope's
       // `streamKey` is that key when the producer sent one; the aggregate id
       // is what every producer here partitions on when it did not.

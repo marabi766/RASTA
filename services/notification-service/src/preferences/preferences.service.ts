@@ -1,3 +1,4 @@
+import { emailTemplateForRule } from '../channels/email-templates';
 import { Injectable } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
 import { resolveActor } from '../access/access';
@@ -141,7 +142,7 @@ export class PreferencesService {
 
     for (const preference of preferences) {
       if (preference.scope !== 'RULE') continue;
-      const rule = this.requireActiveRule(preference.scopeKey);
+      const rule = this.requireActiveRule(preference.scopeKey, preference.channel);
       if (!preference.enabled && !isOverridable(rule, preference.channel)) {
         throw RastaError.businessRule(
           `${rule.ruleKey} is a mandatory notification and cannot be turned off on ${preference.channel}`,
@@ -156,7 +157,7 @@ export class PreferencesService {
 
   async effective(query: EffectiveQuery): Promise<EffectivePreferenceView> {
     const actor = resolveActor();
-    const rule = this.requireActiveRule(query.ruleKey);
+    const rule = this.requireActiveRule(query.ruleKey, query.channel);
     const rows = await this.repository.listOwn(actor, this.activeRuleKeys);
     const decision = resolvePreference(rows, rule, query.channel, CHANNEL_DEFAULTS);
 
@@ -169,10 +170,13 @@ export class PreferencesService {
     };
   }
 
-  private requireActiveRule(key: string | null | undefined): NotificationRule {
+  private requireActiveRule(key: string | null | undefined, channel: Channel): NotificationRule {
     const rule = key ? this.rulesByKey.get(key) : undefined;
     // Keep paused and unknown keys indistinguishable and out of logs (S-09).
-    if (!rule) throw RastaError.notFound('NotificationRule');
+    // Never advertise an email setting for a notice that cannot be sent.
+    if (!rule || (channel === 'EMAIL' && !emailTemplateForRule(rule.ruleKey))) {
+      throw RastaError.notFound('NotificationRule');
+    }
     return rule;
   }
 }

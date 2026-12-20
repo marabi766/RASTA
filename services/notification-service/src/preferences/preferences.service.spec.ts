@@ -198,3 +198,51 @@ describe('parts-only preferences', () => {
     },
   );
 });
+
+describe('refund notice preferences', () => {
+  const ruleKey = 'payment.refund-unreconciled';
+  const optOut = { scope: 'RULE', scopeKey: ruleKey, channel: 'IN_APP', enabled: false } as const;
+  function setup(module: string) {
+    const repository = { listOwn: jest.fn().mockResolvedValue([]), replaceOwn: jest.fn() };
+    const service = new PreferencesService(
+      repository as unknown as PreferencesRepository,
+      rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: [module] })),
+    );
+    return { repository, service };
+  }
+
+  it('defaults to in-app and honors the administrator’s own opt-out', async () => {
+    const { repository, service } = setup('parts');
+    await runWithContext(context(), async () => {
+      const query = { ruleKey, channel: 'IN_APP' } as const;
+      await expect(service.effective(query)).resolves.toMatchObject({
+        enabled: true,
+        overridable: true,
+      });
+      repository.listOwn.mockResolvedValue([optOut]);
+      await service.replaceOwn([optOut]);
+      expect(repository.replaceOwn).toHaveBeenCalledTimes(1);
+      await expect(service.effective(query)).resolves.toMatchObject({
+        enabled: false,
+        decidedBy: 'RULE',
+      });
+    });
+  });
+
+  it.each([
+    ['insurance', 'IN_APP'],
+    ['parts', 'EMAIL'],
+  ] as const)('rejects %s / %s before storage', async (module, channel) => {
+    const { repository, service } = setup(module);
+    await runWithContext(context(), async () => {
+      await expect(service.effective({ ruleKey, channel })).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      await expect(service.replaceOwn([{ ...optOut, channel }])).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+    });
+    expect(repository.listOwn).not.toHaveBeenCalled();
+    expect(repository.replaceOwn).not.toHaveBeenCalled();
+  });
+});
