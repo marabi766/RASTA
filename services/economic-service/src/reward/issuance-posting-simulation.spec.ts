@@ -1241,6 +1241,83 @@ describe('isolated issuance awards', () => {
       }),
   );
 
+  it('keeps new-sale and renewal caps independent when a beneficiary revokes one award twice', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, readIssuance, recreate } = setup();
+      const renewalRule = {
+        ...rule,
+        ruleId: 'test-renewal-rule',
+        kind: 'RENEWAL',
+        points: 35,
+        periodCap: 65,
+      };
+      const renewalTerms = {
+        rule: renewalRule,
+        usage: { ...usage, ruleId: renewalRule.ruleId, usedPoints: 10 },
+      };
+      const firstRenewal = { ...request, issuanceId: 'test-first-renewal' };
+      const nextRenewal = { ...request, issuanceId: 'test-next-renewal' };
+      const postRenewal = (scope: typeof request) => {
+        readIssuance.mockResolvedValueOnce({ ...issued, ...scope, kind: renewalRule.kind });
+        return simulate(scope, renewalTerms);
+      };
+      const reader = {
+        ...principal(),
+        authType: 'USER' as const,
+        roles: ['DRIVER'],
+        platformUserId: true,
+        userId: beneficiaryUserId,
+      };
+      const personalHistory = () =>
+        runWithContext(reader, () => recreate().historyPage(historyScope, {}));
+      const row = (scope: typeof request, originalPoints: number, compensationPoints = 0) => ({
+        issuanceId: scope.issuanceId,
+        originalPoints,
+        compensationPoints,
+        remainingPoints: originalPoints + compensationPoints,
+      });
+
+      await expect(simulate()).resolves.toStrictEqual(first);
+      await expect(postRenewal(firstRenewal)).resolves.toStrictEqual({
+        ...first,
+        addedPoints: 35,
+        frozenPoints: 35,
+      });
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(partial);
+      expect(personalHistory()?.history).toStrictEqual([
+        row(request, 50),
+        row(firstRenewal, 35),
+        row(nextIssuance, 30),
+      ]);
+
+      readIssuance.mockResolvedValueOnce(revoked).mockResolvedValueOnce(revoked);
+      const reverse = () => recreate().reversal(request)!.simulate(revoke, asOf);
+      await expect(reverse()).resolves.toStrictEqual({ status: 'SIMULATED', addedPoints: -50 });
+      await expect(reverse()).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
+      const survivingHistory = [
+        row(request, 50, -50),
+        row(firstRenewal, 35),
+        row(nextIssuance, 30),
+      ];
+      expect(personalHistory()).toStrictEqual({
+        history: survivingHistory,
+        summary: { originalPoints: 115n, compensationPoints: -50n, remainingPoints: 65n },
+      });
+
+      const overflow = { ...request, issuanceId: 'test-cap-overflow' };
+      await expect(simulate(overflow)).resolves.toStrictEqual(exhausted);
+      await expect(postRenewal(nextRenewal)).resolves.toStrictEqual({
+        ...first,
+        addedPoints: 20,
+        frozenPoints: 20,
+      });
+      await expect(postRenewal(overflow)).resolves.toStrictEqual(exhausted);
+      expect(personalHistory()).toStrictEqual({
+        history: [...survivingHistory, row(nextRenewal, 20)],
+        summary: { originalPoints: 135n, compensationPoints: -50n, remainingPoints: 85n },
+      });
+    }));
+
   it('totals capped awards across periods once per reversal without restoring period usage', () =>
     runWithContext(principal(), async () => {
       const { simulate, readIssuance, recreate, simulation } = setup();
