@@ -124,6 +124,7 @@ export interface PurchaseGroup {
 
 interface MyRewards {
   readonly balance: number | null;
+  readonly outstandingSummary?: { orderCount: number; outstandingPoints: number | null };
   readonly nextOutstandingCursor?: string;
   readonly outstandingPurchases?: {
     evaluatedAt: string;
@@ -473,6 +474,16 @@ export async function fetchMyRewards(
       nextOutstandingCursor: canPageOutstanding
         ? outstandingCursorSchema.optional()
         : z.never().optional(),
+      outstandingSummary: purchases
+        ? z
+            .strictObject({
+              ...owner,
+              triggerEvent: z.literal(purchaseTrigger),
+              orderCount: z.number().int().nonnegative().safe(),
+              outstandingPoints: z.number().int().nonnegative().safe().nullable(),
+            })
+            .optional()
+        : z.never().optional(),
       outstandingPurchases: canPageOutstanding
         ? z
             .array(
@@ -516,10 +527,31 @@ export async function fetchMyRewards(
         rewards,
         nextCursor,
         purchaseSummary,
+        outstandingSummary,
         outstandingPurchases,
         nextOutstandingCursor,
       }) => {
         if (continuation && !outstandingPurchases) return false;
+        if (outstandingSummary) {
+          const { orderCount, outstandingPoints } = outstandingSummary;
+          const visible = outstandingPurchases?.length ?? 0;
+          const unseen = orderCount - visible;
+          // A continuation anchor can already have posted since the previous read.
+          if (
+            unseen < Number(!!nextOutstandingCursor) ||
+            (outstandingPurchases && !continuation && !nextOutstandingCursor && unseen !== 0)
+          )
+            return false;
+          const visibleRules =
+            outstandingPurchases?.reduce((sum, row) => sum + row.outstandingRuleCount, 0) ?? 0;
+          if (orderCount === 0 && outstandingPoints !== 0) return false;
+          if (
+            outstandingPoints !== null &&
+            (outstandingPoints < visibleRules + unseen ||
+              (unseen === 0 && !validOutstandingPoints(visibleRules, outstandingPoints)))
+          )
+            return false;
+        }
         if (
           nextOutstandingCursor &&
           (outstandingPurchases?.length !== maxOutstandingPurchases ||
@@ -626,7 +658,10 @@ export async function fetchMyRewards(
   const path = '/v1/rewards/me';
   const query = new URLSearchParams();
   if (expanded) query.set('limit', String(limit));
-  if (history === PURCHASE_HISTORY) query.set('triggerEvent', purchaseTrigger);
+  if (purchases) {
+    query.set('triggerEvent', purchaseTrigger);
+    query.set('includeReservedPoints', 'true');
+  }
   if (discrepancy) query.set('discrepancy', discrepancy);
   if (grantedFrom) query.set('grantedFrom', grantedFrom);
   if (grantedThrough) query.set('grantedThrough', grantedThrough);
@@ -641,11 +676,24 @@ export async function fetchMyRewards(
   )
     return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
   if (result.kind !== 'OK') return result;
-  const { balance, rewards, nextCursor, purchaseSummary, outstandingPurchases } = result.data;
+  const {
+    balance,
+    rewards,
+    nextCursor,
+    purchaseSummary,
+    outstandingPurchases,
+    outstandingSummary,
+  } = result.data;
   return {
     kind: 'OK',
     data: {
       balance: balance?.totalPoints ?? null,
+      ...(outstandingSummary && {
+        outstandingSummary: {
+          orderCount: outstandingSummary.orderCount,
+          outstandingPoints: outstandingSummary.outstandingPoints,
+        },
+      }),
       ...(result.data.nextOutstandingCursor && {
         nextOutstandingCursor: signPayload(
           session,

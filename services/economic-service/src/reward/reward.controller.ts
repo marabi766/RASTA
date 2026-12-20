@@ -27,6 +27,7 @@ import {
   assertOwnRewardStanding,
   assertVisibleRewardRules,
   type OutstandingPurchase,
+  type OutstandingSummary,
   type PurchaseDetail,
   type PurchaseLookup,
   type PurchaseSummary,
@@ -152,6 +153,13 @@ export class RewardController {
     schema: { type: 'string', format: 'date' },
     description: 'Last grant day in Tehran, inclusive. Purchases only.',
   })
+  @ApiQuery({
+    name: 'includeReservedPoints',
+    required: false,
+    enum: ['true'],
+    description:
+      'Purchase history only. Include outstandingSummary across all purchases regardless of filters or pagination. orderCount counts purchases with missing grants. outstandingPoints is their frozen unposted sum, null if any amount is unknown. Neither affects balance.',
+  })
   @ApiOperation({
     summary: 'The calling user points, level and reward history',
     description:
@@ -182,6 +190,7 @@ export class RewardController {
   async me(@Query(zodPipe(myRewardsQuerySchema)) query: MyRewardsQuery): Promise<{
     balance: RewardBalanceView | null;
     purchaseSummary?: PurchaseSummary;
+    outstandingSummary?: OutstandingSummary;
     outstandingPurchases?: OutstandingPurchase[];
     nextOutstandingCursor?: string;
     rewards: RewardView[];
@@ -194,6 +203,9 @@ export class RewardController {
     return {
       balance: result.balance ? toRewardBalanceView(result.balance) : null,
       ...(result.purchaseSummary ? { purchaseSummary: result.purchaseSummary } : {}),
+      ...(query.includeReservedPoints === 'true' && result.outstandingSummary
+        ? { outstandingSummary: result.outstandingSummary }
+        : {}),
       ...(result.outstandingPurchases ? { outstandingPurchases: result.outstandingPurchases } : {}),
       ...(result.nextOutstandingCursor
         ? { nextOutstandingCursor: result.nextOutstandingCursor }

@@ -864,6 +864,34 @@ export default async function RewardsPage({
                   جمع ناخالص این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
                 </p>
               )}
+              {result.data.outstandingSummary && (
+                <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
+                  <dl className="grid gap-4 sm:grid-cols-2">
+                    <div>
+                      <dt className="text-sm text-content-muted">
+                        تعداد خریدهای با امتیاز ثبت‌نشده
+                      </dt>
+                      <dd className="mt-1 text-xl font-bold tabular-nums">
+                        {points(result.data.outstandingSummary.orderCount)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-sm text-content-muted">امتیاز رزروشدهٔ ثبت‌نشده</dt>
+                      <dd className="mt-1 text-xl font-bold tabular-nums">
+                        {result.data.outstandingSummary.outstandingPoints === null
+                          ? 'نامشخص'
+                          : points(result.data.outstandingSummary.outstandingPoints)}
+                      </dd>
+                    </div>
+                  </dl>
+                  <p className="mt-3 text-sm text-content-muted">
+                    این آمار همهٔ خریدهای شما را بدون اعمال فیلترها در بر می‌گیرد. امتیازهای
+                    ثبت‌نشده در موجودی شما محاسبه نمی‌شوند.
+                    {result.data.outstandingSummary.outstandingPoints === null &&
+                      ' اطلاعات رزرو برای محاسبهٔ مجموع امتیازها کامل نیست.'}
+                  </p>
+                </div>
+              )}
               {result.data.outstandingPurchases &&
                 (result.data.outstandingPurchases.length > 0 || outstandingCursor) && (
                   <div

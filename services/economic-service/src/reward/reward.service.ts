@@ -48,6 +48,7 @@ type StandingLevel = Pick<RewardLevel, 'id' | 'organizationId' | 'name' | 'rank'
 interface RewardStanding {
   balance: (RewardBalance & { level: StandingLevel | null }) | null;
   purchaseSummary?: PurchaseSummary;
+  outstandingSummary?: OutstandingSummary;
   outstandingPurchases?: OutstandingPurchase[];
   nextOutstandingCursor?: string;
   rewards: Reward[];
@@ -58,6 +59,11 @@ interface RewardStanding {
 export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
 const OUTSTANDING_PURCHASE_LIMIT = 5;
+export interface OutstandingSummary extends RewardOwner {
+  triggerEvent: typeof PURCHASE_TRIGGER;
+  orderCount: number;
+  outstandingPoints: number | null;
+}
 export interface OutstandingPurchase extends RewardOwner {
   triggerEvent: typeof PURCHASE_TRIGGER;
   outcome: 'EVALUATED';
@@ -285,8 +291,69 @@ async function outstandingBoundary(
   return Prisma.sql`AND (e.evaluated_at, e.source_reference) < (${anchor.evaluatedAt}, ${anchor.sourceReference})`;
 }
 
-// Start with the frozen decisions, including those with no grant. Apply the
-// limit after subtracting owned grants so completed orders never crowd out open ones.
+// Deduplicate by frozen rule before summing. Different rules may reserve
+// the same amount. Only missing evidence on an unposted rule matters.
+function outstandingEvaluations(owner: RewardOwner, withPoints: boolean): Prisma.Sql {
+  const amounts = Prisma.sql`, CASE WHEN bool_and(d.points IS NOT NULL AND d.points BETWEEN 1 AND ${createRewardRuleSchema.shape.points.maxValue})
+                           FILTER (WHERE r.id IS NULL)
+                       THEN SUM(d.points) FILTER (WHERE r.id IS NULL) END AS points`;
+  const details = Prisma.sql`LEFT JOIN reward_purchase_reservation_detail d
+           ON d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
+          AND d.source_reference = e.source_reference AND d.rule_id = f.rule_id`;
+  return Prisma.sql`
+    FROM reward_source_evaluation e
+    CROSS JOIN LATERAL (
+      SELECT (COUNT(*) FILTER (WHERE r.id IS NULL))::int AS remaining,
+             MIN(r.id) AS anchor ${withPoints ? amounts : Prisma.empty}
+      FROM (SELECT DISTINCT rule_id FROM unnest(e.rule_ids) AS ids(rule_id)) f
+      LEFT JOIN reward r ON r.organization_id = e.organization_id AND r.user_id = e.subject_user_id
+           AND r.trigger_event = e.trigger_event AND r.source_reference = e.source_reference
+           AND r.rule_id = f.rule_id
+      ${withPoints ? details : Prisma.empty}
+      HAVING bool_and(f.rule_id IS NOT NULL AND f.rule_id COLLATE "C" ~ ${frozenRuleIdPattern})
+    ) rules
+    WHERE e.organization_id = ${owner.organizationId} AND e.subject_user_id = ${owner.userId}
+      AND e.trigger_event = ${PURCHASE_TRIGGER} AND e.origin = 'EVENT' AND e.outcome = 'EVALUATED'
+      AND rules.remaining > 0`;
+}
+
+async function outstandingTotals(
+  tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
+  owner: RewardOwner,
+): Promise<OutstandingSummary> {
+  type Row = RewardOwner & {
+    triggerEvent: typeof PURCHASE_TRIGGER;
+    orderCount: bigint;
+    outstandingPoints: bigint | null;
+  };
+  const rows = await tx.$queryRaw<Row[]>(Prisma.sql`
+    SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
+           e.trigger_event AS "triggerEvent", COUNT(*) AS "orderCount",
+           CASE WHEN bool_and(rules.points IS NOT NULL) THEN SUM(rules.points)::bigint END AS "outstandingPoints"
+    ${outstandingEvaluations(owner, true)}
+    GROUP BY e.organization_id, e.subject_user_id, e.trigger_event
+  `);
+  const [row] = rows;
+  if (!rows.length)
+    return { ...owner, triggerEvent: PURCHASE_TRIGGER, orderCount: 0, outstandingPoints: 0 };
+  if (
+    !row ||
+    rows.length !== 1 ||
+    typeof row.orderCount !== 'bigint' ||
+    row.orderCount <= 0n ||
+    (row.outstandingPoints !== null && typeof row.outstandingPoints !== 'bigint')
+  )
+    throw RastaError.forbidden();
+  return {
+    organizationId: row.organizationId,
+    userId: row.userId,
+    triggerEvent: row.triggerEvent,
+    orderCount: Number(row.orderCount),
+    outstandingPoints: row.outstandingPoints === null ? null : Number(row.outstandingPoints),
+  };
+}
+
+// Limit after subtracting owned grants so completed orders never crowd out open ones.
 async function outstandingPage(
   tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
   owner: RewardOwner,
@@ -300,19 +367,7 @@ async function outstandingPage(
     SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
            e.trigger_event AS "triggerEvent", e.outcome, e.evaluated_at AS "evaluatedAt",
            e.source_reference AS "sourceReference", rules.remaining AS "outstandingRuleCount", rules.anchor AS "matchedGrantId"
-    FROM reward_source_evaluation e
-    CROSS JOIN LATERAL (
-      SELECT (COUNT(DISTINCT f.rule_id) FILTER (WHERE r.id IS NULL))::int AS remaining,
-             MIN(r.id) AS anchor
-      FROM unnest(e.rule_ids) AS f(rule_id)
-      LEFT JOIN reward r ON r.organization_id = e.organization_id AND r.user_id = e.subject_user_id
-           AND r.trigger_event = e.trigger_event AND r.source_reference = e.source_reference
-           AND r.rule_id = f.rule_id
-      HAVING bool_and(f.rule_id IS NOT NULL AND f.rule_id ~ '^[^[:space:]]+$')
-    ) rules
-    WHERE e.organization_id = ${owner.organizationId} AND e.subject_user_id = ${owner.userId}
-      AND e.trigger_event = ${PURCHASE_TRIGGER} AND e.origin = 'EVENT' AND e.outcome = 'EVALUATED'
-      AND rules.remaining > 0 ${boundary}
+    ${outstandingEvaluations(owner, false)} ${boundary}
     ORDER BY e.evaluated_at DESC, e.source_reference DESC
     LIMIT ${OUTSTANDING_PURCHASE_LIMIT + 1}
   `);
@@ -519,10 +574,32 @@ export function assertOwnRewardRows(rows: readonly RewardOwner[]): void {
 
 /** Check the entire snapshot before releasing any points, journal references or level details. */
 export function assertOwnRewardStanding(
-  { balance, rewards, purchaseSummary, outstandingPurchases }: RewardStanding,
+  {
+    balance,
+    rewards,
+    purchaseSummary,
+    outstandingPurchases,
+    outstandingSummary,
+    nextOutstandingCursor,
+  }: RewardStanding,
   triggerEvent?: MyRewardsQuery['triggerEvent'],
 ): void {
   assertOwnRewardRows(rewards);
+  if (outstandingSummary !== undefined) {
+    assertOwnRewardRows([outstandingSummary]);
+    const { triggerEvent: event, orderCount, outstandingPoints } = outstandingSummary;
+    if (
+      triggerEvent !== PURCHASE_TRIGGER ||
+      event !== PURCHASE_TRIGGER ||
+      !Number.isSafeInteger(orderCount) ||
+      orderCount < (outstandingPurchases?.length ?? 0) + Number(!!nextOutstandingCursor) ||
+      (orderCount === 0
+        ? outstandingPoints !== 0
+        : outstandingPoints !== null &&
+          (!Number.isSafeInteger(outstandingPoints) || outstandingPoints < orderCount))
+    )
+      throw RastaError.forbidden();
+  }
   if (triggerEvent === PURCHASE_TRIGGER) {
     if (purchaseSummary?.triggerEvent !== PURCHASE_TRIGGER) throw RastaError.forbidden();
     assertOwnRewardRows([purchaseSummary]);
@@ -1598,7 +1675,12 @@ export class RewardService {
     triggerEvent?: MyRewardsQuery['triggerEvent'],
     range: Pick<
       MyRewardsQuery,
-      'grantedFrom' | 'grantedThrough' | 'ruleGrantId' | 'outstandingCursor' | 'discrepancy'
+      | 'grantedFrom'
+      | 'grantedThrough'
+      | 'ruleGrantId'
+      | 'outstandingCursor'
+      | 'discrepancy'
+      | 'includeReservedPoints'
     > = {},
   ): Promise<RewardStanding> {
     const scope = this.standingReader();
@@ -1732,6 +1814,9 @@ export class RewardService {
           !bounds.gte &&
           !bounds.lt
             ? await outstandingPage(tx, scope, outstandingAfter)
+            : {}),
+          ...(triggerEvent === PURCHASE_TRIGGER && range.includeReservedPoints === 'true'
+            ? { outstandingSummary: await outstandingTotals(tx, scope) }
             : {}),
           rewards,
           hasMore,
