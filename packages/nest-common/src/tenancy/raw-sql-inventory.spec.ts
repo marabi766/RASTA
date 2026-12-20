@@ -119,6 +119,21 @@ it('changing approved SQL or adding a duplicate site requires another review', (
   ).toHaveLength(1);
   expect(unclassified(sites(`${source}; ${source}`, file), reviewed)).toHaveLength(1);
 });
+it('ADR-070 inbox review rejects removal of either current-step authority predicate', () => {
+  const file = 'services/procurement-service/src/purchase-order/approver-inbox.ts';
+  const source = readFileSync(join(root, file), 'utf8');
+  const actual = sites(source, file);
+  expect(actual).toHaveLength(1);
+  expect(unclassified(actual, inventory)).toEqual([]);
+
+  for (const predicate of [
+    "a.steps->0->>'authorityOrganizationId' = ${organizationId}",
+    "a.steps->0->>'role' = ANY(${eligibleRoles}::text[])",
+  ]) {
+    const changed = sites(source.replace(predicate, 'TRUE'), file);
+    expect(unclassified(changed, inventory)).toHaveLength(1);
+  }
+});
 it('unclassified and reasonless entries cannot grant approval', () => {
   const actual = sites('tx["$executeRawUnsafe"](sql)', 'fixture.ts');
   expect(actual).toHaveLength(1);
