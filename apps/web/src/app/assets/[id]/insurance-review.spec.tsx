@@ -1294,6 +1294,103 @@ describe('saved renewal simulation against its source policy', () => {
     );
   };
 
+  const receiptLimits = { name: 'مقایسهٔ رسید تمدید با سقف‌ها' };
+
+  it.each([false, true])(
+    'checks exact receipt excesses without fresh offers (history %s)',
+    async (history) => {
+      sessionStorage.setItem(slot, reference);
+      action.mockResolvedValueOnce(receipt);
+      const { rerender } = render(page(source.validTo, '9223372036854775805', history));
+      expect(screen.queryByRole('group', receiptLimits)).toBeNull();
+      fireEvent.click(
+        screen.getByRole('button', history ? { name: /نمایش رسید شبیه‌سازی تمدید/ } : reopen),
+      );
+      const limits = await screen.findByRole('group', receiptLimits);
+      expect(limits).not.toHaveTextContent(/مازاد/);
+      fireEvent.click(within(limits).getByRole('button', usePremium));
+      expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید ۱ ریال');
+      expect(limits).toHaveTextContent('مازاد فرانشیز رسید بدون سقف');
+      setCeiling(deductibleLabel, '٣٤٩٩٧');
+      expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۳ ریال');
+      rerender(page(source.validTo, '420000', history));
+      expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید بدون سقف');
+      expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۳ ریال');
+      setCeiling(premiumLabel, '۰');
+      expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال');
+      setCeiling(premiumLabel, '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶');
+      expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید ۰ ریال');
+      expect(limits).toHaveTextContent('بیشتر است');
+      setCeiling(deductibleLabel, '۳۵٬۰۰۰');
+      expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۰ ریال');
+      expect(limits).toHaveTextContent('در محدودهٔ سقف‌های واردشده');
+      setCeiling(premiumLabel, '9223372036854775808');
+      expect(limits).not.toHaveTextContent(/مازاد|در محدوده/);
+      expect(within(limits).getByRole('textbox', { name: premiumLabel })).toHaveAttribute(
+        'aria-invalid',
+        'true',
+      );
+      setCeiling(premiumLabel, '');
+      setCeiling(deductibleLabel, '-1');
+      expect(limits).not.toHaveTextContent(/مازاد|در محدوده/);
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect([...reviewCall(0)[3].entries()]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [RENEWAL_STATUS_FIELD, reference],
+      ]);
+      expect({ ...sessionStorage }).toEqual({ [slot]: reference });
+    },
+  );
+
+  it('keeps receipt limits local to the asset and hides excluded fresh comparisons', async () => {
+    sessionStorage.setItem(slot, reference);
+    action.mockResolvedValueOnce(receipt);
+    const renewal = (assetId: string, tokens: Partial<typeof review.tokens> = review.tokens) => (
+      <InsuranceReview
+        samples={samples}
+        newSale={undefined}
+        requireSelection={false}
+        review={{
+          ...review,
+          recoveryKey: 'renewal',
+          renewalPolicyId: source.id,
+          assetId,
+          preview,
+          tokens,
+        }}
+      />
+    );
+    const { rerender } = render(renewal(review.assetId));
+    setCeiling(premiumLabel, '500000');
+    fireEvent.click(screen.getByRole('button', reopen));
+    const limits = await screen.findByRole('group', receiptLimits);
+    expect(limits).toHaveTextContent('مازاد حق بیمهٔ رسید ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۲۷۵٬۸۰۶ ریال');
+    expect(screen.getByRole('table', alternativeComparison)).toBeVisible();
+    expect(screen.queryByRole('table', receiptComparison)).toBeNull();
+    expect(document.body).not.toHaveTextContent('۵۱۰٬۰۰۰ ریال');
+    setCeiling(premiumLabel, '510000');
+    expect(screen.getByRole('table', receiptComparison)).toBeVisible();
+    setCeiling(deductibleLabel, '34999');
+    expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۱ ریال');
+    expect(screen.queryByRole('table', receiptComparison)).toBeNull();
+    expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
+    expect(document.body).not.toHaveTextContent(samples.sampleA);
+    setCeiling(deductibleLabel, '1,00');
+    expect(limits).not.toHaveTextContent(/مازاد/);
+    expect(screen.queryByRole('table', receiptComparison)).toBeNull();
+    setCeiling(deductibleLabel, '');
+    rerender(renewal(review.assetId, { sampleB: review.tokens.sampleB }));
+    expect(screen.getByRole('table', receiptComparison)).toBeVisible();
+    expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
+    rerender(renewal('AST-OTHER'));
+    expect(screen.queryByRole('group', receiptLimits)).toBeNull();
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('');
+    expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
   async function compareRenewals(): Promise<void> {
     render(page(source.validTo, null, true));
     fireEvent.click(
