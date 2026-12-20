@@ -225,9 +225,46 @@ describe('DispatcherConsumer.handle', () => {
   describe('simulated payment transitions', () => {
     const economic = { topic: 'rasta.economic.v1', partition: 0 };
     const retry = { ...economic, topic: economic.topic + '.retry' };
-    const { capture, pending, declined, refunded } = refundEvents('ORG_A', 'PAY_1');
+    const { capture, pending, declined, refunded, resolved } = refundEvents('ORG_A', 'PAY_1');
+    it('skips ordinary refunds and no-op reconciliations without creating intents', async () => {
+      const { consumer, ingest } = setup();
+      for (const variant of [
+        { kind: 'REFUND', marker: 'REFUND_UNKNOWN', resolution: 'REFUNDED' },
+        { marker: null, providerRefund: null, resolution: 'NOTHING_TO_RECONCILE' },
+      ]) {
+        await expect(
+          consumer.handle({ ...resolved, payload: { ...resolved.payload, ...variant } }, economic),
+        ).resolves.toBe('SKIPPED');
+      }
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
+    it('rejects inconsistent reconciliation evidence without logging the payload', async () => {
+      const { consumer, ingest, logger } = setup();
+      for (const variant of [
+        { kind: 'REFUND' },
+        { marker: 'REFUND_UNKNOWN' },
+        { providerRefund: null },
+        { providerRefund: 'DECLINED' },
+        { resolution: 'REFUNDED' },
+        { resolution: 'PRIVATE_INVALID' },
+        { resolvedAt: 'PRIVATE_INVALID' },
+      ]) {
+        await expect(
+          consumer.handle({ ...resolved, payload: { ...resolved.payload, ...variant } }, economic),
+        ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expect(logger.lines.join(' ')).not.toContain('PRIVATE');
+    });
+
     const privateFields = ['WAL_PRIVATE', /\b92001234\b/, 'private-pg'];
     describe.each([
+      [
+        'payment.reconciliation-resolved',
+        resolved,
+        ['USR_PRIVATE', 'REF_PRIVATE', 'CAPTURED_REFUND_UNKNOWN'],
+      ],
       ['payment.capture-unreconciled', capture, ['CAPTURE_NOT_CREDITED', 'UNKNOWN']],
       ['payment.refund-unreconciled', pending, ['PROVIDER_DECLINED_RELEASE_PENDING']],
       ['payment.refund-failed', declined, ['PROVIDER_DECLINED']],
@@ -259,7 +296,9 @@ describe('DispatcherConsumer.handle', () => {
           subjectType: 'PaymentIntent',
           subjectId: event.aggregateId,
         });
-        expect(intents[0]!.contextData).toEqual({});
+        expect(intents[0]!.contextData).toEqual(
+          event === resolved ? { resolution: 'UNCREDITED_REFUNDED' } : {},
+        );
         expect(intents[1]!.dedupeKey).toBe(intents[0]!.dedupeKey);
         expect(intents[2]!.dedupeKey).not.toBe(intents[0]!.dedupeKey);
         expectNotDisclosed(

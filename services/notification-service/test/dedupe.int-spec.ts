@@ -102,9 +102,15 @@ describe('semantic deduplication against PostgreSQL', () => {
     expect((await rowsFor(w.prisma, supplier)).inApp).toHaveLength(0);
   });
 
-  it.each(['declined', 'refunded'] as const)(
+  it.each([
+    ['declined', 'pending', 'payment.refund-failed'],
+    ['refunded', 'pending', 'payment.refunded'],
+    ['resolved', 'capture', 'payment.reconciliation-resolved'],
+    ['uncreditedDeclined', 'capture', 'payment.reconciliation-resolved'],
+    ['notReached', 'capture', 'payment.reconciliation-resolved'],
+  ] as const)(
     'keeps one active %s outcome after replays and preserves the original warning',
-    async (result) => {
+    async (result, previous, ruleKey) => {
       const organizationId = organization();
       const userId = newUserId();
       const actor = { organizationId, userId };
@@ -117,11 +123,13 @@ describe('semantic deduplication against PostgreSQL', () => {
       const inbox = new InAppRepository(w.prisma, { enqueue } as unknown as EventPublisher, rules);
       const events = refundEvents(organizationId, 'PAY_' + ulid());
       const outcome = events[result];
-      await deliver(current, events.pending, SOURCE_TOPICS.economic);
+      await deliver(current, events[previous], SOURCE_TOPICS.economic);
       await current.worker.tick();
       const warning = await asUser(organizationId, userId, async () => {
         const page = await inbox.listPage({ actor, now: new Date(), limit: 1 });
-        expect(page.rows[0]?.ruleKey).toBe('payment.refund-unreconciled');
+        expect(page.rows[0]?.ruleKey).toBe(
+          previous === 'capture' ? 'payment.capture-unreconciled' : 'payment.refund-unreconciled',
+        );
         return page.rows[0]!.id;
       });
 
@@ -131,14 +139,21 @@ describe('semantic deduplication against PostgreSQL', () => {
           'SKIPPED',
         );
       }
+      await asUser(organizationId, userId, async () => {
+        const page = await inbox.listPage({ actor, now: new Date(), limit: 1 });
+        expect(page.rows.map((row) => row.id)).toEqual([warning]);
+      });
       await current.worker.tick();
+      const { emailDeliveries } = await rowsFor(current.prisma, organizationId);
+      expect(emailDeliveries).toHaveLength(2);
+      for (const delivery of emailDeliveries) {
+        expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+      }
       await asUser(organizationId, userId, async () => {
         const now = new Date();
         const page = await inbox.listPage({ actor, now, limit: 1 });
         expect(page.hasMore).toBe(false);
-        expect(page.rows.map((row) => row.ruleKey)).toEqual([
-          result === 'declined' ? 'payment.refund-failed' : 'payment.refunded',
-        ]);
+        expect(page.rows.map((row) => row.ruleKey)).toEqual([ruleKey]);
         expect(await inbox.unreadCount(actor, 3, now)).toBe(1);
         expect(await inbox.findOwned(actor, warning, now)).toMatchObject({
           readAt: null,

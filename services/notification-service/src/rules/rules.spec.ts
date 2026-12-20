@@ -8,6 +8,7 @@ import {
   MAINTENANCE_DUE_RULE,
   ORDER_FULFILLED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
+  PAYMENT_RECONCILIATION_RESOLVED_RULE,
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
@@ -52,6 +53,7 @@ const RULES = [
   ORDER_FULFILLED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
+  PAYMENT_RECONCILIATION_RESOLVED_RULE,
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
 ] as const;
@@ -62,6 +64,7 @@ const financeEvents = [
   'PAYMENT_REFUNDED',
   'PAYMENT_REFUND_FAILED',
   'PAYMENT_CAPTURE_UNRECONCILED',
+  'PAYMENT_RECONCILIATION_RESOLVED',
 ];
 
 describe('rule catalogue', () => {
@@ -72,6 +75,7 @@ describe('rule catalogue', () => {
       'MAINTENANCE_DUE',
       'ORDER_FULFILLED',
       'PAYMENT_CAPTURE_UNRECONCILED',
+      'PAYMENT_RECONCILIATION_RESOLVED',
       'PAYMENT_REFUNDED',
       'PAYMENT_REFUND_FAILED',
       'PAYMENT_REFUND_UNRECONCILED',
@@ -109,6 +113,16 @@ describe('rule catalogue', () => {
       expect(rule.recipientRoles.length).toBeGreaterThan(0);
     },
   );
+
+  it('fails closed on unknown persisted reconciliation codes', () => {
+    const rule = PAYMENT_RECONCILIATION_RESOLVED_RULE;
+    expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
+    expect(rule.contextAllowlist).toEqual(['resolution']);
+    expect(() => renderInApp(rule.template, {})).toThrow(RenderError);
+    for (const resolution of ['UNRECOGNIZED', 'constructor']) {
+      expect(() => renderInApp(rule.template, { resolution })).toThrow(RenderError);
+    }
+  });
 
   it('never allowlists organizationId into context: the tenant lives on the row', () => {
     for (const rule of RULES) expect(rule.contextAllowlist).not.toContain('organizationId');
@@ -269,6 +283,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
   });
 
   it.each([
+    ['paymentReconciliationResolvedPayload', PAYMENT_RECONCILIATION_RESOLVED_RULE],
     ['paymentCaptureUnreconciledPayload', PAYMENT_CAPTURE_UNRECONCILED_RULE],
     ['paymentRefundUnreconciledPayload', PAYMENT_REFUND_UNRECONCILED_RULE],
     ['paymentRefundedPayload', PAYMENT_REFUNDED_RULE],

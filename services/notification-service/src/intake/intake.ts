@@ -18,7 +18,7 @@ import {
  *
  * Three outcomes, and they are answered in this order:
  *
- *   IGNORED   no rule for this event name. `INSURANCE_RECORDED`,
+ *   IGNORED   no matching rule for this event variant. `INSURANCE_RECORDED`,
  *             `MAINTENANCE_CREATED` and other events on subscribed topics are simply
  *             not this service's concern yet; nothing is written.
  *   POISON    the envelope carries no tenant, the payload fails the rule's
@@ -136,6 +136,7 @@ export function decideIntake(
       `${envelope.eventName} ${envelope.eventId} source or aggregate mismatch`,
     );
   }
+  if (rule.matches && !rule.matches(payload)) return { kind: 'IGNORED' };
   const bucket = rule.dedupeBucket(payload, envelope.streamSeq);
   const { context, dropped } = sanitiseContext(payload, rule.contextAllowlist);
 
