@@ -15,6 +15,8 @@ import { canAccessPurchaseReservation } from './purchase-reservation.repository'
 
 type Dependencies = Parameters<typeof previewIssuancePoints>[1];
 type Owner = Pick<Dependencies, 'profile' | 'readIssuance'>;
+type Issued = Extract<ReturnType<typeof parseIssuanceEvidence>, { status: 'ISSUED' }>;
+type ResolveFixture = (record: Readonly<Issued>) => Pick<Dependencies, 'rule' | 'usage'> | null;
 type Preview = Awaited<ReturnType<typeof previewIssuancePoints>>;
 type DeliveryResult = ReturnType<typeof IssuanceReversalSimulation.deliverRevocation>;
 type SimulationResult =
@@ -51,6 +53,10 @@ interface Award {
 }
 
 const historyScope = issuanceReversalScope.omit({ issuanceId: true });
+const issuanceDelivery = issuanceReversalScope.omit({ beneficiaryUserId: true });
+const ownerBeneficiary = z.object({
+  beneficiaryUserId: issuanceReversalScope.shape.beneficiaryUserId,
+});
 export const issuanceStatementRequest = issuanceReversalScope.pick({ issuanceId: true });
 export const issuanceHistoryDefaultLimit = 25;
 export const issuanceHistoryMaxLimit = 100;
@@ -104,8 +110,8 @@ interface IssuanceHistoryPage {
   readonly nextCursor?: string;
 }
 
-const conflict = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const;
-const exhausted = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const;
+const conflict = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
+const exhausted = Object.freeze({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const);
 
 /** One in-memory fixture run. Keep the owner double with the seeded reversals
  * so a replacement handler cannot switch their evidence source (ADR-061). */
@@ -117,7 +123,10 @@ export class IssuancePostingFixtureStore {
   private readonly ruleTerms = new Map<string, string>();
   private readonly periods = new Map<string, Period>();
 
-  constructor(readonly owner: Owner) {}
+  constructor(
+    readonly owner: Owner,
+    private readonly resolveFixture?: ResolveFixture,
+  ) {}
 
   private canAccess(organizationId: string): boolean {
     return (
@@ -309,6 +318,52 @@ export class IssuancePostingFixtureStore {
     };
   }
 
+  /** SYSTEM delivery is opt-in. Only authenticated owner evidence can select
+   * the beneficiary and the local rule/usage snapshot (ADR-061). */
+  async deliverIssuance(input: unknown, asOf: Date): Promise<SimulationResult> {
+    const key = issuanceDelivery.safeParse(input).data;
+    const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
+    if (!key || !Number.isFinite(cutoff) || !canAccessPurchaseReservation(key.organizationId))
+      return conflict;
+    const { organizationId, issuanceId } = key;
+    if (!this.resolveFixture || !this.canAccess(organizationId))
+      return { status: 'REFUSED', reason: 'DISABLED' };
+
+    let record: ReturnType<typeof parseIssuanceEvidence>;
+    try {
+      const raw = await this.owner.readIssuance(organizationId, issuanceId);
+      const beneficiary = ownerBeneficiary.safeParse(raw).data;
+      if (!beneficiary) return conflict;
+      // Validate the entire original response, including unexpected fields.
+      record = parseIssuanceEvidence(raw, { ...key, ...beneficiary }, cutoff);
+    } catch {
+      return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+    }
+    if (!record || !this.canAccess(organizationId)) return conflict;
+    if (record.status === 'REVOKED') {
+      if (!this.awardsByOrganization.get(organizationId)?.has(issuanceId)) this.retain(record);
+      return conflict;
+    }
+
+    const issued = Object.freeze(record);
+    let terms: z.infer<typeof fixtureSchema> | undefined;
+    try {
+      terms = fixtureSchema.safeParse(this.resolveFixture(issued)).data;
+    } catch {
+      return exhausted;
+    }
+    if (!terms) return exhausted;
+    // Reuse the same verified snapshot for preview. A second owner read could
+    // change the beneficiary or kind after the rule has been selected.
+    const preview = await previewIssuancePoints(
+      { ...key, beneficiaryUserId: issued.beneficiaryUserId },
+      { ...terms, profile: this.owner.profile, readIssuance: async () => issued },
+      new Date(cutoff),
+    );
+    if (!preview.eligible) return { status: 'REFUSED', reason: preview.reason };
+    return this.#record(preview, terms);
+  }
+
   async simulate(input: unknown, fixture: unknown, asOf: Date): Promise<SimulationResult> {
     const terms = fixtureSchema.safeParse(fixture).data;
     if (!terms) return exhausted;
@@ -433,6 +488,10 @@ export class IssuancePostingSimulation {
     return this.store.deliverRevocation(input, asOf);
   }
 
+  deliverIssuance(input: unknown, asOf: Date): Promise<SimulationResult> {
+    return this.store.deliverIssuance(input, asOf);
+  }
+
   reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
     return this.store.reconcile(input, asOf);
   }
@@ -469,9 +528,11 @@ export class IssuancePostingSimulation {
  */
 export function issuancePostingFixtureProvider(
   owner: Owner,
+  resolveFixture?: ResolveFixture,
 ): FactoryProvider<IssuancePostingSimulation> {
   return {
     provide: IssuancePostingSimulation,
-    useFactory: () => new IssuancePostingSimulation(new IssuancePostingFixtureStore(owner)),
+    useFactory: () =>
+      new IssuancePostingSimulation(new IssuancePostingFixtureStore(owner, resolveFixture)),
   };
 }

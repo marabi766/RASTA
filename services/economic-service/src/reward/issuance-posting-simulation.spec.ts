@@ -66,29 +66,164 @@ function principal(tenant = organizationId) {
   });
 }
 
-function setup(modules = ['insurance', 'rewards']) {
+function setup(
+  modules = ['insurance', 'rewards'],
+  resolveFixture?: ConstructorParameters<typeof IssuancePostingFixtureStore>[1],
+) {
   const readIssuance = jest.fn(async (_tenant: string, id: string): Promise<unknown> => ({
     ...issued,
     issuanceId: id,
   }));
-  const store = new IssuancePostingFixtureStore({
-    profile: { provinceId: 'test', modules },
-    readIssuance(tenant, id) {
-      expect(tryGetContext()).toMatchObject({
-        organizationId: tenant,
-        authType: 'SERVICE',
-        callerService: 'economic-service',
-        roles: expect.arrayContaining(['SYSTEM']),
-      });
-      return readIssuance(tenant, id);
+  const store = new IssuancePostingFixtureStore(
+    {
+      profile: { provinceId: 'test', modules },
+      readIssuance(tenant, id) {
+        expect(tryGetContext()).toMatchObject({
+          organizationId: tenant,
+          authType: 'SERVICE',
+          callerService: 'economic-service',
+          roles: expect.arrayContaining(['SYSTEM']),
+        });
+        return readIssuance(tenant, id);
+      },
     },
-  });
+    resolveFixture,
+  );
   const recreate = () => new IssuancePostingSimulation(store);
   const simulation = recreate();
   const simulate = (scope = request, terms = fixture) =>
     runWithContext(principal(scope.organizationId), () => simulation.simulate(scope, terms, asOf));
   return { readIssuance, simulation, simulate, recreate, store };
 }
+
+describe('SYSTEM issuance delivery', () => {
+  const key = { organizationId, issuanceId };
+  const disabled = { status: 'REFUSED', reason: 'DISABLED' };
+  const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+
+  it.each(['NEW_SALE', 'RENEWAL'])('recovers %s once across handlers and shares the cap', (kind) =>
+    runWithContext(principal(), async () => {
+      const terms = { rule: { ...rule, kind }, usage };
+      const resolve = jest.fn(() => terms);
+      const { simulation, readIssuance, recreate, simulate } = setup(undefined, resolve);
+      const receipt = { ...issued, kind };
+      readIssuance
+        .mockRejectedValueOnce(new Error('private owner detail'))
+        .mockResolvedValue(receipt);
+      const deliver = () => recreate().deliverIssuance(key, asOf);
+      await expect(deliver()).resolves.toStrictEqual(unavailable);
+      expect(simulation.history(historyScope)).toStrictEqual([]);
+      expect(resolve).not.toHaveBeenCalled();
+
+      const results = await Promise.all([deliver(), deliver()]);
+      expect(results).toHaveLength(2);
+      expect(results).toEqual(expect.arrayContaining([first, replay]));
+      expect(resolve).toHaveBeenCalledWith(receipt);
+      expect(readIssuance.mock.calls).toStrictEqual(Array(3).fill([organizationId, issuanceId]));
+      await expect(simulate(request, terms)).resolves.toStrictEqual(replay);
+      readIssuance.mockRejectedValueOnce(new Error('private replay detail'));
+      await expect(deliver()).resolves.toStrictEqual(unavailable);
+      await expect(deliver()).resolves.toStrictEqual(replay);
+      expect(simulation.history(historyScope)).toHaveLength(1);
+      expect(simulation.history({ ...historyScope, beneficiaryUserId: otherUser })).toStrictEqual(
+        [],
+      );
+      readIssuance.mockResolvedValueOnce({ ...receipt, ...nextIssuance });
+      await expect(simulate(nextIssuance, terms)).resolves.toStrictEqual(partial);
+    }),
+  );
+
+  it('retains a revoked-first receipt even against a delayed active read and a manual retry', () =>
+    runWithContext(principal(), async () => {
+      const resolve = jest.fn(() => fixture);
+      const { simulation, readIssuance, recreate, simulate } = setup(undefined, resolve);
+      let release!: (value: unknown) => void;
+      readIssuance.mockReturnValueOnce(
+        new Promise((done) => {
+          release = done;
+        }),
+      );
+      const pending = simulation.deliverIssuance(key, asOf);
+      readIssuance.mockResolvedValueOnce(revoked);
+      await expect(recreate().deliverIssuance(key, asOf)).resolves.toStrictEqual(refused);
+      expect(resolve).not.toHaveBeenCalled();
+      release(issued);
+      await expect(pending).resolves.toStrictEqual(refused);
+      await expect(simulate()).resolves.toStrictEqual(refused);
+      expect(simulation.history(historyScope)).toStrictEqual([]);
+      expect(simulation.reversal(request)).toBeNull();
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(first);
+    }));
+
+  it('rejects simulated, unverified, foreign or malformed owner records before fixture selection', () =>
+    runWithContext(principal(), async () => {
+      const resolve = jest.fn(() => fixture);
+      const { simulation, readIssuance } = setup(undefined, resolve);
+      for (const change of [
+        { simulated: true },
+        { verified: false },
+        { organizationId: otherTenant },
+        { issuanceId: nextIssuance.issuanceId },
+        { issuedAt: '2026-04-03T00:00:00Z' },
+        { points: 999 },
+        { beneficiaryUserId: null },
+        { ...revoked, simulated: true },
+      ]) {
+        readIssuance.mockResolvedValueOnce({ ...issued, ...change });
+        await expect(simulation.deliverIssuance(key, asOf)).resolves.toStrictEqual(refused);
+      }
+      expect(resolve).not.toHaveBeenCalled();
+      expect(simulation.history(historyScope)).toStrictEqual([]);
+      await expect(simulation.deliverIssuance(key, asOf)).resolves.toStrictEqual(first);
+    }));
+
+  it('requires explicit fixtures, both modules and a tenant-bound SYSTEM key before reading', async () => {
+    const resolve = jest.fn(() => fixture);
+    const { simulation, readIssuance } = setup(undefined, resolve);
+    const deliver = () => simulation.deliverIssuance(key, asOf);
+    await expect(deliver()).resolves.toStrictEqual(refused);
+    for (const actor of [
+      principal(otherTenant),
+      { ...principal(), roles: [] },
+      { ...principal(), callerService: 'insurance-service' },
+      { ...principal(), authType: 'USER' as const, userId: beneficiaryUserId },
+    ])
+      await expect(runWithContext(actor, deliver)).resolves.toStrictEqual(refused);
+    await runWithContext(principal(), async () => {
+      for (const extra of [{ beneficiaryUserId }, { points: 50 }, fixture, { issuanceId: '' }])
+        await expect(simulation.deliverIssuance({ ...key, ...extra }, asOf)).resolves.toStrictEqual(
+          refused,
+        );
+      await expect(simulation.deliverIssuance(key, new Date(NaN))).resolves.toStrictEqual(refused);
+      for (const off of [setup(), setup(['rewards'], resolve), setup(['insurance'], resolve)]) {
+        await expect(off.simulation.deliverIssuance(key, asOf)).resolves.toStrictEqual(disabled);
+        expect(off.readIssuance).not.toHaveBeenCalled();
+      }
+    });
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('refuses missing, mismatched and failing local fixtures without consuming capacity', () =>
+    runWithContext(principal(), async () => {
+      const { simulation } = setup(
+        undefined,
+        jest
+          .fn()
+          .mockReturnValueOnce(null)
+          .mockReturnValueOnce({ rule, usage: { ...usage, beneficiaryUserId: otherUser } })
+          .mockReturnValueOnce({ rule: { ...rule, organizationId: otherTenant }, usage })
+          .mockImplementationOnce(() => {
+            throw new Error('private fixture detail');
+          })
+          .mockReturnValue(fixture),
+      );
+      for (let attempt = 0; attempt < 4; attempt++)
+        await expect(simulation.deliverIssuance(key, asOf)).resolves.toStrictEqual(exhausted);
+      expect(simulation.history(historyScope)).toStrictEqual([]);
+      await expect(simulation.deliverIssuance(key, asOf)).resolves.toStrictEqual(first);
+    }));
+});
 
 describe('SYSTEM issuance revocation delivery', () => {
   const key = { organizationId, issuanceId };
