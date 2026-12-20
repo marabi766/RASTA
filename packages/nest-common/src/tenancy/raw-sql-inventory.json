@@ -3788,10 +3788,17 @@
   },
   {
     "file": "services/procurement-service/src/purchase-order/approver-inbox.ts",
-    "line": 145,
-    "hash": "507eec9cfa1151036e9d75301d77226e46b2b62dd1295ed2a283ecfc76fb6e8b",
+    "line": 81,
+    "hash": "0c0eb933010a2e8fc163f4e133364bc2329e333c8a58d9ba8751abed44162e4e",
     "occurrence": 0,
-    "decision": "platform-wide: ADR-070 §6 cross-buyer inbox reads only pending requests whose current step matches the signed authority organization and a role held in both the token and live membership. Quotation lookups stay within each buyer and RFQ."
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approver-inbox.ts",
+    "line": 325,
+    "hash": "108c33e5aba8bf923a4bbfafa0523231d9c0309657fdded9a593875a7ab6b69c",
+    "occurrence": 0,
+    "decision": "platform-wide: ADR-070 §6 cross-buyer inbox requires a pending request with exactly one step at the current ordinal matching the signed authority organization and a role in both the token and live membership. The chosen quotation is bound to the buyer and RFQ."
   },
   {
     "file": "services/procurement-service/src/quotation/quotation.repository.ts",
