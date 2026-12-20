@@ -38,6 +38,7 @@ import {
 } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import { MAX_AMOUNT_MINOR } from '@/lib/repair-order-fields';
+import { MAX_VERIFICATION_SELECTIONS } from '@/app/assets/[id]/insurance-form-fields';
 
 import {
   ASSET_DISPLAY_TEXT,
@@ -1012,23 +1013,48 @@ function verificationSnapshot(
   ).toString('base64url');
 }
 
-// A fresh list read rechecks ownership and comparison permission in asset-service.
-// Only the fixture verdict for the unchanged selection can leave this read path.
-export async function refreshPolicyVerification(
+const verificationTarget = z.strictObject({ policyId, token: z.string() });
+export type VerificationTarget = z.infer<typeof verificationTarget>;
+type VerificationCheck = {
+  policyId: string;
+  verification: NonNullable<InsurancePolicySummary['verification']>;
+};
+
+// Authenticate the whole request before the one ownership-checked list read.
+// Afterwards a changed or no-longer-comparable row cannot speak for its siblings.
+export async function refreshPolicyVerifications(
   session: WebSession,
   assetId: string,
-  id: string,
-  token: unknown,
-): Promise<InsurancePolicySummary['verification']> {
+  targets: readonly VerificationTarget[],
+): Promise<VerificationCheck[] | undefined> {
   const organizationId = actingOrganizationId(session);
   if (!insuranceEnabled() || !organizationId || !canReviewInsurance(session, assetId)) return;
-  const selection = verifyPayload(session, VERIFICATION_PURPOSE, token, verificationSelection);
-  if (!selection || selection.assetId !== assetId || selection.policyId !== id) return;
+  if (!Array.isArray(targets) || !targets.length || targets.length > MAX_VERIFICATION_SELECTIONS)
+    return;
+  const snapshots = new Map<string, string>();
+  for (const target of targets) {
+    const parsed = verificationTarget.safeParse(target);
+    if (!parsed.success) return;
+    const { policyId: id, token } = parsed.data;
+    const selection = verifyPayload(session, VERIFICATION_PURPOSE, token, verificationSelection);
+    if (
+      !selection ||
+      selection.assetId !== assetId ||
+      selection.policyId !== id ||
+      snapshots.has(id)
+    )
+      return;
+    snapshots.set(id, selection.snapshot);
+  }
   const list = await readPolicyList(session, assetId, policyCheckSchema(organizationId, assetId));
   if (list.kind !== 'OK') return;
-  const row = list.data.find((entry) => entry.id === id);
-  if (!row || verificationSnapshot(session, assetId, row) !== selection.snapshot) return;
-  return row.verification;
+  const checks: VerificationCheck[] = [];
+  for (const row of list.data) {
+    const snapshot = snapshots.get(row.id);
+    if (snapshot && row.verification && verificationSnapshot(session, assetId, row) === snapshot)
+      checks.push({ policyId: row.id, verification: row.verification });
+  }
+  return checks;
 }
 
 export async function fetchInsurancePolicies(
