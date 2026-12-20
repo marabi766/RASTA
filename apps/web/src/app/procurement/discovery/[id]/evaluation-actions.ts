@@ -14,7 +14,9 @@ import { pageHref } from '@/server/page-context';
 import {
   finalizeEvaluation,
   evaluateQuotation,
+  readScoreRevision,
   type EvaluationResult,
+  type ScoreCheck,
 } from '@/server/rfq-evaluation';
 import { rfqIdSchema } from '@/server/rfq-links';
 import { canRequestReview, fetchBuyerEvaluation, fetchRfq } from '@/server/rfqs';
@@ -26,7 +28,7 @@ import { keepUnconfirmedWith } from '@/server/unconfirmed-retry';
 type State =
   | { kind: 'IDLE' }
   | { kind: 'REFUSED'; reason: SessionRefusal }
-  | (UnconfirmedWriteState & { baseline?: string })
+  | (UnconfirmedWriteState & { baseline?: string; scoreCheck?: string })
   | Exclude<EvaluationResult, { kind: 'UNCONFIRMED' }>;
 
 // Match mintFinalization's signed envelope. No RFQ or organization from the URL.
@@ -90,6 +92,16 @@ async function readFinalization(form: FormData): Promise<'PENDING' | 'UNAVAILABL
   redirect(href);
 }
 
+export async function checkScoreRevision(form: FormData): Promise<ScoreCheck> {
+  try {
+    const session = await currentSession();
+    if (session) return await readScoreRevision(session, form);
+  } catch {
+    // Keep an uncertain submission unresolved even when the audited read fails.
+  }
+  return { status: 'UNAVAILABLE' };
+}
+
 export async function submitEvaluation(previous: State | null, form: FormData): Promise<State> {
   return submit(previous, form, false);
 }
@@ -118,7 +130,12 @@ async function submit(previous: State | null, form: FormData, finalize: boolean)
         ? { ...result, baseline }
         : result;
     },
-    (correlationId, result) =>
-      result.kind === 'RECORDED' ? result : { kind: 'UNCONFIRMED', correlationId },
+    (correlationId, result, held) => {
+      if (result.kind === 'RECORDED') return result;
+      const scoreCheck = held.kind === 'UNCONFIRMED' && held.scoreCheck;
+      return typeof scoreCheck === 'string'
+        ? { kind: 'UNCONFIRMED', correlationId, scoreCheck }
+        : { kind: 'UNCONFIRMED', correlationId };
+    },
   );
 }

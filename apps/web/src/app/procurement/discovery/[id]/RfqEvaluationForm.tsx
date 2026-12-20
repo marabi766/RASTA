@@ -1,15 +1,15 @@
 'use client';
 
-import { useActionState, useState } from 'react';
+import { useActionState, useState, useTransition } from 'react';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
 import { DISQUALIFICATION_REASONS, RECUSAL_REASONS, parseRfqScore } from '@/lib/rfq-evaluation';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { EvaluationFields } from '@/server/rfq-evaluation';
+import type { EvaluationFields, ScoreCheck } from '@/server/rfq-evaluation';
 import type { RfqDetail } from '@/server/rfqs';
 import { Alert, Button, Field, controlClassName } from '@/ui';
-import { submitEvaluation } from './evaluation-actions';
+import { checkScoreRevision, submitEvaluation } from './evaluation-actions';
 
 const decisions = {
   QUALIFIED: 'تأیید صلاحیت',
@@ -18,18 +18,44 @@ const decisions = {
   RECUSED: 'کناره‌گیری از ارزیابی',
 };
 
-export function RfqEvaluationForm({
-  csrfToken,
-  baseline,
-  revisions,
-  criteria,
-}: EvaluationFields & Pick<RfqDetail, 'criteria'>): React.JSX.Element {
+function revisionMessage(result: ScoreCheck): string {
+  if (result.status === 'UNAVAILABLE')
+    return 'بررسی نسخه ممکن نشد. نتیجهٔ ثبت امتیاز همچنان نامشخص است.';
+  const revision = toPersianDigits(String(result.revision));
+  if (result.status === 'ADVANCED')
+    return `نسخهٔ امتیاز شما برای این معیار به ${revision} رسیده است. این تغییر ممکن است از پنجرهٔ دیگری باشد و ثبت این درخواست را تأیید نمی‌کند.`;
+  return result.revision === 0
+    ? 'در آخرین بررسی، امتیازی از شما برای این معیار دیده نشد. نتیجهٔ درخواست هنوز مشخص نیست.'
+    : `در آخرین بررسی، نسخهٔ امتیاز شما برای این معیار همچنان ${revision} بود. نتیجهٔ درخواست هنوز مشخص نیست.`;
+}
+
+export function RfqEvaluationForm(
+  props: EvaluationFields & Pick<RfqDetail, 'criteria'>,
+): React.JSX.Element {
   const [state, action, pending] = useActionState(submitEvaluation, null);
+  const [submitted, setSubmitted] = useState<typeof props | null>(null);
+  const { csrfToken, baseline, revisions, criteria } = submitted ?? props;
+  const [result, setResult] = useState<ScoreCheck | null>(null);
+  const [checking, startCheck] = useTransition();
   const [decision, setDecision] = useState('');
   const [reason, setReason] = useState('');
   const [code, setCode] = useState('');
   const [score, setScore] = useState('');
   const retry = state?.kind === 'UNCONFIRMED';
+  const checkToken = retry && decision === 'SCORED' && state.scoreCheck;
+  function checkRevision(): void {
+    if (!checkToken || pending || checking) return;
+    const data = new FormData();
+    data.set(CSRF_FIELD, csrfToken);
+    data.set(BASELINE_FIELD, checkToken);
+    startCheck(async () => {
+      try {
+        setResult(await checkScoreRevision(data));
+      } catch {
+        setResult({ status: 'UNAVAILABLE' });
+      }
+    });
+  }
   const reasons =
     decision === 'DISQUALIFIED'
       ? DISQUALIFICATION_REASONS
@@ -80,6 +106,11 @@ export function RfqEvaluationForm({
       dir="rtl"
       className="mt-4 flex flex-col gap-3 border-t border-border pt-3"
       autoComplete="off"
+      onSubmit={() => {
+        // A refresh must not replace the signed target or revision of an exact retry.
+        if (scoring && !retry) setSubmitted(props);
+        setResult(null);
+      }}
       onReset={(event) => event.preventDefault()}
     >
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
@@ -207,11 +238,15 @@ export function RfqEvaluationForm({
                   </p>
                 )}
                 <p role="status">
-                  {revision === 0
-                    ? 'این نخستین امتیاز شما برای این معیار است.'
-                    : 'با ثبت امتیاز، نسخهٔ ' +
+                  {retry
+                    ? 'نسخهٔ مبنای درخواست شما برای این معیار ' +
                       toPersianDigits(String(revision)) +
-                      ' امتیاز شما برای این معیار اصلاح می‌شود.'}
+                      ' است.'
+                    : revision === 0
+                      ? 'این نخستین امتیاز شما برای این معیار است.'
+                      : 'با ثبت امتیاز، نسخهٔ ' +
+                        toPersianDigits(String(revision)) +
+                        ' امتیاز شما برای این معیار اصلاح می‌شود.'}
                 </p>
                 {score && !validScore && <Alert tone="warning">امتیاز معتبر نیست.</Alert>}
               </>
@@ -220,10 +255,20 @@ export function RfqEvaluationForm({
         )}
       </fieldset>
       {retry && <UnconfirmedWriteAlert correlationId={state.correlationId} />}
+      {checkToken && (
+        <div>
+          <Button type="button" disabled={pending || checking} onClick={checkRevision}>
+            {checking ? 'در حال بررسی…' : 'بررسی نسخهٔ امتیاز بدون ارسال دوباره'}
+          </Button>
+          <p role="status">{!checking && !pending && result && revisionMessage(result)}</p>
+        </div>
+      )}
       <div>
         <Button
           type="submit"
-          disabled={pending || !decision || (!!reasons && !reason) || (scoring && !validScore)}
+          disabled={
+            pending || checking || !decision || (!!reasons && !reason) || (scoring && !validScore)
+          }
         >
           {pending ? 'در حال ارسال…' : retry ? 'تلاش دوباره با همان درخواست' : 'ثبت تصمیم ارزیابی'}
         </Button>

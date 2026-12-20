@@ -224,8 +224,64 @@ function decisionCommandTag(
 
 export type EvaluationResult =
   | typeof RELOAD
-  | { kind: 'UNCONFIRMED'; correlationId: string }
+  | { kind: 'UNCONFIRMED'; correlationId: string; scoreCheck?: string }
   | { kind: 'RECORDED'; decision: Input['decision']; scoreRevision: number | null };
+
+const checkSchema = baselineSchema.extend({ criterionCode: z.string().min(1).max(50) });
+const checkPurpose = (actorId: string): string => `rfq-score-check:${actorId}`;
+export type ScoreCheck =
+  { status: 'UNAVAILABLE' } | { status: 'UNCHANGED' | 'ADVANCED'; revision: number };
+
+async function loadEvaluation(
+  session: WebSession,
+  stamp: z.infer<typeof baselineSchema>,
+): Promise<{ rfq: RfqDetail; replayDeadline: number } | null> {
+  if (!canRequestReview(session, stamp) || !isBoundSubmissionId(stamp.submissionId, session))
+    return null;
+  const replayDeadline = Math.min(
+    stamp.deadline,
+    stamp.issuedAt + demandReplayWindowSeconds() * 1000,
+  );
+  if (Date.now() >= replayDeadline) return null;
+  const current = await fetchRfq(session, stamp.id, 'BUYER');
+  if (
+    current.kind !== 'OK' ||
+    current.data.version !== stamp.version ||
+    criteriaDigest(current.data) !== stamp.criteriaDigest ||
+    !canRequestEvaluation(session, current.data) ||
+    Date.now() >= replayDeadline
+  )
+    return null;
+  return { rfq: current.data, replayDeadline };
+}
+
+export async function readScoreRevision(session: WebSession, form: FormData): Promise<ScoreCheck> {
+  const unavailable = { status: 'UNAVAILABLE' } as const;
+  if (Array.from(form.keys()).length !== 2 || !verifyCsrf(session, form).ok) return unavailable;
+  const evaluator = tokenPerson(session.accessToken);
+  if (!evaluator?.platformUser || !evaluator.actorId) return unavailable;
+  const stamp = verifyPayload(
+    session,
+    checkPurpose(evaluator.actorId),
+    form.get(BASELINE_FIELD),
+    checkSchema,
+  );
+  if (!stamp) return unavailable;
+  const current = await loadEvaluation(session, stamp);
+  if (!current) return unavailable;
+  const index = current.rfq.criteria.findIndex(({ code }) => code === stamp.criterionCode);
+  const before = stamp.revisions[index];
+  if (before === undefined) return unavailable;
+  // Only the audited read can establish live access. A revision alone cannot identify a write.
+  const matrix = await fetchBuyerEvaluation(session, current.rfq);
+  if (matrix.kind !== 'OK' || Date.now() >= current.replayDeadline) return unavailable;
+  const own = matrix.data.ownScoring.find((row) => row.quotationId === stamp.quotationId);
+  if (own?.revisions === null) return unavailable;
+  const revision =
+    own?.revisions.find((cell) => cell.criterionCode === stamp.criterionCode)?.revision ?? 0;
+  if (revision < before) return unavailable;
+  return { status: revision === before ? 'UNCHANGED' : 'ADVANCED', revision };
+}
 
 export async function evaluateQuotation(
   session: WebSession,
@@ -244,17 +300,7 @@ export async function evaluateQuotation(
     baselineSchema,
     now,
   );
-  if (
-    !stamp ||
-    !canRequestReview(session, stamp) ||
-    !isBoundSubmissionId(stamp.submissionId, session)
-  )
-    return RELOAD;
-  const replayDeadline = Math.min(
-    stamp.deadline,
-    stamp.issuedAt + demandReplayWindowSeconds() * 1000,
-  );
-  if (now >= replayDeadline) return RELOAD;
+  if (!stamp) return RELOAD;
   const fields = Object.fromEntries(
     Array.from(form).filter(([key]) => key !== BASELINE_FIELD && key !== CSRF_FIELD),
   );
@@ -262,15 +308,10 @@ export async function evaluateQuotation(
   if (!parsed.success) return RELOAD;
 
   const { id, quotationId, submissionId } = stamp;
-  const current = await fetchRfq(session, id, 'BUYER');
-  if (
-    current.kind !== 'OK' ||
-    current.data.version !== stamp.version ||
-    criteriaDigest(current.data) !== stamp.criteriaDigest ||
-    !canRequestEvaluation(session, current.data)
-  )
-    return RELOAD;
-  const operation = command(parsed.data, current.data, stamp.revisions);
+  const current = await loadEvaluation(session, stamp);
+  if (!current) return RELOAD;
+  const { replayDeadline } = current;
+  const operation = command(parsed.data, current.rfq, stamp.revisions);
   if (!operation || Date.now() >= replayDeadline) return RELOAD;
 
   const receipt = z.strictObject({
@@ -309,6 +350,17 @@ export async function evaluateQuotation(
       };
     case 'IN_PROGRESS':
     case 'UNKNOWN_OUTCOME':
+      if (operation.kind === 'SCORE') {
+        // Bind the selected cell only after dispatch, without signing the score or extending TTL.
+        const scoreCheck = signPayload(
+          session,
+          checkPurpose(actorId),
+          { ...stamp, criterionCode: operation.criterionCode },
+          (stamp.deadline - stamp.issuedAt) / 1000,
+          stamp.issuedAt,
+        );
+        return { kind: 'UNCONFIRMED', correlationId: result.correlationId, scoreCheck };
+      }
       return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
     default:
       return RELOAD;

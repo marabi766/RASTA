@@ -2,12 +2,17 @@
 import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
-import { mintFinalization } from '@/server/rfq-evaluation';
-import type { RfqDetail } from '@/server/rfqs';
+import { mintFinalization, prepareEvaluations } from '@/server/rfq-evaluation';
+import type { BuyerEvaluation, RfqDetail } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
 import { rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
-import { checkFinalization, submitFinalization } from './evaluation-actions';
+import {
+  checkFinalization,
+  checkScoreRevision,
+  submitEvaluation,
+  submitFinalization,
+} from './evaluation-actions';
 
 jest.mock('next/navigation', () => ({
   redirect(url: string): never {
@@ -99,6 +104,207 @@ const matrix = {
 
 const held = { kind: 'UNCONFIRMED', correlationId: 'COR-1' } as const;
 const unavailable = { ...held, status: 'UNAVAILABLE' };
+
+describe('audited score revision after a lost response', () => {
+  const quotationId = matrix.rows[0]!.quotationId;
+  const otherId = 'QOT_01J00000000000000000000002';
+  const target = {
+    ...rfq,
+    criteria: ['DELIVERY', 'QUALITY'].map((code) => ({
+      ...rfq.criteria[0]!,
+      code,
+      label: code,
+      weightBp: 5000,
+    })),
+  };
+  const denied = { status: 'UNAVAILABLE' };
+
+  function snapshot(revision: number | null): BuyerEvaluation {
+    const revisions = [{ criterionCode: 'DELIVERY', revision: 7 }];
+    if (revision) revisions.push({ criterionCode: 'QUALITY', revision });
+    return {
+      ...matrix,
+      ready: false,
+      readinessBlockedBy: 'INCOMPLETE_SCORING',
+      rows: revision ? matrix.rows : [],
+      ownScoring: [
+        { quotationId: otherId, revisions: [{ criterionCode: 'QUALITY', revision: 9 }] },
+        { quotationId, revisions: revision === null ? null : revisions },
+      ],
+    };
+  }
+
+  async function lostScore(revision = 2): Promise<{
+    data: FormData;
+    write: FormData;
+    state: Awaited<ReturnType<typeof submitEvaluation>>;
+    original: RequestInit;
+  }> {
+    answer(snapshot(revision));
+    const forms = await prepareEvaluations(buyer, target, {
+      opened: true,
+      rfqId: target.id,
+      count: 2,
+      items: [quotationId, otherId].map((id) => ({
+        quotationId: id,
+        receivedAt: target.issuedAt,
+        supplierOrganizationId: 'SUP-' + id,
+        status: 'SUBMITTED' as const,
+        content: {
+          unitPriceMinor: '1',
+          answers: target.criteria.map(({ code }) => ({ criterionCode: code, answer: 'test' })),
+        },
+      })),
+    });
+    const fields = forms?.get(quotationId);
+    if (!fields) throw new Error('Expected signed evaluator form');
+    const write = new FormData();
+    write.set('csrf', fields.csrfToken);
+    write.set('baseline', fields.baseline);
+    write.set('decision', 'SCORED');
+    write.set('criterionCode', 'QUALITY');
+    write.set('score', '۸');
+    write.set('expectedRevision', String(revision));
+    answer(target);
+    gateway.mockRejectedValueOnce(new Error('lost'));
+    const state = await submitEvaluation(null, write);
+    if (state.kind !== 'UNCONFIRMED' || !state.scoreCheck)
+      throw new Error('Expected unresolved score');
+    const original = gateway.mock.calls.at(-1)?.[1];
+    if (original?.method !== 'POST') throw new Error('Expected score submission');
+    const data = new FormData();
+    data.set('csrf', fields.csrfToken);
+    data.set('baseline', state.scoreCheck);
+    gateway.mockClear();
+    return { data, write, state, original };
+  }
+
+  it.each([
+    [0, 0, 'UNCHANGED'],
+    [0, 1, 'ADVANCED'],
+    [2, 2, 'UNCHANGED'],
+    [2, 3, 'ADVANCED'],
+    [2, 5, 'ADVANCED'],
+  ] as const)(
+    'reports only own revision from %i to %i without attributing another edit',
+    async (before, revision, status) => {
+      const { data } = await lostScore(before);
+      answer(target);
+      answer(snapshot(revision));
+      expect(await checkScoreRevision(data)).toEqual({ status, revision });
+      expect(
+        gateway.mock.calls.map(([url, init]) => [
+          String(url),
+          init?.method ?? 'GET',
+          new Headers(init?.headers).get('x-organization-id'),
+        ]),
+      ).toEqual([
+        [root, 'GET', 'ORG-A'],
+        [root + '/evaluation', 'GET', 'ORG-A'],
+      ]);
+    },
+  );
+
+  it('preserves the original request, key and check through an advanced revision and failed retry', async () => {
+    const { data, write, state, original } = await lostScore();
+    answer(target);
+    answer(snapshot(4));
+    expect(await checkScoreRevision(data)).toEqual({ status: 'ADVANCED', revision: 4 });
+    gateway.mockClear();
+    write.set('expectedRevision', '4');
+    expect(await submitEvaluation(state, write)).toEqual(state);
+    expect(gateway).not.toHaveBeenCalled();
+    write.set('expectedRevision', '2');
+    answer(target);
+    answer({}, 409);
+    expect(await submitEvaluation(state, write)).toEqual(state);
+    const retry = gateway.mock.calls.at(-1)?.[1];
+    expect(retry?.body).toEqual(original.body);
+    const key = new Headers(original.headers).get('idempotency-key');
+    expect(key).toBeTruthy();
+    expect(new Headers(retry?.headers).get('idempotency-key')).toBe(key);
+  });
+
+  it('denies a changed evaluator, role, organization or login before any read', async () => {
+    const { data } = await lostScore();
+    const actor = { rasta_uid: 'USR-test' };
+    for (const session of [
+      {
+        ...buyer,
+        accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR-peer' }),
+      },
+      {
+        ...buyer,
+        accessToken: actingAccessToken('ORG-A', ['SUPPLIER', 'ORGANIZATION_ADMIN'], actor),
+      },
+      { ...buyer, accessToken: actingAccessToken('ORG-A', ['OPERATOR'], actor) },
+      {
+        ...buyer,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['ORGANIZATION_ADMIN'], actor),
+      },
+      { ...buyer, subject: 'other' },
+      null,
+    ]) {
+      jest.mocked(currentSession).mockResolvedValueOnce(session);
+      expect(await checkScoreRevision(data)).toEqual(denied);
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('rejects forged, substituted, expired, repeated and extra check fields', async () => {
+    const { data, write } = await lostScore();
+    for (const [key, value] of [
+      ['csrf', 'bad'],
+      ['baseline', 'forged'],
+      ['baseline', write.get('baseline')!],
+      ['criterionCode', 'DELIVERY'],
+      ['expectedRevision', '0'],
+      ['score', '8'],
+    ] as const) {
+      const changed = new FormData();
+      data.forEach((v, k) => changed.set(k, v));
+      changed.set(key, value);
+      expect(await checkScoreRevision(changed)).toEqual(denied);
+    }
+    jest.spyOn(Date, 'now').mockReturnValueOnce(Date.now() + 86400000);
+    expect(await checkScoreRevision(data)).toEqual(denied);
+    data.append('csrf', buyer.csrfToken);
+    expect(await checkScoreRevision(data)).toEqual(denied);
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('rejects changed lifecycle, tenant or criterion order before the matrix read', async () => {
+    const { data } = await lostScore();
+    for (const detail of [
+      frozen,
+      { ...target, organizationId: 'ORG-B' },
+      { ...target, criteria: [...target.criteria].reverse() },
+    ]) {
+      answer(detail);
+      expect(await checkScoreRevision(data)).toEqual(denied);
+    }
+    expect(gateway).toHaveBeenCalledTimes(3);
+  });
+
+  it('withholds all details on revoked access, outage, recusal or inconsistent scoring history', async () => {
+    const { data } = await lostScore();
+    for (const [status, payload] of [
+      [403, { private: 'denied' }],
+      [503, { private: 'unavailable' }],
+      [200, snapshot(null)],
+      [200, snapshot(1)],
+      [200, snapshot(0)],
+      [200, { ...snapshot(3), rfqId: 'RFQ_01J00000000000000000000001' }],
+      [200, { ...snapshot(3), peerScores: [8] }],
+    ] as const) {
+      answer(target);
+      answer(payload, status);
+      expect(await checkScoreRevision(data)).toEqual(denied);
+    }
+    expect(gateway.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true);
+  });
+});
 
 function form(): FormData {
   const fields = mintFinalization(buyer, rfq, matrix)!;
