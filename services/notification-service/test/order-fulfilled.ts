@@ -32,6 +32,25 @@ export function orderFulfilled(
   };
 }
 
+export function orderFailed(
+  buyerOrganizationId: string,
+  supplierOrganizationId: string,
+): ReturnType<typeof orderFulfilled> {
+  const envelope = orderFulfilled(buyerOrganizationId, supplierOrganizationId);
+  return {
+    ...envelope,
+    eventName: 'ORDER_FAILED',
+    payload: {
+      orderId: envelope.aggregateId,
+      buyerOrganizationId,
+      supplierOrganizationId,
+      totalAmountMinor: '918273645',
+      currency: 'IRR',
+      failedAt: envelope.occurredAt,
+    },
+  };
+}
+
 export function orderReceiptConfirmed(
   fulfilled: ReturnType<typeof orderFulfilled>,
 ): ReturnType<typeof orderFulfilled> {

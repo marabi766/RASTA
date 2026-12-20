@@ -1,14 +1,18 @@
+import { parseProvinceProfile } from '@rasta/config';
 import { runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
+import { rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import {
   cleanup,
   deliver,
   insuranceExpiring,
   newOrganizationId,
   newUserId,
+  rowsFor,
   wire,
   type Wiring,
 } from './helpers';
+import { orderFailed } from './order-fulfilled';
 
 /**
  * `NTF-003` — a preference actually suppresses a delivery.
@@ -69,6 +73,74 @@ describe('preferences decide who is told', () => {
       }),
     );
   }
+
+  it('delivers a funding failure once per opted-in buyer, in-app only', async () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    organizations.push(buyer, supplier);
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const recipients = [
+      { userId: newUserId(), role: 'ORGANIZATION_ADMIN' },
+      { userId: newUserId(), role: 'PROCUREMENT_USER' },
+    ];
+    const muted = newUserId();
+    current.recipients.answers.set(buyer, [
+      ...recipients,
+      { userId: muted, role: 'PROCUREMENT_USER' },
+    ]);
+    current.recipients.answers.set(supplier, [{ userId: newUserId(), role: 'ORGANIZATION_ADMIN' }]);
+    await storePreference({
+      organizationId: buyer,
+      userId: muted,
+      scope: 'CATEGORY',
+      scopeKey: 'ORDERS',
+      enabled: false,
+    });
+
+    const event = orderFailed(buyer, supplier);
+    await deliver(current, event, SOURCE_TOPICS.marketplace);
+    await current.worker.tick();
+    for (const replay of [event, { ...event, eventId: ulid() }]) {
+      await expect(deliver(current, replay, SOURCE_TOPICS.marketplace + '.retry')).resolves.toBe(
+        'SKIPPED',
+      );
+    }
+    await current.worker.tick();
+
+    expect(current.recipients.queries).toEqual([
+      expect.objectContaining({ organizationId: buyer, roles: recipients.map(({ role }) => role) }),
+    ]);
+    const rows = await rowsFor(w.prisma, buyer);
+    expect(rows.intents).toHaveLength(1);
+    expect(rows.intents[0]?.contextData).toEqual({ orderId: event.aggregateId });
+    expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(
+      recipients.map(({ userId }) => userId).sort(),
+    );
+    for (const notice of rows.inApp) {
+      expect(notice).toMatchObject({
+        ruleKey: 'order.failed',
+        subjectId: event.aggregateId,
+        actionPath: '/orders/' + event.aggregateId,
+      });
+    }
+    expect(rows.deliveries.find(({ userId }) => userId === muted)).toMatchObject({
+      status: 'SUPPRESSED',
+      suppressionReason: 'PREFERENCE_OPT_OUT',
+      attemptCount: 0,
+    });
+    expect(rows.emailDeliveries).toHaveLength(recipients.length + 1);
+    for (const delivery of rows.emailDeliveries) {
+      expect(delivery).toMatchObject({
+        status: 'SUPPRESSED',
+        suppressionReason: 'NO_EMAIL_TEMPLATE',
+        attemptCount: 0,
+      });
+    }
+    expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
+  });
 
   /** One notification for one organization, from event to dispatched rows. */
   async function notify(organizationId: string, recipients: readonly string[]): Promise<void> {
