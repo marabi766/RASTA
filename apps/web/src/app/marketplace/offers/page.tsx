@@ -48,6 +48,9 @@ import {
 
 export const dynamic = 'force-dynamic';
 
+const HTTP_UNAUTHORIZED = 401;
+const HTTP_SERVER_ERROR_MIN = 500;
+
 function OfferStatusSummary({
   session,
   offers,
@@ -230,6 +233,9 @@ export default async function SellerOffersPage({
     params.offerQ,
     params.productId,
   );
+  if (result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED) {
+    return sellerShell(session, null, <NoAccessState />);
+  }
   const offerQ = parseSellerOfferQuery(params.offerQ).data;
   const productId = sellerProductFilter.safeParse(params.productId).data;
   const status = sellerOfferFilter.options.find((value) => value === params.status);
@@ -372,6 +378,19 @@ export default async function SellerOffersPage({
         {(result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') && (
           <ErrorState
             title="دریافت پیشنهادها ممکن نشد"
+            description={
+              result.kind === 'UNAVAILABLE' && result.status >= HTTP_SERVER_ERROR_MIN ? (
+                <ButtonLink
+                  href={pageHref(session, '/marketplace/offers', {
+                    ...filters,
+                    cursor: typeof cursor === 'string' ? cursor : undefined,
+                  })}
+                  tone="secondary"
+                >
+                  دریافت دوبارهٔ فهرست پیشنهادها
+                </ButtonLink>
+              ) : undefined
+            }
             correlationId={result.correlationId}
             code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
           />

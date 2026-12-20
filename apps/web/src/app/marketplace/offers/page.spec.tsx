@@ -1,6 +1,7 @@
 /** @jest-environment node */
 import type { ReactElement, ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { z } from 'zod';
 import { InventoryScreen, type InventoryScreenProps } from '@/app/inventory/InventoryScreen';
 import InventoryPage from '@/app/inventory/page';
 import { currentSession } from '@/server/current-session';
@@ -8,7 +9,7 @@ import { pageContext } from '@/server/page-context';
 import { submitSellerOffer } from './actions';
 import { listSellerOffers, mintSellerForm, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
-import { signPayload } from '@/server/signed-payload';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 import ContinueOfferPage from './continue/page';
@@ -58,6 +59,7 @@ const published: SellerOffer = {
   availableQuantity: 0,
 };
 const suspended: SellerOffer = { ...draft, id: 'OFR_2', status: 'SUSPENDED' };
+const listRetryLabel = 'دریافت دوبارهٔ فهرست پیشنهادها';
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -257,6 +259,7 @@ it.each([
 });
 
 it.each([
+  [401, 'دسترسی ندارید'],
   [403, 'دسترسی ندارید'],
   [200, 'هنوز پیشنهادی ثبت نشده است'],
   [404, 'دریافت پیشنهادها ممکن نشد'],
@@ -276,6 +279,7 @@ it.each([
     [message],
   );
   expect(html).not.toMatch(/PRIVATE|<table/);
+  expect(html.includes(listRetryLabel)).toBe(status === 503);
   expect(fetch).toHaveBeenCalledTimes(status === 200 ? 2 : 1);
 });
 
@@ -809,6 +813,94 @@ it('follows the rendered link past 100 and resets it when the active organizatio
   expect(new Headers(requests.mock.calls[4]?.[1]?.headers).get('x-organization-id')).toBe('ORG_B');
 });
 
+it('retries page two after a 503 with GET only and restores the filtered signed editor', async () => {
+  const firstOffer = { ...draft, id: 'OFR_Z' };
+  const filters = { status: draft.status, productId: draft.productId, offerQ: 'لنت & PAD' };
+  const calls = jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [firstOffer], nextCursor: firstOffer.id }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(response({ message: 'PRIVATE_DETAIL' }, 503))
+    .mockResolvedValueOnce(response({ items: [draft], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+
+  const first = await renderPage(session, boundQuery(session, filters));
+  const next = linkParams(first.html, 'صفحهٔ بعد');
+  const failed = await renderPage(session, {
+    ...next,
+    offerQ: `  ${filters.offerQ}  `,
+    saved: 'UNTRUSTED',
+    q: 'UNRELATED',
+  });
+  expect(failed.html).toContain('data-error-code="UPSTREAM_503"');
+  expect(failed.html).not.toMatch(
+    /PRIVATE_DETAIL|UNTRUSTED|UNRELATED|<table|name="baseline"|۹٬۰۰۷/,
+  );
+  expect(linkParams(failed.html, 'صفحهٔ نخست')).toEqual(boundQuery(session, filters));
+  const retry = linkParams(failed.html, listRetryLabel);
+  expect(retry).toEqual(boundQuery(session, { ...filters, cursor: firstOffer.id }));
+
+  const { html } = await renderPage(session, retry);
+  expect(html).not.toContain(listRetryLabel);
+  expect(html).not.toMatch(/OFR_Z|درخواست شما ثبت شد/);
+  const table = html.split('<tbody>')[1]!.split('</tbody>')[0]!;
+  expect(table).toContain(draft.id);
+  expect(table.match(/ویرایش پیشنهاد/g)).toHaveLength(1);
+  expect(table).toContain(`name="csrf" value="${session.csrfToken}"`);
+  const stamp = table.match(/name="baseline" value="([^"]+)"/)?.[1];
+  const schema = z.object({ submissionId: z.string(), offer: z.unknown(), worklist: z.unknown() });
+  expect(verifyPayload(session, 'seller-offer', stamp, schema)).toEqual({
+    submissionId: table.match(/name="submission" value="([^"]+)"/)?.[1],
+    offer: draft,
+    worklist: filters,
+  });
+  expect(calls).toHaveBeenCalledTimes(5);
+  const query = new URLSearchParams({
+    status: filters.status,
+    q: filters.offerQ,
+    productId: filters.productId,
+    cursor: firstOffer.id,
+  });
+  for (const [url] of calls.mock.calls.slice(2, 4)) {
+    expect(String(url)).toBe(`http://gateway.test/v1/offers?${query}`);
+  }
+  for (const [, init] of calls.mock.calls) {
+    expect(init?.method).toBe('GET');
+    expect(init?.cache).toBe('no-store');
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe(session.organizationId);
+  }
+});
+
+it('rechecks seller access and drops the retry filters on an organization switch', async () => {
+  const calls = jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({}, 503))
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const query = {
+    productId: draft.productId,
+    cursor: draft.id,
+    offerQ: 'PAD-RETRY-QUERY',
+    status: 'DRAFT',
+  };
+  const failed = await renderPage(session, boundQuery(session, query));
+  const retry = linkParams(failed.html, listRetryLabel);
+  const denied = await renderPage(
+    { ...session, accessToken: actingAccessToken('ORG_A', ['OPERATOR']) },
+    retry,
+  );
+  expect(denied.html).toContain('دسترسی ندارید');
+  expect(denied.html).not.toContain(listRetryLabel);
+  expect(denied.html).not.toMatch(/OFR_|PRD_|PAD-RETRY-QUERY|name="baseline"/);
+  expect(calls).toHaveBeenCalledTimes(1);
+
+  const switched = await renderPage({ ...session, organizationId: 'ORG_B' }, retry);
+  expect(switched.html).not.toMatch(/OFR_|PRD_|PAD-RETRY-QUERY|صفحهٔ نخست/);
+  const [url, init] = calls.mock.calls[1]!;
+  expect(String(url)).toBe('http://gateway.test/v1/offers');
+  expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_B');
+});
+
 describe('saved offer lookup', () => {
   const retryLabel = 'جست‌وجوی دوبارهٔ پیشنهاد ذخیره‌شده';
   const target = { offerId: draft.id, productId: draft.productId };
@@ -910,6 +1002,7 @@ it('offers a restart for an unknown or foreign cursor without showing the upstre
   expect(html).toContain('پیوند این صفحه معتبر نیست');
   expect(html).toContain('href="/marketplace/offers"');
   expect(html).not.toMatch(/PRIVATE|FOREIGN|<table|هنوز پیشنهادی/);
+  expect(html).not.toContain(listRetryLabel);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
@@ -918,6 +1011,7 @@ it.each([{ cursor: 'a&limit=1' }, { cursor: ['a', 'b'] }])(
   async (params) => {
     const { html } = await renderPage(session, boundQuery(session, params));
     expect(html).toContain('پیوند این صفحه معتبر نیست');
+    expect(html).not.toContain(listRetryLabel);
     expect(fetch).not.toHaveBeenCalled();
   },
 );
@@ -932,6 +1026,7 @@ it.each([
   const { html } = await renderPage(session, boundQuery(session, { cursor: published.id }));
   expect(html).toContain('CONTRACT_MISMATCH');
   expect(html).not.toMatch(/OFR_|<table|صفحهٔ بعد/);
+  expect(html).not.toContain(listRetryLabel);
   expect(html).not.toContain('offer-status-summary');
   expect(html).not.toContain('href="/inventory?');
   expect(html).not.toContain('ویرایش پیشنهاد');
