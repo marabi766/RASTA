@@ -198,6 +198,193 @@ describe('isolated purchase posting simulation', () => {
     evaluation: null,
   };
 
+  async function postedSettlement() {
+    const { settlementId } = applied;
+    const purchase = { ...first, settlementId };
+    const route = {
+      ...purchase,
+      journalId: first.orderId.replace('ORD', 'JRN'),
+      settledAt: completedAt,
+    };
+    const settled = {
+      eventId: 'test-settled',
+      eventName: 'SETTLEMENT_COMPLETED',
+      eventVersion: 1,
+      producer: 'economic-service',
+      aggregateType: 'Settlement',
+      aggregateId: settlementId,
+      tenantId: organizationId,
+      correlationId: principal.correlationId,
+      occurredAt: completedAt,
+      actor: { type: 'USER', id: userId },
+      payload: {
+        organizationId,
+        settlementId,
+        transactionId: first.orderId.replace('ORD', 'TXN'),
+        journalId: route.journalId,
+        settledAt: completedAt,
+        payerOrganizationId: organizationId,
+        payeeOrganizationId: supplier,
+        grossAmountMinor: '100',
+        commissionAmountMinor: '1',
+        netAmountMinor: '99',
+        currency: 'IRR',
+      },
+    };
+    const db = { $queryRaw: jest.fn(), $executeRaw: jest.fn() };
+    const store = new PurchasePostingFixtureStore(db);
+    const read = jest.fn(() => reserve(first, 15n));
+    const resolve = jest
+      .fn<Promise<typeof route | null>, [string, string]>()
+      .mockResolvedValue(route);
+    const state = jest
+      .fn<ReturnType<typeof clear> | ReturnType<typeof reversed> | null, [Purchase]>()
+      .mockImplementation(reversed)
+      .mockImplementationOnce(clear);
+    const handler = () => new PurchasePostingSimulation(read, state, store, resolve);
+    expect(await handler().deliver(settled)).toEqual({ addedPoints: 5 });
+    const grant = handler().reversal(purchase)?.postedGrants(purchase)?.[0];
+    if (!grant) throw new Error('Expected a seeded grant');
+    const full = {
+      ...beforePosting,
+      grants: [{ ...grant, userId }],
+      evaluation: { userId, rules: [{ ruleId, reservedPoints: grant.points }] },
+    };
+    const discover = [{ reversalId: caseId, grossMinor: 100n, commissionMinor: 1n, netMinor: 99n }];
+    db.$queryRaw.mockImplementation(
+      async (sql: TemplateStringsArray, query: { values: unknown[] }) => {
+        if (!query.values.includes(organizationId)) return [];
+        if (query.values.includes(caseId)) return [applied];
+        return sql.join('').includes('jsonb_agg') ? [full] : discover;
+      },
+    );
+    return { handler, settled, purchase, grant, db, read, resolve, route, state, full, discover };
+  }
+
+  it('recovers a missed reversal on settlement replay without another reservation', () =>
+    runWithContext(principal, async () => {
+      const { handler, settled, purchase, grant, db, read } = await postedSettlement();
+      const retry = { ...settled, eventId: 'test-redelivery' };
+      expect(await handler().deliver(retry)).toEqual({ addedPoints: 0 });
+      expect(handler().statement(purchase)?.netPoints).toBe(0n);
+      expect(await handler().deliver(settled)).toEqual({ addedPoints: 0 });
+      expect(handler().reversal(purchase)?.balance(purchase)).toEqual({
+        netPoints: 0n,
+        compensations: [{ grantId: grant.id, points: -5n }],
+      });
+      expect(runWithContext(buyer, () => handler().myStatement(first.orderId))).toEqual({
+        originalPoints: '5',
+        compensationPoints: '-5',
+        netPoints: '0',
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
+
+  it('shares one offset across concurrent settlement replays and reversal delivery', () =>
+    runWithContext(principal, async () => {
+      const { handler, settled, purchase, grant, read, db } = await postedSettlement();
+      const reversal = {
+        ...settled,
+        eventId: 'test-reversal',
+        eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+        aggregateType: 'SettlementReversal',
+        aggregateId: caseId,
+        payload: { reversalId: caseId, status: 'APPLIED' },
+      };
+      const [a, b, offset] = await Promise.all(
+        [settled, settled, reversal].map((event) => handler().deliver(event)),
+      );
+      expect([a, b]).toEqual([{ addedPoints: 0 }, { addedPoints: 0 }]);
+      expect([{ compensatedGrants: 0 }, { compensatedGrants: 1 }]).toContainEqual(offset);
+      expect(await handler().deliver(reversal)).toEqual({ compensatedGrants: 0 });
+      expect(handler().reversal(purchase)?.balance(purchase)).toEqual({
+        netPoints: 0n,
+        compensations: [{ grantId: grant.id, points: -5n }],
+      });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
+
+  it('rejects changed settlement claims, foreign routes and unconfirmed reversal evidence', () =>
+    runWithContext(principal, async () => {
+      const { handler, settled, purchase, read, db, resolve, route, state, full, discover } =
+        await postedSettlement();
+      const replay = () => handler().deliver(settled);
+      const foreign = 'ORG-TEST-OTHER';
+      expect(await runWithContext(buyer, replay)).toBeNull();
+      expect(await runWithContext({ ...principal, organizationId: foreign }, replay)).toBeNull();
+      expect(resolve).toHaveBeenCalledTimes(1);
+      for (const change of [
+        { transactionId: second.orderId.replace('ORD', 'TXN') },
+        { payeeOrganizationId: foreign },
+        { commissionAmountMinor: '2', netAmountMinor: '98' },
+        { grossAmountMinor: '101', netAmountMinor: '100' },
+        { journalId: second.orderId.replace('ORD', 'JRN') },
+        { settledAt: '2026-03-02T00:00:00.000Z' },
+      ]) {
+        resolve.mockResolvedValueOnce({
+          ...route,
+          journalId: change.journalId ?? route.journalId,
+          settledAt: change.settledAt ?? route.settledAt,
+        });
+        expect(
+          await handler().deliver({ ...settled, payload: { ...settled.payload, ...change } }),
+        ).toBeNull();
+      }
+      for (const owner of [
+        null,
+        { ...route, organizationId: foreign },
+        { ...route, userId: 'USR-OTHER' },
+        { ...route, orderId: second.orderId },
+      ]) {
+        resolve.mockResolvedValueOnce(owner);
+        expect(await replay()).toBeNull();
+      }
+      state
+        .mockReturnValueOnce(null)
+        .mockReturnValueOnce(reversed({ ...purchase, organizationId: foreign }));
+      expect(await replay()).toBeNull();
+      expect(await replay()).toBeNull();
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+      db.$queryRaw.mockRejectedValueOnce(new Error('Unavailable'));
+      expect(await replay()).toBeNull();
+      // Reversal projection and owner discovery must agree, even when
+      // reconciliation would normally accept a confirmed clear settlement.
+      db.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([
+        {
+          id: purchase.settlementId,
+          organizationId,
+          payerOrganizationId: organizationId,
+          payeeOrganizationId: supplier,
+          sourceType: 'ORDER',
+          sourceReference: purchase.orderId,
+          transactionType: 'MARKETPLACE_ORDER',
+          businessLine: 'PARTS',
+          status: 'SETTLED',
+        },
+      ]);
+      expect(await replay()).toBeNull();
+      for (const snapshot of [
+        { ...full, cases: ['APPLIED', 'OPEN'] },
+        { ...full, evaluation: { ...full.evaluation, userId: 'USR-OTHER' } },
+        { ...full, grants: full.grants.map((grant) => ({ ...grant, points: 6 })) },
+      ]) {
+        db.$queryRaw
+          .mockResolvedValueOnce(discover)
+          .mockResolvedValueOnce([applied])
+          .mockResolvedValueOnce([snapshot]);
+        expect(await replay()).toBeNull();
+      }
+      expect(handler().statement(purchase)?.netPoints).toBe(5n);
+      expect(await replay()).toEqual({ addedPoints: 0 });
+      expect(handler().statement(purchase)?.netPoints).toBe(0n);
+      db.$queryRaw.mockRejectedValueOnce(new Error('Unavailable'));
+      expect(await replay()).toBeNull();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
+
   it('bounds recovery to one buyer’s postings and rejects foreign or unposted cursors before reads', () =>
     runWithContext(principal, async () => {
       const other = { ...second, userId: 'USR-TEST-OTHER' };
