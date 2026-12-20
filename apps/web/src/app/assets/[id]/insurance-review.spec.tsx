@@ -1670,6 +1670,81 @@ it.each([
   },
 );
 
+describe.each([null, policyId])('refused insurance confirmation (policy %s)', (renewalPolicyId) => {
+  const recoveryKey = 'test-refusal';
+  const slot = 'rasta:insurance:' + recoveryKey;
+  const page = (
+    <InsuranceReview
+      {...choiceProps}
+      requireSelection
+      review={{ ...review, recoveryKey, renewalPolicyId, ...(renewalPolicyId && { preview }) }}
+    />
+  );
+  const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+
+  async function reviewOffer(): Promise<HTMLElement> {
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    return screen.findByRole('button', confirm);
+  }
+
+  it.each([
+    ['CSRF', /فرم معتبر نیست/],
+    ['NO_SESSION', /نشست شما پایان یافته است/],
+  ] as const)(
+    'allows fresh review after a pre-dispatch %s refusal and reload',
+    async (reason, message) => {
+      const { submitInsuranceReview: submit } =
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+      const dispatch = jest.mocked(confirmInsuranceSimulation).mockClear();
+      action
+        .mockResolvedValueOnce(freshSecond)
+        .mockImplementationOnce(submit)
+        .mockResolvedValueOnce({ ...freshSecond, confirmation: 'new-confirmation' });
+      const first = render(page);
+      const button = await reviewOffer();
+      if (reason === 'NO_SESSION') jest.mocked(currentSession).mockResolvedValueOnce(null);
+      else jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: false, reason: 'MISMATCH' });
+      fireEvent.click(button);
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(reviewCall(1)[3].get(SUBMISSION_FIELD)).toBe(freshSecond.confirmation);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(sessionStorage.getItem(slot + ':receipt')).toBeNull();
+      first.unmount();
+
+      render(page);
+      expect(screen.queryByRole('button', status)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(await reviewOffer()).toBeVisible();
+      expect([...reviewCall(2)[3].entries()]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens.sampleB],
+      ]);
+      expect(action).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('preserves a newer pending reference when the refusal arrives late', async () => {
+    let refuse!: () => void;
+    action.mockResolvedValueOnce(freshSecond).mockReturnValueOnce(
+      new Promise((resolve) => {
+        refuse = () => resolve({ kind: 'REFUSED', reason: 'CSRF' });
+      }),
+    );
+    const first = render(page);
+    fireEvent.click(await reviewOffer());
+    expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+    sessionStorage.setItem(slot, 'newer-status');
+    await act(async () => refuse());
+    expect(sessionStorage.getItem(slot)).toBe('newer-status');
+    first.unmount();
+    render(page);
+    expect(screen.getAllByRole('button')).toEqual([screen.getByRole('button', status)]);
+    expect(action).toHaveBeenCalledTimes(2);
+  });
+});
+
 it.each([
   [null, NEW_SALE_STATUS_FIELD],
   ['INS_01J00000000000000000000000', RENEWAL_STATUS_FIELD],
@@ -1700,18 +1775,25 @@ it.each([
       .mockResolvedValueOnce({ kind: 'RETRY', confirmation: reference })
       .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: reference })
       .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
-    const first = render(
+    const available = (
       <InsuranceReview
         {...choiceProps}
         requireSelection
         review={{ ...scope, ...(renewalPolicyId && { preview }) }}
-      />,
+      />
     );
+    const first = render(available);
     fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
     fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
     fireEvent.click(await screen.findByRole('button', confirm));
     expect(await screen.findByRole('button', status)).toBeVisible();
+    expect(sessionStorage.getItem(slot)).toBe(reference);
     first.unmount();
+
+    const restored = render(available);
+    expect(screen.getAllByRole('button')).toEqual([screen.getByRole('button', status)]);
+    expect(action).toHaveBeenCalledTimes(2);
+    restored.unmount();
 
     const renewal = renewalPolicyId
       ? {

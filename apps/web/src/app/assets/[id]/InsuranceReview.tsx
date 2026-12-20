@@ -1556,10 +1556,10 @@ async function submitWithRecovery(
   } catch {
     return { kind: 'RETRY', confirmation: reference };
   }
-  if (result.kind === 'REFUSED')
-    return sending
-      ? result
-      : { kind: 'STATUS_REFUSED', confirmation: reference, reason: result.reason };
+  // Only a refused confirmation proves dispatch never started. A refused lookup
+  // leaves the original request unresolved and must keep its status reference.
+  if (result.kind === 'REFUSED' && !sending)
+    return { kind: 'STATUS_REFUSED', confirmation: reference, reason: result.reason };
   if (result.kind === 'UNCONFIRMED' || result.kind === 'IN_PROGRESS')
     return { kind: 'RETRY', confirmation: reference };
   if (!slot) return result;
