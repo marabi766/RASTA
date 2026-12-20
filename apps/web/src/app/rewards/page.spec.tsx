@@ -1989,9 +1989,16 @@ it('withholds the snapshot for foreign, non-evaluated or inconsistent outstandin
   }
 });
 
-function purchaseFilterQuery(html: string): Record<string, string> {
-  const match = html.match(
-    /href="([^"]+)"[^>]*>(?:فقط پاداش‌های خارج از قواعد ارزیابی اولیه|نمایش همهٔ پاداش‌های این خرید)<\/a>/,
+const restoreGrants = 'نمایش همهٔ پاداش‌های این خرید';
+const excessGrants = 'فقط پاداش‌های دارای مازاد امتیاز';
+const shortfallGrants = 'فقط پاداش‌های دارای کسری امتیاز';
+
+function purchaseFilterQuery(
+  html: string,
+  label = 'فقط پاداش‌های خارج از قواعد ارزیابی اولیه',
+): Record<string, string> {
+  const match = Array.from(html.matchAll(/href="([^"]+)"[^>]*>([^<]+)<\/a>/g)).find(
+    ([, , text]) => text === label,
   );
   if (!match?.[1]) throw new Error('Missing purchase filter link');
   const url = new URL(match[1].replaceAll('&amp;', '&'), 'http://portal.test');
@@ -2057,7 +2064,7 @@ it('filters signed purchase grants outside the initial evaluation without changi
     /۱۰ امتیاز|مطابق با قواعد ارزیابی اولیه|پاداش‌های همهٔ قواعد را نشان/,
   );
   expect(grantRuleLinks(filtered)).toHaveLength(1);
-  const clear = purchaseFilterQuery(filtered);
+  const clear = purchaseFilterQuery(filtered, restoreGrants);
   expect(clear).toEqual(selection);
   const restored = await render(clear);
   for (const html of [full, filtered, restored]) {
@@ -2217,6 +2224,92 @@ it('keeps excess and shortfall separate across all matched grants even when only
   }
 });
 
+it('opens each side of offsetting differences and restores the complete signed purchase', async () => {
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const history = await render({ ...query, grants: 'excess' });
+  expect(history).not.toMatch(/grants=|جمع امتیاز مازاد|جمع کسری امتیاز/);
+  const selection = {
+    ...query,
+    detail: detailToken(history),
+    rule: ruleToken(history),
+    discrepancy: 'points',
+    limit: '100',
+    cursor: rewardId(501),
+    ...grantDates,
+  };
+  const { id, triggerEvent, grantedAt, points } = purchaseGrant;
+  const row = { ...owner, triggerEvent, grantedAt };
+  const matched = { ...row, matchesEvaluation: true, matchesReservationPoints: false };
+  const posted = {
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: 1232,
+    outstandingRuleCount: 1,
+    outstandingPoints: 9,
+    grants: [
+      { ...matched, id: rewardId(1), points: 6, reservedPoints: 5 },
+      { ...matched, id: rewardId(2), points: 6, reservedPoints: 10 },
+      { ...matched, id: rewardId(3), points: 8, reservedPoints: 5 },
+      { ...matched, id: rewardId(4), points: 5, reservedPoints: 5, matchesReservationPoints: true },
+      { ...matched, id: rewardId(5), points: 7 },
+      { ...row, id, points, matchesEvaluation: false },
+    ],
+  };
+  answer(posted);
+  const full = await render(selection);
+  const excess = purchaseFilterQuery(full, excessGrants);
+  const shortfall = purchaseFilterQuery(full, shortfallGrants);
+  expect(excess).toEqual({ ...selection, grants: 'excess' });
+  expect(shortfall).toEqual({ ...selection, grants: 'shortfall' });
+  const above = await render(excess);
+  const below = await render(shortfall);
+  expect(purchaseFilterQuery(above, shortfallGrants)).toEqual(shortfall);
+  expect(purchaseFilterQuery(below, excessGrants)).toEqual(excess);
+  const outside = await render(purchaseFilterQuery(below));
+  expect(purchaseFilterQuery(outside, excessGrants)).toEqual(excess);
+  const ruleHrefs = (html: string): string[] => grantRuleLinks(html).map((link) => link.href);
+  const links = ruleHrefs(full);
+  expect(links).toHaveLength(6);
+  expect(ruleHrefs(above)).toEqual([links[0], links[2]]);
+  expect(ruleHrefs(below)).toEqual([links[1]]);
+  expect(ruleHrefs(outside)).toEqual([links[5]]);
+  expect(above).toMatch(/>\+۱<.*>\+۳</);
+  expect(below).toContain('>−۴<');
+  for (const html of [above, below]) {
+    expect(html).not.toMatch(/>۰<\/bdi>|تطبیق امتیاز با مقدار رزروشده نامشخص است/);
+    const clear = purchaseFilterQuery(html, restoreGrants);
+    expect(clear).toEqual(selection);
+    expect(ruleHrefs(await render(clear))).toEqual(links);
+  }
+  for (const html of [full, above, below, outside]) {
+    expect(html).toContain('جمع‌ها ناقص‌اند. مقدار رزرو فقط برای ۴ از ۵ پاداش مشخص است.');
+    expect(html).toContain('جمع امتیاز مازاد</dt><dd>۴ امتیاز</dd>');
+    expect(html).toContain('جمع کسری امتیاز</dt><dd>۴ امتیاز</dd>');
+    expect(html).toContain('۱٬۲۰۰ از ۱٬۲۳۲ امتیاز');
+    expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱٬۲۳۲ امتیاز</);
+    expect(html).toMatch(/امتیاز رزروشده در انتظار ثبت.*>۹ امتیاز</);
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expectNotDisclosed(html, ['private-', 'IRR', id, 'includeReservedPoints']);
+  }
+  for (const grants of [['shortfall', 'excess'], 'constructor', 'unknown']) {
+    expect(ruleHrefs(await render({ ...selection, grants }))).toEqual(links);
+  }
+  answer({
+    ...posted,
+    grants: posted.grants.map((grant) =>
+      grant.id === rewardId(2) ? { ...grant, reservedPoints: 4 } : grant,
+    ),
+  });
+  const stale = await render(shortfall);
+  expect(stale).toContain('جمع کسری امتیاز</dt><dd>۰ امتیاز</dd>');
+  expect(stale).not.toContain(shortfallGrants);
+  expect(ruleHrefs(stale)).toEqual(links);
+  answer({}, 503);
+  expect(purchaseFilterQuery(await render(shortfall), 'تلاش دوباره')).toEqual(shortfall);
+});
+
 it('distinguishes a clipped match, a points mismatch and missing detail within matched rules', async () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };
   answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
@@ -2234,7 +2327,8 @@ it('distinguishes a clipped match, a points mismatch and missing detail within m
       row,
     ],
   });
-  const page = await render({ ...query, detail });
+  const page = await render({ ...query, detail, grants: 'shortfall' });
+  expect(page).not.toMatch(/grants=|نمایش همهٔ پاداش‌های این خرید/);
   expect(page).toContain('>۱٬۲۳۴</dd>');
   expect(page).toContain('۱٬۲۰۸ امتیاز');
   expect(page.match(/مطابق با قواعد ارزیابی اولیه/g)).toHaveLength(3);
@@ -2299,7 +2393,10 @@ it('shows posted minus frozen points only for verified grants in the current mem
   const switched = { ...session, organizationId: 'ORG-B' };
   jest.mocked(currentSession).mockResolvedValue(switched);
   gateway.mockClear();
-  const replay = await render({ ...query, ctx: pageContext(switched), detail });
+  const replay = await render({
+    ...purchaseFilterQuery(page, excessGrants),
+    ctx: pageContext(switched),
+  });
   expect(replay).toContain('پیوند سابقه امتیازها معتبر نیست');
   expectNotDisclosed(replay, [
     detail,

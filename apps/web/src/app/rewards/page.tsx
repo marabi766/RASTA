@@ -53,7 +53,16 @@ const activity = {
 };
 const grantLabel = { ...activity, ORDER_COMPLETED: 'امتیاز خرید' };
 const invalidHistoryLink = 'پیوند سابقه امتیازها معتبر نیست';
-const unmatchedGrants = 'unmatched';
+const grantFilterLabels = {
+  unmatched: 'فقط پاداش‌های خارج از قواعد ارزیابی اولیه',
+  excess: 'فقط پاداش‌های دارای مازاد امتیاز',
+  shortfall: 'فقط پاداش‌های دارای کسری امتیاز',
+};
+type GrantFilter = keyof typeof grantFilterLabels;
+
+function isGrantFilter(value: unknown): value is GrantFilter {
+  return typeof value === 'string' && Object.hasOwn(grantFilterLabels, value);
+}
 
 function points(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
@@ -105,25 +114,63 @@ function reservationLabel(matches: boolean | undefined): string {
     : 'امتیاز ثبت‌شده با مقدار رزروشده مغایرت دارد';
 }
 
-function ReservationTotals({
-  grants,
-}: {
-  grants: PurchaseGroup['grants'];
-}): React.JSX.Element | null {
+interface GrantView {
+  visible: PurchaseGroup['grants'];
+  active?: GrantFilter;
+  href: (filter?: GrantFilter) => string;
+  unmatchedPoints: number;
+  matched: number;
+  compared: number;
+  excess: number;
+  shortfall: number;
+}
+
+function purchaseGrantView(
+  grants: PurchaseGroup['grants'],
+  filter: GrantFilter | undefined,
+  href: GrantView['href'],
+): GrantView {
+  const selected: PurchaseGroup['grants'] = [];
+  let unmatchedPoints = 0;
   let matched = 0;
   let compared = 0;
   let excess = 0;
   let shortfall = 0;
   for (const grant of grants) {
+    if (grant.matchesEvaluation === false) {
+      if (filter === 'unmatched') selected.push(grant);
+      unmatchedPoints += grant.points;
+    }
     if (grant.matchesEvaluation !== true) continue;
     matched++;
     if (grant.reservedPoints === undefined) continue;
     compared++;
     const difference = grant.points - grant.reservedPoints;
-    if (difference > 0) excess += difference;
-    else shortfall -= difference;
+    if (difference > 0) {
+      if (filter === 'excess') selected.push(grant);
+      excess += difference;
+    } else if (difference < 0) {
+      if (filter === 'shortfall') selected.push(grant);
+      shortfall -= difference;
+    }
   }
 
+  // Stale filters and legacy replies must leave the complete detail accessible.
+  const active = selected.length ? filter : undefined;
+  return {
+    visible: active ? selected : grants,
+    active,
+    href,
+    unmatchedPoints,
+    matched,
+    compared,
+    excess,
+    shortfall,
+  };
+}
+
+function ReservationTotals({ view }: { view: GrantView }): React.JSX.Element | null {
+  const { matched, compared } = view;
   if (!matched) return null;
   if (!compared) {
     return (
@@ -142,14 +189,21 @@ function ReservationTotals({
         </p>
       )}
       <dl className="flex flex-wrap gap-x-6 gap-y-1 tabular-nums">
-        <div>
-          <dt className="text-xs text-content-muted">جمع امتیاز مازاد</dt>
-          <dd>{points(excess)} امتیاز</dd>
-        </div>
-        <div>
-          <dt className="text-xs text-content-muted">جمع کسری امتیاز</dt>
-          <dd>{points(shortfall)} امتیاز</dd>
-        </div>
+        {(['excess', 'shortfall'] as const).map((direction) => (
+          <div key={direction}>
+            <dt className="text-xs text-content-muted">
+              {direction === 'excess' ? 'جمع امتیاز مازاد' : 'جمع کسری امتیاز'}
+            </dt>
+            <dd>{points(view[direction])} امتیاز</dd>
+            {view[direction] > 0 && view.active !== direction && (
+              <dd>
+                <ButtonLink tone="quiet" href={view.href(direction)}>
+                  {grantFilterLabels[direction]}
+                </ButtonLink>
+              </dd>
+            )}
+          </div>
+        ))}
       </dl>
     </div>
   );
@@ -158,14 +212,14 @@ function ReservationTotals({
 function PurchaseHistory({
   groups,
   detail,
-  unmatchedFilter,
+  grantView,
   ruleFiltered,
   detailHref,
   ruleHref,
 }: {
   groups: PurchaseGroup[];
   detail: boolean;
-  unmatchedFilter?: { active: boolean; grants: PurchaseGroup['grants']; href: string };
+  grantView?: GrantView;
   ruleFiltered: boolean;
   detailHref: (token: string) => string;
   ruleHref: (token: string) => string;
@@ -202,25 +256,32 @@ function PurchaseHistory({
                 </strong>
               </p>
             )}
-            {detail && <ReservationTotals grants={grants} />}
-            {unmatchedFilter && (
+            {grantView && <ReservationTotals view={grantView} />}
+            {grantView && grantView.unmatchedPoints > 0 && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
                 <p>
                   جمع پاداش‌های خارج از قواعد ارزیابی اولیه{' '}
                   <strong className="tabular-nums">
-                    {points(unmatchedFilter.grants.reduce((sum, grant) => sum + grant.points, 0))}{' '}
-                    از {points(subtotal)} امتیاز
+                    {points(grantView.unmatchedPoints)} از {points(subtotal)} امتیاز
                   </strong>
                 </p>
-                <ButtonLink tone="quiet" href={unmatchedFilter.href}>
-                  {unmatchedFilter.active
-                    ? 'نمایش همهٔ پاداش‌های این خرید'
-                    : 'فقط پاداش‌های خارج از قواعد ارزیابی اولیه'}
+                {grantView.active !== 'unmatched' && (
+                  <ButtonLink tone="quiet" href={grantView.href('unmatched')}>
+                    {grantFilterLabels.unmatched}
+                  </ButtonLink>
+                )}
+              </div>
+            )}
+            {grantView?.active && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-sm">
+                <strong>{grantFilterLabels[grantView.active]}</strong>
+                <ButtonLink tone="quiet" href={grantView.href()}>
+                  نمایش همهٔ پاداش‌های این خرید
                 </ButtonLink>
               </div>
             )}
             <ul className="mt-3 divide-y divide-border border-t border-border">
-              {(unmatchedFilter?.active ? unmatchedFilter.grants : grants).map(
+              {(grantView?.visible ?? grants).map(
                 (
                   {
                     points: value,
@@ -529,7 +590,7 @@ export default async function RewardsPage({
     expand: boolean,
     cursor?: string,
     token?: string,
-    grants?: typeof unmatchedGrants,
+    grants?: GrantFilter,
   ): string =>
     pageHref(session, '/rewards#recent-grants', {
       history: purchases ? PURCHASE_HISTORY : undefined,
@@ -543,24 +604,15 @@ export default async function RewardsPage({
       detail: token,
       grants,
     });
-  // A verified purchase detail contains one group. Older replies omit attribution.
-  const unmatched =
-    detail && result.kind === 'OK'
-      ? result.data.purchaseGroups?.[0]?.grants.filter((grant) => grant.matchesEvaluation === false)
-      : undefined;
-  const unmatchedOnly = params.grants === unmatchedGrants;
-  const unmatchedFilter =
-    unmatched?.length && typeof params.detail === 'string'
-      ? {
-          active: unmatchedOnly,
-          grants: unmatched,
-          href: historyHref(
-            expanded,
-            returnCursor,
-            params.detail,
-            unmatchedOnly ? undefined : unmatchedGrants,
-          ),
-        }
+  const detailToken = typeof params.detail === 'string' ? params.detail : undefined;
+  const grantFilter = detailToken && isGrantFilter(params.grants) ? params.grants : undefined;
+  // A verified purchase detail contains one group. Never narrow the history response.
+  const detailGrants = result.kind === 'OK' && result.data.purchaseGroups?.[0]?.grants;
+  const grantView =
+    detailToken && detailGrants
+      ? purchaseGrantView(detailGrants, grantFilter, (filter) =>
+          historyHref(expanded, returnCursor, detailToken, filter),
+        )
       : undefined;
   const toggleHistoryHref = pageHref(session, '/rewards#recent-grants', {
     history: purchases ? undefined : PURCHASE_HISTORY,
@@ -936,7 +988,7 @@ export default async function RewardsPage({
                 <PurchaseHistory
                   groups={result.data.purchaseGroups}
                   detail={detail}
-                  unmatchedFilter={unmatchedFilter}
+                  grantView={grantView}
                   ruleFiltered={!!rule}
                   detailHref={(token) => historyHref(expanded, returnCursor, token)}
                   ruleHref={ruleHref}
@@ -997,12 +1049,7 @@ export default async function RewardsPage({
             <ButtonLink
               href={
                 expanded || purchases
-                  ? historyHref(
-                      expanded,
-                      returnCursor,
-                      typeof params.detail === 'string' ? params.detail : undefined,
-                      detail && unmatchedOnly ? unmatchedGrants : undefined,
-                    )
+                  ? historyHref(expanded, returnCursor, detailToken, grantFilter)
                   : '/rewards'
               }
               tone="quiet"
