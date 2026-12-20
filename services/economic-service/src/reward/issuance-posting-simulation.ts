@@ -31,7 +31,7 @@ interface Period {
 interface Award {
   readonly bucket: string;
   readonly kind: Extract<Preview, { eligible: true }>['kind'];
-  readonly issuedAt: string;
+  readonly issuedAtMs: number;
   readonly reversal: IssuanceReversalSimulation;
 }
 
@@ -70,9 +70,13 @@ export class IssuancePostingFixtureStore {
     const issuanceKey = JSON.stringify([organizationId, issuanceId]);
     const ruleKey = JSON.stringify([organizationId, ruleId]);
     const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
+    const issuedAtMs = Date.parse(issuedAt);
     // Keep the lookup key stable. A changed owner record must never create a second award.
     const prior = this.awards.get(issuanceKey);
-    if (prior && (prior.bucket !== bucket || prior.kind !== kind || prior.issuedAt !== issuedAt))
+    if (
+      prior &&
+      (prior.bucket !== bucket || prior.kind !== kind || prior.issuedAtMs !== issuedAtMs)
+    )
       return conflict;
 
     const { validFrom, points, periodType, periodCap } = terms.rule;
@@ -101,7 +105,7 @@ export class IssuancePostingFixtureStore {
     if (!reversal) return conflict;
     this.ruleTerms.set(ruleKey, signature);
     this.periods.set(bucket, { opening, remaining: period.remaining - frozenPoints });
-    this.awards.set(issuanceKey, { bucket, kind, issuedAt, reversal });
+    this.awards.set(issuanceKey, { bucket, kind, issuedAtMs, reversal });
     return { status: 'SIMULATED', addedPoints: frozenPoints, frozenPoints };
   }
 }

@@ -97,7 +97,8 @@ export class IssuanceReversalSimulation {
     const { organizationId, issuanceId, beneficiaryUserId, kind, issuedAt, ruleId, frozenPoints } =
       entry.original;
     const cutoff = asOf.getTime();
-    if (!(Date.parse(issuedAt) <= cutoff)) return refused;
+    const issuedAtMs = Date.parse(issuedAt);
+    if (!(issuedAtMs <= cutoff)) return refused;
     let record: z.infer<typeof evidence> | undefined;
     try {
       record = evidence.safeParse(await this.owner.readIssuance(organizationId, issuanceId)).data;
@@ -110,7 +111,7 @@ export class IssuanceReversalSimulation {
       record.issuanceId !== issuanceId ||
       record.beneficiaryUserId !== beneficiaryUserId ||
       record.kind !== kind ||
-      record.issuedAt !== issuedAt
+      Date.parse(record.issuedAt) !== issuedAtMs
     )
       return refused;
 
@@ -121,9 +122,9 @@ export class IssuanceReversalSimulation {
       return record.status === 'ISSUED' && !entry.offset ? replay : refused;
     if (record.status !== 'REVOKED') return refused;
     const { revokedAt } = record;
-    if (Date.parse(revokedAt) < Date.parse(issuedAt) || Date.parse(revokedAt) > cutoff)
-      return refused;
-    if (entry.offset) return entry.offset.revokedAt === revokedAt ? replay : refused;
+    const revokedAtMs = Date.parse(revokedAt);
+    if (!(issuedAtMs <= revokedAtMs && revokedAtMs <= cutoff)) return refused;
+    if (entry.offset) return Date.parse(entry.offset.revokedAt) === revokedAtMs ? replay : refused;
     entry.offset = { issuanceId, ruleId, revokedAt, points: -frozenPoints };
     return { status: 'SIMULATED', addedPoints: -frozenPoints };
   }

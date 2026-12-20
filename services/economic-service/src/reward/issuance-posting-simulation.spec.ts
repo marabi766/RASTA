@@ -356,6 +356,14 @@ describe('isolated issuance awards', () => {
     await expect(simulate(request, equivalent)).resolves.toStrictEqual(replay);
   });
 
+  it('replays equivalent UTC issuance instants without consuming the remaining cap', async () => {
+    const { readIssuance, simulate } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    readIssuance.mockResolvedValueOnce({ ...issued, issuedAt: '2026-03-31T23:59:59Z' });
+    await expect(simulate()).resolves.toStrictEqual(replay);
+    await expect(simulate(nextIssuance)).resolves.toStrictEqual(partial);
+  });
+
   it.each([
     ['one millisecond later', '2026-03-31T23:59:59.001Z', '2026-03'],
     ['another day in the same month', '2026-03-30T12:00:00Z', '2026-03'],
