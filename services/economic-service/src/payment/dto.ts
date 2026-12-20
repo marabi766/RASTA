@@ -111,7 +111,10 @@ export const listPaymentsQuerySchema = paymentPageSchema.extend({
 
 export type ListPaymentsQuery = z.infer<typeof listPaymentsQuerySchema>;
 
+export const refundKinds = ['REFUND', 'UNCREDITED_REFUND'] as const;
+
 export const listEscalatedReconciliationsQuerySchema = paymentPageSchema.extend({
+  kind: z.enum(refundKinds).optional(),
   awaitingReview: optionalQueryFlag,
   cursor: cursorQueryParameter
     .unwrap()

@@ -22,7 +22,9 @@ const CURSOR_PURPOSE = 'wallet-refund-escalations';
 const LINK_TTL_SECONDS = 15 * 60;
 const SELECTION_PURPOSE = 'wallet-refund-detail';
 const REQUEUE_PURPOSE = 'wallet-refund-requeue';
+export const refundKind = z.enum(['REFUND', 'UNCREDITED_REFUND']);
 const decisionTicket = z.object({
+  kind: refundKind.optional(),
   selection: z.string(),
   cursor: z.string().nullable(),
   mode: z.enum(['REAL', 'SIMULATED']),
@@ -57,7 +59,7 @@ const cursorPayload = z.object({ cursor: taskId });
 const escalation = z.strictObject({
   id: taskId,
   paymentIntentId: paymentId,
-  kind: z.enum(['REFUND', 'UNCREDITED_REFUND']),
+  kind: refundKind,
   status: z.literal('ESCALATED'),
   attempts: z.number().int().nonnegative(),
   lastOutcome: z.string().nullable(),
@@ -386,13 +388,16 @@ export async function fetchRefundQueue(
   if (page.kind === 'rejected') return { kind: 'STALE' };
 
   const flag = reviewFlag.safeParse(page.params.awaitingReview);
-  if (!flag.success) return { kind: 'STALE' };
+  const filter = refundKind.optional().safeParse(page.params.kind);
+  if (!flag.success || !filter.success) return { kind: 'STALE' };
+  const kind = filter.data;
   const awaitingReview = flag.data === 'true';
   // Keep existing full-queue links valid. A task may belong to both queues.
-  const scope = awaitingReview ? ':awaitingReview' : '';
+  const scope = (awaitingReview ? ':awaitingReview' : '') + (kind ? ':kind:' + kind : '');
   const cursorPurpose = CURSOR_PURPOSE + scope;
   const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
   if (awaitingReview) query.set('awaitingReview', 'true');
+  if (kind) query.set('kind', kind);
   const seen = new Set<string>();
   if (page.params.cursor !== undefined) {
     const payload = verifyPayload(session, cursorPurpose, page.params.cursor, cursorPayload);
@@ -422,7 +427,7 @@ export async function fetchRefundQueue(
     )
       return malformed;
     for (const row of items) {
-      if (seen.has(row.id)) return malformed;
+      if (seen.has(row.id) || (kind && row.kind !== kind)) return malformed;
       seen.add(row.id);
     }
     let detail: RefundDetail | null = null;
@@ -469,7 +474,7 @@ export function proposalOffer(
   result: RefundQueue,
   mode: DemoMode,
 ): { operation: 'propose'; ticket: string; submissionId: string } | null {
-  const { selection, cursor, awaitingReview } = page.params;
+  const { selection, cursor, awaitingReview, kind } = page.params;
   if (
     result.kind !== 'OK' ||
     mode !== 'SIMULATED' ||
@@ -486,7 +491,7 @@ export function proposalOffer(
     ticket: signPayload(
       session,
       PROPOSE_PURPOSE,
-      { selection, cursor: cursor ?? null, mode, submissionId },
+      { selection, kind, cursor: cursor ?? null, mode, submissionId },
       LINK_TTL_SECONDS,
     ),
   };
@@ -498,7 +503,7 @@ export function reconciliationOffer(
   result: RefundQueue,
   mode: DemoMode,
 ): { operation: 'reject' | 'requeue'; ticket: string; submissionId: string } | null {
-  const { selection, cursor, awaitingReview } = page.params;
+  const { selection, cursor, awaitingReview, kind } = page.params;
   if (result.kind !== 'OK' || !result.detail || mode === 'UNKNOWN' || typeof selection !== 'string')
     return null;
   if (result.detail.rejection && mode === 'SIMULATED') {
@@ -511,6 +516,7 @@ export function reconciliationOffer(
         REJECT_PURPOSE,
         {
           selection,
+          kind,
           cursor: cursor ?? null,
           awaitingReview: awaitingReview === 'true',
           paymentIntentId: result.detail.paymentIntentId,
@@ -536,7 +542,7 @@ export function reconciliationOffer(
     ticket: signPayload(
       session,
       REQUEUE_PURPOSE,
-      { selection, cursor: cursor ?? null, mode, baseline, submissionId, target },
+      { selection, kind, cursor: cursor ?? null, mode, baseline, submissionId, target },
       LINK_TTL_SECONDS,
     ),
   };
@@ -574,7 +580,7 @@ export async function proposeRefund(
     return { kind: 'STALE' };
   const result = await fetchRefundQueue(session, {
     kind: 'valid',
-    params: { selection: signed.selection, cursor: signed.cursor ?? undefined },
+    params: { selection: signed.selection, kind: signed.kind, cursor: signed.cursor ?? undefined },
   });
   if (result.kind === 'FORBIDDEN') return { kind: 'REFUSED', reason: 'ACCESS' };
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') return { kind: 'UNAVAILABLE' };
@@ -732,7 +738,7 @@ export async function requeueRefund(
   // a posted payment ID nor a link from the review queue is a write target.
   const result = await fetchRefundQueue(session, {
     kind: 'valid',
-    params: { selection: signed.selection, cursor: signed.cursor ?? undefined },
+    params: { selection: signed.selection, kind: signed.kind, cursor: signed.cursor ?? undefined },
   });
   if (result.kind === 'FORBIDDEN') return { kind: 'REFUSED', reason: 'ACCESS' };
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') return { kind: 'UNAVAILABLE' };
@@ -777,6 +783,7 @@ export async function rejectRefundProposal(
     kind: 'valid',
     params: {
       selection: signed.selection,
+      kind: signed.kind,
       cursor: signed.cursor ?? undefined,
       awaitingReview: signed.awaitingReview ? 'true' : undefined,
     },

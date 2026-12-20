@@ -27,7 +27,12 @@ import {
   type PaymentReconciliationTask,
 } from '../generated/prisma';
 import { refundTermsSchema, type PaymentProvider } from './provider';
-import type { ListEscalatedReconciliationsQuery, ProposeResolutionDto, RequeueDto } from './dto';
+import {
+  refundKinds,
+  type ListEscalatedReconciliationsQuery,
+  type ProposeResolutionDto,
+  type RequeueDto,
+} from './dto';
 import { PaymentService, REFUND_HOLD_REFERENCE_TYPE } from './payment.service';
 import {
   matchesPaymentWallet,
@@ -232,6 +237,7 @@ export class PaymentReconciliationOperator {
   }
 
   async listEscalated({
+    kind,
     awaitingReview,
     cursor,
     limit,
@@ -242,7 +248,7 @@ export class PaymentReconciliationOperator {
     // Rejection leaves the task escalated. Recheck queue membership even for the cursor.
     const scope: Prisma.PaymentReconciliationTaskWhereInput = {
       organizationId,
-      kind: { in: ['REFUND', 'UNCREDITED_REFUND'] },
+      kind: kind ?? { in: [...refundKinds] },
       status: 'ESCALATED',
       escalatedAt: { not: null },
     };

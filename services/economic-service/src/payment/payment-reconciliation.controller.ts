@@ -26,6 +26,7 @@ import {
 } from './payment-reconciliation.operator';
 import {
   listEscalatedReconciliationsQuerySchema,
+  refundKinds,
   type ListEscalatedReconciliationsQuery,
   operatorDecisionSchema,
   requeueSchema,
@@ -68,6 +69,12 @@ export class PaymentReconciliationController {
   @ApiResponse({ status: 401, description: 'Authentication required' })
   @ApiResponse({ status: 403, description: 'Resolver access required' })
   @ApiResponse({ status: 500, description: 'Internal error' })
+  @ApiQuery({
+    name: 'kind',
+    required: false,
+    enum: [...refundKinds],
+    description: 'Restrict the queue and cursor to one refund kind, optionally awaiting review.',
+  })
   @ApiQuery({
     name: 'awaitingReview',
     required: false,

@@ -13,6 +13,7 @@ import {
   fetchRefundQueue,
   proposalOffer,
   reconciliationOffer,
+  refundKind,
   type RefundDetail,
   type RefundQueue,
 } from '@/server/refund-reconciliation';
@@ -34,6 +35,10 @@ import {
 import { ReconciliationForm } from './RequeueForm';
 
 export const dynamic = 'force-dynamic';
+const KIND_LABELS = {
+  REFUND: 'بازپرداخت پس از واریز به کیف پول',
+  UNCREDITED_REFUND: 'بازپرداخت بدون واریز به کیف پول',
+} as const;
 const TITLE = 'صف رسیدگی به بازپرداخت‌ها';
 const PATH = '/wallet/reconciliation';
 const DETAIL_HEADING = 'refund-detail';
@@ -148,12 +153,14 @@ function Queue({
   mode,
   context,
   cursor,
+  kind,
   awaitingReview,
 }: {
   result: RefundQueue;
   mode: DemoMode;
   context: string;
   cursor: string | undefined;
+  kind: keyof typeof KIND_LABELS | undefined;
   awaitingReview: boolean;
   action: JSX.Element | null;
 }): JSX.Element {
@@ -224,11 +231,7 @@ function Queue({
                       <td className="p-3">
                         <Identifier>{row.paymentIntentId}</Identifier>
                       </td>
-                      <td className="p-3">
-                        {row.kind === 'REFUND'
-                          ? 'بازپرداخت پس از واریز به کیف پول'
-                          : 'بازپرداخت بدون واریز به کیف پول'}
-                      </td>
+                      <td className="p-3">{KIND_LABELS[row.kind]}</td>
                       <td className="p-3">{toPersianDigits(String(row.attempts))}</td>
                       <td className="p-3">
                         <LocalTime instant={row.escalatedAt} />
@@ -238,6 +241,7 @@ function Queue({
                           tone="secondary"
                           href={contextHref(context, `${PATH}#${DETAIL_HEADING}`, {
                             awaitingReview: awaitingReview ? 'true' : undefined,
+                            kind,
                             cursor,
                             selection: row.selection,
                           })}
@@ -270,6 +274,7 @@ export default async function ReconciliationPage({
   const proposal = proposalOffer(session, page, result, mode);
   const offer = reconciliationOffer(session, page, result, mode);
   const context = pageContext(session);
+  const kind = refundKind.safeParse(page.params.kind).data;
   const awaitingReview = page.params.awaitingReview === 'true';
 
   return (
@@ -301,6 +306,7 @@ export default async function ReconciliationPage({
           dir="rtl"
         >
           <ContextField context={context} />
+          {kind && <input type="hidden" name="kind" value={kind} />}
           <Button
             type="submit"
             name="awaitingReview"
@@ -308,7 +314,7 @@ export default async function ReconciliationPage({
             aria-pressed={!awaitingReview}
             tone={awaitingReview ? 'secondary' : 'primary'}
           >
-            همهٔ بازپرداخت‌های ارجاع‌شده
+            {kind ? 'همهٔ وضعیت‌ها' : 'همهٔ بازپرداخت‌های ارجاع‌شده'}
           </Button>
           <Button
             type="submit"
@@ -321,7 +327,35 @@ export default async function ReconciliationPage({
           </Button>
         </form>
       )}
+      {result.kind !== 'FORBIDDEN' && (
+        <form
+          method="get"
+          action={PATH}
+          aria-label="فیلتر نوع بازپرداخت"
+          className="flex flex-wrap gap-3"
+          dir="rtl"
+        >
+          <ContextField context={context} />
+          {awaitingReview && <input type="hidden" name="awaitingReview" value="true" />}
+          <Button type="submit" aria-pressed={!kind} tone={kind ? 'secondary' : 'primary'}>
+            همهٔ انواع بازپرداخت
+          </Button>
+          {refundKind.options.map((value) => (
+            <Button
+              key={value}
+              type="submit"
+              name="kind"
+              value={value}
+              aria-pressed={kind === value}
+              tone={kind === value ? 'primary' : 'secondary'}
+            >
+              {KIND_LABELS[value]}
+            </Button>
+          ))}
+        </form>
+      )}
       <Queue
+        kind={kind}
         action={
           <>
             {proposal && (
@@ -345,6 +379,7 @@ export default async function ReconciliationPage({
       {result.kind !== 'FORBIDDEN' && (
         <form method="get" action={PATH} className="flex flex-wrap gap-3">
           <ContextField context={context} />
+          {kind && <input type="hidden" name="kind" value={kind} />}
           {awaitingReview && <input type="hidden" name="awaitingReview" value="true" />}
           <Button type="submit" tone="secondary">
             تازه‌سازی از ابتدای صف
