@@ -102,10 +102,15 @@ export default async function RfqPage(props: {
   const hint =
     rfqSide(query.side) ?? (buyer && supplier ? undefined : buyer ? 'BUYER' : 'SUPPLIER');
   const result = await fetchRfq(session, id, hint);
-  // A saved recovery link must never turn into a read of opened bids.
+  // Recheck the phase before a saved opening or assessment link triggers an audited read.
   const reviewRequested = resumeOpening
     ? result.kind === 'OK' && result.data.status === 'CLOSED'
     : query.review === '1' &&
+      (query.assess === undefined ||
+        (query.side === 'BUYER' &&
+          query.assess === '1' &&
+          result.kind === 'OK' &&
+          canRequestEvaluation(session, result.data))) &&
       query.approvals === undefined &&
       query.evaluation === undefined &&
       query.ranked === undefined;

@@ -8,7 +8,7 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
-import { openQuotations, type OpeningResult } from '@/server/rfq-opening';
+import { openQuotations, readOpeningStatus, type OpeningResult } from '@/server/rfq-opening';
 import { keepUnconfirmedWith } from '@/server/unconfirmed-retry';
 
 type State =
@@ -16,6 +16,24 @@ type State =
   | { kind: 'REFUSED'; reason: SessionRefusal }
   | UnconfirmedWriteState
   | Exclude<OpeningResult, { kind: 'OPENED' }>;
+
+export type OpeningCheck =
+  { kind: 'CLOSED' | 'UNAVAILABLE' } | { kind: 'OPENED'; evaluationHref: string };
+
+export async function checkRfqOpening(form: FormData): Promise<OpeningCheck> {
+  const session = await currentSession();
+  if (!session) return { kind: 'UNAVAILABLE' };
+  const status = await readOpeningStatus(session, form);
+  if (status.kind !== 'OPENED') return status;
+  return {
+    kind: 'OPENED',
+    evaluationHref: pageHref(
+      session,
+      `/procurement/discovery/${encodeURIComponent(status.id)}#rfq-review`,
+      { side: 'BUYER', review: '1', assess: '1' },
+    ),
+  };
+}
 
 export async function submitOpening(previous: State | null, form: FormData): Promise<State> {
   // The actual key is inside the signed intent. A retry must match both

@@ -28,7 +28,7 @@ import Loading from './loading';
 import DiscoveryPage from './page';
 import RfqPage from './[id]/page';
 import { submitEvaluation, submitFinalization } from './[id]/evaluation-actions';
-import { submitOpening } from './[id]/opening-actions';
+import { checkRfqOpening, submitOpening } from './[id]/opening-actions';
 
 let mockDemandRoles: string | undefined;
 // Exercise the policy's own checks on a malformed snapshot separately from boot validation.
@@ -3221,7 +3221,7 @@ describe('buyer quotation review', () => {
       expect(html).toContain('assess=1');
       expect(html).not.toContain('ثبت تصمیم ارزیابی');
       expect(gateway).toHaveBeenCalledTimes(2);
-      answer(rfq);
+      answer(openedRfq);
       answer({ ...review, opened: false, items: [{ receivedAt }] });
       expect(await detail(assess())).not.toContain('ثبت تصمیم ارزیابی');
       expect(gateway).toHaveBeenCalledTimes(4);
@@ -3867,6 +3867,159 @@ describe('confidential buyer opening', () => {
     answer(closed);
     answer({ ...receipts, rfqId: 'RFQ-2' });
     expect(await detail(query)).not.toContain('مرحله بازگشایی');
+  });
+
+  it('recovers a lost confirmation by detail GET alone and reads bids only on explicit evaluation', async () => {
+    const evaluator = {
+      ...second,
+      accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], {
+        sub: 'second',
+        rasta_uid: 'USR_TWO',
+      }),
+    };
+    const code = await proposeCode();
+    const { confirm } = await forms(evaluator);
+    confirm.set('handoff', code);
+    gateway.mockRejectedValueOnce(new Error('lost reply'));
+    expect(await submitOpening(null, confirm)).toMatchObject({ kind: 'UNCONFIRMED' });
+    post(5, { expectedVersion: 2, proposal }, evaluator);
+    confirm.delete('handoff');
+    answer(closed);
+    expect(await checkRfqOpening(confirm)).toEqual({ kind: 'CLOSED' });
+    const evaluating = { ...closed, status: 'EVALUATING', version: 3 };
+    answer(evaluating);
+    const status = await checkRfqOpening(confirm);
+    if (status.kind !== 'OPENED') throw new Error('Missing evaluation link');
+    const url = new URL(status.evaluationHref, 'http://localhost:3200');
+    const query = Object.fromEntries(url.searchParams);
+    expect(url.pathname + url.hash).toBe('/procurement/discovery/RFQ-1#rfq-review');
+    expect(query).toEqual({ ctx: pageContext(evaluator), side: 'BUYER', review: '1', assess: '1' });
+    expect(gateway).toHaveBeenCalledTimes(8);
+
+    for (const stale of [rfq, closed]) {
+      answer(stale);
+      expect(await detail(query)).not.toMatch(
+        /sealed-marker|private-answer|قیمت واحد|name="decision"/,
+      );
+    }
+    expect(gateway).toHaveBeenCalledTimes(10);
+    for (const [path, init] of gateway.mock.calls.slice(6)) {
+      expect(String(path)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1');
+      expect(init).toMatchObject({
+        method: 'GET',
+        cache: 'no-store',
+        redirect: 'manual',
+        body: undefined,
+      });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe(`Bearer ${evaluator.accessToken}`);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+
+    const review = {
+      rfqId: rfq.id,
+      count: 1,
+      opened: true,
+      items: [
+        {
+          receivedAt: rfq.issuedAt,
+          quotationId: 'QOT-1',
+          supplierOrganizationId: 'ORG-B',
+          status: 'SUBMITTED',
+          content: {
+            unitPriceMinor: '9007199254740993',
+            answers: [{ criterionCode: 'QUALITY', answer: 'private-answer' }],
+          },
+        },
+      ],
+    };
+    session.mockResolvedValue(second);
+    answer(evaluating);
+    answer(review);
+    const denied = await detail(query);
+    expect(denied).toContain('دسترسی به ثبت ارزیابی تأیید نشد');
+    expect(denied).not.toContain('name="decision"');
+    expect(gateway).toHaveBeenCalledTimes(12);
+
+    session.mockResolvedValue(evaluator);
+    answer(evaluating);
+    answer(review);
+    answer({
+      rfqId: rfq.id,
+      ready: false,
+      readinessBlockedBy: 'PENDING_QUALIFICATION',
+      ownScoring: [],
+      rows: [],
+    });
+    const html = await detail(query);
+    expect(html).toContain('name="decision"');
+    expect(html).toContain('private-answer');
+    expect(
+      gateway.mock.calls.slice(12).map(([path, init]) => [new URL(path).pathname, init.method]),
+    ).toEqual([
+      ['/v1/rfqs/RFQ-1', 'GET'],
+      ['/v1/rfqs/RFQ-1/quotations', 'GET'],
+      ['/v1/rfqs/RFQ-1/evaluation', 'GET'],
+    ]);
+  });
+
+  it('rejects foreign sessions, changed authority and ambiguous confirmation checks before any read', async () => {
+    const { confirm, propose } = await forms();
+    const unavailable = { kind: 'UNAVAILABLE' };
+    expect(await checkRfqOpening(propose)).toEqual(unavailable);
+    for (const actor of [
+      null,
+      second,
+      member('ORG-B', 'PROCUREMENT_USER'),
+      member('ORG-A', 'DRIVER'),
+      member('ORG-A', 'PROCUREMENT_USER', 'SUPPLIER'),
+      platformMember('PROCUREMENT_USER'),
+      { ...buyer, csrfToken: 'rotated' },
+    ]) {
+      session.mockResolvedValue(actor);
+      confirm.set(CSRF_FIELD, actor?.csrfToken ?? buyer.csrfToken);
+      expect(await checkRfqOpening(confirm)).toEqual(unavailable);
+    }
+    session.mockResolvedValue(buyer);
+    expect(await checkRfqOpening(confirm)).toEqual(unavailable);
+    confirm.set(CSRF_FIELD, buyer.csrfToken);
+    confirm.set('handoff', 'private');
+    expect(await checkRfqOpening(confirm)).toEqual(unavailable);
+    confirm.delete('handoff');
+    confirm.append(CSRF_FIELD, buyer.csrfToken);
+    expect(await checkRfqOpening(confirm)).toEqual(unavailable);
+    confirm.set(CSRF_FIELD, buyer.csrfToken);
+    confirm.append(BASELINE_FIELD, String(propose.get(BASELINE_FIELD)));
+    expect(await checkRfqOpening(confirm)).toEqual(unavailable);
+    confirm.set(BASELINE_FIELD, 'tampered');
+    expect(await checkRfqOpening(confirm)).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(2);
+  });
+
+  it('withholds evaluation for mismatched, advanced, denied and unavailable detail reads', async () => {
+    const { confirm } = await forms();
+    const evaluating = { ...closed, status: 'EVALUATING', version: 3 };
+    const unavailable = { kind: 'UNAVAILABLE' };
+    for (const change of [
+      { id: 'RFQ-2' },
+      { organizationId: 'ORG-B' },
+      { closedAt: '2026-12-20T08:01:00.000Z' },
+      { version: 2 },
+      { status: 'EVALUATED', version: 4 },
+    ]) {
+      answer({ ...evaluating, ...change });
+      expect(await checkRfqOpening(confirm)).toEqual(unavailable);
+    }
+    answer({ code: 'FORBIDDEN', message: 'private-denial', correlationId: 'COR-1' }, 403);
+    expect(await checkRfqOpening(confirm)).toEqual(unavailable);
+    gateway.mockRejectedValueOnce(new Error('private-error'));
+    expect(await checkRfqOpening(confirm)).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(9);
+    for (const [path, init] of gateway.mock.calls.slice(2)) {
+      expect(String(path)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1');
+      expect(init.method).toBe('GET');
+    }
   });
 
   it('separates the two keys and holds a lost confirmation to the exact handoff', async () => {

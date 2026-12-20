@@ -9,7 +9,13 @@ import { webServerEnv } from './env';
 import { utcInstant } from './instant';
 import { compareRfqInstants } from './rfq-instant';
 import { rfqIdSchema } from './rfq-links';
-import { canRequestReview, rfqLifecycleSchema, type RfqDetail } from './rfqs';
+import {
+  canRequestEvaluation,
+  canRequestReview,
+  fetchRfq,
+  rfqLifecycleSchema,
+  type RfqDetail,
+} from './rfqs';
 import { open, seal, type WebSession } from './session';
 import { signPayload, verifyPayload } from './signed-payload';
 import { isBoundSubmissionId, mintSubmissionId } from './submission';
@@ -109,13 +115,17 @@ export type OpeningResult =
   | { kind: 'UNCONFIRMED'; correlationId: string }
   | typeof RELOAD;
 
-export async function openQuotations(session: WebSession, form: FormData): Promise<OpeningResult> {
+function openingReference(
+  session: WebSession,
+  form: FormData,
+): { stamp: Baseline; replayDeadline: number } | null {
   if (
+    !(form instanceof FormData) ||
     form.getAll(CSRF_FIELD).length !== 1 ||
     !verifyCsrf(session, form).ok ||
     form.getAll(BASELINE_FIELD).length !== 1
   )
-    return RELOAD;
+    return null;
 
   const now = Date.now();
   const stamp = verifyPayload(session, PURPOSE, form.get(BASELINE_FIELD), baselineSchema, now);
@@ -124,12 +134,46 @@ export async function openQuotations(session: WebSession, form: FormData): Promi
     !canRequestReview(session, stamp) ||
     !isBoundSubmissionId(stamp.submissionId, session)
   )
-    return RELOAD;
+    return null;
   const replayDeadline = Math.min(
     stamp.deadline,
     stamp.issuedAt + demandReplayWindowSeconds() * 1000,
   );
-  if (now >= replayDeadline) return RELOAD;
+  return now < replayDeadline ? { stamp, replayDeadline } : null;
+}
+
+export type OpeningStatus = { kind: 'CLOSED' | 'UNAVAILABLE' } | { kind: 'OPENED'; id: string };
+
+// Only report the observed transition. Another pair may have opened this RFQ.
+// The audited quotation and evaluation reads require a separate buyer action.
+export async function readOpeningStatus(
+  session: WebSession,
+  form: FormData,
+): Promise<OpeningStatus> {
+  const unavailable = { kind: 'UNAVAILABLE' } as const;
+  const ref = openingReference(session, form);
+  if (!ref || ref.stamp.intent !== 'CONFIRM' || form.has('handoff')) return unavailable;
+  const { id, expectedVersion, closedAt, organizationId } = ref.stamp;
+  const result = await fetchRfq(session, id, 'BUYER');
+  if (
+    result.kind !== 'OK' ||
+    result.data.organizationId !== organizationId ||
+    result.data.closedAt !== closedAt ||
+    !canRequestReview(session, result.data)
+  )
+    return unavailable;
+
+  if (result.data.status === 'CLOSED' && result.data.version === expectedVersion)
+    return { kind: 'CLOSED' };
+  if (result.data.version === expectedVersion + 1 && canRequestEvaluation(session, result.data))
+    return { kind: 'OPENED', id };
+  return unavailable;
+}
+
+export async function openQuotations(session: WebSession, form: FormData): Promise<OpeningResult> {
+  const ref = openingReference(session, form);
+  if (!ref) return RELOAD;
+  const { stamp, replayDeadline } = ref;
 
   const { id, expectedVersion, submissionId, intent } = stamp;
   const proposal = proposalSchema.refine(
