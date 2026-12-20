@@ -135,6 +135,7 @@ describe.each([{ modules: ['procurement'] }, { modules: ['procurement', 'rfq'] }
     beforeEach(() => configureProfile(modules));
 
     it.each([
+      ['aggregations', 'OPEN', 'PROCUREMENT_USER'],
       ['buyer', 'EVALUATED', 'PROCUREMENT_USER'],
       ['supplier', 'PUBLISHED', 'SUPPLIER'],
     ])('resumes the %s %s queue only for the original organization', async (view, status, role) => {
@@ -143,7 +144,7 @@ describe.each([{ modules: ['procurement'] }, { modules: ['procurement', 'rfq'] }
       const ctx = contextTagFor(secret, organizationId);
       const target = `${path}?view=${view}&status=${status}&cursor=next&ctx=${ctx}`;
       const anonymous = await middleware(new NextRequest(origin + target));
-      if (!modules.includes('rfq')) {
+      if (view !== 'aggregations' && !modules.includes('rfq')) {
         expect(anonymous.status).toBe(404);
         expect(anonymous.headers.has('location')).toBe(false);
         return;
@@ -170,7 +171,9 @@ describe.each([{ modules: ['procurement'] }, { modules: ['procurement', 'rfq'] }
       if (!firstRead) throw new Error('Missing discovery read');
       const [url, init] = firstRead;
       expect(String(url)).toBe(
-        `http://gateway.test:3000/v1/rfqs?side=${view.toUpperCase()}&limit=20&status=${status}&cursor=next`,
+        view === 'aggregations'
+          ? 'http://gateway.test:3000/v1/aggregations?limit=20&status=OPEN&cursor=next'
+          : `http://gateway.test:3000/v1/rfqs?side=${view.toUpperCase()}&limit=20&status=${status}&cursor=next`,
       );
       expect(new Headers(init.headers).get('x-organization-id')).toBe(organizationId);
 
