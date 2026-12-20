@@ -1,9 +1,16 @@
 import { render } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import type { ReactNode } from 'react';
 
 import { WalletScreen } from './WalletScreen';
+import TransactionDetailPage from '@/app/transactions/[id]/page';
 import { formatMoney } from '@/lib/format';
 import { providerNotice } from '@/lib/wallet-fields';
+import { currentSession } from '@/server/current-session';
+import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
+import { credentialHeaders } from '@/server/session-organization';
 import type {
   HoldsPage,
   PaymentProviderDisclosure,
@@ -12,7 +19,9 @@ import type {
   Wallet,
 } from '@/server/wallet';
 import { TEST_CONTEXT } from '@/test/page-context';
-import { withContext } from '@/lib/page-context';
+import { BUYER, ORDER_ID, SUPPLIER } from '@/test/return-fixtures';
+import { actingAccessToken } from '@/test/session-token';
+import { CONTEXT_PARAM, withContext } from '@/lib/page-context';
 import { RELEASE_TEMPLATES, releaseMessage, type ReleaseFeedbackKey } from '@/lib/release-messages';
 
 /**
@@ -21,6 +30,20 @@ import { RELEASE_TEMPLATES, releaseMessage, type ReleaseFeedbackKey } from '@/li
  * file tests, not any one embedded form's internal states — `useActionState`
  * is not mocked, so `TopUpForm` renders in its ordinary idle shape.
  */
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
+  }),
+}));
 
 // A plain anchor: `next/link` prefetches through an intersection observer whose
 // state updates land outside `act` and drown the output in warnings.
@@ -237,14 +260,104 @@ describe('transaction history', () => {
     expect(queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
   });
 
-  it('links each transaction to its own page, where its dispute is shown', () => {
-    const { getAllByRole } = render_();
+  it('keeps each transaction ID in one path segment and binds the link to the wallet', () => {
+    const items = [...TRANSACTIONS.items, { ...TRANSACTIONS.items[0]!, id: 'TXN/2?ctx=other#x' }];
+    const { getAllByRole } = render_({
+      transactions: { kind: 'OK', data: { ...TRANSACTIONS, items } },
+    });
     const links = getAllByRole('link').filter((link) =>
       link.getAttribute('href')?.startsWith('/transactions/'),
     );
-    expect(links.map((link) => link.getAttribute('href'))).toEqual(
-      TRANSACTIONS.items.map((item) => `/transactions/${encodeURIComponent(item.id)}`),
+    expect(links).toHaveLength(items.length);
+    links.forEach((link, index) => {
+      const url = new URL((link as HTMLAnchorElement).href);
+      expect(url.pathname).toBe(`/transactions/${encodeURIComponent(items[index]!.id)}`);
+      expect(url.searchParams.getAll(CONTEXT_PARAM)).toEqual([TEST_CONTEXT]);
+      expect(url.hash).toBe('');
+    });
+  });
+
+  it('opens the buyer’s transaction but rejects the same link after switching to its supplier', async () => {
+    const buyer: WebSession = {
+      subject: 'USR_TEST',
+      username: 'test',
+      organizationId: BUYER,
+      accessToken: actingAccessToken(BUYER, ['ORGANIZATION_ADMIN'], {
+        org_ids: [BUYER, SUPPLIER],
+        org_roles: [BUYER, SUPPLIER].map((id) => `${id}:ORGANIZATION_ADMIN`),
+      }),
+      accessTokenExpiresAt: 2_000_000_000,
+      refreshToken: 'test-refresh',
+      csrfToken: 'test-csrf',
+      issuedAt: 1_900_000_000,
+    };
+    const supplier = { ...buyer, organizationId: SUPPLIER };
+    const row = {
+      ...TRANSACTIONS.items[0]!,
+      id: 'TXN_00000000000000000000000001',
+      sourceType: 'ORDER',
+      sourceReference: ORDER_ID,
+    };
+    const gateway = jest.mocked(callGateway).mockResolvedValue({
+      correlationId: 'test-read',
+      data: {
+        ...row,
+        organizationId: BUYER,
+        counterpartyOrganizationId: SUPPLIER,
+        businessLine: 'PARTS',
+        commissionAmountMinor: '100000',
+        disputedAt: null,
+        disputeResolvedAt: null,
+        disputeResolution: null,
+        disputeId: null,
+        resolvedDisputeId: null,
+        createdAt: row.occurredAt,
+        settlement: { id: 'STL_TEST', settledAt: row.settledAt },
+      },
+    });
+    const view = render_({
+      wallet: { kind: 'OK', data: { ...WALLET, organizationId: BUYER } },
+      transactions: { kind: 'OK', data: { ...TRANSACTIONS, items: [row] } },
+      query: { context: pageContext(buyer) },
+    });
+    const link = view.getByRole('link', { name: /سفارش بازار/ });
+    const target = new URL(link.getAttribute('href')!, document.baseURI);
+    async function follow(session: WebSession, url: URL): Promise<void> {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      const page = await TransactionDetailPage({
+        params: Promise.resolve({
+          id: decodeURIComponent(url.pathname.slice('/transactions/'.length)),
+        }),
+        searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+      });
+      view.rerender(<>{(page.props as { children: ReactNode }).children}</>);
+    }
+
+    await follow(buyer, target);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const [request] = gateway.mock.calls[0]!;
+    expect(request.path).toBe(`/v1/transactions/${row.id}`);
+    expect(credentialHeaders(request.credential)['x-organization-id']).toBe(BUYER);
+    expect(view.getByText(row.id)).toBeVisible();
+    expect(view.getByRole('link', { name: 'رفتن به صفحهٔ سفارش' })).toBeVisible();
+
+    gateway.mockClear();
+    await follow(supplier, target);
+    expect(gateway).not.toHaveBeenCalled();
+    expect(view.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+    expect(view.container).not.toHaveTextContent(row.id);
+    expect(view.queryByRole('link', { name: /رفتن به صفحهٔ سفارش/ })).toBeNull();
+    expect(view.container.querySelector('form')).toBeNull();
+
+    // The counterparty can read the same record under its own organization tag.
+    const own = new URL(target);
+    own.searchParams.set(CONTEXT_PARAM, pageContext(supplier));
+    await follow(supplier, own);
+    expect(view.getByText(row.id)).toBeVisible();
+    expect(credentialHeaders(gateway.mock.calls[0]![0].credential)['x-organization-id']).toBe(
+      SUPPLIER,
     );
+    expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
   it('shows each transaction’s type, amount and status', () => {
