@@ -38,6 +38,8 @@ const EXPECTED_GRANTS: Record<string, readonly string[]> = {
   performance_score_snapshot: ['INSERT', 'SELECT'],
   performance_score_component: ['INSERT', 'SELECT'],
   performance_score_source_event: ['INSERT', 'SELECT'],
+  performance_score_private_snapshot: ['INSERT', 'SELECT'],
+  performance_score_source_outcome: ['INSERT', 'SELECT'],
   performance_concluded_outcome: ['INSERT', 'SELECT'],
   // Prisma's ledger: migration tooling only.
   _prisma_migrations: [],
@@ -66,6 +68,8 @@ const PROTECTED_TABLES = [
   'performance_score_snapshot',
   'performance_score_component',
   'performance_score_source_event',
+  'performance_score_private_snapshot',
+  'performance_score_source_outcome',
   'performance_concluded_outcome',
 ] as const;
 
@@ -77,6 +81,8 @@ const A_TRIGGER: Record<(typeof PROTECTED_TABLES)[number], string> = {
   performance_score_snapshot: 'trg_performance_score_snapshot_consistent',
   performance_score_component: 'trg_performance_score_component_sealed',
   performance_score_source_event: 'trg_performance_score_source_event_sealed',
+  performance_score_private_snapshot: 'trg_performance_score_private_snapshot_sealed',
+  performance_score_source_outcome: 'trg_performance_score_source_outcome_sealed',
   performance_concluded_outcome: 'trg_performance_concluded_outcome_append_only',
 };
 
@@ -141,6 +147,8 @@ describe('the runtime role cannot lift the performance tables’ guarantees', ()
     ['UPDATE a snapshot component', 'UPDATE "performance_score_component" SET "sample_count" = 0'],
     ['DELETE a snapshot component', 'DELETE FROM "performance_score_component"'],
     ['DELETE a snapshot source event', 'DELETE FROM "performance_score_source_event"'],
+    ['DELETE a private snapshot marker', 'DELETE FROM "performance_score_private_snapshot"'],
+    ['DELETE a snapshot source outcome', 'DELETE FROM "performance_score_source_outcome"'],
     ['DELETE a formula version', 'DELETE FROM "performance_formula_version"'],
     [
       'UPDATE a formula weight',
@@ -288,8 +296,8 @@ describe('the runtime role cannot lift the performance tables’ guarantees', ()
         ),
       );
 
-      // Not vacuous: the performance migrations create nine functions.
-      expect(rows.length).toBeGreaterThanOrEqual(9);
+      // Not vacuous: the performance migrations create eleven functions.
+      expect(rows.length).toBeGreaterThanOrEqual(11);
       expect(rows.filter((row) => row.can)).toEqual([]);
     });
 

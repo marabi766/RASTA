@@ -119,6 +119,9 @@ model Supplier {
   qualifications Qualification[]
   suspensions    Suspension[]
 
+  scoreSnapshots PerformanceScorePrivateSnapshot[]
+
+  @@unique([organizationId, id], map: "ux_supplier_tenant_id")
   @@index([status], map: "ix_supplier_status")
   @@map("supplier")
 }
@@ -528,6 +531,9 @@ model PerformanceConcludedOutcome {
   recordedAt    DateTime @default(now()) @map("recorded_at")
   correlationId String   @map("correlation_id")
 
+  snapshotLinks PerformanceScoreSourceOutcome[]
+
+  @@unique([organizationId, sourceEventId], map: "ux_performance_concluded_outcome_tenant_source")
   @@index([organizationId, occurredAt, sourceEventId], map: "ix_performance_concluded_outcome_window")
   @@map("performance_concluded_outcome")
 }
@@ -566,8 +572,9 @@ model PerformanceScoreSnapshot {
 
   correlationId String @map("correlation_id")
 
-  components   PerformanceScoreComponent[]
-  sourceEvents PerformanceScoreSourceEvent[]
+  components      PerformanceScoreComponent[]
+  sourceEvents    PerformanceScoreSourceEvent[]
+  privateSnapshot PerformanceScorePrivateSnapshot?
 
   @@unique([organizationId, id], map: "ux_performance_score_snapshot_tenant")
   @@index([organizationId, calculatedAt, id], map: "ix_performance_score_snapshot_latest")
@@ -605,4 +612,35 @@ model PerformanceScoreSourceEvent {
   @@id([organizationId, snapshotId, sourceEventId])
   @@index([organizationId, sourceEventId], map: "ix_performance_score_source_event_event")
   @@map("performance_score_source_event")
+}
+
+/// Absent on legacy rows. Present even when a replay has zero completions.
+/// The snapshot FK and seal are deferred so a retry can reserve its key first.
+model PerformanceScorePrivateSnapshot {
+  organizationId String                          @map("organization_id")
+  snapshotId     String                          @map("snapshot_id")
+  supplierId     String                          @map("supplier_id")
+  replayKey      String                          @map("replay_key")
+  snapshot       PerformanceScoreSnapshot        @relation(fields: [organizationId, snapshotId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict, map: "performance_score_private_snapshot_snapshot_fkey")
+  supplier       Supplier                        @relation(fields: [organizationId, supplierId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict, map: "performance_score_private_snapshot_supplier_fkey")
+  sourceOutcomes PerformanceScoreSourceOutcome[]
+
+  @@id([organizationId, snapshotId])
+  @@unique([organizationId, snapshotId, supplierId], map: "ux_performance_score_snapshot_supplier")
+  @@unique([organizationId, supplierId, replayKey], map: "ux_performance_score_snapshot_replay")
+  @@map("performance_score_private_snapshot")
+}
+
+/// The other half of private snapshot provenance. One supplier per organization.
+model PerformanceScoreSourceOutcome {
+  organizationId String                          @map("organization_id")
+  snapshotId     String                          @map("snapshot_id")
+  supplierId     String                          @map("supplier_id")
+  sourceEventId  String                          @map("source_event_id")
+  snapshot       PerformanceScorePrivateSnapshot @relation(fields: [organizationId, snapshotId, supplierId], references: [organizationId, snapshotId, supplierId], onDelete: Restrict, onUpdate: Restrict, map: "performance_score_source_outcome_snapshot_fkey")
+  outcome        PerformanceConcludedOutcome     @relation(fields: [organizationId, sourceEventId], references: [organizationId, sourceEventId], onDelete: Restrict, onUpdate: Restrict, map: "performance_score_source_outcome_outcome_fkey")
+
+  @@id([organizationId, snapshotId, sourceEventId])
+  @@index([organizationId, sourceEventId], map: "ix_performance_score_source_outcome_source")
+  @@map("performance_score_source_outcome")
 }

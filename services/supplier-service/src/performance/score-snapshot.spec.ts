@@ -275,6 +275,134 @@ describe('sealed snapshot provenance (ADR-052 § 8)', () => {
     });
   });
 
+  const evidence = {
+    supplierId: 'SUP_1',
+    replayKey: 'operation',
+    provenance: {
+      kind: 'PRIVATE_REPLAY' as const,
+      organizationId: SUPPLIER_ORG,
+      performanceEventIds: ['EVT_1'],
+      concludedOutcomeEventIds: ['EVT_2'],
+    },
+  };
+
+  function fixture() {
+    const { sourceEventIds, ...data } = input;
+    const reserve = jest.fn().mockResolvedValue({ count: 0 }).mockResolvedValueOnce({ count: 1 });
+    const supplier = jest.fn().mockResolvedValue({ id: evidence.supplierId });
+    const create = jest.fn();
+    const events = jest.fn();
+    const outcomes = jest.fn();
+    const components = jest.fn();
+    const findFirst = jest.fn().mockResolvedValue({
+      ...data,
+      id: 'existing',
+      calculatedAt: input.windowEnd,
+      sourceEvents: [{ sourceEventId: sourceEventIds[0] }],
+      privateSnapshot: {
+        supplierId: evidence.supplierId,
+        replayKey: evidence.replayKey,
+        sourceOutcomes: [{ sourceEventId: sourceEventIds[1] }],
+      },
+    });
+    const tx = {
+      $queryRawUnsafe: jest.fn(async () => [{ now: input.windowEnd }]),
+      supplier: { findFirst: supplier },
+      performanceScorePrivateSnapshot: { createMany: reserve },
+      performanceScoreSnapshot: { create, findFirst },
+      performanceScoreSourceEvent: { createMany: events },
+      performanceScoreSourceOutcome: { createMany: outcomes },
+      performanceScoreComponent: { createMany: components },
+    } as unknown as ExtendedPrismaClient;
+    const snapshots = new ScoreSnapshotRepository({ client: tx } as unknown as PrismaService);
+    return { tx, snapshots, supplier, reserve, create, events, outcomes, components, findFirst };
+  }
+
+  it('partitions opaque IDs, retries without writes and rejects key reuse with changed evidence', async () => {
+    const { tx, snapshots, reserve, create, events, outcomes, components, findFirst } = fixture();
+    await asOwner(async () => {
+      const snapshotId = await snapshots.insertPrivate(tx, input, evidence);
+      const ref = { organizationId: SUPPLIER_ORG, snapshotId };
+      expect(reserve).toHaveBeenCalledWith({
+        data: [{ ...ref, supplierId: evidence.supplierId, replayKey: evidence.replayKey }],
+        skipDuplicates: true,
+      });
+      expect(events).toHaveBeenCalledWith({ data: [{ ...ref, sourceEventId: 'EVT_1' }] });
+      expect(outcomes).toHaveBeenCalledWith({
+        data: [{ ...ref, supplierId: evidence.supplierId, sourceEventId: 'EVT_2' }],
+      });
+      const retry = {
+        ...input,
+        correlationId: 'retry',
+        components: [...input.components].reverse(),
+      };
+      await expect(snapshots.insertPrivate(tx, retry, evidence)).resolves.toBe('existing');
+      expect(findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            organizationId: SUPPLIER_ORG,
+            privateSnapshot: {
+              is: {
+                organizationId: SUPPLIER_ORG,
+                supplierId: evidence.supplierId,
+                replayKey: evidence.replayKey,
+              },
+            },
+          },
+        }),
+      );
+      await expect(
+        snapshots.insertPrivate(tx, { ...input, scoreCentis: 6000 }, evidence),
+      ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+      await expect(
+        snapshots.insertPrivate(tx, input, {
+          ...evidence,
+          provenance: {
+            ...evidence.provenance,
+            performanceEventIds: ['EVT_2'],
+            concludedOutcomeEventIds: ['EVT_1'],
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+      for (const write of [create, events, outcomes, components])
+        expect(write).toHaveBeenCalledTimes(1);
+      const stored = await snapshots.findById('existing');
+      expect(stored?.provenance).toEqual({
+        ...evidence.provenance,
+        kind: 'PRIVATE_SNAPSHOT',
+        supplierId: evidence.supplierId,
+      });
+      expect(stored).not.toHaveProperty('privateSnapshot');
+      expect(stored).not.toHaveProperty('replayKey');
+    });
+  });
+
+  it('refuses foreign, missing or overlapping sources and unknown suppliers before reserving a key', async () => {
+    const { tx, snapshots, reserve, supplier } = fixture();
+    await asOwner(async () => {
+      for (const override of [
+        { organizationId: OTHER_ORG },
+        { concludedOutcomeEventIds: [] },
+        { performanceEventIds: ['EVT_2'] },
+      ]) {
+        await expect(
+          snapshots.insertPrivate(tx, input, {
+            ...evidence,
+            provenance: { ...evidence.provenance, ...override },
+          }),
+        ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+      }
+      expect(supplier).not.toHaveBeenCalled();
+      supplier.mockResolvedValue(null);
+      await expect(snapshots.insertPrivate(tx, input, evidence)).rejects.toThrow();
+      expect(supplier).toHaveBeenCalledWith({
+        where: { organizationId: SUPPLIER_ORG, id: evidence.supplierId },
+        select: { id: true },
+      });
+      expect(reserve).not.toHaveBeenCalled();
+    });
+  });
+
   it('reports only recorded links on both reads, never inferring completions from a sample count', async () => {
     const { sourceEventIds, ...scalars } = input;
     const row = {
@@ -283,7 +411,7 @@ describe('sealed snapshot provenance (ADR-052 § 8)', () => {
       calculatedAt: input.windowEnd,
       sourceEvents: sourceEventIds.map((sourceEventId) => ({ sourceEventId })),
     };
-    const findFirst = jest.fn(async () => row);
+    const findFirst = jest.fn(async () => ({ ...row, privateSnapshot: null }));
     const snapshots = new ScoreSnapshotRepository({
       client: { performanceScoreSnapshot: { findFirst } },
     } as unknown as PrismaService);
@@ -299,7 +427,7 @@ describe('sealed snapshot provenance (ADR-052 § 8)', () => {
     await asOwner(async () => {
       expect(await snapshots.findById(row.id)).toEqual(expected);
       expect(await snapshots.findLatest()).toEqual(expected);
-      findFirst.mockResolvedValue({ ...row, organizationId: OTHER_ORG });
+      findFirst.mockResolvedValue({ ...row, organizationId: OTHER_ORG, privateSnapshot: null });
       expect(await snapshots.findById(row.id)).toBeNull();
       expect(await snapshots.findLatest()).toBeNull();
     });

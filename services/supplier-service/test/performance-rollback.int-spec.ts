@@ -10,7 +10,10 @@ import { ConcludedOutcomeRepository } from '../src/performance/concluded-outcome
 import { PerformanceEventRepository } from '../src/performance/performance-event.repository';
 import { PERFORMANCE_CONSUMER, PerformanceConsumer } from '../src/performance/performance.consumer';
 import { PrismaService } from '../src/prisma/prisma.service';
-import { newOrganizationId } from './helpers';
+import type { ScoreSnapshotInput } from '../src/performance/score-snapshot';
+import { ScoreSnapshotRepository } from '../src/performance/score-snapshot.repository';
+import { ADR_052_V1, wireFormula, asSystemAdmin } from './performance-helpers';
+import { asSupplier, newOrganizationId } from './helpers';
 
 /**
  * `20260926140000_performance_consumer_facts` rolled back **with data in it**,
@@ -25,6 +28,7 @@ import { newOrganizationId } from './helpers';
  * the real Prisma CLI and the real consumer, and is dropped at the end.
  */
 
+const PROVENANCE = '20261220090000_performance_snapshot_outcomes';
 const MIGRATION = '20260926140000_performance_consumer_facts';
 const SERVICE_DIR = join(__dirname, '..');
 
@@ -82,6 +86,13 @@ describe(`${MIGRATION}: rollback with data, then re-apply and replay`, () => {
     await owner?.client.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     await owner?.stop();
   }, 60_000);
+
+  function down(migration: string): void {
+    prismaCli(['db', 'execute', '--schema', 'prisma/schema.prisma', '--stdin'], {
+      url: scratchUrl,
+      stdin: readFileSync(join(SERVICE_DIR, 'prisma', 'migrations', migration, 'down.sql'), 'utf8'),
+    });
+  }
 
   const buyer = newOrganizationId();
   const supplier = newOrganizationId();
@@ -145,13 +156,36 @@ describe(`${MIGRATION}: rollback with data, then re-apply and replay`, () => {
       outcomeTable: true,
     });
 
-    // Down, with data in it.
-    // `--schema`, with the owner's url in the child's environment: never `--url`,
-    // where its password would sit in the process's argv (D-045 follow-up).
-    prismaCli(['db', 'execute', '--schema', 'prisma/schema.prisma', '--stdin'], {
-      url: scratchUrl,
-      stdin: readFileSync(join(SERVICE_DIR, 'prisma', 'migrations', MIGRATION, 'down.sql'), 'utf8'),
-    });
+    // Remove the dependent FK first. Write an actual historical snapshot
+    // before reapplying, while there is no way to record its completions.
+    down(PROVENANCE);
+    const formula = wireFormula(scratch);
+    const draft = await asSystemAdmin(() => formula.service.createDraft(ADR_052_V1));
+    await asSystemAdmin(() => formula.service.activate(draft.id));
+    const input: ScoreSnapshotInput = {
+      organizationId: supplier,
+      formulaVersionId: draft.id,
+      formulaVersion: draft.formulaVersion,
+      status: 'INSUFFICIENT_DATA',
+      eligibleSampleCount: 0,
+      scoreCentis: null,
+      coverageBp: 0,
+      windowStart: new Date('2026-03-30T00:00:00.000Z'),
+      windowEnd: new Date('2026-09-26T00:00:00.000Z'),
+      components: ADR_052_V1.weights.map(({ component, weightBp }) => ({
+        component,
+        configuredWeightBp: weightBp,
+        effectiveWeightBp: null,
+        componentScoreCentis: null,
+        sampleCount: 0,
+      })),
+      sourceEventIds: [],
+      correlationId: ulid(),
+    };
+    const legacyId = await asSupplier(supplier, () =>
+      scratch.transaction((tx) => new ScoreSnapshotRepository(scratch).insert(tx, input)),
+    );
+    down(MIGRATION);
 
     // The concluded outcome and the dispute fact are gone, and so are their
     // markers. The review — a fact this migration did not reshape — and its
@@ -191,5 +225,41 @@ describe(`${MIGRATION}: rollback with data, then re-apply and replay`, () => {
         }),
       ),
     ).toBe(1);
+
+    const snapshots = new ScoreSnapshotRepository(scratch);
+    await asSupplier(supplier, async () => {
+      const historical = await snapshots.findById(legacyId);
+      expect(historical).toMatchObject({
+        id: legacyId,
+        provenance: { kind: 'LEGACY_EVENT_ONLY', concludedOutcomeEventIds: null },
+      });
+      const supplierId = ulid();
+      const id = await scratch.transaction(async (tx) => {
+        await tx.supplier.create({
+          data: {
+            id: supplierId,
+            organizationId: supplier,
+            displayName: 'Synthetic',
+            registeredBy: ulid(),
+            registeredCorrelationId: ulid(),
+          },
+        });
+        return snapshots.insertPrivate(tx, input, {
+          supplierId,
+          replayKey: ulid(),
+          provenance: {
+            kind: 'PRIVATE_REPLAY',
+            organizationId: supplier,
+            performanceEventIds: [],
+            concludedOutcomeEventIds: [],
+          },
+        });
+      });
+      expect(() => down(PROVENANCE)).toThrow(/private snapshot provenance prevents rollback/);
+      expect(await snapshots.findById(legacyId)).toEqual(historical);
+      expect(await snapshots.findById(id)).toMatchObject({
+        provenance: { kind: 'PRIVATE_SNAPSHOT', supplierId, concludedOutcomeEventIds: [] },
+      });
+    });
   }, 240_000);
 });
