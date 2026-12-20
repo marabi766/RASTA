@@ -411,7 +411,15 @@ it.each([401, 403, 404, 503])(
 );
 
 it('reopens the same payment after fixture reconciliation removes it from pending refunds', async () => {
-  const query = { ctx: pageContext(session()), pendingRefund: 'true', paymentId: payment.id };
+  const query = {
+    ctx: pageContext(session()),
+    status: 'SETTLED',
+    transactionType: 'WALLET_TOP_UP',
+    cursor: 'TXN-OTHER',
+    pendingRefund: 'true',
+    paymentCursor: 'PAY-OLD',
+    paymentId: payment.id,
+  };
   const capture = `زمان تأیید پرداخت ${formatJalaliDateTime(awaitingReversal.capturedAt)}`;
   items = [awaitingReversal];
   detailResponse = () => Response.json(awaitingReversal);
@@ -435,8 +443,34 @@ it('reopens the same payment after fixture reconciliation removes it from pendin
     expect(html).toContain(formatMoney(payment.amountMinor));
     expect(html).not.toMatch(/REFUNDED|private-reference|TXN-A|method="post"/i);
   }
-  expect(historySearches()).toEqual([refundSearch, refundSearch]);
+  const allLink = after.match(/href="([^"]+)"[^>]*>\s*نمایش همهٔ سوابق\s*<\/a>/)?.[1];
+  expect(allLink).toBeDefined();
+  const allUrl = new URL(allLink?.replaceAll('&amp;', '&') ?? '', 'http://wallet.test');
+  expect(allUrl.pathname + allUrl.hash).toBe('/wallet#payment-history');
+  const allQuery = Object.fromEntries(allUrl.searchParams);
+  expect(allQuery).toEqual({
+    ctx: query.ctx,
+    status: query.status,
+    transactionType: query.transactionType,
+    cursor: query.cursor,
+  });
+  const all = await render(allQuery);
+  expect(all).toContain('سوابق افزایش موجودی و بازپرداخت');
+  expect(all).not.toMatch(
+    /PAY-OLD|PAY-A|TXN-A|private-reference|private-actor|REFUNDED|method="post"/i,
+  );
+  expect(historySearches()).toEqual([
+    `${refundSearch}&cursor=PAY-OLD`,
+    `${refundSearch}&cursor=PAY-OLD`,
+    '?limit=11',
+  ]);
+  expect(
+    requests.filter(({ url }) => url.pathname === '/v1/transactions').map(({ url }) => url.search),
+  ).toEqual(
+    Array(3).fill('?limit=20&status=SETTLED&transactionType=WALLET_TOP_UP&cursor=TXN-OTHER'),
+  );
   expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
+  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
   expectReadOnlyRequests();
 });
 
