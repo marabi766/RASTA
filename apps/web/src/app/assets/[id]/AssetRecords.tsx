@@ -812,6 +812,10 @@ export function AssetRecords({
     renewal !== null &&
     quotes?.kind === 'OK' &&
     insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success;
+  const newSale =
+    validComparison && renewal === undefined
+      ? { window: quotes.data.window, offers: quotes.data.offers }
+      : undefined;
   const review =
     quoteLinks &&
     quotes?.review?.assetId === quoteLinks.assetId &&
@@ -861,6 +865,7 @@ export function AssetRecords({
               ])}
               recoveryKey={review.recoveryKey}
               review={{ ...historyRecovery, renewalPolicyId: null }}
+              newSale={newSale}
               samples={samples}
             />
           )}
@@ -963,9 +968,7 @@ export function AssetRecords({
                 review.tokens,
               ])}
               requireSelection={quoteLinks.requireSelection ?? false}
-              newSaleOffers={
-                validComparison && renewal === undefined ? quotes.data.offers : undefined
-              }
+              newSale={newSale}
               review={review}
               samples={samples}
             />
