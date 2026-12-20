@@ -22,6 +22,14 @@ MIME = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
 DEFAULT = {'headline':'','description':'','about':''}
 STATES = ('new','following','closed')
 DIGITS = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩يك','01234567890123456789یک')
+# Match one host-only portal cookie per field. Expires contains a comma, so
+# splitting on commas would corrupt deletions. Reject folded or combined fields.
+SESSION_UPDATE = re.compile(
+    r'rasta_session=[A-Za-z0-9_-]*'
+    r'(?:; *(?i:Path=/|Max-Age=-?[0-9]+|Secure|HttpOnly|SameSite=(?:Strict|Lax|None)'
+    r'|Expires=[a-z]{3}, [0-9]{2} [a-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT))*',
+    re.ASCII,
+)
 
 
 def connect():
@@ -42,23 +50,6 @@ def init():
         """)
 
 
-def is_admin(host, cookie):
-    match = re.search(r'(?:^|; *)rasta_session=([^;\s]+)',cookie)
-    if not match:
-        return False
-    with closing(HTTPConnection('127.0.0.1', HOSTS[host], timeout=10)) as client:
-        client.request('GET','/platform',headers={'Host':host,'X-Forwarded-Host':host,
-            'X-Forwarded-Proto':'https','X-Forwarded-Port':'443','Accept':'text/html',
-            'Cookie':'rasta_session='+match[1]})
-        response = client.getresponse()
-        if response.status != 200 or response.headers.get_content_type() != 'text/html':
-            return False
-        page = response.read(4_000_001).decode()
-        return (len(page) < 4_000_000 and 'NEXT_HTTP_ERROR_FALLBACK;404' not in page
-                and 'NEXT_REDIRECT' not in page and 'data-workspace-page-header' in page
-                and bool(re.search(r'<h1\b[^>]*>مدیریت سامانه</h1>',page)))
-
-
 def clean(data,key,size):
     value = data.get(key,'')
     if not isinstance(value,str):
@@ -74,6 +65,28 @@ class Site(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
+    def is_admin(self, host):
+        match = re.search(r'(?:^|; *)rasta_session=([^;\s]+)', self.headers.get('Cookie', ''))
+        if not match:
+            return False
+        with closing(HTTPConnection('127.0.0.1', HOSTS[host], timeout=10)) as client:
+            client.request('GET','/platform',headers={'Host':host,'X-Forwarded-Host':host,
+                'X-Forwarded-Proto':'https','X-Forwarded-Port':'443','Accept':'text/html',
+                'Cookie':'rasta_session='+match[1]})
+            response = client.getresponse()
+            # Middleware may have spent the refresh token before the page
+            # redirects, denies access, or fails while streaming its body.
+            self.session_updates = [
+                field for field in response.headers.get_all('Set-Cookie', [])
+                if SESSION_UPDATE.fullmatch(field)
+            ]
+            if response.status != 200 or response.headers.get_content_type() != 'text/html':
+                return False
+            page = response.read(4_000_001).decode()
+            return (len(page) < 4_000_000 and 'NEXT_HTTP_ERROR_FALLBACK;404' not in page
+                    and 'NEXT_REDIRECT' not in page and 'data-workspace-page-header' in page
+                    and bool(re.search(r'<h1\b[^>]*>مدیریت سامانه</h1>',page)))
+
     def send(self,data,code=200,mime='application/json; charset=utf-8'):
         if not isinstance(data,bytes):
             data=json.dumps(data,ensure_ascii=False).encode()
@@ -81,6 +94,8 @@ class Site(BaseHTTPRequestHandler):
         self.send_header('Content-Type',mime)
         self.send_header('Content-Length',str(len(data)))
         self.send_header('Cache-Control','no-store')
+        for field in self.session_updates:
+            self.send_header('Set-Cookie', field)
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('Content-Security-Policy',"default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
         self.send_header('Referrer-Policy','same-origin')
@@ -92,6 +107,7 @@ class Site(BaseHTTPRequestHandler):
         self.send({'error':msg},code)
 
     def handle_site(self):
+        self.session_updates = []
         try:
             self.dispatch()
         except (ValueError,TypeError):
@@ -108,8 +124,7 @@ class Site(BaseHTTPRequestHandler):
         if host not in HOSTS or (write and self.headers.get('Origin')!='https://'+host):
             return self.error(403,'مبدأ نامعتبر است.')
         if path in ('/site/manage','/site/requests','/site/status') or (write and path=='/site/content'):
-            cookie=self.headers.get('Cookie','')
-            if not is_admin(host,cookie):
+            if not self.is_admin(host):
                 if path=='/site/manage':
                     return self.send(('<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/site/admin.css"><title>ورود مدیر</title><main><h1>مدیریت وب‌سایت رستا</h1><p>برای دسترسی به این صفحه با حساب مدیر سامانه وارد شوید.</p><a href="/login">ورود به پنل</a> · <a href="/site/">صفحهٔ اصلی</a></main></html>').encode(),403,MIME['.html'])
                 return self.error(403,'دسترسی مدیر سامانه لازم است.')
