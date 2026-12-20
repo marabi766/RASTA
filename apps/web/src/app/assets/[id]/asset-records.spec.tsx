@@ -711,6 +711,76 @@ describe('fixture comparison', () => {
       });
     });
 
+    const byDate = () =>
+      within(screen.getByRole('group', { name: 'جست‌وجو در سوابق بیمه بر اساس تاریخ' }));
+    const enterDate = (value: string): void => {
+      fireEvent.change(byDate().getByRole('textbox'), { target: { value } });
+    };
+
+    describe('recorded periods by Tehran day', () => {
+      const start = '2027-01-10T20:30:00.000Z';
+      const end = '2027-01-11T20:30:00.000Z';
+      const day = '۱۴۰۵/۱۰/۲۱';
+
+      it('includes even a millisecond of overlap but excludes either touching endpoint', async () => {
+        const brief = { ...matched, validTo: '2027-01-10T20:30:00.001Z' };
+        const cancelled = another(2, { status: 'CANCELLED', validFrom: start, validTo: end });
+        const next = another(3, { validFrom: end, validTo: '2027-01-12T20:30:00Z' });
+        const expired = another(4, { validTo: start });
+        const props = { ...renewalProps, renewal: undefined };
+        const { rerender } = render(
+          <AssetRecords {...props} policies={ok([expired, brief, cancelled, next])} />,
+        );
+        enterDate(day);
+        const results = await byDate().findByRole('list');
+        expect(within(results).getAllByRole('listitem')).toHaveLength(2);
+        const first = within(results).getByText(brief.policyNumber).closest('li')!;
+        expect(first).toHaveTextContent('با نمونه مطابقت دارند');
+        expect(first).toHaveTextContent('٫۰۰۱');
+        expect(Array.from(first.querySelectorAll('time'), (t) => t.dateTime)).toEqual([
+          brief.validFrom,
+          brief.validTo,
+        ]);
+        const second = within(results).getByText(cancelled.policyNumber).closest('li')!;
+        expect(second).toHaveTextContent('لغوشده');
+        expect(second).toHaveTextContent('نامشخص');
+        expect(results).not.toHaveTextContent(formatMoney('120000000'));
+        expect(within(results).queryByRole('link')).toBeNull();
+        expect(byDate().getByText(/استعلام زنده از بیمه‌گر را تأیید نمی‌کند/)).toBeVisible();
+        rerender(<AssetRecords {...props} policies={ok([expired])} />);
+        expect(byDate().queryByRole('list')).toBeNull();
+        expect(byDate().getByText(/دوره‌ای در سوابق قابل مشاهده پیدا نشد/)).toBeVisible();
+      });
+
+      it('ends a historical short day at the following Tehran midnight', () => {
+        const midnight = '2021-03-22T19:30:00Z';
+        const before = another(1, { validFrom: '2021-03-22T19:29:59Z', validTo: midnight });
+        const after = another(2, { validFrom: midnight, validTo: '2021-03-22T20:30:00Z' });
+        render(<AssetRecords now={NOW} inspections={ok([])} policies={ok([before, after])} />);
+        enterDate('۱۴۰۰/۰۱/۰۲');
+        expect(byDate().getByRole('listitem')).toHaveTextContent(before.policyNumber);
+      });
+
+      it('handles an empty day, picker selection, invalid input and manual clearing', async () => {
+        render(<AssetRecords {...renewalProps} policies={ok([matched])} renewal={undefined} />);
+        enterDate(day);
+        expect(await byDate().findByText(/دوره‌ای در سوابق قابل مشاهده پیدا نشد/)).toBeVisible();
+        fireEvent.click(byDate().getByText('انتخاب از تقویم شمسی'));
+        fireEvent.change(await byDate().findByLabelText('روز'), { target: { value: '20' } });
+        fireEvent.click(byDate().getByRole('button', { name: 'اعمال تاریخ' }));
+        expect(await byDate().findByRole('list')).toHaveTextContent(matched.policyNumber);
+        enterDate('۱۴۰۵/۱۳/۲۰');
+        expect(await byDate().findByRole('alert')).toBeVisible();
+        expect(byDate().queryByRole('list')).toBeNull();
+        enterDate('');
+        expect(
+          await byDate().findByRole('textbox', { name: 'تاریخ شمسی به وقت تهران' }),
+        ).toHaveValue('');
+        expect(byDate().queryByRole('alert')).toBeNull();
+        expect(byDate().queryByText(/پیدا نشد/)).toBeNull();
+      });
+    });
+
     describe('exact policy number lookup', () => {
       const later = another(2, {
         policyNumber: 'POL-007',
@@ -735,11 +805,35 @@ describe('fixture comparison', () => {
         fireEvent.change(input(), { target: { value } });
       };
 
+      it('looks across duplicate numbers and clears only the date, preserving both list filters', async () => {
+        const url = window.location.href;
+        render(<AssetRecords {...renewalProps} policies={history} renewal={undefined} />);
+        const mismatch = section().getByRole('radio', { name: 'مغایرت با نمونه (۲)' });
+        fireEvent.click(mismatch);
+        search(longer.policyNumber);
+        enterDate('۱۴۰۵/۱۰/۲۰');
+        const results = within(await byDate().findByRole('list'));
+        expect(results.getAllByRole('listitem')).toHaveLength(3);
+        expect(results.getAllByText(later.policyNumber)).toHaveLength(2);
+        expect(results.getAllByText(/مغایرت با نمونه در بیمه‌گر/)).toHaveLength(2);
+        expect(results.getByText(/اطلاعات نمونه در دسترس نیست/)).toBeVisible();
+        fireEvent.click(byDate().getByRole('button', { name: 'پاک کردن تاریخ' }));
+        expect(byDate().getByRole('textbox')).toHaveFocus();
+        expect(byDate().getByRole('textbox')).toHaveValue('');
+        expect(byDate().queryByRole('list')).toBeNull();
+        expect(input()).toHaveValue(longer.policyNumber);
+        expect(mismatch).toBeChecked();
+        expect(section().getByRole('listitem')).toHaveTextContent(longer.policyNumber);
+        expect(window.location.href).toBe(url);
+      });
+
       it.each(['', '#policy-synthetic'])(
         'reveals the targeted history card and fixture result after a filtered view with fragment %j',
-        (hash) => {
+        async (hash) => {
           const props = { ...renewalProps, renewal: undefined };
           const { rerender } = render(<AssetRecords {...props} policies={history} />);
+          enterDate('۱۴۰۵/۱۰/۲۰');
+          expect(await byDate().findByRole('list')).toBeVisible();
           fireEvent.click(
             section().getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۱)' }),
           );
@@ -757,7 +851,7 @@ describe('fixture comparison', () => {
             expect(input()).toHaveValue('');
             expect(section().getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۳)' })).toBeChecked();
             expect(document.querySelectorAll(`#${historyAnchor}`)).toHaveLength(1);
-            const row = section().getAllByRole('listitem')[1]!;
+            const row = within(section().getByTestId('policy-list')).getAllByRole('listitem')[1]!;
             expect(row).toHaveAttribute('id', historyAnchor);
             expect(row).toHaveFocus();
             expect(within(row).getByText(later.insurerName)).toBeVisible();
