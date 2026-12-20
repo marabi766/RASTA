@@ -63,8 +63,16 @@ export default async function TransactionPage({
   const result = await fetchTransaction(session, id);
 
   const context = pageContext(session);
-  const backHref =
-    query.from === 'wallet' ? contextHref(context, '/wallet', walletFilters(query)) : '/wallet';
+  const filters = query.from === 'wallet' ? walletFilters(query) : undefined;
+  const backHref = contextHref(context, '/wallet', filters);
+  // Keep the retry tagged even for a bare detail URL. Never replay a flash or arbitrary query.
+  const retryHref =
+    result.kind === 'UNAVAILABLE'
+      ? contextHref(context, `/transactions/${encodeURIComponent(id)}`, {
+          from: filters ? 'wallet' : 'transaction',
+          ...filters,
+        })
+      : undefined;
 
   // Only a verified transaction can supply a dispute target.
   const authority = sessionAuthority(session);
@@ -81,6 +89,7 @@ export default async function TransactionPage({
     <TransactionDetailScreen
       result={result}
       context={context}
+      retryHref={retryHref}
       settlementEvidence={
         result.kind === 'OK' ? await readSettlementEvidence(session, result.data) : undefined
       }

@@ -5,6 +5,7 @@ import Link from 'next/link';
 
 import {
   Alert,
+  ButtonLink,
   EmptyState,
   ErrorState,
   Identifier,
@@ -71,6 +72,7 @@ const NOTICE_MESSAGES: Readonly<Record<DisputeCommand, string>> = {
 export interface TransactionDetailScreenProps {
   readonly result: ReadResult<Transaction>;
   readonly context: string;
+  readonly retryHref?: string | undefined;
   readonly settlementEvidence?: SettlementEvidence | undefined;
   /** The commands to draw a form for — computed by the page, for this viewer. */
   readonly commands: readonly DisputeCommand[];
@@ -99,6 +101,7 @@ function Row({ term, children }: { term: string; children: React.ReactNode }) {
 export function TransactionDetailScreen({
   result,
   context,
+  retryHref,
   settlementEvidence,
   commands,
   csrfToken,
@@ -115,10 +118,18 @@ export function TransactionDetailScreen({
   }
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
     return (
-      <ErrorState
-        description="این تراکنش خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full"
+          description="این تراکنش خوانده نشد. کمی بعد دوباره تلاش کنید."
+          correlationId={result.correlationId}
+        />
+        {result.kind === 'UNAVAILABLE' && retryHref ? (
+          <ButtonLink href={retryHref} referrerPolicy="no-referrer">
+            تلاش دوباره برای خواندن تراکنش
+          </ButtonLink>
+        ) : null}
+      </div>
     );
   }
 

@@ -581,6 +581,7 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
   const selected = { ...query, paymentId: payment.id };
   const opened = await render(selected);
   expect(opened).toContain('در انتظار تعیین نتیجهٔ پرداخت');
+  expect(opened).not.toContain(creditPosted);
   expect(opened).not.toMatch(/زمان تأیید پرداخت|زمان تکمیل بازپرداخت/);
   expect(creditReads()).toEqual([]);
   expect(opened).not.toMatch(/موجودی افزایش یافت|CAPTURED_|private-reference|method="post"/i);
