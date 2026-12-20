@@ -23,6 +23,8 @@ describe('purchase reversal review boundary', () => {
       await expect(readPurchaseReversal(db, buyer, order, settlement)).resolves.toBeNull();
       await expect(readPurchaseReversal(db, foreign, '', settlement)).resolves.toBeNull();
       await expect(readPurchaseReversal(db, foreign, order, '')).resolves.toBeNull();
+      // @ts-expect-error A caller omitting the required key must not gain order-only access.
+      await expect(readPurchaseReversal(db, foreign, order)).resolves.toBeNull();
     });
     expect(db.$queryRaw).not.toHaveBeenCalled();
   });
@@ -361,9 +363,75 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const before = await writes(tx);
       await expect(breakdown(tx, buyer, foreignSettlement)).resolves.toBeNull();
       await expect(breakdown(tx)).resolves.toBeNull();
+      await runWithContext(reviewer(buyer), async () => {
+        await expect(readPurchaseReversalImpact(tx, buyer, order)).resolves.toBeNull();
+      });
+      expect(await writes(tx)).toBe(before);
+
+      // The foreign row must not make the buyer's own settlement ambiguous.
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${transaction}, ${settlement}, 'OPEN')
+      `;
+      await runWithContext(reviewer(buyer), async () => {
+        await expect(readPurchaseReversalImpact(tx, buyer, order)).resolves.toMatchObject({
+          status: 'PENDING',
+        });
+      });
+    });
+  });
+
+  it('rejects ambiguous order lookup even if only one settlement has a case', async () => {
+    await check('PARTIALLY_REVERSED', async (tx) => {
+      await applied(tx, 1n, 0n);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement (id, organization_id, transaction_id, payer_organization_id,
+          payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
+        VALUES (${id('STL')}, ${buyer}, ${transaction}, ${buyer}, ${supplier},
+                ${gross}, 1, ${gross - 1n}, 'IRR')
+      `;
+      const before = await writes(tx);
+      await expect(impact(tx)).resolves.toMatchObject({ status: 'PARTIALLY_APPLIED' });
+      await runWithContext(reviewer(buyer), async () => {
+        await expect(readPurchaseReversalImpact(tx, buyer, order)).resolves.toBeNull();
+        await expect(readPurchaseReversalSummary(tx, buyer, order)).resolves.toBeNull();
+        await expect(readPurchaseReversalRuleBreakdown(tx, buyer, order)).resolves.toBeNull();
+      });
       expect(await writes(tx)).toBe(before);
     });
   });
+
+  it.each([
+    ['PARTIALLY_REVERSED', 'PARTIALLY_APPLIED'],
+    ['REVERSED', 'APPLIED'],
+  ] as const)(
+    'replays %s by order exactly like the pinned settlement',
+    async (status, expected) => {
+      await check(status, async (tx) => {
+        await seedMemberAndReplay(tx);
+        await applied(tx, gross - 1n, 1n);
+        if (status === 'REVERSED') await applied(tx, 1n, 0n);
+        const before = await writes(tx);
+        await runWithContext(reviewer(buyer), async () => {
+          for (const review of [
+            readPurchaseReversalImpact,
+            readPurchaseReversalSummary,
+            readPurchaseReversalRuleBreakdown,
+          ]) {
+            const explicit = await review(tx, buyer, order, settlement);
+            expect(explicit?.status).toBe(expected);
+            await expect(review(tx, buyer, order)).resolves.toStrictEqual(explicit);
+            await expect(review(tx, buyer, order)).resolves.toStrictEqual(explicit);
+            await expect(review(tx, buyer, order, id('STL'))).resolves.toBeNull();
+          }
+        });
+        await runWithContext(reviewer(foreign), async () => {
+          await expect(readPurchaseReversalImpact(tx, foreign, order)).resolves.toBeNull();
+        });
+        expect(await writes(tx)).toBe(before);
+      });
+    },
+  );
 
   it('reveals no members for rejection and counts each pending grant once for the buyer', async () => {
     await check('SETTLED', async (tx) => {

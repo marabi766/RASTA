@@ -25,6 +25,11 @@ const members = [
   { userId: 'test-a', points: 7n },
   { userId: 'test-b', points: 4_294_967_294n },
 ];
+const reviews = [
+  readPurchaseReversalImpact,
+  readPurchaseReversalSummary,
+  readPurchaseReversalRuleBreakdown,
+];
 
 describe('internal purchase reversal impact', () => {
   it.each([
@@ -35,16 +40,60 @@ describe('internal purchase reversal impact', () => {
     { ...principal, organizationId: 'test-foreign' },
   ])('refuses unauthorized member disclosure before reading (case %#)', async (caller) => {
     const db = { $queryRaw: jest.fn() };
-    const read = (): ReturnType<typeof readPurchaseReversalImpact> =>
-      readPurchaseReversalImpact(db, buyer, 'test-order', 'test-settlement');
-    await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
-    const summary = (): ReturnType<typeof readPurchaseReversalSummary> =>
-      readPurchaseReversalSummary(db, buyer, 'test-order', 'test-settlement');
-    await expect(caller ? runWithContext(caller, summary) : summary()).resolves.toBeNull();
-    const breakdown = (): ReturnType<typeof readPurchaseReversalRuleBreakdown> =>
-      readPurchaseReversalRuleBreakdown(db, buyer, 'test-order', 'test-settlement');
-    await expect(caller ? runWithContext(caller, breakdown) : breakdown()).resolves.toBeNull();
+    for (const review of reviews) {
+      for (const settlement of [undefined, 'test-settlement']) {
+        const read = (): Promise<unknown> => review(db, buyer, 'test-order', settlement);
+        await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
+      }
+    }
     expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('rejects blank keys instead of falling back to an order lookup', async () => {
+    const db = { $queryRaw: jest.fn() };
+    await runWithContext(principal, async () => {
+      for (const review of reviews) {
+        await expect(review(db, buyer, '  ')).resolves.toBeNull();
+        await expect(review(db, buyer, 'test-order', '')).resolves.toBeNull();
+        await expect(review(db, buyer, 'test-order', '  ')).resolves.toBeNull();
+      }
+    });
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['PARTIALLY_REVERSED', false, 'PARTIALLY_APPLIED'],
+    ['REVERSED', true, 'APPLIED'],
+  ] as const)(
+    'replays %s by order in one read per view',
+    async (status, fullyReversed, expected) => {
+      const row = { ...evidence, status, fullyReversed, cases: ['APPLIED'] };
+      await runWithContext(principal, async () => {
+        for (const review of reviews) {
+          const db = { $queryRaw: jest.fn().mockResolvedValue([row]) };
+          const explicit = await review(db, buyer, 'test-order', 'test-settlement');
+          expect(explicit?.status).toBe(expected);
+          await expect(review(db, buyer, 'test-order')).resolves.toStrictEqual(explicit);
+          await expect(review(db, buyer, 'test-order')).resolves.toStrictEqual(explicit);
+          expect(db.$queryRaw).toHaveBeenCalledTimes(3);
+        }
+      });
+    },
+  );
+
+  it('returns no order review for absent or ambiguous evidence', async () => {
+    await runWithContext(principal, async () => {
+      for (const review of reviews) {
+        const db = {
+          $queryRaw: jest
+            .fn()
+            .mockResolvedValueOnce([])
+            .mockResolvedValueOnce([evidence, evidence]),
+        };
+        await expect(review(db, buyer, 'test-order')).resolves.toBeNull();
+        await expect(review(db, buyer, 'test-order')).resolves.toBeNull();
+      }
+    });
   });
 
   it.each([

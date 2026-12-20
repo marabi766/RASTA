@@ -36,6 +36,8 @@ export async function readPurchaseReversal(
   orderId: string,
   settlementId: string,
 ): Promise<PurchaseReview | null> {
+  // The ID-only reader has no service-only guard and always requires both keys.
+  if (!settlementId) return null;
   const snapshot = await readPurchaseReversalSnapshot(
     db,
     organizationId,
@@ -56,7 +58,7 @@ export async function readPurchaseReversalGrants(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
   orderId: string,
-  settlementId: string,
+  settlementId?: string,
 ): Promise<Snapshot | null> {
   const caller = tryGetContext();
   if (
@@ -74,17 +76,45 @@ async function readPurchaseReversalSnapshot(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
   orderId: string,
-  settlementId: string,
+  settlementId: string | undefined,
   includeMembers: boolean,
 ): Promise<Snapshot | null> {
-  if (!organizationId || !orderId || !settlementId || getOrganizationId() !== organizationId)
+  if (
+    !organizationId?.trim() ||
+    !orderId?.trim() ||
+    (settlementId !== undefined && !settlementId?.trim()) ||
+    getOrganizationId() !== organizationId
+  )
     return null;
 
+  // Count matches before checking cases. A second settlement without a reversal
+  // must still make an order-only lookup ambiguous.
   // Aggregate cases separately so multiple rules never multiply reversed sums.
   // PostgreSQL sums bigint as numeric. Keep subjects out of the ID-only review.
   const rows = await db.$queryRaw<Evidence[]>`
+    WITH candidates AS (
+      SELECT t.id, t.status, t.source_reference, t.currency, s.id AS settlement_id,
+             s.gross_amount_minor, s.commission_amount_minor, s.net_amount_minor,
+             count(*) OVER () AS matches
+      FROM "transaction" t
+      JOIN settlement s ON s.transaction_id = t.id
+       AND s.organization_id = ${organizationId} AND s.payer_organization_id = ${organizationId}
+       AND s.payee_organization_id = t.counterparty_organization_id
+       AND s.gross_amount_minor = t.gross_amount_minor
+       AND s.commission_amount_minor = t.commission_amount_minor
+       AND s.net_amount_minor = t.net_amount_minor AND s.currency = t.currency
+      WHERE t.organization_id = ${organizationId} AND t.counterparty_organization_id <> ${organizationId}
+        AND t.source_type = ${ORDER_SOURCE_TYPE} AND t.source_reference = ${orderId}
+        AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
+        AND t.business_line = 'PARTS' AND t.currency = 'IRR' AND t.gross_amount_minor > 0
+        AND t.gross_amount_minor = t.commission_amount_minor::numeric + t.net_amount_minor
+        AND (${settlementId === undefined} OR s.id = ${settlementId ?? null})
+        AND NOT EXISTS (
+          SELECT 1 FROM settlement_creation_quarantine q WHERE q.transaction_id = t.id
+        )
+    )
     SELECT t.status, evidence.cases,
-           evidence.gross = s.gross_amount_minor AS "fullyReversed",
+           evidence.gross = t.gross_amount_minor AS "fullyReversed",
            (
              SELECT COALESCE(jsonb_agg(
                       CASE WHEN ${includeMembers}
@@ -116,13 +146,7 @@ async function readPurchaseReversalSnapshot(
                AND e.trigger_event = 'ORDER_COMPLETED' AND e.origin = 'EVENT'
                AND e.outcome = 'EVALUATED' AND e.subject_user_id IS NOT NULL
            ) END AS evaluation
-    FROM "transaction" t
-    JOIN settlement s ON s.transaction_id = t.id AND s.id = ${settlementId}
-     AND s.organization_id = ${organizationId} AND s.payer_organization_id = ${organizationId}
-     AND s.payee_organization_id = t.counterparty_organization_id
-     AND s.gross_amount_minor = t.gross_amount_minor
-     AND s.commission_amount_minor = t.commission_amount_minor
-     AND s.net_amount_minor = t.net_amount_minor AND s.currency = t.currency
+    FROM candidates t
     CROSS JOIN LATERAL (
       SELECT array_agg(DISTINCT r.status::text) AS cases,
              COALESCE(sum(r.gross_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS gross,
@@ -132,7 +156,7 @@ async function readPurchaseReversalSnapshot(
         LEFT JOIN journal j ON j.id = r.journal_id AND j.organization_id = ${organizationId}
          AND j.transaction_id = t.id AND j.journal_type = 'SETTLEMENT_REVERSAL'
        WHERE r.organization_id = ${organizationId}
-         AND r.transaction_id = t.id AND r.settlement_id = s.id
+         AND r.transaction_id = t.id AND r.settlement_id = t.settlement_id
       HAVING count(r.journal_id) = count(DISTINCT r.journal_id)
          AND bool_and((CASE WHEN r.status = 'APPLIED' THEN
                j.id IS NOT NULL AND r.gross_minor > 0 AND r.commission_minor >= 0
@@ -140,16 +164,9 @@ async function readPurchaseReversalSnapshot(
              WHEN r.status IN ('OPEN', 'PROPOSED', 'REJECTED') THEN r.journal_id IS NULL
              ELSE FALSE END) IS TRUE)
     ) evidence
-    WHERE t.organization_id = ${organizationId} AND t.counterparty_organization_id <> ${organizationId}
-      AND t.source_type = ${ORDER_SOURCE_TYPE} AND t.source_reference = ${orderId}
-      AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
-      AND t.business_line = 'PARTS' AND t.currency = 'IRR' AND t.gross_amount_minor > 0
-      AND t.gross_amount_minor = t.commission_amount_minor::numeric + t.net_amount_minor
-      AND evidence.gross <= s.gross_amount_minor AND evidence.net <= s.net_amount_minor
-      AND evidence.commission <= s.commission_amount_minor
-      AND NOT EXISTS (
-        SELECT 1 FROM settlement_creation_quarantine q WHERE q.transaction_id = t.id
-      )
+    WHERE t.matches = 1 AND btrim(t.settlement_id) <> ''
+      AND evidence.gross <= t.gross_amount_minor AND evidence.net <= t.net_amount_minor
+      AND evidence.commission <= t.commission_amount_minor
   `;
   const [row] = rows;
   if (!row || rows.length !== 1) return null;
