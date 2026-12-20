@@ -4,7 +4,13 @@ import { SYSTEM_MOVEMENT_ACTOR } from '@/lib/inventory-commands';
 import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { sessionAuthority, sessionRoles, tenantCredential } from './session-organization';
+import {
+  NoActingOrganization,
+  sessionAuthority,
+  sessionRoles,
+  tenantCredential,
+  UnresolvedSessionOrganization,
+} from './session-organization';
 import { inventoryReadAccess } from './inventory-access';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
@@ -253,18 +259,21 @@ async function read<S extends z.ZodTypeAny>(
     organizationId: string | null,
   ) => boolean,
 ): Promise<ReadResult<z.infer<S>>> {
-  const credential = tenantCredential(session);
   try {
     const settings = webServerEnv();
-    const baseUrl = settings.API_GATEWAY_URL;
     // A consignee may see an inbound shipment without access to the warehouse.
-    if (
-      scope === 'warehouse' &&
-      !inventoryReadAccess(sessionRoles(credential) ?? [], settings).origin
-    ) {
-      return { kind: 'FORBIDDEN' };
+    if (scope === 'warehouse') {
+      const authority = sessionAuthority(session);
+      if (!authority) throw new UnresolvedSessionOrganization();
+      if (authority.organizationId === null) throw new NoActingOrganization();
+      if (!inventoryReadAccess(authority.roles, settings).origin) return { kind: 'FORBIDDEN' };
     }
-    const response = await callGateway<unknown>({ baseUrl, path, credential });
+    const credential = tenantCredential(session);
+    const response = await callGateway<unknown>({
+      baseUrl: settings.API_GATEWAY_URL,
+      path,
+      credential,
+    });
 
     if (!matchesRequest(response.data, credential.organizationId)) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };

@@ -11,9 +11,20 @@ import {
   fetchWarehouses,
 } from './inventory';
 import type { WebSession } from './session';
-import { NoActingOrganization, UnresolvedSessionOrganization } from './session-organization';
+import {
+  NoActingOrganization,
+  tenantCredential,
+  UnresolvedSessionOrganization,
+} from './session-organization';
 import { readOperationalSearchSources } from '@/app/search/records';
 import { actingAccessToken } from '@/test/session-token';
+
+jest.mock('./session-organization', () => {
+  const actual = jest.requireActual<typeof import('./session-organization')>(
+    './session-organization',
+  );
+  return { ...actual, tenantCredential: jest.fn(actual.tenantCredential) };
+});
 
 /** A token that grants the session's pinned organization a role (task 118). */
 const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_OWNER', ['OPERATOR']);
@@ -130,6 +141,7 @@ describe('inventory ownership', () => {
     expect(await withFetch(detail.impl, () => fetchWarehouse(switched, WAREHOUSE_ID))).toEqual(
       malformed,
     );
+    expect(tenantCredential).toHaveBeenCalledWith(switched);
     expect(await withFetch(stock.impl, () => fetchStock(switched, WAREHOUSE_ID))).toEqual(
       malformed,
     );
@@ -285,6 +297,7 @@ describe('reading warehouses', () => {
       NoActingOrganization,
     );
     expect(readOperationalSearchSources(session, new Set(['/inventory']))).toEqual([]);
+    expect(tenantCredential).not.toHaveBeenCalled();
     expect(urls).toEqual([]);
   });
 
@@ -468,6 +481,7 @@ describe('inventory response binding', () => {
       ]),
     );
     expect(urls).toEqual([]);
+    expect(tenantCredential).not.toHaveBeenCalled();
     for (const result of results) expect(result).toStrictEqual({ kind: 'FORBIDDEN' });
   });
 
@@ -623,10 +637,14 @@ describe('inventory response binding', () => {
       }),
     ],
   ])(
-    'makes no shipment or tracking request when the pin loses its %s',
+    'makes no inventory request when the pin loses its %s',
     async (_reason, accessToken) => {
       const session = { ...SESSION, accessToken };
       const { impl, urls } = answering(INCOMING);
+      await expect(withFetch(impl, () => fetchWarehouses(session))).rejects.toThrow(
+        UnresolvedSessionOrganization,
+      );
+      expect(tenantCredential).not.toHaveBeenCalled();
       await expect(withFetch(impl, () => fetchShipments(session))).rejects.toThrow(
         UnresolvedSessionOrganization,
       );
