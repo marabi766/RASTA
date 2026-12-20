@@ -32,12 +32,14 @@ import { EMPTY_RECORD_INSPECTION_FORM, EMPTY_RECORD_POLICY_FORM } from '@/lib/as
 import { actingAccessToken } from '@/test/session-token';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import {
+  MAX_VERIFICATION_SELECTIONS,
   NEW_SALE_STATUS_FIELD,
   RENEWAL_STATUS_FIELD,
 } from '@/app/assets/[id]/insurance-form-fields';
 import {
   submitInsuranceReview,
   submitPolicyVerification,
+  submitPolicyVerifications,
   type InsuranceReviewState,
 } from '@/app/assets/[id]/insurance-actions';
 import { pageContext, pageParamsWithContext } from './page-context';
@@ -2605,6 +2607,120 @@ describe('reading', () => {
     const outage = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' };
     const row = { ...POLICY, id: 'INS-ONE', verification: outage };
     const match = { ...row, verification: { ...outage, result: 'MATCH' } };
+    const second = { ...row, id: 'INS-TWO' };
+    const third = { ...row, id: 'INS-THREE' };
+
+    async function batchSelection(): Promise<{ policyId: string; token: string }[]> {
+      jest.mocked(currentSession).mockResolvedValue(manager);
+      const initial = await withFetch(answering([row, second, third]).impl, () =>
+        fetchInsurancePolicies(manager, ASSET),
+      );
+      if (initial?.kind !== 'OK') throw new Error('expected policy list');
+      return initial.data.map(({ id, verificationRefresh }) => ({
+        policyId: id,
+        token: verificationRefresh!.token,
+      }));
+    }
+
+    it('returns only selected, unchanged fixture verdicts from one authenticated GET', async () => {
+      const targets = await batchSelection();
+      const get = jest.fn(
+        answering([
+          second,
+          { ...match, id: third.id, policyNumber: 'changed' },
+          { ...match, id: 'INS-FOUR' },
+          match,
+        ]).impl,
+      );
+      expect(await withFetch(get, () => submitPolicyVerifications(ASSET, targets, csrf()))).toEqual(
+        {
+          kind: 'RESULTS',
+          checks: [
+            {
+              policyId: second.id,
+              state: {
+                kind: 'CHECKED',
+                result: 'UNAVAILABLE',
+                message: 'اطلاعات نمونه در دسترس نیست.',
+              },
+            },
+            {
+              policyId: row.id,
+              state: {
+                kind: 'CHECKED',
+                result: 'MATCH',
+                message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
+              },
+            },
+          ],
+        },
+      );
+      expect(get).toHaveBeenCalledTimes(1);
+      const [url, init] = get.mock.calls[0]!;
+      expect(String(url)).toBe(`http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`);
+      expect(init?.method ?? 'GET').toBe('GET');
+      expect(init?.body).toBeUndefined();
+      expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+    });
+
+    it.each([
+      [403, [match, second]],
+      [503, []],
+      [200, [match, { ...second, assetId: 'AST_OTHER' }]],
+      [200, [match, { ...second, organizationId: 'ORG_2' }]],
+      [200, [match, second, second]],
+    ] as const)(
+      'withholds the batch on denial, outage or inconsistent scope %#',
+      async (status, body) => {
+        const targets = await batchSelection();
+        const { impl, urls } = answering(body, status);
+        expect(
+          await withFetch(impl, () => submitPolicyVerifications(ASSET, targets, csrf())),
+        ).toEqual({ kind: 'UNAVAILABLE' });
+        expect(urls).toHaveLength(1);
+      },
+    );
+
+    it('validates the entire bounded selection, CSRF, reviewer and tenant before reading', async () => {
+      const targets = await batchSelection();
+      const first = targets[0]!;
+      const last = targets[2]!;
+      const { impl, urls } = answering([match, second]);
+      await withFetch(impl, async () => {
+        const denied = { kind: 'UNAVAILABLE' };
+        for (const invalid of [
+          [],
+          Array.from({ length: MAX_VERIFICATION_SELECTIONS + 1 }, () => first),
+          [first, first],
+          [first, { ...last, policyId: second.id }],
+          [first, { ...last, token: last.token + 'x' }],
+        ])
+          expect(await submitPolicyVerifications(ASSET, invalid, csrf())).toEqual(denied);
+        expect(
+          await submitPolicyVerifications('AST_01J00000000000000000000001', targets, csrf()),
+        ).toEqual(denied);
+        const write = csrf();
+        write.set(SUBMISSION_FIELD, 'confirmation');
+        expect(await submitPolicyVerifications(ASSET, targets, write)).toEqual(denied);
+        expect(await submitPolicyVerifications(ASSET, targets, new FormData())).toEqual({
+          kind: 'REFUSED',
+          reason: 'CSRF',
+        });
+        for (const session of [
+          SESSION,
+          { ...manager, subject: 'USR_2' },
+          {
+            ...manager,
+            organizationId: 'ORG_2',
+            accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+          },
+        ]) {
+          jest.mocked(currentSession).mockResolvedValue(session);
+          expect(await submitPolicyVerifications(ASSET, targets, csrf())).toEqual(denied);
+        }
+      });
+      expect(urls).toEqual([]);
+    });
 
     async function selection(): Promise<string> {
       jest.mocked(currentSession).mockResolvedValue(manager);

@@ -522,7 +522,7 @@ function PolicyList({
         </VerificationRow>
       );
       return {
-        token: refresh?.token,
+        refresh,
         id: policy.id,
         number: policy.policyNumber,
         historyAnchor,

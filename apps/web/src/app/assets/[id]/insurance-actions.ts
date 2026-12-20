@@ -7,7 +7,8 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import {
   comparisonMessage,
-  refreshPolicyVerification,
+  refreshPolicyVerifications,
+  type VerificationTarget,
   confirmInsuranceSimulation,
   freshInsuranceComparisonHref,
   reviewInsuranceQuote,
@@ -30,6 +31,22 @@ export async function submitPolicyVerification(
   token: string,
   form: FormData,
 ): Promise<VerificationState> {
+  const result = await submitPolicyVerifications(assetId, [{ policyId, token }], form);
+  if (result.kind !== 'RESULTS') return result;
+  return (
+    result.checks.find((check) => check.policyId === policyId)?.state ?? { kind: 'UNAVAILABLE' }
+  );
+}
+
+export type VerificationResults =
+  | Exclude<VerificationState, { kind: 'CHECKED' }>
+  | { kind: 'RESULTS'; checks: { policyId: string; state: VerificationState }[] };
+
+export async function submitPolicyVerifications(
+  assetId: string,
+  targets: readonly VerificationTarget[],
+  form: FormData,
+): Promise<VerificationResults> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (
@@ -39,10 +56,19 @@ export async function submitPolicyVerification(
   )
     return { kind: 'REFUSED', reason: 'CSRF' };
   if (Array.from(form.keys()).some((key) => key !== CSRF_FIELD)) return { kind: 'UNAVAILABLE' };
-  const verification = await refreshPolicyVerification(session, assetId, policyId, token);
-  return verification
-    ? { kind: 'CHECKED', result: verification.result, message: comparisonMessage(verification) }
-    : { kind: 'UNAVAILABLE' };
+  const checks = await refreshPolicyVerifications(session, assetId, targets);
+  if (!checks?.length) return { kind: 'UNAVAILABLE' };
+  return {
+    kind: 'RESULTS',
+    checks: checks.map(({ policyId, verification }) => ({
+      policyId,
+      state: {
+        kind: 'CHECKED',
+        result: verification.result,
+        message: comparisonMessage(verification),
+      },
+    })),
+  };
 }
 
 export type InsuranceReviewState =

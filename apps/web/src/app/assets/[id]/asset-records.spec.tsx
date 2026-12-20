@@ -18,6 +18,8 @@ import { HistoryDateField } from './AssetRecordsPolicyLookup';
 import {
   submitInsuranceReview,
   submitPolicyVerification,
+  submitPolicyVerifications,
+  type VerificationResults,
   type VerificationState,
 } from './insurance-actions';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -27,6 +29,7 @@ import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 jest.mock('./insurance-actions', () => ({
   submitInsuranceReview: jest.fn(),
   submitPolicyVerification: jest.fn(),
+  submitPolicyVerifications: jest.fn(),
 }));
 jest.mock('@/server/assets', () => ({ readFromGateway: jest.fn() }));
 jest.mock('@/server/province', () => ({ moduleEnabled: () => true }));
@@ -147,7 +150,147 @@ describe('the policies', () => {
     };
     const button = () => screen.queryByRole('button', { name: 'بررسی دوبارهٔ نمونه' });
     const action = jest.mocked(submitPolicyVerification);
-    afterEach(() => action.mockReset());
+    const batch = jest.mocked(submitPolicyVerifications);
+    const group = () => screen.queryByRole('button', { name: /بررسی گروهی نمونه/ });
+    const second = {
+      ...row,
+      id: 'INS_2',
+      verificationRefresh: { ...refresh, policyId: 'INS_2', token: 'two' },
+    };
+    afterEach(() => {
+      action.mockReset();
+      batch.mockReset();
+    });
+
+    it('retries only visible eligible cards once and keeps the remaining outage individually retryable', async () => {
+      const hidden = {
+        ...row,
+        id: 'INS_3',
+        policyNumber: 'POL-OTHER',
+        verificationRefresh: { ...refresh, policyId: 'INS_3', token: 'three' },
+      };
+      const foreign = {
+        ...row,
+        id: 'INS_4',
+        verificationRefresh: { ...refresh, assetId: 'AST-B', policyId: 'INS_4', token: 'four' },
+      };
+      let resolve!: (value: VerificationResults) => void;
+      batch.mockReturnValueOnce(
+        new Promise((done) => {
+          resolve = done;
+        }),
+      );
+      render(<AssetRecords {...props} policies={ok([row, second, hidden, foreign])} />);
+      expect(group()).toHaveTextContent('(۳)');
+      fireEvent.click(screen.getByRole('radio', { name: /مغایرت با نمونه/ }));
+      expect(group()).toBeNull();
+      fireEvent.click(screen.getByRole('radio', { name: /اطلاعات نمونه در دسترس نیست/ }));
+      const search = screen.getByRole('searchbox');
+      fireEvent.change(search, { target: { value: row.policyNumber } });
+      expect(group()).toHaveTextContent('(۲)');
+      fireEvent.click(group()!);
+      expect(group()).toBeDisabled();
+      fireEvent.click(group()!);
+      for (const control of screen.getAllByRole('button', { name: 'بررسی دوبارهٔ نمونه' })) {
+        expect(control).toBeDisabled();
+        fireEvent.click(control);
+      }
+      expect(action).not.toHaveBeenCalled();
+      expect(batch).toHaveBeenCalledTimes(1);
+      expect(batch).toHaveBeenCalledWith(
+        refresh.assetId,
+        [
+          { policyId: row.id, token: refresh.token },
+          { policyId: second.id, token: 'two' },
+        ],
+        expect.any(FormData),
+      );
+      expect(Array.from(batch.mock.calls[0]![2].entries())).toEqual([
+        [CSRF_FIELD, refresh.csrfToken],
+      ]);
+      await act(async () =>
+        resolve({
+          kind: 'RESULTS',
+          checks: [
+            {
+              policyId: second.id,
+              state: {
+                kind: 'CHECKED',
+                result: 'UNAVAILABLE',
+                message: 'اطلاعات نمونه در دسترس نیست.',
+              },
+            },
+            {
+              policyId: row.id,
+              state: {
+                kind: 'CHECKED',
+                result: 'MISMATCH',
+                message: 'مغایرت با نمونه در نوع پوشش',
+              },
+            },
+          ],
+        }),
+      );
+      expect(group()).toBeNull();
+      expect(screen.getByRole('radio', { name: 'مغایرت با نمونه (۱)' })).toBeInTheDocument();
+      expect(button()).toBeEnabled();
+      action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+      fireEvent.click(button()!);
+      expect(await screen.findByText(/بررسی دوبارهٔ نمونه ممکن نشد/)).toBeInTheDocument();
+      expect(action).toHaveBeenCalledWith(refresh.assetId, second.id, 'two', expect.any(FormData));
+      fireEvent.change(search, { target: { value: '' } });
+      expect(group()).toHaveTextContent('(۲)');
+      expect(submitInsuranceReview).not.toHaveBeenCalled();
+    });
+
+    it('keeps filters and retries available after an outage on a focused history link', async () => {
+      const original = window.location.href;
+      try {
+        window.history.replaceState(null, '', '?ctx=pinned&policyFocus=policy-two');
+        batch.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+        render(
+          <AssetRecords
+            {...props}
+            policies={ok([row, { ...second, historyAnchor: 'policy-two' }])}
+          />,
+        );
+        const search = screen.getByRole('searchbox');
+        fireEvent.change(search, { target: { value: row.policyNumber } });
+        const radio = screen.getByRole('radio', { name: /اطلاعات نمونه در دسترس نیست/ });
+        fireEvent.click(radio);
+        fireEvent.click(group()!);
+        expect(await screen.findAllByText(/بررسی دوبارهٔ نمونه ممکن نشد/)).toHaveLength(2);
+        expect(radio).toBeChecked();
+        expect(search).toHaveValue(row.policyNumber);
+        expect(group()).toBeEnabled();
+      } finally {
+        window.history.replaceState(null, '', original);
+      }
+    });
+
+    it('ignores a late batch verdict after replacement of its signed selection', async () => {
+      let resolve!: (value: VerificationResults) => void;
+      batch.mockReturnValueOnce(
+        new Promise((done) => {
+          resolve = done;
+        }),
+      );
+      const { rerender } = render(<AssetRecords {...props} policies={ok([row, second])} />);
+      fireEvent.click(group()!);
+      const replacement = { ...row, verificationRefresh: { ...refresh, token: 'replacement' } };
+      rerender(<AssetRecords {...props} policies={ok([replacement, second])} />);
+      await act(async () =>
+        resolve({
+          kind: 'RESULTS',
+          checks: [
+            { policyId: row.id, state: { kind: 'CHECKED', result: 'MATCH', message: 'stale' } },
+          ],
+        }),
+      );
+      expect(screen.queryByText('stale')).toBeNull();
+      expect(group()).toBeEnabled();
+      expect(screen.getAllByRole('button', { name: 'بررسی دوبارهٔ نمونه' })).toHaveLength(2);
+    });
 
     it.each([
       ['MATCH', 'با نمونه مطابقت دارند', '۰'],
@@ -2906,9 +3049,12 @@ describe('fixture comparison', () => {
     );
     expect(section.getByText(/مدت وقفه ۲۱۰ دقیقه/)).toBeInTheDocument();
     expect(section.queryByRole('radio')).toBeNull();
-    expect(section.getAllByRole('button')).toHaveLength(1);
+    const reviewButton = section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' });
+    expect(
+      section.getAllByRole('button').filter((control) => control.getAttribute('type') === 'submit'),
+    ).toEqual([reviewButton]);
     expect(action).not.toHaveBeenCalled();
-    fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+    fireEvent.click(reviewButton);
     const heading = await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف');
     const terms = within(heading.parentElement!);
     expect(terms.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
@@ -3010,7 +3156,7 @@ describe('fixture comparison', () => {
       const { premiumMinor, deductibleMinor } = offers.sampleB;
       const action = jest
         .mocked(submitInsuranceReview)
-        .mockClear()
+        .mockReset()
         .mockResolvedValueOnce({
           kind: 'CHANGED',
           comparisonHref,
@@ -3059,7 +3205,8 @@ describe('fixture comparison', () => {
         />,
       );
       expect(section.queryByRole('table')).toBeNull();
-      expect(section.queryByRole('button')).toBeNull();
+      for (const control of section.getAllByRole('button'))
+        expect(control).toHaveAttribute('type', 'button');
       fireEvent.click(section.getByRole('radio', sampleB));
       expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' })).toBeEnabled();
       expect(action).toHaveBeenCalledTimes(1);

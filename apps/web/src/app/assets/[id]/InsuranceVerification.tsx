@@ -2,6 +2,7 @@
 
 import {
   createContext,
+  useCallback,
   useContext,
   useRef,
   useState,
@@ -9,19 +10,25 @@ import {
   type ReactNode,
 } from 'react';
 import { CSRF_FIELD } from '@/lib/form-fields';
+import { toPersianDigits } from '@/lib/format';
 import type { InsurancePolicySummary } from '@/server/asset-records';
 import { Button } from '@/ui';
 import { AssetRecordsPolicyLookup } from './AssetRecordsPolicyLookup';
-import { submitPolicyVerification, type VerificationState } from './insurance-actions';
+import {
+  submitPolicyVerification,
+  submitPolicyVerifications,
+  type VerificationState,
+} from './insurance-actions';
+import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
 
 type Refresh = NonNullable<InsurancePolicySummary['verificationRefresh']>;
 type State = VerificationState | { kind: 'PENDING' };
 type Lookup = ComponentProps<typeof AssetRecordsPolicyLookup>;
-type Row = Lookup['history'][number] & { token: string | undefined };
+type Row = Lookup['history'][number] & { refresh: Refresh | undefined };
 
 const Verification = createContext<{
   states: ReadonlyMap<string, State>;
-  check: (refresh: Refresh) => Promise<void>;
+  check: (targets: readonly Refresh[]) => Promise<void>;
 } | null>(null);
 
 // The history and renewal views render separate copies of the same card.
@@ -29,28 +36,60 @@ const Verification = createContext<{
 export function VerificationList({
   history,
   ...props
-}: Omit<Lookup, 'history'> & { history: readonly Row[] }): ReactNode {
+}: Omit<Lookup, 'history' | 'renderVerification' | 'hasAnchor'> & {
+  history: readonly Row[];
+}): ReactNode {
+  // Only a new server history should replay policyFocus and clear local filters.
+  const hasAnchor = useCallback(
+    (anchor: string) => history.some((row) => row.historyAnchor === anchor),
+    [history],
+  );
   const [states, setStates] = useState<ReadonlyMap<string, State>>(new Map());
   const pending = useRef(new Set<string>());
-  async function check({ assetId, policyId, csrfToken, token }: Refresh): Promise<void> {
-    if (pending.current.has(token)) return;
-    pending.current.add(token);
-    const update = (state: State): void =>
-      setStates((previous) => new Map(previous).set(token, state));
-    update({ kind: 'PENDING' });
+  async function check(targets: readonly Refresh[]): Promise<void> {
+    const first = targets[0];
+    if (!first || targets.some(({ token }) => pending.current.has(token))) return;
+    for (const { token } of targets) pending.current.add(token);
+    const update = (stateFor: (id: string) => State): void =>
+      setStates((previous) => {
+        const next = new Map(previous);
+        for (const { token, policyId } of targets) next.set(token, stateFor(policyId));
+        return next;
+      });
+    update(() => ({ kind: 'PENDING' }));
     try {
       const form = new FormData();
-      form.set(CSRF_FIELD, csrfToken);
-      update(await submitPolicyVerification(assetId, policyId, token, form));
+      form.set(CSRF_FIELD, first.csrfToken);
+      if (targets.length === 1) {
+        const state = await submitPolicyVerification(
+          first.assetId,
+          first.policyId,
+          first.token,
+          form,
+        );
+        update(() => state);
+        return;
+      }
+      const result = await submitPolicyVerifications(
+        first.assetId,
+        targets.map(({ policyId, token }) => ({ policyId, token })),
+        form,
+      );
+      if (result.kind !== 'RESULTS') {
+        update(() => result);
+        return;
+      }
+      const checks = new Map(result.checks.map(({ policyId, state }) => [policyId, state]));
+      update((id) => checks.get(id) ?? { kind: 'UNAVAILABLE' });
     } catch {
-      update({ kind: 'UNAVAILABLE' });
+      update(() => ({ kind: 'UNAVAILABLE' }));
     } finally {
-      pending.current.delete(token);
+      for (const { token } of targets) pending.current.delete(token);
     }
   }
 
   const rows = history.map((row) => {
-    const state = row.token && states.get(row.token);
+    const state = row.refresh && states.get(row.refresh.token);
     return state && state.kind === 'CHECKED'
       ? {
           ...row,
@@ -60,9 +99,41 @@ export function VerificationList({
         }
       : row;
   });
+  const eligible = new Map<string, Refresh>();
+  for (const row of rows) {
+    if (row.unavailable && row.refresh) eligible.set(row.id, row.refresh);
+  }
+  const renderVerification: Lookup['renderVerification'] = (visible) => {
+    const targets = visible.flatMap(({ id }) => eligible.get(id) ?? []);
+    if (targets.length < 2) return null;
+    if (targets.length > MAX_VERIFICATION_SELECTIONS)
+      return (
+        <p dir="rtl" className="text-sm text-content-muted">
+          برای بررسی گروهی، تعداد نمونه‌های خارج از دسترس را با جست‌وجو به{' '}
+          {toPersianDigits(String(MAX_VERIFICATION_SELECTIONS))} یا کمتر برسانید.
+        </p>
+      );
+    return (
+      <div dir="rtl">
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={targets.some(({ token }) => states.get(token)?.kind === 'PENDING')}
+          onClick={() => void check(targets)}
+        >
+          بررسی گروهی نمونه‌های خارج از دسترس ({toPersianDigits(String(targets.length))})
+        </Button>
+      </div>
+    );
+  };
   return (
     <Verification.Provider value={{ states, check }}>
-      <AssetRecordsPolicyLookup {...props} history={rows} />
+      <AssetRecordsPolicyLookup
+        {...props}
+        history={rows}
+        hasAnchor={hasAnchor}
+        renderVerification={renderVerification}
+      />
     </Verification.Provider>
   );
 }
@@ -110,7 +181,7 @@ export function FixtureStatus({
           type="button"
           tone="secondary"
           disabled={pending}
-          onClick={() => void context.check(refresh)}
+          onClick={() => void context.check([refresh])}
         >
           بررسی دوبارهٔ نمونه
         </Button>

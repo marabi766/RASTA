@@ -724,12 +724,18 @@ function policyItems(items: readonly PolicyCard[]): ReactNode {
   return items.map(({ id, item }) => <Fragment key={id}>{item}</Fragment>);
 }
 
+type View = 'all' | 'ready' | 'upcoming' | 'mismatch' | 'unavailable';
+
 function PolicyView({
+  view,
+  onSelect,
   value,
   label,
   count,
 }: {
-  value: 'all' | 'ready' | 'upcoming' | 'mismatch' | 'unavailable';
+  view: View;
+  onSelect: (view: View) => void;
+  value: View;
   label: string;
   count: number;
 }): ReactNode {
@@ -743,7 +749,8 @@ function PolicyView({
         value={value}
         aria-labelledby={`${id}-label`}
         className={value}
-        defaultChecked={value === 'all'}
+        checked={view === value}
+        onChange={() => onSelect(value)}
       />
       <span id={`${id}-label`}>
         {label} ({fa(count)})
@@ -758,6 +765,8 @@ export function AssetRecordsPolicyLookup({
   history,
   renewals,
   hasVerification,
+  hasAnchor,
+  renderVerification,
 }: {
   context: string | undefined;
   history: readonly PolicyItem[];
@@ -766,7 +775,11 @@ export function AssetRecordsPolicyLookup({
     upcoming: readonly PolicyCard[];
   } | null;
   hasVerification: boolean;
+  hasAnchor: (anchor: string) => boolean;
+  renderVerification: (visible: readonly PolicyCard[]) => ReactNode;
 }): ReactNode {
+  const [view, setView] = useState<View>('all');
+  const viewProps = { view, onSelect: setView };
   const [query, setQuery] = useState('');
   const [expiryDay, setExpiryDay] = useState<string | null>('');
   const [expiryReset, setExpiryReset] = useState(0);
@@ -775,13 +788,12 @@ export function AssetRecordsPolicyLookup({
   const [pendingAnchor, setPendingAnchor] = useState<string>();
   const reveal = useCallback(
     (anchor: string | undefined): void => {
-      if (!anchor || !history.some((row) => row.historyAnchor === anchor)) return;
-      const all = document.getElementById('policies-all');
-      if (all instanceof HTMLInputElement) all.checked = true;
+      if (!anchor || !hasAnchor(anchor)) return;
+      setView('all');
       setQuery('');
       setPendingAnchor(anchor);
     },
-    [history],
+    [hasAnchor],
   );
 
   // Same-page redirects can preserve both the typed number and the selected view.
@@ -887,17 +899,33 @@ export function AssetRecordsPolicyLookup({
     renewals || hasVerification ? (
       <fieldset dir="rtl" className="peer flex flex-wrap gap-x-5 gap-y-2 text-sm text-content">
         <legend className="sr-only">نمایش بیمه‌نامه‌ها</legend>
-        <PolicyView value="all" label="همهٔ بیمه‌نامه‌ها" count={rows.length} />
+        <PolicyView {...viewProps} value="all" label="همهٔ بیمه‌نامه‌ها" count={rows.length} />
         {renewals ? (
           <>
-            <PolicyView value="ready" label="آمادهٔ بررسی تمدید آزمایشی" count={ready.length} />
-            <PolicyView value="upcoming" label="تمدیدهای پیش رو" count={upcoming.length} />
+            <PolicyView
+              {...viewProps}
+              value="ready"
+              label="آمادهٔ بررسی تمدید آزمایشی"
+              count={ready.length}
+            />
+            <PolicyView
+              {...viewProps}
+              value="upcoming"
+              label="تمدیدهای پیش رو"
+              count={upcoming.length}
+            />
           </>
         ) : null}
         {hasVerification ? (
           <>
-            <PolicyView value="mismatch" label="مغایرت با نمونه" count={mismatchCount} />
             <PolicyView
+              {...viewProps}
+              value="mismatch"
+              label="مغایرت با نمونه"
+              count={mismatchCount}
+            />
+            <PolicyView
+              {...viewProps}
               value="unavailable"
               label="اطلاعات نمونه در دسترس نیست"
               count={unavailableCount}
@@ -913,6 +941,11 @@ export function AssetRecordsPolicyLookup({
       {hydrated && <HistoryByDate history={history} comparison={comparison} onReveal={reveal} />}
       {lookup}
       {filters}
+      {hydrated &&
+        hasVerification &&
+        renderVerification(
+          view === 'ready' ? ready : view === 'all' || view === 'unavailable' ? rows : [],
+        )}
       {hydrated && renewals && (renewals.ready.length > 0 || expiryDay !== '') && (
         <div dir="rtl" className="hidden peer-has-[.ready:checked]:block">
           <div className="flex flex-wrap items-end gap-2">
