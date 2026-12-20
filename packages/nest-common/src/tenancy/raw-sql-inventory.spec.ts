@@ -119,20 +119,37 @@ it('changing approved SQL or adding a duplicate site requires another review', (
   ).toHaveLength(1);
   expect(unclassified(sites(`${source}; ${source}`, file), reviewed)).toHaveLength(1);
 });
-it('ADR-070 inbox review rejects removal of either current-step authority predicate', () => {
+describe('ADR-070 approver inbox', () => {
   const file = 'services/procurement-service/src/purchase-order/approver-inbox.ts';
   const source = readFileSync(join(root, file), 'utf8');
   const actual = sites(source, file);
-  expect(actual).toHaveLength(1);
-  expect(unclassified(actual, inventory)).toEqual([]);
+  const history = 0;
+  const pending = 1;
 
-  for (const predicate of [
-    "a.steps->0->>'authorityOrganizationId' = ${organizationId}",
-    "a.steps->0->>'role' = ANY(${eligibleRoles}::text[])",
-  ]) {
-    const changed = sites(source.replace(predicate, 'TRUE'), file);
-    expect(unclassified(changed, inventory)).toHaveLength(1);
-  }
+  it('reviews only buyer-bound history and the cross-buyer pending query', () => {
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(actual).toHaveLength(2);
+    expect(reviewed.map(key)).toEqual(actual.map(key));
+    expect(reviewed[history]!.decision).toBe('has bound organization predicate');
+    expect(reviewed[pending]!.decision).toMatch(/^platform-wide: ADR-070 /);
+    expect(unclassified(actual, reviewed)).toEqual([]);
+  });
+
+  it.each<[string, number, string]>([
+    ['prior approval buyer', history, 'organization_id = ${organizationId}'],
+    ['current authority', pending, "s.item->>'authorityOrganizationId' = ${organizationId}"],
+    ['current role', pending, "s.item->>'role' = ANY(${eligibleRoles}::text[])"],
+    ['current ordinal', pending, "s.item->'stepOrder' = to_jsonb(a.current_step_order)"],
+    ['unique ordinal', pending, 'count(*) = 1'],
+    ['quotation buyer', pending, 'chosen.organization_id = a.organization_id'],
+  ])('rejects removal of the %s predicate', (_name, index, predicate) => {
+    const mutated = source.replace(predicate, 'TRUE');
+    expect(mutated).not.toBe(source);
+    const changed = sites(mutated, file);
+    expect(changed).toHaveLength(2);
+    expect(changed[index]).not.toEqual(actual[index]);
+    expect(unclassified(changed, inventory)).toEqual([changed[index]]);
+  });
 });
 it('ADR-070 approval history loses its review if the buyer predicate changes', () => {
   const file = 'services/procurement-service/src/purchase-order/approval-decision-prepare.ts';
