@@ -6,7 +6,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatMoney, groupDigits, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
-import { fetchDemoMode } from '@/server/demo-mode';
+import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import {
   catalogueQuery,
   MAX_CATALOGUE_QUERY,
@@ -20,6 +20,8 @@ import { readFlash } from '@/server/flash';
 import type { WebSession } from '@/server/session';
 import { OfferForm } from './OfferForm';
 import {
+  findSavedOffer,
+  readSavedOfferLink,
   isLowStock,
   listSellerOffers,
   mintSellerForm,
@@ -305,36 +307,11 @@ function OffersTable({
   );
 }
 
-export default async function SellerOffersPage({
-  searchParams,
-}: {
-  searchParams: Promise<Record<string, string | string[] | undefined>>;
-}): Promise<ReactElement> {
-  const session = await currentSession();
-  if (!session) redirect('/login?returnTo=/marketplace/offers');
-
-  const params = await pageParams(session, searchParams);
-  const { cursor } = params;
-  const result = await listSellerOffers(
-    session,
-    cursor,
-    params.status,
-    params.offerQ,
-    params.productId,
-  );
-  const offerQ = parseSellerOfferQuery(params.offerQ).data;
-  const productId = sellerProductFilter.safeParse(params.productId).data;
-  const status = sellerOfferFilter.options.find((value) => value === params.status);
-  const filters = { status, offerQ, productId };
-  const nextCursor = result.kind === 'OK' ? result.data.nextCursor : null;
-  const showFirst =
-    cursor !== undefined &&
-    result.kind !== 'FORBIDDEN' &&
-    result.kind !== 'INVALID_STATUS' &&
-    result.kind !== 'INVALID_PRODUCT' &&
-    result.kind !== 'INVALID_SEARCH';
-  const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
-
+function sellerShell(
+  session: WebSession,
+  mode: DemoMode | null,
+  children: ReactElement,
+): ReactElement {
   return (
     <AppShell
       key={actingScope(session)}
@@ -356,13 +333,100 @@ export default async function SellerOffersPage({
           مشخص نیست پرداخت‌ها شبیه‌سازی‌شده‌اند یا واقعی.
         </Alert>
       )}
-      {readFlash(session, params[FLASH_PARAM], 'offers', [OFFER_SAVED]) && (
-        <Alert tone="success" title="درخواست شما ثبت شد">
-          {status
-            ? 'اگر پیشنهاد دیگر در این فهرست نیست، «همهٔ وضعیت‌ها» را انتخاب کنید.'
-            : 'وضعیت فعلی پیشنهاد را در فهرست بررسی کنید.'}
+      {children}
+    </AppShell>
+  );
+}
+
+async function focusedOffer(session: WebSession, token: unknown): Promise<ReactElement> {
+  const saved = readSavedOfferLink(session, token);
+  if (!saved) return sellerShell(session, null, <NoAccessState />);
+  const result = await findSavedOffer(session, saved);
+  const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
+  return sellerShell(
+    session,
+    mode,
+    <Section headingId="seller-offers" title="پیشنهاد ذخیره‌شده">
+      <ButtonLink href={pageHref(session, '/marketplace/offers', saved.filters)} tone="quiet">
+        بازگشت به فهرست پیشنهادها
+      </ButtonLink>
+      {result.kind === 'OK' ? (
+        <OffersTable
+          session={session}
+          offers={result.data.items}
+          products={result.data.products}
+          filters={saved.filters}
+        />
+      ) : result.kind === 'FORBIDDEN' ? (
+        <NoAccessState />
+      ) : result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE' ? (
+        <ErrorState
+          title="دریافت پیشنهاد ممکن نشد"
+          correlationId={result.correlationId}
+          code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
+        />
+      ) : (
+        <Alert tone="warning" title="نمایش پیشنهاد ذخیره‌شده ممکن نشد">
+          به فهرست پیشنهادها برگردید و دوباره جست‌وجو کنید.
         </Alert>
       )}
+    </Section>,
+  );
+}
+
+export default async function SellerOffersPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}): Promise<ReactElement> {
+  const session = await currentSession();
+  if (!session) redirect('/login?returnTo=/marketplace/offers');
+
+  const params = await pageParams(session, searchParams);
+  if (params.focus !== undefined) return focusedOffer(session, params.focus);
+  const { cursor } = params;
+  const result = await listSellerOffers(
+    session,
+    cursor,
+    params.status,
+    params.offerQ,
+    params.productId,
+  );
+  const offerQ = parseSellerOfferQuery(params.offerQ).data;
+  const productId = sellerProductFilter.safeParse(params.productId).data;
+  const status = sellerOfferFilter.options.find((value) => value === params.status);
+  const filters = { status, offerQ, productId };
+  const nextCursor = result.kind === 'OK' ? result.data.nextCursor : null;
+  const showFirst =
+    cursor !== undefined &&
+    result.kind !== 'FORBIDDEN' &&
+    result.kind !== 'INVALID_STATUS' &&
+    result.kind !== 'INVALID_PRODUCT' &&
+    result.kind !== 'INVALID_SEARCH';
+  const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
+
+  const saved = readSavedOfferLink(session, params.saved);
+  return sellerShell(
+    session,
+    mode,
+    <>
+      {saved &&
+        typeof params.saved === 'string' &&
+        result.kind === 'OK' &&
+        readFlash(session, params[FLASH_PARAM], saved.offerId, [OFFER_SAVED]) && (
+          <Alert tone="success" title="درخواست شما ثبت شد">
+            {result.data.items.some(({ id }) => id === saved.offerId) ? (
+              'وضعیت فعلی پیشنهاد را در فهرست بررسی کنید.'
+            ) : (
+              <ButtonLink
+                href={pageHref(session, '/marketplace/offers', { focus: params.saved })}
+                tone="quiet"
+              >
+                مشاهدهٔ پیشنهاد ذخیره‌شده
+              </ButtonLink>
+            )}
+          </Alert>
+        )}
       {result.kind === 'OK' && status !== 'SUSPENDED' && (
         <Section headingId="seller-offer-create" title="پیشنهاد جدید">
           <p className="text-sm">
@@ -538,6 +602,6 @@ export default async function SellerOffersPage({
           </nav>
         )}
       </Section>
-    </AppShell>
+    </>,
   );
 }
