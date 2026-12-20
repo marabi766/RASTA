@@ -54,6 +54,7 @@ import {
   myPurchaseQuerySchema,
   purchaseLookupSchema,
   myRewardsQuerySchema,
+  outstandingStatuses,
   purchaseDiscrepancies,
   updateRewardRuleSchema,
   type CreateParticipationRuleDto,
@@ -128,11 +129,18 @@ export class RewardController {
       'Purchase history only. Include orders with a grant outside the member’s frozen evaluation (evaluation) or differing from its reserved points (points). Unknown attribution never qualifies. Rule and date filters still narrow the grants shown and summed.',
   })
   @ApiQuery({
+    name: 'outstandingStatus',
+    required: false,
+    enum: [...outstandingStatuses],
+    description:
+      'On purchase history without grant filters or a grant cursor, narrow outstandingPurchases to no frozen grants posted (unposted) or some posted (partial). Does not narrow summaries or grant history.',
+  })
+  @ApiQuery({
     name: 'outstandingCursor',
     required: false,
     schema: { type: 'string', pattern: '^[A-Za-z0-9_-]{32}[a-f0-9]{64}$' },
     description:
-      'Pass nextOutstandingCursor on unfiltered purchase history without a grant cursor.',
+      'Pass nextOutstandingCursor with the same outstandingStatus and no grant filters or grant cursor.',
   })
   @ApiQuery({
     name: 'ruleGrantId',

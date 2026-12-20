@@ -67,7 +67,15 @@ const ruleSubtotal = z
 
 const outstandingPurpose = 'reward-outstanding-page';
 const outstandingCursorSchema = z.string().regex(/^[A-Za-z0-9_-]{32}[a-f0-9]{64}$/);
-const outstandingLink = z.strictObject({ cursor: outstandingCursorSchema });
+const outstandingStatusSchema = z.enum(['unposted', 'partial']);
+export type OutstandingStatus = z.infer<typeof outstandingStatusSchema>;
+export function isOutstandingStatus(value: unknown): value is OutstandingStatus {
+  return outstandingStatusSchema.safeParse(value).success;
+}
+const outstandingLink = z.strictObject({
+  cursor: outstandingCursorSchema,
+  outstandingStatus: outstandingStatusSchema.optional(),
+});
 const rulePurpose = 'reward-purchase-rule';
 const purchasePurpose = 'reward-purchase';
 const purchaseLinkSeconds = 60 * 60;
@@ -175,6 +183,7 @@ const evaluationLookup = z.object({
 });
 const recheckPage = z.object({
   limit: z.int().min(1).max(EXPANDED_GRANT_LIMIT).optional(),
+  outstandingStatus: outstandingStatusSchema.optional(),
   outstandingCursor: z.string().optional(),
 });
 const recheckLink = recheckPage.extend(evaluationLookup.shape);
@@ -232,21 +241,32 @@ export async function lookupPurchase(session: WebSession, orderId: unknown): Pro
 export async function recheckPurchase(
   session: WebSession,
   token: unknown,
-): Promise<LookupResult & { limit?: string; outstandingCursor?: string }> {
+): Promise<
+  LookupResult & {
+    limit?: string;
+    outstandingStatus?: OutstandingStatus;
+    outstandingCursor?: string;
+  }
+> {
   const link =
     verifyPayload(session, recheckPurpose, token, recheckLink) ??
     verifyPayload(session, recheckPurpose, token, postedRecheckLink);
   if (!link) return { lookup: 'stale' };
-  const { limit, outstandingCursor } = link;
+  const { limit, outstandingStatus, outstandingCursor } = link;
   // The page link may expire before the form. Keep its original signature and expiry.
-  if (
-    outstandingCursor !== undefined &&
-    !verifyPayload(session, outstandingPurpose, outstandingCursor, outstandingLink)
-  ) {
-    return { lookup: 'stale' };
+  if (outstandingCursor !== undefined) {
+    const continuation = verifyPayload(
+      session,
+      outstandingPurpose,
+      outstandingCursor,
+      outstandingLink,
+    );
+    if (!continuation || continuation.outstandingStatus !== outstandingStatus)
+      return { lookup: 'stale' };
   }
   const page = {
     ...(limit !== undefined && { limit: String(limit) }),
+    ...(outstandingStatus && { outstandingStatus }),
     ...(outstandingCursor !== undefined && { outstandingCursor }),
   };
   if ('detail' in link) {
@@ -323,6 +343,7 @@ export async function fetchMyRewards(
   rule?: string | string[],
   outstandingCursor?: string | string[],
   discrepancy?: string | string[],
+  outstandingStatus?: string | string[],
 ): Promise<
   | ReadResult<MyRewards>
   | { kind: 'INVALID_HISTORY'; correlationId?: string }
@@ -362,10 +383,19 @@ export async function fetchMyRewards(
   }
   const canPageOutstanding =
     purchases && !cursor && !selected && !grantedFrom && !grantedThrough && !discrepancy;
+  if (
+    outstandingStatus !== undefined &&
+    (!canPageOutstanding || !isOutstandingStatus(outstandingStatus))
+  )
+    return { kind: 'INVALID_HISTORY' };
   const continuation = canPageOutstanding
     ? verifyPayload(session, outstandingPurpose, outstandingCursor, outstandingLink)
     : null;
-  if (outstandingCursor !== undefined && !continuation) return { kind: 'INVALID_HISTORY' };
+  if (
+    outstandingCursor !== undefined &&
+    (!continuation || continuation.outstandingStatus !== outstandingStatus)
+  )
+    return { kind: 'INVALID_HISTORY' };
   const limit = requestedLimit ?? RECENT_GRANT_LIMIT;
   if (detail !== undefined) {
     const link = purchases && verifyPayload(session, purchasePurpose, detail, purchaseLink);
@@ -531,15 +561,19 @@ export async function fetchMyRewards(
         outstandingPurchases,
         nextOutstandingCursor,
       }) => {
-        if (continuation && !outstandingPurchases) return false;
+        if ((continuation || outstandingStatus) && !outstandingPurchases) return false;
         if (outstandingSummary) {
           const { orderCount, outstandingPoints } = outstandingSummary;
           const visible = outstandingPurchases?.length ?? 0;
           const unseen = orderCount - visible;
-          // A continuation anchor can already have posted since the previous read.
+          // Totals cover both statuses. A continuation anchor may already have posted.
           if (
             unseen < Number(!!nextOutstandingCursor) ||
-            (outstandingPurchases && !continuation && !nextOutstandingCursor && unseen !== 0)
+            (outstandingPurchases &&
+              !outstandingStatus &&
+              !continuation &&
+              !nextOutstandingCursor &&
+              unseen !== 0)
           )
             return false;
           const visibleRules =
@@ -592,6 +626,9 @@ export async function fetchMyRewards(
         let previousTime = Infinity;
         const references = new Set<string>();
         for (const { evaluatedAt, matchedGrantId, evaluationRef } of outstandingPurchases ?? []) {
+          if (outstandingStatus === 'unposted' && (matchedGrantId !== null || !evaluationRef))
+            return false;
+          if (outstandingStatus === 'partial' && matchedGrantId === null) return false;
           const time = Date.parse(evaluatedAt);
           if (time > previousTime) return false;
           previousTime = time;
@@ -667,6 +704,7 @@ export async function fetchMyRewards(
   if (grantedThrough) query.set('grantedThrough', grantedThrough);
   if (selected) query.set('ruleGrantId', selected.grantId);
   if (cursor) query.set('cursor', cursor);
+  if (outstandingStatus) query.set('outstandingStatus', outstandingStatus);
   if (continuation) query.set('outstandingCursor', continuation.cursor);
   const result = await readFromGateway(session, query.size ? `${path}?${query}` : path, schema);
   if (
@@ -698,7 +736,7 @@ export async function fetchMyRewards(
         nextOutstandingCursor: signPayload(
           session,
           outstandingPurpose,
-          { cursor: result.data.nextOutstandingCursor },
+          { cursor: result.data.nextOutstandingCursor, outstandingStatus },
           purchaseLinkSeconds,
         ),
       }),
@@ -718,6 +756,7 @@ export async function fetchMyRewards(
                     {
                       ...(detailToken ? { detail: detailToken } : { evaluationRef, evaluatedAt }),
                       limit: requestedLimit,
+                      outstandingStatus,
                       ...(continuation && { outstandingCursor }),
                     },
                     purchaseLinkSeconds,

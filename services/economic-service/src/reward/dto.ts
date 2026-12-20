@@ -231,6 +231,7 @@ export type ListRewardRulesQuery = z.infer<typeof listRewardRulesQuerySchema>;
 const grantDay = z.iso.date().refine((day) => !day.startsWith('0000-'));
 export const purchaseDiscrepancies = ['points', 'shortfall', 'excess', 'evaluation'] as const;
 
+export const outstandingStatuses = ['unposted', 'partial'] as const;
 export const myRewardsQuerySchema = z
   .object({
     // Purchase grants are readable here but are not configurable reward rule triggers.
@@ -241,6 +242,7 @@ export const myRewardsQuerySchema = z
     grantedFrom: grantDay.optional(),
     grantedThrough: grantDay.optional(),
     limit: numberInput(z.number().int().min(1).max(100)).prefault(25),
+    outstandingStatus: z.enum(outstandingStatuses).optional(),
     outstandingCursor: z
       .string()
       .regex(/^[A-Za-z0-9_-]{32}[a-f0-9]{64}$/)
@@ -257,6 +259,7 @@ export const myRewardsQuerySchema = z
   .refine(
     ({
       outstandingCursor,
+      outstandingStatus,
       triggerEvent,
       cursor,
       grantedFrom,
@@ -264,14 +267,14 @@ export const myRewardsQuerySchema = z
       ruleGrantId,
       discrepancy,
     }) =>
-      !outstandingCursor ||
+      (!outstandingCursor && !outstandingStatus) ||
       (!!triggerEvent &&
         !cursor &&
         !grantedFrom &&
         !grantedThrough &&
         !ruleGrantId &&
         !discrepancy),
-    { path: ['outstandingCursor'], message: 'Requires unfiltered purchase history' },
+    { message: 'Outstanding filters and cursors require unfiltered purchase history' },
   )
   .refine(
     ({ triggerEvent, grantedFrom, grantedThrough, ruleGrantId, discrepancy }) =>

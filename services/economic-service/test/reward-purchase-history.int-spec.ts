@@ -140,20 +140,19 @@ it('keeps six frozen purchases across both cursors and subtracts each posted rul
             })),
           });
           await tx.rewardBalance.create({ data: { ...member, totalPoints: 0 } });
-          await tx.rewardSourceEvaluation.createMany({
-            data: orders.map((sourceReference, index) => ({
-              organizationId,
-              subjectUserId: userId,
-              triggerEvent,
-              sourceReference,
-              eventId: 'EVT_' + ulid(),
-              origin: 'EVENT',
-              outcome: 'EVALUATED',
-              occurredAt: at,
-              evaluatedAt: new Date(at.getTime() + index * 1000),
-              ruleIds: [firstRule, secondRule, firstRule],
-            })),
+          const evaluation = (sourceReference: string, index: number) => ({
+            organizationId,
+            subjectUserId: userId,
+            triggerEvent,
+            sourceReference,
+            eventId: 'EVT_' + ulid(),
+            origin: 'EVENT',
+            outcome: 'EVALUATED',
+            occurredAt: at,
+            evaluatedAt: new Date(at.getTime() + index * 1000),
+            ruleIds: [firstRule, secondRule, firstRule],
           });
+          await tx.rewardSourceEvaluation.createMany({ data: orders.map(evaluation) });
           // Only the sixth order, hidden on the next page, lacks one frozen amount.
           await tx.$executeRaw`
             INSERT INTO reward_purchase_reservation_detail
@@ -247,6 +246,49 @@ it('keeps six frozen purchases across both cursors and subtracts each posted rul
           });
           expect(next.outstandingSummary).toMatchObject({ orderCount: 5, outstandingPoints: 53 });
           expect(next.outstandingSummary).toEqual(grants.outstandingSummary);
+
+          // Interleave six purchases per status. Order zero is already complete.
+          const more = Array.from({ length: 7 }, () => 'ORD_' + ulid());
+          await tx.rewardSourceEvaluation.createMany({
+            data: more.map((id, i) => evaluation(id, orders.length + i)),
+          });
+          orders.push(...more);
+          for (const index of [3, 5, 7, 9, 11])
+            expect(await post(orders[index]!, firstRule, 7)).toBe(1);
+          const page = async (
+            outstandingStatus: 'partial' | 'unposted',
+            indices: number[],
+            outstandingCursor?: string,
+          ): Promise<string | undefined> => {
+            const result = await history.myRewards(1, undefined, triggerEvent, {
+              outstandingStatus,
+              outstandingCursor,
+              includeReservedPoints: 'true',
+            });
+            expect(result.outstandingSummary).toMatchObject({
+              orderCount: 12,
+              outstandingPoints: null,
+            });
+            expect(result.outstandingPurchases).toMatchObject(
+              indices.map((index) => ({
+                evaluatedAt: new Date(at.getTime() + index * 1000).toISOString(),
+                outstandingRuleCount: outstandingStatus === 'partial' ? 1 : 2,
+                matchedGrantId: outstandingStatus === 'partial' ? expect.any(String) : null,
+              })),
+            );
+            return result.nextOutstandingCursor;
+          };
+          const unpostedCursor = await page('unposted', [12, 10, 8, 6, 4]);
+          const partialCursor = await page('partial', [11, 9, 7, 5, 3]);
+          expect(unpostedCursor).toBeDefined();
+          expect(partialCursor).toBeDefined();
+          expect(await page('partial', [1], partialCursor)).toBeUndefined();
+          // The boundary remains usable after its purchase moves into the other list.
+          expect(await post(orders[4]!, firstRule, 7)).toBe(1);
+          expect(await page('unposted', [2], unpostedCursor)).toBeUndefined();
+          expect(await page('unposted', [12, 10, 8, 6, 2])).toBeUndefined();
+          const moved = await page('partial', [11, 9, 7, 5, 4]);
+          expect(await page('partial', [3, 1], moved)).toBeUndefined();
           throw rollback;
         }),
       ),

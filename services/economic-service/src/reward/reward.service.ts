@@ -231,10 +231,25 @@ function outstandingReservationPoints(
   return total;
 }
 
+type OutstandingStatus = MyRewardsQuery['outstandingStatus'];
+
 // An opaque discriminator for simultaneous decisions, never an authorization credential.
-function evaluationReference(owner: RewardOwner, evaluatedAt: Date, source: string): string {
+function evaluationReference(
+  owner: RewardOwner,
+  evaluatedAt: Date,
+  source: string,
+  status?: OutstandingStatus,
+): string {
   return createHash('sha256')
-    .update(JSON.stringify([owner.organizationId, owner.userId, evaluatedAt, source]))
+    .update(
+      JSON.stringify([
+        owner.organizationId,
+        owner.userId,
+        evaluatedAt,
+        source,
+        ...(status ? [status] : []),
+      ]),
+    )
     .digest('hex');
 }
 
@@ -244,6 +259,7 @@ async function findOwnedEvaluation(
   tx: Pick<ExtendedPrismaClient, 'rewardSourceEvaluation'>,
   scope: RewardOwner,
   input: EvaluationKey,
+  status?: OutstandingStatus,
 ): Promise<
   | Prisma.RewardSourceEvaluationGetPayload<{
       select: typeof purchaseEvaluation & { evaluatedAt: true };
@@ -266,7 +282,8 @@ async function findOwnedEvaluation(
       matchesPurchaseEvaluation(row, scope, row.sourceReference) &&
       row.outcome === 'EVALUATED' &&
       row.evaluatedAt.toISOString() === input.evaluatedAt &&
-      evaluationReference(scope, row.evaluatedAt, row.sourceReference) === input.evaluationRef,
+      evaluationReference(scope, row.evaluatedAt, row.sourceReference, status) ===
+        input.evaluationRef,
   );
 }
 
@@ -277,13 +294,14 @@ async function outstandingBoundary(
   tx: Pick<ExtendedPrismaClient, 'rewardSourceEvaluation'>,
   owner: RewardOwner,
   cursor: string,
+  status: OutstandingStatus,
 ): Promise<Prisma.Sql> {
   const encoded = cursor.slice(0, INSTANT_CHARS);
   const input = evaluationKeySchema.safeParse({
     evaluatedAt: Buffer.from(encoded, 'base64url').toString('utf8'),
     evaluationRef: cursor.slice(INSTANT_CHARS),
   });
-  const anchor = input.success && (await findOwnedEvaluation(tx, owner, input.data));
+  const anchor = input.success && (await findOwnedEvaluation(tx, owner, input.data, status));
   if (!anchor) {
     const message = 'Invalid outstanding purchase cursor';
     throw RastaError.validation([{ path: 'outstandingCursor', message }], message);
@@ -358,7 +376,15 @@ async function outstandingPage(
   tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
   owner: RewardOwner,
   boundary: Prisma.Sql,
+  status: OutstandingStatus,
 ): Promise<{ outstandingPurchases: OutstandingPurchase[]; nextOutstandingCursor?: string }> {
+  // Match posted grants only against the evaluation's distinct frozen rules.
+  const posted =
+    status === 'unposted'
+      ? Prisma.sql`AND rules.anchor IS NULL`
+      : status === 'partial'
+        ? Prisma.sql`AND rules.anchor IS NOT NULL`
+        : Prisma.empty;
   type Row = Omit<OutstandingPurchase, 'evaluatedAt' | 'evaluationRef'> & {
     evaluatedAt: Date;
     sourceReference: string;
@@ -367,7 +393,7 @@ async function outstandingPage(
     SELECT e.organization_id AS "organizationId", e.subject_user_id AS "userId",
            e.trigger_event AS "triggerEvent", e.outcome, e.evaluated_at AS "evaluatedAt",
            e.source_reference AS "sourceReference", rules.remaining AS "outstandingRuleCount", rules.anchor AS "matchedGrantId"
-    ${outstandingEvaluations(owner, false)} ${boundary}
+    ${outstandingEvaluations(owner, false)} ${posted} ${boundary}
     ORDER BY e.evaluated_at DESC, e.source_reference DESC
     LIMIT ${OUTSTANDING_PURCHASE_LIMIT + 1}
   `);
@@ -403,7 +429,7 @@ async function outstandingPage(
   return {
     outstandingPurchases,
     nextOutstandingCursor:
-      time + evaluationReference(owner, last.evaluatedAt, last.sourceReference),
+      time + evaluationReference(owner, last.evaluatedAt, last.sourceReference, status),
   };
 }
 
@@ -1678,6 +1704,7 @@ export class RewardService {
       | 'grantedFrom'
       | 'grantedThrough'
       | 'ruleGrantId'
+      | 'outstandingStatus'
       | 'outstandingCursor'
       | 'discrepancy'
       | 'includeReservedPoints'
@@ -1691,7 +1718,7 @@ export class RewardService {
     return this.prisma.client.$transaction(
       async (tx) => {
         const outstandingAfter = range.outstandingCursor
-          ? await outstandingBoundary(tx, scope, range.outstandingCursor)
+          ? await outstandingBoundary(tx, scope, range.outstandingCursor, range.outstandingStatus)
           : Prisma.empty;
         // Ranks change with the date range. Resolve the rule from an owned grant
         // in this snapshot, even when the new range excludes that grant.
@@ -1813,7 +1840,7 @@ export class RewardService {
           !filter.discrepancy &&
           !bounds.gte &&
           !bounds.lt
-            ? await outstandingPage(tx, scope, outstandingAfter)
+            ? await outstandingPage(tx, scope, outstandingAfter, range.outstandingStatus)
             : {}),
           ...(triggerEvent === PURCHASE_TRIGGER && range.includeReservedPoints === 'true'
             ? { outstandingSummary: await outstandingTotals(tx, scope) }
