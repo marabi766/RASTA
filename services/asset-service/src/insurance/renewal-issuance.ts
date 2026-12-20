@@ -14,6 +14,7 @@ import {
   FixtureNewSaleProvider,
   fixtureCommandSchema,
   insuranceSimulationBodySchema,
+  type Operation,
   type PreparedSimulation,
 } from './new-sale-issuance';
 
@@ -28,8 +29,10 @@ const boundRenewalSchema = renewalSchema.omit({ ownershipGeneration: true }).ext
 const renewalCommand = z.union([renewalSchema, boundRenewalSchema]);
 
 // ADR-046: isolated fixture only. No issuance, policy write, event or payment.
-export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter {
-  protected async prepare(input: unknown): Promise<PreparedSimulation> {
+export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
+  Pick<InsuranceService, 'compareQuotes' | 'assertRenewalStatusAccess'>
+> {
+  protected async prepare(input: unknown, operation: Operation): Promise<PreparedSimulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const { data } = renewalCommand.safeParse(input);
@@ -43,6 +46,16 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter {
     // Unlike a new sale, even a replay depends on the policy still being
     // renewable. Check before joining an in-flight call or reading its outcome.
     const recheck = async (): Promise<void> => {
+      // Only a bound lookup can use the exact selection hashed into the durable
+      // attempt. Every dispatch and legacy replay still needs a fresh offer.
+      if (operation === 'lookup' && 'ownershipBinding' in review) {
+        return this.insurance.assertRenewalStatusAccess(
+          assetId,
+          renewalPolicyId,
+          review.ownershipBinding,
+          selection.window,
+        );
+      }
       const current = await this.insurance.compareQuotes(
         assetId,
         renewalPolicyId,

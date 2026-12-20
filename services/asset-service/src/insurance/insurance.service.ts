@@ -269,6 +269,31 @@ export class InsuranceService {
     }
   }
 
+  async assertRenewalStatusAccess(
+    assetId: string,
+    renewalPolicyId: string,
+    reviewedOwnership: string,
+    window: InsuranceWindow,
+  ): Promise<void> {
+    this.assertInsuranceEnabled();
+    const { organizationId } = this.comparisonAccess();
+    const current = await this.comparisonContext({
+      organizationId,
+      assetId,
+      renewalPolicyId,
+      reviewedOwnership,
+      includeOverlap: false,
+      bindOwnership: false,
+    });
+    if (
+      current.window.coverage !== window.coverage ||
+      current.window.validFrom !== window.validFrom ||
+      current.window.validTo !== window.validTo
+    ) {
+      throw RastaError.businessRule('Insurance comparison window changed.');
+    }
+  }
+
   async compareQuotes(
     assetId: string,
     renewalPolicyId?: string,

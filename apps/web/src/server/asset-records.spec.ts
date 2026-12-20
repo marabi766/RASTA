@@ -1595,6 +1595,17 @@ describe('reading', () => {
               await withFetch(
                 async (url, init) => {
                   methods.push(init?.method);
+                  if (init?.method === 'POST') {
+                    expect(String(url)).toBe(endpoint + '/insurance-simulations');
+                    expect(JSON.parse(String(init.body))).toMatchObject({
+                      operation: 'RENEWAL_STATUS',
+                      receipt: 'BOUND_V1',
+                      renewalPolicyId: renewal.id,
+                      ownershipBinding: binding,
+                      selection: { sample: 'sampleB', window: renewing.window, offer: selected },
+                    });
+                    return answering({ status: 'UNVERIFIED' }).impl(url, init);
+                  }
                   return String(url).endsWith('/insurance-policies')
                     ? answering([renewal]).impl(url, init)
                     : gateway.impl(url, init);
@@ -1610,12 +1621,12 @@ describe('reading', () => {
                     tokens: {},
                   });
                   expect(await submit(form, ASSET, policy)).toEqual({
-                    kind: expected,
+                    kind: policy ? 'UNVERIFIED' : expected,
                     confirmation: form.recoveryReference,
                   });
                 },
               );
-              expect(methods).toEqual(policy ? ['GET', 'GET', 'GET'] : ['GET', 'GET']);
+              expect(methods).toEqual(policy ? ['GET', 'GET', 'POST'] : ['GET', 'GET']);
             }
             for (const status of [401, 403, 404]) {
               const denied = await withFetch(answering({}, status).impl, () =>
@@ -1738,28 +1749,65 @@ describe('reading', () => {
           },
         );
 
-        it('checks a lost renewal reply with the original key until both policy and ownership proofs match', async () => {
+        it('keeps restored terms private when the current policy changes or becomes ineligible', async () => {
+          const form = await renewalConfirmation();
+          form.delete(SUBMISSION_FIELD);
+          form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);
+          expect(form.recoveryReference.length).toBeLessThanOrEqual(2048);
+          expect(form.recoveryReference).not.toContain(binding);
+          expect(form.recoveryReference).not.toContain(selected.premiumMinor);
+          for (const [policy, result] of [
+            [
+              { ...renewal, premiumMinor: '1' },
+              { kind: 'STATUS_TERMS_CHANGED', confirmation: form.recoveryReference },
+            ],
+            [
+              { ...renewal, renewalEligible: false },
+              {
+                kind: 'UNAVAILABLE',
+                comparisonHref: expect.stringContaining(
+                  `/assets/${ASSET}?renewalPolicyId=${renewal.id}&`,
+                ),
+              },
+            ],
+          ] as const) {
+            const gateway = answering([policy]);
+            expect(await withFetch(gateway.impl, () => submit(form, ASSET, renewal.id))).toEqual(
+              result,
+            );
+            expect(gateway.urls).toEqual([endpoint + '/insurance-policies']);
+          }
+        });
+
+        it('checks a lost renewal reply with the original key and amounts after repricing', async () => {
           const form = await renewalConfirmation();
           const confirmation = String(form.get(SUBMISSION_FIELD));
           form.set('premiumMinor', '1');
           form.set('ownershipGeneration', '9');
           form.set('ownershipBinding', 'C'.repeat(43));
           const posts: { key: string | null; body: unknown }[] = [];
+          let quoteReads = 0;
+          let policyReads = 0;
           await withFetch(
             async (url, init) => {
               const headers = new Headers(init?.headers);
               expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
               expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
               if (init?.method === 'GET') {
-                if (String(url) === endpoint + '/insurance-policies')
+                if (String(url) === endpoint + '/insurance-policies') {
+                  policyReads++;
                   return answering([renewal]).impl(url, init);
+                }
                 expect(String(url)).toBe(
                   endpoint +
                     '/insurance-quotes?renewalPolicyId=' +
                     renewal.id +
                     '&bindOwnership=true',
                 );
-                return answering(boundRenewal).impl(url, init);
+                quoteReads++;
+                return answering(
+                  posts.length ? { ...repricedRenewal, ownershipBinding: binding } : boundRenewal,
+                ).impl(url, init);
               }
               expect(String(url)).toBe(endpoint + '/insurance-simulations');
               expect(init?.method).toBe('POST');
@@ -1773,6 +1821,7 @@ describe('reading', () => {
                 boundReceipt(headers, 'sampleB', {
                   validFrom: renewing.window.validFrom,
                   validTo: renewing.window.validTo,
+                  ...(posts.length === 5 && fresh),
                   renewalPolicyId: posts.length === 4 ? otherPolicy : renewal.id,
                   ownershipBinding: posts.length === 3 ? 'B'.repeat(43) : binding,
                 }),
@@ -1791,6 +1840,7 @@ describe('reading', () => {
                 kind: 'UNVERIFIED',
                 confirmation: form.recoveryReference,
               });
+              expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
               expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
               expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
               expect(await submit(form, ASSET, renewal.id)).toEqual({
@@ -1816,7 +1866,9 @@ describe('reading', () => {
             },
           };
           const check = { key, body: { ...body, operation: 'RENEWAL_STATUS' } };
-          expect(posts).toEqual([{ key, body }, check, check, check, check]);
+          expect(posts).toEqual([{ key, body }, check, check, check, check, check]);
+          expect(quoteReads).toBe(1);
+          expect(policyReads).toBe(posts.length);
         });
 
         it.each(['policies', 'quotes'])(
