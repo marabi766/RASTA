@@ -773,23 +773,99 @@ describe('fixture comparison', () => {
 
     const byDate = () =>
       within(screen.getByRole('group', { name: 'جست‌وجو در سوابق بیمه بر اساس تاریخ' }));
+    const startInput = (): HTMLElement => byDate().getByRole('textbox', { name: /تاریخ آغاز/ });
+    const endInput = (): HTMLElement => byDate().getByRole('textbox', { name: /تاریخ پایان/ });
+    const enterEnd = (value: string): void => {
+      fireEvent.change(endInput(), { target: { value } });
+    };
     const enterDate = (value: string): void => {
-      fireEvent.change(byDate().getByRole('textbox'), { target: { value } });
+      fireEvent.change(startInput(), { target: { value } });
     };
 
-    describe('recorded periods by Tehran day', () => {
+    describe('recorded periods by Tehran date range', () => {
       const start = '2027-01-10T20:30:00.000Z';
       const end = '2027-01-11T20:30:00.000Z';
       const day = '۱۴۰۵/۱۰/۲۱';
       const gapLabel = 'فاصله‌های زمانی در سوابق';
       const summary = (): HTMLElement => byDate().getByRole('region', { name: gapLabel });
       const selectCoverage = (value: string): void => {
-        fireEvent.change(byDate().getByRole('combobox', { name: 'نوع پوشش در روز انتخابی' }), {
+        fireEvent.change(byDate().getByRole('combobox', { name: 'نوع پوشش در بازهٔ انتخابی' }), {
           target: { value },
         });
       };
       const gapTimes = (): string[] =>
         Array.from(summary().querySelectorAll('time'), (time) => time.dateTime);
+
+      it('joins adjacent and overlapping periods across midnight only within one coverage', () => {
+        const finish = '2027-01-13T20:30:00.000Z';
+        const gapStart = '2027-01-12T20:30:00.000Z';
+        const gapEnd = '2027-01-12T20:30:00.001Z';
+        const before = another(1, { validTo: start });
+        const first = another(2, { validTo: end });
+        const adjacent = another(3, { validFrom: end, validTo: '2027-01-12T10:00:00Z' });
+        const overlap = another(4, { validFrom: '2027-01-12T09:00:00Z', validTo: gapStart });
+        const last = another(5, { validFrom: gapEnd, validTo: finish, historyAnchor: 'last-day' });
+        const after = another(6, { validFrom: finish, validTo: '2027-01-14T20:30:00Z' });
+        const other = another(7, { coverage: 'COMPREHENSIVE', validTo: finish });
+        const records = [after, last, other, overlap, before, adjacent, first];
+        render(<AssetRecords now={NOW} inspections={ok([])} policies={ok(records)} />);
+        enterDate(day);
+        enterEnd('۱۴۰۵/۱۰/۲۳');
+        selectCoverage('THIRD_PARTY');
+        expect(gapTimes()).toEqual([gapStart, gapEnd]);
+        expect(byDate().getByText(/۴ دوره در سوابق قابل مشاهده/)).toBeVisible();
+        for (const record of [before, after, other])
+          expect(byDate().queryByText(record.policyNumber)).toBeNull();
+        expect(byDate().getByText(/استعلام زنده از بیمه‌گر را تأیید نمی‌کند/)).toBeVisible();
+        fireEvent.click(byDate().getByRole('button', { name: /نمایش در فهرست بیمه‌نامه‌ها/ }));
+        expect(document.getElementById(last.historyAnchor!)).toHaveFocus();
+        selectCoverage('COMPREHENSIVE');
+        expect(summary()).toHaveTextContent('برای این بازه فاصله‌ای نیست');
+        selectCoverage('LIABILITY');
+        expect(gapTimes()).toEqual([start, finish]);
+      });
+
+      it('withdraws matches and gaps on reversed, incomplete or malformed ranges', () => {
+        const record = another(1, { validFrom: start, validTo: end });
+        render(<AssetRecords now={NOW} inspections={ok([])} policies={ok([record])} />);
+        enterDate(day);
+        selectCoverage('THIRD_PARTY');
+        enterEnd(day);
+        expect(gapTimes()).toEqual([]);
+        enterEnd('۱۴۰۵/۱۰/۲۰');
+        expect(byDate().getByRole('alert')).toHaveTextContent('پیش از تاریخ آغاز');
+        expect(byDate().queryByRole('region')).toBeNull();
+        expect(byDate().queryByRole('list')).toBeNull();
+        enterEnd('۱۴۰۵/۱۳/۲۰');
+        expect(endInput()).toHaveAttribute('aria-invalid', 'true');
+        expect(byDate().queryByText(record.policyNumber)).toBeNull();
+        enterEnd('');
+        expect(byDate().getByText(record.policyNumber)).toBeVisible();
+        enterEnd(day);
+        enterDate('');
+        expect(byDate().getByRole('alert')).toHaveTextContent('تاریخ آغاز را وارد کنید');
+        expect(byDate().queryByRole('region')).toBeNull();
+        expect(byDate().queryByRole('list')).toBeNull();
+      });
+
+      it('uses the end picker across the Tehran offset change and resets both dates on asset switch', async () => {
+        const props = { ...renewalProps, renewal: undefined };
+        const { rerender } = render(<AssetRecords {...props} />);
+        enterDate('۱۴۰۰/۰۱/۰۱');
+        enterEnd('۱۴۰۰/۰۱/۰۱');
+        selectCoverage('LIABILITY');
+        fireEvent.click(byDate().getAllByText('انتخاب از تقویم شمسی')[1]!);
+        fireEvent.change(await byDate().findByLabelText('روز'), { target: { value: '2' } });
+        fireEvent.click(byDate().getByRole('button', { name: 'اعمال تاریخ' }));
+        expect(await byDate().findByText(/۱۴۰۰\/۰۱\/۰۳ ۰۰:۰۰/)).toBeVisible();
+        expect(gapTimes()).toEqual(['2021-03-20T20:30:00.000Z', '2021-03-22T19:30:00.000Z']);
+        rerender(<AssetRecords {...props} quoteLinks={{ ...quoteLinks, assetId: 'AST-OTHER' }} />);
+        expect(startInput()).toHaveValue('');
+        expect(endInput()).toHaveValue('');
+        expect(byDate().queryByRole('region')).toBeNull();
+        enterDate(day);
+        expect(byDate().getByRole('combobox')).toHaveValue('');
+      });
 
       it('merges unordered, adjacent and nested records without bridging a midday gap across coverages', () => {
         const noon = '2027-01-11T08:30:00.000Z';
@@ -889,7 +965,7 @@ describe('fixture comparison', () => {
         render(<AssetRecords {...renewalProps} policies={ok([matched])} renewal={undefined} />);
         enterDate(day);
         expect(await byDate().findByText(/دوره‌ای در سوابق قابل مشاهده پیدا نشد/)).toBeVisible();
-        fireEvent.click(byDate().getByText('انتخاب از تقویم شمسی'));
+        fireEvent.click(byDate().getAllByText('انتخاب از تقویم شمسی')[0]!);
         fireEvent.change(await byDate().findByLabelText('روز'), { target: { value: '20' } });
         fireEvent.click(byDate().getByRole('button', { name: 'اعمال تاریخ' }));
         expect(await byDate().findByRole('list')).toHaveTextContent(matched.policyNumber);
@@ -897,9 +973,7 @@ describe('fixture comparison', () => {
         expect(await byDate().findByRole('alert')).toBeVisible();
         expect(byDate().queryByRole('list')).toBeNull();
         enterDate('');
-        expect(
-          await byDate().findByRole('textbox', { name: 'تاریخ شمسی به وقت تهران' }),
-        ).toHaveValue('');
+        expect(await byDate().findByRole('textbox', { name: /تاریخ آغاز/ })).toHaveValue('');
         expect(byDate().queryByRole('alert')).toBeNull();
         expect(byDate().queryByText(/پیدا نشد/)).toBeNull();
       });
@@ -1004,7 +1078,7 @@ describe('fixture comparison', () => {
             policies={ok([other])}
           />,
         );
-        expect(byDate().getByRole('textbox')).toHaveValue('');
+        expect(startInput()).toHaveValue('');
         expect(byDate().queryByRole('list')).toBeNull();
         expect(card).not.toBeInTheDocument();
         expect(document.getElementById(other.historyAnchor)).not.toHaveFocus();
@@ -1026,8 +1100,8 @@ describe('fixture comparison', () => {
         expect(results.getAllByText(/مغایرت با نمونه در بیمه‌گر/)).toHaveLength(2);
         expect(results.getByText(/اطلاعات نمونه در دسترس نیست/)).toBeVisible();
         fireEvent.click(byDate().getByRole('button', { name: 'پاک کردن تاریخ' }));
-        expect(byDate().getByRole('textbox')).toHaveFocus();
-        expect(byDate().getByRole('textbox')).toHaveValue('');
+        expect(startInput()).toHaveFocus();
+        expect(startInput()).toHaveValue('');
         expect(byDate().queryByRole('list')).toBeNull();
         expect(input()).toHaveValue(longer.policyNumber);
         expect(mismatch).toBeChecked();
