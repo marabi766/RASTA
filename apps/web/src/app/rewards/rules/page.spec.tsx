@@ -889,7 +889,7 @@ describe('inactive order rule creation', () => {
       if (scenario !== 'foreign' && scenario !== 'offline')
         expect(html).toContain('تکمیل تعمیر و نگهداری');
       gateway.mockClear();
-      expect(await submitRewardRule(form)).toEqual({ kind });
+      expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({ kind });
       expect(gateway).toHaveBeenCalledTimes(1);
       for (const [url, init] of gateway.mock.calls) {
         expect(String(url)).toBe(rulesUrl);
@@ -909,11 +909,21 @@ describe('inactive order rule creation', () => {
       const existing = stored.get(key);
       if (existing) return Response.json(existing, { status: 201 });
       stored.set(key, { ...receipt, ...JSON.parse(String(init.body)) });
-      return new Response(null, { status: 503 });
+      throw new Error('response lost after storage');
     });
-    const first = await submitRewardRule(form);
-    expect(first).toEqual({ kind: 'UNCONFIRMED' });
-    expect(await submitRewardRule(form)).toEqual({ kind: 'CREATED' });
+    const first = await submitRewardRule({ kind: 'IDLE' }, form);
+    const headers = new Headers(gateway.mock.calls[1]?.[1].headers);
+    expect(first).toEqual({
+      kind: 'UNCONFIRMED',
+      submissionId: form.get('submission'),
+      correlationId: headers.get('x-correlation-id'),
+    });
+    expect(headers.get('x-correlation-id')).toBeTruthy();
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    const refused = await submitRewardRule(first, form);
+    expect(refused).toEqual(first);
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(await submitRewardRule(refused, form)).toEqual({ kind: 'CREATED' });
     expect(gateway.mock.calls.map(([, init]) => init.method)).toEqual([
       'GET',
       'POST',
@@ -929,10 +939,55 @@ describe('inactive order rule creation', () => {
       expect(headers.get('x-organization-id')).toBe('ORG-A');
       expect(headers.get('idempotency-key')).toBe(form.get('submission'));
       expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
+      expect(headers.get('idempotency-replay-deadline')).toBe(
+        new Headers(gateway.mock.calls[1]?.[1].headers).get('idempotency-replay-deadline'),
+      );
       expect(JSON.parse(String(init.body))).toStrictEqual(request);
     }
     expect([...stored.values()]).toEqual([receipt]);
   });
+
+  it.each(['UNCONFIRMED', 'IN_PROGRESS'] as const)(
+    'holds the first %s request across key, tenant, CSRF, policy and gateway refusals',
+    async (kind) => {
+      const form = await drawnForm();
+      const other = await drawnForm();
+      const previous = {
+        kind,
+        submissionId: String(form.get('submission')),
+        correlationId: 'COR-FIRST',
+      };
+      const held = { ...previous, kind: 'UNCONFIRMED' };
+      expect(other.get('submission')).not.toBe(previous.submissionId);
+      expect(await submitRewardRule(previous, other)).toEqual(held);
+      jest.mocked(currentSession).mockResolvedValueOnce({
+        ...admin,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+          ...system,
+          sub: 'subject',
+          rasta_uid: 'USR-A',
+        }),
+      });
+      expect(await submitRewardRule(previous, form)).toEqual(held);
+      form.set('csrf', 'forged');
+      expect(await submitRewardRule(previous, form)).toEqual(held);
+      form.set('csrf', admin.csrfToken);
+      expect(gateway).not.toHaveBeenCalled();
+
+      gateway.mockResolvedValueOnce(
+        Response.json({ items: [], orderRuleCreationAvailable: false }),
+      );
+      expect(await submitRewardRule(previous, form)).toEqual(held);
+      gateway
+        .mockResolvedValueOnce(availableRules())
+        .mockResolvedValueOnce(
+          Response.json({ code: 'RATE_LIMIT_EXCEEDED', message: 'busy' }, { status: 429 }),
+        );
+      expect(await submitRewardRule(previous, form)).toEqual(held);
+      expect(gateway.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'POST']);
+    },
+  );
 
   it('omits empty optional fields and verifies their null response', async () => {
     const form = await drawnForm();
@@ -945,7 +1000,7 @@ describe('inactive order rule creation', () => {
           { status: 201 },
         ),
       );
-    expect(await submitRewardRule(form)).toEqual({ kind: 'CREATED' });
+    expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({ kind: 'CREATED' });
     expect(JSON.parse(String(gateway.mock.calls[1]?.[1].body))).toStrictEqual({
       organizationId: 'ORG-A',
       triggerEvent: 'ORDER_COMPLETED',
@@ -981,7 +1036,7 @@ describe('inactive order rule creation', () => {
   ])('refuses %s = %s locally', async (name, value) => {
     const form = await drawnForm();
     form.set(name, value);
-    expect((await submitRewardRule(form)).kind).toBe(
+    expect((await submitRewardRule({ kind: 'IDLE' }, form)).kind).toBe(
       ['csrf', 'submission', 'replay'].includes(name) ? 'REFUSED' : 'INVALID',
     );
     expect(gateway).not.toHaveBeenCalled();
@@ -990,11 +1045,11 @@ describe('inactive order rule creation', () => {
   it('blocks duplicate inputs and expired requests before dispatch', async () => {
     const form = await drawnForm();
     form.append('points', '12');
-    expect(await submitRewardRule(form)).toEqual({ kind: 'INVALID' });
+    expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({ kind: 'INVALID' });
     form.set('points', '37');
     const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600000);
     try {
-      expect(await submitRewardRule(form)).toEqual({ kind: 'EXPIRED' });
+      expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({ kind: 'EXPIRED' });
     } finally {
       clock.mockRestore();
     }
@@ -1025,10 +1080,13 @@ describe('inactive order rule creation', () => {
       },
     ]) {
       jest.mocked(currentSession).mockResolvedValue(session);
-      expect(await submitRewardRule(form)).toEqual({ kind: 'REFUSED' });
+      expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({ kind: 'REFUSED' });
     }
     jest.mocked(currentSession).mockResolvedValue(null);
-    expect(await submitRewardRule(form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({
+      kind: 'REFUSED',
+      reason: 'NO_SESSION',
+    });
     expect(gateway).not.toHaveBeenCalled();
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
     await jest.isolateModulesAsync(async () => {
@@ -1036,7 +1094,7 @@ describe('inactive order rule creation', () => {
       const { currentSession: session } = await import('@/server/current-session');
       const { credentialFetch: request } = await import('@/server/credential-fetch');
       jest.mocked(session).mockResolvedValue(admin);
-      expect(await disabled(form)).toEqual({ kind: 'REFUSED' });
+      expect(await disabled({ kind: 'IDLE' }, form)).toEqual({ kind: 'REFUSED' });
       expect(request).not.toHaveBeenCalled();
     });
   });
@@ -1053,6 +1111,10 @@ describe('inactive order rule creation', () => {
     gateway
       .mockResolvedValueOnce(availableRules())
       .mockResolvedValueOnce(Response.json({ ...receipt, ...change }, { status: 201 }));
-    expect(await submitRewardRule(form)).toEqual({ kind: 'UNCONFIRMED' });
+    expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      submissionId: form.get('submission'),
+      correlationId: expect.any(String),
+    });
   });
 });

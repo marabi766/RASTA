@@ -39,7 +39,9 @@ it('keeps the original controls and signed request together until a retry confir
   fireEvent.click(await retry());
   expect((await screen.findByRole('status')).textContent).toContain('تأیید شد');
   expect(submit).toHaveBeenCalledTimes(3);
-  for (const [form] of submit.mock.calls) {
+  const held = { kind: 'UNCONFIRMED', submissionId: 'id', correlationId: '-' };
+  expect(submit.mock.calls.map(([state]) => state)).toEqual([{ kind: 'IDLE' }, held, held]);
+  for (const [, form] of submit.mock.calls) {
     expect(Object.fromEntries(form)).toEqual({
       csrf: 'csrf',
       submission: 'id',
@@ -52,3 +54,52 @@ it('keeps the original controls and signed request together until a retry confir
     });
   }
 });
+
+it.each(['UNCONFIRMED', 'IN_PROGRESS'] as const)(
+  'keeps the first %s trace and signed fields through refusal and a lost retry',
+  async (kind) => {
+    const first = { kind, submissionId: 'first', correlationId: 'COR-FIRST' };
+    const held = { ...first, kind: 'UNCONFIRMED' } as const;
+    const submit = jest
+      .mocked(submitRewardRule)
+      .mockReset()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(held)
+      .mockRejectedValueOnce(new Error('lost retry'))
+      .mockResolvedValueOnce({ ...held, expired: true });
+    const { rerender } = render(
+      <RewardRuleForm csrf="csrf" submission={{ id: 'first', replay: 'stamp' }} />,
+    );
+    const points = screen.getByLabelText('امتیاز هر سفارش');
+    fireEvent.change(points, { target: { value: '۳۷' } });
+    fireEvent.change(screen.getByLabelText(/آغاز اعتبار/), {
+      target: { value: '۱۴۰۵/۰۱/۱۵ ۱۳:۳۰' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'ثبت قاعدهٔ غیرفعال' }));
+    const retry = () => screen.findByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' });
+    await retry();
+    rerender(<RewardRuleForm csrf="new" submission={{ id: 'new', replay: 'new' }} />);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect(points.matches(':disabled')).toBe(true);
+      fireEvent.click(await retry());
+    }
+    await screen.findByText(/مهلت ارسال/);
+    expect((await retry()).matches(':disabled')).toBe(true);
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(submit.mock.calls.map(([state]) => state)).toEqual([
+      { kind: 'IDLE' },
+      first,
+      held,
+      held,
+    ]);
+    for (const [, form] of submit.mock.calls) {
+      expect(form).toBe(submit.mock.calls[0]?.[1]);
+      expect(Object.fromEntries(form)).toMatchObject({
+        csrf: 'csrf',
+        submission: 'first',
+        replay: 'stamp',
+        points: '۳۷',
+      });
+    }
+  },
+);

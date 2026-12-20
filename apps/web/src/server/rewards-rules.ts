@@ -209,16 +209,18 @@ const input = z.strictObject({
 });
 
 export type RuleOutcome =
-  CreationBlocked | 'CREATED' | 'UNCONFIRMED' | 'REFUSED' | 'EXPIRED' | 'INVALID' | 'REJECTED';
+  | { kind: CreationBlocked | 'CREATED' | 'REFUSED' | 'EXPIRED' | 'INVALID' | 'REJECTED' }
+  | { kind: 'UNCONFIRMED'; correlationId: string; submissionId: string };
 
 export async function createInactiveOrderRule(
   session: WebSession,
   form: FormData,
 ): Promise<RuleOutcome> {
   const creator = ruleCreator(session);
-  if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok) return 'REFUSED';
+  if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
+    return { kind: 'REFUSED' };
   const submissionId = form.get(SUBMISSION_FIELD);
-  if (!isBoundSubmissionId(submissionId, session)) return 'REFUSED';
+  if (!isBoundSubmissionId(submissionId, session)) return { kind: 'REFUSED' };
   const now = Date.now();
   const terms = stamps.terms(
     session,
@@ -228,14 +230,14 @@ export async function createInactiveOrderRule(
     now,
     rewardReplayEnv(),
   );
-  if (!terms) return 'REFUSED';
-  if (now >= terms.deadline) return 'EXPIRED';
+  if (!terms) return { kind: 'REFUSED' };
+  if (now >= terms.deadline) return { kind: 'EXPIRED' };
 
   // Every control is scalar. Never silently collapse duplicates or forward extra fields.
   const entries = Array.from(form.entries());
-  if (new Set(form.keys()).size !== entries.length) return 'INVALID';
+  if (new Set(form.keys()).size !== entries.length) return { kind: 'INVALID' };
   const parsed = input.safeParse(Object.fromEntries(entries));
-  if (!parsed.success) return 'INVALID';
+  if (!parsed.success) return { kind: 'INVALID' };
   const { points, periodCap, periodType } = parsed.data;
   const validFrom = rewardRuleTime(parsed.data.validFrom)?.utc;
   const validTo = rewardRuleTime(parsed.data.validTo)?.utc;
@@ -245,11 +247,11 @@ export async function createInactiveOrderRule(
     (periodCap === '') !== (periodType === '') ||
     (validTo && Date.parse(validTo) <= Date.parse(validFrom))
   )
-    return 'INVALID';
+    return { kind: 'INVALID' };
 
   // A signed form can outlive the service policy. Recheck on every attempt, including retries.
   const availability = orderRuleAvailability(await fetchRewardRules(session));
-  if (availability !== 'AVAILABLE') return availability;
+  if (availability !== 'AVAILABLE') return { kind: availability };
 
   // Omitting organizationId or status would create a global or active rule.
   const body = {
@@ -285,8 +287,9 @@ export async function createInactiveOrderRule(
       label: z.null(),
     }),
   });
-  if (result.kind === 'UNAVAILABLE' && result.replayWindowClosed) return 'EXPIRED';
-  if (result.kind === 'CREATED') return 'CREATED';
-  if (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS') return 'UNCONFIRMED';
-  return 'REJECTED';
+  if (result.kind === 'UNAVAILABLE' && result.replayWindowClosed) return { kind: 'EXPIRED' };
+  if (result.kind === 'CREATED') return { kind: 'CREATED' };
+  if (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS')
+    return { kind: 'UNCONFIRMED', correlationId: result.correlationId, submissionId };
+  return { kind: 'REJECTED' };
 }
