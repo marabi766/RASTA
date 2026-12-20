@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { InsuranceQuoteRead } from '@/server/asset-records';
@@ -41,6 +41,11 @@ const review = {
 };
 const discard = { name: /کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد/ };
 const confirm = { name: /^تأیید شبیه‌سازی/ };
+const reopen = { name: 'نمایش آخرین رسید شبیه‌سازی در این زبانه' };
+
+beforeEach(() => {
+  sessionStorage.clear();
+});
 
 it.each([
   [null, false],
@@ -392,10 +397,170 @@ it.each([
     expect(comparison().queryByText(/شبیه‌سازی|ریال/)).toBeNull();
     third.unmount();
     render(withdrawn);
-    expect(comparison().queryByRole('button')).toBeNull();
-    expect(comparison().queryByText(/شبیه‌سازی|ریال/)).toBeNull();
+    const show = comparison().getByRole('button', reopen);
+    expect(comparison().queryByText(/ریال/)).toBeNull();
+    action.mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+    fireEvent.click(show);
+    expect(await comparison().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    expect(Array.from(action.mock.calls[5]?.[3].entries() ?? [])).toEqual([
+      [CSRF_FIELD, scope.csrfToken],
+      [field, reference],
+    ]);
   },
 );
+
+it.each([
+  [null, NEW_SALE_STATUS_FIELD],
+  [policyId, RENEWAL_STATUS_FIELD],
+] as const)(
+  'rechecks the last confirmed receipt after reload (policy %s)',
+  async (renewalPolicyId, field) => {
+    const recoveryKey = 'scope';
+    const reference = 'opaque-status';
+    const scope = { ...review, recoveryKey, renewalPolicyId, ...(renewalPolicyId && { preview }) };
+    const page = <InsuranceReview samples={samples} requireSelection review={scope} />;
+    const terms = {
+      sample: 'sampleB',
+      window: coverageWindow,
+      offer: preview.offers.sampleB,
+    } as const;
+    action
+      .mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        ...terms,
+        confirmation: 'dispatch',
+        recoveryReference: reference,
+      })
+      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms })
+      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+    const first = render(page);
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
+    fireEvent.click(await screen.findByRole('button', confirm));
+    const receipt = 'رسید شبیه‌سازی ' + samples.sampleB;
+    expect(await screen.findByText(receipt)).toBeVisible();
+    first.unmount();
+    expect({ ...sessionStorage }).toEqual({ 'rasta:insurance:scope:receipt': reference });
+
+    const next = render(page);
+    expect(screen.queryByText(/ریال|هیچ پرداختی انجام نشد/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('radio', { name: samples.sampleA })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', reopen));
+    expect(await screen.findByText(receipt)).toBeVisible();
+    expect(screen.getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
+    expect(screen.getByText('فرانشیز نمونه ۳۵٬۰۰۰ ریال')).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+    ).toBeVisible();
+    if (renewalPolicyId) expect(screen.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(Array.from(action.mock.calls[2]?.[3].entries() ?? [])).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [field, reference],
+    ]);
+    next.rerender(
+      <InsuranceReview
+        samples={samples}
+        requireSelection
+        review={{ ...scope, recoveryKey: 'other-org' }}
+      />,
+    );
+    expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
+  },
+);
+
+it('retries a receipt lookup without using the selected offer or replaying confirmation', async () => {
+  const slot = 'rasta:insurance:scope:receipt';
+  sessionStorage.setItem(slot, 'reference');
+  const scope = { ...review, recoveryKey: 'scope', renewalPolicyId: null };
+  action.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
+    kind: 'SIMULATED',
+    sample: 'sampleB',
+    window: coverageWindow,
+    offer: preview.offers.sampleB,
+  });
+  render(<InsuranceReview samples={samples} requireSelection review={scope} />);
+  fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
+  fireEvent.click(screen.getByRole('button', reopen));
+  expect(await screen.findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+  expect(screen.queryByText(/ریال|هیچ پرداختی انجام نشد/)).toBeNull();
+  expect({ ...sessionStorage }).toEqual({ [slot]: 'reference' });
+  fireEvent.click(screen.getByRole('button', reopen));
+  expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+  expect(screen.getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'بازگشت به انتخاب پیشنهاد' }));
+  expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+  expect(action).toHaveBeenCalledTimes(2);
+  for (const [, , , form] of action.mock.calls) {
+    expect(Array.from(form.entries())).toEqual([
+      [CSRF_FIELD, scope.csrfToken],
+      [NEW_SALE_STATUS_FIELD, 'reference'],
+    ]);
+  }
+});
+
+it('drops an expired receipt without exposing terms or disabling fresh review', async () => {
+  const slot = 'rasta:insurance:scope:receipt';
+  sessionStorage.setItem(slot, 'expired');
+  action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+  const scope = { ...review, recoveryKey: 'scope', renewalPolicyId: null };
+  render(<InsuranceReview samples={samples} requireSelection={false} review={scope} />);
+  fireEvent.click(screen.getByRole('button', reopen));
+  expect(await screen.findByText(/مهلت نمایش آن پایان یافته است/)).toBeVisible();
+  expect(sessionStorage.getItem(slot)).toBeNull();
+  expect(screen.queryByText(/ریال|expired|هیچ پرداختی انجام نشد/)).toBeNull();
+  expect(screen.queryByRole('button', reopen)).toBeNull();
+  expect(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA })).toBeEnabled();
+  expect(action).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a pending request ahead of a saved receipt and promotes only verified status', async () => {
+  const slot = 'rasta:insurance:scope';
+  sessionStorage.setItem(slot + ':receipt', 'previous');
+  sessionStorage.setItem(slot, 'uncertain');
+  const scope = { ...review, recoveryKey: 'scope', renewalPolicyId: null };
+  const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+  action
+    .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'uncertain' })
+    .mockResolvedValueOnce({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
+  render(<InsuranceReview samples={samples} requireSelection review={scope} />);
+  fireEvent.click(screen.getByRole('button', status));
+  const retry = await screen.findByRole('button', status);
+  expect(screen.getAllByRole('button')).toEqual([retry]);
+  expect(sessionStorage.getItem(slot + ':receipt')).toBe('previous');
+  expect(sessionStorage.getItem(slot)).toBe('uncertain');
+  fireEvent.click(retry);
+  expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleA)).toBeVisible();
+  expect({ ...sessionStorage }).toEqual({ [slot + ':receipt']: 'uncertain' });
+});
+
+it('ignores a late receipt after switching organizations', async () => {
+  sessionStorage.setItem('rasta:insurance:scope:receipt', 'reference');
+  let resolve!: (value: Awaited<ReturnType<typeof submitInsuranceReview>>) => void;
+  action.mockReturnValueOnce(
+    new Promise((complete) => {
+      resolve = complete;
+    }),
+  );
+  const page = (recoveryKey: string) => (
+    <InsuranceReview
+      samples={samples}
+      requireSelection
+      review={{ ...review, recoveryKey, renewalPolicyId: null }}
+    />
+  );
+  const view = render(page('scope'));
+  fireEvent.click(screen.getByRole('button', reopen));
+  expect(action).toHaveBeenCalledTimes(1);
+  view.rerender(page('other-org'));
+  await act(async () => {
+    resolve({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
+  });
+  expect(screen.queryByText(/رسید شبیه‌سازی|ریال/)).toBeNull();
+  expect({ ...sessionStorage }).toEqual({ 'rasta:insurance:scope:receipt': 'reference' });
+});
 
 it('clears a rejected recovery reference without suggesting success or resubmitting', async () => {
   const recoveryKey = 'stale-slot';
