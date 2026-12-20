@@ -23,6 +23,7 @@ import {
   orderFulfilled,
   orderFundsHolds,
 } from './order-fulfilled';
+import { returnDecisions } from './return-decisions';
 import { returnResolved } from './return-resolved';
 
 /**
@@ -98,6 +99,7 @@ describe('preferences decide who is told', () => {
     },
     ...orderDisputes,
     ...disputeResolutions,
+    ...returnDecisions,
     {
       scenario: 'physical return resolution',
       ruleKey: 'return.resolved',
@@ -144,7 +146,7 @@ describe('preferences decide who is told', () => {
     });
 
     const event: EventEnvelope<Record<string, unknown>> = testCase.makeEvent(buyer, supplier);
-    const isReturn = event.eventName === 'RETURN_RESOLVED';
+    const isReturn = event.aggregateType === 'ReturnRequest';
     await deliver(current, event, SOURCE_TOPICS.marketplace);
     await current.worker.tick();
     for (const replay of [event, { ...event, eventId: ulid() }]) {
