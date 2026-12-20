@@ -1,14 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
-import { Prisma } from '../src/generated/prisma';
-import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import { reverseEntries, type DraftEntry } from '../src/ledger/journal';
+import type { PrismaService, ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import { readPurchaseReversalCase } from '../src/reward/purchase-reversal';
+import { PurchaseReversalSimulation } from '../src/reward/purchase-reversal-simulation';
 import {
   asActor,
-  cleanup,
+  fundWallet,
   id as fixtureId,
   ITEST_ACTOR,
+  ITEST_ISSUER,
   newPrisma,
-  ownerDatabaseUrl,
+  PLATFORM_ORGANIZATION_ID,
   tenants,
   wire,
 } from './helpers';
@@ -123,7 +126,7 @@ function transactionHistory(
   return wire(scoped).rewards;
 }
 
-// Neither role may commit immutable fixture rows, even on an early return.
+// Always roll back immutable rows, even on an early return.
 async function withDetailFixture(
   fixture: PrismaService,
   run: (tx: ExtendedPrismaClient) => Promise<void>,
@@ -138,53 +141,127 @@ async function withDetailFixture(
 }
 
 async function seedAppliedReversal(
+  prisma: PrismaService,
   tx: ExtendedPrismaClient,
-  schemaName: string,
-  buyer: string,
+  organizationId: string,
   supplier: string,
   orderId: string,
-): Promise<void> {
-  const transaction = fixtureId('TXN');
-  const settlement = fixtureId('STL');
-  const journal = fixtureId('JRN');
+): Promise<{ settlementId: string; reversalId: string }> {
+  // All service calls must see the same uncommitted rows and roll back together.
+  const wiring = wire(
+    new Proxy(prisma, {
+      get(target, key, receiver): unknown {
+        if (key === 'transaction') return (run: (client: typeof tx) => Promise<unknown>) => run(tx);
+        if (key === 'client') return tx;
+        return Reflect.get(target, key, receiver);
+      },
+    }),
+  );
   const gross = 10n;
-  const fee = 1n;
-  const net = gross - fee;
-  // The SQL identifier consists solely of a fixed prefix and locally generated hex.
-  const schema = Prisma.raw(schemaName);
-  await tx.$executeRaw`CREATE SCHEMA ${schema}`;
-  await tx.$executeRaw`CREATE TABLE ${schema}."transaction" AS TABLE public."transaction" WITH NO DATA`;
-  await tx.$executeRaw`CREATE TABLE ${schema}.settlement AS TABLE public.settlement WITH NO DATA`;
-  await tx.$executeRaw`CREATE TABLE ${schema}.settlement_reversal AS TABLE public.settlement_reversal WITH NO DATA`;
-  await tx.$executeRaw`CREATE TABLE ${schema}.journal AS TABLE public.journal WITH NO DATA`;
-  await tx.$executeRaw`
-    INSERT INTO ${schema}."transaction" (id, organization_id, counterparty_organization_id, source_type,
-      source_reference, transaction_type, business_line, status, gross_amount_minor,
-      commission_amount_minor, net_amount_minor, currency)
-    VALUES (${transaction}, ${buyer}, ${supplier}, 'ORDER', ${orderId}, 'MARKETPLACE_ORDER', 'PARTS',
-            'REVERSED', ${gross}, ${fee}, ${net}, 'IRR')
+  const { walletId: buyerWallet } = await fundWallet(wiring, organizationId, gross);
+  const { walletId: supplierWallet } = await fundWallet(wiring, supplier, 0n);
+  const transactionId = await runWithContext(
+    createSystemContext({
+      organizationId,
+      callerService: 'marketplace-service',
+      correlationId: fixtureId('COR'),
+    }),
+    async () => {
+      const transaction = await wiring.transactions.create({
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        sourceType: 'ORDER',
+        sourceReference: orderId,
+        counterpartyOrganizationId: supplier,
+        currency: 'IRR',
+        grossAmountMinor: gross.toString(),
+        idempotencyKey: fixtureId('KEY'),
+        holdFunds: false,
+      });
+      await wiring.transactions.authoriseSettlement(transaction.id, undefined, fixtureId('KEY'));
+      return transaction.id;
+    },
+  );
+  const { settlementId, commissionAmountMinor, netAmountMinor, journalId } =
+    await wiring.settlements.settle(transactionId, ITEST_ACTOR);
+  // Check creation in SETTLED state before advancing the transaction.
+  await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
+  await tx.$executeRaw`SET CONSTRAINTS ALL DEFERRED`;
+  const reversalId = fixtureId('SRV');
+  const reversal = { id: reversalId, organizationId, transactionId, settlementId };
+  await tx.settlementReversal.create({
+    data: { ...reversal, sourceType: 'MANUAL', sourceReference: fixtureId('RTR') },
+  });
+  expect(
+    await tx.settlementReversal.updateMany({
+      where: { ...reversal, status: 'OPEN', version: 1 },
+      data: {
+        status: 'PROPOSED',
+        version: 2,
+        grossMinor: gross,
+        commissionMinor: commissionAmountMinor,
+        netMinor: netAmountMinor,
+        reason: 'Returned order',
+        evidenceReference: fixtureId('DOC'),
+        proposedBy: ITEST_ACTOR,
+        proposedByIssuer: ITEST_ISSUER,
+        proposedBySubject: ITEST_ACTOR,
+        proposedAt: new Date(),
+      },
+    }),
+  ).toEqual({ count: 1 });
+  const wallets = await wiring.walletRepository.lock(tx, [buyerWallet, supplierWallet]);
+  expect(wallets).toHaveLength(2);
+  // Without escrow the original settlement legs reverse directly, including any fee.
+  const entries = await tx.$queryRaw<DraftEntry[]>`
+    SELECT e.account_id AS "accountId", e.organization_id AS "organizationId",
+           e.direction, e.amount_minor AS "amountMinor", e.currency
+    FROM ledger_entry e JOIN journal j ON j.id = e.journal_id
+    WHERE j.organization_id = ${organizationId} AND j.transaction_id = ${transactionId}
+      AND j.id = ${journalId} AND j.journal_type = 'SETTLEMENT'
+      AND e.organization_id IN (${organizationId}, ${supplier}, ${PLATFORM_ORGANIZATION_ID})
   `;
-  await tx.$executeRaw`
-    INSERT INTO ${schema}.settlement (id, organization_id, transaction_id, payer_organization_id,
-      payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
-    VALUES (${settlement}, ${buyer}, ${transaction}, ${buyer}, ${supplier}, ${gross}, ${fee}, ${net}, 'IRR')
-  `;
-  await tx.$executeRaw`
-    INSERT INTO ${schema}.journal (id, organization_id, transaction_id, journal_type)
-    VALUES (${journal}, ${buyer}, ${transaction}, 'SETTLEMENT_REVERSAL')
-  `;
-  await tx.$executeRaw`
-    INSERT INTO ${schema}.settlement_reversal (id, organization_id, transaction_id, settlement_id,
-      status, gross_minor, commission_minor, net_minor, journal_id)
-    VALUES (${fixtureId('SRV')}, ${buyer}, ${transaction}, ${settlement}, 'APPLIED',
-            ${gross}, ${fee}, ${net}, ${journal})
-  `;
-  await tx.$queryRaw`SELECT set_config('search_path', ${schemaName + ', public'}, true)`;
+  const approver = fixtureId('USR');
+  const journal = await wiring.ledger.post(
+    tx,
+    {
+      organizationId,
+      transactionId,
+      journalType: 'SETTLEMENT_REVERSAL',
+      description: 'Reversal of returned order',
+      entries: reverseEntries(entries),
+    },
+    approver,
+  );
+  expect(
+    await tx.settlementReversal.updateMany({
+      where: { ...reversal, status: 'PROPOSED', version: 2 },
+      data: {
+        status: 'APPLIED',
+        version: 3,
+        journalId: journal.id,
+        approvedBy: approver,
+        approvedByIssuer: ITEST_ISSUER,
+        approvedBySubject: approver,
+        approvedAt: new Date(),
+      },
+    }),
+  ).toEqual({ count: 1 });
+  expect(
+    await tx.transaction.updateMany({
+      where: { organizationId, id: transactionId, status: 'SETTLED' },
+      data: { status: 'REVERSED' },
+    }),
+  ).toEqual({ count: 1 });
+  for (const wallet of wallets) await wiring.walletRepository.recomputeFromLedger(tx, wallet);
+  await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
+  return { settlementId, reversalId };
 }
 
 it('keeps six frozen purchases across both cursors and subtracts each posted rule once', async () => {
   const prisma = newPrisma();
-  const member = { organizationId: tenants().a, userId: ITEST_ACTOR };
+  const org = tenants();
+  const member = { organizationId: org.a, userId: ITEST_ACTOR };
   const { organizationId, userId } = member;
   const triggerEvent = 'ORDER_COMPLETED';
   const at = new Date('2026-01-15T00:00:00Z');
@@ -360,6 +437,56 @@ it('keeps six frozen purchases across both cursors and subtracts each posted rul
           expect(await page('unposted', [12, 10, 8, 6, 2])).toBeUndefined();
           const moved = await page('partial', [11, 9, 7, 5, 4]);
           expect(await page('partial', [3, 1], moved)).toBeUndefined();
+
+          const { settlementId, reversalId } = await seedAppliedReversal(
+            prisma,
+            tx,
+            organizationId,
+            org.c,
+            oldest,
+          );
+          const scope = { ...member, orderId: oldest, settlementId };
+          const posted = await tx.reward.findMany({
+            where: { ...member, triggerEvent, sourceReference: oldest },
+            select: { id: true, ruleId: true, points: true },
+          });
+          const reviewer = (tenant: string) =>
+            createSystemContext({
+              organizationId: tenant,
+              callerService: 'economic-service',
+              correlationId: fixtureId('COR'),
+            });
+          await runWithContext(reviewer(organizationId), async () => {
+            const simulation = PurchaseReversalSimulation.seed(tx, scope, posted);
+            if (!simulation) throw new Error('Invalid purchase compensation fixture');
+            expect(simulation.statement(scope)?.netPoints).toBe(12n);
+            expect(await simulation.simulate(scope, reversalId)).toBe(2);
+            const applied = simulation.statement(scope);
+            expect(applied).toMatchObject({
+              awardedPoints: 12n,
+              compensationPoints: -12n,
+              netPoints: 0n,
+            });
+            expect(applied?.lines).toEqual(
+              posted.map(({ id, ruleId, points }) => ({
+                grantId: id,
+                ruleId,
+                awardedPoints: BigInt(points),
+                compensationPoints: -BigInt(points),
+                netPoints: 0n,
+              })),
+            );
+            expect(await simulation.simulate(scope, reversalId)).toBe(0);
+            expect(simulation.statement(scope)).toEqual(applied);
+            await runWithContext(reviewer(org.b), async () => {
+              const foreign = { ...scope, organizationId: org.b };
+              expect(await readPurchaseReversalCase(tx, org.b, reversalId)).toBeNull();
+              expect(simulation.statement(scope)).toBeNull();
+              expect(simulation.statement(foreign)).toBeNull();
+              expect(await simulation.simulate(foreign, reversalId)).toBeNull();
+            });
+            expect(simulation.statement(scope)).toEqual(applied);
+          });
           throw rollback;
         }),
       ),
@@ -720,11 +847,8 @@ it('counts every purchase grant but each member order once across cursor pages',
 
       // Detail is immutable. Bind the read to the fixture transaction and roll it back.
       const outsideRule = await createRule(member, 3);
-      const schemaName = 'history_' + randomUUID().replaceAll('-', '');
       const pendingOrder = order();
-      // Preserve the full runtime-role pass. Only the independent rollback
-      // fixture that shadows settlement tables needs the database owner.
-      const exercise = (fixture: typeof prisma, withReversal: boolean) =>
+      const exercise = (fixture: typeof prisma) =>
         asActor(member, () =>
           withDetailFixture(fixture, async (tx) => {
             const matchingOrder = order();
@@ -964,42 +1088,33 @@ it('counts every purchase grant but each member order once across cursor pages',
             }
 
             // A newer legacy grant must not mask the reversal of the newest frozen grant.
-            if (withReversal) {
-              await seedAppliedReversal(tx, schemaName, org.a, org.c, pendingOrder);
-            }
             await tx.reward.create({
               data: { ...extraGrant(pendingOrder), grantedAt: new Date(end.getTime() + 4000) },
             });
-            for (const input of [pendingOrder, recheck]) {
-              const expected = {
-                ...member,
-                grantId: above.id,
-                ...(withReversal ? { reversal: { status: 'APPLIED', hasPendingCase: false } } : {}),
-              };
-              expect(await history.lookupPurchase(input)).toEqual(expected);
-              expect(await history.lookupPurchase(input)).toEqual(expected);
-              for (const actor of [peer, foreign]) {
-                expect(await asActor(actor, () => history.lookupPurchase(input))).toEqual({
-                  ...actor,
-                  grantId: null,
-                });
+            for (const withReversal of [false, true]) {
+              if (withReversal) await seedAppliedReversal(fixture, tx, org.a, org.c, pendingOrder);
+              for (const input of [pendingOrder, recheck]) {
+                const expected = {
+                  ...member,
+                  grantId: above.id,
+                  ...(withReversal
+                    ? { reversal: { status: 'APPLIED', hasPendingCase: false } }
+                    : {}),
+                };
+                expect(await history.lookupPurchase(input)).toEqual(expected);
+                expect(await history.lookupPurchase(input)).toEqual(expected);
+                for (const actor of [peer, foreign]) {
+                  expect(await asActor(actor, () => history.lookupPurchase(input))).toEqual({
+                    ...actor,
+                    grantId: null,
+                  });
+                }
               }
             }
           }),
         );
-      await exercise(prisma, false);
+      await exercise(prisma);
       expect(await lookup(pendingOrder)).toEqual({ ...member, grantId: null });
-      const fixture = new PrismaService(ownerDatabaseUrl());
-      try {
-        await exercise(fixture, true);
-      } finally {
-        await fixture.stop();
-      }
-      expect(await lookup(pendingOrder)).toEqual({ ...member, grantId: null });
-      expect(
-        await prisma.client
-          .$queryRaw`SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = ${schemaName}`,
-      ).toEqual([]);
 
       // Six grantless orders and one partially rewarded order tie with the
       // completed order above. Mirror their keys under the same user in B.
@@ -1068,7 +1183,14 @@ it('counts every purchase grant but each member order once across cursor pages',
       );
     }
   } finally {
-    await cleanup(prisma, [org.a, org.b]);
+    for (const organizationId of [org.a, org.b]) {
+      await asActor({ organizationId }, async () => {
+        const where = { organizationId };
+        await prisma.client.reward.deleteMany({ where });
+        await prisma.client.rewardBalance.deleteMany({ where });
+        await prisma.client.rewardRule.deleteMany({ where });
+      });
+    }
     await prisma.stop();
   }
 });
