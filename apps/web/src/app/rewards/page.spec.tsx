@@ -541,6 +541,202 @@ function detailToken(html: string): string {
 
 const grantDates = { grantedFrom: '2026-03-01', grantedThrough: '2026-03-01' };
 
+describe('Tehran purchase period comparison', () => {
+  const query = {
+    ctx: pageContext(member()),
+    history: 'purchases',
+    ...grantDates,
+    compareFrom: '2026-04-01',
+    compareThrough: '2026-04-07',
+  };
+  const first = {
+    balance,
+    purchaseSummary: singlePurchase,
+    rewards: [{ ...purchaseGrant, grantedAt: '2026-02-28T20:30:00.000Z' }],
+  };
+  const second = {
+    balance: { ...balance, totalPoints: 8765 },
+    rewards: [{ ...purchaseGrant, id: rewardId(4), points: 17 }],
+    nextCursor: rewardId(4),
+    purchaseSummary: {
+      ...singlePurchase,
+      grossPoints: 47,
+      orderCount: 2,
+      byRule: [{ ruleGrantId: purchaseGrant.id, grossPoints: 47, grantCount: 2 }],
+    },
+  };
+  const empty = {
+    balance,
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
+    rewards: [],
+  };
+  const secondUrl = rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true';
+
+  function answerPeriods(data: unknown, status = 200): void {
+    answer(first);
+    const fallback = gateway.getMockImplementation();
+    if (!fallback) throw new Error('Missing gateway fixture');
+    gateway.mockImplementation(async (...args) =>
+      String(args[0]).startsWith(secondUrl) ? Response.json(data, { status }) : fallback(...args),
+    );
+  }
+
+  async function selectedRule(): Promise<string> {
+    answer(first);
+    const token = ruleToken(
+      await render({ ctx: query.ctx, history: query.history, ...grantDates }),
+    );
+    gateway.mockClear();
+    return token;
+  }
+
+  function comparisonSection(html: string): string {
+    const section = html.match(/<section aria-label="مقایسهٔ امتیاز خرید"[^]*?<\/section>/)?.[0];
+    if (!section) throw new Error('Missing comparison section');
+    return section;
+  }
+
+  it('uses the same signed rule and whole summaries for unequal periods in a mobile-first layout', async () => {
+    const rule = await selectedRule();
+    answerPeriods(second);
+    const html = await render({ ...query, rule });
+    const urls = gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.includes('?'));
+    expect(urls).toEqual([
+      purchasesUrl +
+        '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&ruleGrantId=' +
+        purchaseGrant.id,
+      secondUrl +
+        '&grantedFrom=2026-04-01&grantedThrough=2026-04-07&ruleGrantId=' +
+        purchaseGrant.id,
+    ]);
+    const section = comparisonSection(html);
+    const fields = html.match(/<fieldset[^]*?name="compareThrough"[^]*?<\/fieldset>/)?.[0];
+    expect(fields).toMatch(/grid-cols-1[^"]*sm:grid-cols-2/);
+    expect(section).toMatch(/grid-cols-1[^"]*lg:grid-cols-2/);
+    expect(section).toContain('(۱ روز)');
+    expect(section).toContain('(۷ روز)');
+    expect(section.match(/امتیاز خرید از قاعدهٔ انتخابی/g)).toHaveLength(2);
+    expect(Array.from(section.matchAll(/<dd[^>]*>([^<]+)<\/dd>/g), (m) => m[1])).toEqual([
+      '۱٬۲۰۰',
+      '۱',
+      '۴۷',
+      '۲',
+    ]);
+    expect(html).toContain('۱٬۲۳۴');
+    expect(html).not.toMatch(/۸٬۷۶۵|private-|RWD_|ORG-A|USR-A/);
+    expect(html).toContain('compareFrom=2026-04-01&amp;compareThrough=2026-04-07');
+  });
+
+  it('renders four zero totals only for two confirmed empty summaries', async () => {
+    answer(empty);
+    const section = comparisonSection(await render(query));
+    expect(section.match(/>۰<\/dd>/g)).toHaveLength(4);
+    expect(section).not.toContain('role="alert"');
+  });
+
+  it('counts one distinct order when two rules grant points on the same purchase', async () => {
+    answerPeriods({
+      balance,
+      purchaseSummary: twiceRewarded,
+      rewards: [
+        purchaseGrant,
+        { ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 15 },
+      ],
+    });
+    const section = comparisonSection(await render(query));
+    expect(section).toContain('۱٬۲۱۵');
+    expect(section.match(/>۱<\/dd>/g)).toHaveLength(2);
+    expect(section).not.toMatch(/private-|RWD_|ORG-A|USR-A/);
+  });
+
+  it.each([
+    ['unavailable', 503, second],
+    [
+      'another tenant',
+      200,
+      { ...second, purchaseSummary: { ...second.purchaseSummary, organizationId: 'ORG-B' } },
+    ],
+    [
+      'another rule',
+      200,
+      {
+        ...second,
+        purchaseSummary: {
+          ...second.purchaseSummary,
+          byRule: [{ ruleGrantId: rewardId(9), grossPoints: 47, grantCount: 2 }],
+        },
+      },
+    ],
+    [
+      'outside Tehran dates',
+      200,
+      { ...second, rewards: [{ ...second.rewards[0], grantedAt: '2026-04-07T20:30:00.000Z' }] },
+    ],
+  ] as const)(
+    'keeps the first result and a scoped retry for a second response from %s',
+    async (_, status, payload) => {
+      const rule = await selectedRule();
+      answerPeriods(payload, status);
+      const section = comparisonSection(await render({ ...query, rule }));
+      expect(section).toContain('دریافت آمار بازهٔ دوم ممکن نشد');
+      expect(section).toContain('۱٬۲۰۰');
+      expect(section).not.toMatch(/>۰<|۴۷|ORG-B|private-|RWD_/);
+      expect(section).toContain('compareThrough=2026-04-07');
+      expect(section).toContain('rule=' + rule);
+    },
+  );
+
+  it('keeps a verified rule on primary failure without starting a second read', async () => {
+    const rule = await selectedRule();
+    answer({ ...first, purchaseSummary: null });
+    const html = await render({ ...query, rule });
+    expect(html).toContain('دریافت امتیازها ممکن نشد');
+    expect(html).toContain('rule=' + rule);
+    expect(gateway.mock.calls.filter(([url]) => String(url).includes('grantedFrom='))).toHaveLength(
+      1,
+    );
+  });
+
+  it.each([403, 404])('fails closed on a denied comparison (%i)', async (status) => {
+    answerPeriods(second, status);
+    await expect(render(query)).rejects.toThrow('not found');
+  });
+
+  it.each([
+    { compareThrough: '' },
+    { compareFrom: '2026-04-08' },
+    { compareFrom: '2026-02-30' },
+    { compareFrom: [query.compareFrom, query.compareFrom] },
+    { grantedFrom: '' },
+  ])('skips the second read for invalid or incomplete dates %j', async (invalid) => {
+    answer(first);
+    const html = await render({ ...query, ...invalid });
+    expect(html).toContain('برای مقایسه دو بازهٔ کامل وارد کنید');
+    expect(html).not.toContain('مقایسهٔ امتیاز خرید');
+    expect(gateway.mock.calls.some(([url]) => String(url).startsWith(secondUrl))).toBe(false);
+  });
+
+  it('drops stale comparison state and refuses a replayed rule after an organization switch', async () => {
+    const rule = await selectedRule();
+    const switched = {
+      ...member(),
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+        sub: 'subject',
+        rasta_uid: owner.userId,
+      }),
+    };
+    jest.mocked(currentSession).mockResolvedValue(switched);
+    answer({ balance: null, rewards: [] });
+    for (const ctx of [query.ctx, pageContext(switched)]) {
+      const html = await render({ ...query, ctx, rule });
+      expect(html).not.toContain(rule);
+      expect(html).not.toMatch(/مقایسهٔ امتیاز خرید|compareFrom|۱٬۲۰۰|ORG-A/);
+    }
+    expect(gateway.mock.calls.some(([url]) => String(url).includes('triggerEvent='))).toBe(false);
+  });
+});
+
 describe('exact purchase lookup', () => {
   const orderId = 'ORD_' + '1'.repeat(26);
   const query = { ctx: pageContext(member()), history: 'purchases' };

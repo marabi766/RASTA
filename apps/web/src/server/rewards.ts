@@ -330,6 +330,16 @@ const grantRange = z
       !grantedFrom || !grantedThrough || grantedFrom <= grantedThrough,
   );
 
+export function comparisonRange(
+  compareFrom: unknown,
+  compareThrough: unknown,
+): { compareFrom: string; compareThrough: string } | 'INVALID' | undefined {
+  if (!compareFrom && !compareThrough) return undefined;
+  const parsed = grantRange.safeParse({ grantedFrom: compareFrom, grantedThrough: compareThrough });
+  if (!parsed.success || !parsed.data.grantedFrom || !parsed.data.grantedThrough) return 'INVALID';
+  return { compareFrom: parsed.data.grantedFrom, compareThrough: parsed.data.grantedThrough };
+}
+
 export async function fetchMyRewards(
   session: WebSession,
   requestedLimit?: number,
