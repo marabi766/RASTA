@@ -8,7 +8,7 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { EvaluationFields } from '@/server/rfq-evaluation';
 import { Alert, Button } from '@/ui';
 
-import { submitFinalization } from './evaluation-actions';
+import { checkFinalization, submitFinalization } from './evaluation-actions';
 
 export function RfqFinalizeForm({
   csrfToken,
@@ -16,6 +16,15 @@ export function RfqFinalizeForm({
 }: Pick<EvaluationFields, 'csrfToken' | 'baseline'>): React.JSX.Element {
   const confirmationId = useId();
   const [state, action, pending] = useActionState(submitFinalization, null);
+  if (state?.kind === 'UNCONFIRMED') {
+    return (
+      <FinalizationStatus
+        csrfToken={csrfToken}
+        baseline={state.baseline ?? ''}
+        correlationId={state.correlationId}
+      />
+    );
+  }
   return (
     <form action={action} dir="rtl" className="flex flex-col gap-4">
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
@@ -42,15 +51,42 @@ export function RfqFinalizeForm({
       {state?.kind === 'RELOAD' && (
         <Alert tone="warning">برای بررسی وضعیت ارزیابی، صفحه را تازه کنید.</Alert>
       )}
-      {state?.kind === 'UNCONFIRMED' && (
-        <UnconfirmedWriteAlert correlationId={state.correlationId} />
+      <div>
+        <Button type="submit" disabled={pending || state !== null}>
+          {pending ? 'در حال ارسال…' : 'نهایی کردن ارزیابی'}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function FinalizationStatus({
+  csrfToken,
+  baseline,
+  correlationId,
+}: Pick<EvaluationFields, 'csrfToken' | 'baseline'> & {
+  correlationId: string;
+}): React.JSX.Element {
+  const [check, inspect, checking] = useActionState(checkFinalization, {
+    kind: 'UNCONFIRMED',
+    correlationId,
+  });
+  return (
+    <form action={inspect} dir="rtl" className="flex flex-col gap-4">
+      <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
+      <input type="hidden" name={BASELINE_FIELD} value={baseline} />
+      <UnconfirmedWriteAlert correlationId={check.correlationId} />
+      {check.status === 'PENDING' && (
+        <Alert tone="warning">
+          در آخرین بررسی، ارزیابی هنوز نهایی نشده بود. کمی بعد دوباره بررسی کنید.
+        </Alert>
+      )}
+      {check.status === 'UNAVAILABLE' && (
+        <Alert tone="warning">بررسی وضعیت ممکن نشد. دوباره بررسی کنید یا صفحه را تازه کنید.</Alert>
       )}
       <div>
-        <Button
-          type="submit"
-          disabled={pending || (state !== null && state.kind !== 'UNCONFIRMED')}
-        >
-          {pending ? 'در حال ارسال…' : 'نهایی کردن ارزیابی'}
+        <Button type="submit" disabled={checking}>
+          {checking ? 'در حال بررسی…' : 'بررسی وضعیت ارزیابی بدون ارسال دوباره'}
         </Button>
       </div>
     </form>
