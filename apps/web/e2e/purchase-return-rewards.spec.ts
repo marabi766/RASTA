@@ -76,7 +76,15 @@ function owner(session: LiveSession): {
 }
 
 async function lookup(page: Page, session: LiveSession, orderId: string): Promise<void> {
-  await page.goto(withContext(session.context, '/rewards?history=purchases'));
+  const rewards = page
+    .getByRole('navigation', { name: 'ناوبری اصلی' })
+    .getByRole('link', { name: 'پاداش خریدهای تکمیل‌شده', exact: true });
+  await expect(rewards).toHaveAttribute(
+    'href',
+    withContext(session.context, '/rewards?history=purchases#recent-grants'),
+  );
+  await rewards.click();
+  await expect(page.getByRole('heading', { name: 'امتیاز خریدهای تکمیل‌شده' })).toBeVisible();
   await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
   await page.locator('#orderId').fill(orderId);
   await page.getByRole('button', { name: 'جست‌وجوی امتیاز خرید' }).click();
@@ -152,6 +160,71 @@ async function history(
   expect(ids.size).toBe(result.grants.length);
   expect(result.grants.reduce((sum, grant) => sum + grant.points, 0)).toBe(result.grossPoints);
   return { grantId, ...result };
+}
+
+const detailTitle = 'جزئیات امتیازهای خرید';
+const balanceLabel = 'موجودی فعلی امتیازهای من';
+const grossLabel = 'جمع ناخالص امتیازهای این خرید';
+
+async function expectPurchaseDetail(
+  page: Page,
+  paid: Purchase,
+  baseline: Awaited<ReturnType<typeof history>>,
+): Promise<void> {
+  await expect(page.getByRole('heading', { name: detailTitle })).toBeVisible();
+  const url = new URL(page.url());
+  expect(url.pathname).toBe('/rewards');
+  expect(url.searchParams.get('history')).toBe('purchases');
+  expect(Boolean(url.searchParams.get('detail'))).toBe(true);
+  expect([paid.orderId, paid.grantId].some((id) => url.href.includes(id))).toBe(false);
+  await expect(page.locator('dl').filter({ hasText: balanceLabel }).locator('dd')).toHaveText(
+    points(baseline.totalPoints),
+  );
+  const gross = page.getByRole('heading', { name: grossLabel });
+  await expect(gross.locator('strong')).toHaveText(`${points(baseline.grossPoints)} امتیاز`);
+  const grant = page.getByRole('listitem').filter({ has: gross }).locator('ul > li');
+  await expect(grant).toHaveCount(1);
+  await expect(grant.locator('time')).toHaveAttribute('datetime', paid.completedAt);
+  await expect(grant.getByText(`${points(purchasePoints)} امتیاز`, { exact: true })).toBeVisible();
+}
+
+async function expectPrivateDetail(
+  buyerPage: Page,
+  supplierPage: Page,
+  supplier: LiveSession,
+  paid: Purchase,
+  id: string,
+): Promise<void> {
+  await supplierPage.goto(`/returns/${id}`);
+  const summary = supplierPage.getByRole('region', { name: 'وضعیت درخواست بازگشت' });
+  await expect(summary.locator(`a[href="/orders/${paid.orderId}"]`)).toBeVisible();
+  await expect(summary.getByText(/در تسویهٔ نمایشی این سفارش/)).toHaveCount(0);
+  await expectNoCredit(supplierPage, supplier, paid.orderId);
+  const denied = await guardedFetch(`${gateway}${purchase}?grantId=${paid.grantId}`, {
+    headers: { authorization: `Bearer ${supplier.accessToken}` },
+  });
+  expect(denied.status).toBe(400);
+  const error = apiErrorSchema
+    .strict()
+    .extend({
+      details: z.tuple([
+        z.strictObject({
+          path: z.literal('grantId'),
+          message: z.literal('Invalid purchase grant'),
+        }),
+      ]),
+    })
+    .safeParse(await denied.json());
+  expect(error.success && error.data.code === ERROR_CODES.VALIDATION_FAILED).toBe(true);
+
+  // Use the supplier's own context so a discarded foreign query cannot mask a valid detail.
+  const { pathname, search } = new URL(buyerPage.url());
+  await supplierPage.goto(withContext(supplier.context, pathname + search));
+  await expect(supplierPage.getByRole('alert')).toHaveText('پیوند سابقه امتیازها معتبر نیست');
+  await expect(supplierPage.getByRole('heading', { name: detailTitle })).toHaveCount(0);
+  await expect(supplierPage.getByText(grossLabel)).toHaveCount(0);
+  await expect(supplierPage.getByText(balanceLabel)).toHaveCount(0);
+  await expect(supplierPage.locator(`time[datetime="${paid.completedAt}"]`)).toHaveCount(0);
 }
 
 async function prepareReceipt(
@@ -394,33 +467,19 @@ test('a second receipt delivery preserves the credited purchase and stays privat
     const posted = await history(buyer, orderId);
     expect(posted.grantId).toBe(paid.grantId);
     expect(posted.grossPoints).toBe(purchasePoints);
+    expect(posted.grants).toMatchObject([
+      { id: paid.grantId, points: purchasePoints, grantedAt: paid.completedAt },
+    ]);
     const id = await resolveFirst(buyer, supplier, paid);
     await noRefund(buyer, supplier, paid, id);
     seedPartialReversal(paid, id);
+    const applied = verifySingleRefund(paid, id);
     const fixture = await creditedFixture(page, buyer, supplier, paid, id);
     const before = await history(buyer, orderId);
     expect(before).toEqual(posted);
-    await supplierPage.goto(`/returns/${id}`);
-    const summary = supplierPage.getByRole('region', { name: 'وضعیت درخواست بازگشت' });
-    await expect(summary.locator(`a[href="/orders/${orderId}"]`)).toBeVisible();
-    await expect(summary.getByText(/در تسویهٔ نمایشی این سفارش/)).toHaveCount(0);
-    await expectNoCredit(supplierPage, supplier, orderId);
-    const denied = await guardedFetch(`${gateway}${purchase}?grantId=${before.grantId}`, {
-      headers: { authorization: `Bearer ${supplier.accessToken}` },
-    });
-    expect(denied.status).toBe(400);
-    const error = apiErrorSchema
-      .strict()
-      .extend({
-        details: z.tuple([
-          z.strictObject({
-            path: z.literal('grantId'),
-            message: z.literal('Invalid purchase grant'),
-          }),
-        ]),
-      })
-      .safeParse(await denied.json());
-    expect(error.success && error.data.code === ERROR_CODES.VALIDATION_FAILED).toBe(true);
+    await lookup(page, buyer, orderId);
+    await expectPurchaseDetail(page, paid, before);
+    await expectPrivateDetail(page, supplierPage, supplier, paid, id);
 
     const run = randomUUID().slice(0, 8);
     const reason = `آسیب به یک واحد کالا در حمل — آزمون ${run}`;
@@ -467,16 +526,12 @@ test('a second receipt delivery preserves the credited purchase and stays privat
     await expect(page.getByText(/برای این بازگشت به کیف پول خریدار برگشت/)).toHaveCount(0);
     expect(await creditedFixture(page, buyer, supplier, paid, id)).toEqual(fixture);
     expect(await history(buyer, orderId)).toEqual(after);
-    verifySingleRefund(paid, id);
-
     await lookup(page, buyer, orderId);
-    await expect(page.getByRole('heading', { name: 'جزئیات امتیازهای خرید' })).toBeVisible();
-    await expect(
-      page.locator('dl').filter({ hasText: 'موجودی فعلی امتیازهای من' }).locator('dd'),
-    ).toHaveText(points(before.totalPoints));
-    await expect(
-      page.getByRole('heading', { name: /جمع ناخالص امتیازهای این خرید/ }).locator('strong'),
-    ).toHaveText(`${points(before.grossPoints)} امتیاز`);
+    await expectPurchaseDetail(page, paid, before);
+    await page.reload();
+    await expectPurchaseDetail(page, paid, before);
+    await expectPrivateDetail(page, supplierPage, supplier, paid, id);
+    expect(verifySingleRefund(paid, id)).toEqual(applied);
   } finally {
     await other.close();
   }
