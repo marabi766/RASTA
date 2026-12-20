@@ -466,12 +466,12 @@ describe('buyer reversal coverage', () => {
   const unknown = 'اطلاعات کافی';
   const applied = { status: 'APPLIED', grossMinor: half };
 
-  function expectAmounts(credited: string, unreversed: string): void {
+  function expectAmounts(credited: string, outsideReturnCredits: string): void {
     const summary = screen.getByLabelText(coverageLabel);
     expect(summary.closest('[dir]')).toHaveAttribute('dir', 'rtl');
     for (const [label, amount] of [
       ['مجموع اعتبار بازگشت ثبت‌شده در کیف پول خریدار', credited],
-      ['مبلغ ناخالص برگشت‌نخوردهٔ تراکنش', unreversed],
+      ['مبلغ ناخالص سفارش خارج از پوشش اعتبارهای بازگشت کالا', outsideReturnCredits],
     ] as const) {
       expect(within(summary).getByText(label).nextElementSibling?.textContent).toBe(amount);
     }
@@ -487,11 +487,13 @@ describe('buyer reversal coverage', () => {
   async function compare(
     status: string,
     {
+      snapshot = current,
       items = [first, second],
       complete = true,
       settlements = true,
       last = {},
     }: {
+      snapshot?: typeof current;
       items?: (typeof first)[];
       complete?: boolean;
       settlements?: boolean;
@@ -499,15 +501,16 @@ describe('buyer reversal coverage', () => {
     } = {},
   ): Promise<string[]> {
     const session = sessionFor(BUYER);
+    const grossAmountMinor = snapshot.totalAmountMinor;
     jest
       .mocked(provincePageEnabled)
       .mockImplementation((path) => path !== '/settlements' || settlements);
     gateway.mockReset().mockImplementation(async ({ path }) => {
       const correlationId = 'test-read';
-      if (path === `/v1/orders/${order.id}`) return { data: current, correlationId };
+      if (path === `/v1/orders/${order.id}`) return { data: snapshot, correlationId };
       if (path === `/v1/transactions/${transaction.id}`)
         return {
-          data: { ...transaction, status, grossAmountMinor: total, netAmountMinor: total },
+          data: { ...transaction, status, grossAmountMinor, netAmountMinor: grossAmountMinor },
           correlationId,
         };
       for (const request of [first, second]) {
@@ -534,7 +537,7 @@ describe('buyer reversal coverage', () => {
               payeeOrganizationId: SUPPLIER,
               currency: 'IRR',
               simulated: true,
-              grossAmountMinor: total,
+              grossAmountMinor,
               outcome: applied,
               ...(request === second ? last : {}),
             },
@@ -544,7 +547,7 @@ describe('buyer reversal coverage', () => {
       }
       throw new Error('unexpected gateway read');
     });
-    const verified = await readOrderFinance(session, current);
+    const verified = await readOrderFinance(session, snapshot);
     if (verified?.kind !== 'VERIFIED') throw new Error('expected verified transaction');
     const view = render(
       await ReturnCreditCoverage({ finance: verified, requests: { items, complete } }),
@@ -577,7 +580,36 @@ describe('buyer reversal coverage', () => {
     },
   );
 
-  it('sums two distinct applied credits and preserves the last unreversed rial', async () => {
+  it('scopes the gross difference to return credits when a manual correction also applied', async () => {
+    const gross = 1000n;
+    const corrections = {
+      RETURN_REQUEST: { status: 'APPLIED', grossMinor: '200' },
+      MANUAL: { status: 'APPLIED', grossMinor: '300' },
+    };
+    // Both corrections determine transaction status. The per-return read exposes only one.
+    const reversed =
+      BigInt(corrections.RETURN_REQUEST.grossMinor) + BigInt(corrections.MANUAL.grossMinor);
+    await compare(reversed === gross ? 'REVERSED' : 'PARTIALLY_REVERSED', {
+      snapshot: {
+        ...current,
+        totalAmountMinor: gross.toString(),
+        lines: current.lines.map((line) => ({
+          ...line,
+          quantity: 10,
+          unitPriceMinor: '100',
+          lineTotalMinor: gross.toString(),
+        })),
+      },
+      items: [second],
+      last: { outcome: corrections.RETURN_REQUEST },
+    });
+    expect(screen.queryByText(/برگشت‌نخورده/)).toBeNull();
+    expectAmounts('۲۰۰ ریال', '۸۰۰ ریال');
+    expect(screen.getByText(/سایر اصلاحات تراکنش در این محاسبه لحاظ نشده‌اند/)).toBeVisible();
+    expect(document.body).not.toHaveTextContent(/۳۰۰ ریال|۵۰۰ ریال/);
+  });
+
+  it('sums two distinct applied credits and preserves the last rial outside their coverage', async () => {
     await compare('PARTIALLY_REVERSED', {
       last: { outcome: { ...applied, grossMinor: almostHalf } },
     });
@@ -585,7 +617,7 @@ describe('buyer reversal coverage', () => {
     expectAmounts('۱۸٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۵ ریال', '۱ ریال');
   });
 
-  it('shows zero unreversed gross on a verified full reversal even with a replay', async () => {
+  it('shows zero outside return credits on a verified full reversal even with a replay', async () => {
     const paths = await compare('REVERSED', { items: [first, second, { ...first }] });
     expect(paths.filter((path) => path.startsWith('/v1/settlements/'))).toHaveLength(2);
     expect(screen.getByText(full, { exact: false })).toBeVisible();

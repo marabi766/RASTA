@@ -26,7 +26,8 @@ type CreditCoverage =
   | {
       readonly kind: 'PARTIAL' | 'FULL';
       readonly appliedMinor: string;
-      readonly unreversedGrossMinor: string;
+      /** Per-return reads exclude manual corrections, so this is not the transaction balance. */
+      readonly grossOutsideReturnCreditsMinor: string;
     };
 
 export type OrderFinance =
@@ -136,7 +137,7 @@ async function readCoverage(
   return {
     kind: full ? 'FULL' : 'PARTIAL',
     appliedMinor: applied.toString(),
-    unreversedGrossMinor: (original - applied).toString(),
+    grossOutsideReturnCreditsMinor: (original - applied).toString(),
   };
 }
 
