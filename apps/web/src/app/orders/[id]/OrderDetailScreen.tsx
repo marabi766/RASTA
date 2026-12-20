@@ -533,6 +533,19 @@ export function OrderDetailScreen({
     completedAt: recordedTime(order.completedAt),
   };
   const branch = ownValue(BRANCH_EXPLANATIONS, order.status);
+  // The bounded order scan has no continuation token. Start the same party's
+  // inventory list at its first page, without suggesting it is filtered by order.
+  const shipmentListHref =
+    shipments && !shipments.complete && provincePageEnabled('/inventory')
+      ? contextHref(
+          contextTagFor(
+            webServerEnv().WEB_SESSION_SECRET,
+            isBuyer ? order.buyerOrganizationId : order.supplierOrganizationId,
+          ),
+          '/inventory#shipments',
+          { side: isBuyer ? 'consignee' : 'origin' },
+        )
+      : null;
   // The page checks the active organization against this buyer before setting isBuyer.
   const comparisonContext =
     isBuyer &&
@@ -626,9 +639,20 @@ export function OrderDetailScreen({
             </p>
           )}
           {!shipments.complete ? (
-            <Alert tone="warning" className="mt-2">
-              فهرست محموله‌ها کامل نیست. از این فهرست نمی‌توان تحویل کل سفارش را نتیجه گرفت.
-            </Alert>
+            <>
+              <Alert tone="warning" className="mt-2">
+                فهرست محموله‌ها کامل نیست. از این فهرست نمی‌توان تحویل کل سفارش را نتیجه گرفت.
+              </Alert>
+              {shipmentListHref && (
+                <div>
+                  <ButtonLink href={shipmentListHref} tone="secondary" referrerPolicy="no-referrer">
+                    {isBuyer
+                      ? 'مشاهدهٔ فهرست محموله‌های ورودی سازمان'
+                      : 'مشاهدهٔ فهرست محموله‌های خروجی سازمان'}
+                  </ButtonLink>
+                </div>
+              )}
+            </>
           ) : shipments.items.length === 0 ? (
             <p className="mt-2 text-sm">
               در فهرست قابل مشاهده، محموله‌ای با این شمارهٔ سفارش پیدا نشد.
