@@ -51,6 +51,9 @@ const ruleSubtotal = z
   })
   .strict();
 
+const outstandingPurpose = 'reward-outstanding-page';
+const outstandingCursorSchema = z.string().regex(/^[A-Za-z0-9_-]{32}[a-f0-9]{64}$/);
+const outstandingLink = z.strictObject({ cursor: outstandingCursorSchema });
 const rulePurpose = 'reward-purchase-rule';
 const purchasePurpose = 'reward-purchase';
 const purchaseLinkSeconds = 60 * 60;
@@ -93,6 +96,7 @@ export interface PurchaseGroup {
 
 interface MyRewards {
   readonly balance: number | null;
+  readonly nextOutstandingCursor?: string;
   readonly outstandingPurchases?: {
     evaluatedAt: string;
     outstandingRuleCount: number;
@@ -252,6 +256,7 @@ export async function fetchMyRewards(
     grantedThrough?: string | string[] | undefined;
   } = {},
   rule?: string | string[],
+  outstandingCursor?: string | string[],
 ): Promise<
   | ReadResult<MyRewards>
   | { kind: 'INVALID_HISTORY'; correlationId?: string }
@@ -287,6 +292,11 @@ export async function fetchMyRewards(
   ) {
     return { kind: 'INVALID_HISTORY' };
   }
+  const canPageOutstanding = purchases && !cursor && !selected && !grantedFrom && !grantedThrough;
+  const continuation = canPageOutstanding
+    ? verifyPayload(session, outstandingPurpose, outstandingCursor, outstandingLink)
+    : null;
+  if (outstandingCursor !== undefined && !continuation) return { kind: 'INVALID_HISTORY' };
   const limit = requestedLimit ?? RECENT_GRANT_LIMIT;
   if (detail !== undefined) {
     const link = purchases && verifyPayload(session, purchasePurpose, detail, purchaseLink);
@@ -376,25 +386,27 @@ export async function fetchMyRewards(
       balance: z
         .object({ ...owner, totalPoints: z.number().int().nonnegative().max(maxTotalPoints) })
         .nullable(),
-      outstandingPurchases:
-        purchases && !cursor && !selected && !grantedFrom && !grantedThrough
-          ? z
-              .array(
-                z
-                  .object({
-                    ...owner,
-                    triggerEvent: z.literal(purchaseTrigger),
-                    outcome: z.literal('EVALUATED'),
-                    evaluatedAt: utcInstant,
-                    outstandingRuleCount: z.number().int().positive().safe(),
-                    matchedGrantId: grantCursor.nullable(),
-                    evaluationRef: evaluationRef.optional(),
-                  })
-                  .strict(),
-              )
-              .max(maxOutstandingPurchases)
-              .optional()
-          : z.never().optional(),
+      nextOutstandingCursor: canPageOutstanding
+        ? outstandingCursorSchema.optional()
+        : z.never().optional(),
+      outstandingPurchases: canPageOutstanding
+        ? z
+            .array(
+              z
+                .object({
+                  ...owner,
+                  triggerEvent: z.literal(purchaseTrigger),
+                  outcome: z.literal('EVALUATED'),
+                  evaluatedAt: utcInstant,
+                  outstandingRuleCount: z.number().int().positive().safe(),
+                  matchedGrantId: grantCursor.nullable(),
+                  evaluationRef: evaluationRef.optional(),
+                })
+                .strict(),
+            )
+            .max(maxOutstandingPurchases)
+            .optional()
+        : z.never().optional(),
       purchaseSummary: z
         .object({
           ...owner,
@@ -414,101 +426,118 @@ export async function fetchMyRewards(
       ),
       nextCursor: grantCursor.optional(),
     })
-    .refine(({ balance, rewards, nextCursor, purchaseSummary, outstandingPurchases }) => {
-      if (purchases !== (purchaseSummary !== undefined)) return false;
-      // The first appearance of each order is its newest matching grant.
-      // Later rows may belong to any of the orders already on this page.
-      const heads = new Map<unknown, string>();
-      if (purchases) {
-        for (const { sourceReference, id } of rewards) {
-          if (!heads.has(sourceReference)) heads.set(sourceReference, id);
-        }
-      }
-      const size = purchases ? heads.size : rewards.length;
-      if (size > limit) return false;
-      if (nextCursor !== undefined) {
-        const last = purchases ? [...heads.values()].at(-1) : rewards.at(-1)?.id;
-        if (size !== limit || last !== nextCursor) return false;
-      }
-      if (!balance && rewards.length > 0) return false;
-      const ids = new Set(rewards.map(({ id }) => id));
-      if (ids.size !== rewards.length || (cursor && ids.has(cursor))) return false;
-      const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
-      if (!purchaseSummary) return recentPoints <= (balance?.totalPoints ?? 0);
-      if (rewards.some((row) => row.triggerEvent !== purchaseTrigger)) return false;
-      if (
-        (grantedFrom || grantedThrough) &&
-        rewards.some(({ grantedAt }) => {
-          const day = localDateFromIso(grantedAt);
-          return (grantedFrom && day < grantedFrom) || (grantedThrough && day > grantedThrough);
-        })
-      )
-        return false;
-      const { grossPoints, orderCount, byRule } = purchaseSummary;
-      const anchors = new Set<string>();
-      let previousTime = Infinity;
-      const references = new Set<string>();
-      for (const { evaluatedAt, matchedGrantId, evaluationRef } of outstandingPurchases ?? []) {
-        const time = Date.parse(evaluatedAt);
-        if (time > previousTime) return false;
-        previousTime = time;
-        if (evaluationRef) {
-          if (
-            matchedGrantId ||
-            references.has(evaluationRef) ||
-            new Date(time).toISOString() !== evaluatedAt
-          )
-            return false;
-          references.add(evaluationRef);
-        }
-        if (matchedGrantId === null) continue;
-        if (!balance || anchors.has(matchedGrantId) || (!nextCursor && !ids.has(matchedGrantId)))
-          return false;
-        anchors.add(matchedGrantId);
-      }
-      if (anchors.size > orderCount) return false;
-      if (new Set(byRule.map((row) => row.ruleGrantId)).size !== byRule.length) return false;
-      if (
-        selected &&
-        (byRule.length !== (orderCount ? 1 : 0) ||
-          (orderCount &&
-            (byRule[0]?.ruleGrantId !== selected.grantId || byRule[0].grantCount !== orderCount)) ||
-          rewards.length !== heads.size ||
-          rewards.some((row) => row.ruleId !== rewards[0]?.ruleId))
-      )
-        return false;
-      let totalPoints = 0;
-      let totalGrants = 0;
-      let previousPoints = grossPoints;
-      for (const rule of byRule) {
+    .refine(
+      ({
+        balance,
+        rewards,
+        nextCursor,
+        purchaseSummary,
+        outstandingPurchases,
+        nextOutstandingCursor,
+      }) => {
+        if (continuation && !outstandingPurchases) return false;
         if (
-          rule.grantCount > orderCount ||
-          rule.grossPoints < rule.grantCount ||
-          rule.grossPoints > rule.grantCount * maxGrantPoints ||
-          rule.grossPoints > previousPoints
+          nextOutstandingCursor &&
+          (outstandingPurchases?.length !== maxOutstandingPurchases ||
+            nextOutstandingCursor === continuation?.cursor)
         )
           return false;
-        previousPoints = rule.grossPoints;
-        totalPoints += rule.grossPoints;
-        totalGrants += rule.grantCount;
-      }
-      if (totalPoints !== grossPoints || totalGrants < orderCount) return false;
-      const orders = heads.size;
-      if (!cursor && !nextCursor)
+        if (purchases !== (purchaseSummary !== undefined)) return false;
+        // The first appearance of each order is its newest matching grant.
+        // Later rows may belong to any of the orders already on this page.
+        const heads = new Map<unknown, string>();
+        if (purchases) {
+          for (const { sourceReference, id } of rewards) {
+            if (!heads.has(sourceReference)) heads.set(sourceReference, id);
+          }
+        }
+        const size = purchases ? heads.size : rewards.length;
+        if (size > limit) return false;
+        if (nextCursor !== undefined) {
+          const last = purchases ? [...heads.values()].at(-1) : rewards.at(-1)?.id;
+          if (size !== limit || last !== nextCursor) return false;
+        }
+        if (!balance && rewards.length > 0) return false;
+        const ids = new Set(rewards.map(({ id }) => id));
+        if (ids.size !== rewards.length || (cursor && ids.has(cursor))) return false;
+        const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
+        if (!purchaseSummary) return recentPoints <= (balance?.totalPoints ?? 0);
+        if (rewards.some((row) => row.triggerEvent !== purchaseTrigger)) return false;
+        if (
+          (grantedFrom || grantedThrough) &&
+          rewards.some(({ grantedAt }) => {
+            const day = localDateFromIso(grantedAt);
+            return (grantedFrom && day < grantedFrom) || (grantedThrough && day > grantedThrough);
+          })
+        )
+          return false;
+        const { grossPoints, orderCount, byRule } = purchaseSummary;
+        const anchors = new Set<string>();
+        let previousTime = Infinity;
+        const references = new Set<string>();
+        for (const { evaluatedAt, matchedGrantId, evaluationRef } of outstandingPurchases ?? []) {
+          const time = Date.parse(evaluatedAt);
+          if (time > previousTime) return false;
+          previousTime = time;
+          if (evaluationRef) {
+            if (
+              matchedGrantId ||
+              references.has(evaluationRef) ||
+              new Date(time).toISOString() !== evaluatedAt
+            )
+              return false;
+            references.add(evaluationRef);
+          }
+          if (matchedGrantId === null) continue;
+          if (!balance || anchors.has(matchedGrantId) || (!nextCursor && !ids.has(matchedGrantId)))
+            return false;
+          anchors.add(matchedGrantId);
+        }
+        if (anchors.size > orderCount) return false;
+        if (new Set(byRule.map((row) => row.ruleGrantId)).size !== byRule.length) return false;
+        if (
+          selected &&
+          (byRule.length !== (orderCount ? 1 : 0) ||
+            (orderCount &&
+              (byRule[0]?.ruleGrantId !== selected.grantId ||
+                byRule[0].grantCount !== orderCount)) ||
+            rewards.length !== heads.size ||
+            rewards.some((row) => row.ruleId !== rewards[0]?.ruleId))
+        )
+          return false;
+        let totalPoints = 0;
+        let totalGrants = 0;
+        let previousPoints = grossPoints;
+        for (const rule of byRule) {
+          if (
+            rule.grantCount > orderCount ||
+            rule.grossPoints < rule.grantCount ||
+            rule.grossPoints > rule.grantCount * maxGrantPoints ||
+            rule.grossPoints > previousPoints
+          )
+            return false;
+          previousPoints = rule.grossPoints;
+          totalPoints += rule.grossPoints;
+          totalGrants += rule.grantCount;
+        }
+        if (totalPoints !== grossPoints || totalGrants < orderCount) return false;
+        const orders = heads.size;
+        if (!cursor && !nextCursor)
+          return (
+            grossPoints === recentPoints && orderCount === orders && totalGrants === rewards.length
+          );
+        // Every adjacent page needs another distinct order and at least one grant.
+        const unseenPoints = grossPoints - recentPoints;
+        const unseenGrants = totalGrants - rewards.length;
         return (
-          grossPoints === recentPoints && orderCount === orders && totalGrants === rewards.length
+          !!balance &&
+          orderCount - orders >= Number(!!cursor) + Number(!!nextCursor) &&
+          unseenPoints >= unseenGrants &&
+          unseenPoints <= unseenGrants * maxGrantPoints &&
+          orderCount - orders <= unseenGrants
         );
-      // Every adjacent page needs another distinct order and at least one grant.
-      const unseenPoints = grossPoints - recentPoints;
-      const unseenGrants = totalGrants - rewards.length;
-      return (
-        !!balance &&
-        orderCount - orders >= Number(!!cursor) + Number(!!nextCursor) &&
-        unseenPoints >= unseenGrants &&
-        unseenPoints <= unseenGrants * maxGrantPoints &&
-        orderCount - orders <= unseenGrants
-      );
-    });
+      },
+    );
 
   const path = '/v1/rewards/me';
   const query = new URLSearchParams();
@@ -518,8 +547,13 @@ export async function fetchMyRewards(
   if (grantedThrough) query.set('grantedThrough', grantedThrough);
   if (selected) query.set('ruleGrantId', selected.grantId);
   if (cursor) query.set('cursor', cursor);
+  if (continuation) query.set('outstandingCursor', continuation.cursor);
   const result = await readFromGateway(session, query.size ? `${path}?${query}` : path, schema);
-  if ((cursor || selected) && result.kind === 'UNAVAILABLE' && result.status === 400)
+  if (
+    (cursor || selected || continuation) &&
+    result.kind === 'UNAVAILABLE' &&
+    result.status === 400
+  )
     return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
   if (result.kind !== 'OK') return result;
   const { balance, rewards, nextCursor, purchaseSummary, outstandingPurchases } = result.data;
@@ -527,6 +561,14 @@ export async function fetchMyRewards(
     kind: 'OK',
     data: {
       balance: balance?.totalPoints ?? null,
+      ...(result.data.nextOutstandingCursor && {
+        nextOutstandingCursor: signPayload(
+          session,
+          outstandingPurpose,
+          { cursor: result.data.nextOutstandingCursor },
+          purchaseLinkSeconds,
+        ),
+      }),
       ...(outstandingPurchases
         ? {
             outstandingPurchases: outstandingPurchases.map(

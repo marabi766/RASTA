@@ -37,6 +37,7 @@ import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
 import {
   createRewardRuleSchema,
+  evaluationKeySchema,
   type CreateRewardRuleDto,
   type MyRewardsQuery,
   type PurchaseLookupDto,
@@ -48,6 +49,7 @@ interface RewardStanding {
   balance: (RewardBalance & { level: StandingLevel | null }) | null;
   purchaseSummary?: PurchaseSummary;
   outstandingPurchases?: OutstandingPurchase[];
+  nextOutstandingCursor?: string;
   rewards: Reward[];
   hasMore: boolean;
   nextCursor?: string;
@@ -199,12 +201,66 @@ function evaluationReference(owner: RewardOwner, evaluatedAt: Date, source: stri
     .digest('hex');
 }
 
+type EvaluationKey = Extract<PurchaseLookupDto, { evaluationRef: string }>;
+
+async function findOwnedEvaluation(
+  tx: Pick<ExtendedPrismaClient, 'rewardSourceEvaluation'>,
+  scope: RewardOwner,
+  input: EvaluationKey,
+): Promise<
+  | Prisma.RewardSourceEvaluationGetPayload<{
+      select: typeof purchaseEvaluation & { evaluatedAt: true };
+    }>
+  | undefined
+> {
+  const ties = await tx.rewardSourceEvaluation.findMany({
+    where: {
+      organizationId: scope.organizationId,
+      subjectUserId: scope.userId,
+      triggerEvent: PURCHASE_TRIGGER,
+      origin: 'EVENT',
+      outcome: 'EVALUATED',
+      evaluatedAt: new Date(input.evaluatedAt),
+    },
+    select: { ...purchaseEvaluation, evaluatedAt: true },
+  });
+  return ties.find(
+    (row) =>
+      matchesPurchaseEvaluation(row, scope, row.sourceReference) &&
+      row.outcome === 'EVALUATED' &&
+      row.evaluatedAt.toISOString() === input.evaluatedAt &&
+      evaluationReference(scope, row.evaluatedAt, row.sourceReference) === input.evaluationRef,
+  );
+}
+
+// A millisecond UTC instant occupies 32 base64url characters. Never put the
+// order reference in a URL. An anchor remains valid after its last grant posts.
+const INSTANT_CHARS = 32;
+async function outstandingBoundary(
+  tx: Pick<ExtendedPrismaClient, 'rewardSourceEvaluation'>,
+  owner: RewardOwner,
+  cursor: string,
+): Promise<Prisma.Sql> {
+  const encoded = cursor.slice(0, INSTANT_CHARS);
+  const input = evaluationKeySchema.safeParse({
+    evaluatedAt: Buffer.from(encoded, 'base64url').toString('utf8'),
+    evaluationRef: cursor.slice(INSTANT_CHARS),
+  });
+  const anchor = input.success && (await findOwnedEvaluation(tx, owner, input.data));
+  if (!anchor) {
+    const message = 'Invalid outstanding purchase cursor';
+    throw RastaError.validation([{ path: 'outstandingCursor', message }], message);
+  }
+  return Prisma.sql`AND (e.evaluated_at, e.source_reference) < (${anchor.evaluatedAt}, ${anchor.sourceReference})`;
+}
+
 // Start with the frozen decisions, including those with no grant. Apply the
 // limit after subtracting owned grants so completed orders never crowd out open ones.
-async function latestOutstandingPurchases(
+async function outstandingPage(
   tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
   owner: RewardOwner,
-): Promise<OutstandingPurchase[]> {
+  boundary: Prisma.Sql,
+): Promise<{ outstandingPurchases: OutstandingPurchase[]; nextOutstandingCursor?: string }> {
   type Row = Omit<OutstandingPurchase, 'evaluatedAt' | 'evaluationRef'> & {
     evaluatedAt: Date;
     sourceReference: string;
@@ -225,34 +281,44 @@ async function latestOutstandingPurchases(
     ) rules
     WHERE e.organization_id = ${owner.organizationId} AND e.subject_user_id = ${owner.userId}
       AND e.trigger_event = ${PURCHASE_TRIGGER} AND e.origin = 'EVENT' AND e.outcome = 'EVALUATED'
-      AND rules.remaining > 0
+      AND rules.remaining > 0 ${boundary}
     ORDER BY e.evaluated_at DESC, e.source_reference DESC
-    LIMIT ${OUTSTANDING_PURCHASE_LIMIT}
+    LIMIT ${OUTSTANDING_PURCHASE_LIMIT + 1}
   `);
   assertOwnRewardRows(rows);
-  return rows.map(
-    ({
-      organizationId,
-      userId,
-      triggerEvent,
-      outcome,
-      evaluatedAt,
-      outstandingRuleCount,
-      matchedGrantId,
-      sourceReference,
-    }) => ({
-      organizationId,
-      userId,
-      triggerEvent,
-      outcome,
-      evaluatedAt: evaluatedAt.toISOString(),
-      outstandingRuleCount,
-      matchedGrantId,
-      ...(matchedGrantId === null && {
-        evaluationRef: evaluationReference(owner, evaluatedAt, sourceReference),
+  const outstandingPurchases = rows
+    .slice(0, OUTSTANDING_PURCHASE_LIMIT)
+    .map(
+      ({
+        organizationId,
+        userId,
+        triggerEvent,
+        outcome,
+        evaluatedAt,
+        outstandingRuleCount,
+        matchedGrantId,
+        sourceReference,
+      }) => ({
+        organizationId,
+        userId,
+        triggerEvent,
+        outcome,
+        evaluatedAt: evaluatedAt.toISOString(),
+        outstandingRuleCount,
+        matchedGrantId,
+        ...(matchedGrantId === null && {
+          evaluationRef: evaluationReference(owner, evaluatedAt, sourceReference),
+        }),
       }),
-    }),
-  );
+    );
+  const last = rows[OUTSTANDING_PURCHASE_LIMIT - 1];
+  if (!last || rows.length <= OUTSTANDING_PURCHASE_LIMIT) return { outstandingPurchases };
+  const time = Buffer.from(last.evaluatedAt.toISOString()).toString('base64url');
+  return {
+    outstandingPurchases,
+    nextOutstandingCursor:
+      time + evaluationReference(owner, last.evaluatedAt, last.sourceReference),
+  };
 }
 
 function purchaseScope(owner: RewardOwner, bounds: PurchaseFilter): Prisma.Sql {
@@ -1287,25 +1353,7 @@ export class RewardService {
       async (tx): Promise<PurchaseLookup> => {
         // Resolve against the durable evaluation, even after it leaves the recent list.
         const decision =
-          typeof input === 'string'
-            ? undefined
-            : (
-                await tx.rewardSourceEvaluation.findMany({
-                  where: {
-                    ...evaluationScope,
-                    outcome: 'EVALUATED',
-                    evaluatedAt: new Date(input.evaluatedAt),
-                  },
-                  select: { ...purchaseEvaluation, evaluatedAt: true },
-                })
-              ).find(
-                (row) =>
-                  matchesPurchaseEvaluation(row, scope, row.sourceReference) &&
-                  row.outcome === 'EVALUATED' &&
-                  row.evaluatedAt.toISOString() === input.evaluatedAt &&
-                  evaluationReference(scope, row.evaluatedAt, row.sourceReference) ===
-                    input.evaluationRef,
-              );
+          typeof input === 'string' ? undefined : await findOwnedEvaluation(tx, scope, input);
         const orderId = typeof input === 'string' ? input : decision?.sourceReference;
         if (!orderId) return missing;
         const source = { ...purchaseScope, sourceReference: orderId };
@@ -1463,7 +1511,10 @@ export class RewardService {
     limit: number,
     cursor?: string,
     triggerEvent?: MyRewardsQuery['triggerEvent'],
-    range: Pick<MyRewardsQuery, 'grantedFrom' | 'grantedThrough' | 'ruleGrantId'> = {},
+    range: Pick<
+      MyRewardsQuery,
+      'grantedFrom' | 'grantedThrough' | 'ruleGrantId' | 'outstandingCursor'
+    > = {},
   ): Promise<RewardStanding> {
     const scope = this.standingReader();
     const bounds: GrantBounds = {};
@@ -1472,6 +1523,9 @@ export class RewardService {
     // A grant committed between reads must never appear against an older balance.
     return this.prisma.client.$transaction(
       async (tx) => {
+        const outstandingAfter = range.outstandingCursor
+          ? await outstandingBoundary(tx, scope, range.outstandingCursor)
+          : Prisma.empty;
         // Ranks change with the date range. Resolve the rule from an owned grant
         // in this snapshot, even when the new range excludes that grant.
         const filter: PurchaseFilter = { ...bounds };
@@ -1591,7 +1645,7 @@ export class RewardService {
           !filter.rule &&
           !bounds.gte &&
           !bounds.lt
-            ? { outstandingPurchases: await latestOutstandingPurchases(tx, scope) }
+            ? await outstandingPage(tx, scope, outstandingAfter)
             : {}),
           rewards,
           hasMore,

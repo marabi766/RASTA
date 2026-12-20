@@ -391,6 +391,7 @@ export default async function RewardsPage({
       params.detail,
       range,
       params.rule,
+      params.outstandingCursor,
     ),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
@@ -405,6 +406,17 @@ export default async function RewardsPage({
     limit: rule && expanded ? String(pageLimit) : undefined,
   });
   const returnCursor = typeof params.cursor === 'string' ? params.cursor : undefined;
+  const outstandingCursor =
+    (result.kind === 'OK' || result.kind === 'UNAVAILABLE') &&
+    typeof params.outstandingCursor === 'string'
+      ? params.outstandingCursor
+      : undefined;
+  const outstandingHref = (token?: string): string =>
+    pageHref(session, '/rewards#outstanding-purchases', {
+      history: PURCHASE_HISTORY,
+      limit: expanded ? String(pageLimit) : undefined,
+      outstandingCursor: token,
+    });
   const historyHref = (
     expand: boolean,
     cursor?: string,
@@ -418,6 +430,7 @@ export default async function RewardsPage({
       grantedThrough,
       rule,
       cursor,
+      outstandingCursor: cursor ? undefined : outstandingCursor,
       detail: token,
       grants,
     });
@@ -639,60 +652,85 @@ export default async function RewardsPage({
                   جمع ناخالص این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
                 </p>
               )}
-              {!!result.data.outstandingPurchases?.length && (
-                <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
-                  <h3 className="font-semibold">ارزیابی‌های اخیر خرید با امتیاز ثبت‌نشده</h3>
-                  <p className="mt-1 text-sm text-content-muted">
-                    برای این قواعد هنوز امتیازی به موجودی شما اضافه نشده است. دریافت امتیاز قطعی
-                    نیست.
-                  </p>
-                  <ol className="mt-2 divide-y divide-border">
-                    {result.data.outstandingPurchases.map(
-                      ({ evaluatedAt, outstandingRuleCount, detailToken, recheckToken }, index) => (
-                        <li
-                          key={index}
-                          className="flex flex-wrap items-center justify-between gap-2 py-2"
-                        >
-                          <time dateTime={evaluatedAt}>{formatJalaliDateTime(evaluatedAt)}</time>
-                          <strong>{`${points(outstandingRuleCount)} قاعده بدون امتیاز ثبت‌شده`}</strong>
-                          {detailToken ? (
-                            <ButtonLink
-                              tone="quiet"
-                              href={historyHref(expanded, returnCursor, detailToken)}
-                            >
-                              امتیازهای ثبت‌شدهٔ این خرید
-                            </ButtonLink>
-                          ) : (
-                            <>
-                              <span className="text-sm text-content-muted">
-                                برای این ارزیابی هنوز امتیازی ثبت نشده است.
-                              </span>
-                              {recheckToken && (
-                                <form action={findPurchasePoints}>
-                                  <input
-                                    type="hidden"
-                                    name={CSRF_FIELD}
-                                    value={session.csrfToken}
-                                  />
-                                  <input
-                                    type="hidden"
-                                    name={SUBMISSION_FIELD}
-                                    value={mintSubmissionId(session)}
-                                  />
-                                  <input type="hidden" name="recheck" value={recheckToken} />
-                                  <Button type="submit" tone="quiet">
-                                    بررسی دوبارهٔ امتیاز این خرید
-                                  </Button>
-                                </form>
-                              )}
-                            </>
-                          )}
-                        </li>
-                      ),
+              {result.data.outstandingPurchases &&
+                (result.data.outstandingPurchases.length > 0 || outstandingCursor) && (
+                  <div
+                    id="outstanding-purchases"
+                    className="mb-4 rounded-lg border border-border bg-surface-base p-4"
+                  >
+                    <h3 className="font-semibold">ارزیابی‌های اخیر خرید با امتیاز ثبت‌نشده</h3>
+                    <p className="mt-1 text-sm text-content-muted">
+                      برای این قواعد هنوز امتیازی به موجودی شما اضافه نشده است. دریافت امتیاز قطعی
+                      نیست.
+                    </p>
+                    {result.data.outstandingPurchases.length === 0 && (
+                      <p className="mt-2">خرید دیگری با امتیاز ثبت‌نشده باقی نمانده است.</p>
                     )}
-                  </ol>
-                </div>
-              )}
+                    <ol className="mt-2 divide-y divide-border">
+                      {result.data.outstandingPurchases.map(
+                        (
+                          { evaluatedAt, outstandingRuleCount, detailToken, recheckToken },
+                          index,
+                        ) => (
+                          <li
+                            key={index}
+                            className="flex flex-wrap items-center justify-between gap-2 py-2"
+                          >
+                            <time dateTime={evaluatedAt}>{formatJalaliDateTime(evaluatedAt)}</time>
+                            <strong>{`${points(outstandingRuleCount)} قاعده بدون امتیاز ثبت‌شده`}</strong>
+                            {detailToken ? (
+                              <ButtonLink
+                                tone="quiet"
+                                href={historyHref(expanded, returnCursor, detailToken)}
+                              >
+                                امتیازهای ثبت‌شدهٔ این خرید
+                              </ButtonLink>
+                            ) : (
+                              <>
+                                <span className="text-sm text-content-muted">
+                                  برای این ارزیابی هنوز امتیازی ثبت نشده است.
+                                </span>
+                                {recheckToken && (
+                                  <form action={findPurchasePoints}>
+                                    <input
+                                      type="hidden"
+                                      name={CSRF_FIELD}
+                                      value={session.csrfToken}
+                                    />
+                                    <input
+                                      type="hidden"
+                                      name={SUBMISSION_FIELD}
+                                      value={mintSubmissionId(session)}
+                                    />
+                                    <input type="hidden" name="recheck" value={recheckToken} />
+                                    <Button type="submit" tone="quiet">
+                                      بررسی دوبارهٔ امتیاز این خرید
+                                    </Button>
+                                  </form>
+                                )}
+                              </>
+                            )}
+                          </li>
+                        ),
+                      )}
+                    </ol>
+                    <div className="flex flex-wrap gap-2">
+                      {result.data.nextOutstandingCursor && (
+                        <ButtonLink
+                          tone="quiet"
+                          href={outstandingHref(result.data.nextOutstandingCursor)}
+                        >
+                          ارزیابی‌های قدیمی‌تر
+                        </ButtonLink>
+                      )}
+                      {outstandingCursor && (
+                        <ButtonLink tone="quiet" href={outstandingHref()}>
+                          بازگشت به تازه‌ترین ارزیابی‌ها
+                        </ButtonLink>
+                      )}
+                    </div>
+                  </div>
+                )}
               {result.data.purchaseSummary && (
                 <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
                   <dl className="grid gap-4 sm:grid-cols-2">

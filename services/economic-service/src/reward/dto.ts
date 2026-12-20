@@ -238,11 +238,21 @@ export const myRewardsQuerySchema = z
     grantedFrom: grantDay.optional(),
     grantedThrough: grantDay.optional(),
     limit: numberInput(z.number().int().min(1).max(100)).prefault(25),
+    outstandingCursor: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{32}[a-f0-9]{64}$/)
+      .optional(),
     cursor: prefixedIdSchema(ID_PREFIXES.reward)
       .optional()
       .describe(cursorQueryParameter.description ?? 'Last reward ID on the previous page.'),
   })
   .strict()
+  .refine(
+    ({ outstandingCursor, triggerEvent, cursor, grantedFrom, grantedThrough, ruleGrantId }) =>
+      !outstandingCursor ||
+      (!!triggerEvent && !cursor && !grantedFrom && !grantedThrough && !ruleGrantId),
+    { path: ['outstandingCursor'], message: 'Requires unfiltered purchase history' },
+  )
   .refine(
     ({ triggerEvent, grantedFrom, grantedThrough, ruleGrantId }) =>
       triggerEvent !== undefined || (!grantedFrom && !grantedThrough && !ruleGrantId),
@@ -259,12 +269,13 @@ export const myPurchaseQuerySchema = z
   .strict();
 export type MyPurchaseQuery = z.infer<typeof myPurchaseQuerySchema>;
 
+export const evaluationKeySchema = z.strictObject({
+  evaluatedAt: z.iso.datetime({ precision: 3 }),
+  evaluationRef: z.string().regex(/^[a-f0-9]{64}$/),
+});
 export const purchaseLookupSchema = z.union([
   z.strictObject({ orderId: prefixedIdSchema(ID_PREFIXES.order) }),
-  z.strictObject({
-    evaluatedAt: z.iso.datetime({ precision: 3 }),
-    evaluationRef: z.string().regex(/^[a-f0-9]{64}$/),
-  }),
+  evaluationKeySchema,
 ]);
 export type PurchaseLookupDto = z.infer<typeof purchaseLookupSchema>;
 

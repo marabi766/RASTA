@@ -189,6 +189,7 @@ function answer(
     if (
       String(url) === rewardsUrl ||
       String(url) === purchasesUrl ||
+      String(url).startsWith(purchasesUrl + '&outstandingCursor=') ||
       String(url).startsWith(rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED') ||
       String(url).startsWith(purchasesUrl + '&ruleGrantId=') ||
       String(url).startsWith(purchasesUrl + '&granted') ||
@@ -1490,6 +1491,72 @@ const pendingPurchase = {
   outstandingRuleCount: 2,
   matchedGrantId: null,
 };
+
+it('pages seven tied open purchases separately from a completed purchase and blocks foreign links', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  const posted = { balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase };
+  const rows = Array.from({ length: 7 }, (_, index) => ({
+    ...pendingPurchase,
+    evaluationRef: String(index + 1).repeat(64),
+  }));
+  const nextOutstandingCursor =
+    Buffer.from(pendingPurchase.evaluatedAt).toString('base64url') + rows[4]?.evaluationRef;
+  const references = (html: string): string[] =>
+    Array.from(
+      html.matchAll(/name="recheck" value="([^"]+)"/g),
+      ([, token]) =>
+        JSON.parse(Buffer.from(token?.split('.')[0] ?? '', 'base64url').toString())
+          .evaluationRef as string,
+    );
+  answer({ ...posted, outstandingPurchases: rows.slice(0, 5), nextOutstandingCursor });
+  const first = await render(query);
+  expect(first).toContain('ارزیابی‌های قدیمی‌تر');
+  expect(first).not.toContain(nextOutstandingCursor);
+  expect(first).not.toContain('امتیازهای ثبت‌شدهٔ این خرید');
+  expect(references(first)).toHaveLength(5);
+  const outstandingCursor = first.match(/outstandingCursor=([A-Za-z0-9_.-]+)/)?.[1];
+  if (!outstandingCursor) throw new Error('Missing signed outstanding link');
+  gateway.mockClear();
+  answer({ ...posted, outstandingPurchases: rows.slice(5) });
+  const tail = await render({ ...query, outstandingCursor });
+  expect(String(gateway.mock.calls[0]?.[0])).toBe(
+    purchasesUrl + '&outstandingCursor=' + nextOutstandingCursor,
+  );
+  expect(references(tail)).toHaveLength(2);
+  expect([...references(first), ...references(tail)]).toEqual(rows.map((row) => row.evaluationRef));
+  expect(tail).not.toContain('ارزیابی‌های قدیمی‌تر');
+  expect(tail).toContain('بازگشت به تازه‌ترین ارزیابی‌ها');
+  expect(tail).toContain('>۱٬۲۳۴</dd>');
+  expect(tail).not.toMatch(/private-|RWD_|USR-A|ORG-A/);
+  answer({ ...posted, outstandingPurchases: [] });
+  expect(await render({ ...query, outstandingCursor })).toContain(
+    'خرید دیگری با امتیاز ثبت‌نشده باقی نمانده است.',
+  );
+  answer({}, 400);
+  const invalid = 'پیوند سابقه امتیازها معتبر نیست';
+  expect(await render({ ...query, outstandingCursor })).toContain(invalid);
+  gateway.mockClear();
+  for (const token of [
+    nextOutstandingCursor,
+    outstandingCursor + 'x',
+    [outstandingCursor, outstandingCursor],
+  ]) {
+    expect(await render({ ...query, outstandingCursor: token })).toContain(invalid);
+  }
+  const otherTenant = {
+    ...member(),
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+      sub: 'subject',
+      rasta_uid: owner.userId,
+    }),
+  };
+  jest.mocked(currentSession).mockResolvedValue(otherTenant);
+  expect(await render({ ...query, ctx: pageContext(otherTenant), outstandingCursor })).toContain(
+    invalid,
+  );
+  expect(gateway.mock.calls.some(([url]) => String(url).startsWith(rewardsUrl + '?'))).toBe(false);
+});
 
 it('shows grantless evaluations without an order ID and counts only points posted on each refresh', async () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };

@@ -1174,7 +1174,7 @@ describe('reward module selection', () => {
         owner.organizationId,
         owner.userId,
         triggerEvent,
-        5,
+        6,
       ]);
       expect(tx.reward.findMany).toHaveBeenLastCalledWith({
         where: { ...owner, triggerEvent, sourceReference: { in: ['ORD_shared'] } },
@@ -1233,6 +1233,76 @@ describe('reward module selection', () => {
         await read().query({ triggerEvent, limit: 1 }).expect(403);
       }
       expect(tx.reward.findMany).toHaveBeenCalledTimes(3);
+    });
+
+    it('continues outstanding decisions on an owned tie without moving grant history', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = purchase.triggerEvent;
+      const rows = Array.from({ length: 7 }, (_, index) => ({
+        ...owner,
+        triggerEvent,
+        outcome: 'EVALUATED',
+        evaluatedAt: at,
+        outstandingRuleCount: 1,
+        matchedGrantId: null,
+        sourceReference: orderId + (7 - index),
+      }));
+      const read = () => api('driver').get(root + '/me');
+      tx.$queryRaw
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce(rows.slice(0, 6));
+      const first = await read().query({ triggerEvent }).expect(200);
+      const outstandingCursor: string = first.body.nextOutstandingCursor;
+      expect(outstandingCursor).toMatch(/^[A-Za-z0-9_-]{32}[a-f0-9]{64}$/);
+      expect(first.body).not.toHaveProperty('nextCursor');
+      expect(first.body.outstandingPurchases).toHaveLength(5);
+      expect(JSON.stringify(first.body)).not.toContain(orderId);
+      const decisions = rows.map((row) => ({
+        ...row,
+        subjectUserId: owner.userId,
+        origin: 'EVENT',
+        ruleIds: ['private'],
+      }));
+      tx.rewardSourceEvaluation.findMany.mockResolvedValueOnce(decisions);
+      tx.$queryRaw
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce(rows.slice(5));
+      const tail = await read().query({ triggerEvent, outstandingCursor }).expect(200);
+      expect(tail.body.outstandingPurchases).toHaveLength(2);
+      expect(tail.body).not.toHaveProperty('nextOutstandingCursor');
+      const sql = tx.$queryRaw.mock.calls[5]?.[0];
+      expect(sql.sql).toContain('(e.evaluated_at, e.source_reference) <');
+      expect(sql.values).toEqual([
+        owner.organizationId,
+        owner.userId,
+        triggerEvent,
+        at,
+        rows[4]?.sourceReference,
+        6,
+      ]);
+      for (const other of [{ organizationId: tenantB }, { subjectUserId: 'USR_admin' }]) {
+        tx.rewardSourceEvaluation.findMany.mockResolvedValueOnce(
+          decisions.map((row) => ({ ...row, ...other })),
+        );
+        await read().query({ triggerEvent, outstandingCursor }).expect(400);
+      }
+      for (const params of [
+        {},
+        { triggerEvent, cursor: rewardId(2) },
+        { triggerEvent, grantedFrom: '2026-01-01' },
+        { triggerEvent, ruleGrantId: rewardId(1) },
+      ]) {
+        await read()
+          .query({ ...params, outstandingCursor })
+          .expect(400);
+      }
+      await read()
+        .query({ triggerEvent, outstandingCursor: 'a'.repeat(96) })
+        .expect(400);
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(6);
     });
 
     it('rechecks the same owned decision until a grant posts without awarding points', async () => {
