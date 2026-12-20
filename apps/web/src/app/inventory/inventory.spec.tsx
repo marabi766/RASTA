@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { formatQuantity, isWarehouseId } from '@/lib/inventory-fields';
@@ -16,6 +16,7 @@ import {
   inventoryView,
   type InventorySelection,
 } from './InventoryScreen';
+import { submitInventoryCommand } from './inventory-actions';
 import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
@@ -30,6 +31,7 @@ import { withContext } from '@/lib/page-context';
  * numbers, Jalali dates, and no raw service text.
  */
 
+jest.mock('./inventory-actions', () => ({ submitInventoryCommand: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({ WEB_SESSION_SECRET: 's'.repeat(32) }),
 }));
@@ -392,12 +394,106 @@ describe('seller offers from warehouse stock', () => {
   const filtered = {
     ...props,
     selection: selection(OK_WAREHOUSE, stock([])),
-    query: { ...props.query, productId, movementCursor: 'MOV_PREVIOUS' },
+    query: {
+      ...props.query,
+      productId,
+      movementCursor: 'MOV_PREVIOUS',
+      warehouseCursor: 'WHS_PREVIOUS',
+      shipmentSide: 'origin' as const,
+      shipmentCursor: 'SHP_PREVIOUS',
+    },
   };
+
+  const retry = 'تلاش دوباره برای خواندن موجودی';
+  const changeWarehouse = 'انتخاب انبار دیگر';
+  const firstPage = { context, productId, shipmentSide: 'origin' as const };
+  const retryHref = `/inventory?warehouse=${WAREHOUSE_ID}&productId=${productId}&side=origin`;
+  const changeHref = `/inventory?productId=${productId}&side=origin`;
+
+  function followReadLink(name: string, href: string): void {
+    const link = screen.getByRole('link', { name });
+    expect(link).toHaveAttribute('href', withContext(context, href));
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(link.closest('form')).toBeNull();
+    // Let React handle the click, stopping only jsdom's document navigation.
+    document.addEventListener('click', (event) => event.preventDefault(), { once: true });
+    fireEvent.click(link);
+    expect(submitInventoryCommand).not.toHaveBeenCalled();
+  }
+
+  it('retries the selected balance and removes its quantities when a later read fails', () => {
+    const { rerender } = render(
+      inventoryView({ ...filtered, selection: selection(OK_WAREHOUSE, UNAVAILABLE) }, seller),
+    );
+    expect(screen.queryByRole('link', { name: changeWarehouse })).toBeNull();
+    followReadLink(retry, retryHref);
+
+    const fresh = { ...filtered, query: { ...firstPage, warehouse: WAREHOUSE_ID } };
+    rerender(
+      inventoryView(
+        { ...fresh, selection: selection(OK_WAREHOUSE, stock([{ ...ITEM, productId }])) },
+        seller,
+      ),
+    );
+    const table = within(screen.getByRole('table', { name: 'موجودی کالاها در انبار' }));
+    expect(
+      table
+        .getAllByRole('cell')
+        .slice(0, 4)
+        .map((cell) => cell.textContent),
+    ).toEqual([productId, '۱٬۲۳۴٬۵۶۷', '۳۴', '۱٬۲۳۴٬۵۳۳']);
+    expect(screen.queryByRole('link', { name: retry })).toBeNull();
+    expect(screen.queryByText(/corr-1/)).toBeNull();
+
+    rerender(inventoryView({ ...fresh, selection: selection(OK_WAREHOUSE, MALFORMED) }, seller));
+    expect(screen.getByRole('alert')).toHaveTextContent('corr-1');
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByText(/شمار ردیف‌های موجودی|۱٬۲۳۴٬۵۳۳/)).toBeNull();
+    expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+    followReadLink(retry, retryHref);
+  });
+
+  it('keeps the product through an empty retry and starts warehouse selection on page one', () => {
+    const { rerender } = render(
+      inventoryView({ ...filtered, selection: selection(OK_WAREHOUSE, UNAVAILABLE) }, seller),
+    );
+    followReadLink(retry, retryHref);
+    rerender(
+      inventoryView({ ...filtered, query: { ...firstPage, warehouse: WAREHOUSE_ID } }, seller),
+    );
+    expect(screen.getByText('موجودی این محصول ثبت نشده است')).toBeInTheDocument();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByRole('link', { name: retry })).toBeNull();
+    followReadLink(changeWarehouse, changeHref);
+
+    const other = { ...WAREHOUSE, id: `WHS_${'A'.repeat(26)}`, name: 'انبار دوم' };
+    rerender(
+      inventoryView({ warehouses: warehouses([other]), query: firstPage, selection: null }, seller),
+    );
+    expect(screen.queryByText('موجودی این محصول ثبت نشده است')).toBeNull();
+    expect(screen.getByRole('link', { name: other.name })).toHaveAttribute(
+      'href',
+      withContext(context, `/inventory?warehouse=${other.id}&productId=${productId}&side=origin`),
+    );
+    expect(submitInventoryCommand).not.toHaveBeenCalled();
+  });
+
+  it.each([{ kind: 'FORBIDDEN' }, { kind: 'NOT_FOUND' }] as const)(
+    'does not offer stock recovery for $kind',
+    (result) => {
+      render(inventoryView({ ...filtered, selection: selection(OK_WAREHOUSE, result) }, seller));
+      expect(screen.queryByRole('link', { name: retry })).toBeNull();
+      expect(screen.queryByRole('link', { name: changeWarehouse })).toBeNull();
+    },
+  );
 
   it('lets a seller return from a missing balance without carrying inventory parameters', () => {
     render(inventoryView(filtered, seller));
     expect(screen.getByText('موجودی این محصول ثبت نشده است')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: changeWarehouse })).toHaveAttribute(
+      'href',
+      withContext(context, changeHref),
+    );
     const link = screen.getByRole('link', { name: `مدیریت پیشنهادهای فروش برای ${productId}` });
     expect(link).toHaveAttribute(
       'href',
@@ -409,8 +505,15 @@ describe('seller offers from warehouse stock', () => {
   it.each(['', 'PRD_1', `${productId}&ctx=other`])(
     'does not fall back to row links for an invalid inventory filter (case %#)',
     (invalid) => {
-      render(inventoryView({ ...props, query: { ...props.query, productId: invalid } }, seller));
+      const query = { ...props.query, productId: invalid };
+      const { rerender } = render(inventoryView({ ...props, query }, seller));
       expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+      rerender(inventoryView({ ...filtered, query }, seller));
+      expect(screen.queryByRole('link', { name: changeWarehouse })).toBeNull();
+      rerender(
+        inventoryView({ ...props, query, selection: selection(OK_WAREHOUSE, UNAVAILABLE) }, seller),
+      );
+      expect(screen.queryByRole('link', { name: retry })).toBeNull();
     },
   );
 
