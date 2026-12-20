@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isoDateTime } from '@rasta/contracts';
 import { INSURANCE_COVERAGES } from './ownership';
 
 const scopeSchema = z.strictObject({
@@ -9,11 +10,23 @@ const scopeSchema = z.strictObject({
 });
 type Scope = Readonly<z.infer<typeof scopeSchema>>;
 
-const evidenceSchema = scopeSchema.extend({
+const undatedEvidence = scopeSchema.extend({
   policyNumber: z.string().min(3).max(64),
   insurerName: z.string().min(2).max(200),
   coverage: z.enum(INSURANCE_COVERAGES),
 });
+
+// Recorded instants have millisecond precision. Never truncate a finer boundary into a match.
+const boundary = z
+  .string()
+  .check(isoDateTime())
+  .refine((value) => !/\.\d{3}0*[1-9]/.test(value));
+
+// Legacy seed references omit the entire period. A partial period cannot fall back to them.
+const evidenceSchema = z.union([
+  undatedEvidence,
+  undatedEvidence.extend({ validFrom: boundary, validTo: boundary }),
+]);
 
 /** Local, read-only lookup, synchronous or promised. Never send terms, financials or documents. */
 export interface PolicyVerificationAdapter {
@@ -22,7 +35,7 @@ export interface PolicyVerificationAdapter {
 
 const FIXTURE_VERIFICATION_TIMEOUT_MS = 1_000;
 const comparedFields = ['policyNumber', 'insurerName', 'coverage'] as const;
-type ComparedField = (typeof comparedFields)[number];
+type ComparedField = (typeof comparedFields)[number] | 'validFrom' | 'validTo';
 
 export type PolicyVerification = {
   readonly source: 'FIXTURE';
@@ -71,7 +84,14 @@ export const fixtureVerification: PolicyVerificationAdapter = {
   lookup: (scope) => samples.find((sample) => sameScope(scope, sample)),
 };
 
-type Recorded = Scope & Readonly<{ policyNumber: string; insurerName: string; coverage: string }>;
+type Recorded = Scope &
+  Readonly<{
+    policyNumber: string;
+    insurerName: string;
+    coverage: string;
+    validFrom: Date;
+    validTo: Date;
+  }>;
 
 export async function verifyPolicy(
   adapter: PolicyVerificationAdapter,
@@ -91,7 +111,18 @@ export async function verifyPolicy(
     if (performance.now() >= expiresAt) return unavailable;
     const { data } = evidenceSchema.safeParse(reply);
     if (!data || !sameScope(scope, data)) return unavailable;
-    const mismatchedFields = comparedFields.filter((field) => data[field] !== row[field]);
+    const mismatchedFields: ComparedField[] = comparedFields.filter(
+      (field) => data[field] !== row[field],
+    );
+    if ('validFrom' in data) {
+      const start = row.validFrom.getTime();
+      const end = row.validTo.getTime();
+      const referenceStart = Date.parse(data.validFrom);
+      const referenceEnd = Date.parse(data.validTo);
+      if (!(start < end && referenceStart < referenceEnd)) return unavailable;
+      if (referenceStart !== start) mismatchedFields.push('validFrom');
+      if (referenceEnd !== end) mismatchedFields.push('validTo');
+    }
     return mismatchedFields.length
       ? { ...unavailable, result: 'MISMATCH', mismatchedFields }
       : { ...unavailable, result: 'MATCH' };
