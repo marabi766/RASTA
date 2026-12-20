@@ -98,6 +98,7 @@ describe('in-app deployment scope', () => {
         'order.dispute-resolved',
         'return.authorized',
         'return.rejected',
+        'return.in-transit',
         'return.received',
         'return.resolved',
       ],

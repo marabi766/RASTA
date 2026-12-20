@@ -16,6 +16,7 @@ import {
 } from '../../test/order-fulfilled';
 import { insuranceExpired } from '../../test/insurance-expired';
 import { returnDecisions } from '../../test/return-decisions';
+import { returnInTransit } from '../../test/return-in-transit';
 import { returnReceived } from '../../test/return-received';
 import { returnResolved } from '../../test/return-resolved';
 import { emailTemplateForRule } from '../channels/email-templates';
@@ -317,6 +318,84 @@ describe('DispatcherConsumer.handle', () => {
         );
       },
     );
+
+    it('links only the buyer’s return in transit and keeps its receipt distinct', async () => {
+      const { consumer, ingest, logger } = setup();
+      const transit = returnInTransit(buyer, supplier);
+      const { payload } = transit;
+      const { returnRequestId, orderId, returnShipmentId, lines } = payload;
+      const received = returnReceived(buyer, supplier, orderId);
+      await consumer.handle(transit, marketplace);
+      await consumer.handle({ ...transit, eventId: ulid() }, retry);
+      await consumer.handle(
+        {
+          ...received,
+          aggregateId: returnRequestId,
+          streamKey: returnRequestId,
+          payload: { ...received.payload, returnRequestId, returnShipmentId, lines },
+        },
+        marketplace,
+      );
+      const intents = ingest.mock.calls.map(([intent]) => intent);
+      expect(intents.map(({ ruleKey }) => ruleKey)).toEqual([
+        'return.in-transit',
+        'return.in-transit',
+        'return.received',
+      ]);
+      const intent = intents[0]!;
+      expect(intents[1]!.dedupeKey).toBe(intent.dedupeKey);
+      expect(intents[2]!.dedupeKey).not.toBe(intent.dedupeKey);
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        subjectType: 'ReturnRequest',
+        subjectId: returnRequestId,
+        templateKey: 'return.in-transit.in-app',
+        sourceStreamSeq: 3n,
+      });
+      expect(intent.contextData).toEqual({ returnRequestId });
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ruleForKey(intent.ruleKey)!.template, intent.contextData);
+      expect(notice).toEqual({
+        title: 'مرسولهٔ مرجوعی در راه است',
+        body: 'برای پیگیری مرسوله، صفحهٔ درخواست مرجوعی را ببینید.',
+        actionPath: '/returns/' + returnRequestId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
+        [supplier, orderId, returnShipmentId, 'PRIVATE-RETURN-LINE', 'PRIVATE-PRODUCT'],
+        { input: payload },
+      );
+    });
+
+    it('rejects mismatched parties, sources and invalid transit details before ingest', async () => {
+      const { consumer, ingest, logger } = setup();
+      const transit = returnInTransit(buyer, supplier);
+      const { payload } = transit;
+      for (const override of [
+        { tenantId: supplier },
+        { tenantId: 'ORG-FOREIGN' },
+        { payload: { ...payload, buyerOrganizationId: 'ORG-FOREIGN' } },
+        { payload: { ...payload, supplierOrganizationId: buyer } },
+        { producer: 'inventory-service' },
+        { aggregateId: 'RET_' + ulid() },
+        { streamKey: payload.orderId },
+        { payload: { ...payload, returnVersion: 4 } },
+        { payload: { ...payload, returnShipmentId: payload.orderId } },
+        { payload: { ...payload, inTransitAt: 'invalid' } },
+        { payload: { ...payload, trackingCode: 'PRIVATE-TRACKING' } },
+        { payload: { ...payload, refund: 'PRIVATE-REFUND' } },
+      ]) {
+        await expect(consumer.handle({ ...transit, ...override }, retry)).rejects.toBeInstanceOf(
+          PoisonEventError,
+        );
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(
+        logger.lines,
+        [supplier, payload.orderId, payload.returnShipmentId, 'PRIVATE-TRACKING', 'PRIVATE-REFUND'],
+        { input: { ...payload, trackingCode: 'PRIVATE-TRACKING', refund: 'PRIVATE-REFUND' } },
+      );
+    });
 
     it('keeps a partial receipt distinct from authorization and resolution for the same return', async () => {
       const { consumer, ingest, logger } = setup();

@@ -24,6 +24,7 @@ import {
   orderFundsHolds,
 } from './order-fulfilled';
 import { returnDecisions } from './return-decisions';
+import { returnInTransit } from './return-in-transit';
 import { returnReceived } from './return-received';
 import { returnResolved } from './return-resolved';
 
@@ -101,6 +102,7 @@ describe('preferences decide who is told', () => {
     ...orderDisputes,
     ...disputeResolutions,
     ...returnDecisions,
+    { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
     { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
     {
       scenario: 'physical return resolution',

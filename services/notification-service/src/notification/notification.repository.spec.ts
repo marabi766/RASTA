@@ -15,6 +15,7 @@ import {
   orderSettlementFailed,
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
+import { returnInTransit } from '../../test/return-in-transit';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
@@ -124,6 +125,7 @@ const orderNotifications = [
   },
   ...orderDisputes,
   ...disputeResolutions,
+  { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
   { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
 ];
 
@@ -236,6 +238,20 @@ describe('notification dedupe window', () => {
       expect(await ingest(event)).toBe('DUPLICATE_EVENT');
       expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
       expect(create).toHaveBeenCalledTimes(1);
+      if (event.eventName === 'RETURN_IN_TRANSIT') {
+        expect(await ingest({ ...event, eventId: ulid(), streamSeq: 4 })).toBe('DEDUPED');
+        const returnRequestId = 'RET_' + ulid();
+        const next = {
+          ...event,
+          eventId: ulid(),
+          aggregateId: returnRequestId,
+          streamKey: returnRequestId,
+          payload: { ...event.payload, returnRequestId },
+        };
+        expect(await ingest(next)).toBe('CREATED');
+        expect(await ingest({ ...next, eventId: ulid() })).toBe('DEDUPED');
+        expect(create).toHaveBeenCalledTimes(2);
+      }
       if (event.eventName === 'ORDER_DISPUTED' || event.eventName === 'ORDER_DISPUTE_RESOLVED') {
         expect(await ingest({ ...event, eventId: ulid(), streamSeq: 2 })).toBe('DEDUPED');
         const next = {
@@ -1256,6 +1272,7 @@ describe('provincial notification claims', () => {
         'order.dispute-resolved',
         'return.authorized',
         'return.rejected',
+        'return.in-transit',
         'return.received',
         'return.resolved',
       ],
@@ -1281,6 +1298,7 @@ describe('provincial notification claims', () => {
         'order.dispute-resolved',
         'return.authorized',
         'return.rejected',
+        'return.in-transit',
         'return.received',
         'return.resolved',
       ],
