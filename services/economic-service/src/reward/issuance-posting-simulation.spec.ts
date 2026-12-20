@@ -4,6 +4,14 @@ import {
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
 
+// A points fixture must stay executable without any ledger access.
+jest.mock('../ledger/ledger.service', () => {
+  throw new Error('Unexpected ledger service dependency');
+});
+jest.mock('../ledger/ledger.repository', () => {
+  throw new Error('Unexpected ledger repository dependency');
+});
+
 const organizationId = 'ORG-TEST-BUYER';
 const otherTenant = 'ORG-TEST-OTHER';
 const beneficiaryUserId = 'USR-TEST-BUYER';
@@ -81,6 +89,170 @@ function setup(modules = ['insurance', 'rewards']) {
     runWithContext(principal(scope.organizationId), () => simulation.simulate(scope, terms, asOf));
   return { readIssuance, simulation, simulate, recreate, store };
 }
+
+describe('SYSTEM issuance revocation delivery', () => {
+  const key = { organizationId, issuanceId };
+  const retained = { status: 'RETAINED', addedPoints: 0 };
+  const duplicate = { status: 'REPLAY', addedPoints: 0 };
+  const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+
+  it('retains a revocation ahead of an in-flight posting only in its own tenant', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, recreate, readIssuance } = setup();
+      let release!: (value: unknown) => void;
+      readIssuance.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      const pending = simulate();
+      const deliver = () => recreate().deliverRevocation(key, asOf);
+      readIssuance.mockResolvedValueOnce(revoked).mockResolvedValueOnce(revoked);
+      await expect(deliver()).resolves.toStrictEqual(retained);
+      await expect(deliver()).resolves.toStrictEqual(duplicate);
+      release(issued);
+      await expect(pending).resolves.toStrictEqual(refused);
+      readIssuance.mockResolvedValueOnce({ ...revoked, beneficiaryUserId: otherUser });
+      await expect(deliver()).resolves.toStrictEqual(refused);
+      await expect(simulate()).resolves.toStrictEqual(refused);
+      expect(recreate().history(historyScope)).toStrictEqual([]);
+      expect(recreate().reversal(request)).toBeNull();
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(first);
+      await expect(simulate({ ...request, issuanceId: 'test-third' })).resolves.toStrictEqual(
+        partial,
+      );
+      readIssuance.mockResolvedValueOnce({ ...issued, organizationId: otherTenant });
+      await expect(
+        simulate(
+          { ...request, organizationId: otherTenant },
+          {
+            rule: { ...rule, organizationId: otherTenant },
+            usage: { ...usage, organizationId: otherTenant },
+          },
+        ),
+      ).resolves.toStrictEqual(first);
+    }));
+
+  it('offsets a capped award posted during the lookup once across all delivery paths', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, recreate, readIssuance } = setup();
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(first);
+      let release!: (value: unknown) => void;
+      readIssuance.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      const deliver = () => recreate().deliverRevocation(key, asOf);
+      const pending = deliver();
+      await expect(simulate()).resolves.toStrictEqual(partial);
+      release(revoked);
+      await expect(pending).resolves.toStrictEqual({ status: 'SIMULATED', addedPoints: -30 });
+      expect(readIssuance).toHaveBeenCalledTimes(3);
+      readIssuance.mockResolvedValueOnce(revoked).mockResolvedValueOnce(revoked);
+      await expect(
+        Promise.all([deliver(), recreate().reversal(request)!.simulate(revoke, asOf)]),
+      ).resolves.toStrictEqual([duplicate, duplicate]);
+      readIssuance.mockResolvedValueOnce({ ...revoked, revokedAt: asOf.toISOString() });
+      await expect(deliver()).resolves.toStrictEqual(refused);
+      expect(recreate().reversal(request)?.balance(request)).toStrictEqual({
+        netPoints: 0,
+        offsets: [{ issuanceId, ruleId: rule.ruleId, revokedAt: revoked.revokedAt, points: -30 }],
+      });
+      await expect(simulate()).resolves.toStrictEqual(refused);
+      await expect(simulate({ ...request, issuanceId: 'test-third' })).resolves.toStrictEqual(
+        exhausted,
+      );
+    }));
+
+  it('rechecks the owner even on replay and never leaks outage details or trusts reassignment', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, recreate, readIssuance } = setup();
+      const deliver = () => recreate().deliverRevocation(key, asOf);
+      const outage = () => readIssuance.mockRejectedValueOnce(new Error('private owner failure'));
+      outage();
+      await expect(deliver()).resolves.toStrictEqual(unavailable);
+      await expect(simulate()).resolves.toStrictEqual(first);
+      outage();
+      await expect(deliver()).resolves.toStrictEqual(unavailable);
+      for (const change of [
+        { beneficiaryUserId: otherUser },
+        { kind: 'RENEWAL' },
+        { issuedAt: revoked.revokedAt },
+      ]) {
+        readIssuance.mockResolvedValueOnce({ ...revoked, ...change });
+        await expect(deliver()).resolves.toStrictEqual(refused);
+      }
+      expect(recreate().summary(historyScope)?.remainingPoints).toBe(50n);
+      readIssuance.mockResolvedValue(revoked);
+      await expect(Promise.all([deliver(), deliver()])).resolves.toStrictEqual([
+        { status: 'SIMULATED', addedPoints: -50 },
+        duplicate,
+      ]);
+      outage();
+      await expect(deliver()).resolves.toStrictEqual(unavailable);
+      expect(recreate().summary(historyScope)?.remainingPoints).toBe(0n);
+    }));
+
+  it('rejects invalid owner evidence without suppressing a later award', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, simulation, readIssuance } = setup();
+      for (const evidence of [
+        issued,
+        ...[
+          { organizationId: otherTenant },
+          { issuanceId: nextIssuance.issuanceId },
+          { beneficiaryUserId: '' },
+          { verified: false },
+          { simulated: true },
+          { revokedAt: null },
+          { revokedAt: '2026-03-31T23:59:58Z' },
+          { revokedAt: '2026-04-03T00:00:00Z' },
+          { points: 999 },
+        ].map((change) => ({ ...revoked, ...change })),
+      ]) {
+        readIssuance.mockResolvedValueOnce(evidence);
+        await expect(simulation.deliverRevocation(key, asOf)).resolves.toStrictEqual(refused);
+      }
+      await expect(simulate()).resolves.toStrictEqual(first);
+    }));
+
+  it('denies foreign, non-SYSTEM, disabled and self-attested deliveries before lookup', async () => {
+    const modules = ['insurance', 'rewards'];
+    const { simulate, simulation, readIssuance } = setup(modules);
+    const deliver = () => simulation.deliverRevocation(key, asOf);
+    await expect(deliver()).resolves.toStrictEqual(refused);
+    for (const actor of [
+      principal(otherTenant),
+      { ...principal(), roles: [] },
+      { ...principal(), authType: 'USER' as const, userId: beneficiaryUserId },
+      { ...principal(), callerService: 'insurance-service' },
+    ])
+      await expect(runWithContext(actor, deliver)).resolves.toStrictEqual(refused);
+    await runWithContext(principal(), async () => {
+      for (const input of [request, revoked, { ...key, issuanceId: '' }, { ...key, points: 1 }])
+        await expect(simulation.deliverRevocation(input, asOf)).resolves.toStrictEqual(refused);
+      await expect(simulation.deliverRevocation(key, new Date(NaN))).resolves.toStrictEqual(
+        refused,
+      );
+      for (const module of ['insurance', 'rewards']) {
+        modules.splice(0, modules.length, module);
+        await expect(deliver()).resolves.toStrictEqual(refused);
+      }
+      expect(readIssuance).not.toHaveBeenCalled();
+      modules.push('insurance');
+      for (const posted of [false, true]) {
+        if (posted) await expect(simulate()).resolves.toStrictEqual(first);
+        readIssuance.mockResolvedValueOnce(revoked);
+        const pending = deliver();
+        modules.pop();
+        await expect(pending).resolves.toStrictEqual(refused);
+        modules.push('insurance');
+      }
+      expect(simulation.summary(historyScope)?.remainingPoints).toBe(50n);
+    });
+  });
+});
 
 describe('beneficiary issuance reconciliation', () => {
   const unchanged = { issuanceId: nextIssuance.issuanceId, ...refused };

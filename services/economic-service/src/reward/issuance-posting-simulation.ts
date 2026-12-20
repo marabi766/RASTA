@@ -3,6 +3,7 @@ import { moduleSelected } from '../config/province-profile';
 import { previewIssuancePoints } from './issuance-preview';
 import {
   canReadIssuanceHistory,
+  type ConfirmedRevocation,
   issuanceReversalScope,
   IssuanceReversalSimulation,
   parseIssuanceEvidence,
@@ -12,6 +13,7 @@ import { canAccessPurchaseReservation } from './purchase-reservation.repository'
 type Dependencies = Parameters<typeof previewIssuancePoints>[1];
 type Owner = Pick<Dependencies, 'profile' | 'readIssuance'>;
 type Preview = Awaited<ReturnType<typeof previewIssuancePoints>>;
+type DeliveryResult = ReturnType<typeof IssuanceReversalSimulation.deliverRevocation>;
 type SimulationResult =
   | { status: 'REFUSED'; reason: Extract<Preview, { eligible: false }>['reason'] }
   | { status: 'SIMULATED' | 'REPLAY'; addedPoints: number; frozenPoints: number };
@@ -88,7 +90,7 @@ const exhausted = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const;
 export class IssuancePostingFixtureStore {
   private readonly awardsByOrganization = new Map<string, Map<string, Award>>();
   private readonly issuanceIdsByBeneficiary = new Map<string, string[]>();
-  private readonly revokedBeforeAward = new Set<string>();
+  private readonly revokedBeforeAward = new Map<string, string>();
   private readonly ruleTerms = new Map<string, string>();
   private readonly periods = new Map<string, Period>();
 
@@ -100,6 +102,29 @@ export class IssuancePostingFixtureStore {
       moduleSelected(this.owner.profile, 'insurance') &&
       moduleSelected(this.owner.profile, 'rewards')
     );
+  }
+
+  private retain(record: ConfirmedRevocation): 'RETAINED' | 'REPLAY' | null {
+    const key = JSON.stringify([record.organizationId, record.issuanceId]);
+    const identity = JSON.stringify([
+      record.beneficiaryUserId,
+      record.kind,
+      Date.parse(record.issuedAt),
+      Date.parse(record.revokedAt),
+    ]);
+    const prior = this.revokedBeforeAward.get(key);
+    if (prior !== undefined) return prior === identity ? 'REPLAY' : null;
+    this.revokedBeforeAward.set(key, identity);
+    return 'RETAINED';
+  }
+
+  /** No await between checking for a concurrent posting and retaining the
+   * revocation or offsetting its frozen award. Neither path touches capacity. */
+  deliverRevocation(input: unknown, asOf: Date): DeliveryResult {
+    return IssuanceReversalSimulation.deliverRevocation(this.owner, input, asOf, (record) => {
+      const award = this.awardsByOrganization.get(record.organizationId)?.get(record.issuanceId);
+      return award ? award.reversal : this.retain(record);
+    });
   }
 
   /** All deliveries for one award share its offset, independent of period usage. */
@@ -212,7 +237,7 @@ export class IssuancePostingFixtureStore {
             this.canAccess(tenant) &&
             !this.awardsByOrganization.get(tenant)?.has(issuance)
           )
-            this.revokedBeforeAward.add(JSON.stringify([tenant, issuance]));
+            this.retain(evidence);
           return evidence;
         },
       },
@@ -301,6 +326,10 @@ export class IssuancePostingSimulation {
 
   reversal(input: unknown): IssuanceReversalSimulation | null {
     return this.store.reversal(input);
+  }
+
+  deliverRevocation(input: unknown, asOf: Date): DeliveryResult {
+    return this.store.deliverRevocation(input, asOf);
   }
 
   reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {

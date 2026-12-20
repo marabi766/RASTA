@@ -19,6 +19,7 @@ export const issuanceReversalScope = z.strictObject({
   beneficiaryUserId: userIdSchema,
 });
 const command = issuanceReversalScope.extend({ action: z.enum(['REVOKE', 'REPLAY_AWARD']) });
+const delivery = issuanceReversalScope.omit({ beneficiaryUserId: true });
 const identity = issuanceReversalScope.extend({
   kind: z.enum(['NEW_SALE', 'RENEWAL']),
   issuedAt: instant,
@@ -35,6 +36,9 @@ const evidence = z.discriminatedUnion('status', [
 ]);
 
 type Scope = z.infer<typeof issuanceReversalScope>;
+export type ConfirmedRevocation = Readonly<
+  Extract<z.infer<typeof evidence>, { status: 'REVOKED' }>
+>;
 type Offset = { issuanceId: string; ruleId: string; revokedAt: string; points: number };
 type Entry = { original: z.infer<typeof award>; offset?: Offset };
 type Result =
@@ -78,12 +82,20 @@ export function parseIssuanceEvidence(
   scope: Scope,
   cutoff: number,
 ): z.infer<typeof evidence> | undefined {
+  const record = parseOwnerRecord(input, scope, cutoff);
+  return record?.beneficiaryUserId === scope.beneficiaryUserId ? record : undefined;
+}
+
+function parseOwnerRecord(
+  input: unknown,
+  scope: z.infer<typeof delivery>,
+  cutoff: number,
+): z.infer<typeof evidence> | undefined {
   const record = evidence.safeParse(input).data;
   if (
     !record ||
     record.organizationId !== scope.organizationId ||
-    record.issuanceId !== scope.issuanceId ||
-    record.beneficiaryUserId !== scope.beneficiaryUserId
+    record.issuanceId !== scope.issuanceId
   )
     return;
   const issuedAt = Date.parse(record.issuedAt);
@@ -149,12 +161,50 @@ export class IssuanceReversalSimulation {
     };
   }
 
+  /** Resolve the award only after the owner responds. Only this class can apply
+   * evidence, and only to a reversal seeded with the same owner. */
+  static async deliverRevocation(
+    owner: Owner,
+    input: unknown,
+    asOf: Date,
+    resolve: (
+      record: ConfirmedRevocation,
+    ) => IssuanceReversalSimulation | 'RETAINED' | 'REPLAY' | null,
+  ): Promise<Result | { status: 'RETAINED'; addedPoints: 0 }> {
+    const scope = delivery.safeParse(input).data;
+    const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
+    if (!scope || !Number.isFinite(cutoff)) return refused;
+    const { organizationId, issuanceId } = scope;
+    if (!canAccessPurchaseReservation(organizationId) || !enabled(owner)) return refused;
+    let record: z.infer<typeof evidence> | undefined;
+    try {
+      record = parseOwnerRecord(
+        await owner.readIssuance(organizationId, issuanceId),
+        scope,
+        cutoff,
+      );
+    } catch {
+      return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+    }
+    if (
+      record?.status !== 'REVOKED' ||
+      !canAccessPurchaseReservation(organizationId) ||
+      !enabled(owner)
+    )
+      return refused;
+
+    const target = resolve(Object.freeze(record));
+    if (target === 'RETAINED') return { status: 'RETAINED', addedPoints: 0 };
+    if (target === 'REPLAY') return replay;
+    return target?.owner === owner ? target.#apply(record, 'REVOKE') : refused;
+  }
+
   async simulate(input: unknown, asOf: Date): Promise<Result> {
     const request = command.safeParse(input).data;
     if (!request) return refused;
     const entry = this.lookup(request);
     if (!entry) return refused;
-    const { organizationId, issuanceId, kind, issuedAt, ruleId, frozenPoints } = entry.original;
+    const { organizationId, issuanceId, issuedAt } = entry.original;
     const cutoff = asOf.getTime();
     const issuedAtMs = Date.parse(issuedAt);
     if (!(issuedAtMs <= cutoff)) return refused;
@@ -168,15 +218,22 @@ export class IssuanceReversalSimulation {
     } catch {
       return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
     }
-    if (!record || record.kind !== kind || Date.parse(record.issuedAt) !== issuedAtMs)
-      return refused;
+    return record ? this.#apply(record, request.action) : refused;
+  }
 
+  #apply(record: z.infer<typeof evidence>, action: z.infer<typeof command>['action']): Result {
     // Recheck access and terminal state after the owner read, with no await through the offset.
-    // A delayed ISSUED response cannot reopen the original award.
-    if (this.lookup(request) !== entry) return refused;
-    if (request.action === 'REPLAY_AWARD')
+    const entry = this.lookup(record);
+    if (
+      !entry ||
+      entry.original.kind !== record.kind ||
+      Date.parse(entry.original.issuedAt) !== Date.parse(record.issuedAt)
+    )
+      return refused;
+    if (action === 'REPLAY_AWARD')
       return record.status === 'ISSUED' && !entry.offset ? replay : refused;
     if (record.status !== 'REVOKED') return refused;
+    const { issuanceId, ruleId, frozenPoints } = entry.original;
     const { revokedAt } = record;
     const revokedAtMs = Date.parse(revokedAt);
     if (entry.offset) return Date.parse(entry.offset.revokedAt) === revokedAtMs ? replay : refused;
