@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseProvinceProfile } from '@rasta/config';
 import { z } from 'zod';
+import { returnInspected } from '../../test/return-inspected';
 import { decideIntake, PoisonEventError } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import { resolvePreference } from '../preferences/precedence';
@@ -36,6 +37,7 @@ import {
   PAYMENT_REFUND_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   RETURN_AUTHORIZED_RULE,
+  RETURN_INSPECTED_RULE,
   RETURN_IN_TRANSIT_RULE,
   RETURN_RECEIVED_RULE,
   RETURN_REJECTED_RULE,
@@ -107,6 +109,7 @@ const RULES = [
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
   RETURN_AUTHORIZED_RULE,
+  RETURN_INSPECTED_RULE,
   RETURN_IN_TRANSIT_RULE,
   RETURN_RECEIVED_RULE,
   RETURN_REJECTED_RULE,
@@ -170,6 +173,7 @@ describe('rule catalogue', () => {
     RETURN_REJECTED_RULE,
     RETURN_IN_TRANSIT_RULE,
     RETURN_RECEIVED_RULE,
+    RETURN_INSPECTED_RULE,
     RETURN_RESOLVED_RULE,
   ])('$ruleKey preferences', (rule) => {
     it.each([
@@ -184,6 +188,62 @@ describe('rule catalogue', () => {
         layer: scope,
         suppressionReason: 'PREFERENCE_OPT_OUT',
       });
+    });
+  });
+
+  describe('return inspection', () => {
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const delivery = { topic: 'rasta.marketplace.v1', partition: 0 };
+    const event = returnInspected('ORG-BUYER', 'ORG-SUPPLIER');
+    const { payload } = event;
+
+    it('links only to the buyer’s return, with identical copy with or without a report', () => {
+      for (const reportDocumentId of [payload.reportDocumentId, null]) {
+        const decision = decideIntake(
+          { ...event, payload: { ...payload, reportDocumentId } },
+          delivery,
+          rules,
+        );
+        if (decision.kind !== 'INTENT') throw new Error('Expected a return inspection intent');
+        expect(decision.rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
+        expect(emailTemplateForRule(decision.rule.ruleKey)).toBeUndefined();
+        expect(decision.intent).toMatchObject({
+          organizationId: payload.buyerOrganizationId,
+          ruleKey: 'return.inspected',
+          subjectId: payload.returnRequestId,
+          subjectType: 'ReturnRequest',
+        });
+        expect(decision.intent.contextData).toEqual({ returnRequestId: payload.returnRequestId });
+        expect(renderInApp(decision.rule.template, decision.intent.contextData)).toEqual({
+          title: 'بازرسی کالای مرجوعی ثبت شد',
+          body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
+          actionPath: '/returns/' + payload.returnRequestId,
+        });
+      }
+    });
+
+    it('rejects mismatched sources, unsafe targets and invalid inspection facts', () => {
+      for (const patch of [
+        { tenantId: payload.supplierOrganizationId },
+        { producer: 'inventory-service' },
+        { aggregateId: payload.orderId },
+        { streamKey: payload.returnShipmentId },
+        { payload: { ...payload, supplierOrganizationId: payload.buyerOrganizationId } },
+        { payload: { ...payload, returnVersion: 6 } },
+        { payload: { ...payload, reportDocumentId: 'INVALID' } },
+        { payload: { ...payload, note: 'PRIVATE-NOTE' } },
+        {
+          payload: { ...payload, returnRequestId: '../orders' },
+          aggregateId: '../orders',
+          streamKey: '../orders',
+        },
+      ]) {
+        expect(() => decideIntake({ ...event, ...patch }, delivery, rules)).toThrow(
+          PoisonEventError,
+        );
+      }
     });
   });
 
@@ -236,6 +296,7 @@ describe('rule catalogue', () => {
       'PAYMENT_REFUND_FAILED',
       'PAYMENT_REFUND_UNRECONCILED',
       'RETURN_AUTHORIZED',
+      'RETURN_INSPECTED',
       'RETURN_IN_TRANSIT',
       'RETURN_RECEIVED',
       'RETURN_REJECTED',
@@ -269,6 +330,7 @@ describe('rule catalogue', () => {
         'RETURN_REJECTED',
         'RETURN_IN_TRANSIT',
         'RETURN_RECEIVED',
+        'RETURN_INSPECTED',
         'RETURN_RESOLVED',
       ],
     },

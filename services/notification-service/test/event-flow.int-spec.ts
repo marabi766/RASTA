@@ -16,6 +16,7 @@ import { EventPublisher } from '../src/events/publisher';
 import { claimNotices } from './insurance-claim-opened';
 import { rewardGranted, rewardLevelChanged } from './reward-granted';
 import { refundEvents } from './refund-events';
+import { returnInspected } from './return-inspected';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
 import {
@@ -219,21 +220,29 @@ describeWithKafka('event flow over Kafka', () => {
       organizationId,
       [user, muted].map((userId) => ({ userId, role: 'ORGANIZATION_ADMIN' })),
     );
-    await runUnscoped('seed one administrator finance opt-out', () =>
+    await optOutOfCategory(organizationId, muted, 'FINANCE');
+    return { user, muted };
+  }
+
+  async function optOutOfCategory(
+    organizationId: string,
+    userId: string,
+    scopeKey: 'FINANCE' | 'ORDERS',
+  ): Promise<void> {
+    await runUnscoped('seed scoped in-app category opt-out', () =>
       w.prisma.client.notificationPreference.create({
         data: {
           id: 'NPF_' + ulid(),
           organizationId,
-          userId: muted,
+          userId,
           scope: 'CATEGORY',
-          scopeKey: 'FINANCE',
+          scopeKey,
           channel: 'IN_APP',
           enabled: false,
-          updatedBy: muted,
+          updatedBy: userId,
         },
       }),
     );
-    return { user, muted };
   }
 
   async function replayAndWait(
@@ -255,6 +264,114 @@ describeWithKafka('event flow over Kafka', () => {
       250,
     );
   }
+
+  it(
+    'persists one buyer inspection notice across replay and respects roles, consent and tenant scope',
+    async () => {
+      const buyer = 'ORG_' + ulid();
+      const supplier = 'ORG_' + ulid();
+      organizations.push(buyer, supplier);
+      const foreign = organization();
+      const userId = newUserId();
+      const muted = newUserId();
+      const driver = newUserId();
+      w.recipients.answers.set(buyer, [
+        { userId, role: 'PROCUREMENT_USER' },
+        { userId: muted, role: 'ORGANIZATION_ADMIN' },
+        { userId: driver, role: 'DRIVER' },
+      ]);
+      for (const tenant of [supplier, foreign]) {
+        w.recipients.answers.set(tenant, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
+      }
+      await optOutOfCategory(buyer, muted, 'ORDERS');
+
+      const event = returnInspected(buyer, supplier);
+      const topic = SOURCE_TOPICS.marketplace;
+      await publish(topic, event);
+      await waitFor('inspection intent', intentFor(event.eventId, buyer), DELIVERY_TIMEOUT_MS, 250);
+      await w.worker.tick();
+      const original = await asUser(buyer, userId, () => inbox.list({ limit: 2 }));
+      const content = {
+        ruleKey: 'return.inspected',
+        subjectType: 'ReturnRequest',
+        subjectId: event.aggregateId,
+        actionPath: '/returns/' + event.aggregateId,
+        title: 'بازرسی کالای مرجوعی ثبت شد',
+        body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
+      };
+      expect(original.items).toMatchObject([content]);
+      expectNotDisclosed(
+        original,
+        [
+          supplier,
+          event.payload.orderId,
+          event.payload.returnShipmentId,
+          event.payload.reportDocumentId!,
+          event.payload.inspectedAt,
+          'PRIVATE-RETURN-LINE',
+          'PRIVATE-PRODUCT',
+        ],
+        { input: event.payload },
+      );
+      const notice = original.items[0]!;
+      expect([notice.title, notice.body].join(' ')).not.toMatch(/بازپرداخت|استرداد|بازگشت وجه/);
+
+      await replayAndWait(topic, buyer, event);
+      await w.worker.tick();
+      const rows = await rowsFor(w.prisma, buyer);
+      expect(
+        w.recipients.queries.filter((q) => q.correlationId === event.correlationId),
+      ).toMatchObject([
+        { organizationId: buyer, roles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'] },
+      ]);
+      expect(rows.intents).toMatchObject([
+        { sourceEventId: event.eventId, ruleKey: content.ruleKey, status: 'DISPATCHED' },
+      ]);
+      expect(rows.intents[0]?.contextData).toEqual({ returnRequestId: event.aggregateId });
+      expect(rows.deliveries).toHaveLength(2);
+      expect(rows.deliveries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ userId, status: 'SENT', attemptCount: 1 }),
+          expect.objectContaining({
+            userId: muted,
+            status: 'SUPPRESSED',
+            attemptCount: 0,
+            suppressionReason: 'PREFERENCE_OPT_OUT',
+          }),
+        ]),
+      );
+      expect(rows.inApp).toMatchObject([
+        { ...content, id: notice.id, organizationId: buyer, userId },
+      ]);
+      await asUser(buyer, userId, async () => {
+        expect(await inbox.list({ limit: 2 })).toEqual(original);
+        expect(await inbox.get(notice.id)).toEqual(notice);
+      });
+      for (const tenant of [supplier, foreign]) {
+        expect(await rowsFor(w.prisma, tenant)).toMatchObject({
+          intents: [],
+          deliveries: [],
+          emailDeliveries: [],
+          inApp: [],
+        });
+      }
+      for (const [tenant, actor] of [
+        [buyer, muted],
+        [buyer, driver],
+        [supplier, userId],
+        [foreign, userId],
+      ] as const) {
+        await asUser(tenant, actor, async () => {
+          expect((await inbox.list({ limit: 2 })).items).toEqual([]);
+          await expect(inbox.get(notice.id)).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+            status: 404,
+          });
+        });
+      }
+    },
+    2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
 
   it(
     'delivers one private reward notice after broker replay and hides it when rewards are disabled',

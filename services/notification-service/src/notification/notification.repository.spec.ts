@@ -17,6 +17,7 @@ import {
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
 import { returnInTransit } from '../../test/return-in-transit';
+import { returnInspected } from '../../test/return-inspected';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
 import { rewardLevelChanged } from '../../test/reward-granted';
@@ -129,6 +130,7 @@ const orderNotifications = [
   ...disputeResolutions,
   { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
   { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
+  { scenario: 'return inspection', ruleKey: 'return.inspected', makeEvent: returnInspected },
 ];
 
 const rewardRules = rulesForProfile(
@@ -1435,6 +1437,7 @@ describe('provincial notification claims', () => {
         'return.rejected',
         'return.in-transit',
         'return.received',
+        'return.inspected',
         'return.resolved',
       ],
     },
@@ -1466,6 +1469,7 @@ describe('provincial notification claims', () => {
         'return.rejected',
         'return.in-transit',
         'return.received',
+        'return.inspected',
         'return.resolved',
       ],
     },
