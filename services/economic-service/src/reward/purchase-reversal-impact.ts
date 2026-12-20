@@ -11,6 +11,8 @@ type Attribution = {
   frozenMatchedGrossPoints: bigint;
   unattributedGrossPoints: bigint;
   reservationPointMismatchCount: number;
+  reservationExcessPoints: bigint;
+  reservationShortfallPoints: bigint;
   missingReservationDetailCount: number;
 };
 type GrossPoints = Attribution & { matchedGrossPoints: bigint };
@@ -38,8 +40,9 @@ type Review = {
  * grant values, with no allocation, debit or valuation of outstanding rules.
  * Only grants for both the frozen subject and one of their frozen rules are
  * attributed. Legacy grants without that evidence still count toward gross.
- * Compare each attributed grant to its original clipped points. A missing
- * detail is unknown, never a zero reservation or a discrepancy.
+ * Compare each attributed grant to its original clipped points. Sum points
+ * above and below the reservation separately so discrepancies never cancel.
+ * A missing detail is unknown, never a zero reservation or a discrepancy.
  * A pending case can coexist with an applied reversal without changing its status.
  */
 export async function readPurchaseReversalSummary(
@@ -57,6 +60,8 @@ function emptyAttribution(): Attribution {
     frozenMatchedGrossPoints: 0n,
     unattributedGrossPoints: 0n,
     reservationPointMismatchCount: 0,
+    reservationExcessPoints: 0n,
+    reservationShortfallPoints: 0n,
     missingReservationDetailCount: 0,
   };
 }
@@ -74,6 +79,8 @@ function summarize({ impact, hasPendingCase, pointsByRule }: Review): PurchaseRe
     total.frozenMatchedGrossPoints += points.frozenMatchedGrossPoints;
     total.unattributedGrossPoints += points.unattributedGrossPoints;
     total.reservationPointMismatchCount += points.reservationPointMismatchCount;
+    total.reservationExcessPoints += points.reservationExcessPoints;
+    total.reservationShortfallPoints += points.reservationShortfallPoints;
     total.missingReservationDetailCount += points.missingReservationDetailCount;
   }
   return {
@@ -164,8 +171,14 @@ async function readReview(
     const reservedPoints = frozenRules.get(ruleId);
     if (userId === evaluation?.userId && reservedPoints !== undefined) {
       attribution.frozenMatchedGrossPoints += gross;
-      if (reservedPoints === null) attribution.missingReservationDetailCount++;
-      else if (points !== reservedPoints) attribution.reservationPointMismatchCount++;
+      if (reservedPoints === null) {
+        attribution.missingReservationDetailCount++;
+      } else if (points !== reservedPoints) {
+        const difference = gross - BigInt(reservedPoints);
+        attribution.reservationPointMismatchCount++;
+        if (difference > 0n) attribution.reservationExcessPoints += difference;
+        else attribution.reservationShortfallPoints -= difference;
+      }
       outstanding.delete(ruleId);
     } else {
       attribution.unattributedGrossPoints += gross;

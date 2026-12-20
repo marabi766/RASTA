@@ -17,6 +17,8 @@ const second = { id: 'test-second', userId: 'test-a', ruleId: 'test-rule-a', poi
 const awaitingGrants = [{ userId: first.userId, ruleId: second.ruleId }];
 const noReservationIssues = {
   reservationPointMismatchCount: 0,
+  reservationExcessPoints: 0n,
+  reservationShortfallPoints: 0n,
   missingReservationDetailCount: 0,
 };
 const firstRule = { ruleId: first.ruleId, reservedPoints: first.points };
@@ -290,6 +292,8 @@ describe('internal reversal rule breakdown', () => {
         'matchedGrossPoints',
         'frozenMatchedGrossPoints',
         'unattributedGrossPoints',
+        'reservationExcessPoints',
+        'reservationShortfallPoints',
       ] as const) {
         expect(result.rules.reduce((sum, rule) => sum + rule[key], 0n)).toBe(summary[key]);
       }
@@ -310,9 +314,75 @@ describe('internal reversal rule breakdown', () => {
     },
   );
 
-  it.each([3, 5])(
-    'separates missing evidence from a mismatch against %i points',
-    async (reservedPoints) => {
+  it('keeps offsetting partial reversal discrepancies exact across rules and replay', async () => {
+    const entries = [
+      { ruleId: 'test-a', points: 2_147_483_647, reservedPoints: 1 },
+      { ruleId: 'test-b', points: 1, reservedPoints: 2_147_483_647 },
+      { ruleId: 'test-c', points: 9, reservedPoints: 2 },
+      { ruleId: 'test-d', points: 2, reservedPoints: 9 },
+    ];
+    const grants = entries.map(({ ruleId, points }) => ({
+      id: `test-grant-${ruleId}`,
+      userId: first.userId,
+      ruleId,
+      points,
+    }));
+    const row = {
+      status: 'PARTIALLY_REVERSED',
+      cases: ['APPLIED', 'OPEN'],
+      fullyReversed: false,
+      grants: [...grants, ...grants],
+      evaluation: { userId: first.userId, rules: entries },
+    };
+    const db = { $queryRaw: jest.fn().mockResolvedValue([row]) };
+    const totals = {
+      status: 'PARTIALLY_APPLIED',
+      hasPendingCase: true,
+      matchedGrossPoints: 2_147_483_659n,
+      frozenMatchedGrossPoints: 2_147_483_659n,
+      unattributedGrossPoints: 0n,
+      affectedMemberCount: 1,
+      outstandingFrozenGrantCount: 0,
+      reservationPointMismatchCount: 4,
+      reservationExcessPoints: 2_147_483_653n,
+      reservationShortfallPoints: 2_147_483_653n,
+      missingReservationDetailCount: 0,
+    };
+    await runWithContext(principal, async () => {
+      await expect(readPurchaseReversalSummary(db, buyer, 'test-order')).resolves.toStrictEqual(
+        totals,
+      );
+      const read = (): ReturnType<typeof readPurchaseReversalRuleBreakdown> =>
+        readPurchaseReversalRuleBreakdown(db, buyer, 'test-order', 'test-settlement');
+      const review = await read();
+      expect(review).toMatchObject({
+        ...totals,
+        rules: [
+          {
+            ruleId: 'test-a',
+            reservationExcessPoints: 2_147_483_646n,
+            reservationShortfallPoints: 0n,
+          },
+          {
+            ruleId: 'test-b',
+            reservationExcessPoints: 0n,
+            reservationShortfallPoints: 2_147_483_646n,
+          },
+          { ruleId: 'test-c', reservationExcessPoints: 7n, reservationShortfallPoints: 0n },
+          { ruleId: 'test-d', reservationExcessPoints: 0n, reservationShortfallPoints: 7n },
+        ],
+      });
+      await expect(read()).resolves.toStrictEqual(review);
+    });
+    expect(db.$queryRaw).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    { reservedPoints: 3, reservationExcessPoints: 1n, reservationShortfallPoints: 0n },
+    { reservedPoints: 5, reservationExcessPoints: 0n, reservationShortfallPoints: 1n },
+  ])(
+    'separates missing evidence from a mismatch against $reservedPoints points',
+    async ({ reservedPoints, ...difference }) => {
       const grant = { ...second, id: 'test-posted', userId: first.userId, points: 4 };
       const row = {
         ...evidence,
@@ -342,16 +412,18 @@ describe('internal reversal rule breakdown', () => {
           unattributedGrossPoints: 7n,
           outstandingFrozenGrantCount: 0,
           reservationPointMismatchCount: 1,
+          ...difference,
           missingReservationDetailCount: 1,
           rules: [
             {
               ruleId: second.ruleId,
+              ...difference,
               reservationPointMismatchCount: 1,
               missingReservationDetailCount: 0,
             },
             {
               ruleId: first.ruleId,
-              reservationPointMismatchCount: 0,
+              ...noReservationIssues,
               missingReservationDetailCount: 1,
             },
           ],
