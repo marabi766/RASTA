@@ -3778,6 +3778,154 @@ describe('fixture comparison', () => {
       action.mockReset();
     });
 
+    describe('original policy verification from a simulated receipt', () => {
+      const verify = jest.mocked(submitPolicyVerification);
+      const refresh = {
+        assetId: review.assetId,
+        policyId: first.id,
+        csrfToken: review.csrfToken,
+        token: 'signed-original-view',
+      };
+      const original = {
+        ...first,
+        verification: { source: 'FIXTURE', live: 'UNCONFIRMED', result: 'UNAVAILABLE' },
+        verificationRefresh: refresh,
+      } as const;
+      const terms = {
+        sample: 'sampleA',
+        window: bothAvailable.window,
+        offer: bothAvailable.offers.sampleA,
+      } as const;
+      const simulated = { kind: 'SIMULATED', ...terms } as const;
+      const check = { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' };
+      const group = { name: 'بررسی بیمه‌نامهٔ فعلی' };
+      const match = 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
+      afterEach(() => {
+        verify.mockReset();
+      });
+
+      it.each(['fresh', 'reopened'])(
+        'shares a successful %s receipt recheck with history',
+        async (mode) => {
+          if (mode === 'fresh') {
+            sessionStorage.removeItem(saved);
+            action.mockResolvedValueOnce({
+              kind: 'REVIEWED',
+              ...terms,
+              confirmation: 'signed-renewal',
+              recoveryReference: 'opaque-a',
+            });
+          }
+          action.mockResolvedValueOnce(simulated);
+          verify.mockResolvedValueOnce({ kind: 'CHECKED', result: 'MATCH', message: match });
+          const scoped = {
+            ...review,
+            recoveryKey: first.renewalRecoveryKey,
+            renewalPolicyId: first.id,
+            tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+            preview: { current: first, window: bothAvailable.window, offers: bothAvailable.offers },
+          };
+          const page = render(
+            <AssetRecords
+              {...renewalProps}
+              renewal={original}
+              policies={ok([second, original])}
+              quotes={{ ...ok(bothAvailable), review: scoped }}
+            />,
+          );
+          const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+          if (mode === 'fresh') {
+            fireEvent.click(
+              section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }),
+            );
+            const confirm = await section.findByRole('button', { name: 'تأیید شبیه‌سازی تمدید' });
+            expect(section.queryByRole('group', group)).toBeNull();
+            fireEvent.click(confirm);
+          } else {
+            fireEvent.click(section.getByRole('button', { name: /نمایش آخرین رسید/ }));
+          }
+          const status = within(await section.findByRole('group', group));
+          expect(verify).not.toHaveBeenCalled();
+          const recheck = status.getByRole('button', check);
+          expect(recheck).toHaveAttribute('type', 'button');
+          fireEvent.click(recheck);
+          expect(recheck).toBeDisabled();
+          expect(row(first).getByRole('button', { name: 'بررسی دوبارهٔ نمونه' })).toBeDisabled();
+          expect(await status.findByText(match)).toBeVisible();
+          expect(status.queryByRole('button')).toBeNull();
+          expect(
+            section.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/),
+          ).toBeVisible();
+          expect(row(first).getByText(match)).toBeInTheDocument();
+          expect(row(first).getByText('معتبر')).toBeInTheDocument();
+          expect(row(first).getByText('تأیید نشده است')).toBeInTheDocument();
+          expect(row(second).queryByText(match)).toBeNull();
+          expect(verify).toHaveBeenCalledTimes(1);
+          expect(verify).toHaveBeenCalledWith(
+            review.assetId,
+            first.id,
+            refresh.token,
+            expect.any(FormData),
+          );
+          expect(Array.from(verify.mock.calls[0]![3].entries())).toEqual([
+            [CSRF_FIELD, review.csrfToken],
+          ]);
+          expect(action).toHaveBeenCalledTimes(mode === 'fresh' ? 2 : 1);
+          expect(sessionStorage.getItem(saved)).toBe(
+            mode === 'fresh' ? JSON.stringify(['opaque-a']) : 'opaque-a',
+          );
+          expect(page.container.innerHTML).not.toContain(refresh.token);
+        },
+      );
+
+      it('retries an outage from history without confirming renewal or replacing coverage', async () => {
+        action.mockResolvedValueOnce(simulated);
+        const mismatch = 'مغایرت با نمونه در نوع پوشش';
+        verify
+          .mockRejectedValueOnce(new Error('private-error'))
+          .mockResolvedValueOnce({
+            kind: 'CHECKED',
+            result: 'UNAVAILABLE',
+            message: 'اطلاعات نمونه در دسترس نیست.',
+          })
+          .mockResolvedValueOnce({ kind: 'CHECKED', result: 'MISMATCH', message: mismatch });
+        render(<AssetRecords {...home} policies={ok([original, second])} />);
+        open(first);
+        const status = within(await row(first).findByRole('group', group));
+        fireEvent.click(status.getByRole('button', check));
+        expect(await status.findByText(/بررسی دوبارهٔ نمونه ممکن نشد/)).toBeVisible();
+        expect(screen.queryByText(/private-error/)).toBeNull();
+        expect(row(first).getByText('معتبر')).toBeVisible();
+        fireEvent.click(status.getByRole('button', check));
+        expect(await status.findByText('اطلاعات نمونه در دسترس نیست.')).toBeVisible();
+        fireEvent.click(status.getByRole('button', check));
+        expect(await status.findByText(mismatch)).toBeVisible();
+        expect(status.queryByRole('button')).toBeNull();
+        expect(row(first).getByText('معتبر')).toBeVisible();
+        expect(row(first).getByText('تأیید نشده است')).toBeVisible();
+        expect(verify).toHaveBeenCalledTimes(3);
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(Array.from(action.mock.calls[0]![3].entries())).toEqual([
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, 'opaque-a'],
+        ]);
+        expect(sessionStorage.getItem(saved)).toBe('opaque-a');
+      });
+
+      it.each([{ policyId: second.id }, { assetId: 'AST-OTHER' }, { csrfToken: 'stale' }])(
+        'withholds a mismatched refresh %o from a reopened receipt',
+        async (foreign) => {
+          action.mockResolvedValueOnce(simulated);
+          const invalid = { ...original, verificationRefresh: { ...refresh, ...foreign } };
+          render(<AssetRecords {...home} policies={ok([invalid, second])} />);
+          open(first);
+          expect(await row(first).findByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+          expect(screen.queryByRole('button', check)).toBeNull();
+          expect(verify).not.toHaveBeenCalled();
+        },
+      );
+    });
+
     it('reopens each policy after reload with only its verified fixture terms and status field', async () => {
       action
         .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'opaque-b' })

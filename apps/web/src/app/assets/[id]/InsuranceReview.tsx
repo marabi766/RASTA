@@ -17,7 +17,7 @@ import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fi
 import { formatJalaliDateTime, formatMoney, toLatinDigits, toPersianDigits } from '@/lib/format';
 import { policyCoverageLabel } from '@/lib/labels';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { InsuranceReviewForm } from '@/server/asset-records';
+import type { InsurancePolicySummary, InsuranceReviewForm } from '@/server/asset-records';
 import {
   Alert,
   Button,
@@ -27,6 +27,7 @@ import {
   TableScroll,
   controlClassName,
 } from '@/ui';
+import { FixtureStatus } from './InsuranceVerification';
 import { submitInsuranceReview, type InsuranceReviewState } from './insurance-actions';
 
 type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
@@ -274,6 +275,7 @@ type ActivePolicy = {
 };
 
 type ReviewProps = {
+  refresh?: InsurancePolicySummary['verificationRefresh'];
   review: InsuranceReviewForm;
   source?: RenewalSource | undefined;
   renewalHref?: string | undefined;
@@ -1104,7 +1106,8 @@ function PolicyOverlaps({
 function OfferTerms({
   state,
   samples,
-  renewal,
+  review,
+  refresh,
   renewalHref,
   source,
   quote,
@@ -1113,7 +1116,8 @@ function OfferTerms({
 }: {
   state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
   samples: Labels;
-  renewal: boolean;
+  review: ReceiptScope;
+  refresh: ReviewProps['refresh'];
   renewalHref: string | undefined;
   source: RenewalSource | undefined;
   quote: Quote | undefined;
@@ -1121,6 +1125,7 @@ function OfferTerms({
   overlapCandidates: ReviewProps['overlapCandidates'];
 }): ReactElement {
   const simulated = state.kind === 'SIMULATED';
+  const renewal = review.renewalPolicyId !== null;
   const comparable =
     simulated && quote?.window.coverage === state.window.coverage ? quote : undefined;
   const available = eligibleSamples.flatMap((sample) => {
@@ -1140,6 +1145,29 @@ function OfferTerms({
           {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
         </Alert>
       )}
+      {simulated &&
+        renewal &&
+        refresh &&
+        refresh.assetId === review.assetId &&
+        refresh.policyId === review.renewalPolicyId &&
+        refresh.csrfToken === review.csrfToken && (
+          <div
+            dir="rtl"
+            role="group"
+            aria-label="بررسی بیمه‌نامهٔ فعلی"
+            className="flex flex-col gap-2"
+          >
+            <p className="font-medium">مقایسهٔ بیمه‌نامهٔ فعلی با نمونه</p>
+            <FixtureStatus
+              refresh={refresh}
+              initial="اطلاعات نمونه در دسترس نیست."
+              label="بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی"
+            />
+            <p className="text-content-muted">
+              این مقایسه پوشش فعلی را تغییر نمی‌دهد و به معنی تأیید صدور یا تمدید بیمه‌نامه نیست.
+            </p>
+          </div>
+        )}
       {simulated && renewal && renewalHref && (
         <a href={renewalHref} className="self-start underline underline-offset-4">
           مشاهدهٔ سابقهٔ بیمه‌نامهٔ فعلی
@@ -1294,6 +1322,7 @@ function SavedReceiptComparison({
 }
 
 type HistoryProps = {
+  refresh?: InsurancePolicySummary['verificationRefresh'];
   review: ReceiptScope;
   recoveryKey: string;
   policyNumber?: string;
@@ -1319,6 +1348,7 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
 
 function ReceiptHistory({
   review,
+  refresh,
   recoveryKey,
   policyNumber,
   renewalHref,
@@ -1428,7 +1458,8 @@ function ReceiptHistory({
                   state={result}
                   eligibleSamples={SAMPLES}
                   samples={samples}
-                  renewal={renewal}
+                  review={review}
+                  refresh={refresh}
                   renewalHref={renewalHref}
                   source={source}
                   quote={renewal ? undefined : newSale}
@@ -1566,6 +1597,7 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
+  refresh,
   renewalHref,
   source,
   newSale,
@@ -1806,7 +1838,8 @@ function OfferReview({
           <OfferTerms
             state={state}
             samples={samples}
-            renewal={renewal}
+            review={review}
+            refresh={refresh}
             renewalHref={renewalHref}
             source={reviewed || restored ? (source ?? preview?.current) : undefined}
             quote={restored ? quote : undefined}
