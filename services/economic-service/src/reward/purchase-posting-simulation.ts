@@ -114,9 +114,9 @@ function matches(rules: Rules, rows: readonly z.infer<typeof detail>[]): boolean
   });
 }
 
-/** Per-fixture points only. An optional read-only snapshot source enables
- * compensation. No grant, wallet, journal or outbox writes. */
-export class PurchasePostingSimulation {
+/** In-memory lifetime of one fixture. Keep each seeded reversal and its
+ * read-only evidence source together across handler replacements. */
+export class PurchasePostingFixtureStore {
   // A tenant/order has exactly one frozen buyer. Bind that buyer and the entire
   // rule map in one insertion so a retry cannot switch subjects or append rules.
   private readonly orders = new Map<
@@ -130,11 +130,7 @@ export class PurchasePostingSimulation {
     }
   >();
 
-  constructor(
-    private readonly readFixture: ReadFixture,
-    private readonly readReversal: ReadReversal,
-    private readonly reversalDb?: ReversalReader,
-  ) {}
+  constructor(private readonly reversalDb?: ReversalReader) {}
 
   postedPoints(scope: Scope, ruleId: string): number | undefined {
     const authorized = authorizedScope(scope);
@@ -153,19 +149,15 @@ export class PurchasePostingSimulation {
     return order?.userId === userId && order.settlementId === settlementId ? order.reversal : null;
   }
 
-  /** Added fixture points, zero on replay or full reversal, null if unresolved. */
-  async simulate(scope: Scope): Promise<number | null> {
+  /** Recheck scope and current reversal state after the asynchronous read.
+   * Validation, replay comparison and insertion form one synchronous step. */
+  record(scope: Scope, evidence: unknown, readReversal: ReadReversal): number | null {
     const authorized = authorizedScope(scope);
     if (!authorized) return null;
     const { organizationId, userId, orderId } = authorized;
-    let evidence: z.infer<typeof evidenceSchema>;
-    try {
-      evidence = evidenceSchema.parse(await this.readFixture({ ...authorized }));
-    } catch {
-      return null;
-    }
-
-    const { decision, evaluation, details, settlementId } = evidence;
+    const parsed = evidenceSchema.safeParse(evidence);
+    if (!parsed.success) return null;
+    const { decision, evaluation, details, settlementId } = parsed.data;
     if (
       evaluation.organizationId !== organizationId ||
       evaluation.subjectUserId !== userId ||
@@ -187,8 +179,7 @@ export class PurchasePostingSimulation {
     )
       return null;
 
-    // Read after the potentially delayed reservation. No await through insertion.
-    const state = postingState({ ...authorized, settlementId }, this.readReversal);
+    const state = postingState({ ...authorized, settlementId }, readReversal);
     if (!state) return null;
     const key = JSON.stringify([organizationId, orderId]);
     const prior = this.orders.get(key);
@@ -222,5 +213,42 @@ export class PurchasePostingSimulation {
     this.orders.set(key, { userId, settlementId, rules, posted, reversal });
     if (!posted) return 0;
     return details.reduce((sum, row) => sum + row.points, 0);
+  }
+}
+
+/** Per-fixture points only. No grant, wallet, journal or outbox writes. */
+export class PurchasePostingSimulation {
+  private readonly store: PurchasePostingFixtureStore;
+
+  constructor(
+    private readonly readFixture: ReadFixture,
+    private readonly readReversal: ReadReversal,
+    fixture?: PurchasePostingFixtureStore | ReversalReader,
+  ) {
+    // A standalone reader still creates a fresh, isolated simulation.
+    this.store =
+      fixture instanceof PurchasePostingFixtureStore
+        ? fixture
+        : new PurchasePostingFixtureStore(fixture);
+  }
+
+  postedPoints(scope: Scope, ruleId: string): number | undefined {
+    return this.store.postedPoints(scope, ruleId);
+  }
+
+  reversal(scope: Purchase): PurchaseReversalSimulation | null {
+    return this.store.reversal(scope);
+  }
+
+  /** Added fixture points, zero on replay or full reversal, null if unresolved. */
+  async simulate(scope: Scope): Promise<number | null> {
+    const authorized = authorizedScope(scope);
+    if (!authorized) return null;
+    try {
+      const evidence = await this.readFixture({ ...authorized });
+      return this.store.record(authorized, evidence, this.readReversal);
+    } catch {
+      return null;
+    }
   }
 }
