@@ -475,12 +475,24 @@ describe('audit, notification and economic SQL boundaries', () => {
   const economic = 'services/economic-service/src/';
   const ledger = economic + 'ledger/ledger.repository.ts';
   const wallet = economic + 'wallet/wallet.repository.ts';
+  const payment = economic + 'payment/payment.service.ts';
+  const reconciliation = economic + 'payment/payment-reconciliation.repository.ts';
+
+  it.each([ledger, wallet])('rejects a new unreviewed read in %s', (file) => {
+    const source = readFileSync(join(root, file), 'utf8');
+    const probe = 'client.$queryRaw`SELECT id FROM wallet`;';
+    const added = sites(probe, file);
+    expect(added).toHaveLength(1);
+    expect(unclassified(sites(`${source}\n${probe}`, file), inventory)).toEqual(added);
+  });
 
   it.each<[string, number[]]>([
     [audit, [1, 2, 5]],
     [notification, [1, 2, 5, 6]],
     [ledger, [0]],
     [wallet, [1, 3]],
+    [payment, [0]],
+    [reconciliation, [1, 4, 5, 6, 7, 8, 9, 10, 11]],
   ])('keeps tenant-bound calls distinct from platform operations in %s', (file, boundIndices) => {
     const reviewed = inventory.filter((row) => row.file === file);
     expect(reviewed.map(key)).toEqual(sites(readFileSync(join(root, file), 'utf8'), file).map(key));
@@ -489,6 +501,46 @@ describe('audit, notification and economic SQL boundaries', () => {
         row.decision === 'has bound organization predicate' ? [index] : [],
       ),
     ).toEqual(boundIndices);
+  });
+
+  it('binds reconciliation predicates to the matching tenant and resource arguments', () => {
+    const source = readFileSync(join(root, reconciliation), 'utf8');
+    const parsed = ts.createSourceFile(reconciliation, source, ts.ScriptTarget.Latest, true);
+    const calls: ts.CallExpression[] = [];
+    function visit(node: ts.Node): void {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        /^\$(query|execute)RawUnsafe$/.test(node.expression.name.text)
+      ) {
+        calls.push(node);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(parsed);
+    expect(calls).toHaveLength(16);
+    const bindings = calls.flatMap((call) => {
+      const [sql, ...args] = call.arguments;
+      if (!sql || !ts.isStringLiteralLike(sql)) {
+        throw new Error('Reconciliation SQL must be static with positional parameters');
+      }
+      const positions = new Set(
+        Array.from(sql.text.matchAll(/\$(\d+)/g), (match) => Number(match[1])),
+      );
+      expect(positions).toEqual(new Set(args.map((_, index) => index + 1)));
+      const predicate = sql.text.match(/WHERE organization_id = \$1 AND (\w+) = \$2/);
+      return predicate
+        ? [[predicate[1], ...args.slice(0, 2).map((arg) => arg.getText(parsed))]]
+        : [];
+    });
+    expect(bindings).toHaveLength(9);
+    expect(bindings.filter(([key]) => key === 'payment_intent_id')).toEqual([
+      ['payment_intent_id', 'done.organizationId', 'done.paymentIntentId'],
+      ['payment_intent_id', 'organizationId', 'paymentIntentId'],
+    ]);
+    expect(bindings.filter(([key]) => key === 'id')).toEqual(
+      Array(7).fill(['id', 'task.organizationId', 'task.id']),
+    );
   });
 
   it.each<[string, string, number]>([
@@ -519,10 +571,22 @@ describe('audit, notification and economic SQL boundaries', () => {
     [ledger, 'original.organization_id = j.organization_id', 1],
     [ledger, '${transactionHistorySql(selection.dimensions)}', 1],
     [ledger, 'original.transaction_id = t.id', 1],
+    [ledger, 'e.journal_id = j.id', 1],
     [wallet, 'id = ANY(${ordered}) ${scope}', 1],
+    [wallet, 'a.organization_id = ${wallet.organizationId}', 1],
+    [wallet, 'w.id = ${wallet.id}', 1],
+    [wallet, 'wallet_hold_funded(${holdId})', 1],
     [wallet, 'h.organization_id = ${organizationId}', 1],
     [wallet, 'h.wallet_id = ${walletId}', 1],
     [wallet, '${visibility}', 1],
+    [payment, 'id = ${intentId} AND organization_id = ${organizationId}', 1],
+    [reconciliation, 'payment_reconciliation_task.organization_id = EXCLUDED.organization_id', 1],
+    [reconciliation, 'organization_id = $1 AND payment_intent_id = $2', 2],
+    [reconciliation, 'organization_id = $1 AND id = $2', 7],
+    [reconciliation, 'lease_token = $3 AND status', 4],
+    [reconciliation, 'missing.map((row) => row.organizationId)', 1],
+    [reconciliation, 'pi.organization_id = t.organization_id', 1],
+    [reconciliation, 'h.organization_id = pi.organization_id', 1],
   ])('rejects %s without %s', (file, binding, count) => {
     const source = readFileSync(join(root, file), 'utf8');
     const changed = sites(source.replaceAll(binding, 'TRUE'), file);
