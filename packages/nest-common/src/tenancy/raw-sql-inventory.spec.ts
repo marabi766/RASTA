@@ -378,12 +378,15 @@ describe('economic purchase rewards', () => {
     expect(mutated).not.toBe(source);
     expect(unclassified(sites(mutated, file), inventory)).toHaveLength(1);
   });
+});
 
+describe('interpolated SQL fragments', () => {
+  const reward = 'services/economic-service/src/reward/';
   // Call hashes stop at interpolations. Pin the reviewed SQL builders and local
   // fragments separately so changing a join or binding also requires review.
   it.each<[string, Record<string, string>]>([
     [
-      'purchase-reversal.ts',
+      reward + 'purchase-reversal.ts',
       {
         'canReviewPurchases()': 'e244f4f647bbe6c994d51964621aa8d2944fb10782d7410866bb83a0cc3c664f',
         appliedCoverage: '7095590270c6c4e80633f4b4e0e2493151279f70b9344662b309a83088c7dfcd',
@@ -405,13 +408,13 @@ describe('economic purchase rewards', () => {
       },
     ],
     [
-      'purchase-reversal-impact.ts',
+      reward + 'purchase-reversal-impact.ts',
       {
         purchases: 'c7d32bebdab3bd4e399a6eb861a66d1d6fd433a04dc4a672498d9834f33fde6b',
       },
     ],
     [
-      'reward.service.ts',
+      reward + 'reward.service.ts',
       {
         frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
         'outstandingBoundary()': 'c29afeedf897ddc5cd89564fc8c09917d1fe4e9629681958070de25ffa27160a',
@@ -422,8 +425,29 @@ describe('economic purchase rewards', () => {
         'purchaseScope()': '1bef223237b5d1277c2b3a6ac0114cb8274194356486ae6076e3559470b8d0f8',
       },
     ],
-  ])('keeps the reviewed SQL fragments in %s', (name, reviewed) => {
-    const file = reward + name;
+    [
+      'services/notification-service/src/notification/notification.repository.ts',
+      { leases: '47a92ca532be8909e8580ad387070271444deab113e3819f990c34402f80c70c' },
+    ],
+    [
+      'services/economic-service/src/shared/history.ts',
+      {
+        'transactionHistorySql()':
+          '78f226c48a150369076f5836960ba82997dbe8dfbffe5b7a4260e2e2a4141a3c',
+      },
+    ],
+    [
+      'services/economic-service/src/ledger/ledger.repository.ts',
+      { allowedReward: '16c367427c0d7099b5aa11b06c1b41b722472c58fd5e8f356f1020a604f383d2' },
+    ],
+    [
+      'services/economic-service/src/wallet/wallet.repository.ts',
+      {
+        scope: '3c27404d949a5729d8f0690d903821ceb9152ff52cd1b2299b981ae9508e38f5',
+        visibility: '83a6d995fc4c791458b1cc913217056586398dc31710b1a486c1310640da4290',
+      },
+    ],
+  ])('keeps the reviewed SQL fragments in %s', (file, reviewed) => {
     const parsed = ts.createSourceFile(
       file,
       readFileSync(join(root, file), 'utf8'),
@@ -445,6 +469,101 @@ describe('economic purchase rewards', () => {
     expect(actual).toEqual(reviewed);
   });
 });
+describe('audit, notification and economic SQL boundaries', () => {
+  const audit = 'services/audit-service/src/audit/audit.repository.ts';
+  const notification = 'services/notification-service/src/notification/notification.repository.ts';
+  const economic = 'services/economic-service/src/';
+  const ledger = economic + 'ledger/ledger.repository.ts';
+  const wallet = economic + 'wallet/wallet.repository.ts';
+
+  it.each<[string, number[]]>([
+    [audit, [1, 2, 5]],
+    [notification, [1, 2, 5, 6]],
+    [ledger, [0]],
+    [wallet, [1, 3]],
+  ])('keeps tenant-bound calls distinct from platform operations in %s', (file, boundIndices) => {
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(sites(readFileSync(join(root, file), 'utf8'), file).map(key));
+    expect(
+      reviewed.flatMap((row, index) =>
+        row.decision === 'has bound organization predicate' ? [index] : [],
+      ),
+    ).toEqual(boundIndices);
+  });
+
+  it.each<[string, string, number]>([
+    [audit, 'organization_id = ${key.organizationKey}', 2],
+    [audit, 'organization_id = ${targetOrganizationId}', 1],
+    [audit, 'organization_id = ${rootOrganizationId}', 1],
+    [audit, 'organization_ref.relation_observed_at <= EXCLUDED.relation_observed_at', 3],
+    [notification, '${intent.dedupeKey}, ${intent.organizationId}, ${intent.id}', 1],
+    [notification, '"notification_dedupe"."organization_id" = EXCLUDED."organization_id"', 1],
+    [notification, '"i"."organization_id" = "candidates"."organization_id"', 1],
+    [notification, '"i"."organization_id" = "notification_delivery"."organization_id"', 1],
+    [notification, '"d"."organization_id" = "candidates"."organization_id"', 1],
+    [notification, '"i"."organization_id" = "d"."organization_id"', 1],
+    [notification, '"r"."organization_id" = "d"."organization_id"', 1],
+    [notification, '"r"."user_id" = "d"."user_id"', 1],
+    [
+      notification,
+      '("d"."id", "d"."organization_id", "d"."claim_token") IN (${Prisma.join(leases)})',
+      1,
+    ],
+    [notification, '"organization_id" = ${delivery.organizationId}', 1],
+    [notification, '"claim_token" = ${delivery.claimToken}', 1],
+    [notification, '"d"."organization_id" = "candidate"."tenant_id"', 1],
+    [notification, '"candidate"."expires_at" > clock_timestamp()', 1],
+    [ledger, 'j.organization_id = ${organizationId}', 1],
+    [ledger, 'e.organization_id = ${organizationId}', 1],
+    [ledger, 't.organization_id = j.organization_id', 1],
+    [ledger, 'original.organization_id = j.organization_id', 1],
+    [ledger, '${transactionHistorySql(selection.dimensions)}', 1],
+    [ledger, 'original.transaction_id = t.id', 1],
+    [wallet, 'id = ANY(${ordered}) ${scope}', 1],
+    [wallet, 'h.organization_id = ${organizationId}', 1],
+    [wallet, 'h.wallet_id = ${walletId}', 1],
+    [wallet, '${visibility}', 1],
+  ])('rejects %s without %s', (file, binding, count) => {
+    const source = readFileSync(join(root, file), 'utf8');
+    const changed = sites(source.replaceAll(binding, 'TRUE'), file);
+    expect(unclassified(changed, inventory)).toHaveLength(count);
+  });
+
+  it('requires the current tenant guard before renewing a mail lease', () => {
+    const source = readFileSync(join(root, notification), 'utf8');
+    expect(source).toContain(
+      'if (getOrganizationId() !== delivery.organizationId) return false;\n    const rows = await this.prisma.client.$queryRaw',
+    );
+  });
+
+  it.each<[string, number]>([
+    ['services/audit-service/src/audit/audit.repository.spec.ts', 6],
+    [economic + 'commission/visibility.api.spec.ts', 5],
+    [economic + 'shared/idempotent-routes.spec.ts', 1],
+    [economic + 'transaction/order-provider.spec.ts', 2],
+  ])('limits %s reviews to Jest setup and assertions', (file, count) => {
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed).toHaveLength(count);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    for (const row of reviewed) {
+      expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
+    }
+    // A bare alias would hash exactly like the property in a mock assertion.
+    const reference = /tx\.\$(?:execute|query)Raw\b/g;
+    const uses = source.split('\n').filter((line) => line.search(reference) !== -1);
+    expect(uses).toHaveLength(count);
+    for (const use of uses) {
+      const statement = use.trim().replace(reference, 'method');
+      expect(statement).toMatch(
+        /^(?:method\.mock(?:Reset|ResolvedValue(?:Once)?)\(|expect\(method(?:\.mock\.calls\[\d+\]\[0\]\[0\])?\)\.(?:not\.)?to(?:HaveBeenCalled(?:Times)?|Contain)\()/,
+      );
+    }
+    const executed = sites(source.replace(reference, '$&(sql)'), file);
+    expect(unclassified(executed, reviewed)).toHaveLength(count);
+  });
+});
+
 describe('ADR-070 demand, RFQ and sealed quotation SQL', () => {
   const procurement = 'services/procurement-service/src/';
   const demand = 'demand/demand.repository.ts';
