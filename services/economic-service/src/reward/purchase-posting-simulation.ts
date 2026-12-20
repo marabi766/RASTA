@@ -3,6 +3,7 @@ import type { FactoryProvider } from '@nestjs/common';
 import {
   eventEnvelopeSchema,
   ID_PREFIXES,
+  isoDateTime,
   organizationIdSchema,
   prefixedIdSchema,
   userIdSchema,
@@ -10,6 +11,9 @@ import {
 import { assertRolesAdmitted, RastaError, tryGetContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { z } from 'zod';
+import { SERVICE_NAME } from '../config/env';
+import { moduleSelected } from '../config/province-profile';
+import { ECONOMIC_EVENTS, settlementCompletedPayload } from '../events/events';
 import type { SettlementReversalStatus, TransactionStatus } from '../generated/prisma';
 import { settlementIdSchema } from '../settlement/dto';
 import { invalidCursor } from '../shared/cursor';
@@ -120,7 +124,10 @@ const evidenceSchema = z.strictObject({
 
 // Return the original verified reservePurchasePoints result together with its
 // frozen evaluation and source-scoped detail rows. A preview alone cannot post.
-type ReadFixture = (scope: Readonly<Scope>) => Promise<{
+type ReadFixture = (
+  scope: Readonly<Scope>,
+  settlement?: SettlementClaim,
+) => Promise<{
   settlementId: string;
   decision: PurchasePointsDecision;
   evaluation: unknown;
@@ -129,6 +136,39 @@ type ReadFixture = (scope: Readonly<Scope>) => Promise<{
 
 const purchaseSchema = scopeSchema.extend({ settlementId: settlementIdSchema });
 type Purchase = z.infer<typeof purchaseSchema>;
+
+const settlementClaim = settlementCompletedPayload
+  .extend({
+    settlementId: settlementIdSchema,
+    journalId: prefixedIdSchema(ID_PREFIXES.journal),
+    transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+    settledAt: z.string().check(isoDateTime()),
+  })
+  .strict();
+type SettlementClaim = z.infer<typeof settlementClaim>;
+const settlementRoute = purchaseSchema.extend(
+  settlementClaim.pick({ journalId: true, settledAt: true }).shape,
+);
+const economicDelivery = eventEnvelopeSchema.extend({
+  producer: z.literal(SERVICE_NAME),
+  tenantId: organizationIdSchema,
+  eventVersion: z.literal(1),
+});
+// Local fixture signal only. Never accept a buyer, order or amount on a reversal:
+// the economic case reader resolves the affected settlement in the SYSTEM tenant.
+const fixtureEvent = z.discriminatedUnion('eventName', [
+  economicDelivery.extend({
+    eventName: z.literal(ECONOMIC_EVENTS.SETTLEMENT_COMPLETED),
+    aggregateType: z.literal('Settlement'),
+    payload: settlementClaim,
+  }),
+  economicDelivery.extend({
+    eventName: z.literal('SETTLEMENT_REVERSAL_APPLIED'),
+    aggregateType: z.literal('SettlementReversal'),
+    payload: z.strictObject({ reversalId: z.string().min(1), status: z.literal('APPLIED') }),
+  }),
+]);
+type DeliveryResult = { addedPoints: number } | { compensatedGrants: number } | null;
 
 // Synchronous projection of the fixture's current verified economic evidence.
 // As in purchase-reversal, cases are distinct statuses across all siblings.
@@ -506,6 +546,7 @@ export class PurchasePostingSimulation {
     private readonly readFixture: ReadFixture,
     private readonly readReversal: ReadReversal,
     fixture?: PurchasePostingFixtureStore | ReversalReader,
+    private readonly resolveSettlement?: PurchaseFixtureAdapters['resolveSettlement'],
   ) {
     // A standalone reader still creates a fresh, isolated simulation.
     this.store =
@@ -550,10 +591,52 @@ export class PurchasePostingSimulation {
 
   /** Added fixture points, zero on replay or full reversal, null if unresolved. */
   async simulate(scope: Scope): Promise<number | null> {
+    return this.post(scope);
+  }
+
+  /** Opt-in, in-process delivery only. A replay must pass the owner checks again. */
+  async deliver(input: unknown): Promise<DeliveryResult> {
+    if (!this.resolveSettlement) return null;
+    try {
+      const event = fixtureEvent.parse(input);
+      const { tenantId, aggregateId } = event;
+      if (!canAccessPurchaseReservation(tenantId)) return null;
+      if (event.eventName === 'SETTLEMENT_REVERSAL_APPLIED') {
+        if (aggregateId !== event.payload.reversalId) return null;
+        const compensatedGrants = await this.compensate(tenantId, aggregateId);
+        return compensatedGrants === null ? null : { compensatedGrants };
+      }
+
+      const claim = event.payload;
+      if (
+        aggregateId !== claim.settlementId ||
+        tenantId !== claim.organizationId ||
+        tenantId !== claim.payerOrganizationId
+      )
+        return null;
+      const { settlementId, journalId, settledAt, ...scope } = settlementRoute.parse(
+        await this.resolveSettlement(tenantId, aggregateId),
+      );
+      if (
+        scope.organizationId !== tenantId ||
+        settlementId !== aggregateId ||
+        journalId !== claim.journalId ||
+        settledAt !== claim.settledAt
+      )
+        return null;
+      const addedPoints = await this.post(scope, claim);
+      return addedPoints === null ? null : { addedPoints };
+    } catch {
+      return null;
+    }
+  }
+
+  private async post(scope: Scope, settlement?: SettlementClaim): Promise<number | null> {
     const authorized = authorizedScope(scope);
     if (!authorized) return null;
     try {
-      const evidence = await this.readFixture({ ...authorized });
+      const evidence = await this.readFixture({ ...authorized }, settlement);
+      if (settlement && evidence?.settlementId !== settlement.settlementId) return null;
       return this.store.record(authorized, evidence, this.readReversal);
     } catch {
       return null;
@@ -563,6 +646,11 @@ export class PurchasePostingSimulation {
 
 interface PurchaseFixtureAdapters {
   reservation: Parameters<typeof reservePurchasePoints>[1];
+  /** Tenant-scoped fixture owner lookup, independent of the delivered payload. */
+  resolveSettlement?(
+    organizationId: string,
+    settlementId: string,
+  ): Promise<z.infer<typeof settlementRoute> | null>;
   readDelivery(scope: Readonly<Scope>): Promise<{ event: unknown; asOf: Date } | null>;
   readFrozen(key: Readonly<z.infer<typeof source>>): Promise<{
     evaluation: unknown;
@@ -597,12 +685,24 @@ function reservationReader({
       payload: z.infer<typeof delivery>['payload'];
     }
   >();
-  return async (scope) => {
+  return async (scope, settlement) => {
     const input = await readDelivery({ ...scope });
     if (!input) return null;
     const event = delivery.parse(input.event);
     const { organizationId, orderId, userId } = scope;
     if (event.tenantId !== organizationId || event.aggregateId !== orderId) return null;
+    // The trigger remains ORDER_COMPLETED. Bind both deliveries before reserving,
+    // then verify this completion against the order and locked settlement as usual.
+    if (
+      settlement &&
+      (event.payload.settlementId !== settlement.settlementId ||
+        event.payload.supplierOrganizationId !== settlement.payeeOrganizationId ||
+        event.payload.totalAmountMinor !== settlement.grossAmountMinor ||
+        event.payload.commissionAmountMinor !== settlement.commissionAmountMinor ||
+        event.payload.netAmountMinor !== settlement.netAmountMinor ||
+        event.payload.currency !== settlement.currency)
+    )
+      return null;
     const key = JSON.stringify([organizationId, orderId]);
     const decision = await reservePurchasePoints(
       event,
@@ -611,7 +711,12 @@ function reservationReader({
         marketplace: {
           async order(tenant, id) {
             const order = await reservation.marketplace.order(tenant, id);
-            return z.object({ placedBy: z.literal(userId) }).safeParse(order).success
+            return z
+              .object({
+                placedBy: z.literal(userId),
+                ...(settlement && { economicTransactionId: z.literal(settlement.transactionId) }),
+              })
+              .safeParse(order).success
               ? order
               : null;
           },
@@ -657,10 +762,14 @@ export function purchasePostingFixtureProvider(
     provide: PurchasePostingSimulation,
     useFactory: () => {
       const fixture = createAdapters();
+      const { profile } = fixture.reservation;
       return new PurchasePostingSimulation(
         reservationReader(fixture),
         fixture.readReversal,
         new PurchasePostingFixtureStore(fixture.reversalDb),
+        moduleSelected(profile, 'parts') && moduleSelected(profile, 'rewards')
+          ? fixture.resolveSettlement?.bind(fixture)
+          : undefined,
       );
     },
   };
