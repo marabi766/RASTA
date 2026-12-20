@@ -411,12 +411,14 @@ function reversalChange(current?: ReviewItem, prior?: ReviewItem): 'changed' | '
 
 function PurchaseList({
   review,
+  context,
   refreshFields,
   groups,
   children,
   href,
 }: {
   review: ReversalReview | undefined;
+  context: string;
   refreshFields: React.ReactNode;
   groups: PurchaseGroup[];
   children: React.ReactElement[];
@@ -461,6 +463,7 @@ function PurchaseList({
   return (
     <ReviewedPurchases
       key={review.refreshRef ?? token}
+      context={context}
       refreshFields={refreshFields}
       pageSummary={summary(groups)}
       options={[
@@ -712,6 +715,7 @@ function ComparePurchases({
 function PurchaseHistory({
   groups,
   review,
+  context,
   refreshFields,
   reviewHref,
   detail,
@@ -722,6 +726,7 @@ function PurchaseHistory({
 }: {
   groups: PurchaseGroup[];
   review: ReversalReview | undefined;
+  context: string;
   refreshFields: React.ReactNode;
   reviewHref: (token?: string) => string;
   detail: boolean;
@@ -739,7 +744,13 @@ function PurchaseHistory({
             ? 'هر خرید یک‌بار نمایش داده می‌شود. فقط امتیاز قاعدهٔ انتخابی برای هر خرید محاسبه شده است.'
             : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
-      <PurchaseList review={review} groups={groups} href={reviewHref} refreshFields={refreshFields}>
+      <PurchaseList
+        review={review}
+        groups={groups}
+        href={reviewHref}
+        context={context}
+        refreshFields={refreshFields}
+      >
         {groups.map(({ subtotal, grants, detailToken, reversal, ...pending }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
@@ -1938,20 +1949,17 @@ export default async function RewardsPage({
                 <PurchaseHistory
                   groups={result.data.purchaseGroups}
                   review={result.data.review}
+                  context={pageContext(session)}
                   refreshFields={
-                    result.data.review?.refreshRef && (
-                      <>
-                        <ContextField context={pageContext(session)} />
-                        {Object.entries({
-                          ...historyParams(expanded, returnCursor),
-                          review: result.data.review.token,
-                          reviewRef: result.data.review.refreshRef,
-                        }).map(([name, value]) =>
-                          value === undefined ? null : (
-                            <input key={name} type="hidden" name={name} value={value} />
-                          ),
-                        )}
-                      </>
+                    result.data.review?.refreshRef &&
+                    Object.entries({
+                      ...historyParams(expanded, returnCursor),
+                      review: result.data.review.token,
+                      reviewRef: result.data.review.refreshRef,
+                    }).map(([name, value]) =>
+                      value === undefined ? null : (
+                        <input key={name} type="hidden" name={name} value={value} />
+                      ),
                     )
                   }
                   reviewHref={(review) =>
