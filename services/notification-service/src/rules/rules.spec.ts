@@ -6,6 +6,8 @@ import {
   INSPECTION_EXPIRING_RULE,
   INSURANCE_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
+  PAYMENT_REFUNDED_RULE,
+  PAYMENT_REFUND_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   RULES_BY_EVENT,
   RULES_BY_KEY,
@@ -46,7 +48,16 @@ const RULES = [
   INSPECTION_EXPIRING_RULE,
   MAINTENANCE_DUE_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
+  PAYMENT_REFUNDED_RULE,
+  PAYMENT_REFUND_FAILED_RULE,
 ] as const;
+
+const financeEvents = [
+  'INSPECTION_EXPIRING',
+  'PAYMENT_REFUND_UNRECONCILED',
+  'PAYMENT_REFUNDED',
+  'PAYMENT_REFUND_FAILED',
+];
 
 describe('rule catalogue', () => {
   it('indexes each supported event and rule key once', () => {
@@ -54,6 +65,8 @@ describe('rule catalogue', () => {
       'INSPECTION_EXPIRING',
       'INSURANCE_EXPIRING',
       'MAINTENANCE_DUE',
+      'PAYMENT_REFUNDED',
+      'PAYMENT_REFUND_FAILED',
       'PAYMENT_REFUND_UNRECONCILED',
     ]);
     expect(RULES_BY_KEY.size).toBe(RULES.length);
@@ -62,12 +75,9 @@ describe('rule catalogue', () => {
   });
 
   it.each([
-    { modules: ['parts'], events: ['INSPECTION_EXPIRING', 'PAYMENT_REFUND_UNRECONCILED'] },
-    {
-      modules: ['procurement', 'rfq'],
-      events: ['INSPECTION_EXPIRING', 'PAYMENT_REFUND_UNRECONCILED'],
-    },
-    { modules: ['rewards'], events: ['INSPECTION_EXPIRING', 'PAYMENT_REFUND_UNRECONCILED'] },
+    { modules: ['parts'], events: financeEvents },
+    { modules: ['procurement', 'rfq'], events: financeEvents },
+    { modules: ['rewards'], events: financeEvents },
     { modules: ['procurement'], events: ['INSPECTION_EXPIRING'] },
     { modules: ['insurance'], events: ['INSURANCE_EXPIRING', 'INSPECTION_EXPIRING'] },
   ])('subscribes only to active topics for $modules', ({ modules, events }) => {
@@ -133,14 +143,18 @@ describe('rule catalogue', () => {
     expect(maintenance.body).toContain('تعویض روغن');
   });
 
-  it('renders only a pending simulation warning for organization administrators in the wallet', () => {
-    const rule = PAYMENT_REFUND_UNRECONCILED_RULE;
+  it.each([
+    [PAYMENT_REFUND_UNRECONCILED_RULE, 'بازپرداخت شبیه‌سازی‌شده در انتظار بررسی است'],
+    [PAYMENT_REFUNDED_RULE, 'بازپرداخت شبیه‌سازی‌شده انجام شد'],
+    [PAYMENT_REFUND_FAILED_RULE, 'بازپرداخت شبیه‌سازی‌شده ناموفق بود'],
+  ] as const)('renders %s for organization administrators in the wallet only', (rule, title) => {
     expect(rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN']);
+    expect(rule.category).toBe('FINANCE');
     expect(rule.contextAllowlist).toEqual([]);
     expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
-    expect(renderInApp(rule.template, {})).toEqual({
-      title: 'بازپرداخت شبیه‌سازی‌شده در انتظار بررسی است',
-      body: 'نتیجهٔ بازپرداخت هنوز قطعی نیست. برای پیگیری، کیف پول سازمان را بررسی کنید.',
+    expect(renderInApp(rule.template, {})).toMatchObject({
+      title,
+      body: expect.stringContaining('کیف پول سازمان'),
       actionPath: '/wallet',
     });
   });
@@ -209,13 +223,13 @@ describe('the producers still declare the fields the catalogue reads', () => {
     for (const key of declaredKeys(INSPECTION_EXPIRING_RULE)) expect(upstream).toContain(key);
   });
 
-  it('PAYMENT_REFUND_UNRECONCILED', () => {
-    const upstream = fieldsOf(
-      producerSource('economic-service/src/events/events.ts'),
-      'paymentRefundUnreconciledPayload',
-    );
-    for (const key of declaredKeys(PAYMENT_REFUND_UNRECONCILED_RULE))
-      expect(upstream).toContain(key);
+  it.each([
+    ['paymentRefundUnreconciledPayload', PAYMENT_REFUND_UNRECONCILED_RULE],
+    ['paymentRefundedPayload', PAYMENT_REFUNDED_RULE],
+    ['paymentRefundFailedPayload', PAYMENT_REFUND_FAILED_RULE],
+  ] as const)('%s', (schema, rule) => {
+    const upstream = fieldsOf(producerSource('economic-service/src/events/events.ts'), schema);
+    for (const key of declaredKeys(rule)) expect(upstream).toContain(key);
   });
 
   it('MAINTENANCE_DUE', () => {

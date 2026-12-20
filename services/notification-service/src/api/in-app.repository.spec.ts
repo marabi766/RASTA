@@ -43,7 +43,14 @@ describe('in-app deployment scope', () => {
   const scope = {
     ...actor,
     expiresAt: { gt: now },
-    ruleKey: { in: ['inspection.expiring', 'payment.refund-unreconciled'] },
+    ruleKey: {
+      in: [
+        'inspection.expiring',
+        'payment.refund-unreconciled',
+        'payment.refunded',
+        'payment.refund-failed',
+      ],
+    },
   };
 
   it('keeps only owned inspections and refunds on the page behind newer hidden notices', async () => {
@@ -56,6 +63,10 @@ describe('in-app deployment scope', () => {
       { ...actor, ruleKey: 'maintenance.due' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'payment.refund-unreconciled' },
       { ...actor, userId: 'USR_B', ruleKey: 'payment.refund-unreconciled' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'payment.refunded' },
+      { ...actor, userId: 'USR_B', ruleKey: 'payment.refund-failed' },
+      { ...actor, id: 'NTN_4', ruleKey: 'payment.refunded' },
+      { ...actor, id: 'NTN_3', ruleKey: 'payment.refund-failed' },
       { ...actor, id: 'NTN_2', ruleKey: 'payment.refund-unreconciled' },
       { ...actor, id: 'NTN_1', ruleKey: 'inspection.expiring' },
     ];
@@ -78,11 +89,11 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && rest.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    expect(await listPage({ actor, now, limit: 2 })).toEqual({
-      rows: rows.slice(-2),
+    expect(await listPage({ actor, now, limit: 4 })).toEqual({
+      rows: rows.slice(-4),
       hasMore: false,
     });
-    expect(await repository.unreadCount(actor, 3, now)).toBe(2);
+    expect(await repository.unreadCount(actor, 5, now)).toBe(4);
   });
 
   it('refuses a mismatched tenant or recipient before executing raw SQL', async () => {
@@ -128,7 +139,7 @@ describe('in-app deployment scope', () => {
         `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAtUtc"`,
       );
       expect(sql.sql.replace(/\s+/g, ' ').trim()).toContain(
-        'WHERE organization_id = ? AND user_id = ? AND expires_at > ?::timestamptz AND rule_key IN (?,?) AND ' +
+        'WHERE organization_id = ? AND user_id = ? AND expires_at > ?::timestamptz AND rule_key IN (?,?,?,?) AND ' +
           predicate +
           ' AND (created_at, id COLLATE "C") < (?::timestamptz, ?) ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT ?',
       );

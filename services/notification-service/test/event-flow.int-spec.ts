@@ -8,6 +8,7 @@ import {
   kafkaConnectionFor,
 } from '@rasta/nest-common';
 import { DLQ_HEADERS, producersOf, type EventEnvelope } from '@rasta/contracts';
+import { refundEvents } from './refund-events';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
 import {
@@ -186,31 +187,7 @@ describeWithKafka('event flow over Kafka', () => {
         },
       }),
     );
-    const paymentIntentId = 'PAY_' + ulid();
-    const occurredAt = new Date().toISOString();
-    const event: EventEnvelope = {
-      eventId: ulid(),
-      eventVersion: 1,
-      occurredAt,
-      producer: 'economic-service',
-      producerVersion: '0.1.0',
-      tenantId: organizationId,
-      correlationId: 'COR_' + ulid(),
-      aggregateType: 'PaymentIntent',
-      aggregateId: paymentIntentId,
-      eventName: 'PAYMENT_REFUND_UNRECONCILED',
-      payload: {
-        organizationId,
-        paymentIntentId,
-        walletId: 'WAL_PRIVATE',
-        amountMinor: '92001234',
-        currency: 'IRR',
-        provider: 'private-pg',
-        simulated: true,
-        reason: 'REVERSAL_FAILED',
-        detectedAt: occurredAt,
-      },
-    };
+    const { pending: event } = refundEvents(organizationId, 'PAY_' + ulid());
     // Same partition: the final fact proves both copies have been consumed.
     await publish(SOURCE_TOPICS.economic, event);
     await publish(SOURCE_TOPICS.economic, event);
@@ -259,6 +236,57 @@ describeWithKafka('event flow over Kafka', () => {
       expect(email).toMatchObject({
         status: 'SUPPRESSED',
         suppressionReason: 'NO_EMAIL_TEMPLATE',
+        attemptCount: 0,
+      });
+    }
+  }, 150_000);
+
+  it('delivers each simulated terminal transition once and discards late pending notices', async () => {
+    const organizationId = organization();
+    const userId = newUserId();
+    w.recipients.answers.set(organizationId, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
+    const { pending, declined, nextDecline, refunded } = refundEvents(
+      organizationId,
+      'PAY_' + ulid(),
+    );
+    for (const event of [declined, nextDecline, refunded]) {
+      await publish(SOURCE_TOPICS.economic, event);
+      await publish(SOURCE_TOPICS.economic, event);
+      await publish(SOURCE_TOPICS.economic, { ...event, eventId: ulid() });
+    }
+    // Same partition, sent last so its intent also marks consumption of all replays.
+    await publish(SOURCE_TOPICS.economic, pending);
+    await waitFor('late refund warning', intentFor(pending.eventId), DELIVERY_TIMEOUT_MS, 250);
+    await w.worker.tick();
+    const rows = await rowsFor(w.prisma, organizationId);
+    expect(rows.intents).toHaveLength(4);
+    expect(rows.intents.find((row) => row.sourceEventId === pending.eventId)).toMatchObject({
+      status: 'DISCARDED',
+      terminalReason: 'STALE_STREAM_SEQ',
+    });
+    expect(rows.inApp.map((row) => row.ruleKey).sort()).toEqual([
+      'payment.refund-failed',
+      'payment.refund-failed',
+      'payment.refunded',
+    ]);
+    for (const row of rows.inApp) {
+      expect(row).toMatchObject({
+        organizationId,
+        userId,
+        actionPath: '/wallet',
+        title: expect.stringContaining('شبیه‌سازی‌شده'),
+      });
+    }
+    expect(rows.emailDeliveries).toHaveLength(3);
+    // INFO defaults to email off. Both warnings reach the missing-template guard.
+    expect(rows.emailDeliveries.map((row) => row.suppressionReason).sort()).toEqual([
+      'NO_EMAIL_TEMPLATE',
+      'NO_EMAIL_TEMPLATE',
+      'PREFERENCE_OPT_OUT',
+    ]);
+    for (const row of rows.emailDeliveries) {
+      expect(row).toMatchObject({
+        status: 'SUPPRESSED',
         attemptCount: 0,
       });
     }
