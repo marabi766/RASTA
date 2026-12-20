@@ -3654,6 +3654,8 @@ describe('current page purchase review and comparison', () => {
     const second = purchaseFilterQuery(await render(first), nextBatch);
     expect(second).toEqual({ ...filters, review: expect.any(String) });
     const batch = await render(second);
+    // Exclude the prior page's purchase and the extra grant returned only in detail.
+    expect(batch).toContain('۶ خرید متمایز در فهرست فعلی، ۶۵ امتیاز ناخالص');
     const selection = openPurchase(batch, '۶');
     expect(selection).toEqual({ ...second, detail: expect.any(String) });
     reads.length = 0;
@@ -3766,6 +3768,7 @@ describe('current page purchase review and comparison', () => {
     expect(reads).toEqual(urls.slice(0, 5));
     for (const text of [
       'خریدهای ۱ تا ۵ از ۶',
+      '۶ خرید متمایز در فهرست فعلی، ۶۵ امتیاز ناخالص',
       'در دست بررسی (۲)',
       'برگشت ثبت‌شده (۲)',
       'وضعیت گزارش‌نشده (۱)',

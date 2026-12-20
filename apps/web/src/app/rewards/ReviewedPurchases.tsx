@@ -5,12 +5,14 @@ import { Button } from '@/ui';
 
 export function ReviewedPurchases({
   heading,
+  pageSummary,
   options,
   navigation,
   children,
 }: {
   heading: React.ReactNode;
-  options: { label: string; indices: number[] }[];
+  pageSummary: string;
+  options: { label: string; indices: number[]; summary: string }[];
   navigation: React.ReactNode;
   children: React.ReactElement[];
 }): React.JSX.Element {
@@ -49,17 +51,18 @@ export function ReviewedPurchases({
             </Button>
           ))}
         </div>
+        <p role="status" aria-atomic="true">
+          <strong className="block tabular-nums">{active?.summary ?? pageSummary}</strong>
+          {active && !visible.length && (
+            <span>در این نوبت بررسی، خریدی با این وضعیت پیدا نشد.</span>
+          )}
+        </p>
         <p className="text-content-muted">
-          یک خرید ممکن است هم برگشت ثبت‌شده و هم درخواست در دست بررسی داشته باشد. این وضعیت به معنی
-          کسر امتیاز نیست.
+          این جمع فقط شامل امتیازهای ثبت‌شدهٔ همین فهرست است و موجودی حساب یا میزان کسر امتیاز را
+          نشان نمی‌دهد. یک خرید ممکن است هم برگشت ثبت‌شده و هم درخواست در دست بررسی داشته باشد. این
+          وضعیت به معنی کسر امتیاز نیست.
         </p>
         {navigation}
-        <p role="status">
-          {active &&
-            (visible.length
-              ? 'فقط خریدهای مطابق با وضعیت انتخابی نمایش داده می‌شوند. جمع امتیازها تغییر نکرده است.'
-              : 'در این نوبت بررسی، خریدی با این وضعیت پیدا نشد.')}
-        </p>
       </section>
       {visible.length > 0 && <ol className="space-y-3">{visible}</ol>}
     </>
