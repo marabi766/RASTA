@@ -230,7 +230,7 @@ export function AssetRecordsPolicyLookup({
   // Only reset them for a destination present in the new authorized history.
   useEffect(() => {
     pendingAnchor.current = undefined;
-    const params = new URLSearchParams(window.location.search);
+    const params = new URL(window.location.href).searchParams;
     const contexts = params.getAll(CONTEXT_PARAM);
     const destinations = params.getAll('policyFocus');
     if (!context || contexts.length !== 1 || contexts[0] !== context || destinations.length !== 1)
