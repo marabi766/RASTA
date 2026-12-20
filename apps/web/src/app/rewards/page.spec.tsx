@@ -3575,6 +3575,89 @@ it('shows dated, capped and counted activities while keeping the full score for 
   expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|USR-A|ORG-A/);
 });
 
+function activityDetails(html: string, name: string): string {
+  const label = `جزئیات فعالیت‌های اخیر «${name}»`;
+  const sections = html.match(/<details\b.*?<\/details>/gs) ?? [];
+  const matches = sections.filter((section) => section.includes(`>${label}</summary>`));
+  expect(matches).toHaveLength(1);
+  return matches[0] ?? '';
+}
+
+it('drills into interleaved facts by type in server order without disclosing source data', async () => {
+  const earlier = '2026-04-03T07:00:00.000Z';
+  answer({ balance, rewards: [] }, 200, {
+    ...scored,
+    breakdown: [{ ...capped, facts: 3 }, uncapped],
+    recentFacts: [
+      ...scored.recentFacts,
+      {
+        ...countedFact,
+        triggerEvent: usage.triggerEvent,
+        effect: usage.weight,
+        occurredAt: earlier,
+        sourceReference: 'private-earlier',
+      },
+    ],
+  });
+  const html = await render();
+  const recorded = activityDetails(html, 'ثبت کارکرد');
+  const completed = activityDetails(html, 'تکمیل تعمیر و نگهداری');
+  expect(recorded).toContain('نمایش ۲ مورد از ۳ فعالیت');
+  expect(recorded).toContain('۱ مورد محاسبه شد و ۱ مورد محاسبه نشد');
+  const rows = recorded.match(/<li\b.*?<\/li>/gs);
+  expect(rows).toHaveLength(2);
+  expect(rows?.[0]).toContain(`dateTime="${asOf}">۱۴۰۵/۰۱/۱۵ ۱۳:۳۰`);
+  expect(rows?.[0]).toContain('محاسبه نشد (سقف بازه)');
+  expect(rows?.[0]).toContain('اثر بر شاخص <strong>۰</strong>');
+  expect(rows?.[1]).toContain(`dateTime="${earlier}">۱۴۰۵/۰۱/۱۴ ۱۰:۳۰`);
+  expect(rows?.[1]).toContain('محاسبه شد');
+  expect(rows?.[1]).toContain('اثر بر شاخص <strong>۷</strong>');
+  expect(completed.match(/<li\b/g)).toHaveLength(1);
+  expect(completed).toContain(countedFact.occurredAt);
+  expect(completed).toContain('اثر بر شاخص <strong>۵</strong>');
+  expect(completed).not.toContain('سقف بازه');
+  expect(html).toContain('وزن ۷، سهم از شاخص <strong>۱۴</strong>');
+  expect(html).toContain('>۲۹</dd>');
+  expect(html).not.toMatch(/private-|USR-A|ORG-A|USAGE_RECORDED|MAINTENANCE_COMPLETED/);
+  expect(
+    gateway.mock.calls.filter(([url]) => String(url) === rewardsUrl + '/participation'),
+  ).toHaveLength(1);
+});
+
+it('never attributes an unexplained exclusion to another activity’s cap', async () => {
+  // The reader rejects this inconsistency today. Exercise the display fallback independently.
+  answer({ balance, rewards: [] }, 200, scored);
+  const result = await fetchMyParticipation(member());
+  if (result.kind !== 'OK' || result.data.status !== 'SCORED') throw new Error('invalid fixture');
+  const unexplained: typeof result = {
+    kind: 'OK',
+    data: {
+      ...result.data,
+      recentFacts: result.data.recentFacts.map((fact) => ({ ...fact, counted: false, effect: 0 })),
+    },
+  };
+  const readers = await import('@/server/rewards');
+  await jest.isolateModulesAsync(async () => {
+    jest.doMock('@/server/rewards', () => ({
+      ...readers,
+      fetchMyParticipation: jest.fn().mockResolvedValue(unexplained),
+    }));
+    try {
+      const { default: page } = await import('./page');
+      const { renderToStaticMarkup: renderIsolated } = await import('react-dom/server');
+      const html = renderIsolated(await page({ searchParams: Promise.resolve({}) }));
+      expectNoRewardMoney(html);
+      const completed = activityDetails(html, 'تکمیل تعمیر و نگهداری');
+      expect(completed).toContain('محاسبه نشد (دلیل در دسترس نیست)');
+      expect(completed).not.toContain('سقف بازه');
+      expect(activityDetails(html, 'ثبت کارکرد')).toContain('محاسبه نشد (سقف بازه)');
+      expect(html.split('aria-labelledby="recent-activities"')[1]).toContain('دلیل در دسترس نیست');
+    } finally {
+      jest.dontMock('@/server/rewards');
+    }
+  });
+});
+
 it('keeps the full score when all 25 visible activities are over the cap', async () => {
   const recentFacts = Array.from({ length: 25 }, (_, i) => ({
     ...cappedFact,
@@ -3588,7 +3671,15 @@ it('keeps the full score when all 25 visible activities are over the cap', async
   answer({ balance, rewards: [] }, 200, history);
   const html = await render();
   expect(html).toContain('نمایش ۲۵ فعالیت اخیر از ۳۱ فعالیت این بازه');
-  expect(html.match(/اثر بر شاخص <strong>۰<\/strong>/g)).toHaveLength(25);
+  const recorded = activityDetails(html, 'ثبت کارکرد');
+  expect(recorded).toContain('نمایش ۲۵ مورد از ۲۸ فعالیت');
+  expect(recorded).toContain('۰ مورد محاسبه شد و ۲۵ مورد محاسبه نشد');
+  const completed = activityDetails(html, 'تکمیل تعمیر و نگهداری');
+  expect(completed).toContain('هیچ‌یک از ۳ فعالیت این نوع در فهرست اخیر نیست');
+  expect(completed).not.toMatch(/<time|سقف بازه|محاسبه نشد/);
+  const timeline = html.split('aria-labelledby="recent-activities"')[1]?.split('</ol>')[0];
+  for (const list of [recorded, timeline])
+    expect(list?.match(/اثر بر شاخص <strong>۰<\/strong>/g)).toHaveLength(25);
   expect(html).toContain('>۲۹</dd>');
   expect(html).not.toContain('private-');
 
@@ -3597,6 +3688,15 @@ it('keeps the full score when all 25 visible activities are over the cap', async
     recentFacts: [...recentFacts, { ...cappedFact, sourceReference: 'private-0' }],
   });
   expect((await fetchMyParticipation(member())).kind).toBe('MALFORMED');
+});
+
+it('distinguishes unavailable recent history from a window with no participation', async () => {
+  answer({ balance, rewards: [] }, 200, { ...scored, recentFacts: [] });
+  const html = await render();
+  expect(html).toContain('جزئیات فعالیت‌های این بازه در دسترس نیست');
+  expect(html).toContain('>۲۹</dd>');
+  expect(activityDetails(html, 'ثبت کارکرد')).toContain('هیچ‌یک از ۴ فعالیت');
+  expect(html).not.toMatch(/فعالیتی از این نوع ثبت نشده|محاسبه نشد \(|اثر بر شاخص/);
 });
 
 it('shows a measured zero even without a balance, and no score for NO_RULE', async () => {
@@ -3616,6 +3716,8 @@ it('shows a measured zero even without a balance, and no score for NO_RULE', asy
   expect(zero).toContain('مجموع مشارکت در این بازه');
   expect(zero).toContain('>۰</dd>');
   expect(zero).toContain('فعالیت اخیری برای نمایش وجود ندارد');
+  expect(zero.match(/در این بازه فعالیتی از این نوع ثبت نشده است/g)).toHaveLength(2);
+  expect(zero).not.toMatch(/جزئیات فعالیت‌های اخیر|محاسبه نشد \(/);
   expect(zero).not.toContain('هنوز قاعده‌ای');
   answer(empty, 200, noRule);
   const missing = await render();
@@ -3655,7 +3757,7 @@ it.each([
   expect(html).toContain('۱٬۲۳۴');
   expect(html).toContain('۱۵ امتیاز');
   expect(html).not.toMatch(
-    /private-|USR-B|ORG-B|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص|فعالیت‌های اخیر/,
+    /private-|USR-B|ORG-B|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص|فعالیت‌های اخیر|اثر بر شاخص/,
   );
 });
 
@@ -3683,6 +3785,7 @@ it.each([
   { recentFacts: [scored.recentFacts[0], scored.recentFacts[0]] },
   { recentFacts: [...scored.recentFacts].reverse() },
   { recentFacts: [{ ...scored.recentFacts[1], effect: 0 }] },
+  { recentFacts: [{ ...scored.recentFacts[1], counted: false, effect: 0 }] },
 ])('rejects invalid participation history (case %#)', async (patch) => {
   answer({ balance, rewards: [] }, 200, { ...scored, ...patch });
   expect((await fetchMyParticipation(member())).kind).toBe('MALFORMED');
@@ -3693,7 +3796,12 @@ it.each([401, 403, 404, 503, 'offline'])(
   async (status) => {
     const failure =
       status === 'offline' ? new Error('private-error') : { message: 'private-error' };
-    answer({ balance, rewards: [grant] }, 200, failure, typeof status === 'number' ? status : 200);
+    answer(
+      { balance, rewards: [grant] },
+      200,
+      status === 403 ? scored : failure,
+      typeof status === 'number' ? status : 200,
+    );
     const html = await render();
     expect(html).toContain('۱٬۲۳۴');
     expect(html).toContain('۱۵ امتیاز');
@@ -3702,7 +3810,9 @@ it.each([401, 403, 404, 503, 'offline'])(
         ? 'شاخص مشارکت در دسترس نیست'
         : 'دریافت شاخص مشارکت ممکن نشد',
     );
-    expect(html).not.toMatch(/private-|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص/);
+    expect(html).not.toMatch(
+      /private-|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص|فعالیت‌های اخیر|اثر بر شاخص/,
+    );
   },
 );
 

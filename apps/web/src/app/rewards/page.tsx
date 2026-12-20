@@ -474,6 +474,82 @@ function ParticipationDetails({
 
   const { score, window, breakdown, recentFacts } = result.data;
   const totalFacts = breakdown.reduce((sum, row) => sum + row.facts, 0);
+
+  function outcome(fact: (typeof recentFacts)[number]): string {
+    if (fact.counted) return 'محاسبه شد';
+    const row = breakdown.find((item) => item.triggerEvent === fact.triggerEvent);
+    if (
+      row &&
+      row.maxPerWindow !== null &&
+      row.counted === row.maxPerWindow &&
+      row.facts > row.counted
+    )
+      return 'محاسبه نشد (سقف بازه)';
+    return 'محاسبه نشد (دلیل در دسترس نیست)';
+  }
+
+  function renderHistory(items: typeof recentFacts, label?: string): React.JSX.Element {
+    return (
+      <ol
+        aria-label={label}
+        aria-labelledby={label ? undefined : 'recent-activities'}
+        className="divide-y divide-border"
+      >
+        {items.map((fact, index) => (
+          <li key={index} className="flex flex-wrap items-center justify-between gap-3 py-3">
+            <div>
+              {!label && <p className="font-medium">{activity[fact.triggerEvent]}</p>}
+              <time className="text-sm text-content-muted" dir="ltr" dateTime={fact.occurredAt}>
+                {formatJalaliDateTime(fact.occurredAt)}
+              </time>
+            </div>
+            <div className="text-end">
+              <p className="tabular-nums">
+                اثر بر شاخص <strong>{points(fact.effect)}</strong>
+              </p>
+              <p className="text-sm text-content-muted">{outcome(fact)}</p>
+            </div>
+          </li>
+        ))}
+      </ol>
+    );
+  }
+
+  function renderDrillDown(triggerEvent: keyof typeof activity, facts: number): React.JSX.Element {
+    if (facts === 0)
+      return (
+        <p className="basis-full text-sm text-content-muted">
+          در این بازه فعالیتی از این نوع ثبت نشده است.
+        </p>
+      );
+
+    // The recent list is limited across all activity types, independently of the scoring cap.
+    const items = recentFacts.filter((fact) => fact.triggerEvent === triggerEvent);
+    const counted = items.filter((fact) => fact.counted).length;
+    const label = `جزئیات فعالیت‌های اخیر «${activity[triggerEvent]}»`;
+    return (
+      <details className="basis-full rounded-md bg-surface-sunken px-3">
+        <summary className="cursor-pointer py-3 text-sm font-medium text-accent-on-surface">
+          {label}
+        </summary>
+        {items.length === 0 ? (
+          <p className="pb-3 text-sm text-content-muted">
+            هیچ‌یک از {points(facts)} فعالیت این نوع در فهرست اخیر نیست.
+          </p>
+        ) : (
+          <>
+            <p className="text-sm text-content-muted">
+              نمایش {points(items.length)} مورد از {points(facts)} فعالیت این نوع در بازه. از این
+              میان، {points(counted)} مورد محاسبه شد و {points(items.length - counted)} مورد محاسبه
+              نشد.
+            </p>
+            {renderHistory(items, label)}
+          </>
+        )}
+      </details>
+    );
+  }
+
   return (
     <>
       <dl className="flex flex-wrap items-center gap-x-8 gap-y-3">
@@ -508,6 +584,7 @@ function ParticipationDetails({
             <p className="tabular-nums">
               وزن {points(weight)}، سهم از شاخص <strong>{points(contribution)}</strong>
             </p>
+            {renderDrillDown(triggerEvent, facts)}
           </li>
         ))}
       </ul>
@@ -515,7 +592,13 @@ function ParticipationDetails({
         فعالیت‌های اخیر من
       </h3>
       {recentFacts.length === 0 ? (
-        <EmptyState title="فعالیت اخیری برای نمایش وجود ندارد" />
+        <EmptyState
+          title={
+            totalFacts === 0
+              ? 'فعالیت اخیری برای نمایش وجود ندارد'
+              : 'جزئیات فعالیت‌های این بازه در دسترس نیست'
+          }
+        />
       ) : (
         <>
           {recentFacts.length < totalFacts && (
@@ -523,26 +606,7 @@ function ParticipationDetails({
               نمایش {points(recentFacts.length)} فعالیت اخیر از {points(totalFacts)} فعالیت این بازه
             </p>
           )}
-          <ol aria-labelledby="recent-activities" className="divide-y divide-border">
-            {recentFacts.map(({ triggerEvent, occurredAt, counted, effect }, index) => (
-              <li key={index} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                <div>
-                  <p className="font-medium">{activity[triggerEvent]}</p>
-                  <time className="text-sm text-content-muted" dir="ltr" dateTime={occurredAt}>
-                    {formatJalaliDateTime(occurredAt)}
-                  </time>
-                </div>
-                <div className="text-end">
-                  <p className="tabular-nums">
-                    اثر بر شاخص <strong>{points(effect)}</strong>
-                  </p>
-                  <p className="text-sm text-content-muted">
-                    {counted ? 'محاسبه شد' : 'محاسبه نشد (سقف بازه)'}
-                  </p>
-                </div>
-              </li>
-            ))}
-          </ol>
+          {renderHistory(recentFacts)}
         </>
       )}
     </>
