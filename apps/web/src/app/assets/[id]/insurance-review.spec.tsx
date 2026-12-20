@@ -852,6 +852,114 @@ const freshSecond = {
   recoveryReference: 'status-b',
 } as const;
 
+describe('new-sale coverage before confirmation', () => {
+  const overlaps = { name: 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ پیشنهاد انتخاب‌شده' };
+  const incomplete = /اطلاعات برای بررسی کامل هم‌پوشانی این پیشنهاد/;
+  const policy = receiptProps.salePolicies[0]!;
+  type Policies = React.ComponentProps<typeof InsuranceReview>['salePolicies'];
+
+  function page(salePolicies: Policies, recoveryKey = 'buyer-org-a'): React.ReactElement {
+    return (
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection
+        review={{ ...review, renewalPolicyId: null, recoveryKey }}
+        salePolicies={salePolicies}
+      />
+    );
+  }
+
+  async function reviewSecondOffer(window: CoverageWindow = coverageWindow): Promise<void> {
+    action.mockResolvedValueOnce({ ...freshSecond, window });
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    expect(screen.queryByRole('list', overlaps)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    expect(await screen.findByRole('button', confirm)).toBeVisible();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(reviewCall(0)[3].get(BASELINE_FIELD)).toBe(review.tokens.sampleB);
+    expect(reviewCall(0)[3].has(SUBMISSION_FIELD)).toBe(false);
+  }
+
+  it('clips visible conflicts to the reviewed window and clears them on offer or scope changes', async () => {
+    const validFrom = '2027-02-11T00:00:00Z';
+    const validTo = '2027-03-11T00:00:00Z';
+    const policies = [
+      { ...policy, end: Date.parse(validTo) },
+      { ...policy, href: undefined, policyNumber: 'test-unlinked', start: Date.parse(validTo) },
+      { ...policy, coverage: 'BODY', policyNumber: 'test-body' },
+      { ...policy, end: Date.parse(validFrom), policyNumber: 'test-before' },
+    ];
+    const view = render(page(policies));
+    await reviewSecondOffer({ ...coverageWindow, validFrom });
+    const list = within(screen.getByRole('list', overlaps));
+    expect(list.getAllByRole('listitem')).toHaveLength(2);
+    expect(list.queryByRole('link')).toBeNull();
+    expect(list.getByText(policy.policyNumber)).toBeVisible();
+    expect(list.getByText('test-unlinked')).toBeVisible();
+    expect(list.getByText(formatJalaliDateTime(validFrom))).toBeVisible();
+    expect(list.getAllByText(formatJalaliDateTime(validTo))).toHaveLength(2);
+    expect(screen.getByText(/پیش از تأیید شبیه‌سازی، تاریخ‌ها را بررسی کنید/)).toBeVisible();
+    expect(screen.queryByText(incomplete)).toBeNull();
+
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
+    expect(screen.queryByRole('list', overlaps)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    action.mockResolvedValueOnce({
+      ...freshSecond,
+      sample: 'sampleA',
+      offer,
+      window: preview.current,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }));
+    expect(await screen.findByRole('button', confirm)).toBeVisible();
+    expect(screen.queryByRole('list', overlaps)).toBeNull();
+    view.rerender(page([{ ...policy, start: Date.parse(preview.current.validFrom) }]));
+    expect(screen.getByRole('list', overlaps)).toBeVisible();
+    view.rerender(page([], 'buyer-org-b'));
+    expect(screen.queryByText(policy.policyNumber)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+  });
+
+  it('excludes periods touching either endpoint and other coverage', async () => {
+    render(
+      page([
+        { ...policy, start: Date.parse(preview.current.validFrom), end: policy.start },
+        { ...policy, start: policy.end, end: Date.parse('2029-01-11T00:00:00Z') },
+        { ...policy, coverage: 'BODY' },
+      ]),
+    );
+    await reviewSecondOffer();
+    expect(screen.queryByRole('list', overlaps)).toBeNull();
+    expect(screen.queryByText(incomplete)).toBeNull();
+  });
+
+  it('distinguishes missing and partial records from an empty scoped list', async () => {
+    const view = render(page(undefined));
+    await reviewSecondOffer();
+    expect(screen.getByText(incomplete)).toBeVisible();
+    expect(screen.queryByRole('list', overlaps)).toBeNull();
+    view.rerender(page([policy, { ...policy, start: NaN, policyNumber: 'test-incomplete' }]));
+    expect(screen.getByText(incomplete)).toBeVisible();
+    expect(screen.getByRole('list', overlaps)).toHaveTextContent(policy.policyNumber);
+    expect(screen.queryByText('test-incomplete')).toBeNull();
+    view.rerender(page([]));
+    expect(screen.queryByText(incomplete)).toBeNull();
+    expect(screen.queryByRole('list', overlaps)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not infer a conflict when the reviewed period is incomplete', async () => {
+    render(page([policy]));
+    await reviewSecondOffer({ ...coverageWindow, validTo: '' });
+    expect(screen.getByText(incomplete)).toBeVisible();
+    expect(screen.queryByRole('list', overlaps)).toBeNull();
+  });
+});
+
 describe.each([null, policyId])('current offer comparison (policy %s)', (renewalPolicyId) => {
   const toggle = 'مقایسهٔ دو پیشنهاد موجود';
   const comparison = { name: 'حق بیمه و فرانشیز دو پیشنهاد در همین دورهٔ پوشش' };
