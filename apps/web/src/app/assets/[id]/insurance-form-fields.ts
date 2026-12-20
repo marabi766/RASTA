@@ -1,2 +1,3 @@
-// Carries the original signed confirmation for a lookup-only new-sale request.
+// Lookup-only forms carry the original signed confirmation.
 export const NEW_SALE_STATUS_FIELD = 'newSaleStatus';
+export const RENEWAL_STATUS_FIELD = 'renewalStatus';

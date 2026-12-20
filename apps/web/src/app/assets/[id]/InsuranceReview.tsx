@@ -2,7 +2,7 @@
 
 import { useActionState, useId, useState, type ReactElement } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { NEW_SALE_STATUS_FIELD } from './insurance-form-fields';
+import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
 import { policyCoverageLabel } from '@/lib/labels';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
@@ -162,7 +162,9 @@ function reviewMessage(state: InsuranceReviewState): string | null {
     case 'UNVERIFIED':
       return 'پاسخ شبیه‌ساز تأیید نشد. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
     case 'RETRY':
-      return 'نتیجهٔ شبیه‌سازی مشخص نیست. برای پیگیری همین درخواست دوباره تلاش کنید.';
+      return state.retryConfirmation
+        ? 'بررسی دوبارهٔ پیشنهاد ممکن نشد. برای تأیید همین درخواست دوباره تلاش کنید.'
+        : 'نتیجهٔ شبیه‌سازی مشخص نیست. وضعیت همین درخواست را بررسی کنید.';
     case 'REFUSED':
       return state.reason === 'CSRF'
         ? 'فرم معتبر نیست. صفحه را تازه کنید.'
@@ -225,11 +227,10 @@ function OfferReview({
     choices.includes(state.sample) &&
     (!chooseOffer || state.sample === selected);
   const checking =
-    !renewal &&
-    (state.kind === 'UNVERIFIED' || (state.kind === 'RETRY' && !state.retryConfirmation));
+    state.kind === 'UNVERIFIED' || (state.kind === 'RETRY' && !state.retryConfirmation);
+  const statusField = renewal ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD;
   const confirmation =
-    (reviewed || state.kind === 'RETRY' || (state.kind === 'UNVERIFIED' && !renewal)) &&
-    state.confirmation;
+    (reviewed || state.kind === 'RETRY' || state.kind === 'UNVERIFIED') && state.confirmation;
   const groupId = useId();
   return (
     <div dir="rtl" className="flex flex-col gap-3">
@@ -323,7 +324,7 @@ function OfferReview({
             <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
             <input
               type="hidden"
-              name={checking ? NEW_SALE_STATUS_FIELD : SUBMISSION_FIELD}
+              name={checking ? statusField : SUBMISSION_FIELD}
               value={confirmation}
             />
             <p className="text-sm text-content-muted">

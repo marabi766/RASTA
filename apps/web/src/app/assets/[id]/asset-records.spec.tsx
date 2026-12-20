@@ -12,7 +12,7 @@ import {
 import { AssetRecords } from './AssetRecords';
 import { submitInsuranceReview } from './insurance-actions';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { NEW_SALE_STATUS_FIELD } from './insurance-form-fields';
+import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 
 jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
@@ -1587,7 +1587,7 @@ describe('fixture comparison', () => {
     }
   });
 
-  it('shows a renewal fixture receipt only after explicit confirmation with CSRF', async () => {
+  it('checks an uncertain renewal repeatedly without confirming again or showing an unverified receipt', async () => {
     const terms = {
       sample: 'sampleA',
       window: bothAvailable.window,
@@ -1597,6 +1597,8 @@ describe('fixture comparison', () => {
       .mocked(submitInsuranceReview)
       .mockClear()
       .mockResolvedValueOnce({ kind: 'REVIEWED', ...terms, confirmation: 'signed-renewal' })
+      .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'signed-renewal' })
+      .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: 'signed-renewal' })
       .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
     const review = {
       ...selectable.review,
@@ -1610,20 +1612,26 @@ describe('fixture comparison', () => {
     const confirm = await section.findByRole('button', { name: 'تأیید شبیه‌سازی تمدید' });
     expect(section.queryByText(/رسید شبیه‌سازی/)).toBeNull();
     fireEvent.click(confirm);
+    for (const message of [/نتیجهٔ شبیه‌سازی مشخص نیست/, /پاسخ شبیه‌ساز تأیید نشد/]) {
+      expect(await section.findByText(message)).toBeInTheDocument();
+      expect(section.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+      expect(section.queryByRole('button', { name: 'تأیید شبیه‌سازی تمدید' })).toBeNull();
+      fireEvent.click(section.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' }));
+    }
     expect(
       await section.findByRole('heading', { name: 'رسید شبیه‌سازی بیمه‌گر نمونهٔ الف' }),
     ).toBeInTheDocument();
     expect(section.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeInTheDocument();
     expect(section.queryByRole('button')).toBeNull();
-    expect(action).toHaveBeenCalledTimes(2);
-    const confirmationCall = action.mock.calls[1];
-    if (!confirmationCall) throw new Error('Missing renewal confirmation');
-    const [assetId, policyId, , form] = confirmationCall;
-    expect([assetId, policyId]).toEqual([quoteLinks.assetId, renewal.id]);
-    expect(Array.from(form.entries())).toEqual([
-      [CSRF_FIELD, review.csrfToken],
-      [SUBMISSION_FIELD, 'signed-renewal'],
-    ]);
+    expect(section.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد/)).toBeInTheDocument();
+    expect(action).toHaveBeenCalledTimes(4);
+    for (const [index, [assetId, policyId, , form]] of action.mock.calls.slice(1).entries()) {
+      expect([assetId, policyId]).toEqual([quoteLinks.assetId, renewal.id]);
+      expect(Array.from(form.entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [index === 0 ? SUBMISSION_FIELD : RENEWAL_STATUS_FIELD, 'signed-renewal'],
+      ]);
+    }
     fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
     expect(section.queryByText(/رسید شبیه‌سازی/)).toBeNull();
   });

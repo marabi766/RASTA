@@ -29,7 +29,10 @@ import { localDateFromIso } from './drivers';
 import { EMPTY_RECORD_INSPECTION_FORM, EMPTY_RECORD_POLICY_FORM } from '@/lib/asset-record-fields';
 import { actingAccessToken } from '@/test/session-token';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { NEW_SALE_STATUS_FIELD } from '@/app/assets/[id]/insurance-form-fields';
+import {
+  NEW_SALE_STATUS_FIELD,
+  RENEWAL_STATUS_FIELD,
+} from '@/app/assets/[id]/insurance-form-fields';
 import {
   submitInsuranceReview,
   type InsuranceReviewState,
@@ -1516,11 +1519,13 @@ describe('reading', () => {
           return form;
         }
 
-        it('confirms only the scoped renewal receipt and reuses the same key after a mismatched proof', async () => {
+        it('checks a lost renewal reply with the original key until both policy and ownership proofs match', async () => {
           const form = await renewalConfirmation();
+          const confirmation = String(form.get(SUBMISSION_FIELD));
           form.set('premiumMinor', '1');
           form.set('ownershipGeneration', '9');
-          const keys: (string | null)[] = [];
+          form.set('ownershipBinding', 'C'.repeat(43));
+          const posts: { key: string | null; body: unknown }[] = [];
           await withFetch(
             async (url, init) => {
               const headers = new Headers(init?.headers);
@@ -1539,33 +1544,33 @@ describe('reading', () => {
               }
               expect(String(url)).toBe(endpoint + '/insurance-simulations');
               expect(init?.method).toBe('POST');
-              keys.push(headers.get('Idempotency-Key'));
-              expect(JSON.parse(String(init?.body))).toEqual({
-                operation: 'RENEWAL_SIMULATION',
-                receipt: 'BOUND_V1',
-                renewalPolicyId: renewal.id,
-                ownershipBinding: binding,
-                selection: {
-                  kind: 'REVIEWED',
-                  sample: 'sampleB',
-                  window: renewing.window,
-                  offer: selected,
-                },
+              posts.push({
+                key: headers.get('Idempotency-Key'),
+                body: JSON.parse(String(init?.body)),
               });
+              if (posts.length === 1) return answering({}, 504).impl(url, init);
+              if (posts.length === 2) return answering({ status: 'UNVERIFIED' }).impl(url, init);
               return answering(
                 boundReceipt(headers, 'sampleB', {
                   validFrom: renewing.window.validFrom,
                   validTo: renewing.window.validTo,
-                  renewalPolicyId: renewal.id,
-                  ownershipBinding: keys.length === 1 ? 'B'.repeat(43) : binding,
+                  renewalPolicyId: posts.length === 4 ? otherPolicy : renewal.id,
+                  ownershipBinding: posts.length === 3 ? 'B'.repeat(43) : binding,
                 }),
               ).impl(url, init);
             },
             async () => {
+              const retry = { kind: 'RETRY', confirmation };
+              expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
+              form.set(RENEWAL_STATUS_FIELD, confirmation);
+              expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
+              form.delete(SUBMISSION_FIELD);
               expect(await submit(form, ASSET, renewal.id)).toEqual({
-                kind: 'RETRY',
-                confirmation: form.get(SUBMISSION_FIELD),
+                kind: 'UNVERIFIED',
+                confirmation,
               });
+              expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
+              expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
               expect(await submit(form, ASSET, renewal.id)).toEqual({
                 kind: 'SIMULATED',
                 sample: 'sampleB',
@@ -1574,8 +1579,51 @@ describe('reading', () => {
               });
             },
           );
-          expect(keys).toEqual([expect.any(String), keys[0]]);
+          const key = posts[0]?.key;
+          expect(key).toMatch(/^[a-f0-9-]{36}$/);
+          const body = {
+            operation: 'RENEWAL_SIMULATION',
+            receipt: 'BOUND_V1',
+            renewalPolicyId: renewal.id,
+            ownershipBinding: binding,
+            selection: {
+              kind: 'REVIEWED',
+              sample: 'sampleB',
+              window: renewing.window,
+              offer: selected,
+            },
+          };
+          const check = { key, body: { ...body, operation: 'RENEWAL_STATUS' } };
+          expect(posts).toEqual([{ key, body }, check, check, check, check]);
         });
+
+        it.each(['policies', 'quotes'])(
+          'keeps renewal status lookup-only across %s outages',
+          async (stage) => {
+            const form = await renewalConfirmation();
+            const confirmation = String(form.get(SUBMISSION_FIELD));
+            const retry = { kind: 'RETRY', confirmation };
+            const methods: (string | undefined)[] = [];
+            await withFetch(
+              async (url, init) => {
+                methods.push(init?.method);
+                if (stage === 'quotes' && String(url).endsWith('/insurance-policies'))
+                  return answering([renewal]).impl(url, init);
+                return answering({}, 503).impl(url, init);
+              },
+              async () => {
+                expect(await submit(form, ASSET, renewal.id)).toEqual({
+                  ...retry,
+                  retryConfirmation: true,
+                });
+                form.delete(SUBMISSION_FIELD);
+                form.set(RENEWAL_STATUS_FIELD, confirmation);
+                expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
+              },
+            );
+            expect(methods).toEqual(Array(stage === 'quotes' ? 4 : 2).fill('GET'));
+          },
+        );
 
         it.each([
           ['repricing', { ...repricedRenewal, ownershipBinding: binding }],
@@ -1597,23 +1645,40 @@ describe('reading', () => {
           expect(methods).toEqual(['GET', 'GET']);
         });
 
-        it('refuses renewal substitution, downgrade, role loss and invalid CSRF before I/O', async () => {
-          const form = await renewalConfirmation();
-          const gateway = answering(boundRenewal);
-          await withFetch(gateway.impl, async () => {
-            const denied = { kind: 'UNAVAILABLE' };
-            expect(await submit(form)).toEqual(denied);
-            expect(await submit(form, ASSET, otherPolicy)).toEqual(denied);
-            jest.mocked(currentSession).mockResolvedValueOnce(SESSION);
-            expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
-            form.set(CSRF_FIELD, 'wrong');
-            expect(await submit(form, ASSET, renewal.id)).toEqual({
-              kind: 'REFUSED',
-              reason: 'CSRF',
+        it.each([SUBMISSION_FIELD, RENEWAL_STATUS_FIELD])(
+          'refuses renewal substitution, downgrade, scope loss and invalid CSRF before I/O for %s',
+          async (field) => {
+            const form = await renewalConfirmation();
+            const token = String(form.get(SUBMISSION_FIELD));
+            form.delete(SUBMISSION_FIELD);
+            form.set(field, token);
+            const gateway = answering(boundRenewal);
+            await withFetch(gateway.impl, async () => {
+              const denied = { kind: 'UNAVAILABLE' };
+              expect(await submit(form)).toEqual(denied);
+              expect(await submit(form, ASSET, otherPolicy)).toEqual(denied);
+              jest.mocked(currentSession).mockResolvedValueOnce(SESSION);
+              expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
+              jest.mocked(currentSession).mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+              expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
+              form.append(field, token);
+              expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
+              form.set(field, token + 'x');
+              expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
+              form.set(field, token);
+              form.set(CSRF_FIELD, 'wrong');
+              expect(await submit(form, ASSET, renewal.id)).toEqual({
+                kind: 'REFUSED',
+                reason: 'CSRF',
+              });
             });
-          });
-          expect(gateway.urls).toHaveLength(0);
-        });
+            expect(gateway.urls).toHaveLength(0);
+          },
+        );
 
         it.each(['sampleA', 'sampleB'] as const)(
           'posts only scoped %s terms and returns the same receipt on replay',
@@ -1829,6 +1894,11 @@ describe('reading', () => {
           form.delete(SUBMISSION_FIELD);
           form.set(NEW_SALE_STATUS_FIELD, confirmation);
           expect(await withFetch(gateway.impl, () => submit(form))).toEqual(retry);
+          form.delete(NEW_SALE_STATUS_FIELD);
+          form.set(RENEWAL_STATUS_FIELD, confirmation);
+          expect(await withFetch(gateway.impl, () => submit(form))).toEqual({
+            kind: 'UNAVAILABLE',
+          });
           const renewalForm = await renewalConfirmation();
           renewalForm.set(NEW_SALE_STATUS_FIELD, String(renewalForm.get(SUBMISSION_FIELD)));
           renewalForm.delete(SUBMISSION_FIELD);
