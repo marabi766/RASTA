@@ -20,18 +20,35 @@ async function checkHistory(page: Page): Promise<void> {
   await expect(row.getByText('معتبر', { exact: true })).toBeVisible();
 }
 
-test('provincial insurance | contract fixture | lost sale and renewal responses recover once on one build', async ({
+test('provincial insurance | contract fixture | sale and renewal recover once without rewards or cross-tenant access', async ({
   page,
 }, info) => {
   test.setTimeout(60_000);
   const pinned = buildId();
   info.annotations.push({ type: 'fixture web build', description: pinned });
-  await withInsurancePortal(page.context(), async ({ url, evidence, switchTenant }) => {
+  await withInsurancePortal(page.context(), async (portal) => {
+    const { url, evidence, switchTenant, foreignLookup } = portal;
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const status = button('بررسی وضعیت شبیه‌سازی');
-    const reopen = button('نمایش آخرین رسید شبیه‌سازی در این زبانه');
+    const reopenLabel = 'نمایش آخرین رسید شبیه‌سازی در این زبانه';
+    const reopen = button(reopenLabel);
+    const savedTabs: Page[] = [];
     const calls: string[] = [];
     const issued: string[] = [];
+    const resolved: string[] = [];
+    const rewards = await page.context().newPage();
+    async function checkNoRewards(): Promise<void> {
+      const { rewardReads, issuanceReads } = evidence;
+      await rewards.goto(new URL('/rewards', url).href);
+      await expect(rewards.getByText('در این فهرست امتیازی برای نمایش وجود ندارد')).toBeVisible();
+      await expect(
+        rewards.getByText('هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است'),
+      ).toBeVisible();
+      expect(evidence.rewardReads).toBeGreaterThan(rewardReads);
+      expect(evidence.issuanceReads).toBeGreaterThan(issuanceReads);
+      expect(evidence.calls).toEqual(calls);
+    }
+    await checkNoRewards();
     await page.goto(url);
     await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
     await checkHistory(page);
@@ -77,6 +94,9 @@ test('provincial insurance | contract fixture | lost sale and renewal responses 
       issued.push(operation);
       expect(evidence.calls).toEqual(calls);
       expect(evidence.issued).toEqual(issued);
+      expect(new Set(evidence.originals).size).toBe(issued.length);
+      const original = evidence.originals[issued.length - 1];
+      if (!original) throw new Error('Missing original simulated receipt');
 
       // Both the pending lookup and the saved receipt must survive a full document reload.
       for (const recover of [status, reopen]) {
@@ -85,6 +105,16 @@ test('provincial insurance | contract fixture | lost sale and renewal responses 
         await checkHistory(page);
         expect(evidence.historyReads).toBeGreaterThan(before);
         await expect(receipt).toHaveCount(0);
+        if (recover === reopen) {
+          // A new tab inherits this tab's saved reference, before the session rotates.
+          const opened = page.waitForEvent('popup');
+          await page.evaluate(() => {
+            window.open(location.href, '_blank');
+          });
+          const tab = await opened;
+          await expect(tab.getByRole('button', { name: reopenLabel, exact: true })).toBeVisible();
+          savedTabs.push(tab);
+        }
         await recover.click();
         await expect(receipt).toBeVisible();
         await expect(premium).toBeVisible();
@@ -94,17 +124,35 @@ test('provincial insurance | contract fixture | lost sale and renewal responses 
         ).toBeVisible();
         if (renew) await expect(page.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
         calls.push(lookup);
+        resolved.push(original);
+        expect(evidence.resolved).toEqual(resolved);
+        expectNotDisclosed(await page.content(), evidence.originals);
         expect(evidence.calls).toEqual(calls);
         expect(evidence.issued).toEqual(issued);
       }
+      await checkNoRewards();
     }
 
     // Preserve this tab's sessionStorage while switching the sealed tenant session.
     await switchTenant();
+    for (const tab of savedTabs) {
+      await tab.getByRole('button', { name: reopenLabel, exact: true }).click();
+      await expect(tab.getByText('فرم معتبر نیست. صفحه را تازه کنید.')).toBeVisible();
+      await expect(tab.getByRole('heading', { name: /^رسید شبیه‌سازی/ })).toHaveCount(0);
+    }
+    // Exercise the gateway contract independently of the stale tabs' CSRF rejection.
+    for (const operation of ['NEW_SALE_STATUS', 'RENEWAL_STATUS'] as const) {
+      const response = await foreignLookup(operation);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ code: 'NOT_FOUND' });
+    }
+    expect(evidence.denied.filter((item) => item === 'insurance-simulations')).toHaveLength(2);
+    expect(evidence.resolved).toEqual(resolved);
     const denied = await page.reload();
     await expect(page.getByText('این دارایی پیدا نشد', { exact: true })).toBeVisible();
     expect(evidence.denied).toEqual(expect.arrayContaining(['dossier', 'insurance-policies']));
     const privateFields = [
+      ...evidence.originals,
       policyNumber,
       insurerName,
       'لودر نمونه',
