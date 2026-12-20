@@ -1,4 +1,10 @@
-import { RETURN_REQUEST_AGGREGATE, returnResolvedPayloadSchema } from '@rasta/contracts';
+import {
+  ID_PREFIXES,
+  RETURN_REQUEST_AGGREGATE,
+  assetIdSchema,
+  prefixedIdSchema,
+  returnResolvedPayloadSchema,
+} from '@rasta/contracts';
 import { z } from 'zod';
 
 import { webServerEnv } from './env';
@@ -22,7 +28,13 @@ const notification = message.extend({
   subjectId: z.unknown().optional(),
   actionPath: z.unknown().optional(),
 });
-type InboxItem = z.infer<typeof message> & { orderId?: string; returnId?: string };
+const claimId = prefixedIdSchema(ID_PREFIXES.insuranceClaim);
+const CLAIM_PATH = /^\/assets\/([^/#]+)#insurance-claims$/;
+type InboxItem = z.infer<typeof message> & {
+  orderId?: string;
+  returnId?: string;
+  claimAssetId?: string;
+};
 
 // Keep an invalid destination inert without losing the notification or its read state.
 function inboxItem({
@@ -44,6 +56,14 @@ function inboxItem({
     if (id.success && actionPath === `/returns/${id.data}`) {
       return { ...item, returnId: id.data };
     }
+  }
+  if (
+    subjectType === 'InsuranceClaim' &&
+    claimId.safeParse(subjectId).success &&
+    typeof actionPath === 'string'
+  ) {
+    const asset = assetIdSchema.safeParse(CLAIM_PATH.exec(actionPath)?.[1]);
+    if (asset.success) return { ...item, claimAssetId: asset.data };
   }
   return item;
 }

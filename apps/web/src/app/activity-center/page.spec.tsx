@@ -26,14 +26,19 @@ jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
 }));
 let mockPartsEnabled = true;
+let mockAssetsEnabled = true;
+let mockInsuranceEnabled = true;
 jest.mock('@/server/province', () => {
   const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
   return {
     ...actual,
-    provincePageEnabled: (href: string) =>
-      href === '/orders' || href === '/returns'
-        ? mockPartsEnabled
-        : actual.provincePageEnabled(href),
+    moduleEnabled: (required: Parameters<typeof actual.moduleEnabled>[0]) =>
+      required === 'insurance' ? mockInsuranceEnabled : actual.moduleEnabled(required),
+    provincePageEnabled: (href: string) => {
+      if (href === '/assets') return mockAssetsEnabled;
+      if (href === '/orders' || href === '/returns') return mockPartsEnabled;
+      return actual.provincePageEnabled(href);
+    },
   };
 });
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
@@ -184,6 +189,8 @@ function calendarQuery(name: string): Record<string, string> {
 beforeEach(() => {
   jest.clearAllMocks();
   mockPartsEnabled = true;
+  mockAssetsEnabled = true;
+  mockInsuranceEnabled = true;
   current.mockResolvedValue(session);
   gateway.mockImplementation(async ({ path }) => {
     const params = new URL(path, 'https://gateway.test').searchParams;
@@ -399,6 +406,105 @@ it.each([
   render(await inboxPage());
   expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
   expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
+  expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
+});
+
+const claimAssetId = 'AST_' + '0'.repeat(26);
+const otherAssetId = 'AST-SECOND';
+const claimNotice = {
+  ...unread,
+  body: 'درخواست خسارت تأیید شد.',
+  subjectType: 'InsuranceClaim',
+  subjectId: 'CLM_' + '0'.repeat(26),
+  actionPath: `/assets/${claimAssetId}#insurance-claims`,
+};
+const openClaims = /مشاهدهٔ خسارت‌های ماشین/;
+
+it('distinguishes identical claim approvals by asset in the acting organization', async () => {
+  const reader = orderSession('FLEET_MANAGER');
+  current.mockResolvedValue(reader);
+  deliverNotices(claimNotice, {
+    ...claimNotice,
+    id: 'NTF_second',
+    subjectId: 'CLM_' + '1'.repeat(26),
+    actionPath: `/assets/${otherAssetId}#insurance-claims`,
+  });
+  const view = render(await inboxPage());
+  expect(screen.getAllByText(claimNotice.body)).toHaveLength(2);
+  for (const asset of [claimAssetId, otherAssetId]) {
+    const link = screen.getByRole('link', { name: 'مشاهدهٔ خسارت‌های ماشین ' + asset });
+    expect(link).toHaveAttribute(
+      'href',
+      `/assets/${asset}?ctx=${pageContext(reader)}#insurance-claims`,
+    );
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  }
+  expect(view.container.innerHTML).not.toContain('CLM_');
+  expect(screen.getAllByRole('button', { name: /علامت‌گذاری/ })).toHaveLength(2);
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(credentialHeaders(gateway.mock.calls[0]![0].credential)['x-organization-id']).toBe(
+    'ORG-TEST-B',
+  );
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each(['ORGANIZATION_ADMIN', 'UNION_ADMIN'])('links calendar claims for %s', async (role) => {
+  const reader = orderSession(role);
+  current.mockResolvedValue(reader);
+  deliverNotices(claimNotice);
+  render(await calendarPage({ ctx: pageContext(reader), date: '1403-01-01' }));
+  expect(screen.getByRole('link', { name: openClaims })).toHaveAttribute(
+    'href',
+    `/assets/${claimAssetId}?ctx=${pageContext(reader)}#insurance-claims`,
+  );
+  expect(screen.queryByRole('button', { name: /علامت‌گذاری/ })).toBeNull();
+});
+
+it.each([
+  ['insurance disabled', ['FLEET_MANAGER'], false, true],
+  ['assets hidden', ['ORGANIZATION_ADMIN'], true, false],
+  ['fleet role in another organization only', ['OPERATOR'], true, true],
+  ['supplier', ['SUPPLIER'], true, true],
+  ['auditor with a fleet role', ['AUDITOR', 'FLEET_MANAGER'], true, true],
+] as const)('withholds claim destinations for %s', async (_label, roles, insurance, assets) => {
+  mockInsuranceEnabled = insurance;
+  mockAssetsEnabled = assets;
+  current.mockResolvedValue({
+    ...session,
+    accessToken: actingAccessToken('ORG-TEST-A', [], {
+      org_ids: organizations,
+      org_roles: ['ORG-TEST-A:FLEET_MANAGER', ...roles.map((role) => 'ORG-TEST-B:' + role)],
+    }),
+  });
+  deliverNotices(claimNotice);
+  const view = render(await inboxPage());
+  expect(screen.queryByRole('link', { name: openClaims })).toBeNull();
+  expect(view.container.innerHTML).not.toContain(claimAssetId);
+  expect(view.container.innerHTML).not.toContain(claimNotice.subjectId);
+  expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { subjectType: 'Asset' },
+  { subjectId: claimAssetId },
+  { subjectId: 'CLM-' + '0'.repeat(26) },
+  { subjectId: [claimNotice.subjectId] },
+  { actionPath: null, claimAssetId, detail: { href: '/wallet' } },
+  { actionPath: 'https://external.test' + claimNotice.actionPath },
+  { actionPath: '/assets/../' + claimAssetId + '#insurance-claims' },
+  { actionPath: '/assets/AST-A%2FB#insurance-claims' },
+  { actionPath: '/assets/' + orderId + '#insurance-claims' },
+  { actionPath: '/assets/' + claimAssetId + '?ctx=other#insurance-claims' },
+  { actionPath: '/assets/' + claimAssetId + '#policies' },
+  { actionPath: claimNotice.actionPath + '/extra' },
+])('keeps an invalid claim destination inert %j', async (fields) => {
+  current.mockResolvedValue(orderSession('FLEET_MANAGER'));
+  deliverNotices({ ...claimNotice, ...fields });
+  const view = render(await inboxPage());
+  expect(screen.getByText(claimNotice.body)).toBeVisible();
+  expect(screen.queryByRole('link', { name: openClaims })).toBeNull();
+  expect(view.container.innerHTML).not.toContain(claimAssetId);
   expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
 });
 
