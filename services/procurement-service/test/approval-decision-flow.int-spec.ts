@@ -78,7 +78,7 @@ function selector(organizationId: string) {
   };
 }
 
-// Use a disposable issuer for the grant flow. The general API harness decodes unsigned claims.
+// Use a disposable issuer for signed rounds. The general API harness decodes unsigned claims.
 async function signedUsers(issuer: string, audience: string) {
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const header = { alg: 'RS256', kid: randomUUID() };
@@ -616,7 +616,13 @@ it('binds signed reviewer claims to the issuing authority and rejects tenant sub
   }
 });
 
-it('recovers both signed GRANTs after final approval and refuses changed or revoked retries without issuing a PO', async () => {
+it('recovers both signed GRANTs after final approval and refuses changed or revoked retries without issuing a PO', () =>
+  signedRound('APPROVED'));
+
+it('recovers a lost signed final rejection, preserves the first grant and denies revoked retries without issuing a PO', () =>
+  signedRound('REJECTED'));
+
+async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
   const h = await startApprovalApi();
   const suppliers: string[] = [];
   let app: INestApplication | undefined;
@@ -649,16 +655,19 @@ it('recovers both signed GRANTs after final approval and refuses changed or revo
     await production.get(path).expect(404);
     await production.post(path + '/observation', {}).expect(404);
     const grant = { decision: 'GRANT' } as const;
+    type Decision = typeof grant | { decision: 'REJECT'; reason: string };
     const reject = { decision: 'REJECT', reason: 'توضیح خصوصی' } as const;
-    type Decision = typeof grant | typeof reject;
+    const changedReason = 'دلیل متفاوت';
     const reviewer = (
       authority: string,
       userId: string,
       stepOrder: number,
       decisionKey: string,
+      command: Decision,
     ) => {
       const caller = client(http, token(authority, userId, reviewerRole));
-      const receipt = { approvalId, stepOrder, decision: 'APPROVED' };
+      const decision = command.decision === 'GRANT' ? 'APPROVED' : 'REJECTED';
+      const receipt = { approvalId, stepOrder, decision };
       return {
         decisionKey,
         receipt,
@@ -667,8 +676,8 @@ it('recovers both signed GRANTs after final approval and refuses changed or revo
           authority,
           role: reviewerRole,
           actor: { userId, subject: userId, issuer },
-          decision: 'APPROVED',
-          reason: null,
+          decision,
+          reason: command.decision === 'REJECT' ? command.reason : null,
         },
         async observe() {
           const response = await caller
@@ -683,16 +692,22 @@ it('recovers both signed GRANTs after final approval and refuses changed or revo
             .expect(204);
           return detail.terms;
         },
-        decide: (body: Decision = grant) => caller.post(path + '/decision', body, decisionKey),
-        recover: (body: Decision = grant) =>
+        decide: (body: Decision = command) => caller.post(path + '/decision', body, decisionKey),
+        recover: (body: Decision = command) =>
           caller.post(path + '/decision/receipt', body, decisionKey),
       };
     };
-    const first = reviewer(authorities[0], 'USR_FIRST', 1, key());
-    const final = reviewer(authorities[1], 'USR_FINAL', 2, lostKey);
+    const first = reviewer(authorities[0], 'USR_FIRST', 1, key(), grant);
+    const final = reviewer(
+      authorities[1],
+      'USR_FINAL',
+      2,
+      lostKey,
+      outcome === 'REJECTED' ? reject : grant,
+    );
     const terms = await first.observe();
     expect(terms).toMatchObject({ organizationId, rfqId: id, amountMinor, unitPriceMinor });
-    const checkState = async (status: 'PENDING' | 'APPROVED'): Promise<void> => {
+    const checkState = async (status: 'PENDING' | typeof outcome): Promise<void> => {
       const cursor = status === 'PENDING' ? 2 : null;
       await checkHistory(status, cursor);
       expect(
@@ -713,6 +728,21 @@ it('recovers both signed GRANTs after final approval and refuses changed or revo
     await checkState('PENDING');
     const intermediate = await approvalEvents(db, organizationId);
     expect(intermediate).toHaveLength(2);
+    expect(intermediate[0]).toMatchObject({
+      eventName: 'PURCHASE_ORDER_APPROVAL_ACTION',
+      partitionKey: id,
+    });
+    expect(
+      purchaseOrderApprovalActionPayloadSchema.parse(
+        eventEnvelopeSchema.parse(intermediate[0]!.payload).payload,
+      ),
+    ).toMatchObject({
+      action: 'REQUESTED',
+      approvalId,
+      organizationId,
+      rfqId: id,
+      actorId: 'USR_SELECTOR',
+    });
     await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
     await checkState('PENDING');
     expect(await approvalEvents(db, organizationId)).toStrictEqual(intermediate);
@@ -720,7 +750,7 @@ it('recovers both signed GRANTs after final approval and refuses changed or revo
     expect(await final.observe()).toStrictEqual(terms);
     await expect(final.decide()).rejects.toMatchObject({ code: 'ECONNRESET' });
     // The final decision must exist before any recovery request reaches the server.
-    await checkState('APPROVED');
+    await checkState(outcome);
     const committed = await approvalEvents(db, organizationId);
     expect(committed).toHaveLength(3);
     expect(committed.slice(0, 2)).toStrictEqual(intermediate);
@@ -746,60 +776,76 @@ it('recovers both signed GRANTs after final approval and refuses changed or revo
     expectNotDisclosed(committed, [
       first.decisionKey,
       lostKey,
+      reject.reason,
       answer,
       unitPriceMinor,
       amountMinor,
     ]);
-    await final.decide().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
-    await final.recover().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
     const checkUnchanged = async (): Promise<void> => {
-      await checkState('APPROVED');
+      await checkState(outcome);
       expect(await approvalEvents(db, organizationId)).toStrictEqual(committed);
       expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
         status: 'EVALUATED',
         version: selection.expectedVersion,
       });
     };
+    // Recover the lost rejection before any write retry could repair a missing receipt.
+    if (outcome === 'REJECTED') {
+      await final.recover().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
+      await checkUnchanged();
+    }
+    await final.decide().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
+    await final.recover().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
     await first.recover().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
     await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
     await checkUnchanged();
 
     // Reusing the key conflicts on write, but lookup must conceal even a completed receipt.
-    const conflict = await first.decide(reject).expect(409);
-    const mismatch = await first.recover(reject).expect(404);
-    await first.recover().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
-    await checkUnchanged();
+    const [challenged, other] = outcome === 'REJECTED' ? [final, first] : [first, final];
+    const changes: Decision[] =
+      outcome === 'REJECTED' ? [grant, { ...reject, reason: changedReason }] : [reject];
+    const failures = [];
+    const codes = [];
+    for (const change of changes) {
+      failures.push((await challenged.decide(change).expect(409)).body);
+      failures.push((await challenged.recover(change).expect(404)).body);
+      codes.push('IDEMPOTENCY_KEY_REUSED', 'NOT_FOUND');
+      await challenged
+        .recover()
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, challenged.receipt);
+      await checkUnchanged();
+    }
 
-    // Keep the original signed token and key. Only the first reviewer's live standing changes.
+    // Keep both signed tokens and keys. Only the challenged reviewer's live standing changes.
     const memberships = api.get(OpeningMemberships);
     const read = memberships.read.bind(memberships);
-    const firstActor = first.evidence.actor.userId;
+    const { actor: reviewerActor, authority } = challenged.evidence;
     const revoked = jest.spyOn(memberships, 'read').mockImplementation(async (userId) => {
       const current = await read(userId);
-      return userId === firstActor ? { ...current, memberships: [] } : current;
+      return userId === reviewerActor.userId ? { ...current, memberships: [] } : current;
     });
-    const hidden = await first.recover().expect(404);
-    expect(revoked).toHaveBeenCalledWith(firstActor);
+    failures.push((await challenged.recover().expect(404)).body);
+    expect(revoked).toHaveBeenCalledWith(reviewerActor.userId);
     revoked.mockClear();
-    const denied = await first.decide().expect(404);
-    expect(revoked).toHaveBeenCalledWith(firstActor);
-    await final.recover().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
+    failures.push((await challenged.decide().expect(404)).body);
+    expect(revoked).toHaveBeenCalledWith(reviewerActor.userId);
+    codes.push('NOT_FOUND', 'NOT_FOUND');
+    await other.recover().expect('Cache-Control', 'private, no-store').expect(200, other.receipt);
     await checkUnchanged();
 
-    const failures = [conflict, mismatch, hidden, denied].map((response) => response.body);
-    const codes = ['IDEMPOTENCY_KEY_REUSED', 'NOT_FOUND', 'NOT_FOUND', 'NOT_FOUND'];
     expect(failures.map((failure) => failure.code)).toStrictEqual(codes);
-    const audits = await approvalEvents(db, authorities[0]);
+    const audits = await approvalEvents(db, authority);
     expect(audits).toHaveLength(failures.length);
     for (const [index, audit] of audits.entries()) {
       expect(audit).toMatchObject({
         eventName: 'PURCHASE_ORDER_APPROVAL_DENIED',
-        partitionKey: authorities[0],
+        partitionKey: authority,
       });
       expect(eventEnvelopeSchema.parse(audit.payload).payload).toStrictEqual({
         action: 'DECISION',
-        organizationId: authorities[0],
-        actorId: firstActor,
+        organizationId: authority,
+        actorId: reviewerActor.userId,
         refusalCode: codes[index],
         requestId: expect.any(String),
         correlationId: expect.any(String),
@@ -813,10 +859,11 @@ it('recovers both signed GRANTs after final approval and refuses changed or revo
         id,
         selection.quotationId,
         ...suppliers,
-        authorities[1],
+        other.evidence.authority,
         first.decisionKey,
         lostKey,
         reject.reason,
+        changedReason,
         answer,
         label,
         unitPriceMinor,
@@ -835,4 +882,4 @@ it('recovers both signed GRANTs after final approval and refuses changed or revo
       await h.close();
     }
   }
-});
+}
