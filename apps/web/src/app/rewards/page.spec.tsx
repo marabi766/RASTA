@@ -5154,6 +5154,7 @@ it('shows a measured zero even without a balance, and no score for NO_RULE', asy
   answer(empty, 200, noRule);
   const missing = await render();
   expect(missing).toContain('هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است');
+  expect(missing).not.toContain('تلاش دوباره');
   expect(missing).not.toMatch(
     />۰<|مجموع مشارکت|بازهٔ محاسبه به وقت تهران|دریافت شاخص مشارکت ممکن نشد|فعالیت اخیر|فعالیت‌های اخیر/,
   );
@@ -5245,8 +5246,47 @@ it.each([401, 403, 404, 503, 'offline'])(
     expect(html).not.toMatch(
       /private-|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص|فعالیت‌های اخیر|اثر بر شاخص/,
     );
+    if (status === 403 || status === 404) expect(html).not.toContain('تلاش دوباره');
   },
 );
+
+it('retries participation on the same filtered purchase statement page', async () => {
+  const ctx = pageContext(member());
+  const cursor = rewardId(2);
+  const filters = { history: 'purchases', limit: '100', ...grantDates, cursor };
+  const statement = {
+    balance,
+    purchaseSummary: {
+      ...singlePurchase,
+      orderCount: 2,
+      grossPoints: 2400,
+      byRule: [{ ruleGrantId: purchaseGrant.id, grossPoints: 2400, grantCount: 2 }],
+    },
+    rewards: [{ ...purchaseGrant, grantedAt: '2026-02-28T20:30:00.000Z' }],
+  };
+  answer(statement, 200, { message: 'private-error' }, 503);
+  const failed = await render({ ctx, ...filters, ignored: 'private-input' });
+  expect(failed).toContain('دریافت شاخص مشارکت ممکن نشد');
+  expect(failed).toContain('۱٬۲۰۰ امتیاز');
+  expect(failed).not.toMatch(/private-error|private-input/);
+  const retryHref = failed.match(/<a [^>]*href="([^"]+)"[^>]*>تلاش دوباره<\/a>/)?.[1];
+  if (!retryHref) throw new Error('Missing participation retry link');
+  const retry = new URL(retryHref.replaceAll('&amp;', '&'), 'http://portal.test');
+  const retryParams = Object.fromEntries(retry.searchParams);
+  expect(retry.pathname).toBe('/rewards');
+  expect(retry.hash).toBe('#participation');
+  expect(retryParams).toEqual({ ctx, ...filters });
+
+  gateway.mockClear();
+  answer(statement, 200, scored);
+  const recovered = await render(retryParams);
+  expect(recovered).toContain('مجموع مشارکت در این بازه');
+  expect(recovered).toContain('۱٬۲۰۰ امتیاز');
+  expect(recovered).not.toContain('دریافت شاخص مشارکت ممکن نشد');
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    expandedPurchasesUrl + '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' + cursor,
+  );
+});
 
 function answerRecognition(payload: unknown, status = 200): void {
   answer({ balance, rewards: [grant] }, 200, scored, 200, payload, status);
