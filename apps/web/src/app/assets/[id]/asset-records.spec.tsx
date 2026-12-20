@@ -765,13 +765,27 @@ describe('fixture comparison', () => {
         'policyFocus=policy-other',
         'ctx=pinned&policyFocus=policy-other&policyFocus=policy-other',
         'ctx=pinned&ctx=other&policyFocus=policy-other',
-      ])('ignores a misplaced or ambiguous locator %s', (query) => {
+        'ctx=pinned&ctx=pinned&policyFocus=policy-other',
+        'ctx=pinned',
+        'ctx=pinned&policyFocus=',
+        'ctx=pinned&policyFocus=policy-missing',
+      ])('preserves both filters and focus for an invalid receipt %s', (query) => {
+        const props = { ...renewalProps, renewal: undefined };
+        const { rerender } = render(<AssetRecords {...props} policies={history} />);
+        fireEvent.click(section().getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۱)' }));
+        search(sooner.policyNumber);
+        input().focus();
         const url = window.location.href;
         try {
           window.history.replaceState(null, '', `?${query}`);
-          const policies = ok([{ ...sooner, historyAnchor: 'policy-other' }]);
-          render(<AssetRecords {...renewalProps} renewal={undefined} policies={policies} />);
-          expect(section().getByRole('listitem')).not.toHaveFocus();
+          const policies = ok([{ ...sooner, historyAnchor: 'policy-other' }, longer]);
+          rerender(<AssetRecords {...props} policies={policies} />);
+          expect(input()).toHaveValue(sooner.policyNumber);
+          expect(input()).toHaveFocus();
+          expect(
+            section().getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۱)' }),
+          ).toBeChecked();
+          expect(section().getByRole('listitem')).toHaveAttribute('id', 'policy-other');
         } finally {
           window.history.replaceState(null, '', url);
         }
