@@ -370,6 +370,10 @@ describe('canonical request values (checklist #16)', () => {
 });
 
 describe('every idempotent command’s body (task 129)', () => {
+  const reviewedEscalation = {
+    expectedTaskId: 'PRT_sample',
+    expectedEscalatedAt: '2026-01-01T00:00:00.000Z',
+  };
   const ZULU = { offset: false, local: false, precision: null };
   const pipeOf = (schema: z.ZodType) => (body: unknown) =>
     canonicalBodyPipe(schema).transform(body, { type: 'body' }) as Record<string, unknown>;
@@ -482,7 +486,11 @@ describe('every idempotent command’s body (task 129)', () => {
     ] as const) {
       expect([field, canonicalFieldsOf(schema)[field]]).toEqual([field, { kind: 'text' }]);
     }
-    expect(canonicalFieldsOf(proposeResolutionSchema)).toEqual({ reason: { kind: 'text' } });
+    expect(canonicalFieldsOf(proposeResolutionSchema)).toEqual({
+      reason: { kind: 'text' },
+      expectedTaskId: { kind: 'form', canonicalize: expect.any(Function) },
+      expectedEscalatedAt: { kind: 'text' },
+    });
   });
 
   // Executed and stored as sent (Codex PR-747 r3, F4): what a command writes —
@@ -514,7 +522,12 @@ describe('every idempotent command’s body (task 129)', () => {
       [operatorDecisionSchema, { reason: 'line one\r\nline two' }],
       [
         proposeResolutionSchema,
-        { providerOutcome: 'DECLINED', evidenceReference: 'TICKET-1', reason: 'a\r\nb c d e f' },
+        {
+          ...reviewedEscalation,
+          providerOutcome: 'DECLINED',
+          evidenceReference: 'TICKET-1',
+          reason: 'a\r\nb c d e f',
+        },
       ],
       [
         createRecognitionRuleSchema,
@@ -693,7 +706,12 @@ describe('every idempotent command’s body (task 129)', () => {
           (reason) =>
             [
               proposeResolutionSchema,
-              { providerOutcome: 'DECLINED', evidenceReference: 'TICKET-1', reason },
+              {
+                ...reviewedEscalation,
+                providerOutcome: 'DECLINED',
+                evidenceReference: 'TICKET-1',
+                reason,
+              },
             ] as [z.ZodType, unknown],
         ),
         ...['000', '0001000', '01', '1'].map(

@@ -61,10 +61,10 @@ describe('payment reconciliation operator routes (HTTP)', () => {
   const as = (token: string) => `Bearer ${token}`;
   const base = (intentId: string) => `/v1/payment-intents/${intentId}/reconciliation`;
 
-  async function reviewed(intentId: string) {
+  async function reviewed(intentId: string, token = alice) {
     const {
       body: { task },
-    } = await request(http).get(base(intentId)).set('authorization', as(alice)).expect(200);
+    } = await request(http).get(base(intentId)).set('authorization', as(token)).expect(200);
     return {
       expectedTaskId: task.id as string,
       expectedStatus: 'ESCALATED' as const,
@@ -251,11 +251,16 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     }
   });
 
-  const proposal = {
+  const observation = {
     providerOutcome: 'DECLINED',
     evidenceReference: 'TICKET-2026-0042',
     reason: 'The provider statement shows the refund declined',
   };
+
+  async function reviewedProposal(intentId: string, token = alice) {
+    const { expectedTaskId, expectedEscalatedAt } = await reviewed(intentId, token);
+    return { ...observation, expectedTaskId, expectedEscalatedAt };
+  }
 
   it('pages only pending reviews and invalidates a rejected cursor without touching holds', async () => {
     const proposer = admin(reviewOrg, ['SYSTEM_ADMIN'], 'proposer');
@@ -273,7 +278,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
         .post(`${base(intentId)}/resolutions`)
         .set('authorization', as(proposer))
         .set('idempotency-key', id('review-propose'))
-        .send(proposal)
+        .send(await reviewedProposal(intentId, proposer))
         .expect(200);
       expect(response.body.status).toBe('PENDING_APPROVAL');
       return response.body as ResolutionView;
@@ -324,6 +329,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
 
   it('proposes and approves through the routes, idempotently, naming both actors', async () => {
     const intentId = await escalated();
+    const proposal = await reviewedProposal(intentId);
     const key = id('recon-op-propose');
     const proposed = await request(http)
       .post(`${base(intentId)}/resolutions`)
@@ -415,6 +421,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
 
   it('requeues an escalated task, and rejects a proposal', async () => {
     const intentId = await escalated();
+    const proposal = await reviewedProposal(intentId);
     const requeued = await request(http)
       .post(`${base(intentId)}/requeue`)
       .set('authorization', as(alice))
@@ -440,7 +447,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       .post(`${base(other)}/resolutions`)
       .set('authorization', as(alice))
       .set('idempotency-key', id('recon-op-p2'))
-      .send(proposal)
+      .send(await reviewedProposal(other))
       .expect(200);
     const rejected = await request(http)
       .post(`${base(other)}/resolutions/${proposed.body.id}/reject`)
@@ -453,8 +460,10 @@ describe('payment reconciliation operator routes (HTTP)', () => {
 
   it('refuses a proposal without evidence, with free-text evidence, or without a key', async () => {
     const intentId = await escalated();
+    const proposal = await reviewedProposal(intentId);
     for (const body of [
-      { providerOutcome: 'DECLINED', reason: 'no evidence given' },
+      observation,
+      { ...proposal, evidenceReference: undefined, reason: 'no evidence given' },
       { ...proposal, evidenceReference: 'see the attached statement' },
       { ...proposal, evidenceReference: '' },
       { ...proposal, providerOutcome: 'MAYBE' },
@@ -495,6 +504,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
 
   it('treats two tokens of one subject as one person, and refuses a token without rasta_uid', async () => {
     const intentId = await escalated();
+    const proposal = await reviewedProposal(intentId);
     const withUid = tokenFor('sub-carol', 'USR-APITEST-CAROL');
     const otherUid = tokenFor('sub-carol', 'USR-APITEST-CAROL-2');
     const noUid = tokenFor('sub-carol');
@@ -535,6 +545,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
 
   it('answers a replay only to the resolver who made the request', async () => {
     const intentId = await escalated();
+    const proposal = await reviewedProposal(intentId);
     const key = id('recon-op-bound');
     const first = await request(http)
       .post(`${base(intentId)}/resolutions`)
@@ -575,6 +586,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
 
   it('refuses AUDITOR and a role below the ceiling, and answers 404 across tenants', async () => {
     const intentId = await escalated();
+    const proposal = await reviewedProposal(intentId);
     for (const token of [auditor(org), admin(org, ['ORGANIZATION_ADMIN'])]) {
       await request(http).get(base(intentId)).set('authorization', as(token)).expect(403);
       await request(http)

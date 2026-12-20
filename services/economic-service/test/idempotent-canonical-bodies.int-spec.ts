@@ -398,7 +398,6 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
       .expect(200);
     return {
       expectedTaskId: task.id as string,
-      expectedStatus: 'ESCALATED' as const,
       expectedEscalatedAt: task.escalatedAt as string,
     };
   }
@@ -406,7 +405,7 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
   it('reconciliation requeue, propose, approve and reject: line-ending spellings replay', async () => {
     const base = (intentId: string) => `/v1/payment-intents/${intentId}/reconciliation`;
     const requeueable = await escalated();
-    const reviewedTask = await reviewed(requeueable);
+    const reviewedTask = { ...(await reviewed(requeueable)), expectedStatus: 'ESCALATED' };
     const requeued = await equivalent(
       `${base(requeueable)}/requeue`,
       alice,
@@ -417,11 +416,12 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
     );
     expect(requeued.body).toMatchObject({ status: 'PENDING', lastOutcome: 'REQUEUED' });
 
+    const approvable = await escalated();
     const proposal = {
+      ...(await reviewed(approvable)),
       providerOutcome: 'DECLINED',
       evidenceReference: 'TICKET-2026-0042',
     };
-    const approvable = await escalated();
     const proposed = await equivalent(
       `${base(approvable)}/resolutions`,
       alice,
@@ -429,6 +429,16 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
       { ...proposal, reason: 'The statement\r\nshows it declined' },
       [{ ...proposal, reason: 'The statement\nshows it declined' }],
       [
+        {
+          ...proposal,
+          reason: 'The statement\nshows it declined',
+          expectedTaskId: 'PRT_replacement',
+        },
+        {
+          ...proposal,
+          reason: 'The statement\nshows it declined',
+          expectedEscalatedAt: new Date(Date.parse(proposal.expectedEscalatedAt) + 1).toISOString(),
+        },
         { ...proposal, reason: 'The statement shows it declined' },
         {
           ...proposal,
@@ -450,6 +460,7 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
     const rejectable = await escalated();
     const second = await post(`${base(rejectable)}/resolutions`, alice, id('canon-p2'), {
       ...proposal,
+      ...(await reviewed(rejectable)),
       reason: 'The statement shows it declined',
     }).expect(200);
     const rejected = await equivalent(
@@ -719,7 +730,7 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
     const endpoint = 'POST /v1/payment-intents/:id/reconciliation';
 
     const requeueable = await escalated();
-    const reviewedTask = await reviewed(requeueable);
+    const reviewedTask = { ...(await reviewed(requeueable)), expectedStatus: 'ESCALATED' };
     const requeue = { ...reviewedTask, reason: 'The provider\r\nhas its records back' };
     await storedBefore({
       path: `${base(requeueable)}/requeue`,
@@ -733,6 +744,7 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
 
     const approvable = await escalated();
     const proposal = {
+      ...(await reviewed(approvable)),
       providerOutcome: 'DECLINED',
       evidenceReference: 'TICKET-2026-0044',
       reason: 'The statement\r\nshows it declined',
@@ -768,6 +780,7 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
     const rejectable = await escalated();
     const second = await post(`${base(rejectable)}/resolutions`, alice, id('canon-before-p2'), {
       ...proposal,
+      ...(await reviewed(rejectable)),
       reason: 'The statement shows it declined',
     }).expect(200);
     const secondId = second.body.id as string;

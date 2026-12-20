@@ -56,6 +56,11 @@ export type RefundPaymentDto = z.infer<typeof refundPaymentSchema>;
 /** Why an operator acts: kept in this service, never on an event. */
 const operatorReason = z.string().trim().min(3).max(500);
 
+const reviewedEscalation = {
+  expectedTaskId: identifier(z.string().regex(/^PRT_[A-Za-z0-9_-]{1,128}$/)),
+  expectedEscalatedAt: z.iso.datetime({ precision: 3 }),
+};
+
 /**
  * An operator's proposed resolution of an unfinished refund (ADR-064 § 6,
  * step B3). The evidence is mandatory (Q-82) and a reference — a ticket or a
@@ -64,6 +69,7 @@ const operatorReason = z.string().trim().min(3).max(500);
  */
 export const proposeResolutionSchema = z
   .object({
+    ...reviewedEscalation,
     providerOutcome: z.enum(['REFUNDED', 'DECLINED', 'NOT_REACHED']),
     evidenceReference: z.string().trim().regex(EVIDENCE_REFERENCE_PATTERN, {
       message: 'An evidence reference is 3–128 letters, digits and . _ : / -',
@@ -81,9 +87,8 @@ export type OperatorDecisionDto = z.infer<typeof operatorDecisionSchema>;
 
 /** The exact escalation reviewed, including legacy PRT_<payment id> tasks. */
 export const requeueSchema = operatorDecisionSchema.extend({
-  expectedTaskId: identifier(z.string().regex(/^PRT_[A-Za-z0-9_-]{1,128}$/)),
+  ...reviewedEscalation,
   expectedStatus: z.literal('ESCALATED'),
-  expectedEscalatedAt: z.iso.datetime({ precision: 3 }),
 });
 
 export type RequeueDto = z.infer<typeof requeueSchema>;

@@ -4,7 +4,7 @@ import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import type { WalletRepository } from '../wallet/wallet.repository';
-import { requeueSchema } from './dto';
+import { type ProposeResolutionDto, proposeResolutionSchema, requeueSchema } from './dto';
 import { PaymentReconciliationController } from './payment-reconciliation.controller';
 import { PaymentReconciliationOperator } from './payment-reconciliation.operator';
 import type { PaymentReconciliationRepository } from './payment-reconciliation.repository';
@@ -25,6 +25,13 @@ const reviewed = {
   expectedTaskId: 'PRT_' + '0'.repeat(26),
   expectedStatus: 'ESCALATED',
   expectedEscalatedAt: '2026-01-01T00:00:00.000Z',
+} as const;
+const reviewedProposal = {
+  reason,
+  expectedTaskId: reviewed.expectedTaskId,
+  expectedEscalatedAt: reviewed.expectedEscalatedAt,
+  evidenceReference: 'sample-evidence',
+  providerOutcome: 'NOT_REACHED',
 } as const;
 const key = 'sample-reconciliation-key';
 
@@ -103,6 +110,7 @@ function fixture(
     role: 'SYSTEM_ADMIN' | 'UNION_ADMIN' = 'SYSTEM_ADMIN',
     requestKey = key,
     userId = 'user-sample',
+    proposal: ProposeResolutionDto = reviewedProposal,
   ): Promise<unknown> =>
     runWithContext(
       createSystemContext({
@@ -119,11 +127,7 @@ function fixture(
       async () => {
         if (route === 'requeue') return controller.requeue(id, requestKey, reviewed);
         if (route === 'propose') {
-          return controller.propose(id, requestKey, {
-            reason,
-            evidenceReference: 'sample-evidence',
-            providerOutcome: 'NOT_REACHED',
-          });
+          return controller.propose(id, requestKey, proposal);
         }
         return controller[route](id, resolutionId, requestKey, { reason });
       },
@@ -307,6 +311,16 @@ function readyCommand(route: (typeof routes)[number], fourEyes = true) {
 }
 
 it.each([
+  { expectedTaskId: undefined },
+  { expectedEscalatedAt: undefined },
+  { expectedTaskId: 'another' },
+  { expectedEscalatedAt: '2026-01-01' },
+  { organizationId },
+])('rejects invalid proposal review %#', (change) => {
+  expect(proposeResolutionSchema.safeParse({ ...reviewedProposal, ...change }).success).toBe(false);
+});
+
+it.each([
   { reason },
   { ...reviewed, expectedStatus: 'PENDING' },
   { ...reviewed, expectedTaskId: 'another' },
@@ -323,12 +337,36 @@ it.each([
   { escalatedAt: new Date('2026-01-01T00:00:00.001Z') },
   { escalatedAt: null },
 ])('rejects stale review %# under lock before reset, audit or outbox', async (change) => {
-  const f = readyCommand('requeue');
-  f.lockOpenTask.mockResolvedValue({ ...f.task, leased: false, status: 'ESCALATED', ...change });
+  for (const route of ['propose', 'requeue'] as const) {
+    const f = readyCommand(route);
+    f.lockOpenTask.mockResolvedValue({ ...f.task, leased: false, status: 'ESCALATED', ...change });
+    await expect(f.request()).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
+    expect(f.requeue).not.toHaveBeenCalled();
+    expect(f.client.paymentReconciliationRequeue.create).not.toHaveBeenCalled();
+    expect(f.client.paymentReconciliationResolution.create).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.apply).not.toHaveBeenCalled();
+    expect(f.client.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.release).toHaveBeenCalledTimes(1);
+  }
+});
+
+it('accepts a new review after the same task escalates again without applying a refund', async () => {
+  const f = readyCommand('propose');
+  const escalatedAt = new Date('2026-01-01T00:00:00.001Z');
+  f.lockOpenTask.mockResolvedValue({ ...f.task, leased: false, status: 'ESCALATED', escalatedAt });
   await expect(f.request()).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
-  expect(f.requeue).not.toHaveBeenCalled();
-  expect(f.client.paymentReconciliationRequeue.create).not.toHaveBeenCalled();
-  expect(f.enqueue).not.toHaveBeenCalled();
+  expect(f.client.paymentReconciliationResolution.create).not.toHaveBeenCalled();
+  await expect(
+    f.request('SYSTEM_ADMIN', 'new-review-key', 'user-sample', {
+      ...reviewedProposal,
+      expectedEscalatedAt: escalatedAt.toISOString(),
+    }),
+  ).resolves.toMatchObject({ status: 'PENDING_APPROVAL' });
+  expect(f.claim.mock.calls[0]![2]).not.toEqual(f.claim.mock.calls[1]![2]);
+  expect(f.client.paymentReconciliationResolution.create).toHaveBeenCalledTimes(1);
+  expect(f.enqueue).toHaveBeenCalledTimes(1);
+  expect(f.apply).not.toHaveBeenCalled();
 });
 
 it('allows just one of two admins with distinct keys to consume the same escalation', async () => {
