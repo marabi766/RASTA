@@ -1,10 +1,14 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { QuotationForm } from './QuotationForm';
-import { submitQuotation } from './quotation-actions';
+import { checkQuotationReceipt, submitQuotation } from './quotation-actions';
 
-jest.mock('./quotation-actions', () => ({ submitQuotation: jest.fn() }));
+jest.mock('./quotation-actions', () => ({
+  submitQuotation: jest.fn(),
+  checkQuotationReceipt: jest.fn(),
+}));
 const submit = jest.mocked(submitQuotation);
+const check = jest.mocked(checkQuotationReceipt);
 const fields = { csrfToken: 'csrf', baseline: 'initial-token', totalQuantity: 3 };
 const receipt = {
   quotationId: 'QOT-1',
@@ -23,6 +27,7 @@ function show(): void {
 afterEach(() => {
   jest.restoreAllMocks();
   submit.mockReset();
+  check.mockReset();
 });
 
 function reviewDraft(): ReturnType<typeof within> {
@@ -166,9 +171,18 @@ it('holds the original request in memory after transport loss, then clears the d
   fireEvent.submit(form);
   const retry = await screen.findByRole('button', { name: 'تکرار همان درخواست' });
   expect(submit).toHaveBeenCalledTimes(1);
-  expect(
-    screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' }).getAttribute('type'),
-  ).toBe('button');
+  const inspect = screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' });
+  expect(inspect).toHaveAttribute('type', 'button');
+  check
+    .mockResolvedValueOnce({ kind: 'ABSENT' })
+    .mockRejectedValueOnce(new Error('sealed-sentinel'));
+  fireEvent.click(inspect);
+  await screen.findByText(/هنوز رسیدی دیده نشد/);
+  fireEvent.click(inspect);
+  await screen.findByText(/بررسی رسید ممکن نشد/);
+  expect(screen.queryByText(/هنوز رسیدی دیده نشد/)).toBeNull();
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(retry).toBeEnabled();
   expect(document.body.innerHTML).not.toContain('sealed-sentinel');
   expect(screen.queryByText('۴۱۱ ریال')).toBeNull();
   expect(screen.queryByLabelText(/قیمت واحد/)).toBeNull();
@@ -235,6 +249,29 @@ it('keeps an uncertain revision and its signed submission key together only in m
   expect(document.body.innerHTML).not.toContain('test-é');
   expect(screen.queryByRole('textbox')).toBeNull();
   expect(screen.queryByText('۱٬۳۶۸ ریال')).toBeNull();
+  const inspect = screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' });
+  check.mockResolvedValueOnce({ kind: 'UNCHANGED', receipt }).mockResolvedValueOnce({
+    kind: 'UPDATED',
+    receipt: { ...receipt, revision: 2, receipt: 'd'.repeat(64) },
+  });
+  expect(screen.queryByText(receipt.receipt)).toBeNull();
+  fireEvent.click(inspect);
+  expect(inspect).toBeDisabled();
+  expect(retry).toBeDisabled();
+  fireEvent.submit(retry.closest('form')!);
+  await screen.findByText(/رسید نسبت به پیش از ارسال/);
+  expect(screen.getByText(receipt.receipt)).toBeVisible();
+  fireEvent.click(inspect);
+  await screen.findByText('d'.repeat(64));
+  expect(screen.queryByText(receipt.receipt)).toBeNull();
+  expect(screen.getByText(/نتیجه ارسال مشخص نیست/)).toBeVisible();
+  expect(screen.getByText(/این رسید نتیجه درخواست شما را تأیید نمی‌کند/)).toBeVisible();
+  expect(screen.queryByText(/آخرین رسید تأییدشده/)).toBeNull();
+  const reference = { csrfToken: fields.csrfToken, baseline: fields.baseline };
+  expect(check.mock.calls).toEqual([[reference], [reference]]);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(document.body.innerHTML).not.toContain('پاسخ آزمایشی');
+  expect(document.body.innerHTML).not.toContain('test-é');
   fireEvent.click(retry);
   await screen.findByText('c'.repeat(64));
   expect(submit).toHaveBeenCalledTimes(2);

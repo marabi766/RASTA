@@ -5,19 +5,39 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { formatMoney, toLatinDigits } from '@/lib/format';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { QuotationFields, QuotationReceipt, QuotationResult } from '@/server/rfq-quotation';
+import type {
+  QuotationFields,
+  QuotationReceipt,
+  QuotationResult,
+  ReceiptCheck,
+} from '@/server/rfq-quotation';
 import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
-import { submitQuotation } from './quotation-actions';
+import { checkQuotationReceipt, submitQuotation } from './quotation-actions';
 
-function Receipt({ value }: { value: QuotationReceipt }): React.JSX.Element {
+function Receipt({
+  value,
+  checked,
+}: {
+  value: QuotationReceipt;
+  checked?: 'UNCHANGED' | 'UPDATED';
+}): React.JSX.Element {
   return (
     <section aria-live="polite" className="flex flex-col gap-3">
-      <Alert tone="success">
-        {value.status === 'WITHDRAWN'
-          ? 'انصراف قطعی ثبت شد.'
-          : 'آخرین رسید تأییدشده پیشنهاد محرمانه را همراه شماره نسخه برای پیگیری نگه دارید.'}
-      </Alert>
+      {checked ? (
+        <Alert tone="info">
+          {checked === 'UNCHANGED'
+            ? 'رسید نسبت به پیش از ارسال تغییری نکرده است.'
+            : 'آخرین رسید با وضعیت پیش از ارسال تفاوت دارد.'}{' '}
+          این رسید نتیجه درخواست شما را تأیید نمی‌کند.
+        </Alert>
+      ) : (
+        <Alert tone="success">
+          {value.status === 'WITHDRAWN'
+            ? 'انصراف قطعی ثبت شد.'
+            : 'آخرین رسید تأییدشده پیشنهاد محرمانه را همراه شماره نسخه برای پیگیری نگه دارید.'}
+        </Alert>
+      )}
       <dl className="grid gap-3 sm:grid-cols-2">
         <Fact label="شناسه پیشنهاد">
           <Identifier>{value.quotationId}</Identifier>
@@ -118,13 +138,15 @@ export function QuotationForm({
   useEffect(() => {
     if (review) heading.current?.focus();
   }, [review]);
-  const sending = useRef(false);
+  const busy = useRef(false);
+  const [check, setCheck] = useState<ReceiptCheck | 'CHECKING' | null>(null);
+  const checking = check === 'CHECKING';
   // Only the mounted form retains an uncertain post. Its key and bytes must travel together.
   const held = useRef<FormData | null>(null);
   const retry = failure?.kind === 'UNCONFIRMED';
   function prepare(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    if (!ready || sending.current || !current || review) return;
+    if (!ready || busy.current || !current || review) return;
     if (retry) {
       if (held.current) void send(held.current);
       return;
@@ -145,9 +167,24 @@ export function QuotationForm({
     setReview(draft);
   }
 
+  async function inspectReceipt(): Promise<void> {
+    if (busy.current || !retry || !current || !held.current) return;
+    busy.current = true;
+    setCheck('CHECKING');
+    try {
+      const { csrfToken, baseline } = current;
+      setCheck(await checkQuotationReceipt({ csrfToken, baseline }));
+    } catch {
+      setCheck({ kind: 'UNAVAILABLE' });
+    } finally {
+      busy.current = false;
+    }
+  }
+
   async function send(post: FormData): Promise<void> {
-    if (sending.current) return;
-    sending.current = true;
+    if (busy.current) return;
+    busy.current = true;
+    setCheck(null);
     setPending(true);
     try {
       const result = await submitQuotation(retry ? failure : null, post);
@@ -165,14 +202,14 @@ export function QuotationForm({
       setFailure(retry ? failure : { kind: 'UNCONFIRMED', correlationId: '-' });
     } finally {
       setReview(null);
-      sending.current = false;
+      busy.current = false;
       setPending(false);
     }
   }
 
   return (
     <div dir="rtl" className="flex flex-col gap-4">
-      {receipt && <Receipt value={receipt} />}
+      {receipt && !retry && <Receipt value={receipt} />}
       {current && (
         <form
           method="post"
@@ -324,14 +361,29 @@ export function QuotationForm({
             </Alert>
           )}
           {retry && (
-            <Alert tone="warning">
-              نتیجه ارسال مشخص نیست. فقط پیش از پایان مهلت می‌توانید همان درخواست را تکرار کنید. با
-              تازه‌سازی صفحه، پیش‌نویس پاک می‌شود و آخرین رسید ثبت‌شده را می‌بینید. این رسید ممکن
-              است مربوط به نسخه قبلی باشد.
-              <Button type="button" onClick={() => window.location.reload()}>
-                بررسی آخرین رسید بدون ارسال دوباره
+            <>
+              <Alert tone="warning">
+                نتیجه ارسال مشخص نیست. بررسی رسید، پیش‌نویس را در همین صفحه نگه می‌دارد. با
+                تازه‌سازی صفحه پیش‌نویس پاک می‌شود. فقط پیش از پایان مهلت می‌توانید همان درخواست را
+                تکرار کنید.
+              </Alert>
+              <Button type="button" disabled={pending || checking} onClick={inspectReceipt}>
+                {checking ? 'در حال بررسی رسید…' : 'بررسی آخرین رسید بدون ارسال دوباره'}
               </Button>
-            </Alert>
+              <div aria-live="polite">
+                {check &&
+                  !checking &&
+                  ('receipt' in check ? (
+                    <Receipt value={check.receipt} checked={check.kind} />
+                  ) : check.kind === 'ABSENT' ? (
+                    <Alert tone="info">هنوز رسیدی دیده نشد. نتیجه ارسال همچنان نامشخص است.</Alert>
+                  ) : (
+                    <Alert tone="warning">
+                      بررسی رسید ممکن نشد. پیش‌نویس همچنان در این صفحه است.
+                    </Alert>
+                  ))}
+              </div>
+            </>
           )}
           {review ? (
             <section aria-label="بازبینی نهایی پیشنهاد" className="flex min-w-0 flex-col gap-4">
@@ -392,6 +444,7 @@ export function QuotationForm({
                 disabled={
                   !ready ||
                   pending ||
+                  checking ||
                   (!retry && operation !== 'WITHDRAW' && typeof total !== 'bigint')
                 }
               >

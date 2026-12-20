@@ -12,7 +12,7 @@ import { canAccessQuotation } from './rfq-capability';
 import { compareRfqInstants } from './rfq-instant';
 import { rfqIdSchema } from './rfq-links';
 import { fetchRfq, rfqLifecycleSchema, type RfqDetail } from './rfqs';
-import type { WebSession } from './session';
+import { csrfMatches, type WebSession } from './session';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { actingOrganizationId, tenantCredential } from './session-organization';
@@ -227,6 +227,14 @@ export async function readQuotation(
   session: WebSession,
   rfq: RfqDetail,
 ): Promise<QuotationSnapshot | null> {
+  const snapshot = await readReceipt(session, rfq);
+  return snapshot && { ...snapshot, fields: mintQuotation(session, rfq, snapshot.receipt) };
+}
+
+async function readReceipt(
+  session: WebSession,
+  rfq: RfqDetail,
+): Promise<Pick<QuotationSnapshot, 'receipt'> | null> {
   const org = actingOrganizationId(session);
   if (!org || org === rfq.organizationId || !canAccessQuotation(session)) return null;
   try {
@@ -235,10 +243,10 @@ export async function readQuotation(
       path: '/v1/rfqs/' + encodeURIComponent(rfq.id) + '/quotations/mine',
       credential: tenantCredential(session),
     });
-    if (data === undefined) return { receipt: null, fields: mintQuotation(session, rfq) };
+    if (data === undefined) return { receipt: null };
     const parsed = authenticatedReceipt(session, rfq).safeParse(data);
     if (!parsed.success || !validSnapshot(parsed.data, rfq)) return null;
-    return { receipt: parsed.data, fields: mintQuotation(session, rfq, parsed.data) };
+    return { receipt: parsed.data };
   } catch (error) {
     if (error instanceof GatewayRequestError) return null;
     throw error;
@@ -265,6 +273,15 @@ function validPrevious(previous: QuotationReceipt | null, rfq: RfqDetail): boole
   return previous === null || (previous.status === 'SUBMITTED' && validSnapshot(previous, rfq));
 }
 
+// Withdrawal preserves the receipt, commitment and timestamp of the submitted revision.
+function sameSubmission(previous: QuotationReceipt, receipt: QuotationReceipt): boolean {
+  return (
+    previous.receipt === receipt.receipt &&
+    previous.contentCommitment === receipt.contentCommitment &&
+    compareRfqInstants(previous.receivedAt, receipt.receivedAt) === 0
+  );
+}
+
 function matches(
   receipt: QuotationReceipt,
   rfq: RfqDetail,
@@ -285,11 +302,51 @@ function matches(
   return (
     receipt.status === 'WITHDRAWN' &&
     receipt.revision === expectedRevision &&
-    (!previous ||
-      (previous.receipt === receipt.receipt &&
-        previous.contentCommitment === receipt.contentCommitment &&
-        compareRfqInstants(previous.receivedAt, receipt.receivedAt) === 0))
+    (!previous || sameSubmission(previous, receipt))
   );
+}
+
+function boundBaseline(
+  session: WebSession,
+  token: unknown,
+  now: number,
+): z.infer<typeof baselineSchema> | null {
+  const stamp = verifyPayload(session, PURPOSE, token, baselineSchema, now);
+  return stamp && isBoundSubmissionId(stamp.submissionId, session) ? stamp : null;
+}
+
+const checkSchema = z.strictObject({ baseline: z.string(), csrfToken: z.string().min(1) });
+export type ReceiptCheck =
+  { kind: 'UNAVAILABLE' | 'ABSENT' } | { kind: 'UNCHANGED' | 'UPDATED'; receipt: QuotationReceipt };
+
+// A READ tag authenticates the supplier's record, never the held command. The signed
+// baseline can still identify the RFQ after closing, without extending the write window.
+export async function checkReceipt(session: WebSession, input: unknown): Promise<ReceiptCheck> {
+  const unavailable = { kind: 'UNAVAILABLE' } as const;
+  const request = checkSchema.safeParse(input);
+  if (!request.success || !csrfMatches(session.csrfToken, request.data.csrfToken))
+    return unavailable;
+  const stamp = boundBaseline(session, request.data.baseline, Date.now());
+  if (!stamp || !canAccessQuotation(session)) return unavailable;
+  const detail = await fetchRfq(session, stamp.id, 'SUPPLIER');
+  if (detail.kind !== 'OK' || !validPrevious(stamp.previous, detail.data)) return unavailable;
+  const snapshot = await readReceipt(session, detail.data);
+  if (!snapshot) return unavailable;
+  const { receipt } = snapshot;
+  const { previous } = stamp;
+  if (!receipt) return previous ? unavailable : { kind: 'ABSENT' };
+  if (!previous) return { kind: 'UPDATED', receipt };
+  if (
+    receipt.quotationId !== previous.quotationId ||
+    receipt.revision < previous.revision ||
+    compareRfqInstants(receipt.receivedAt, previous.receivedAt) < 0
+  )
+    return unavailable;
+  if (receipt.revision === previous.revision) {
+    if (!sameSubmission(previous, receipt)) return unavailable;
+    if (receipt.status === 'SUBMITTED') return { kind: 'UNCHANGED', receipt };
+  } else if (receipt.receipt === previous.receipt) return unavailable;
+  return { kind: 'UPDATED', receipt };
 }
 
 export async function writeQuotation(
@@ -303,8 +360,8 @@ export async function writeQuotation(
     form.getAll(BASELINE_FIELD).length !== 1
   )
     return { kind: 'UNAVAILABLE' };
-  const stamp = verifyPayload(session, PURPOSE, form.get(BASELINE_FIELD), baselineSchema, now);
-  if (!stamp || !isBoundSubmissionId(stamp.submissionId, session)) return { kind: 'UNAVAILABLE' };
+  const stamp = boundBaseline(session, form.get(BASELINE_FIELD), now);
+  if (!stamp) return { kind: 'UNAVAILABLE' };
   const replayDeadline = Math.min(
     stamp.deadline,
     stamp.issuedAt + demandReplayWindowSeconds() * 1000,

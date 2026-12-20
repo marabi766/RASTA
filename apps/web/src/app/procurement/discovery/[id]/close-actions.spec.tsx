@@ -20,7 +20,7 @@ import DiscoveryPage from '../page';
 import { checkQuotationStatus } from '../quotation-status-actions';
 import { submitRfqCancel } from './cancel-actions';
 import { submitRfqClose } from './close-actions';
-import { submitQuotation } from './quotation-actions';
+import { checkQuotationReceipt, submitQuotation } from './quotation-actions';
 import RfqPage from './page';
 
 let mockDemandRoles: string | undefined;
@@ -640,6 +640,82 @@ describe('invited supplier quotation', () => {
     },
   );
 
+  function reference(form: FormData) {
+    return { baseline: form.get(BASELINE_FIELD), csrfToken: form.get(CSRF_FIELD) };
+  }
+
+  it('reads unchanged, advanced and withdrawn receipts after a timeout without another write', async () => {
+    answer(rfq);
+    answer(quote);
+    const form = protectedFields(await detail());
+    form.set('operation', 'REVISE');
+    form.set('expectedRevision', '1');
+    form.set('unitPriceMinor', '۱۲۳');
+    form.set('answer.QUALITY', privateText);
+    answer(rfq);
+    gateway.mockRejectedValueOnce(new DOMException(privateText, 'TimeoutError'));
+    expect(await submitQuotation(null, form)).toMatchObject({ kind: 'UNCONFIRMED' });
+    const input = reference(form);
+    session.mockResolvedValueOnce(member('ORG-C', 'SUPPLIER'));
+    expect(await checkQuotationReceipt(input)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+
+    for (const [kind, receipt] of [
+      ['UNCHANGED', quote],
+      ['UPDATED', { ...quote, revision: 2, receipt: 'c'.repeat(64) }],
+      ['UPDATED', { ...quote, status: 'WITHDRAWN', withdrawnAt: rfq.issuedAt }],
+    ] as const) {
+      answer(rfq);
+      answer(receipt);
+      expect(await checkQuotationReceipt(input)).toEqual({ kind, receipt });
+    }
+    expect(gateway.mock.calls.map(([url, init]) => [String(url), init?.method])).toEqual([
+      [rfqPath, 'GET'],
+      [path, 'PUT'],
+      [rfqPath, 'GET'],
+      [path, 'GET'],
+      [rfqPath, 'GET'],
+      [path, 'GET'],
+      [rfqPath, 'GET'],
+      [path, 'GET'],
+    ]);
+    for (const [, init] of gateway.mock.calls.slice(2)) {
+      expect(init?.body).toBeUndefined();
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-organization-id')).toBe('ORG-B');
+      expect(headers.get('authorization')).toBe('Bearer ' + supplier.accessToken);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+  });
+
+  it('refuses invalid references, lost access and unverified or inconsistent reads privately', async () => {
+    answer(rfq);
+    answer(quote);
+    const input = reference(protectedFields(await detail()));
+    const unavailable = { kind: 'UNAVAILABLE' };
+    for (const change of [{ csrfToken: 'bad' }, { baseline: 'bad' }, { note: privateText }]) {
+      expect(await checkQuotationReceipt({ ...input, ...change })).toEqual(unavailable);
+    }
+    for (const denied of [null, mixed, { ...supplier, subject: 'another' }]) {
+      session.mockResolvedValueOnce(denied);
+      expect(await checkQuotationReceipt(input)).toEqual(unavailable);
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    answer({ detail: privateText }, 403);
+    expect(await checkQuotationReceipt(input)).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    answer(rfq);
+    gateway.mockResolvedValueOnce(Response.json(quote));
+    expect(await checkQuotationReceipt(input)).toEqual(unavailable);
+    answer(rfq);
+    answer({ ...quote, receipt: 'c'.repeat(64) });
+    expect(await checkQuotationReceipt(input)).toEqual(unavailable);
+    answer(rfq);
+    emptyReceipt();
+    expect(await checkQuotationReceipt(input)).toEqual(unavailable);
+    expect(gateway.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
   it('recovers the recorded receipt after a lost reply across closing without replay', async () => {
     jest.setSystemTime(Date.parse(rfq.quotationClosingAt) - 1);
     const form = await draft();
@@ -647,8 +723,17 @@ describe('invited supplier quotation', () => {
     gateway.mockRejectedValueOnce(new Error(privateText));
     const lost = await submitQuotation(null, form);
     if (lost.kind !== 'UNCONFIRMED') throw new Error('Expected a lost reply');
+    answer(rfq);
+    emptyReceipt();
+    expect(await checkQuotationReceipt(reference(form))).toEqual({ kind: 'ABSENT' });
     jest.setSystemTime(Date.parse(rfq.quotationClosingAt));
     expect(await submitQuotation(lost, form)).toEqual(lost);
+    answer(closed);
+    answer(quote);
+    expect(await checkQuotationReceipt(reference(form))).toEqual({
+      kind: 'UPDATED',
+      receipt: quote,
+    });
     for (const state of [rfq, closed]) {
       answer(state);
       answer(quote);
