@@ -296,14 +296,17 @@ it('drops previous awards on a tenant switch and makes a fresh, scoped GET even 
   });
 });
 
-it.each([403, 404, 503])(
+it.each([400, 401, 403, 404, 408, 429, 502, 503, 504])(
   'does not present a missing or denied simulation as zero (%i)',
   async (status) => {
     const html = await render(member(), fixture, status);
     expect(html).toContain(
-      status === 503
-        ? 'دریافت امتیازهای صدور بیمه‌نامه ممکن نشد'
-        : 'سابقهٔ شبیه‌سازی در دسترس نیست',
+      status === 403 || status === 404
+        ? 'سابقهٔ شبیه‌سازی در دسترس نیست'
+        : 'دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد',
+    );
+    expect(html.includes('name="issuanceReference"')).toBe(
+      [408, 429, 502, 503, 504].includes(status),
     );
     expect(html).not.toMatch(/هنوز امتیازی برای صدور|جمع امتیازهای صدور|۱۴٬۳۴۶/);
   },
@@ -379,7 +382,7 @@ it.each([
   })),
 ])('rejects malformed or mixed original-only evidence as a whole (case %#)', async (change) => {
   const section = issuanceSection(await render(member(), { ...originalOnly, ...change }));
-  expect(section).toContain('دریافت امتیازهای صدور بیمه‌نامه ممکن نشد');
+  expect(section).toContain('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد');
   expect(section).not.toMatch(/صدور ۱|امتیاز اولیه|جمع امتیاز|<form|هنوز امتیازی/);
 });
 
@@ -397,7 +400,8 @@ it.each([
   },
 ])('withholds inconsistent or unexpected data (case %#)', async (change) => {
   const html = await render(member(), { ...fixture, ...change });
-  expect(html).toContain('دریافت امتیازهای صدور بیمه‌نامه ممکن نشد');
+  expect(html).toContain('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد');
+  expect(html).not.toContain('name="issuanceReference"');
   expect(html).not.toContain('جمع امتیازهای صدور');
 });
 

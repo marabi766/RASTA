@@ -30,10 +30,12 @@ function canRetry(result: Result | null): boolean {
 export function IssuanceLookup({
   csrf,
   submission,
+  historyUnavailable = false,
   row,
 }: {
   csrf: string;
   submission: string;
+  historyUnavailable?: boolean;
   row?: RecheckTarget & { number: string };
 }): React.JSX.Element {
   const [result, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(null);
@@ -135,6 +137,8 @@ export function IssuanceLookup({
         شناسهٔ صدور بیمه‌نامه
       </Label>
       <p className="text-sm text-content-muted" id="issuance-hint">
+        {historyUnavailable &&
+          'تا زمان دریافت سابقه، می‌توانید امتیاز هر صدور را جداگانه بررسی کنید. '}
         برای دیدن امتیاز همین صدور و اصلاح بابت ابطال، شناسهٔ کامل را با رعایت بزرگی و کوچکی حروف
         وارد کنید.
       </p>
