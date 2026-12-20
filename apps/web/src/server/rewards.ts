@@ -147,6 +147,7 @@ function purchaseRuleToken(session: WebSession, grantId: string): string {
 
 export interface PurchaseGroup {
   readonly detailToken?: string;
+  readonly selectedRulePoints?: number;
   readonly reversal?: z.infer<typeof purchaseReversal>;
   readonly previousReversal?: z.infer<typeof purchaseReversal>;
   readonly outstandingRuleCount?: number;
@@ -617,6 +618,9 @@ export async function fetchMyRewards(
     if (result.kind !== 'OK') return result;
     const { totalPoints, grossPoints, outstandingRuleCount, outstandingPoints, grants } =
       result.data;
+    // Filtered history signs the one grant for this rule on this purchase.
+    // The rule filter itself may refer to a grant on another page.
+    const selectedGrant = selected ? grants.find(({ id }) => id === link.grantId) : undefined;
     // Two distinct purchase details cannot share even one posted grant.
     if (comparedIds) {
       for (const { id } of grants) {
@@ -641,6 +645,7 @@ export async function fetchMyRewards(
         purchaseGroups: [
           {
             subtotal: grossPoints,
+            ...(selectedGrant && { selectedRulePoints: selectedGrant.points }),
             reversal: result.data.reversal,
             previousReversal,
             outstandingRuleCount,
