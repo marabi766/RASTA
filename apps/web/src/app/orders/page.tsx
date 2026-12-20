@@ -79,7 +79,7 @@ function renderOrdersPage(session: WebSession, list: ReactElement | null): React
       key={actingScope(session)}
       topBar={
         <TopBar
-          organizationName={list ? <PortalTenantName session={session} /> : 'سازمان فعال'}
+          organizationName={<PortalTenantName session={session} />}
           logoutCsrfToken={session.csrfToken}
         />
       }

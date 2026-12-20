@@ -45,6 +45,10 @@ jest.mock('@/server/orders', () => ({
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+// Keep the shell's async organization lookup separate from order and disclosure reads.
+jest.mock('@/app/PortalTenantName', () => ({
+  PortalTenantName: ({ session }: { session: WebSession }) => session.organizationId,
+}));
 jest.mock('../marketplace/[productId]/place-order-actions', () => ({
   submitPlaceOrder: jest.fn(),
 }));
@@ -887,6 +891,9 @@ async function expectOrdersRestart(
   cleanup();
   const page = await OrdersPage({ searchParams: Promise.resolve(query) });
   render(page);
+  expect(document.querySelector('[data-workspace-tenant]')).toHaveTextContent(
+    active.organizationId!,
+  );
   expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([]);
   expect(jest.mocked(callGatewayWrite).mock.calls).toHaveLength(0);
   gateway.mockReset();
@@ -895,6 +902,7 @@ async function expectOrdersRestart(
   });
   const main = within(screen.getByRole('main'));
   expect(main.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+  expect(screen.getByRole('main').querySelector('form')).toBeNull();
   expect(main.queryByRole('navigation', { name: 'فیلتر وضعیت سفارش' })).toBeNull();
   const restart = href(main.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' }));
   expect(restart).toBe('/orders');
