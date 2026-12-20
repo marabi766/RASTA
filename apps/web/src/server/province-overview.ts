@@ -17,7 +17,7 @@ import {
   readPlatformData,
 } from './platform-organizations';
 import { provinceProfile } from './province';
-import { actingOrganizationId } from './session-organization';
+import { actingOrganizationId, pinnedOrganizationFor, sessionAuthority } from './session-organization';
 import type { WebSession } from './session';
 
 const DIRECTORY_LIMIT = 100;
@@ -123,7 +123,11 @@ async function loadCoverage(session: WebSession) {
   const requests = offices.length
     ? await collect(session, cursor => REGISTRATION_REQUESTS + pendingSearch(cursor), requestPage)
     : null;
-  return { total: rows.length, provinceId, offices, requests };
+  // Legacy location text can place an office on the board, but cannot prove a pin's province.
+  const localPin = rows.some(
+    (row) => row.id === session.organizationId && row.metadata?.provinceId === provinceId,
+  );
+  return { total: rows.length, provinceId, offices, requests, localPin };
 }
 
 interface RegistrationDay {
@@ -151,7 +155,25 @@ export async function registrationAgenda(session: WebSession): Promise<Registrat
 
 export async function fetchProvinceSnapshot(session: WebSession): Promise<ProvinceSnapshot | null> {
   const coverage = await loadCoverage(session);
-  if (!coverage) return null;
+  return coverage ? snapshot(coverage) : null;
+}
+
+export async function fetchProvinceAdministration(
+  session: WebSession,
+): Promise<{ board: ProvinceSnapshot | null; canViewConfiguration: boolean }> {
+  const coverage = await loadCoverage(session);
+  if (!coverage) return { board: null, canViewConfiguration: false };
+  const authority = sessionAuthority(session);
+  const canViewConfiguration =
+    authority !== null &&
+    !authority.roles.includes('AUDITOR') &&
+    (authority.organizationId === null
+      ? pinnedOrganizationFor(session.accessToken) === null
+      : coverage.localPin);
+  return { board: snapshot(coverage), canViewConfiguration };
+}
+
+function snapshot(coverage: NonNullable<Awaited<ReturnType<typeof loadCoverage>>>): ProvinceSnapshot {
   const { total, provinceId, offices, requests } = coverage;
   if (!offices.length) return { total, offices: [], pending: null };
   const counts = new Map(offices.map(({ id }) => [id, 0]));
