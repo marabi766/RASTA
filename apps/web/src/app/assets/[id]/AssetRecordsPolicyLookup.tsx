@@ -251,6 +251,23 @@ function HistoryComparison({ history }: { history: readonly PolicyItem[] }): Rea
 
 const REVEAL_POLICY = 'نمایش در فهرست بیمه‌نامه‌ها';
 
+interface Interval {
+  readonly from: number;
+  readonly until: number;
+}
+
+function missingPeriods(day: Interval, periods: readonly Interval[]): Interval[] {
+  const gaps: Interval[] = [];
+  let cursor = day.from;
+  // Periods are clipped to the day. Nested or touching records cannot reopen a gap.
+  for (const { from, until } of [...periods].sort((a, b) => a.from - b.from)) {
+    if (cursor < from) gaps.push({ from: cursor, until: from });
+    cursor = Math.max(cursor, until);
+  }
+  if (cursor < day.until) gaps.push({ from: cursor, until: day.until });
+  return gaps;
+}
+
 function HistoryByDate({
   history,
   onReveal,
@@ -261,6 +278,7 @@ function HistoryByDate({
   const field = useRef<HTMLDivElement>(null);
   const [reset, setReset] = useState(0);
   const [day, setDay] = useState<string | null>('');
+  const [coverage, setCoverage] = useState('');
   const applyCalendarDay = useEffectEvent((value: string): void => {
     if (value && value !== day) setDay(value);
   });
@@ -292,11 +310,14 @@ function HistoryByDate({
   const start = midnight(0);
   const end = midnight(1);
   const matches = day
-    ? history.filter(
-        ({ validFrom, validTo }) =>
-          Math.max(start, Date.parse(validFrom)) < Math.min(end, Date.parse(validTo)),
-      )
+    ? history.flatMap((policy) => {
+        if (coverage && policy.coverage !== coverage) return [];
+        const from = Math.max(start, Date.parse(policy.validFrom));
+        const until = Math.min(end, Date.parse(policy.validTo));
+        return from < until ? [{ policy, from, until }] : [];
+      })
     : [];
+  const gaps = day && coverage ? missingPeriods({ from: start, until: end }, matches) : null;
   return (
     <fieldset
       dir="rtl"
@@ -307,7 +328,7 @@ function HistoryByDate({
         <div ref={field} className="min-w-0 flex-1">
           <Field
             label="تاریخ شمسی به وقت تهران"
-            hint="همهٔ دوره‌های قابل مشاهده که حتی بخشی از این روز را در بر می‌گیرند، مستقل از فیلترهای فهرست نمایش داده می‌شوند."
+            hint="دوره‌های قابل مشاهده در این روز مستقل از فیلترهای فهرست بررسی می‌شوند. برای دیدن فاصله‌های زمانی، پس از ورود تاریخ نوع پوشش را انتخاب کنید."
             error={day === null ? 'تاریخ شمسی معتبر وارد کنید.' : undefined}
           >
             {(control) => (
@@ -329,6 +350,7 @@ function HistoryByDate({
             tone="secondary"
             onClick={() => {
               setDay('');
+              setCoverage('');
               setReset((value) => value + 1);
             }}
           >
@@ -336,6 +358,27 @@ function HistoryByDate({
           </Button>
         )}
       </div>
+      {day && (
+        <Field label="نوع پوشش در روز انتخابی">
+          {(control) => (
+            <select
+              {...control}
+              className={controlClassName}
+              value={coverage}
+              onChange={({ currentTarget: { value } }) =>
+                setCoverage(POLICY_COVERAGES.find((known) => known === value) ?? '')
+              }
+            >
+              <option value="">همهٔ پوشش‌ها</option>
+              {POLICY_COVERAGES.map((kind) => (
+                <option key={kind} value={kind}>
+                  {policyCoverageLabel(kind)}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
+      )}
       <p aria-live="polite">
         {day &&
           (matches.length
@@ -348,9 +391,31 @@ function HistoryByDate({
           تأیید نمی‌کند.
         </p>
       )}
+      {gaps && (
+        <section aria-label="فاصله‌های زمانی در سوابق" aria-live="polite" className="space-y-1">
+          <p>این بررسی شامل سوابق قابل مشاهدهٔ همین نوع پوشش، حتی بیمه‌نامه‌های لغوشده، است.</p>
+          {gaps.length ? (
+            <>
+              <p className="font-medium">
+                بازه‌های بدون سابقهٔ {policyCoverageLabel(coverage)} به وقت تهران
+              </p>
+              <ul className="list-inside list-disc">
+                {gaps.map(({ from, until }) => (
+                  <li key={from}>
+                    از {comparisonTime(new Date(from).toISOString())} تا پیش از{' '}
+                    {comparisonTime(new Date(until).toISOString())}
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p>در سوابق قابل مشاهدهٔ {policyCoverageLabel(coverage)} برای این روز فاصله‌ای نیست.</p>
+          )}
+        </section>
+      )}
       {matches.length > 0 && (
         <ul className="divide-y divide-border [overflow-wrap:anywhere]">
-          {matches.map((p) => (
+          {matches.map(({ policy: p }) => (
             <li key={p.id} className="space-y-1 py-2">
               <p className="font-medium">
                 <Identifier>{p.number}</Identifier> — <IsolatedText>{p.insurer}</IsolatedText> —{' '}

@@ -781,6 +781,66 @@ describe('fixture comparison', () => {
       const start = '2027-01-10T20:30:00.000Z';
       const end = '2027-01-11T20:30:00.000Z';
       const day = '۱۴۰۵/۱۰/۲۱';
+      const gapLabel = 'فاصله‌های زمانی در سوابق';
+      const summary = (): HTMLElement => byDate().getByRole('region', { name: gapLabel });
+      const selectCoverage = (value: string): void => {
+        fireEvent.change(byDate().getByRole('combobox', { name: 'نوع پوشش در روز انتخابی' }), {
+          target: { value },
+        });
+      };
+      const gapTimes = (): string[] =>
+        Array.from(summary().querySelectorAll('time'), (time) => time.dateTime);
+
+      it('merges unordered, adjacent and nested records without bridging a midday gap across coverages', () => {
+        const noon = '2027-01-11T08:30:00.000Z';
+        const afternoon = '2027-01-11T09:30:00.000Z';
+        const morning = another(1, { validTo: '2027-01-11T04:30:00Z' });
+        const adjacent = another(2, { validFrom: morning.validTo, validTo: noon });
+        const nested = another(3, {
+          validFrom: '2027-01-11T05:30:00Z',
+          validTo: '2027-01-11T06:30:00Z',
+        });
+        const late = another(4, { validFrom: afternoon, validTo: '2027-01-12T00:00:00Z' });
+        const other = another(5, { coverage: 'COMPREHENSIVE', validFrom: start, validTo: end });
+        const records = [late, nested, other, adjacent, morning];
+        render(<AssetRecords now={NOW} inspections={ok([])} policies={ok(records)} />);
+        enterDate(day);
+        expect(byDate().queryByRole('region')).toBeNull();
+        selectCoverage('THIRD_PARTY');
+        expect(gapTimes()).toEqual([noon, afternoon]);
+        expect(summary()).toHaveTextContent('بازه‌های بدون سابقهٔ شخص ثالث به وقت تهران');
+        expect(summary()).toHaveTextContent('از ۱۴۰۵/۱۰/۲۱ ۱۲:۰۰ تا پیش از ۱۴۰۵/۱۰/۲۱ ۱۳:۰۰');
+        expect(byDate().queryByText(other.policyNumber)).toBeNull();
+        expect(byDate().getByText(/استعلام زنده از بیمه‌گر را تأیید نمی‌کند/)).toBeVisible();
+        selectCoverage('COMPREHENSIVE');
+        expect(summary()).toHaveTextContent('برای این روز فاصله‌ای نیست');
+        expect(gapTimes()).toEqual([]);
+        selectCoverage('');
+        expect(byDate().queryByRole('region')).toBeNull();
+        expect(byDate().getAllByRole('listitem')).toHaveLength(records.length);
+      });
+
+      it('keeps millisecond gaps at both midnights and recomputes from visible history only', () => {
+        const from = '2027-01-10T20:30:00.001Z';
+        const until = '2027-01-11T20:29:59.999Z';
+        const before = another(1, { validTo: start });
+        const after = another(2, { validFrom: end, validTo: '2027-01-12T20:30:00Z' });
+        const inside = another(3, { validFrom: from, validTo: until, status: 'CANCELLED' });
+        const props = { now: NOW, inspections: ok([]) };
+        const { rerender } = render(
+          <AssetRecords {...props} policies={ok([before, inside, after])} />,
+        );
+        enterDate(day);
+        selectCoverage('THIRD_PARTY');
+        expect(gapTimes()).toEqual([start, from, until, end]);
+        expect(summary()).toHaveTextContent('لغوشده');
+        expect(summary()).toHaveTextContent('۲۳:۵۹:۵۹٫۹۹۹ تا پیش از ۱۴۰۵/۱۰/۲۲ ۰۰:۰۰');
+        rerender(<AssetRecords {...props} policies={ok([before, after])} />);
+        expect(gapTimes()).toEqual([start, end]);
+        expect(byDate().queryByText(inside.policyNumber)).toBeNull();
+        rerender(<AssetRecords {...props} policies={{ kind: 'FORBIDDEN' }} />);
+        expect(screen.queryByRole('region', { name: gapLabel })).toBeNull();
+      });
 
       it('includes even a millisecond of overlap but excludes either touching endpoint', async () => {
         const brief = { ...matched, validTo: '2027-01-10T20:30:00.001Z' };
@@ -819,6 +879,10 @@ describe('fixture comparison', () => {
         render(<AssetRecords now={NOW} inspections={ok([])} policies={ok([before, after])} />);
         enterDate('۱۴۰۰/۰۱/۰۲');
         expect(byDate().getByRole('listitem')).toHaveTextContent(before.policyNumber);
+        selectCoverage('LIABILITY');
+        expect(gapTimes()).toEqual(['2021-03-21T20:30:00.000Z', '2021-03-22T19:30:00.000Z']);
+        enterDate('۱۴۰۰/۱۳/۰۲');
+        expect(byDate().queryByRole('region')).toBeNull();
       });
 
       it('handles an empty day, picker selection, invalid input and manual clearing', async () => {
