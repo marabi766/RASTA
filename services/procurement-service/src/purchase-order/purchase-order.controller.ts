@@ -68,7 +68,9 @@ export class PurchaseOrderController {
   @Header('Cache-Control', 'private, no-store')
   @ApiOperation({
     operationId: 'listBuyerPurchaseOrderApprovals',
-    summary: 'List approval status and required steps for a buyer’s RFQ',
+    summary: 'List buyer approval rounds, newest first',
+    description:
+      'Each round includes its required steps and the original requested terms. Terms are null without quotation opening access or before evaluation. Approval does not issue a purchase order.',
   })
   @ApiOkResponse({ schema: toJsonSchema(approvalStatusesSchema) })
   listApprovals(@Param('id', zodPipe(openingId)) id: string): Promise<ApprovalStatuses> {

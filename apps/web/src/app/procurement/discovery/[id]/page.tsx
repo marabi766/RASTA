@@ -293,14 +293,38 @@ async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<Re
   if (!result.data.items.length) return <p>درخواست تأییدی برای این استعلام ثبت نشده است.</p>;
   return (
     <div dir="rtl" className="space-y-4">
-      {result.data.items.map(({ status, currentStepOrder, steps }, index) => (
-        <div key={index}>
-          <h3 className="font-semibold">درخواست {formatCount(index + 1)}</h3>
+      {result.data.items.map(({ status, currentStepOrder, steps, terms }, index) => (
+        <div key={result.data.items.length - index} className="space-y-3">
+          <h3 className="font-semibold">درخواست {formatCount(result.data.items.length - index)}</h3>
           {status === 'APPROVED' && <p className="font-medium">درخواست تأیید شد.</p>}
           {status === 'REJECTED' && (
             <Alert tone="warning">
               <strong>درخواست رد شد.</strong> مرحلهٔ رد درخواست مشخص نیست.
             </Alert>
+          )}
+          {terms ? (
+            <>
+              <h4 className="font-semibold">شرایط ثبت‌شده هنگام درخواست</h4>
+              <dl className="grid gap-3 sm:grid-cols-2">
+                <Fact label="نسخه استعلام">{formatCount(terms.rfqVersion)}</Fact>
+                <Fact label="شناسه تأمین‌کننده">
+                  <Identifier>{terms.supplierOrganizationId}</Identifier>
+                </Fact>
+                <Fact label="شناسه پیشنهاد">
+                  <Identifier>{terms.quotationId}</Identifier>
+                </Fact>
+                <Fact label="نسخه پیشنهاد">{formatCount(terms.revision)}</Fact>
+                <Fact label="مقدار">{formatCount(terms.quantity)}</Fact>
+                <Fact label="قیمت واحد">
+                  <bdi>{formatMoney(terms.unitPriceMinor)}</bdi>
+                </Fact>
+                <Fact label="مبلغ کل">
+                  <bdi>{formatMoney(terms.amountMinor)}</bdi>
+                </Fact>
+              </dl>
+            </>
+          ) : (
+            <p>شرایط مالی این درخواست برای شما قابل نمایش نیست.</p>
           )}
           <ol className="space-y-3">
             {steps.map((step) => {

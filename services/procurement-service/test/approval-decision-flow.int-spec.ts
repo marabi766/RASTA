@@ -336,6 +336,23 @@ it('recovers a lost rejection once, without issuing a PO or disclosing it after 
       WHERE organization_id=${organizationId} AND rfq_id=${id} AND id=${approvalId} AND status='PENDING'`;
     const detail = approvalDetailSchema.parse(rows[0]);
     expect(detail.terms.amountMinor).toBe(amountMinor);
+    const history = '/v1/rfqs/' + id + '/purchase-order-approvals';
+    const round = {
+      steps: [{ stepOrder: 1, authorityOrganizationId: authority, role: reviewerRole, label }],
+      terms: {
+        rfqId: id,
+        rfqVersion: selection.expectedVersion,
+        quotationId: selection.quotationId,
+        revision: selection.expectedRevision,
+        supplierOrganizationId: suppliers[0],
+        quantity: rfqQuantity,
+        unitPriceMinor,
+        amountMinor,
+      },
+    };
+    await requester.get(history).expect(200, {
+      items: [{ ...round, status: 'PENDING', currentStepOrder: 1 }],
+    });
     const { scope, caller } = observation(
       approvalId,
       authority,
@@ -372,6 +389,9 @@ it('recovers a lost rejection once, without issuing a PO or disclosing it after 
     });
     const committed = await events(organizationId);
     expect(committed).toHaveLength(2);
+    await requester.get(history).expect(200, {
+      items: [{ ...round, status: 'REJECTED', currentStepOrder: null }],
+    });
     const requested = purchaseOrderApprovalActionPayloadSchema.parse(
       eventEnvelopeSchema.parse(committed[0]!.payload).payload,
     );

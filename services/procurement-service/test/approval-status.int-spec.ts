@@ -54,6 +54,7 @@ async function isolated(
     RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
     PROCUREMENT_DEMAND_ROLES: [reader],
     PROCUREMENT_RFQ_ISSUER_ROLES: ['ORGANIZATION_ADMIN'],
+    PROCUREMENT_RFQ_OPEN_ROLES: [reader],
     PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: 30000,
     PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: 5000,
   } as ProcurementRuntimeEnv;
@@ -102,7 +103,17 @@ describe('isolated HTTP approval status', () => {
   const organizationId = newOrganizationId();
   const rfqId = 'RFQ_' + '2'.repeat(26);
   const steps = requiredSteps(organizationId);
-  const pending = { status: 'PENDING', currentStepOrder: 2, steps };
+  const terms = {
+    rfqId,
+    rfqVersion: 6,
+    quotationId: 'QOT_' + '1'.repeat(26),
+    revision: 1,
+    supplierOrganizationId: newOrganizationId(),
+    quantity: 3,
+    unitPriceMinor,
+    amountMinor: '27021597764222979',
+  };
+  const pending = { status: 'PENDING', currentStepOrder: 2, steps, terms };
   const chain = steps.map((step, index) => ({ ...step, stepOrder: index === 0 ? 1 : 3 }));
   const query = jest.fn<Promise<unknown[]>, [TemplateStringsArray, ...unknown[]]>();
   let f: Awaited<ReturnType<typeof isolated>>;
@@ -131,23 +142,71 @@ describe('isolated HTTP approval status', () => {
       .expect('Cache-Control', 'private, no-store');
     expect(f.read).toHaveBeenCalledWith(userId);
     expect(query).toHaveBeenCalledTimes(1);
-    const [sql, org, id, memberships] = query.mock.calls[0]!;
+    const [sql, prices, org, id, memberships] = query.mock.calls[0]!;
+    expect(prices).toBe(true);
     expect([org, id]).toEqual([organizationId, rfqId]);
     expect(memberships).toEqual(expect.arrayContaining([organizationId, signed, current]));
     expect(sql.join('?')).toMatch(/a\.organization_id = r\.organization_id AND a\.rfq_id = r\.id/);
+    expect(sql.join('?')).toContain("a.terms->'unitPriceMinor'");
+    expect(sql.join('?')).toContain("r.status = 'EVALUATED'");
     expect(sql.join('?')).not.toMatch(
-      /\b(insert|update|delete|terms|quotation_id|requester|policy_snapshot)\b/i,
+      /\b(insert|update|delete|quotation_id|requester|policy_snapshot|justification|matrixDigest)\b|q\.revision/i,
     );
     expect(f.audit).not.toHaveBeenCalled();
   });
 
+  it.each(['signed', 'live'])('redacts prices without the %s opening grant', async (source) => {
+    const statusOnly = { ...pending, terms: null };
+    const nonOpener = 'ORGANIZATION_ADMIN';
+    if (source === 'live') f.live.memberships[0]!.roles = [nonOpener];
+    const token = actor(organizationId, [source === 'signed' ? nonOpener : reader], {
+      rastaUserId: userId,
+    });
+    query.mockResolvedValueOnce([statusOnly]);
+    await f.get(rfqId, token).expect(200, { items: [statusOnly] });
+    expect(query.mock.calls[0]![1]).toBe(false);
+    const denied = await f.get(rfqId, token).expect(404);
+    expectNotDisclosed([denied.body, f.audit.mock.calls], [unitPriceMinor, terms.quotationId]);
+  });
+
+  it.each(['signed', 'live', 'foreign RFQ'])('conceals a %s snapshot conflict', async (source) => {
+    const supplier = terms.supplierOrganizationId;
+    if (source === 'live')
+      f.live.memberships.push({ organizationId: supplier, roles: ['SUPPLIER'] });
+    const token = actor(organizationId, [reader], {
+      memberships: source === 'signed' ? [supplier] : [],
+      rastaUserId: userId,
+    });
+    const id = source === 'foreign RFQ' ? 'RFQ_' + '3'.repeat(26) : rfqId;
+    const denied = await f.get(id, token).expect(404);
+    expect(f.audit).toHaveBeenCalledTimes(1);
+    expectNotDisclosed(
+      [denied.body, f.audit.mock.calls],
+      [supplier, unitPriceMinor, terms.quotationId],
+    );
+  });
+
+  it.each([
+    { amountMinor: '27021597764222978' },
+    { unitPriceMinor: '0' + unitPriceMinor },
+    { amountMinor: '9223372036854775808', unitPriceMinor: '4611686018427387904', quantity: 2 },
+    { justification: answer },
+  ])('withholds all rounds for invalid requested terms %#', async (invalid) => {
+    query.mockResolvedValueOnce([pending, { ...pending, terms: { ...terms, ...invalid } }]);
+    const denied = await f.get(rfqId).expect(500);
+    expectNotDisclosed(
+      [denied.body, f.audit.mock.calls],
+      [unitPriceMinor, terms.quotationId, answer],
+    );
+  });
+
   it.each(['APPROVED', 'REJECTED'])(
-    'reads steps 1 → 3 → %s without exposing terms',
+    'retains the same requested terms at steps 1 → 3 → %s',
     async (status) => {
       for (const snapshot of [
-        { status: 'PENDING', currentStepOrder: 1, steps: chain },
-        { status: 'PENDING', currentStepOrder: 3, steps: chain },
-        { status, currentStepOrder: null, steps: chain },
+        { status: 'PENDING', currentStepOrder: 1, steps: chain, terms },
+        { status: 'PENDING', currentStepOrder: 3, steps: chain, terms },
+        { status, currentStepOrder: null, steps: chain, terms },
       ]) {
         query.mockResolvedValueOnce([snapshot]);
         await f
@@ -170,7 +229,7 @@ describe('isolated HTTP approval status', () => {
   ])(
     'withholds the whole list for status %s and invalid cursor %p',
     async (status, currentStepOrder) => {
-      query.mockResolvedValueOnce([pending, { status, currentStepOrder, steps: chain }]);
+      query.mockResolvedValueOnce([pending, { status, currentStepOrder, steps: chain, terms }]);
       const result = await f.get(rfqId).expect(500);
       expect(f.audit).toHaveBeenCalledTimes(1);
       expectNotDisclosed(
@@ -186,7 +245,7 @@ describe('isolated HTTP approval status', () => {
     ['empty', []],
   ])('withholds approved requests with %s steps', async (_reason, invalidSteps) => {
     query.mockResolvedValueOnce([
-      { status: 'APPROVED', currentStepOrder: null, steps: invalidSteps },
+      { status: 'APPROVED', currentStepOrder: null, steps: invalidSteps, terms },
     ]);
     const result = await f.get(rfqId).expect(500);
     expect(f.audit).toHaveBeenCalledTimes(1);
@@ -198,14 +257,14 @@ describe('isolated HTTP approval status', () => {
 
   it('distinguishes an empty owned list from a concealed RFQ and audits the latter', async () => {
     query
-      .mockResolvedValueOnce([{ status: null, currentStepOrder: null, steps: null }])
+      .mockResolvedValueOnce([{ status: null, currentStepOrder: null, steps: null, terms: null }])
       .mockResolvedValueOnce([]);
     await f.get(rfqId).expect(200, { items: [] });
     const outsider = newOrganizationId();
     f.live.memberships = [{ organizationId: outsider, roles: [reader] }];
     const token = actor(outsider, [reader], { rastaUserId: userId });
     const denied = await f.get(rfqId, token).expect(404);
-    expect(query.mock.calls[1]?.slice(1, 3)).toEqual([outsider, rfqId]);
+    expect(query.mock.calls[1]?.slice(2, 4)).toEqual([outsider, rfqId]);
     expectNotDisclosed(
       [denied.body, f.audit.mock.calls],
       [organizationId, ...steps.map((s) => s.label)],
@@ -370,7 +429,8 @@ describe('PostgreSQL buyer approval status', () => {
     expect(before).toEqual([{ id: approvalId, version: expect.any(String) }]);
     const f = await isolated(organizationId, prisma, h.clock, await h.clock.now(prisma.client));
     try {
-      const expected = { items: [{ status: 'PENDING', currentStepOrder: 2, steps }] };
+      // This synthetic request predates evaluation. Its quotation is still sealed.
+      const expected = { items: [{ status: 'PENDING', currentStepOrder: 2, steps, terms: null }] };
       await f.get(rfqId).expect(200, expected);
       await f.get(rfqId).expect(200, expected);
       expect(f.audit).not.toHaveBeenCalled();
