@@ -237,18 +237,23 @@ export class PaymentReconciliationOperator {
   }
 
   async listEscalated({
+    awaitingReview,
     cursor,
     limit,
   }: ListEscalatedReconciliationsQuery): Promise<EscalatedReconciliationPage> {
     this.authorize();
+    const organizationId = getOrganizationId();
     const tasks = this.prisma.client.paymentReconciliationTask;
-    // Requeue retains the escalation timestamp. Both reads must check current membership.
-    const scope = {
-      organizationId: getOrganizationId(),
+    // Rejection leaves the task escalated. Recheck queue membership even for the cursor.
+    const scope: Prisma.PaymentReconciliationTaskWhereInput = {
+      organizationId,
       kind: { in: ['REFUND', 'UNCREDITED_REFUND'] },
       status: 'ESCALATED',
       escalatedAt: { not: null },
-    } satisfies Prisma.PaymentReconciliationTaskWhereInput;
+    };
+    if (awaitingReview) {
+      scope.resolutions = { some: { organizationId, status: 'PENDING_APPROVAL' } };
+    }
     const boundary = await resolveCursor(cursor, async (id) => {
       const task = await tasks.findFirst({
         where: { ...scope, id },

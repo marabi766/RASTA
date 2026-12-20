@@ -59,13 +59,19 @@ export class PaymentReconciliationController {
       'Resolvers only. Returns items ordered by escalation time then task id, both descending, ' +
       'with hasMore and nextCursor. Each item contains id, paymentIntentId, kind, status, ' +
       'attempts, lastOutcome and escalatedAt. Use paymentIntentId for details. Restart from the first ' +
-      'page if the cursor leaves the queue (400).',
+      'page if the cursor leaves the filtered queue (400).',
   })
   @ApiResponse({ status: 200, description: 'Page of current escalations' })
   @ApiResponse({ status: 400, description: 'Invalid query or cursor outside this queue' })
   @ApiResponse({ status: 401, description: 'Authentication required' })
   @ApiResponse({ status: 403, description: 'Resolver access required' })
   @ApiResponse({ status: 500, description: 'Internal error' })
+  @ApiQuery({
+    name: 'awaitingReview',
+    required: false,
+    schema: { type: 'boolean', default: false },
+    description: 'When true, only include tasks with a resolution pending approval.',
+  })
   @ApiQuery({
     name: 'cursor',
     type: String,
