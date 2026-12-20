@@ -50,6 +50,7 @@ export function visiblePortalNavigation(session: WebSession): readonly PortalIte
     ...(isSystemAdmin ? [PLATFORM_ADMIN_NAV_ITEM, PLATFORM_ORGANIZATIONS_NAV_ITEM] : []),
     ...(canReadWorkReport ? [WORK_REPORT_NAV_ITEM] : []),
     ...(hasOrganization || isSystemAdmin ? ACTIVITY_NAV_ITEMS : []),
+    { href: '/my-forms', label: 'فرم‌های من' },
     PORTAL_HELP_NAV_ITEM,
   ];
 }

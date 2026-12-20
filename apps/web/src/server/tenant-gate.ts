@@ -26,7 +26,7 @@ export const NO_ORGANIZATION_PATH = '/account/no-organization';
 const PLATFORM_PAGE_READS = new Set([
   '/organizations', '/platform', '/platform/organizations', '/platform/organizations/pending',
   '/work-report', '/work-report/export',
-  '/help', '/search', '/activity-center', '/calendar',
+  '/my-forms', '/help', '/search', '/activity-center', '/calendar',
 ]);
 
 const TENANTLESS_EXACT: ReadonlySet<string> = new Set(['/', '/login']);

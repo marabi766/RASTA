@@ -1,3 +1,6 @@
+    location = /admin { proxy_pass http://127.0.0.1:3288; }
+    location = /admin/ { return 302 /admin; }
+    location = /site/manage { return 302 /admin; }
   location = / {
       set $landing_port 3288;
       if ($cookie_rasta_session != "") { set $landing_port 3200; }

@@ -232,3 +232,6 @@ header nav a[href='/site/'] {
     font-size: 13px;
   }
 }
+#site-groups:before {
+  content: '♧';
+}

@@ -16,6 +16,8 @@ export const AUDITED_TRANSPORTS = Object.freeze({
     "credentialFetch: the portal's copy of internalFetch for bearer and token-endpoint calls (Q-155)",
   'apps/web/src/server/signed-url-upload.ts':
     "the signed storage URL PUT, sent with redirect: 'error' so the capability never moves",
+  'apps/web/src/app/my-forms/form-transport.ts':
+    'Fixed same-origin /site/mine only. GET and JSON POST reject redirects, omit cached responses and use the browser session.',
   'apps/web/src/lib/session-refusal.ts':
     "browser same-origin GET /auth/session; the browser's own cookie, no credential set by code",
   'scripts/test-stall-watchdog.mjs':

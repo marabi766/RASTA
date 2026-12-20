@@ -223,3 +223,81 @@
   border: 1px solid #ccded8;
   border-radius: 12px;
 }
+.group-dialog {
+  width: min(94vw, 730px);
+  max-height: 91dvh;
+  overscroll-behavior: contain;
+}
+.group-dialog fieldset {
+  margin: 0;
+  min-width: 0;
+}
+.group-dialog fieldset > label {
+  margin-top: 16px;
+}
+.group-dialog .group-entry {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  align-items: end;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.group-dialog .group-entry input {
+  margin-bottom: 0;
+  min-width: 0;
+}
+.group-dialog .group-entry button {
+  min-height: 48px;
+}
+.group-dialog details {
+  border-block: 1px solid #d6e5e0;
+  padding: 16px 0;
+  margin-top: 18px;
+}
+.group-dialog summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: #12534a;
+}
+.group-dialog .acl-list {
+  max-height: 26dvh;
+}
+.group-save {
+  padding: 14px 0 0;
+  background: white;
+  position: sticky;
+  bottom: 0;
+}
+.group-members .b-row {
+  border-bottom: 1px solid #dceae6;
+  padding: 8px 0;
+}
+.member-caption {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+.member-caption bdi {
+  font: 600 14px/2 monospace;
+  letter-spacing: 0.5px;
+  color: #0a5d4c;
+}
+.group-dialog .b-alert:not(:empty) {
+  position: sticky;
+  bottom: 58px;
+}
+@media (max-width: 620px) {
+  .group-dialog .group-entry {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .group-dialog .group-save {
+    position: static;
+  }
+  .group-dialog .b-alert:not(:empty) {
+    position: static;
+  }
+  .group-dialog .group-save button {
+    width: 100%;
+  }
+}

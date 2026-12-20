@@ -64,13 +64,17 @@
   const dialog = node('dialog', '', 'builder b-preview');
   dialog.setAttribute('aria-label', 'پیش‌نمایش');
   document.body.append(dialog);
-  let article = false,
+  let groupDirty = false,
+    article = false,
     dirty = false,
     saving = false,
     version = 0;
   const tabs = [btn('فرم‌ساز', () => enter(false)), btn('مطالب سایت', () => enter(true))];
   tabs[0].id = 'form-builder';
   tabs[1].id = 'article-builder';
+  const groupTab = btn('گروه‌های سایت', () => enter('groups'));
+  groupTab.id = 'site-groups';
+  tabs.push(groupTab);
   tabbar.append(...tabs);
   const notify = (txt, failed = false) => {
     msg.textContent = txt;
@@ -101,7 +105,7 @@
   const leave = () =>
     !saving && (!dirty || confirm('تغییرات ذخیره نشده‌اند. از ویرایش خارج می‌شوید؟'));
   window.addEventListener('beforeunload', (e) => {
-    if (dirty) {
+    if (dirty || groupDirty || saving) {
       e.preventDefault();
       e.returnValue = '';
     }
@@ -109,7 +113,7 @@
   tabbar.addEventListener(
     'click',
     (e) => {
-      if (!e.target.closest('#edit,#inbox') || root.hidden) return;
+      if (!e.target.closest('button') || root.hidden) return;
       if (!leave()) {
         e.stopImmediatePropagation();
         return;
@@ -124,15 +128,20 @@
     true,
   );
   function enter(isArticle) {
-    if (!leave()) return;
-    article = isArticle;
+    article = isArticle === true;
     dirty = false;
     for (const id of ['contacts', 'editor', 'notice']) $('#' + id).hidden = true;
     root.hidden = false;
     tabbar
       .querySelectorAll('button')
-      .forEach((t) => t.setAttribute('aria-pressed', String(t === tabs[+article])));
-    index();
+      .forEach((t) =>
+        t.setAttribute(
+          'aria-pressed',
+          String(t === (isArticle === 'groups' ? groupTab : tabs[+article])),
+        ),
+      );
+    if (isArticle === 'groups') groupIndex();
+    else index();
   }
   function choices(opts, val, fn, label) {
     const n = node('select');
@@ -322,6 +331,319 @@
     dialog.showModal();
     dialog.scrollTop = 0;
   }
+  const normalizeSearch = (s) =>
+    String(s || '')
+      .trim()
+      .toLowerCase()
+      .replaceAll('ي', 'ی')
+      .replaceAll('ك', 'ک')
+      .replace(/[\s\u200c]/g, '');
+  const blankGroup = () => ({ name: '', orgs: [], members: [] });
+  function fieldText(label, value, limit) {
+    const input = node('input');
+    input.maxLength = limit;
+    input.value = value;
+    input.placeholder = label;
+    input.setAttribute('aria-label', label);
+    return input;
+  }
+  async function groupIndex(note = '') {
+    const stamp = ++version;
+    dirty = false;
+    notify(note);
+    const list = node('div'),
+      load = node('p', 'در حال دریافت فهرست گروه‌ها…');
+    view.replaceChildren(load);
+    try {
+      const data = await api('audiences');
+      if (stamp !== version) return;
+      const orgNames = new Map(data.organizations.map((x) => [x.id, x.name]));
+      const edit = (item) => manageGroup(item, data, () => groupIndex('گروه ذخیره شد.'));
+      const query = fieldText('جست‌وجوی گروه، عضو یا سازمان', '', 160);
+      query.type = 'search';
+      const draw = () => {
+        list.replaceChildren();
+        const term = normalizeSearch(query.value);
+        for (const item of data.groups) {
+          const members = item.members || [];
+          if (
+            ![
+              item.name,
+              ...members.flatMap((m) => [m.label, m.code]),
+              ...item.orgs.map((id) => orgNames.get(id)),
+            ].some((v) => normalizeSearch(v).includes(term))
+          )
+            continue;
+          const heading = node('h3', item.name);
+          const box = node('article', '', 'site-group');
+          const summary = wrap(
+            'b-actions',
+            node('span', num(members.length) + ' عضو مستقیم', 'b-live'),
+            node('small', num(item.orgs.length) + ' سازمان', 'b-muted'),
+          );
+          box.append(
+            wrap(
+              'b-row',
+              heading,
+              btn('ویرایش گروه', () => edit(item)),
+            ),
+            summary,
+          );
+          const names = [
+            ...members.map((m) => m.label || m.code),
+            ...item.orgs.map((id) => orgNames.get(id) || 'سازمان خارج از فهرست'),
+          ];
+          if (names.length)
+            box.append(
+              node(
+                'p',
+                names.slice(0, 4).join('، ') +
+                  (names.length > 4 ? ' و ' + num(names.length - 4) + ' مورد دیگر' : ''),
+                'b-muted',
+              ),
+            );
+          list.append(box);
+        }
+        if (!list.childElementCount)
+          list.append(
+            node(
+              'article',
+              data.groups.length
+                ? 'گروهی با این مشخصات یافت نشد.'
+                : 'برای تعیین مخاطبان فرم، نخست یک گروه بسازید.',
+            ),
+          );
+      };
+      query.oninput = draw;
+      view.replaceChildren(
+        wrap(
+          'b-row',
+          node('h2', 'مدیریت اعضا'),
+          btn('＋ گروه جدید', () => edit(blankGroup()), 'publish'),
+        ),
+        node(
+          'p',
+          'می‌توانید افراد را با کد عضویت به گروه بیفزایید یا یک سازمان را انتخاب کنید تا همهٔ اعضای آن به گروه دسترسی داشته باشند. در فرم‌ساز، دسترسی محدود را برای گروه دلخواه فعال کنید.',
+          'b-muted',
+        ),
+        query,
+        list,
+      );
+      draw();
+    } catch (e) {
+      if (stamp === version) {
+        error(e);
+        view.replaceChildren(btn('تلاش دوباره', () => groupIndex()));
+      }
+    }
+  }
+  function manageGroup(item, data, onSaved) {
+    const dlg = node('dialog', '', 'builder b-preview group-dialog');
+    const heading = item.id ? 'ویرایش گروه' : 'گروه جدید';
+    dlg.setAttribute('aria-label', heading);
+    document.body.append(dlg);
+    const fieldset = node('fieldset');
+    const name = fieldText('نام گروه', item.name, 100),
+      code = fieldText('کد عضویت', '', 14),
+      label = fieldText('عنوان عضو (اختیاری)', '', 80);
+    code.dir = 'ltr';
+    code.autocomplete = 'off';
+    code.placeholder = 'R-XXXXXXXXXXXX';
+    code.spellcheck = false;
+    const selected = new Set(item.orgs),
+      members = new Map((item.members || []).map((m) => [m.code, { ...m }]));
+    const selectedOrgs = node('div', '', 'b-actions'),
+      people = node('div', '', 'group-members'),
+      orgSearch = fieldText('جست‌وجوی سازمان', '', 160),
+      options = node('div', '', 'acl-list'),
+      err = node('div', '', 'b-alert b-error'),
+      stats = node('small', '', 'b-muted');
+    const orgMap = new Map(data.organizations.map((org) => [org.id, org.name]));
+    err.setAttribute('role', 'alert');
+    stats.setAttribute('aria-live', 'polite');
+    const update = () => {
+      stats.textContent = num(members.size) + ' عضو مستقیم و ' + num(selected.size) + ' سازمان';
+      err.textContent = '';
+    };
+    const touch = () => {
+      groupDirty = true;
+      err.textContent = '';
+    };
+    const issue = (msg, ctrl) => {
+      err.textContent = msg;
+      ctrl?.focus();
+      err.scrollIntoView({ block: 'nearest' });
+      return false;
+    };
+    const drawMembers = () => {
+      people.replaceChildren();
+      for (const m of members.values()) {
+        const id = node('bdi', m.code);
+        id.dir = 'ltr';
+        const remove = btn(
+          'حذف',
+          () => {
+            members.delete(m.code);
+            touch();
+            drawMembers();
+          },
+          'b-remove',
+        );
+        remove.setAttribute('aria-label', 'حذف عضو ' + m.code);
+        people.append(
+          wrap('b-row', wrap('member-caption', id, node('span', m.label || '')), remove),
+        );
+      }
+      update();
+    };
+    function add() {
+      const key = code.value.trim().toUpperCase();
+      if (!/^R-[A-Z0-9]{12}$/.test(key))
+        return issue(
+          'کد عضویت باید با R- شروع شود و پس از آن ۱۲ حرف یا رقم انگلیسی قرار گیرد.',
+          code,
+        );
+      if (members.has(key)) return issue('این عضو پیش‌تر به گروه افزوده شده است.', code);
+      members.set(key, { code: key, label: label.value.trim() });
+      touch();
+      code.value = '';
+      label.value = '';
+      drawMembers();
+      code.focus();
+      return true;
+    }
+    code.oninput = label.oninput = name.oninput = touch;
+    for (const el of [code, label])
+      el.onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          add();
+        }
+      };
+    const drawChosen = () => {
+      selectedOrgs.replaceChildren();
+      for (const id of selected) {
+        const text = orgMap.get(id) || 'سازمان خارج از فهرست';
+        const remove = btn(
+          text + ' ×',
+          () => {
+            selected.delete(id);
+            touch();
+            drawOrgs();
+          },
+          'b-accent',
+        );
+        remove.setAttribute('aria-label', 'حذف سازمان ' + text);
+        selectedOrgs.append(remove);
+      }
+      update();
+    };
+    function drawOrgs() {
+      options.replaceChildren();
+      const term = normalizeSearch(orgSearch.value);
+      for (const org of data.organizations) {
+        if (!normalizeSearch(org.name).includes(term)) continue;
+        const l = node('label', '', 'acl-check'),
+          c = node('input');
+        c.type = 'checkbox';
+        c.value = org.id;
+        c.checked = selected.has(org.id);
+        c.onchange = () => {
+          if (c.checked) selected.add(org.id);
+          else selected.delete(org.id);
+          touch();
+          drawChosen();
+        };
+        l.append(c, document.createTextNode(org.name));
+        options.append(l);
+      }
+      if (!options.childElementCount) options.append(node('small', 'سازمانی یافت نشد.'));
+      drawChosen();
+    }
+    orgSearch.type = 'search';
+    orgSearch.oninput = drawOrgs;
+    drawOrgs();
+    drawMembers();
+    const close = () => {
+      if (
+        !saving &&
+        (!groupDirty || confirm('تغییرات گروه ذخیره نشده است. از ویرایش خارج می‌شوید؟'))
+      ) {
+        groupDirty = false;
+        dlg.close();
+      }
+    };
+    dlg.oncancel = (e) => {
+      e.preventDefault();
+      close();
+    };
+    dlg.onclose = () => dlg.remove();
+    const save = btn(
+      'ذخیرهٔ گروه',
+      async () => {
+        if (!name.value.trim()) return issue('نام گروه را وارد کنید.', name);
+        if ((code.value.trim() || label.value.trim()) && !add()) return;
+        if (!members.size && !selected.size)
+          return issue('دست‌کم یک عضو یا سازمان به گروه اضافه کنید.', code);
+        if (
+          item.id &&
+          !confirm('تغییر اعضای این گروه بر همهٔ فرم‌های مرتبط اثر می‌گذارد. ادامه می‌دهید؟')
+        )
+          return;
+        fieldset.disabled = saving = true;
+        try {
+          const r = await api('audiences', {
+            id: item.id,
+            name: name.value.trim(),
+            orgs: [...selected],
+            members: [...members.values()],
+          });
+          groupDirty = false;
+          dlg.close();
+          await onSaved(r);
+        } catch (e) {
+          issue(
+            /[آ-ی]/.test(e.message) ? e.message : 'ذخیرهٔ گروه انجام نشد. اتصال را بررسی کنید.',
+          );
+        } finally {
+          fieldset.disabled = saving = false;
+        }
+      },
+      'publish',
+    );
+    const nameLabel = node('label', 'نام گروه');
+    nameLabel.append(name);
+    const codeLabel = node('label', 'کد عضویت');
+    codeLabel.append(code);
+    const orgSection = node('details');
+    orgSection.open = selected.size > 0;
+    orgSection.append(
+      node('summary', 'افزودن سازمان (اختیاری)'),
+      node('p', 'همهٔ اعضای سازمان‌های انتخاب‌شده نیز عضو این گروه خواهند بود.', 'b-muted'),
+      orgSearch,
+      options,
+    );
+    fieldset.append(
+      wrap('b-row', node('h3', heading), btn('انصراف', close)),
+      nameLabel,
+      node('h3', 'عضویت مستقیم'),
+      node(
+        'p',
+        'کد عضویت هر فرد را از صفحهٔ «فرم‌های من» دریافت کنید. عضویت مستقیم به انتخاب سازمان نیازی ندارد.',
+        'b-muted',
+      ),
+      wrap('group-entry', codeLabel, label, btn('افزودن عضو', add, 'b-accent')),
+      people,
+      selectedOrgs,
+      orgSection,
+      err,
+      wrap('b-row group-save', stats, save),
+    );
+    dlg.append(fieldset);
+    dlg.showModal();
+    name.focus();
+  }
+
   function audiencePanel(obj, controls) {
     const box = node('section', '', 'access-panel'),
       zone = node('div'),
@@ -344,7 +666,7 @@
     zone.append(
       node(
         'p',
-        'در هر بخش انتخاب یک مورد کافی است. اگر گروه و نقش را هم‌زمان انتخاب کنید، کاربر باید در یکی از گروه‌ها عضو باشد و یکی از نقش‌ها را در همان سازمان داشته باشد.',
+        'در هر بخش انتخاب یک مورد کافی است. اگر گروه و نقش را هم‌زمان انتخاب کنید، کاربر باید عضو یکی از گروه‌ها باشد و یکی از نقش‌های انتخابی را در حساب فعال خود داشته باشد.',
       ),
       info,
       choicesBox,
@@ -353,7 +675,7 @@
     function render(data) {
       const rows = wrap('access-columns');
       for (const [field, title, values] of [
-        ['groups', 'گروه‌های سازمانی', data.groups],
+        ['groups', 'گروه‌های سایت', data.groups],
         ['roles', 'نقش‌های مجاز', Object.entries(data.roles).map(([id, name]) => ({ id, name }))],
       ]) {
         const pane = node('div');
@@ -389,85 +711,13 @@
       info.hidden = true;
       ready = true;
       function groupEditor(item) {
-        const name = node('input'),
-          filter = node('input'),
-          list = node('div', '', 'acl-list'),
-          count = node('p'),
-          err = node('p');
-        name.placeholder = 'نام گروه';
-        name.setAttribute('aria-label', name.placeholder);
-        name.maxLength = 100;
-        name.value = item.name;
-        filter.placeholder = 'جست‌وجوی سازمان';
-        filter.setAttribute('aria-label', filter.placeholder);
-        const selected = new Set(item.orgs);
-        const update = () => (count.textContent = num(selected.size) + ' سازمان انتخاب شده است.');
-        const draw = () => {
-          list.replaceChildren();
-          for (const org of data.organizations.filter((o) =>
-            o.name.includes(filter.value.trim()),
-          )) {
-            const l = node('label', '', 'acl-check'),
-              c = node('input');
-            c.type = 'checkbox';
-            c.value = org.id;
-            c.checked = selected.has(org.id);
-            c.onchange = () => {
-              if (c.checked) selected.add(org.id);
-              else selected.delete(org.id);
-              update();
-            };
-            l.append(c, document.createTextNode(org.name));
-            list.append(l);
+        manageGroup(item, data, async (r) => {
+          if (!item.id) {
+            acl.groups.push(r.id);
+            dirty = true;
           }
-          update();
-        };
-        filter.oninput = draw;
-        draw();
-        const saveGroup = btn(
-          'ذخیرهٔ گروه',
-          async () => {
-            if (!name.value.trim() || !selected.size) {
-              err.textContent = 'نام گروه و دست‌کم یک سازمان را انتخاب کنید.';
-              return;
-            }
-            if (
-              item.id &&
-              !confirm('تغییر اعضای این گروه بر همهٔ فرم‌های مرتبط اثر می‌گذارد. ادامه می‌دهید؟')
-            )
-              return;
-            saveGroup.disabled = true;
-            try {
-              const r = await api('audiences', {
-                id: item.id,
-                name: name.value.trim(),
-                orgs: [...selected],
-              });
-              if (!item.id) acl.groups.push(r.id);
-              dirty = true;
-              dialog.close();
-              await load();
-            } catch (e) {
-              err.textContent = e.message;
-              saveGroup.disabled = false;
-            }
-          },
-          'publish',
-        );
-        dialog.replaceChildren(
-          wrap(
-            'b-row',
-            node('h3', item.id ? 'ویرایش گروه' : 'گروه جدید'),
-            btn('انصراف', () => dialog.close()),
-          ),
-          name,
-          filter,
-          list,
-          count,
-          err,
-          saveGroup,
-        );
-        dialog.showModal();
+          await load();
+        });
       }
     }
     async function load() {
@@ -788,6 +1038,7 @@
           wrap('b-row', node('strong', 'پاسخ ' + num(row.id)), select),
           node('small', row.form.group + ' · ' + date(row.created)),
         );
+        if (row.reference) box.append(node('p', 'کد پیگیری ' + row.reference));
         for (const f of row.form.fields)
           box.append(node('dt', f.label), node('dd', printable(row.answers[f.key]) || '—'));
         view.append(box);

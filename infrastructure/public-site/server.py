@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import os
 import socket
+import secrets,sys
 import sqlite3
 import base64
 import hashlib
@@ -22,7 +23,7 @@ DB = '/var/lib/rasta-public/site.sqlite3'
 HOSTS = {'iranrasta.com': 3200}
 if os.getenv('RASTA_IP_HOST'):
     HOSTS[os.environ['RASTA_IP_HOST']] = 3201
-FILES = {'/': 'index.html', '/site/': 'index.html', '/site/manage': 'admin.html',
+FILES = {'/': 'index.html', '/site/': 'index.html', '/admin': 'admin.html',
          **{'/site/'+f: f for f in ('style.css','app.js','font.woff2','scene.svg','admin.css','admin.js','desk.css','desk.js','builder.js','builder.css','stories.js','stories.css','parts.svg','group.svg','quote.svg','fleet.svg')}}
 MIME = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
         '.js':'text/javascript; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml'}
@@ -55,8 +56,14 @@ def init():
         if columns and 'host' not in columns:
             db.execute("ALTER TABLE audiences ADD COLUMN host TEXT NOT NULL DEFAULT ''")
             db.commit()
+        if columns and 'members' not in columns:
+            db.execute("ALTER TABLE audiences ADD COLUMN members TEXT NOT NULL DEFAULT '[]'")
         db.executescript("""
-        CREATE TABLE IF NOT EXISTS audiences(id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL,name TEXT NOT NULL, orgs TEXT NOT NULL, UNIQUE(host,name));
+        CREATE TABLE IF NOT EXISTS personal_codes(person TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS personal_receipts(submission INTEGER PRIMARY KEY,person TEXT NOT NULL,org TEXT NOT NULL,
+            scope TEXT NOT NULL,reference TEXT NOT NULL UNIQUE,nonce TEXT NOT NULL,UNIQUE(person,org,scope,nonce));
+        CREATE INDEX IF NOT EXISTS receipt_history ON personal_receipts(person,org,scope,submission);
+        CREATE TABLE IF NOT EXISTS audiences(id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL,name TEXT NOT NULL, orgs TEXT NOT NULL, members TEXT NOT NULL DEFAULT '[]', UNIQUE(host,name));
         CREATE TABLE IF NOT EXISTS inquiries(id INTEGER PRIMARY KEY, created INTEGER NOT NULL,
           name TEXT NOT NULL, phone TEXT NOT NULL, organization TEXT, message TEXT,
           status TEXT NOT NULL DEFAULT 'new');
@@ -101,7 +108,7 @@ CMS_PATHS = {
 }
 ADMIN_PATHS = {
     '/site/upload',
-    '/site/audiences','/site/summary','/site/manage', '/site/requests', '/site/status', '/site/manage-forms',
+    '/site/audiences','/site/summary','/admin', '/site/requests', '/site/status', '/site/manage-forms',
     '/site/manage-articles', '/site/answer-status',
 }
 CHOICES = ('select', 'radio', 'checkbox')
@@ -221,20 +228,63 @@ def policy(data,db,host):
     return dict(mode=acl['mode'],groups=sorted(set(groups)),roles=sorted(set(roles)))
 
 
+def member_code(db,who):
+    record=db.execute('SELECT code FROM personal_codes WHERE person=?',(who['id'],)).fetchone()
+    if not record:
+        code='R-'+''.join(secrets.choice('ABCDEFGHJKLMNPQRSTUVWXYZ23456789') for _ in range(12))
+        db.execute('INSERT OR IGNORE INTO personal_codes VALUES (?,?)',(who['id'],code))
+        db.commit()
+        record=db.execute('SELECT code FROM personal_codes WHERE person=?',(who['id'],)).fetchone()
+    return record['code']
+
+
+def direct_members(db,data):
+    members=data.get('members',[])
+    if not isinstance(members,list) or len(members)>500:
+        raise ValueError
+    selected={}
+    for m in members:
+        if not isinstance(m,dict):raise ValueError
+        code=required(m,'code',14).upper()
+        if not db.execute('SELECT 1 FROM personal_codes WHERE code=?',(code,)).fetchone():
+            raise ValueError
+        selected[code]=clean(m,'label',80)
+    return [dict(code=k,label=v) for k,v in selected.items()]
+
+
+def matches_group(db,who,rows):
+    for group in rows:
+        if who.get('org') and who['org'] in json.loads(group['orgs']):return True
+        if who.get('code') and any(who['code']==m['code'] for m in json.loads(group['members'])):return True
+    return False
+
+
+def own_history(db,who,scope):
+    rows=db.execute("""SELECT s.*,o.reference FROM personal_receipts o JOIN submissions s ON s.id=o.submission
+                       WHERE o.person=? AND o.org=? AND o.scope=? ORDER BY s.id DESC""",
+                    (who['id'],who.get('org') or '',scope))
+    out=[]
+    for row in rows:
+        doc=json.loads(row['form'])
+        out.append(dict(id=row['id'],formId=row['form_id'],title=doc['title'],reference=row['reference'],
+                        created=row['created'],status=row['status'],fields=doc['fields'],answers=json.loads(row['answers'])))
+    return out
+
+
+
 def permits(form,who,db,host):
     acl=form.get('access',{'mode':'public'})
     if acl['mode']=='public':
         return True
-    if not who.get('id') or not who.get('roles') or acl['mode']!='restricted':
+    if not who.get('id') or acl['mode']!='restricted':
         return False
     roles=acl['roles']
     groups=acl['groups']
-    if roles and not set(roles).intersection(who['roles']):
+    if roles and not set(roles).intersection(who.get('roles',[])):
         return False
     if not groups:
         return bool(roles)
-    return bool(who.get('org')) and any(who['org'] in json.loads(row['orgs']) for row in
-        db.execute('SELECT orgs FROM audiences WHERE host=? AND id IN ('+','.join('?'*len(groups))+')',[host,*groups]))
+    return matches_group(db,who,db.execute('SELECT orgs,members FROM audiences WHERE host=? AND id IN ('+','.join('?'*len(groups))+')',[host,*groups]))
 
 
 def cms_document(host, kind, data):
@@ -348,31 +398,7 @@ class Site(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
 
-    def is_admin(self, host):
-        sessions = [item.strip() for header in self.headers.get_all('Cookie', [])
-                    for item in header.split(';') if item.strip().startswith('rasta_session=')]
-        if len(sessions) != 1 or not re.fullmatch(r'rasta_session=[A-Za-z0-9_-]+', sessions[0]):
-            return False
-        with closing(HTTPConnection('127.0.0.1', HOSTS[host], timeout=10)) as client:
-            client.request('GET','/platform',headers={'Host':host,'X-Forwarded-Host':host,
-                'X-Forwarded-Proto':'https','X-Forwarded-Port':'443','Accept':'text/html',
-                'Cookie':sessions[0]})
-            response = client.getresponse()
-            # Middleware may have spent the refresh token before the page
-            # redirects, denies access, or fails while streaming its body.
-            self.session_updates = [
-                field for field in response.headers.get_all('Set-Cookie', [])
-                if SESSION_UPDATE.fullmatch(field)
-            ]
-            if response.status != 200 or response.headers.get_content_type() != 'text/html':
-                return False
-            body = response.read(4_000_000)
-            if len(body) >= 4_000_000 or response.length:
-                return False
-            page = body.decode()
-            return ('NEXT_HTTP_ERROR_FALLBACK;' not in page
-                    and 'NEXT_REDIRECT' not in page and ('data-workspace-page-header' in page or 'href="/platform/organizations"' in page)
-                    and bool(re.search(r'<h1\b[^>]*>مدیریت سامانه</h1>',page)))
+    cms = None
 
     def send(self,data,code=200,mime='application/json; charset=utf-8'):
         if not isinstance(data,bytes):
@@ -411,11 +437,15 @@ class Site(BaseHTTPRequestHandler):
         if (host not in HOSTS or self.headers.get_all('Host') != [host]
                 or (write and self.headers.get_all('Origin') != ['https://' + host])):
             return self.error(403,'مبدأ نامعتبر است.')
+        if path=='/site/callback' and not write:return self.cms.callback(self,host)
+        if path=='/site/logout' and write:return self.cms.logout(self)
+        if path=='/site/denied':
+            return self.send('<!doctype html><html dir="rtl" lang="fa"><meta charset="utf-8"><link rel="stylesheet" href="/site/admin.css"><title>مدیریت محتوا</title><main><h1>ورود به مدیریت محتوا امکان‌پذیر نشد</h1><p>لطفاً با حساب مجاز مدیریت محتوا وارد شوید.</p><a href="/admin">ورود دوباره</a> · <a href="/site/">صفحهٔ اصلی</a></main></html>'.encode(),403,MIME['.html'])
         if path in ADMIN_PATHS or (write and path=='/site/content') or (not write and path=='/site/answers'):
-            if not self.is_admin(host):
-                if path=='/site/manage':
-                    return self.send(('<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/site/admin.css"><title>ورود مدیر</title><main><h1>مدیریت وب‌سایت رستا</h1><p>برای مدیریت مطالب و فرم‌ها، با حساب مدیر سامانه وارد شوید.</p><a href="/auth/login?returnTo=%2Fsite%2Fmanage">ورود به مدیریت محتوا</a> · <a href="/site/">صفحهٔ اصلی</a></main></html>').encode(),403,MIME['.html'])
-                return self.error(403,'دسترسی مدیر سامانه لازم است.')
+            manager=self.cms.current(self,host)
+            if not manager:
+                if path=='/admin' and not write:return self.cms.start(self,host)
+                return self.error(403,'ورود به مدیریت محتوا الزامی است.')
         if not write and path.startswith('/site/media/'):
             media = stored_media(host, path)
             if not media:
@@ -441,36 +471,48 @@ class Site(BaseHTTPRequestHandler):
             return self.send(file.read_bytes(),200,MIME[file.suffix])
         if write:
             length=int(self.headers.get('Content-Length','0'))
-            if not 0<length<=(131072 if path in CMS_PATHS or path=='/site/answers' else 24576) or self.headers.get_content_type()!='application/json':
+            if not 0<length<=(131072 if path in CMS_PATHS or path in ('/site/answers','/site/mine') else 24576) or self.headers.get_content_type()!='application/json':
                 return self.error(400,'قالب درخواست نامعتبر است.')
             data=json.loads(self.rfile.read(length))
             if not isinstance(data,dict):
                 raise ValueError
         cookie=self.headers.get('Cookie','')
-        who=membership(cookie) if (path=='/site/forms' or (write and path=='/site/answers')) else {}
+        who=membership(cookie) if (path in ('/site/forms','/site/mine') or (write and path=='/site/answers')) else {}
         with closing(connect()) as db:
+            scope=host
+            if who.get('id'):who['code']=member_code(db,who)
+            if path=='/site/mine':
+                if not who.get('id'):return self.error(401,'لطفاً دوباره وارد سامانه شوید.')
+                if not write:
+                    docs=[]
+                    for row in db.execute("SELECT id,data FROM documents WHERE kind=? AND published=1 ORDER BY id DESC",(document_key(host,'forms'),)):
+                        f=dict(json.loads(row['data']),id=row['id'])
+                        if permits(f,who,db,host):
+                            f['restricted']=f.pop('access',{}).get('mode')=='restricted'
+                            docs.append(f)
+                    return self.send(dict(memberCode=who['code'],forms=docs,requests=own_history(db,who,scope)))
             if path=='/site/audiences':
-                orgs=membership(cookie,True).get('items')
-                if not orgs:
-                    return self.error(503,'فهرست سازمان‌ها در دسترس نیست. لطفاً دوباره وارد شوید.')
+                orgs=self.cms.organizations(manager)
                 if write:
                     name=required(data,'name',100)
                     selected=data.get('orgs')
-                    if not isinstance(selected,list) or not selected or not set(selected).issubset({i['id'] for i in orgs}):
+                    try:members=direct_members(db,data)
+                    except ValueError:return self.error(400,'کد عضویت یا مشخصات عضو معتبر نیست.')
+                    if not isinstance(selected,list) or (not selected and not members) or not set(selected).issubset({i['id'] for i in orgs}):
                         raise ValueError
                     value=json.dumps(sorted(set(selected)))
                     try:
                         if data.get('id') is None:
-                            key=db.execute('INSERT INTO audiences(host,name,orgs) VALUES (?,?,?)',(host,name,value)).lastrowid
+                            key=db.execute('INSERT INTO audiences(host,name,orgs,members) VALUES (?,?,?,?)',(host,name,value,json.dumps(members))).lastrowid
                         else:
                             key=identifier(data['id'])
-                            if not db.execute('UPDATE audiences SET name=?,orgs=? WHERE id=? AND host=?',(name,value,key,host)).rowcount:
+                            if not db.execute('UPDATE audiences SET name=?,orgs=?,members=? WHERE id=? AND host=?',(name,value,json.dumps(members),key,host)).rowcount:
                                 raise ValueError
                         db.commit()
                     except sqlite3.IntegrityError:
                         return self.error(409,'نام گروه تکراری است.')
                     return self.send({'id':key,'ok':True})
-                return self.send({'roles':ROLES,'organizations':orgs,'groups':[dict(id=r['id'],name=r['name'],orgs=json.loads(r['orgs'])) for r in db.execute('SELECT * FROM audiences WHERE host=? ORDER BY name',(host,))]})
+                return self.send({'roles':ROLES,'organizations':orgs,'groups':[dict(id=r['id'],name=r['name'],orgs=json.loads(r['orgs']),members=json.loads(r['members'])) for r in db.execute('SELECT * FROM audiences WHERE host=? ORDER BY name',(host,))]})
             forms = document_key(host, 'forms')
             if path=='/site/summary' and not write:
                 counts = db.execute("""
@@ -512,7 +554,7 @@ class Site(BaseHTTPRequestHandler):
                     return self.error(404,'این مورد پیدا نشد.')
                 db.commit()
                 return self.send({'ok':True,'id':key})
-            if path=='/site/answers' and write:
+            if path in ('/site/mine','/site/answers') and write:
                 if data.get('website'):
                     raise ValueError
                 form_id = identifier(data.get('formId'))
@@ -525,19 +567,32 @@ class Site(BaseHTTPRequestHandler):
                 if not permits(form,who,db,host):
                     return self.error(404,'فرم مورد نظر در دسترس نیست.')
                 answers = validate_answers(form,data.get('answers'))
+                nonce=secrets.token_urlsafe(24)
+                if path=='/site/mine':
+                    nonce=required(data,'nonce',64)
+                    if not re.fullmatch('[a-zA-Z0-9_-]{16,64}',nonce):raise ValueError
+                    receipt=db.execute('SELECT o.reference,s.form_id,s.answers FROM personal_receipts o JOIN submissions s ON s.id=o.submission WHERE o.person=? AND o.org=? AND o.scope=? AND o.nonce=?',(who['id'],who.get('org') or '',scope,nonce)).fetchone()
+                    if receipt:
+                        if receipt['form_id']!=form_id or json.loads(receipt['answers'])!=answers:
+                            return self.error(409,'شناسهٔ ارسال با پاسخ مطابقت ندارد.')
+                        return self.send(dict(ok=True,reference=receipt['reference']))
                 now = int(time.time())
                 if not allow_submission(db,self.headers.get('X-Real-IP',self.client_address[0]),now):
                     return self.error(429,'تعداد درخواست‌ها زیاد است. ۱۵ دقیقه دیگر تلاش کنید.')
-                db.execute('INSERT INTO submissions(form_id,created,form,answers) VALUES (?,?,?,?)',
+                result=db.execute('INSERT INTO submissions(form_id,created,form,answers) VALUES (?,?,?,?)',
                            (form_id,now,json.dumps(form,ensure_ascii=False),json.dumps(answers,ensure_ascii=False)))
+                ref=None
+                if who.get('id'):
+                    ref='RF-'+secrets.token_hex(6).upper()
+                    db.execute('INSERT INTO personal_receipts VALUES(?,?,?,?,?,?)',(result.lastrowid,who['id'],who.get('org') or '',scope,ref,nonce))
                 db.commit()
-                return self.send({'ok':True},201)
+                return self.send({'ok':True,'reference':ref},201)
             if path=='/site/answers' and not write:
                 query = parse_qs(urlsplit(self.path).query)
                 page = max(1,min(1000000,int(query.get('page',['1'])[0])))
                 form_id = identifier(int(query['formId'][0])) if 'formId' in query else None
                 rows = db.execute("""
-                    SELECT s.id,s.created,s.status,s.form,s.answers
+                    SELECT s.id,s.created,s.status,s.form,s.answers,(SELECT reference FROM personal_receipts WHERE submission=s.id) AS reference
                     FROM submissions s JOIN documents d ON d.id=s.form_id
                     WHERE d.kind=? AND (? IS NULL OR s.form_id=?)
                     ORDER BY s.id DESC LIMIT ? OFFSET ?
@@ -612,5 +667,8 @@ class Site(BaseHTTPRequestHandler):
 
 
 if __name__=='__main__':
+    sys.path.insert(0,str(ROOT))
+    import cms_auth
+    Site.cms=cms_auth
     init()
     ThreadingHTTPServer(('127.0.0.1',3288),Site).serve_forever()

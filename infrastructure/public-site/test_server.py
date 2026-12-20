@@ -15,6 +15,7 @@ from urllib.request import Request
 from uuid import uuid4
 
 import server
+import re
 
 
 HOST = 'portal.test'
@@ -52,6 +53,45 @@ def portal(*cookies, status=200, body=ADMIN, mime='text/html'):
                      f'X-Private: discard\r\n{headers}\r\n').encode() + body)
 
 
+class LegacyPortalFixture:
+    # Preserve the old relay regression cases without accepting portal cookies in production.
+    @staticmethod
+    def current(self, host):
+        sessions = [item.strip() for header in self.headers.get_all('Cookie', [])
+                    for item in header.split(';') if item.strip().startswith('rasta_session=')]
+        if len(sessions) != 1 or not re.fullmatch(r'rasta_session=[A-Za-z0-9_-]+', sessions[0]):
+            return False
+        with closing(server.HTTPConnection('127.0.0.1', server.HOSTS[host], timeout=10)) as client:
+            client.request('GET','/platform',headers={'Host':host,'X-Forwarded-Host':host,
+                'X-Forwarded-Proto':'https','X-Forwarded-Port':'443','Accept':'text/html',
+                'Cookie':sessions[0]})
+            response = client.getresponse()
+            # Middleware may have spent the refresh token before the page
+            # redirects, denies access, or fails while streaming its body.
+            self.session_updates = [
+                field for field in response.headers.get_all('Set-Cookie', [])
+                if server.SESSION_UPDATE.fullmatch(field)
+            ]
+            if response.status != 200 or response.headers.get_content_type() != 'text/html':
+                return False
+            body = response.read(4_000_000)
+            if len(body) >= 4_000_000 or response.length:
+                return False
+            page = body.decode()
+            return sessions[0] if ('NEXT_HTTP_ERROR_FALLBACK;' not in page
+                    and 'NEXT_REDIRECT' not in page and ('data-workspace-page-header' in page or 'href="/platform/organizations"' in page)
+                    and bool(re.search(r'<h1\b[^>]*>مدیریت سامانه</h1>',page))) else None
+
+
+    @staticmethod
+    def organizations(manager):
+        return server.membership(manager, True).get('items', [])
+
+    @staticmethod
+    def start(handler,host):
+        return handler.error(403,'denied')
+
+
 class SiteTestCase(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory(dir=server.ROOT)
@@ -60,6 +100,7 @@ class SiteTestCase(unittest.TestCase):
         self.enterContext(patch.dict(server.HOSTS, PORTALS, clear=True))
         self.connection = self.enterContext(patch.object(server, 'HTTPConnection'))
         self.client = self.connection.return_value
+        self.enterContext(patch.object(server.Site,"cms",LegacyPortalFixture))
         server.init()
 
     def request(self, path='/site/requests', cookie='rasta_session=spent', method='GET',
@@ -126,6 +167,7 @@ class InquiryIsolationTest(SiteTestCase):
             with self.assertRaises(RemoteDisconnected):
                 self.submit(HOST, 'Test', key=key, phone='+98 21-00000000')
         self.assert_contact_counts(1)
+        self.enterContext(patch.object(server.Site,"cms",LegacyPortalFixture))
         server.init()
         self.assertEqual(self.update(HOST, self.listing(HOST)['rows'][0]['id']).status, 200)
         for _ in range(4):
@@ -182,6 +224,31 @@ class InquiryIsolationTest(SiteTestCase):
         reply = self.api(owner, 'manage-forms', form)
         self.assertEqual(reply.status, 200)
         return dict(form, id=json.load(reply)['id'])
+
+    def test_my_forms_direct_members_only_and_scoped_history(self):
+        form = self.publish_form()
+        member = dict(id='one',org='org',roles=['DRIVER'])
+        with patch.object(server,'membership',return_value=member):
+            code = json.load(self.api(HOST,'mine'))['memberCode']
+        with patch.object(server,'membership',return_value={'items':[]}):
+            group = json.load(self.api(HOST,'audiences',dict(name='Editors',orgs=[],members=[dict(code=code,label='')])) )
+        form['access']=dict(mode='restricted',roles=[],groups=[group['id']])
+        self.assertEqual(self.api(HOST,'manage-forms',form).status,200)
+        data = dict(formId=form['id'],answers={'note':'check'},nonce=uuid4().hex)
+        with patch.object(server,'membership',return_value=member):
+            self.assertEqual(len(json.load(self.api(HOST,'mine'))['forms']),1)
+            ref=json.load(self.api(HOST,'mine',data))['reference']
+            self.assertEqual(json.load(self.api(HOST,'mine',data))['reference'],ref)
+            self.assertEqual(len(json.load(self.api(HOST,'mine'))['requests']),1)
+            self.assertFalse(json.load(self.api(IP_HOST,'mine'))['requests'])
+        with patch.object(server,'membership',return_value=dict(member,id='two')):
+            mine=json.load(self.api(HOST,'mine'))
+            self.assertFalse(mine['forms'] or mine['requests'])
+            self.assertEqual(self.api(HOST,'mine',data).status,404)
+        with patch.object(server,'membership',return_value=dict(member,org='other')):
+            self.assertFalse(json.load(self.api(HOST,'mine'))['requests'])
+        self.assertEqual(self.api(HOST,'mine').status,401)
+
 
     def test_audience_is_checked_on_listing_and_again_on_submission(self):
         form = self.publish_form()
@@ -244,6 +311,7 @@ class InquiryIsolationTest(SiteTestCase):
         for host, form in forms.items():
             answer = dict(formId=form['id'], answers={'note': host}, host=form['host'])
             self.assertEqual(self.api(host, 'answers', answer).status, 201)
+        self.enterContext(patch.object(server.Site,"cms",LegacyPortalFixture))
         server.init()
         missing = 99999
         for owner, other in ((HOST, IP_HOST), (IP_HOST, HOST)):
@@ -342,6 +410,7 @@ class InquiryIsolationTest(SiteTestCase):
         for owner, other in ((HOST, IP_HOST), (IP_HOST, HOST)):
             reply = self.submit(owner, 'Contact ' + owner, host=other, site_host=other, organization=other)
             self.assertEqual(reply.status, 201)
+        self.enterContext(patch.object(server.Site,"cms",LegacyPortalFixture))
         server.init()
         for owner in PORTALS:
             result = self.listing(owner)
@@ -367,6 +436,7 @@ class InquiryIsolationTest(SiteTestCase):
             legacy = db.execute("INSERT INTO inquiries(created,name,phone) VALUES (1,'Legacy','02100000000')")
             inquiry_id = legacy.lastrowid
             db.commit()
+        self.enterContext(patch.object(server.Site,"cms",LegacyPortalFixture))
         server.init()
         for host in PORTALS:
             self.assertEqual(self.listing(host), {'rows': [], 'more': False})
@@ -447,11 +517,11 @@ class SessionRelayTest(SiteTestCase):
 
     def test_expiry_on_redirect_clears_session_even_on_login_page(self):
         browser = CookieJar()
-        request = Request(ORIGIN + '/site/manage')
+        request = Request(ORIGIN + '/admin')
         browser.extract_cookies(portal(ROTATED), request)
         self.assertEqual(len(browser), 1)
         self.client.getresponse.return_value = portal('other=private', ENDED, status=307)
-        reply = self.request('/site/manage', cookie='rasta_session=rotated')
+        reply = self.request('/admin', cookie='rasta_session=rotated')
         self.assertEqual(reply.status, 403)
         self.assertEqual(reply.headers.get_all('Set-Cookie'), [ENDED])
         browser.extract_cookies(reply, request)
@@ -478,7 +548,7 @@ class SessionRelayTest(SiteTestCase):
 
     def test_renewal_survives_head_writes_and_local_errors(self):
         for method, path, body, status in (
-            ('HEAD', '/site/manage', b'', 200),
+            ('HEAD', '/admin', b'', 200),
             ('GET', '/site/summary', b'', 200),
             ('POST', '/site/manage-forms', b'{}', 400),
             ('POST', '/site/content', b'{"headline":"Example"}', 200),

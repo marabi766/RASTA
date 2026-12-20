@@ -1,0 +1,200 @@
+.page {
+  color: var(--color-content);
+  max-width: 1120px;
+  margin: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.9;
+  min-width: 0;
+}
+.page h1,
+.page h2 {
+  font-weight: 850;
+  font-size: clamp(19px, 2vw, 24px);
+  margin: 4px 0;
+}
+.page h1 {
+  font-size: clamp(26px, 3vw, 36px);
+}
+.hero,
+.row,
+.toolbar,
+.page button,
+.pick {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.hero,
+.row {
+  justify-content: space-between;
+}
+.hero {
+  background: radial-gradient(ellipse at 2% 110%, #187561, transparent 70%), #092f39;
+  color: #fff;
+  padding: clamp(18px, 3vw, 36px);
+  border-radius: 24px;
+}
+.hero p,
+.code small {
+  color: #d3f3e7;
+}
+.code {
+  background: #ffffff10;
+  border: 1px solid #ffffff3b;
+  padding: 15px 20px;
+  border-radius: 18px;
+  min-width: 0;
+  max-width: 100%;
+}
+.page button {
+  padding: 10px 16px;
+  border-radius: 13px;
+  font-weight: 650;
+  cursor: pointer;
+  justify-content: center;
+  transition: background 0.2s;
+}
+.code button {
+  padding: 0;
+  font: 700 20px/2 monospace;
+  color: #a8ffdf;
+  max-width: 100%;
+  user-select: text;
+}
+.toolbar {
+  margin: 22px 0;
+  gap: 5px;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 14px;
+}
+.toolbar button:last-child {
+  margin-inline-start: auto;
+}
+.toolbar button:hover,
+.toolbar button[aria-pressed='true'],
+.notice,
+.badge {
+  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+  color: var(--color-accent-on-surface);
+}
+.page button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+.page :focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 3px;
+}
+.card {
+  min-width: 0;
+  padding: clamp(16px, 2vw, 28px);
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  border-radius: 20px;
+}
+.list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(345px, 100%), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.card p,
+.card small,
+.meta,
+.card dt {
+  color: var(--color-content-muted);
+  white-space: pre-line;
+}
+.card p {
+  margin: 12px 0 20px;
+}
+.meta {
+  font-size: 14px;
+  margin: 9px 0;
+}
+.page .primary {
+  background: var(--color-accent);
+  color: var(--color-accent-text);
+}
+.page .primary:hover {
+  background: var(--color-accent-hover);
+}
+.card label,
+.card legend {
+  display: block;
+  font-weight: 650;
+  padding-top: 16px;
+}
+.card fieldset {
+  margin-bottom: 20px;
+  min-width: 0;
+}
+.card .pick {
+  display: flex;
+  font-weight: 400;
+  padding: 6px;
+  cursor: pointer;
+}
+.pick input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--color-accent);
+}
+.card input:not([type='checkbox'], [type='radio']),
+.card select,
+.card textarea {
+  background: var(--color-surface-base);
+  color: inherit;
+  border: 1px solid var(--color-border-strong);
+  padding: 10px 14px;
+  border-radius: 11px;
+  width: 100%;
+  margin-top: 7px;
+  display: block;
+  font-weight: 400;
+}
+.card summary {
+  cursor: pointer;
+}
+.badge {
+  display: inline-block;
+  font-size: 13px;
+  padding: 3px 11px;
+  border-radius: 12px;
+  margin-inline-start: 8px;
+}
+.badge[data-state='new'] {
+  background: var(--color-surface-sunken);
+  color: inherit;
+}
+.card dl > div {
+  border-top: 1px solid var(--color-border);
+  padding: 10px 0;
+}
+.card dd {
+  white-space: pre-wrap;
+}
+.notice,
+.error {
+  padding: 14px;
+  border-radius: 12px;
+  margin-bottom: 16px;
+}
+.page .error {
+  background: #ffebe5;
+  color: #872c16;
+}
+@media (max-width: 600px) {
+  .toolbar button {
+    font-size: 14px;
+    padding: 9px 8px;
+    gap: 4px;
+  }
+  .code {
+    width: 100%;
+  }
+  .toolbar button svg {
+    flex-shrink: 0;
+  }
+}

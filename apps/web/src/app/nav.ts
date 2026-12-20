@@ -8,6 +8,7 @@ import {
   ChartNoAxesCombined,
   CircleGauge,
   CircleHelp,
+  ClipboardPenLine,
   ClipboardList,
   Construction,
   Files,
@@ -250,6 +251,7 @@ const NAVIGATION_APPEARANCE: Readonly<Partial<Record<string, NavigationAppearanc
   '/work-report': { icon: Activity, group: ADMINISTRATION_GROUP },
   '/activity-center': { icon: Bell, group: 'پیگیری' },
   '/calendar': { icon: CalendarDays, group: 'پیگیری' },
+  '/my-forms': { icon: ClipboardPenLine, group: 'پیگیری' },
   '/help': { icon: CircleHelp, group: 'پشتیبانی' },
 };
 

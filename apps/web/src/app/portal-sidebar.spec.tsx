@@ -31,6 +31,7 @@ beforeEach(() => {
 it('shows only personal routes and help outside an organization', () => {
   expect(visiblePortalNavigation(session).map(({ href }) => href)).toEqual([
     '/',
+    '/my-forms',
     '/help',
   ]);
 });
@@ -46,6 +47,7 @@ it('includes the platform link only for system admins and preserves scoped opera
     '/work-report',
     '/activity-center',
     '/calendar',
+    '/my-forms',
     '/help',
   ]);
 
@@ -59,6 +61,7 @@ it('includes the platform link only for system admins and preserves scoped opera
     '/organizations',
     '/activity-center',
     '/calendar',
+    '/my-forms',
     '/help',
   ]);
 });

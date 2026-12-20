@@ -17,7 +17,8 @@
     if (!target) return;
     show(false);
     get('pageTitle').textContent = target.textContent;
-    if (!['form-builder', 'article-builder'].includes(target.id)) get('notice').hidden = false;
+    if (!['form-builder', 'article-builder', 'site-groups'].includes(target.id))
+      get('notice').hidden = false;
     window.scrollTo(0, 0);
   });
   get('goForms').onclick = () => get('form-builder').click();
@@ -44,33 +45,15 @@
     })
     .catch(() => (get('metrics').textContent = 'دریافت آمار مقدور نیست.'));
 })();
-document.getElementById('cmsLogout').onclick = async function () {
-  if (!confirm('با خروج از حساب، نشست شما در سامانه و مدیریت محتوا پایان می‌یابد. ادامه می‌دهید؟'))
-    return;
-  this.disabled = true;
-  try {
-    const r = await fetch('/platform', { cache: 'no-store', redirect: 'error' });
-    if (!r.ok) throw Error();
-    const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
-    const input = doc.querySelector('form[action="/auth/logout"] input[name="csrf"]');
-    if (!input?.value) throw Error();
-    const f = document.createElement('form');
-    f.method = 'post';
-    f.action = '/auth/logout';
-    const c = document.createElement('input');
-    c.type = 'hidden';
-    c.name = 'csrf';
-    c.value = input.value;
-    f.append(c);
-    document.body.append(f);
-    f.submit();
-  } catch {
-    this.disabled = false;
-    alert('خروج تأیید نشد. لطفاً صفحه را دوباره بارگذاری کنید.');
-  }
+document.getElementById('cmsLogout').onclick = () => {
+  const f = document.createElement('form');
+  f.method = 'post';
+  f.action = '/site/logout';
+  document.body.append(f);
+  f.submit();
 };
 (() => {
-  const ids = ['inbox', 'edit', 'form-builder', 'article-builder'];
+  const ids = ['inbox', 'edit', 'form-builder', 'article-builder', 'site-groups'];
   document.querySelector('.tabs').addEventListener('click', (e) => {
     const id = e.target.closest('button')?.id;
     if (ids.includes(id)) history.replaceState(null, '', '#' + id);
