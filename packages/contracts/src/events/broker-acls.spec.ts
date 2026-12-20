@@ -84,6 +84,18 @@ describe.each(PROFILES)('brokerAcls(%s)', (profile) => {
     ).toEqual(['rasta.notification.v1', 'rasta.notification.v1.dlq']);
   });
 
+  it('limits the dispatcher to its own group namespace across all source topics', () => {
+    expect(where(acls, { principal: 'notification-service', resourceType: 'GROUP' })).toEqual([
+      {
+        principal: 'notification-service',
+        resourceType: 'GROUP',
+        resourceName: 'notification-service.',
+        patternType: 'PREFIXED',
+        operation: 'READ',
+      },
+    ]);
+  });
+
   it('lets each dead-letter topic be written only by its consumer', () => {
     for (const [service, { deadLetterTopic }] of Object.entries(TOPIC_CONSUMERS)) {
       expect(
@@ -349,6 +361,20 @@ describe('the committed bootstrap files', () => {
     expect(sources.get('rasta.economic.v1.dlq')).toEqual(
       expect.arrayContaining(['rasta.fleet.v1', 'rasta.fleet.v1.retry', 'rasta.contract.v1']),
     );
+  });
+
+  it('lists every notification DLQ source including refunds and retries', () => {
+    const dlq = brokerTopics().find((topic) => topic.name === 'rasta.notification.v1.dlq');
+    expect(dlq?.sources).toEqual([
+      'rasta.economic.v1',
+      'rasta.economic.v1.retry',
+      'rasta.insurance.v1',
+      'rasta.insurance.v1.retry',
+      'rasta.maintenance.v1',
+      'rasta.maintenance.v1.retry',
+      'rasta.marketplace.v1',
+      'rasta.marketplace.v1.retry',
+    ]);
   });
 
   it('creates exactly the topics the contracts and the ACLs name — no more, no fewer (review of #131, #2)', () => {
