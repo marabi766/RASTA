@@ -585,7 +585,7 @@ type ReviewedTerms = {
 export type InsuranceSimulationResult =
   | ReviewFailure
   | ({ kind: 'SIMULATED' } & ReviewedTerms)
-  | { kind: 'UNVERIFIED'; confirmation?: string }
+  | { kind: 'UNVERIFIED'; confirmation: string }
   | { kind: 'RETRY'; confirmation: string; retryConfirmation?: true };
 
 export type InsuranceReviewResult =
@@ -595,12 +595,18 @@ async function freshReviewContext(
   session: WebSession,
   assetId: string,
   renewalPolicyId: string | null,
-): Promise<{ kind: 'OK'; renewal?: InsurancePolicySummary } | { kind: 'UNAVAILABLE' } | undefined> {
+): Promise<
+  | { kind: 'OK'; renewal?: InsurancePolicySummary }
+  | { kind: 'UNAVAILABLE' }
+  | { kind: 'READ_FAILED' }
+  | undefined
+> {
   // Never downgrade a missing or ambiguous renewal to a new-policy quote.
   let renewal: InsurancePolicySummary | undefined;
   if (renewalPolicyId !== null) {
     const policies = await fetchInsurancePolicies(session, assetId);
     if (policies?.kind === 'FORBIDDEN' || policies?.kind === 'NOT_FOUND') return undefined;
+    if (policies?.kind === 'UNAVAILABLE') return { kind: 'READ_FAILED' };
     const policy = uniquePolicy(policies, renewalPolicyId);
     if (!policy || !canPreviewRenewal(policy, new Date())) return { kind: 'UNAVAILABLE' };
     renewal = policy;
@@ -625,6 +631,7 @@ export async function reviewInsuranceQuote(
     return undefined;
   }
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId);
+  if (fresh?.kind === 'READ_FAILED') return { kind: 'UNAVAILABLE' };
   if (!fresh || fresh.kind !== 'OK') return fresh;
   const { renewal } = fresh;
   // The scoped quote GET checks current ownership and overlaps again after the list read.
@@ -660,11 +667,12 @@ export async function confirmInsuranceSimulation(
   assetId: string,
   renewalPolicyId: string | null,
   token: unknown,
-  operation: 'CONFIRM' | 'NEW_SALE_STATUS' = 'CONFIRM',
+  operation: 'CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS' = 'CONFIRM',
 ): Promise<InsuranceSimulationResult | undefined> {
   if (typeof token !== 'string' || !canRecordAssetCompliance(sessionWriteRoles(session) ?? []))
     return undefined;
-  if (operation === 'NEW_SALE_STATUS' && renewalPolicyId !== null) return undefined;
+  const status = renewalPolicyId === null ? 'NEW_SALE_STATUS' : 'RENEWAL_STATUS';
+  if (operation !== 'CONFIRM' && operation !== status) return undefined;
   const selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
   const organizationId = actingOrganizationId(session);
   if (
@@ -676,16 +684,17 @@ export async function confirmInsuranceSimulation(
     return undefined;
 
   // Rebuild the command from a scoped read. The signed digest also covers overlap.
+  const retry = { kind: 'RETRY' as const, confirmation: token };
+  // Only an interrupted pre-dispatch confirmation may offer another confirmation.
+  const readFailure =
+    operation === 'CONFIRM' ? { ...retry, retryConfirmation: true as const } : retry;
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId);
+  if (fresh?.kind === 'READ_FAILED') return readFailure;
   if (!fresh || fresh.kind !== 'OK') return fresh;
   const { renewal } = fresh;
   const quotes = await readInsuranceQuotes(session, assetId, renewal);
   if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
-  const retry = { kind: 'RETRY' as const, confirmation: token };
-  // A failed quote read precedes dispatch. A status check must stay lookup-only
-  // even when a temporary read failure interrupts recovery.
-  if (quotes.kind !== 'OK')
-    return operation === 'CONFIRM' && !renewal ? { ...retry, retryConfirmation: true } : retry;
+  if (quotes.kind !== 'OK') return readFailure;
   const { sample, terms, submissionId } = selection;
   const offer = quotes.data.offers[sample];
   const { ownershipBinding } = quotes.data;
@@ -704,7 +713,7 @@ export async function confirmInsuranceSimulation(
       receipt: 'BOUND_V1',
       ...(operation === 'NEW_SALE_STATUS' && { operation }),
       ...(renewal && {
-        operation: 'RENEWAL_SIMULATION',
+        operation: operation === 'CONFIRM' ? 'RENEWAL_SIMULATION' : operation,
         renewalPolicyId: renewal.id,
         ownershipBinding,
       }),
@@ -715,8 +724,7 @@ export async function confirmInsuranceSimulation(
   });
   switch (result.kind) {
     case 'CREATED': {
-      if (result.data.status === 'UNVERIFIED')
-        return renewal ? { kind: 'UNVERIFIED' } : { kind: 'UNVERIFIED', confirmation: token };
+      if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED', confirmation: token };
       // Match the asset API's BOUND_V1 tuple. Only the rechecked terms cross
       // the server action boundary, never the proof or provider reference.
       const { window } = reviewed;

@@ -1,7 +1,7 @@
 'use server';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { NEW_SALE_STATUS_FIELD } from './insurance-form-fields';
+import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import {
   confirmInsuranceSimulation,
@@ -38,8 +38,9 @@ export async function submitInsuranceReview(
 
   const selections = form.getAll(BASELINE_FIELD);
   const confirmations = form.getAll(SUBMISSION_FIELD);
-  const checks = form.getAll(NEW_SALE_STATUS_FIELD);
-  if (selections.length + confirmations.length + checks.length !== 1)
+  const saleChecks = form.getAll(NEW_SALE_STATUS_FIELD);
+  const renewalChecks = form.getAll(RENEWAL_STATUS_FIELD);
+  if (selections.length + confirmations.length + saleChecks.length + renewalChecks.length !== 1)
     return { kind: 'UNAVAILABLE' };
   const result = selections.length
     ? await reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0])
@@ -47,8 +48,8 @@ export async function submitInsuranceReview(
         session,
         assetId,
         renewalPolicyId,
-        checks[0] ?? confirmations[0],
-        checks.length ? 'NEW_SALE_STATUS' : 'CONFIRM',
+        renewalChecks[0] ?? saleChecks[0] ?? confirmations[0],
+        renewalChecks.length ? 'RENEWAL_STATUS' : saleChecks.length ? 'NEW_SALE_STATUS' : 'CONFIRM',
       );
   if (!result) return { kind: 'UNAVAILABLE' };
   if (result.kind !== 'CHANGED' && result.kind !== 'UNAVAILABLE') return result;

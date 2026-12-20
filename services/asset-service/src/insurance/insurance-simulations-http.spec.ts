@@ -249,6 +249,35 @@ describe('POST insurance-simulations', () => {
       expect(JSON.stringify(audit.mock.calls)).not.toContain(body.ownershipBinding);
     });
 
+    it('recovers a lost bound renewal reply across repeated checks with one fixture dispatch', async () => {
+      const body = await review();
+      const status = { ...body, operation: 'RENEWAL_STATUS' };
+      let reference: string | undefined;
+      simulate.mockImplementationOnce(async function (
+        this: FixtureNewSaleProvider,
+        binding: string,
+      ) {
+        const reply = await recordReply.call(this, binding);
+        reference = 'SIM-' + reply.reference;
+        throw new Error('lost fixture reply');
+      });
+      await submit().send(body).expect(200, { status: 'UNVERIFIED' });
+      await submit().set('test-role', 'DRIVER').send(status).expect(403);
+      await submit().set('test-org', 'org-b').send(status).expect(404);
+      await submit().set('test-user', 'another').send(status).expect(404);
+      expect(lookup).not.toHaveBeenCalled();
+
+      const result = simulationResponseSchema.parse((await submit().send(status).expect(200)).body);
+      expect(result).toEqual({ status: 'SIMULATED', reference, receiptProof: expect.any(String) });
+      insurance = service(enabled);
+      await submit().send(status).expect(200, result);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: 'RENEWAL_STATUS', status: 'SIMULATED' }),
+      );
+    });
+
     it('rejects mixed, unscoped or stale commands before dispatch', async () => {
       const body = await review();
       await request(app.getHttpServer())
