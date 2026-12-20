@@ -36,6 +36,7 @@ import {
   IsolatedText,
   JalaliDateInput,
   controlClassName,
+  TableScroll,
 } from '@/ui';
 
 const subscribeNever = () => () => undefined;
@@ -146,57 +147,59 @@ function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyI
       </>
     ));
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full table-fixed text-start [overflow-wrap:anywhere] [&_td]:p-2 [&_th]:p-2 [&_th]:text-start">
-        <caption className="py-2 font-medium">
-          مقایسهٔ سوابق بیمهٔ {policyCoverageLabel(first.coverage)}
-        </caption>
-        <thead>
-          <tr>
-            <th scope="col">مشخصات</th>
-            <th scope="col">بیمه‌نامهٔ اول</th>
-            <th scope="col">بیمه‌نامهٔ دوم</th>
-          </tr>
-        </thead>
-        <tbody>
-          {row('شمارهٔ بیمه‌نامه', (p) => (
-            <Identifier>{p.number}</Identifier>
-          ))}
-          {row('بیمه‌گر', (p) => (
-            <IsolatedText>{p.insurer}</IsolatedText>
-          ))}
-          {row('آغاز به وقت تهران', (p) => comparisonTime(p.validFrom))}
-          {row('پایان به وقت تهران', (p) => comparisonTime(p.validTo))}
-          <tr className="border-t border-border">
-            <th scope="row">مقایسهٔ دوره‌ها</th>
-            <td colSpan={2}>
-              {comparePeriods(first, second)}
-              <span className="block text-content-muted">
-                فقط تاریخ‌های دو بیمه‌نامهٔ انتخابی مقایسه شده‌اند. این مقایسه پوشش بیمه را تأیید
-                نمی‌کند.
-              </span>
-            </td>
-          </tr>
-          {overlap && (
+    <>
+      <TableScroll label="مقایسهٔ سوابق بیمه">
+        <table className="w-full min-w-[32rem] table-fixed text-start [overflow-wrap:anywhere] [&_td]:p-2 [&_th]:p-2 [&_th]:text-start">
+          <caption className="py-2 font-medium">
+            مقایسهٔ سوابق بیمهٔ {policyCoverageLabel(first.coverage)}
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">مشخصات</th>
+              <th scope="col">بیمه‌نامهٔ اول</th>
+              <th scope="col">بیمه‌نامهٔ دوم</th>
+            </tr>
+          </thead>
+          <tbody>
+            {row('شمارهٔ بیمه‌نامه', (p) => (
+              <Identifier>{p.number}</Identifier>
+            ))}
+            {row('بیمه‌گر', (p) => (
+              <IsolatedText>{p.insurer}</IsolatedText>
+            ))}
+            {row('آغاز به وقت تهران', (p) => comparisonTime(p.validFrom))}
+            {row('پایان به وقت تهران', (p) => comparisonTime(p.validTo))}
             <tr className="border-t border-border">
-              <th scope="row">هم‌پوشانی تمدید پیشنهادی بیمه‌نامهٔ اول با بیمه‌نامهٔ دوم</th>
+              <th scope="row">مقایسهٔ دوره‌ها</th>
               <td colSpan={2}>
-                از {comparisonTime(new Date(overlap.start).toISOString())} تا پیش از{' '}
-                {comparisonTime(new Date(overlap.end).toISOString())} به وقت تهران
-                <span className="block">تمدید در دسترس نیست.</span>
+                {comparePeriods(first, second)}
+                <span className="block text-content-muted">
+                  فقط تاریخ‌های دو بیمه‌نامهٔ انتخابی مقایسه شده‌اند. این مقایسه پوشش بیمه را تأیید
+                  نمی‌کند.
+                </span>
               </td>
             </tr>
-          )}
-          {row('وضعیت بر اساس سوابق', (p) => p.status)}
-          {row('مقایسهٔ شبیه‌سازی‌شده', (p) => p.verification ?? UNKNOWN)}
-          {money('حق بیمه', 'premium')}
-          {money('سرمایهٔ بیمه', 'insuredValue')}
-          {(first.simulationLink || second.simulationLink) &&
-            row('پیشنهادهای آزمایشی', (p) => p.simulationLink ?? 'در دسترس نیست')}
-        </tbody>
-      </table>
+            {overlap && (
+              <tr className="border-t border-border">
+                <th scope="row">هم‌پوشانی تمدید پیشنهادی بیمه‌نامهٔ اول با بیمه‌نامهٔ دوم</th>
+                <td colSpan={2}>
+                  از {comparisonTime(new Date(overlap.start).toISOString())} تا پیش از{' '}
+                  {comparisonTime(new Date(overlap.end).toISOString())} به وقت تهران
+                  <span className="block">تمدید در دسترس نیست.</span>
+                </td>
+              </tr>
+            )}
+            {row('وضعیت بر اساس سوابق', (p) => p.status)}
+            {row('مقایسهٔ شبیه‌سازی‌شده', (p) => p.verification ?? UNKNOWN)}
+            {money('حق بیمه', 'premium')}
+            {money('سرمایهٔ بیمه', 'insuredValue')}
+            {(first.simulationLink || second.simulationLink) &&
+              row('پیشنهادهای آزمایشی', (p) => p.simulationLink ?? 'در دسترس نیست')}
+          </tbody>
+        </table>
+      </TableScroll>
       <p className="mt-2 text-content-muted">استعلام زنده از بیمه‌گر برای هیچ‌یک تأیید نشده است.</p>
-    </div>
+    </>
   );
 }
 
