@@ -3284,10 +3284,10 @@
   },
   {
     "file": "services/inventory-service/src/reservation/reservation.repository.ts",
-    "line": 63,
-    "hash": "e70ad58953bb58058e0294f624fa5b4c59ac6b224bbe071f40dfec148ed63bc1",
+    "line": 75,
+    "hash": "e1cf870b2694484e28097f9ed7e6cea4a64b3919dfca76fb7ae171a0eb932aba",
     "occurrence": 0,
-    "decision": "platform-wide: insert inserts an explicitly bound organization from its authorized command or source event; no implicit tenant default in raw SQL"
+    "decision": "platform-wide: INSERT binds the owner, warehouse and stock item from the locked stock update. The holder is a separately bound party."
   },
   {
     "file": "services/inventory-service/src/reservation/reservation.repository.ts",
@@ -3529,10 +3529,10 @@
   },
   {
     "file": "services/inventory-service/src/shipment/shipment.repository.ts",
-    "line": 135,
-    "hash": "6db837efc40a9ab9751e19ec596ddd20bd8417cf494bf5b2d204be9715cf6734",
+    "line": 139,
+    "hash": "6e1450934fe3c32d2a0f45d13f02169c6ebe340e2230f90f15ba4c99a1f2b622",
     "occurrence": 0,
-    "decision": "platform-wide: insertLeg inserts an explicitly bound organization from its authorized command or source event; no implicit tenant default in raw SQL"
+    "decision": "platform-wide: INSERT binds the new shipment id and its acting organization for each leg. RETURNING is checked against the owner."
   },
   {
     "file": "services/inventory-service/src/shipment/shipment.repository.ts",
@@ -3613,17 +3613,17 @@
   },
   {
     "file": "services/inventory-service/src/stock/stock.repository.ts",
-    "line": 180,
-    "hash": "e830dcec60853236f6539f6bb730573ee1282eb6005b99e4af45c7fd03b60379",
+    "line": 197,
+    "hash": "beab3685aac5b0e451f885bfac43145248fdd15e0337e611bec410aa36bcf850",
     "occurrence": 0,
-    "decision": "platform-wide: insertMovement inserts an explicitly bound organization from its authorized command or source event; no implicit tenant default in raw SQL"
+    "decision": "platform-wide: INSERT binds the movement owner, warehouse, item and version from the stock update locked for that organization."
   },
   {
     "file": "services/inventory-service/src/warehouse/warehouse.repository.ts",
-    "line": 47,
-    "hash": "df4695ce4ff94b0f2ca25bddb69b3ddb1433af1aeeeb34438da4a4c1f368ebfb",
+    "line": 52,
+    "hash": "3702ed9128ea2f00fa746c9b256fd2075d9d8c21a847985389445362ec184d4f",
     "occurrence": 0,
-    "decision": "platform-wide: insert inserts an explicitly bound organization from its authorized command or source event; no implicit tenant default in raw SQL"
+    "decision": "platform-wide: INSERT binds the authorized creator’s acting organization and checks the returned warehouse owner."
   },
   {
     "file": "services/inventory-service/src/warehouse/warehouse.repository.ts",
@@ -3816,38 +3816,59 @@
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.service.ts",
-    "line": 312,
-    "hash": "f25c39ba89bba07a047bab5d7c84cd6df23a4b5ecef4e215e88dc382da8c5ef3",
+    "line": 201,
+    "hash": "3889c2a1bb7dabf78ca11017e37b8c3656a937cea9dec4a284ee563ae621dc25",
     "occurrence": 0,
-    "decision": "platform-wide: locks an offer by global id before the explicit assertOfferOwner check; no locked row contents are returned to a stranger"
+    "decision": "platform-wide: Discover distinct suppliers for eligibility checks across published offers on active, attainable goods, excluding the bound buyer."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.service.ts",
+    "line": 222,
+    "hash": "e9033272f410eb639f80f4c2bb10e0d5c69ba3dbc12fd72128b45d940f3de21c",
+    "occurrence": 0,
+    "decision": "platform-wide: Rank active products across published offers. Only attainable offers from bound eligible suppliers contribute to price ranking, with a comparison-only fallback."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.service.ts",
+    "line": 349,
+    "hash": "1ca7ffbb7185f7b898a3b16b098138a3dc9add584efef6b4a8c2317a1548e2ac",
+    "occurrence": 0,
+    "decision": "platform-wide: Supplier locks a shared active product by bound id FOR SHARE until offer creation commits."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.service.ts",
+    "line": 462,
+    "hash": "5974cfa48165b9bb217bc49dd32b33b7ce762f146021f177142f54cc1ff8f520",
+    "occurrence": 0,
+    "decision": "platform-wide: Offer update locks the bound id FOR UPDATE with tenant scope except for platform operators. assertOfferOwner and an owner-scoped reread precede edits."
   },
   {
     "file": "services/marketplace-service/src/order/order.repository.ts",
-    "line": 62,
-    "hash": "923df21729a9cbd916343e75e90434f52e6ac06d83655a14a2221552b47dcce4",
+    "line": 112,
+    "hash": "972cd083b00f9eb497e7c789f502338d1fc8ff16fe155840fed602876f87c808",
     "occurrence": 0,
-    "decision": "platform-wide: buyer order placement locks supplier offers and adjusts their inventory across organizations; global offer ids come from priced and locked order lines"
-  },
-  {
-    "file": "services/marketplace-service/src/order/order.repository.ts",
-    "line": 82,
-    "hash": "bd1fdbe4826fde84599880f0fbbdeb0c724aba407464e5066af52509a241532e",
-    "occurrence": 0,
-    "decision": "platform-wide: buyer order placement locks supplier offers and adjusts their inventory across organizations; global offer ids come from priced and locked order lines"
-  },
-  {
-    "file": "services/marketplace-service/src/order/order.repository.ts",
-    "line": 100,
-    "hash": "da1e65d7bec3a22e06d597e227d05819450fbff894df858758eacd0c7790ac96",
-    "occurrence": 0,
-    "decision": "platform-wide: buyer order placement locks supplier offers and adjusts their inventory across organizations; global offer ids come from priced and locked order lines"
+    "decision": "platform-wide: ADR-037 locks bound offer ids in order FOR UPDATE and shared products FOR SHARE. Pricing requires published offers, active goods and one eligible supplier distinct from the buyer before debit."
   },
   {
     "file": "services/marketplace-service/src/order/order.repository.ts",
     "line": 136,
-    "hash": "9444a272eb21edaddb32a8f2e1a63caf4aae24e2e737f8c2812f9deeae8b29d0",
+    "hash": "b5352c82dfa2ea50084548a3978d58885204cff870935e9ce1ce4d5d5b925eb9",
     "occurrence": 0,
-    "decision": "platform-wide: buyer and supplier share this order or return; lock by global id precedes party visibility and command authority checks; it also reads whether the buyer's receipt is recorded on that same row, which decides where an operator's SETTLE may return the order (D-083)"
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/marketplace-service/src/order/order.repository.ts",
+    "line": 159,
+    "hash": "a47223b84a6cb4b5a9807c4c2817f000ea178bcd08052cad4f2d659ff228c7e5",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/marketplace-service/src/order/order.repository.ts",
+    "line": 267,
+    "hash": "a9b7d27b1d494a98a3e1bbaced9e16a14cc2e9c1c29464c7586056ffef83f6f4",
+    "occurrence": 0,
+    "decision": "platform-wide: ADR-037 locks the bound order id FOR UPDATE. Party commands check visibility and authority under lock. Reminders bind the buyer and system steps derive buyer context from the order."
   },
   {
     "file": "services/marketplace-service/src/order/order.repository.ts",
@@ -3907,10 +3928,10 @@
   },
   {
     "file": "services/marketplace-service/src/returns/return.repository.ts",
-    "line": 118,
-    "hash": "a105ecd47ab195182000fbbcf0904b0a42cc6f19c33181ce8f1ae6428d66d5e5",
+    "line": 180,
+    "hash": "e3342f97330bd2429f11f2e32e833f69ded4fb3b1910373942dfa1b9804053eb",
     "occurrence": 0,
-    "decision": "platform-wide: buyer and supplier share this order or return; lock by global id precedes party visibility and command authority checks"
+    "decision": "platform-wide: Locks the bound return id FOR UPDATE. Mirror and reconcile bind the buyer, dispatch binds the supplier and party transitions check visibility and command authority under lock."
   },
   {
     "file": "services/marketplace-service/src/shared/idempotency.ts",
