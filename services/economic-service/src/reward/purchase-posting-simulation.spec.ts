@@ -261,6 +261,137 @@ describe('isolated purchase posting simulation', () => {
       expect(await handler().reconcile({ ...page, cursor: first.orderId })).toEqual({ items: [] });
     }));
 
+  it('rejects unauthorized tenant scans, supplied subjects and invalid anchors before reads', () =>
+    runWithContext(principal, async () => {
+      const query = jest.fn();
+      const handler = new PurchasePostingSimulation(
+        (scope) => reserve(scope, 15n),
+        (purchase) => (purchase.orderId === second.orderId ? reversed(purchase) : clear(purchase)),
+        { $queryRaw: query },
+      );
+      const page = { organizationId };
+      expect(await handler.reconcileTenant(page)).toStrictEqual({ items: [] });
+      expect(await handler.simulate(first)).toBe(5);
+      expect(await handler.simulate(second)).toBe(0);
+      expect(await handler.reconcile(page)).toBeNull();
+      for (const change of [
+        { organizationId: supplier },
+        { userId },
+        { settlementId: applied.settlementId },
+        { cursor: second.orderId },
+        { cursor: 'invalid' },
+        { limit: 0 },
+        { limit: 101 },
+        { limit: 1.5 },
+      ]) {
+        expect(await handler.reconcileTenant({ ...page, ...change })).toBeNull();
+      }
+      for (const caller of [
+        buyer,
+        { ...buyer, roles: ['SYSTEM'] },
+        { ...principal, roles: [] },
+        { ...principal, callerService: 'marketplace-service' },
+        { ...principal, organizationId: supplier },
+      ]) {
+        await runWithContext(caller, async () => {
+          expect(await handler.reconcileTenant(page)).toBeNull();
+        });
+      }
+      expect(query).not.toHaveBeenCalled();
+    }));
+
+  it('pages seeded buyers in one tenant and offsets once across outage retry and duplicate delivery', () =>
+    runWithContext(principal, async () => {
+      const peer = { ...second, userId: 'USR-TEST-PEER' };
+      const foreign = { ...third, organizationId: 'ORG-TEST-FOREIGN' };
+      const query = jest.fn();
+      const store = new PurchasePostingFixtureStore({ $queryRaw: query });
+      const handler = () =>
+        new PurchasePostingSimulation((scope) => reserve(scope, 15n), clear, store);
+      const page = { organizationId, limit: 1 };
+      const recover = () => handler().reconcileTenant(page);
+      expect(await handler().simulate(peer)).toBe(5);
+      await runWithContext({ ...principal, organizationId: foreign.organizationId }, async () => {
+        expect(await handler().simulate(foreign)).toBe(5);
+      });
+      expect(await handler().simulate(peer)).toBe(0);
+      expect(await handler().simulate(first)).toBe(5);
+      expect(await handler().reconcileTenant({ ...page, cursor: foreign.orderId })).toBeNull();
+      expect(await handler().reconcile({ ...page, userId, cursor: peer.orderId })).toBeNull();
+      expect(query).not.toHaveBeenCalled();
+
+      const peerCase = `SRV_${'4'.repeat(26)}`;
+      const evidence = [peer, first].map((order) => {
+        const { orderId, userId } = order;
+        const settlementId = orderId.replace('ORD', 'STL');
+        const scope = { ...order, settlementId };
+        const grants = handler().reversal(scope)?.postedGrants(scope);
+        const reversalId = order === peer ? peerCase : caseId;
+        return {
+          target: { ...applied, orderId, settlementId, reversalId },
+          snapshot: {
+            ...beforePosting,
+            grants: grants?.map((grant) => ({ ...grant, userId })),
+            evaluation: { userId, rules: [{ ruleId, reservedPoints: 5 }] },
+          },
+        };
+      });
+      query
+        .mockRejectedValueOnce(new Error('reader unavailable'))
+        .mockImplementation(
+          async (sql: TemplateStringsArray, { values }: { values: unknown[] }) => {
+            for (const { target, snapshot } of evidence) {
+              if (values.includes(target.reversalId)) return [target];
+              if (values.includes(target.orderId) && values.includes(target.settlementId)) {
+                return sql.join('').includes('jsonb_agg')
+                  ? [snapshot]
+                  : [{ reversalId: target.reversalId, grossMinor: 100n }];
+              }
+            }
+            return [];
+          },
+        );
+      const initial = await recover();
+      expect(initial).toStrictEqual({
+        items: [{ orderId: peer.orderId, status: 'UNRESOLVED', compensatedGrants: null }],
+        nextCursor: peer.orderId,
+      });
+      expect(query).toHaveBeenCalledTimes(1);
+      const personal = (owner: typeof first, orderId = owner.orderId) =>
+        runWithContext(
+          { ...buyer, organizationId: owner.organizationId, userId: owner.userId },
+          () => handler().myStatement(orderId),
+        );
+      const awarded = { originalPoints: '5', compensationPoints: '0', netPoints: '5' };
+      expect(personal(peer)).toStrictEqual(awarded);
+      expect(
+        await handler().reconcileTenant({ ...page, cursor: initial?.nextCursor }),
+      ).toStrictEqual({
+        items: [{ orderId: first.orderId, status: 'COMPENSATED', compensatedGrants: 1 }],
+      });
+      const deliver = () => handler().compensate(organizationId, peerCase);
+      const [retry, delivery, duplicate] = await Promise.all([recover(), deliver(), deliver()]);
+      expect([retry?.items[0]?.compensatedGrants, delivery, duplicate].sort()).toEqual([0, 0, 1]);
+      expect(await handler().reconcileTenant({ organizationId })).toStrictEqual({
+        items: [peer, first].map(({ orderId }) => ({
+          orderId,
+          status: 'ALREADY_COMPENSATED',
+          compensatedGrants: 0,
+        })),
+      });
+      const offset = { originalPoints: '5', compensationPoints: '-5', netPoints: '0' };
+      expect(personal(peer)).toStrictEqual(offset);
+      expect(personal(first)).toStrictEqual(offset);
+      expect(personal(first, peer.orderId)).toBeNull();
+      expect(personal(peer, first.orderId)).toBeNull();
+      expect(personal(foreign)).toStrictEqual(awarded);
+      for (const [, { values }] of query.mock.calls) {
+        expect(values).toContain(organizationId);
+        expect(values).not.toContain(foreign.organizationId);
+        expect(values).not.toContain(foreign.orderId);
+      }
+    }));
+
   it('reports a mixed page without exposing evidence or skipping purchases after a failed read', () =>
     runWithContext(principal, async () => {
       const fourth = { ...first, orderId: 'ORD_00000000000000000000000004' };
