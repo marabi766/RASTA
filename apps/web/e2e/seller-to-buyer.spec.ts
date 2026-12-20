@@ -4,7 +4,7 @@ import { z } from 'zod';
 
 import { formatMoney, toPersianDigits } from '../src/lib/format';
 import { SUBMISSION_FIELD } from '../src/lib/form-fields';
-import { ORDER_STATUS_LABELS } from '../src/lib/order-fields';
+import { COMMAND_LABELS, ORDER_STATUS_LABELS } from '../src/lib/order-fields';
 import { OFFER_CHANGED_MESSAGE } from '../src/lib/place-order-fields';
 import {
   test,
@@ -158,7 +158,7 @@ test('a buyer changes quantity and orders the second published offer at its refr
   await orderSecondOffer(browser, buyerPage, request, 'shorten-delivery');
 });
 
-test('a stale price creates no order until the buyer reviews and submits the revised offer', async ({
+test('a stale price creates no order and replay preserves one explicitly accepted revised order', async ({
   browser,
   page,
   request,
@@ -175,11 +175,9 @@ async function orderSecondOffer(
   test.setTimeout(90_000);
   const gateway = process.env.API_GATEWAY_URL?.replace(/\/+$/, '');
   if (!gateway) throw new Error('The disposable stack requires API_GATEWAY_URL');
-  if (
-    process.env.MARKETPLACE_TEMPORAL_ENABLED &&
-    process.env.MARKETPLACE_TEMPORAL_ENABLED !== 'false'
-  ) {
-    throw new Error('Order placement requires Temporal to be disabled');
+  // CI supplies this flag to marketplace-service directly.
+  if (!process.env.CI || process.env.MARKETPLACE_TEMPORAL_ENABLED !== undefined) {
+    expect(process.env.MARKETPLACE_TEMPORAL_ENABLED).toBe('false');
   }
 
   const sellerContext = await browser.newContext({ locale: 'fa-IR', timezoneId: 'Asia/Tehran' });
@@ -187,6 +185,10 @@ async function orderSecondOffer(
     const seller = await installLiveSession(sellerContext, 'orgAdminB');
     const buyer = await installLiveSession(buyerPage.context(), 'orgAdmin');
     expect(buyer.organizationId).not.toBe(seller.organizationId);
+    const headers = { authorization: `Bearer ${buyer.accessToken}` };
+    const disclosure = await request.get(`${gateway}/v1/wallets/provider/disclosure`, { headers });
+    expect(disclosure.status()).toBe(200);
+    z.object({ simulated: z.literal(true) }).parse(await disclosure.json());
     const sellerPage = await sellerContext.newPage();
     const sku = `E2E-${randomUUID().toUpperCase()}`;
     const name = `فیلتر آزمایشی ${sku}`;
@@ -215,7 +217,6 @@ async function orderSecondOffer(
     await expect(offer).toContainText('تحویل ۷ روز');
 
     // Read the buyer-visible terms independently of the eventual order response.
-    const headers = { authorization: `Bearer ${buyer.accessToken}` };
     const eligible = z.object({
       productId: z.literal(productId),
       supplierOrganizationId: z.literal(seller.organizationId),
@@ -304,8 +305,8 @@ async function orderSecondOffer(
 
     const revisedVersion = await readSecondVersion(deliveryDays, price);
     expect(revisedVersion).toBeGreaterThan(originalVersion);
+    const submission = form.locator(`input[name="${SUBMISSION_FIELD}"]`);
     if (change === 'reprice-after-selection') {
-      const submission = form.locator(`input[name="${SUBMISSION_FIELD}"]`);
       const originalSubmission = await submission.inputValue();
       expect(originalSubmission.length).toBeGreaterThan(0);
       await expect(select).toHaveValue(offerId);
@@ -343,6 +344,8 @@ async function orderSecondOffer(
     await expect(form).not.toContainText(/پرداخت امن|درگاه/);
     await expect(submit).toBeEnabled();
     expect(await orders()).toEqual([]);
+    const acceptedKey = await submission.inputValue();
+    expect(acceptedKey.length).toBeGreaterThan(0);
     await submit.click();
 
     await expect(buyerPage).toHaveURL(
@@ -351,53 +354,119 @@ async function orderSecondOffer(
     );
     await expect(main.getByText(/سفارش ثبت شد/)).toBeVisible();
     const orderId = decodeURIComponent(new URL(buyerPage.url()).pathname.slice('/orders/'.length));
-    await buyerPage.reload();
-    await expect(main).toContainText(orderId);
-    await expect(main).toContainText(ORDER_STATUS_LABELS.PENDING!);
-    const items = main.getByRole('table', { name: 'اقلام سفارش' });
-    const line = items.locator('tbody').getByRole('row');
-    await expect(line).toHaveCount(1);
-    await expect(
-      line.getByRole('rowheader').getByText(name, { exact: true }).first(),
-    ).toBeVisible();
-    await expect(line.getByRole('rowheader').getByText(offerId, { exact: true })).toBeVisible();
-    await expect(line.getByRole('cell')).toHaveText([
-      quantity,
-      formatMoney(price),
-      formatMoney(totalMinor),
-    ]);
-    const total = items.locator('tfoot').getByRole('cell');
-    await expect(total).toBeVisible();
-    await expect(total).toHaveText(formatMoney(totalMinor));
-
+    const apiPath = `${gateway}/v1/orders/${encodeURIComponent(orderId)}`;
+    // Compare the durable purchase only. Never include proofs, keys or actor data in a diff.
+    const pending = z.object({
+      id: z.literal(orderId),
+      status: z.literal('PENDING'),
+      economicTransactionId: z.null(),
+      economicSettlementId: z.null(),
+      confirmedAt: z.null(),
+      fulfilledAt: z.null(),
+      receiptConfirmedAt: z.null(),
+      completedAt: z.null(),
+      createdAt: z.iso.datetime(),
+      buyerOrganizationId: z.literal(buyer.organizationId),
+      supplierOrganizationId: z.literal(seller.organizationId),
+      currency: z.literal('IRR'),
+      totalAmountMinor: z.literal(totalMinor),
+      lines: z.tuple([
+        z.object({
+          id: z.string().min(1),
+          offerId: z.literal(offerId),
+          offerVersion: z.literal(revisedVersion),
+          productId: z.literal(productId),
+          productName: z.literal(name),
+          quantity: z.literal(QUANTITY),
+          unitPriceMinor: z.literal(price.toString()),
+          currency: z.literal('IRR'),
+          lineTotalMinor: z.literal(totalMinor),
+        }),
+      ]),
+    });
+    const readOrder = async (): Promise<z.infer<typeof pending>> => {
+      const read = await request.get(apiPath, { headers });
+      expect(read.status()).toBe(200);
+      return pending.parse(await read.json());
+    };
+    const accepted = await readOrder();
     expect(await orders()).toEqual([orderId]);
-    const read = await request.get(`${gateway}/v1/orders/${encodeURIComponent(orderId)}`, {
-      headers,
-    });
-    expect(read.status()).toBe(200);
-    expect(await read.json()).toMatchObject({
-      id: orderId,
-      status: 'PENDING',
-      economicTransactionId: null,
-      economicSettlementId: null,
-      confirmedAt: null,
-      buyerOrganizationId: buyer.organizationId,
-      supplierOrganizationId: seller.organizationId,
-      currency: 'IRR',
-      totalAmountMinor: totalMinor,
-      lines: [
-        {
-          offerId,
-          offerVersion: revisedVersion,
-          productId,
-          productName: name,
-          quantity: QUANTITY,
-          unitPriceMinor: price.toString(),
-          currency: 'IRR',
-          lineTotalMinor: totalMinor,
+
+    if (change === 'reprice-after-selection') {
+      // Replay the actual checkout key and version. Prices come only from the service.
+      const resubmit = (offerVersion: number) =>
+        request.post(`${gateway}/v1/orders`, {
+          headers: { ...headers, 'idempotency-key': acceptedKey },
+          data: { lines: [{ offerId, offerVersion, quantity: QUANTITY }] },
+        });
+      const replay = await resubmit(revisedVersion);
+      expect(replay.status()).toBe(201);
+      expect(pending.parse(await replay.json())).toEqual(accepted);
+      const conflict = await resubmit(originalVersion);
+      expect(conflict.status()).toBe(409);
+      z.object({ code: z.literal('IDEMPOTENCY_KEY_REUSED') }).parse(await conflict.json());
+      expect(await readOrder()).toEqual(accepted);
+    }
+
+    async function checkPending(page: Page): Promise<void> {
+      const main = page.getByRole('main');
+      await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+      await expect(main.getByText(/پلتفرم به هیچ بانک یا درگاه واقعی متصل نیست/)).toBeVisible();
+      await expect(main).toContainText(orderId);
+      await expect(main).toContainText(ORDER_STATUS_LABELS.PENDING!);
+      const items = main.getByRole('table', { name: 'اقلام سفارش' });
+      const line = items.locator('tbody').getByRole('row');
+      await expect(line).toHaveCount(1);
+      await expect(
+        line.getByRole('rowheader').getByText(name, { exact: true }).first(),
+      ).toBeVisible();
+      await expect(
+        line.getByRole('rowheader').getByText(offerId, { exact: true }).first(),
+      ).toBeVisible();
+      await expect(line.getByRole('cell')).toHaveText([
+        quantity,
+        formatMoney(price),
+        formatMoney(totalMinor),
+      ]);
+      const total = items.locator('tfoot').getByRole('cell');
+      await expect(total).toBeVisible();
+      await expect(total).toHaveText(formatMoney(totalMinor));
+
+      for (const command of ['CONFIRM', 'FULFILL', 'CONFIRM_RECEIPT'] as const) {
+        const label = { name: COMMAND_LABELS[command], exact: true };
+        await expect(main.getByRole('form', label)).toHaveCount(0);
+        await expect(main.getByRole('button', label)).toHaveCount(0);
+      }
+    }
+
+    await buyerPage.reload();
+    await checkPending(buyerPage);
+    if (change !== 'reprice-after-selection') return;
+
+    await sellerPage.goto(
+      `/orders/${encodeURIComponent(orderId)}?role=SUPPLIER&ctx=${seller.context}`,
+    );
+    await checkPending(sellerPage);
+
+    // Without a hold, even the correct party must be refused. orders.spec.ts exercises
+    // successful dispatch and receipt replay on its own single-use FUNDS_HELD fixture.
+    for (const { path, actor, data } of [
+      { path: 'confirm', actor: seller, data: {} },
+      { path: 'fulfill', actor: seller, data: { trackingReference: 'E2E-PENDING' } },
+      { path: 'confirm-receipt', actor: buyer, data: {} },
+    ]) {
+      const denied = await request.post(`${apiPath}/${path}`, {
+        headers: {
+          authorization: `Bearer ${actor.accessToken}`,
+          'idempotency-key': `e2e-${randomUUID()}`,
         },
-      ],
-    });
+        data,
+      });
+      expect(denied.status()).toBe(422);
+      z.object({ code: z.literal('BUSINESS_RULE_VIOLATION') }).parse(await denied.json());
+      expect(await readOrder()).toEqual(accepted);
+    }
+    expect(await orders()).toEqual([orderId]);
   } finally {
     await sellerContext.close();
   }
