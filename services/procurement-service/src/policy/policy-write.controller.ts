@@ -6,17 +6,21 @@ import {
   HttpCode,
   Param,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, Roles, zodPipe } from '@rasta/nest-common';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { RfqEnabledGuard } from '../rfq/rfq-enabled.guard';
 import { idempotentRequest, type IdempotencyHeaders } from '../shared/idempotency';
-import { policyCommand, policyDraft, policyId } from './dto';
+import { policyCommand, policyDraft, policyId, policyRejection } from './dto';
 import { PolicyCommands } from './policy.commands';
 import { PolicyQueries } from './policy.queries';
 import { PLATFORM, UNION } from './policy.state-machine';
+
+// Decisions have no query parameters, including buyer overrides.
+const noDecisionQuery = z.strictObject({});
 
 @ApiTags('purchase-order-policies')
 @ApiHeader({ name: 'Idempotency-Key', required: true })
@@ -45,14 +49,52 @@ export class PolicyWriteController {
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
   @ApiOperation({ operationId: 'submitPurchaseOrderPolicy' })
-  async submit(
+  submit(
     @Param('id', zodPipe(policyId)) id: string,
     @Body(zodPipe(policyCommand)) input: z.infer<typeof policyCommand>,
     @Headers() headers: IdempotencyHeaders,
   ): ReturnType<PolicyCommands['execute']> {
+    return this.executeForPolicy(id, { action: 'submit', input }, headers);
+  }
+
+  @Post(':id/approve')
+  @Roles(PLATFORM)
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({ operationId: 'approvePurchaseOrderPolicy' })
+  approve(
+    @Param('id', zodPipe(policyId)) id: string,
+    @Body(zodPipe(policyCommand)) input: z.infer<typeof policyCommand>,
+    @Headers() headers: IdempotencyHeaders,
+    @Query(zodPipe(noDecisionQuery)) _query: unknown,
+  ): ReturnType<PolicyCommands['execute']> {
+    return this.executeForPolicy(id, { action: 'approve', input }, headers);
+  }
+
+  @Post(':id/reject')
+  @Roles(PLATFORM)
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({ operationId: 'rejectPurchaseOrderPolicy' })
+  reject(
+    @Param('id', zodPipe(policyId)) id: string,
+    @Body(zodPipe(policyRejection)) input: z.infer<typeof policyRejection>,
+    @Headers() headers: IdempotencyHeaders,
+    @Query(zodPipe(noDecisionQuery)) _query: unknown,
+  ): ReturnType<PolicyCommands['execute']> {
+    return this.executeForPolicy(id, { action: 'reject', input }, headers);
+  }
+
+  private async executeForPolicy(
+    id: string,
+    command:
+      | { action: 'submit' | 'approve'; input: z.infer<typeof policyCommand> }
+      | { action: 'reject'; input: z.infer<typeof policyRejection> },
+    headers: IdempotencyHeaders,
+  ): ReturnType<PolicyCommands['execute']> {
     const request = idempotentRequest(headers);
-    // Resolve the buyer through scoped visibility. The command separately requires authorship.
+    // The acting organization can differ from the buyer. Resolve a unique visible policy.
     const { organizationId } = await this.queries.detail(id);
-    return this.commands.execute({ action: 'submit', organizationId, id, input }, request);
+    return this.commands.execute({ ...command, organizationId, id }, request);
   }
 }
