@@ -13,7 +13,7 @@ import { demandReplayWindowSeconds } from './demand-replay';
 import { utcInstant } from './instant';
 import { canIssueRfq } from './rfq-capability';
 import { rfqIdSchema } from './rfq-links';
-import { rfqLifecycleSchema, type RfqDetail } from './rfqs';
+import { fetchRfq, rfqLifecycleSchema, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
 import { actingOrganizationId } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
@@ -136,18 +136,16 @@ export function mintRfqCancel(
   return { csrfToken: session.csrfToken, baseline };
 }
 
-export async function cancelRfq(
-  session: WebSession,
-  form: FormData,
-): Promise<RfqCancelState | { kind: 'CANCELLED'; id: string }> {
+function verifiedCancellation(session: WebSession, form: FormData) {
   const organizationId = issuerOrganization(session);
   if (
     !organizationId ||
+    !(form instanceof FormData) ||
     form.getAll(CSRF_FIELD).length !== 1 ||
     !verifyCsrf(session, form).ok ||
     form.getAll(BASELINE_FIELD).length !== 1
   )
-    return { kind: 'RELOAD', message: RELOAD };
+    return null;
 
   const now = Date.now();
   const stamp = verifyPayload(session, PURPOSE, form.get(BASELINE_FIELD), baselineSchema, now);
@@ -156,12 +154,54 @@ export async function cancelRfq(
     !isBoundSubmissionId(stamp.submissionId, session) ||
     !cancellationCodes().includes(stamp.reasonCode)
   )
-    return { kind: 'RELOAD', message: RELOAD };
+    return null;
   const replayDeadline = Math.min(
     stamp.deadline,
     stamp.issuedAt + demandReplayWindowSeconds() * 1000,
   );
-  if (now >= replayDeadline) return { kind: 'RELOAD', message: RELOAD };
+  return now < replayDeadline ? { stamp, organizationId, replayDeadline } : null;
+}
+
+export type RfqCancelCheck = { kind: 'CANCELLED' | 'UNCHANGED' | 'CHANGED' | 'UNAVAILABLE' };
+
+export async function readRfqCancellation(
+  session: WebSession,
+  form: FormData,
+): Promise<RfqCancelCheck> {
+  const verified = verifiedCancellation(session, form);
+  if (!verified) return { kind: 'UNAVAILABLE' };
+
+  const { stamp } = verified;
+  const result = await fetchRfq(session, stamp.id, 'BUYER');
+  if (
+    result.kind !== 'OK' ||
+    result.data.issuedAt !== stamp.rfqIssuedAt ||
+    result.data.quotationClosingAt !== stamp.quotationClosingAt ||
+    result.data.version < stamp.expectedVersion ||
+    (stamp.closedAt !== null && result.data.closedAt !== stamp.closedAt)
+  )
+    return { kind: 'UNAVAILABLE' };
+
+  // The buyer projection proves current status, never which request caused it.
+  const { status, version, closedAt } = result.data;
+  if (version === stamp.expectedVersion && cancellable.safeParse(status).success)
+    return { kind: 'UNCHANGED' };
+  if (
+    status === 'CANCELLED' &&
+    version === stamp.expectedVersion + 1 &&
+    closedAt === stamp.closedAt
+  )
+    return { kind: 'CANCELLED' };
+  return { kind: 'CHANGED' };
+}
+
+export async function cancelRfq(
+  session: WebSession,
+  form: FormData,
+): Promise<RfqCancelState | { kind: 'CANCELLED'; id: string }> {
+  const verified = verifiedCancellation(session, form);
+  if (!verified) return { kind: 'RELOAD', message: RELOAD };
+  const { stamp, organizationId, replayDeadline } = verified;
 
   // No editable text or browser overrides on a retry. The key covers one command.
   const { id, expectedVersion, reasonCode, closedAt, rfqIssuedAt } = stamp;
