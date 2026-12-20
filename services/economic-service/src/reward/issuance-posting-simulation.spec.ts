@@ -1,4 +1,5 @@
 import { createSystemContext, runWithContext, tryGetContext } from '@rasta/nest-common';
+import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
   IssuancePostingFixtureStore,
   IssuancePostingSimulation,
@@ -574,6 +575,47 @@ describe('SYSTEM issuance revocation delivery', () => {
   const retained = { status: 'RETAINED', addedPoints: 0 };
   const duplicate = { status: 'REPLAY', addedPoints: 0 };
   const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+
+  it('dispatches one offset after an owner outage and rejects late issuance signals', () =>
+    runWithContext(principal(), async () => {
+      const resolve = jest.fn(() => fixture);
+      const { simulation, readIssuance } = setup(undefined, resolve);
+      const dispatcher = new LocalIssuanceDispatcher(simulation, {
+        NODE_ENV: 'test',
+        RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['insurance', 'rewards'] },
+      });
+      const dispatch = (status: 'ISSUED' | 'REVOKED') =>
+        dispatcher.dispatch({ ...key, status }, asOf);
+      const balance = () => simulation.reversal(request)?.balance(request);
+
+      await expect(dispatch('ISSUED')).resolves.toStrictEqual(first);
+      readIssuance.mockRejectedValueOnce(new Error('private owner outage'));
+      await expect(dispatch('REVOKED')).resolves.toStrictEqual(unavailable);
+      expect(balance()).toStrictEqual({ netPoints: 50, offsets: [] });
+
+      readIssuance.mockResolvedValue(revoked);
+      await expect(dispatch('REVOKED')).resolves.toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: -50,
+      });
+      await expect(dispatch('REVOKED')).resolves.toStrictEqual(duplicate);
+      const compensated = {
+        netPoints: 0,
+        offsets: [{ issuanceId, ruleId: rule.ruleId, revokedAt: revoked.revokedAt, points: -50 }],
+      };
+      expect(balance()).toStrictEqual(compensated);
+
+      await expect(dispatch('ISSUED')).resolves.toStrictEqual(refused);
+      // Even a stale owner snapshot cannot revive the compensated award.
+      readIssuance.mockResolvedValueOnce(issued);
+      await expect(dispatch('ISSUED')).resolves.toStrictEqual(refused);
+      expect(balance()).toStrictEqual(compensated);
+      expect(simulation.history(historyScope)).toStrictEqual([
+        { issuanceId, originalPoints: 50, compensationPoints: -50, remainingPoints: 0 },
+      ]);
+      expect(readIssuance.mock.calls).toStrictEqual(Array(6).fill([organizationId, issuanceId]));
+      expect(resolve).toHaveBeenCalledTimes(1);
+    }));
 
   it('retains a revocation ahead of an in-flight posting only in its own tenant', () =>
     runWithContext(principal(), async () => {
