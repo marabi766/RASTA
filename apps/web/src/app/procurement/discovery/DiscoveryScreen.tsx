@@ -222,7 +222,14 @@ export function DiscoveryScreen({
                   {'demandCount' in row ? (
                     <>
                       <p>
-                        <AggregationLink id={row.id} />
+                        <AggregationLink
+                          id={row.id}
+                          origin={{
+                            context,
+                            status: status === 'OPEN' ? status : undefined,
+                            listCursor: cursor,
+                          }}
+                        />
                       </p>
                       <StatusBadge status={row.status} label={aggregationStatusLabel(row.status)} />
                       <p>
