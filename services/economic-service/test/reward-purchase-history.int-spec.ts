@@ -386,6 +386,7 @@ it('counts every purchase grant but each member order once across cursor pages',
           eventId: `EVT_${ulid()}`,
           subjectUserId: member.userId,
           occurredAt: at,
+          evaluatedAt: at,
           ruleIds: [localRule, nextRule],
         },
       }),
@@ -445,6 +446,68 @@ it('counts every purchase grant but each member order once across cursor pages',
           }),
         ),
       ).rejects.toBe(rollback);
+
+      // Six grantless orders and one partially rewarded order tie with the
+      // completed order above. Mirror their keys under the same user in B.
+      const openOrders = [sharedOrder, ...Array.from({ length: 6 }, order)];
+      try {
+        for (const actor of [member, foreign]) {
+          await asActor(actor, () =>
+            prisma.client.rewardSourceEvaluation.createMany({
+              data: openOrders.map((sourceReference) => ({
+                organizationId: actor.organizationId,
+                subjectUserId: actor.userId,
+                triggerEvent,
+                sourceReference,
+                origin: 'EVENT',
+                outcome: 'EVALUATED',
+                eventId: `EVT_${ulid()}`,
+                occurredAt: at,
+                evaluatedAt: at,
+                ruleIds: [localRule, nextRule],
+              })),
+            }),
+          );
+        }
+        const recent = await read();
+        expect(recent.outstandingPurchases).toHaveLength(5);
+        const { nextOutstandingCursor: outstandingCursor } = recent;
+        if (!outstandingCursor) throw new Error('Missing outstanding cursor');
+        const more = (actor: typeof member) =>
+          asActor(actor, () =>
+            rewards.myRewards(1, undefined, triggerEvent, { outstandingCursor }),
+          );
+        const older = await more(member);
+        expect(older.outstandingPurchases).toHaveLength(2);
+        expect(older).not.toHaveProperty('nextOutstandingCursor');
+        expect(older.nextCursor).toBe(recent.nextCursor);
+        expect(older.purchaseSummary).toEqual(recent.purchaseSummary);
+        const rows = [recent, older].flatMap((page) => page.outstandingPurchases ?? []);
+        expect(rows.every((row) => row.evaluatedAt === at.toISOString())).toBe(true);
+        expect(
+          rows.filter((row) => row.matchedGrantId !== null).map((row) => row.matchedGrantId),
+        ).toEqual([sibling]);
+        const references = rows
+          .filter((row) => row.matchedGrantId === null)
+          .map((row) => row.evaluationRef);
+        expect(references).not.toContain(undefined);
+        expect(new Set(references).size).toBe(6);
+        for (const actor of [foreign, peer]) {
+          await expect(more(actor)).rejects.toThrow('Invalid outstanding purchase cursor');
+        }
+      } finally {
+        for (const actor of [member, foreign]) {
+          await asActor(actor, () =>
+            prisma.client.rewardSourceEvaluation.deleteMany({
+              where: {
+                organizationId: actor.organizationId,
+                triggerEvent,
+                sourceReference: { in: openOrders },
+              },
+            }),
+          );
+        }
+      }
     } finally {
       await asActor(member, () =>
         prisma.client.rewardSourceEvaluation.deleteMany({ where: source }),

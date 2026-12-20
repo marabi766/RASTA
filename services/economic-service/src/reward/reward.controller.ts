@@ -119,6 +119,13 @@ export class RewardController {
   @Get('me')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
   @ApiQuery({
+    name: 'outstandingCursor',
+    required: false,
+    schema: { type: 'string', pattern: '^[A-Za-z0-9_-]{32}[a-f0-9]{64}$' },
+    description:
+      'Pass nextOutstandingCursor on unfiltered purchase history without a grant cursor.',
+  })
+  @ApiQuery({
     name: 'ruleGrantId',
     required: false,
     type: String,
@@ -150,7 +157,8 @@ export class RewardController {
       'per earning rule across the same range, highest points first. Positions are local to ' +
       'the filter and reveal no rule metadata. Reset the cursor when changing filters. The balance ' +
       'remains independent of the filter. The first unfiltered purchase page also returns ' +
-      'outstandingPurchases, up to five latest EVALUATED purchases by evaluatedAt with ' +
+      'outstandingPurchases, up to five EVALUATED purchases by descending evaluation time with ' +
+      'a stable order tie-breaker. nextOutstandingCursor continues only this list if more remain. Each row has ' +
       'outstandingRuleCount distinct frozen rules still lacking grants. matchedGrantId is ' +
       'null if none have posted, with evaluationRef for rechecking by evaluatedAt. Outstanding rules add no points to totals or balance. ' +
       'Scoped to the authenticated user within the active organization. There is no endpoint ' +
@@ -167,6 +175,7 @@ export class RewardController {
     balance: RewardBalanceView | null;
     purchaseSummary?: PurchaseSummary;
     outstandingPurchases?: OutstandingPurchase[];
+    nextOutstandingCursor?: string;
     rewards: RewardView[];
     nextCursor?: string;
   }> {
@@ -178,6 +187,9 @@ export class RewardController {
       balance: result.balance ? toRewardBalanceView(result.balance) : null,
       ...(result.purchaseSummary ? { purchaseSummary: result.purchaseSummary } : {}),
       ...(result.outstandingPurchases ? { outstandingPurchases: result.outstandingPurchases } : {}),
+      ...(result.nextOutstandingCursor
+        ? { nextOutstandingCursor: result.nextOutstandingCursor }
+        : {}),
       rewards: result.rewards.map(toRewardView),
       ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
     };
