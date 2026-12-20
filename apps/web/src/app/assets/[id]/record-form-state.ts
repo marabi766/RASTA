@@ -40,6 +40,7 @@ export type RecordFormState<V, F extends string> =
     }
   | { readonly kind: 'FORBIDDEN'; readonly correlationId: string }
   | { readonly kind: 'FAILED'; readonly status: number; readonly correlationId: string }
-  | UnconfirmedWriteState;
+  /** Manual policies retain the exact fields sent under the unresolved key. */
+  | (UnconfirmedWriteState & { readonly values?: V });
 
 export const IDLE_RECORD_FORM = { kind: 'IDLE' } as const;
