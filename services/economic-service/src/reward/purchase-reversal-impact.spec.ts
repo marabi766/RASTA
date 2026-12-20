@@ -80,9 +80,9 @@ describe('internal purchase reversal impact', () => {
       const read = (): Promise<unknown> => list(db, buyer);
       await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
     }
-    const posted = (): Promise<unknown> =>
-      readPurchaseReversalWorklist(db, buyer, { postedGrantsOnly: true });
-    await expect(caller ? runWithContext(caller, posted) : posted()).resolves.toBeNull();
+    const filtered = (): Promise<unknown> =>
+      readPurchaseReversalWorklist(db, buyer, { postedGrantsOnly: true, proposedOnly: true });
+    await expect(caller ? runWithContext(caller, filtered) : filtered()).resolves.toBeNull();
     for (const review of reviews) {
       for (const settlement of [undefined, 'test-settlement']) {
         const read = (): Promise<unknown> => review(db, buyer, 'test-order', settlement);
@@ -745,24 +745,28 @@ describe('exact purchase reversal case', () => {
 });
 
 describe('internal purchase reversal worklist', () => {
-  it('accepts a strict posted-grant flag only for pending settlement discovery', async () => {
+  it.each([
+    { flag: { postedGrantsOnly: true }, invalid: { postedGrantsOnly: 'false' } },
+    { flag: { proposedOnly: true }, invalid: { proposedOnly: 'false' } },
+  ])('accepts strict $flag only for pending settlement discovery', async ({ flag, invalid }) => {
     const db = { $queryRaw: jest.fn().mockResolvedValue([]) };
-    const query = { limit: 1, postedGrantsOnly: true };
+    const query = { limit: 1, ...flag };
     await runWithContext(principal, async () => {
       await expect(
         // @ts-expect-error A string must not silently enable or disable this filter.
-        readPurchaseReversalWorklist(db, buyer, { postedGrantsOnly: 'false' }),
+        readPurchaseReversalWorklist(db, buyer, invalid),
       ).resolves.toBeNull();
       await expect(readAppliedPurchaseReversals(db, buyer, query)).resolves.toBeNull();
       for (const cases of caseReaders) {
         await expect(cases(db, buyer, order, settlement, query)).resolves.toBeNull();
       }
       expect(db.$queryRaw).not.toHaveBeenCalled();
-      for (const postedGrantsOnly of [true, false]) {
-        await expect(
-          readPurchaseReversalWorklist(db, buyer, { postedGrantsOnly }),
-        ).resolves.toStrictEqual({ items: [] });
-      }
+      await expect(readPurchaseReversalWorklist(db, buyer, query)).resolves.toStrictEqual({
+        items: [],
+      });
+      await expect(
+        readPurchaseReversalWorklist(db, buyer, { postedGrantsOnly: false, proposedOnly: false }),
+      ).resolves.toStrictEqual({ items: [] });
       expect(db.$queryRaw).toHaveBeenCalledTimes(2);
     });
   });
@@ -890,6 +894,8 @@ describe('internal purchase reversal worklist', () => {
       settlementId: `STL_${digit.repeat(26)}`,
       orderId: `ORD_${digit.repeat(26)}`,
       status: 'PENDING',
+      openCaseCount: 2,
+      proposedCaseCount: 1,
     }));
     const db = {
       $queryRaw: jest.fn().mockResolvedValueOnce(rows).mockResolvedValueOnce(rows.slice(1)),

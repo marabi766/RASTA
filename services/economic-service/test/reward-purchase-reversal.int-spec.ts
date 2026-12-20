@@ -1155,15 +1155,30 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
                (${buyer}, ${firstTx}, ${first}, 'OPEN'),
                (${buyer}, ${firstTx}, ${first}, 'OPEN')
       `;
-      const head = { orderId: firstOrder, settlementId: first, status: 'PENDING' };
-      const tail = { orderId: lastOrder, settlementId: last, status: 'PENDING' };
+      const head = {
+        orderId: firstOrder,
+        settlementId: first,
+        status: 'PENDING',
+        openCaseCount: 2,
+        proposedCaseCount: 0,
+      };
+      const tail = {
+        orderId: lastOrder,
+        settlementId: last,
+        status: 'PENDING',
+        openCaseCount: 0,
+        proposedCaseCount: 1,
+      };
       const page = { items: [head], nextCursor: first };
       const before = await writes(tx);
       await expect(worklist(tx, buyer, { limit: 1 })).resolves.toStrictEqual(page);
       await expect(worklist(tx, buyer, { limit: 1 })).resolves.toStrictEqual(page);
       await expect(worklist(tx)).resolves.toStrictEqual({ items: [head, tail] });
       await expect(worklist(tx, foreign)).resolves.toStrictEqual({
-        items: [{ orderId: firstOrder, settlementId: other, status: 'PENDING' }],
+        items: [{ ...head, settlementId: other, openCaseCount: 1 }],
+      });
+      await expect(worklist(tx, buyer, { proposedOnly: true, limit: 1 })).resolves.toStrictEqual({
+        items: [tail],
       });
       expect(await writes(tx)).toBe(before);
 
@@ -1181,7 +1196,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
-  it('filters pending settlements by posted buyer grants before paging, including partial reversals', async () => {
+  it('pages verified proposals with posted buyer grants until the last proposal closes', async () => {
     await check('SETTLED', async (tx) => {
       const reserved = await seedWorklistPurchase(tx, '1', 'SETTLED');
       const proposed = await seedWorklistPurchase(tx, '2', 'SETTLED');
@@ -1195,13 +1210,22 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await tx.$executeRaw`
         INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
         VALUES (${buyer}, ${transaction}, ${settlement}, 'REJECTED'),
-               (${buyer}, ${reserved.transactionId}, ${reserved.settlementId}, 'OPEN'),
-               (${buyer}, ${proposed.transactionId}, ${proposed.settlementId}, 'PROPOSED'),
-               (${buyer}, ${foreignOnly.transactionId}, ${foreignOnly.settlementId}, 'OPEN'),
+               (${buyer}, ${reserved.transactionId}, ${reserved.settlementId}, 'PROPOSED'),
+               (${buyer}, ${proposed.transactionId}, ${proposed.settlementId}, 'OPEN'),
+               (${buyer}, ${foreignOnly.transactionId}, ${foreignOnly.settlementId}, 'PROPOSED'),
                (${buyer}, ${partial.transactionId}, ${partial.settlementId}, 'OPEN'),
                (${buyer}, ${partial.transactionId}, ${partial.settlementId}, 'OPEN'),
-               (${buyer}, ${invalid.transactionId}, ${invalid.settlementId}, 'OPEN'),
-               (${foreign}, ${other.transactionId}, ${other.settlementId}, 'OPEN')
+               (${buyer}, ${partial.transactionId}, ${partial.settlementId}, 'PROPOSED'),
+               (${buyer}, ${invalid.transactionId}, ${invalid.settlementId}, 'PROPOSED'),
+               (${foreign}, ${other.transactionId}, ${other.settlementId}, 'PROPOSED'),
+               (${foreign}, ${proposed.transactionId}, ${proposed.settlementId}, 'PROPOSED')
+      `;
+      const proposals = [id('SRV'), id('SRV')];
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
+          status, gross_minor, commission_minor, net_minor)
+        VALUES (${proposals[0]}, ${buyer}, ${proposed.transactionId}, ${proposed.settlementId}, 'PROPOSED', 1, 0, 1),
+               (${proposals[1]}, ${buyer}, ${proposed.transactionId}, ${proposed.settlementId}, 'PROPOSED', 2, 0, 2)
       `;
       await tx.$executeRaw`
         INSERT INTO pg_temp.reward_source_evaluation
@@ -1229,13 +1253,18 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         orderId: proposed.orderId,
         settlementId: proposed.settlementId,
         status: 'PENDING',
+        openCaseCount: 1,
+        proposedCaseCount: 2,
       };
       const last = {
         orderId: partial.orderId,
         settlementId: partial.settlementId,
         status: 'PARTIALLY_APPLIED',
+        openCaseCount: 2,
+        proposedCaseCount: 1,
       };
-      const filter = { postedGrantsOnly: true };
+      const posted = { postedGrantsOnly: true };
+      const filter = { ...posted, proposedOnly: true };
       const before = await writes(tx);
       const all = await worklist(tx);
       expect(all?.items.map((item) => item.orderId)).toStrictEqual([
@@ -1245,14 +1274,41 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         partial.orderId,
       ]);
       await expect(worklist(tx, buyer, { postedGrantsOnly: false })).resolves.toStrictEqual(all);
+      await expect(worklist(tx, buyer, posted)).resolves.toStrictEqual({ items: [first, last] });
+      await expect(worklist(tx, buyer, { proposedOnly: true })).resolves.toStrictEqual(all);
       await expect(worklist(tx, buyer, filter)).resolves.toStrictEqual({ items: [first, last] });
       await expect(worklist(tx, foreign, filter)).resolves.toStrictEqual({ items: [] });
+      await expect(worklist(tx, foreign, { proposedOnly: true })).resolves.toStrictEqual({
+        items: [
+          { ...first, settlementId: other.settlementId, openCaseCount: 0, proposedCaseCount: 1 },
+        ],
+      });
       const page = await worklist(tx, buyer, { ...filter, limit: 1 });
       expect(page).toStrictEqual({ items: [first], nextCursor: proposed.settlementId });
       const next = { ...filter, limit: 1, cursor: page?.nextCursor };
       await expect(worklist(tx, buyer, next)).resolves.toStrictEqual({ items: [last] });
       await expect(worklist(tx, buyer, next)).resolves.toStrictEqual({ items: [last] });
       expect(await writes(tx)).toBe(before);
+
+      for (const [index, reversalId] of proposals.entries()) {
+        await tx.$executeRaw`
+          UPDATE pg_temp.settlement_reversal SET status = 'REJECTED'
+          WHERE organization_id = ${buyer} AND transaction_id = ${proposed.transactionId}
+            AND settlement_id = ${proposed.settlementId} AND id = ${reversalId} AND status = 'PROPOSED'
+        `;
+        const after = await writes(tx);
+        const remaining = { ...first, proposedCaseCount: proposals.length - index - 1 };
+        await expect(
+          worklist(tx, buyer, { ...posted, proposedOnly: false }),
+        ).resolves.toStrictEqual({
+          items: [remaining, last],
+        });
+        await expect(worklist(tx, buyer, filter)).resolves.toStrictEqual({
+          items: remaining.proposedCaseCount ? [remaining, last] : [last],
+        });
+        await expect(worklist(tx, buyer, next)).resolves.toStrictEqual({ items: [last] });
+        expect(await writes(tx)).toBe(after);
+      }
     });
   });
 
@@ -1978,7 +2034,18 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       `;
       const before = await writes(tx);
       await expect(worklist(tx)).resolves.toStrictEqual({
-        items: [{ orderId: order, settlementId: settlement, status: 'APPLIED' }],
+        items: [
+          {
+            orderId: order,
+            settlementId: settlement,
+            status: 'APPLIED',
+            openCaseCount: 1,
+            proposedCaseCount: 0,
+          },
+        ],
+      });
+      await expect(worklist(tx, buyer, { proposedOnly: true })).resolves.toStrictEqual({
+        items: [],
       });
       await expect(applications(tx)).resolves.toStrictEqual({
         items: [
@@ -2023,7 +2090,15 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         };
         await expect(worklist(tx)).resolves.toStrictEqual({
           items: hasPendingCase
-            ? [{ orderId: order, settlementId: settlement, status: 'PARTIALLY_APPLIED' }]
+            ? [
+                {
+                  orderId: order,
+                  settlementId: settlement,
+                  status: 'PARTIALLY_APPLIED',
+                  openCaseCount: 0,
+                  proposedCaseCount: 1,
+                },
+              ]
             : [],
         });
         await expect(applications(tx)).resolves.toStrictEqual({

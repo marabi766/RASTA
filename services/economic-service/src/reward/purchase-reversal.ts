@@ -90,6 +90,10 @@ type WorklistItem = {
   settlementId: string;
   status: Exclude<PurchaseReversalStatus, 'REJECTED'>;
 };
+type PendingItem = WorklistItem & {
+  openCaseCount: number;
+  proposedCaseCount: number;
+};
 type AppliedItem = WorklistItem & {
   status: 'PARTIALLY_APPLIED' | 'APPLIED';
   hasPendingCase: boolean;
@@ -117,6 +121,7 @@ const settledOrApplied = Prisma.sql`(status = 'SETTLED' AND NOT ('APPLIED' = ANY
 
 const pendingQuery = worklistQuery.extend({
   postedGrantsOnly: z.boolean().optional(),
+  proposedOnly: z.boolean().optional(),
 });
 
 const applicationsQuery = worklistQuery.extend({
@@ -287,7 +292,8 @@ export async function readAppliedPurchaseReversals(
 }
 
 /**
- * Internal discovery only. Each row still has an OPEN or PROPOSED case.
+ * SYSTEM discovery only. proposedOnly selects settlements with at least one
+ * proposal, retaining the counts of all pending siblings on each settlement.
  * Seek by immutable settlement ID, even if the previous case has since closed.
  * The optional grant check exposes no grant details, subjects or amounts.
  */
@@ -295,19 +301,21 @@ export async function readPurchaseReversalWorklist(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
   query: z.input<typeof pendingQuery> = {},
-): Promise<Page<WorklistItem> | null> {
+): Promise<Page<PendingItem> | null> {
   if (!canReviewPurchases(organizationId)) return null;
   const parsed = pendingQuery.safeParse(query);
   if (!parsed.success) return null;
-  const { limit, cursor, postedGrantsOnly } = parsed.data;
-  const rows = await db.$queryRaw<WorklistItem[]>`
+  const { limit, cursor, postedGrantsOnly, proposedOnly } = parsed.data;
+  const rows = await db.$queryRaw<PendingItem[]>`
     ${verifiedPurchases(organizationId, { cursor, view: 'pending', postedGrantsOnly })}
     SELECT source_reference AS "orderId", settlement_id AS "settlementId",
            CASE status WHEN 'SETTLED' THEN 'PENDING'
                        WHEN 'REVERSED' THEN 'APPLIED'
-                       ELSE 'PARTIALLY_APPLIED' END AS status
+                       ELSE 'PARTIALLY_APPLIED' END AS status,
+           open_cases::int AS "openCaseCount", proposed_cases::int AS "proposedCaseCount"
     FROM verified
-    WHERE ${settledOrApplied}
+    WHERE (${settledOrApplied})
+      ${proposedOnly ? Prisma.sql`AND proposed_cases > 0` : Prisma.empty}
     ORDER BY settlement_id ASC
     LIMIT ${limit + 1}
   `;
@@ -526,12 +534,15 @@ function verifiedPurchases(
           SELECT 1 FROM settlement_creation_quarantine q WHERE q.transaction_id = t.id
         )
     ), verified AS (
-      SELECT t.*, evidence.cases, evidence.gross AS applied_gross,
+      SELECT t.*, evidence.cases, evidence.open_cases, evidence.proposed_cases,
+             evidence.gross AS applied_gross,
              evidence.net AS applied_net, evidence.commission AS applied_commission,
              evidence.gross = t.gross_amount_minor AS "fullyReversed"
       FROM candidates t
       CROSS JOIN LATERAL (
         SELECT array_agg(DISTINCT r.status::text) AS cases,
+               count(*) FILTER (WHERE r.status = 'OPEN') AS open_cases,
+               count(*) FILTER (WHERE r.status = 'PROPOSED') AS proposed_cases,
                COALESCE(sum(r.gross_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS gross,
                COALESCE(sum(r.commission_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS commission,
                COALESCE(sum(r.net_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS net
