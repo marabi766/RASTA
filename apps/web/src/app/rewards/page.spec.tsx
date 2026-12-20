@@ -5247,11 +5247,11 @@ it.each([401, 403, 404, 503, 'offline'])(
       /private-|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص|فعالیت‌های اخیر|اثر بر شاخص/,
     );
     if (status === 403 || status === 404) expect(html).not.toContain('تلاش دوباره');
+    else expect(html).toMatch(/href="\/rewards"[^>]*>تلاش دوباره<\/a>/);
   },
 );
 
-it('retries participation on the same filtered purchase statement page', async () => {
-  const ctx = pageContext(member());
+describe('participation retry after a 503', () => {
   const cursor = rewardId(2);
   const filters = { history: 'purchases', limit: '100', ...grantDates, cursor };
   const statement = {
@@ -5264,28 +5264,70 @@ it('retries participation on the same filtered purchase statement page', async (
     },
     rewards: [{ ...purchaseGrant, grantedAt: '2026-02-28T20:30:00.000Z' }],
   };
-  answer(statement, 200, { message: 'private-error' }, 503);
-  const failed = await render({ ctx, ...filters, ignored: 'private-input' });
-  expect(failed).toContain('دریافت شاخص مشارکت ممکن نشد');
-  expect(failed).toContain('۱٬۲۰۰ امتیاز');
-  expect(failed).not.toMatch(/private-error|private-input/);
-  const retryHref = failed.match(/<a [^>]*href="([^"]+)"[^>]*>تلاش دوباره<\/a>/)?.[1];
-  if (!retryHref) throw new Error('Missing participation retry link');
-  const retry = new URL(retryHref.replaceAll('&amp;', '&'), 'http://portal.test');
-  const retryParams = Object.fromEntries(retry.searchParams);
-  expect(retry.pathname).toBe('/rewards');
-  expect(retry.hash).toBe('#participation');
-  expect(retryParams).toEqual({ ctx, ...filters });
 
-  gateway.mockClear();
-  answer(statement, 200, scored);
-  const recovered = await render(retryParams);
-  expect(recovered).toContain('مجموع مشارکت در این بازه');
-  expect(recovered).toContain('۱٬۲۰۰ امتیاز');
-  expect(recovered).not.toContain('دریافت شاخص مشارکت ممکن نشد');
-  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
-    expandedPurchasesUrl + '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' + cursor,
-  );
+  it('discards unrelated input and links directly to the filtered statement', async () => {
+    const ctx = pageContext(member());
+    answer(statement, 200, { message: 'private-error' }, 503);
+    const failed = await render({ ctx, ...filters, ignored: 'private-input' });
+    expect(failed).toContain('دریافت شاخص مشارکت ممکن نشد');
+    expect(failed).toContain('۱٬۲۰۰ امتیاز');
+    expect(failed).not.toMatch(/private-error|private-input/);
+    const href = failed.match(/<a [^>]*href="([^"]+)"[^>]*>تلاش دوباره<\/a>/)?.[1];
+    expect(href?.replaceAll('&amp;', '&')).toBe(pageHref(member(), '/rewards', filters));
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+      expandedPurchasesUrl + '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' + cursor,
+    );
+  });
+
+  // Run with REWARDS_BROWSER_TEST=true in a Chromium-equipped job. Unit CI has no browser.
+  if (process.env.REWARDS_BROWSER_TEST === 'true') {
+    it.each(['bare', 'filtered'])('click reloads the %s document', async (view) => {
+      const { chromium } = await import('@playwright/test');
+      const browser = await chromium.launch();
+      try {
+        const page = await browser.newPage({ locale: 'fa-IR' });
+        const filtered = view === 'filtered';
+        const path = filtered ? pageHref(member(), '/rewards', filters) : '/rewards';
+        const url = 'http://portal.test' + path;
+        const data = filtered ? statement : { balance, rewards: [grant] };
+        const requests: string[] = [];
+        await page.route('**/*', async (route) => {
+          const request = route.request();
+          if (!request.isNavigationRequest() || request.url() !== url) return route.abort();
+          requests.push(request.method());
+          const query = Object.fromEntries(new URL(request.url()).searchParams);
+          const html = await render(query);
+          await route.fulfill({
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html lang="fa" dir="rtl"><body>${html}</body></html>`,
+          });
+        });
+        answer(data, 200, { message: 'private-error' }, 503);
+        await page.goto(url);
+        expect(await page.content()).toContain('دریافت شاخص مشارکت ممکن نشد');
+        gateway.mockClear();
+        answer(data, 200, scored);
+        await page.getByRole('link', { name: 'تلاش دوباره', exact: true }).click();
+        expect(requests).toEqual(['GET', 'GET']);
+        expect(page.url()).toBe(url);
+        const calls = gateway.mock.calls.map(([target]) => String(target));
+        expect(calls.filter((target) => target === rewardsUrl + '/participation')).toHaveLength(1);
+        expect(calls).toContain(
+          filtered
+            ? expandedPurchasesUrl +
+                '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
+                cursor
+            : rewardsUrl,
+        );
+        const recovered = await page.content();
+        expect(recovered).toContain('مجموع مشارکت در این بازه');
+        expect(recovered).toContain(filtered ? '۱٬۲۰۰ امتیاز' : '۱۵ امتیاز');
+        expect(recovered).not.toContain('دریافت شاخص مشارکت ممکن نشد');
+      } finally {
+        await browser.close();
+      }
+    });
+  }
 });
 
 function answerRecognition(payload: unknown, status = 200): void {

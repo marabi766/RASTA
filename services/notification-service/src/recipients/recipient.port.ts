@@ -35,6 +35,8 @@ export interface RecipientResolution {
 }
 
 export interface RecipientQuery {
+  /** Recheck active membership for sensitive notices. */
+  readonly fresh?: boolean;
   readonly organizationId: string;
   readonly roles: readonly string[];
   /** Hard ceiling on the merged list (`NOTIFICATION_MAX_RECIPIENTS_PER_INTENT`). */

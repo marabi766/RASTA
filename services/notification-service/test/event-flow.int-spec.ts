@@ -13,6 +13,7 @@ import { InAppRepository } from '../src/api/in-app.repository';
 import { NotificationApiService } from '../src/api/notification.service';
 import type { NotificationEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
+import { insuranceClaimOpened } from './insurance-claim-opened';
 import { refundEvents } from './refund-events';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
@@ -596,6 +597,103 @@ describeWithKafka('event flow over Kafka', () => {
         deliveries: [],
         emailDeliveries: [],
         attempts: [],
+        inApp: [],
+      });
+    },
+    2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
+  it(
+    'delivers one private claim review link per opted-in tenant reviewer across broker replays',
+    async () => {
+      const organizationId = 'ORG_' + ulid();
+      const foreign = 'ORG_' + ulid();
+      organizations.push(organizationId, foreign);
+      const event = insuranceClaimOpened(organizationId);
+      const manager = newUserId();
+      const admin = newUserId();
+      const muted = newUserId();
+      const unsubscribed = newUserId();
+      const driver = newUserId();
+      w.recipients.answers.set(organizationId, [
+        { userId: manager, role: 'FLEET_MANAGER' },
+        { userId: admin, role: 'ORGANIZATION_ADMIN' },
+        { userId: muted, role: 'UNION_ADMIN' },
+        { userId: unsubscribed, role: 'FLEET_MANAGER' },
+        { userId: driver, role: 'DRIVER' },
+      ]);
+      w.recipients.answers.set(foreign, [{ userId: manager, role: 'FLEET_MANAGER' }]);
+      await runUnscoped('seed isolated claim subscriptions', () =>
+        w.prisma.client.notificationPreference.createMany({
+          data: [manager, admin, muted, driver, unsubscribed].map((userId) => ({
+            id: 'NPF_' + ulid(),
+            organizationId: userId === unsubscribed ? foreign : organizationId,
+            userId,
+            scope: userId === admin ? ('CATEGORY' as const) : ('RULE' as const),
+            scopeKey: userId === admin ? 'CLAIMS' : 'insurance.claim-opened',
+            channel: 'IN_APP' as const,
+            enabled: userId !== muted,
+            updatedBy: userId,
+          })),
+        }),
+      );
+
+      // Keep all three on the same partition. The valid intent proves the consumer advanced.
+      await publish(INSURANCE_TOPIC, { ...event, eventId: ulid(), tenantId: foreign });
+      await publish(INSURANCE_TOPIC, {
+        ...event,
+        eventId: ulid(),
+        payload: { ...event.payload, claimedAmountMinor: 123 },
+      });
+      await publish(INSURANCE_TOPIC, event);
+      await waitFor(
+        'claim intent',
+        intentFor(event.eventId, organizationId),
+        DELIVERY_TIMEOUT_MS,
+        250,
+      );
+      await w.worker.tick();
+      await replayAndWait(INSURANCE_TOPIC, organizationId, event);
+      await w.worker.tick();
+
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(rows.intents).toMatchObject([{ sourceEventId: event.eventId, status: 'DISPATCHED' }]);
+      expect(rows.intents[0]?.contextData).toEqual({ assetId: event.payload.assetId });
+      expect(rows.dedupe).toMatchObject([{ seenCount: 2 }]);
+      expect(rows.resolutions.every((row) => row.emailSnapshot === null)).toBe(true);
+      expect(rows.inApp).toHaveLength(2);
+      expect(rows.attempts).toHaveLength(2);
+      expect(
+        rows.deliveries
+          .filter((d) => d.status === 'SENT')
+          .map((d) => d.userId)
+          .sort(),
+      ).toEqual([manager, admin].sort());
+      expect(rows.emailDeliveries.every((d) => d.status === 'SUPPRESSED')).toBe(true);
+      for (const userId of [manager, admin, muted, unsubscribed, driver]) {
+        const page = await asUser(organizationId, userId, () => inbox.list({ limit: 2 }));
+        expect(page.items).toMatchObject(
+          [manager, admin].includes(userId)
+            ? [
+                {
+                  ruleKey: 'insurance.claim-opened',
+                  subjectId: event.aggregateId,
+                  actionPath: `/assets/${event.payload.assetId}#insurance-claims`,
+                },
+              ]
+            : [],
+        );
+        expectNotDisclosed(
+          page,
+          [String(event.payload.claimedAmountMinor), String(event.payload.policyId)],
+          { input: event.payload },
+        );
+      }
+      const other = await asUser(foreign, manager, () => inbox.list({ limit: 2 }));
+      expect(other.items).toEqual([]);
+      expect(await rowsFor(w.prisma, foreign)).toMatchObject({
+        intents: [],
+        deliveries: [],
         inApp: [],
       });
     },

@@ -28,6 +28,15 @@ const query: RecipientQuery = {
 };
 
 describe('CachedRecipientPort', () => {
+  it('rechecks active membership on every fresh resolution even with a warm cache', async () => {
+    const inner = counting();
+    const cached = new CachedRecipientPort(inner, 60_000, () => 0);
+    await cached.resolve(query);
+    await cached.resolve({ ...query, fresh: true });
+    const current = await cached.resolve({ ...query, fresh: true });
+    expect(current.recipients[0]?.userId).toBe('USR_3');
+  });
+
   it('answers a repeated query from cache inside the TTL', async () => {
     let now = 1_000;
     const inner = counting();

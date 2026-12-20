@@ -157,6 +157,7 @@ export default async function WalletPage({
         transactions={transactions.kind === 'OK' ? query : {}}
         context={context}
         mode={filter}
+        refreshRequested={params.paymentRefresh === 'true'}
         restarted={filter !== 'all' && !!cursor && payments.kind === 'OK' && !payments.data.cursor}
       />
     </>,

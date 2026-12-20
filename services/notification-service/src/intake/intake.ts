@@ -126,6 +126,7 @@ export function decideIntake(
   const sourceTopic = originalDelivery(delivery).topic;
   if (
     sourceTopic !== rule.topic ||
+    (source?.requireSequence && envelope.streamSeq === undefined) ||
     (rule.eventVersion !== undefined && envelope.eventVersion !== rule.eventVersion) ||
     (rule.subjectProducer !== undefined &&
       (envelope.producer !== rule.subjectProducer ||

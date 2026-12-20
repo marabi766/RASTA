@@ -209,7 +209,7 @@ async function expectBalances(page: Page, held: bigint): Promise<void> {
   }
 }
 
-test('delayed payment recovers and replaying its wallet URL shows one reconciled refund', async ({
+test('delayed payment recovers and repeated status checks verify one reconciled refund', async ({
   page,
   portal,
 }) => {
@@ -225,7 +225,8 @@ test('delayed payment recovers and replaying its wallet URL shows one reconciled
   await expect(page.getByText(completed)).toHaveCount(0);
 
   portal.pinPayment('unknown');
-  await page.getByRole('button', { name: 'تلاش دوباره برای دریافت وضعیت پرداخت' }).click();
+  const retry = page.getByRole('button', { name: 'تلاش دوباره برای دریافت وضعیت پرداخت' });
+  await retry.click();
   const status = page.getByRole('status');
   await expect(status.filter({ hasText: 'نتیجهٔ بازپرداخت هنوز مشخص نیست' })).toBeVisible();
   await expect(page.getByText(posted)).toBeVisible();
@@ -248,14 +249,17 @@ test('delayed payment recovers and replaying its wallet URL shows one reconciled
   await expect(page.getByText(completed)).toHaveCount(0);
   await expect(page.getByText(completionTime)).toHaveCount(0);
 
-  // The portal reads the reconciler's projection. Replay the same payment URL
-  // with fresh gateway reads, without issuing a second financial command.
+  const refresh = page.getByRole('button', { name: 'به‌روزرسانی وضعیت', exact: true });
+  const selection = new URL(paymentUrl);
+  selection.searchParams.delete('paymentRefresh');
   portal.pinPayment('refunded');
   for (let visit = 0; visit < 2; visit++) {
     const mark = portal.paymentReads.length;
-    await page.reload();
+    await refresh.click();
     await expect(status.filter({ hasText: completed })).toBeVisible();
-    expect(page.url() === paymentUrl).toBe(true);
+    const updated = new URL(page.url());
+    updated.searchParams.delete('paymentRefresh');
+    expect(updated.href === selection.href).toBe(true);
     expect(portal.paymentReads.slice(mark)).toEqual([walletPath, paymentPath, creditPath]);
     const row = page.getByRole('row').filter({ hasText: payment });
     await expect(row).toHaveCount(1);
@@ -268,6 +272,24 @@ test('delayed payment recovers and replaying its wallet URL shows one reconciled
     expect(portal.writes).toHaveLength(2);
     expect(portal.committed.size).toBe(1);
   }
+
+  // The list still reports a refund while the selected detail is unavailable.
+  portal.pinPayment('refundedDelayed');
+  const failed = portal.paymentReads.length;
+  await refresh.click();
+  await expect(page.getByText('وضعیت فعلی پرداخت دریافت نشد')).toBeVisible();
+  expect(portal.paymentReads.slice(failed)).toEqual([walletPath, paymentPath]);
+  await expect(page.getByText(completed)).toHaveCount(0);
+  await expect(page.getByText(posted)).toHaveCount(0);
+  await expect(page.getByText(completionTime)).toHaveCount(0);
+
+  portal.pinPayment('refunded');
+  const recovered = portal.paymentReads.length;
+  await retry.click();
+  await expect(status.filter({ hasText: completed })).toBeVisible();
+  expect(portal.paymentReads.slice(recovered)).toEqual([walletPath, paymentPath, creditPath]);
+  expect(portal.writes).toHaveLength(2);
+  expect(portal.committed.size).toBe(1);
 
   await portal.signIn('outsider');
   const mark = portal.paymentReads.length;

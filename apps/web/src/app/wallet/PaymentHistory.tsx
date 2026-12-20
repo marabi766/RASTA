@@ -181,8 +181,8 @@ function Rows({
                   <td className="p-3">
                     {row.progress === 'REFUNDED' &&
                     selected?.id === row.id &&
-                    selected.result.kind === 'OK' &&
-                    selected.result.data.refundJournal !== 'POSTED'
+                    (selected.result.kind !== 'OK' ||
+                      selected.result.data.refundJournal !== 'POSTED')
                       ? reportedRefund
                       : labels[row.progress]}
                   </td>
@@ -213,6 +213,7 @@ export function PaymentHistory({
   context,
   mode,
   restarted,
+  refreshRequested,
 }: {
   result: ReadResult<PaymentPage>;
   selection?: PaymentSelection;
@@ -221,6 +222,7 @@ export function PaymentHistory({
   context: string;
   mode: PaymentHistoryFilter;
   restarted: boolean;
+  refreshRequested: boolean;
 }): JSX.Element {
   const page = result.kind === 'OK' ? result.data : undefined;
   const { status, transactionType, cursor } = transactions;
@@ -235,6 +237,9 @@ export function PaymentHistory({
   const current = { ...filter, paymentCursor: page?.cursor ?? retryCursor };
   const retry = selection?.result.kind === 'UNAVAILABLE';
   const paymentId = retry || selection?.result.kind === 'OK' ? selection.id : undefined;
+  // An identical GET with a fragment can stay in the current document.
+  // Alternate a UI-only flag so each submit reads the wallet again.
+  const paymentRefresh = refreshRequested ? undefined : 'true';
   return (
     <Section
       headingId="payment-history"
@@ -268,7 +273,7 @@ export function PaymentHistory({
           </ButtonLink>
           <form method="get" action={HISTORY}>
             <ContextField context={context} />
-            {Object.entries({ ...current, paymentId }).map(([name, value]) =>
+            {Object.entries({ ...current, paymentId, paymentRefresh }).map(([name, value]) =>
               value ? <input key={name} type="hidden" name={name} value={value} /> : null,
             )}
             <Button type="submit" tone="secondary">
