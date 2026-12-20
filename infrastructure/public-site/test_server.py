@@ -176,10 +176,10 @@ class InquiryIsolationTest(SiteTestCase):
                             cookie=SESSIONS[host], method='GET' if data is None else 'POST',
                             body=b'' if data is None else json.dumps(data).encode())
 
-    def publish_form(self):
-        form = {'title': 'Feedback', 'published': True, 'host': IP_HOST,
+    def publish_form(self, owner=HOST):
+        form = {'title': 'Feedback', 'published': True, 'host': IP_HOST if owner == HOST else HOST,
                 'fields': [{'key': 'note', 'type': 'text', 'label': 'Note', 'required': True}]}
-        reply = self.api(HOST, 'manage-forms', form)
+        reply = self.api(owner, 'manage-forms', form)
         self.assertEqual(reply.status, 200)
         return dict(form, id=json.load(reply)['id'])
 
@@ -208,6 +208,40 @@ class InquiryIsolationTest(SiteTestCase):
         self.assertEqual(self.api(HOST, 'answer-status', change).status, 200)
         self.assertEqual(json.load(self.api(HOST, 'summary'))['answers'], 0)
 
+    def test_guessed_form_and_answer_ids_match_missing_in_both_directions(self):
+        forms = {host: self.publish_form(host) for host in PORTALS}
+        for host, form in forms.items():
+            answer = dict(formId=form['id'], answers={'note': host}, host=form['host'])
+            self.assertEqual(self.api(host, 'answers', answer).status, 201)
+        server.init()
+        missing = 99999
+        for owner, other in ((HOST, IP_HOST), (IP_HOST, HOST)):
+            form = forms[owner]
+            for route in ('forms', 'manage-forms'):
+                visible, = json.load(self.api(owner, route))['forms']
+                self.assertEqual(visible['id'], form['id'])
+                self.assertTrue(visible['published'])
+            row, = json.load(self.api(owner, 'answers'))['rows']
+            self.assertEqual(row['answers'], {'note': owner})
+            self.assertEqual(row['form']['id'], form['id'])
+            for key in (form['id'], missing):
+                result = self.api(other, f'answers?formId={key}')
+                self.assertEqual(json.load(result), {'rows': [], 'more': False})
+            for route, field, payload in (
+                ('manage-forms', 'id', dict(form, published=False)),
+                ('answers', 'formId', dict(formId=form['id'], answers={'note': 'Foreign'})),
+                ('answer-status', 'id', dict(id=row['id'], status='closed')),
+            ):
+                with self.subTest(owner=owner, route=route):
+                    denied = self.api(other, route, dict(payload, host=owner))
+                    absent = self.api(other, route, dict(payload, host=owner, **{field: missing}))
+                    self.assertEqual((denied.status, absent.status), (404, 404))
+                    self.assertEqual(denied.read(), absent.read())
+            self.assertEqual(json.load(self.api(owner, 'summary')),
+                             dict(forms=1, articles=0, contacts=0, answers=1))
+            self.assertEqual(json.load(self.api(owner, 'answers'))['rows'], [row])
+            self.assertEqual(row['status'], 'new')
+
     def test_unbound_form_and_responses_stay_private_on_both_hosts(self):
         with closing(server.connect()) as db:
             form = db.execute("INSERT INTO documents(kind,published,data) VALUES ('forms',1,'{}')")
@@ -235,6 +269,19 @@ class InquiryIsolationTest(SiteTestCase):
         self.assertEqual(self.api(HOST, 'answers', answer).status, 429)
         self.assertEqual(json.load(self.api(HOST, 'summary')),
                          dict(forms=1, articles=0, contacts=2, answers=3))
+
+    def test_legacy_homepage_is_neither_served_nor_overwritten(self):
+        legacy = json.dumps({'headline': 'Unassigned'})
+        with closing(server.connect()) as db:
+            db.execute('INSERT INTO content(id,data) VALUES (1,?)', (legacy,))
+            db.commit()
+        for host in PORTALS:
+            self.assertEqual(json.load(self.api(host, 'content')), server.DEFAULT)
+            self.assertEqual(self.api(host, 'content', {'headline': host}).status, 200)
+        for host in PORTALS:
+            self.assertEqual(json.load(self.api(host, 'content'))['headline'], host)
+        with closing(server.connect()) as db:
+            self.assertEqual(db.execute('SELECT data FROM content WHERE id=1').fetchone()[0], legacy)
 
     def test_homepage_articles_and_media_belong_to_one_host(self):
         for headline in ('First', 'Second'):

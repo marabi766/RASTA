@@ -468,9 +468,6 @@ class Site(BaseHTTPRequestHandler):
                     db.commit()
                     return self.send(value)
                 row = db.execute('SELECT data FROM documents WHERE kind=?', (homepage,)).fetchone()
-                if row is None:
-                    # The original shared public landing copy is a read-only default.
-                    row = db.execute('SELECT data FROM content WHERE id=1').fetchone()
                 return self.send(json.loads(row[0]) if row else DEFAULT)
             if path=='/site/contact' and write:
                 keys = self.headers.get_all('Idempotency-Key', [])
