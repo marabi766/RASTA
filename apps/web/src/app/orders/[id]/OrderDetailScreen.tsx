@@ -50,9 +50,11 @@ import { ownValue } from '@/lib/own-key';
 export async function ReturnCreditCoverage({
   finance,
   requests,
+  readHref,
 }: {
   finance: Extract<OrderFinance, { kind: 'VERIFIED' }>;
   requests: OrderReturnRequests;
+  readHref?: string;
 }): Promise<React.JSX.Element | null> {
   const coverage = await finance.readCoverage(requests);
   if (coverage.kind === 'INCONSISTENT') {
@@ -68,9 +70,16 @@ export async function ReturnCreditCoverage({
   if (coverage.kind === 'UNVERIFIED') {
     if (finance.status === 'SETTLED') return null;
     return (
-      <p dir="rtl" className="mt-2 text-sm text-content-muted">
-        اطلاعات کافی برای تطبیق وضعیت تراکنش با اعتبارهای بازگشت کالا در دسترس نیست.
-      </p>
+      <div dir="rtl" className="mt-2 flex flex-col items-start gap-2">
+        <p className="text-sm text-content-muted">
+          اطلاعات کافی برای تطبیق وضعیت تراکنش با اعتبارهای بازگشت کالا در دسترس نیست.
+        </p>
+        {readHref && requests.complete && provincePageEnabled('/settlements') && (
+          <ButtonLink href={readHref} tone="quiet" referrerPolicy="no-referrer">
+            بررسی دوبارهٔ پوشش اعتبار بازگشت کالا
+          </ButtonLink>
+        )}
+      </div>
     );
   }
   return (
@@ -715,7 +724,11 @@ export function OrderDetailScreen({
                 (finance.status === 'SETTLED' ||
                   finance.status === 'PARTIALLY_REVERSED' ||
                   finance.status === 'REVERSED') && (
-                  <ReturnCreditCoverage finance={finance} requests={returns.requests.data} />
+                  <ReturnCreditCoverage
+                    finance={finance}
+                    requests={returns.requests.data}
+                    readHref={returns.readHref}
+                  />
                 )}
               <div className="mt-2 flex flex-wrap gap-2">
                 <ButtonLink
