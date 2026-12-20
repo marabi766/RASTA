@@ -4,6 +4,7 @@ import { axe } from 'jest-axe';
 import postcss from 'postcss';
 
 import {
+  fetchInsuranceClaims,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
   insuranceComparisonTarget,
@@ -84,7 +85,8 @@ const ok = <T,>(data: T) => ({ kind: 'OK' as const, data });
 const PHYSICAL_DIRECTION = /\b(?:m[lr]|p[lr]|left|right|text-left|text-right)-/;
 
 describe('claim follow-up', () => {
-  const recorded = policy({ historyAnchor: 'policy-selected' });
+  const recorded = policy({ id: 'INS-OLD', historyAnchor: 'policy-selected' });
+  const coveragePeriod = { validFrom: recorded.validFrom, validTo: recorded.validTo };
   const props = { policies: ok([recorded]), inspections: ok([]), now: NOW };
   const claim: ClaimFollowUp = {
     anchor: 'claim-selected',
@@ -192,11 +194,77 @@ describe('claim follow-up', () => {
     }
   });
 
+  it('shows the original Tehran dates after renewal and clears evidence on a mismatched detail', async () => {
+    const session = {
+      subject: 'USR_1',
+      username: 'manager',
+      organizationId: 'ORG_1',
+      accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER']),
+      accessTokenExpiresAt: 2_000_000_000,
+      refreshToken: 'test',
+      csrfToken: 'csrf',
+      issuedAt: 1_900_000_000,
+    };
+    const renewal = {
+      validFrom: '2027-09-30T20:30:00.001Z',
+      validTo: '2028-09-30T20:30:00.000Z',
+    };
+    const incident = {
+      id: 'CLM-ONE',
+      assetId: 'AST-TEST',
+      policyId: recorded.id,
+      status: claim.status,
+      incidentAt: recorded.validTo,
+    };
+    const gateway = jest.mocked(readFromGateway);
+    gateway.mockResolvedValueOnce(
+      ok([policy({ id: 'INS-NEW', ...renewal }), { ...recorded, status: 'EXPIRED' }]),
+    );
+    const policies = await fetchInsurancePolicies(session, incident.assetId);
+    if (policies?.kind !== 'OK') throw new Error('Missing fixture history');
+    const read = (focus?: string) =>
+      fetchInsuranceClaims(session, incident.assetId, policies.data, focus);
+    gateway.mockResolvedValueOnce(ok([incident]));
+    const list = await read();
+    if (list?.kind !== 'OK' || !list.data[0]) throw new Error('Missing fixture claim');
+    const focus = list.data[0].anchor;
+    async function dossier(period: typeof coveragePeriod): Promise<AssetRecordsProps> {
+      gateway
+        .mockResolvedValueOnce(ok([incident]))
+        .mockImplementationOnce(async (_, _path, schema) => {
+          const detail = schema.safeParse({ ...incident, coveragePeriod: period, documents: [] });
+          return detail.success ? ok(detail.data) : { kind: 'MALFORMED', correlationId: 'test' };
+        });
+      return {
+        ...props,
+        now: new Date('2028-01-01T00:00:00Z'),
+        policies,
+        claims: await read(focus),
+      };
+    }
+
+    const { rerender } = render(<AssetRecords {...await dossier(coveragePeriod)} />);
+    const row = (): HTMLElement => screen.getByRole('listitem', { name: /خسارت ۱/ });
+    const period = within(row()).getByText(/دورهٔ اعتبار بیمه‌نامه در زمان حادثه/);
+    expect(period).toHaveTextContent(
+      `از ${formatJalaliDateTime(recorded.validFrom)} تا ${formatJalaliDateTime(recorded.validTo)} به وقت تهران`,
+    );
+    expect(Array.from(period.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
+      recorded.validFrom,
+      recorded.validTo,
+    ]);
+    expect(row()).toHaveTextContent(/در سازمان فعلی مدرکی/);
+    rerender(<AssetRecords {...await dossier(renewal)} />);
+    expect(row()).toHaveTextContent(/وضعیت مدارک نامشخص/);
+    expect(row()).not.toHaveTextContent(/دورهٔ اعتبار|در سازمان فعلی مدرکی|می‌توانید بررسی پرونده/);
+    expect(row().querySelector('time')).toBeNull();
+  });
+
   it('shows removed references and a recovery step without promising a replacement or review authority', () => {
     render(
       <AssetRecords
         {...props}
-        claims={ok([{ ...claim, evidence: ok({ attached: 1, removed: 2 }) }])}
+        claims={ok([{ ...claim, evidence: ok({ coveragePeriod, attached: 1, removed: 2 }) }])}
       />,
     );
     expect(screen.getByText(/۲ مدرک حذف شده.*جایگزین/)).toBeInTheDocument();
@@ -209,7 +277,13 @@ describe('claim follow-up', () => {
     render(
       <AssetRecords
         {...props}
-        claims={ok([{ ...claim, canStartReview: true, evidence: ok({ attached: 0, removed: 0 }) }])}
+        claims={ok([
+          {
+            ...claim,
+            canStartReview: true,
+            evidence: ok({ coveragePeriod, attached: 0, removed: 0 }),
+          },
+        ])}
       />,
     );
     expect(screen.getByText(/در سازمان فعلی مدرکی/)).toBeInTheDocument();

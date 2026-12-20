@@ -455,6 +455,12 @@ function canReviewInsurance(session: WebSession, assetId: string): boolean {
 }
 
 const claimStatus = z.enum(['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'SETTLED']);
+// Asset timestamps have millisecond precision. Date.parse would hide finer differences.
+const claimInstant = utcInstant.refine((value) => !/\.\d{3}0*[1-9]/.test(value));
+const claimCoveragePeriod = z
+  .strictObject({ validFrom: claimInstant, validTo: claimInstant })
+  .refine(({ validFrom, validTo }) => Date.parse(validFrom) < Date.parse(validTo));
+
 export interface ClaimFollowUp {
   anchor: string;
   incidentAt: string;
@@ -462,7 +468,11 @@ export interface ClaimFollowUp {
   policy: { number: string; href: string } | null;
   canStartReview: boolean;
   evidenceHref: string | null;
-  evidence?: ReadResult<{ attached: number; removed: number }>;
+  evidence?: ReadResult<{
+    coveragePeriod: z.infer<typeof claimCoveragePeriod>;
+    attached: number;
+    removed: number;
+  }>;
 }
 
 /** A missing or inconsistent detail is never an empty file. */
@@ -501,7 +511,7 @@ export async function fetchInsuranceClaims(
     organizationId: z.literal(organizationId).optional(),
     assetId: z.literal(assetId),
     policyId,
-    incidentAt: utcInstant,
+    incidentAt: claimInstant,
     status: claimStatus,
   });
   const path = `/v1/assets/${encodeURIComponent(assetId)}/insurance-claims`;
@@ -521,6 +531,10 @@ export async function fetchInsuranceClaims(
   for (const { id, policyId: recordedId, status, incidentAt } of list.data) {
     const anchor = `claim-${insuranceDigest('claim', session, assetId, id).toString('base64url')}`;
     const policy = history.get(recordedId);
+    const period = claimCoveragePeriod.safeParse({
+      validFrom: policy?.validFrom,
+      validTo: policy?.validTo,
+    });
     // Same inclusive instants as claim submission, even after expiry. Never substitute a renewal.
     const incident = Date.parse(incidentAt);
     if (
@@ -528,8 +542,7 @@ export async function fetchInsuranceClaims(
       history.size !== policies.length ||
       policy.status === 'CANCELLED' ||
       policy.historyAnchor !== policyHistoryAnchor(session, assetId, recordedId) ||
-      !utcInstant.safeParse(policy.validFrom).success ||
-      !utcInstant.safeParse(policy.validTo).success ||
+      !period.success ||
       incident < Date.parse(policy.validFrom) ||
       incident > Date.parse(policy.validTo)
     ) {
@@ -562,13 +575,21 @@ export async function fetchInsuranceClaims(
           policyId: z.literal(recordedId),
           incidentAt: z.literal(incidentAt),
           status: z.literal(status),
+          coveragePeriod: claimCoveragePeriod.refine(
+            ({ validFrom, validTo }) =>
+              Date.parse(validFrom) === Date.parse(policy.validFrom) &&
+              Date.parse(validTo) === Date.parse(policy.validTo),
+          ),
           documents: claimEvidenceSchema(organizationId, assetId, id),
         }),
       );
       if (detail.kind === 'OK') {
         const { documents } = detail.data;
         const attached = documents.filter((document) => document.state === 'ATTACHED').length;
-        row.evidence = { kind: 'OK', data: { attached, removed: documents.length - attached } };
+        row.evidence = {
+          kind: 'OK',
+          data: { coveragePeriod: period.data, attached, removed: documents.length - attached },
+        };
       } else {
         row.evidence = detail;
       }

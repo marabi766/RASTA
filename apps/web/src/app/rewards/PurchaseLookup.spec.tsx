@@ -137,9 +137,15 @@ it('clears stale totals on failed refresh and shows zero after a full reversal o
     });
   const input = openStatement();
   expect((await screen.findByText('امتیاز خالص')).nextElementSibling).toHaveTextContent(/^۵$/);
+  expect(screen.getByText('اصلاح امتیاز').nextElementSibling).toHaveTextContent(/^۰$/);
+  expect(lookup).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole('button', { name: label }));
   expect(await screen.findByRole('alert')).toHaveTextContent('دریافت صورت‌حساب');
+  expect(lookup).toHaveBeenCalledTimes(2);
   expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(screen.queryByText('امتیاز اولیه')).toBeNull();
+  expect(screen.queryByText('اصلاح امتیاز')).toBeNull();
+  expect(screen.queryAllByText(/^[۵۰]$/)).toHaveLength(0);
   expect(input).toHaveValue(orderId);
   fireEvent.click(screen.getByRole('button', { name: /تلاش دوباره/ }));
   expect((await screen.findByText('امتیاز خالص')).nextElementSibling).toHaveTextContent(/^۰$/);

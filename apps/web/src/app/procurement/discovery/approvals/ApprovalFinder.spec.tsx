@@ -185,6 +185,30 @@ it('allows retry after temporary session loss and stops at the end of the inbox'
   expect(screen.queryByText('تلاش دوباره')).toBeNull();
 });
 
+it('sends one search while pending and preserves the signed detail link', async () => {
+  render(await page(first));
+  fireEvent.change(screen.getByRole('searchbox', { name: /خریدار/ }), {
+    target: { value: 'target' },
+  });
+  let resolveSearch!: (result: MatchResult) => void;
+  const pendingSearch = new Promise<MatchResult>((resolve) => {
+    resolveSearch = resolve;
+  });
+  find.mockReturnValueOnce(pendingSearch);
+
+  const search = screen.getByRole('button', { name: 'یافتن مورد بعدی' });
+  fireEvent.click(search);
+  expect(search).toHaveProperty('disabled', true);
+  fireEvent.click(search);
+  expect(find).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('link', { name: /مشاهدهٔ درخواست/ })).toBeNull();
+
+  resolveSearch(match);
+  const detail = await screen.findByRole('link', { name: /مشاهدهٔ درخواست.*POA_TEST/ });
+  expect(detail.getAttribute('href')).toBe(match.matches[0]!.refreshHref);
+  expect(find).toHaveBeenCalledTimes(1);
+});
+
 it('discards late matches after editing and stops on expired scope', async () => {
   render(await page(first));
   const buyer = screen.getByRole('searchbox', { name: /خریدار/ });

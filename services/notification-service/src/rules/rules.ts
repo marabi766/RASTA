@@ -10,10 +10,12 @@ import {
   RETURN_REQUEST_AGGREGATE,
   RETURN_REQUEST_EVENTS,
   returnAuthorizedPayloadSchema,
+  returnInTransitPayloadSchema,
   returnReceivedPayloadSchema,
   returnRejectedPayloadSchema,
   returnResolvedPayloadSchema,
   type ReturnAuthorizedPayload,
+  type ReturnInTransitPayload,
   type ReturnReceivedPayload,
   type ReturnRejectedPayload,
   type ReturnResolvedPayload,
@@ -494,7 +496,7 @@ const orderTemplate = {
   actionPath: '/orders/{{orderId}}',
 } as const;
 
-// ADR-048: the supplier decision, receipt and resolution are separate facts per return.
+// ADR-048: the supplier decision, transit, receipt and resolution are separate facts per return.
 const buyerReturnRule = {
   ...buyerOrderRule,
   eventVersion: 1,
@@ -541,6 +543,22 @@ export const RETURN_REJECTED_RULE: NotificationRule<ReturnRejectedPayload> = {
     ...returnTemplate,
     key: 'return.rejected.in-app',
     title: 'تأمین‌کننده درخواست مرجوعی را رد کرد',
+  },
+};
+
+export const RETURN_IN_TRANSIT_RULE: NotificationRule<ReturnInTransitPayload> = {
+  ...buyerReturnRule,
+  ruleKey: 'return.in-transit',
+  eventName: RETURN_REQUEST_EVENTS.RETURN_IN_TRANSIT,
+  payloadSchema: returnInTransitPayloadSchema.refine(distinctReturnParties, {
+    path: ['supplierOrganizationId'],
+  }),
+  dedupeBucket: () => 'in-transit',
+  template: {
+    ...returnTemplate,
+    key: 'return.in-transit.in-app',
+    title: 'مرسولهٔ مرجوعی در راه است',
+    body: 'برای پیگیری مرسوله، صفحهٔ درخواست مرجوعی را ببینید.',
   },
 };
 
@@ -819,6 +837,7 @@ const paymentFailedPayload = simulatedPaymentPayload.extend({
     'DECLINED',
     'CAPTURE_DECLINED',
     'WALLET_BALANCE_LIMIT',
+    'CAPTURE_COMPENSATED',
     'CAPTURE_NOT_CREDITED',
   ]),
   failedAt: z.iso.datetime(),
@@ -951,8 +970,8 @@ export const PAYMENT_FAILED_RULE: NotificationRule<z.infer<typeof paymentFailedP
   eventName: 'PAYMENT_FAILED',
   eventVersion: 1,
   payloadSchema: paymentFailedPayload,
-  // The reconciler also emits this code alongside UNCREDITED_REFUNDED.
-  // The event cannot distinguish it from an immediately compensated capture.
+  // Reconciliation has its own UNCREDITED_REFUNDED notice. Immediate
+  // compensation emits CAPTURE_COMPENSATED and needs this failure warning.
   matches: ({ reason }) => reason !== 'CAPTURE_NOT_CREDITED',
   // A failed top-up is terminal. A new attempt has its own payment intent.
   dedupeBucket: () => 'failed',
@@ -1137,6 +1156,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_DISPUTE_RESOLVED_RULE.eventName, ORDER_DISPUTE_RESOLVED_RULE as NotificationRule],
   [RETURN_AUTHORIZED_RULE.eventName, RETURN_AUTHORIZED_RULE as NotificationRule],
   [RETURN_REJECTED_RULE.eventName, RETURN_REJECTED_RULE as NotificationRule],
+  [RETURN_IN_TRANSIT_RULE.eventName, RETURN_IN_TRANSIT_RULE as NotificationRule],
   [RETURN_RECEIVED_RULE.eventName, RETURN_RECEIVED_RULE as NotificationRule],
   [RETURN_RESOLVED_RULE.eventName, RETURN_RESOLVED_RULE as NotificationRule],
 ]);

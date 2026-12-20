@@ -25,13 +25,13 @@ const scopeSchema = z.strictObject({
   orderId: prefixedIdSchema(ID_PREFIXES.order),
   settlementId: settlementIdSchema,
 });
-const grantSchema = z.strictObject({
+export const purchaseFixtureGrant = z.strictObject({
   id: prefixedIdSchema(ID_PREFIXES.reward),
   ruleId: z.string().regex(new RegExp(`^RWR_${ULID_REGEX.source.slice(1)}`)),
   points: createRewardRuleSchema.shape.points,
 });
 type Scope = z.infer<typeof scopeSchema>;
-type Grant = z.infer<typeof grantSchema>;
+type Grant = z.infer<typeof purchaseFixtureGrant>;
 export type ReversalReader = Pick<Prisma.TransactionClient, '$queryRaw'>;
 export type PurchaseReconciliation =
   | { status: 'COMPENSATED'; compensatedGrants: number }
@@ -91,7 +91,7 @@ export class PurchaseReversalSimulation {
   ): PurchaseReversalSimulation | null {
     const purchase = authorized(scope);
     if (!purchase) return null;
-    const parsed = grantSchema.array().nonempty().safeParse(grants);
+    const parsed = purchaseFixtureGrant.array().nonempty().safeParse(grants);
     if (!parsed.success) return null;
     const rows = parsed.data;
     if (
@@ -100,6 +100,27 @@ export class PurchaseReversalSimulation {
     )
       return null;
     return new PurchaseReversalSimulation(db, purchase, rows);
+  }
+
+  /** Trusted fixture storage only. A committed offset covers every original
+   * grant exactly once. Never infer one from a reversal claim or a net total. */
+  static restore(
+    db: ReversalReader,
+    scope: Scope,
+    grants: readonly Grant[],
+    offsets: readonly { grantId: string; points: string }[],
+  ): PurchaseReversalSimulation | null {
+    const seed = this.seed(db, scope, grants);
+    if (!seed || !offsets.length) return seed;
+    const expected = new Map(seed.grants.map(({ id, points }) => [id, -BigInt(points)]));
+    if (
+      offsets.length !== expected.size ||
+      new Set(offsets.map(({ grantId }) => grantId)).size !== expected.size ||
+      offsets.some(({ grantId, points }) => expected.get(grantId)?.toString() !== points)
+    )
+      return null;
+    seed.compensations = expected;
+    return seed;
   }
 
   private permits(scope: Scope): boolean {

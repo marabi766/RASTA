@@ -67,6 +67,28 @@ describe('strict in-app rendering (ADR-054 § 10)', () => {
     });
   });
 
+  it('links to the received return and renders receipt-only copy with extra context', async () => {
+    const { RETURN_RECEIVED_RULE } = await import('./rules');
+    const rendered = renderInApp(RETURN_RECEIVED_RULE.template, {
+      returnRequestId: 'return-test-5',
+      orderId: 'order-test-2',
+      buyerOrganizationId: 'buyer-test-3',
+      supplierOrganizationId: 'supplier-test-4',
+      buyerName: 'خریدار آزمایشی',
+      supplierName: 'تأمین‌کننده آزمایشی',
+      trackingNumber: 'tracking-test-6',
+      resolutionStatus: 'تکلیف کالای مرجوعی مشخص شد',
+      refundAmount: '123456',
+      paymentStatus: 'بازپرداخت انجام شد',
+    });
+
+    expect(rendered).toStrictEqual({
+      title: 'تأمین‌کننده دریافت مرسولهٔ مرجوعی را ثبت کرد',
+      body: 'برای مشاهدهٔ جزئیات، صفحهٔ درخواست مرجوعی را ببینید.',
+      actionPath: '/returns/return-test-5',
+    });
+  });
+
   it('interpolates declared variables into title, body and path', () => {
     const rendered = renderInApp(template, {
       assetId: 'AST_1',

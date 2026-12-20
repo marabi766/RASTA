@@ -1,5 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
-import { type Prisma, PrismaClient, type TransactionStatus } from '../src/generated/prisma';
+import { Prisma, PrismaClient, type TransactionStatus } from '../src/generated/prisma';
+import {
+  PurchasePostingFixtureStore,
+  PurchasePostingSimulation,
+} from '../src/reward/purchase-posting-simulation';
+import { PurchaseReservationRepository } from '../src/reward/purchase-reservation.repository';
 import {
   readAppliedPurchaseReversalCases,
   readAppliedPurchaseReversals,
@@ -473,6 +479,164 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       }),
     );
   }
+
+  it('recovers a missed reversal on settlement replay and reloads one committed fixture offset', async () => {
+    const orderId = id('ORD');
+    const transactionId = id('TXN');
+    const settlementId = id('STL');
+    const journalId = id('JRN');
+    const reversalId = id('SRV');
+    const ruleId = id('RWR');
+    const userId = 'USR-TEST-BUYER';
+    const settledAt = '2026-03-01T00:00:00.000Z';
+    const purchase = { organizationId: buyer, userId, orderId, settlementId };
+    const source = {
+      organizationId: buyer,
+      triggerEvent: 'ORDER_COMPLETED' as const,
+      sourceReference: orderId,
+    };
+    const candidates = [{ ruleId, points: 5, periodKey: '2026-03' }];
+    const principal = reviewer(buyer);
+    const settled = {
+      eventId: id('EVT'),
+      eventName: 'SETTLEMENT_COMPLETED',
+      eventVersion: 1,
+      producer: 'economic-service',
+      aggregateType: 'Settlement',
+      aggregateId: settlementId,
+      tenantId: buyer,
+      correlationId: principal.correlationId,
+      occurredAt: settledAt,
+      actor: { type: 'USER', id: userId },
+      payload: {
+        organizationId: buyer,
+        settlementId,
+        transactionId,
+        journalId,
+        settledAt,
+        payerOrganizationId: buyer,
+        payeeOrganizationId: supplier,
+        grossAmountMinor: gross.toString(),
+        commissionAmountMinor: defaultCommission.toString(),
+        netAmountMinor: (gross - defaultCommission).toString(),
+        currency: 'IRR',
+      },
+    };
+    const resolve = async () => ({ ...purchase, journalId, settledAt });
+    const reversed = {
+      ...purchase,
+      status: 'REVERSED',
+      cases: ['APPLIED'],
+      fullyReversed: true,
+    } as const;
+    const replay = { ...settled, eventId: id('EVT') };
+
+    // Only the simulation checkpoint crosses transactions. Never put a negative
+    // amount in an immutable reservation or write to a financial journal.
+    const schema = Prisma.raw('recovery_' + randomUUID().replaceAll('-', ''));
+    await db.$transaction(async (tx) => {
+      await tx.$executeRaw`CREATE SCHEMA ${schema}`;
+      await tx.$executeRaw`
+        CREATE TABLE ${schema}.fixture (
+          organization_id text, order_id text, grant_id text, snapshot jsonb NOT NULL,
+          PRIMARY KEY (organization_id, order_id, grant_id)
+        )
+      `;
+    });
+    try {
+      await check('SETTLED', (tx) =>
+        runWithContext(principal, async () => {
+          await seedPurchase(tx, 'SETTLED', buyer, orderId, transactionId, settlementId);
+          await tx.$executeRaw`CREATE UNIQUE INDEX ON pg_temp.reward_source_evaluation
+          (organization_id, trigger_event, source_reference)`;
+          const repo = new PurchaseReservationRepository(tx);
+          expect(
+            await repo.insert([source, userId, new Date(settledAt)], id('EVT'), candidates),
+          ).toBe(true);
+          await tx.$executeRaw`INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type)
+          VALUES (${ruleId}, ${buyer}, 'ORDER_COMPLETED', 'POINTS')`;
+          const read = jest.fn(async () => ({
+            settlementId,
+            decision: { eligible: true as const, source, userId, candidates },
+            evaluation: {
+              ...source,
+              origin: 'EVENT',
+              outcome: 'EVALUATED',
+              subjectUserId: userId,
+              ruleIds: [ruleId],
+            },
+            details: await repo.read(source),
+          }));
+          const store = new PurchasePostingFixtureStore(tx);
+          const original = new PurchasePostingSimulation(
+            read,
+            () => ({
+              ...purchase,
+              status: 'SETTLED',
+              cases: [],
+              fullyReversed: false,
+            }),
+            store,
+            resolve,
+          );
+          expect(await original.deliver(settled)).toEqual({ addedPoints: 5 });
+          const prior = store.checkpoint(purchase);
+          const grant = prior?.grants[0];
+          if (!grant) throw new Error('Expected a seeded purchase grant');
+          await tx.$executeRaw`
+          INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+            points, monetised, credit_amount_minor, journal_id, currency, user_id)
+          VALUES (${grant.id}, ${buyer}, ${ruleId}, 'ORDER_COMPLETED', ${orderId},
+            ${grant.points}, false, 0, NULL, 'IRR', ${userId})
+        `;
+          await tx.$executeRaw`UPDATE pg_temp."transaction" SET status = 'REVERSED'
+          WHERE organization_id = ${buyer} AND id = ${transactionId}`;
+          await applied(tx, gross, defaultCommission, {
+            transactionId,
+            settlementId,
+            organizationId: foreign,
+          });
+          const handler = new PurchasePostingSimulation(read, () => reversed, store, resolve);
+          const before = await writes(tx);
+          expect(await handler.deliver(replay)).toBeNull();
+          expect(store.checkpoint(purchase)).toStrictEqual(prior);
+          expect(await writes(tx)).toBe(before);
+
+          await applied(tx, gross, defaultCommission, { transactionId, settlementId, reversalId });
+          const after = await writes(tx);
+          expect(await handler.deliver(replay)).toEqual({ addedPoints: 0 });
+          const saved = store.checkpoint(purchase);
+          expect(saved?.offsets).toEqual([{ grantId: grant.id, points: '-5' }]);
+          expect(await handler.deliver(settled)).toEqual({ addedPoints: 0 });
+          expect(await handler.compensate(buyer, reversalId)).toBe(0);
+          expect(store.checkpoint(purchase)).toStrictEqual(saved);
+          expect(read).toHaveBeenCalledTimes(1);
+          expect(await repo.read(source)).toStrictEqual(candidates);
+          expect(await writes(tx)).toBe(after);
+          await tx.$executeRaw`INSERT INTO ${schema}.fixture (organization_id, order_id, grant_id, snapshot)
+          VALUES (${buyer}, ${orderId}, ${grant.id}, ${JSON.stringify(saved)}::jsonb)`;
+        }),
+      );
+
+      await db.$transaction((tx) =>
+        runWithContext(principal, async () => {
+          const rows = await tx.$queryRaw<{ grantId: string; snapshot: unknown }[]>`
+          SELECT grant_id AS "grantId", snapshot FROM ${schema}.fixture
+          WHERE organization_id = ${buyer} AND order_id = ${orderId}
+        `;
+          expect(rows).toHaveLength(1);
+          const fresh = PurchasePostingFixtureStore.restore(tx, purchase, rows[0]?.snapshot);
+          expect(fresh?.reversal(purchase)?.balance(purchase)).toEqual({
+            netPoints: 0n,
+            compensations: [{ grantId: rows[0]!.grantId, points: -5n }],
+          });
+        }),
+      );
+    } finally {
+      await db.$executeRaw`DROP TABLE ${schema}.fixture`;
+      await db.$executeRaw`DROP SCHEMA ${schema}`;
+    }
+  });
 
   it('restricts replayable settlement status to the evaluated buyer and withholds ambiguous coverage', async () => {
     await check('SETTLED', async (tx) => {

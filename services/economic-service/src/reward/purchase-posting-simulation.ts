@@ -23,6 +23,7 @@ import { reservePurchasePoints } from './purchase-reservation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import { readPurchaseReversalCase, readPurchaseReversalGrants } from './purchase-reversal';
 import {
+  purchaseFixtureGrant,
   type PurchasePointsStatement,
   type PurchaseReconciliation,
   PurchaseReversalSimulation,
@@ -146,6 +147,15 @@ const settlementClaim = settlementCompletedPayload
   })
   .strict();
 type SettlementClaim = z.infer<typeof settlementClaim>;
+// Internal, single-purchase fixture storage. Never accepted by deliver().
+const fixtureCheckpoint = z.strictObject({
+  purchase: purchaseSchema,
+  claim: settlementClaim,
+  details: z.array(detail).nonempty(),
+  grants: z.array(purchaseFixtureGrant).nonempty(),
+  offsets: z.array(z.strictObject({ grantId: purchaseFixtureGrant.shape.id, points: z.string() })),
+});
+type FixtureCheckpoint = z.infer<typeof fixtureCheckpoint>;
 const settlementRoute = purchaseSchema.extend(
   settlementClaim.pick({ journalId: true, settledAt: true }).shape,
 );
@@ -270,6 +280,8 @@ function trackPosting(
 export class PurchasePostingFixtureStore {
   // A case can precede both the buyer evaluation and the simulated grant IDs.
   private readonly reversedSettlements = new Set<string>();
+  // A verified settlement cannot be rerouted to another order on redelivery.
+  private readonly completions = new Map<string, { orderId: string; claim: SettlementClaim }>();
   private readonly postedIdsByBuyer = new Map<string, string[]>();
   private readonly postedIdsByTenant = new Map<string, string[]>();
 
@@ -337,6 +349,59 @@ export class PurchasePostingFixtureStore {
     return order?.userId === userId && order.settlementId === settlementId
       ? (order.posting?.reversal ?? null)
       : null;
+  }
+
+  /** Detached, JSON-safe snapshot of one verified settlement fixture. */
+  checkpoint(scope: Purchase): FixtureCheckpoint | null {
+    const reversal = this.reversal(scope);
+    const grants = reversal?.postedGrants(scope);
+    const balance = reversal?.balance(scope);
+    if (!grants || !balance) return null;
+    const { organizationId, orderId, settlementId } = scope;
+    const completion = this.completions.get(JSON.stringify([organizationId, settlementId]));
+    const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+    if (!order || completion?.orderId !== orderId) return null;
+    return fixtureCheckpoint.parse({
+      purchase: scope,
+      claim: completion.claim,
+      details: [...order.rules.values()],
+      grants,
+      offsets: balance.compensations.map(({ grantId, points }) => ({
+        grantId,
+        points: points.toString(),
+      })),
+    });
+  }
+
+  /** Restart an isolated fixture from trusted storage, never from event data.
+   * Require an independently supplied scope and preserve the original claim. */
+  static restore(
+    db: ReversalReader,
+    scope: Purchase,
+    input: unknown,
+  ): PurchasePostingFixtureStore | null {
+    const requested = purchaseSchema.safeParse(scope).data;
+    if (!requested || !canAccessPurchaseReservation(requested.organizationId)) return null;
+    const row = fixtureCheckpoint.safeParse(input).data;
+    if (!row || !isDeepStrictEqual(requested, row.purchase)) return null;
+    const { claim, details, grants, offsets } = row;
+    const { organizationId, orderId, settlementId } = requested;
+    const rules = new Map(details.map((item) => [item.ruleId, item]));
+    if (
+      claim.organizationId !== organizationId ||
+      claim.payerOrganizationId !== organizationId ||
+      claim.settlementId !== settlementId ||
+      rules.size !== details.length ||
+      rules.size !== grants.length ||
+      grants.some((grant) => rules.get(grant.ruleId)?.points !== grant.points)
+    )
+      return null;
+    const seed = PurchaseReversalSimulation.restore(db, requested, grants, offsets);
+    if (!seed) return null;
+    const store = new PurchasePostingFixtureStore(db);
+    store.retain(requested, rules, true, seed);
+    store.completions.set(JSON.stringify([organizationId, settlementId]), { orderId, claim });
+    return store;
   }
 
   /** Seed order is append-only. Replay and compensation never move an anchor. */
@@ -457,6 +522,57 @@ export class PurchasePostingFixtureStore {
     }
   }
 
+  async complete(
+    scope: Scope,
+    claim: SettlementClaim,
+    readFixture: ReadFixture,
+    readReversal: ReadReversal,
+  ): Promise<number | null> {
+    const authorized = authorizedScope(scope);
+    if (!authorized) return null;
+    const { organizationId, orderId, userId } = authorized;
+    if (claim.organizationId !== organizationId || claim.payerOrganizationId !== organizationId)
+      return null;
+    const { settlementId } = claim;
+    const purchase = { ...authorized, settlementId };
+    const key = JSON.stringify([organizationId, settlementId]);
+    const orderKey = JSON.stringify([organizationId, orderId]);
+
+    // A fully reversed order can no longer pass reservation. Only a posting
+    // verified against this exact completion may take the reconciliation path.
+    const route = (): 'VERIFY' | Reversal | null => {
+      const original = this.completions.get(key);
+      if (original && (original.orderId !== orderId || !isDeepStrictEqual(original.claim, claim)))
+        return null;
+      const prior = this.orders.get(orderKey);
+      if (!prior) return 'VERIFY';
+      if (prior.userId !== userId || prior.settlementId !== settlementId) return null;
+      if (!prior.posted) return 'VERIFY';
+      const state = postingState(purchase, readReversal);
+      if (!state) return null;
+      if (state === 'CLEAR') return 'VERIFY';
+      return original && prior.posting ? prior.posting.reversal : null;
+    };
+
+    let target = route();
+    if (target === 'VERIFY') {
+      const evidence = await readFixture({ ...authorized }, { ...claim });
+      if (evidence?.settlementId !== settlementId || !canAccessPurchaseReservation(organizationId))
+        return null;
+      // Another delivery may have posted or reversed during the owner read.
+      target = route();
+      if (target === 'VERIFY') {
+        const added = this.record(authorized, evidence, readReversal);
+        if (added !== null && added > 0)
+          this.completions.set(key, { orderId, claim: { ...claim } });
+        return added;
+      }
+    }
+    if (!target) return null;
+    const result = await target.reconcile(purchase);
+    return result?.status === 'COMPENSATED' || result?.status === 'ALREADY_COMPENSATED' ? 0 : null;
+  }
+
   /** Recheck scope and current reversal state after the asynchronous read.
    * Validation, replay comparison and insertion form one synchronous step. */
   record(scope: Scope, evidence: unknown, readReversal: ReadReversal): number | null {
@@ -519,6 +635,19 @@ export class PurchasePostingFixtureStore {
       );
       if (!reversal) return null;
     }
+    this.retain({ ...authorized, settlementId }, rules, posted, reversal);
+    if (!posted) return 0;
+    return details.reduce((sum, row) => sum + row.points, 0);
+  }
+
+  private retain(
+    purchase: Purchase,
+    rules: Rules,
+    posted: boolean,
+    reversal: PurchaseReversalSimulation | null,
+  ): void {
+    const { organizationId, userId, orderId, settlementId } = purchase;
+    const key = JSON.stringify([organizationId, orderId]);
     // Remember reversal-first delivery so stale clearance cannot reopen it.
     let position: PostingPosition | undefined;
     if (reversal) {
@@ -531,10 +660,8 @@ export class PurchasePostingFixtureStore {
       this.postedIdsByBuyer.set(buyer, ids);
       this.postedIdsByTenant.set(organizationId, tenantIds);
     }
-    const posting = reversal && trackPosting(reversal, { ...authorized, settlementId });
+    const posting = reversal && trackPosting(reversal, purchase);
     this.orders.set(key, { userId, settlementId, rules, posted, posting, position });
-    if (!posted) return 0;
-    return details.reduce((sum, row) => sum + row.points, 0);
   }
 }
 
@@ -591,7 +718,14 @@ export class PurchasePostingSimulation {
 
   /** Added fixture points, zero on replay or full reversal, null if unresolved. */
   async simulate(scope: Scope): Promise<number | null> {
-    return this.post(scope);
+    const authorized = authorizedScope(scope);
+    if (!authorized) return null;
+    try {
+      const evidence = await this.readFixture({ ...authorized });
+      return this.store.record(authorized, evidence, this.readReversal);
+    } catch {
+      return null;
+    }
   }
 
   /** Opt-in, in-process delivery only. A replay must pass the owner checks again. */
@@ -624,20 +758,13 @@ export class PurchasePostingSimulation {
         settledAt !== claim.settledAt
       )
         return null;
-      const addedPoints = await this.post(scope, claim);
+      const addedPoints = await this.store.complete(
+        scope,
+        claim,
+        this.readFixture,
+        this.readReversal,
+      );
       return addedPoints === null ? null : { addedPoints };
-    } catch {
-      return null;
-    }
-  }
-
-  private async post(scope: Scope, settlement?: SettlementClaim): Promise<number | null> {
-    const authorized = authorizedScope(scope);
-    if (!authorized) return null;
-    try {
-      const evidence = await this.readFixture({ ...authorized }, settlement);
-      if (settlement && evidence?.settlementId !== settlement.settlementId) return null;
-      return this.store.record(authorized, evidence, this.readReversal);
     } catch {
       return null;
     }

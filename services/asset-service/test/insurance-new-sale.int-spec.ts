@@ -1,12 +1,27 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Logger, VersioningType, type INestApplication } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import { AllExceptionsFilter, RolesGuard } from '@rasta/nest-common';
+import request from 'supertest';
+import { AssetController } from '../src/asset/asset.controller';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
-import { hashRequest } from '../src/asset/idempotency';
-import { createInsuranceService } from '../src/insurance/insurance.service';
+import { hashRequest, IdempotencyStore } from '../src/asset/idempotency';
+import { ClaimService } from '../src/insurance/claim.service';
+import { LocalFixtureAcknowledgements } from '../src/insurance/fixture-acknowledgements';
+import { createInsuranceService, InsuranceService } from '../src/insurance/insurance.service';
 import { NewSaleAttemptStore } from '../src/insurance/new-sale-attempt-store';
 import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from '../src/insurance/new-sale-issuance';
-import { fixtureOffers, fixtureSaleWindow } from '../src/insurance/insurance-quotes';
+import {
+  fixtureOffers,
+  fixtureSaleWindow,
+  insuranceQuoteResponseSchema,
+} from '../src/insurance/insurance-quotes';
 import { asActor, id, newPrisma, tenants } from './helpers';
+import { recordTestContext } from './record-context';
 import { clearingOwners } from './transfer-clearance.fake';
 
 const comparison = {
@@ -31,13 +46,50 @@ const selection = {
 };
 const timeoutMs = 100;
 
-function saleReplica(client: ReturnType<typeof newPrisma>) {
+function saleServices(
+  client: ReturnType<typeof newPrisma>,
+  fixture?: Parameters<typeof createInsuranceService>[3],
+) {
   const repository = new AssetRepository(client);
   const assets = new AssetService(repository, undefined, clearingOwners());
-  const service = createInsuranceService(repository, assets, {
-    EXPIRY_WARNING_DAYS: 30,
-    RASTA_PROVINCE_PROFILE: { provinceId: 'sample', modules: ['insurance'] },
-  });
+  const service = createInsuranceService(
+    repository,
+    assets,
+    {
+      EXPIRY_WARNING_DAYS: 30,
+      RASTA_PROVINCE_PROFILE: { provinceId: 'sample', modules: ['insurance'] },
+    },
+    fixture,
+  );
+  return { service, repository, assets };
+}
+
+async function saleApp(
+  client: ReturnType<typeof newPrisma>,
+  fixture?: Parameters<typeof createInsuranceService>[3],
+): Promise<INestApplication> {
+  const { service, repository, assets } = saleServices(client, fixture);
+  const moduleRef = await Test.createTestingModule({
+    controllers: [AssetController],
+    providers: [
+      { provide: AssetRepository, useValue: repository },
+      { provide: AssetService, useValue: assets },
+      { provide: InsuranceService, useValue: service },
+      { provide: ClaimService, useValue: {} },
+      { provide: IdempotencyStore, useValue: {} },
+    ],
+  }).compile();
+  const app = moduleRef.createNestApplication();
+  app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+  app.use(recordTestContext);
+  app.useGlobalGuards(new RolesGuard(new Reflector()));
+  const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
+  app.useGlobalFilters(new AllExceptionsFilter(logger as never));
+  return app.init();
+}
+
+function saleReplica(client: ReturnType<typeof newPrisma>) {
+  const { service, repository, assets } = saleServices(client);
   const provider = new FixtureNewSaleProvider();
   return {
     service,
@@ -62,12 +114,11 @@ describe('durable fixture issuance', () => {
     await Promise.all([first.stop(), second.stop(), restarted.stop()]);
   });
 
-  it('binds the authorized second quote to one durable simulation without issuing a policy', async () => {
+  async function seedSale() {
     const org = tenants();
     const actor = { organizationId: org.a, userId: id('USR'), roles: ['FLEET_MANAGER'] };
     const where = { organizationId: org.a };
     const assetId = id('AST');
-    const live = saleReplica(first);
     await asActor(actor, () =>
       first.client.asset.create({
         data: {
@@ -82,7 +133,19 @@ describe('durable fixture issuance', () => {
       }),
     );
 
-    // Keep review and first dispatch on the same UTC day without freezing database I/O.
+    const expectNoPolicyEffects = async (): Promise<void> => {
+      await asActor(actor, async () => {
+        await expect(restarted.client.insurancePolicy.count({ where })).resolves.toBe(0);
+        await expect(restarted.client.insuranceClaim.count({ where })).resolves.toBe(0);
+        await expect(restarted.client.assetTimelineEntry.count({ where })).resolves.toBe(0);
+        await expect(restarted.client.outboxMessage.count({ where })).resolves.toBe(0);
+      });
+    };
+    return { org, actor, where, assetId, expectNoPolicyEffects };
+  }
+
+  // Keep review and first dispatch on the same UTC day without freezing database I/O.
+  function freezeReviewDate(): void {
     jest.useFakeTimers({
       now: new Date('2028-02-28T12:00:00Z'),
       doNotFake: [
@@ -98,6 +161,12 @@ describe('durable fixture issuance', () => {
         'clearInterval',
       ],
     });
+  }
+
+  it('binds the authorized second quote to one durable simulation without issuing a policy', async () => {
+    const { org, actor, where, assetId, expectNoPolicyEffects } = await seedSale();
+    const live = saleReplica(first);
+    freezeReviewDate();
     try {
       const { window, offers, ownershipBinding } = await asActor(actor, () =>
         live.service.compareQuotes(assetId, undefined, undefined, false, true),
@@ -177,11 +246,8 @@ describe('durable fixture issuance', () => {
             responseBody: result,
           },
         ]);
-        await expect(restarted.client.insurancePolicy.count({ where })).resolves.toBe(0);
-        await expect(restarted.client.insuranceClaim.count({ where })).resolves.toBe(0);
-        await expect(restarted.client.assetTimelineEntry.count({ where })).resolves.toBe(0);
-        await expect(restarted.client.outboxMessage.count({ where })).resolves.toBe(0);
       });
+      await expectNoPolicyEffects();
       const { repository, assets } = live;
       for (const [from, to] of [
         [org.a, org.b],
@@ -207,6 +273,142 @@ describe('durable fixture issuance', () => {
       expect(cold.lookup).not.toHaveBeenCalled();
     } finally {
       jest.useRealTimers();
+    }
+  });
+
+  it('keeps one reviewed HTTP sale after a lost reply and resolves it only by authorized status', async () => {
+    const { org, actor, where, assetId, expectNoPolicyEffects } = await seedSale();
+    const key = randomUUID();
+    const path = `/v1/assets/${assetId}`;
+    const headers = {
+      'test-org': org.a,
+      'test-user': actor.userId,
+      'test-role': 'FLEET_MANAGER',
+      Authorization: 'Bearer fixture-sale-token',
+    };
+    const post = (app: INestApplication): request.Test =>
+      request(app.getHttpServer())
+        .post(path + '/insurance-simulations')
+        .set(headers)
+        .set('Idempotency-Key', key);
+    const attempts = () =>
+      asActor(actor, () => restarted.client.idempotencyKey.findMany({ where }));
+    const directory = await mkdtemp(join(process.cwd(), '.insurance-test-'));
+    let app: INestApplication | undefined;
+    try {
+      freezeReviewDate();
+      const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
+      const lookup = jest.spyOn(FixtureNewSaleProvider.prototype, 'lookup');
+      const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+      app = await saleApp(first, { directory, scenario: 'LOSE_REPLY_AFTER_ACCEPTANCE' });
+      const quotes = await request(app.getHttpServer())
+        .get(path + '/insurance-quotes')
+        .set(headers)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200);
+      const { window, offers } = insuranceQuoteResponseSchema.parse(quotes.body);
+      expect(offers.sampleA.status).toBe('AVAILABLE');
+      expect(offers.sampleB.status).toBe('AVAILABLE');
+      const reviewed = { kind: 'REVIEWED', sample: 'sampleB', window, offer: offers.sampleB };
+      const sale = { selection: reviewed, receipt: 'BOUND_V1' };
+      const status = { ...sale, operation: 'NEW_SALE_STATUS' };
+      const other = { ...reviewed, sample: 'sampleA', offer: offers.sampleA };
+      const uncertain = { status: 'UNVERIFIED' };
+      const insurance = app.get(InsuranceService);
+      const { ownershipBinding } = await asActor(actor, () =>
+        insurance.compareQuotes(assetId, undefined, undefined, false, true),
+      );
+      expect(ownershipBinding).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      const scope = hashRequest({ ...where, key });
+      const binding = hashRequest({
+        scope,
+        userId: actor.userId,
+        assetId,
+        selection: reviewed,
+        ownershipBinding,
+      });
+      await post(app)
+        .send(sale)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, uncertain);
+      expect(simulate.mock.calls).toEqual([[binding]]);
+      const accepted = await new LocalFixtureAcknowledgements(directory).lookup(binding);
+      if (!accepted) throw new Error('Missing local acceptance before reply loss');
+      const original = await attempts();
+      expect(original).toEqual([
+        expect.objectContaining({
+          endpoint: 'insurance:new-sale:fixture:v1',
+          key: scope,
+          requestHash: binding,
+          state: 'COMPLETED',
+          responseStatus: 200,
+          responseBody: { status: 'TIMED_OUT' },
+        }),
+      ]);
+      await app.close();
+
+      // The new service sees the committed attempt but has no provider evidence.
+      app = await saleApp(second);
+      for (const body of [sale, status]) {
+        await post(app).unset('Authorization').send(body).expect(401);
+        await post(app).set('test-role', 'DRIVER').send(body).expect(403);
+        await post(app).set('test-org', org.b).send(body).expect(404);
+        await post(app).set('test-user', id('USR')).send(body).expect(409);
+        const conflict = await post(app)
+          .send({ ...body, selection: other })
+          .expect(409);
+        expect(conflict.body).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+      }
+      await post(app).send(sale).expect(200, uncertain);
+      expect(lookup).not.toHaveBeenCalled();
+      await post(app)
+        .send(status)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, uncertain);
+      expect(lookup.mock.calls).toEqual([[binding]]);
+      await expect(attempts()).resolves.toEqual(original);
+      await expectNoPolicyEffects();
+      for (const operation of ['NEW_SALE_SIMULATION', 'NEW_SALE_STATUS']) {
+        expect(audit).toHaveBeenCalledWith({
+          action: 'insurance.new-sale.simulation',
+          operation,
+          ...where,
+          userId: actor.userId,
+          assetId,
+          requestId: 'req-sample',
+          correlationId: 'corr-sample',
+          status: 'UNVERIFIED',
+        });
+      }
+      await app.close();
+
+      // Reconnecting the original fixture must not turn a retry into a status lookup.
+      app = await saleApp(restarted, { directory });
+      await post(app).send(sale).expect(200, uncertain);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      const receipt = await post(app).send(status).expect(200);
+      const result = { status: 'SIMULATED', reference: 'SIM-' + accepted.reference };
+      expect(receipt.body).toEqual({
+        ...result,
+        receiptProof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      });
+      await post(app).send(sale).expect(200, receipt.body);
+      await post(app).send(status).expect(200, receipt.body);
+      expect(simulate.mock.calls).toEqual([[binding]]);
+      expect(lookup.mock.calls).toEqual([[binding], [binding]]);
+      await expect(attempts()).resolves.toEqual([
+        {
+          ...original[0],
+          claimToken: expect.stringMatching(/^[a-f0-9]{64}$/),
+          responseBody: result,
+        },
+      ]);
+      await expectNoPolicyEffects();
+    } finally {
+      jest.restoreAllMocks();
+      jest.useRealTimers();
+      await app?.close();
+      await rm(directory, { recursive: true, force: true });
     }
   });
 

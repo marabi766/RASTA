@@ -100,6 +100,34 @@ function select(name: string, numbers: string[], summary: string): void {
   expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
 }
 
+it('refreshes the original batch with one current context even when a local filter hides rows', async () => {
+  const refreshRef = 'opaque-test';
+  render(await page({ ...first, refreshRef }));
+  select('در دست بررسی (۲)', ['۱', '۲'], '۲ خرید متمایز در فهرست فعلی، ۳۵ امتیاز ناخالص');
+
+  const { form } = screen.getByRole<HTMLButtonElement>('button', {
+    name: 'بررسی دوبارهٔ همین خریدها',
+  });
+  if (!form) throw new Error('Missing batch refresh form');
+  expect(form).toHaveAttribute('method', 'get');
+  expect(form).toHaveAttribute('action', '/rewards#recent-grants');
+  const fields = new FormData(form);
+  expect(fields.getAll('ctx')).toEqual([pageContext(session)]);
+  expect(Object.fromEntries(fields)).toEqual({
+    ctx: pageContext(session),
+    history: 'purchases',
+    review: first.token,
+    reviewRef: refreshRef,
+  });
+});
+
+it('omits the refresh form when the batch has no comparison reference', async () => {
+  render(await page(first));
+  const filters = screen.getByRole('group', { name: 'نمایش خریدها بر اساس وضعیت برگشت' });
+  expect(filters.closest('section')?.querySelector('form')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'بررسی دوبارهٔ همین خریدها' })).toBeNull();
+});
+
 it('separates changed pending flags from incomplete comparisons without changing gross totals', async () => {
   render(
     await page({

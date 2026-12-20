@@ -87,6 +87,9 @@ function OfferStatusSummary({
       <h3 id="offer-status-summary" className="mb-2 text-sm font-semibold">
         وضعیت پیشنهادهای همین صفحه
       </h3>
+      <p className="mb-2 text-sm text-content-muted">
+        {`پیشنهادهای فعال با موجودی کمتر از حداقل سفارش: ${toPersianDigits(String(offers.filter(isLowStock).length))}`}
+      </p>
       <ul className="flex flex-wrap gap-2">
         {[...counts].map(([status, count]) => (
           <li key={status}>

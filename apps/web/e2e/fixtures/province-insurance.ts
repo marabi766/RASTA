@@ -1,0 +1,290 @@
+import { fork, type ChildProcess } from 'node:child_process';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
+import { INSURANCE_FIXTURE_DAYS } from '@rasta/contracts/dist/common/insurance-quotes';
+import { BUYER, STRANGER } from '../../src/test/return-fixtures';
+import type { BrowserContext } from '../expect';
+import { isFixtureSession, signIn } from './settlement-session';
+
+const assetId = 'AST-TEST-1';
+const path = '/assets/' + assetId;
+const api = '/v1' + path + '/';
+const policyId = 'INS-TEST-1';
+export const policyNumber = 'POL-TEST-417';
+export const insurerName = 'بیمه نمونه';
+const daysUntilExpiry = 5;
+const offers = {
+  sampleA: {
+    status: 'AVAILABLE',
+    currency: 'IRR',
+    premiumMinor: '500000',
+    deductibleMinor: '35000',
+  },
+  sampleB: {
+    status: 'AVAILABLE',
+    currency: 'IRR',
+    premiumMinor: '510000',
+    deductibleMinor: '25000',
+  },
+};
+
+function contract() {
+  const today = new Date();
+  function midnight(offset: number): string {
+    const date = new Date(today);
+    date.setUTCHours(0, 0, 0, 0);
+    date.setUTCDate(date.getUTCDate() + offset);
+    return date.toISOString();
+  }
+  function windowAt(start: number) {
+    return {
+      coverage: 'THIRD_PARTY',
+      validFrom: midnight(start),
+      validTo: midnight(start + INSURANCE_FIXTURE_DAYS),
+    };
+  }
+  const current = {
+    policyNumber,
+    insurerName,
+    validTo: midnight(daysUntilExpiry),
+    daysUntilExpiry,
+    premiumMinor: '420000',
+  };
+  const ownershipBinding = randomBytes(32).toString('base64url');
+  const sale = { source: 'FIXTURE', window: windowAt(1), offers, coverageOverlap: true };
+  const renewal = {
+    source: 'FIXTURE',
+    window: windowAt(daysUntilExpiry),
+    offers,
+    ownershipBinding,
+  };
+  const reads = new Map<string, unknown>([
+    [
+      'dossier',
+      {
+        asset: {
+          id: assetId,
+          organizationId: BUYER,
+          name: 'لودر نمونه',
+          type: 'LOADER',
+          status: 'ACTIVE',
+          version: 1,
+        },
+        compliance: {
+          operable: false,
+          blockers: ['The most recent technical inspection failed'],
+          activeInsurance: current,
+        },
+        costs: { maintenanceMinor: '0', partsAndOrdersMinor: '0', totalMinor: '0', entryCount: 0 },
+        documents: [],
+        recentActivity: [],
+      },
+    ],
+    [
+      'insurance-policies',
+      [
+        {
+          id: policyId,
+          organizationId: BUYER,
+          assetId,
+          ...windowAt(daysUntilExpiry - INSURANCE_FIXTURE_DAYS),
+          ...current,
+          insuredValueMinor: null,
+          status: 'ACTIVE',
+          renewalEligible: true,
+        },
+      ],
+    ],
+    ['insurance-claims', []],
+    ['inspections', []],
+    ['insurance-quotes?includeOverlap=true', sale],
+    ['insurance-quotes?renewalPolicyId=' + policyId + '&bindOwnership=true', renewal],
+  ]);
+  const receipts = new Map<string, { reference: string; operation: string }>();
+  const evidence = {
+    calls: [] as string[],
+    denied: [] as string[],
+    historyReads: 0,
+    issued: [] as string[],
+  };
+
+  // Match the exact reviewed terms for each call. A status lookup cannot mint a receipt.
+  function simulate(req: IncomingMessage, res: ServerResponse, body: unknown): void {
+    const key = req.headers['idempotency-key'];
+    const token = req.headers.authorization?.split(' ')[1];
+    if (typeof key === 'string' && key && token) {
+      for (const renew of [false, true]) {
+        const sample = renew ? 'sampleA' : 'sampleB';
+        const { window } = renew ? renewal : sale;
+        const offer = offers[sample];
+        const terms = {
+          selection: { kind: 'REVIEWED', sample, window, offer },
+          receipt: 'BOUND_V1',
+          ...(renew && { renewalPolicyId: policyId, ownershipBinding }),
+        };
+        const operation = renew ? 'RENEWAL_SIMULATION' : 'NEW_SALE';
+        const status = renew ? 'RENEWAL_STATUS' : 'NEW_SALE_STATUS';
+        const saved = receipts.get(key);
+        if (isDeepStrictEqual(body, { ...terms, ...(renew && { operation }) })) {
+          evidence.calls.push(operation);
+          if (saved) return respond(res, 409);
+          receipts.set(key, { operation, reference: 'SIM-' + randomUUID() });
+          evidence.issued.push(operation);
+          // The simulated issuance survives the transport loss. No policy or payment is created.
+          res.destroy();
+          return;
+        }
+        if (
+          saved?.operation === operation &&
+          isDeepStrictEqual(body, { ...terms, operation: status })
+        ) {
+          evidence.calls.push(status);
+          const receiptProof = createHmac('sha256', token)
+            .update(
+              JSON.stringify([
+                'rasta:insurance-simulation:v1',
+                BUYER,
+                assetId,
+                key,
+                saved.reference,
+                sample,
+                window.coverage,
+                window.validFrom,
+                window.validTo,
+                offer.currency,
+                offer.premiumMinor,
+                offer.deductibleMinor,
+                ...(renew ? [policyId, ownershipBinding] : []),
+              ]),
+            )
+            .digest('base64url');
+          return respond(res, 200, {
+            status: 'SIMULATED',
+            reference: saved.reference,
+            receiptProof,
+          });
+        }
+      }
+    }
+    evidence.calls.push('invalid simulation');
+    respond(res, 400);
+  }
+
+  function handle(req: IncomingMessage, res: ServerResponse): void {
+    const org = req.headers['x-organization-id'];
+    if (!isFixtureSession(org, req.headers.authorization)) {
+      evidence.calls.push('invalid session');
+      return respond(res, 401);
+    }
+    if (!req.url?.startsWith(api)) return respond(res, 404);
+    const resource = req.url.slice(api.length);
+    if (org !== BUYER) {
+      evidence.denied.push(resource);
+      return respond(res, 404);
+    }
+    if (req.method === 'GET') {
+      if (resource === 'insurance-policies') evidence.historyReads++;
+      const data = reads.get(resource);
+      return respond(res, data === undefined ? 404 : 200, data);
+    }
+    if (req.method !== 'POST' || resource !== 'insurance-simulations') {
+      evidence.calls.push('unexpected mutation');
+      return respond(res, 405);
+    }
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk: string) => {
+      raw += chunk;
+    });
+    req.on('end', () => {
+      let body: unknown;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        evidence.calls.push('invalid JSON');
+        return respond(res, 400);
+      }
+      simulate(req, res, body);
+    });
+  }
+  return { evidence, handle };
+}
+
+function respond(res: ServerResponse, status: number, body: unknown = { code: 'NOT_FOUND' }): void {
+  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+}
+
+export function buildId(): string {
+  return readFileSync(resolve(__dirname, '../../.next/BUILD_ID'), 'utf8').trim();
+}
+
+interface InsurancePortal {
+  url: string;
+  evidence: ReturnType<typeof contract>['evidence'];
+  switchTenant: () => Promise<void>;
+}
+
+export async function withInsurancePortal(
+  context: BrowserContext,
+  run: (portal: InsurancePortal) => Promise<void>,
+): Promise<void> {
+  const { handle, evidence } = contract();
+  const gateway = createServer(handle);
+  const secret = randomBytes(32).toString('hex');
+  let child: ChildProcess | undefined;
+  try {
+    gateway.listen(0, '127.0.0.1');
+    await once(gateway, 'listening');
+    const address = gateway.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture address');
+    const origin = 'http://127.0.0.1:' + address.port;
+    child = fork(resolve(__dirname, 'settlement-portal.mjs'), [], {
+      cwd: resolve(__dirname, '../..'),
+      execArgv: [],
+      stdio: ['ignore', 'inherit', 'inherit', 'pipe', 'ipc'],
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        NEXT_TELEMETRY_DISABLED: '1',
+        WEB_COOKIE_SECURE: 'false',
+        WEB_REDIS_URL: 'redis://127.0.0.1:1',
+        WEB_SESSION_SECRET: secret,
+        OIDC_CLIENT_ID: 'rasta-web',
+        OIDC_ISSUER_URL: origin,
+        API_GATEWAY_URL: origin,
+        RASTA_PROVINCE_PROFILE: JSON.stringify({
+          provinceId: 'insurance-fixture',
+          modules: ['parts', 'insurance'],
+        }),
+      },
+    });
+    const output = child.stdio[3];
+    if (!(output instanceof Readable)) throw new Error('Missing fixture channel');
+    const channel = createInterface({ input: output });
+    const [url] = await Promise.race([
+      once(channel, 'line'),
+      once(child, 'exit').then(() => {
+        throw new Error('Insurance portal exited during startup');
+      }),
+    ]);
+    channel.close();
+    if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url))
+      throw new Error('Invalid portal origin');
+    await signIn(context, url, secret, BUYER);
+    await run({
+      url: url + path,
+      evidence,
+      switchTenant: () => signIn(context, url, secret, STRANGER),
+    });
+  } finally {
+    if (child?.connected) child.disconnect();
+    gateway.close();
+    gateway.closeAllConnections();
+  }
+}

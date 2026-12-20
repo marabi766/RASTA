@@ -1,11 +1,19 @@
-import { render } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { fireEvent, render, within } from '@testing-library/react';
 import type { DemoMode } from '@/lib/demo-mode';
 import { axe } from 'jest-axe';
 
 import { OffersScreen } from './OffersScreen';
+import ProductOffersPage from './page';
 import { formatMoney } from '@/lib/format';
+import { currentSession } from '@/server/current-session';
+import { callGateway } from '@/server/gateway';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
-import { TEST_CONTEXT } from '@/test/page-context';
+import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
+import { actingAccessToken } from '@/test/session-token';
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
 
 /**
  * The offer-comparison screen, in every state the two independent reads it
@@ -157,6 +165,103 @@ describe('the offers table', () => {
     const { container } = render_();
     expect(await axe(container)).toHaveNoViolations();
   });
+});
+
+describe('resubmitting the offers page sort', () => {
+  beforeEach(() => {
+    jest.replaceProperty(process, 'env', {
+      NODE_ENV: 'test',
+      API_GATEWAY_URL: 'http://gateway.test:3000',
+      OIDC_ISSUER_URL: 'http://issuer.test/realms/rasta',
+      OIDC_CLIENT_ID: 'rasta-web',
+      WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+      WEB_SESSION_SECRET: 'synthetic-offers-session-key-for-tests-only',
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each([
+    { quantity: '5', expected: ['5'] },
+    { quantity: '05', expected: [] },
+    { quantity: '0', expected: [] },
+    { quantity: '1000001', expected: [] },
+    { quantity: ['5', '7'], expected: [] },
+  ])(
+    'keeps the selected sort and only a canonical URL quantity ($quantity)',
+    async ({ quantity, expected }) => {
+      const organizationId = 'ORG-BUYER';
+      const buyer = {
+        subject: 'user-test',
+        username: 'buyer',
+        organizationId,
+        csrfToken: 'test-csrf',
+        accessToken: actingAccessToken(organizationId, ['PROCUREMENT_USER']),
+        refreshToken: 'test-refresh',
+        accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
+        issuedAt: Math.floor(Date.now() / 1000),
+      };
+      const seller = {
+        id: 'SUP_9',
+        organizationId: 'ORG-SELLER',
+        displayName: 'بازرگانی البرز',
+        status: 'ACTIVE',
+        capabilities: ['GOODS_SUPPLY'],
+        qualifiedFor: ['GOODS_SUPPLY'],
+        registeredAt: '2026-08-01T08:00:00.000Z',
+      };
+      jest.mocked(currentSession).mockResolvedValueOnce(buyer);
+      jest
+        .mocked(callGateway)
+        .mockReset()
+        .mockResolvedValueOnce({ data: PRODUCT, correlationId: 'product' })
+        .mockResolvedValueOnce({
+          data: {
+            items: [
+              {
+                ...OFFER,
+                supplierOrganizationId: seller.organizationId,
+                supplierQualification: 'QUALIFIED',
+              },
+            ],
+          },
+          correlationId: 'offers',
+        })
+        .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' })
+        .mockResolvedValueOnce({
+          data: { items: [seller], nextCursor: null, hasMore: false },
+          correlationId: 'directory',
+        });
+
+      const sort = 'LEAD_TIME_ASC';
+      const query = boundQuery(buyer, { sort, quantity });
+      const page = await ProductOffersPage({
+        params: Promise.resolve({ productId: PRODUCT.id }),
+        searchParams: Promise.resolve(query),
+      });
+      const view = render(<>{(page.props as { children: ReactNode }).children}</>);
+      expect(view.getByRole('textbox', { name: /تعداد برای مقایسه/ })).toHaveValue(
+        expected[0] ?? '',
+      );
+      const form = view.getByRole('form', { name: 'ترتیب پیشنهادها' });
+      if (!(form instanceof HTMLFormElement)) throw new Error('Expected the offers sort form');
+      expect(form.method).toBe('get');
+      const submissions: FormData[] = [];
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        submissions.push(new FormData(form));
+      });
+      fireEvent.click(within(form).getByRole('button', { name: 'اعمال' }));
+      expect(submissions).toHaveLength(1);
+      const data = submissions[0]!;
+      expect(data.getAll('ctx')).toEqual([query.ctx]);
+      expect(data.getAll('sort')).toEqual([sort]);
+      expect(data.getAll('quantity')).toEqual(expected);
+      expect([...data.keys()]).toHaveLength(2 + expected.length);
+    },
+  );
 });
 
 describe('the offers page: «حالت نمایشی» (Q-14)', () => {
