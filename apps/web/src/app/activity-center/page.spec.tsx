@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 
+import AssetDossierPage from '@/app/assets/[id]/page';
 import CalendarPage from '@/app/calendar/page';
 import OrderPage from '@/app/orders/[id]/page';
 import ReturnPage from '@/app/returns/[id]/page';
@@ -419,6 +420,122 @@ const claimNotice = {
   actionPath: `/assets/${claimAssetId}#insurance-claims`,
 };
 const openClaims = /مشاهدهٔ خسارت‌های ماشین/;
+const policyNotice = {
+  ...unread,
+  id: 'NTF_expiry',
+  body: 'اعتبار بیمه‌نامه رو به پایان است.',
+  severity: 'WARNING',
+  ruleKey: 'insurance.expiring',
+  subjectType: 'InsurancePolicy',
+  subjectId: 'INS_' + '0'.repeat(26),
+  actionPath: `/assets/${claimAssetId}`,
+};
+const openPolicy = /مشاهدهٔ پروندهٔ ماشین/;
+
+it('opens an expiring policy asset only in the organization that received the notice', async () => {
+  const reader = {
+    ...session,
+    accessToken: actingAccessToken('ORG-TEST-A', [], {
+      org_ids: organizations,
+      org_roles: organizations.map((id) => id + ':FLEET_MANAGER'),
+    }),
+  };
+  current.mockResolvedValue(reader);
+  deliverNotices(policyNotice);
+  const view = render(await inboxPage());
+  const link = screen.getByRole<HTMLAnchorElement>('link', {
+    name: 'مشاهدهٔ پروندهٔ ماشین ' + claimAssetId,
+  });
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const url = new URL(link.href);
+  expect(url.pathname).toBe(policyNotice.actionPath);
+  expect([...url.searchParams]).toEqual([['ctx', pageContext(reader)]]);
+  expect(url.hash).toBe('');
+  expect(view.container.innerHTML).not.toContain(policyNotice.subjectId);
+  expect(gateway).toHaveBeenCalledTimes(1);
+
+  const follow = (): ReturnType<typeof AssetDossierPage> =>
+    AssetDossierPage({
+      params: Promise.resolve({ id: url.pathname.slice('/assets/'.length) }),
+      searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+    });
+  gateway.mockImplementation(async ({ path }) => ({
+    correlationId: 'test',
+    data:
+      path === `/v1/assets/${claimAssetId}/dossier`
+        ? {
+            asset: {
+              id: claimAssetId,
+              organizationId: 'ORG-TEST-B',
+              name: 'ماشین آزمایشی',
+              type: 'TRUCK',
+              status: 'ACTIVE',
+            },
+            compliance: { operable: true },
+            costs: {
+              totalMinor: '0',
+              maintenanceMinor: '0',
+              partsAndOrdersMinor: '0',
+              entryCount: 0,
+            },
+          }
+        : [],
+  }));
+  view.rerender(await follow());
+  expect(screen.getByRole('heading', { name: 'ماشین آزمایشی' })).toBeVisible();
+  for (const [request] of gateway.mock.calls) {
+    expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG-TEST-B');
+  }
+
+  gateway.mockClear();
+  current.mockResolvedValue({ ...reader, organizationId: 'ORG-TEST-A' });
+  view.rerender(await follow());
+  expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+  expect(gateway).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('links an expired policy on the calendar without a claim fragment', async () => {
+  const reader = orderSession('ORGANIZATION_ADMIN');
+  current.mockResolvedValue(reader);
+  deliverNotices({
+    ...policyNotice,
+    ruleKey: 'insurance.expired',
+    actionPath: '/assets/' + otherAssetId,
+  });
+  render(await calendarPage({ ctx: pageContext(reader), date: '1403-01-01' }));
+  expect(screen.getByRole('link', { name: openPolicy })).toHaveAttribute(
+    'href',
+    `/assets/${otherAssetId}?ctx=${pageContext(reader)}`,
+  );
+  expect(screen.queryByRole('button', { name: /علامت‌گذاری/ })).toBeNull();
+});
+
+it.each([
+  { ruleKey: undefined },
+  { ruleKey: 'insurance.issued' },
+  { subjectType: 'Asset' },
+  { subjectId: claimAssetId },
+  { subjectId: [policyNotice.subjectId] },
+  { ruleKey: 'insurance.expired', subjectId: 'INS-SEED' },
+  { actionPath: null, insurance: { kind: 'expiry', assetId: claimAssetId } },
+  { actionPath: 'https://external.test' + policyNotice.actionPath },
+  { actionPath: '/assets/../' + claimAssetId },
+  { actionPath: '/assets/AST-A%2FB' },
+  { actionPath: '/assets/' + orderId },
+  { actionPath: policyNotice.actionPath + '?ctx=other' },
+  { actionPath: claimNotice.actionPath },
+  { actionPath: policyNotice.actionPath + '/extra' },
+])('keeps an invalid policy destination inert %j', async (fields) => {
+  current.mockResolvedValue(orderSession('FLEET_MANAGER'));
+  deliverNotices({ ...policyNotice, ...fields });
+  const view = render(await inboxPage());
+  expect(screen.getByText(policyNotice.body)).toBeVisible();
+  expect(screen.queryByRole('link', { name: openPolicy })).toBeNull();
+  expect(screen.queryByRole('link', { name: openClaims })).toBeNull();
+  expect(view.container.innerHTML).not.toContain(claimAssetId);
+  expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
+});
 
 it('distinguishes identical claim approvals by asset in the acting organization', async () => {
   const reader = orderSession('FLEET_MANAGER');
@@ -466,7 +583,7 @@ it.each([
   ['fleet role in another organization only', ['OPERATOR'], true, true],
   ['supplier', ['SUPPLIER'], true, true],
   ['auditor with a fleet role', ['AUDITOR', 'FLEET_MANAGER'], true, true],
-] as const)('withholds claim destinations for %s', async (_label, roles, insurance, assets) => {
+] as const)('withholds insurance destinations for %s', async (_label, roles, insurance, assets) => {
   mockInsuranceEnabled = insurance;
   mockAssetsEnabled = assets;
   current.mockResolvedValue({
@@ -476,13 +593,16 @@ it.each([
       org_roles: ['ORG-TEST-A:FLEET_MANAGER', ...roles.map((role) => 'ORG-TEST-B:' + role)],
     }),
   });
-  deliverNotices(claimNotice);
+  deliverNotices(claimNotice, policyNotice);
   const view = render(await inboxPage());
   expect(screen.queryByRole('link', { name: openClaims })).toBeNull();
+  expect(screen.queryByRole('link', { name: openPolicy })).toBeNull();
   expect(view.container.innerHTML).not.toContain(claimAssetId);
   expect(view.container.innerHTML).not.toContain(claimNotice.subjectId);
-  expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
+  expect(view.container.innerHTML).not.toContain(policyNotice.subjectId);
+  expect(screen.getAllByRole('button', { name: /علامت‌گذاری/ })).toHaveLength(2);
   expect(gateway).toHaveBeenCalledTimes(1);
+  expect(write).not.toHaveBeenCalled();
 });
 
 it.each([
