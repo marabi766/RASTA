@@ -741,7 +741,7 @@ describe('reward module selection', () => {
       expect(enqueue).not.toHaveBeenCalled();
     });
 
-    it('reports only an owned order evaluation without counting reserved points', async () => {
+    it('counts distinct frozen rules only until the first owned grant posts', async () => {
       harness = await start(profile('rewards'));
       const { api, tx, enqueue } = harness;
       const lookup = () => api('driver').post(lookupPath).send({ orderId }).expect(200);
@@ -752,15 +752,18 @@ describe('reward module selection', () => {
         sourceReference: orderId,
         origin: 'EVENT',
       };
-      for (const outcome of ['NO_RULE', 'EVALUATED']) {
-        tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({
-          ...where,
-          outcome,
-          ruleIds: ['private'],
-          points: 15,
-        });
-        expect((await lookup()).body).toEqual({ ...owner, grantId: null, evaluation: outcome });
-      }
+      const row = {
+        ...where,
+        outcome: 'EVALUATED',
+        ruleIds: ['private', 'second', 'private'],
+        points: 15,
+      };
+      const evaluated = { ...owner, grantId: null, evaluation: 'EVALUATED' };
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce(row);
+      expect((await lookup()).body).toEqual({ ...evaluated, outstandingRuleCount: 2 });
+      tx.reward.findFirst.mockResolvedValueOnce({ ...purchase, sourceReference: orderId });
+      expect((await lookup()).body).toEqual({ ...owner, grantId });
+      expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenCalledTimes(1);
       expect(tx.rewardSourceEvaluation.findFirst).toHaveBeenCalledWith({
         where,
         select: {
@@ -770,9 +773,15 @@ describe('reward module selection', () => {
           sourceReference: true,
           origin: true,
           outcome: true,
+          ruleIds: true,
         },
       });
-      const row = { ...where, outcome: 'EVALUATED' };
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({ ...row, outcome: 'NO_RULE' });
+      expect((await lookup()).body).toEqual({ ...owner, grantId: null, evaluation: 'NO_RULE' });
+      for (const ruleIds of [[], ['private', ''], ['private', 'bad id']]) {
+        tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({ ...row, ruleIds });
+        expect((await lookup()).body).toEqual(evaluated);
+      }
       for (const other of [
         null,
         { ...row, subjectUserId: 'peer' },

@@ -568,18 +568,25 @@ describe('exact purchase lookup', () => {
   });
 
   it.each([
-    ['NO_RULE', 'هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.'],
-    ['EVALUATED', 'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.'],
+    [{ evaluation: 'NO_RULE' }, 'هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.'],
+    [
+      { evaluation: 'EVALUATED' },
+      'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.',
+    ],
+    [
+      { evaluation: 'EVALUATED', outstandingRuleCount: 2 },
+      'برای این سفارش، ۲ قاعدهٔ امتیازدهی در نظر گرفته شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.',
+    ],
   ])(
-    'shows %s only to the searching session without adding points or links',
-    async (evaluation, message) => {
-      gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null, evaluation }));
+    'shows %j only to the searching session without adding points or links',
+    async (notice, message) => {
+      gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null, ...notice }));
       const url = await submit(formFor(orderId));
       const token = url.searchParams.get('evaluation');
       if (!token) throw new Error('Missing evaluation notice');
       expect(Object.fromEntries(url.searchParams)).toEqual({ ...query, evaluation: token });
       const body = Buffer.from(token.split('.')[0] ?? '', 'base64url').toString();
-      expect(JSON.parse(body)).toEqual({ evaluation, exp: expect.any(Number) });
+      expect(JSON.parse(body)).toEqual({ ...notice, exp: expect.any(Number) });
       answer({
         balance,
         purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
@@ -614,12 +621,23 @@ describe('exact purchase lookup', () => {
       expectNotDisclosed(page, [id, balance.lifetimeCreditMinor]);
     }
     const valid = { ...owner, grantId: rewardId(1) };
+    const evaluated = { ...owner, grantId: null, evaluation: 'EVALUATED', outstandingRuleCount: 2 };
     for (const reply of [
       { ...valid, userId: 'USR-B' },
       { ...valid, organizationId: 'ORG-B' },
       { ...valid, grantId: orderId },
       { ...valid, sourceReference: orderId },
       { ...valid, evaluation: 'NO_RULE' },
+      { ...valid, outstandingRuleCount: 2 },
+      { ...owner, grantId: null, outstandingRuleCount: 2 },
+      { ...evaluated, evaluation: 'NO_RULE' },
+      { ...evaluated, userId: 'USR-B' },
+      { ...evaluated, organizationId: 'ORG-B' },
+      { ...evaluated, ruleIds: ['private'] },
+      ...[0, -1, 1.5, '2', null, Number.MAX_SAFE_INTEGER + 1].map((outstandingRuleCount) => ({
+        ...evaluated,
+        outstandingRuleCount,
+      })),
       { ...owner, grantId: null, evaluation: 'NO_SUBJECT' },
       { ...owner, grantId: null, evaluation: 'EVALUATED', points: 15 },
       { ...owner, grantId: null, evaluation: 'NO_RULE', userId: 'USR-B' },

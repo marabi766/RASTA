@@ -749,7 +749,9 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
       expect(await asActor(member, lookup)).toEqual({
         ...member,
         grantId: null,
-        evaluation: key === keys[winner] ? 'EVALUATED' : 'NO_RULE',
+        ...(key === keys[winner]
+          ? { evaluation: 'EVALUATED', outstandingRuleCount: 1 }
+          : { evaluation: 'NO_RULE' }),
       });
       for (const actor of [
         { ...member, organizationId: foreign },

@@ -309,7 +309,7 @@ export default async function RewardsPage({
   const expanded = pageLimit !== undefined;
   const detail = params.detail !== undefined;
   const lookupMessage = typeof params.lookup === 'string' && lookupMessages.get(params.lookup);
-  const evaluation =
+  const notice =
     purchases && !detail && params.lookup === undefined
       ? readPurchaseEvaluation(session, params.evaluation)
       : undefined;
@@ -522,14 +522,16 @@ export default async function RewardsPage({
                     <Button type="submit">جست‌وجوی امتیاز خرید</Button>
                   </div>
                   {lookupMessage && <p role="alert">{lookupMessage}</p>}
-                  {evaluation === 'NO_RULE' && (
+                  {notice?.evaluation === 'NO_RULE' && (
                     <p role="status">
                       هنگام بررسی این سفارش، هیچ قاعدهٔ امتیازدهی به آن اعمال نشد.
                     </p>
                   )}
-                  {evaluation === 'EVALUATED' && (
+                  {notice?.evaluation === 'EVALUATED' && (
                     <p role="status">
-                      این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.
+                      {notice.outstandingRuleCount === undefined
+                        ? 'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.'
+                        : `برای این سفارش، ${points(notice.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.`}
                     </p>
                   )}
                 </form>
