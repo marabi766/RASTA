@@ -1,5 +1,5 @@
 import { renderInApp, RenderError, type InAppTemplate } from './render';
-import { RETURN_RESOLVED_RULE } from './rules';
+import { INSURANCE_EXPIRING_RULE, RETURN_RESOLVED_RULE } from './rules';
 
 const template: InAppTemplate = {
   key: 'test.in-app',
@@ -11,6 +11,43 @@ const template: InAppTemplate = {
 };
 
 describe('strict in-app rendering (ADR-054 § 10)', () => {
+  describe('insurance expiry reminder', () => {
+    const insuranceTemplate = INSURANCE_EXPIRING_RULE.template;
+    const context = {
+      assetId: 'asset-test-1',
+      insurerName: 'بیمه آزمایشی',
+      validTo: '2026-03-20T21:00:00Z',
+    };
+
+    it('renders the recorded expiry date in the Persian calendar and links to the asset', () => {
+      expect(renderInApp(insuranceTemplate, context)).toEqual({
+        title: 'تاریخ انقضای بیمه‌نامهٔ دستگاه',
+        body: 'تاریخ انقضای ثبت‌شده برای بیمه‌نامهٔ دستگاه asset-test-1 نزد بیمه آزمایشی، 1405/01/01 است.',
+        actionPath: '/assets/asset-test-1',
+      });
+    });
+
+    it('neutralises angle brackets and line breaks in the insurer name', () => {
+      const rendered = renderInApp(insuranceTemplate, {
+        ...context,
+        insurerName: '<بیمه آزمایشی>\r\n',
+      });
+
+      expect(rendered.body).toBe(
+        'تاریخ انقضای ثبت‌شده برای بیمه‌نامهٔ دستگاه asset-test-1 نزد بیمه آزمایشی، 1405/01/01 است.',
+      );
+    });
+
+    it.each(['assetId', 'insurerName', 'validTo'] as const)('rejects a missing %s', (missing) => {
+      const incompleteContext: Partial<typeof context> = { ...context };
+      delete incompleteContext[missing];
+
+      expect(() => renderInApp(insuranceTemplate, incompleteContext)).toThrow(
+        new RenderError('insurance.expiring.in-app', [missing]),
+      );
+    });
+  });
+
   it('links a resolved return to its own request and renders only physical resolution copy', () => {
     const rendered = renderInApp(RETURN_RESOLVED_RULE.template, {
       returnRequestId: 'return-test-1',
