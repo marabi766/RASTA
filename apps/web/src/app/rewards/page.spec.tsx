@@ -2815,6 +2815,92 @@ it('rechecks missing reservation amounts without inferring differences or losing
   expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase?'))).toBe(false);
 });
 
+it.each([
+  { posted: 10, totals: { reservationShortfallPoints: 0, reservationExcessPoints: 0 } },
+  { posted: 8, totals: { reservationShortfallPoints: 2, reservationExcessPoints: 0 } },
+  { posted: 12, totals: { reservationShortfallPoints: 0, reservationExcessPoints: 2 } },
+  { posted: 8, totals: {} },
+])('renders $posted of 10 reserved points with totals $totals', async ({ posted, totals }) => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const detail = detailToken(await render(query));
+  const { id, triggerEvent, grantedAt } = purchaseGrant;
+  answer({
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: posted,
+    outstandingRuleCount: 1,
+    outstandingPoints: 7,
+    ...totals,
+    grants: [
+      {
+        ...owner,
+        id,
+        triggerEvent,
+        grantedAt,
+        points: posted,
+        reservedPoints: 10,
+        matchesEvaluation: true,
+        matchesReservationPoints: posted === 10,
+      },
+    ],
+  });
+  const page = await render({ ...query, detail });
+  expect(page).toContain(`جمع کسری امتیاز</dt><dd>${posted < 10 ? '۲' : '۰'} امتیاز</dd>`);
+  expect(page).toContain(`جمع امتیاز مازاد</dt><dd>${posted > 10 ? '۲' : '۰'} امتیاز</dd>`);
+  expectNotDisclosed(page, [id, 'private-', 'IRR', balance.lifetimeCreditMinor]);
+});
+
+it('withholds purchase detail for unverified reservation totals even when differences cancel', async () => {
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const detail = detailToken(await render(query));
+  const { id, triggerEvent, grantedAt, points } = purchaseGrant;
+  const row = { ...owner, id, triggerEvent, grantedAt, points };
+  const matched = { ...row, matchesEvaluation: true };
+  const verified = { ...matched, matchesReservationPoints: true, reservedPoints: points };
+  const invalid = [-1, 0.5, '0', null, Number.MAX_SAFE_INTEGER + 1, undefined, 1];
+  for (const change of [
+    ...invalid.map((reservationShortfallPoints) => ({ reservationShortfallPoints })),
+    ...invalid.map((reservationExcessPoints) => ({ reservationExcessPoints })),
+    { grants: [row] },
+    { grants: [{ ...row, matchesEvaluation: false }] },
+    { grants: [verified, { ...matched, id: rewardId(1) }], grossPoints: points * 2 },
+    {
+      grants: [
+        { ...matched, matchesReservationPoints: false, reservedPoints: points + 2 },
+        {
+          ...matched,
+          id: rewardId(1),
+          matchesReservationPoints: false,
+          reservedPoints: points - 2,
+        },
+      ],
+      grossPoints: points * 2,
+    },
+    { organizationId: 'ORG-B' },
+    { grants: [{ ...verified, userId: 'USR-B' }] },
+    { sourceReference: purchaseGrant.sourceReference },
+  ]) {
+    answer({
+      ...owner,
+      totalPoints: balance.totalPoints,
+      grossPoints: points,
+      outstandingRuleCount: 1,
+      reservationShortfallPoints: 0,
+      reservationExcessPoints: 0,
+      grants: [verified],
+      ...change,
+    });
+    expect(
+      await fetchMyRewards(session, undefined, undefined, query.history, detail),
+    ).toMatchObject({
+      kind: 'MALFORMED',
+    });
+  }
+});
+
 it('keeps excess and shortfall separate across all matched grants even when only unmatched rows are shown', async () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };
   answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
@@ -2829,6 +2915,8 @@ it('keeps excess and shortfall separate across all matched grants even when only
     totalPoints: balance.totalPoints,
     grossPoints: 1220,
     outstandingRuleCount: 0,
+    reservationShortfallPoints: 4,
+    reservationExcessPoints: 4,
     grants: [
       { ...matched, id: rewardId(1), points: 6, reservedPoints: 5 },
       { ...matched, id: rewardId(2), points: 8, reservedPoints: 5 },
