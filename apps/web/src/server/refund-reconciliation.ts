@@ -459,7 +459,19 @@ export async function requeueRefund(
         task.resolution === null &&
         task.resolvedBy === null,
     );
-  return sendCommand(session, paymentIntentId, 'requeue', submissionId, reason, receipt);
+  return sendCommand(
+    session,
+    paymentIntentId,
+    'requeue',
+    submissionId,
+    {
+      reason,
+      expectedTaskId: requeue.id,
+      expectedStatus: 'ESCALATED',
+      expectedEscalatedAt: requeue.escalatedAt,
+    },
+    receipt,
+  );
 }
 
 export async function rejectRefundProposal(
@@ -526,7 +538,7 @@ export async function rejectRefundProposal(
     signed.paymentIntentId,
     `resolutions/${encodeURIComponent(target.resolutionId)}/reject`,
     submissionId,
-    reason,
+    { reason },
     receipt,
   );
 }
@@ -536,13 +548,13 @@ async function sendCommand(
   paymentIntentId: string,
   command: 'requeue' | `resolutions/${string}/reject`,
   submissionId: string,
-  reason: string,
+  body: Record<string, string>,
   receipt: z.ZodTypeAny,
 ): Promise<ReconciliationState> {
   const answer = await writeThroughGateway(session, {
     path: `/v1/payment-intents/${encodeURIComponent(paymentIntentId)}/reconciliation/${command}`,
     submissionId,
-    body: { reason },
+    body,
     schema: receipt,
     mapping: { paths: {}, byCode: { INVALID_STATE_TRANSITION: 'وضعیت درخواست تغییر کرده است.' } },
   });

@@ -27,7 +27,7 @@ import {
   type PaymentReconciliationTask,
 } from '../generated/prisma';
 import { refundTermsSchema, type PaymentProvider } from './provider';
-import type { ListEscalatedReconciliationsQuery } from './dto';
+import type { ListEscalatedReconciliationsQuery, RequeueDto } from './dto';
 import { PaymentService, REFUND_HOLD_REFERENCE_TYPE } from './payment.service';
 import {
   matchesPaymentWallet,
@@ -196,7 +196,7 @@ export function reconciliationReceipt<T>(
  *     provider's answer. Only approval moves money.
  *   - **reject**, by such a second resolver, moves nothing; a new proposal may
  *     follow.
- *   - **requeue** puts an open task back for the sweeper, due now — single
+ *   - **requeue** puts the reviewed escalation back for the sweeper, due now — single
  *     actor, since it moves nothing and the sweeper still needs a provider
  *     answer.
  *
@@ -350,11 +350,16 @@ export class PaymentReconciliationOperator {
   async requeueEvidence(
     paymentIntentId: string,
     actor: OperatorActor,
-    reason: string,
+    input: RequeueDto,
     stored: RequeueReceipt,
   ): Promise<RequeueReceipt> {
     const { task, requeueId } = stored;
-    if (typeof requeueId !== 'string' || !requeueId || typeof task?.id !== 'string' || !task.id) {
+    if (
+      typeof requeueId !== 'string' ||
+      !requeueId ||
+      task?.id !== input.expectedTaskId ||
+      task.escalatedAt !== input.expectedEscalatedAt
+    ) {
       throw invalidReceipt();
     }
     const organizationId = getOrganizationId();
@@ -377,7 +382,7 @@ export class PaymentReconciliationOperator {
       row.requestedBy !== actor.userId ||
       row.requestedByIssuer !== actor.issuer ||
       row.requestedBySubject !== actor.subject ||
-      row.reason !== reason
+      row.reason !== input.reason
     ) {
       throw invalidReceipt();
     }
@@ -461,7 +466,7 @@ export class PaymentReconciliationOperator {
   }
 
   /**
-   * Puts the open task back for the sweeper, due now, attempts reset. Moves
+   * Puts the reviewed escalation back for the sweeper, due now, attempts reset. Moves
    * nothing. The reason is kept in an append-only, tenant-scoped requeue row
    * in the same transaction — never in a log or the event (S-09; Codex on
    * #175, MED 4).
@@ -472,7 +477,7 @@ export class PaymentReconciliationOperator {
    */
   async requeue(
     paymentIntentId: string,
-    reason: string,
+    input: RequeueDto,
     answer?: IdempotentAnswer<RequeueReceipt>,
   ): Promise<ReconciliationTaskView> {
     const actor = this.authorize();
@@ -482,6 +487,20 @@ export class PaymentReconciliationOperator {
       const task = await this.tasks.lockOpenTask(tx, organizationId, paymentIntentId);
       if (!task) throw noOpenTask('REQUEUED');
       if (task.leased) throw sweeperHolds('REQUEUED');
+      // A retry preserves escalatedAt and a later escalation reuses the task id.
+      // Compare both and the state under the same row lock as the reset.
+      if (
+        task.status !== 'ESCALATED' ||
+        task.id !== input.expectedTaskId ||
+        task.escalatedAt?.toISOString() !== input.expectedEscalatedAt
+      ) {
+        throw RastaError.invalidStateTransition(
+          'PaymentReconciliationTask',
+          task.status,
+          'PENDING',
+          'The reviewed escalation is no longer current',
+        );
+      }
       if (await this.pendingOf(tx, task.id)) {
         throw RastaError.invalidStateTransition(
           'PaymentReconciliationTask',
@@ -497,7 +516,7 @@ export class PaymentReconciliationOperator {
           organizationId,
           paymentIntentId,
           taskId: task.id,
-          reason,
+          reason: input.reason,
           requestedBy: actor.userId,
           requestedByIssuer: actor.issuer,
           requestedBySubject: actor.subject,

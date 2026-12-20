@@ -1,4 +1,4 @@
-import { operatorDecisionSchema } from '../payment/dto';
+import { requeueSchema } from '../payment/dto';
 import { VersioningType, type INestApplication, type Type } from '@nestjs/common';
 import { MODULE_METADATA } from '@nestjs/common/constants';
 import { NestFactory } from '@nestjs/core';
@@ -39,7 +39,10 @@ describe('published security equals the guard decision (FU-075)', () => {
       type: 'string',
       description: expect.stringContaining('Constraints after a value-changing step are omitted'),
     });
-    const field = operatorDecisionSchema.shape.reason;
+    expect(body.content['application/json'].schema.required).toEqual(
+      expect.arrayContaining(['reason', 'expectedStatus', 'expectedTaskId', 'expectedEscalatedAt']),
+    );
+    const field = requeueSchema.shape.reason;
     expect(field.safeParse(' ' + 'a'.repeat(500) + ' ').success).toBe(true);
     expect(field.safeParse('   ').success).toBe(false);
   });

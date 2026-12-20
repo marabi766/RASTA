@@ -18,6 +18,7 @@ import {
 } from '../src/transaction/dto';
 import {
   operatorDecisionSchema,
+  requeueSchema,
   proposeResolutionSchema,
   refundPaymentSchema,
 } from '../src/payment/dto';
@@ -246,9 +247,10 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
     await runUnscoped('the suite escalates the task', () =>
       harness.prisma.client.$executeRawUnsafe(
         `UPDATE payment_reconciliation_task
-            SET status = 'ESCALATED', escalated_at = now(), last_outcome = 'PROVIDER_OUTCOME_UNKNOWN'
-          WHERE payment_intent_id = $1 AND status = 'PENDING'`,
+            SET status = 'ESCALATED', escalated_at = (now() AT TIME ZONE 'UTC'), last_outcome = 'PROVIDER_OUTCOME_UNKNOWN'
+          WHERE payment_intent_id = $1 AND organization_id = $2 AND status = 'PENDING'`,
         intentId,
+        payer,
       ),
     );
     return intentId;
@@ -387,16 +389,31 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
     expect(reversals).toBe(1);
   });
 
+  async function reviewed(intentId: string) {
+    const {
+      body: { task },
+    } = await request(http)
+      .get('/v1/payment-intents/' + intentId + '/reconciliation')
+      .set('authorization', alice)
+      .expect(200);
+    return {
+      expectedTaskId: task.id as string,
+      expectedStatus: 'ESCALATED' as const,
+      expectedEscalatedAt: task.escalatedAt as string,
+    };
+  }
+
   it('reconciliation requeue, propose, approve and reject: line-ending spellings replay', async () => {
     const base = (intentId: string) => `/v1/payment-intents/${intentId}/reconciliation`;
     const requeueable = await escalated();
+    const reviewedTask = await reviewed(requeueable);
     const requeued = await equivalent(
       `${base(requeueable)}/requeue`,
       alice,
       200,
-      { reason: 'The provider\r\nhas its records back' },
-      [{ reason: 'The provider\nhas its records back' }],
-      [{ reason: 'The provider has its records back' }],
+      { ...reviewedTask, reason: 'The provider\r\nhas its records back' },
+      [{ ...reviewedTask, reason: 'The provider\nhas its records back' }],
+      [{ ...reviewedTask, reason: 'The provider has its records back' }],
     );
     expect(requeued.body).toMatchObject({ status: 'PENDING', lastOutcome: 'REQUEUED' });
 
@@ -702,18 +719,16 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
     const endpoint = 'POST /v1/payment-intents/:id/reconciliation';
 
     const requeueable = await escalated();
-    const requeue = { reason: 'The provider\r\nhas its records back' };
+    const reviewedTask = await reviewed(requeueable);
+    const requeue = { ...reviewedTask, reason: 'The provider\r\nhas its records back' };
     await storedBefore({
       path: `${base(requeueable)}/requeue`,
       endpoint: `${endpoint}/requeue`,
       token: alice,
       status: 200,
       sent: requeue,
-      fingerprint: targeted(
-        requeueable,
-        boundBefore(alice, asSentBefore(operatorDecisionSchema, requeue)),
-      ),
-      respelt: { reason: 'The provider\nhas its records back' },
+      fingerprint: targeted(requeueable, boundBefore(alice, asSentBefore(requeueSchema, requeue))),
+      respelt: { ...reviewedTask, reason: 'The provider\nhas its records back' },
     });
 
     const approvable = await escalated();

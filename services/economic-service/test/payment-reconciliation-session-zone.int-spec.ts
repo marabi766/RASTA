@@ -76,9 +76,7 @@ describe('payment_reconciliation_task deadlines in any session zone (real databa
       expect(ids(await repository.claimDue(1000, 60, 'TOKEN_B'))).toEqual([]);
       const open = await repository.lockOpenTask(tx as never, org.a, paymentIntentId);
       expect(open?.leased).toBe(true);
-      expect(
-        await repository.requeue(tx as never, { id: claimed!.id, organizationId: org.a }),
-      ).toBe(0);
+      expect(await repository.requeue(tx as never, open!)).toBe(0);
 
       // Parked for exactly the backoff, and not due in the other zone.
       await zone(first);
@@ -88,10 +86,21 @@ describe('payment_reconciliation_task deadlines in any session zone (real databa
       expect(ids(await repository.claimDue(1000, 60, 'TOKEN_B'))).toEqual([]);
       expect((await repository.backlog()).oldestDueAgeSeconds).toBe(0);
 
-      // Requeued in one zone: due now in the other, and a lapsed lease is taken back.
+      // A pending retry is protected. Once escalated, a requeue is due now in either zone.
+      expect(await repository.requeue(tx as never, open!)).toBe(0);
+      await asActor({ organizationId: org.a }, () =>
+        repository.open(tx as never, { ...target, kind: 'REFUND', due: 'NOW', outcome: 'TEST' }),
+      );
+      const [due] = ids(await repository.claimDue(1000, 60, 'ESCALATE'));
+      expect(await repository.ownershipOf(due!).escalate(tx as never, 'TEST', true)).toBe(1);
+      const reviewed = await repository.lockOpenTask(tx as never, org.a, paymentIntentId);
       expect(
-        await repository.requeue(tx as never, { id: claimed!.id, organizationId: org.a }),
-      ).toBe(1);
+        await repository.requeue(tx as never, {
+          ...reviewed!,
+          escalatedAt: new Date(reviewed!.escalatedAt!.getTime() - 1),
+        }),
+      ).toBe(0);
+      expect(await repository.requeue(tx as never, reviewed!)).toBe(1);
       await zone(first);
       const [lapsed] = ids(await repository.claimDue(1000, -60, 'TOKEN_C'));
       expect(lapsed).toBeDefined();
@@ -160,6 +169,17 @@ describe('payment_reconciliation_task deadlines in any session zone (real databa
       await zone(second);
       expect(await repository.ownershipOf(of(escalated)).escalate(tx as never, 'O', true)).toBe(1);
       expect(await secondsFromNow('escalated_at', row, escalated)).toBeCloseTo(0, 2);
+      // PostgreSQL now() is fixed for this transaction. A second escalation must still be distinct.
+      const reviewed = await repository.lockOpenTask(tx as never, org.a, escalated);
+      await zone(first);
+      expect(await repository.requeue(tx as never, reviewed!)).toBe(1);
+      const again = (await repository.claimDue(1000, 60, 'NEXT')).find(
+        (one) => one.paymentIntentId === escalated,
+      )!;
+      expect(await repository.ownershipOf(again).escalate(tx as never, 'O', true)).toBe(1);
+      const current = await repository.lockOpenTask(tx as never, org.a, escalated);
+      expect(current!.escalatedAt!.getTime()).toBe(reviewed!.escalatedAt!.getTime() + 1);
+      expect(await repository.requeue(tx as never, reviewed!)).toBe(0);
     });
   });
 

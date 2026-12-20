@@ -22,6 +22,7 @@ import { returnReversalSchema, listSettlementsQuerySchema } from '../settlement/
 import {
   listPaymentsQuerySchema,
   operatorDecisionSchema,
+  requeueSchema,
   proposeResolutionSchema,
   refundPaymentSchema,
   topUpSchema,
@@ -109,7 +110,7 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
   'POST /v1/rewards/participation-rules': toJsonSchema(createParticipationRuleSchema),
   'POST /v1/rewards/recognition-rules': toJsonSchema(createRecognitionRuleSchema),
   'POST /v1/payment-intents/{id}/refund': toJsonSchema(refundPaymentSchema),
-  'POST /v1/payment-intents/{id}/reconciliation/requeue': toJsonSchema(operatorDecisionSchema),
+  'POST /v1/payment-intents/{id}/reconciliation/requeue': toJsonSchema(requeueSchema),
   'POST /v1/payment-intents/{id}/reconciliation/resolutions': toJsonSchema(proposeResolutionSchema),
   'POST /v1/payment-intents/{id}/reconciliation/resolutions/{resolutionId}/approve':
     toJsonSchema(operatorDecisionSchema),

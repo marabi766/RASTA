@@ -61,6 +61,17 @@ describe('payment reconciliation operator routes (HTTP)', () => {
   const as = (token: string) => `Bearer ${token}`;
   const base = (intentId: string) => `/v1/payment-intents/${intentId}/reconciliation`;
 
+  async function reviewed(intentId: string) {
+    const {
+      body: { task },
+    } = await request(http).get(base(intentId)).set('authorization', as(alice)).expect(200);
+    return {
+      expectedTaskId: task.id as string,
+      expectedStatus: 'ESCALATED' as const,
+      expectedEscalatedAt: task.escalatedAt as string,
+    };
+  }
+
   async function escalate(
     organizationId: string,
     paymentIntentId: string,
@@ -224,7 +235,12 @@ describe('payment reconciliation operator routes (HTTP)', () => {
         .post(`${base(first.paymentIntentId)}/requeue`)
         .set('authorization', as(resolver))
         .set('idempotency-key', id('queue-requeue'))
-        .send({ reason: 'Provider records available again' })
+        .send({
+          expectedTaskId: first.id,
+          expectedStatus: first.status,
+          expectedEscalatedAt: first.escalatedAt,
+          reason: 'Provider records available again',
+        })
         .expect(200);
       await list().expect(200, { items: expected.slice(1), hasMore: false, nextCursor: null });
       await list().query({ cursor: first.id }).expect(400);
@@ -358,13 +374,52 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     });
   });
 
+  it('admits only one of two admins reviewing the same escalation with distinct keys', async () => {
+    const intentId = await escalated();
+    const review = await reviewed(intentId);
+    const reason = 'Provider records available again';
+    const send = (token: string, key: string, body: object) =>
+      request(http)
+        .post(base(intentId) + '/requeue')
+        .set('authorization', as(token))
+        .set('idempotency-key', key)
+        .send(body);
+    await send(alice, id('missing-review'), { reason }).expect(400);
+    const body = { ...review, reason };
+    const submissions = [alice, bob].map((token) => ({ token, key: id('requeue-race') }));
+    const results = await Promise.all(submissions.map(({ token, key }) => send(token, key, body)));
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(results.find((r) => r.status === 409)!.body.code).toBe('INVALID_STATE_TRANSITION');
+    const index = results.findIndex((r) => r.status === 200);
+    const { token, key } = submissions[index]!;
+    const later = new Date(Date.parse(review.expectedEscalatedAt) + 1);
+    await escalate(org, intentId, later);
+    await send(token, key, body).expect(200, results[index]!.body);
+    const changedTask = await send(token, key, {
+      ...body,
+      expectedTaskId: 'PRT_replacement',
+    }).expect(409);
+    expect(changedTask.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    const next = { ...body, expectedEscalatedAt: later.toISOString() };
+    const changedTime = await send(token, key, next).expect(409);
+    expect(changedTime.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    await send(alice, id('stale-review'), body).expect(409);
+    const detail = await request(http)
+      .get(base(intentId))
+      .set('authorization', as(alice))
+      .expect(200);
+    expect(detail.body.requeues).toHaveLength(1);
+    expect(detail.body.task.status).toBe('ESCALATED');
+    await send(bob, id('fresh-review'), next).expect(200);
+  });
+
   it('requeues an escalated task, and rejects a proposal', async () => {
     const intentId = await escalated();
     const requeued = await request(http)
       .post(`${base(intentId)}/requeue`)
       .set('authorization', as(alice))
       .set('idempotency-key', id('recon-op-requeue'))
-      .send({ reason: 'The provider has its records back' })
+      .send({ ...(await reviewed(intentId)), reason: 'The provider has its records back' })
       .expect(200);
     expect(requeued.body).toMatchObject({
       status: 'PENDING',
@@ -422,7 +477,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     await request(http)
       .post(`${base(intentId)}/requeue`)
       .set('authorization', as(alice))
-      .send({ reason: 'no key' })
+      .send({ ...(await reviewed(intentId)), reason: 'no key' })
       .expect(400);
   });
 
@@ -541,7 +596,7 @@ describe('payment reconciliation operator routes (HTTP)', () => {
       .post(`${base(intentId)}/requeue`)
       .set('authorization', as(mallory))
       .set('idempotency-key', id('recon-op-iso-rq'))
-      .send({ reason: 'Across tenants' })
+      .send({ ...(await reviewed(intentId)), reason: 'Across tenants' })
       .expect(404);
   });
 });

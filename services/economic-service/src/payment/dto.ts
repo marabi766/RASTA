@@ -74,10 +74,19 @@ export const proposeResolutionSchema = z
 
 export type ProposeResolutionDto = z.infer<typeof proposeResolutionSchema>;
 
-/** Approving, rejecting or requeueing: why, in words a second person can check. */
+/** Approving or rejecting: why, in words a second person can check. */
 export const operatorDecisionSchema = z.object({ reason: operatorReason }).strict();
 
 export type OperatorDecisionDto = z.infer<typeof operatorDecisionSchema>;
+
+/** The exact escalation reviewed, including legacy PRT_<payment id> tasks. */
+export const requeueSchema = operatorDecisionSchema.extend({
+  expectedTaskId: identifier(z.string().regex(/^PRT_[A-Za-z0-9_-]{1,128}$/)),
+  expectedStatus: z.literal('ESCALATED'),
+  expectedEscalatedAt: z.iso.datetime({ precision: 3 }),
+});
+
+export type RequeueDto = z.infer<typeof requeueSchema>;
 
 const paymentPageSchema = z
   .object({
