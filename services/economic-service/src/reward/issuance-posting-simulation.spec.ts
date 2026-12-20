@@ -96,6 +96,169 @@ function setup(
   return { readIssuance, simulation, simulate, recreate, store };
 }
 
+describe('SYSTEM issuance store recovery', () => {
+  const tenant = { organizationId };
+  const key = { ...tenant, issuanceId };
+  const duplicate = { status: 'REPLAY', addedPoints: 0 };
+
+  it('reopens the original bucket and ordered history without regranting or offsetting twice', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, readIssuance, store } = setup();
+      await expect(simulate()).resolves.toStrictEqual(first);
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(partial);
+      const next = { ...tenant, issuanceId: nextIssuance.issuanceId };
+      const reversal = { ...revoked, ...next };
+      readIssuance.mockResolvedValueOnce(reversal);
+      await expect(store.deliverRevocation(next, asOf)).resolves.toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: -30,
+      });
+
+      const saved = store.checkpoint(tenant);
+      if (!saved) throw new Error('missing checkpoint');
+      const fresh = setup();
+      const resolve = jest.fn().mockReturnValue(fixture);
+      const restored = IssuancePostingFixtureStore.restore(
+        fresh.store.owner,
+        tenant,
+        saved,
+        asOf,
+        resolve,
+      );
+      if (!restored) throw new Error('restore failed');
+      expect(restored).not.toBe(store);
+      expect(restored.checkpoint(tenant)).toStrictEqual(saved);
+      expect(fresh.readIssuance).not.toHaveBeenCalled();
+      saved.awards[0].grant.opening = 0;
+      saved.awards[1].evidence.offsets.length = 0;
+      expect(restored.checkpoint(tenant)).toStrictEqual(store.checkpoint(tenant));
+
+      const handler = new IssuancePostingSimulation(restored);
+      await expect(handler.deliverIssuance(key, asOf)).resolves.toStrictEqual(replay);
+      fresh.readIssuance.mockResolvedValueOnce(reversal).mockResolvedValueOnce(reversal);
+      await expect(
+        Promise.all([handler.deliverRevocation(next, asOf), handler.deliverRevocation(next, asOf)]),
+      ).resolves.toStrictEqual([duplicate, duplicate]);
+      await expect(handler.deliverIssuance(next, asOf)).resolves.toStrictEqual(refused);
+      fresh.readIssuance.mockResolvedValueOnce({ ...issued, organizationId: otherTenant });
+      await expect(handler.deliverIssuance(key, asOf)).resolves.toStrictEqual(refused);
+      expect(fresh.readIssuance).toHaveBeenCalledTimes(5);
+      expect(resolve).not.toHaveBeenCalled();
+      expect(handler.historyPage(historyScope, { cursor: issuanceId })).toStrictEqual({
+        history: [
+          {
+            issuanceId: next.issuanceId,
+            originalPoints: 30,
+            compensationPoints: -30,
+            remainingPoints: 0,
+          },
+        ],
+        summary: { originalPoints: 80n, compensationPoints: -30n, remainingPoints: 50n },
+      });
+      const third = { ...key, issuanceId: 'test-third' };
+      await expect(handler.deliverIssuance(third, asOf)).resolves.toStrictEqual(exhausted);
+      fresh.readIssuance.mockResolvedValueOnce({
+        ...issued,
+        ...third,
+        issuedAt: revoked.revokedAt,
+      });
+      resolve.mockReturnValueOnce({ rule, usage: { ...usage, periodKey: '2026-04' } });
+      await expect(handler.deliverIssuance(third, asOf)).resolves.toStrictEqual(first);
+    }));
+
+  it('rejects foreign, inconsistent or duplicate evidence before exposing any restored award', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, readIssuance, store } = setup();
+      await simulate(nextIssuance);
+      await simulate();
+      readIssuance.mockResolvedValueOnce(revoked);
+      await store.deliverRevocation(key, asOf);
+      const saved = store.checkpoint(tenant);
+      if (!saved) throw new Error('missing checkpoint');
+      const restore = (value: unknown) =>
+        IssuancePostingFixtureStore.restore(store.owner, tenant, value, asOf);
+      readIssuance.mockClear();
+      for (const actor of [
+        principal(otherTenant),
+        { ...principal(), roles: [] },
+        { ...principal(), callerService: 'insurance-service' },
+      ]) {
+        runWithContext(actor, () => {
+          expect(store.checkpoint(tenant)).toBeNull();
+          expect(restore(saved)).toBeNull();
+        });
+      }
+      const [prior, { grant, evidence }] = saved.awards;
+      const foreign = { organizationId: otherTenant };
+      const offset = evidence.offsets[0];
+      const invalid = (row: unknown): void => {
+        expect(restore({ ...saved, awards: [prior, row] })).toBeNull();
+      };
+      invalid(prior);
+      expect(restore({ ...saved, ...foreign })).toBeNull();
+      for (const change of [
+        foreign,
+        { beneficiaryUserId: otherUser },
+        { periodKey: '2026-04' },
+        { opening: 0 },
+        { periodCap: 101 },
+        { points: 51 },
+        { ruleId: 'test-other' },
+        { validTo: issued.issuedAt },
+        { creditPerPointMinor: '1' },
+      ]) {
+        invalid({ grant: { ...grant, ...change }, evidence });
+      }
+      invalid({ grant, evidence: { ...evidence, original: { ...evidence.original, ...foreign } } });
+      invalid({
+        grant,
+        evidence: {
+          original: { ...evidence.original, frozenPoints: 29 },
+          offsets: [{ ...offset, points: -29 }],
+        },
+      });
+      for (const offsets of [
+        [{ ...offset, ...foreign }],
+        [offset, offset],
+        [{ ...offset, points: -29 }],
+      ]) {
+        invalid({ grant, evidence: { ...evidence, offsets } });
+      }
+      expect(
+        IssuancePostingFixtureStore.restore(store.owner, tenant, saved, new Date(issued.issuedAt)),
+      ).toBeNull();
+      expect(
+        IssuancePostingFixtureStore.restore(setup([]).store.owner, tenant, saved, asOf),
+      ).toBeNull();
+      expect(readIssuance).not.toHaveBeenCalled();
+    }));
+
+  it('retains a revocation that arrived before posting and rejects contradictory grants', () =>
+    runWithContext(principal(), async () => {
+      const { store, readIssuance } = setup();
+      readIssuance.mockResolvedValueOnce(revoked);
+      await expect(store.deliverRevocation(key, asOf)).resolves.toStrictEqual({
+        status: 'RETAINED',
+        addedPoints: 0,
+      });
+      const saved = store.checkpoint(tenant);
+      const restore = (value: unknown) =>
+        IssuancePostingFixtureStore.restore(store.owner, tenant, value, asOf, () => fixture);
+      const restored = restore(saved);
+      if (!restored) throw new Error('restore failed');
+      readIssuance.mockResolvedValueOnce(revoked);
+      await expect(restored.deliverRevocation(key, asOf)).resolves.toStrictEqual(duplicate);
+      await expect(restored.deliverIssuance(key, asOf)).resolves.toStrictEqual(refused);
+      expect(restored.history(historyScope)).toStrictEqual([]);
+      expect(
+        restore({ ...saved, retained: [{ ...revoked, organizationId: otherTenant }] }),
+      ).toBeNull();
+      const other = setup();
+      await other.simulate();
+      expect(restore({ ...other.store.checkpoint(tenant), retained: [revoked] })).toBeNull();
+    }));
+});
+
 describe('SYSTEM issuance delivery', () => {
   const key = { organizationId, issuanceId };
   const disabled = { status: 'REFUSED', reason: 'DISABLED' };
