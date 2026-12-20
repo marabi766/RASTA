@@ -372,12 +372,16 @@ const STATES: readonly DemandFormState[] = [
   { kind: 'CAPACITY', values: demandCommands.EMPTY_DEMAND_FORM },
 ];
 
+const formProps = {
+  csrfToken: 'csrf',
+  recoveryHref: '/procurement/demands',
+  submission: { id: 'sub-1', replay: 'stamp-1' },
+};
+
 async function drawAnswered(state: DemandFormState) {
   const actions = jest.requireMock('./demand-actions') as Record<string, jest.Mock>;
   actions.submitDemandRequest!.mockResolvedValue(state);
-  const view = render(
-    <DemandForm csrfToken="csrf" submission={{ id: 'sub-1', replay: 'stamp-1' }} />,
-  );
+  const view = render(<DemandForm {...formProps} />);
   await act(async () => {
     view.container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true }));
   });
@@ -386,9 +390,7 @@ async function drawAnswered(state: DemandFormState) {
 
 describe('the form', () => {
   it('carries the key and the stamp, and names no organization', () => {
-    const { container } = render(
-      <DemandForm csrfToken="csrf" submission={{ id: 'sub-1', replay: 'stamp-1' }} />,
-    );
+    const { container } = render(<DemandForm {...formProps} />);
     const hidden = Object.fromEntries(
       [...container.querySelectorAll('input[type=hidden]')].map((input) => [
         input.getAttribute('name'),
