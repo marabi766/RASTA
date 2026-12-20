@@ -55,6 +55,11 @@ function points(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
 }
 
+function evaluationLabel(matches: boolean | undefined): string {
+  if (matches === undefined) return 'تطبیق با ارزیابی اولیه نامشخص است';
+  return matches ? 'مطابق با قواعد ارزیابی اولیه' : 'خارج از قواعد ارزیابی اولیه';
+}
+
 function PurchaseHistory({
   groups,
   detail,
@@ -91,26 +96,35 @@ function PurchaseHistory({
               </p>
             )}
             <ul className="mt-3 divide-y divide-border border-t border-border">
-              {grants.map(({ points: value, grantedAt, ruleToken }, component) => (
-                <li
-                  key={component}
-                  className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
-                >
-                  <time className="text-content-muted" dateTime={grantedAt}>
-                    {formatJalaliDateTime(grantedAt)}
-                  </time>
-                  <span className="tabular-nums">{points(value)} امتیاز</span>
-                  {detail && ruleToken && (
-                    <ButtonLink
-                      tone="quiet"
-                      href={ruleHref(ruleToken)}
-                      aria-label={`خریدهای مشمول همین قاعده برای پاداش ${points(component + 1)}`}
-                    >
-                      خریدهای مشمول همین قاعده
-                    </ButtonLink>
-                  )}
-                </li>
-              ))}
+              {grants.map(
+                ({ points: value, grantedAt, ruleToken, matchesEvaluation }, component) => (
+                  <li
+                    key={component}
+                    className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
+                  >
+                    <time className="text-content-muted" dateTime={grantedAt}>
+                      {formatJalaliDateTime(grantedAt)}
+                    </time>
+                    <div>
+                      <span className="tabular-nums">{points(value)} امتیاز</span>
+                      {detail && (
+                        <p className="text-xs text-content-muted">
+                          {evaluationLabel(matchesEvaluation)}
+                        </p>
+                      )}
+                    </div>
+                    {detail && ruleToken && (
+                      <ButtonLink
+                        tone="quiet"
+                        href={ruleHref(ruleToken)}
+                        aria-label={`خریدهای مشمول همین قاعده برای پاداش ${points(component + 1)}`}
+                      >
+                        خریدهای مشمول همین قاعده
+                      </ButtonLink>
+                    )}
+                  </li>
+                ),
+              )}
             </ul>
             {detailToken && (
               <ButtonLink href={detailHref(detailToken)} tone="quiet">

@@ -831,7 +831,7 @@ describe('reward module selection', () => {
       outcome: 'EVALUATED',
     };
 
-    it('counts unmatched frozen rules with posted points in one repeatable purchase snapshot', async () => {
+    it('attributes each posted grant and counts unmatched rules in one repeatable purchase snapshot', async () => {
       harness = await start(profile('rewards'));
       const { api, db, tx, enqueue } = harness;
       const read = () => api('driver').get(purchasePath).query({ grantId }).expect(200);
@@ -841,12 +841,13 @@ describe('reward module selection', () => {
       tx.rewardBalance.findUnique.mockResolvedValue(storedBalance);
       tx.rewardSourceEvaluation.findFirst.mockResolvedValue({
         ...frozenSource,
-        ruleIds: [purchase.ruleId, second.ruleId],
+        ruleIds: [purchase.ruleId, second.ruleId, purchase.ruleId],
       });
       const row = {
         ...owner,
         id: grantId,
         triggerEvent: purchase.triggerEvent,
+        matchesEvaluation: true,
         points: 3,
         grantedAt: at.toISOString(),
       };
@@ -883,7 +884,23 @@ describe('reward module selection', () => {
       });
       expect((await read()).body).toEqual(complete);
       tx.reward.findMany.mockResolvedValueOnce([{ ...second, ruleId: 'RWR_legacy' }, purchase]);
-      expect((await read()).body).toEqual({ ...complete, outstandingRuleCount: 1 });
+      expect((await read()).body).toEqual({
+        ...complete,
+        outstandingRuleCount: 1,
+        grants: [{ ...row, id: second.id, points: 5, matchesEvaluation: false }, row],
+      });
+      tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({
+        ...frozenSource,
+        ruleIds: ['RWR_unposted'],
+      });
+      expect((await read()).body).toEqual({
+        ...complete,
+        outstandingRuleCount: 1,
+        grants: [
+          { ...row, id: second.id, points: 5, matchesEvaluation: false },
+          { ...row, matchesEvaluation: false },
+        ],
+      });
       expect(enqueue).not.toHaveBeenCalled();
     });
 
@@ -897,6 +914,7 @@ describe('reward module selection', () => {
       tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce(null);
       const absent = (await read()).body;
       expect(absent).not.toHaveProperty('outstandingRuleCount');
+      expect(absent.grants[0]).not.toHaveProperty('matchesEvaluation');
       expect(absent.grossPoints).toBe(3);
       for (const change of [
         { organizationId: tenantB },
@@ -908,6 +926,7 @@ describe('reward module selection', () => {
         { outcome: 'NO_RULE' },
         { ruleIds: [] },
         { ruleIds: [' '] },
+        { ruleIds: [purchase.ruleId, ' '] },
       ]) {
         tx.rewardSourceEvaluation.findFirst.mockResolvedValueOnce({
           ...frozenSource,
@@ -1032,6 +1051,7 @@ describe('reward module selection', () => {
         tx.reward.findMany.mockResolvedValueOnce(rows);
         await read().expect(403);
       }
+      expect(tx.rewardSourceEvaluation.findFirst).not.toHaveBeenCalled();
     });
 
     it('keeps tied interleaved grants together, pages by order and clears back to all grants', async () => {

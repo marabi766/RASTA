@@ -1281,6 +1281,7 @@ it('shows outstanding rules separately from posted purchase points and omits una
   const history = await render(query);
   const label = 'تعداد قواعدی که هنوز امتیازشان ثبت نشده است';
   expect(history).not.toContain(label);
+  expect(history).not.toContain('ارزیابی اولیه');
   const detail = detailToken(history);
   const read = () => render({ ...query, detail });
   const { id, triggerEvent, points, grantedAt } = purchaseGrant;
@@ -1291,12 +1292,16 @@ it('shows outstanding rules separately from posted purchase points and omits una
     expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۱٬۲۰۰ امتیاز.*تعداد قواعدی.*>۱<\/strong>/);
     expect(page).toContain('>۱٬۲۳۴</dd>');
     expect(page).not.toContain('۱۵ امتیاز');
+    expect(page).toContain('تطبیق با ارزیابی اولیه نامشخص است');
   }
   answer({
     ...posted,
     totalPoints: 1249,
     grossPoints: 1215,
-    grants: [{ ...row, id: rewardId(1), points: 15 }, row],
+    grants: [
+      { ...row, id: rewardId(1), points: 15, matchesEvaluation: true },
+      { ...row, matchesEvaluation: false },
+    ],
     outstandingRuleCount: 0,
   });
   for (const page of [await read(), await read()]) {
@@ -1304,11 +1309,17 @@ it('shows outstanding rules separately from posted purchase points and omits una
       /جمع ناخالص امتیازهای این خرید.*۱٬۲۱۵ امتیاز.*تعداد قواعدی.*>۰<\/strong>.*۱۵ امتیاز.*۱٬۲۰۰ امتیاز/,
     );
     expect(page).toContain('>۱٬۲۴۹</dd>');
+    expect(page).toMatch(
+      /۱۵ امتیاز.*مطابق با قواعد ارزیابی اولیه.*۱٬۲۰۰ امتیاز.*خارج از قواعد ارزیابی اولیه/,
+    );
+    expect(page).not.toContain('تطبیق با ارزیابی اولیه نامشخص است');
     expectNotDisclosed(page, ['private-', 'IRR', id]);
   }
   answer(posted);
   const unknown = await read();
   expect(unknown).toContain('۱٬۲۰۰ امتیاز');
+  expect(unknown).toContain('تطبیق با ارزیابی اولیه نامشخص است');
+  expectNotDisclosed(unknown, ['مطابق با قواعد', 'خارج از قواعد']);
   expect(unknown).not.toContain(label);
 });
 
@@ -1348,6 +1359,16 @@ it('rejects invalid purchase links, mismatched owners, missing anchors and inexa
     { outstandingRuleCount: '1' },
     { outstandingRuleCount: Number.MAX_SAFE_INTEGER + 1 },
     { evaluation: { subjectUserId: 'USR-B', ruleIds: ['private-rule'] } },
+    { grants: [{ ...row, matchesEvaluation: true, ruleId: 'private-rule' }] },
+    { grants: [{ ...row, matchesEvaluation: true, userId: 'USR-B' }] },
+    { grants: [{ ...row, matchesEvaluation: 'false' }] },
+    { grants: [{ ...row, matchesEvaluation: null }] },
+    { grants: [{ ...row, matchesEvaluation: true }], outstandingRuleCount: undefined },
+    { grants: [{ ...row, matchesEvaluation: false }], outstandingRuleCount: 0 },
+    {
+      grants: [row, { ...row, id: rewardId(1), matchesEvaluation: true }],
+      grossPoints: 2400,
+    },
     { grants: [{ ...row, sourceReference: purchaseGrant.sourceReference }] },
   ]) {
     answer({
@@ -1360,7 +1381,15 @@ it('rejects invalid purchase links, mismatched owners, missing anchors and inexa
     });
     const page = await render({ ...query, detail });
     expect(page).toContain('دریافت امتیازها ممکن نشد');
-    expectNotDisclosed(page, ['private-', '۱٬۲۰۰', '۱٬۲۳۴', 'ORG-B', 'USR-B', 'تعداد قواعدی']);
+    expectNotDisclosed(page, [
+      'private-',
+      '۱٬۲۰۰',
+      '۱٬۲۳۴',
+      'ORG-B',
+      'USR-B',
+      'تعداد قواعدی',
+      'ارزیابی اولیه',
+    ]);
   }
   answer({ message: 'private-error' }, 400);
   const denied = await render({ ...query, detail });
