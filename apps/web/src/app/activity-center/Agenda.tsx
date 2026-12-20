@@ -21,6 +21,7 @@ export interface AgendaItem {
   unread?: boolean;
   priority?: boolean;
   count?: number;
+  orderHref?: string;
   action?: React.ReactNode;
 }
 
@@ -186,7 +187,16 @@ export function Agenda({
             <p className="whitespace-pre-line">
               <IsolatedText>{item.body}</IsolatedText>
             </p>
-            {item.action}
+            {(item.orderHref || item.action) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {item.orderHref && (
+                  <ButtonLink href={item.orderHref} tone="secondary" referrerPolicy="no-referrer">
+                    مشاهدهٔ سفارش
+                  </ButtonLink>
+                )}
+                {item.action}
+              </div>
+            )}
           </article>
         ))}
         {visible.length > limit && (

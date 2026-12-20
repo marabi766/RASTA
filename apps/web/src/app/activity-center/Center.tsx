@@ -1,7 +1,7 @@
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
 
-import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { Presentation } from '@/app/Presentation';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -9,6 +9,7 @@ import { toPersianDigits, withoutBidiControls } from '@/lib/format';
 import { formatJalaliDate, formatJalaliDateTime } from '@/lib/format/datetime';
 import { currentJalaliDate } from '@/lib/format/jalali-input';
 import { contextHref } from '@/lib/page-context';
+import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
 import { personalInbox } from '@/server/notifications';
 import { pageContext } from '@/server/page-context';
 import { canReadPlatformOrganizations } from '@/server/platform-organizations';
@@ -54,6 +55,9 @@ export async function Center({
   // An unread-only view cannot supply positive evidence of a read.
   const unreadOnly = requestedUnread && !check;
   const inbox = personal ? await personalInbox(session, unreadOnly) : null;
+  const canOpenOrders =
+    inbox?.items.some(({ orderId }) => orderId) &&
+    visiblePortalNavigation(session).some(({ href }) => href === '/orders');
   const target = check
     ? inbox?.items.find(
         ({ id }) => requestDigest(session, READ_CHECK_PURPOSE, [organizationId, id]) === check.tag,
@@ -69,6 +73,9 @@ export async function Center({
         stamp: formatJalaliDateTime(message.createdAt),
         unread: message.state === 'UNREAD',
         priority: message.severity !== 'INFO',
+        ...(canOpenOrders && message.orderId
+          ? { orderHref: disputeOrderHref(context, message.orderId) }
+          : {}),
         action:
           !calendar && message.id !== target?.id && message.state === 'UNREAD' ? (
             <form action={markNotificationRead}>
