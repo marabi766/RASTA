@@ -61,9 +61,35 @@ function RepricedOffer({
   const headings = receiptSample
     ? ['مورد', 'مبلغ روی رسید', 'پیشنهاد تازه', 'تفاوت']
     : ['مورد', 'مبلغ قبلی', 'مبلغ تازه', 'تفاوت'];
+  return (
+    <OfferAmountTable
+      caption={caption}
+      headings={headings}
+      first={original}
+      second={fresh}
+      difference={priceDifference}
+    />
+  );
+}
+
+type OfferAmounts = { premiumMinor: string; deductibleMinor: string };
+
+function OfferAmountTable({
+  caption,
+  headings,
+  first,
+  second,
+  difference,
+}: {
+  caption: string;
+  headings: string[];
+  first: OfferAmounts;
+  second: OfferAmounts;
+  difference: (first: string, second: string) => string;
+}): ReactElement {
   const rows = [
-    ['حق بیمه', original.premiumMinor, fresh.premiumMinor],
-    ['فرانشیز', original.deductibleMinor, fresh.deductibleMinor],
+    ['حق بیمه', first.premiumMinor, second.premiumMinor],
+    ['فرانشیز', first.deductibleMinor, second.deductibleMinor],
   ] as const;
   return (
     <TableScroll label={caption}>
@@ -86,7 +112,7 @@ function RepricedOffer({
               </th>
               <td className="p-2">{formatMoney(before)}</td>
               <td className="p-2">{formatMoney(after)}</td>
-              <td className="p-2">{priceDifference(before, after)}</td>
+              <td className="p-2">{difference(before, after)}</td>
             </tr>
           ))}
         </tbody>
@@ -627,6 +653,69 @@ function sameCoverageDates(first: Quote['window'], second: Quote['window']): boo
   return (
     Date.parse(first.validFrom) === Date.parse(second.validFrom) &&
     Date.parse(first.validTo) === Date.parse(second.validTo)
+  );
+}
+
+function currentDifference(first: string, second: string): string {
+  const delta = BigInt(first) - BigInt(second);
+  if (delta === 0n) return 'برابر';
+  return `${formatMoney(delta < 0n ? -delta : delta)} ${delta < 0n ? 'کمتر' : 'بیشتر'}`;
+}
+
+function CurrentOfferComparison({
+  quote: { window, offers },
+  samples,
+  reviewed,
+}: {
+  quote: Quote;
+  samples: Labels;
+  reviewed: Extract<InsuranceReviewState, { kind: 'REVIEWED' }> | undefined;
+}): ReactElement | null {
+  const [open, setOpen] = useState(false);
+  // Both samples belong to one quote window. Never mix a new pair with stale reviewed terms.
+  const { sampleA, sampleB } = offers;
+  if (sampleA.status !== 'AVAILABLE' || sampleB.status !== 'AVAILABLE') return null;
+  if (reviewed) {
+    const selected = offers[reviewed.sample];
+    if (
+      selected.status !== 'AVAILABLE' ||
+      window.coverage !== reviewed.window.coverage ||
+      !sameCoverageDates(window, reviewed.window) ||
+      selected.premiumMinor !== reviewed.offer.premiumMinor ||
+      selected.deductibleMinor !== reviewed.offer.deductibleMinor
+    )
+      return null;
+  }
+  return (
+    <details
+      className="min-w-0 rounded-lg border border-border p-3 text-sm"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="cursor-pointer font-medium">مقایسهٔ دو پیشنهاد موجود</summary>
+      {open && (
+        <div className="mt-3 flex flex-col gap-2">
+          <p>
+            {policyCoverageLabel(window.coverage)} <CoveragePeriod period={window} />
+          </p>
+          <OfferAmountTable
+            caption="حق بیمه و فرانشیز دو پیشنهاد در همین دورهٔ پوشش"
+            headings={[
+              'مورد',
+              samples.sampleA,
+              samples.sampleB,
+              `تفاوت ${samples.sampleA} نسبت به ${samples.sampleB}`,
+            ]}
+            first={sampleA}
+            second={sampleB}
+            difference={currentDifference}
+          />
+          <p className="text-content-muted">
+            یکسان بودن دوره به معنی یکسان بودن شرایط پوشش نیست. مقایسه، پیشنهادی را انتخاب یا تأیید
+            نمی‌کند.
+          </p>
+        </div>
+      )}
+    </details>
   );
 }
 
@@ -1191,6 +1280,18 @@ function OfferReview({
             samples={samples}
             onChange={select}
             disabled={pending}
+          />
+        )}
+      {!pending &&
+        !restored &&
+        !message &&
+        !simulated &&
+        quote &&
+        choices.length === SAMPLES.length && (
+          <CurrentOfferComparison
+            quote={quote}
+            samples={samples}
+            reviewed={state.kind === 'REVIEWED' ? state : undefined}
           />
         )}
       {comparison.active &&

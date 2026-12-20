@@ -516,6 +516,117 @@ const freshSecond = {
   recoveryReference: 'status-b',
 } as const;
 
+describe.each([null, policyId])('current offer comparison (policy %s)', (renewalPolicyId) => {
+  const toggle = 'مقایسهٔ دو پیشنهاد موجود';
+  const comparison = { name: 'حق بیمه و فرانشیز دو پیشنهاد در همین دورهٔ پوشش' };
+  const high = '9223372036854775807';
+  const lower = '9223372036854775806';
+  const pair = {
+    sampleA: { ...offer, premiumMinor: lower, deductibleMinor: high },
+    sampleB: { ...offer, premiumMinor: high, deductibleMinor: lower },
+  };
+  function page(
+    offers: SaleOffers,
+    recoveryKey = 'buyer-org-a',
+    tokens: Partial<typeof review.tokens> = review.tokens,
+    window: CoverageWindow = coverageWindow,
+  ): React.ReactElement {
+    return (
+      <InsuranceReview
+        samples={samples}
+        requireSelection
+        newSale={renewalPolicyId ? undefined : { offers, window }}
+        review={{
+          ...review,
+          renewalPolicyId,
+          recoveryKey,
+          tokens,
+          ...(renewalPolicyId && { preview: { ...preview, offers, window } }),
+        }}
+      />
+    );
+  }
+
+  it('updates exact one-rial differences and ties without making a selection or crossing tenants', async () => {
+    const { rerender } = render(page(pair));
+    fireEvent.click(screen.getByText(toggle));
+    const table = within(await screen.findByRole('table', comparison));
+    expect(table.getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual([
+      'مورد',
+      samples.sampleA,
+      samples.sampleB,
+      `تفاوت ${samples.sampleA} نسبت به ${samples.sampleB}`,
+    ]);
+    expect(table.getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
+      formatMoney(lower),
+      formatMoney(high),
+      '۱ ریال کمتر',
+      formatMoney(high),
+      formatMoney(lower),
+      '۱ ریال بیشتر',
+    ]);
+    const next = { ...coverageWindow, validTo: '2028-02-11T00:00:00Z' };
+    rerender(page({ sampleA: offer, sampleB: offer }, 'buyer-org-a', review.tokens, next));
+    expect(screen.getByText(formatJalaliDateTime(next.validTo))).toBeVisible();
+    expect(table.getAllByText('برابر')).toHaveLength(2);
+    expect(table.queryByText(formatMoney(high))).toBeNull();
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    rerender(page(pair, 'buyer-org-b'));
+    expect(screen.queryByRole('table', comparison)).toBeNull();
+    expect(screen.getByText(toggle).closest('details')).not.toHaveAttribute('open');
+    expect(action).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+  });
+
+  it('withdraws the comparison when an offer is unavailable, unsigned or outside the ceilings', async () => {
+    const { rerender } = render(page(pair));
+    fireEvent.click(screen.getByText(toggle));
+    expect(await screen.findByRole('table', comparison)).toBeVisible();
+    rerender(page({ ...pair, sampleA: { status: 'UNAVAILABLE' } }));
+    expect(screen.queryByText(toggle)).toBeNull();
+    expect(screen.queryByRole('table', comparison)).toBeNull();
+    rerender(page(pair, 'buyer-org-a', { sampleA: review.tokens.sampleA }));
+    expect(screen.queryByText(toggle)).toBeNull();
+    rerender(page(pair));
+    setCeiling(premiumLabel, lower);
+    expect(screen.queryByText(toggle)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('keeps confirmation untouched and withholds differences for stale reviewed terms', async () => {
+    action.mockResolvedValueOnce({
+      ...freshSecond,
+      window: { ...coverageWindow, validFrom: '2027-01-11T00:00:00.000Z' },
+    });
+    const { rerender, container } = render(page(preview.offers));
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const confirmation = await screen.findByRole('button', confirm);
+    fireEvent.click(screen.getByText(toggle));
+    expect(await screen.findByRole('table', comparison)).toHaveTextContent('۱۰٬۰۰۰ ریال کمتر');
+    fireEvent.click(screen.getByText(toggle));
+    expect(confirmation).toBeEnabled();
+    expect(container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toHaveValue('fresh-b');
+    rerender(page({ ...preview.offers, sampleB: { ...freshSecond.offer, deductibleMinor: '0' } }));
+    expect(screen.queryByText(toggle)).toBeNull();
+    rerender(
+      page(preview.offers, 'buyer-org-a', review.tokens, {
+        ...coverageWindow,
+        validFrom: '2027-01-12T00:00:00Z',
+      }),
+    );
+    expect(screen.queryByText(toggle)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(Array.from(reviewCall(0)[3].entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, review.tokens.sampleB],
+    ]);
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+  });
+});
+
 it('compares the reviewed renewal fixture at confirmation and requires fresh selection', async () => {
   const comparisonHref = '/assets/AST-TEST?renewalPolicyId=INS-TEST#insurance-quotes';
   action.mockResolvedValueOnce(freshSecond).mockResolvedValueOnce({
@@ -1468,11 +1579,15 @@ describe('saved new-sale simulation in policy history', () => {
     await compareSaved();
     expect(await history().findByRole('table', savedComparison)).toBeVisible();
     sessionStorage.setItem(slot, 'pending-request');
-    fireEvent(window, new Event('pageshow'));
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
     expect(history().queryByRole('table', savedComparison)).toBeNull();
     expect(history().queryByRole('button', { name: /نمایش رسید/ })).toBeNull();
     sessionStorage.removeItem(slot);
-    fireEvent(window, new Event('pageshow'));
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
     expect(history().getAllByRole('button', { name: /نمایش رسید/ })).toHaveLength(2);
     expect(history().queryByText(/ریال/)).toBeNull();
     expect(action).toHaveBeenCalledTimes(3);
