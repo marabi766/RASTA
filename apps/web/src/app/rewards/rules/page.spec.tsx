@@ -142,6 +142,8 @@ describe('completed-order reward terms', () => {
   const now = '2026-05-01T10:00:00.000Z';
   const order = { ...own, triggerEvent: 'ORDER_COMPLETED', status: 'ACTIVE' };
   const asOf = '2026-06-01T13:30';
+  const compareAt = '2026-06-01T13:30:01';
+  const comparisonEnd = '2026-06-01T10:00:01.000Z';
   const nextStart = '2026-06-01T10:00:00.001Z';
   const scheduled = { ...order, validFrom: nextStart, validTo: null, points: 15 };
   const noChange = 'طبق این فهرست، تغییر دیگری در اعتبار قواعد تکمیل سفارش پیش‌بینی نمی‌شود';
@@ -268,6 +270,129 @@ describe('completed-order reward terms', () => {
     },
   );
 
+  it('compares adjacent and overlapping windows in one scoped read without granting or summing points', async () => {
+    const items = [
+      { ...order, validFrom: order.validTo, validTo: comparisonEnd },
+      {
+        ...scheduled,
+        organizationId: null,
+        validFrom: comparisonEnd,
+        periodType: null,
+        periodCap: null,
+      },
+      { ...order, validTo: null, points: 12, periodType: 'DAY', periodCap: 60 },
+      {
+        ...order,
+        validTo: null,
+        points: 12,
+        periodType: 'MONTH',
+        periodCap: 700,
+        condition: { note: 'private-text' },
+        creditPerPointMinor: '980007',
+      },
+      { ...scheduled, validTo: comparisonEnd, points: 81 },
+      { ...scheduled, status: 'INACTIVE', points: 82 },
+      { ...platform, points: 83 },
+      { ...order, points: 84 },
+    ];
+    grants.mockResolvedValueOnce(
+      Response.json({ items, grantsAvailable: false, purchaseTriggerAvailable: true }),
+    );
+    const html = await render({ ...effective(), asOf, compareAt });
+    expect(html).toContain('name="compareAt"');
+    expect(html).toContain(`value="${compareAt}"`);
+    expect(html).toContain(`زمان اول <time dir="ltr" dateTime="${order.validTo}"`);
+    expect(html).toContain(`زمان دوم <time dir="ltr" dateTime="${comparisonEnd}"`);
+    expect(html).toContain(
+      '۱ قاعده وارد فهرست قواعد معتبر شده، ۱ قاعده از آن خارج شده و ۲ قاعده در هر دو زمان معتبر است',
+    );
+    const rows = html
+      .match(/<li\b[^>]*>.*?<\/li>/gsu)
+      ?.filter((row) => row.includes('امتیاز تعیین‌شده'));
+    expect(rows).toHaveLength(4);
+    expect(rows?.[0]).toMatch(
+      /ویژهٔ این سازمان.*فقط در زمان اول معتبر است.*۳۷ امتیاز.*هفتگی ۵۰۰ امتیاز/su,
+    );
+    expect(rows?.[1]).toMatch(/سراسری.*فقط در زمان دوم معتبر است.*۱۵ امتیاز.*بدون سقف دوره‌ای/su);
+    expect(rows?.[2]).toMatch(/در هر دو زمان معتبر است.*۱۲ امتیاز.*روزانه ۶۰ امتیاز/su);
+    expect(rows?.[3]).toMatch(/در هر دو زمان معتبر است.*۱۲ امتیاز.*ماهانه ۷۰۰ امتیاز/su);
+    expect(html).toContain(purchaseBlocked);
+    expect(html).toContain('دریافت امتیاز را تضمین نمی‌کند');
+    expect(html).toContain('امتیازی ثبت نمی‌کند');
+    expect(html).not.toMatch(
+      /تغییر بعدی|تغییر دیگری|private-|980007|۹۸۰۰۰۷|ریال|پرداخت|۸[۱۲۳۴] امتیاز/,
+    );
+    expect(html).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;asOf=2026-06-01T13%3A30&amp;compareAt=2026-06-01T13%3A30%3A01&amp;ctx=${filter().ctx}"`,
+    );
+    expect(gateway.mock.calls.map(([url]) => String(url)).sort()).toEqual(ruleUrls);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-A');
+    }
+  });
+
+  it('compares in selection order and keeps both instants across filters', async () => {
+    grants.mockResolvedValueOnce(Response.json({ items: [scheduled, order] }));
+    const html = await render({ ...filter(), asOf: compareAt, compareAt: asOf });
+    expect(html).toMatch(/فقط در زمان اول معتبر است.*۱۵ امتیاز/su);
+    expect(html).toMatch(/در هیچ‌یک از دو زمان معتبر نیست.*۳۷ امتیاز/su);
+    expect(html).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;asOf=2026-06-01T13%3A30%3A01&amp;compareAt=2026-06-01T13%3A30&amp;ctx=${filter().ctx}"`,
+    );
+  });
+
+  it('reports an empty comparison when a rule is effective only between the two instants', async () => {
+    grants.mockResolvedValueOnce(
+      Response.json({ items: [{ ...scheduled, validTo: comparisonEnd }] }),
+    );
+    const html = await render({ ...effective(), asOf, compareAt });
+    expect(html).toContain('در هیچ‌یک از دو زمان قاعدهٔ معتبری برای تکمیل سفارش وجود ندارد');
+    expect(html).not.toMatch(/۱۵ امتیاز|تغییر بعدی|تغییر دیگری/);
+  });
+
+  it('counts an inclusive start once when both instants coincide at an expiry', async () => {
+    const starting = { ...scheduled, validFrom: order.validTo };
+    grants.mockResolvedValueOnce(Response.json({ items: [order, starting] }));
+    const html = await render({ ...effective(), asOf, compareAt: asOf });
+    expect(html).toContain(
+      '۰ قاعده وارد فهرست قواعد معتبر شده، ۰ قاعده از آن خارج شده و ۱ قاعده در هر دو زمان معتبر است',
+    );
+    expect(html).toMatch(/در هر دو زمان معتبر است.*۱۵ امتیاز/su);
+    expect(html).not.toContain('۳۷ امتیاز');
+  });
+
+  it.each<Record<string, string | string[]>>([
+    { compareAt },
+    { asOf: '2026-02-29T13:30', compareAt },
+    { asOf, compareAt: '2026-02-29T13:30' },
+    { asOf, compareAt: '2021-03-22T00:10' },
+    { asOf, compareAt: 'private-input' },
+    { asOf, compareAt: [compareAt, compareAt] },
+  ])(
+    'rejects invalid or incomplete comparisons without falling back to one instant (#$#)',
+    async (times) => {
+      grants.mockResolvedValueOnce(Response.json({ items: [order, scheduled] }));
+      const html = await render({ ...effective(), ...times });
+      expect(html).toContain('تاریخ و ساعت معتبر وارد کنید');
+      expect(html).not.toMatch(
+        /private-input|۳۷ امتیاز|۱۵ امتیاز|هیچ‌یک|پیش‌نمایش اعتبار|وضعیت اعتبار|قاعده وارد|compareAt=|asOf=|تغییر بعدی|تغییر دیگری/,
+      );
+    },
+  );
+
+  it('rejects a foreign rule before comparing and preserves the scoped retry', async () => {
+    grants.mockResolvedValueOnce(
+      Response.json({ items: [scheduled, { ...order, organizationId: 'ORG-B' }] }),
+    );
+    const html = await render({ ...effective(), asOf, compareAt });
+    expect(html).toContain('دریافت قواعد پاداش ممکن نشد');
+    expect(html).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;asOf=2026-06-01T13%3A30&amp;compareAt=2026-06-01T13%3A30%3A01&amp;ctx=${filter().ctx}"`,
+    );
+    expect(html).not.toMatch(/ORG-B|۳۷ امتیاز|۱۵ امتیاز|هیچ‌یک|قاعده وارد/);
+  });
+
   it('previews both scopes at the Tehran start instant using only rule reads', async () => {
     const items = [
       platform,
@@ -284,7 +409,7 @@ describe('completed-order reward terms', () => {
       },
     ];
     grants.mockResolvedValueOnce(Response.json({ items }));
-    const html = await render({ ...effective(), asOf });
+    const html = await render({ ...effective(), asOf, compareAt: '' });
     const form = html.match(/<form[^>]*action="\/rewards\/rules"[^>]*>.*?<\/form>/su)?.[0];
     expect(form).toContain('method="get"');
     expect(form?.match(/name="ctx"/g)).toHaveLength(1);
@@ -566,10 +691,11 @@ describe('completed-order reward terms', () => {
     };
     jest.mocked(currentSession).mockResolvedValue(switched);
     const ctx = pageContext(switched);
-    const selection = { trigger: order.triggerEvent, validity: 'EFFECTIVE', asOf };
+    const selection = { trigger: order.triggerEvent, validity: 'EFFECTIVE', asOf, compareAt };
     for (const query of [
       selection,
       { ...effective(), asOf },
+      { ...effective(), asOf, compareAt },
       { ...selection, ctx: 'invalid!' },
       { ...selection, ctx: [ctx, ctx] },
     ]) {
@@ -577,7 +703,7 @@ describe('completed-order reward terms', () => {
       const html = await render(query);
       expect(html).toContain('تکمیل تعمیر و نگهداری');
       expect(html).not.toContain(filter().ctx);
-      expect(html).not.toMatch(/validity=|asOf|پیش‌نمایش اعتبار|تغییر بعدی|تغییر دیگری/);
+      expect(html).not.toMatch(/validity=|asOf|compareAt|پیش‌نمایش اعتبار|تغییر بعدی|تغییر دیگری/);
       expect(html).toContain(`href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${ctx}"`);
       expect(html).toContain(`وضعیت اعتبار در <time dir="ltr" dateTime="${now}"`);
       expect(gateway).toHaveBeenCalledTimes(ruleUrls.length);
