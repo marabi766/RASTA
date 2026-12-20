@@ -39,16 +39,27 @@ function LocalTime({ instant }: { instant: string }): JSX.Element {
   return <time dateTime={instant}>{formatJalaliDateTime(instant)}</time>;
 }
 
-function ProposalHistory({ detail }: { detail: RefundDetail }): JSX.Element {
+function ProposalHistory({
+  detail,
+  awaitingReview,
+}: {
+  detail: RefundDetail;
+  awaitingReview: boolean;
+}): JSX.Element {
   return (
     <Section
       headingId={DETAIL_HEADING}
       title={
         <>
-          سابقهٔ پیشنهادها برای پرداخت <Identifier>{detail.paymentIntentId}</Identifier>
+          {awaitingReview ? 'پیشنهاد در انتظار تأیید برای پرداخت' : 'سابقهٔ پیشنهادها برای پرداخت'}{' '}
+          <Identifier>{detail.paymentIntentId}</Identifier>
         </>
       }
-      description="فقط پیشنهادهای این نوبت ارجاع نمایش داده می‌شوند."
+      description={
+        awaitingReview
+          ? 'برای دیدن سابقهٔ پیشنهادها، همهٔ بازپرداخت‌ها را انتخاب کنید و جزئیات پرداخت را باز کنید.'
+          : 'فقط پیشنهادهای این نوبت ارجاع نمایش داده می‌شوند.'
+      }
     >
       {detail.proposals.length === 0 ? (
         <p>برای این نوبت ارجاع پیشنهادی ثبت نشده است.</p>
@@ -81,11 +92,13 @@ function Queue({
   mode,
   context,
   cursor,
+  awaitingReview,
 }: {
   result: RefundQueue;
   mode: DemoMode;
   context: string;
   cursor: string | undefined;
+  awaitingReview: boolean;
 }): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
@@ -115,9 +128,17 @@ function Queue({
               وضعیت شبیه‌سازی پرداخت مشخص نیست.
             </p>
           )}
-          {result.detail && <ProposalHistory detail={result.detail} />}
+          {result.detail && (
+            <ProposalHistory detail={result.detail} awaitingReview={awaitingReview} />
+          )}
           {result.items.length === 0 ? (
-            <EmptyState title="در این صفحه موردی برای رسیدگی وجود ندارد" />
+            <EmptyState
+              title={
+                awaitingReview
+                  ? 'در این صفحه پیشنهادی در انتظار تأیید نیست'
+                  : 'در این صفحه موردی برای رسیدگی وجود ندارد'
+              }
+            />
           ) : (
             <TableScroll label={TITLE}>
               <table dir="rtl" className="w-full text-start text-sm">
@@ -155,6 +176,7 @@ function Queue({
                         <ButtonLink
                           tone="secondary"
                           href={contextHref(context, `${PATH}#${DETAIL_HEADING}`, {
+                            awaitingReview: awaitingReview ? 'true' : undefined,
                             cursor,
                             selection: row.selection,
                           })}
@@ -185,6 +207,7 @@ export default async function ReconciliationPage({
   const result = await fetchRefundQueue(session, page);
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : 'UNKNOWN';
   const context = pageContext(session);
+  const awaitingReview = page.params.awaitingReview === 'true';
 
   return (
     <AppShell
@@ -206,15 +229,46 @@ export default async function ReconciliationPage({
           </ButtonLink>
         }
       />
+      {result.kind !== 'FORBIDDEN' && (
+        <form
+          method="get"
+          action={PATH}
+          aria-label="فیلتر صف بازپرداخت‌ها"
+          className="flex flex-wrap gap-3"
+          dir="rtl"
+        >
+          <ContextField context={context} />
+          <Button
+            type="submit"
+            name="awaitingReview"
+            value="false"
+            aria-pressed={!awaitingReview}
+            tone={awaitingReview ? 'secondary' : 'primary'}
+          >
+            همهٔ بازپرداخت‌های ارجاع‌شده
+          </Button>
+          <Button
+            type="submit"
+            name="awaitingReview"
+            value="true"
+            aria-pressed={awaitingReview}
+            tone={awaitingReview ? 'primary' : 'secondary'}
+          >
+            فقط در انتظار تأیید
+          </Button>
+        </form>
+      )}
       <Queue
         result={result}
         mode={mode}
         context={context}
+        awaitingReview={awaitingReview}
         cursor={typeof page.params.cursor === 'string' ? page.params.cursor : undefined}
       />
       {result.kind !== 'FORBIDDEN' && (
         <form method="get" action={PATH} className="flex flex-wrap gap-3">
           <ContextField context={context} />
+          {awaitingReview && <input type="hidden" name="awaitingReview" value="true" />}
           <Button type="submit" tone="secondary">
             تازه‌سازی از ابتدای صف
           </Button>
