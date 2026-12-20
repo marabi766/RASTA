@@ -4,6 +4,7 @@ import {
   Alert,
   Button,
   ButtonLink,
+  cn,
   controlClassName,
   EmptyState,
   ErrorState,
@@ -39,7 +40,8 @@ import { CONTEXT_PARAM, withContext, type InContext } from '@/lib/page-context';
  *
  * A pure function of what the server read: every state is renderable in a
  * test. Side, order, status and paging live in the URL, so a filtered list is a link
- * somebody can send. Refund evidence is read separately for the active buyer.
+ * somebody can send. The buyer's follow-up checkbox only narrows the rows
+ * already on this page and resets on navigation.
  */
 
 export interface ReturnsScreenProps {
@@ -181,6 +183,11 @@ function RefundNotice({ refund }: { refund: ListRefund }): React.JSX.Element {
   );
 }
 
+function needsFollowUp(refund: ListRefund | undefined): boolean {
+  // Absence can mean no settlement access. Only explicit evidence counts.
+  return refund !== undefined && refund.status !== 'APPLIED';
+}
+
 function ReturnRow({
   request,
   actionable,
@@ -192,7 +199,10 @@ function ReturnRow({
   refund: ListRefund | undefined;
 }>): React.JSX.Element {
   return (
-    <li className="rounded-lg border border-border bg-surface-raised p-4">
+    <li
+      data-follow-up={needsFollowUp(refund) ? '' : undefined}
+      className="rounded-lg border border-border bg-surface-raised p-4"
+    >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <Link href={returnDetailHref(request.id, context)} className="font-medium underline">
           درخواست بازگشت <Identifier>{request.id}</Identifier>
@@ -207,7 +217,7 @@ function ReturnRow({
         {toPersianDigits(String(units(request)))} واحد · ثبت در{' '}
         {formatJalaliDateLong(request.requestedAt)}
       </p>
-      {refund && request.status === 'RESOLVED' ? <RefundNotice refund={refund} /> : null}
+      {refund ? <RefundNotice refund={refund} /> : null}
       {actionable ? (
         // A cue, not the action: it is taken on the request's own page.
         <p className="mt-2 text-sm font-medium">اقدامی از سوی شما لازم است</p>
@@ -250,6 +260,14 @@ function ReturnsBody({
   }
 
   const page = result.data;
+  const rows = page.items.map((request) => ({
+    request,
+    refund:
+      query.side === 'BUYER' && request.status === 'RESOLVED'
+        ? refunds?.get(request.id)
+        : undefined,
+  }));
+  const followUpCount = rows.filter(({ refund }) => needsFollowUp(refund)).length;
   return (
     <Section headingId="returns" title={RETURN_LIST_SIDE_LABELS[query.side]}>
       {page.items.length === 0 ? (
@@ -264,17 +282,47 @@ function ReturnsBody({
           }
         />
       ) : (
-        <ul className="flex flex-col gap-3">
-          {page.items.map((request) => (
-            <ReturnRow
-              key={request.id}
-              request={request}
-              actionable={actionable.has(request.id)}
-              refund={query.side === 'BUYER' ? refunds?.get(request.id) : undefined}
-              context={query.context}
-            />
-          ))}
-        </ul>
+        <div
+          key={hrefWith(query, {})}
+          className={cn(
+            'flex flex-col gap-3',
+            followUpCount > 0 && '[&:has(input:checked)_li:not([data-follow-up])]:hidden',
+          )}
+        >
+          {followUpCount > 0 ? (
+            <label
+              htmlFor="return-follow-up"
+              className="flex cursor-pointer items-center gap-2 text-sm font-medium"
+            >
+              <input
+                type="checkbox"
+                id="return-follow-up"
+                aria-labelledby="return-follow-up-label"
+                autoComplete="off"
+                className="size-4"
+              />
+              <span id="return-follow-up-label">
+                فقط بازگشت‌های نیازمند پیگیری بازپرداخت در این صفحه (
+                {toPersianDigits(String(followUpCount))})
+              </span>
+            </label>
+          ) : rows.some(({ refund }) => refund) ? (
+            <p className="text-sm text-content-muted">
+              در میان بازپرداخت‌های بررسی‌شدهٔ این صفحه موردی برای پیگیری نیست.
+            </p>
+          ) : null}
+          <ul className="flex flex-col gap-3">
+            {rows.map(({ request, refund }) => (
+              <ReturnRow
+                key={request.id}
+                request={request}
+                actionable={actionable.has(request.id)}
+                refund={refund}
+                context={query.context}
+              />
+            ))}
+          </ul>
+        </div>
       )}
       {page.nextCursor ? (
         <div className="mt-4">

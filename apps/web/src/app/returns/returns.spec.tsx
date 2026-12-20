@@ -1,6 +1,9 @@
-import { render, screen, within } from '@testing-library/react';
+import { expectNotDisclosed } from '@rasta/testing';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import { compile } from 'tailwindcss';
 
+import { formatMoney } from '@/lib/format';
 import {
   RETURN_CANCEL_NOT_IN_PORTAL,
   RETURN_DONE_MESSAGES,
@@ -11,6 +14,7 @@ import {
 } from '@/lib/return-fields';
 import type { ReadResult } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
+import type { ListRefund } from '@/server/return-list-refunds';
 import type {
   OrderReturnRequests,
   ReturnPage,
@@ -40,7 +44,7 @@ import { TEST_CONTEXT } from '@/test/page-context';
  * The return screens in every state they can be in, each checked with axe:
  * the list on both sides, one request with what this viewer may do and where
  * the goods are, the returns part of an order, and every banner a form can
- * show. Never a refund, never a person's id, never the service's sentence.
+ * show. Only verified simulated credit, never a person's id or the service's sentence.
  */
 
 jest.mock('./return-actions', () => ({
@@ -117,6 +121,127 @@ describe('the list', () => {
       'page',
     );
   });
+});
+
+describe('buyer refund follow-up on the current page', () => {
+  const query = { context: TEST_CONTEXT, side: 'BUYER', orderId: ORDER_ID } as const;
+  const resolved = (index: number): ReturnRequest => ({
+    ...AUTHORIZED,
+    id: `RET_${String(index).padStart(26, '0')}`,
+    status: 'RESOLVED',
+    resolvedAt: '2026-10-07T08:00:00.000Z',
+  });
+  const applied = { status: 'APPLIED', grossMinor: '8900000' } as const;
+  const pending = { status: 'PENDING' } as const;
+  const nextCursor = resolved(9).id;
+
+  it('narrows only evidenced resolved rows and keeps the order, context and next page', async () => {
+    const items = [
+      resolved(1),
+      resolved(2),
+      REQUESTED,
+      resolved(3),
+      resolved(4),
+      resolved(5),
+      resolved(6),
+    ];
+    const unverified = { status: 'UNVERIFIED', grossMinor: '123456789' } as const;
+    const refunds = new Map<string, ListRefund>([
+      [resolved(1).id, pending],
+      [resolved(2).id, applied],
+      [REQUESTED.id, pending],
+      [resolved(3).id, { status: 'REJECTED' }],
+      [resolved(4).id, { status: 'UNLINKED' }],
+      [resolved(5).id, unverified],
+    ]);
+    const props = {
+      result: { kind: 'OK' as const, data: { items, nextCursor } },
+      actionable: new Set([REQUESTED.id]),
+      refunds,
+    };
+    const { container, rerender } = render(<ReturnsScreen {...props} query={query} />);
+    // Jest stubs global CSS. Compile the rendered utilities to exercise real checkbox visibility.
+    const filter = screen.getByRole('checkbox', { name: /پیگیری بازپرداخت در این صفحه.*۴/ });
+    const utilities = await compile('@tailwind utilities;');
+    const style = document.createElement('style');
+    style.textContent = utilities.build(Array.from(filter.closest('div')?.classList ?? []));
+    container.append(style);
+    const rows = screen.getAllByRole('listitem');
+    expect(rows).toHaveLength(items.length);
+    expect(rows[1]).toHaveTextContent(formatMoney(applied.grossMinor));
+    expect(rows[2]).not.toHaveTextContent(/بازپرداخت/);
+    expect(rows[6]).not.toHaveTextContent(/بازپرداخت/);
+    expectNotDisclosed(container.innerHTML, [
+      unverified.grossMinor,
+      formatMoney(unverified.grossMinor),
+    ]);
+
+    fireEvent.click(filter);
+    expect(filter).toBeChecked();
+    expect(rows[1]).not.toBeVisible();
+    const visible = screen.getAllByRole('listitem');
+    expect(visible).toEqual([rows[0], rows[3], rows[4], rows[5]]);
+    expect(visible[0]).toHaveTextContent('بازپرداخت در انتظار تصمیم');
+    expect(visible[1]).toHaveTextContent('بازپرداخت رد شده');
+    expect(visible[2]).toHaveTextContent('پروندهٔ بازپرداختی در تسویه ثبت نشده');
+    expect(visible[3]).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
+    for (const row of visible) expect(row).not.toHaveTextContent(/ریال|کیف پول/);
+    expect(screen.getByRole('link', { name: 'صفحهٔ بعد' })).toHaveAttribute(
+      'href',
+      `/returns?role=BUYER&orderId=${ORDER_ID}&cursor=${nextCursor}&ctx=${TEST_CONTEXT}`,
+    );
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(filter);
+    expect(screen.getAllByRole('listitem')).toHaveLength(items.length);
+    fireEvent.click(filter);
+    rerender(<ReturnsScreen {...props} query={{ ...query, cursor: nextCursor }} />);
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+  });
+
+  it('limits the all-applied message to this page and preserves the resolved query', () => {
+    const row = resolved(1);
+    render(
+      <ReturnsScreen
+        query={{ ...query, status: 'RESOLVED' }}
+        result={{ kind: 'OK', data: { items: [row], nextCursor } }}
+        actionable={new Set()}
+        refunds={new Map([[row.id, applied]])}
+      />,
+    );
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.getByText(/این صفحه موردی برای پیگیری نیست/)).toBeVisible();
+    expect(screen.getByRole('listitem')).toHaveTextContent('هیچ انتقال بانکی واقعی');
+    expect(screen.getByRole('link', { name: 'صفحهٔ بعد' })).toHaveAttribute(
+      'href',
+      `/returns?role=BUYER&status=RESOLVED&orderId=${ORDER_ID}&cursor=${nextCursor}&ctx=${TEST_CONTEXT}`,
+    );
+  });
+
+  it.each(['SUPPLIER', 'BUYER'] as const)(
+    'shows no controls or credit without matching %s access',
+    (side) => {
+      const rows = [resolved(1), resolved(2)];
+      const refunds = new Map<string, ListRefund>([
+        [rows[0].id, applied],
+        [rows[1].id, pending],
+      ]);
+      const { container } = render(
+        <ReturnsScreen
+          query={{ ...query, side }}
+          result={page(rows)}
+          actionable={new Set()}
+          refunds={side === 'SUPPLIER' ? refunds : new Map()}
+        />,
+      );
+      expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+      expect(container).not.toHaveTextContent(/بازپرداخت|پیگیری|کیف پول|ریال/);
+      expectNotDisclosed(container.innerHTML, [
+        applied.grossMinor,
+        formatMoney(applied.grossMinor),
+      ]);
+      expect(container.querySelector('[data-follow-up]')).toBeNull();
+    },
+  );
 });
 
 function renderDetail(overrides: Partial<Parameters<typeof ReturnDetailScreen>[0]> = {}) {
