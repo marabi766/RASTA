@@ -5,6 +5,7 @@ import { PoisonEventError } from '../src/intake/intake';
 import { NotificationRepository } from '../src/notification/notification.repository';
 import { RULES_BY_EVENT, rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import { refundEvents } from './refund-events';
+import { insuranceExpired } from './insurance-expired';
 import {
   orderCancelled,
   orderCompleted,
@@ -63,6 +64,53 @@ describe('semantic deduplication against PostgreSQL', () => {
   afterAll(async () => {
     await cleanup(w.prisma, organizations);
     await w.prisma.stop();
+  });
+
+  it('delivers one expiry notice per eligible operator in the policy tenant across both replay layers', async () => {
+    const organizationId = 'ORG_' + ulid();
+    const foreign = 'ORG_' + ulid();
+    organizations.push(organizationId, foreign);
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['insurance'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const recipients = [
+      { userId: newUserId(), role: 'FLEET_MANAGER' },
+      { userId: newUserId(), role: 'ORGANIZATION_ADMIN' },
+    ];
+    current.recipients.answers.set(organizationId, recipients);
+    current.recipients.answers.set(foreign, [{ userId: newUserId(), role: 'FLEET_MANAGER' }]);
+    const event = insuranceExpired(organizationId);
+    await deliver(current, event);
+    await current.worker.tick();
+    for (const replay of [event, { ...event, eventId: ulid(), streamSeq: 2 }]) {
+      await expect(deliver(current, replay, SOURCE_TOPICS.insurance + '.retry')).resolves.toBe(
+        'SKIPPED',
+      );
+    }
+    await current.worker.tick();
+
+    expect(current.recipients.queries).toEqual([
+      expect.objectContaining({ organizationId, roles: recipients.map(({ role }) => role) }),
+    ]);
+    const rows = await rowsFor(w.prisma, organizationId);
+    expect(rows.intents).toHaveLength(1);
+    expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(
+      recipients.map(({ userId }) => userId).sort(),
+    );
+    for (const notice of rows.inApp) {
+      expect(notice).toMatchObject({
+        subjectType: 'InsurancePolicy',
+        subjectId: event.aggregateId,
+        actionPath: '/assets/AST-SEED-1',
+      });
+      expect(notice.title).toContain('منقضی شد');
+      expect(notice.body).toContain('تمدید بیمه‌نامه را تأیید نمی‌کند');
+    }
+    for (const delivery of rows.emailDeliveries) {
+      expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+    }
+    expect((await rowsFor(w.prisma, foreign)).inApp).toHaveLength(0);
   });
 
   it('delivers one in-app fulfillment notice per buyer recipient across both replay layers', async () => {

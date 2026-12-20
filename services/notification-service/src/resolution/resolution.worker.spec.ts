@@ -191,7 +191,7 @@ describe('ResolutionWorker', () => {
     ]);
     expect('title' in dispatched.rendered && dispatched.rendered.body).toContain('AST_1');
     expect(dispatched.rendered).toMatchObject({ body: expect.stringContaining('1405/07/25') });
-    expect(dispatched.templateVersion).toBe(3);
+    expect(dispatched.templateVersion).toBe(4);
     expect(dispatched.emailTemplate).toEqual({ key: 'insurance.expiring.email', version: 2 });
     expect(dispatched.inAppTtlDays).toBe(60);
     // Every repository write ran with the intent's organization as the tenant.
@@ -199,6 +199,39 @@ describe('ResolutionWorker', () => {
     expect(
       await counter('rasta_notification_deliveries_total', { channel: 'IN_APP', status: 'SENT' }),
     ).toBe(before + 2);
+  });
+
+  it('resolves expired policies only for the owning tenant and dispatches without email', async () => {
+    const repo = fakeRepository([
+      intent({
+        sourceEventName: 'INSURANCE_EXPIRED',
+        ruleKey: 'insurance.expired',
+        templateKey: 'insurance.expired.in-app',
+        contextData: { assetId: 'AST-SEED-1', coverage: 'LIABILITY', validTo: '2026-10-17' },
+      }),
+    ]);
+    const local = { userId: 'USR_A', role: 'FLEET_MANAGER', email: 'local@example.test' };
+    const foreign = { userId: 'USR_B', role: 'FLEET_MANAGER', email: 'foreign@example.test' };
+    const recipients = port(async ({ organizationId }) => ({
+      recipients: [organizationId === 'ORG_A' ? local : foreign],
+      truncated: false,
+    }));
+    const worker = new ResolutionWorker(repo.repository, recipients, options, silent());
+    await expect(worker.tick()).resolves.toBe(1);
+    expect(recipients.queries).toEqual([
+      expect.objectContaining({
+        organizationId: 'ORG_A',
+        roles: ['FLEET_MANAGER', 'ORGANIZATION_ADMIN'],
+      }),
+    ]);
+    expect(repo.contextsSeen).toEqual(['ORG_A']);
+    expect(repo.dispatched).toEqual([
+      expect.objectContaining({
+        recipients: [local],
+        emailTemplate: null,
+        rendered: expect.objectContaining({ title: 'پوشش بیمهٔ مسئولیت منقضی شد' }),
+      }),
+    ]);
   });
 
   it('defers with backoff when identity is unavailable, and never dispatches', async () => {

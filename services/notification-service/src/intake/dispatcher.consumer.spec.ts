@@ -14,6 +14,7 @@ import {
   orderReceiptConfirmed,
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
+import { insuranceExpired } from '../../test/insurance-expired';
 import { returnResolved } from '../../test/return-resolved';
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
@@ -1370,6 +1371,103 @@ describe('DispatcherConsumer.handle', () => {
         await expect(
           consumer.handle({ ...event, payload: { ...event.payload, ...change } }, economic),
         ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
+      }
+      expect(ingest).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('expired insurance policies', () => {
+    const organizationId = 'ORG_' + ulid();
+    const foreign = 'ORG_' + ulid();
+    const event = insuranceExpired(organizationId);
+    const retry = { ...expiryDelivery, topic: expiryDelivery.topic + '.retry' };
+
+    it('keys retries by tenant and policy independently of reminder bands', async () => {
+      const { consumer, ingest, logger } = setup('insurance');
+      const payload = {
+        ...event.payload,
+        policyNumber: 'PRIVATE-POLICY',
+        premiumMinor: '987654321',
+        recipientOrganizationId: foreign,
+      };
+      await consumer.handle({ ...event, payload }, expiryDelivery);
+      await consumer.handle({ ...event, eventId: ulid(), streamSeq: 2 }, retry);
+      await consumer.handle(insuranceExpired(organizationId), expiryDelivery);
+      await consumer.handle(insuranceExpired(foreign, event.aggregateId), expiryDelivery);
+      await consumer.handle(
+        {
+          ...event,
+          eventId: ulid(),
+          eventName: 'INSURANCE_EXPIRING',
+          payload: { ...event.payload, insurerName: 'نمونه', daysRemaining: 1 },
+        },
+        expiryDelivery,
+      );
+
+      const [intent, replay, otherPolicy, otherTenant, reminder] = ingest.mock.calls.map(
+        ([row]) => row,
+      );
+      expect(intent).toMatchObject({
+        organizationId,
+        subjectType: 'InsurancePolicy',
+        subjectId: event.aggregateId,
+        ruleKey: 'insurance.expired',
+        severity: 'WARNING',
+      });
+      expect(intent?.contextData).toEqual({
+        assetId: 'AST-SEED-1',
+        coverage: 'THIRD_PARTY',
+        validTo: '2026-10-17T06:00:00.000Z',
+      });
+      expectNotDisclosed(
+        [intent?.contextData, logger.lines],
+        [foreign, payload.policyNumber, payload.premiumMinor],
+        { input: payload },
+      );
+      expect(ingest).toHaveBeenCalledTimes(5);
+      expect(replay?.dedupeKey).toBe(intent?.dedupeKey);
+      for (const other of [otherPolicy, otherTenant, reminder]) {
+        expect(other?.dedupeKey).not.toBe(intent?.dedupeKey);
+      }
+    });
+
+    it('refuses tenant, source and policy substitutions before persistence', async () => {
+      const { consumer, ingest } = setup('insurance');
+      await expect(
+        consumer.handle({ ...event, tenantId: foreign }, expiryDelivery),
+      ).rejects.toMatchObject({ reason: 'TENANT_MISMATCH' });
+      const other = 'INS_' + ulid();
+      for (const change of [
+        { producer: 'other-service' },
+        { eventVersion: 2 },
+        { aggregateType: 'Asset' },
+        { aggregateId: other },
+        { streamKey: other },
+      ]) {
+        await expect(
+          consumer.handle({ ...event, ...change }, expiryDelivery),
+        ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
+      }
+      await expect(consumer.handle(event, delivery)).rejects.toMatchObject({
+        reason: 'PAYLOAD_INVALID',
+      });
+      for (const change of [
+        { assetId: '../private' },
+        { coverage: 'constructor' },
+        { validTo: 'invalid' },
+        { policyId: '' },
+      ]) {
+        await expect(
+          consumer.handle({ ...event, payload: { ...event.payload, ...change } }, expiryDelivery),
+        ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
+      }
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
+    it('skips the initial event and retry when insurance is disabled', async () => {
+      const { consumer, ingest } = setup();
+      for (const source of [expiryDelivery, retry]) {
+        await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
       }
       expect(ingest).not.toHaveBeenCalled();
     });

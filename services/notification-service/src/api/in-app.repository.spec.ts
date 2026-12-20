@@ -269,7 +269,7 @@ describe('in-app deployment scope', () => {
     expect(enqueue).not.toHaveBeenCalled();
   });
 
-  it('denies all rows for an empty selection and accepts a newly enabled policy rule', async () => {
+  it('denies all rows for an empty selection and accepts both enabled policy rules', async () => {
     const empty = harness(new Map());
     await empty.repository.findOwned(actor, 'NTN_RETAINED', now);
     expect(empty.findFirst).toHaveBeenCalledWith({
@@ -284,7 +284,7 @@ describe('in-app deployment scope', () => {
     expect(enabled.findFirst).toHaveBeenCalledWith({
       where: {
         ...scope,
-        ruleKey: { in: ['insurance.expiring', ...scope.ruleKey.in] },
+        ruleKey: { in: ['insurance.expiring', 'insurance.expired', ...scope.ruleKey.in] },
         id: 'NTN_RETAINED',
       },
     });
@@ -366,6 +366,7 @@ describe('in-app transactional readback', () => {
       ['recipient', { userId: 'USR_B' }],
       ['id', { id: 'NTN_OTHER' }],
       ['paused rule', { ruleKey: 'insurance.expiring' }],
+      ['paused policy expiry', { ruleKey: 'insurance.expired' }],
       ['expired', { expiresAt: earlier }],
       ['expiry boundary', { expiresAt: now }],
       ['invalid expiry', { expiresAt: new Date(NaN) }],
