@@ -568,6 +568,40 @@ export default async function RewardsPage({
                   جزئیات این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
                 </p>
               )}
+              {!!result.data.outstandingPurchases?.length && (
+                <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
+                  <h3 className="font-semibold">ارزیابی‌های اخیر خرید با امتیاز ثبت‌نشده</h3>
+                  <p className="mt-1 text-sm text-content-muted">
+                    برای این قواعد هنوز امتیازی به موجودی شما اضافه نشده است. دریافت امتیاز قطعی
+                    نیست.
+                  </p>
+                  <ol className="mt-2 divide-y divide-border">
+                    {result.data.outstandingPurchases.map(
+                      ({ evaluatedAt, outstandingRuleCount, detailToken }, index) => (
+                        <li
+                          key={index}
+                          className="flex flex-wrap items-center justify-between gap-2 py-2"
+                        >
+                          <time dateTime={evaluatedAt}>{formatJalaliDateTime(evaluatedAt)}</time>
+                          <strong>{`${points(outstandingRuleCount)} قاعده بدون امتیاز ثبت‌شده`}</strong>
+                          {detailToken ? (
+                            <ButtonLink
+                              tone="quiet"
+                              href={historyHref(expanded, returnCursor, detailToken)}
+                            >
+                              امتیازهای ثبت‌شدهٔ این خرید
+                            </ButtonLink>
+                          ) : (
+                            <span className="text-sm text-content-muted">
+                              برای این ارزیابی هنوز امتیازی ثبت نشده است.
+                            </span>
+                          )}
+                        </li>
+                      ),
+                    )}
+                  </ol>
+                </div>
+              )}
               {result.data.purchaseSummary && (
                 <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
                   <dl className="grid gap-4 sm:grid-cols-2">
@@ -591,7 +625,7 @@ export default async function RewardsPage({
                       ? 'این آمار فقط پاداش‌های قاعدهٔ انتخابی را با فیلترهای فعلی در همهٔ صفحه‌ها در بر می‌گیرد.'
                       : grantedFrom || grantedThrough
                         ? 'این آمار پاداش‌های دریافتی در بازهٔ انتخابی را در همهٔ صفحه‌ها در بر می‌گیرد.'
-                        : 'این آمار همهٔ خریدهای تکمیل‌شده را در بر می‌گیرد.'}{' '}
+                        : 'این آمار فقط خریدهای تکمیل‌شده با امتیاز ثبت‌شده را در بر می‌گیرد.'}{' '}
                     هر سفارش با چند پاداش هم فقط یک بار شمرده می‌شود.
                   </p>
                   {!rule && result.data.purchaseSummary.byRule.length > 0 && (

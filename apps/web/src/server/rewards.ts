@@ -36,6 +36,7 @@ const grantCursor = prefixedIdSchema(ID_PREFIXES.reward);
 const participationTrigger = z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED']);
 export const PURCHASE_HISTORY = 'purchases';
 const purchaseTrigger = 'ORDER_COMPLETED';
+const maxOutstandingPurchases = 5;
 const grantTrigger = z.enum([...participationTrigger.options, purchaseTrigger]);
 const grant = z.object({
   points: z.number().int().positive().max(maxGrantPoints),
@@ -84,6 +85,11 @@ export interface PurchaseGroup {
 
 interface MyRewards {
   readonly balance: number | null;
+  readonly outstandingPurchases?: {
+    evaluatedAt: string;
+    outstandingRuleCount: number;
+    detailToken?: string;
+  }[];
   readonly purchaseSummary?: {
     grossPoints: number;
     orderCount: number;
@@ -327,6 +333,24 @@ export async function fetchMyRewards(
       balance: z
         .object({ ...owner, totalPoints: z.number().int().nonnegative().max(maxTotalPoints) })
         .nullable(),
+      outstandingPurchases:
+        purchases && !cursor && !selected && !grantedFrom && !grantedThrough
+          ? z
+              .array(
+                z
+                  .object({
+                    ...owner,
+                    triggerEvent: z.literal(purchaseTrigger),
+                    outcome: z.literal('EVALUATED'),
+                    evaluatedAt: utcInstant,
+                    outstandingRuleCount: z.number().int().positive().safe(),
+                    matchedGrantId: grantCursor.nullable(),
+                  })
+                  .strict(),
+              )
+              .max(maxOutstandingPurchases)
+              .optional()
+          : z.never().optional(),
       purchaseSummary: z
         .object({
           ...owner,
@@ -346,7 +370,7 @@ export async function fetchMyRewards(
       ),
       nextCursor: grantCursor.optional(),
     })
-    .refine(({ balance, rewards, nextCursor, purchaseSummary }) => {
+    .refine(({ balance, rewards, nextCursor, purchaseSummary, outstandingPurchases }) => {
       if (purchases !== (purchaseSummary !== undefined)) return false;
       // The first appearance of each order is its newest matching grant.
       // Later rows may belong to any of the orders already on this page.
@@ -377,6 +401,18 @@ export async function fetchMyRewards(
       )
         return false;
       const { grossPoints, orderCount, byRule } = purchaseSummary;
+      const anchors = new Set<string>();
+      let previousTime = Infinity;
+      for (const { evaluatedAt, matchedGrantId } of outstandingPurchases ?? []) {
+        const time = Date.parse(evaluatedAt);
+        if (time > previousTime) return false;
+        previousTime = time;
+        if (matchedGrantId === null) continue;
+        if (!balance || anchors.has(matchedGrantId) || (!nextCursor && !ids.has(matchedGrantId)))
+          return false;
+        anchors.add(matchedGrantId);
+      }
+      if (anchors.size > orderCount) return false;
       if (new Set(byRule.map((row) => row.ruleGrantId)).size !== byRule.length) return false;
       if (
         selected &&
@@ -432,11 +468,22 @@ export async function fetchMyRewards(
   if ((cursor || selected) && result.kind === 'UNAVAILABLE' && result.status === 400)
     return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
   if (result.kind !== 'OK') return result;
-  const { balance, rewards, nextCursor, purchaseSummary } = result.data;
+  const { balance, rewards, nextCursor, purchaseSummary, outstandingPurchases } = result.data;
   return {
     kind: 'OK',
     data: {
       balance: balance?.totalPoints ?? null,
+      ...(outstandingPurchases
+        ? {
+            outstandingPurchases: outstandingPurchases.map(
+              ({ evaluatedAt, outstandingRuleCount, matchedGrantId }) => ({
+                evaluatedAt,
+                outstandingRuleCount,
+                ...(matchedGrantId ? { detailToken: purchaseToken(session, matchedGrantId) } : {}),
+              }),
+            ),
+          }
+        : {}),
       ...(purchaseSummary
         ? {
             purchaseGroups: groupPurchases(session, rewards),
