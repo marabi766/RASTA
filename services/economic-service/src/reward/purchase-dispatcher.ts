@@ -12,7 +12,7 @@ import {
 
 // The create data emitted by LedgerService.enqueue, before any relay metadata.
 // Cross-check the wrapper as well as the envelope before resolving an owner.
-const completionRecord = z.strictObject({
+export const completionRecord = z.strictObject({
   id: z.string().regex(ULID_REGEX),
   aggregateType: purchaseSettlementDelivery.shape.aggregateType,
   aggregateId: purchaseSettlementDelivery.shape.aggregateId,
