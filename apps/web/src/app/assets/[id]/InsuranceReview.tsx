@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  startTransition,
   useActionState,
   useId,
   useReducer,
@@ -393,11 +394,44 @@ function receiptSlot(slot: string): string {
   return `${slot}:receipt`;
 }
 
+const RECEIPT_LIMIT = 10;
+// Matches the opaque status token limit in server/asset-records.
+const REFERENCE_LIMIT = 2048;
+// Two quotes and a separator per entry, plus the opening bracket.
+const MAX_HISTORY_LENGTH = RECEIPT_LIMIT * (REFERENCE_LIMIT + 3) + 1;
+
+function isReference(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= REFERENCE_LIMIT && /^[\w.-]+$/.test(value);
+}
+
+function receiptReferences(raw: string | null): string[] {
+  if (!raw || raw.length > MAX_HISTORY_LENGTH) return [];
+  // Earlier tabs stored a single opaque reference without JSON encoding.
+  if (isReference(raw)) return [raw];
+  try {
+    const values: unknown = JSON.parse(raw);
+    if (!Array.isArray(values)) return [];
+    return [...new Set(values.filter(isReference))].slice(0, RECEIPT_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+function updateReceipts(slot: string, reference: string, operation: 'SAVE' | 'REMOVE'): void {
+  const key = receiptSlot(slot);
+  const current = receiptReferences(sessionStorage.getItem(key));
+  const others = current.filter((value) => value !== reference);
+  if (operation === 'SAVE') others.unshift(reference);
+  else if (others.length === current.length) return;
+  if (others.length) sessionStorage.setItem(key, JSON.stringify(others.slice(0, RECEIPT_LIMIT)));
+  else sessionStorage.removeItem(key);
+}
+
 function restore(slot: string | undefined): LocalState {
   try {
     const reference = slot && sessionStorage.getItem(slot);
     if (reference) return { kind: 'RETRY', confirmation: reference };
-    const saved = slot && sessionStorage.getItem(receiptSlot(slot));
+    const saved = slot && receiptReferences(sessionStorage.getItem(receiptSlot(slot)))[0];
     return saved ? { kind: 'SAVED_RECEIPT', reference: saved } : { kind: 'IDLE' };
   } catch {
     return { kind: 'STORAGE_FAILED' };
@@ -422,17 +456,22 @@ function subscribeToReceipts(refresh: () => void): () => void {
   };
 }
 
-function savedReference(slot: string | undefined): string | undefined {
-  const saved = restore(slot);
-  return saved.kind === 'SAVED_RECEIPT' ? saved.reference : undefined;
+function receiptSnapshot(slot: string | undefined): string | null {
+  try {
+    return slot && !sessionStorage.getItem(slot) ? sessionStorage.getItem(receiptSlot(slot)) : null;
+  } catch {
+    return null;
+  }
 }
 
-function useSavedReference(slot: string | undefined): string | undefined {
-  return useSyncExternalStore(
+function useSavedReferences(slot: string | undefined): string[] {
+  // Subscribe to a stable primitive, then decode outside getSnapshot.
+  const raw = useSyncExternalStore(
     slot ? subscribeToReceipts : subscribe,
-    () => savedReference(slot),
-    () => undefined,
+    () => receiptSnapshot(slot),
+    () => null,
   );
+  return receiptReferences(raw);
 }
 
 export function RenewalLink({
@@ -470,7 +509,8 @@ async function reopenReceipt(
   reference: string,
 ): Promise<LocalState> {
   // Storage is untrusted. Only the scoped status action can supply receipt terms.
-  if (savedReference(slot) !== reference) return { kind: 'RECEIPT_UNAVAILABLE' };
+  if (!receiptReferences(receiptSnapshot(slot)).includes(reference))
+    return { kind: 'RECEIPT_UNAVAILABLE' };
   const form = new FormData();
   form.set(CSRF_FIELD, review.csrfToken);
   form.set(
@@ -494,11 +534,8 @@ async function reopenReceipt(
     return { ...result, reopened: true, recoveryReference: reference };
   if (result.kind !== 'UNAVAILABLE' && result.kind !== 'CHANGED') return retry;
   try {
-    const key = receiptSlot(slot);
-    if (sessionStorage.getItem(key) === reference) {
-      sessionStorage.removeItem(key);
-      window.dispatchEvent(new Event(RECEIPT_CHANGE));
-    }
+    updateReceipts(slot, reference, 'REMOVE');
+    window.dispatchEvent(new Event(RECEIPT_CHANGE));
   } catch {
     // A surviving reference still requires server verification.
   }
@@ -647,49 +684,53 @@ export function HistoryReceipt({
   newSale?: Quote | undefined;
 }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
-  const reference = useSavedReference(slot);
+  const references = useSavedReferences(slot);
   const renewal = review.renewalPolicyId !== null;
   const label = renewal ? 'نمایش رسید شبیه‌سازی تمدید' : 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید';
-  const [lookup, action, pending] = useActionState(async () => {
-    if (!reference) return null;
-    return { reference, result: await reopenReceipt(review, slot, reference) };
-  }, null);
-
-  if (
-    lookup?.result.kind === 'RECEIPT_UNAVAILABLE' &&
-    (!reference || lookup.reference === reference)
-  )
-    return <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>;
-  if (!reference) return null;
-  const result = lookup?.reference === reference ? lookup.result : undefined;
+  const [lookup, check, pending] = useActionState(
+    async (_previous: unknown, reference: string) => ({
+      reference,
+      result: await reopenReceipt(review, slot, reference),
+    }),
+    null,
+  );
+  const unavailable = !pending && lookup?.result.kind === 'RECEIPT_UNAVAILABLE';
+  if (!references.length && !unavailable) return null;
   return (
-    <div dir="rtl" aria-live="polite" className="flex flex-col gap-2">
-      {result?.kind === 'SIMULATED' ? (
-        <OfferTerms
-          state={result}
-          samples={samples}
-          renewal={renewal}
-          source={source}
-          quote={renewal ? undefined : newSale}
-        />
-      ) : (
-        <form action={action} className="flex flex-col items-start gap-2">
-          <Button
-            type="submit"
-            tone="secondary"
-            disabled={pending}
-            aria-label={policyNumber ? `${label} برای بیمه‌نامهٔ ${policyNumber}` : label}
-          >
-            {pending ? 'در حال بررسی رسید…' : label}
-          </Button>
-          {!pending && result?.kind === 'RECEIPT_RETRY' && (
-            <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
-          )}
-          {!pending && result?.kind === 'REFUSED' && (
-            <Alert tone="info">{reviewMessage(result)}</Alert>
-          )}
-        </form>
-      )}
+    <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
+      {unavailable && <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>}
+      {references.length > 1 && <p>رسیدهای این زبانه از تازه‌ترین به قدیمی‌ترین</p>}
+      {references.map((reference, index) => {
+        const title =
+          references.length > 1 ? label + ' شمارهٔ ' + toPersianDigits(String(index + 1)) : label;
+        const result = !pending && lookup?.reference === reference ? lookup.result : undefined;
+        return (
+          <div key={reference} className="flex min-w-0 max-w-full flex-col items-start gap-2">
+            {result?.kind === 'SIMULATED' ? (
+              <OfferTerms
+                state={result}
+                samples={samples}
+                renewal={renewal}
+                source={source}
+                quote={renewal ? undefined : newSale}
+              />
+            ) : (
+              <Button
+                type="button"
+                tone="secondary"
+                disabled={pending}
+                onClick={() => startTransition(() => check(reference))}
+                aria-label={policyNumber ? title + ' برای بیمه‌نامهٔ ' + policyNumber : title}
+              >
+                {title}
+              </Button>
+            )}
+            {result?.kind === 'RECEIPT_RETRY' && <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>}
+            {result?.kind === 'REFUSED' && <Alert tone="info">{reviewMessage(result)}</Alert>}
+          </div>
+        );
+      })}
+      {pending && <p>در حال بررسی رسید…</p>}
     </div>
   );
 }
@@ -759,7 +800,8 @@ async function submitWithRecovery(
   try {
     if (sessionStorage.getItem(slot) === reference) {
       // Promote only the matching pending lookup. A late reply cannot replace a newer receipt.
-      if (result.kind === 'SIMULATED') sessionStorage.setItem(receiptSlot(slot), reference);
+      if (result.kind === 'SIMULATED' && isReference(reference))
+        updateReceipts(slot, reference, 'SAVE');
       sessionStorage.removeItem(slot);
       window.dispatchEvent(new Event(RECEIPT_CHANGE));
     }
@@ -795,7 +837,7 @@ function OfferReview({
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
   const slot = review.recoveryKey && recoverySlot(review.recoveryKey);
-  const saved = useSavedReference(slot);
+  const saved = useSavedReferences(slot);
   const [initial] = useState(() => restore(slot));
   const [response, action, pending] = useActionState(
     submitWithRecovery.bind(null, review, slot),
@@ -805,7 +847,7 @@ function OfferReview({
   const state: LocalState =
     response.kind === 'SIMULATED' &&
     response.recoveryReference &&
-    response.recoveryReference !== saved
+    !saved.includes(response.recoveryReference)
       ? { kind: 'RECEIPT_UNAVAILABLE' }
       : response;
   const message = reviewMessage(state);
@@ -826,7 +868,8 @@ function OfferReview({
   // A verified status receipt can arrive before this page has any fresh offers.
   const restored = initial.kind === 'RETRY' || reopened;
   const canReopen =
-    (state.kind === 'SAVED_RECEIPT' || state.kind === 'RECEIPT_RETRY') && state.reference === saved;
+    (state.kind === 'SAVED_RECEIPT' || state.kind === 'RECEIPT_RETRY') &&
+    state.reference === saved[0];
   const simulated =
     state.kind === 'SIMULATED' &&
     (restored || choices.includes(state.sample)) &&

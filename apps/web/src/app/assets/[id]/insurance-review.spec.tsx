@@ -1031,18 +1031,154 @@ describe('saved new-sale simulation in policy history', () => {
     validTo: '2028-01-10T00:00:00Z',
   };
   const history = () => within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
-  const page = (quotes: InsuranceQuoteRead = { ...outage, review: scope }, context = 'org-a') => (
+  const page = (
+    quotes: InsuranceQuoteRead = { ...outage, review: scope },
+    context = 'org-a',
+    assetId = scope.assetId,
+  ) => (
     <AssetRecords
       now={new Date('2027-01-10T08:00:00Z')}
       inspections={{ kind: 'OK', data: [] }}
       policies={{ kind: 'OK', data: [] }}
-      quoteLinks={{ assetId: scope.assetId, context, requireSelection: true }}
+      quoteLinks={{ assetId, context, requireSelection: true }}
       quotes={quotes}
     />
   );
 
   beforeEach(() => {
     sessionStorage.setItem(saved, reference);
+  });
+
+  it('reopens two sales independently through authenticated status checks without replaying either sale', async () => {
+    sessionStorage.removeItem(saved);
+    const { submitInsuranceReview: submit } =
+      jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+    action.mockImplementation(submit);
+    const check = jest.mocked(confirmInsuranceSimulation).mockClear();
+    const csrf = jest.mocked(verifyCsrf).mockClear();
+    const session = jest.mocked(currentSession).mockClear();
+    const sales = [{ ...receipt, sample: 'sampleA', offer }, receipt] as const;
+    for (const sale of sales) {
+      const { sample } = sale;
+      csrf.mockReturnValueOnce({ ok: true }).mockReturnValueOnce({ ok: true });
+      jest.mocked(reviewInsuranceQuote).mockResolvedValueOnce({
+        ...sale,
+        kind: 'REVIEWED',
+        confirmation: 'dispatch-' + sample,
+        recoveryReference: 'status-' + sample,
+      });
+      check.mockResolvedValueOnce(sale);
+      const view = render(refreshed(preview.offers.sampleB));
+      fireEvent.click(screen.getByRole('radio', { name: samples[sample] }));
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples[sample] }));
+      fireEvent.click(await screen.findByRole('button', confirm));
+      expect(await screen.findByText('رسید شبیه‌سازی ' + samples[sample])).toBeVisible();
+      view.unmount();
+    }
+    const stored = { [saved]: JSON.stringify(['status-sampleB', 'status-sampleA']) };
+    expect({ ...sessionStorage }).toEqual(stored);
+    const view = render(page());
+    expect(action).toHaveBeenCalledTimes(4);
+    expect(view.container.innerHTML).not.toContain('status-sample');
+    expect(history().queryByText(/ریال/)).toBeNull();
+    for (const [index, sale] of sales.entries()) {
+      csrf.mockReturnValueOnce({ ok: true });
+      check.mockResolvedValueOnce(sale);
+      const number = index === 0 ? '۲' : '۱';
+      fireEvent.click(history().getByRole('button', { name: show.name + ' شمارهٔ ' + number }));
+      expect(await history().findByText('رسید شبیه‌سازی ' + samples[sale.sample])).toBeVisible();
+      expect(
+        history().getByText('حق بیمهٔ نمونه ' + formatMoney(sale.offer.premiumMinor)),
+      ).toBeVisible();
+      expect(history().getAllByText(/^رسید شبیه‌سازی/)).toHaveLength(1);
+      expect([...reviewCall(4 + index)[3].entries()]).toEqual([
+        [CSRF_FIELD, scope.csrfToken],
+        [NEW_SALE_STATUS_FIELD, 'status-' + sale.sample],
+      ]);
+    }
+    expect(
+      check.mock.calls.map(([, asset, policy, token, operation]) => [
+        asset,
+        policy,
+        token,
+        operation,
+      ]),
+    ).toEqual([
+      [scope.assetId, null, 'dispatch-sampleA', 'CONFIRM'],
+      [scope.assetId, null, 'dispatch-sampleB', 'CONFIRM'],
+      [scope.assetId, null, 'status-sampleA', 'NEW_SALE_STATUS'],
+      [scope.assetId, null, 'status-sampleB', 'NEW_SALE_STATUS'],
+    ]);
+    expect(session).toHaveBeenCalledTimes(6);
+    expect(csrf).toHaveBeenCalledTimes(6);
+    expect({ ...sessionStorage }).toEqual(stored);
+    const other = { ...scope, assetId: 'AST-OTHER', recoveryKey: 'other-asset' };
+    view.rerender(page({ ...outage, review: other }, 'org-a', other.assetId));
+    expect(history().queryByRole('button', { name: /نمایش رسید/ })).toBeNull();
+    expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(6);
+
+    // Even a copied reference needs a fresh status check against the active asset.
+    sessionStorage.setItem(
+      'rasta:insurance:other-asset:receipt',
+      JSON.stringify(['status-sampleB']),
+    );
+    view.rerender(page({ ...outage, review: other }, 'org-a', other.assetId));
+    csrf.mockReturnValueOnce({ ok: true });
+    check.mockResolvedValueOnce(undefined);
+    fireEvent.click(history().getByRole('button', show));
+    expect(await history().findByText(/مهلت نمایش آن پایان یافته است/)).toBeVisible();
+    expect(check).toHaveBeenLastCalledWith(
+      expect.anything(),
+      other.assetId,
+      null,
+      'status-sampleB',
+      'NEW_SALE_STATUS',
+    );
+    expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
+    expect({ ...sessionStorage }).toEqual(stored);
+  });
+
+  it('expires only the selected entry and filters duplicate and malformed references', async () => {
+    sessionStorage.setItem(
+      saved,
+      JSON.stringify(['new', 'old', 'old', {}, null, '', 'x'.repeat(2049)]),
+    );
+    action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce(receipt);
+    render(page());
+    const buttons = history().getAllByRole('button', { name: /نمایش رسید/ });
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(history().getByRole('button', { name: show.name + ' شمارهٔ ۲' }));
+    expect(await history().findByText(/مهلت نمایش آن پایان یافته است/)).toBeVisible();
+    expect(sessionStorage.getItem(saved)).toBe(JSON.stringify(['new']));
+    fireEvent.click(history().getByRole('button', show));
+    expect(await history().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    expect(action.mock.calls.map(([, , , form]) => form.get(NEW_SALE_STATUS_FIELD))).toEqual([
+      'old',
+      'new',
+    ]);
+  });
+
+  it('promotes pending status once and retains at most ten newest distinct references', async () => {
+    const previous = Array.from({ length: 10 }, (_, index) => 'ref-' + index);
+    sessionStorage.setItem(saved, JSON.stringify(previous));
+    for (const pending of ['latest', 'ref-5']) {
+      sessionStorage.setItem(slot, pending);
+      action.mockResolvedValueOnce(receipt);
+      const view = render(page());
+      expect(history().queryByRole('button', { name: /نمایش رسید/ })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' }));
+      expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+      expect(history().getAllByRole('button', { name: /نمایش رسید/ })).toHaveLength(10);
+      view.unmount();
+    }
+    expect({ ...sessionStorage }).toEqual({
+      [saved]: JSON.stringify([
+        'ref-5',
+        'latest',
+        ...previous.slice(0, 9).filter((ref) => ref !== 'ref-5'),
+      ]),
+    });
   });
 
   it('only reads status on demand after reload with no policies or fresh offers', async () => {
@@ -1277,7 +1413,9 @@ it.each([
     expect(await screen.findByText(receipt)).toBeVisible();
     expect(screen.queryByRole('table', receiptComparison)).toBeNull();
     first.unmount();
-    expect({ ...sessionStorage }).toEqual({ 'rasta:insurance:scope:receipt': reference });
+    expect({ ...sessionStorage }).toEqual({
+      'rasta:insurance:scope:receipt': JSON.stringify([reference]),
+    });
 
     const next = render(page);
     expectNoReceipt(renewalPolicyId);
@@ -1455,7 +1593,7 @@ it.each([
     if (renewalPolicyId) expect(screen.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
     expect(screen.queryByText(/بیمه‌گر نمونهٔ ب|۵۱۰٬۰۰۰/)).toBeNull();
     expect(screen.queryByRole('button', confirm)).toBeNull();
-    expect({ ...sessionStorage }).toEqual({ [slot + ':receipt']: 'pending-a' });
+    expect({ ...sessionStorage }).toEqual({ [slot + ':receipt']: JSON.stringify(['pending-a']) });
 
     fireEvent.click(screen.getByRole('button', { name: 'بازگشت به انتخاب پیشنهاد' }));
     expect(screen.queryByRole('radio', { checked: true })).toBeNull();
@@ -1491,7 +1629,9 @@ it('keeps a pending request ahead of a saved receipt and promotes only verified 
   expect(sessionStorage.getItem(slot)).toBe('uncertain');
   fireEvent.click(retry);
   expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleA)).toBeVisible();
-  expect({ ...sessionStorage }).toEqual({ [slot + ':receipt']: 'uncertain' });
+  expect({ ...sessionStorage }).toEqual({
+    [slot + ':receipt']: JSON.stringify(['uncertain', 'previous']),
+  });
 });
 
 it('ignores a late receipt after switching organizations', async () => {
