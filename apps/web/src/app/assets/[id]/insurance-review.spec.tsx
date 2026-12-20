@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { formatJalaliDateTime } from '@/lib/format';
+import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import {
   confirmInsuranceSimulation,
   reviewInsuranceQuote,
@@ -53,12 +53,14 @@ const preview = {
 };
 const choiceProps = { samples, newSale: { window: coverageWindow, offers: preview.offers } };
 const receiptComparison = { name: /مقایسهٔ رسید شبیه‌سازی با پیشنهاد تازهٔ/ };
+const renewalComparison = { name: 'مقایسهٔ رسید شبیه‌سازی با بیمه‌نامهٔ فعلی' };
 const premiumLabel = 'سقف حق بیمه (ریال)';
 const deductibleLabel = 'سقف فرانشیز (ریال)';
 function setCeiling(name: string, value: string): void {
   fireEvent.change(screen.getByRole('textbox', { name }), { target: { value } });
 }
 function expectNoReceipt(renewalPolicyId: string | null): void {
+  expect(screen.queryByRole('group', renewalComparison)).toBeNull();
   expect(screen.queryByRole('table', receiptComparison)).toBeNull();
   expect(screen.queryByText(/^رسید شبیه‌سازی|هیچ پرداختی انجام نشد/)).toBeNull();
   // Only current new-sale choices may show amounts before a receipt is verified.
@@ -904,6 +906,102 @@ it.each([
   },
 );
 
+describe('saved renewal simulation against its source policy', () => {
+  const slot = 'rasta:insurance:renewal:receipt';
+  const reference = 'opaque-renewal';
+  const source = {
+    ...preview.current,
+    id: 'INS_01J00000000000000000000001',
+    policyNumber: 'test-source',
+    insurerName: 'نمونه',
+    status: 'ACTIVE' as const,
+    daysUntilExpiry: 1,
+    renewalEligible: true,
+    renewalRecoveryKey: 'renewal',
+  };
+  const receipt = {
+    kind: 'SIMULATED',
+    sample: 'sampleB',
+    window: coverageWindow,
+    offer: { ...offer, premiumMinor: '9223372036854775806' },
+  } as const;
+  const page = (validTo: string, premiumMinor: string | null, history: boolean) => {
+    const policy = { ...source, validTo, premiumMinor };
+    const other = {
+      ...source,
+      id: 'INS_01J00000000000000000000002',
+      policyNumber: 'other',
+      renewalRecoveryKey: 'other',
+    };
+    return (
+      <AssetRecords
+        now={new Date('2027-01-10T08:00:00Z')}
+        inspections={{ kind: 'OK', data: [] }}
+        policies={{ kind: 'OK', data: [other, policy] }}
+        quoteLinks={{ assetId: review.assetId, context: 'org-a', requireSelection: true }}
+        renewal={history ? undefined : policy}
+        quotes={{
+          kind: 'UNAVAILABLE',
+          status: 503,
+          correlationId: 'test-outage',
+          review: {
+            ...review,
+            tokens: {},
+            renewalPolicyId: history ? null : policy.id,
+            recoveryKey: history ? 'new-sale' : policy.renewalRecoveryKey,
+          },
+        }}
+      />
+    );
+  };
+
+  it.each([
+    ['2027-01-11T00:00:00.000Z', '9223372036854775807', true, '۱ ریال کمتر', 'هم‌زمان'],
+    ['2027-01-10T23:30:00Z', '9223372036854775805', false, '۱ ریال بیشتر', /وقفه.*۳۰ دقیقه/],
+    ['2027-01-11T00:15:00Z', '9223372036854775806', true, 'برابر است', /هم‌پوشانی.*۱۵ دقیقه/],
+    [
+      '2027-01-11T00:00:00.001Z',
+      null,
+      false,
+      'محاسبهٔ تفاوت ممکن نیست',
+      /هم‌پوشانی.*کمتر از یک دقیقه/,
+    ],
+  ] as const)(
+    'compares expiry %s and premium %s without fresh offers',
+    async (expiry, premium, history, change, timing) => {
+      sessionStorage.setItem(slot, reference);
+      action.mockResolvedValueOnce(receipt);
+      render(page(expiry, premium, history));
+      expect(screen.queryByRole('group', renewalComparison)).toBeNull();
+      expect(action).not.toHaveBeenCalled();
+      fireEvent.click(
+        screen.getByRole('button', history ? { name: /نمایش رسید شبیه‌سازی تمدید/ } : reopen),
+      );
+      const comparison = await screen.findByRole('group', renewalComparison);
+      expect(comparison).toHaveTextContent(change);
+      expect(comparison).toHaveTextContent(timing);
+      expect(comparison).toHaveTextContent(formatJalaliDateTime(expiry));
+      if (premium === null) {
+        expect(comparison).not.toHaveTextContent(/ریال|برابر است/);
+      } else {
+        expect(comparison).toHaveTextContent(`حق بیمهٔ فعلی ${formatMoney(premium)}`);
+      }
+      expect(screen.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
+      const [asset, policy, previous, form] = action.mock.calls[0]!;
+      expect([asset, policy, previous, ...form.entries()]).toEqual([
+        review.assetId,
+        source.id,
+        { kind: 'IDLE' },
+        [CSRF_FIELD, review.csrfToken],
+        [RENEWAL_STATUS_FIELD, reference],
+      ]);
+      expect({ ...sessionStorage }).toEqual({ [slot]: reference });
+    },
+  );
+});
+
 describe('saved new-sale simulation in policy history', () => {
   const scope = { ...review, tokens: {}, renewalPolicyId: null, recoveryKey: 'new-sale' };
   const outage = { kind: 'UNAVAILABLE', status: 503, correlationId: 'test-outage' } as const;
@@ -942,6 +1040,7 @@ describe('saved new-sale simulation in policy history', () => {
     expect(action).not.toHaveBeenCalled();
     fireEvent.click(history().getByRole('button', show));
     expect(await history().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    expect(screen.queryByRole('group', renewalComparison)).toBeNull();
     expect(history().getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
     expect(
       history().getByText('هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.'),
@@ -1174,6 +1273,7 @@ it('compares renewal amounts exactly and withdraws the comparison if either cove
   fireEvent.click(screen.getByRole('button', reopen));
   const table = within(await screen.findByRole('table', receiptComparison));
   expect(table.getByText('۱ ریال کاهش')).toBeVisible();
+  expect(screen.getByRole('group', renewalComparison)).toHaveTextContent('هم‌زمان');
   expect(table.getByText('بدون تغییر')).toBeVisible();
   for (const window of [
     { ...coverageWindow, validFrom: '2027-01-12T00:00:00Z' },
@@ -1181,6 +1281,7 @@ it('compares renewal amounts exactly and withdraws the comparison if either cove
   ]) {
     view.rerender(page(window));
     expect(screen.queryByRole('table', receiptComparison)).toBeNull();
+    expect(screen.getByRole('group', renewalComparison)).toHaveTextContent('هم‌زمان');
     expect(screen.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeVisible();
     expect(screen.queryByRole('button', confirm)).toBeNull();
   }

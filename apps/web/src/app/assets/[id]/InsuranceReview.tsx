@@ -20,9 +20,12 @@ import { submitInsuranceReview, type InsuranceReviewState } from './insurance-ac
 
 type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
 type Preview = NonNullable<InsuranceReviewForm['preview']>;
+type RenewalSource = Pick<Preview['current'], 'validTo' | 'premiumMinor'>;
 type Quote = Pick<Preview, 'window' | 'offers'>;
 const SAMPLES = ['sampleA', 'sampleB'] as const;
 const MINUTE_MS = 60_000;
+const PREMIUM_NOTE =
+  'این مقایسه فقط دربارهٔ مبلغ حق بیمه است و یکسان بودن پوشش‌ها را نشان نمی‌دهد.';
 
 function priceDifference(original: string, fresh: string): string {
   const delta = BigInt(fresh) - BigInt(original);
@@ -156,9 +159,7 @@ function RenewalComparison({
         <p role="status" aria-label="تفاوت حق بیمهٔ تمدید" className="font-medium">
           {premiumChange(current.premiumMinor, offer.premiumMinor)}
         </p>
-        <p className="text-content-muted">
-          این مقایسه فقط دربارهٔ مبلغ حق بیمه است و یکسان بودن پوشش‌ها را نشان نمی‌دهد.
-        </p>
+        <p className="text-content-muted">{PREMIUM_NOTE}</p>
       </div>
       {gap > 0 ? (
         <Alert tone="warning">
@@ -226,6 +227,7 @@ function reviewMessage(state: LocalState): string | null {
 
 type ReviewProps = {
   review: InsuranceReviewForm;
+  source?: RenewalSource | undefined;
   newSale: Quote | undefined;
   samples: Labels;
   requireSelection: boolean;
@@ -506,15 +508,57 @@ async function reopenReceipt(
 const RECEIPT_RETRY_MESSAGE = 'تأیید رسید فعلاً ممکن نیست. کمی بعد دوباره بررسی کنید.';
 const RECEIPT_UNAVAILABLE_MESSAGE = 'رسید در دسترس نیست یا مهلت نمایش آن پایان یافته است.';
 
+function RenewalReceiptComparison({
+  source,
+  receipt,
+}: {
+  source: RenewalSource;
+  receipt: Extract<InsuranceReviewState, { kind: 'SIMULATED' }>;
+}): ReactElement {
+  const label = 'مقایسهٔ رسید شبیه‌سازی با بیمه‌نامهٔ فعلی';
+  const gap = Date.parse(receipt.window.validFrom) - Date.parse(source.validTo);
+  const minutes = Math.abs(gap) / MINUTE_MS;
+  const duration = Number.isInteger(minutes) ? `${toPersianDigits(String(minutes))} دقیقه` : null;
+  return (
+    <div
+      role="group"
+      aria-label={label}
+      className="flex flex-col gap-2 border-t border-border pt-2"
+    >
+      <h5 className="font-medium">{label}</h5>
+      {source.premiumMinor !== null && <p>حق بیمهٔ فعلی {formatMoney(source.premiumMinor)}</p>}
+      <p>{premiumChange(source.premiumMinor, receipt.offer.premiumMinor)}</p>
+      {source.premiumMinor !== null && <p className="text-content-muted">{PREMIUM_NOTE}</p>}
+      <p>
+        پایان بیمه‌نامهٔ فعلی <Identifier>{formatJalaliDateTime(source.validTo)}</Identifier> به وقت
+        تهران
+      </p>
+      {gap === 0 ? (
+        <p>شروع پیشنهادی روی رسید با پایان بیمه‌نامهٔ فعلی هم‌زمان است.</p>
+      ) : (
+        <Alert tone="warning">
+          {gap > 0
+            ? 'بین پایان بیمه‌نامهٔ فعلی و شروع پیشنهادی روی رسید وقفه وجود دارد.'
+            : 'دورهٔ پیشنهادی روی رسید با بیمه‌نامهٔ فعلی هم‌پوشانی دارد.'}
+          {duration && ` اختلاف دو زمان ${duration} است.`}
+          {minutes < 1 && ' اختلاف دو زمان کمتر از یک دقیقه است.'}
+        </Alert>
+      )}
+    </div>
+  );
+}
+
 function OfferTerms({
   state,
   samples,
   renewal,
+  source,
   quote,
 }: {
   state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
   samples: Labels;
   renewal: boolean;
+  source: RenewalSource | undefined;
   quote: Quote | undefined;
 }): ReactElement {
   const simulated = state.kind === 'SIMULATED';
@@ -544,6 +588,9 @@ function OfferTerms({
       </p>
       <p>حق بیمهٔ نمونه {formatMoney(state.offer.premiumMinor)}</p>
       <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
+      {simulated && renewal && source && (
+        <RenewalReceiptComparison source={source} receipt={state} />
+      )}
       {comparable && (
         <RepricedOffer
           receipt
@@ -559,12 +606,14 @@ export function HistoryReceipt({
   review,
   recoveryKey,
   policyNumber,
+  source,
   samples,
   newSale,
 }: {
   review: ReceiptScope;
   recoveryKey: string;
   policyNumber?: string;
+  source?: RenewalSource;
   samples: Labels;
   newSale?: Quote | undefined;
 }): ReactElement | null {
@@ -591,6 +640,7 @@ export function HistoryReceipt({
           state={result}
           samples={samples}
           renewal={renewal}
+          source={source}
           quote={renewal ? undefined : newSale}
         />
       ) : (
@@ -703,6 +753,7 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
+  source,
   newSale,
   samples,
   requireSelection,
@@ -911,6 +962,7 @@ function OfferReview({
             state={state}
             samples={samples}
             renewal={renewal}
+            source={restored ? (source ?? preview?.current) : undefined}
             quote={restored ? quote : undefined}
           />
         ) : null}

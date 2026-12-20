@@ -143,6 +143,13 @@ function Pair({ term, children }: { term: string; children: ReactNode }) {
   );
 }
 
+function renewalSource({
+  premiumMinor,
+  validTo,
+}: InsurancePolicySummary): Pick<InsurancePolicySummary, 'premiumMinor' | 'validTo'> {
+  return { premiumMinor, validTo };
+}
+
 function PolicyPeriod({ policy }: { policy: InsurancePolicySummary }): ReactNode {
   return (
     <span>
@@ -515,6 +522,7 @@ function PolicyList({
               recoveryKey={policy.renewalRecoveryKey}
               review={{ ...recovery, renewalPolicyId: policy.id }}
               policyNumber={policy.policyNumber}
+              source={renewalSource(policy)}
               samples={samples}
             />
           )}
@@ -994,6 +1002,7 @@ export function AssetRecords({
               ])}
               requireSelection={quoteLinks.requireSelection ?? false}
               newSale={newSale}
+              source={renewal ? renewalSource(renewal) : undefined}
               review={review}
               samples={samples}
             />
