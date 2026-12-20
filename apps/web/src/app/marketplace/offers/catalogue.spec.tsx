@@ -733,7 +733,11 @@ async function confirmedFilters(
   const url = new URL(redirect, 'http://portal.test');
   expect(url.origin + url.pathname).toBe('http://portal.test/marketplace/offers');
   const params = Object.fromEntries(url.searchParams);
-  expect(params).toEqual({ ...boundQuery(seller, expected), [FLASH_PARAM]: expect.any(String) });
+  expect(params).toEqual({
+    ...boundQuery(seller, expected),
+    saved: expect.any(String),
+    [FLASH_PARAM]: expect.any(String),
+  });
   return params;
 }
 
@@ -756,6 +760,114 @@ async function openDraft(filters: Record<string, string>): Promise<FormData> {
   view.unmount();
   return fields;
 }
+
+const savedLinkLabel = 'مشاهدهٔ پیشنهاد ذخیره‌شده';
+
+it('reopens only the published draft and returns to the original filters without replaying the write', async () => {
+  const filters = { status: 'DRAFT', offerQ: draftSearch, productId: saved.productId };
+  const fields = await openDraft(filters);
+  const published = { ...saved, revision: '2026-10-20T12:00:00.001Z' };
+  jest.mocked(callGatewayWrite).mockResolvedValueOnce(response(published));
+  const params = await confirmedFilters(fields, filters);
+  const reads = jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const view = render(await sellerPage(params));
+  const focus = offerLink(savedLinkLabel);
+  expect(focus).toEqual(boundQuery(seller, { focus: params.saved }));
+  const payload = JSON.parse(Buffer.from(focus.focus!.split('.')[0]!, 'base64url').toString());
+  expect(payload).toEqual({
+    offerId: saved.id,
+    productId: saved.productId,
+    filters,
+    exp: expect.any(Number),
+  });
+
+  const sibling = { ...published, id: 'OFR_3' };
+  reads
+    .mockResolvedValueOnce(response({ items: [sibling], nextCursor: sibling.id }))
+    .mockResolvedValueOnce(
+      response({ items: [{ ...sibling, id: 'OFR_2' }, published], nextCursor: null }),
+    )
+    .mockResolvedValueOnce(response({ simulated: true }));
+  view.rerender(await sellerPage({ ...focus, status: 'SUSPENDED', offerQ: sibling.id }));
+  expect(reads.mock.calls[4]![0]).toMatchObject({
+    path: '/v1/offers?q=OFR_1&productId=PRD_B',
+    credential: { organizationId: seller.organizationId },
+  });
+  expect(reads.mock.calls[5]![0].path).toBe('/v1/offers?q=OFR_1&productId=PRD_B&cursor=OFR_3');
+  expect(screen.getByText(saved.id)).toBeInTheDocument();
+  expect(screen.getAllByText('ویرایش پیشنهاد')).toHaveLength(1);
+  expect(screen.queryByText(/OFR_[23]/)).not.toBeInTheDocument();
+  expect(screen.queryByText('درخواست شما ثبت شد')).not.toBeInTheDocument();
+  const back = offerLink('بازگشت به فهرست پیشنهادها');
+  expect(back).toEqual(boundQuery(seller, filters));
+  reads
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  view.rerender(await sellerPage(back));
+  expect(reads.mock.calls[7]![0].path).toBe(
+    '/v1/offers?' +
+      new URLSearchParams({
+        status: filters.status,
+        q: filters.offerQ,
+        productId: filters.productId,
+      }),
+  );
+  expect(screen.queryByRole('link', { name: savedLinkLabel })).not.toBeInTheDocument();
+
+  const other = {
+    ...seller,
+    organizationId: 'ORG_B',
+    accessToken: actingAccessToken('ORG_B', ['SUPPLIER']),
+  };
+  jest.mocked(currentSession).mockResolvedValue(other);
+  reads
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  view.rerender(await sellerPage(focus));
+  expect(reads.mock.calls[9]![0]).toMatchObject({
+    path: '/v1/offers',
+    credential: { organizationId: other.organizationId },
+  });
+  expect(screen.queryByText(saved.id)).not.toBeInTheDocument();
+  view.rerender(await sellerPage(boundQuery(other, focus)));
+  expect(reads).toHaveBeenCalledTimes(11);
+  expect(screen.queryByText('ویرایش پیشنهاد')).not.toBeInTheDocument();
+  expect(screen.queryByText(formatMoney(price))).not.toBeInTheDocument();
+  expect(screen.queryByText('بازگشت به فهرست پیشنهادها')).not.toBeInTheDocument();
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
+
+it('rejects altered links and never substitutes another offer or accepts a mixed tenant page', async () => {
+  const filters = { status: 'DRAFT' };
+  const fields = await openDraft(filters);
+  jest
+    .mocked(callGatewayWrite)
+    .mockResolvedValueOnce(response({ ...saved, revision: '2026-10-20T12:00:00.001Z' }));
+  const { saved: token } = await confirmedFilters(fields, filters);
+  const view = render(await sellerPage(boundQuery(seller, { focus: token + 'x' })));
+  expect(callGateway).toHaveBeenCalledTimes(2);
+  const focus = boundQuery(seller, { focus: token });
+  const sibling = { ...saved, id: 'OFR_2' };
+  jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce(response({ items: [sibling], nextCursor: null }))
+    .mockResolvedValueOnce(
+      response({
+        items: [saved, { ...sibling, supplierOrganizationId: 'ORG_B' }],
+        nextCursor: null,
+      }),
+    );
+  view.rerender(await sellerPage(focus));
+  expect(screen.getByText('نمایش پیشنهاد ذخیره‌شده ممکن نشد')).toBeInTheDocument();
+  expect(screen.queryByText(sibling.id)).not.toBeInTheDocument();
+  view.rerender(await sellerPage(focus));
+  expect(screen.getByText('دریافت پیشنهاد ممکن نشد')).toBeInTheDocument();
+  expect(screen.queryByText(/OFR_/)).not.toBeInTheDocument();
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});
 
 it.each([
   { status: 'DRAFT', offerQ: draftSearch },
@@ -790,6 +902,7 @@ it.each([
       );
     } else {
       expect(screen.getByText(saved.id)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: savedLinkLabel })).not.toBeInTheDocument();
     }
     view.unmount();
 

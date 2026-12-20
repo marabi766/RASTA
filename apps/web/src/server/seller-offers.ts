@@ -184,6 +184,39 @@ const sellerOfferFilters = z.strictObject({
   productId: sellerProductFilter,
 });
 export type SellerOfferFilters = z.infer<typeof sellerOfferFilters>;
+
+const SAVED_OFFER_PURPOSE = 'seller-offer-link';
+const savedOfferLink = z.object({
+  offerId: catalogueId,
+  productId: catalogueId,
+  filters: sellerOfferFilters,
+});
+type SavedOfferLink = z.infer<typeof savedOfferLink>;
+
+export function readSavedOfferLink(session: WebSession, token: unknown): SavedOfferLink | null {
+  if (!sellerOrganization(session)) return null;
+  return verifyPayload(session, SAVED_OFFER_PURPOSE, token, savedOfferLink);
+}
+
+// Search also matches product names and SKUs. Bound the number of reads even if a
+// popular product matches every row, and never expose a near match as the saved offer.
+const MAX_SAVED_OFFER_PAGES = 3;
+export async function findSavedOffer(
+  session: WebSession,
+  { offerId, productId }: SavedOfferLink,
+): Promise<SellerOffersResult | { kind: 'NOT_FOUND' }> {
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_SAVED_OFFER_PAGES; page++) {
+    const result = await listSellerOffers(session, cursor, undefined, offerId, productId);
+    if (result.kind !== 'OK') return result;
+    const offer = result.data.items.find((item) => item.id === offerId);
+    if (offer) return { kind: 'OK', data: { ...result.data, items: [offer], nextCursor: null } };
+    if (!result.data.nextCursor) break;
+    cursor = result.data.nextCursor;
+  }
+  return { kind: 'NOT_FOUND' };
+}
+
 const baseline = z.object({
   submissionId: z.string(),
   offer: sellerOffer.nullable(),
@@ -241,7 +274,7 @@ const edit = (offer: SellerOffer) =>
 const metadata = new Set([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD]);
 
 type SaveResult =
-  | { kind: 'SAVED'; filters?: SellerOfferFilters }
+  | { kind: 'SAVED'; offerId: string; filters: SellerOfferFilters; linkToken: string }
   | { kind: 'INVALID' | 'STALE' | 'UNCHANGED' | 'FORBIDDEN' | 'UNAVAILABLE' }
   | { kind: 'UNCONFIRMED'; correlationId: string; values: string; publish?: boolean };
 
@@ -356,8 +389,17 @@ export async function saveSellerOffer(
     ),
   });
   switch (result.kind) {
-    case 'CREATED':
-      return { kind: 'SAVED', ...(drawn.worklist && { filters: drawn.worklist }) };
+    case 'CREATED': {
+      const { id: offerId, productId } = result.data;
+      const filters = drawn.worklist ?? {};
+      const linkToken = signPayload(
+        session,
+        SAVED_OFFER_PURPOSE,
+        { offerId, productId, filters },
+        FORM_SECONDS,
+      );
+      return { kind: 'SAVED', offerId, filters, linkToken };
+    }
     case 'UNKNOWN_OUTCOME':
     case 'IN_PROGRESS':
       return {
