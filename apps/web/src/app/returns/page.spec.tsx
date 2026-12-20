@@ -417,6 +417,61 @@ describe('resolved return to payer settlement', () => {
     }
   });
 
+  describe('two units received at 100 IRR each out of three authorized', () => {
+    const purchase = {
+      ...order,
+      lines: order.lines
+        .filter((line) => line.id === LINE_A)
+        .map((line) => ({ ...line, unitPriceMinor: '100', lineTotalMinor: '1000' })),
+      totalAmountMinor: '1000',
+    };
+    const receipt = {
+      items: shipments.items.map((shipment) => ({
+        ...shipment,
+        lines: shipment.lines.map((line) => ({ ...line, receivedQuantity: 2 })),
+        dispositions: shipment.dispositions.map((row) => ({ ...row, quantity: 2 })),
+      })),
+    };
+    const evidence = { ...reversal, grossAmountMinor: purchase.totalAmountMinor };
+
+    it.each(['150', '200'])(
+      'shows %s IRR beside the original value without a balance',
+      async (grossMinor) => {
+        respond(request, purchase, receipt, {
+          ...evidence,
+          outcome: { status: 'APPLIED', grossMinor },
+        });
+        await detail(payer);
+        expect(screen.getByText(/در تسویهٔ نمایشی این سفارش/)).toHaveTextContent(
+          formatMoney(grossMinor),
+        );
+        expect(screen.getByText(/به قیمت خرید/)).toHaveTextContent(formatMoney('200'));
+        expect(screen.getByText(/به قیمت خرید/)).toHaveTextContent('نشان‌دهندهٔ بدهی یا طلب نیست');
+        expect(screen.queryByText(formatMoney('50'))).toBeNull();
+      },
+    );
+
+    it.each([
+      ['excess credit', payer, { ...evidence, outcome: { status: 'APPLIED', grossMinor: '201' } }],
+      ['pending', payer, { ...evidence, outcome: { status: 'PENDING' } }],
+      [
+        'wrong order total',
+        payer,
+        { ...evidence, grossAmountMinor: '999', outcome: { status: 'APPLIED', grossMinor: '150' } },
+      ],
+      ['supplier', payee, null],
+    ] as const)('withholds both amounts for %s', async (_, session, result) => {
+      respond(request, purchase, receipt);
+      if (result) respond(result);
+      await detail(session);
+      expect(gateway).toHaveBeenCalledTimes(result ? 4 : 3);
+      expect(screen.queryByText(/به قیمت خرید|به کیف پول خریدار برگشت/)).toBeNull();
+      for (const amount of ['150', '200', '201']) {
+        expect(document.body.textContent).not.toContain(formatMoney(amount));
+      }
+    });
+  });
+
   it('lets the payer inspect a verified pending case without implying a credit', async () => {
     respond(request, order, shipments, { ...reversal, outcome: { status: 'PENDING' } });
     await detail(payer);
