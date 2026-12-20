@@ -191,7 +191,7 @@ describe('ResolutionWorker', () => {
     ]);
     expect('title' in dispatched.rendered && dispatched.rendered.body).toContain('AST_1');
     expect(dispatched.rendered).toMatchObject({ body: expect.stringContaining('1405/07/25') });
-    expect(dispatched.templateVersion).toBe(4);
+    expect(dispatched.templateVersion).toBe(5);
     expect(dispatched.emailTemplate).toEqual({ key: 'insurance.expiring.email', version: 2 });
     expect(dispatched.inAppTtlDays).toBe(60);
     // Every repository write ran with the intent's organization as the tenant.

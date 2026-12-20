@@ -41,7 +41,11 @@ export interface InAppTemplate {
   /** Use only when an optional date was omitted from the source event. */
   readonly bodyWithoutDate?: string;
   /** Display only known labels for a closed set of context codes. */
-  readonly choice?: { readonly variable: string; readonly labels: ReadonlyMap<string, string> };
+  readonly choice?: {
+    readonly variable: string;
+    readonly labels: ReadonlyMap<string, string>;
+    readonly labelWhenAbsent?: string;
+  };
   /** A relative path template, resolved by the web app against its origin. */
   readonly actionPath?: string;
 }
@@ -88,9 +92,11 @@ export function renderInApp(template: InAppTemplate, context: ContextData): Rend
   }
 
   if (template.choice) {
-    const { variable, labels } = template.choice;
+    const { variable, labels, labelWhenAbsent } = template.choice;
     const code = context[variable];
-    const label = typeof code === 'string' ? labels.get(code) : undefined;
+    if (code !== undefined && typeof code !== 'string')
+      throw new RenderError(template.key, [variable]);
+    const label = code === undefined ? labelWhenAbsent : labels.get(code);
     if (!label) throw new RenderError(template.key, [variable]);
     display = { ...display, [variable]: label };
   }
