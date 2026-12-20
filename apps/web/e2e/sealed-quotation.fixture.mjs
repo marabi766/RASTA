@@ -1,6 +1,6 @@
 /* global process:readonly */
 // Private Playwright child. Run the built applications on ephemeral loopback ports.
-// Only infrastructure is substituted. No HTTP responses or quotation results are seeded.
+// Infrastructure and test identities are local. Procurement responses are not seeded.
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -403,6 +403,7 @@ async function services() {
   procurement.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
   await procurement.listen(0, '127.0.0.1');
 
+  env.IDENTITY_SERVICE_URL = env.OIDC_ISSUER_URL;
   env.PROCUREMENT_SERVICE_URL = await procurement.getUrl();
   env.SERVICE_NAME = 'api-gateway';
   const { AppModule: Gateway } = load('../../../services/api-gateway/dist/app.module');
