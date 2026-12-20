@@ -156,6 +156,35 @@ describe('completed-order reward terms', () => {
     jest.useRealTimers();
   });
 
+  it.each(['ORGANIZATION_ADMIN', 'UNION_ADMIN'])(
+    'shows valid definitions alongside the grant and purchase restrictions for %s',
+    async (role) => {
+      jest.mocked(currentSession).mockResolvedValue(member([role]));
+      grants.mockResolvedValueOnce(
+        Response.json({
+          items: [platform, order],
+          orderRuleCreationAvailable: false,
+          reason: 'INTERNAL_REASON',
+        }),
+      );
+      const html = await render();
+      expect(html.match(/>معتبر<\/span>/gu)).toHaveLength(2);
+      expect(html).toContain('امتیاز تعیین‌شده در قاعده');
+      expect(html).toContain('۳۷ امتیاز');
+      expect(html).toContain('اعطای پاداش در نمایهٔ استانی متوقف است');
+      expect(html).toContain('تکمیل سفارش خرید حتی با وجود قاعدهٔ معتبر امتیازی ایجاد نمی‌کند');
+      expect(html).toContain('تا زمان تأیید رویداد تکمیل سفارش');
+      expect(html).toContain('با نقش فعلی فقط می‌توانید قواعد را مشاهده کنید');
+      expect(html).not.toMatch(/name="(points|submission|replay)"|INTERNAL_REASON/);
+      expect(html.replace(/<[^>]*>/gu, '')).not.toMatch(
+        /ORDER_COMPLETED|RESTRICTED|ORGANIZATION_ADMIN|UNION_ADMIN/,
+      );
+      expect(gateway).toHaveBeenCalledTimes(ruleUrls.length);
+      for (const [, init] of gateway.mock.calls)
+        expect(init).toMatchObject({ method: 'GET', body: undefined });
+    },
+  );
+
   it('previews both scopes at the Tehran start instant using only rule reads', async () => {
     const items = [
       platform,
@@ -253,6 +282,8 @@ describe('completed-order reward terms', () => {
     expect(html).toContain('اعتبار ۲ قاعده آغاز می‌شود و اعتبار ۲ قاعده پایان می‌یابد');
     expect(html).toContain('در آن لحظه ۲ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان معتبر است');
     expect(html).toContain('تا زمان تأیید رویداد تکمیل سفارش');
+    expect(html).toContain('اعطای پاداش در نمایهٔ استانی متوقف است');
+    expect(html).not.toContain('با نقش فعلی');
     expect(html).not.toMatch(/name="(points|submission|replay)"|۱۵ امتیاز|۱۶ امتیاز/);
     expect(gateway).toHaveBeenCalledTimes(ruleUrls.length);
     for (const [, init] of gateway.mock.calls) {
@@ -838,6 +869,9 @@ describe('inactive order rule creation', () => {
     jest.mocked(currentSession).mockResolvedValue(admin);
     grants.mockResolvedValueOnce(availableRules());
     const html = await render();
+    expect(html).not.toMatch(
+      /اعطای پاداش در نمایهٔ استانی|تا زمان تأیید رویداد تکمیل سفارش|با نقش فعلی/,
+    );
     const markup =
       html
         .match(/<form[^>]*>[^]*?<\/form>/g)
@@ -870,6 +904,8 @@ describe('inactive order rule creation', () => {
     ['closed', { items: [own], orderRuleCreationAvailable: false }, 200, 'RESTRICTED'],
     ['legacy', { items: [own] }, 200, 'UNAVAILABLE'],
     ['invalid', { items: [own], orderRuleCreationAvailable: 'true' }, 200, 'UNAVAILABLE'],
+    ['string false', { items: [own], orderRuleCreationAvailable: 'false' }, 200, 'UNAVAILABLE'],
+    ['failed restriction', { items: [own], orderRuleCreationAvailable: false }, 503, 'UNAVAILABLE'],
     ['offline', { items: [own], orderRuleCreationAvailable: true }, 503, 'UNAVAILABLE'],
     [
       'foreign',
@@ -887,8 +923,9 @@ describe('inactive order rule creation', () => {
       expect(html).toContain(
         kind === 'RESTRICTED' ? 'تا زمان تأیید رویداد تکمیل سفارش' : 'امکان ثبت قاعده تأیید نشد',
       );
-      if (scenario !== 'foreign' && scenario !== 'offline')
-        expect(html).toContain('تکمیل تعمیر و نگهداری');
+      if (kind === 'UNAVAILABLE')
+        expect(html).not.toMatch(/اعطای پاداش در نمایهٔ استانی|تا زمان تأیید رویداد تکمیل سفارش/);
+      if (scenario !== 'foreign' && status === 200) expect(html).toContain('تکمیل تعمیر و نگهداری');
       gateway.mockClear();
       expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({ kind });
       expect(gateway).toHaveBeenCalledTimes(1);
@@ -1154,7 +1191,11 @@ describe('inactive order rule creation', () => {
     grants.mockImplementation(async () => availableRules());
     for (const role of ['ORGANIZATION_ADMIN', 'UNION_ADMIN']) {
       jest.mocked(currentSession).mockResolvedValue(member([role]));
-      expect(await render()).not.toContain('name="points"');
+      const html = await render();
+      expect(html).toContain('با نقش فعلی فقط می‌توانید قواعد را مشاهده کنید');
+      expect(html).not.toMatch(
+        /name="(points|submission|replay)"|تا زمان تأیید رویداد تکمیل سفارش/,
+      );
     }
     const form = await drawnForm();
     for (const session of [
@@ -1174,6 +1215,7 @@ describe('inactive order rule creation', () => {
       },
     ]) {
       jest.mocked(currentSession).mockResolvedValue(session);
+      expect(await submitRewardRuleReview(form, null)).toEqual({ kind: 'REFUSED' });
       expect(await submitRewardRule({ kind: 'IDLE' }, form)).toEqual({ kind: 'REFUSED' });
     }
     jest.mocked(currentSession).mockResolvedValue(null);

@@ -25,6 +25,7 @@ import { actingScope } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
 import { RewardRuleForm } from './RewardRuleForm';
 import {
+  Alert,
   AppShell,
   Button,
   ButtonLink,
@@ -353,6 +354,25 @@ export default async function RewardRulesPage({
             )
           }
         >
+          {/* Explain the documented provincial policy (docs/province-profile.md) only for
+              confirmed restrictions. The API flag covers registration, never grant eligibility. */}
+          {result.kind === 'OK' && result.data.orderRuleCreationAvailable === false && (
+            <Alert title="اعطای پاداش در نمایهٔ استانی متوقف است">
+              <p>
+                «معتبر» یعنی قاعده در زمان بررسی فعال است. تکمیل سفارش خرید حتی با وجود قاعدهٔ معتبر
+                امتیازی ایجاد نمی‌کند.
+              </p>
+              <p>
+                تا زمان تأیید رویداد تکمیل سفارش، ثبت قاعده برای این رویداد حتی به‌صورت غیرفعال در
+                دسترس نیست.
+              </p>
+            </Alert>
+          )}
+          {result.kind === 'OK' && creation === null && (
+            <p className="text-sm text-content-muted">
+              با نقش فعلی فقط می‌توانید قواعد را مشاهده کنید.
+            </p>
+          )}
           {ordersOnly && (
             <OrderPreviewForm
               context={pageContext(session)}
@@ -393,7 +413,7 @@ export default async function RewardRulesPage({
                   </div>
                   <dl className="grid gap-3 tabular-nums sm:grid-cols-2 lg:grid-cols-4">
                     <div>
-                      <dt className="text-sm text-content-muted">پاداش هر رویداد</dt>
+                      <dt className="text-sm text-content-muted">امتیاز تعیین‌شده در قاعده</dt>
                       <dd>{points(rule.points)}</dd>
                     </div>
                     <div>
@@ -420,7 +440,7 @@ export default async function RewardRulesPage({
             </ul>
           )}
         </Section>
-        {creation?.kind === 'AVAILABLE' ? (
+        {creation?.kind === 'AVAILABLE' && (
           <Section
             headingId="create-order-rule"
             title="ثبت قاعدهٔ غیرفعال برای تکمیل سفارش"
@@ -432,14 +452,11 @@ export default async function RewardRulesPage({
               submission={creation.submission}
             />
           </Section>
-        ) : (
-          creation && (
-            <p role="status" className="text-sm text-content-muted">
-              {creation.kind === 'RESTRICTED'
-                ? 'تا زمان تأیید رویداد تکمیل سفارش برای اعطای پاداش، ثبت قاعده حتی به‌صورت غیرفعال در دسترس نیست.'
-                : 'امکان ثبت قاعده تأیید نشد. برای بررسی دوباره، صفحه را تازه کنید.'}
-            </p>
-          )
+        )}
+        {creation?.kind === 'UNAVAILABLE' && (
+          <p role="status" className="text-sm text-content-muted">
+            امکان ثبت قاعده تأیید نشد. برای بررسی دوباره، صفحه را تازه کنید.
+          </p>
         )}
         <Section
           headingId="participation-rules"
