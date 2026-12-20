@@ -1,5 +1,18 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { RastaError, runWithContext } from '@rasta/nest-common';
+import { VersioningType, type INestApplication } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import {
+  AllExceptionsFilter,
+  AUTH_OPTIONS,
+  AuthGuard,
+  EXCEPTION_FILTER_LOGGER,
+  RastaError,
+  RequestContextMiddleware,
+  RolesGuard,
+  runWithContext,
+} from '@rasta/nest-common';
+import http from 'supertest';
+import { BUYER_APPROVAL_DEPENDENCIES, PurchaseOrderController } from './purchase-order.controller';
 import { Test } from '@nestjs/testing';
 import { expectNotDisclosed } from '@rasta/testing';
 import { PolicyRepository } from '../policy/policy.repository';
@@ -1146,23 +1159,219 @@ describe('internal buyer approval terms', () => {
     const insert = jest.fn().mockResolvedValue(1);
     Object.assign(f.writer, { $queryRaw: query, $executeRaw: insert });
     const enqueueAudit = jest.fn().mockResolvedValue(undefined);
+    const requestDeps = {
+      ...f.deps,
+      policyRepository: { active: f.active, lock: f.lock },
+      policies: { snapshot: f.snapshot },
+      store,
+      enqueueAudit,
+    };
     const request = (command: unknown = choice, context: Partial<typeof buyer> = {}) =>
       runWithContext({ ...buyer, ...context }, () =>
         requestBuyerApproval(
-          {
-            ...f.deps,
-            policyRepository: { active: f.active, lock: f.lock },
-            policies: { snapshot: f.snapshot },
-            store,
-            enqueueAudit,
-          },
+          requestDeps,
           rfqId,
           command,
           idempotentRequest({ 'idempotency-key': 'approval-request' }),
         ),
       );
-    return { ...f, request, query, insert, claim, complete, release, enqueueAudit };
+    return { ...f, requestDeps, request, query, insert, claim, complete, release, enqueueAudit };
   }
+
+  describe('POST /v1/rfqs/:id/purchase-order', () => {
+    const path = '/v1/rfqs/' + rfqId + '/purchase-order';
+    const key = 'approval-request';
+    const confidential = [unitPriceMinor, amountMinor, 'پاسخ محرمانه'];
+    let app: INestApplication;
+    let f: Awaited<ReturnType<typeof openingFixture>>;
+
+    beforeEach(async () => {
+      f = await openingFixture();
+      const tokenVerifier = {
+        verifyUserToken: async (token: string) => {
+          const org = token === 'foreign' ? first.supplierOrganizationId : organizationId;
+          const roles = token === 'reader' ? ['PROCUREMENT_USER'] : buyer.roles;
+          return {
+            sub: buyer.subject,
+            issuer: token === 'no-issuer' ? undefined : buyer.issuer,
+            rastaUserId: token === 'unlinked' ? undefined : buyer.userId,
+            organizationId: org,
+            organizationIds: [org],
+            organizationRoles: roles.map((role) => org + ':' + role),
+            roles,
+            username: 'test',
+            expiresAt: Date.now() + 60_000,
+          };
+        },
+      };
+      const module = await Test.createTestingModule({
+        controllers: [PurchaseOrderController],
+        providers: [
+          AllExceptionsFilter,
+          { provide: ENV, useValue: f.env },
+          { provide: BUYER_APPROVAL_DEPENDENCIES, useValue: f.requestDeps },
+          {
+            provide: AUTH_OPTIONS,
+            useValue: { serviceName: 'procurement-service', tokenVerifier },
+          },
+          { provide: APP_GUARD, useClass: AuthGuard },
+          { provide: APP_GUARD, useClass: RolesGuard },
+          {
+            provide: EXCEPTION_FILTER_LOGGER,
+            useValue: { debug: jest.fn(), warn: jest.fn(), error: jest.fn() },
+          },
+        ],
+      }).compile();
+      app = module.createNestApplication({ logger: false });
+      app.enableVersioning({ type: VersioningType.URI });
+      app.useGlobalFilters(module.get(AllExceptionsFilter));
+      const context = new RequestContextMiddleware();
+      app.use(context.use.bind(context));
+      await app.init();
+    });
+
+    afterEach(async () => {
+      await app.close();
+    });
+
+    const post = (token = 'buyer') =>
+      http(app.getHttpServer())
+        .post(path)
+        .set('Authorization', 'Bearer ' + token)
+        .set('Idempotency-Key', key);
+
+    it('returns one pending receipt on replay, rechecks the round and never issues an order', async () => {
+      const accepted = await post()
+        .send(choice)
+        .expect(202)
+        .expect('Cache-Control', 'private, no-store');
+      expect(accepted.body).toStrictEqual({
+        approvalId: expect.stringMatching(/^POA_[0-9A-Z]{26}$/),
+      });
+      const [, endpoint, storedKey, , status, body, , targetId] = f.complete.mock.calls[0]!;
+      expect([endpoint, storedKey, status, body, targetId]).toEqual([
+        'POST /v1/rfqs/{id}/purchase-order',
+        key,
+        202,
+        accepted.body,
+        accepted.body.approvalId,
+      ]);
+      f.claim.mockResolvedValue({ kind: 'REPLAY', status, body, targetId });
+      f.query.mockResolvedValue([{ id: targetId, matches: true }]);
+      await post()
+        .send(choice)
+        .expect(202, accepted.body)
+        .expect('Cache-Control', 'private, no-store');
+      expect(f.claim.mock.calls[1]!.slice(0, 3)).toEqual(f.claim.mock.calls[0]!.slice(0, 3));
+      expect(f.lockRfq).toHaveBeenCalledTimes(2);
+
+      const hidden = [...confidential, accepted.body.approvalId];
+      f.read.mockResolvedValueOnce({ ...live, memberships: [] });
+      const revoked = await post().send(choice).expect(403);
+      const foreign = await post('foreign').send(choice).expect(404);
+      expectNotDisclosed([revoked.body, foreign.body], hidden);
+      expect(f.claim).toHaveBeenCalledTimes(2);
+
+      f.query.mockResolvedValueOnce([{ id: targetId, matches: false }]);
+      const stale = await post().send(choice).expect(409);
+      expect(stale.body.details).toMatchObject([{ code: 'APPROVAL_STALE' }]);
+      expectNotDisclosed(stale.body, hidden);
+      expect(f.insert).toHaveBeenCalledTimes(1);
+      expect(f.insert.mock.calls[0]![0].join(' ')).toMatch(
+        /INSERT INTO purchase_order_approval_request\s+.*'PENDING'/s,
+      );
+      expect(f.complete).toHaveBeenCalledTimes(1);
+      expect(f.enqueueAudit).toHaveBeenCalledTimes(1);
+      expect(f.enqueueAudit).toHaveBeenCalledWith(
+        f.writer,
+        expect.objectContaining({
+          action: 'REQUESTED',
+          organizationId,
+          rfqId,
+          actorId: buyer.userId,
+          approvalId: targetId,
+        }),
+      );
+      expectNotDisclosed(f.enqueueAudit.mock.calls[0]![1], confidential);
+      expect(f.enqueue).toHaveBeenCalled();
+      for (const [, event] of f.enqueue.mock.calls) {
+        expect(event.eventName).toBe('QUOTATION_ACCESSED');
+        expectNotDisclosed(event.payload, confidential);
+      }
+    });
+
+    it('enforces authentication, command authority and the provincial feature gate before claiming', async () => {
+      await http(app.getHttpServer())
+        .post(path)
+        .set('Idempotency-Key', key)
+        .send(choice)
+        .expect(401);
+      await post('unlinked').send(choice).expect(403);
+      await post('reader').send(choice).expect(403);
+      await post('foreign').send(choice).expect(404);
+      f.env.RASTA_PROVINCE_PROFILE = { provinceId: 'test', modules: ['procurement'] };
+      await post().send(choice).expect(403);
+      expect(f.read).not.toHaveBeenCalled();
+      expect(f.claim).not.toHaveBeenCalled();
+      expect(f.insert).not.toHaveBeenCalled();
+    });
+
+    it('rejects missing keys, client pricing and issuance fields before selection', async () => {
+      await post().unset('Idempotency-Key').send(choice).expect(400);
+      for (const extra of [
+        { amountMinor },
+        { approvalRequestId: 'POA_' + '1'.repeat(26) },
+        { organizationId },
+      ]) {
+        const response = await post()
+          .send({ ...choice, ...extra })
+          .expect(400);
+        expectNotDisclosed(response.body, confidential);
+      }
+      expect(f.findRfq).not.toHaveBeenCalled();
+      expect(f.claim).not.toHaveBeenCalled();
+      expect(f.insert).not.toHaveBeenCalled();
+    });
+
+    it('refuses selection when the issuer is missing for conflict checks', async () => {
+      await post('no-issuer').send(choice).expect(403);
+      expect(f.insert).not.toHaveBeenCalled();
+      expect(f.complete).not.toHaveBeenCalled();
+    });
+
+    it('rejects stale versions and quotations outside this RFQ without opening a round', async () => {
+      const stale = await post()
+        .send({ ...choice, expectedVersion: rfq.version - 1 })
+        .expect(409);
+      const foreign = await post()
+        .send({ ...choice, quotationId: bid('9').id })
+        .expect(404);
+      expectNotDisclosed([stale.body, foreign.body], confidential);
+      expect(f.fetchStanding).not.toHaveBeenCalled();
+      expect(f.insert).not.toHaveBeenCalled();
+      expect(f.enqueueAudit).not.toHaveBeenCalled();
+      expect(f.complete).not.toHaveBeenCalled();
+    });
+
+    it('never issues directly when no approval step covers the sealed amount', async () => {
+      f.snapshot.mockResolvedValueOnce({ ...f.policy, steps: f.policy.steps.slice(0, 1) });
+      const response = await post().send(choice).expect(422);
+      expect(response.body.details).toMatchObject([{ code: 'APPROVAL_POLICY_REQUIRED' }]);
+      expectNotDisclosed(response.body, confidential);
+      expect(f.insert).not.toHaveBeenCalled();
+      expect(f.enqueueAudit).not.toHaveBeenCalled();
+      expect(f.complete).not.toHaveBeenCalled();
+      expect(f.release).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails closed without completing the key when the audit cannot be enqueued', async () => {
+      f.enqueueAudit.mockRejectedValueOnce(new Error('audit unavailable'));
+      const response = await post().send(choice).expect(500);
+      expectNotDisclosed(response.body, [...confidential, 'audit unavailable']);
+      expect(f.complete).not.toHaveBeenCalled();
+      expect(f.release).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it('holds the claim before selection and freezes the exact terms and only applicable steps before completing it', async () => {
     const f = await openingFixture();
