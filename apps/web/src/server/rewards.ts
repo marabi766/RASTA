@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 
 import { EnvValidationError } from '@rasta/config';
 import { ID_PREFIXES, prefixedIdSchema } from '@rasta/contracts';
@@ -363,6 +363,42 @@ export async function fetchMyIssuance(
     }),
   );
   return { kind: 'OK', data: { summary: result.data.summary, history } };
+}
+
+// Keep the comparison in this browser view only. Losing access unmounts it, even
+// if the same person later recovers access. Token rotation within a login is fine.
+export function issuanceRefresh(
+  session: WebSession,
+  result: ReadResult<IssuanceHistory>,
+): { scope: string; readId: string; summary: IssuanceHistory['summary'] | null } | null {
+  const owner = rewardOwner(session);
+  if (
+    !owner ||
+    !moduleEnabled('insurance') ||
+    result.kind === 'FORBIDDEN' ||
+    result.kind === 'NOT_FOUND' ||
+    (result.kind === 'UNAVAILABLE' && result.status === 401)
+  )
+    return null;
+
+  const scope = createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        'rasta-web/issuance-refresh/v1',
+        session.subject,
+        session.csrfToken,
+        session.issuedAt,
+        owner.organizationId.value,
+        owner.userId.value,
+      ]),
+    )
+    .digest('base64url');
+  // An unchanged response is still a new read. No totals go into the key or URL.
+  return {
+    scope,
+    readId: randomUUID(),
+    summary: result.kind === 'OK' ? result.data.summary : null,
+  };
 }
 
 export function readPurchaseEvaluation(

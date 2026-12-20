@@ -1,0 +1,178 @@
+import { Readable } from 'node:stream';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import type * as Transport from '@/server/credential-fetch';
+import { credentialFetch } from '@/server/credential-fetch';
+import { currentSession } from '@/server/current-session';
+import { pageContext } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
+import { nonStandardSpelling } from '@/test/orthography';
+import {
+  empty,
+  fixture,
+  issuanceUrl,
+  issued,
+  member,
+  mixed,
+  revoked,
+  stubReads,
+} from './issuance-fixtures';
+import RewardsPage from './page';
+
+const mockRefresh = jest.fn();
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: mockRefresh }) }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    WEB_SESSION_SECRET: 'test-only-issuance-context',
+  }),
+}));
+jest.mock('@/server/credential-fetch', () => ({
+  ...jest.requireActual<typeof Transport>('@/server/credential-fetch'),
+  credentialFetch: jest.fn(),
+}));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+
+const gateway = jest.mocked(credentialFetch);
+const button = { name: 'به‌روزرسانی سابقهٔ صدور' };
+const compensated = {
+  source: 'FIXTURE',
+  history: [{ ...issued, compensationPoints: -issued.originalPoints, remainingPoints: 0 }, revoked],
+  summary: { originalPoints: '14346', compensationPoints: '-14346', remainingPoints: '0' },
+};
+
+// jsdom lacks timeout signals. The transport double answers synchronously.
+beforeAll(() => {
+  AbortSignal.timeout ??= () => new AbortController().signal;
+});
+
+beforeEach(() => {
+  gateway.mockReset();
+  mockRefresh.mockReset();
+});
+
+// jsdom lacks Response. Keep the real gateway's body reader and schema checks.
+function json(data: unknown, init?: ResponseInit): Response {
+  const status = init?.status ?? 200;
+  return {
+    status,
+    ok: status === 200,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    body: Readable.toWeb(Readable.from([Buffer.from(JSON.stringify(data))])),
+  } as unknown as Response;
+}
+
+async function page(
+  data: unknown,
+  session: WebSession = member(),
+  status = 200,
+): Promise<React.JSX.Element> {
+  jest.mocked(currentSession).mockResolvedValue(session);
+  stubReads(gateway, session, data, status, json);
+  const searchParams = Promise.resolve({ ctx: pageContext(session), issuance: 'retained' });
+  return RewardsPage({ searchParams });
+}
+
+function comparison(): HTMLElement {
+  const section = screen.getByRole('region', { name: /امتیازهای من از صدور بیمه‌نامه.*شبیه‌سازی/ });
+  return within(section).getByRole('status');
+}
+
+function refresh(): void {
+  const before = mockRefresh.mock.calls.length;
+  fireEvent.click(screen.getByRole('button', button));
+  expect(mockRefresh).toHaveBeenCalledTimes(before + 1);
+  expect(comparison()).toBeEmptyDOMElement();
+}
+
+function expectChanges(...values: string[]): void {
+  const status = comparison();
+  expect(status).toHaveTextContent('کل سابقهٔ صدور از آخرین دریافت موفق');
+  expect(nonStandardSpelling(status.innerHTML)).toBeNull();
+  expect(
+    Array.from(status.querySelectorAll('dd bdi[dir="ltr"]'), (node) => node.textContent),
+  ).toEqual(values);
+}
+
+it('compares the whole fixture even under a filter, advancing the baseline on replay and compensation', async () => {
+  const view = render(await page(fixture));
+  expect(comparison()).toBeEmptyDOMElement();
+  refresh();
+  view.rerender(await page(fixture));
+  expectChanges('۰', '۰', '۰');
+  expect(comparison()).toHaveTextContent('تغییری نکرده است');
+  refresh();
+  view.rerender(await page(compensated));
+  expectChanges('۰', '−۱۲٬۳۴۵', '−۱۲٬۳۴۵');
+  expect(comparison()).not.toHaveTextContent('تغییری نکرده است');
+  refresh();
+  view.rerender(await page(compensated));
+  expectChanges('۰', '۰', '۰');
+  const reads = gateway.mock.calls.filter(([url]) => String(url) === issuanceUrl);
+  expect(reads).toHaveLength(4);
+  for (const [, init] of reads) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+  }
+  expect(view.container.innerHTML).not.toMatch(
+    /private-active|private-revoked|issuanceId|990001|۹۹۰٬۰۰۱/,
+  );
+});
+
+it('uses a fresh navigation as the baseline without announcing an unsolicited change', async () => {
+  const view = render(await page(empty));
+  view.rerender(await page(fixture));
+  expect(comparison()).toBeEmptyDOMElement();
+  refresh();
+  view.rerender(await page(mixed));
+  expectChanges('+۱۵۴', '−۹۹', '+۵۵');
+});
+
+it.each([503, 200])(
+  'hides stale changes after a failed read (%i) and retries from the last success',
+  async (status) => {
+    const view = render(await page(empty));
+    refresh();
+    view.rerender(await page(fixture));
+    expectChanges('+۱۴٬۳۴۶', '−۲٬۰۰۱', '+۱۲٬۳۴۵');
+    refresh();
+    view.rerender(await page({ ...mixed, summary: empty.summary }, member(), status));
+    expect(comparison()).toBeEmptyDOMElement();
+    expect(screen.getByText('دریافت امتیازهای صدور بیمه‌نامه ممکن نشد')).toBeInTheDocument();
+    refresh();
+    view.rerender(await page(mixed));
+    expectChanges('+۱۵۴', '−۹۹', '+۵۵');
+  },
+);
+
+it.each([
+  ['login', { ...member(), csrfToken: 'new-login' }],
+  ['tenant', member('ORG-B')],
+] as const)('discards an in-flight comparison on a different %s', async (_, next) => {
+  const view = render(await page(fixture));
+  refresh();
+  view.rerender(await page(empty, next));
+  expect(comparison()).toBeEmptyDOMElement();
+  expect(view.container).not.toHaveTextContent('۱۴٬۳۴۶');
+  refresh();
+  view.rerender(await page(mixed, next));
+  expectChanges('+۱۴٬۵۰۰', '−۲٬۱۰۰', '+۱۲٬۴۰۰');
+});
+
+it.each([401, 403, 404])(
+  'clears comparisons and the baseline on access loss (%i)',
+  async (status) => {
+    const view = render(await page(fixture));
+    refresh();
+    view.rerender(await page(mixed));
+    expectChanges('+۱۵۴', '−۹۹', '+۵۵');
+    refresh();
+    view.rerender(await page(fixture, member(), status));
+    expect(screen.queryByRole('button', button)).toBeNull();
+    expect(view.container).not.toHaveTextContent(/آخرین دریافت موفق|۱۴٬۵۰۰|۱۴٬۳۴۶/);
+    view.rerender(await page(fixture, member(), 503));
+    refresh();
+    view.rerender(await page(empty));
+    expect(comparison()).toBeEmptyDOMElement();
+  },
+);
