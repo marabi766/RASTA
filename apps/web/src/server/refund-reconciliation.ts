@@ -93,7 +93,7 @@ const reconciliation = z.strictObject({
   resolutions: z.array(proposal),
   requeues: z.array(
     z.strictObject({
-      id: z.string(),
+      id: z.string().min(1),
       taskId,
       reason: z.string(),
       requestedBy: z.string(),
@@ -106,6 +106,7 @@ type Escalation = z.infer<typeof escalation>;
 type QueueItem = Omit<Escalation, 'lastOutcome' | 'status'> & { selection: string };
 export type RefundDetail = {
   paymentIntentId: string;
+  requeuedAt: string[];
   requeue: {
     id: string;
     kind: Escalation['kind'];
@@ -161,12 +162,26 @@ async function readDetail(
     task.lastOutcome !== row.lastOutcome ||
     task.doneAt !== null ||
     task.resolution !== null ||
-    task.resolvedBy !== null ||
-    requeues.some((entry) => entry.taskId === row.id && Date.parse(entry.createdAt) >= since)
+    task.resolvedBy !== null
   )
     return { kind: 'STALE' };
 
-  // The endpoint includes older tasks. A requeue can also reuse the same task ID.
+  // Requeues span earlier escalations of this task, never other tasks on the payment.
+  const requeuedAt: string[] = [];
+  const requeueIds = new Set<string>();
+  const created = Date.parse(task.createdAt);
+  for (const entry of requeues) {
+    if (requeueIds.has(entry.id)) return malformed;
+    requeueIds.add(entry.id);
+    if (entry.taskId !== task.id) continue;
+    const time = Date.parse(entry.createdAt);
+    if (time >= since) return { kind: 'STALE' };
+    if (time < created) return malformed;
+    requeuedAt.push(new Date(time).toISOString());
+  }
+  requeuedAt.sort((a, b) => Date.parse(b) - Date.parse(a));
+
+  // Proposals belong to the current escalation only.
   const proposals: RefundDetail['proposals'] = [];
   const seen = new Set<string>();
   for (const entry of resolutions) {
@@ -202,9 +217,9 @@ async function readDetail(
           taskId: task.id,
           since,
         }),
-        baseline: requestDigest(session, REQUEUE_PURPOSE, { task, proposals }),
+        baseline: requestDigest(session, REQUEUE_PURPOSE, { task, proposals, requeuedAt }),
       };
-  return { kind: 'OK', detail: { paymentIntentId, proposals, requeue } };
+  return { kind: 'OK', detail: { paymentIntentId, proposals, requeuedAt, requeue } };
 }
 
 export function mayReadRefundQueue(session: WebSession): boolean {

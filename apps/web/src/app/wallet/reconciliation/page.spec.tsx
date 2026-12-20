@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { formatJalaliDateTime } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
+import { fetchRefundQueue } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { submitRequeue } from './actions';
@@ -182,6 +183,11 @@ async function render(
   return html;
 }
 
+function detailTimes(html: string): string[] {
+  const [beforeQueue = ''] = html.split('<table', 1);
+  return Array.from(beforeQueue.matchAll(/<time dateTime="([^"]+)"/gi), (match) => match[1]!);
+}
+
 function selected(
   html: string,
   index = 0,
@@ -270,6 +276,7 @@ it('uses API membership for mixed queues and drops a rejected review on refresh'
   expect(params.awaitingReview).toBe('true');
   detailResponse = {
     ...detail(),
+    requeues: [requeue],
     resolutions: [
       { ...pending, id: 'PRR_' + '2'.repeat(26), proposedAt: '2026-10-10T10:30:00.000Z' },
       rejected,
@@ -277,6 +284,7 @@ it('uses API membership for mixed queues and drops a rejected review on refresh'
   };
   const open = await render(params);
   expect(open).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
+  expect(open).toContain(formatJalaliDateTime(requeue.createdAt));
   expect(open).not.toContain('پیشنهاد رد شده');
 
   detailResponse = { ...detail(), resolutions: [rejected] };
@@ -448,6 +456,7 @@ it('rereads the credited refund and its current proposals on every open', async 
   expect(open).toContain('سابقهٔ پیشنهادها برای پرداخت');
   expect(open).toContain('در انتظار تأیید');
   expect(open).toContain(formatJalaliDateTime(proposedAt));
+  expect(open).toContain('برای این مورد بازگشتی به صف ثبت نشده است');
   expect(open).not.toContain('زمان تصمیم');
 
   const older = '2026-10-10T08:00:00.000Z';
@@ -479,6 +488,51 @@ it('rereads the credited refund and its current proposals on every open', async 
   ]);
 });
 
+it('shows only this task’s prior requeue times newest first, even without proposals', async () => {
+  const params = selected(await render());
+  const earlier = '2026-10-10T07:15:00.000Z';
+  const unrelated = '2026-10-10T08:45:00.000Z';
+  detailResponse = {
+    ...detail(),
+    resolutions: [],
+    requeues: [
+      { ...requeue, id: 'PRQ_' + '2'.repeat(26), createdAt: earlier },
+      { ...requeue, id: 'PRQ_' + '3'.repeat(26), taskId: items[1]!.id, createdAt: unrelated },
+      requeue,
+    ],
+  };
+  const result = await fetchRefundQueue(actor, { kind: 'valid', params });
+  expect(result).toMatchObject({
+    kind: 'OK',
+    detail: { requeuedAt: [requeue.createdAt, earlier], proposals: [] },
+  });
+  expect(JSON.stringify(result)).not.toMatch(/private-|PRQ_|NOT_REACHED/);
+
+  const html = await render(params, true);
+  expect(html).toContain('پیشنهادی ثبت نشده است');
+  expect(html).toContain('۲ بار به صف بررسی بازگشته است');
+  expect(html).toContain(formatJalaliDateTime(requeue.createdAt));
+  expect(html).toContain(formatJalaliDateTime(earlier));
+  expect(detailTimes(html)).toEqual([requeue.createdAt, earlier]);
+  expect(html).not.toContain(formatJalaliDateTime(unrelated));
+  expect(html).toContain('name="ticket"');
+});
+
+it('cannot carry visible requeues into another organization even with a fresh context', async () => {
+  detailResponse = { ...detail(), requeues: [requeue] };
+  const params = selected(await render());
+  expect(await render(params)).toContain(formatJalaliDateTime(requeue.createdAt));
+  const count = requests.length;
+  actor = session('ORG-B');
+  for (const ctx of [params.ctx, pageContext(actor)]) {
+    const html = await render({ ...params, ctx });
+    expect(html).toContain('دیگر معتبر نیست');
+    expect(detailTimes(html)).toEqual([]);
+    expect(html).not.toContain(formatJalaliDateTime(requeue.createdAt));
+  }
+  expect(requests).toHaveLength(count);
+});
+
 it('opens an uncredited refund on its own page for a system resolver', async () => {
   actor = session('ORG-A', ['SYSTEM_ADMIN']);
   response = newerPage;
@@ -491,11 +545,13 @@ it('opens an uncredited refund on its own page for a system resolver', async () 
     'دیگر معتبر نیست',
   );
   expect(requests).toHaveLength(count);
-  detailResponse = { ...detail(1), resolutions: [] };
+  detailResponse = { ...detail(1), resolutions: [], requeues: [requeue] };
   disclosure = { provider: 'private-provider' };
   const html = await render({ ...params, paymentIntentId: 'PAY-B', organizationId: 'ORG-B' });
   expect(html).toContain('پیشنهادی ثبت نشده است');
   expect(html).toContain('وضعیت شبیه‌سازی پرداخت مشخص نیست');
+  expect(html).toContain('برای این مورد بازگشتی به صف ثبت نشده است');
+  expect(detailTimes(html)).toEqual([]);
   expect(html).not.toContain('PAY-B');
   expect(requests.at(-3)?.url.search).toBe('?limit=10&cursor=PRT_PAY-FIRST-9');
   expect(requests.at(-2)?.url.pathname).toBe(detailPath(1));
@@ -557,6 +613,7 @@ it.each([
     { doneAt: decidedAt },
   ].map((change) => ({ task: { ...detail().task, ...change } })),
   { requeues: [{ ...requeue, createdAt: proposedAt }] },
+  { requeues: [{ ...requeue, createdAt: escalatedAt }] },
   { resolutions: [{ ...rejected, status: 'APPROVED' }] },
 ])('discards stale detail after a concurrent change %#', async (change) => {
   const params = selected(await render());
@@ -564,6 +621,19 @@ it.each([
   const html = await render(params);
   expect(html).toContain('دیگر معتبر نیست');
   expect(html).not.toMatch(/PAY-|سابقهٔ پیشنهادها|name="cursor"/);
+});
+
+it.each([
+  [requeue, requeue],
+  [{ ...requeue, createdAt: '2026-10-10T06:59:00.000Z' }],
+  [{ ...requeue, createdAt: 'private-invalid' }],
+  [{ ...requeue, organizationId: 'ORG-B' }],
+])('withholds malformed requeue history and the write form %#', async (...requeues) => {
+  const params = selected(await render());
+  detailResponse = { ...detail(), resolutions: [], requeues };
+  const html = await render(params);
+  expect(html).toContain('CONTRACT_MISMATCH');
+  expect(html).not.toMatch(/PAY-|سابقهٔ بازگشت/);
 });
 
 it.each([
@@ -732,6 +802,8 @@ describe('admin requeue', () => {
     response = { ...empty, items: [{ ...items[0], escalatedAt: proposedAt }] };
     expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
     response = first;
+    detailResponse = { ...detail(), resolutions: [], requeues: [requeue] };
+    expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
     for (const proposal of [pending, rejected]) {
       detailResponse = { ...detail(), resolutions: [proposal] };
       expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
