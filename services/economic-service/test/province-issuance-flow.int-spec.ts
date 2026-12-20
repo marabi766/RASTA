@@ -79,10 +79,33 @@ async function start() {
   });
   const readIssuance = jest.fn<Promise<unknown>, [string, string]>();
   const root = AppModule.forRoot(env);
-  const provider = issuancePostingFixtureProvider({
-    profile: env.RASTA_PROVINCE_PROFILE,
-    readIssuance,
-  });
+  const resolveFixture = jest.fn(
+    (owner: { organizationId: string; beneficiaryUserId: string }) => ({
+      rule: {
+        organizationId: owner.organizationId,
+        ruleId,
+        source: 'FIXTURE',
+        status: 'ACTIVE',
+        kind,
+        validFrom: issuedAt,
+        validTo: null,
+        points: 50,
+        periodType: 'MONTH',
+        periodCap: 80,
+      },
+      usage: {
+        organizationId: owner.organizationId,
+        beneficiaryUserId: owner.beneficiaryUserId,
+        ruleId,
+        periodKey: '2026-03',
+        usedPoints: 0,
+      },
+    }),
+  );
+  const provider = issuancePostingFixtureProvider(
+    { profile: env.RASTA_PROVINCE_PROFILE, readIssuance },
+    resolveFixture,
+  );
   root.providers = [...(root.providers ?? []), provider];
 
   // Keep the application guards, context and controller. No DB, broker or live verifier.
@@ -125,15 +148,17 @@ async function start() {
   const app = moduleRef.createNestApplication();
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
   await app.init();
-  return { app, readIssuance, databaseAccess, enqueue };
+  return { app, readIssuance, resolveFixture, databaseAccess, enqueue };
 }
 
 describe('provincial issuance reconciliation through AppModule', () => {
   it.each(['delivery', 'sweep'])('%s wins the capped revocation race', async (winner) => {
-    const { app, readIssuance, databaseAccess, enqueue } = await start();
+    const { app, readIssuance, resolveFixture, databaseAccess, enqueue } = await start();
     try {
       const simulation = app.get(IssuancePostingSimulation);
       const issued = {
+        organizationId,
+        issuanceId,
         beneficiaryUserId,
         kind,
         issuedAt,
@@ -142,49 +167,56 @@ describe('provincial issuance reconciliation through AppModule', () => {
         status: 'ISSUED',
         revokedAt: null,
       };
-      const post = async (tenant: string, id: string, points: number): Promise<void> => {
-        const scope = { organizationId: tenant, beneficiaryUserId, issuanceId: id };
-        const rule = {
-          organizationId: tenant,
-          ruleId,
-          source: 'FIXTURE',
-          status: 'ACTIVE',
-          kind,
-          validFrom: issuedAt,
-          validTo: null,
-          points: 50,
-          periodType: 'MONTH',
-          periodCap: 80,
-        };
-        const usage = {
-          organizationId: tenant,
-          beneficiaryUserId,
-          ruleId,
-          periodKey: '2026-03',
-          usedPoints: 0,
-        };
-        readIssuance.mockResolvedValueOnce({ ...issued, ...scope });
-        await expect(
-          runWithContext(system(tenant), () =>
-            simulation.simulate(scope, { rule, usage }, new Date(issuedAt)),
-          ),
-        ).resolves.toStrictEqual({
-          status: 'SIMULATED',
-          addedPoints: points,
-          frozenPoints: points,
-        });
-      };
-      await post(organizationId, activeId, 50);
-      await post(organizationId, issuanceId, 30);
-      await post(foreign, issuanceId, 50);
+      const post = (tenant = organizationId, id = issuanceId) =>
+        runWithContext(system(tenant), () =>
+          simulation.deliverIssuance({ organizationId: tenant, issuanceId: id }, asOf),
+        );
+      const buyer = reader(app);
+      const unconfirmed = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+      const foreignIssued = { ...issued, organizationId: foreign };
+      readIssuance
+        .mockRejectedValueOnce(new Error('private owner outage'))
+        .mockResolvedValueOnce({ ...issued, verified: false })
+        .mockResolvedValueOnce(foreignIssued);
+      await expect(post()).resolves.toStrictEqual({
+        status: 'REFUSED',
+        reason: 'UPSTREAM_UNAVAILABLE',
+      });
+      await expect(post()).resolves.toStrictEqual(unconfirmed);
+      await expect(post()).resolves.toStrictEqual(unconfirmed);
+      expect(resolveFixture).not.toHaveBeenCalled();
+      await buyer.statement().expect(200, { source: 'FIXTURE', statement: null });
+      expect(readIssuance.mock.calls).toStrictEqual(Array(3).fill([organizationId, issuanceId]));
+      readIssuance.mockClear();
+
+      // Only the owner supplies the beneficiary. Both retries race for the same remaining 30.
+      const activeIssued = { ...issued, issuanceId: activeId };
+      const full = { status: 'SIMULATED', addedPoints: 50, frozenPoints: 50 };
+      readIssuance.mockResolvedValueOnce(activeIssued).mockResolvedValue(issued);
+      await expect(post(organizationId, activeId)).resolves.toStrictEqual(full);
+      const results = await Promise.all([post(), post()]);
+      expect(results).toEqual(
+        expect.arrayContaining([
+          { status: 'SIMULATED', addedPoints: 30, frozenPoints: 30 },
+          { status: 'REPLAY', addedPoints: 0, frozenPoints: 30 },
+        ]),
+      );
+      readIssuance.mockResolvedValueOnce(foreignIssued);
+      await expect(post(foreign)).resolves.toStrictEqual(full);
+      expect(resolveFixture.mock.calls).toStrictEqual([
+        [activeIssued],
+        [issued],
+        [issued],
+        [foreignIssued],
+      ]);
       expect(readIssuance.mock.calls).toStrictEqual([
         [organizationId, activeId],
+        [organizationId, issuanceId],
         [organizationId, issuanceId],
         [foreign, issuanceId],
       ]);
       readIssuance.mockClear();
 
-      const buyer = reader(app);
       const otherTenant = reader(app, foreign);
       const peer = reader(app, organizationId, 'USR-PEER');
       const supplier = reader(app, organizationId, beneficiaryUserId, 'SUPPLIER');
@@ -196,15 +228,21 @@ describe('provincial issuance reconciliation through AppModule', () => {
       await otherTenant.statement().set('X-Organization-Id', organizationId).expect(403);
       await buyer.history().query({ organizationId: foreign }).expect(400);
       await buyer.statement().send({ organizationId: foreign }).expect(400);
-      await peer.statement().expect('Cache-Control', 'private, no-store').expect(200, {
-        source: 'FIXTURE',
-        statement: null,
-      });
-      await peer.history().expect(200, {
-        source: 'FIXTURE',
-        history: [],
-        summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
-      });
+      const checkPeer = async (): Promise<void> => {
+        await peer.statement().expect('Cache-Control', 'private, no-store').expect(200, {
+          source: 'FIXTURE',
+          statement: null,
+        });
+        await peer
+          .history()
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, {
+            source: 'FIXTURE',
+            history: [],
+            summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
+          });
+      };
+      await checkPeer();
       const page = { organizationId, cursor: activeId, limit: 1 };
       await expect(
         runWithContext(system(foreign), () => simulation.reconcileTenant(page, asOf)),
@@ -254,8 +292,6 @@ describe('provincial issuance reconciliation through AppModule', () => {
 
       const revoked = {
         ...issued,
-        organizationId,
-        issuanceId,
         status: 'REVOKED',
         revokedAt,
       };
@@ -312,14 +348,12 @@ describe('provincial issuance reconciliation through AppModule', () => {
         });
       await expect(deliver()).resolves.toStrictEqual(replay);
       await expect(sweep()).resolves.toStrictEqual(sweptAgain);
+      // A stale ISSUED snapshot must not resurrect the compensated award.
+      readIssuance.mockResolvedValueOnce(issued);
+      await expect(post()).resolves.toStrictEqual(unconfirmed);
       await checkBalances();
-      expect(readIssuance.mock.calls).toStrictEqual([
-        [organizationId, issuanceId],
-        [organizationId, issuanceId],
-        [organizationId, issuanceId],
-        [organizationId, issuanceId],
-        [organizationId, issuanceId],
-      ]);
+      await checkPeer();
+      expect(readIssuance.mock.calls).toStrictEqual(Array(6).fill([organizationId, issuanceId]));
     } finally {
       await app.close();
     }
