@@ -2531,6 +2531,94 @@ it('shows outstanding rules separately from posted purchase points and omits una
   expect(unknown).toMatch(/امتیاز رزروشده در انتظار ثبت<\/span><strong[^>]*>نامشخص<\/strong>/);
 });
 
+it('rechecks missing reservation amounts without inferring differences or losing purchase scope', async () => {
+  const session = member(['DRIVER'], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:DRIVER', 'ORG-B:DRIVER'],
+  });
+  jest.mocked(currentSession).mockResolvedValue(session);
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const history = await render(query);
+  const label = 'فقط پاداش‌های با مقدار رزرو نامشخص';
+  const refresh = 'بررسی دوبارهٔ این خرید';
+  expectNotDisclosed(history, [label, refresh]);
+  const selection = {
+    ...query,
+    detail: detailToken(history),
+    rule: ruleToken(history),
+    discrepancy: 'points',
+    limit: '100',
+    cursor: rewardId(501),
+    ...grantDates,
+  };
+  const { id, triggerEvent, grantedAt, points } = purchaseGrant;
+  const row = { ...owner, triggerEvent, grantedAt, matchesEvaluation: true };
+  const posted = {
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: 1220,
+    outstandingRuleCount: 0,
+    outstandingPoints: 0,
+    grants: [
+      { ...row, id, points, matchesReservationPoints: false, reservedPoints: 1202 },
+      { ...row, id: rewardId(1), points: 3, matchesReservationPoints: false },
+      { ...row, id: rewardId(2), points: 4 },
+      { ...row, id: rewardId(3), points: 5, matchesReservationPoints: true },
+      { ...row, id: rewardId(4), points: 8, matchesEvaluation: false },
+    ],
+  };
+  answer(posted);
+  const shortfall = await render({ ...selection, grants: 'shortfall' });
+  const filter = purchaseFilterQuery(shortfall, label);
+  expect(filter).toEqual({ ...selection, grants: 'incomplete' });
+  const filtered = await render({ ...filter, extra: 'private-untrusted' });
+  expect(grantRuleLinks(filtered)).toHaveLength(3);
+  expect(filtered).toMatch(
+    />۳ امتیاز<.*مغایرت دارد.*>۴ امتیاز<.*نامشخص است.*>۵ امتیاز<.*برابر است/,
+  );
+  expect(filtered).not.toContain('اختلاف با رزرو');
+  for (const html of [shortfall, filtered]) {
+    expect(html).toContain('۳ پاداش با مقدار رزرو نامشخص');
+    expect(html).toContain('۱۲ از ۱٬۲۲۰ امتیاز ثبت‌شده');
+    expect(html).toContain('در ۱ مورد مغایرت تأیید شده، اما مقدار و جهت اختلاف مشخص نیست.');
+    expect(html).toContain('جمع کسری امتیاز</dt><dd>۲ امتیاز</dd>');
+    expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱٬۲۲۰ امتیاز</);
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expectNotDisclosed(html, [id, rewardId(1), 'private-', 'IRR', balance.lifetimeCreditMinor]);
+  }
+  expect(purchaseFilterQuery(filtered, restoreGrants)).toEqual(selection);
+  const form = filtered.match(/<form\b[^>]*>.*?<\/form>/g)?.find((item) => item.includes(refresh));
+  expect(form).toContain('method="get"');
+  expect(form).toContain('action="/rewards#recent-grants"');
+  expect(form).toContain('min-h-11');
+  expect(shortfall).toContain('min-h-11 w-full text-center sm:w-auto');
+  const fields = Array.from(
+    (form ?? '').matchAll(/name="([^"]+)" value="([^"]+)"/g),
+    ([, name, value]) => [name, value],
+  );
+  expect(Object.fromEntries(fields)).toEqual(filter);
+  answer({
+    ...posted,
+    grants: posted.grants.map((grant) =>
+      grant.matchesEvaluation
+        ? { ...grant, matchesReservationPoints: true, reservedPoints: grant.points }
+        : grant,
+    ),
+  });
+  const updated = await render(filter);
+  expect(grantRuleLinks(updated)).toHaveLength(5);
+  expectNotDisclosed(updated, [label, restoreGrants, 'مغایرت تأیید شده', 'name="grants"']);
+
+  const switched = { ...session, organizationId: 'ORG-B' };
+  jest.mocked(currentSession).mockResolvedValue(switched);
+  gateway.mockClear();
+  const replay = await render({ ...filter, ctx: pageContext(switched) });
+  expect(replay).toContain('پیوند سابقه امتیازها معتبر نیست');
+  expectNotDisclosed(replay, [selection.detail, label, refresh, '۱٬۲۲۰']);
+  expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase?'))).toBe(false);
+});
+
 it('keeps excess and shortfall separate across all matched grants even when only unmatched rows are shown', async () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };
   answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
