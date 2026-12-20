@@ -3,7 +3,7 @@ import { assetIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
 import type { ContextData } from './context-sanitiser';
-import type { InAppTemplate } from './render';
+import { recordedDateSchema, type InAppTemplate } from './render';
 
 /**
  * The rule catalogue — event → notification, as data (ADR-054 § 13).
@@ -103,7 +103,7 @@ const insuranceExpiringPayload = z
     organizationId: z.string().min(1),
     policyId: z.string().min(1),
     insurerName: z.string(),
-    validTo: z.string(),
+    validTo: recordedDateSchema,
     daysRemaining: z.number().int(),
   })
   .passthrough();
@@ -153,14 +153,15 @@ const ASSET_WARNING_RECIPIENTS = ['FLEET_MANAGER', 'ORGANIZATION_ADMIN'] as cons
 // ---------------------------------------------------------------------------
 
 /** Bumped whenever any template's text changes, so a delivery can name what it rendered. */
-export const TEMPLATE_CATALOGUE_VERSION = 1;
+export const TEMPLATE_CATALOGUE_VERSION = 2;
 
 const insuranceExpiringTemplate: InAppTemplate = {
   key: 'insurance.expiring.in-app',
   version: TEMPLATE_CATALOGUE_VERSION,
-  title: 'بیمه‌نامه دستگاه در حال انقضا است',
-  body: 'بیمه‌نامه {{insurerName}} برای دستگاه {{assetId}} تا {{daysRemaining}} روز دیگر ({{validTo}}) منقضی می‌شود.',
-  requiredVariables: ['assetId', 'insurerName', 'validTo', 'daysRemaining'],
+  title: 'تاریخ انقضای بیمه‌نامهٔ دستگاه',
+  body: 'تاریخ انقضای ثبت‌شده برای بیمه‌نامهٔ دستگاه {{assetId}} نزد {{insurerName}}، {{validTo}} است.',
+  requiredVariables: ['assetId', 'insurerName', 'validTo'],
+  dateVariable: 'validTo',
   actionPath: '/assets/{{assetId}}',
 };
 

@@ -8,7 +8,7 @@ import {
   FALLBACK_LOCALE,
   type EmailTemplate,
 } from './email-render';
-import { contentHashOf, INSURANCE_EXPIRING_EMAIL } from './email-templates';
+import { contentHashOf, EMAIL_TEMPLATES, INSURANCE_EXPIRING_EMAIL } from './email-templates';
 
 /**
  * What a person actually receives, and what they must never receive
@@ -191,7 +191,20 @@ describe('locale selection', () => {
 });
 
 describe('the shipped catalogue', () => {
-  it('renders with the context its rule actually collects', () => {
+  it('keeps the original published insurance version available for queued mail', () => {
+    const original = EMAIL_TEMPLATES.find(
+      (template) => template.key === 'insurance.expiring.email' && template.version === 1,
+    );
+    expect(original && contentHashOf(original)).toBe(
+      '2044cd5840818c1805ab8ce709b17148d6b3155aaef3d81a7a1f4bdc6e3adc0f',
+    );
+    expect(EMAIL_TEMPLATES).toContain(INSURANCE_EXPIRING_EMAIL);
+  });
+
+  it.each([
+    ['Asia/Tehran', '۱۴۰۵/۰۷/۱۳'],
+    ['UTC', '۱۴۰۵/۰۷/۱۲'],
+  ])('renders the recorded expiry in %s without requiring a countdown', (timezone, date) => {
     // The rule's `contextAllowlist` is what reaches `contextData`; a template
     // requiring anything outside it could never render in production and
     // would only be discovered by somebody not receiving an email.
@@ -200,11 +213,14 @@ describe('the shipped catalogue', () => {
       {
         assetId: 'AST_1',
         insurerName: 'بیمهٔ ایران',
-        validTo: '2026-10-04T00:00:00.000Z',
-        daysRemaining: 7,
+        validTo: '2026-10-04T21:30:00.000Z',
       },
-      options,
+      { ...options, timezone },
     );
+    for (const part of [rendered.subject, rendered.text, rendered.html]) {
+      expect(part).toContain(date);
+      expect(part).not.toMatch(/روز دیگر|منقضی می‌شود/);
+    }
     expect(rendered.subject).toContain('AST_1');
     expect(rendered.text).toContain('بیمهٔ ایران');
   });
