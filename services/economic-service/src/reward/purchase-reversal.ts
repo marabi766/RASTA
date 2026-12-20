@@ -181,6 +181,36 @@ const reservationDetailKey = Prisma.sql`d.organization_id = e.organization_id
   AND d.trigger_event = e.trigger_event AND d.source_reference = e.source_reference
   AND d.rule_id = rule.id`;
 
+const ulidSuffix = ULID_REGEX.source.slice(1);
+const frozenRuleIdSchema = z.string().regex(new RegExp(`^RWR_${ulidSuffix}`));
+
+/** One row per frozen purchase. The evaluation, reservation and grant are
+ * keyed by source, so collapse verified settlements before joining them.
+ * A grant to another subject cannot discharge this reservation.
+ */
+export function verifiedFrozenRulePurchases(
+  organizationId: string,
+  ruleId: string,
+): Prisma.Sql | null {
+  if (!canReviewPurchases(organizationId) || !frozenRuleIdSchema.safeParse(ruleId).success)
+    return null;
+  return Prisma.sql`
+    ${verifiedPurchases(organizationId, { view: 'applied', cursor: undefined })}
+    SELECT t.settlements, g.points AS posted_points, d.points AS reserved_points
+    FROM (
+      SELECT source_reference, currency, count(*) AS settlements
+      FROM verified WHERE ${appliedCoverage}
+      GROUP BY source_reference, currency
+    ) t
+    JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
+    JOIN reward_rule rule ON rule.id = ${ruleId} AND ${frozenRule(organizationId)}
+    LEFT JOIN reward_purchase_reservation_detail d ON ${reservationDetailKey}
+    LEFT JOIN reward g ON ${purchaseGrant(organizationId)}
+      AND g.rule_id = rule.id AND g.user_id = e.subject_user_id AND btrim(g.id) <> ''
+    WHERE btrim(e.subject_user_id) <> ''
+  `;
+}
+
 // Each filter can match a different rule on the same settlement. A posted
 // grant closes its gap. Only a known reservation can establish a mismatch.
 function frozenRuleIssue(
@@ -284,7 +314,6 @@ export async function readPurchaseReversalWorklist(
   return settlementPage(rows, limit);
 }
 
-const ulidSuffix = ULID_REGEX.source.slice(1);
 const orderPattern = `^${ID_PREFIXES.order}_${ulidSuffix}`;
 const settlementPattern = `^STL_${ulidSuffix}`;
 const reversalPattern = `^SRV_${ulidSuffix}`;

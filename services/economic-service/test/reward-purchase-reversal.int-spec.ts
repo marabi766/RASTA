@@ -11,6 +11,7 @@ import {
 import {
   readPurchaseReversalImpact,
   readPurchaseReversalRuleBreakdown,
+  readPurchaseReversalRuleReport,
   readPurchaseReversalSummary,
 } from '../src/reward/purchase-reversal-impact';
 import { asActor, id, ownerDatabaseUrl, tenants } from './helpers';
@@ -408,6 +409,107 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       }),
     );
   }
+
+  it('counts one frozen grant per purchase across verified applications without disclosing members or writing', async () => {
+    await check('PARTIALLY_REVERSED', async (tx) => {
+      const ruleId = id('RWR');
+      const localRuleId = id('RWR');
+      const other = await seedWorklistPurchase(tx, '2', 'PARTIALLY_REVERSED');
+      const invalid = await seedWorklistPurchase(tx, '3', 'PARTIALLY_REVERSED');
+      const outside = await seedWorklistPurchase(tx, '4', 'REVERSED', foreign);
+      await applied(tx, 5n, 1n);
+      await applied(tx, 7n, 0n);
+      await applied(tx, 8n, 0n, other);
+      await applied(tx, 8n, 0n, { ...invalid, journalOwner: foreign });
+      await applied(tx, gross, 1n, outside);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type)
+        VALUES (${ruleId}, NULL, 'ORDER_COMPLETED', 'POINTS'),
+               (${localRuleId}, ${buyer}, 'ORDER_COMPLETED', 'POINTS')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_source_evaluation
+          (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids, subject_user_id)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY[${ruleId}, ${ruleId}, ${localRuleId}, 'local'], 'member-a'),
+               (${buyer}, 'ORDER_COMPLETED', ${other.orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY[${ruleId}, ${localRuleId}], 'member-b'),
+               (${buyer}, 'ORDER_COMPLETED', ${invalid.orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY[${ruleId}], 'member-a'),
+               (${foreign}, 'ORDER_COMPLETED', ${outside.orderId}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY[${ruleId}], 'member-a')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${id('RWD')}, ${buyer}, ${ruleId}, 'ORDER_COMPLETED', ${order}, 5, false, 0, NULL, 'IRR', 'member-a'),
+               (${id('RWD')}, ${buyer}, ${localRuleId}, 'ORDER_COMPLETED', ${order}, 6, false, 0, NULL, 'IRR', 'member-a'),
+               (${id('RWD')}, ${buyer}, ${localRuleId}, 'ORDER_COMPLETED', ${other.orderId}, 6, false, 0, NULL, 'IRR', 'member-b'),
+               (${id('RWD')}, ${foreign}, ${ruleId}, 'ORDER_COMPLETED', ${other.orderId}, 9, false, 0, NULL, 'IRR', 'member-b')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_purchase_reservation_detail
+          (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+        VALUES (${foreign}, 'ORDER_COMPLETED', ${other.orderId}, ${ruleId}, 9, '2026-01')
+      `;
+      const report = () =>
+        runWithContext(reviewer(buyer), () => readPurchaseReversalRuleReport(tx, buyer, ruleId));
+      const expected = {
+        ruleId,
+        settlementCount: 2,
+        purchaseCount: 2,
+        postedGrantCount: 1,
+        postedGrossPoints: 5n,
+        missingReservationDetailCount: 1,
+        outstandingFrozenGrantCount: 1,
+        knownOutstandingFrozenPoints: 0n,
+        missingOutstandingReservationDetailCount: 1,
+      };
+      const before = await writes(tx);
+      await expect(report()).resolves.toStrictEqual(expected);
+      await expect(report()).resolves.toStrictEqual(expected);
+      // Equal point values from distinct purchases are two grants.
+      await expect(
+        runWithContext(reviewer(buyer), () =>
+          readPurchaseReversalRuleReport(tx, buyer, localRuleId),
+        ),
+      ).resolves.toStrictEqual({
+        ...expected,
+        ruleId: localRuleId,
+        postedGrantCount: 2,
+        postedGrossPoints: 12n,
+        missingReservationDetailCount: 2,
+        ...noOutstanding,
+      });
+      expect(await writes(tx)).toBe(before);
+
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_purchase_reservation_detail
+          (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${other.orderId}, ${ruleId}, 7, '2026-01')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+          points, monetised, credit_amount_minor, journal_id, currency, user_id)
+        VALUES (${id('RWD')}, ${buyer}, ${ruleId}, 'ORDER_COMPLETED', ${other.orderId}, 7, false, 0, NULL, 'IRR', 'member-a')
+      `;
+      await expect(report()).resolves.toStrictEqual({
+        ...expected,
+        knownOutstandingFrozenPoints: 7n,
+        missingOutstandingReservationDetailCount: 0,
+      });
+
+      // Another settlement for the same source must not multiply its posted points.
+      const repeated = await seedWorklistPurchase(tx, '5', 'REVERSED', buyer, order);
+      await applied(tx, gross, 1n, repeated);
+      await expect(report()).resolves.toStrictEqual({
+        ...expected,
+        settlementCount: 3,
+        knownOutstandingFrozenPoints: 7n,
+        missingOutstandingReservationDetailCount: 0,
+      });
+    });
+  });
 
   it('keeps opposite discrepancies separate from outstanding points on partial replay and late posting', async () => {
     await check('PARTIALLY_REVERSED', async (tx) => {

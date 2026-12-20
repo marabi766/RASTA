@@ -1,5 +1,10 @@
+import { z } from 'zod';
 import type { Prisma } from '../generated/prisma';
-import { type PurchaseReversalStatus, readPurchaseReversalGrants } from './purchase-reversal';
+import {
+  type PurchaseReversalStatus,
+  readPurchaseReversalGrants,
+  verifiedFrozenRulePurchases,
+} from './purchase-reversal';
 
 type MemberImpact = { userId: string; points: bigint };
 type PurchaseReversalImpact = {
@@ -30,6 +35,85 @@ type Review = {
   hasPendingCase: boolean;
   pointsByRule: Map<string, Attribution>;
 };
+
+const count = z.bigint().nonnegative().max(BigInt(Number.MAX_SAFE_INTEGER));
+const frozenRuleTotals = z.object({
+  settlementCount: count,
+  purchaseCount: count,
+  postedGrantCount: count,
+  postedGrossPoints: z.bigint().nonnegative(),
+  missingReservationDetailCount: count,
+  knownOutstandingFrozenPoints: z.bigint().nonnegative(),
+  missingOutstandingReservationDetailCount: count,
+});
+type FrozenRuleReport = {
+  ruleId: string;
+  settlementCount: number;
+  purchaseCount: number;
+  postedGrantCount: number;
+  postedGrossPoints: bigint;
+  missingReservationDetailCount: number;
+  outstandingFrozenGrantCount: number;
+  knownOutstandingFrozenPoints: bigint;
+  missingOutstandingReservationDetailCount: number;
+};
+
+function validPointTotal(grants: bigint, points: bigint): boolean {
+  return grants === 0n ? points === 0n : grants > 0n && points >= grants;
+}
+
+/** SYSTEM only. Full and partial applications both retain the face value of
+ * the frozen subject's grant. An unknown reservation is counted, never priced.
+ * Absent and inaccessible evidence both return null.
+ */
+export async function readPurchaseReversalRuleReport(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  ruleId: string,
+): Promise<FrozenRuleReport | null> {
+  const purchases = verifiedFrozenRulePurchases(organizationId, ruleId);
+  if (!purchases) return null;
+  const rows = await db.$queryRaw<unknown[]>`
+    SELECT sum(settlements)::bigint AS "settlementCount", count(*) AS "purchaseCount",
+           count(posted_points) AS "postedGrantCount",
+           coalesce(sum(posted_points), 0)::bigint AS "postedGrossPoints",
+           count(posted_points) FILTER (WHERE reserved_points IS NULL) AS "missingReservationDetailCount",
+           coalesce(sum(reserved_points) FILTER (WHERE posted_points IS NULL), 0)::bigint
+             AS "knownOutstandingFrozenPoints",
+           count(*) FILTER (WHERE posted_points IS NULL AND reserved_points IS NULL)
+             AS "missingOutstandingReservationDetailCount"
+    FROM (${purchases}) purchases
+    HAVING count(*) > 0
+  `;
+  if (rows.length !== 1) return null;
+  const parsed = frozenRuleTotals.safeParse(rows[0]);
+  if (!parsed.success) return null;
+  const totals = parsed.data;
+  const outstandingFrozenGrantCount = totals.purchaseCount - totals.postedGrantCount;
+  const knownOutstandingCount =
+    outstandingFrozenGrantCount - totals.missingOutstandingReservationDetailCount;
+  if (
+    !totals.purchaseCount ||
+    totals.settlementCount < totals.purchaseCount ||
+    totals.missingReservationDetailCount > totals.postedGrantCount ||
+    !validPointTotal(totals.postedGrantCount, totals.postedGrossPoints) ||
+    !validPointTotal(knownOutstandingCount, totals.knownOutstandingFrozenPoints)
+  )
+    return null;
+  return {
+    ruleId,
+    settlementCount: Number(totals.settlementCount),
+    purchaseCount: Number(totals.purchaseCount),
+    postedGrantCount: Number(totals.postedGrantCount),
+    postedGrossPoints: totals.postedGrossPoints,
+    missingReservationDetailCount: Number(totals.missingReservationDetailCount),
+    outstandingFrozenGrantCount: Number(outstandingFrozenGrantCount),
+    knownOutstandingFrozenPoints: totals.knownOutstandingFrozenPoints,
+    missingOutstandingReservationDetailCount: Number(
+      totals.missingOutstandingReservationDetailCount,
+    ),
+  };
+}
 
 /**
  * All three views accept an order alone only when its settlement is unambiguous
