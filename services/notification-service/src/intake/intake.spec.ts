@@ -1,7 +1,7 @@
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
-import { rewardGranted } from '../../test/reward-granted';
+import { rewardGranted, rewardLevelChanged } from '../../test/reward-granted';
 import { rulesForProfile } from '../rules/rules';
 import { decideIntake, ID_PREFIX, newId, PoisonEventError, POISON_REASONS } from './intake';
 
@@ -62,6 +62,83 @@ describe('reward grant intake', () => {
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
     );
     expect(decideIntake(event, source, parts)).toEqual({ kind: 'IGNORED' });
+  });
+});
+
+describe('reward level intake', () => {
+  const rules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['rewards'] }),
+  );
+  const source = { topic: 'rasta.economic.v1', partition: 0 };
+  const event = rewardLevelChanged('ORG-ONE', 'USR-ONE', null, 'private-first', 1);
+
+  it('binds an opaque subject to one tenant member and deduplicates per balance sequence', () => {
+    const first = decideIntake(event, source, rules);
+    const replay = decideIntake(
+      { ...event, eventId: ulid() },
+      { ...source, topic: source.topic + '.retry' },
+      rules,
+    );
+    const next = decideIntake(
+      rewardLevelChanged('ORG-ONE', 'USR-ONE', 'private-first', 'private-next', 2),
+      source,
+      rules,
+    );
+    if (first.kind !== 'INTENT' || replay.kind !== 'INTENT' || next.kind !== 'INTENT')
+      throw new Error('expected level intents');
+    expect(first.intent).toMatchObject({
+      ruleKey: 'reward.level-changed',
+      subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+      sourcePartitionKey: 'ORG-ONE:USR-ONE',
+      dedupeKey: replay.intent.dedupeKey,
+    });
+    expect(first.intent.contextData).toEqual({});
+    expect(next.intent.contextData).toEqual({});
+    expect(next.intent.subjectId).toBe(first.intent.subjectId);
+    expect(next.intent.dedupeKey).not.toBe(first.intent.dedupeKey);
+    const matches = first.rule.matchesRecipient!;
+    expect(matches(first.intent, 'USR-ONE', ['DRIVER'])).toBe(true);
+    expect(matches(first.intent, 'USR-TWO', ['ORGANIZATION_ADMIN'])).toBe(false);
+    expect(matches(first.intent, 'USR-ONE', ['DRIVER', 'AUDITOR'])).toBe(false);
+    expect(matches({ ...first.intent, organizationId: 'ORG-TWO' }, 'USR-ONE', ['DRIVER'])).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    { from: undefined },
+    { from: ' ' },
+    { from: ' private-first ' },
+    { from: 1 },
+    { from: 'e\u0301', to: 'é' },
+    { to: null },
+    { to: '  ' },
+    { to: undefined },
+    { userId: 'USR-TWO' },
+    { userId: 'invalid' },
+    { organizationId: 'ORG-TWO' },
+    { totalPoints: -1 },
+    { totalPoints: 1.1 },
+    { changedAt: 'invalid' },
+  ])('refuses malformed transitions or mismatched identities %#', (fields) => {
+    expect(() =>
+      decideIntake({ ...event, payload: { ...event.payload, ...fields } }, source, rules),
+    ).toThrow(PoisonEventError);
+  });
+
+  it.each([
+    { tenantId: 'ORG-TWO' },
+    { producer: 'other-service' },
+    { eventVersion: 2 },
+    { aggregateType: 'Reward' },
+    { aggregateId: 'ORG-ONE:USR-TWO' },
+    { streamKey: 'ORG-TWO:USR-ONE' },
+    { streamSeq: undefined },
+    { streamSeq: 0 },
+    { streamSeq: 1.5 },
+    { streamSeq: Number.MAX_SAFE_INTEGER + 1 },
+  ])('refuses invalid level change origin or sequence %#', (fields) => {
+    expect(() => decideIntake({ ...event, ...fields }, source, rules)).toThrow(PoisonEventError);
   });
 });
 

@@ -36,3 +36,29 @@ export function rewardGranted(
     },
   };
 }
+
+export function rewardLevelChanged(
+  organizationId: string,
+  userId: string,
+  from: string | null,
+  to: string,
+  streamSeq: number,
+): EventEnvelope<Record<string, unknown>> {
+  const changedAt = new Date().toISOString();
+  const streamKey = organizationId + ':' + userId;
+  return {
+    eventId: ulid(),
+    eventName: 'REWARD_LEVEL_CHANGED',
+    eventVersion: 1,
+    occurredAt: changedAt,
+    producer: 'economic-service',
+    producerVersion: '0.1.0',
+    tenantId: organizationId,
+    correlationId: 'COR_' + ulid(),
+    aggregateType: 'RewardBalance',
+    aggregateId: streamKey,
+    streamKey,
+    streamSeq,
+    payload: { organizationId, userId, from, to, totalPoints: 98765, changedAt },
+  };
+}

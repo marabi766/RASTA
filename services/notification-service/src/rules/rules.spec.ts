@@ -40,6 +40,7 @@ import {
   RETURN_REJECTED_RULE,
   RETURN_RESOLVED_RULE,
   REWARD_GRANTED_RULE,
+  REWARD_LEVEL_CHANGED_RULE,
   RULES_BY_EVENT,
   RULES_BY_KEY,
   ruleForEvent,
@@ -109,6 +110,7 @@ const RULES = [
   RETURN_REJECTED_RULE,
   RETURN_RESOLVED_RULE,
   REWARD_GRANTED_RULE,
+  REWARD_LEVEL_CHANGED_RULE,
 ] as const;
 
 const financeEvents = [
@@ -124,19 +126,27 @@ const financeEvents = [
 ];
 
 describe('rule catalogue', () => {
-  it('requires scoped in-app consent for rewards and honours a more specific refusal', () => {
-    const enabled = { scope: 'GLOBAL', scopeKey: null, channel: 'IN_APP', enabled: true } as const;
-    const finance = { ...enabled, scope: 'CATEGORY', scopeKey: 'FINANCE' } as const;
-    const grant = { ...enabled, scope: 'RULE', scopeKey: 'reward.granted' } as const;
-    const allowed = (rows: Parameters<typeof resolvePreference>[0]): boolean =>
-      resolvePreference(rows, REWARD_GRANTED_RULE, 'IN_APP', CHANNEL_DEFAULTS).enabled;
-    expect(allowed([])).toBe(false);
-    expect(allowed([enabled])).toBe(false);
-    expect(allowed([finance])).toBe(true);
-    expect(allowed([grant])).toBe(true);
-    expect(allowed([finance, { ...grant, enabled: false }])).toBe(false);
-    expect(emailTemplateForRule(REWARD_GRANTED_RULE.ruleKey)).toBeUndefined();
-  });
+  it.each([REWARD_GRANTED_RULE, REWARD_LEVEL_CHANGED_RULE])(
+    'requires scoped in-app consent for $ruleKey and honours a more specific refusal',
+    (rule) => {
+      const enabled = {
+        scope: 'GLOBAL',
+        scopeKey: null,
+        channel: 'IN_APP',
+        enabled: true,
+      } as const;
+      const finance = { ...enabled, scope: 'CATEGORY', scopeKey: 'FINANCE' } as const;
+      const grant = { ...enabled, scope: 'RULE', scopeKey: rule.ruleKey } as const;
+      const allowed = (rows: Parameters<typeof resolvePreference>[0]): boolean =>
+        resolvePreference(rows, rule, 'IN_APP', CHANNEL_DEFAULTS).enabled;
+      expect(allowed([])).toBe(false);
+      expect(allowed([enabled])).toBe(false);
+      expect(allowed([finance])).toBe(true);
+      expect(allowed([grant])).toBe(true);
+      expect(allowed([finance, { ...grant, enabled: false }])).toBe(false);
+      expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
+    },
+  );
 
   it.each([
     ['RULE', 'order.created'],
@@ -228,6 +238,7 @@ describe('rule catalogue', () => {
       'RETURN_REJECTED',
       'RETURN_RESOLVED',
       'REWARD_GRANTED',
+      'REWARD_LEVEL_CHANGED',
     ]);
     expect(RULES_BY_KEY.size).toBe(RULES.length);
     expect(ruleForEvent('BREAKDOWN_REPORTED')).toBeUndefined();
@@ -259,7 +270,7 @@ describe('rule catalogue', () => {
       ],
     },
     { modules: ['procurement', 'rfq'], events: financeEvents },
-    { modules: ['rewards'], events: [...financeEvents, 'REWARD_GRANTED'] },
+    { modules: ['rewards'], events: [...financeEvents, 'REWARD_GRANTED', 'REWARD_LEVEL_CHANGED'] },
     { modules: ['procurement'], events: ['INSPECTION_EXPIRING'] },
     {
       modules: ['insurance'],
