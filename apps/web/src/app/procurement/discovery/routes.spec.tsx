@@ -3622,6 +3622,7 @@ describe('buyer quotation review', () => {
           kind: 'UNCONFIRMED',
           correlationId: expect.any(String),
           submissionId: expect.any(String),
+          scoreCheck: expect.any(String),
         });
       },
     );
