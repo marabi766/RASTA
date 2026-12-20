@@ -19,6 +19,7 @@ import { contextHref } from '@/lib/page-context';
 import { contextTagFor } from '@/server/context-tag';
 import { webServerEnv } from '@/server/env';
 import { utcInstant } from '@/server/instant';
+import type { OrderFinance } from '@/server/order-finance';
 import {
   BRANCH_EXPLANATIONS,
   COMMAND_LABELS,
@@ -58,6 +59,7 @@ export interface OrderDetailScreenProps {
   readonly result: ReadResult<OrderDetail>;
   /** The active organization is the buyer. Selects buyer information and links only. */
   readonly isBuyer?: boolean;
+  readonly finance?: OrderFinance | null;
   readonly offerLinks?: ReadonlyMap<string, string>;
   readonly csrfToken: string;
   readonly queueToken?: string;
@@ -359,6 +361,7 @@ const DONE_MESSAGES: Readonly<Record<OrderCommand, string>> = {
 export function OrderDetailScreen({
   result,
   isBuyer = false,
+  finance,
   offerLinks,
   csrfToken,
   queueToken,
@@ -464,6 +467,26 @@ export function OrderDetailScreen({
           <Stepper order={progress} />
         </div>
       </Section>
+
+      {isBuyer && finance && (
+        <Section headingId="order-finance" title="وضعیت تراکنش">
+          {finance.kind === 'VERIFIED' ? (
+            <>
+              <StatusBadge status={finance.status} label={finance.label} />
+              {(finance.status === 'PARTIALLY_REVERSED' || finance.status === 'REVERSED') && (
+                <p className="mt-2 text-sm text-content-muted">
+                  {finance.status === 'REVERSED'
+                    ? 'تراکنش به‌طور کامل برگشت خورده است.'
+                    : 'بخشی از تراکنش برگشت خورده است.'}{' '}
+                  مبلغ برگشت وجه در این صفحه مشخص نیست.
+                </p>
+              )}
+            </>
+          ) : (
+            <p>وضعیت تراکنش قابل تأیید نیست.</p>
+          )}
+        </Section>
+      )}
 
       <Section headingId="order-next" title="اقدام بعدی شما">
         <WhatNext
