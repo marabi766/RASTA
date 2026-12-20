@@ -1261,282 +1261,317 @@
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 254,
+    "line": 260,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 0,
-    "decision": "platform-wide: Jest query stub selects the seeded reversal case, source grants or discovery rows by tenant. No database access."
+    "decision": "platform-wide: Jest mock selects the seeded reversal case, source grants or discovery rows by tenant. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 294,
+    "line": 300,
     "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
     "occurrence": 0,
-    "decision": "platform-wide: Jest assertion verifies settlement replay writes nothing when a missed reversal is found. No database access."
+    "decision": "platform-wide: Jest mock verifies settlement replay writes nothing when a missed reversal is found. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 324,
+    "line": 330,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 1,
-    "decision": "platform-wide: Jest stub fails a read during checkpoint recovery after reset. No database access."
+    "decision": "platform-wide: Jest mock fails a read during checkpoint recovery after reset. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 331,
+    "line": 337,
     "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
     "occurrence": 1,
-    "decision": "platform-wide: Jest assertion verifies the replay and recovery path never writes to the mock database. No database access."
+    "decision": "platform-wide: Jest mock verifies the replay and recovery path never writes to the mock database. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 366,
+    "line": 360,
+    "hash": "401d951487f03d83bc2d5033cc06a00734395016d32fc35212fbdff6bcdabf72",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock clears recorded reads before batch restoration. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 381,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 2,
-    "decision": "platform-wide: Jest stub returns no case rows for incomplete checkpoint evidence. No database access."
+    "decision": "platform-wide: Jest mock checks restoring the posting batch requires no lookup. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 369,
+    "line": 409,
     "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
     "occurrence": 2,
-    "decision": "platform-wide: Jest assertion forbids writes after inconsistent purchase checkpoints. No database access."
+    "decision": "platform-wide: Jest mock checks replay after batch restoration produces no write. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 394,
-    "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
-    "occurrence": 3,
-    "decision": "platform-wide: Jest assertion confirms no writes on concurrent simulation replays. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 437,
+    "line": 479,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 3,
-    "decision": "platform-wide: Jest assertion verifies rejected settlement claims do not reach the query stub. No database access."
+    "decision": "platform-wide: Jest mock checks rejected posting batches perform no lookup. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 438,
+    "line": 480,
+    "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock checks rejected posting batches produce no write. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 515,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 4,
-    "decision": "platform-wide: Jest stub injects a failed read for missing settlement evidence. No database access."
+    "decision": "platform-wide: Jest mock returns no case rows for incomplete checkpoint evidence. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 442,
+    "line": 518,
+    "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
+    "occurrence": 4,
+    "decision": "platform-wide: Jest mock forbids writes after inconsistent purchase checkpoints. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 543,
+    "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
+    "occurrence": 5,
+    "decision": "platform-wide: Jest mock confirms no writes on concurrent simulation replays. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 586,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 5,
-    "decision": "platform-wide: Jest stub feeds missing then inconsistent reversal evidence into the replay check. No database access."
+    "decision": "platform-wide: Jest mock verifies rejected settlement claims do not reach the query stub. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 461,
+    "line": 587,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 6,
-    "decision": "platform-wide: Jest stub supplies staged reversal evidence for each rejected replay. No database access."
+    "decision": "platform-wide: Jest mock injects a failed read for missing settlement evidence. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 470,
+    "line": 591,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 7,
-    "decision": "platform-wide: Jest stub injects a failed read after the replay offset is applied. No database access."
+    "decision": "platform-wide: Jest mock feeds missing then inconsistent reversal evidence into the replay check. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 473,
-    "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
-    "occurrence": 4,
-    "decision": "platform-wide: Jest assertion confirms no database write during reversal checks. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 811,
+    "line": 610,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 8,
+    "decision": "platform-wide: Jest mock supplies staged reversal evidence for each rejected replay. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 619,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 9,
+    "decision": "platform-wide: Jest mock injects a failed read after the replay offset is applied. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 622,
+    "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
+    "occurrence": 6,
+    "decision": "platform-wide: Jest mock confirms no database write during reversal checks. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 960,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 10,
     "decision": "platform-wide: Jest mock simulates an unavailable recovery reader followed by an empty result. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 824,
+    "line": 973,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 9,
+    "occurrence": 11,
     "decision": "platform-wide: Jest mock checks the number of recovery lookups during an outage. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 827,
+    "line": 976,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 10,
+    "occurrence": 12,
     "decision": "platform-wide: Jest mock supplies scoped case discovery and grant snapshots for concurrent recovery. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 861,
+    "line": 1010,
     "hash": "0f522f8a67b61cfa4c1e7f7993b6b135c0209f0185c5b349ce24e65964b6ff92",
-    "occurrence": 5,
+    "occurrence": 7,
     "decision": "platform-wide: Jest mock verifies recovery performs no financial writes. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 907,
+    "line": 1056,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 11,
+    "occurrence": 13,
     "decision": "platform-wide: Jest mock simulates an award racing a settlement snapshot. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 949,
+    "line": 1098,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 12,
+    "occurrence": 14,
     "decision": "platform-wide: Jest mock checks rejected delivery performs no evidence lookup. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 957,
+    "line": 1106,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 13,
+    "occurrence": 15,
     "decision": "platform-wide: Jest mock queues incomplete or inconsistent reversal evidence. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 964,
+    "line": 1113,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 14,
+    "occurrence": 16,
     "decision": "platform-wide: Jest mock supplies a mismatched order or settlement for the reversal case. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1081,
+    "line": 1230,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 15,
+    "occurrence": 17,
     "decision": "platform-wide: Jest mock checks personal totals require no reversal query. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1122,
-    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 16,
-    "decision": "platform-wide: Jest mock simulates a failed reversal case lookup. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1127,
-    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 17,
-    "decision": "platform-wide: Jest mock supplies reversal cases and grant snapshots for concurrent recovery. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1192,
+    "line": 1271,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 18,
-    "decision": "platform-wide: Jest mock checks unauthorized compensation performs no lookup. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1207,
-    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 19,
-    "decision": "platform-wide: Jest mock resets and supplies rejected reversal case fixtures. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1209,
-    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 20,
-    "decision": "platform-wide: Jest mock checks rejection stops after the first case lookup. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1211,
-    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 21,
-    "decision": "platform-wide: Jest mock supplies another order and an empty settlement result. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1215,
-    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 22,
-    "decision": "platform-wide: Jest mock queues an applied case followed by an open case. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1260,
-    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 23,
-    "decision": "platform-wide: Jest mock checks the award statement performs no reversal lookup. No database access."
+    "decision": "platform-wide: Jest mock simulates a failed reversal case lookup. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
     "line": 1276,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 24,
-    "decision": "platform-wide: Jest mock supplies swapped rule awards with an unchanged total. No database access."
+    "occurrence": 19,
+    "decision": "platform-wide: Jest mock supplies reversal cases and grant snapshots for concurrent recovery. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1301,
+    "line": 1341,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 25,
-    "decision": "platform-wide: Jest mock supplies matched evidence for compensation and replay. No database access."
+    "occurrence": 20,
+    "decision": "platform-wide: Jest mock checks unauthorized compensation performs no lookup. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 1356,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 21,
+    "decision": "platform-wide: Jest mock resets and supplies rejected reversal case fixtures. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 1358,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 22,
+    "decision": "platform-wide: Jest mock checks rejection stops after the first case lookup. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
     "line": 1360,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 23,
+    "decision": "platform-wide: Jest mock supplies another order and an empty settlement result. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 1364,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 24,
+    "decision": "platform-wide: Jest mock queues an applied case followed by an open case. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 1409,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 25,
+    "decision": "platform-wide: Jest mock checks the award statement performs no reversal lookup. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 1425,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 26,
+    "decision": "platform-wide: Jest mock supplies swapped rule awards with an unchanged total. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 1450,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 27,
+    "decision": "platform-wide: Jest mock supplies matched evidence for compensation and replay. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
+    "line": 1509,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 28,
     "decision": "platform-wide: Jest mock supplies a case linked to another settlement. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1362,
+    "line": 1511,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 27,
+    "occurrence": 29,
     "decision": "platform-wide: Jest mock checks settlement mismatch stops further reads. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1371,
+    "line": 1520,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 28,
+    "occurrence": 30,
     "decision": "platform-wide: Jest mock supplies grants from a separate simulated ledger. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1380,
+    "line": 1529,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 29,
+    "occurrence": 31,
     "decision": "platform-wide: Jest mock queues concurrent sibling and duplicate reversal cases. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1381,
+    "line": 1530,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 30,
+    "occurrence": 32,
     "decision": "platform-wide: Jest mock supplies matching settlement evidence to concurrent handlers. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1394,
+    "line": 1543,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 31,
+    "occurrence": 33,
     "decision": "platform-wide: Jest mock queues the original reversal case for replay. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1446,
+    "line": 1595,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 32,
+    "occurrence": 34,
     "decision": "platform-wide: Jest mock checks isolated simulation stores require no reversal lookup. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-posting-simulation.spec.ts",
-    "line": 1477,
+    "line": 1626,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 33,
+    "occurrence": 35,
     "decision": "platform-wide: Jest mock checks unauthorized callers cannot trigger a grant lookup. No database access."
   },
   {
@@ -5000,13 +5035,13 @@
   {
     "file": "services/procurement-service/src/purchase-order/approval-decision-prepare.ts",
     "line": 75,
-    "hash": "38f2a59e3e124f26a14115fa346941f330473454018038c158b70aed193374e9",
+    "hash": "f2fe8d65829ff7da5d1bbfb2133bb7a36f5f7f263f42f513bc876c575e152156",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/procurement-service/src/purchase-order/approval-decision-prepare.ts",
-    "line": 142,
+    "line": 149,
     "hash": "0c4e6d8cf2beb2b6e639f59a98047c3c7337f3703ac8dd29eb531a3941da401d",
     "occurrence": 0,
     "decision": "has bound organization predicate"
@@ -5084,7 +5119,7 @@
   {
     "file": "services/procurement-service/src/purchase-order/approval-status.ts",
     "line": 88,
-    "hash": "804e7368d529e825e91fc6399e2d8dfd76417ff45a9445ea1736248c67c94516",
+    "hash": "cd3be7bcee8e13cc21a406a13fddf0328c04b5cb0e2b699f6b26f1b21fc31631",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
@@ -5101,6 +5136,13 @@
     "hash": "108c33e5aba8bf923a4bbfafa0523231d9c0309657fdded9a593875a7ab6b69c",
     "occurrence": 0,
     "decision": "platform-wide: ADR-070 §6 cross-buyer inbox requires a pending request with exactly one step at the current ordinal matching the signed authority organization and a role in both the token and live membership. The chosen quotation is bound to the buyer and RFQ."
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/issue-purchase-order.ts",
+    "line": 74,
+    "hash": "8d91761b0d0ef2d96fffee040b78637ce01e5e6126e10efb313e5394fe13fd1f",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
   },
   {
     "file": "services/procurement-service/src/quotation/opening.ts",
