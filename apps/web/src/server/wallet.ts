@@ -15,7 +15,8 @@ import { callGateway, GatewayRequestError } from './gateway';
 import { financialReader, transactionIdentity } from './financial-read';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
-import { renderableDate } from './instant';
+import { renderableDate, utcInstant } from './instant';
+import type { PaymentPage } from './payment-intents';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import { IRR, MoneyInputError, moneyInputMessage, parseMoneyInput } from '@/lib/format';
 import { TOP_UP_FIELDS, type TopUpFormField, type TopUpFormValues } from '@/lib/wallet-fields';
@@ -208,9 +209,10 @@ export function fetchHolds(
   return read(
     session,
     `/v1/wallets/${encodeURIComponent(walletId)}/holds${query ? `?${query}` : ''}`,
-    () => holdsPageSchema.refine(({ items }) =>
-      items.every((hold) => hold.walletId === walletId && hold.currency === currency),
-    ),
+    () =>
+      holdsPageSchema.refine(({ items }) =>
+        items.every((hold) => hold.walletId === walletId && hold.currency === currency),
+      ),
   );
 }
 
@@ -249,6 +251,114 @@ export function fetchPaymentProvider(
   session: WebSession,
 ): Promise<ReadResult<PaymentProviderDisclosure>> {
   return read(session, '/v1/wallets/provider', () => providerSchema);
+}
+
+const HISTORY_PAGE_SIZE = 10;
+const paymentId = seedIdSchema(ID_PREFIXES.payment);
+const unresolvedBase = providerSchema.extend({
+  id: paymentId,
+  organizationId: seedIdSchema(ID_PREFIXES.organization),
+  walletId: walletIdSchema,
+  currency: z.literal(IRR.code),
+  amountMinor: boundedPositiveMinor,
+  createdAt: utcInstant,
+  refundedAt: z.null(),
+  failedAt: z.null().optional(),
+});
+
+// ADR-064: a capture is still open only while the refund has an unfinished step.
+// Check the filtered contract even on the extra row used to detect another page.
+const unresolvedIntent = z.discriminatedUnion('status', [
+  unresolvedBase.extend({
+    status: z.enum(['CREATED', 'AUTHORIZED']),
+    capturedAt: z.null(),
+    transactionId: z.null(),
+    failureReason: z.string().nullable(),
+  }),
+  unresolvedBase.extend({
+    status: z.literal('CAPTURED'),
+    capturedAt: utcInstant,
+    transactionId: seedIdSchema(ID_PREFIXES.transaction),
+    failureReason: z.enum([
+      'REFUND_REQUESTED',
+      'REFUND_UNKNOWN',
+      'REFUNDED_NOT_REVERSED',
+      'REFUND_DECLINED_RELEASE_PENDING',
+    ]),
+  }),
+]);
+const unresolvedPage = z.object({ items: z.array(unresolvedIntent).max(HISTORY_PAGE_SIZE + 1) });
+
+export async function fetchUnresolvedPaymentIntents(
+  session: WebSession,
+  wallet: Pick<Wallet, 'id' | 'organizationId' | 'currency'>,
+  cursor?: string,
+): Promise<ReadResult<PaymentPage>> {
+  const reader = financialReader(session);
+  if (
+    !reader ||
+    reader.organizationId !== wallet.organizationId ||
+    !walletIdSchema.safeParse(wallet.id).success ||
+    wallet.currency !== IRR.code ||
+    !paymentId.optional().safeParse(cursor).success
+  ) {
+    return { kind: 'FORBIDDEN' };
+  }
+  const query = new URLSearchParams({ limit: String(HISTORY_PAGE_SIZE + 1), unresolved: 'true' });
+  if (cursor) query.set('cursor', cursor);
+  try {
+    const response = await callGateway<unknown>({
+      baseUrl: webServerEnv().API_GATEWAY_URL,
+      path: `/v1/payment-intents?${query}`,
+      method: 'GET',
+      credential: tenantCredential(session),
+    });
+    const parsed = unresolvedPage.safeParse(response.data);
+    const malformed = { kind: 'MALFORMED', correlationId: response.correlationId } as const;
+    if (!parsed.success) return malformed;
+    const { items } = parsed.data;
+    const seen = new Set(cursor ? [cursor] : []);
+    for (const row of items) {
+      if (
+        row.organizationId !== reader.organizationId ||
+        row.walletId !== wallet.id ||
+        seen.has(row.id)
+      ) {
+        return malformed;
+      }
+      seen.add(row.id);
+    }
+    const visible = items.slice(0, HISTORY_PAGE_SIZE).map((row) => ({
+      id: row.id,
+      createdAt: row.createdAt,
+      amountMinor: row.amountMinor,
+      progress: row.status === 'CAPTURED' ? row.failureReason : row.status,
+    }));
+    return {
+      kind: 'OK',
+      data: {
+        items: visible,
+        cursor,
+        nextCursor: items.length > HISTORY_PAGE_SIZE ? visible.at(-1)?.id : undefined,
+      },
+    };
+  } catch (error) {
+    if (!(error instanceof GatewayRequestError)) throw error;
+    // A resolved, unknown or foreign boundary has the same refusal. Restart once
+    // in the same scope without looking up the intent or revealing why it left.
+    if (
+      cursor &&
+      error.status === 400 &&
+      error.problem?.code === 'VALIDATION_FAILED' &&
+      error.problem.details?.length === 1 &&
+      error.problem.details[0]?.path === 'cursor'
+    ) {
+      return fetchUnresolvedPaymentIntents(session, wallet);
+    }
+    if (error.status === 401 || error.status === 403) return { kind: 'FORBIDDEN' };
+    if (error.status === 404) return { kind: 'NOT_FOUND' };
+    return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
+  }
 }
 
 // ---------------------------------------------------------------------------
