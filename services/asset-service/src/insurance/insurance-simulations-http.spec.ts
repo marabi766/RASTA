@@ -123,7 +123,7 @@ describe('POST insurance-simulations', () => {
     });
     findFirst.mockImplementation(({ where }) =>
       where.organizationId === 'org-a' && where.id === assetId && where.deletedAt === null
-        ? { organizationId: 'org-a', status: 'ACTIVE', ownershipGeneration: 0 }
+        ? { organizationId: 'org-a', status: 'ACTIVE', ownershipGeneration: 0, transfers: [] }
         : null,
     );
     attempts = attemptDelegate();
@@ -410,6 +410,9 @@ describe('POST insurance-simulations', () => {
       .send({ selection: { ...selection, kind: 'AUTO' } })
       .expect(400);
     await post().send({ selection, organizationId: 'org-b' }).expect(400);
+    await authorized()
+      .send({ selection, ownershipBinding: 'x'.repeat(43) })
+      .expect(400);
     await post().query({ renewalPolicyId: 'other' }).send({ selection }).expect(400);
     const offer = { ...selection.offer, premiumMinor: 123 };
     await post()
@@ -459,6 +462,30 @@ describe('POST insurance-simulations', () => {
     expect(attempts.createMany).not.toHaveBeenCalled();
     expect(attempts.updateMany).not.toHaveBeenCalled();
     expect(simulate).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('withholds the receipt and proof on A→B→A replay', async () => {
+    const body = { selection, receipt: 'BOUND_V1' };
+    const original = (await authorized().send(body).expect(200)).body;
+    expect(original).toMatchObject({
+      status: 'SIMULATED',
+      reference: expect.any(String),
+      receiptProof: expect.any(String),
+    });
+    findFirst.mockResolvedValue({
+      organizationId: 'org-a',
+      status: 'ACTIVE',
+      ownershipGeneration: 2,
+      transfers: [{ id: 'private-outbound' }, { id: 'private-return' }],
+    });
+    for (const payload of [statusRequest, body]) {
+      const response = await authorized().send(payload).expect(409);
+      expect(response.text).not.toContain(original.reference);
+      expect(response.text).not.toContain(original.receiptProof);
+      expect(response.text).not.toMatch(/ownershipBinding|private-outbound|private-return/);
+    }
+    expect(simulate).toHaveBeenCalledTimes(1);
     expect(lookup).not.toHaveBeenCalled();
   });
 

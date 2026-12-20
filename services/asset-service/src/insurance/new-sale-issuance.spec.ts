@@ -1,6 +1,7 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
+import { hashRequest } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { attemptStore } from '../../test/insurance-attempt-store';
 import { fixtureOffers as offers, fixtureSaleWindow } from './insurance-quotes';
@@ -26,6 +27,17 @@ const window = fixtureSaleWindow(now);
 const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
 const command = { assetId: 'AST-A', idempotencyKey: 'sample-key', selection };
 const timeoutMs = 100;
+const originalAsset = {
+  organizationId: 'ORG-A',
+  status: 'ACTIVE',
+  ownershipGeneration: 0,
+  transfers: [],
+};
+const returnedAsset = {
+  ...originalAsset,
+  ownershipGeneration: 2,
+  transfers: [{ id: 'moved' }, { id: 'returned' }],
+};
 
 function gate(): { wait: Promise<void>; release: () => void } {
   let release!: () => void;
@@ -45,9 +57,7 @@ function delayRead(store: ReturnType<typeof attemptStore>, wait: Promise<void>):
 }
 
 function setup() {
-  const findFirst = jest
-    .fn()
-    .mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE', ownershipGeneration: 0 });
+  const findFirst = jest.fn().mockResolvedValue(originalAsset);
   const insurance = createInsuranceService(
     { client: { asset: { findFirst } } } as unknown as AssetRepository,
     {} as AssetService,
@@ -127,6 +137,7 @@ describe('isolated new-sale simulation', () => {
 
   it.each([
     ['transfer', 404],
+    ['A→B→A', 404],
     ['midnight', 422],
     ['repricing', 422],
   ] as const)('blocks dispatch after %s during a delayed claim', async (change, statusCode) => {
@@ -143,6 +154,7 @@ describe('isolated new-sale simulation', () => {
     const attempt = issue();
     await claimed.wait;
     if (change === 'transfer') findFirst.mockResolvedValueOnce(null);
+    if (change === 'A→B→A') findFirst.mockResolvedValue(returnedAsset);
     if (change === 'midnight') jest.setSystemTime(new Date(window.validFrom));
     if (change === 'repricing') {
       const current = offers.sampleA;
@@ -156,8 +168,13 @@ describe('isolated new-sale simulation', () => {
     delay.release();
     await expect(attempt).rejects.toMatchObject({ status: statusCode });
     jest.setSystemTime(now);
-    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
-    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    if (change === 'A→B→A') {
+      await expect(issue()).rejects.toMatchObject({ status: 409 });
+      await expect(status()).rejects.toMatchObject({ status: 409 });
+    } else {
+      await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+      await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    }
     expect(simulate).not.toHaveBeenCalled();
     expect(lookup).not.toHaveBeenCalled();
   });
@@ -178,13 +195,62 @@ describe('isolated new-sale simulation', () => {
     findFirst.mockResolvedValue(null);
     delay.release();
     await Promise.all(calls.map((call) => expect(call).rejects.toMatchObject({ status: 404 })));
-    findFirst.mockResolvedValue({
-      organizationId: 'ORG-A',
-      status: 'ACTIVE',
-      ownershipGeneration: 0,
-    });
+    findFirst.mockResolvedValue(originalAsset);
     await expect(issue()).resolves.toEqual({ status: 'SIMULATED', reference: `SIM-${reference}` });
     expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['before status', 'during read', 'during lookup'] as const)(
+    'blocks late acknowledgements after A→B→A %s',
+    async (step) => {
+      const { issue, status, store, lookup, finish, findFirst, simulate } = await timedOutSale();
+      const receipt = await finish();
+      if (step === 'before status') {
+        findFirst.mockResolvedValue(returnedAsset);
+      } else {
+        const delay = gate();
+        if (step === 'during read') {
+          delayRead(store, delay.wait);
+        } else {
+          lookup.mockImplementationOnce(async () => {
+            await delay.wait;
+            return receipt;
+          });
+        }
+        const pending = status();
+        await jest.advanceTimersByTimeAsync(0);
+        findFirst.mockResolvedValue(returnedAsset);
+        delay.release();
+        await expect(pending).rejects.toMatchObject({ status: 404 });
+      }
+      await expect(status()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+      await expect(issue()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+      expect(lookup).toHaveBeenCalledTimes(step === 'during lookup' ? 1 : 0);
+      expect(simulate).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('binds provider evidence to transfer IDs even with identical generation counts', async () => {
+    const first = setup();
+    first.findFirst.mockResolvedValue(returnedAsset);
+    await first.issue();
+    const second = setup();
+    second.findFirst.mockResolvedValue({
+      ...returnedAsset,
+      transfers: [{ id: 'different' }, { id: 'returned' }],
+    });
+    second.simulate.mockResolvedValueOnce(await first.acknowledge(first.simulate.mock.calls[0][0]));
+    await expect(second.issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(second.simulate.mock.calls[0]).not.toEqual(first.simulate.mock.calls[0]);
+  });
+
+  it('refuses incomplete transfer history before claiming', async () => {
+    const { issue, store, findFirst, simulate } = setup();
+    const claim = jest.spyOn(store, 'claim');
+    findFirst.mockResolvedValue({ ...returnedAsset, transfers: [{ id: 'moved' }] });
+    await expect(issue()).rejects.toMatchObject({ status: 404 });
+    expect(claim).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
   });
 
   it.each(['read', 'lookup'] as const)(
@@ -214,6 +280,42 @@ describe('isolated new-sale simulation', () => {
       expect(lookup).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('never takes over a legacy claim without ownership history', async () => {
+    const { issue, status, store, simulate, lookup } = setup();
+    const scope = hashRequest({
+      organizationId: actor.organizationId,
+      key: command.idempotencyKey,
+    });
+    const requestHash = hashRequest({
+      scope,
+      userId: actor.userId,
+      assetId: command.assetId,
+      selection,
+    });
+    const token = await runWithContext(actor, () =>
+      store.claim({ key: scope, requestHash, recheckNewSale: async () => undefined }),
+    );
+    expect(token).toEqual(expect.any(String));
+    await expect(status()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    await expect(issue()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    expect(simulate).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('blocks both callers when A→B→A happens during a shared replay read', async () => {
+    const { issue, status, store, simulate, lookup, findFirst } = setup();
+    await issue();
+    const delay = gate();
+    delayRead(store, delay.wait);
+    const callers = [status(), status()];
+    await jest.advanceTimersByTimeAsync(0);
+    findFirst.mockResolvedValue(returnedAsset);
+    delay.release();
+    await Promise.all(callers.map((call) => expect(call).rejects.toMatchObject({ status: 404 })));
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+  });
 
   it('checks access after a delayed replay read', async () => {
     const { issue, status, simulate, store, findFirst } = setup();
@@ -245,6 +347,7 @@ describe('isolated new-sale simulation', () => {
       organizationId: 'ORG-B',
       status: 'ACTIVE',
       ownershipGeneration: 1,
+      transfers: [{ id: 'moved' }],
     });
     await expect(issue()).rejects.toMatchObject({ status: 404 });
     expect(simulate).toHaveBeenCalledTimes(1);
@@ -303,17 +406,17 @@ describe('isolated new-sale simulation', () => {
     jest.setSystemTime(new Date(window.validFrom));
     await expect(issue()).rejects.toMatchObject({ status: 422 });
     jest.setSystemTime(now);
-    const compare = jest.spyOn(insurance, 'compareQuotes').mockResolvedValue({
-      source: 'FIXTURE',
-      window,
-      offers: { ...offers, sampleA: { status: 'UNAVAILABLE' } },
-    });
+    const compareQuotes = insurance.compareQuotes.bind(insurance);
+    const compare = jest.spyOn(insurance, 'compareQuotes').mockImplementation(async (...args) => ({
+      ...(await compareQuotes(...args)),
+      offers: { ...offers, sampleA: { status: 'UNAVAILABLE' as const } },
+    }));
     await expect(issue()).rejects.toMatchObject({ status: 422 });
     expect(simulate).not.toHaveBeenCalled();
     await expect(
       issue({ ...command, selection: { ...selection, sample: 'sampleB', offer: offers.sampleB } }),
     ).resolves.toMatchObject({ status: 'SIMULATED' });
-    expect(compare).toHaveBeenCalledWith(command.assetId);
+    expect(compare).toHaveBeenCalledWith(command.assetId, undefined, expect.any(String));
   });
 
   it.each([
@@ -420,6 +523,7 @@ describe('isolated new-sale simulation', () => {
       organizationId: 'ORG-B',
       status: 'ACTIVE',
       ownershipGeneration: 1,
+      transfers: [{ id: 'moved' }],
     });
     await expect(status()).rejects.toMatchObject({ status: 404 });
     await expect(status(command, { organizationId: 'ORG-B' })).resolves.toEqual({

@@ -16,6 +16,7 @@ import {
   type NewSaleAttemptStore,
   type Simulation,
 } from './new-sale-attempt-store';
+import { ownershipBindingSchema } from './insurance-quotes';
 import type { InsuranceService } from './insurance.service';
 
 export const fixtureCommandSchema = z.strictObject({
@@ -265,12 +266,23 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter {
     const { assetId, selection } = data;
     const key = requiredIdempotencyKey(data.idempotencyKey);
 
-    // Recheck the module, role and current asset ownership even on replay.
-    // Omitting renewalPolicyId always obtains the new-sale window.
-    const compare = () => this.insurance.compareQuotes(assetId);
-    const comparison = await compare();
+    // Only the server can establish the ownership history for a new sale.
+    const { ownershipBinding, ...comparison } = await this.insurance.compareQuotes(
+      assetId,
+      undefined,
+      undefined,
+      false,
+      true,
+    );
+    if (!ownershipBindingSchema.safeParse(ownershipBinding).success) {
+      throw RastaError.notFound('Asset', assetId);
+    }
+    const compare = () => this.insurance.compareQuotes(assetId, undefined, ownershipBinding);
+
+    // Keep the durable key stable across transfers. A later owner must conflict
+    // with an existing claim, never dispatch it again or recover its receipt.
     const scope = hashRequest({ organizationId, key });
-    const binding = hashRequest({ scope, userId, assetId, selection });
+    const binding = hashRequest({ scope, userId, assetId, selection, ownershipBinding });
     return {
       request: {
         key: scope,

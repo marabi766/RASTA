@@ -52,6 +52,7 @@ function setup() {
     organizationId: policy.organizationId,
     ownershipGeneration: command.ownershipGeneration,
     status: 'ACTIVE',
+    transfers: [{ id: 'first' }, { id: 'second' }],
     policies: [policy],
   };
   const findFirst = jest.fn().mockResolvedValue(asset);
