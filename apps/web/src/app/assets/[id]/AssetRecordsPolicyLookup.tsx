@@ -7,8 +7,8 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useEffectEvent,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -395,7 +395,7 @@ function tehranMidnight(day: string, offset: 0 | 1): number {
   ).getTime();
 }
 
-function HistoryDateField({
+export function HistoryDateField({
   label,
   day,
   error,
@@ -411,17 +411,21 @@ function HistoryDateField({
   onDay: (value: string | null) => void;
 }): ReactNode {
   const field = useRef<HTMLDivElement>(null);
-  const syncCalendar = useEffectEvent((value: string) => {
-    // Typing also updates the hidden field. Only apply a distinct calendar change.
-    if (value && value !== day) onDay(value);
-  });
-  useEffect(() => {
+  const latest = useRef({ day, onDay });
+  // Publish only committed props before the observer sees a typed edit.
+  useLayoutEffect(() => {
+    latest.current = { day, onDay };
+  }, [day, onDay]);
+  useLayoutEffect(() => {
     const canonical = field.current?.querySelector<HTMLInputElement>('input[type="hidden"]');
     if (!canonical) return;
     if (reset && focusOnReset)
       field.current?.querySelector<HTMLInputElement>('input[type="text"]')?.focus();
     // Calendar selection updates the canonical value without a text change event.
-    const observer = new MutationObserver(() => syncCalendar(canonical.value));
+    const observer = new MutationObserver(() => {
+      const value = canonical.value;
+      if (value && value !== latest.current.day) latest.current.onDay(value);
+    });
     observer.observe(canonical, { attributeFilter: ['value'] });
     return () => observer.disconnect();
   }, [reset, focusOnReset]);
