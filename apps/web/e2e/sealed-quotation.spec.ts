@@ -47,7 +47,8 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const secret = randomBytes(32).toString('hex');
   const kid = 'quotation-test';
-  const keys = issuerServer(publicKey, kid);
+  const members = new Map<string, (typeof identities)[keyof typeof identities]>();
+  const keys = issuerServer(publicKey, kid, members);
   const contexts: BrowserContext[] = [];
   const children: ChildProcess[] = [];
   try {
@@ -113,6 +114,7 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
         .setIssuedAt()
         .setExpirationTime('5m')
         .sign(privateKey);
+      members.set('Bearer ' + accessToken, identities[role]);
       const value = sealSession(
         {
           subject,
@@ -150,7 +152,9 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
       shortcuts.getByRole('link', { name: 'دعوت‌نامه‌های استعلام قیمت', exact: true }),
     ).toHaveAttribute('href', /^\/procurement\/discovery\?view=supplier&ctx=[\w-]+$/);
     await shortcuts.getByRole('link', published).click();
-    await expect(supplier.getByRole('combobox', { name: 'وضعیت استعلام' })).toHaveValue('PUBLISHED');
+    await expect(supplier.getByRole('combobox', { name: 'وضعیت استعلام' })).toHaveValue(
+      'PUBLISHED',
+    );
     await supplier.locator('main a[href*="' + detail + '"]').click({ timeout: 15000 });
 
     await supplier.getByLabel(/قیمت واحد/).fill('۳۰۰۲۳۹۹۷۵۱۵۸۰۳۳۱', { timeout: 5000 });
