@@ -60,6 +60,8 @@ const purchaseReversal = z.union([
   }),
 ]);
 const maxOutstandingPurchases = 5;
+const reviewBatchSize = 5;
+const reviewLink = z.object({ start: z.int().nonnegative() });
 const grantTrigger = z.enum([...participationTrigger.options, purchaseTrigger]);
 const grant = z.object({
   points: z.number().int().positive().max(maxGrantPoints),
@@ -140,7 +142,17 @@ export interface PurchaseGroup {
   }[];
 }
 
+export interface ReversalReview {
+  readonly token: string;
+  readonly start: number;
+  readonly size: number;
+  readonly previous?: string;
+  readonly next?: string;
+  readonly evidence?: (z.infer<typeof purchaseReversal> | 'MISSING' | 'UNAVAILABLE')[];
+}
+
 interface MyRewards {
+  readonly review?: ReversalReview;
   readonly balance: number | null;
   readonly outstandingSummary?: { orderCount: number; outstandingPoints: number | null };
   readonly nextOutstandingCursor?: string;
@@ -375,6 +387,11 @@ export function comparisonRange(
   return { compareFrom: parsed.data.grantedFrom, compareThrough: parsed.data.grantedThrough };
 }
 
+type HistoryRead =
+  | ReadResult<MyRewards>
+  | { kind: 'INVALID_HISTORY'; correlationId?: string }
+  | { kind: 'INVALID_RANGE' };
+
 export async function fetchMyRewards(
   session: WebSession,
   requestedLimit?: number,
@@ -390,11 +407,8 @@ export async function fetchMyRewards(
   discrepancy?: string | string[],
   outstandingStatus?: string | string[],
   comparison?: ReturnType<typeof comparisonRange>,
-): Promise<
-  | ReadResult<MyRewards>
-  | { kind: 'INVALID_HISTORY'; correlationId?: string }
-  | { kind: 'INVALID_RANGE' }
-> {
+  review?: string | string[],
+): Promise<HistoryRead> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
   const dates = grantRange.safeParse(range);
@@ -404,6 +418,8 @@ export async function fetchMyRewards(
     return { kind: 'INVALID_RANGE' };
   if (history !== undefined && history !== PURCHASE_HISTORY) return { kind: 'INVALID_HISTORY' };
   const purchases = history === PURCHASE_HISTORY;
+  if (review !== undefined && (!purchases || detail !== undefined || comparison === 'INVALID'))
+    return { kind: 'INVALID_HISTORY' };
   if (discrepancy !== undefined && (!purchases || !isPurchaseDiscrepancy(discrepancy)))
     return { kind: 'INVALID_HISTORY' };
   const selected =
@@ -458,8 +474,8 @@ export async function fetchMyRewards(
     },
   );
   const limit = requestedLimit ?? RECENT_GRANT_LIMIT;
-  if (detail !== undefined) {
-    const link = purchases && verifyPayload(session, purpose, detail, purchaseLink);
+  const readDetail = async (token: string | string[]): Promise<HistoryRead> => {
+    const link = purchases && verifyPayload(session, purpose, token, purchaseLink);
     if (!link) return { kind: 'INVALID_HISTORY' };
     const detailSchema = z
       .object({
@@ -584,7 +600,8 @@ export async function fetchMyRewards(
         ],
       },
     };
-  }
+  };
+  if (detail !== undefined) return readDetail(detail);
   const schema = z
     .object({
       balance: z
@@ -811,9 +828,41 @@ export async function fetchMyRewards(
     outstandingPurchases,
     outstandingSummary,
   } = result.data;
+  const purchaseGroups = purchaseSummary ? groupPurchases(session, purpose, rewards) : [];
+  let reversalReview: ReversalReview | undefined;
+  if (purchaseGroups.length) {
+    // Bind the batch to this ordered page and its filters. Only the position is readable.
+    const scope =
+      'reward-reversal-review:' + JSON.stringify([purpose, rewards.map(({ id }) => id)]);
+    const sign = (start: number): string =>
+      signPayload(session, scope, { start }, purchaseLinkSeconds);
+    const selection =
+      review === undefined ? { start: 0 } : verifyPayload(session, scope, review, reviewLink);
+    if (!selection || selection.start >= purchaseGroups.length) return { kind: 'INVALID_HISTORY' };
+    const { start } = selection;
+    const batch = purchaseGroups.slice(start, start + reviewBatchSize);
+    reversalReview = { start, size: batch.length, token: sign(start) };
+    if (review !== undefined) {
+      const reads = await Promise.all(
+        batch.map(({ detailToken }) => (detailToken ? readDetail(detailToken) : undefined)),
+      );
+      if (reads.some((read) => read?.kind === 'FORBIDDEN')) return { kind: 'FORBIDDEN' };
+      reversalReview = {
+        ...reversalReview,
+        ...(start > 0 && { previous: sign(start - reviewBatchSize) }),
+        ...(start + batch.length < purchaseGroups.length && { next: sign(start + batch.length) }),
+        evidence: reads.map((read) =>
+          read?.kind === 'OK'
+            ? (read.data.purchaseGroups?.[0]?.reversal ?? 'MISSING')
+            : 'UNAVAILABLE',
+        ),
+      };
+    }
+  } else if (review !== undefined) return { kind: 'INVALID_HISTORY' };
   return {
     kind: 'OK',
     data: {
+      ...(reversalReview && { review: reversalReview }),
       balance: balance?.totalPoints ?? null,
       ...(outstandingSummary && {
         outstandingSummary: {
@@ -858,7 +907,7 @@ export async function fetchMyRewards(
         : {}),
       ...(purchaseSummary
         ? {
-            purchaseGroups: groupPurchases(session, purpose, rewards),
+            purchaseGroups,
             purchaseSummary: {
               grossPoints: purchaseSummary.grossPoints,
               orderCount: purchaseSummary.orderCount,
