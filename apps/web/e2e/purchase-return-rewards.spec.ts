@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { formatMoney, groupDigits, IRR, toPersianDigits } from '../src/lib/format';
 import { withContext } from '../src/lib/page-context';
 import { tokenPerson } from '../src/server/realm-roles';
-import { expect, test, type Page } from './expect';
+import { expect, test, type APIRequestContext, type Browser, type Page } from './expect';
 import {
   purchaseMinor,
   purchasePoints,
@@ -25,11 +25,9 @@ const rewardId = prefixedIdSchema(ID_PREFIXES.reward);
 const purchase = '/v1/rewards/me/purchase';
 const gateway = process.env.API_GATEWAY_URL?.replace(/\/+$/, '');
 
-test.skip(process.env.RASTA_PROVINCIAL_E2E !== 'true', 'Provincial returns suite only.');
-
 test.use({ trace: 'off' });
 
-test.beforeEach(() => {
+function requireIsolatedStack(): void {
   if (
     process.env.WEB_LIVE_STACK_E2E !== 'true' ||
     process.env.WEB_LIVE_STACK_E2E_RETURNS !== 'true'
@@ -41,7 +39,7 @@ test.beforeEach(() => {
       throw new Error('Only local fixture services may be used.');
     }
   }
-});
+}
 
 type Command = { body: unknown; key?: string; status?: number };
 
@@ -105,62 +103,157 @@ async function expectNoCredit(page: Page, session: LiveSession, orderId: string)
   ).toBeVisible();
 }
 
-test('a completed marketplace-only order is returnable without a purchase credit', async ({
-  page,
-}) => {
-  const buyer = await installLiveSession(page.context(), 'orgAdmin');
-  await page.goto(`/orders/${recentOrder}`);
-  await expect(page.getByRole('form', { name: 'درخواست بازگشت کالا' })).toBeVisible();
-  await expectNoCredit(page, buyer, recentOrder);
+test.describe('provincial returns', () => {
+  test.skip(process.env.RASTA_PROVINCIAL_E2E !== 'true', 'Provincial returns suite only.');
+  test.beforeEach(requireIsolatedStack);
+
+  test('a completed marketplace-only order is returnable without a purchase credit', async ({
+    page,
+  }) => {
+    const buyer = await installLiveSession(page.context(), 'orgAdmin');
+    await page.goto(`/orders/${recentOrder}`);
+    await expect(page.getByRole('form', { name: 'درخواست بازگشت کالا' })).toBeVisible();
+    await expectNoCredit(page, buyer, recentOrder);
+  });
+  test(
+    'a second receipt delivery preserves the credited purchase and stays private across organizations',
+    exerciseReturn,
+  );
 });
 
 function points(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
 }
 
-async function history(
-  session: LiveSession,
-  orderId: string,
-): Promise<{
-  grantId: string;
-  totalPoints: number;
-  grossPoints: number;
-  grants: { id: string; points: number; grantedAt: string }[];
-}> {
+// The isolated purchase has exactly one grant. Bind both reads to the seeded ID,
+// even if a different purchase by the same buyer has the same gross points.
+const purchaseDetail = (
+  identity: ReturnType<typeof owner>,
+  paid: Pick<Purchase, 'grantId' | 'completedAt'>,
+) =>
+  z
+    .strictObject({
+      ...identity,
+      // The fixture increments a nonnegative existing balance by this grant.
+      totalPoints: z.int32().min(purchasePoints),
+      grossPoints: z.literal(purchasePoints),
+      outstandingRuleCount: z.number().int().nonnegative().optional(),
+      grants: z.tuple([
+        z.strictObject({
+          ...identity,
+          id: rewardId.refine((id) => id === paid.grantId),
+          triggerEvent: z.literal('ORDER_COMPLETED'),
+          points: z.literal(purchasePoints),
+          grantedAt: z.iso.datetime().refine((at) => at === paid.completedAt),
+          matchesEvaluation: z.boolean().optional(),
+          matchesReservationPoints: z.boolean().optional(),
+        }),
+      ]),
+    })
+    .refine(({ outstandingRuleCount, grants: [grant] }) => {
+      if (grant.matchesReservationPoints !== undefined && grant.matchesEvaluation !== true)
+        return false;
+      // A legacy count alone says nothing about this grant's evaluation.
+      if (grant.matchesEvaluation === undefined) return true;
+      return (
+        outstandingRuleCount !== undefined && (grant.matchesEvaluation || outstandingRuleCount > 0)
+      );
+    });
+
+type PurchaseDetail = z.infer<ReturnType<typeof purchaseDetail>>;
+
+async function history(session: LiveSession, paid: Purchase): Promise<PurchaseDetail> {
   const identity = owner(session);
   const { grantId } = await fixtureApi(
     session,
     `${purchase}/lookup`,
-    z.strictObject({ ...identity, grantId: rewardId }),
-    { body: { orderId } },
+    z.strictObject({ ...identity, grantId: rewardId.refine((id) => id === paid.grantId) }),
+    { body: { orderId: paid.orderId } },
   );
-  const result = await fixtureApi(
-    session,
-    `${purchase}?grantId=${grantId}`,
-    z.strictObject({
-      ...identity,
-      totalPoints: z.number().int().nonnegative(),
-      grossPoints: z.number().int().positive(),
-      outstandingRuleCount: z.number().int().nonnegative().optional(),
-      grants: z
-        .array(
-          z.strictObject({
-            ...identity,
-            id: rewardId,
-            triggerEvent: z.literal('ORDER_COMPLETED'),
-            points: z.number().int().positive(),
-            grantedAt: z.iso.datetime(),
-          }),
-        )
-        .min(1),
-    }),
-  );
-  const ids = new Set(result.grants.map((grant) => grant.id));
-  expect(ids.has(grantId)).toBe(true);
-  expect(ids.size).toBe(result.grants.length);
-  expect(result.grants.reduce((sum, grant) => sum + grant.points, 0)).toBe(result.grossPoints);
-  return { grantId, ...result };
+  return fixtureApi(session, `${purchase}?grantId=${grantId}`, purchaseDetail(identity, paid));
 }
+
+test.describe('purchase detail contract', () => {
+  const buyer = { organizationId: 'ORG-TEST-A', userId: 'USR-TEST-A' };
+  const paid = {
+    grantId: 'RWD_00000000000000000000000001',
+    completedAt: '2026-01-01T00:00:00.000Z',
+  };
+  const schema = purchaseDetail(
+    {
+      organizationId: z.literal(buyer.organizationId),
+      userId: z.literal(buyer.userId),
+    },
+    paid,
+  );
+  const grant = {
+    ...buyer,
+    id: paid.grantId,
+    triggerEvent: 'ORDER_COMPLETED',
+    points: purchasePoints,
+    grantedAt: paid.completedAt,
+  };
+  const detail = {
+    ...buyer,
+    grossPoints: purchasePoints,
+    totalPoints: purchasePoints * 2,
+    grants: [grant],
+  };
+
+  test('preserves unknown, matched and mismatched evaluation and reservation states', () => {
+    for (const response of [
+      detail,
+      { ...detail, outstandingRuleCount: 0 },
+      { ...detail, outstandingRuleCount: 1, grants: [{ ...grant, matchesEvaluation: false }] },
+      ...[{}, { matchesReservationPoints: true }, { matchesReservationPoints: false }].map(
+        (flags) => ({
+          ...detail,
+          outstandingRuleCount: 0,
+          grants: [{ ...grant, matchesEvaluation: true, ...flags }],
+        }),
+      ),
+    ])
+      expect(schema.parse(response)).toStrictEqual(response);
+  });
+
+  test('rejects inconsistent frozen evaluation flags and private reservation data', () => {
+    for (const [count, flags] of [
+      [undefined, { matchesEvaluation: true }],
+      [0, { matchesEvaluation: false }],
+      [1, { matchesReservationPoints: false }],
+      [1, { matchesEvaluation: false, matchesReservationPoints: true }],
+      [1, { matchesEvaluation: false, matchesReservationPoints: false }],
+      [0, { matchesEvaluation: 'true' }],
+      [0, { matchesEvaluation: true, matchesReservationPoints: null }],
+      [0, { matchesEvaluation: true, reservedPoints: purchasePoints }],
+    ] as const) {
+      expect(
+        schema.safeParse({
+          ...detail,
+          outstandingRuleCount: count,
+          grants: [{ ...grant, ...flags }],
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  test('rejects foreign, duplicate or altered grants and incorrect gross points', () => {
+    for (const change of [
+      { organizationId: 'ORG-TEST-B' },
+      { userId: 'USR-TEST-B' },
+      { id: 'RWD_00000000000000000000000002' },
+      { grantedAt: '2026-01-02T00:00:00.000Z' },
+      { points: purchasePoints + 1 },
+    ]) {
+      expect(schema.safeParse({ ...detail, grants: [{ ...grant, ...change }] }).success).toBe(
+        false,
+      );
+    }
+    expect(schema.safeParse({ ...detail, grants: [grant, grant] }).success).toBe(false);
+    expect(schema.safeParse({ ...detail, grossPoints: detail.totalPoints }).success).toBe(false);
+    expect(schema.safeParse({ ...detail, totalPoints: purchasePoints - 1 }).success).toBe(false);
+  });
+});
 
 const detailTitle = 'جزئیات امتیازهای خرید';
 const balanceLabel = 'موجودی فعلی امتیازهای من';
@@ -169,7 +262,7 @@ const grossLabel = 'جمع ناخالص امتیازهای این خرید';
 async function expectPurchaseDetail(
   page: Page,
   paid: Purchase,
-  baseline: Awaited<ReturnType<typeof history>>,
+  baseline: PurchaseDetail,
 ): Promise<void> {
   await expect(page.getByRole('heading', { name: detailTitle })).toBeVisible();
   const url = new URL(page.url());
@@ -182,10 +275,35 @@ async function expectPurchaseDetail(
   );
   const gross = page.getByRole('heading', { name: grossLabel });
   await expect(gross.locator('strong')).toHaveText(`${points(baseline.grossPoints)} امتیاز`);
-  const grant = page.getByRole('listitem').filter({ has: gross }).locator('ul > li');
+  const purchaseRow = page.getByRole('listitem').filter({ has: gross });
+  const outstanding = purchaseRow
+    .locator('p')
+    .filter({ hasText: 'تعداد قواعدی که هنوز امتیازشان ثبت نشده است' });
+  if (baseline.outstandingRuleCount === undefined) await expect(outstanding).toHaveCount(0);
+  else
+    await expect(outstanding.locator('strong')).toHaveText(points(baseline.outstandingRuleCount));
+  const grant = purchaseRow.locator('ul > li');
   await expect(grant).toHaveCount(1);
   await expect(grant.locator('time')).toHaveAttribute('datetime', paid.completedAt);
   await expect(grant.getByText(`${points(purchasePoints)} امتیاز`, { exact: true })).toBeVisible();
+  const { matchesEvaluation, matchesReservationPoints } = baseline.grants[0];
+  const labels = [
+    matchesEvaluation === undefined
+      ? 'تطبیق با ارزیابی اولیه نامشخص است'
+      : matchesEvaluation
+        ? 'مطابق با قواعد ارزیابی اولیه'
+        : 'خارج از قواعد ارزیابی اولیه',
+  ];
+  if (matchesEvaluation) {
+    labels.push(
+      matchesReservationPoints === undefined
+        ? 'تطبیق امتیاز با مقدار رزروشده نامشخص است'
+        : matchesReservationPoints
+          ? 'امتیاز ثبت‌شده با مقدار رزروشده برابر است'
+          : 'امتیاز ثبت‌شده با مقدار رزروشده مغایرت دارد',
+    );
+  }
+  await expect(grant.locator('p')).toHaveText(labels);
 }
 
 async function expectPrivateDetail(
@@ -297,7 +415,8 @@ async function resolveFirst(
   buyer: LiveSession,
   supplier: LiveSession,
   paid: Purchase,
-): Promise<string> {
+  posted: PurchaseDetail,
+): Promise<{ id: string; replayApplication: () => Promise<void> }> {
   const { orderId, orderLineId, productId } = paid;
   const scope = z.object({
     orderId: z.literal(orderId),
@@ -311,16 +430,21 @@ async function resolveFirst(
       }),
     ]),
   });
-  const { id } = await fixtureApi(
-    buyer,
-    `/v1/orders/${orderId}/returns`,
-    scope.extend({ id: returnId, status: z.literal('REQUESTED') }),
-    {
-      body: { reason: 'آسیب به یک واحد کالا در حمل', lines: [{ orderLineId, quantity: 1 }] },
-      key: randomUUID(),
-      status: 201,
-    },
-  );
+  const application = {
+    body: { reason: 'آسیب به یک واحد کالا در حمل', lines: [{ orderLineId, quantity: 1 }] },
+    key: randomUUID(),
+    status: 201,
+  };
+  const apply = () =>
+    fixtureApi(
+      buyer,
+      `/v1/orders/${orderId}/returns`,
+      scope.extend({ id: returnId, status: z.literal('REQUESTED') }),
+      application,
+    );
+  const first = await apply();
+  expect(await history(buyer, paid)).toStrictEqual(posted);
+  const { id } = first;
   const request = scope.extend({ id: z.literal(id) });
   await fixtureApi(
     supplier,
@@ -374,7 +498,21 @@ async function resolveFirst(
       { timeout: 30_000, message: 'Marketplace must confirm resolution of this shipment' },
     )
     .toBe(true);
-  return id;
+  return {
+    id,
+    replayApplication: async () => {
+      // An idempotent retry returns the original receipt even after resolution.
+      expect(await apply()).toStrictEqual(first);
+      await fixtureApi(
+        buyer,
+        `/v1/returns/${id}`,
+        request.extend({
+          status: z.literal('RESOLVED'),
+          returnShipmentId: z.literal(shipment.id),
+        }),
+      );
+    },
+  };
 }
 
 function refundPath(paid: Purchase, id: string): string {
@@ -430,11 +568,15 @@ async function creditedFixture(
   return outcome.grossMinor;
 }
 
-test('a second receipt delivery preserves the credited purchase and stays private across organizations', async ({
+async function exerciseReturn({
   page,
   browser,
   request,
-}) => {
+}: {
+  page: Page;
+  browser: Browser;
+  request: APIRequestContext;
+}): Promise<void> {
   test.setTimeout(180_000);
   const buyer = await installLiveSession(page.context(), 'orgAdmin');
   const other = await browser.newContext({ locale: 'fa-IR', timezoneId: 'Asia/Tehran' });
@@ -464,21 +606,20 @@ test('a second receipt delivery preserves the credited purchase and stays privat
         totalAmountMinor: z.literal(purchaseMinor),
       }),
     );
-    const posted = await history(buyer, orderId);
-    expect(posted.grantId).toBe(paid.grantId);
+    const posted = await history(buyer, paid);
+    expect(posted.grants[0].id).toBe(paid.grantId);
     expect(posted.grossPoints).toBe(purchasePoints);
-    expect(posted.grants).toMatchObject([
-      { id: paid.grantId, points: purchasePoints, grantedAt: paid.completedAt },
-    ]);
-    const id = await resolveFirst(buyer, supplier, paid);
+    const { id, replayApplication } = await resolveFirst(buyer, supplier, paid, posted);
+    expect(await history(buyer, paid)).toStrictEqual(posted);
     await noRefund(buyer, supplier, paid, id);
     seedPartialReversal(paid, id);
     const applied = verifySingleRefund(paid, id);
+    expect(await history(buyer, paid)).toStrictEqual(posted);
+    await replayApplication();
+    expect(await history(buyer, paid)).toStrictEqual(posted);
     const fixture = await creditedFixture(page, buyer, supplier, paid, id);
-    const before = await history(buyer, orderId);
-    expect(before).toEqual(posted);
     await lookup(page, buyer, orderId);
-    await expectPurchaseDetail(page, paid, before);
+    await expectPurchaseDetail(page, paid, posted);
     await expectPrivateDetail(page, supplierPage, supplier, paid, id);
 
     const run = randomUUID().slice(0, 8);
@@ -512,10 +653,10 @@ test('a second receipt delivery preserves the credited purchase and stays privat
     await noRefund(buyer, supplier, paid, returnRequestId);
     const first = await fixtureApi(supplier, endpoint, receipt, command);
     await noRefund(buyer, supplier, paid, returnRequestId);
-    const after = await history(buyer, orderId);
-    expect(after).toEqual(before);
+    expect(await history(buyer, paid)).toStrictEqual(posted);
     const replay = await fixtureApi(supplier, endpoint, receipt, command);
-    expect(replay).toEqual(first);
+    expect(replay).toStrictEqual(first);
+    expect(await history(buyer, paid)).toStrictEqual(posted);
     await noRefund(buyer, supplier, paid, returnRequestId);
     const stored = await fixtureApi(supplier, `/v1/return-shipments/${shipment.id}`, receipt);
     expect(stored).toEqual(first);
@@ -525,14 +666,14 @@ test('a second receipt delivery preserves the credited purchase and stays privat
     );
     await expect(page.getByText(/برای این بازگشت به کیف پول خریدار برگشت/)).toHaveCount(0);
     expect(await creditedFixture(page, buyer, supplier, paid, id)).toEqual(fixture);
-    expect(await history(buyer, orderId)).toEqual(after);
+    expect(await history(buyer, paid)).toStrictEqual(posted);
     await lookup(page, buyer, orderId);
-    await expectPurchaseDetail(page, paid, before);
+    await expectPurchaseDetail(page, paid, posted);
     await page.reload();
-    await expectPurchaseDetail(page, paid, before);
+    await expectPurchaseDetail(page, paid, posted);
     await expectPrivateDetail(page, supplierPage, supplier, paid, id);
     expect(verifySingleRefund(paid, id)).toEqual(applied);
   } finally {
     await other.close();
   }
-});
+}
