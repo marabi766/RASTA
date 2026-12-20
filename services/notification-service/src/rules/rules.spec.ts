@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseProvinceProfile } from '@rasta/config';
 import { z } from 'zod';
-import { decideIntake } from '../intake/intake';
+import { decideIntake, PoisonEventError } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import { resolvePreference } from '../preferences/precedence';
 import {
@@ -23,6 +23,7 @@ import {
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
+  PAYMENT_FAILED_RULE,
   PAYMENT_RECONCILIATION_ESCALATED_RULE,
   PAYMENT_RECONCILIATION_RESOLVED_RULE,
   PAYMENT_REFUNDED_RULE,
@@ -80,6 +81,7 @@ const RULES = [
   ORDER_RECEIPT_CONFIRMED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
+  PAYMENT_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_RECONCILIATION_ESCALATED_RULE,
@@ -91,6 +93,7 @@ const RULES = [
 
 const financeEvents = [
   'INSPECTION_EXPIRING',
+  'PAYMENT_FAILED',
   'PAYMENT_REFUND_UNRECONCILED',
   'PAYMENT_REFUNDED',
   'PAYMENT_REFUND_FAILED',
@@ -166,6 +169,7 @@ describe('rule catalogue', () => {
       'ORDER_SETTLEMENT_FAILED',
       'ORDER_SETTLEMENT_STARTED',
       'PAYMENT_CAPTURE_UNRECONCILED',
+      'PAYMENT_FAILED',
       'PAYMENT_RECONCILIATION_ESCALATED',
       'PAYMENT_RECONCILIATION_RESOLVED',
       'PAYMENT_REFUNDED',
@@ -339,6 +343,7 @@ describe('rule catalogue', () => {
   });
 
   it.each([
+    [PAYMENT_FAILED_RULE, 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود'],
     [PAYMENT_CAPTURE_UNRECONCILED_RULE, 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد'],
     [PAYMENT_REFUND_UNRECONCILED_RULE, 'بازپرداخت شبیه‌سازی‌شده در انتظار بررسی است'],
     [PAYMENT_REFUNDED_RULE, 'بازپرداخت شبیه‌سازی‌شده انجام شد'],
@@ -352,6 +357,113 @@ describe('rule catalogue', () => {
       title,
       body: expect.stringContaining('کیف پول سازمان'),
       actionPath: '/wallet',
+    });
+  });
+
+  describe('simulated top-up failure', () => {
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const delivery = { topic: 'rasta.economic.v1.retry', partition: 0 };
+    const failedAt = '2026-10-17T06:00:00.000Z';
+    const event = {
+      eventId: 'EVENT_SYNTHETIC_TOP_UP_FAILURE',
+      eventName: 'PAYMENT_FAILED',
+      eventVersion: 1,
+      occurredAt: failedAt,
+      producer: 'economic-service',
+      producerVersion: '0.1.0',
+      aggregateType: 'PaymentIntent',
+      aggregateId: 'PAY_TEST',
+      tenantId: 'ORG_TEST',
+      correlationId: 'COR_TEST',
+      streamKey: 'PAY_TEST',
+      streamSeq: 1,
+      payload: {
+        organizationId: 'ORG_TEST',
+        paymentIntentId: 'PAY_TEST',
+        simulated: true,
+        reason: 'INSUFFICIENT_FUNDS',
+        failedAt,
+        amountMinor: '92001234',
+        currency: 'IRR',
+        provider: 'mock',
+        providerMessage: 'PRIVATE_DIAGNOSTIC',
+      },
+    };
+
+    it('keeps financial and provider data out of the intent and notice', () => {
+      const decision = decideIntake(event, delivery, rules);
+      if (decision.kind !== 'INTENT') throw new Error('expected a top-up failure intent');
+      expect(decision.rule).toBe(PAYMENT_FAILED_RULE);
+      expect(decision.intent.contextData).toStrictEqual({});
+      expect(renderInApp(decision.rule.template, decision.intent.contextData)).toStrictEqual({
+        title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود',
+        body: 'برای پیگیری، وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.',
+        actionPath: '/wallet',
+      });
+    });
+
+    it.each([
+      { tenantId: 'ORG_OTHER' },
+      { producer: 'marketplace-service' },
+      { eventVersion: 2 },
+      { aggregateType: 'Wallet' },
+      { aggregateId: 'PAY_OTHER' },
+      { streamKey: 'PAY_OTHER' },
+      { payload: { ...event.payload, simulated: false } },
+      { payload: { ...event.payload, reason: 'PRIVATE_DIAGNOSTIC' } },
+      { payload: { ...event.payload, failedAt: 'invalid' } },
+    ])('rejects invalid source or payload %#', (patch) => {
+      expect(() => decideIntake({ ...event, ...patch }, delivery, rules)).toThrow(PoisonEventError);
+    });
+
+    it('ignores failures outside economic profiles and leaves reconciliation to its own notice', () => {
+      const disabled = rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: ['insurance'] }),
+      );
+      expect(decideIntake(event, delivery, disabled)).toEqual({ kind: 'IGNORED' });
+      const payload = { ...event.payload, reason: 'CAPTURE_NOT_CREDITED' };
+      expect(decideIntake({ ...event, payload }, delivery, rules)).toEqual({ kind: 'IGNORED' });
+    });
+
+    it.each([
+      ['RULE', 'payment.failed'],
+      ['CATEGORY', 'FINANCE'],
+      ['GLOBAL', null],
+    ] as const)('honours %s opt-outs', (scope, scopeKey) => {
+      const disabled = { scope, scopeKey, channel: 'IN_APP', enabled: false } as const;
+      expect(resolvePreference([], PAYMENT_FAILED_RULE, 'IN_APP', CHANNEL_DEFAULTS).enabled).toBe(
+        true,
+      );
+      expect(
+        resolvePreference([disabled], PAYMENT_FAILED_RULE, 'IN_APP', CHANNEL_DEFAULTS),
+      ).toMatchObject({
+        enabled: false,
+        layer: scope,
+        suppressionReason: 'PREFERENCE_OPT_OUT',
+      });
+    });
+
+    it('deduplicates retries per intent even when different attempts share a timestamp', () => {
+      const key = (paymentIntentId: string, streamSeq: number): string => {
+        const decision = decideIntake(
+          {
+            ...event,
+            eventId: 'EVENT_' + streamSeq,
+            aggregateId: paymentIntentId,
+            streamKey: paymentIntentId,
+            streamSeq,
+            payload: { ...event.payload, paymentIntentId },
+          },
+          delivery,
+          rules,
+        );
+        if (decision.kind !== 'INTENT') throw new Error('expected a top-up failure intent');
+        return decision.intent.dedupeKey;
+      };
+      expect(key('PAY_TEST', 1)).toBe(key('PAY_TEST', 2));
+      expect(key('PAY_TEST', 1)).not.toBe(key('PAY_OTHER', 1));
     });
   });
 
@@ -510,6 +622,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
   });
 
   it.each([
+    ['paymentFailedPayload', PAYMENT_FAILED_RULE],
     ['paymentReconciliationEscalatedPayload', PAYMENT_RECONCILIATION_ESCALATED_RULE],
     ['paymentReconciliationResolvedPayload', PAYMENT_RECONCILIATION_RESOLVED_RULE],
     ['paymentCaptureUnreconciledPayload', PAYMENT_CAPTURE_UNRECONCILED_RULE],

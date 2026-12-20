@@ -736,6 +736,21 @@ const simulatedPaymentPayload = z.object({
   paymentIntentId: paymentIdentifier,
   simulated: z.literal(true),
 });
+const paymentFailedPayload = simulatedPaymentPayload.extend({
+  reason: z.enum([
+    'PROVIDER_DECLINED',
+    'INSUFFICIENT_FUNDS',
+    'ISSUER_TIMEOUT',
+    'NOT_PERMITTED',
+    'PROVIDER_UNAVAILABLE',
+    'UNSUPPORTED_DIRECTIVE',
+    'DECLINED',
+    'CAPTURE_DECLINED',
+    'WALLET_BALANCE_LIMIT',
+    'CAPTURE_NOT_CREDITED',
+  ]),
+  failedAt: z.iso.datetime(),
+});
 const captureUnreconciledPayload = simulatedPaymentPayload.extend({
   reason: z.enum(['WALLET_BALANCE_LIMIT', 'CAPTURE_NOT_CREDITED']),
   providerRefund: z.enum(['DECLINED', 'UNKNOWN']),
@@ -833,6 +848,26 @@ const walletTemplate = {
   requiredVariables: [],
   actionPath: '/wallet',
 } as const;
+
+export const PAYMENT_FAILED_RULE: NotificationRule<z.infer<typeof paymentFailedPayload>> = {
+  ...paymentScope,
+  ruleKey: 'payment.failed',
+  eventName: 'PAYMENT_FAILED',
+  eventVersion: 1,
+  payloadSchema: paymentFailedPayload,
+  // The reconciler also emits this code alongside UNCREDITED_REFUNDED.
+  // The event cannot distinguish it from an immediately compensated capture.
+  matches: ({ reason }) => reason !== 'CAPTURE_NOT_CREDITED',
+  // A failed top-up is terminal. A new attempt has its own payment intent.
+  dedupeBucket: () => 'failed',
+  severity: 'WARNING',
+  template: {
+    ...walletTemplate,
+    key: 'payment.failed.in-app',
+    title: 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود',
+    body: 'برای پیگیری، وضعیت درخواست شارژ را در کیف پول سازمان بررسی کنید.',
+  },
+};
 
 export const PAYMENT_CAPTURE_UNRECONCILED_RULE: NotificationRule<
   z.infer<typeof captureUnreconciledPayload>
@@ -972,6 +1007,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [INSURANCE_EXPIRED_RULE.eventName, INSURANCE_EXPIRED_RULE as NotificationRule],
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
+  [PAYMENT_FAILED_RULE.eventName, PAYMENT_FAILED_RULE as NotificationRule],
   [
     PAYMENT_REFUND_UNRECONCILED_RULE.eventName,
     PAYMENT_REFUND_UNRECONCILED_RULE as NotificationRule,

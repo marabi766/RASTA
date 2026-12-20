@@ -1223,6 +1223,7 @@ describe('provincial notification claims', () => {
   });
 
   const paymentKeys = [
+    'payment.failed',
     'payment.refund-unreconciled',
     'payment.refunded',
     'payment.refund-failed',
