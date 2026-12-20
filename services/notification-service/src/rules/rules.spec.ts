@@ -388,6 +388,8 @@ describe('rule catalogue', () => {
 
     if (decision.kind !== 'INTENT') throw new Error('expected a refund-failure intent');
     expect(decision.rule).toBe(PAYMENT_REFUND_FAILED_RULE);
+    expect(ruleForKey(decision.intent.ruleKey)).toBe(PAYMENT_REFUND_FAILED_RULE);
+    expect(decision.intent.templateKey).toBe('payment.refund-failed.in-app');
     expect(decision.intent.contextData).toStrictEqual({});
     expect(renderInApp(decision.rule.template, decision.intent.contextData)).toStrictEqual({
       title: 'بازپرداخت شبیه‌سازی‌شده ناموفق بود',
