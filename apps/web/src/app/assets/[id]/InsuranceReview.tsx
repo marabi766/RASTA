@@ -602,6 +602,14 @@ function CoveragePeriod({ period }: { period: Quote['window'] }): ReactElement {
   );
 }
 
+function sameCoverageDates(first: Quote['window'], second: Quote['window']): boolean {
+  // Both windows are validated UTC midnights. Equivalent wire formats may differ.
+  return (
+    Date.parse(first.validFrom) === Date.parse(second.validFrom) &&
+    Date.parse(first.validTo) === Date.parse(second.validTo)
+  );
+}
+
 function OfferTerms({
   state,
   samples,
@@ -619,11 +627,7 @@ function OfferTerms({
   const fresh = quote?.offers[state.sample];
   const matchingOffer =
     simulated && fresh?.status === 'AVAILABLE' && quote?.window.coverage === state.window.coverage;
-  // Both windows are validated UTC midnights. Equivalent wire formats may differ.
-  const samePeriod =
-    matchingOffer &&
-    Date.parse(quote.window.validFrom) === Date.parse(state.window.validFrom) &&
-    Date.parse(quote.window.validTo) === Date.parse(state.window.validTo);
+  const samePeriod = matchingOffer && sameCoverageDates(quote.window, state.window);
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
       <h4 className="font-bold">
@@ -693,10 +697,25 @@ function SavedReceiptComparison({
   renewal: boolean;
 }): ReactElement {
   const caption = 'مقایسهٔ دو رسید شبیه‌سازی';
+  const [first, second] = pair.receipts;
+  const comparable =
+    first.window.coverage === second.window.coverage &&
+    sameCoverageDates(first.window, second.window);
+  const receiptLabel = (reference: string): string =>
+    'رسید شمارهٔ ' + toPersianDigits(String(references.indexOf(reference) + 1));
+  function difference(label: string, field: 'premiumMinor' | 'deductibleMinor'): string {
+    const delta = BigInt(second.offer[field]) - BigInt(first.offer[field]);
+    if (delta === 0n) return `${label} دو رسید برابر است.`;
+    const amount = formatMoney(delta < 0n ? -delta : delta);
+    const direction = delta < 0n ? 'کمتر' : 'بیشتر';
+    const [base, compared] = pair.references;
+    return `${label} ${receiptLabel(compared)}، ${amount} ${direction} از ${receiptLabel(base)} است.`;
+  }
   const rows = [
     ['پیشنهاد', (receipt: SavedReceipt) => samples[receipt.sample]],
     ['پوشش پیشنهادی', (receipt: SavedReceipt) => policyCoverageLabel(receipt.window.coverage)],
     ['حق بیمهٔ نمونه', (receipt: SavedReceipt) => formatMoney(receipt.offer.premiumMinor)],
+    ['فرانشیز نمونه', (receipt: SavedReceipt) => formatMoney(receipt.offer.deductibleMinor)],
     ['شروع پوشش', (receipt: SavedReceipt) => formatJalaliDateTime(receipt.window.validFrom)],
     ['پایان پوشش', (receipt: SavedReceipt) => formatJalaliDateTime(receipt.window.validTo)],
   ] as const;
@@ -712,7 +731,7 @@ function SavedReceiptComparison({
               </th>
               {pair.references.map((reference) => (
                 <th scope="col" key={reference} className="p-2 text-start">
-                  رسید شمارهٔ {toPersianDigits(String(references.indexOf(reference) + 1))}
+                  {receiptLabel(reference)}
                 </th>
               ))}
             </tr>
@@ -733,7 +752,15 @@ function SavedReceiptComparison({
           </tbody>
         </table>
       </TableScroll>
-      <p>زمان‌ها به وقت تهران است. هنگام مقایسهٔ حق بیمه، نوع و دورهٔ پوشش را هم در نظر بگیرید.</p>
+      <p>زمان‌ها به وقت تهران است.</p>
+      {comparable ? (
+        <div role="group" aria-label="تفاوت مبالغ دو رسید" className="flex flex-col gap-1">
+          <p>{difference('حق بیمهٔ', 'premiumMinor')}</p>
+          <p>{difference('فرانشیز', 'deductibleMinor')}</p>
+        </div>
+      ) : (
+        <p>نوع یا دورهٔ پوشش دو رسید متفاوت است، بنابراین تفاوت مبالغ محاسبه نمی‌شود.</p>
+      )}
       <Alert tone="info">
         هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.
         {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
