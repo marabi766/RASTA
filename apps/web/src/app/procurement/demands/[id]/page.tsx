@@ -1,9 +1,8 @@
 import { notFound, redirect } from 'next/navigation';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
-import { DEMAND_NOTICES } from '@/lib/demand-commands';
+import { DEMAND_NOTICES, isDemandStatus } from '@/lib/demand-commands';
 import { FLASH_PARAM } from '@/lib/form-fields';
-import { withContext } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { discoveryViews, procurementEnabled } from '@/server/rfq-capability';
 import { fetchDemand, fetchDemandAggregation } from '@/server/demands';
@@ -14,6 +13,7 @@ import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
+import { demandsHref } from '../DemandsScreen';
 import { DemandDetailScreen } from './DemandDetailScreen';
 
 /**
@@ -40,6 +40,14 @@ export default async function DemandPage({
   const views = discoveryViews(session);
   if (!views.includes('aggregations')) notFound();
   const query = await pageParams(session, searchParams);
+  const context = pageContext(session);
+  const status = typeof query.status === 'string' ? query.status.trim() : undefined;
+  const cursor = typeof query.cursor === 'string' ? query.cursor.trim() || undefined : undefined;
+  const backHref = demandsHref({
+    context,
+    status: isDemandStatus(status) ? status : undefined,
+    cursor,
+  });
 
   const result = await fetchDemand(session, id);
   const aggregation =
@@ -62,13 +70,13 @@ export default async function DemandPage({
         description="وضعیت نیاز و پنجره تجمیعی که به آن پیوسته است."
       />
       <div className="mt-2">
-        <ButtonLink href={withContext(pageContext(session), '/procurement/demands')} tone="quiet">
+        <ButtonLink href={backHref} tone="quiet">
           بازگشت به فهرست نیازها
         </ButtonLink>
       </div>
       <div className="mt-4">
         <DemandDetailScreen
-          context={pageContext(session)}
+          context={context}
           result={result}
           aggregation={aggregation}
           withdrawal={
