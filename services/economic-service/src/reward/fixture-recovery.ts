@@ -24,6 +24,26 @@ const start = z.strictObject({
   purchaseLimit: purchaseHistoryRequest.shape.limit,
   issuanceLimit: issuanceHistoryRequest.shape.limit.unwrap().prefault(issuanceHistoryDefaultLimit),
 });
+const tenantScope = start.pick({ organizationId: true });
+const checkpointVersion = 1;
+// Stored limits are mandatory. Applying a default could widen a pinned retry.
+const recoveryCheckpoint = z
+  .strictObject({
+    version: z.literal(checkpointVersion),
+    organizationId: organizationIdSchema,
+    cutoff: z
+      .number()
+      .int()
+      .refine((ms) => Number.isFinite(new Date(ms).getTime())),
+    purchases: purchaseHistoryRequest
+      .extend({ limit: purchaseHistoryRequest.shape.limit.unwrap() })
+      .nullable(),
+    issuances: issuanceHistoryRequest
+      .extend({ limit: issuanceHistoryRequest.shape.limit.unwrap() })
+      .nullable(),
+  })
+  .refine(({ purchases, issuances }) => purchases !== null || issuances !== null);
+type RecoveryCheckpoint = z.infer<typeof recoveryCheckpoint>;
 type Page = Readonly<{ cursor?: string; limit: number }>;
 type Continuation = Readonly<{
   organizationId: string;
@@ -43,13 +63,12 @@ type RecoveryRun = { pages: PageItems[] } & (
 
 function advance(page: Page, result: PurchaseResult | IssuanceResult): Page | null {
   // A retry can coexist with nextCursor. Replay the pinned range first.
-  if (result.retryPage) return Object.freeze({ ...result.retryPage });
-  return result.nextCursor === undefined
-    ? null
-    : Object.freeze({ cursor: result.nextCursor, limit: page.limit });
+  if (result.retryPage) return { ...result.retryPage };
+  return result.nextCursor === undefined ? null : { cursor: result.nextCursor, limit: page.limit };
 }
 
-/** Local points fixtures only. Pass next back unchanged to this instance.
+/** Local points fixtures only. Pass next back unchanged to this instance
+ * or checkpoint it for an explicit restart against the same fixture data.
  * Both cursors resume the original scan. Only a fresh start sets a new cutoff.
  * A null stream is exhausted. If either store refuses a page, no continuation
  * is issued. Retrying the same input is safe even if its sibling already ran. */
@@ -62,6 +81,40 @@ export class RewardFixtureRecovery {
     private readonly purchases: Purchases,
     private readonly issuances: Issuances,
   ) {}
+
+  /** Detached JSON for trusted fixture storage only. Never accept event or API data. */
+  checkpoint(input: unknown): RecoveryCheckpoint | null {
+    if (!input || typeof input !== 'object') return null;
+    const saved = this.#continuations.get(input);
+    if (!saved || !canAccessPurchaseReservation(saved.position.organizationId)) return null;
+    return (
+      recoveryCheckpoint.safeParse({
+        version: checkpointVersion,
+        cutoff: saved.cutoff,
+        ...saved.position,
+      }).data ?? null
+    );
+  }
+
+  /** Supply the expected tenant independently. Restore the backing fixture
+   * stores in their original posting order before resuming the scan. */
+  restore(scope: unknown, checkpoint: unknown): Continuation | null {
+    const tenant = tenantScope.safeParse(scope).data;
+    if (!tenant || !canAccessPurchaseReservation(tenant.organizationId)) return null;
+    const saved = recoveryCheckpoint.safeParse(checkpoint).data;
+    if (!saved || saved.organizationId !== tenant.organizationId) return null;
+    return this.#remember(saved, saved.cutoff);
+  }
+
+  #remember({ organizationId, purchases, issuances }: Continuation, cutoff: number): Continuation {
+    const position = Object.freeze({
+      organizationId,
+      purchases: purchases && Object.freeze(purchases),
+      issuances: issuances && Object.freeze(issuances),
+    });
+    this.#continuations.set(position, { position, cutoff });
+    return position;
+  }
 
   #request(input: unknown, asOf: Date): RecoveryRequest | null {
     if (!input || typeof input !== 'object') return null;
@@ -131,9 +184,8 @@ export class RewardFixtureRecovery {
     const nextAwards = issuances && awards && advance(issuances, awards);
     const next =
       nextOrders || nextAwards
-        ? Object.freeze({ organizationId, purchases: nextOrders, issuances: nextAwards })
+        ? this.#remember({ organizationId, purchases: nextOrders, issuances: nextAwards }, cutoff)
         : null;
-    if (next) this.#continuations.set(next, { position: next, cutoff });
     return {
       page: { purchases: orders?.items ?? null, issuances: awards?.items ?? null, next },
       retry: !!(orders?.retryPage || awards?.retryPage),
