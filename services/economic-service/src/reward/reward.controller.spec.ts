@@ -8,6 +8,7 @@ import {
   AllExceptionsFilter,
   AUTH_OPTIONS,
   AuthGuard,
+  createSystemContext,
   EXCEPTION_FILTER_LOGGER,
   RequestContextMiddleware,
   RolesGuard,
@@ -29,6 +30,7 @@ import {
   legacyCreateRewardRuleSchema,
   type UpdateRewardRuleDto,
 } from './dto';
+import { IssuancePostingSimulation } from './issuance-posting-simulation';
 import { scoreParticipation } from './participation';
 import { ParticipationService } from './participation.service';
 import { recognise } from './recognition';
@@ -66,7 +68,11 @@ const recognition = {
 
 const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'test', modules });
 
-async function start(raw?: string, Service: typeof RewardService = RewardService) {
+async function start(
+  raw?: string,
+  Service: typeof RewardService = RewardService,
+  issuance?: IssuancePostingSimulation,
+) {
   // Probe the controller's fail-closed behavior even if boot validation is bypassed.
   let selection;
   try {
@@ -82,6 +88,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   };
   const tenantRoles = new Map([
     ['auditor', 'AUDITOR'],
+    ['supplier', 'SUPPLIER'],
     ['operator', 'OPERATOR'],
     ['manager', 'FLEET_MANAGER'],
     ['orgAdmin', 'ORGANIZATION_ADMIN'],
@@ -99,9 +106,10 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
               organizationIds: [organizationId],
               organizationRoles: [organizationId + ':' + tenantRole],
             };
+      const userId = issuance || sub === 'buyer' ? 'USR-' + sub.toUpperCase() : 'USR_' + sub;
       return {
         sub,
-        rastaUserId: 'USR_' + sub,
+        rastaUserId: sub === 'no-id' ? undefined : userId,
         organizationId,
         ...membership,
         roles: isAdmin ? ['SYSTEM_ADMIN'] : [],
@@ -235,6 +243,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   const module = await Test.createTestingModule({
     controllers: [RewardController],
     providers: [
+      ...(issuance ? [{ provide: IssuancePostingSimulation, useValue: issuance }] : []),
       { provide: RewardService, useClass: Service },
       ParticipationService,
       RecognitionService,
@@ -266,7 +275,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
       },
     ],
   })
-    .useMocker(() => ({}))
+    .useMocker((token) => (token === IssuancePostingSimulation ? undefined : {}))
     .compile();
   const store = module.get(IdempotencyStore);
   const replay = jest.spyOn(store, 'replayLegacy');
@@ -296,6 +305,171 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
     adminMembership,
   };
 }
+
+describe('GET /v1/rewards/me/issuance', () => {
+  const path = root + '/me/issuance';
+  const enabled = profile('insurance', 'rewards');
+  const owner = { organizationId: tenantA, beneficiaryUserId: 'USR-BUYER' };
+  const scope = { ...owner, issuanceId: 'test-issuance' };
+  const asOf = new Date('2026-04-02T00:00:00Z');
+  const issued = {
+    ...scope,
+    status: 'ISSUED',
+    verified: true,
+    simulated: false,
+    kind: 'NEW_SALE',
+    issuedAt: '2026-03-31T23:59:59Z',
+    revokedAt: null,
+  };
+  const principal = (organizationId: string) =>
+    createSystemContext({
+      organizationId,
+      callerService: 'economic-service',
+      correlationId: 'test-issuance',
+    });
+  let harness: Awaited<ReturnType<typeof start>>;
+  const readIssuance = jest.fn<Promise<unknown>, [string, string]>();
+  let simulation: IssuancePostingSimulation;
+
+  beforeEach(() => {
+    readIssuance.mockReset();
+    simulation = new IssuancePostingSimulation({ profile: enabled, readIssuance });
+  });
+  afterEach(async () => {
+    await harness.app.close();
+  });
+
+  async function award(target: typeof scope): Promise<void> {
+    const { organizationId, beneficiaryUserId } = target;
+    const ruleId = 'test-rule';
+    const rule = {
+      organizationId,
+      ruleId,
+      source: 'FIXTURE',
+      status: 'ACTIVE',
+      kind: issued.kind,
+      validFrom: issued.issuedAt,
+      validTo: null,
+      points: 50,
+      periodType: 'MONTH',
+      periodCap: 80,
+    };
+    const usage = {
+      organizationId,
+      beneficiaryUserId,
+      ruleId,
+      periodKey: '2026-03',
+      usedPoints: 0,
+    };
+    readIssuance.mockResolvedValueOnce({ ...issued, ...target });
+    await expect(
+      runWithContext(principal(organizationId), () =>
+        simulation.simulate(target, { rule, usage }, asOf),
+      ),
+    ).resolves.toMatchObject({ status: 'SIMULATED' });
+  }
+
+  it('returns only own awards with one signed offset after duplicate revocation', async () => {
+    harness = await start(enabled, RewardService, simulation);
+    await award(scope);
+    await award({ ...scope, issuanceId: 'test-second' });
+    await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
+    await award({ ...scope, organizationId: tenantB, issuanceId: 'test-foreign' });
+    const buyer = harness.api('buyer');
+    const first = {
+      issuanceId: scope.issuanceId,
+      originalPoints: 50,
+      compensationPoints: 0,
+      remainingPoints: 50,
+    };
+    const second = {
+      issuanceId: 'test-second',
+      originalPoints: 30,
+      compensationPoints: 0,
+      remainingPoints: 30,
+    };
+    await buyer
+      .get(path)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        history: [first, second],
+        summary: { originalPoints: '80', compensationPoints: '0', remainingPoints: '80' },
+      });
+
+    readIssuance.mockResolvedValue({
+      ...issued,
+      status: 'REVOKED',
+      revokedAt: '2026-04-01T00:00:00Z',
+    });
+    await runWithContext(principal(tenantA), async () => {
+      const revoke = () =>
+        simulation.reversal(scope)!.simulate({ ...scope, action: 'REVOKE' }, asOf);
+      await expect(revoke()).resolves.toStrictEqual({ status: 'SIMULATED', addedPoints: -50 });
+      await expect(revoke()).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
+    });
+    await buyer.get(path).expect(200, {
+      source: 'FIXTURE',
+      history: [{ ...first, compensationPoints: -50, remainingPoints: 0 }, second],
+      summary: { originalPoints: '80', compensationPoints: '-50', remainingPoints: '30' },
+    });
+    expect(readIssuance).toHaveBeenCalledTimes(6);
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('rejects unauthorized callers and scope overrides before touching the adapter', async () => {
+    const history = jest.spyOn(simulation, 'history');
+    const summary = jest.spyOn(simulation, 'summary');
+    harness = await start(enabled, RewardService, simulation);
+    await request(harness.app.getHttpServer()).get(path).expect(401);
+    for (const actor of ['supplier', 'auditor', 'no-id']) {
+      await harness.api(actor).get(path).expect(403);
+    }
+    for (const query of [
+      { organizationId: tenantB },
+      { beneficiaryUserId: 'USR-PEER' },
+      { issuanceId: 'other' },
+    ]) {
+      await harness.api('buyer').get(path).query(query).expect(400);
+    }
+    expect(history).not.toHaveBeenCalled();
+    expect(summary).not.toHaveBeenCalled();
+  });
+
+  it.each(['insurance', 'rewards'])('denies access with only %s selected', async (selected) => {
+    const history = jest.spyOn(simulation, 'history');
+    harness = await start(profile(selected), RewardService, simulation);
+    await harness.api('buyer').get(path).expect(403);
+    expect(history).not.toHaveBeenCalled();
+  });
+
+  it('fails closed without an explicit adapter', async () => {
+    harness = await start(enabled);
+    await harness.api('buyer').get(path).expect(403);
+  });
+
+  it('distinguishes an empty history from a disabled fixture', async () => {
+    const modules = ['insurance', 'rewards'];
+    const adapter = new IssuancePostingSimulation({
+      profile: { provinceId: 'test', modules },
+      readIssuance,
+    });
+    harness = await start(enabled, RewardService, adapter);
+    for (const actor of ['buyer', 'operator', 'admin', 'manager', 'unionAdmin', 'orgAdmin']) {
+      await harness
+        .api(actor)
+        .get(path)
+        .expect(200, {
+          source: 'FIXTURE',
+          history: [],
+          summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
+        });
+    }
+    modules.pop();
+    await harness.api('buyer').get(path).expect(403);
+  });
+});
 
 describe('reward module selection', () => {
   let harness: Awaited<ReturnType<typeof start>>;

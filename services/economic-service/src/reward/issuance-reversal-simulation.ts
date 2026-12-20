@@ -1,4 +1,5 @@
 import { isoDateTime, organizationIdSchema, userIdSchema } from '@rasta/contracts';
+import { assertRolesAdmitted, tryGetContext } from '@rasta/nest-common';
 import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
 import { createRewardRuleSchema } from './dto';
@@ -44,6 +45,31 @@ const replay = Object.freeze({ status: 'REPLAY', addedPoints: 0 } as const);
 
 function enabled(owner: Owner): boolean {
   return moduleSelected(owner.profile, 'insurance') && moduleSelected(owner.profile, 'rewards');
+}
+
+export const issuanceReaderRoles = [
+  'SYSTEM_ADMIN',
+  'UNION_ADMIN',
+  'ORGANIZATION_ADMIN',
+  'FLEET_MANAGER',
+  'OPERATOR',
+  'DRIVER',
+] as const;
+
+/** Only the points projection is readable by a beneficiary. Never assume a service identity. */
+export function canReadIssuanceHistory(owner: Owner, scope: Omit<Scope, 'issuanceId'>): boolean {
+  if (!enabled(owner)) return false;
+  if (canAccessPurchaseReservation(scope.organizationId)) return true;
+  const caller = tryGetContext();
+  if (
+    caller?.authType !== 'USER' ||
+    caller.platformUserId !== true ||
+    caller.organizationId !== scope.organizationId ||
+    caller.userId !== scope.beneficiaryUserId
+  )
+    return false;
+  assertRolesAdmitted(caller.roles, { required: issuanceReaderRoles });
+  return true;
 }
 
 /** Use the same owner identity and time checks before and after the first award. */
@@ -92,14 +118,25 @@ export class IssuanceReversalSimulation {
     return new IssuanceReversalSimulation(owner, entries);
   }
 
-  private lookup({ organizationId, issuanceId, beneficiaryUserId }: Scope): Entry | undefined {
-    if (!canAccessPurchaseReservation(organizationId) || !enabled(this.owner)) return;
+  private lookup(scope: Scope): Entry | undefined {
+    if (!canAccessPurchaseReservation(scope.organizationId) || !enabled(this.owner)) return;
+    return this.match(scope);
+  }
+
+  private match({ organizationId, issuanceId, beneficiaryUserId }: Scope): Entry | undefined {
     const entry = this.entries.get(issuanceId);
     if (
       entry?.original.organizationId === organizationId &&
       entry.original.beneficiaryUserId === beneficiaryUserId
     )
       return entry;
+  }
+
+  compensationPoints(input: unknown): number | null {
+    const scope = issuanceReversalScope.safeParse(input).data;
+    if (!scope || !canReadIssuanceHistory(this.owner, scope)) return null;
+    const entry = this.match(scope);
+    return entry ? (entry.offset?.points ?? 0) : null;
   }
 
   balance(input: unknown): { netPoints: number; offsets: Offset[] } | null {
