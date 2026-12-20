@@ -13,7 +13,12 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { CSRF_FIELD, verifyCsrf } from './csrf';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
-import { pageContext, pageHref, type PageParamsResult } from './page-context';
+import {
+  pageContext,
+  pageHref,
+  pageParamsWithContext,
+  type PageParamsResult,
+} from './page-context';
 import { tokenPerson } from './realm-roles';
 import { observationTransport } from './rfq-approver-transport';
 import { rfqEnabled } from './rfq-capability';
@@ -23,6 +28,9 @@ import { isBoundSubmissionId, mintSubmissionId } from './submission';
 import { writeThroughGateway } from './write';
 
 export const INBOX_PATH = '/procurement/discovery/approvals';
+const INBOX_QUERY_PREFIX = INBOX_PATH + '?';
+const MAX_HREF_LENGTH = 2048;
+const continuationHref = z.string().max(MAX_HREF_LENGTH).startsWith(INBOX_QUERY_PREFIX);
 const LIST = '/v1/purchase-order-approvals';
 const EXCLUDED = new Set(['SUPPLIER', 'SYSTEM_ADMIN', 'AUDITOR']);
 const PAGE_SIZE = 20;
@@ -183,7 +191,21 @@ async function readDetail(
 // pageHref omits the tag for an empty query. The inbox requires it even on first entry.
 export function approverInboxHref(session: WebSession): string {
   const query = new URLSearchParams({ [CONTEXT_PARAM]: pageContext(session) });
-  return INBOX_PATH + '?' + query.toString();
+  return INBOX_QUERY_PREFIX + query.toString();
+}
+
+export async function readApproverContinuation(
+  session: WebSession,
+  href: string,
+): Promise<Inbox | { kind: 'INVALID' }> {
+  if (!continuationHref.safeParse(href).success) return { kind: 'INVALID' };
+  const params = new URLSearchParams(href.slice(INBOX_QUERY_PREFIX.length));
+  // Require exactly one tag and one position before converting repeated keys to a record.
+  if (params.size !== 2 || !params.has(CONTEXT_PARAM) || !params.get('cursor'))
+    return { kind: 'EXPIRED' };
+  const context = await pageParamsWithContext(session, Object.fromEntries(params));
+  if (context.kind !== 'valid') return { kind: 'EXPIRED' };
+  return readApproverInbox(session, context);
 }
 
 export async function readApproverInbox(
