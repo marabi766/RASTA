@@ -31,3 +31,26 @@ export function orderFulfilled(
     },
   };
 }
+
+export function orderReceiptConfirmed(
+  fulfilled: ReturnType<typeof orderFulfilled>,
+): ReturnType<typeof orderFulfilled> {
+  const occurredAt = '2026-09-17T07:00:00.000Z';
+  const { orderId, buyerOrganizationId, supplierOrganizationId } = fulfilled.payload;
+  return {
+    ...fulfilled,
+    eventId: ulid(),
+    eventName: 'ORDER_RECEIPT_CONFIRMED',
+    occurredAt,
+    streamSeq: 2,
+    payload: {
+      orderId,
+      buyerOrganizationId,
+      supplierOrganizationId,
+      totalAmountMinor: '918273645',
+      currency: 'IRR',
+      confirmedBy: 'USR_PRIVATE',
+      confirmedAt: occurredAt,
+    },
+  };
+}

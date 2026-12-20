@@ -5,6 +5,8 @@ import type { Prisma } from '../generated/prisma';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import {
+  ORDER_FULFILLED_RULE as fulfilled,
+  ORDER_RECEIPT_CONFIRMED_RULE as confirmed,
   PAYMENT_CAPTURE_UNRECONCILED_RULE as capture,
   PAYMENT_RECONCILIATION_ESCALATED_RULE as escalated,
   PAYMENT_RECONCILIATION_RESOLVED_RULE as resolved,
@@ -25,7 +27,12 @@ function harness(rules: ActiveRules) {
   const findFirst = jest.fn().mockResolvedValue(null);
   const updateMany = jest.fn().mockResolvedValue({ count: 0 });
   const query = jest.fn().mockResolvedValue([]);
-  const client = { $queryRaw: query, inAppNotification: { findFirst, updateMany } };
+  const execute = jest.fn().mockResolvedValue(0);
+  const client = {
+    $queryRaw: query,
+    $executeRaw: execute,
+    inAppNotification: { findFirst, updateMany },
+  };
   const prisma = {
     client,
     transaction: (work: (tx: typeof client) => Promise<unknown>) => work(client),
@@ -48,7 +55,17 @@ function harness(rules: ActiveRules) {
   const listPage = (input: ListPageInput) => asActor(() => repository.listPage(input));
   const unreadCount = (owner: typeof actor, cap: number) =>
     asActor(() => repository.unreadCount(owner, cap, now));
-  return { repository, query, listPage, unreadCount, findFirst, updateMany, enqueue };
+  return {
+    repository,
+    query,
+    execute,
+    asActor,
+    listPage,
+    unreadCount,
+    findFirst,
+    updateMany,
+    enqueue,
+  };
 }
 
 describe('in-app deployment scope', () => {
@@ -65,6 +82,7 @@ describe('in-app deployment scope', () => {
         'payment.reconciliation-resolved',
         'payment.reconciliation-escalated',
         'order.fulfilled',
+        'order.receipt-confirmed',
       ],
     },
   };
@@ -203,12 +221,12 @@ describe('in-app deployment scope', () => {
   });
 
   it('scopes detail, conditional updates and readbacks without auditing a miss', async () => {
-    const { repository, findFirst, updateMany, enqueue } = harness(parts);
+    const { repository, findFirst, updateMany, enqueue, asActor } = harness(parts);
     const id = 'NTN_RETAINED';
     await expect(repository.findOwned(actor, id, now)).resolves.toBeNull();
     await expect(repository.markRead(actor, id, now)).resolves.toBeNull();
     await expect(repository.dismiss(actor, id, now)).resolves.toBeNull();
-    await expect(repository.markAllRead(actor, now)).resolves.toBe(0);
+    await expect(asActor(() => repository.markAllRead(actor, now))).resolves.toBe(0);
     expect(findFirst).toHaveBeenCalledTimes(3);
     for (const [query] of findFirst.mock.calls) {
       expect(query).toEqual({ where: { ...scope, id } });
@@ -217,7 +235,6 @@ describe('in-app deployment scope', () => {
       { ...scope, id, readAt: null },
       { ...scope, id, readAt: null, dismissedAt: null },
       { ...scope, id, dismissedAt: null },
-      { ...scope, readAt: null, dismissedAt: null },
     ]);
     expect(enqueue).not.toHaveBeenCalled();
   });
@@ -409,7 +426,7 @@ describe('in-app transactional readback', () => {
   });
 });
 
-describe('active refund warnings', () => {
+describe('active order prompts and refund warnings', () => {
   let db: DatabaseSync;
   let inbox: ReturnType<typeof harness>;
 
@@ -429,6 +446,10 @@ describe('active refund warnings', () => {
     inbox = harness(parts);
     // Execute the repository's predicates, ordering and limits. Omit only the
     // PostgreSQL projection, timestamp casts and collation for this ID-only fixture.
+    inbox.execute.mockImplementation(
+      ({ sql, values }: Prisma.Sql) =>
+        db.prepare(sql.replaceAll('::timestamptz', '')).run(...(values as SQLInputValue[])).changes,
+    );
     inbox.query.mockImplementation(({ sql, values }: Prisma.Sql) =>
       db
         .prepare(
@@ -449,6 +470,8 @@ describe('active refund warnings', () => {
   function deliver(
     id: string,
     rule:
+      | typeof fulfilled
+      | typeof confirmed
       | typeof capture
       | typeof escalated
       | typeof resolved
@@ -459,7 +482,7 @@ describe('active refund warnings', () => {
     {
       organizationId = actor.organizationId,
       userId = actor.userId,
-      payment = 'PAY_1',
+      subject = 'PAY_1',
       status = 'SENT',
       occurredAt = '2026-09-01',
       channel = 'IN_APP',
@@ -472,9 +495,9 @@ describe('active refund warnings', () => {
       id,
       organizationId,
       rule.topic,
-      payment,
+      subject,
       rule.subjectType,
-      payment,
+      subject,
       seq,
       occurredAt,
       rule.ruleKey,
@@ -498,11 +521,62 @@ describe('active refund warnings', () => {
         userId,
         rule.ruleKey,
         rule.subjectType,
-        payment,
+        subject,
         now.toISOString(),
       );
     }
   }
+
+  it.each([true, false])('retires only the matched prompt, receipt first = %s', async (first) => {
+    const order = { subject: 'ORD_1' };
+    const receipt = () => deliver('R', confirmed, 2, order);
+    if (first) receipt();
+    deliver('Z', fulfilled, 1, order);
+    deliver('A', fulfilled, 1, { subject: 'ORD_2' });
+    if (!first) receipt();
+    expect(await inbox.listPage({ actor, now, limit: 1 })).toEqual({
+      rows: [{ id: 'R' }],
+      hasMore: true,
+    });
+    expect(await inbox.listPage({ actor, now, limit: 1, ruleKey: fulfilled.ruleKey })).toEqual({
+      rows: [{ id: 'A' }],
+      hasMore: false,
+    });
+    expect(await inbox.unreadCount(actor, 3)).toBe(2);
+    inbox.findFirst.mockResolvedValue({ id: 'Z', ruleKey: fulfilled.ruleKey });
+    await expect(
+      inbox.asActor(() => inbox.repository.findOwned(actor, 'Z', now)),
+    ).resolves.toBeNull();
+    inbox.updateMany.mockResolvedValue({ count: 1 });
+    await expect(
+      inbox.asActor(() => inbox.repository.markRead(actor, 'Z', now)),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(
+      inbox.asActor(() => inbox.repository.dismiss(actor, 'Z', now)),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(inbox.enqueue).not.toHaveBeenCalled();
+    db.exec("UPDATE in_app_notification SET dismissed_at = '2026-09-10' WHERE id = 'R'");
+    expect(await inbox.unreadCount(actor, 3)).toBe(1);
+    expect(await inbox.asActor(() => inbox.repository.markAllRead(actor, now))).toBe(1);
+    expect(await inbox.asActor(() => inbox.repository.markAllRead(actor, now))).toBe(0);
+    expect(inbox.enqueue).toHaveBeenCalledTimes(1);
+    expect(db.prepare("SELECT read_at FROM in_app_notification WHERE id = 'Z'").get()).toEqual({
+      read_at: null,
+    });
+    expect((await inbox.listPage({ actor, now, limit: 3 })).rows).toEqual([{ id: 'A' }]);
+  });
+
+  it('requires an in-app receipt sent to this buyer and recipient', async () => {
+    const order = { subject: 'ORD_1' };
+    deliver('P', fulfilled, 1, order);
+    deliver('B', confirmed, 2, { ...order, organizationId: 'ORG_B' });
+    deliver('C', confirmed, 2, { ...order, userId: 'USR_B' });
+    deliver('D', confirmed, 2, { ...order, status: 'SUPPRESSED' });
+    deliver('E', confirmed, 2, { ...order, channel: 'EMAIL' });
+    expect((await inbox.listPage({ actor, now, limit: 1 })).rows).toEqual([{ id: 'P' }]);
+    expect(await inbox.unreadCount(actor, 2)).toBe(1);
+    expect(await inbox.asActor(() => inbox.repository.markAllRead(actor, now))).toBe(1);
+  });
 
   it.each([
     ['REFUND', pending, 'REFUND_NOT_REACHED', 'UNCREDITED_REFUNDED'],
@@ -536,12 +610,12 @@ describe('active refund warnings', () => {
   ] as const)(
     'hides only the resolved warning for %s and %s in either dispatch order',
     async (warning, terminal) => {
-      deliver('A', warning, 1, { payment: 'PAY_2' });
+      deliver('A', warning, 1, { subject: 'PAY_2' });
       deliver('Z', warning, 1);
       expect((await inbox.listPage({ actor, now, limit: 3 })).rows).toHaveLength(2);
       deliver('B', terminal, 2);
-      deliver('C', terminal, 2, { payment: 'PAY_3' });
-      deliver('Y', warning, 1, { payment: 'PAY_3' });
+      deliver('C', terminal, 2, { subject: 'PAY_3' });
+      deliver('Y', warning, 1, { subject: 'PAY_3' });
       expect(await inbox.listPage({ actor, now, limit: 1, ruleKey: warning.ruleKey })).toEqual({
         rows: [{ id: 'A' }],
         hasMore: false,

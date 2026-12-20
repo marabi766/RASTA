@@ -4,7 +4,7 @@ import type { EventPublisher } from '../src/events/publisher';
 import { NotificationRepository } from '../src/notification/notification.repository';
 import { RULES_BY_EVENT, rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import { refundEvents } from './refund-events';
-import { orderFulfilled } from './order-fulfilled';
+import { orderFulfilled, orderReceiptConfirmed } from './order-fulfilled';
 import { setTenantEligibilityFixture } from '@rasta/testing';
 import { runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
@@ -87,7 +87,10 @@ describe('semantic deduplication against PostgreSQL', () => {
     const rows = await rowsFor(w.prisma, buyer);
     expect(rows.intents).toHaveLength(1);
     expect(rows.intents[0]?.contextData).toEqual({ orderId: event.aggregateId });
-    expect(rows.emailDeliveries).toHaveLength(0);
+    expect(rows.emailDeliveries).toHaveLength(recipients.length);
+    for (const delivery of rows.emailDeliveries) {
+      expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+    }
     expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(
       recipients.map(({ userId }) => userId).sort(),
     );
@@ -101,6 +104,55 @@ describe('semantic deduplication against PostgreSQL', () => {
     }
     expect((await rowsFor(w.prisma, supplier)).inApp).toHaveLength(0);
   });
+
+  it.each([true, false])(
+    'keeps one buyer receipt across retries, receipt first = %s',
+    async (first) => {
+      const buyer = 'ORG_' + ulid();
+      const supplier = 'ORG_' + ulid();
+      organizations.push(buyer, supplier);
+      const userId = newUserId();
+      const actor = { organizationId: buyer, userId };
+      const rules = rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+      );
+      const current = wire(undefined, {}, rules, w.prisma);
+      current.recipients.answers.set(buyer, [{ userId, role: 'PROCUREMENT_USER' }]);
+      current.recipients.answers.set(supplier, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
+      const prompt = orderFulfilled(buyer, supplier);
+      const receipt = orderReceiptConfirmed(prompt);
+      for (const event of first ? [receipt, prompt] : [prompt, receipt]) {
+        await deliver(current, event, SOURCE_TOPICS.marketplace);
+        await current.worker.tick();
+      }
+      for (const replay of [receipt, { ...receipt, eventId: ulid() }]) {
+        await expect(deliver(current, replay, SOURCE_TOPICS.marketplace + '.retry')).resolves.toBe(
+          'SKIPPED',
+        );
+      }
+      await current.worker.tick();
+      const rows = await rowsFor(w.prisma, buyer);
+      expect(rows.inApp).toHaveLength(first ? 1 : 2);
+      expect(rows.emailDeliveries).toHaveLength(rows.inApp.length);
+      for (const delivery of rows.emailDeliveries) {
+        expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+      }
+      expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
+      const inbox = new InAppRepository(
+        w.prisma,
+        { enqueue: jest.fn() } as unknown as EventPublisher,
+        rules,
+      );
+      await asUser(buyer, userId, async () => {
+        const now = new Date();
+        const page = await inbox.listPage({ actor, now, limit: 1 });
+        expect(page.hasMore).toBe(false);
+        expect(page.rows.map((row) => row.ruleKey)).toEqual(['order.receipt-confirmed']);
+        expect(await inbox.unreadCount(actor, 3, now)).toBe(1);
+        expect(await inbox.markAllRead(actor, now)).toBe(1);
+      });
+    },
+  );
 
   it.each([
     ['declined', 'pending', 'payment.refund-failed'],

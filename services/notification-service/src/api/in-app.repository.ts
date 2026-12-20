@@ -6,6 +6,8 @@ import { resolveActor, type NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
 import {
+  ORDER_FULFILLED_RULE as fulfilled,
+  ORDER_RECEIPT_CONFIRMED_RULE as confirmed,
   PAYMENT_CAPTURE_UNRECONCILED_RULE as capture,
   PAYMENT_RECONCILIATION_ESCALATED_RULE as escalated,
   PAYMENT_RECONCILIATION_RESOLVED_RULE as resolved,
@@ -175,6 +177,39 @@ export class InAppRepository {
     )`;
   }
 
+  // Receipt is terminal for this order, even when fulfillment arrives later.
+  // Keep the delivery history so dismissing the receipt cannot revive the prompt.
+  private activeOrderFilter(): Prisma.Sql {
+    return Prisma.sql`AND (rule_key <> ${fulfilled.ruleKey} OR NOT EXISTS (
+      SELECT 1 FROM notification_intent receipt
+      JOIN notification_delivery delivery
+        ON delivery.organization_id = receipt.organization_id AND delivery.intent_id = receipt.id
+      WHERE receipt.organization_id = in_app_notification.organization_id
+        AND receipt.subject_type = ${confirmed.subjectType}
+        AND receipt.subject_type = in_app_notification.subject_type
+        AND receipt.subject_id = in_app_notification.subject_id
+        AND receipt.source_topic = ${confirmed.topic}
+        AND receipt.source_partition_key = receipt.subject_id
+        AND receipt.rule_key = ${confirmed.ruleKey} AND receipt.source_event_name = ${confirmed.eventName}
+        AND receipt.status = 'DISPATCHED'
+        AND delivery.user_id = in_app_notification.user_id
+        AND delivery.channel = 'IN_APP' AND delivery.status = 'SENT'
+    ))`;
+  }
+
+  private orderScopedRows(
+    actor: NotificationActor,
+    now: Date,
+    keys: string[],
+    state?: InAppState,
+  ): Prisma.Sql {
+    return Prisma.sql`organization_id = ${actor.organizationId} AND user_id = ${actor.userId}
+        AND expires_at > ${now.toISOString()}::timestamptz
+        AND rule_key IN (${Prisma.join(keys)})
+        AND ${this.stateFilter(state)}
+        ${keys.includes(fulfilled.ruleKey) ? this.activeOrderFilter() : Prisma.empty}`;
+  }
+
   private inboxScope(
     actor: NotificationActor,
     now: Date,
@@ -184,10 +219,7 @@ export class InAppRepository {
     const active =
       state !== 'DISMISSED' &&
       [pending, capture, escalated].some((rule) => keys.includes(rule.ruleKey));
-    return Prisma.sql`organization_id = ${actor.organizationId} AND user_id = ${actor.userId}
-        AND expires_at > ${now.toISOString()}::timestamptz
-        AND rule_key IN (${Prisma.join(keys)})
-        AND ${this.stateFilter(state)}
+    return Prisma.sql`${this.orderScopedRows(actor, now, keys, state)}
         ${active ? this.activeRefundFilter() : Prisma.empty}`;
   }
 
@@ -247,9 +279,26 @@ export class InAppRepository {
     id: string,
     now: Date,
   ): Promise<InAppNotification | null> {
-    return this.prisma.client.inAppNotification.findFirst({
+    return this.findCurrent(this.prisma.client, actor, id, now);
+  }
+
+  private async findCurrent(
+    client: ExtendedPrismaClient,
+    actor: NotificationActor,
+    id: string,
+    now: Date,
+  ): Promise<InAppNotification | null> {
+    const row = await client.inAppNotification.findFirst({
       where: { ...this.owned(actor, now), id },
     });
+    if (row?.ruleKey !== fulfilled.ruleKey) return row;
+    const owner = this.verifiedActor(actor);
+    const visible = await client.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT id FROM in_app_notification
+      WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
+        AND id = ${id} ${this.activeOrderFilter()}
+    `);
+    return visible.length ? row : null;
   }
 
   /**
@@ -355,12 +404,14 @@ export class InAppRepository {
    */
   async markAllRead(actor: NotificationActor, now: Date): Promise<number> {
     return this.prisma.transaction(async (tx) => {
-      const result = await tx.inAppNotification.updateMany({
-        where: { ...this.owned(actor, now), readAt: null, dismissedAt: null },
-        data: { readAt: now },
-      });
+      const owner = this.verifiedActor(actor);
+      if (!this.activeRuleKeys.length) return 0;
+      const count = await tx.$executeRaw(Prisma.sql`
+        UPDATE in_app_notification SET read_at = ${now.toISOString()}::timestamptz
+        WHERE ${this.orderScopedRows(owner, now, this.activeRuleKeys, 'UNREAD')}
+      `);
 
-      if (result.count > 0) {
+      if (count > 0) {
         await this.events.enqueue(tx, {
           eventName: NOTIFICATION_EVENTS.NOTIFICATION_ALL_READ,
           // The inbox, not any one row: naming an arbitrary notification would
@@ -368,7 +419,7 @@ export class InAppRepository {
           aggregateId: `${actor.organizationId}:${actor.userId}`,
           organizationId: actor.organizationId,
           payload: {
-            count: result.count,
+            count,
             organizationId: actor.organizationId,
             userId: actor.userId,
             occurredAt: now.toISOString(),
@@ -376,7 +427,7 @@ export class InAppRepository {
         });
       }
 
-      return result.count;
+      return count;
     });
   }
 
@@ -392,7 +443,7 @@ export class InAppRepository {
     now: Date,
     moved: number,
   ): Promise<TransitionResult | null> {
-    const row = await tx.inAppNotification.findFirst({ where: { ...this.owned(actor, now), id } });
+    const row = await this.findCurrent(tx, actor, id, now);
     if (row === null && moved === 0) return null;
     requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
     if (row.expiresAt <= now || row.readAt === null || (moved !== 0 && moved !== 1)) {

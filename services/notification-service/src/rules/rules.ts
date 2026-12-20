@@ -262,15 +262,18 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
 };
 
 const FULFILLMENT_PREFIX = 'FUL_';
-const orderFulfilledPayload = z
-  .object({
-    orderId: prefixedIdSchema(ID_PREFIXES.order),
+const orderParties = z.object({
+  orderId: prefixedIdSchema(ID_PREFIXES.order),
+  buyerOrganizationId: organizationIdSchema,
+  supplierOrganizationId: organizationIdSchema,
+});
+
+const orderFulfilledPayload = orderParties
+  .extend({
     fulfillmentId: z
       .string()
       .startsWith(FULFILLMENT_PREFIX)
       .refine((id) => ULID_REGEX.test(id.slice(FULFILLMENT_PREFIX.length))),
-    buyerOrganizationId: organizationIdSchema,
-    supplierOrganizationId: organizationIdSchema,
     trackingReference: plainText().min(1).max(128).nullable(),
     fulfilledAt: z.iso.datetime(),
     receiptDueAt: z.iso.datetime(),
@@ -282,29 +285,64 @@ const orderFulfilledPayload = z
     path: ['receiptDueAt'],
   });
 
-export const ORDER_FULFILLED_RULE: NotificationRule<z.infer<typeof orderFulfilledPayload>> = {
-  ruleKey: 'order.fulfilled',
-  eventName: 'ORDER_FULFILLED',
+const orderReceiptConfirmedPayload = orderParties
+  .extend({
+    totalAmountMinor: z.string().regex(/^\d{1,30}$/),
+    currency: plainText().min(3).max(8),
+    confirmedBy: plainText().min(1).max(128),
+    confirmedAt: z.iso.datetime(),
+  })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  });
+
+const buyerOrderRule = {
   topic: SOURCE_TOPICS.marketplace,
   subjectProducer: 'marketplace-service',
-  payloadSchema: orderFulfilledPayload,
-  organizationId: (payload) => payload.buyerOrganizationId,
+  organizationId: (payload: z.infer<typeof orderParties>) => payload.buyerOrganizationId,
   subjectType: 'Order',
-  subjectId: (payload) => payload.orderId,
-  dedupeBucket: () => 'fulfilled',
+  subjectId: (payload: z.infer<typeof orderParties>) => payload.orderId,
   contextAllowlist: ['orderId'],
   severity: 'INFO',
   classification: 'ROUTINE',
   category: 'ORDERS',
   mandatoryChannels: [],
   recipientRoles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'],
+} as const;
+
+const orderTemplate = {
+  version: TEMPLATE_CATALOGUE_VERSION,
+  requiredVariables: ['orderId'],
+  actionPath: '/orders/{{orderId}}',
+} as const;
+
+export const ORDER_FULFILLED_RULE: NotificationRule<z.infer<typeof orderFulfilledPayload>> = {
+  ruleKey: 'order.fulfilled',
+  eventName: 'ORDER_FULFILLED',
+  ...buyerOrderRule,
+  payloadSchema: orderFulfilledPayload,
+  dedupeBucket: () => 'fulfilled',
   template: {
+    ...orderTemplate,
     key: 'order.fulfilled.in-app',
-    version: TEMPLATE_CATALOGUE_VERSION,
     title: 'سفارش قطعات در انتظار تأیید دریافت است',
     body: 'تأمین‌کننده انجام سفارش را ثبت کرده است. جزئیات سفارش را بررسی کنید و فقط پس از تحویل، دریافت آن را تأیید کنید.',
-    requiredVariables: ['orderId'],
-    actionPath: '/orders/{{orderId}}',
+  },
+};
+
+export const ORDER_RECEIPT_CONFIRMED_RULE: NotificationRule<
+  z.infer<typeof orderReceiptConfirmedPayload>
+> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.receipt-confirmed',
+  eventName: 'ORDER_RECEIPT_CONFIRMED',
+  payloadSchema: orderReceiptConfirmedPayload,
+  dedupeBucket: () => 'receipt-confirmed',
+  template: {
+    ...orderTemplate,
+    key: 'order.receipt-confirmed.in-app',
+    title: 'دریافت سفارش قطعات تأیید شد',
+    body: 'تأیید دریافت این سفارش ثبت شد. جزئیات را در صفحه سفارش ببینید.',
   },
 };
 
@@ -566,6 +604,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
     PAYMENT_RECONCILIATION_ESCALATED_RULE as NotificationRule,
   ],
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
+  [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
@@ -577,7 +616,7 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
     [...RULES_BY_EVENT].filter(
       ([event, rule]) =>
         event === INSPECTION_EXPIRING_RULE.eventName ||
-        (event === ORDER_FULFILLED_RULE.eventName && profile.modules.includes('parts')) ||
+        (rule.category === 'ORDERS' && profile.modules.includes('parts')) ||
         (financeEnabled && rule.category === 'FINANCE') ||
         (event === INSURANCE_EXPIRING_RULE.eventName && profile.modules.includes('insurance')),
     ),

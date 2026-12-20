@@ -1063,10 +1063,19 @@ describe('provincial notification claims', () => {
     'payment.reconciliation-escalated',
   ];
   it.each([
-    { modules: ['parts'], keys: ['inspection.expiring', ...paymentKeys, 'order.fulfilled'] },
+    {
+      modules: ['parts'],
+      keys: ['inspection.expiring', ...paymentKeys, 'order.fulfilled', 'order.receipt-confirmed'],
+    },
     {
       modules: ['parts', 'insurance'],
-      keys: ['insurance.expiring', 'inspection.expiring', ...paymentKeys, 'order.fulfilled'],
+      keys: [
+        'insurance.expiring',
+        'inspection.expiring',
+        ...paymentKeys,
+        'order.fulfilled',
+        'order.receipt-confirmed',
+      ],
     },
     { modules: ['rewards'], keys: ['inspection.expiring', ...paymentKeys] },
     { modules: ['procurement'], keys: ['inspection.expiring'] },
