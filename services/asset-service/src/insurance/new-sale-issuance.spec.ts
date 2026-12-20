@@ -10,6 +10,7 @@ import {
   FixtureNewSaleProvider,
   InMemoryFixtureAcknowledgements,
   NewSaleIssuanceAdapter,
+  type FixtureDispatchScenario,
 } from './new-sale-issuance';
 
 const actor: RequestContext = {
@@ -56,7 +57,7 @@ function delayRead(store: ReturnType<typeof attemptStore>, wait: Promise<void>):
   });
 }
 
-function setup() {
+function setup(scenario?: FixtureDispatchScenario) {
   const findFirst = jest.fn().mockResolvedValue(originalAsset);
   const insurance = createInsuranceService(
     { client: { asset: { findFirst } } } as unknown as AssetRepository,
@@ -69,7 +70,7 @@ function setup() {
     },
   );
   const acknowledgements = new InMemoryFixtureAcknowledgements();
-  const provider = new FixtureNewSaleProvider(acknowledgements);
+  const provider = new FixtureNewSaleProvider(acknowledgements, scenario);
   const acknowledge = provider.simulate.bind(provider);
   const simulate = jest.spyOn(provider, 'simulate');
   const lookup = jest.spyOn(provider, 'lookup');
@@ -451,6 +452,35 @@ describe('isolated new-sale simulation', () => {
     await expect(new FixtureNewSaleProvider().lookup(binding)).resolves.toBeUndefined();
   });
 
+  it('loses the dispatch reply only after the store accepts it and keeps lookup available', async () => {
+    const shared = new InMemoryFixtureAcknowledgements();
+    const pending = gate();
+    const provider = new FixtureNewSaleProvider(
+      {
+        async recordIfAbsent(reply) {
+          await pending.wait;
+          return shared.recordIfAbsent(reply);
+        },
+        lookup: (binding) => shared.lookup(binding),
+      },
+      'LOSE_REPLY_AFTER_ACCEPTANCE',
+    );
+    const binding = 'a'.repeat(64);
+    const disconnect = jest.fn();
+    const dispatch = provider.simulate(binding).catch(disconnect);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(disconnect).not.toHaveBeenCalled();
+    await expect(provider.lookup(binding)).resolves.toBeUndefined();
+    pending.release();
+    await dispatch;
+    expect(disconnect).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'UPSTREAM_UNAVAILABLE' }),
+    );
+    const accepted = await provider.lookup(binding);
+    expect(accepted).toMatchObject({ source: 'FIXTURE', binding });
+    await expect(new FixtureNewSaleProvider(shared).lookup(binding)).resolves.toEqual(accepted);
+  });
+
   it('accepts only a snapshot of the strict fixture reply from an independent writer', async () => {
     const shared = new InMemoryFixtureAcknowledgements();
     const reader = new FixtureNewSaleProvider(shared);
@@ -558,16 +588,20 @@ describe('isolated new-sale simulation', () => {
   });
 
   it('recovers a recorded dispatch after disconnect only by authorized matching lookup', async () => {
-    const { issue, simulate, lookup, acknowledge, insurance, provider, store } = setup();
+    const { issue, simulate, insurance, store, acknowledgements, findFirst } = setup(
+      'LOSE_REPLY_AFTER_ACCEPTANCE',
+    );
     const record = jest.spyOn(insurance, 'recordPolicy');
-    let reference: string | undefined;
-    simulate.mockImplementationOnce(async (binding) => {
-      reference = (await acknowledge(binding)).reference;
-      throw new Error('confidential');
-    });
+    const write = jest.spyOn(acknowledgements, 'recordIfAbsent');
+    const lookup = jest.spyOn(acknowledgements, 'lookup');
+    const finish = jest.spyOn(store, 'finish');
     const uncertain = { status: 'UNVERIFIED' };
     await expect(issue()).resolves.toEqual(uncertain);
-    const cold = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
+    expect(write).toHaveBeenCalledTimes(1);
+    const original = write.mock.calls[0]![0];
+    const replacement = new FixtureNewSaleProvider(acknowledgements);
+    const redispatch = jest.spyOn(replacement, 'simulate');
+    const cold = new NewSaleIssuanceAdapter(insurance, replacement, timeoutMs, store);
     const check = () => cold.status(command);
     await expect(runWithContext(actor, () => cold.issue(command))).resolves.toEqual(uncertain);
     await expect(runWithContext({ ...actor, roles: ['DRIVER'] }, check)).rejects.toMatchObject({
@@ -581,13 +615,22 @@ describe('isolated new-sale simulation', () => {
     expect(lookup).not.toHaveBeenCalled();
 
     lookup.mockRejectedValueOnce(new Error('confidential'));
-    lookup.mockResolvedValueOnce(await new FixtureNewSaleProvider().simulate('other'));
+    lookup.mockResolvedValueOnce({ ...original, binding: 'other' });
     await expect(runWithContext(actor, check)).resolves.toEqual(uncertain);
     await expect(runWithContext(actor, check)).resolves.toEqual(uncertain);
     await expect(issue()).resolves.toEqual(uncertain);
-    const receipt = { status: 'SIMULATED', reference: `SIM-${reference}` };
+    const receipt = { status: 'SIMULATED', reference: `SIM-${original.reference}` };
+    await expect(runWithContext(actor, check)).resolves.toEqual(receipt);
     await expect(runWithContext(actor, check)).resolves.toEqual(receipt);
     await expect(issue()).resolves.toEqual(receipt);
+    findFirst.mockResolvedValue(returnedAsset);
+    await expect(runWithContext(actor, check)).rejects.toMatchObject({ status: 409 });
+    expect(finish.mock.calls.map(([, , outcome]) => outcome)).toEqual([
+      { status: 'TIMED_OUT' },
+      receipt,
+    ]);
+    expect(redispatch).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledTimes(1);
     expect(simulate).toHaveBeenCalledTimes(1);
     expect(lookup.mock.calls).toEqual(Array(3).fill(simulate.mock.calls[0]));
     expect(record).not.toHaveBeenCalled();

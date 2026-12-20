@@ -260,8 +260,10 @@ describe('fixture renewal issuance', () => {
   it('recovers a bound renewal across compositions only with the original fixture evidence', async () => {
     const { insurance, acknowledgements, record, asset } = setup();
     const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
+    const attempts = attemptDelegate();
+    const finish = jest.spyOn(attempts, 'updateMany');
     const repository = {
-      client: { idempotencyKey: attemptDelegate() },
+      client: { idempotencyKey: attempts },
     } as unknown as AssetRepository;
     const { assetId, renewalPolicyId, idempotencyKey } = command;
     const { ownershipBinding } = await runWithContext(actor, () =>
@@ -285,14 +287,13 @@ describe('fixture renewal issuance', () => {
     const issue = jest.spyOn(RenewalIssuanceAdapter.prototype, 'issue');
     const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
     const read = jest.spyOn(acknowledgements, 'lookup');
-    const save = acknowledgements.recordIfAbsent.bind(acknowledgements);
-    const write = jest
-      .spyOn(acknowledgements, 'recordIfAbsent')
-      .mockImplementationOnce(async (reply) => {
-        await save(reply);
-        throw new Error('lost fixture response');
-      });
-    const initial = new InsuranceSimulations(insurance, repository, acknowledgements);
+    const write = jest.spyOn(acknowledgements, 'recordIfAbsent');
+    const initial = new InsuranceSimulations(
+      insurance,
+      repository,
+      acknowledgements,
+      'LOSE_REPLY_AFTER_ACCEPTANCE',
+    );
     const unverified = { status: 'UNVERIFIED' };
     await expect(run(initial, { ...body, operation: 'RENEWAL_SIMULATION' })).resolves.toEqual(
       unverified,
@@ -317,6 +318,9 @@ describe('fixture renewal issuance', () => {
     expect(read).not.toHaveBeenCalled();
 
     const original = write.mock.calls[0]![0];
+    read.mockResolvedValueOnce({ ...original, binding: 'other' });
+    await expect(run(restarted, status)).resolves.toEqual(unverified);
+    expect(finish).toHaveBeenCalledTimes(1);
     const recovered = await run(restarted, status);
     expect(recovered).toEqual({
       status: 'SIMULATED',
@@ -331,7 +335,8 @@ describe('fixture renewal issuance', () => {
       expect.objectContaining({ operation: 'RENEWAL_STATUS', status: 'SIMULATED' }),
     );
     expect(JSON.stringify(audit.mock.calls)).not.toContain(original.reference);
-    expect(read.mock.calls).toEqual([[original.binding]]);
+    expect(read.mock.calls).toEqual([[original.binding], [original.binding]]);
+    expect(finish).toHaveBeenCalledTimes(2);
     expect(issue).toHaveBeenCalledTimes(1);
     expect(simulate).toHaveBeenCalledTimes(1);
     expect(write).toHaveBeenCalledTimes(1);

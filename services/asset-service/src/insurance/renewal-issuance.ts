@@ -15,6 +15,7 @@ import {
   fixtureCommandSchema,
   insuranceSimulationBodySchema,
   type FixtureAcknowledgementStore,
+  type FixtureDispatchScenario,
   type Operation,
   type PreparedSimulation,
 } from './new-sale-issuance';
@@ -121,11 +122,12 @@ export class InsuranceSimulations {
     repository?: AssetRepository,
     // Only an explicitly shared fixture can recover lost replies across instances.
     renewalAcknowledgements?: FixtureAcknowledgementStore,
+    renewalScenario?: FixtureDispatchScenario,
   ) {
     if (repository) {
       this.renewals = new RenewalIssuanceAdapter(
         insurance,
-        new FixtureNewSaleProvider(renewalAcknowledgements),
+        new FixtureNewSaleProvider(renewalAcknowledgements, renewalScenario),
         IN_FLIGHT_WAIT_MS,
         new NewSaleAttemptStore(repository),
       );

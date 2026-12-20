@@ -80,19 +80,27 @@ export class InMemoryFixtureAcknowledgements implements FixtureAcknowledgementSt
   }
 }
 
+// Constructor-only fixture behavior. Status reads never drop or create evidence.
+export type FixtureDispatchScenario = 'ACKNOWLEDGE' | 'LOSE_REPLY_AFTER_ACCEPTANCE';
+
 // ADR-046: the double only acknowledges an opaque request. It cannot register
 // a policy, collect a premium or disclose asset or customer details.
 export class FixtureNewSaleProvider implements NewSaleProvider {
   constructor(
     private readonly acknowledgements: FixtureAcknowledgementStore = new InMemoryFixtureAcknowledgements(),
+    private readonly scenario: FixtureDispatchScenario = 'ACKNOWLEDGE',
   ) {}
 
-  simulate(binding: string): Promise<FixtureReply> {
-    return this.acknowledgements.recordIfAbsent({
+  async simulate(binding: string): Promise<FixtureReply> {
+    const accepted = await this.acknowledgements.recordIfAbsent({
       source: 'FIXTURE',
       binding,
       reference: randomUUID(),
     });
+    if (this.scenario === 'LOSE_REPLY_AFTER_ACCEPTANCE') {
+      throw RastaError.upstreamUnavailable('insurance-fixture');
+    }
+    return accepted;
   }
 
   lookup(binding: string): Promise<unknown> {
