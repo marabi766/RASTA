@@ -160,6 +160,23 @@ describe('economic purchase rewards', () => {
     expect(unclassified(actual, reviewed)).toEqual([]);
   });
 
+  it.each<[string, string, number]>([
+    ['purchase-points.spec.ts', 'tx.$executeRaw', 21],
+    ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
+    ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 21],
+  ])('does not extend mock reviews in %s to SQL calls', (name, reference, count) => {
+    const file = reward + name;
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed).toHaveLength(count);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    for (const row of reviewed) {
+      expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
+    }
+    const changed = source.replace(reference, reference + '(sql)');
+    expect(unclassified(sites(changed, file), reviewed)).toHaveLength(1);
+  });
+
   it.each<[string, string, string]>([
     ['participation.service.ts', 'subject_user_id = ${userId}', 'TRUE'],
     [
