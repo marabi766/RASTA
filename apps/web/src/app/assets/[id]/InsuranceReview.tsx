@@ -18,7 +18,15 @@ import { formatJalaliDateTime, formatMoney, toLatinDigits, toPersianDigits } fro
 import { policyCoverageLabel } from '@/lib/labels';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { InsuranceReviewForm } from '@/server/asset-records';
-import { Alert, Button, Field, Identifier, TableScroll, controlClassName } from '@/ui';
+import {
+  Alert,
+  Button,
+  Field,
+  Identifier,
+  IsolatedText,
+  TableScroll,
+  controlClassName,
+} from '@/ui';
 import { submitInsuranceReview, type InsuranceReviewState } from './insurance-actions';
 
 type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
@@ -228,10 +236,20 @@ function reviewMessage(state: LocalState): string | null {
   }
 }
 
+type ActivePolicy = {
+  coverage: string;
+  start: number;
+  end: number;
+  insurerName: string;
+  policyNumber: string;
+  href: string | undefined;
+};
+
 type ReviewProps = {
   review: InsuranceReviewForm;
   source?: RenewalSource | undefined;
   newSale: Quote | undefined;
+  salePolicies?: readonly ActivePolicy[] | undefined;
   samples: Labels;
   requireSelection: boolean;
 };
@@ -610,18 +628,67 @@ function sameCoverageDates(first: Quote['window'], second: Quote['window']): boo
   );
 }
 
+function SaleReceiptOverlaps({
+  period,
+  policies,
+}: {
+  period: Quote['window'];
+  policies: readonly ActivePolicy[];
+}): ReactElement | null {
+  const start = Date.parse(period.validFrom);
+  const end = Date.parse(period.validTo);
+  const matches = policies.filter(
+    (policy) =>
+      policy.coverage === period.coverage &&
+      Math.max(start, policy.start) < Math.min(end, policy.end),
+  );
+  if (!matches.length) return null;
+  const label = 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ رسید شبیه‌سازی';
+  return (
+    <div dir="rtl" className="flex flex-col gap-2">
+      <p className="font-medium">{label}</p>
+      <p className="text-content-muted">
+        این مقایسه فقط بر اساس تاریخ‌های ثبت‌شده در سوابق قابل مشاهدهٔ این دارایی است.
+      </p>
+      <ul aria-label={label} className="flex flex-col gap-2">
+        {matches.map(({ href, insurerName, policyNumber }, index) => {
+          const title = (
+            <>
+              <IsolatedText>{insurerName}</IsolatedText>، شمارهٔ{' '}
+              <Identifier>{policyNumber}</Identifier>
+            </>
+          );
+          return (
+            <li key={href ?? index} className="break-words">
+              {href ? (
+                <a href={href} className="underline underline-offset-4">
+                  {title}
+                </a>
+              ) : (
+                title
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 function OfferTerms({
   state,
   samples,
   renewal,
   source,
   quote,
+  salePolicies,
 }: {
   state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
   samples: Labels;
   renewal: boolean;
   source: RenewalSource | undefined;
   quote: Quote | undefined;
+  salePolicies: ReviewProps['salePolicies'];
 }): ReactElement {
   const simulated = state.kind === 'SIMULATED';
   const fresh = quote?.offers[state.sample];
@@ -668,6 +735,9 @@ function OfferTerms({
       <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
       {simulated && renewal && source && (
         <RenewalReceiptComparison source={source} receipt={state} />
+      )}
+      {simulated && !renewal && salePolicies && (
+        <SaleReceiptOverlaps period={state.window} policies={salePolicies} />
       )}
       {samePeriod && (
         <RepricedOffer
@@ -776,6 +846,7 @@ type HistoryProps = {
   source?: RenewalSource;
   samples: Labels;
   newSale?: Quote | undefined;
+  salePolicies?: ReviewProps['salePolicies'];
 };
 
 export function HistoryReceipt(props: HistoryProps): ReactElement | null {
@@ -798,6 +869,7 @@ function ReceiptHistory({
   source,
   samples,
   newSale,
+  salePolicies,
   references,
 }: HistoryProps & { references: string[] }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
@@ -876,6 +948,7 @@ function ReceiptHistory({
                 renewal={renewal}
                 source={source}
                 quote={renewal ? undefined : newSale}
+                salePolicies={salePolicies}
               />
             ) : (
               <>
@@ -1001,6 +1074,7 @@ function OfferReview({
   review,
   source,
   newSale,
+  salePolicies,
   samples,
   requireSelection,
   picked,
@@ -1211,6 +1285,7 @@ function OfferReview({
             renewal={renewal}
             source={restored ? (source ?? preview?.current) : undefined}
             quote={restored ? quote : undefined}
+            salePolicies={reopened ? salePolicies : undefined}
           />
         ) : null}
         {!pending && confirmation && (

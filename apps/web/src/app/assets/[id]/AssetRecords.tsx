@@ -865,6 +865,27 @@ export function AssetRecords({
       ? { assetId: review.assetId, csrfToken: review.csrfToken }
       : undefined;
   const canCompareHistory = !!quoteLinks && (!quotes?.review || !!review);
+  // The saved window is known only after a status check in the browser.
+  // Pass visible active records without premiums, verification or recovery keys.
+  const salePolicies =
+    historyRecovery && quoteLinks && policies?.kind === 'OK'
+      ? policies.data
+          .filter((policy) => policy.status === 'ACTIVE')
+          .map(({ coverage, validFrom, validTo, insurerName, policyNumber, historyAnchor }) => ({
+            coverage,
+            start: Date.parse(validFrom),
+            end: Date.parse(validTo),
+            insurerName,
+            policyNumber,
+            href: historyAnchor
+              ? contextHref(
+                  quoteLinks.context,
+                  `/assets/${encodeURIComponent(historyRecovery.assetId)}#${historyAnchor}`,
+                  { policyFocus: historyAnchor },
+                )
+              : undefined,
+          }))
+      : undefined;
   const baseline =
     policies &&
     renewal === undefined &&
@@ -899,6 +920,7 @@ export function AssetRecords({
               recoveryKey={review.recoveryKey}
               review={{ ...historyRecovery, renewalPolicyId: null }}
               newSale={newSale}
+              salePolicies={salePolicies}
               samples={samples}
             />
           )}
@@ -1002,6 +1024,7 @@ export function AssetRecords({
               ])}
               requireSelection={quoteLinks.requireSelection ?? false}
               newSale={newSale}
+              salePolicies={salePolicies}
               source={renewal ? renewalSource(renewal) : undefined}
               review={review}
               samples={samples}

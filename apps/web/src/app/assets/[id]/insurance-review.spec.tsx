@@ -1593,6 +1593,79 @@ describe('saved new-sale simulation in policy history', () => {
       review: { ...scope, tokens: review.tokens },
     });
 
+  it.each([show, reopen])(
+    'links only visible active policies intersecting the verified sale via $name',
+    async ({ name }) => {
+      const policy = (id: string, validFrom: string, validTo: string) => ({
+        ...preview.current,
+        id,
+        validFrom,
+        validTo,
+        status: 'ACTIVE' as const,
+        policyNumber: 'number-' + id,
+        insurerName: 'بیمهٔ نمونه',
+        historyAnchor: 'policy-opaque-' + id,
+        daysUntilExpiry: 1,
+      });
+      const { validFrom, validTo } = earlierWindow;
+      const inside = policy('inside', validFrom, coverageWindow.validFrom);
+      const rows = [
+        inside,
+        policy('partial', '2028-01-09T23:59:59Z', coverageWindow.validTo),
+        policy('before', preview.current.validFrom, validFrom),
+        policy('fresh', validTo, coverageWindow.validTo),
+        { ...policy('body', validFrom, validTo), coverage: 'BODY' },
+        { ...policy('cancelled', validFrom, validTo), status: 'CANCELLED' as const },
+        { ...policy('expired', validFrom, validTo), status: 'EXPIRED' as const },
+      ];
+      const withPolicies = (data: typeof rows) => (
+        <AssetRecords
+          now={new Date('2027-01-10T08:00:00Z')}
+          inspections={{ kind: 'OK', data: [] }}
+          policies={{ kind: 'OK', data }}
+          quoteLinks={{ assetId: scope.assetId, context: 'org-a', requireSelection: true }}
+          quotes={{
+            kind: 'OK',
+            data: { source: 'FIXTURE', window: coverageWindow, offers: preview.offers },
+            review: { ...scope, tokens: review.tokens },
+          }}
+        />
+      );
+      action.mockResolvedValueOnce({ ...receipt, window: earlierWindow });
+      const view = render(withPolicies(rows));
+      const overlaps = { name: 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ رسید شبیه‌سازی' };
+      expect(screen.queryByRole('list', overlaps)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name }));
+      expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+      expectShiftedPeriods(
+        screen.getByRole('group', proposedPeriods),
+        earlierWindow,
+        coverageWindow,
+      );
+      const list = within(screen.getByRole('list', overlaps));
+      expect(list.getAllByRole('listitem')).toHaveLength(2);
+      for (const id of ['inside', 'partial']) {
+        expect(list.getByRole('link', { name: new RegExp('number-' + id) })).toHaveAttribute(
+          'href',
+          `/assets/AST-TEST?policyFocus=policy-opaque-${id}&ctx=org-a#policy-opaque-${id}`,
+        );
+      }
+      expect(
+        screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+      ).toBeVisible();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      view.rerender(withPolicies(rows.slice(2)));
+      expect(screen.queryByRole('list', overlaps)).toBeNull();
+      expect(action.mock.calls.map(([, , , form]) => [...form.entries()])).toEqual([
+        [
+          [CSRF_FIELD, scope.csrfToken],
+          [NEW_SALE_STATUS_FIELD, reference],
+        ],
+      ]);
+      expect({ ...sessionStorage }).toEqual({ [saved]: reference });
+    },
+  );
+
   it('explains shifted new-sale periods only while the verified sample is available', async () => {
     action.mockResolvedValueOnce({ ...receipt, window: earlierWindow });
     const view = render(page());
