@@ -184,10 +184,15 @@ function OfferRows({
         </thead>
         <tbody>
           {offers.items.map((offer) => {
-            const standing = offerSupplierStanding(
-              offer.supplierOrganizationId,
-              suppliers.get(offer.supplierOrganizationId),
-            );
+            const supplier = suppliers.get(offer.supplierOrganizationId);
+            const standing = offerSupplierStanding(offer.supplierOrganizationId, supplier);
+            // Standing withholds the name for a mismatched organization. A plain anchor
+            // requests the private detail only on navigation, under the current session.
+            const recordId = supplier?.id;
+            const supplierHref =
+              standing.name && recordId?.trim() && recordId !== '.' && recordId !== '..'
+                ? `/suppliers/${encodeURIComponent(recordId)}`
+                : null;
             // Suspension is supplier-wide. GOODS_SUPPLY says nothing about service eligibility.
             const state =
               productKind === 'GOOD' || standing.state === 'SUSPENDED' ? standing.state : 'UNKNOWN';
@@ -195,7 +200,13 @@ function OfferRows({
               <tr key={offer.id} className="border-b border-border">
                 <td className="p-3">
                   <IsolatedText className="wrap-anywhere">
-                    {standing.name ?? OFFER_SUPPLIER_NAME_UNKNOWN}
+                    {supplierHref ? (
+                      <a href={supplierHref} className="font-medium underline">
+                        {standing.name}
+                      </a>
+                    ) : (
+                      (standing.name ?? OFFER_SUPPLIER_NAME_UNKNOWN)
+                    )}
                   </IsolatedText>
                   <div className="text-xs text-content-muted">
                     <OrganizationReference id={offer.supplierOrganizationId} />
