@@ -39,7 +39,10 @@ jest.mock('@/server/assets', () => ({
   fetchAssets: async () => ({ kind: 'FORBIDDEN' }),
 }));
 jest.mock('@/server/projects', () => ({ fetchProjects: mockReadProjects }));
-jest.mock('@/server/inventory', () => ({ fetchWarehouses: mockReadWarehouses }));
+jest.mock('@/server/inventory', () => ({
+  ...jest.requireActual('@/server/inventory'),
+  fetchWarehouses: mockReadWarehouses,
+}));
 jest.mock('@/server/marketplace', () => ({
   ...jest.requireActual('@/server/marketplace'),
   searchProducts: async () => ({ kind: 'OK', data: { items: [] } }),
@@ -82,6 +85,8 @@ const supplierQueues = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role
 const confirmationQueue = `${supplierQueues}[href*="&status=FUNDS_HELD&"]`;
 const dispatchQueue = `${supplierQueues}[href*="&status=CONFIRMED&"]`;
 const receiptQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=BUYER&"]';
+const outboundQueue = '[aria-labelledby="home-shortcuts"] a[href^="/inventory/shipments/"]';
+const originPath = '/v1/shipments?limit=20&side=origin';
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
 const evaluatedRfqs = `${buyer}&status=EVALUATED`;
@@ -112,14 +117,19 @@ async function portal(
   if (searchScope) expect(gateway).not.toHaveBeenCalled();
   const beforeHome = gateway.mock.calls.length;
   const seller = expected.includes(offers);
-  if (seller) gateway.mockResolvedValueOnce({
+  const { canPlaceOrder } = await import('@/server/place-order');
+  const { sessionRoles } = await import('@/server/session-organization');
+  const buyerReturns = expected.includes('/orders') && canPlaceOrder(sessionRoles(actor) ?? []);
+  const returnReads = [
+    ...(seller ? [`/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`] : []),
+    ...(buyerReturns ? [`/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED`] : []),
+  ];
+  returnReads.forEach(() => gateway.mockResolvedValueOnce({
     data: { items: [], nextCursor: null }, correlationId: 'home-returns',
-  });
+  }));
   const home = document.createElement('div');
   home.innerHTML = renderToStaticMarkup(await HomePage());
-  const homeReads = seller
-    ? [`/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`, ...additionalHomeReads]
-    : additionalHomeReads;
+  const homeReads = [...returnReads, ...additionalHomeReads];
   expect(gateway.mock.calls.slice(beforeHome).map(([{ path, credential }]) => [path, credential.organizationId]))
     .toEqual(homeReads.map(path => [path, actor.organizationId]));
   expect(home.querySelectorAll(lowStockQueue)).toHaveLength(seller ? 1 : 0);
@@ -319,20 +329,20 @@ it.each([
       unitPriceMinor: '50000', lineTotalMinor: '50000', currency: 'IRR',
     }],
   };
-  async function follow(active: WebSession, query: string): Promise<HTMLElement> {
+  async function follow(active: WebSession, query?: string): Promise<HTMLElement> {
     mockSession = active;
     const gateway = jest.mocked(callGateway).mockClear();
-    gateway
+    if (query) gateway
       .mockResolvedValueOnce({ data: { items: [order], nextCursor: null }, correlationId: 'orders' })
       .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
     const page = await OrdersPage({
       searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
     });
     const reads = gateway.mock.calls.map(([request]) => request);
-    expect(reads.map(({ path }) => path)).toEqual([
+    expect(reads.map(({ path }) => path)).toEqual(query ? [
       `/v1/orders?${query}`,
       '/v1/wallets/provider/disclosure',
-    ]);
+    ] : []);
     for (const { credential } of reads) expect(credential.organizationId).toBe(active.organizationId);
     const { children } = page.props as { children: React.ReactNode };
     const queue = document.createElement('div');
@@ -346,8 +356,8 @@ it.each([
   expect(queue.querySelector(`a[href^="/orders/${order.id}?"]`)?.getAttribute('href'))
     .toBe(`/orders/${order.id}${target.search}`);
   const switched = { ...actor, organizationId: 'ORG-B' };
-  const other = await follow(switched, `role=BUYER&limit=${ORDERS_PER_PAGE}`);
-  expect(other.textContent).toContain('فهرست سفارش‌ها خوانده نشد');
+  const other = await follow(switched);
+  expect(other.textContent).toContain('این پیوند برای سازمان فعلی معتبر نیست');
   expect(other.textContent).not.toContain(order.id);
   expect(other.textContent).not.toContain('۵۰٬۰۰۰');
   const switchedHome = (await portal(switched, isBuyer ? selling : purchase)).home;
@@ -696,6 +706,83 @@ describe('incoming shipment navigation', () => {
   });
 });
 
+describe('outbound shipment follow-up', () => {
+  const outbound = {
+    id: 'SHP_01J0000000000000000000000A',
+    organizationId: 'ORG-A',
+    consigneeOrganizationId: 'ORG-B',
+    originWarehouseId: 'WHS_01J0000000000000000000000A',
+    createdAt: '2026-01-01T00:00:00Z',
+    version: 1,
+    status: 'CREATED',
+  };
+  const incoming = {
+    ...outbound,
+    id: 'SHP_01J0000000000000000000000C',
+    organizationId: 'ORG-C',
+    consigneeOrganizationId: 'ORG-A',
+    originWarehouseId: 'WHS_01J0000000000000000000000C',
+  };
+  const delivered = { ...outbound, id: 'SHP_01J0000000000000000000000D', status: 'DELIVERED' };
+
+  beforeEach(() => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['inventory'] });
+    process.env.WEB_INVENTORY_ROLES = 'SUPPLIER';
+    process.env.WEB_INVENTORY_READER_ROLES = 'PROCUREMENT_USER';
+    process.env.INVENTORY_CONSIGNEE_READER_ROLES = 'SUPPLIER,PROCUREMENT_USER';
+  });
+
+  it.each(['CREATED', 'DISPATCHED'])('links only the active origin’s %s shipment', async status => {
+    const [actor, switched] = switchingSessions('SUPPLIER');
+    const { callGateway, callGatewayWrite } = await import('@/server/gateway');
+    const records = [incoming, delivered, { ...outbound, status }];
+    const read = async ({ credential, path }: Parameters<typeof callGateway>[0]) => ({
+      data: {
+        items: records.filter(item => item.organizationId === credential.organizationId ||
+          (path !== originPath && item.consigneeOrganizationId === credential.organizationId)),
+      },
+      correlationId: 'shipments',
+    });
+    jest.mocked(callGateway).mockImplementationOnce(read).mockImplementationOnce(read);
+    const { home } = await portal(actor, [], undefined, [originPath]);
+    const links = home.querySelectorAll(outboundQueue);
+    expect(links).toHaveLength(1);
+    expect(links[0]?.getAttribute('aria-label')).toBe('پیگیری محمولهٔ خروجی');
+    const href = links[0]?.getAttribute('href') ?? '';
+    expect(href).not.toContain(actor.organizationId);
+    const url = new URL(href, 'https://portal.test');
+    expect(url.pathname).toBe(`/inventory/shipments/${outbound.id}`);
+    const { pageParamsWithContext } = await import('@/server/page-context');
+    const params = Object.fromEntries(url.searchParams);
+    expect(await pageParamsWithContext(actor, params)).toEqual({ kind: 'valid', params: { from: 'home' } });
+    expect(await pageParamsWithContext(switched, params)).toEqual({ kind: 'rejected', params: {} });
+    const second = await portal(switched, [], undefined, [originPath]);
+    expect(second.home.querySelector(outboundQueue)).toBeNull();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { reason: 'wrong origin', items: [incoming, outbound] },
+    { reason: 'no available move', items: [delivered, { ...outbound, status: 'UNKNOWN' }] },
+    { reason: 'invalid shipment ID', items: [{ ...outbound, id: '..' }] },
+  ])('omits the shortcut for $reason', async ({ items }) => {
+    const { callGateway } = await import('@/server/gateway');
+    jest.mocked(callGateway).mockResolvedValueOnce({ data: { items }, correlationId: 'shipments' });
+    const { home } = await portal(session(['SUPPLIER']), [], undefined, [originPath]);
+    expect(home.querySelector(outboundQueue)).toBeNull();
+  });
+
+  it('skips the read without operator access', async () => {
+    const [, reader] = switchingSessions();
+    const { home } = await portal(reader, []);
+    expect(home.querySelector('nav a[href="/inventory"]')).not.toBeNull();
+    expect(home.querySelector(outboundQueue)).toBeNull();
+    for (const actor of [session(['SUPPLIER', 'AUDITOR']), session(['SUPPLIER'], ['SYSTEM_ADMIN'])]) {
+      expect((await portal(actor, [])).home.querySelector(outboundQueue)).toBeNull();
+    }
+  });
+});
+
 describe('personal purchase reward history', () => {
   const person = { rasta_uid: 'USR-sample-reader' };
   const query = 'پاداش خرید';
@@ -745,7 +832,13 @@ describe('personal purchase reward history', () => {
       }],
     };
     gateway.mockResolvedValueOnce({ data: history, correlationId: 'home-history' });
-    const { entries, home } = await portal(actor, [], undefined, [historyPath]);
+    const probes = ['points', 'evaluation'].map(filter =>
+      `/v1/rewards/me?limit=1&triggerEvent=${triggerEvent}&discrepancy=${filter}`,
+    );
+    probes.forEach(() => gateway.mockResolvedValueOnce({
+      data: { ...history, outstandingPurchases: [] }, correlationId: 'home-discrepancy',
+    }));
+    const { entries, home } = await portal(actor, [], undefined, [historyPath, ...probes]);
     const hits = searchEntries(entries, query);
     expect(hits).toHaveLength(1);
     expect(searchEntries(entries, 'امتیاز خرید')).toEqual(hits);
@@ -763,7 +856,7 @@ describe('personal purchase reward history', () => {
     expect(await pageParamsWithContext(actor, params)).toEqual({
       kind: 'valid', params: { history: 'purchases' },
     });
-    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(gateway).toHaveBeenCalledTimes(1 + probes.length);
     gateway.mockClear();
     const noRule = { ...owner, status: 'NO_RULE', asOf: '2026-01-01T00:00:00Z', rule: null };
     const responses = [
@@ -816,8 +909,13 @@ it.each(['insurance', 'inventory'])(
   async (enabled) => {
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: [enabled] });
     const actor = session(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER']);
-    const { entries, home } = await portal(actor, []);
     const inventory = enabled === 'inventory';
+    if (inventory) {
+      const { callGateway } = await import('@/server/gateway');
+      jest.mocked(callGateway).mockResolvedValueOnce({ data: { items: [] }, correlationId: 'shipments' });
+    }
+    const { entries, home } = await portal(actor, [], undefined, inventory ? [originPath] : []);
+    expect(home.querySelector(outboundQueue)).toBeNull();
     const excluded = [
       'drivers', 'usage', 'maintenance', 'fleet-insights', 'projects', 'tenders',
       'contracts', 'suppliers', 'wallet', 'transactions', 'settlements', 'returns', 'rewards',
