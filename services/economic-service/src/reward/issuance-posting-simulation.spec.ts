@@ -254,6 +254,153 @@ describe('SYSTEM issuance revocation delivery', () => {
   });
 });
 
+describe('tenant issuance reconciliation', () => {
+  const page = { organizationId, limit: 2 };
+  const sibling = { ...request, issuanceId: 'test-sibling', beneficiaryUserId: otherUser };
+  const last = { ...sibling, issuanceId: 'test-last' };
+  const foreign = { ...request, organizationId: otherTenant };
+  const foreignFixture = {
+    rule: { ...rule, organizationId: otherTenant },
+    usage: { ...usage, organizationId: otherTenant },
+  };
+
+  it('pages in tenant posting order and retries failed reads against the stored beneficiaries', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, simulation, readIssuance, recreate } = setup();
+      const otherFixture = { rule, usage: { ...usage, beneficiaryUserId: otherUser } };
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(first);
+      readIssuance.mockResolvedValueOnce({ ...issued, ...sibling });
+      await expect(simulate(sibling, otherFixture)).resolves.toStrictEqual(first);
+      readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
+      await expect(simulate(foreign, foreignFixture)).resolves.toStrictEqual(first);
+      await expect(simulate()).resolves.toStrictEqual(partial);
+      readIssuance.mockResolvedValueOnce({ ...issued, ...last });
+      await expect(simulate(last, otherFixture)).resolves.toStrictEqual(partial);
+      await expect(simulate(nextIssuance)).resolves.toStrictEqual(replay);
+
+      readIssuance
+        .mockClear()
+        .mockResolvedValueOnce({ ...issued, ...nextIssuance })
+        .mockResolvedValueOnce({ ...revoked, ...sibling })
+        .mockRejectedValueOnce(new Error('private owner failure'))
+        .mockResolvedValueOnce({ ...revoked, issuanceId: last.issuanceId });
+      const active = { issuanceId: nextIssuance.issuanceId, status: 'ACTIVE', addedPoints: 0 };
+      const firstPage = await simulation.reconcileTenant(page, asOf);
+      expect(firstPage).toStrictEqual({
+        items: [active, { issuanceId: sibling.issuanceId, status: 'SIMULATED', addedPoints: -50 }],
+        nextCursor: sibling.issuanceId,
+      });
+      expect(readIssuance.mock.calls).toStrictEqual([
+        [organizationId, nextIssuance.issuanceId],
+        [organizationId, sibling.issuanceId],
+      ]);
+      const secondPage = { ...page, cursor: firstPage?.nextCursor };
+      await expect(recreate().reconcileTenant(secondPage, asOf)).resolves.toStrictEqual({
+        items: [
+          { issuanceId, status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' },
+          { issuanceId: last.issuanceId, ...refused },
+        ],
+      });
+      expect(simulation.summary(historyScope)?.remainingPoints).toBe(80n);
+      const otherScope = { organizationId, beneficiaryUserId: otherUser };
+      expect(simulation.summary(otherScope)?.remainingPoints).toBe(30n);
+
+      const duplicate = { status: 'REPLAY', addedPoints: 0 };
+      readIssuance
+        .mockResolvedValueOnce({ ...issued, ...nextIssuance })
+        .mockResolvedValueOnce({ ...revoked, ...sibling })
+        .mockResolvedValueOnce(revoked)
+        .mockResolvedValueOnce({ ...revoked, ...last });
+      await expect(recreate().reconcileTenant(page, asOf)).resolves.toStrictEqual({
+        items: [active, { issuanceId: sibling.issuanceId, ...duplicate }],
+        nextCursor: sibling.issuanceId,
+      });
+      const capped = { status: 'SIMULATED', addedPoints: -30 };
+      await expect(simulation.reconcileTenant(secondPage, asOf)).resolves.toStrictEqual({
+        items: [
+          { issuanceId, ...capped },
+          { issuanceId: last.issuanceId, ...capped },
+        ],
+      });
+      readIssuance.mockResolvedValueOnce(revoked).mockResolvedValueOnce({ ...revoked, ...last });
+      await expect(recreate().reconcileTenant(secondPage, asOf)).resolves.toStrictEqual({
+        items: [
+          { issuanceId, ...duplicate },
+          { issuanceId: last.issuanceId, ...duplicate },
+        ],
+      });
+      expect(simulation.summary(historyScope)?.remainingPoints).toBe(50n);
+      expect(simulation.summary(otherScope)?.remainingPoints).toBe(0n);
+      expect(readIssuance).toHaveBeenCalledTimes(10);
+      runWithContext(principal(otherTenant), () => {
+        expect(simulation.reversal(foreign)?.balance(foreign)).toStrictEqual({
+          netPoints: 50,
+          offsets: [],
+        });
+      });
+    }));
+
+  it('snapshots the page before a concurrent posting and shares the beneficiary offset', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, simulation, readIssuance, recreate } = setup();
+      await expect(simulate()).resolves.toStrictEqual(first);
+      let release!: (value: unknown) => void;
+      readIssuance.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      const pending = simulation.reconcileTenant(page, asOf);
+      readIssuance.mockResolvedValueOnce({ ...issued, ...sibling });
+      await expect(
+        simulate(sibling, { rule, usage: { ...usage, beneficiaryUserId: otherUser } }),
+      ).resolves.toStrictEqual(first);
+      readIssuance.mockResolvedValueOnce(revoked);
+      await expect(recreate().reconcile(historyScope, asOf)).resolves.toStrictEqual({
+        items: [{ issuanceId, status: 'SIMULATED', addedPoints: -50 }],
+      });
+      release(revoked);
+      await expect(pending).resolves.toStrictEqual({
+        items: [{ issuanceId, status: 'REPLAY', addedPoints: 0 }],
+      });
+      expect(simulation.reversal(request)?.balance(request)?.offsets).toHaveLength(1);
+    }));
+
+  it('requires an explicit authorized tenant page and a local cursor before owner access', async () => {
+    const modules = ['insurance', 'rewards'];
+    const { simulation, simulate, readIssuance } = setup(modules);
+    readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
+    await expect(simulate(foreign, foreignFixture)).resolves.toStrictEqual(first);
+    const sweep = () => simulation.reconcileTenant(page, asOf);
+    await expect(runWithContext(principal(), sweep)).resolves.toStrictEqual({ items: [] });
+    await expect(simulate(nextIssuance)).resolves.toStrictEqual(first);
+    readIssuance.mockClear();
+    await expect(sweep()).resolves.toBeNull();
+    for (const actor of [
+      principal(otherTenant),
+      { ...principal(), roles: [] },
+      { ...principal(), authType: 'USER' as const, userId: beneficiaryUserId },
+      { ...principal(), callerService: 'insurance-service' },
+    ])
+      await expect(runWithContext(actor, sweep)).resolves.toBeNull();
+    await runWithContext(principal(), async () => {
+      await expect(simulation.reconcile(page, asOf)).resolves.toBeNull();
+      for (const extra of [
+        { beneficiaryUserId },
+        { cursor: foreign.issuanceId },
+        { limit: 0 },
+        { limit: 101 },
+        { limit: 1.5 },
+      ])
+        await expect(simulation.reconcileTenant({ ...page, ...extra }, asOf)).resolves.toBeNull();
+      await expect(simulation.reconcileTenant(page, new Date(NaN))).resolves.toBeNull();
+      modules.pop();
+      await expect(sweep()).resolves.toBeNull();
+    });
+    expect(readIssuance).not.toHaveBeenCalled();
+  });
+});
+
 describe('beneficiary issuance reconciliation', () => {
   const active = { status: 'ACTIVE', addedPoints: 0 };
   const unchanged = { issuanceId: nextIssuance.issuanceId, ...active };
