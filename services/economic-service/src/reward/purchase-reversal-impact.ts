@@ -13,6 +13,16 @@ type PurchaseReversalSummary = {
   affectedMemberCount: number;
   outstandingFrozenGrantCount: number;
 };
+type RuleImpact = {
+  ruleId: string;
+  matchedGrossPoints: bigint;
+  outstandingFrozenGrantCount: number;
+};
+type Review = {
+  impact: PurchaseReversalImpact;
+  pointsByRule: Map<string, bigint>;
+  outstanding: Set<string>;
+};
 
 /**
  * Internal order review from one authorized snapshot. Count only members with
@@ -25,15 +35,39 @@ export async function readPurchaseReversalSummary(
   orderId: string,
   settlementId: string,
 ): Promise<PurchaseReversalSummary | null> {
-  const impact = await readPurchaseReversalImpact(db, organizationId, orderId, settlementId);
-  if (!impact) return null;
+  const review = await readReview(db, organizationId, orderId, settlementId);
+  return review && summarize(review.impact);
+}
 
+function summarize(impact: PurchaseReversalImpact): PurchaseReversalSummary {
   return {
     status: impact.status,
     matchedGrossPoints: impact.members.reduce((total, member) => total + member.points, 0n),
     affectedMemberCount: impact.members.length,
     outstandingFrozenGrantCount: impact.awaitingGrants.length,
   };
+}
+
+/** Rule rows and totals share one authorized snapshot. No member or grant IDs leave this view. */
+export async function readPurchaseReversalRuleBreakdown(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  orderId: string,
+  settlementId: string,
+): Promise<(PurchaseReversalSummary & { rules: RuleImpact[] }) | null> {
+  const review = await readReview(db, organizationId, orderId, settlementId);
+  if (!review) return null;
+
+  const { impact, pointsByRule, outstanding } = review;
+  // One frozen subject per order. A grant for another member can contribute
+  // gross points while the subject's grant for that same rule is still due.
+  const ruleIds = new Set([...pointsByRule.keys(), ...outstanding]);
+  const rules = [...ruleIds].sort().map((ruleId) => ({
+    ruleId,
+    matchedGrossPoints: pointsByRule.get(ruleId) ?? 0n,
+    outstandingFrozenGrantCount: outstanding.has(ruleId) ? 1 : 0,
+  }));
+  return { ...summarize(impact), rules };
 }
 
 /**
@@ -48,6 +82,16 @@ export async function readPurchaseReversalImpact(
   orderId: string,
   settlementId: string,
 ): Promise<PurchaseReversalImpact | null> {
+  const review = await readReview(db, organizationId, orderId, settlementId);
+  return review?.impact ?? null;
+}
+
+async function readReview(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  orderId: string,
+  settlementId: string,
+): Promise<Review | null> {
   const snapshot = await readPurchaseReversalGrants(db, organizationId, orderId, settlementId);
   if (!snapshot) return null;
 
@@ -58,6 +102,7 @@ export async function readPurchaseReversalImpact(
     return null;
   const outstanding = new Set(evaluation?.ruleIds);
   const totals = new Map<string, bigint>();
+  const pointsByRule = new Map<string, bigint>();
   for (const { userId, ruleId, points } of snapshot.grants) {
     if (
       !userId?.trim() ||
@@ -68,7 +113,9 @@ export async function readPurchaseReversalImpact(
     )
       return null;
     if (userId === evaluation?.userId) outstanding.delete(ruleId);
-    totals.set(userId, (totals.get(userId) ?? 0n) + BigInt(points));
+    const gross = BigInt(points);
+    totals.set(userId, (totals.get(userId) ?? 0n) + gross);
+    pointsByRule.set(ruleId, (pointsByRule.get(ruleId) ?? 0n) + gross);
   }
   const members = [...totals]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -76,5 +123,9 @@ export async function readPurchaseReversalImpact(
   const awaitingGrants = evaluation
     ? [...outstanding].map((ruleId) => ({ userId: evaluation.userId, ruleId }))
     : [];
-  return { status: snapshot.status, members, awaitingGrants };
+  return {
+    impact: { status: snapshot.status, members, awaitingGrants },
+    pointsByRule,
+    outstanding,
+  };
 }
