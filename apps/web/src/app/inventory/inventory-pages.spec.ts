@@ -11,6 +11,7 @@
  */
 
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -319,6 +320,18 @@ describe('/inventory', () => {
       'CREATE_SHIPMENT',
     ]);
   });
+
+  it.each([{ items: [] }, { items: [ITEM] }])(
+    'renders one seller return link for filtered stock (case %#)',
+    async ({ items }) => {
+      mockAnswers.fetchStock = pageOf(items);
+      const { screen } = await inventory({ warehouse: WAREHOUSE_ID, productId: ITEM.productId });
+      const html = renderToStaticMarkup(await InventoryScreen(screen));
+      expect(html.match(/href="\/marketplace\/offers[^"]*"/g)).toEqual([
+        `href="/marketplace/offers?productId=${ITEM.productId}&amp;ctx=${screen.query.context}"`,
+      ]);
+    },
+  );
 
   it('drops the product and warehouse together after an organization switch', async () => {
     const params = inContext({ warehouse: WAREHOUSE_ID, productId: ITEM.productId });

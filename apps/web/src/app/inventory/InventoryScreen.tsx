@@ -20,6 +20,7 @@ import {
   INVENTORY_DONE_MESSAGES,
   INVENTORY_NO_STOCK_FOR_ADJUSTMENT,
   INVENTORY_READ_ONLY_NOTE,
+  PRODUCT_ID_PATTERN,
   movementTypeLabel,
   shipmentStatusLabel,
   type InventoryCommand,
@@ -140,16 +141,35 @@ export function inventoryHref(
   return withContext(query.context, text ? `/inventory?${text}` : '/inventory');
 }
 
+// A filtered read can succeed before the warehouse has its first balance.
+function hasOfferTarget(selection: InventorySelection | null, productId?: string): boolean {
+  if (selection?.warehouse.kind !== 'OK' || selection.stock?.kind !== 'OK') return false;
+  return productId === undefined
+    ? selection.stock.data.items.length > 0
+    : PRODUCT_ID_PATTERN.test(productId);
+}
+
+function OfferManagementLink({
+  context,
+  productId,
+}: InContext<{ productId: string }>): ReactElement | null {
+  if (!sellerProductFilter.safeParse(productId).success) return null;
+  return (
+    <Link
+      className="mt-1 block w-fit font-medium underline"
+      href={contextHref(context, SELLER_OFFERS, { productId })}
+      aria-label={`مدیریت پیشنهادهای فروش برای ${productId}`}
+      prefetch={false}
+    >
+      مدیریت پیشنهادهای فروش
+    </Link>
+  );
+}
+
 // Stock read access and inventory commands grant no catalogue privileges.
 // Resolve seller access once on the server for the whole stock page.
 export function InventoryScreen(props: InventoryScreenProps): ReactElement | Promise<ReactElement> {
-  const { selection } = props;
-  if (
-    typeof window === 'undefined' &&
-    selection?.warehouse.kind === 'OK' &&
-    selection.stock?.kind === 'OK' &&
-    selection.stock.data.items.length > 0
-  ) {
+  if (typeof window === 'undefined' && hasOfferTarget(props.selection, props.query.productId)) {
     return currentSession().then((session) => inventoryView(props, session));
   }
   return inventoryView(props, null);
@@ -169,6 +189,7 @@ export function inventoryView(
   const roles = session && sessionWriteRoles(session);
   const canManageOffers = Boolean(
     session &&
+    hasOfferTarget(selection, query.productId) &&
     roles &&
     !roles.includes(OVERSIGHT_ROLE) &&
     hasSellerRole(roles) &&
@@ -190,6 +211,9 @@ export function inventoryView(
                 : 'انبار را انتخاب کنید.'}{' '}
               موجودی محصول بین همهٔ پیشنهادهای فروش آن مشترک است.
             </p>
+            {canManageOffers ? (
+              <OfferManagementLink context={query.context} productId={query.productId} />
+            ) : null}
           </div>
           <ButtonLink tone="secondary" href={inventoryHref(query, { productId: undefined })}>
             حذف فیلتر محصول
@@ -202,7 +226,7 @@ export function inventoryView(
           selection={selection}
           query={query}
           write={write}
-          canManageOffers={canManageOffers}
+          canManageOffers={canManageOffers && query.productId === undefined}
         />
       ) : null}
       {selection?.movements ? (
@@ -679,17 +703,8 @@ function StockBody({
               <tr key={item.id} className="border-b border-border">
                 <td className="p-3">
                   <Identifier>{item.productId}</Identifier>
-                  {canManageOffers && sellerProductFilter.safeParse(item.productId).success ? (
-                    <Link
-                      className="mt-1 block w-fit font-medium underline"
-                      href={contextHref(query.context, SELLER_OFFERS, {
-                        productId: item.productId,
-                      })}
-                      aria-label={`مدیریت پیشنهادهای فروش برای ${item.productId}`}
-                      prefetch={false}
-                    >
-                      مدیریت پیشنهادهای فروش
-                    </Link>
+                  {canManageOffers ? (
+                    <OfferManagementLink context={query.context} productId={item.productId} />
                   ) : null}
                 </td>
                 <td className="p-3">{formatQuantity(item.onHandQuantity)}</td>

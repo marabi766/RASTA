@@ -296,6 +296,45 @@ describe('seller offers from warehouse stock', () => {
     query: { context, warehouse: WAREHOUSE_ID, cursor: 'SKI_PREVIOUS' },
   };
 
+  const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
+  const filtered = {
+    ...props,
+    selection: selection(OK_WAREHOUSE, stock([])),
+    query: { ...props.query, productId, movementCursor: 'MOV_PREVIOUS' },
+  };
+
+  it('lets a seller return from a missing balance without carrying inventory parameters', () => {
+    render(inventoryView(filtered, seller));
+    expect(screen.getByText('موجودی این محصول ثبت نشده است')).toBeInTheDocument();
+    const link = screen.getByRole('link', { name: `مدیریت پیشنهادهای فروش برای ${productId}` });
+    expect(link).toHaveAttribute(
+      'href',
+      `/marketplace/offers?productId=${productId}&ctx=${context}`,
+    );
+    expect(link).toHaveAttribute('data-prefetch', 'false');
+  });
+
+  it.each(['', 'PRD_1', `${productId}&ctx=other`])(
+    'does not fall back to row links for an invalid inventory filter (case %#)',
+    (invalid) => {
+      render(inventoryView({ ...props, query: { ...props.query, productId: invalid } }, seller));
+      expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+    },
+  );
+
+  it('withholds the filtered shortcut after switching organizations or a refused stock read', () => {
+    const switched = {
+      ...seller,
+      organizationId: 'ORG_B',
+      accessToken: actingAccessToken('ORG_B', ['SUPPLIER']),
+    };
+    const { rerender } = render(inventoryView(filtered, switched));
+    expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+    const refused = selection(OK_WAREHOUSE, { kind: 'FORBIDDEN' });
+    rerender(inventoryView({ ...filtered, selection: refused }, seller));
+    expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+  });
+
   it('links each valid product without carrying warehouse or stock parameters', () => {
     render(inventoryView(props, seller));
     const table = screen.getByRole('table', { name: 'موجودی کالاها در انبار' });
@@ -317,14 +356,20 @@ describe('seller offers from warehouse stock', () => {
       org_roles: ['ORG_A:OPERATOR', 'ORG_B:SUPPLIER'],
     }),
   ])('denies stock shortcuts without seller access here (case %#)', (accessToken) => {
-    render(inventoryView(props, { ...seller, accessToken }));
+    const viewer = { ...seller, accessToken };
+    const { rerender } = render(inventoryView(props, viewer));
+    expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+    rerender(inventoryView(filtered, viewer));
     expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
   });
 
   it('withholds shortcuts when the provincial catalogue is disabled', () => {
     jest.mocked(provincePageEnabled).mockReturnValueOnce(false);
-    render(inventoryView(props, seller));
+    const { rerender } = render(inventoryView(props, seller));
     expect(provincePageEnabled).toHaveBeenCalledWith('/marketplace/offers');
+    expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
+    jest.mocked(provincePageEnabled).mockReturnValueOnce(false);
+    rerender(inventoryView(filtered, seller));
     expect(screen.queryByRole('link', { name: /مدیریت پیشنهادهای فروش/ })).toBeNull();
   });
 });
