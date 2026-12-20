@@ -1,3 +1,4 @@
+import type { ReactElement } from 'react';
 import {
   Button,
   EmptyState,
@@ -12,6 +13,7 @@ import { DemoModeNotice } from '@/app/DemoModeNotice';
 import type { DemoMode } from '@/lib/demo-mode';
 import { productKindLabel } from '@/lib/labels';
 import { formatMoney, toPersianDigits } from '@/lib/format';
+import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 import {
   PRODUCT_SEARCH_LIMITS,
   type Product,
@@ -21,7 +23,9 @@ import {
 } from '@/server/marketplace';
 import { contextHref, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
-import { hasPermittedQuantity, validOfferSnapshot } from './offer-snapshot';
+import { hasPermittedQuantity, maximumQuantity, validOfferSnapshot } from './offer-snapshot';
+
+type CatalogueQuery = InContext<ProductSearchQuery & { readonly quantity?: string }>;
 
 /**
  * `/marketplace` — جست‌وجوی کالا و خدمت (docs/16 § ۱۶٫۶, role
@@ -39,8 +43,8 @@ import { hasPermittedQuantity, validOfferSnapshot } from './offer-snapshot';
 
 export interface MarketplaceScreenProps {
   readonly buyerOrganizationId: string | null;
-  readonly result: ReadResult<ProductPage>;
-  readonly query: InContext<ProductSearchQuery>;
+  readonly result: ReadResult<ProductPage> | { readonly kind: 'INVALID_QUANTITY' };
+  readonly query: CatalogueQuery;
   /** What the provider says (`fetchDemoMode`, Q-14): «حالت نمایشی», nothing, or that it is unknown. */
   readonly demoMode: DemoMode;
 }
@@ -50,7 +54,13 @@ const CONTROL =
   'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ' +
   'focus-visible:outline-focus';
 
-function Filters({ query }: { query: InContext<ProductSearchQuery> }) {
+function Filters({
+  query,
+  invalidQuantity,
+}: {
+  query: CatalogueQuery;
+  invalidQuantity: boolean;
+}): ReactElement {
   return (
     <form
       method="get"
@@ -87,6 +97,22 @@ function Filters({ query }: { query: InContext<ProductSearchQuery> }) {
         />
       </label>
 
+      <label htmlFor="filter-quantity" className="flex flex-col gap-1 text-sm text-content-muted">
+        <span id="filter-quantity-label">تعداد درخواستی (اختیاری)</span>
+        <input
+          key={query.quantity ?? ''}
+          id="filter-quantity"
+          name="quantity"
+          inputMode="numeric"
+          dir="ltr"
+          aria-labelledby="filter-quantity-label"
+          aria-invalid={invalidQuantity}
+          aria-describedby={invalidQuantity ? 'quantity-error' : undefined}
+          defaultValue={query.quantity ?? ''}
+          className={CONTROL}
+        />
+      </label>
+
       <label htmlFor="filter-sort" className="flex flex-col gap-1 text-sm text-content-muted">
         ترتیب
         <select id="filter-sort" name="sort" defaultValue={query.sort ?? ''} className={CONTROL}>
@@ -119,17 +145,15 @@ function Filters({ query }: { query: InContext<ProductSearchQuery> }) {
 
 type Buyer = Pick<MarketplaceScreenProps, 'buyerOrganizationId'>;
 
-function OfferSummary({
-  product: { id, kind, offers },
-  buyerOrganizationId,
-}: Buyer & { product: Product }) {
-  if (!offers.length || !validOfferSnapshot(id, offers)) {
-    return (
-      <td colSpan={2} className="p-3 text-content-muted">
-        —
-      </td>
-    );
-  }
+// A missing or invalid snapshot (undefined) is distinct from a known lack of eligible offers (null).
+type Terms = { minimum: bigint; shortest: number } | null | undefined;
+
+function offerTerms(
+  { id, kind, offers }: Product,
+  buyerOrganizationId: string | null,
+  quantity: number | undefined,
+): Terms {
+  if (!offers.length || !validOfferSnapshot(id, offers)) return undefined;
 
   let minimum: bigint | undefined;
   let shortest: number | undefined;
@@ -139,41 +163,60 @@ function OfferSummary({
       offer.supplierQualification !== 'QUALIFIED' ||
       !buyerOrganizationId ||
       offer.supplierOrganizationId === buyerOrganizationId ||
-      !hasPermittedQuantity(offer)
+      !hasPermittedQuantity(offer) ||
+      (quantity !== undefined &&
+        (quantity < offer.minimumQuantity || quantity > maximumQuantity(offer)))
     )
       continue;
     const price = BigInt(offer.unitPriceMinor);
     if (minimum === undefined || price < minimum) minimum = price;
     if (shortest === undefined || offer.leadTimeDays < shortest) shortest = offer.leadTimeDays;
   }
-  if (minimum === undefined || shortest === undefined) {
+  return minimum === undefined || shortest === undefined ? null : { minimum, shortest };
+}
+
+function OfferSummary({ terms }: { terms: Terms }): ReactElement {
+  if (!terms) {
     return (
       <td colSpan={2} className="p-3 text-content-muted">
-        ناموجود برای سفارش
+        {terms === undefined ? '—' : 'ناموجود برای سفارش'}
       </td>
     );
   }
   return (
     <>
-      <td className="p-3">{formatMoney(minimum)}</td>
-      <td className="p-3">{toPersianDigits(String(shortest))} روز</td>
+      <td className="p-3">{formatMoney(terms.minimum)}</td>
+      <td className="p-3">{toPersianDigits(String(terms.shortest))} روز</td>
     </>
   );
 }
 
-function comparisonHref(
-  productId: string,
-  { context, sort }: InContext<ProductSearchQuery>,
-): string {
+function comparisonHref(productId: string, { context, sort, quantity }: CatalogueQuery): string {
   const path = `/marketplace/${encodeURIComponent(productId)}`;
-  return sort ? contextHref(context, path, { sort }) : path;
+  return sort || quantity ? contextHref(context, path, { sort, quantity }) : path;
 }
 
 function ProductRows({
   page,
   query,
   buyerOrganizationId,
-}: Buyer & { page: ProductPage; query: InContext<ProductSearchQuery> }) {
+}: Buyer & { page: ProductPage; query: CatalogueQuery }): ReactElement {
+  const quantity = query.quantity === undefined ? undefined : Number(query.quantity);
+  const rows = page.items.map((product) => ({
+    product,
+    terms: offerTerms(product, buyerOrganizationId, quantity),
+  }));
+  if (quantity !== undefined) {
+    // The service has already limited the page. Rank only this window by the displayed terms.
+    rows.sort(({ terms: a }, { terms: b }) => {
+      if (!a) return b ? 1 : 0;
+      if (!b) return -1;
+      if (query.sort === 'LEAD_TIME_ASC') return a.shortest - b.shortest;
+      if (a.minimum === b.minimum) return 0;
+      const direction = query.sort === 'PRICE_DESC' ? -1 : 1;
+      return a.minimum < b.minimum ? -direction : direction;
+    });
+  }
   return (
     <TableScroll label="فهرست کالا و خدمت">
       <table className="w-full border-collapse text-sm">
@@ -190,7 +233,7 @@ function ProductRows({
               نوع
             </th>
             <th scope="col" className="p-3 text-start font-medium">
-              شروع قیمت
+              {query.quantity ? 'کمترین قیمت واحد' : 'شروع قیمت'}
             </th>
             <th scope="col" className="p-3 text-start font-medium">
               کوتاه‌ترین زمان تحویل
@@ -201,7 +244,7 @@ function ProductRows({
           </tr>
         </thead>
         <tbody>
-          {page.items.map((product) => (
+          {rows.map(({ product, terms }) => (
             <tr key={product.id} className="border-b border-border">
               <td className="p-3">
                 <a
@@ -216,7 +259,7 @@ function ProductRows({
               </td>
               <td className="p-3 text-content-muted">{product.category}</td>
               <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>
-              <OfferSummary product={product} buyerOrganizationId={buyerOrganizationId} />
+              <OfferSummary terms={terms} />
               <td className="p-3 text-content-muted">
                 {toPersianDigits(String(product.offers.length))}
               </td>
@@ -233,7 +276,7 @@ export function MarketplaceScreen({
   query,
   demoMode,
   buyerOrganizationId,
-}: MarketplaceScreenProps) {
+}: MarketplaceScreenProps): ReactElement {
   const filtered = Boolean(query.q || query.category);
   const limit = query.limit ?? PRODUCT_SEARCH_LIMITS[0];
   const maximum = PRODUCT_SEARCH_LIMITS.at(-1);
@@ -248,7 +291,13 @@ export function MarketplaceScreen({
       <DemoModeNotice mode={demoMode} />
 
       <Section headingId="filters" title="جست‌وجو">
-        <Filters query={query} />
+        <Filters query={query} invalidQuantity={result.kind === 'INVALID_QUANTITY'} />
+        {result.kind === 'INVALID_QUANTITY' ? (
+          <p id="quantity-error" role="alert" className="mt-2 text-sm">
+            تعداد درخواستی باید عددی صحیح از ۱ تا{' '}
+            {toPersianDigits(String(PLACE_ORDER_LIMITS.quantity.max))} باشد.
+          </p>
+        ) : null}
         <p className="mt-2 text-sm text-content-muted">
           در هر جست‌وجو حداکثر {toPersianDigits(String(maximum))} نتیجه به ترتیب انتخابی نمایش داده
           می‌شود.
@@ -277,7 +326,11 @@ export function MarketplaceScreen({
               description="واژه یا دسته را تغییر دهید."
               action={
                 <a
-                  href="/marketplace"
+                  href={
+                    query.quantity
+                      ? contextHref(query.context, '/marketplace', { quantity: query.quantity })
+                      : '/marketplace'
+                  }
                   className="text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                 >
                   نمایش همه
@@ -294,6 +347,13 @@ export function MarketplaceScreen({
 
         {result.kind === 'OK' && result.data.items.length > 0 ? (
           <>
+            {query.quantity ? (
+              <p className="mb-2 text-sm text-content-muted">
+                قیمت و زمان تحویل برای تعداد {toPersianDigits(query.quantity)} محاسبه شده‌اند و ممکن
+                است از دو پیشنهاد متفاوت باشند. ترتیب بر اساس این تعداد فقط در همین فهرست اعمال
+                می‌شود.
+              </p>
+            ) : null}
             {result.data.items.length === limit ? (
               <p className="mb-2 text-sm text-content-muted">
                 {limit === maximum

@@ -1,4 +1,6 @@
 import { redirect } from 'next/navigation';
+import type { ReactElement } from 'react';
+import { canonicalQuantity } from '@/lib/place-order-fields';
 import { AppShell, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
@@ -39,11 +41,16 @@ function sortOf(value: string | string[] | undefined): (typeof OFFER_SORTS)[numb
     : undefined;
 }
 
+function requestedQuantity(value: string | string[] | undefined): string | null | undefined {
+  if (value === undefined || value === '') return undefined;
+  return typeof value === 'string' ? canonicalQuantity(value) : null;
+}
+
 export default async function MarketplacePage({
   searchParams,
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<ReactElement> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/marketplace');
 
@@ -55,7 +62,12 @@ export default async function MarketplacePage({
     limit: PRODUCT_SEARCH_LIMITS.find((limit) => String(limit) === params.limit),
   };
 
-  const result = await searchProducts(session, query);
+  // Quantity applies to the returned offer snapshots, outside the catalogue API query.
+  const quantity = requestedQuantity(params.quantity);
+  const result =
+    quantity === null
+      ? ({ kind: 'INVALID_QUANTITY' } as const)
+      : await searchProducts(session, query);
 
   const demoMode = await fetchDemoMode(session);
 
@@ -73,7 +85,7 @@ export default async function MarketplacePage({
       <MarketplaceScreen
         buyerOrganizationId={actingOrganizationId(session)}
         result={result}
-        query={{ ...query, context: pageContext(session) }}
+        query={{ ...query, quantity: quantity ?? undefined, context: pageContext(session) }}
         demoMode={demoMode}
       />
     </AppShell>
