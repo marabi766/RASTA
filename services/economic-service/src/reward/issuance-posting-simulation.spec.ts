@@ -1,0 +1,214 @@
+import { createSystemContext, runWithContext, tryGetContext } from '@rasta/nest-common';
+import { IssuancePostingSimulation } from './issuance-posting-simulation';
+
+const organizationId = 'ORG-TEST-BUYER';
+const otherTenant = 'ORG-TEST-OTHER';
+const beneficiaryUserId = 'USR-TEST-BUYER';
+const otherUser = 'USR-TEST-OTHER';
+const issuanceId = 'test-issuance';
+const request = { organizationId, issuanceId, beneficiaryUserId };
+const issued = {
+  ...request,
+  kind: 'NEW_SALE',
+  issuedAt: '2026-03-31T23:59:59.000Z',
+  status: 'ISSUED',
+  verified: true,
+  simulated: false,
+  revokedAt: null,
+};
+const asOf = new Date('2026-04-02T00:00:00Z');
+const rule = {
+  organizationId,
+  ruleId: 'test-rule',
+  source: 'FIXTURE',
+  status: 'ACTIVE',
+  kind: issued.kind,
+  validFrom: issued.issuedAt,
+  validTo: null,
+  points: 50,
+  periodType: 'MONTH',
+  periodCap: 100,
+};
+const usage = {
+  organizationId,
+  beneficiaryUserId,
+  ruleId: rule.ruleId,
+  periodKey: '2026-03',
+  usedPoints: 20,
+};
+const fixture = { rule, usage };
+const refused = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+const exhausted = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' };
+const first = { status: 'SIMULATED', addedPoints: 50, frozenPoints: 50 };
+const replay = { status: 'REPLAY', addedPoints: 0, frozenPoints: 50 };
+
+function principal(tenant = organizationId) {
+  return createSystemContext({
+    organizationId: tenant,
+    callerService: 'economic-service',
+    correlationId: 'test-issuance-simulation',
+  });
+}
+
+function setup(modules = ['insurance', 'rewards']) {
+  const readIssuance = jest.fn(async (_tenant: string, id: string): Promise<unknown> => ({
+    ...issued,
+    issuanceId: id,
+  }));
+  const simulation = new IssuancePostingSimulation({
+    profile: { provinceId: 'test', modules },
+    readIssuance(tenant, id) {
+      expect(tryGetContext()).toMatchObject({
+        organizationId: tenant,
+        authType: 'SERVICE',
+        callerService: 'economic-service',
+        roles: expect.arrayContaining(['SYSTEM']),
+      });
+      return readIssuance(tenant, id);
+    },
+  });
+  const simulate = (scope = request, terms = fixture) =>
+    runWithContext(principal(scope.organizationId), () => simulation.simulate(scope, terms, asOf));
+  return { readIssuance, simulation, simulate };
+}
+
+describe('isolated issuance awards', () => {
+  it.each(['NEW_SALE', 'RENEWAL'])(
+    'freezes %s points once across concurrent deliveries',
+    async (kind) => {
+      const { readIssuance, simulate } = setup();
+      readIssuance.mockResolvedValue({ ...issued, kind });
+      const terms = { rule: { ...rule, kind }, usage };
+      const results = await Promise.all([simulate(request, terms), simulate(request, terms)]);
+      expect(results).toHaveLength(2);
+      expect(results).toEqual(expect.arrayContaining([first, replay]));
+      expect(readIssuance.mock.calls).toEqual([
+        [organizationId, issuanceId],
+        [organizationId, issuanceId],
+      ]);
+    },
+  );
+
+  it('uses the remaining issuance-month cap after a delayed lookup and freezes the partial award', async () => {
+    const { readIssuance, simulate } = setup();
+    let release!: (value: unknown) => void;
+    readIssuance.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    const delayed = simulate();
+    const second = { ...request, issuanceId: 'test-second' };
+    await expect(simulate(second)).resolves.toStrictEqual(first);
+    release(issued);
+    await expect(delayed).resolves.toStrictEqual({
+      status: 'SIMULATED',
+      addedPoints: 30,
+      frozenPoints: 30,
+    });
+    await expect(simulate()).resolves.toStrictEqual({ ...replay, frozenPoints: 30 });
+    await expect(simulate(second)).resolves.toStrictEqual(replay);
+    await expect(simulate({ ...request, issuanceId: 'test-third' })).resolves.toStrictEqual(
+      exhausted,
+    );
+
+    const april = { ...request, issuanceId: 'test-april' };
+    readIssuance.mockResolvedValueOnce({ ...issued, ...april, issuedAt: asOf.toISOString() });
+    await expect(
+      simulate(april, { rule, usage: { ...usage, periodKey: '2026-04' } }),
+    ).resolves.toStrictEqual(first);
+  });
+
+  it('rejects changed opening usage, rule terms or a second rule for the same issuance', async () => {
+    const { simulate } = setup();
+    const terms = { rule: { ...rule }, usage: { ...usage } };
+    const pending = simulate(request, terms);
+    terms.rule.periodCap = 200;
+    terms.usage.usedPoints = 0;
+    await expect(pending).resolves.toStrictEqual(first);
+    const second = { ...request, issuanceId: 'test-second' };
+    await expect(simulate(second, { rule: terms.rule, usage })).resolves.toStrictEqual(refused);
+    await expect(simulate(second, { rule, usage: terms.usage })).resolves.toStrictEqual(refused);
+    const ruleId = 'test-another-rule';
+    await expect(
+      simulate(request, { rule: { ...rule, ruleId }, usage: { ...usage, ruleId } }),
+    ).resolves.toStrictEqual(refused);
+    await expect(simulate(second)).resolves.toStrictEqual({
+      status: 'SIMULATED',
+      addedPoints: 30,
+      frozenPoints: 30,
+    });
+  });
+
+  it('rejects beneficiary mismatch before and after posting even if the owner reassigns the issuance', async () => {
+    const { readIssuance, simulate } = setup();
+    const changed = { ...request, beneficiaryUserId: otherUser };
+    const terms = { rule, usage: { ...usage, beneficiaryUserId: otherUser } };
+    await expect(simulate(changed, terms)).resolves.toStrictEqual(refused);
+    await expect(simulate()).resolves.toStrictEqual(first);
+    readIssuance.mockResolvedValueOnce({ ...issued, ...changed });
+    await expect(simulate(changed, terms)).resolves.toStrictEqual(refused);
+    await expect(simulate()).resolves.toStrictEqual(replay);
+  });
+
+  it('rechecks the owner on replay and leaves no reservation on outage or invalid evidence', async () => {
+    const { readIssuance, simulate } = setup();
+    const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+    readIssuance
+      .mockRejectedValueOnce(new Error('private owner details'))
+      .mockResolvedValueOnce({ ...issued, simulated: true })
+      .mockResolvedValueOnce({ ...issued, organizationId: otherTenant });
+    await expect(simulate()).resolves.toStrictEqual(unavailable);
+    await expect(simulate()).resolves.toStrictEqual(refused);
+    await expect(simulate()).resolves.toStrictEqual(refused);
+    await expect(simulate()).resolves.toStrictEqual(first);
+    readIssuance
+      .mockRejectedValueOnce(new Error('private owner details'))
+      .mockResolvedValueOnce({ ...issued, revokedAt: asOf.toISOString() });
+    await expect(simulate()).resolves.toStrictEqual(unavailable);
+    await expect(simulate()).resolves.toStrictEqual(refused);
+    await expect(simulate()).resolves.toStrictEqual(replay);
+  });
+
+  it('isolates identical issuance and cap keys across authenticated tenants', async () => {
+    const { simulate, readIssuance } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    const other = { ...request, organizationId: otherTenant };
+    readIssuance.mockResolvedValueOnce({ ...issued, ...other });
+    await expect(
+      simulate(other, {
+        rule: { ...rule, organizationId: otherTenant },
+        usage: { ...usage, organizationId: otherTenant },
+      }),
+    ).resolves.toStrictEqual(first);
+    await expect(simulate()).resolves.toStrictEqual(replay);
+  });
+
+  it('blocks unauthorized replays and self-attestation before owner access', async () => {
+    const { simulate, simulation, readIssuance } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    const run = () => simulation.simulate(request, fixture, asOf);
+    await expect(run()).resolves.toStrictEqual(refused);
+    await expect(runWithContext(principal(otherTenant), run)).resolves.toStrictEqual(refused);
+    await expect(runWithContext({ ...principal(), roles: [] }, run)).resolves.toStrictEqual(
+      refused,
+    );
+    await expect(simulate(issued)).resolves.toStrictEqual(refused);
+    expect(readIssuance).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires both modules and points-only fixture terms', async () => {
+    const disabled = setup(['insurance']);
+    await expect(disabled.simulate()).resolves.toStrictEqual({
+      status: 'REFUSED',
+      reason: 'DISABLED',
+    });
+    expect(disabled.readIssuance).not.toHaveBeenCalled();
+    const { simulation, readIssuance } = setup();
+    const monetary = { rule: { ...rule, creditPerPointMinor: '1' }, usage };
+    await expect(
+      runWithContext(principal(), () => simulation.simulate(request, monetary, asOf)),
+    ).resolves.toStrictEqual(exhausted);
+    expect(readIssuance).not.toHaveBeenCalled();
+  });
+});
