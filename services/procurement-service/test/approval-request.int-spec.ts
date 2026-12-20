@@ -1,9 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import { eventEnvelopeSchema, quotationSubmittedPayloadSchema } from '@rasta/contracts';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  eventEnvelopeSchema,
+  quotationRevisedPayloadSchema,
+  quotationSubmittedPayloadSchema,
+} from '@rasta/contracts';
 import { runWithContext } from '@rasta/nest-common';
 import request from 'supertest';
 import { ulid } from 'ulid';
+import { ProcurementAccess } from '../src/access/access';
 import type { ProcurementEnv } from '../src/config/env';
+import { EventPublisher } from '../src/events/publisher';
+import { PolicyRepository } from '../src/policy/policy.repository';
+import { PurchaseOrderPolicies } from '../src/policy/policy.service';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
 import {
   recordApprovalRequest,
@@ -13,11 +22,18 @@ import {
   type EnqueueRequestAudit,
 } from '../src/purchase-order/approval-request';
 import { createEnqueueRequestAudit } from '../src/purchase-order/approval-request-audit';
+import { requestBuyerApproval } from '../src/purchase-order/selection-command';
 import { rfqViewSchema } from '../src/rfq/dto';
-import { ENV } from '../src/tokens';
+import type { RfqKeyProvider } from '../src/rfq/key-provider';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
+import { RfqEvidenceClient } from '../src/rfq/rfq-evidence.client';
+import { RfqRepository } from '../src/rfq/rfq.repository';
+import type { SupplierStandingSource } from '../src/rfq/supplier-standing.client';
+import { IdempotencyStore, idempotentRequest } from '../src/shared/idempotency';
+import { ENV, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from '../src/tokens';
 import { actor as token, key } from './api-helpers';
-import { newOrganizationId } from './helpers';
-import { barrier, startRfqApi, waitForLockWaiter, type RfqHarness } from './rfq-helpers';
+import { cleanup, newOrganizationId } from './helpers';
+import { barrier, HOUR, startRfqApi, waitForLockWaiter, type RfqHarness } from './rfq-helpers';
 
 const AUDIT_EVENT = 'PURCHASE_ORDER_APPROVAL_ACTION';
 
@@ -138,6 +154,212 @@ describe('approval audit adapter', () => {
     });
     expect(create).toHaveBeenCalledTimes(1);
   });
+});
+
+// The supplier has already revised the same quotation when the buyer command first runs.
+async function evaluatedRevision(h: RfqHarness, suppliers: string[]) {
+  const { api, clock } = h;
+  const now = await clock.now(api.prisma.client);
+  const { organizationId, aggregation } = await h.readyAggregation(
+    undefined,
+    new Date(now.getTime() - 13 * HOUR),
+  );
+  const deadline = new Date(now.getTime() + 8000);
+  const body = h.issueBody(aggregation, {
+    quotationClosingAt: deadline.toISOString(),
+    criteria: [
+      { code: 'FIT', label: 'تناسب', scoringMethod: 'MANUAL_SCORE', weightBp: 10000, maxScore: 10 },
+    ],
+  });
+  suppliers.push(...body.invitedSupplierOrganizationIds);
+  const first = h.admin(organizationId, 'U1');
+  const { id } = rfqViewSchema.parse((await first.issueRfq(aggregation.id, body).expect(201)).body);
+  clock.set(null);
+  const quote = (unitPriceMinor: string, expectedRevision?: number) =>
+    request(api.app.getHttpServer())
+      .put('/v1/rfqs/' + id + '/quotations/mine')
+      .set('authorization', 'Bearer ' + token(suppliers[0]!, ['SUPPLIER']))
+      .set('idempotency-key', key())
+      .send({
+        expectedRevision,
+        content: {
+          unitPriceMinor,
+          answers: [{ criterionCode: 'FIT', answer: 'بله' }],
+        },
+      })
+      .expect(200);
+  await quote('1250000');
+  const original = quotationSubmittedPayloadSchema.parse(
+    (await h.events(organizationId, 'QUOTATION_SUBMITTED'))[0],
+  );
+  const { quotationId } = original;
+  await quote('9007199254740993', original.revision);
+  const revised = quotationRevisedPayloadSchema.parse(
+    (await h.events(organizationId, 'QUOTATION_REVISED'))[0],
+  );
+  expect(revised).toMatchObject({ quotationId, revision: original.revision + 1 });
+  jest.spyOn(api.get(RfqEvidenceClient), 'fetchChain').mockResolvedValue({
+    rfqId: id,
+    genesis: original.previousReceipt,
+    head: revised.receipt,
+    links: [original, revised].map((bid, index) => ({
+      seq: index + 1,
+      quotationId,
+      revision: bid.revision,
+      receivedAt: bid.receivedAt,
+      contentCommitment: bid.contentCommitment,
+      ciphertextSha256: bid.ciphertextSha256,
+      previousReceipt: bid.previousReceipt,
+      receipt: bid.receipt,
+    })),
+  });
+
+  // PostgreSQL independently enforces the closing time.
+  while ((await clock.now(api.prisma.client)) < deadline) await delay(50);
+  const closed = rfqViewSchema.parse((await first.closeRfq(id).expect(200)).body);
+  const proposal = await first.openQuotations(id, { expectedVersion: closed.version }).expect(202);
+  await h
+    .admin(organizationId, 'U2')
+    .openQuotations(id, { expectedVersion: closed.version, proposal: proposal.body })
+    .expect(200);
+  const evaluator = h.admin(organizationId, 'U3');
+  await evaluator
+    .recordEvaluation(id, { kind: 'QUALIFICATION', quotationId, qualified: true })
+    .expect(201);
+  await evaluator
+    .recordEvaluation(id, {
+      kind: 'SCORE',
+      quotationId,
+      criterionCode: 'FIT',
+      scoreScaled: 100,
+    })
+    .expect(201);
+  const evaluated = rfqViewSchema.parse(
+    (await evaluator.evaluate(id, { expectedVersion: closed.version + 1 }).expect(200)).body,
+  );
+  return {
+    organizationId,
+    id,
+    quotationId,
+    expectedVersion: evaluated.version,
+    original: original.revision,
+    revised: revised.revision,
+  };
+}
+
+it('rejects a revision stale before prefetch and rechecks matching retries under lock', async () => {
+  const h = await startRfqApi({
+    AUDIT_SERVICE_URL: 'http://audit.test',
+    PROCUREMENT_RFQ_OPEN_FOUR_EYES: 'true',
+    PROCUREMENT_COI_RULES: 'SELECTOR_NOT_EVALUATOR',
+  });
+  const suppliers: string[] = [];
+  try {
+    const { api, clock } = h;
+    const { organizationId, id, quotationId, expectedVersion, original, revised } =
+      await evaluatedRevision(h, suppliers);
+    const env = api.app.get<ProcurementEnv>(ENV);
+    const actor = { ...selector(organizationId), issuer: env.OIDC_ISSUER_URL };
+    const author = { userId: 'USR-AUTHOR', issuer: 'realm', subject: 'author' };
+    await runWithContext(actor, async () => {
+      await api.prisma.client.purchaseOrderPolicy.create({
+        data: {
+          organizationId,
+          workflowKey: WORKFLOW,
+          id: 'POP_' + ulid(),
+          policyVersion: 1,
+          version: 3,
+          authorOrganizationId: newOrganizationId(),
+          authorRole: 'UNION_ADMIN',
+          author,
+          submittedBy: author,
+          decidedBy: { userId: 'USR-DECIDER', issuer: 'realm', subject: 'decider' },
+          createdAt: new Date(0),
+          submittedAt: new Date(1),
+          decidedAt: new Date(2),
+          active: true,
+          status: 'ACTIVE',
+          hierarchyVersion: 1n,
+          steps: [
+            {
+              authorityOrganizationId: organizationId,
+              role: 'ORGANIZATION_ADMIN',
+              label: 'بررسی سفارش',
+            },
+          ],
+        },
+      });
+    });
+    const access = api.get(ProcurementAccess);
+    const deps = {
+      access,
+      clock,
+      env,
+      prisma: api.prisma,
+      evidence: api.get(RfqEvidenceClient),
+      publisher: api.get(EventPublisher),
+      memberships: api.get(OpeningMemberships),
+      standing: api.app.get<SupplierStandingSource>(SUPPLIER_STANDING),
+      repository: api.get(RfqRepository),
+      keys: api.app.get<RfqKeyProvider>(RFQ_KEY_PROVIDER),
+      policyRepository: api.get(PolicyRepository),
+      policies: new PurchaseOrderPolicies(access, { withinVersion: async () => 1 }, env),
+      store: api.get(IdempotencyStore),
+      enqueueAudit: createEnqueueRequestAudit(env),
+    };
+    const lock = jest.spyOn(deps.repository, 'lockRfq');
+    const retryKey = key();
+    const submit = (expectedRevision?: number, requestKey = retryKey, requester = actor) =>
+      runWithContext(requester, () =>
+        requestBuyerApproval(
+          deps,
+          id,
+          { expectedVersion, quotationId, expectedRevision },
+          idempotentRequest({ 'idempotency-key': requestKey }),
+        ),
+      );
+    const requests = () => api.prisma.client.$queryRaw`
+      SELECT id, status, terms->>'revision' AS revision FROM purchase_order_approval_request
+      WHERE organization_id=${organizationId} AND rfq_id=${id}`;
+    const audits = () =>
+      api.prisma.client.outboxMessage.count({
+        where: { organizationId, eventName: AUDIT_EVENT, partitionKey: id },
+      });
+
+    await expect(submit(revised, key(), selector(newOrganizationId()))).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(submit()).rejects.toMatchObject({ status: 400 });
+    expect(lock).not.toHaveBeenCalled();
+    await expect(submit(original)).rejects.toMatchObject({
+      status: 409,
+      details: [{ code: 'PURCHASE_ORDER_INPUT_CHANGED' }],
+    });
+    expect(lock).toHaveBeenCalledWith(expect.anything(), organizationId, id);
+    expect(await requests()).toEqual([]);
+    expect(await audits()).toBe(0);
+
+    const receipt = await submit(revised);
+    lock.mockClear();
+    await expect(submit(revised)).resolves.toStrictEqual(receipt);
+    expect(lock).toHaveBeenCalledWith(expect.anything(), organizationId, id);
+    await expect(submit(original)).rejects.toMatchObject({
+      status: 409,
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    await expect(submit(revised, key())).resolves.toStrictEqual(receipt);
+    expect(await requests()).toEqual([
+      { id: receipt.approvalId, status: 'PENDING', revision: String(revised) },
+    ]);
+    expect(await audits()).toBe(1);
+  } finally {
+    jest.restoreAllMocks();
+    try {
+      await cleanup(suppliers);
+    } finally {
+      await h.close();
+    }
+  }
 });
 
 // Disposable migrated PostgreSQL. Give each case fresh tenants and retain guarded history.
