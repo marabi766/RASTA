@@ -6,8 +6,10 @@ import {
   userIdSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
+import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import type { Prisma } from '../generated/prisma';
 import { settlementIdSchema } from '../settlement/dto';
+import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
 import { createRewardRuleSchema } from './dto';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import {
@@ -15,6 +17,7 @@ import {
   readPurchaseReversalCase,
   readPurchaseReversalGrants,
 } from './purchase-reversal';
+import { purchaseSettlementReader } from './purchase-settlement';
 
 const scopeSchema = z.strictObject({
   organizationId: organizationIdSchema,
@@ -30,6 +33,24 @@ const grantSchema = z.strictObject({
 type Scope = z.infer<typeof scopeSchema>;
 type Grant = z.infer<typeof grantSchema>;
 export type ReversalReader = Pick<Prisma.TransactionClient, '$queryRaw'>;
+export type PurchaseReconciliation =
+  | { status: 'COMPENSATED'; compensatedGrants: number }
+  | { status: 'ALREADY_COMPENSATED' | 'NO_APPLIED_REVERSAL'; compensatedGrants: 0 }
+  | { status: 'UNRESOLVED'; compensatedGrants: null };
+const unresolved = Object.freeze({ status: 'UNRESOLVED', compensatedGrants: null } as const);
+const clearedSettlement = z.object({
+  id: settlementIdSchema,
+  organizationId: organizationIdSchema,
+  payerOrganizationId: organizationIdSchema,
+  reversalClear: z.literal(true),
+  transaction: z.object({
+    sourceType: z.literal(ORDER_SOURCE_TYPE),
+    sourceReference: scopeSchema.shape.orderId,
+    transactionType: z.literal(ORDER_OBLIGATION_TYPE),
+    businessLine: z.literal('PARTS'),
+    status: z.literal('SETTLED'),
+  }),
+});
 type Balance = {
   netPoints: bigint;
   compensations: { grantId: string; points: bigint }[];
@@ -176,9 +197,25 @@ export class PurchaseReversalSimulation {
     });
   }
 
-  /** One applied sibling is enough to locate a missed delivery. Its ID is only
-   * a hint: the event path still verifies the exact case and aggregate coverage. */
-  async reconcile(scope: Scope): Promise<number | null> {
+  // Applied discovery also returns no rows for missing or unverified purchases.
+  // Only a fresh settled order with no non-rejected cases proves clearance.
+  private async confirmedClear(): Promise<boolean> {
+    if (this.compensations.size || !this.permits(this.purchase)) return false;
+    const { organizationId, orderId, settlementId } = this.purchase;
+    const settlement = clearedSettlement.safeParse(
+      await purchaseSettlementReader(this.db)(organizationId, orderId),
+    ).data;
+    return (
+      settlement?.id === settlementId &&
+      settlement.organizationId === organizationId &&
+      settlement.payerOrganizationId === organizationId &&
+      settlement.transaction.sourceReference === orderId
+    );
+  }
+
+  /** One applied sibling locates a missed delivery. Recheck exact evidence
+   * through the delivery path even when this purchase was already offset. */
+  async reconcile(scope: Scope): Promise<PurchaseReconciliation | null> {
     if (!this.permits(scope)) return null;
     const { organizationId, orderId, settlementId } = this.purchase;
     try {
@@ -189,10 +226,22 @@ export class PurchaseReversalSimulation {
         settlementId,
         { limit: 1 },
       );
-      const reversalId = cases?.items[0]?.reversalId;
-      return reversalId ? this.simulate(this.purchase, reversalId) : null;
+      const candidate = cases?.items[0];
+      if (!candidate) {
+        const clear = await this.confirmedClear();
+        if (!this.permits(this.purchase)) return null;
+        return clear && !this.compensations.size
+          ? { status: 'NO_APPLIED_REVERSAL', compensatedGrants: 0 }
+          : unresolved;
+      }
+      const compensatedGrants = await this.simulate(this.purchase, candidate.reversalId);
+      if (!this.permits(this.purchase)) return null;
+      if (compensatedGrants === null) return unresolved;
+      return compensatedGrants === 0
+        ? { status: 'ALREADY_COMPENSATED', compensatedGrants }
+        : { status: 'COMPENSATED', compensatedGrants };
     } catch {
-      return null;
+      return this.permits(this.purchase) ? unresolved : null;
     }
   }
 
