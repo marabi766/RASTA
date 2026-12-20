@@ -233,7 +233,50 @@ const directory = SUPPLIERS.slice(0, 3).map((organizationId, i) => ({
   registeredAt: ISO(0),
 }));
 
+const own = {
+  id: ID('SUP', 4),
+  organizationId: ORG,
+  displayName: 'تأمین قطعات',
+  status: 'ACTIVE',
+  capabilities: ['GOODS_SUPPLY'],
+  qualifiedFor: [],
+  registeredAt: ISO(0),
+  qualifications: [],
+  suspensions: [],
+};
 const ROUTES = new Map([
+  ['/v1/suppliers/' + own.id, own],
+  [
+    '/v1/suppliers/' + own.id + '/performance',
+    {
+      supplierId: own.id,
+      organizationId: ORG,
+      status: 'MEASURED',
+      score: '92.40',
+      formulaVersion: 2,
+      windowStart: ISO(0),
+      windowEnd: ISO(5),
+      calculatedAt: ISO(5),
+      eligibleSampleCount: 12,
+      coverageBp: 8500,
+      components: [
+        {
+          component: 'ON_TIME',
+          configuredWeightBp: 8500,
+          effectiveWeightBp: 10000,
+          componentScoreCentis: 9240,
+          sampleCount: 12,
+        },
+        {
+          component: 'QUALITY',
+          configuredWeightBp: 1500,
+          effectiveWeightBp: null,
+          componentScoreCentis: null,
+          sampleCount: 0,
+        },
+      ],
+    },
+  ],
   ['/health', { ok: true }],
   // Match the organization pinned by installLayoutSession. Authority still
   // comes from the portal session, never from the membership fixture.

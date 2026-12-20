@@ -22,8 +22,10 @@ import type {
   QualificationRecord,
   ReadResult,
   SupplierDetail,
+  SupplierPerformance,
   SuspensionRecord,
 } from '@/server/suppliers';
+import { PerformancePanel } from './PerformancePanel';
 import { ownValue } from '@/lib/own-key';
 
 /**
@@ -45,6 +47,7 @@ export interface SupplierDetailScreenProps {
    * accepts it only from a flash the server signed for this session and this
    * supplier (`server/flash.ts`), never from a bare query value.
    */
+  readonly performance?: ReadResult<SupplierPerformance> | undefined;
   readonly notice?: SupplierNotice;
   readonly commands?: SupplierCommandsView;
 }
@@ -52,6 +55,7 @@ export interface SupplierDetailScreenProps {
 export function SupplierDetailScreen({
   result,
   notice,
+  performance,
   commands = NO_COMMANDS,
 }: SupplierDetailScreenProps) {
   if (result.kind === 'FORBIDDEN') {
@@ -115,16 +119,13 @@ export function SupplierDetailScreen({
             </dd>
           </div>
           <div>
-            <dt className="text-sm text-content-muted">عملکرد تأمین‌کننده</dt>
-            <dd>نتیجهٔ اندازه‌گیری‌شدهٔ عملکرد برای نمایش در دسترس نیست.</dd>
-          </div>
-          <div>
             <dt className="text-sm text-content-muted">ثبت در</dt>
             <dd>{formatJalaliDateLong(supplier.registeredAt)}</dd>
           </div>
         </dl>
       </Section>
 
+      <PerformancePanel supplier={supplier} result={performance} />
       <QualificationsSection
         qualifications={supplier.qualifications}
         decisions={commands.decisions}

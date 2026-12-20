@@ -5,7 +5,7 @@ import { currentSession } from '@/server/current-session';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { SUPPLIER_NOTICES } from '@/lib/supplier-commands';
 import { readFlash } from '@/server/flash';
-import { fetchSupplier } from '@/server/suppliers';
+import { fetchOwnPerformance, fetchSupplier } from '@/server/suppliers';
 import { supplierActor } from '@/server/supplier-commands';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
 import { readUnresolved } from '@/server/unresolved-request';
@@ -49,11 +49,16 @@ export default async function SupplierPage({
     readUnresolved(session, supplierWriteScope(id)),
   ]);
 
+  const performance = await fetchOwnPerformance(session, id, result);
+
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/suppliers" />}
     >
@@ -74,6 +79,7 @@ export default async function SupplierPage({
       <div className="mt-4">
         <SupplierDetailScreen
           result={result}
+          performance={performance}
           notice={readFlash(
             session,
             typeof query[FLASH_PARAM] === 'string' ? query[FLASH_PARAM] : undefined,
