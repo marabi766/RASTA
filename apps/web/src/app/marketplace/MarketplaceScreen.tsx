@@ -146,7 +146,7 @@ function Filters({
 type Buyer = Pick<MarketplaceScreenProps, 'buyerOrganizationId'>;
 
 // A missing or invalid snapshot (undefined) is distinct from a known lack of eligible offers (null).
-type Terms = { minimum: bigint; shortest: number } | null | undefined;
+type Terms = { minimum: bigint; shortest: number; splitTerms: boolean } | null | undefined;
 
 function offerTerms(
   { id, kind, offers }: Product,
@@ -155,7 +155,7 @@ function offerTerms(
 ): Terms {
   if (!offers.length || !validOfferSnapshot(id, offers)) return undefined;
 
-  let minimum: bigint | undefined;
+  let cheapest: { price: bigint; leadTimeDays: number } | undefined;
   let shortest: number | undefined;
   for (const offer of offers) {
     if (
@@ -169,10 +169,17 @@ function offerTerms(
     )
       continue;
     const price = BigInt(offer.unitPriceMinor);
-    if (minimum === undefined || price < minimum) minimum = price;
+    if (
+      !cheapest ||
+      price < cheapest.price ||
+      (price === cheapest.price && offer.leadTimeDays < cheapest.leadTimeDays)
+    ) {
+      cheapest = { price, leadTimeDays: offer.leadTimeDays };
+    }
     if (shortest === undefined || offer.leadTimeDays < shortest) shortest = offer.leadTimeDays;
   }
-  return minimum === undefined || shortest === undefined ? null : { minimum, shortest };
+  if (!cheapest || shortest === undefined) return null;
+  return { minimum: cheapest.price, shortest, splitTerms: cheapest.leadTimeDays > shortest };
 }
 
 function OfferSummary({ terms }: { terms: Terms }): ReactElement {
@@ -275,6 +282,11 @@ function ProductRows({
                 <div className="text-content-muted">
                   <Identifier>{product.id}</Identifier>
                 </div>
+                {terms?.splitTerms ? (
+                  <p dir="rtl" className="mt-1 text-start text-sm text-content-muted">
+                    کمترین قیمت و سریع‌ترین تحویل در دو پیشنهاد جداگانه‌اند.
+                  </p>
+                ) : null}
               </td>
               <td className="p-3 text-content-muted">{product.category}</td>
               <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>
