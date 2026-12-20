@@ -52,6 +52,8 @@ describe('purchase reversal simulation', () => {
   it('rechecks discovered cases, pending siblings and frozen buyer evidence on every retry', () =>
     runWithContext(principal, async () => {
       const { db, simulation } = fixture();
+      const otherBeneficiary = { ...scope, userId: 'USR-TEST-OTHER' };
+      expect(simulation.statement(otherBeneficiary)).toBeNull();
       const discovery = [{ reversalId: first }, { reversalId: sibling }];
       for (const change of [
         { cases: ['APPLIED', 'OPEN'] },
@@ -88,6 +90,12 @@ describe('purchase reversal simulation', () => {
         compensatedGrants: 2,
       });
       expect(simulation.balance(scope)).toEqual(closing);
+      const compensatedStatement = simulation.statement(scope);
+      expect(compensatedStatement?.lines).toMatchObject([
+        { grantId: a.id, compensationPoints: -7n },
+        { grantId: b.id, compensationPoints: -11n },
+      ]);
+      expect(simulation.statement(otherBeneficiary)).toBeNull();
       for (const snapshot of [{ ...full, grants: [postedA] }, full]) {
         db.$queryRaw
           .mockResolvedValueOnce(discovery)
@@ -97,6 +105,8 @@ describe('purchase reversal simulation', () => {
           snapshot === full ? { status: 'ALREADY_COMPENSATED', compensatedGrants: 0 } : unresolved,
         );
         expect(simulation.balance(scope)).toEqual(closing);
+        expect(simulation.statement(scope)).toEqual(compensatedStatement);
+        expect(simulation.statement(otherBeneficiary)).toBeNull();
       }
       db.$queryRaw.mockResolvedValueOnce([]);
       await expect(simulation.reconcile(scope)).resolves.toEqual(unresolved);
