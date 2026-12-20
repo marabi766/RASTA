@@ -84,7 +84,60 @@ it('requires a decision after review and only recovers the original rejection af
   for (const [form] of jest.mocked(submitDecisionReceipt).mock.calls) expect(form).toBe(original);
 });
 
-it('recovers the original grant after a lost reply and confirms only the reviewed step', async () => {
+it('keeps the reviewed step until a rejection is corrected to 500 normalized code points', async () => {
+  jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
+  jest.mocked(submitDecision).mockResolvedValueOnce({ kind: 'CONFIRMED', decision: 'REJECTED' });
+  render(<ReviewForm csrf="fixture" review="sealed" />);
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button', { name: 'ثبت بررسی این گام' }));
+  const submit = await screen.findByRole('button', { name: 'ثبت تصمیم این گام' });
+  fireEvent.click(screen.getByRole('radio', { name: 'رد این گام' }));
+  const reason = screen.getByRole<HTMLTextAreaElement>('textbox', { name: /دلیل رد/ });
+  const form = reason.form;
+  if (!form) throw new Error('Missing decision form');
+
+  // The decomposed alef and the supplementary character each count as one.
+  const limit = `ا\u0653${'ب'.repeat(498)}📋`;
+  for (const [value, message] of [
+    ['', 'دلیل رد را وارد کنید'],
+    ['  \n ', 'دلیل رد را وارد کنید'],
+    ['دلیل\u202e', 'کنترل جهت متن'],
+    [`${limit}ت`, '۱ نویسه کم کنید'],
+  ] as const) {
+    fireEvent.change(reason, { target: { value } });
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain(message);
+    expect(reason.getAttribute('aria-describedby')?.split(' ')).toContain(alert.id);
+    expect(reason.getAttribute('aria-invalid')).toBe('true');
+    expect(reason.value).toBe(value);
+    expect(submit.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(submit);
+    expect(fireEvent.submit(form)).toBe(false);
+    expect(submitDecision).not.toHaveBeenCalled();
+    expect(submitDecisionReceipt).not.toHaveBeenCalled();
+  }
+
+  const corrected = ` ${limit} `;
+  fireEvent.change(reason, { target: { value: corrected } });
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(reason.hasAttribute('aria-invalid')).toBe(false);
+  expect(submit.hasAttribute('disabled')).toBe(false);
+  fireEvent.click(submit);
+  await screen.findByText('رد این گام ثبت شد.');
+  expect(submitReview).toHaveBeenCalledTimes(1);
+  expect(submitDecision).toHaveBeenCalledTimes(1);
+  expect(submitDecisionReceipt).not.toHaveBeenCalled();
+  const decision = jest.mocked(submitDecision).mock.calls[0]?.[0];
+  if (!decision) throw new Error('Missing decision form');
+  expect(Object.fromEntries(decision)).toEqual({
+    csrf: 'fixture',
+    proof: 'recorded',
+    decision: 'REJECT',
+    reason: corrected,
+  });
+});
+
+it('omits a discarded rejection reason when granting and recovering the reviewed step', async () => {
   jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
   const decision = jest.mocked(submitDecision);
   decision.mockRejectedValueOnce(new Error('offline'));
@@ -95,7 +148,14 @@ it('recovers the original grant after a lost reply and confirms only the reviewe
   fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(screen.getByRole('button', { name: 'ثبت بررسی این گام' }));
   const submit = await screen.findByRole('button', { name: 'ثبت تصمیم این گام' });
+  fireEvent.click(screen.getByRole('radio', { name: 'رد این گام' }));
+  fireEvent.change(screen.getByRole('textbox', { name: /دلیل رد/ }), {
+    target: { value: 'ب'.repeat(501) },
+  });
+  expect(submit.hasAttribute('disabled')).toBe(true);
   fireEvent.click(screen.getByRole('radio', { name: 'تأیید این گام' }));
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
   fireEvent.click(submit);
 
   const recover = await screen.findByRole('button', { name: 'پیگیری رسید تصمیم' });

@@ -1,15 +1,30 @@
 'use client';
 
+import { plainText } from '@rasta/contracts';
 import { useActionState, useId, useState } from 'react';
 import { CSRF_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { DecisionResult, ReviewResult } from '@/server/rfq-approver-decision';
 import { Alert, Button, Field, controlClassName } from '@/ui';
+import { formatCount } from '../../ProcurementFacts';
 import { submitReview, submitDecision, submitDecisionReceipt } from './actions';
 
 const CONFIRMATION = 'شرایط و مبلغ این گام را بررسی کردم.';
 const GRANT_LABEL = 'تأیید این گام';
 const REJECT_LABEL = 'رد این گام';
+const MAX_REASON_LENGTH = 500;
+const reasonText = plainText();
+
+// Count as rfq-approver-decision does, leaving the draft and receipt payload untouched.
+function rejectionError(reason: string): string | undefined {
+  const parsed = reasonText.safeParse(reason);
+  if (!parsed.success) return 'نویسه‌های کنترل جهت متن را از دلیل رد حذف کنید.';
+  if (!parsed.data) return 'دلیل رد را وارد کنید.';
+  const normalized = parsed.data.replace(/\r\n?/g, '\n').normalize('NFC');
+  const excess = Array.from(normalized).length - MAX_REASON_LENGTH;
+  if (excess > 0) return `برای ثبت دلیل رد، دست‌کم ${formatCount(excess)} نویسه کم کنید.`;
+  return undefined;
+}
 
 async function confirmReview(previous: ReviewResult | null, form: FormData): Promise<ReviewResult> {
   try {
@@ -102,6 +117,8 @@ function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.J
   const [result, action, pending] = useActionState(confirmDecision, null);
   const [choice, setChoice] = useState<'GRANT' | 'REJECT'>();
   const [reason, setReason] = useState('');
+  const reasonError = choice === 'REJECT' ? rejectionError(reason) : undefined;
+  const invalidDecision = !choice || reasonError !== undefined;
   if (result?.kind === 'REFUSED')
     return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[result.reason]}</Alert>;
   if (result?.kind === 'UNAVAILABLE')
@@ -119,6 +136,9 @@ function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.J
     <form
       dir="rtl"
       action={action}
+      onSubmit={(event) => {
+        if (result?.kind !== 'RECOVER' && invalidDecision) event.preventDefault();
+      }}
       aria-busy={pending}
       className="mt-4 flex flex-col items-start gap-3"
     >
@@ -164,7 +184,12 @@ function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.J
               {REJECT_LABEL}
             </label>
             {choice === 'REJECT' && (
-              <Field label="دلیل رد" required hint="حداکثر ۵۰۰ نویسه">
+              <Field
+                label="دلیل رد"
+                required
+                hint={`حداکثر ${formatCount(MAX_REASON_LENGTH)} نویسه`}
+                error={reasonError}
+              >
                 {(control) => (
                   <textarea
                     {...control}
@@ -183,10 +208,7 @@ function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.J
               انتخاب و دلیل رد را بررسی کنید. دلیل رد باید بین ۱ تا ۵۰۰ نویسه باشد.
             </Alert>
           )}
-          <Button
-            type="submit"
-            disabled={pending || !choice || (choice === 'REJECT' && !reason.trim())}
-          >
+          <Button type="submit" disabled={pending || invalidDecision}>
             {pending ? 'در حال ثبت تصمیم…' : 'ثبت تصمیم این گام'}
           </Button>
         </>
