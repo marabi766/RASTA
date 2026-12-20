@@ -42,6 +42,35 @@ type MockAttempt = {
   };
 };
 
+class MockPaymentState {
+  readonly states = new Map<string, MockPayment>();
+  // References can change with directives. Bind the intent independently of
+  // the reference, and reserve each authorization key within its organization.
+  readonly attempts = new Map<string, MockAttempt>();
+  readonly authorizationKeys = new Set<string>();
+  refundCount = 0;
+
+  recordRefund(payment: CapturedPayment, result: RefundResult): void {
+    if (result.outcome === 'REFUNDED') {
+      payment.status = 'REFUNDED';
+      this.refundCount++;
+    }
+    payment.refunds.set(result.idempotencyKey, { ...result });
+  }
+}
+
+const fixtureState = Symbol('mock payment fixture state');
+
+/** Reuse only within one fixture to model adapter replacement in the same process. */
+export class MockPaymentProviderFixtureStore {
+  readonly [fixtureState] = new MockPaymentState();
+
+  /** Count successful executions, including any accidental overwrite of the same key. */
+  get refundCount(): number {
+    return this[fixtureState].refundCount;
+  }
+}
+
 // Keep opaque instruments and authorization keys out of attempt records and errors.
 function fingerprint(...fields: (string | undefined)[]): string {
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
@@ -129,18 +158,11 @@ export class MockPaymentProvider implements PaymentProvider {
   /**
    * Provider references issued so far, and the state each reached.
    *
-   * In-memory on purpose: it is what a real provider's own records would be,
-   * and this one has none. `getStatus` therefore answers `UNKNOWN` for a
-   * reference issued before a restart — which is the honest answer, and which
-   * is also how a caller learns not to depend on this provider for
-   * reconciliation. The durable record of every payment is `payment_intent` in
-   * this service's own database.
+   * Each adapter starts empty unless a test explicitly passes the same store.
+   * A process restart still loses all evidence. The durable payment record
+   * remains `payment_intent` in this service's own database.
    */
-  private readonly states = new Map<string, MockPayment>();
-  // References can change with directives. Bind the intent independently of
-  // the reference, and reserve each authorization key within its organization.
-  private readonly attempts = new Map<string, MockAttempt>();
-  private readonly authorizationKeys = new Set<string>();
+  private readonly records: MockPaymentState;
 
   /**
    * It cannot vouch for an absence (Codex on #164, HIGH 2). Its memory is one
@@ -151,7 +173,12 @@ export class MockPaymentProvider implements PaymentProvider {
    */
   readonly authoritativeAbsence: boolean = false;
 
-  constructor(private readonly latencyMs = 0) {}
+  constructor(
+    private readonly latencyMs = 0,
+    fixture?: MockPaymentProviderFixtureStore,
+  ) {
+    this.records = fixture?.[fixtureState] ?? new MockPaymentState();
+  }
 
   async authorize(request: AuthorizeRequest): Promise<AuthorizeResult> {
     const { paymentIntentId, organizationId, instrument, idempotencyKey, amountMinor, currency } =
@@ -175,16 +202,16 @@ export class MockPaymentProvider implements PaymentProvider {
       idempotencyKey,
     });
     const requestHash = fingerprint(organizationId, terms, instrument);
-    const original = this.attempts.get(paymentIntentId)?.authorization;
+    const original = this.records.attempts.get(paymentIntentId)?.authorization;
     if (original?.requestHash === requestHash) {
       // Replaying the original reply must preserve later capture and refund evidence.
       return { ...original.result };
     }
     const key = fingerprint(organizationId, idempotencyKey);
     if (
-      this.attempts.has(paymentIntentId) ||
-      this.authorizationKeys.has(key) ||
-      this.states.has(providerReference)
+      this.records.attempts.has(paymentIntentId) ||
+      this.records.authorizationKeys.has(key) ||
+      this.records.states.has(providerReference)
     ) {
       throw RastaError.internal('Authorization attempt mismatch');
     }
@@ -192,12 +219,12 @@ export class MockPaymentProvider implements PaymentProvider {
     const result: AuthorizeResult = failureCode
       ? { outcome: 'FAILED', providerReference, failureCode, simulated: true }
       : { outcome: 'AUTHORIZED', providerReference, simulated: true };
-    this.authorizationKeys.add(key);
-    this.attempts.set(paymentIntentId, {
+    this.records.authorizationKeys.add(key);
+    this.records.attempts.set(paymentIntentId, {
       captureHash: terms,
       authorization: { requestHash, result },
     });
-    this.states.set(providerReference, { status: result.outcome });
+    this.records.states.set(providerReference, { status: result.outcome });
     return { ...result };
   }
 
@@ -215,8 +242,8 @@ export class MockPaymentProvider implements PaymentProvider {
       throw RastaError.internal('Capture terms mismatch');
     }
 
-    const attempt = this.attempts.get(request.paymentIntentId);
-    const current = this.states.get(request.providerReference);
+    const attempt = this.records.attempts.get(request.paymentIntentId);
+    const current = this.records.states.get(request.providerReference);
     // A plausible reference alone cannot establish authorization after a restart.
     if (
       !current ||
@@ -233,7 +260,7 @@ export class MockPaymentProvider implements PaymentProvider {
     const failure = mockCaptureFailureCode(request.providerReference);
     if (failure) {
       if (current.status === 'AUTHORIZED') {
-        this.states.set(request.providerReference, { status: 'FAILED' });
+        this.records.states.set(request.providerReference, { status: 'FAILED' });
       }
       return {
         outcome: 'FAILED',
@@ -245,7 +272,7 @@ export class MockPaymentProvider implements PaymentProvider {
 
     if (current.status === 'AUTHORIZED') {
       const { paymentIntentId, amountMinor, currency } = request;
-      this.states.set(request.providerReference, {
+      this.records.states.set(request.providerReference, {
         status: 'CAPTURED',
         paymentIntentId,
         amountMinor,
@@ -277,7 +304,7 @@ export class MockPaymentProvider implements PaymentProvider {
 
     // Missing or conflicting evidence must leave the hold unresolved. A
     // definitive decline would release it, even after a lost refund reply.
-    const payment = this.states.get(attempt.providerReference);
+    const payment = this.records.states.get(attempt.providerReference);
     // A second key may only record a duplicate refusal after a proven refund.
     // ALREADY_REFUNDED is never evidence for releasing the hold.
     if (
@@ -301,8 +328,7 @@ export class MockPaymentProvider implements PaymentProvider {
     const result: RefundResult = failureCode
       ? { ...attempt, outcome: 'FAILED', failureCode, simulated: true }
       : { ...attempt, outcome: 'REFUNDED', simulated: true };
-    if (result.outcome === 'REFUNDED') payment.status = 'REFUNDED';
-    payment.refunds.set(attempt.idempotencyKey, { ...result });
+    this.records.recordRefund(payment, result);
     if (terms.losesReply) {
       throw new Error('simulated lost provider response');
     }
@@ -310,7 +336,7 @@ export class MockPaymentProvider implements PaymentProvider {
   }
 
   /**
-   * What happened to one refund attempt, from this instance's memory.
+   * What happened to one refund attempt, from the provider's in-memory records.
    *
    * It vouches for `REFUNDED` and `DECLINED`, which it remembers. An attempt
    * it has no record of is `UNKNOWN`, never `NOT_FOUND`: see
@@ -319,7 +345,7 @@ export class MockPaymentProvider implements PaymentProvider {
   async getRefundStatus(input: RefundStatusQuery): Promise<RefundStatusResult> {
     const query = refundAttempt(input);
     await this.delay();
-    const payment = this.states.get(query.providerReference);
+    const payment = this.records.states.get(query.providerReference);
     const result = matchesCapture(payment, query)
       ? payment.refunds.get(query.idempotencyKey)
       : undefined;
@@ -348,16 +374,19 @@ export class MockPaymentProvider implements PaymentProvider {
     if (!hasRefundReference(idempotencyKey)) return false;
     const suffix = [':refund', ':uncredited'].find((ending) => idempotencyKey.endsWith(ending));
     if (!suffix) return false;
-    const original = this.attempts.get(query.paymentIntentId);
-    return original?.captureHash === captureHash({
-      ...query,
-      idempotencyKey: idempotencyKey.slice(0, -suffix.length),
-    });
+    const original = this.records.attempts.get(query.paymentIntentId);
+    return (
+      original?.captureHash ===
+      captureHash({
+        ...query,
+        idempotencyKey: idempotencyKey.slice(0, -suffix.length),
+      })
+    );
   }
 
   async getStatus(providerReference: string): Promise<ProviderPaymentStatus> {
     await this.delay();
-    return this.states.get(providerReference)?.status ?? 'UNKNOWN';
+    return this.records.states.get(providerReference)?.status ?? 'UNKNOWN';
   }
 
   private async delay(): Promise<void> {
