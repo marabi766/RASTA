@@ -17,6 +17,7 @@ import {
   disputeResolutions,
   orderCompleted,
   orderConfirmed,
+  orderCreated,
   orderDisputes,
   orderFailed,
   orderFulfilled,
@@ -84,6 +85,7 @@ describe('preferences decide who is told', () => {
   }
 
   const cases = [
+    { scenario: 'order placement', ruleKey: 'order.created', makeEvent: orderCreated },
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
     {
@@ -157,6 +159,9 @@ describe('preferences decide who is told', () => {
     expect(rows.intents).toHaveLength(1);
     expect(rows.intents[0]?.contextData).toEqual({
       [isReturn ? 'returnRequestId' : 'orderId']: event.aggregateId,
+      ...(event.eventName === 'ORDER_CREATED'
+        ? { promisedDeliveryAt: event.payload.promisedDeliveryAt }
+        : {}),
       ...(event.eventName === 'ORDER_DISPUTE_RESOLVED' ? { outcome: event.payload.outcome } : {}),
     });
     expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(
