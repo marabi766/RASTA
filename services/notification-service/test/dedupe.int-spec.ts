@@ -1,10 +1,14 @@
 import { parseProvinceProfile } from '@rasta/config';
+import { InAppRepository } from '../src/api/in-app.repository';
+import type { EventPublisher } from '../src/events/publisher';
 import { NotificationRepository } from '../src/notification/notification.repository';
-import { RULES_BY_EVENT, rulesForProfile } from '../src/rules/rules';
+import { RULES_BY_EVENT, rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
+import { refundEvents } from './refund-events';
 import { setTenantEligibilityFixture } from '@rasta/testing';
 import { runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import {
+  asUser,
   asWorker,
   cleanup,
   inspectionExpiring,
@@ -51,6 +55,53 @@ describe('semantic deduplication against PostgreSQL', () => {
     await cleanup(w.prisma, organizations);
     await w.prisma.stop();
   });
+
+  it.each(['declined', 'refunded'] as const)(
+    'keeps one active %s outcome after replays and preserves the original warning',
+    async (result) => {
+      const organizationId = organization();
+      const userId = newUserId();
+      const actor = { organizationId, userId };
+      const rules = rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+      );
+      const current = wire(undefined, {}, rules, w.prisma);
+      current.recipients.answers.set(organizationId, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
+      const enqueue = jest.fn();
+      const inbox = new InAppRepository(w.prisma, { enqueue } as unknown as EventPublisher, rules);
+      const events = refundEvents(organizationId, 'PAY_' + ulid());
+      const outcome = events[result];
+      await deliver(current, events.pending, SOURCE_TOPICS.economic);
+      await current.worker.tick();
+      const warning = await asUser(organizationId, userId, async () => {
+        const page = await inbox.listPage({ actor, now: new Date(), limit: 1 });
+        expect(page.rows[0]?.ruleKey).toBe('payment.refund-unreconciled');
+        return page.rows[0]!.id;
+      });
+
+      await deliver(current, outcome, SOURCE_TOPICS.economic);
+      for (const replay of [outcome, { ...outcome, eventId: ulid() }]) {
+        await expect(deliver(current, replay, SOURCE_TOPICS.economic + '.retry')).resolves.toBe(
+          'SKIPPED',
+        );
+      }
+      await current.worker.tick();
+      await asUser(organizationId, userId, async () => {
+        const now = new Date();
+        const page = await inbox.listPage({ actor, now, limit: 1 });
+        expect(page.hasMore).toBe(false);
+        expect(page.rows.map((row) => row.ruleKey)).toEqual([
+          result === 'declined' ? 'payment.refund-failed' : 'payment.refunded',
+        ]);
+        expect(await inbox.unreadCount(actor, 3, now)).toBe(1);
+        expect(await inbox.findOwned(actor, warning, now)).toMatchObject({
+          readAt: null,
+          dismissedAt: null,
+        });
+      });
+      expect(enqueue).not.toHaveBeenCalled();
+    },
+  );
 
   it('leaves maintenance pending, queued and expired in flight while dispatching inspections', async () => {
     const tenants = [organization(), organization()];

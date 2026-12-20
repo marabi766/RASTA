@@ -1,9 +1,16 @@
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
 import { runWithContext } from '@rasta/nest-common';
 import type { Prisma } from '../generated/prisma';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
-import { rulesForProfile, type ActiveRules } from '../rules/rules';
+import {
+  PAYMENT_REFUND_UNRECONCILED_RULE as pending,
+  PAYMENT_REFUND_FAILED_RULE as declined,
+  PAYMENT_REFUNDED_RULE as refunded,
+  rulesForProfile,
+  type ActiveRules,
+} from '../rules/rules';
 import { InAppRepository, type ListPageInput } from './in-app.repository';
 
 const actor = { organizationId: 'ORG_A', userId: 'USR_A' };
@@ -12,18 +19,17 @@ const parts = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modu
 
 // Inspect the predicates Prisma receives, including the transactional readbacks.
 function harness(rules: ActiveRules) {
-  const findMany = jest.fn().mockResolvedValue([]);
   const findFirst = jest.fn().mockResolvedValue(null);
   const updateMany = jest.fn().mockResolvedValue({ count: 0 });
   const query = jest.fn().mockResolvedValue([]);
-  const client = { $queryRaw: query, inAppNotification: { findMany, findFirst, updateMany } };
+  const client = { $queryRaw: query, inAppNotification: { findFirst, updateMany } };
   const prisma = {
     client,
     transaction: (work: (tx: typeof client) => Promise<unknown>) => work(client),
   } as unknown as PrismaService;
   const enqueue = jest.fn();
   const repository = new InAppRepository(prisma, { enqueue } as unknown as EventPublisher, rules);
-  const listPage = (input: ListPageInput) =>
+  const asActor = <T>(work: () => Promise<T>) =>
     runWithContext(
       {
         correlationId: 'COR',
@@ -34,9 +40,12 @@ function harness(rules: ActiveRules) {
         ...actor,
         startedAt: 0,
       },
-      async () => repository.listPage(input),
+      work,
     );
-  return { repository, query, listPage, findMany, findFirst, updateMany, enqueue };
+  const listPage = (input: ListPageInput) => asActor(() => repository.listPage(input));
+  const unreadCount = (owner: typeof actor, cap: number) =>
+    asActor(() => repository.unreadCount(owner, cap, now));
+  return { repository, query, listPage, unreadCount, findFirst, updateMany, enqueue };
 }
 
 describe('in-app deployment scope', () => {
@@ -54,7 +63,7 @@ describe('in-app deployment scope', () => {
   };
 
   it('keeps only owned inspections and refunds on the page behind newer hidden notices', async () => {
-    const { repository, findMany, query, listPage } = harness(parts);
+    const { unreadCount, query, listPage } = harness(parts);
     // Newest first, all unexpired and unread. Apply the requested scope before take.
     const rows = [
       { ...actor, ruleKey: 'insurance.expiring' },
@@ -70,34 +79,27 @@ describe('in-app deployment scope', () => {
       { ...actor, id: 'NTN_2', ruleKey: 'payment.refund-unreconciled' },
       { ...actor, id: 'NTN_1', ruleKey: 'inspection.expiring' },
     ];
-    findMany.mockImplementation(async ({ where, take }: { where: typeof scope; take: number }) =>
-      rows
-        .filter(
-          (row) =>
-            row.organizationId === where.organizationId &&
-            row.userId === where.userId &&
-            (!where.ruleKey || where.ruleKey.in.includes(row.ruleKey)),
-        )
-        .slice(0, take),
-    );
-    query.mockImplementation(async ({ values }: Prisma.Sql) => {
+    query.mockImplementation(async ({ sql, values }: Prisma.Sql) => {
       const [org, user, expiry, ...rest] = values;
       const take = rest.pop();
+      const keys = rest.slice(0, sql.match(/rule_key IN \(([^)]+)\)/)?.[1]?.split(',').length);
       expect(expiry).toBe(now.toISOString());
       return rows
-        .filter((r) => r.organizationId === org && r.userId === user && rest.includes(r.ruleKey))
+        .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
     expect(await listPage({ actor, now, limit: 4 })).toEqual({
       rows: rows.slice(-4),
       hasMore: false,
     });
-    expect((query.mock.lastCall![0] as Prisma.Sql).values.slice(3, -1)).toEqual(scope.ruleKey.in);
+    expect(
+      (query.mock.lastCall![0] as Prisma.Sql).values.slice(3, 3 + scope.ruleKey.in.length),
+    ).toEqual(scope.ruleKey.in);
     expect(await listPage({ actor, now, limit: 1, ruleKey: 'inspection.expiring' })).toEqual({
       rows: rows.slice(-1),
       hasMore: false,
     });
-    expect(await repository.unreadCount(actor, 5, now)).toBe(4);
+    expect(await unreadCount(actor, 5)).toBe(4);
   });
 
   it('cannot expand the deployment scope with a disabled rule', async () => {
@@ -112,11 +114,12 @@ describe('in-app deployment scope', () => {
   });
 
   it('refuses a mismatched tenant or recipient before executing raw SQL', async () => {
-    const { listPage, query } = harness(parts);
+    const { listPage, unreadCount, query } = harness(parts);
     for (const other of [
       { ...actor, organizationId: 'ORG_B' },
       { ...actor, userId: 'USR_B' },
     ]) {
+      await expect(unreadCount(other, 1)).rejects.toMatchObject({ code: 'NOT_FOUND' });
       await expect(listPage({ actor: other, now, limit: 1 })).rejects.toMatchObject({
         code: 'NOT_FOUND',
       });
@@ -125,13 +128,14 @@ describe('in-app deployment scope', () => {
   });
 
   it('returns an empty inbox without a query when all rules are paused', async () => {
-    const { listPage, query } = harness(new Map());
+    const { listPage, unreadCount, query } = harness(new Map());
+    await expect(unreadCount(actor, 1)).resolves.toBe(0);
     await expect(listPage({ actor, now, limit: 1 })).resolves.toEqual({ rows: [], hasMore: false });
     expect(query).not.toHaveBeenCalled();
   });
 
   it('scopes every state and cursor before lookahead and the unread cap', async () => {
-    const { repository, findMany, query, listPage } = harness(parts);
+    const { unreadCount, query, listPage } = harness(parts);
     const cursor = { createdAtUtc: '2026-09-09T23:59:59.123900Z', id: 'NTN_BOUNDARY' };
     for (const [state, predicate] of [
       [undefined, 'dismissed_at IS NULL'],
@@ -141,22 +145,22 @@ describe('in-app deployment scope', () => {
     ] as const) {
       await listPage({ actor, now, limit: 1, cursor, state });
       const sql = query.mock.lastCall![0] as Prisma.Sql;
-      expect(sql.values).toEqual([
+      expect(sql.values.slice(0, 3 + scope.ruleKey.in.length)).toEqual([
         actor.organizationId,
         actor.userId,
         now.toISOString(),
         ...scope.ruleKey.in,
-        cursor.createdAtUtc,
-        cursor.id,
-        2,
       ]);
+      expect(sql.values.slice(-3)).toEqual([cursor.createdAtUtc, cursor.id, 2]);
       expect(sql.sql).toContain(
         `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAtUtc"`,
       );
       expect(sql.sql.replace(/\s+/g, ' ').trim()).toContain(
         'WHERE organization_id = ? AND user_id = ? AND expires_at > ?::timestamptz AND rule_key IN (?,?,?,?) AND ' +
-          predicate +
-          ' AND (created_at, id COLLATE "C") < (?::timestamptz, ?) ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT ?',
+          predicate,
+      );
+      expect(sql.sql.replace(/\s+/g, ' ').trim()).toContain(
+        'AND (created_at, id COLLATE "C") < (?::timestamptz, ?) ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT ?',
       );
       await listPage({ actor, now, limit: 1, cursor, state, ruleKey: 'inspection.expiring' });
       const filtered = query.mock.lastCall![0] as Prisma.Sql;
@@ -169,14 +173,20 @@ describe('in-app deployment scope', () => {
         cursor.id,
         2,
       ]);
-      expect(filtered.sql).toBe(sql.sql.replace('IN (?,?,?,?)', 'IN (?)'));
+      expect(filtered.sql).toContain('rule_key IN (?)');
+      expect(filtered.sql).not.toContain('NOT EXISTS');
     }
-    await repository.unreadCount(actor, 3, now);
-    expect(findMany).toHaveBeenLastCalledWith({
-      where: { ...scope, readAt: null, dismissedAt: null },
-      select: { id: true },
-      take: 3,
-    });
+    await unreadCount(actor, 3);
+    const count = query.mock.lastCall![0] as Prisma.Sql;
+    expect(count.values.slice(0, 3 + scope.ruleKey.in.length)).toEqual([
+      actor.organizationId,
+      actor.userId,
+      now.toISOString(),
+      ...scope.ruleKey.in,
+    ]);
+    expect(count.values.at(-1)).toBe(3);
+    expect(count.sql).toContain('read_at IS NULL AND dismissed_at IS NULL');
+    expect(count.sql.trim()).toMatch(/LIMIT \?$/);
   });
 
   it('scopes detail, conditional updates and readbacks without auditing a miss', async () => {
@@ -383,5 +393,158 @@ describe('in-app transactional readback', () => {
     await expect(repository.markRead(actor, id, retry)).resolves.toEqual(unchanged);
     expect(outbox).toHaveLength(1);
     expect(outbox[0]).toMatchObject({ payload: { markedReadByDismissal: false } });
+  });
+});
+
+describe('active refund warnings', () => {
+  let db: DatabaseSync;
+  let inbox: ReturnType<typeof harness>;
+
+  beforeEach(() => {
+    db = new DatabaseSync(':memory:');
+    db.exec(`
+      CREATE TABLE notification_intent (
+        id PRIMARY KEY, organization_id, source_topic, source_partition_key, subject_type,
+        subject_id, source_stream_seq, occurred_at, rule_key, source_event_name, status
+      );
+      CREATE TABLE notification_delivery (organization_id, intent_id, user_id, channel, status);
+      CREATE TABLE in_app_notification (
+        id PRIMARY KEY, intent_id, organization_id, user_id, rule_key, subject_type,
+        subject_id, created_at, expires_at, read_at, dismissed_at
+      );
+    `);
+    inbox = harness(parts);
+    // Execute the repository's predicates, ordering and limits. Omit only the
+    // PostgreSQL projection, timestamp casts and collation for this ID-only fixture.
+    inbox.query.mockImplementation(({ sql, values }: Prisma.Sql) =>
+      db
+        .prepare(
+          sql
+            .replace(
+              /^\s*SELECT [\s\S]*?FROM in_app_notification/,
+              'SELECT id FROM in_app_notification',
+            )
+            .replaceAll('::timestamptz', '')
+            .replaceAll(' COLLATE "C"', ''),
+        )
+        .all(...(values as SQLInputValue[])),
+    );
+  });
+
+  afterEach(() => db.close());
+
+  function deliver(
+    id: string,
+    rule: typeof pending | typeof declined | typeof refunded,
+    seq: number | null,
+    {
+      organizationId = actor.organizationId,
+      userId = actor.userId,
+      payment = 'PAY_1',
+      status = 'SENT',
+      occurredAt = '2026-09-01',
+      channel = 'IN_APP',
+    } = {},
+  ): void {
+    db.prepare(`INSERT INTO notification_intent VALUES (?,?,?,?,?,?,?,?,?,?,'DISPATCHED')`).run(
+      id,
+      organizationId,
+      rule.topic,
+      payment,
+      rule.subjectType,
+      payment,
+      seq,
+      occurredAt,
+      rule.ruleKey,
+      rule.eventName,
+    );
+    db.prepare('INSERT INTO notification_delivery VALUES (?,?,?,?,?)').run(
+      organizationId,
+      id,
+      userId,
+      channel,
+      status,
+    );
+    if (status === 'SENT' && channel === 'IN_APP') {
+      db.prepare(
+        `INSERT INTO in_app_notification VALUES (?,?,?,?,?,?,?,?,'2026-12-01',NULL,NULL)`,
+      ).run(
+        id,
+        id,
+        organizationId,
+        userId,
+        rule.ruleKey,
+        rule.subjectType,
+        payment,
+        now.toISOString(),
+      );
+    }
+  }
+
+  it.each([declined, refunded])(
+    'hides only the resolved warning for $eventName in either dispatch order',
+    async (terminal) => {
+      deliver('A', pending, 1, { payment: 'PAY_2' });
+      deliver('Z', pending, 1);
+      expect((await inbox.listPage({ actor, now, limit: 3 })).rows).toHaveLength(2);
+      deliver('B', terminal, 2);
+      deliver('C', terminal, 2, { payment: 'PAY_3' });
+      deliver('Y', pending, 1, { payment: 'PAY_3' });
+      expect(await inbox.listPage({ actor, now, limit: 1, ruleKey: pending.ruleKey })).toEqual({
+        rows: [{ id: 'A' }],
+        hasMore: false,
+      });
+      expect(await inbox.listPage({ actor, now, limit: 3, state: 'UNREAD' })).toEqual({
+        rows: [{ id: 'C' }, { id: 'B' }, { id: 'A' }],
+        hasMore: false,
+      });
+      expect(await inbox.unreadCount(actor, 4)).toBe(3);
+      expect(await inbox.unreadCount(actor, 2)).toBe(2);
+      expect(
+        db
+          .prepare(
+            'SELECT read_at, dismissed_at FROM in_app_notification WHERE organization_id = ? AND id = ?',
+          )
+          .get(actor.organizationId, 'Z'),
+      ).toEqual({ read_at: null, dismissed_at: null });
+      expect(inbox.enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps warnings across tenants, recipients, other attempts and undelivered outcomes', async () => {
+    deliver('W', pending, 2);
+    deliver('A', refunded, 3, { organizationId: 'ORG_B' });
+    deliver('B', declined, 3, { userId: 'USR_B' });
+    deliver('C', declined, 1, { occurredAt: '2026-09-02' });
+    deliver('D', refunded, 3, { status: 'SUPPRESSED' });
+    deliver('E', declined, 3, { status: 'FAILED' });
+    deliver('F', refunded, 3, { channel: 'EMAIL' });
+    expect((await inbox.listPage({ actor, now, limit: 5 })).rows).toEqual([
+      { id: 'W' },
+      { id: 'C' },
+    ]);
+    expect(await inbox.unreadCount(actor, 5)).toBe(2);
+  });
+
+  it('requires later source time for unsequenced evidence and retains dismissed history', async () => {
+    deliver('A', pending, null);
+    deliver('B', declined, null);
+    expect(await inbox.unreadCount(actor, 5)).toBe(2);
+    deliver('C', refunded, null, { occurredAt: '2026-09-02' });
+    db.prepare(
+      'UPDATE in_app_notification SET dismissed_at = ? WHERE organization_id = ? AND id <> ?',
+    ).run(now.toISOString(), actor.organizationId, 'A');
+    expect(await inbox.unreadCount(actor, 5)).toBe(0);
+    db.prepare(
+      'UPDATE in_app_notification SET read_at = ? WHERE organization_id = ? AND id = ?',
+    ).run(now.toISOString(), actor.organizationId, 'A');
+    expect((await inbox.listPage({ actor, now, limit: 5, state: 'READ' })).rows).toEqual([]);
+    db.prepare(
+      'UPDATE in_app_notification SET dismissed_at = ? WHERE organization_id = ? AND id = ?',
+    ).run(now.toISOString(), actor.organizationId, 'A');
+    expect(
+      (await inbox.listPage({ actor, now, limit: 5, state: 'DISMISSED', ruleKey: pending.ruleKey }))
+        .rows,
+    ).toEqual([{ id: 'A' }]);
   });
 });
