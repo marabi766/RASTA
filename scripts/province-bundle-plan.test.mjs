@@ -1,5 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { databaseServiceStems } from './database-services.mjs';
@@ -12,6 +24,8 @@ const provinceId = 'آزمایش';
 const preflight = '--check-restore-targets';
 const createManifest = '--create-restore-manifest';
 const checkManifest = '--check-restore-manifest';
+const createDumps = '--create-dump-manifest';
+const checkDumps = '--check-dump-manifest';
 
 /** @param {...string} modules */
 function profile(...modules) {
@@ -235,6 +249,145 @@ test('manifest mode cannot bypass profile validation or replace the names-only l
   assert.equal(namesOnly.stderr, 'Invalid or mismatched restore targets.\n');
 });
 
+// Equal lengths force swaps and byte edits to be detected by the digest.
+const contents = targets.map((_, index) => Buffer.alloc(128 * 1024 + 1, index));
+const dumpManifest = {
+  profileDigest: digest,
+  dumps: targets.map((database, index) => ({
+    database,
+    bytes: contents[index].length,
+    sha256: createHash('sha256').update(contents[index]).digest('hex'),
+  })),
+};
+const trusted = JSON.stringify(dumpManifest);
+const targetList = JSON.stringify(targets);
+
+/** @param {import('node:test').TestContext} t */
+function dumpFixture(t) {
+  const root = mkdtempSync(join(process.cwd(), '.synthetic-private-dumps-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'source');
+  mkdirSync(dir);
+  const files = targets.map((database) => join(dir, database + '.dump'));
+  files.forEach((file, index) => writeFileSync(file, contents[index]));
+  return { root, dir, files };
+}
+
+/**
+ * @param {string} dir
+ * @param {string} mode
+ * @param {string} input
+ */
+function rejectDumps(dir, mode, input, raw = profile(...modules)) {
+  const result = run(raw, [mode, dir], input);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'Invalid or mismatched restore dumps or manifest.\n');
+}
+
+test('a separately retained manifest verifies relocated binary dumps in plan order', (t) => {
+  const { root, dir } = dumpFixture(t);
+  const created = run(
+    profile(...modules),
+    [createDumps, dir],
+    JSON.stringify(targets.toReversed()),
+  );
+  assert.equal(created.status, 0);
+  assert.equal(created.stderr, '');
+  assert.equal(created.stdout, JSON.stringify(dumpManifest, null, 2) + '\n');
+  const copy = join(root, 'relocated');
+  cpSync(dir, copy, { recursive: true });
+  renameSync(dir, join(root, 'offline'));
+  const checked = run(profile(...modules.toReversed()), [checkDumps, copy], created.stdout);
+  assert.equal(checked.status, 0);
+  assert.equal(checked.stderr, '');
+  assert.deepEqual(JSON.parse(checked.stdout), {
+    restoreTargets: services.map((service) => ({ service, database: 'rasta_' + service })),
+  });
+  rejectDumps(copy, checkDumps, trusted, JSON.stringify({ provinceId: 'آزمایش-دوم', modules }));
+  rejectDumps(copy, checkDumps, trusted, profile('parts', 'procurement'));
+});
+
+test('swapped, modified and truncated dumps fail even with unchanged names', (t) => {
+  const { dir, files } = dumpFixture(t);
+  writeFileSync(files[0], contents[1]);
+  writeFileSync(files[1], contents[0]);
+  rejectDumps(dir, checkDumps, trusted);
+  writeFileSync(files[0], contents[0]);
+  const modified = Buffer.from(contents[1]);
+  modified[modified.length - 1] ^= 1;
+  writeFileSync(files[1], modified);
+  rejectDumps(dir, checkDumps, trusted);
+  writeFileSync(files[1], modified.subarray(0, -1));
+  rejectDumps(dir, checkDumps, trusted);
+});
+
+test('both modes require exactly the selected nonempty regular files without links', (t) => {
+  const { root, dir, files } = dumpFixture(t);
+  function rejectBoth(path = dir) {
+    rejectDumps(path, createDumps, targetList);
+    rejectDumps(path, checkDumps, trusted);
+  }
+  const alias = join(root, 'alias');
+  symlinkSync(dir, alias);
+  rejectBoth(alias);
+  rejectBoth(alias + '/../source');
+  const original = join(root, 'original');
+  renameSync(files[0], original);
+  rejectBoth();
+  symlinkSync(original, files[0]);
+  rejectBoth();
+  rmSync(files[0]);
+  linkSync(original, files[0]);
+  rejectBoth();
+  rmSync(files[0]);
+  mkdirSync(files[0]);
+  rejectBoth();
+  rmSync(files[0], { recursive: true });
+  writeFileSync(files[0], '');
+  rejectBoth();
+  writeFileSync(files[0], contents[0]);
+  writeFileSync(join(dir, 'rasta_unselected.dump'), 'synthetic-private');
+  rejectBoth();
+});
+
+test('dump inputs reject ambiguous fields, downgrade and incomplete or foreign selections', (t) => {
+  const { dir } = dumpFixture(t);
+  const [first, ...others] = dumpManifest.dumps;
+  for (const names of [
+    targets.slice(1),
+    [targets[1], ...targets.slice(1)],
+    ['../synthetic-private', ...targets.slice(1)],
+  ]) {
+    rejectDumps(dir, createDumps, JSON.stringify(names));
+  }
+  for (const change of [
+    { database: others[0].database },
+    { database: '../synthetic-private' },
+    { bytes: first.bytes + 1 },
+    { bytes: String(first.bytes) },
+    { sha256: 'f'.repeat(64) },
+    { sha256: [first.sha256] },
+    { path: 'synthetic-private' },
+  ]) {
+    rejectDumps(
+      dir,
+      checkDumps,
+      JSON.stringify({ profileDigest: digest, dumps: [{ ...first, ...change }, ...others] }),
+    );
+  }
+  for (const input of [
+    targetList,
+    JSON.stringify(manifest),
+    JSON.stringify({ profileDigest: digest, dumps: others }),
+    trusted.replace('"bytes":', '"b\\u0079tes":1,"bytes":'),
+    '{"dumps":[],' + trusted.slice(1),
+    ' '.repeat(64 * 1024) + trusted,
+  ])
+    rejectDumps(dir, checkDumps, input);
+  assertManifestRejected(trusted);
+});
+
 test('module order does not change the manifest bytes', () => {
   const first = run(profile('parts', 'procurement', 'rfq'));
   const second = run(profile('rfq', 'procurement', 'parts'));
@@ -270,13 +423,16 @@ test('unexpected arguments cannot silently select a different profile', () => {
     [preflight, 'synthetic-private-argument'],
     [checkManifest, preflight],
     [createManifest, checkManifest],
+    [createDumps],
+    [checkDumps, preflight],
+    [checkDumps, 'dir', 'extra'],
   ]) {
     const result = run(profile('parts'), args);
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
     assert.equal(
       result.stderr,
-      'Expected RASTA_PROVINCE_PROFILE and no arguments or one of --check-restore-targets, --create-restore-manifest, --check-restore-manifest.\n',
+      'Expected RASTA_PROVINCE_PROFILE and no arguments or one of --check-restore-targets, --create-restore-manifest, --check-restore-manifest, --create-dump-manifest DIR, --check-dump-manifest DIR.\n',
     );
   }
 });
