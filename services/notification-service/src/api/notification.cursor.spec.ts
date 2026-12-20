@@ -10,9 +10,27 @@ describe('the notification page cursor', () => {
     expect(decodeCursor(encoded)).toEqual(position);
   });
 
-  it('carries no scope: only a time and an id are inside', () => {
+  it('keeps the original position format for an unfiltered page', () => {
     const decoded = JSON.parse(Buffer.from(encodeCursor(position), 'base64url').toString('utf8'));
     expect(Object.keys(decoded).sort()).toEqual(['c', 'i']);
+  });
+
+  it('checks both filters without returning them as query inputs', () => {
+    const filters = { ruleKey: 'insurance.expiring', state: 'UNREAD' } as const;
+    const raw = encodeCursor(position, filters);
+    expect(decodeCursor(raw, filters)).toEqual(position);
+    for (const other of [
+      {},
+      { ruleKey: filters.ruleKey },
+      { state: filters.state },
+      { ...filters, ruleKey: 'inspection.expiring' },
+      { ...filters, state: 'DISMISSED' },
+    ] as const) {
+      expect(() => decodeCursor(raw, other)).toThrow(InvalidCursorError);
+      expect(() => decodeCursor(encodeCursor(position, other), filters)).toThrow(
+        InvalidCursorError,
+      );
+    }
   });
 
   it('accepts a legacy millisecond cursor at its original instant', () => {

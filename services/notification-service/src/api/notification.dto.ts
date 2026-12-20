@@ -18,6 +18,13 @@ import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, numberInput } from '@rasta/contracts'
 export const IN_APP_STATES = ['UNREAD', 'READ', 'DISMISSED'] as const;
 export type InAppState = (typeof IN_APP_STATES)[number];
 
+// Membership depends on the injected deployment profile, checked after authentication.
+export const inboxRuleKeySchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[a-z][a-z0-9._-]*$/);
+
 /**
  * Which rows a listing returns.
  *
@@ -39,7 +46,10 @@ export const listNotificationsQuerySchema = z
       .min(1)
       .max(512)
       .optional()
-      .describe('Opaque position from the previous page’s `nextCursor`.'),
+      .describe('Echo the previous nextCursor with the same ruleKey and state.'),
+    ruleKey: inboxRuleKeySchema
+      .optional()
+      .describe('Exact active notification rule, for example insurance.expiring.'),
     state: z
       .enum(IN_APP_STATES)
       .optional()

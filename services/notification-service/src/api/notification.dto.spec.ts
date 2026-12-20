@@ -27,6 +27,15 @@ describe('list query', () => {
     expect(() => listNotificationsQuerySchema.parse({ state: 'EXPIRED' })).toThrow();
   });
 
+  it('accepts a single bounded rule key alongside state only on the list', () => {
+    const query = { ruleKey: 'insurance.expiring', state: 'UNREAD' };
+    expect(listNotificationsQuerySchema.parse(query)).toMatchObject(query);
+    for (const ruleKey of ['', ' insurance.expiring', '*', ['a', 'b'], 'x'.repeat(129)]) {
+      expect(listNotificationsQuerySchema.safeParse({ ruleKey }).success).toBe(false);
+    }
+    expect(readAllQuerySchema.safeParse({ ruleKey: query.ruleKey }).success).toBe(false);
+  });
+
   it('refuses an unknown parameter rather than ignoring it — organizationId above all', () => {
     expect(() => listNotificationsQuerySchema.parse({ organizationId: 'ORG_B' })).toThrow();
     expect(() => listNotificationsQuerySchema.parse({ userId: 'USR_B' })).toThrow();
