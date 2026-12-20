@@ -505,6 +505,8 @@ describe('the stock of the chosen warehouse', () => {
 
     expect(screen.getByText('شمار ردیف‌های موجودی در این صفحه')).toBeInTheDocument();
     expect(screen.getByText('بدون موجودی قابل‌استفاده: ۳')).toBeInTheDocument();
+    expect(screen.getByText('بدون موجودی فیزیکی: ۲')).toBeInTheDocument();
+    expect(screen.getByText('تمام موجودی رزروشده: ۱')).toBeInTheDocument();
     expect(screen.getByText('دارای موجودی قابل‌استفاده: ۱')).toBeInTheDocument();
     expect(screen.getByText('دارای رزرو: ۲')).toBeInTheDocument();
   });
@@ -521,6 +523,8 @@ describe('the stock of the chosen warehouse', () => {
     expect(screen.getByText('بدون موجودی قابل‌استفاده: ۰')).toBeInTheDocument();
     expect(screen.getByText('دارای موجودی قابل‌استفاده: ۰')).toBeInTheDocument();
     expect(screen.getByText('دارای رزرو: ۰')).toBeInTheDocument();
+    expect(screen.getByText('بدون موجودی فیزیکی: ۰')).toBeInTheDocument();
+    expect(screen.getByText('تمام موجودی رزروشده: ۰')).toBeInTheDocument();
   });
 
   it('counts the filtered stock page for the selected warehouse', () => {
@@ -541,6 +545,24 @@ describe('the stock of the chosen warehouse', () => {
     expect(screen.getByText('بدون موجودی قابل‌استفاده: ۰')).toBeInTheDocument();
     expect(screen.getByText('دارای موجودی قابل‌استفاده: ۱')).toBeInTheDocument();
     expect(screen.getByText('دارای رزرو: ۱')).toBeInTheDocument();
+    expect(screen.getByText('بدون موجودی فیزیکی: ۰')).toBeInTheDocument();
+    expect(screen.getByText('تمام موجودی رزروشده: ۰')).toBeInTheDocument();
+  });
+
+  it('counts a fully reserved row on a product-filtered stock page', () => {
+    render(
+      <InventoryScreen
+        warehouses={warehouses([WAREHOUSE])}
+        selection={selection(
+          OK_WAREHOUSE,
+          stock([{ ...ITEM, reservedQuantity: ITEM.onHandQuantity, availableQuantity: 0 }]),
+        )}
+        query={{ ...query, productId: ITEM.productId }}
+      />,
+    );
+
+    expect(screen.getByText('بدون موجودی فیزیکی: ۰')).toBeInTheDocument();
+    expect(screen.getByText('تمام موجودی رزروشده: ۱')).toBeInTheDocument();
   });
 
   it('shows on hand, reserved and available per item as Persian digits', () => {
@@ -610,6 +632,8 @@ describe('the stock of the chosen warehouse', () => {
       />,
     );
     expect(screen.getByText('موجودی این انبار در اختیار شما نیست.')).toBeInTheDocument();
+    expect(screen.queryByText(/بدون موجودی فیزیکی/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/تمام موجودی رزروشده/)).not.toBeInTheDocument();
 
     rerender(
       <InventoryScreen
@@ -619,6 +643,8 @@ describe('the stock of the chosen warehouse', () => {
       />,
     );
     expect(screen.getByText('موجودی این انبار در اختیار شما نیست.')).toBeInTheDocument();
+    expect(screen.queryByText(/بدون موجودی فیزیکی/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/تمام موجودی رزروشده/)).not.toBeInTheDocument();
   });
 
   it.each([UNAVAILABLE, MALFORMED])(
