@@ -134,6 +134,7 @@ describe('buyer refund follow-up on the current page', () => {
   const applied = { status: 'APPLIED', grossMinor: '200', belowReceivedValue: false } as const;
   const below = { status: 'APPLIED', grossMinor: '150', belowReceivedValue: true } as const;
   const pending = { status: 'PENDING' } as const;
+  const recheckName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
   const nextCursor = resolved(9).id;
 
   // Jest stubs global CSS. Compile the rendered utilities to exercise real filter visibility.
@@ -195,7 +196,7 @@ describe('buyer refund follow-up on the current page', () => {
     expect(screen.getAllByRole('listitem')).toHaveLength(2);
   });
 
-  it('narrows only evidenced resolved rows and keeps the order, context and next page', async () => {
+  it('isolates unverified refunds within follow-up and links only to the scoped detail recheck', async () => {
     const items = [
       resolved(1),
       resolved(2),
@@ -209,10 +210,11 @@ describe('buyer refund follow-up on the current page', () => {
     const refunds = new Map<string, ListRefund>([
       [resolved(1).id, pending],
       [resolved(2).id, applied],
-      [REQUESTED.id, pending],
+      [REQUESTED.id, unverified],
       [resolved(3).id, { status: 'REJECTED' }],
       [resolved(4).id, { status: 'UNLINKED' }],
       [resolved(5).id, unverified],
+      [nextCursor, unverified],
     ]);
     const props = {
       result: { kind: 'OK' as const, data: { items, nextCursor } },
@@ -220,13 +222,20 @@ describe('buyer refund follow-up on the current page', () => {
       refunds,
     };
     const { container, rerender } = render(<ReturnsScreen {...props} query={query} />);
-    const filter = screen.getByRole('checkbox', { name: /پیگیری بازپرداخت در این صفحه.*۴/ });
+    const filter = screen.getByRole('radio', { name: /پیگیری بازپرداخت در این صفحه.*۴/ });
+    const unverifiedOnly = screen.getByRole('radio', {
+      name: /وضعیت بازپرداخت.*قابل تأیید نیست.*۱/,
+    });
+    const all = screen.getByRole('radio', { name: /همهٔ بازگشت‌های این صفحه/ });
     await applyFilterStyles(container, filter);
     const rows = screen.getAllByRole('listitem');
     expect(rows).toHaveLength(items.length);
     expect(rows[1]).toHaveTextContent(formatMoney(applied.grossMinor));
     expect(rows[2]).not.toHaveTextContent(/بازپرداخت/);
     expect(rows[6]).not.toHaveTextContent(/بازپرداخت/);
+    const recheck = screen.getByRole('link', { name: recheckName });
+    expect(recheck).toHaveAttribute('href', `/returns/${items[5].id}?ctx=${TEST_CONTEXT}`);
+    expect(recheck).toHaveAttribute('referrerpolicy', 'no-referrer');
     expectNotDisclosed(container.innerHTML, [
       unverified.grossMinor,
       formatMoney(unverified.grossMinor),
@@ -242,16 +251,40 @@ describe('buyer refund follow-up on the current page', () => {
     expect(visible[2]).toHaveTextContent('پروندهٔ بازپرداختی در تسویه ثبت نشده');
     expect(visible[3]).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
     for (const row of visible) expect(row).not.toHaveTextContent(/ریال|کیف پول/);
+    fireEvent.click(unverifiedOnly);
+    expect(screen.getAllByRole('listitem')).toEqual([rows[5]]);
+    expect(recheck).toBeVisible();
+    expect(rows[5]).not.toHaveTextContent(/اعتبار|تسویه|رد شده|انتظار تصمیم/);
     expect(screen.getByRole('link', { name: 'صفحهٔ بعد' })).toHaveAttribute(
       'href',
       `/returns?role=BUYER&orderId=${ORDER_ID}&cursor=${nextCursor}&ctx=${TEST_CONTEXT}`,
     );
     expect(await axe(container)).toHaveNoViolations();
-    fireEvent.click(filter);
-    expect(screen.getAllByRole('listitem')).toHaveLength(items.length);
-    fireEvent.click(filter);
+    fireEvent.click(all);
+    expect(screen.getAllByRole('listitem')).toEqual(rows);
+    fireEvent.click(unverifiedOnly);
     rerender(<ReturnsScreen {...props} query={{ ...query, cursor: nextCursor }} />);
-    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    expect(screen.getByRole('radio', { name: /همهٔ بازگشت‌های این صفحه/ })).toBeChecked();
+    expect(screen.getAllByRole('listitem')).toHaveLength(items.length);
+  });
+
+  it('offers one reversible toggle when all follow-ups are unverified', async () => {
+    const items = [resolved(1), resolved(2), resolved(3), resolved(4)];
+    const refunds = new Map<string, ListRefund>([
+      [items[0].id, { status: 'UNVERIFIED' }],
+      [items[1].id, applied],
+      [items[2].id, { status: 'UNVERIFIED' }],
+    ]);
+    const { container } = render(
+      <ReturnsScreen query={query} result={page(items)} refunds={refunds} actionable={new Set()} />,
+    );
+    const filter = screen.getByRole('checkbox', { name: /وضعیت بازپرداخت.*قابل تأیید نیست.*۲/ });
+    await applyFilterStyles(container, filter);
+    const rows = screen.getAllByRole('listitem');
+    fireEvent.click(filter);
+    expect(screen.getAllByRole('listitem')).toEqual([rows[0], rows[2]]);
+    fireEvent.click(filter);
+    expect(screen.getAllByRole('listitem')).toEqual(rows);
   });
 
   it('limits the all-applied message to this page and preserves the resolved query', () => {
@@ -276,10 +309,11 @@ describe('buyer refund follow-up on the current page', () => {
   it.each(['SUPPLIER', 'BUYER'] as const)(
     'shows no controls or credit without matching %s access',
     (side) => {
-      const rows = [resolved(1), resolved(2)];
+      const rows = [resolved(1), resolved(2), resolved(3)];
       const refunds = new Map<string, ListRefund>([
         [rows[0].id, below],
         [rows[1].id, pending],
+        [rows[2].id, { status: 'UNVERIFIED' }],
       ]);
       const { container } = render(
         <ReturnsScreen
@@ -295,6 +329,8 @@ describe('buyer refund follow-up on the current page', () => {
       expectNotDisclosed(container.innerHTML, [below.grossMinor, formatMoney(below.grossMinor)]);
       expect(container.querySelector('[data-follow-up]')).toBeNull();
       expect(container.querySelector('[data-below-received]')).toBeNull();
+      expect(container.querySelector('[data-unverified]')).toBeNull();
+      expect(screen.queryByRole('link', { name: recheckName })).toBeNull();
     },
   );
 });
