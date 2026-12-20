@@ -16,10 +16,11 @@ import { DATABASES_SQL, matchRestoreTargets } from './backup-restore-drill-lib.m
  * @typedef {{database: string, bytes: number, sha256: string}} Dump
  * @typedef {{service: string, database: string}} Target
  * @typedef {(command: string, argv: string[], options: {input: string | Buffer, database: string, privateOutput: true}) => Promise<string>} DrillRun
+ * @typedef {(command: string, argv: string[], options: {input: string, env: NodeJS.ProcessEnv, timeout: number, privateOutput: true}) => Promise<string>} PlannerRun
  */
 
 const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.url));
-const MAX_MANIFEST_BYTES = 64 * 1024;
+export const MAX_MANIFEST_BYTES = 64 * 1024;
 const MAX_FIXTURE_BYTES = 64 * 1024 * 1024;
 const CHECK_TIMEOUT_MS = 60_000;
 const DRILL_PROJECT = /^restore-drill-[a-f0-9]{16}$/;
@@ -37,16 +38,28 @@ WHERE organization_id IN ('ORG-DRILL-A', 'ORG-DRILL-B');`;
  * @param {string} profile
  * @param {string[]} args
  * @param {string} input
- * @returns {Target[]}
+ * @param {PlannerRun} [run]
+ * @returns {Promise<Target[]>}
  */
-function verify(profile, args, input) {
+async function verify(profile, args, input, run) {
   if (typeof input !== 'string' || Buffer.byteLength(input) > MAX_MANIFEST_BYTES)
     throw new Error('Invalid manifest.');
-  const result = spawnSync(process.execPath, [planner, ...args], {
+  const options = {
     env: { RASTA_PROVINCE_PROFILE: profile },
     input,
-    encoding: 'utf8',
     timeout: CHECK_TIMEOUT_MS,
+  };
+  if (run) {
+    const output = await run(process.execPath, [planner, ...args], {
+      ...options,
+      privateOutput: true,
+    });
+    if (Buffer.byteLength(output) > MAX_MANIFEST_BYTES) throw new Error();
+    return JSON.parse(output).restoreTargets;
+  }
+  const result = spawnSync(process.execPath, [planner, ...args], {
+    ...options,
+    encoding: 'utf8',
     maxBuffer: MAX_MANIFEST_BYTES,
   });
   if (result.status !== 0 || result.error || result.stderr) throw new Error('Verification failed.');
@@ -87,12 +100,12 @@ async function pinDump(directory, { database, bytes, sha256 }) {
  * (organization_id text, marker text) belong here. The expected marker for
  * each of the two fixture tenants is "<database>/<organization_id>".
  * @param {Bundle} bundle
- * @param {{project: string, run: DrillRun}} drill
+ * @param {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>}} drill
  * @returns {Promise<{databases: string[]}>}
  */
 export async function restoreProvinceDrill(
   { profile, directory, restoreManifest, dumpManifest },
-  { project, run },
+  { project, run, runPlanner, startFresh },
 ) {
   let phase = 'preflight';
   try {
@@ -103,8 +116,18 @@ export async function restoreProvinceDrill(
       typeof directory !== 'string'
     )
       throw new Error();
-    const targets = verify(profile, ['--check-restore-manifest'], restoreManifest);
-    const checked = verify(profile, ['--check-dump-manifest', directory], dumpManifest);
+    const targets = await verify(
+      profile,
+      ['--check-restore-manifest'],
+      restoreManifest,
+      runPlanner,
+    );
+    const checked = await verify(
+      profile,
+      ['--check-dump-manifest', directory],
+      dumpManifest,
+      runPlanner,
+    );
     if (!isDeepStrictEqual(targets, checked)) throw new Error();
     /** @type {Dump[]} */
     const dumps = JSON.parse(dumpManifest).dumps;
@@ -139,6 +162,29 @@ export async function restoreProvinceDrill(
         ),
       );
 
+    if (startFresh) {
+      phase = 'destination setup';
+      await startFresh();
+      if (!isDeepStrictEqual(await query('postgres', DATABASES_SQL), [])) throw new Error();
+      for (const { database } of targets) {
+        // createdb takes a positional name and fails if it already exists.
+        // Never drop or reuse a previous destination, even an empty one.
+        await run(
+          'docker',
+          [
+            ...destination,
+            'createdb',
+            '--no-password',
+            '-U',
+            'rasta',
+            '--template=template0',
+            '--',
+            database,
+          ],
+          { database, input: '', privateOutput: true },
+        );
+      }
+    }
     phase = 'destination check';
     matchRestoreTargets(
       targets.map(({ service }) => service),
