@@ -367,11 +367,24 @@ describe('isolated purchase posting simulation', () => {
         );
       const awarded = { originalPoints: '5', compensationPoints: '0', netPoints: '5' };
       expect(personal(peer)).toStrictEqual(awarded);
+      expect(personal(first)).toStrictEqual(awarded);
       expect(
         await handler().reconcileTenant({ ...page, cursor: initial?.nextCursor }),
       ).toStrictEqual({
         items: [{ orderId: first.orderId, status: 'COMPENSATED', compensatedGrants: 1 }],
       });
+      const statements = () => [personal(peer), personal(first)];
+      const afterNextPage = [
+        awarded,
+        { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+      ];
+      expect(statements()).toStrictEqual(afterNextPage);
+      expect(
+        await handler().reconcileTenant({ ...page, cursor: initial?.nextCursor }),
+      ).toStrictEqual({
+        items: [{ orderId: first.orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 }],
+      });
+      expect(statements()).toStrictEqual(afterNextPage);
       const deliver = () => handler().compensate(organizationId, peerCase);
       const [retry, delivery, duplicate] = await Promise.all([
         handler().reconcileTenant({ organizationId, ...initial?.retryPage }),
