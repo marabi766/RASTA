@@ -3,7 +3,7 @@ import { attemptStore } from '../../test/insurance-attempt-store';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import { assetEnvSchema } from '../config/env';
-import { FixtureInsuranceComparison, fixtureWindow } from './insurance-quotes';
+import { fixtureOffers as offers, fixtureSaleWindow, fixtureWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from './new-sale-issuance';
 import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
@@ -22,8 +22,7 @@ const actor: RequestContext = {
 const now = new Date('2028-02-28T23:59:59.999Z');
 const expiry = new Date('2028-03-01T00:00:00Z');
 const timeoutMs = 100;
-const quotes = new FixtureInsuranceComparison();
-const { window, offers } = quotes.compareWindow(fixtureWindow(expiry));
+const window = fixtureWindow(expiry);
 const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
 const command = {
   assetId: 'AST-A',
@@ -131,7 +130,7 @@ describe('fixture renewal issuance', () => {
       sale.issue({
         assetId: command.assetId,
         idempotencyKey: command.idempotencyKey,
-        selection: { ...selection, window: quotes.compare(now).window },
+        selection: { ...selection, window: fixtureSaleWindow(now) },
       }),
     );
     expect(first.status).toBe('SIMULATED');
@@ -187,7 +186,7 @@ describe('fixture renewal issuance', () => {
     const { issue, insurance, simulate } = setup();
     jest
       .spyOn(insurance, 'compareQuotes')
-      .mockResolvedValueOnce(quotes.compareWindow(window))
+      .mockResolvedValueOnce({ source: 'FIXTURE', window, offers })
       .mockResolvedValueOnce({
         source: 'FIXTURE',
         window,

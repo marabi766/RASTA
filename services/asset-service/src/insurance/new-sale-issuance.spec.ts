@@ -3,7 +3,7 @@ import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import { assetEnvSchema } from '../config/env';
 import { attemptStore } from '../../test/insurance-attempt-store';
-import { FixtureInsuranceComparison } from './insurance-quotes';
+import { fixtureOffers as offers, fixtureSaleWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from './new-sale-issuance';
 
@@ -18,8 +18,7 @@ const actor: RequestContext = {
   organizationIds: ['ORG-A', 'ORG-B'],
 };
 const now = new Date('2028-02-28T23:59:59.999Z');
-const quotes = new FixtureInsuranceComparison();
-const { window, offers } = quotes.compare(now);
+const window = fixtureSaleWindow(now);
 const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
 const command = { assetId: 'AST-A', idempotencyKey: 'sample-key', selection };
 const timeoutMs = 100;
@@ -42,7 +41,9 @@ function delayRead(store: ReturnType<typeof attemptStore>, wait: Promise<void>):
 }
 
 function setup() {
-  const findFirst = jest.fn().mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE' });
+  const findFirst = jest
+    .fn()
+    .mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE', ownershipGeneration: 0 });
   const insurance = createInsuranceService(
     { client: { asset: { findFirst } } } as unknown as AssetRepository,
     {} as AssetService,
@@ -102,7 +103,9 @@ describe('isolated new-sale simulation', () => {
     expect(await issue({ ...command, idempotencyKey: ' sample-key ' })).toEqual(first);
     expect(simulate.mock.calls).toEqual([[expect.stringMatching(/^[a-f0-9]{64}$/)]]);
     // Three callers check access on entry and disclosure, one also checks dispatch.
-    expect(findFirst).toHaveBeenCalledTimes(7);
+    const comparisons = 7;
+    const ownershipReadsPerComparison = 2;
+    expect(findFirst).toHaveBeenCalledTimes(comparisons * ownershipReadsPerComparison);
     expect(await issue({ ...command, idempotencyKey: 'sample-other' })).not.toEqual(first);
   });
 
@@ -159,7 +162,11 @@ describe('isolated new-sale simulation', () => {
     findFirst.mockResolvedValue(null);
     delay.release();
     await Promise.all(calls.map((call) => expect(call).rejects.toMatchObject({ status: 404 })));
-    findFirst.mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE' });
+    findFirst.mockResolvedValue({
+      organizationId: 'ORG-A',
+      status: 'ACTIVE',
+      ownershipGeneration: 0,
+    });
     await expect(issue()).resolves.toEqual({ status: 'SIMULATED', reference: `SIM-${reference}` });
     expect(simulate).toHaveBeenCalledTimes(1);
   });
@@ -218,7 +225,11 @@ describe('isolated new-sale simulation', () => {
         where: { id: command.assetId, organizationId: 'ORG-B', deletedAt: null },
       }),
     );
-    findFirst.mockResolvedValue({ organizationId: 'ORG-B', status: 'ACTIVE' });
+    findFirst.mockResolvedValue({
+      organizationId: 'ORG-B',
+      status: 'ACTIVE',
+      ownershipGeneration: 1,
+    });
     await expect(issue()).rejects.toMatchObject({ status: 404 });
     expect(simulate).toHaveBeenCalledTimes(1);
     expect(await issue(command, tenantB)).not.toEqual(first);
@@ -246,7 +257,7 @@ describe('isolated new-sale simulation', () => {
     for (const change of [
       { sample: 'sampleB', offer: offers.sampleB },
       { offer: { ...selection.offer, premiumMinor: '1' } },
-      { window: quotes.compare(new Date(window.validFrom)).window },
+      { window: fixtureSaleWindow(new Date(window.validFrom)) },
     ]) {
       await expect(
         issue({ ...command, selection: { ...selection, ...change } }),
@@ -259,7 +270,7 @@ describe('isolated new-sale simulation', () => {
     { sample: 'sampleB' },
     { offer: { ...selection.offer, premiumMinor: '12000001' } },
     { offer: { ...selection.offer, deductibleMinor: '2000001' } },
-    { window: quotes.compare(new Date(window.validFrom)).window },
+    { window: fixtureSaleWindow(new Date(window.validFrom)) },
   ])('refuses changed terms before reserving a request %#', async (change) => {
     const { issue, simulate } = setup();
     await expect(
@@ -350,7 +361,11 @@ describe('isolated new-sale simulation', () => {
     await expect(status()).rejects.toMatchObject({ status: 404 });
     expect(lookup).not.toHaveBeenCalled();
     await expect(status()).resolves.toMatchObject({ status: 'SIMULATED' });
-    findFirst.mockResolvedValue({ organizationId: 'ORG-B', status: 'ACTIVE' });
+    findFirst.mockResolvedValue({
+      organizationId: 'ORG-B',
+      status: 'ACTIVE',
+      ownershipGeneration: 1,
+    });
     await expect(status()).rejects.toMatchObject({ status: 404 });
     await expect(status(command, { organizationId: 'ORG-B' })).resolves.toEqual({
       status: 'UNVERIFIED',
