@@ -35,6 +35,9 @@ const databases = [
 ].map((name) => 'rasta_' + name);
 const first = databases[0];
 const last = databases[databases.length - 1];
+// Both offline transports return all rows, so require the same unfiltered SQL.
+const markerReadback =
+  /json_agg\(json_build_array\(organization_id, marker\) ORDER BY organization_id COLLATE "C"\)\)\s+FROM public\.province_restore_marker;$/;
 
 /** @param {string[]} args @returns {string} */
 function manifest(...args) {
@@ -46,8 +49,8 @@ function manifest(...args) {
   });
 }
 
-/** @param {import('node:test').TestContext} t @param {boolean} [swap] */
-function fixture(t, swap = false) {
+/** @param {import('node:test').TestContext} t @param {'clean' | 'swap' | 'extra'} [markers] */
+function fixture(t, markers = 'clean') {
   const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, 'archives');
@@ -57,7 +60,10 @@ function fixture(t, swap = false) {
       ['ORG-DRILL-A', db + '/ORG-DRILL-A'],
       ['ORG-DRILL-B', db + '/ORG-DRILL-B'],
     ];
-    if (swap && db === first) [rows[0][1], rows[1][1]] = [rows[1][1], rows[0][1]];
+    if (db === first) {
+      if (markers === 'swap') [rows[0][1], rows[1][1]] = [rows[1][1], rows[0][1]];
+      if (markers === 'extra') rows.push(['ORG-DRILL-C', db + '/ORG-DRILL-C']);
+    }
     writeFileSync(join(directory, db + '.dump'), gzipSync(JSON.stringify(rows)));
   }
   const bundle = {
@@ -116,10 +122,7 @@ function fixture(t, swap = false) {
     assert.ok(databases.includes(database));
     const file = join(root, database);
     if (input.includes('pg_catalog.pg_class')) return JSON.stringify([database, !existsSync(file)]);
-    assert.match(
-      input,
-      /FROM public\.province_restore_marker\s+WHERE organization_id IN \('ORG-DRILL-A', 'ORG-DRILL-B'\)/,
-    );
+    assert.match(input, markerReadback);
     return JSON.stringify([database, JSON.parse(readFileSync(file, 'utf8'))]);
   };
   return { bundle, drill: { project, run }, state, root };
@@ -189,7 +192,7 @@ test('extra infrastructure database or occupied last target blocks every restore
 });
 
 test('valid archives with cross-tenant marker swaps fail closed on readback', async (t) => {
-  const { bundle, drill, state } = fixture(t, true);
+  const { bundle, drill, state } = fixture(t, 'swap');
   await assert.rejects(restoreProvinceDrill(bundle, drill), {
     message: 'Province restore drill failed during tenant marker check.',
   });
@@ -267,12 +270,9 @@ if (args[0] === 'compose') {
       result = fs.readdirSync('db');
     } else if (input.includes('pg_class')) result = [db, fs.statSync(path).size === 0];
     else {
-      assert.ok(input.includes('public.province_restore_marker'));
+      assert.match(input.toString('utf8'), ${markerReadback});
       const rows = read(path);
-      for (const [id, value] of rows) {
-        assert.ok(input.includes(id));
-        trace('marker ' + value);
-      }
+      for (const [, value] of rows) trace('marker ' + value);
       result = [db, rows];
     }
     process.stdout.write(JSON.stringify(result));
@@ -285,9 +285,9 @@ if (args[0] === 'compose') {
 }
 `;
 
-/** @param {import('node:test').TestContext} t */
-function guardedFixture(t) {
-  const { root, bundle } = fixture(t);
+/** @param {import('node:test').TestContext} t @param {'clean' | 'extra'} [markers] */
+function guardedFixture(t, markers = 'clean') {
+  const { root, bundle } = fixture(t, markers);
   const trusted = join(root, 'trusted');
   mkdirSync(trusted, { mode: 0o700 });
   mkdirSync(join(root, 'db'));
@@ -346,17 +346,25 @@ function guardedFixture(t) {
       assert.deepEqual(operations.splice(-3).sort(), ['container', 'network', 'volume']);
       assert.equal(operations.pop(), 'down');
     }
-    return { report, operations, status: result.status, stderr: result.stderr };
+    return {
+      report,
+      operations,
+      status: result.status,
+      stderr: result.stderr,
+      stdout: result.stdout,
+    };
   };
   return { root, trusted, bundle, execute };
 }
 
 const created = databases.map((db) => 'create ' + db);
-const restored = databases.flatMap((db) => [
+/** @param {string} db @returns {string[]} */
+const restoredDatabase = (db) => [
   'restore ' + db,
   'marker ' + db + '/ORG-DRILL-A',
   'marker ' + db + '/ORG-DRILL-B',
-]);
+];
+const restored = databases.flatMap(restoredDatabase);
 
 test('guarded provincial CLI journals only selected restores and verifies both tenants per database', (t) => {
   const { execute } = guardedFixture(t);
@@ -366,6 +374,25 @@ test('guarded provincial CLI journals only selected restores and verifies both t
   assert.deepEqual(report.province, { databases });
   assert.deepEqual(report.databases, []);
   assert.deepEqual(operations, ['up', ...created, ...restored]);
+});
+
+test('guarded provincial CLI rejects a third organization and cleans without recording recovery', (t) => {
+  const { execute } = guardedFixture(t, 'extra');
+  const { report, operations, status, stdout } = execute();
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.equal(report.province, undefined);
+  assert.deepEqual(report.databases, []);
+  assert.equal(report.cleanup.passed, true);
+  const summary = JSON.parse(stdout);
+  assert.equal(summary.passed, false);
+  assert.equal(summary.databases, 0);
+  assert.deepEqual(operations, [
+    'up',
+    ...created,
+    ...restoredDatabase(first),
+    'marker ' + first + '/ORG-DRILL-C',
+  ]);
 });
 
 test('guarded provincial CLI stops on second restore and cleans without publishing a pass', (t) => {

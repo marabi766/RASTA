@@ -28,10 +28,10 @@ const EMPTY_SQL = `SELECT json_build_array(current_database(), NOT EXISTS (
   SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_'
 ));`;
+// Read the entire synthetic fixture so unexpected tenants and duplicate rows fail the exact match.
 const MARKERS_SQL = `SELECT json_build_array(current_database(),
   json_agg(json_build_array(organization_id, marker) ORDER BY organization_id COLLATE "C"))
-FROM public.province_restore_marker
-WHERE organization_id IN ('ORG-DRILL-A', 'ORG-DRILL-B');`;
+FROM public.province_restore_marker;`;
 
 /**
  * Preserve the raw input for the planner's duplicate-key and shape checks.
