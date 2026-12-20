@@ -162,10 +162,10 @@
   },
   {
     "file": "services/asset-service/src/insurance/claim.service.ts",
-    "line": 284,
-    "hash": "6770afe6b5a6848597b11e73c6a641ff339d74f2c439035d8ec27fdb3f3c2cd8",
+    "line": 404,
+    "hash": "f2188226f892963c8c1526832e7de974231c5e8c7bc2b64e8ae171d8a5eb9f1a",
     "occurrence": 0,
-    "decision": "platform-wide: locks a claim by global id; attachDocument subsequently reads it through the scoped guard before writing"
+    "decision": "has bound organization predicate"
   },
   {
     "file": "services/asset-service/src/insurance/drain-check.command.ts",
@@ -178,6 +178,34 @@
     "file": "services/asset-service/src/insurance/drain-check.command.ts",
     "line": 35,
     "hash": "ef6f6b6ebd81715f7fd031beb7a4fb14e00ba1cf6806b9675609e324811c0a38",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/asset-service/src/insurance/insurance.service.spec.ts",
+    "line": 140,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock reference exposes the expiry sweep transaction stub to the harness. No database access."
+  },
+  {
+    "file": "services/asset-service/src/insurance/insurance.service.spec.ts",
+    "line": 1293,
+    "hash": "bbbf09c8a68c6a48cd3ee954e6977d352a01beba5258a8c26ea8c16c152021bd",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock identity assertion checks the asset lock uses the expiry sweep transaction. No database access."
+  },
+  {
+    "file": "services/asset-service/src/insurance/insurance.service.ts",
+    "line": 1131,
+    "hash": "aaedd05fbff5b40355bc88b9b5629cdefa7f586af6b16916a8f6a5e36f5d157e",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/asset-service/src/insurance/insurance.service.ts",
+    "line": 1161,
+    "hash": "af4cb98c5010576596ee392e12bb1da27ed746a35fad3e8934c997859dd925bc",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
