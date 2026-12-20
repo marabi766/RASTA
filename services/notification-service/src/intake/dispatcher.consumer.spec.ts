@@ -1,3 +1,4 @@
+import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import { rulesForProfile } from '../rules/rules';
@@ -95,6 +96,107 @@ describe('DispatcherConsumer.handle', () => {
   const noConsumer = () => {
     throw new Error('the consumer factory is not exercised by these tests');
   };
+
+  describe('simulated refund pending resolution', () => {
+    const economic = { topic: 'rasta.economic.v1', partition: 0 };
+    const retry = { ...economic, topic: economic.topic + '.retry' };
+    const payload = {
+      organizationId: 'ORG_A',
+      paymentIntentId: 'PAY_1',
+      walletId: 'WAL_PRIVATE',
+      amountMinor: '92001234',
+      currency: 'IRR',
+      provider: 'private-pg',
+      simulated: true,
+      reason: 'REVERSAL_FAILED',
+      detectedAt: '2026-09-17T06:00:00.000Z',
+    };
+    // Numeric substrings of generated identifiers are not monetary values.
+    const privateFields = [payload.walletId, /\b92001234\b/, payload.provider, payload.reason];
+    const refund = envelope({
+      producer: 'economic-service',
+      aggregateType: 'PaymentIntent',
+      aggregateId: payload.paymentIntentId,
+      eventName: 'PAYMENT_REFUND_UNRECONCILED',
+      payload,
+    });
+    function setup(module = 'parts') {
+      const { repository } = fakeRepository({ kind: 'CREATED' });
+      const rules = rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: [module] }),
+      );
+      const logger = silent();
+      return {
+        ingest: jest.mocked(repository.ingest),
+        logger,
+        consumer: new DispatcherConsumer(noConsumer, repository, 45, logger, rules),
+      };
+    }
+
+    it('replays the same tenant-scoped fact without storing financial context', async () => {
+      const { consumer, ingest, logger } = setup();
+      ingest
+        .mockResolvedValueOnce({ kind: 'CREATED' })
+        .mockResolvedValueOnce({ kind: 'DUPLICATE_EVENT' });
+      await expect(consumer.handle(refund, economic)).resolves.toBeUndefined();
+      await expect(consumer.handle(refund, retry)).resolves.toBe('SKIPPED');
+      await consumer.handle(
+        {
+          ...refund,
+          eventId: ulid(),
+          tenantId: 'ORG_B',
+          payload: { ...payload, organizationId: 'ORG_B' },
+        },
+        economic,
+      );
+      const intents = ingest.mock.calls.map(([intent]) => intent);
+      expect(intents).toHaveLength(3);
+      expect(intents[0]).toMatchObject({
+        organizationId: 'ORG_A',
+        ruleKey: 'payment.refund-unreconciled',
+        sourceTopic: economic.topic,
+        subjectType: 'PaymentIntent',
+        subjectId: payload.paymentIntentId,
+      });
+      expect(intents[0]!.contextData).toEqual({});
+      expect(intents[1]!.dedupeKey).toBe(intents[0]!.dedupeKey);
+      expect(intents[2]!.dedupeKey).not.toBe(intents[0]!.dedupeKey);
+      expectNotDisclosed([intents, logger.lines], privateFields, { input: payload });
+    });
+
+    it('ignores backlog and retries when finance is disabled', async () => {
+      const { consumer, ingest } = setup('procurement');
+      for (const source of [economic, retry]) {
+        await expect(consumer.handle(refund, source)).resolves.toBe('SKIPPED');
+      }
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
+    it('rejects tenant, source, subject and simulation mismatches without exposing values', async () => {
+      const { consumer, ingest, logger } = setup();
+      await expect(
+        consumer.handle({ ...refund, tenantId: 'ORG_B' }, economic),
+      ).rejects.toMatchObject({ reason: 'TENANT_MISMATCH' });
+      for (const change of [
+        { producer: 'other-service' },
+        { aggregateType: 'Wallet' },
+        { aggregateId: 'PAY_2' },
+        { payload: { ...payload, simulated: false } },
+        { payload: { ...payload, simulated: undefined } },
+        { payload: { ...payload, paymentIntentId: '|' } },
+        { aggregateId: 'PAY_\0', payload: { ...payload, paymentIntentId: 'PAY_\0' } },
+      ]) {
+        await expect(consumer.handle({ ...refund, ...change }, economic)).rejects.toMatchObject({
+          reason: 'PAYLOAD_INVALID',
+        });
+      }
+      await expect(consumer.handle(refund, expiryDelivery)).rejects.toMatchObject({
+        reason: 'PAYLOAD_INVALID',
+      });
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, privateFields, { input: payload });
+    });
+  });
 
   it.each([['parts'], ['insurance']])(
     'skips maintenance backlog and retries across tenants with %s enabled',

@@ -1,4 +1,4 @@
-import { loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
+import { loadProvinceProfile, provinceServices, type ProvinceProfile } from '@rasta/config';
 import { assetIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
@@ -23,15 +23,13 @@ import type { InAppTemplate } from './render';
  *
  * ## Payload schemas are copied, not imported
  *
- * `services/asset-service/src/asset/events.ts` and
- * `services/maintenance-service/src/maintenance/events.ts` define these
- * payloads, and AGENTS.md A-02 forbids importing across services. The schemas
- * below are the **fields this service reads**, `.passthrough()` so a producer
- * adding a field is not a poison event here — the contract test in
- * `rules.spec.ts` pins them against the catalogue's documented keys.
+ * Each schema reads only the fields needed here (A-02). Producer additions
+ * are tolerated. Financial details are stripped before context sanitisation.
+ * rules.spec.ts checks the fields against the producer declarations.
  */
 
 export const SOURCE_TOPICS = {
+  economic: 'rasta.economic.v1',
   insurance: 'rasta.insurance.v1',
   maintenance: 'rasta.maintenance.v1',
 } as const;
@@ -53,13 +51,15 @@ export type Classification = 'ROUTINE' | 'MANDATORY';
  * in the table, invisible in effect, and impossible to explain to the person
  * who set it.
  */
-export const NOTIFICATION_CATEGORIES = ['EXPIRY', 'MAINTENANCE'] as const;
+export const NOTIFICATION_CATEGORIES = ['EXPIRY', 'MAINTENANCE', 'FINANCE'] as const;
 export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
 
 export interface NotificationRule<TPayload = unknown> {
   readonly ruleKey: string;
   readonly eventName: string;
   readonly topic: string;
+  /** When set, the producer must publish the subject as the envelope aggregate. */
+  readonly subjectProducer?: string;
   /** Validates the fields this rule reads. Failure is a poison event. */
   readonly payloadSchema: z.ZodType<TPayload>;
   readonly subjectType: string;
@@ -243,6 +243,46 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
   template: maintenanceDueTemplate,
 };
 
+// Match the intent columns and exclude controls, whitespace and the dedupe separator.
+const refundIdentifier = z
+  .string()
+  .max(128)
+  .regex(/^[^\s|\p{Cc}]+$/u);
+const refundUnreconciledPayload = z.object({
+  organizationId: refundIdentifier,
+  paymentIntentId: refundIdentifier,
+  simulated: z.literal(true),
+});
+
+// One warning per unresolved payment. No monetary details, identifiers or
+// provider diagnostics belong in the message, link or an email template.
+export const PAYMENT_REFUND_UNRECONCILED_RULE: NotificationRule<
+  z.infer<typeof refundUnreconciledPayload>
+> = {
+  ruleKey: 'payment.refund-unreconciled',
+  eventName: 'PAYMENT_REFUND_UNRECONCILED',
+  topic: SOURCE_TOPICS.economic,
+  subjectProducer: 'economic-service',
+  payloadSchema: refundUnreconciledPayload,
+  subjectType: 'PaymentIntent',
+  subjectId: (payload) => payload.paymentIntentId,
+  dedupeBucket: () => 'pending',
+  contextAllowlist: [],
+  severity: 'WARNING',
+  classification: 'ROUTINE',
+  category: 'FINANCE',
+  mandatoryChannels: [],
+  recipientRoles: ['ORGANIZATION_ADMIN'],
+  template: {
+    key: 'payment.refund-unreconciled.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    title: 'بازپرداخت شبیه‌سازی‌شده در انتظار بررسی است',
+    body: 'نتیجهٔ بازپرداخت هنوز قطعی نیست. برای پیگیری، کیف پول سازمان را بررسی کنید.',
+    requiredVariables: [],
+    actionPath: '/wallet',
+  },
+};
+
 /** Complete catalogue for historical lookups. Intake uses the deployment selection. */
 export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   string,
@@ -251,16 +291,22 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [INSURANCE_EXPIRING_RULE.eventName, INSURANCE_EXPIRING_RULE as NotificationRule],
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
+  [
+    PAYMENT_REFUND_UNRECONCILED_RULE.eventName,
+    PAYMENT_REFUND_UNRECONCILED_RULE as NotificationRule,
+  ],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
 
 export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()): ActiveRules {
+  const financeEnabled = provinceServices(profile).has('economic');
   // Inspection notices share the insurance topic, independently of policy coverage.
   return new Map(
     [...RULES_BY_EVENT].filter(
       ([event]) =>
         event === INSPECTION_EXPIRING_RULE.eventName ||
+        (financeEnabled && event === PAYMENT_REFUND_UNRECONCILED_RULE.eventName) ||
         (event === INSURANCE_EXPIRING_RULE.eventName && profile.modules.includes('insurance')),
     ),
   );

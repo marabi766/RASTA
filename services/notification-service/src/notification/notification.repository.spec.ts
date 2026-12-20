@@ -844,8 +844,12 @@ describe('provincial notification claims', () => {
   });
 
   it.each([
-    { modules: ['parts'], keys: ['inspection.expiring'] },
-    { modules: ['parts', 'insurance'], keys: ['insurance.expiring', 'inspection.expiring'] },
+    { modules: ['parts'], keys: ['inspection.expiring', 'payment.refund-unreconciled'] },
+    {
+      modules: ['parts', 'insurance'],
+      keys: ['insurance.expiring', 'inspection.expiring', 'payment.refund-unreconciled'],
+    },
+    { modules: ['procurement'], keys: ['inspection.expiring'] },
     { modules: [], keys: [] },
   ])('limits both candidate sets before leasing rows for $modules', async ({ modules, keys }) => {
     const query = jest.fn().mockResolvedValue([]);

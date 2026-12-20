@@ -1,9 +1,15 @@
 import { Kafka, type Producer } from 'kafkajs';
 import { ulid } from 'ulid';
-import { EventConsumer, kafkaClientConfig, kafkaConnectionFor } from '@rasta/nest-common';
+import { parseProvinceProfile } from '@rasta/config';
+import {
+  runUnscoped,
+  EventConsumer,
+  kafkaClientConfig,
+  kafkaConnectionFor,
+} from '@rasta/nest-common';
 import { DLQ_HEADERS, producersOf, type EventEnvelope } from '@rasta/contracts';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
-import { rulesForProfile, subscribedTopics } from '../src/rules/rules';
+import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
 import {
   cleanup,
   brokers,
@@ -86,10 +92,13 @@ describeWithKafka('event flow over Kafka', () => {
   }
 
   beforeAll(async () => {
-    w = wire();
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['insurance', 'parts'] }),
+    );
+    w = wire(silentLogger, {}, rules);
     await w.prisma.onModuleInit();
 
-    const topics = subscribedTopics(rulesForProfile());
+    const topics = subscribedTopics(rules);
     for (const topic of topics) {
       const [owner] = producersOf(topic);
       const client = new Kafka({
@@ -124,6 +133,7 @@ describeWithKafka('event flow over Kafka', () => {
       w.repository,
       DEDUPE_RETENTION_DAYS,
       silentLogger,
+      rules,
     );
     await dispatcher.start();
 
@@ -153,6 +163,106 @@ describeWithKafka('event flow over Kafka', () => {
     await cleanup(w.prisma, organizations);
     await w.prisma.stop();
   }, 120_000);
+
+  it('dispatches one private simulated refund warning in-app and honors finance opt-out', async () => {
+    const organizationId = organization();
+    const user = newUserId();
+    const muted = newUserId();
+    w.recipients.answers.set(
+      organizationId,
+      [user, muted].map((userId) => ({ userId, role: 'ORGANIZATION_ADMIN' })),
+    );
+    await runUnscoped('seed one administrator finance opt-out', () =>
+      w.prisma.client.notificationPreference.create({
+        data: {
+          id: 'NPF_' + ulid(),
+          organizationId,
+          userId: muted,
+          scope: 'CATEGORY',
+          scopeKey: 'FINANCE',
+          channel: 'IN_APP',
+          enabled: false,
+          updatedBy: muted,
+        },
+      }),
+    );
+    const paymentIntentId = 'PAY_' + ulid();
+    const occurredAt = new Date().toISOString();
+    const event: EventEnvelope = {
+      eventId: ulid(),
+      eventVersion: 1,
+      occurredAt,
+      producer: 'economic-service',
+      producerVersion: '0.1.0',
+      tenantId: organizationId,
+      correlationId: 'COR_' + ulid(),
+      aggregateType: 'PaymentIntent',
+      aggregateId: paymentIntentId,
+      eventName: 'PAYMENT_REFUND_UNRECONCILED',
+      payload: {
+        organizationId,
+        paymentIntentId,
+        walletId: 'WAL_PRIVATE',
+        amountMinor: '92001234',
+        currency: 'IRR',
+        provider: 'private-pg',
+        simulated: true,
+        reason: 'REVERSAL_FAILED',
+        detectedAt: occurredAt,
+      },
+    };
+    // Same partition: the final fact proves both copies have been consumed.
+    await publish(SOURCE_TOPICS.economic, event);
+    await publish(SOURCE_TOPICS.economic, event);
+    await publish(SOURCE_TOPICS.economic, { ...event, eventId: ulid() });
+    await waitFor(
+      'deduplicated refund',
+      async () => {
+        const { dedupe } = await rowsFor(w.prisma, organizationId);
+        return dedupe[0]?.seenCount === 2 ? dedupe[0] : null;
+      },
+      DELIVERY_TIMEOUT_MS,
+      250,
+    );
+    await w.worker.tick();
+
+    const rows = await rowsFor(w.prisma, organizationId);
+    expect(w.recipients.queries).toContainEqual(
+      expect.objectContaining({
+        organizationId,
+        roles: ['ORGANIZATION_ADMIN'],
+        correlationId: event.correlationId,
+      }),
+    );
+    expect(rows.intents).toHaveLength(1);
+    expect(rows.intents[0]).toMatchObject({ sourceEventId: event.eventId, status: 'DISPATCHED' });
+    expect(rows.intents[0]!.contextData).toEqual({});
+    expect(rows.deliveries).toHaveLength(2);
+    expect(rows.deliveries).toContainEqual(
+      expect.objectContaining({
+        userId: muted,
+        status: 'SUPPRESSED',
+        suppressionReason: 'PREFERENCE_OPT_OUT',
+      }),
+    );
+    expect(rows.inApp).toHaveLength(1);
+    expect(rows.inApp[0]).toMatchObject({
+      organizationId,
+      userId: user,
+      ruleKey: 'payment.refund-unreconciled',
+      title: 'بازپرداخت شبیه‌سازی‌شده در انتظار بررسی است',
+      body: 'نتیجهٔ بازپرداخت هنوز قطعی نیست. برای پیگیری، کیف پول سازمان را بررسی کنید.',
+      actionPath: '/wallet',
+    });
+    expect(rows.emailDeliveries).toHaveLength(2);
+    for (const email of rows.emailDeliveries) {
+      expect(email).toMatchObject({
+        status: 'SUPPRESSED',
+        suppressionReason: 'NO_EMAIL_TEMPLATE',
+        attemptCount: 0,
+      });
+    }
+  }, 150_000);
 
   it('INSPECTION_EXPIRING → intent → resolution → in-app row, with the correlation id carried through', async () => {
     const organizationId = organization();
