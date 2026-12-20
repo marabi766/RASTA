@@ -585,7 +585,7 @@ export class MailWorker implements OnApplicationShutdown {
  * change when the stylesheet did.
  */
 function hashOf(subject: string, text: string): string {
-  return createHash('sha256').update(subject).update(' ').update(text).digest('hex');
+  return createHash('sha256').update(subject).update('\x00').update(text).digest('hex');
 }
 
 function describe(error: unknown): string {
