@@ -21,6 +21,7 @@ import {
   shipmentStatusLabel,
   type InventoryCommand,
 } from '@/lib/inventory-commands';
+import type { OrderListRole } from '@/lib/order-fields';
 import type { Binding } from '@/lib/unresolved-order';
 import type { ReadResult, ShipmentSummary, ShipmentTracking } from '@/server/inventory';
 
@@ -44,7 +45,7 @@ export interface ShipmentScreenProps {
   readonly offered: readonly OfferedInventoryCommand[];
   readonly canOperate: boolean;
   readonly consigneeOnly: boolean;
-  readonly orderVerified?: boolean;
+  readonly orderRole?: OrderListRole | null;
   readonly csrfToken: string;
   readonly binding: Binding;
   readonly sessionMaxAgeSeconds: number;
@@ -61,7 +62,7 @@ export function ShipmentScreen({
   offered,
   canOperate,
   consigneeOnly,
-  orderVerified,
+  orderRole,
   csrfToken,
   binding,
   sessionMaxAgeSeconds,
@@ -127,14 +128,14 @@ export function ShipmentScreen({
               <dt className="text-content-muted">مرجع سفارش</dt>
               <dd>
                 <Identifier>{data.orderReference}</Identifier>
-                {consigneeOnly && orderVerified ? (
+                {orderRole ? (
                   <Link
                     className="ms-2 underline"
                     href={contextHref(
                       context,
                       `/orders/${encodeURIComponent(data.orderReference)}`,
                       {
-                        role: 'BUYER',
+                        role: orderRole,
                       },
                     )}
                     prefetch={false}

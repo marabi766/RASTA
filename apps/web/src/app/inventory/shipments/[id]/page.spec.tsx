@@ -30,7 +30,9 @@ jest.mock('@/server/env', () => ({
     WEB_PUBLIC_ORIGIN: 'http://portal.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
-    WEB_INVENTORY_ROLES: ['ORGANIZATION_ADMIN'],
+    WEB_INVENTORY_IDEMPOTENCY_TTL_HOURS: 24,
+    WEB_INVENTORY_REPLAY_MARGIN_SECONDS: 60,
+    WEB_INVENTORY_ROLES: ['ORGANIZATION_ADMIN', 'OPERATOR'],
     WEB_INVENTORY_READER_ROLES: ['ORGANIZATION_ADMIN'],
   }),
 }));
@@ -55,6 +57,7 @@ const delivered = {
   version: 3,
 };
 const shipmentPath = `/v1/shipments/${delivered.id}`;
+const dispatched = { ...delivered, status: 'DISPATCHED', deliveredAt: null, version: 2 };
 const orderPath = `/v1/orders/${ORDER_ID}`;
 const linkName = 'مشاهدهٔ سفارش';
 const gateway = jest.mocked(callGateway);
@@ -85,6 +88,8 @@ function reads(shipment: object = delivered, order: object = awaitingReceipt): v
       if (order instanceof GatewayRequestError) throw order;
       return { data: order, correlationId };
     }
+    if (path.startsWith('/v1/shipments?'))
+      return { data: { items: [shipment], nextCursor: null, hasMore: false }, correlationId };
     if (path.startsWith('/v1/returns?'))
       return { data: { items: [], nextCursor: null }, correlationId };
     if (path === '/v1/wallets/provider/disclosure')
@@ -106,16 +111,36 @@ async function visit(
   return render(<>{children}</>);
 }
 
-async function followOrder(switchTo?: string): Promise<RenderResult> {
-  const buyer = actAs(BUYER);
-  const shipment = await visit(ShipmentPage, delivered.id);
+async function followOrder(
+  role: 'BUYER' | 'SUPPLIER' = 'BUYER',
+  switchTo?: string,
+): Promise<RenderResult> {
+  const viewer = role === 'BUYER' ? actAs(BUYER) : actAs(SUPPLIER, ['SUPPLIER', 'OPERATOR']);
+  if (role === 'SUPPLIER') reads(dispatched, { ...awaitingReceipt, availableActions: [] });
+  const shipment = await visit(ShipmentPage, delivered.id, {
+    [CONTEXT_PARAM]: pageContext(viewer),
+    role: role === 'BUYER' ? 'SUPPLIER' : 'BUYER',
+  });
   const link = screen.getByRole('link', { name: linkName });
   expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
   expect(link).toHaveAttribute(
     'href',
-    `/orders/${ORDER_ID}?role=BUYER&${CONTEXT_PARAM}=${pageContext(buyer)}`,
+    `/orders/${ORDER_ID}?role=${role}&${CONTEXT_PARAM}=${pageContext(viewer)}`,
   );
-  expect(shipment.container.querySelector('form')).toBeNull();
+  if (role === 'SUPPLIER') {
+    expect(await screen.findByRole('form', { name: 'ثبت تحویل محموله' })).toBeVisible();
+    expect(shipment.container.querySelectorAll('form')).toHaveLength(1);
+    for (const [{ credential, method }] of gateway.mock.calls) {
+      expect(method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(credential)).toEqual({
+        authorization: `Bearer ${viewer.accessToken}`,
+        'x-organization-id': SUPPLIER,
+      });
+    }
+  } else {
+    expect(shipment.container.querySelector('form')).toBeNull();
+  }
+  expect(shipment.container.innerHTML).not.toMatch(/totalAmountMinor|unitPriceMinor|ریال/);
   expect(shipment.container).not.toHaveTextContent(COMPLETED_ORDER.lines[0]!.productName);
   const url = new URL((link as HTMLAnchorElement).href);
   shipment.unmount();
@@ -179,8 +204,19 @@ it('does not infer receipt permission from delivery', async () => {
   expect(screen.queryByRole('form', { name: 'تأیید دریافت' })).toBeNull();
 });
 
-it('rejects a recipient link opened after switching to the supplier', async () => {
-  const view = await followOrder(SUPPLIER);
+it('opens the supplier order after dispatch without adding order commands or buyer finance', async () => {
+  const view = await followOrder('SUPPLIER');
+  expect(gateway).toHaveBeenCalledWith(expect.objectContaining({ path: orderPath }));
+  expect(screen.getByText(COMPLETED_ORDER.lines[0]!.productName)).toBeVisible();
+  expect(view.container.querySelector('form')).toBeNull();
+  expect(screen.queryByText('وضعیت تراکنش')).toBeNull();
+});
+
+it.each([
+  ['BUYER', SUPPLIER],
+  ['SUPPLIER', BUYER],
+] as const)('rejects a %s order link after switching to %s', async (role, organization) => {
+  const view = await followOrder(role, organization);
   expect(gateway).not.toHaveBeenCalled();
   expect(view.container.querySelector('form')).toBeNull();
   expect(view.container).not.toHaveTextContent(ORDER_ID);
@@ -192,7 +228,7 @@ it.each([
 ])('rejects shipment context from %s after switching to %s', async (from, to) => {
   const context = pageContext(actAs(from));
   actAs(to);
-  reads({ ...delivered, status: 'DISPATCHED', deliveredAt: null });
+  reads(dispatched);
   const view = await visit(ShipmentPage, delivered.id, { [CONTEXT_PARAM]: context });
   expect(gateway).not.toHaveBeenCalled();
   expect(view.container.querySelector('form')).toBeNull();
@@ -200,46 +236,58 @@ it.each([
   expect(screen.queryByRole('link', { name: linkName })).toBeNull();
 });
 
-it.each([
-  ['different order', { ...awaitingReceipt, id: 'ORD_01J0000000000000000000000B' }],
-  ['different supplier', { ...awaitingReceipt, supplierOrganizationId: STRANGER }],
-  ['different buyer', { ...awaitingReceipt, buyerOrganizationId: STRANGER }],
-  [
-    'reversed parties',
-    { ...awaitingReceipt, buyerOrganizationId: SUPPLIER, supplierOrganizationId: BUYER },
-  ],
-  ['malformed order', { ...awaitingReceipt, totalAmountMinor: 1.5 }],
-  ...[403, 404, 503].map(
-    (status) => [String(status), new GatewayRequestError(status, 'private-reason')] as const,
-  ),
-] as const)('leaves only the reference for %s', async (_, order) => {
-  // Even a reader allowed to see non-party orders must match both parties here.
-  actAs(BUYER, ['ORGANIZATION_ADMIN', 'UNION_ADMIN']);
-  reads(delivered, order);
-  const view = await visit(ShipmentPage, delivered.id);
-  expect(gateway).toHaveBeenCalledWith(expect.objectContaining({ path: orderPath }));
-  expect(view.container).toHaveTextContent(ORDER_ID);
-  expect(view.container).not.toHaveTextContent('private-reason');
-  expect(view.container.querySelector('form')).toBeNull();
+describe.each([BUYER, SUPPLIER])('order verification for %s', (organization) => {
+  it.each([
+    ['different order', { ...awaitingReceipt, id: 'ORD_01J0000000000000000000000B' }],
+    ['different supplier', { ...awaitingReceipt, supplierOrganizationId: STRANGER }],
+    ['different buyer', { ...awaitingReceipt, buyerOrganizationId: STRANGER }],
+    [
+      'reversed parties',
+      { ...awaitingReceipt, buyerOrganizationId: SUPPLIER, supplierOrganizationId: BUYER },
+    ],
+    ['malformed order', { ...awaitingReceipt, totalAmountMinor: 1.5 }],
+    ...[403, 404, 503].map(
+      (status) => [String(status), new GatewayRequestError(status, 'private-reason')] as const,
+    ),
+  ] as const)('leaves only the reference for %s', async (_, order) => {
+    // Even a reader allowed to see non-party orders must match both parties here.
+    actAs(organization, ['ORGANIZATION_ADMIN', 'UNION_ADMIN']);
+    reads(delivered, order);
+    const view = await visit(ShipmentPage, delivered.id);
+    expect(gateway).toHaveBeenCalledWith(expect.objectContaining({ path: orderPath }));
+    expect(view.container).toHaveTextContent(ORDER_ID);
+    expect(view.container).not.toHaveTextContent('private-reason');
+    expect(view.container.querySelector('form')).toBeNull();
+    expect(screen.queryByRole('link', { name: linkName })).toBeNull();
+  });
+
+  it.each([null, 'PO_01J0000000000000000000000A', 'ORD_invalid', `${ORDER_ID}/other`])(
+    'skips lookup for %s',
+    async (orderReference) => {
+      actAs(organization);
+      reads({ ...delivered, orderReference });
+      const view = await visit(ShipmentPage, delivered.id);
+      expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+        shipmentPath,
+        `${shipmentPath}/tracking`,
+      ]);
+      expect(view.container.querySelector('form')).toBeNull();
+      expect(screen.queryByRole('link', { name: linkName })).toBeNull();
+    },
+  );
+});
+
+it('does not infer an order party when origin and consignee coincide', async () => {
+  actAs(SUPPLIER);
+  reads({ ...delivered, consigneeOrganizationId: SUPPLIER });
+  await visit(ShipmentPage, delivered.id);
+  expect(gateway).not.toHaveBeenCalledWith(expect.objectContaining({ path: orderPath }));
   expect(screen.queryByRole('link', { name: linkName })).toBeNull();
 });
 
-it.each([null, 'PO_01J0000000000000000000000A', 'ORD_invalid', `${ORDER_ID}/other`])(
-  'skips lookup for %s',
-  async (orderReference) => {
-    reads({ ...delivered, orderReference });
-    const view = await visit(ShipmentPage, delivered.id);
-    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
-      shipmentPath,
-      `${shipmentPath}/tracking`,
-    ]);
-    expect(view.container.querySelector('form')).toBeNull();
-    expect(screen.queryByRole('link', { name: linkName })).toBeNull();
-  },
-);
-
 it.each([
-  [SUPPLIER, 'ORGANIZATION_ADMIN', true],
+  [SUPPLIER, 'SUPPLIER', true],
+  [SUPPLIER, 'ORGANIZATION_ADMIN', false],
   [STRANGER, 'ORGANIZATION_ADMIN', true],
   [BUYER, 'DRIVER', true],
   [BUYER, 'ORGANIZATION_ADMIN', false],
