@@ -34,6 +34,7 @@ import {
   submitDemandSchema,
   withdrawDemandSchema,
 } from '../demand/dto';
+import { approvalPreviewSchema } from '../purchase-order/approval-preview';
 import { AggregationRfqController, RfqController } from '../rfq/rfq.controller';
 import { QuotationController } from '../quotation/quotation.controller';
 import { QuotationService } from '../quotation/quotation.service';
@@ -100,6 +101,7 @@ const cursorPageOf = (item: z.ZodTypeAny) =>
 
 /** Success responses, each with the status the handler actually answers. */
 const MATRIX_ENDPOINT = 'GET /v1/rfqs/{id}/evaluation';
+const PREVIEW_ENDPOINT = 'POST /v1/rfqs/{id}/purchase-order/approval-preview';
 const MATRIX_ERRORS: Record<string, string> = {
   400: 'Invalid RFQ identifier.',
   409: 'RFQ changed, lacks verified opening evidence or is outside evaluation.',
@@ -135,6 +137,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'GET /v1/rfqs/{id}': { status: '200', schema: rfqViewSchema },
   'POST /v1/rfqs/{id}/close': { status: '200', schema: rfqViewSchema },
   [MATRIX_ENDPOINT]: { status: '200', schema: evaluationMatrixSchema },
+  [PREVIEW_ENDPOINT]: { status: '200', schema: approvalPreviewSchema },
   [EVALUATE_ENDPOINT]: { status: '200', schema: rfqViewSchema },
   [QUALIFY_ENDPOINT]: { status: '201', schema: evaluationResultSchema },
   [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
@@ -154,8 +157,8 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   },
 };
 
-/** Every command takes a strict body. */
-const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
+/** The keyless preview declares its confidential input via @ApiBody on the controller. */
+const COMMAND_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/demand-requests': submitDemandSchema,
   'POST /v1/demand-requests/{id}/withdraw': withdrawDemandSchema,
   'POST /v1/aggregations/{id}/cancel': cancelAggregationSchema,
@@ -174,13 +177,14 @@ const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
  * and the close of an RFQ, which has none (the RFQ in the path is all it names).
  */
 const IDEMPOTENT_COMMANDS: ReadonlySet<string> = new Set([
-  ...Object.keys(REQUEST_BODIES),
+  ...Object.keys(COMMAND_BODIES),
   'POST /v1/rfqs/{id}/close',
 ]);
 
 const RFQ_BUYER_CHECKS: ReadonlySet<string> = new Set([
   REVIEW_ENDPOINT,
   MATRIX_ENDPOINT,
+  PREVIEW_ENDPOINT,
   'GET /v1/rfqs',
   'GET /v1/rfqs/{id}',
   'POST /v1/rfqs/{id}/close',
@@ -369,7 +373,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
       operation.security ??= [{ bearer: [] }];
 
       const query = QUERY_SCHEMAS[key];
-      const body = REQUEST_BODIES[key];
+      const body = COMMAND_BODIES[key];
       operation.parameters = operation.parameters ?? [];
       if (query) {
         operation.parameters = [...operation.parameters, ...toQueryParameters(query)];
@@ -415,6 +419,13 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         delete operation.responses['201'];
         operation.responses[response.status] = {
           description: 'Success',
+          ...(key === PREVIEW_ENDPOINT
+            ? {
+                headers: {
+                  'Cache-Control': { schema: { type: 'string', enum: ['private, no-store'] } },
+                },
+              }
+            : {}),
           content: { 'application/json': { schema: toJsonSchema(response.schema) } },
         };
       }
@@ -443,11 +454,11 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         // Only a route with a query, a body or an Idempotency-Key can answer 400 (the id is an
         // opaque string).
         if (status === '400' && !query && !body && !idempotent) continue;
-        // 409 and 422 are a command's: a read has no state to move and no rule to refuse.
+        // Read-specific refusals are declared above or on the preview controller.
         if ((status === '409' || status === '422') && !idempotent) continue;
         const buyerCheck = RFQ_BUYER_CHECKS.has(key);
         if (buyerCheck && status === '503') {
-          operation.responses[status] = {
+          operation.responses[status] ??= {
             description:
               'Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
