@@ -136,6 +136,108 @@ function withheld(html: string): void {
     expect(html).not.toContain(value);
 }
 
+function refreshParams(html: string): Record<string, string> {
+  const href = [...html.matchAll(/href="([^"]+\?refresh=[^"]+)"/g)].at(-1)?.[1];
+  expect(href).toBeDefined();
+  expect(href).not.toMatch(/ORG-|POA_|RFQ_|QOT_|27021597764222979/);
+  const url = new URL(href!.replaceAll('&amp;', '&'), 'http://localhost');
+  expect(url.pathname).toBe('/procurement/discovery/approvals');
+  return Object.fromEntries(url.searchParams);
+}
+
+async function selectLast(): Promise<Record<string, string>> {
+  gateway.mockResolvedValueOnce(Response.json({ items: [items[0], last], nextCursor }));
+  const html = await render();
+  expect(html.match(/به‌روزرسانی این گام/g)).toHaveLength(2);
+  return refreshParams(html);
+}
+
+function expectOnlyReads(detailCount: number): void {
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual(
+    [path, ...Array<string>(detailCount).fill(path + '/' + last.approvalId)].map(
+      (p) => 'http://gateway.test:3000' + p,
+    ),
+  );
+  for (const [, init] of gateway.mock.calls) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
+    expect(init.body).toBeUndefined();
+    const headers = new Headers(init.headers);
+    expect(headers.get('x-organization-id')).toBe(authority);
+    expect(headers.get('authorization')).toBe('Bearer ' + actor().accessToken);
+    expect(headers.has('idempotency-key')).toBe(false);
+  }
+}
+
+it('refreshes only the selected step and removes its terms when the step advances', async () => {
+  const params = await selectLast();
+  gateway.mockResolvedValueOnce(Response.json(last));
+  const html = await render(params);
+  expect(html).toContain(last.approvalId);
+  expect(html).toContain('گام ۳');
+  expect(html).toContain(formatMoney(terms.amountMinor));
+  expect(html).toContain(terms.justification);
+  expect(html).not.toContain(items[0]!.approvalId);
+  expect(html).not.toContain('صفحه بعد');
+
+  gateway.mockResolvedValueOnce(Response.json({ ...last, currentStepOrder: 4 }));
+  const advanced = await render(refreshParams(html));
+  withheld(advanced);
+  expect(advanced).toContain('گام انتخاب‌شده دیگر در دسترس نیست');
+  expect(advanced).not.toContain('به‌روزرسانی این گام');
+  expectOnlyReads(2);
+});
+
+it.each([401, 403, 404, 503])(
+  'clears selected terms on detail refusal or outage %i',
+  async (status) => {
+    const params = await selectLast();
+    gateway.mockResolvedValueOnce(Response.json(last, { status }));
+    const html = await render(params);
+    withheld(html);
+    if (status === 404) expect(html).toContain('بازگشت به کارتابل');
+    if (status === 503) expect(html).toContain('تلاش دوباره');
+    expectOnlyReads(1);
+  },
+);
+
+it.each([
+  { ...last, approvalId: items[0]!.approvalId },
+  { ...last, terms: { ...terms, organizationId: 'ORG-FOREIGN' } },
+  { ...last, terms: { ...terms, revision: 3 } },
+  { ...last, terms: { ...terms, amountMinor: '27021597764222978' } },
+  { ...last, terms: { ...terms, supplierOrganizationId: authority } },
+  { ...last, internalEvidence: 'withhold-me' },
+])('withholds a foreign, changed or malformed round %#', async (detail) => {
+  const params = await selectLast();
+  gateway.mockResolvedValueOnce(Response.json(detail));
+  const html = await render(params);
+  withheld(html);
+  expect(html).not.toContain(items[0]!.approvalId);
+  expect(html).not.toMatch(/ORG-FOREIGN|withhold-me/);
+  expectOnlyReads(1);
+});
+
+it('rejects mixed, tampered, unbound and replayed selections before dispatch', async () => {
+  const params = await selectLast();
+  const refresh = params.refresh!;
+  withheld(await render({ refresh }));
+  withheld(await render({ ...params, cursor: refresh }));
+  withheld(await render({ ctx: params.ctx!, cursor: refresh }));
+  withheld(await render({ ...params, refresh: 'x' + refresh }));
+  withheld(await render({ ...params, refresh: [refresh, refresh] }));
+  withheld(await render({ ...params, organizationId: terms.organizationId }));
+  const other = actor('ORG-B');
+  session.mockResolvedValue(other);
+  withheld(await render({ ...params, ctx: pageContext(other) }));
+  session.mockResolvedValue(actor(authority, { rasta_uid: 'USR-OTHER' }));
+  withheld(await render(params));
+  session.mockResolvedValue({ ...actor(), csrfToken: 'new-session' });
+  withheld(await render(params));
+  session.mockResolvedValue(actor(authority, { org_roles: ['ORG-A:AUDITOR'] }));
+  withheld(await render(params));
+  expectOnlyReads(0);
+});
+
 it('reads two pages under the same signed authority across a buyer tie', async () => {
   const params = await firstPage();
   gateway.mockResolvedValueOnce(
