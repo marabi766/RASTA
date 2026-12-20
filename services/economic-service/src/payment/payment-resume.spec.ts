@@ -11,13 +11,19 @@ import {
   paymentFailedPayload,
   paymentReconciliationEscalatedPayload,
 } from '../events/events';
-import type { LedgerService } from '../ledger/ledger.service';
+import { LedgerService } from '../ledger/ledger.service';
+import { withCommitReporting } from '../prisma/commit-reporting';
 import type { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
 import { walletBalanceLimit, WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
-import { ALREADY_REFUNDED, mockAuthorizationTerms, MockPaymentProvider } from './mock.provider';
+import {
+  ALREADY_REFUNDED,
+  mockAuthorizationTerms,
+  MockPaymentProvider,
+  MockPaymentProviderFixtureStore,
+} from './mock.provider';
 import { PaymentReconciler } from './payment-reconciler';
 import type {
   ClaimedTask,
@@ -1695,7 +1701,11 @@ function recovery(kind: ClaimedTask['kind'] = 'REFUND', terms = defaultTerms) {
   return { ...f, ...worker, escalated };
 }
 
-function recoveryWorker(f: Omit<ReturnType<typeof retry>, 'request'>, kind: ClaimedTask['kind']) {
+function recoveryWorker(
+  f: Omit<ReturnType<typeof retry>, 'request'>,
+  kind: ClaimedTask['kind'],
+  fixture?: MockPaymentProvider,
+) {
   const task: ClaimedTask = {
     id: 'sample-task',
     organizationId,
@@ -1728,16 +1738,17 @@ function recoveryWorker(f: Omit<ReturnType<typeof retry>, 'request'>, kind: Clai
     f.prisma,
     f.payments,
     tasks as unknown as PaymentReconciliationRepository,
-    Object.assign(f.provider, {
-      getRefundStatus,
-      authoritativeAbsence: true,
-    }) as unknown as PaymentProvider,
+    fixture ??
+      (Object.assign(f.provider, {
+        getRefundStatus,
+        authoritativeAbsence: true,
+      }) as unknown as PaymentProvider),
     f.ledger as unknown as LedgerService,
     f.repository,
     f.env,
   );
   const run = () => runWithContext(creator, () => reconciler.reconcile(task));
-  return { run, getRefundStatus, query, confirmed, task, ownership, tasks };
+  return { reconciler, run, getRefundStatus, query, confirmed, task, ownership, tasks };
 }
 
 it('keeps reconciliation pending when a credit contradicts a confirmed return', async () => {
@@ -1934,8 +1945,7 @@ describe.each([
 
 const originalTerms = { amountMinor: 100n, currency: 'IRR' };
 
-async function recordedRefund() {
-  const mock = new MockPaymentProvider();
+async function recordedRefund(mock = new MockPaymentProvider(), tenant = organizationId) {
   const original = {
     paymentIntentId: operatorAttempt.paymentIntentId,
     providerReference: operatorAttempt.providerReference,
@@ -1943,7 +1953,7 @@ async function recordedRefund() {
     ...originalTerms,
     reason: 'sample refund',
   };
-  await mock.authorize({ ...original, organizationId, idempotencyKey: key });
+  await mock.authorize({ ...original, organizationId: tenant, idempotencyKey: key });
   await mock.capture({ ...original, idempotencyKey: key });
   const reply = await mock.refund(original);
   const status = await mock.getRefundStatus(original);
@@ -2979,4 +2989,186 @@ it('replays only the authenticated decline without placing or releasing a second
   expect(keys.updateMany).toHaveBeenCalledTimes(writes);
   expect(keys.deleteMany).toHaveBeenCalledTimes(releases);
   once();
+});
+
+describe('in-process payment callback', () => {
+  function delivery(
+    f: Omit<ReturnType<typeof retry>, 'request'>,
+    kind: ClaimedTask['kind'],
+    mock: MockPaymentProvider,
+  ) {
+    Object.assign(f.env, { NODE_ENV: 'test' });
+    const worker = recoveryWorker(f, kind, mock);
+    const context = createSystemContext({ correlationId: 'local-callback', organizationId });
+    const notice = {
+      organizationId,
+      paymentIntentId: f.intent.id,
+      providerReference: f.intent.providerReference,
+      outcome: 'DECLINED',
+      amountMinor: '1',
+    };
+    const deliver = (body: unknown = notice, actor = context) =>
+      runWithContext(actor, () => worker.reconciler.reconcileLocalCallback(worker.task, body));
+    return { ...worker, notice, deliver, context };
+  }
+
+  it('settles delayed compensation once without crediting a failed top-up', async () => {
+    const store = new MockPaymentProviderFixtureStore();
+    const f = freshTopUp(new MockPaymentProvider(0, store));
+    f.tx.transaction.create.mockRejectedValueOnce(
+      RastaError.internal('sample capture write failure'),
+    );
+    const request = () => f.request(creator, '2500', lostRefund);
+    await expect(request()).rejects.toMatchObject(unresolvedTopUp);
+    await expect(request()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.intent.failureReason).toBe(CAPTURED_REFUND_UNKNOWN);
+
+    const replacement = new MockPaymentProvider(0, store);
+    const lookup = jest.spyOn(replacement, 'getRefundStatus');
+    const worker = delivery(f, 'UNCREDITED_REFUND', replacement);
+    await expect(worker.deliver()).resolves.toBe('resolved_uncredited');
+    await expect(request()).resolves.toMatchObject({ status: 'FAILED', balances: null });
+    await expect(worker.deliver()).resolves.toBe('noop');
+    expectSingleFailure(f, 'CAPTURE_NOT_CREDITED');
+    expect(store.refundCount).toBe(1);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(worker.ownership.finish).toHaveBeenCalledTimes(1);
+    expect(worker.tasks.recordOutcome).toHaveBeenCalledTimes(1);
+  });
+
+  it('posts one balanced reversal across lease loss, redelivery and late duplicates', async () => {
+    const store = new MockPaymentProviderFixtureStore();
+    const { mock } = await recordedRefund(new MockPaymentProvider(0, store));
+    const f = refundRetry('REFUNDED', originalTerms);
+    f.intent.failureReason = REFUND_UNKNOWN;
+    // LedgerService.post registers its metrics with the managed transaction.
+    Object.assign(f.prisma, { transaction: withCommitReporting(f.prisma.client).$transaction });
+    const repository = {
+      findJournalForReversal: jest.fn().mockResolvedValue(f.journal),
+      findReversalOf: jest.fn().mockResolvedValue(null),
+      createJournal: jest.fn(),
+      createEntries: jest.fn(),
+    };
+    const ledger = new LedgerService(
+      repository as unknown as ConstructorParameters<typeof LedgerService>[0],
+      f.prisma,
+      f.env,
+      {} as ConstructorParameters<typeof LedgerService>[3],
+    );
+    jest.spyOn(ledger, 'enqueue').mockImplementation(f.ledger.enqueue);
+    f.ledger.reverse.mockImplementation(async (...args: Parameters<LedgerService['reverse']>) => {
+      const posted = await ledger.reverse(...args);
+      f.reversal.id = posted.id;
+      f.reversal.reversalReason = args[2];
+      return posted;
+    });
+
+    const worker = delivery(f, 'REFUND', mock);
+    worker.ownership.verify.mockResolvedValueOnce(false);
+    await expect(worker.deliver()).resolves.toBe('lost_lease');
+    expect(f.release).not.toHaveBeenCalled();
+    await expect(worker.deliver()).resolves.toBe('resolved_refunded');
+    await expect(worker.deliver()).resolves.toBe('noop');
+    expect(f.intent.status).toBe('REFUNDED');
+    expect(worker.ownership.finish).toHaveBeenCalledTimes(1);
+    expect(worker.tasks.recordOutcome).toHaveBeenCalledTimes(1);
+    expect(f.release).toHaveBeenCalledTimes(1);
+    expect(store.refundCount).toBe(1);
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(repository.createJournal).toHaveBeenCalledTimes(1);
+    expect(repository.createJournal).toHaveBeenCalledWith(
+      f.tx,
+      expect.objectContaining({
+        journalType: 'REVERSAL',
+        reversesId: f.journal.id,
+        organizationId,
+      }),
+      undefined,
+    );
+    expect(repository.createEntries).toHaveBeenCalledTimes(1);
+    expect(repository.createEntries).toHaveBeenCalledWith(f.tx, [
+      expect.objectContaining({
+        ...originalTerms,
+        direction: 'CREDIT',
+        organizationId: platformId,
+        accountId: f.debit.accountId,
+      }),
+      expect.objectContaining({
+        ...originalTerms,
+        direction: 'DEBIT',
+        organizationId,
+        accountId: f.wallet.ledgerAccountId,
+      }),
+    ]);
+  });
+
+  it('rejects invalid routing, caller and environment before asking for evidence', async () => {
+    const { mock } = await recordedRefund(
+      new MockPaymentProvider(0, new MockPaymentProviderFixtureStore()),
+    );
+    const lookup = jest.spyOn(mock, 'getRefundStatus');
+    const f = recovery('REFUND', originalTerms);
+    const { notice, context, deliver, ownership } = delivery(f, 'REFUND', mock);
+    const forbidden = { code: 'FORBIDDEN', message: RastaError.forbidden().message };
+    for (const body of [
+      null,
+      {},
+      { ...notice, organizationId: 'other' },
+      { ...notice, paymentIntentId: 'other' },
+      { ...notice, providerReference: 'mock_other' },
+    ]) {
+      await expect(deliver(body)).rejects.toMatchObject(forbidden);
+    }
+    await expect(deliver(notice, creator)).rejects.toMatchObject(forbidden);
+    await expect(deliver(notice, { ...context, roles: [] })).rejects.toMatchObject(forbidden);
+    await expect(deliver(notice, { ...context, organizationId: 'other' })).rejects.toMatchObject(
+      forbidden,
+    );
+    Object.assign(f.env, { NODE_ENV: 'production' });
+    await expect(deliver()).rejects.toMatchObject(forbidden);
+    expect(f.tx.paymentIntent.findUnique).not.toHaveBeenCalled();
+    Object.assign(f.env, { NODE_ENV: 'test' });
+    f.intent.providerReference = 'mock_other';
+    await expect(deliver()).rejects.toMatchObject(forbidden);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(ownership.escalate).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('requires an explicit fixture with the original tenant even for identical references', async () => {
+    const foreign = new MockPaymentProvider(0, new MockPaymentProviderFixtureStore());
+    await recordedRefund(foreign, 'other');
+    const ordinary = await recordedRefund();
+    const f = recovery('REFUND', originalTerms);
+    for (const mock of [foreign, ordinary.mock]) {
+      const worker = delivery(f, 'REFUND', mock);
+      await expect(worker.deliver()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+    expect(f.tx.paymentIntent.findUnique).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('ignores a claimed refund without an authoritative provider record', async () => {
+    const mock = new MockPaymentProvider(0, new MockPaymentProviderFixtureStore());
+    await mock.authorize({
+      ...operatorAttempt,
+      ...originalTerms,
+      organizationId,
+      idempotencyKey: key,
+    });
+    await mock.capture({ ...operatorAttempt, ...originalTerms, idempotencyKey: key });
+    const f = recovery('REFUND', originalTerms);
+    const worker = delivery(f, 'REFUND', mock);
+    await expect(
+      worker.deliver({ ...worker.notice, outcome: 'REFUNDED', authoritative: true }),
+    ).resolves.toBe('noop');
+    expect(worker.ownership.finish).not.toHaveBeenCalled();
+    expect(worker.tasks.retryLater).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  });
 });

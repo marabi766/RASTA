@@ -35,6 +35,7 @@ type CapturedPayment = Readonly<CaptureTerms> & {
 type MockPayment = { status: 'AUTHORIZED' | 'FAILED' } | CapturedPayment;
 
 type MockAttempt = {
+  readonly organizationHash: string;
   readonly captureHash: string;
   readonly authorization: {
     readonly requestHash: string;
@@ -163,6 +164,7 @@ export class MockPaymentProvider implements PaymentProvider {
    * remains `payment_intent` in this service's own database.
    */
   private readonly records: MockPaymentState;
+  private readonly fixtureBacked: boolean;
 
   /**
    * It cannot vouch for an absence (Codex on #164, HIGH 2). Its memory is one
@@ -177,7 +179,22 @@ export class MockPaymentProvider implements PaymentProvider {
     private readonly latencyMs = 0,
     fixture?: MockPaymentProviderFixtureStore,
   ) {
+    this.fixtureBacked = fixture instanceof MockPaymentProviderFixtureStore;
     this.records = fixture?.[fixtureState] ?? new MockPaymentState();
+  }
+
+  matchesFixtureAuthorization(
+    organizationId: string,
+    paymentIntentId: string,
+    providerReference: string,
+  ): boolean {
+    const attempt = this.records.attempts.get(paymentIntentId);
+    return (
+      this.fixtureBacked &&
+      attempt?.organizationHash === fingerprint(organizationId) &&
+      attempt.authorization.result.outcome === 'AUTHORIZED' &&
+      attempt.authorization.result.providerReference === providerReference
+    );
   }
 
   async authorize(request: AuthorizeRequest): Promise<AuthorizeResult> {
@@ -221,6 +238,7 @@ export class MockPaymentProvider implements PaymentProvider {
       : { outcome: 'AUTHORIZED', providerReference, simulated: true };
     this.records.authorizationKeys.add(key);
     this.records.attempts.set(paymentIntentId, {
+      organizationHash: fingerprint(organizationId),
       captureHash: terms,
       authorization: { requestHash, result },
     });
