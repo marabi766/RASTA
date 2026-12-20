@@ -209,6 +209,35 @@ it('shows zero matches without losing the full summary and resets through the al
   expect(reset).toContain('صدور ۱');
 });
 
+it('preserves fully compensated issuance history through an empty retained filter and reset', async () => {
+  const fullyCompensated = {
+    ...mixed,
+    history: mixed.history.filter((row) => row.compensationPoints < 0),
+    summary: { originalPoints: '2100', compensationPoints: '-2100', remainingPoints: '0' },
+  };
+  const all = issuanceSection(await render(member(), fullyCompensated));
+  const retained = issuanceSection(
+    await render(member(), fullyCompensated, 200, filterQuery(all, 'retained')),
+  );
+  const fullTotals = /کل سابقه.*>۲٬۱۰۰<.*>−۲٬۱۰۰<.*>۰</;
+  expect(retained).toMatch(fullTotals);
+  expect(retained).toContain('با امتیاز باقی‌مانده (۰)');
+  expect(retained).toContain('باطل‌شده با کسر کامل امتیاز (۲)');
+  expect(retained).toMatch(/۰ مورد انتخاب‌شده.*>۰<.*>۰<.*>۰</);
+  expect(retained).toContain('موردی با این فیلتر پیدا نشد');
+  expect(retained).not.toMatch(/<details|هنوز امتیازی|باطل‌شده\)/);
+
+  const reset = issuanceSection(
+    await render(member(), fullyCompensated, 200, filterQuery(retained, null)),
+  );
+  expect(reset).toEqual(all);
+  expect(reset).toMatch(fullTotals);
+  expect(reset).toContain('جزئیات ۲ مورد صدور');
+  expect(reset).toMatch(
+    /صدور ۱ \(باطل‌شده\).*۲٬۰۰۱.*−۲٬۰۰۱.*>۰<.*صدور ۲ \(باطل‌شده\).*۹۹.*−۹۹.*>۰</,
+  );
+});
+
 it('ignores unknown, repeated and stale filter values without reflecting them', async () => {
   for (const query of [
     { ctx: pageContext(member()), issuance: issued.issuanceId },
