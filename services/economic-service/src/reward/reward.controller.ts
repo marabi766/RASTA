@@ -29,6 +29,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ENV } from '../tokens';
 import {
   type IssuanceHistoryEntry,
+  issuanceHistoryDefaultLimit,
+  issuanceHistoryMaxLimit,
+  issuanceHistoryRequest,
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
@@ -98,7 +101,14 @@ import {
   type UpdateRewardRuleDto,
 } from './dto';
 
-const issuanceQuery = z.strictObject({});
+const issuanceQuery = issuanceHistoryRequest.extend({
+  limit: z
+    .string()
+    .regex(/^[1-9][0-9]*$/)
+    .transform(Number)
+    .pipe(issuanceHistoryRequest.shape.limit.unwrap())
+    .optional(),
+});
 const purchaseStatementQuery = z.strictObject({});
 const purchasePointFields = {
   originalPoints: { type: 'string', pattern: '^[1-9][0-9]*$' },
@@ -109,6 +119,7 @@ const purchaseReversalsQuery = z.strictObject({});
 interface IssuanceView {
   source: 'FIXTURE';
   history: readonly IssuanceHistoryEntry[];
+  nextCursor?: string;
   summary: Record<'originalPoints' | 'compensationPoints' | 'remainingPoints', string>;
 }
 
@@ -191,10 +202,23 @@ export class RewardController {
   @Roles(...issuanceReaderRoles)
   @RequirePlatformUserId()
   @Header('Cache-Control', 'private, no-store')
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: { type: 'integer', minimum: 1, maximum: issuanceHistoryMaxLimit },
+    description: `Omit both parameters for full history. With cursor alone, returns up to ${issuanceHistoryDefaultLimit} rows.`,
+  })
+  @ApiQuery({
+    name: 'cursor',
+    required: false,
+    type: String,
+    description: 'Pass nextCursor to resume after that issuance in your active organization.',
+  })
+  @ApiBadRequestResponse({ description: 'Invalid query or cursor outside this history.' })
   @ApiOperation({
     summary: 'The caller’s simulated insurance issuance points in the active organization',
     description:
-      'Local fixtures only. One row per award in posting order, with a signed compensation for revocation. Totals are decimal strings. No spendable balance or credit. Requires insurance, rewards and an explicitly supplied simulation.',
+      'Local fixtures only. One row per award in posting order, with a signed compensation for revocation. Totals are decimal strings across the entire history at read time. No spendable balance or credit. Requires insurance, rewards and an explicitly supplied simulation.',
   })
   @ApiOkResponse({
     schema: {
@@ -203,6 +227,10 @@ export class RewardController {
       required: ['source', 'history', 'summary'],
       properties: {
         source: { type: 'string', enum: ['FIXTURE'] },
+        nextCursor: {
+          type: 'string',
+          description: 'Last issuance ID, present only when more rows exist.',
+        },
         history: {
           type: 'array',
           items: {
@@ -230,7 +258,7 @@ export class RewardController {
       },
     },
   })
-  myIssuance(@Query(zodPipe(issuanceQuery)) _query: z.infer<typeof issuanceQuery>): IssuanceView {
+  myIssuance(@Query(zodPipe(issuanceQuery)) query: z.infer<typeof issuanceQuery>): IssuanceView {
     this.assertAccess();
     const { authType, organizationId, userId } = getContext();
     if (
@@ -243,12 +271,13 @@ export class RewardController {
       throw RastaError.forbidden();
 
     const scope = { organizationId, beneficiaryUserId: userId };
-    const history = this.issuance.history(scope);
-    const summary = this.issuance.summary(scope);
-    if (!history || !summary) throw RastaError.forbidden();
+    const page = this.issuance.historyPage(scope, query);
+    if (!page) throw RastaError.forbidden();
+    const { history, summary, nextCursor } = page;
     return {
       source: 'FIXTURE',
       history,
+      ...(nextCursor ? { nextCursor } : {}),
       summary: {
         originalPoints: summary.originalPoints.toString(),
         compensationPoints: summary.compensationPoints.toString(),

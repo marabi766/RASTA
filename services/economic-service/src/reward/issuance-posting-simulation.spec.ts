@@ -1041,6 +1041,36 @@ describe('isolated issuance awards', () => {
     expect(readIssuance).toHaveBeenCalledTimes(3);
   });
 
+  it('resumes in posting order through replay and append without truncating legacy reads', () =>
+    runWithContext(principal(), async () => {
+      const { simulate, recreate, readIssuance } = setup();
+      const terms = { rule: { ...rule, points: 1 }, usage };
+      const ids = Array.from({ length: 28 }, (_, i) => 'award-' + (28 - i));
+      const post = (id: string) => simulate({ ...request, issuanceId: id }, terms);
+      for (const id of ids.slice(0, -1)) {
+        await expect(post(id)).resolves.toMatchObject({ status: 'SIMULATED' });
+      }
+      const page = recreate().historyPage(historyScope, { limit: 1 });
+      expect(page?.history.map((row) => row.issuanceId)).toEqual(ids.slice(0, 1));
+      expect(page?.nextCursor).toBe(ids[0]);
+      expect(page?.summary.remainingPoints).toBe(27n);
+      await expect(post(ids[0])).resolves.toMatchObject({ status: 'REPLAY' });
+      await expect(post(ids[27])).resolves.toMatchObject({ status: 'SIMULATED' });
+      const middle = recreate().historyPage(historyScope, { cursor: page?.nextCursor });
+      expect(middle?.history.map((row) => row.issuanceId)).toEqual(ids.slice(1, 26));
+      expect(middle?.nextCursor).toBe(ids[25]);
+      const last = recreate().historyPage(historyScope, { cursor: middle?.nextCursor, limit: 2 });
+      expect(last?.history.map((row) => row.issuanceId)).toEqual(ids.slice(26));
+      expect(last).not.toHaveProperty('nextCursor');
+      expect(last?.summary.remainingPoints).toBe(28n);
+      expect(
+        recreate()
+          .history(historyScope)
+          ?.map((row) => row.issuanceId),
+      ).toEqual(ids);
+      expect(readIssuance).toHaveBeenCalledTimes(29);
+    }));
+
   it('limits a verified beneficiary to reading their own points', async () => {
     const { simulate, simulation, readIssuance } = setup();
     await expect(simulate()).resolves.toStrictEqual(first);
@@ -1053,6 +1083,17 @@ describe('isolated issuance awards', () => {
     };
     await runWithContext(reader, async () => {
       expect(simulation.history(historyScope)).toHaveLength(1);
+      const page = { cursor: issuanceId, limit: 1 };
+      expect(
+        simulation.historyPage({ ...historyScope, beneficiaryUserId: otherUser }, page),
+      ).toBeNull();
+      expect(
+        simulation.historyPage({ ...historyScope, organizationId: otherTenant }, page),
+      ).toBeNull();
+      expect(
+        simulation.historyPage(historyScope, { ...page, organizationId: otherTenant }),
+      ).toBeNull();
+      expect(simulation.historyPage(historyScope, { limit: 101 })).toBeNull();
       expect(simulation.summary({ ...historyScope, beneficiaryUserId: otherUser })).toBeNull();
       expect(simulation.history({ ...historyScope, organizationId: otherTenant })).toBeNull();
       expect(simulation.reversal(request)).toBeNull();
