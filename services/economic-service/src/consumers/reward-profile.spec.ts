@@ -395,8 +395,8 @@ describe('provincial reward grants', () => {
       const { consumer, rewards, sources, grant, build } = fixture(raw, state);
       expect(rewards.moduleEnabled).toBe(true);
       expect(rewards.grantsAvailable).toBe(false);
-      expect(rewards.purchaseTriggerAvailable).toBe(false);
-      expect(rewards.orderRuleCreationAvailable).toBe(false);
+      expect(rewards.purchaseTriggerAvailable).toBe(true);
+      expect(rewards.orderRuleCreationAvailable).toBe(true);
       await consumer.onModuleInit();
       expect(build).not.toHaveBeenCalled();
       for (const delivery of [

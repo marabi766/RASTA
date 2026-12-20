@@ -11,6 +11,7 @@ import { toRewardRuleView, type RewardRuleRow } from '../shared/views';
 import type {
   CreateParticipationRuleDto,
   CreateRecognitionRuleDto,
+  CreateRewardRuleDto,
   ParticipationRuleApiView,
   RecognitionRuleApiView,
   RewardRuleApiView,
@@ -22,7 +23,7 @@ import { toParticipationRuleApiView } from './participation-views';
 import { toRecognitionRuleApiView } from './recognition-views';
 
 import { RULE_ENDPOINT, rewardChangeCause } from './rule-reservation';
-type RewardRequest = z.infer<typeof legacyCreateRewardRuleSchema>;
+type RewardRequest = CreateRewardRuleDto | z.infer<typeof legacyCreateRewardRuleSchema>;
 
 function requireMatch(matches: unknown): asserts matches {
   if (!matches) throw RastaError.idempotencyKeyReused();
