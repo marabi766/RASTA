@@ -554,6 +554,7 @@ function OfferCeilings({
                     sample: id,
                     adjusted: {
                       premium: raisePremium > 0n ? offer.premiumMinor : controls.limits.premium,
+                      fromPolicy: raisePremium === 0n && controls.limits.fromPolicy === true,
                       deductible:
                         raiseDeductible > 0n ? offer.deductibleMinor : controls.limits.deductible,
                     },
@@ -1582,7 +1583,7 @@ function OfferReview({
           <OfferCeilings
             limits={limits ?? EMPTY_LIMITS}
             recordedPremium={renewal ? recordedPremium : null}
-            adjustment={renewal ? undefined : { tokens: review.tokens, apply: select }}
+            adjustment={{ tokens: review.tokens, apply: select }}
             comparison={comparison}
             samples={samples}
             onChange={select}

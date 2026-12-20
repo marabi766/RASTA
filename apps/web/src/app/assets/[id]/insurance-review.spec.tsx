@@ -121,6 +121,9 @@ const review = {
 };
 const discard = { name: /کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد/ };
 const confirm = { name: /^تأیید شبیه‌سازی/ };
+const adjust = { name: /^تنظیم سقف‌ها برای پیشنهاد/ };
+const adjustA = { name: /^تنظیم سقف‌ها برای پیشنهاد بیمه‌گر نمونهٔ الف/ };
+const adjustB = { name: /^تنظیم سقف‌ها برای پیشنهاد بیمه‌گر نمونهٔ ب/ };
 const reopen = { name: 'نمایش آخرین رسید شبیه‌سازی در این زبانه' };
 
 beforeEach(() => {
@@ -239,6 +242,29 @@ describe('recorded renewal premium ceiling', () => {
     expectNoChoice();
   });
 
+  it('keeps the policy premium linked only when adjusting the deductible alone', () => {
+    const { rerender } = render(page(recorded));
+    fireEvent.click(screen.getByRole('button', usePremium));
+    setCeiling(deductibleLabel, '۳۴٬۹۹۹');
+    fireEvent.click(screen.getByRole('button', adjustA));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue(recorded);
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('35000');
+    expectNoChoice();
+    rerender(page(null));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('');
+
+    rerender(page(recorded));
+    fireEvent.click(screen.getByRole('button', usePremium));
+    setCeiling(deductibleLabel, '۳۴٬۹۹۹');
+    const raise = screen.getByRole('button', adjustB);
+    expect(raise).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال');
+    fireEvent.click(raise);
+    rerender(page(null));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('9223372036854775807');
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('۳۴٬۹۹۹');
+    expectNoChoice();
+  });
+
   it('does not default to the first renewal when the last ceiling is cleared', () => {
     render(page(recorded));
     setCeiling(premiumLabel, recorded);
@@ -280,9 +306,6 @@ describe('new-sale choices', () => {
   const reviewB = { name: 'بررسی پیشنهاد ' + samples.sampleB };
   const reviewA = { name: 'بررسی پیشنهاد ' + samples.sampleA };
   const noMatch = /هیچ‌یک از پیشنهادهای موجود با سقف‌های واردشده/;
-  const adjust = { name: /^تنظیم سقف‌ها برای پیشنهاد/ };
-  const adjustA = { name: /^تنظیم سقف‌ها برای پیشنهاد بیمه‌گر نمونهٔ الف/ };
-  const adjustB = { name: /^تنظیم سقف‌ها برای پیشنهاد بیمه‌گر نمونهٔ ب/ };
   const excessTable = { name: 'مبلغ مازاد بر سقف‌ها برای هر پیشنهاد' };
 
   function excessRows(): string[][] {
@@ -506,10 +529,11 @@ describe('new-sale choices', () => {
       [samples.sampleA, '۱ ریال', '۰ ریال'],
       [samples.sampleB, '۱۰٬۰۰۱ ریال', '۰ ریال'],
     ]);
-    expect(screen.queryByRole('button', adjust)).toBeNull();
     expect(screen.queryByRole('radio')).toBeNull();
     expect(screen.queryByRole('button', confirm)).toBeNull();
-    setCeiling(premiumLabel, '500000');
+    fireEvent.click(screen.getByRole('button', adjustA));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('500000');
+    expect(screen.queryByRole('button', adjust)).toBeNull();
     expect(screen.queryByRole('table', excessTable)).toBeNull();
     expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
     expect(screen.queryByRole('radio', { name: samples.sampleB })).toBeNull();
@@ -855,6 +879,99 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
     expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
     expect(sessionStorage).toHaveLength(0);
   });
+});
+
+it('adjusts renewal limits locally and drops confirmation when switching offers', async () => {
+  action.mockResolvedValueOnce(freshSecond).mockResolvedValueOnce({
+    kind: 'REVIEWED',
+    window: coverageWindow,
+    sample: 'sampleA',
+    offer,
+    confirmation: 'fresh-a',
+  });
+  render(
+    <InsuranceReview
+      {...choiceProps}
+      newSale={undefined}
+      requireSelection={false}
+      review={{ ...review, recoveryKey: 'scope', renewalPolicyId: policyId, preview }}
+    />,
+  );
+  fireEvent.click(screen.getByRole('button', usePremium));
+  setCeiling(deductibleLabel, '۳۴٬۹۹۹');
+  fireEvent.click(screen.getByRole('button', adjustB));
+  expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('510000');
+  expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('35000');
+  const second = screen.getByRole('radio', { name: samples.sampleB });
+  expect(second).toHaveFocus();
+  expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+  expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+  fireEvent.click(second);
+  const table = screen.getByRole('table', { name: /مقایسهٔ پیش از بررسی/ });
+  expect(table).toHaveTextContent(samples.sampleB);
+  expect(table).toHaveTextContent(/۴۲۰٬۰۰۰ ریال.*۵۱۰٬۰۰۰ ریال/);
+  expect(table).toHaveTextContent(formatJalaliDateTime(preview.current.validFrom));
+  expect(table).toHaveTextContent(formatJalaliDateTime(coverageWindow.validTo));
+  expect(action).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole('button', reviewSecond));
+  expect((await screen.findByRole('button', confirm)).closest('form')).toHaveFormValues({
+    [SUBMISSION_FIELD]: freshSecond.confirmation,
+  });
+  fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
+  expect(screen.queryByRole('button', confirm)).toBeNull();
+  expect(screen.getByRole('table', { name: /مقایسهٔ پیش از بررسی/ })).toHaveTextContent(
+    /۴۲۰٬۰۰۰ ریال.*۵۰۰٬۰۰۰ ریال/,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }));
+  expect((await screen.findByRole('button', confirm)).closest('form')).toHaveFormValues({
+    [SUBMISSION_FIELD]: 'fresh-a',
+  });
+  expect(action).toHaveBeenCalledTimes(2);
+  for (const [index, token] of [review.tokens.sampleB, review.tokens.sampleA].entries()) {
+    const [asset, policy, previous, form] = reviewCall(index);
+    expect([asset, policy, previous]).toEqual([review.assetId, policyId, { kind: 'IDLE' }]);
+    expect(Array.from(form.entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, token],
+    ]);
+  }
+  expect(sessionStorage.length).toBe(0);
+});
+
+it('stops at renewal review when eligibility expires after adjustment, even with sale offers', async () => {
+  const comparisonHref = '/assets/AST-TEST?renewalPolicyId=INS-TEST#insurance-quotes';
+  action.mockResolvedValueOnce({ kind: 'UNAVAILABLE', comparisonHref });
+  render(
+    <InsuranceReview
+      {...choiceProps}
+      requireSelection={false}
+      review={{
+        ...review,
+        renewalPolicyId: policyId,
+        preview,
+        tokens: { sampleB: review.tokens.sampleB },
+      }}
+    />,
+  );
+  setCeiling(premiumLabel, '0');
+  expect(screen.queryByRole('button', adjustA)).toBeNull();
+  fireEvent.click(screen.getByRole('button', adjustB));
+  fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+  fireEvent.click(screen.getByRole('button', reviewSecond));
+  expect(
+    await screen.findByRole('link', { name: /بازگشت به مقایسهٔ تازهٔ تمدید/ }),
+  ).toHaveAttribute('href', comparisonHref);
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('radio')).toBeNull();
+  expect(action).toHaveBeenCalledTimes(1);
+  const [asset, policy, , form] = reviewCall(0);
+  expect([asset, policy]).toEqual([review.assetId, policyId]);
+  expect(Array.from(form.entries())).toEqual([
+    [CSRF_FIELD, review.csrfToken],
+    [BASELINE_FIELD, review.tokens.sampleB],
+  ]);
+  expect(sessionStorage.length).toBe(0);
 });
 
 it('compares the reviewed renewal fixture at confirmation and requires fresh selection', async () => {
