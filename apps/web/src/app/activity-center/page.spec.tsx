@@ -2,8 +2,14 @@ import { fireEvent, render, screen } from '@testing-library/react';
 
 import CalendarPage from '@/app/calendar/page';
 import OrderPage from '@/app/orders/[id]/page';
+import ReturnPage from '@/app/returns/[id]/page';
 import { currentSession } from '@/server/current-session';
-import { callGateway, callGatewayWrite, GatewayOutcomeUnknownError } from '@/server/gateway';
+import {
+  callGateway,
+  callGatewayWrite,
+  GatewayOutcomeUnknownError,
+  GatewayRequestError,
+} from '@/server/gateway';
 import { personalInbox } from '@/server/notifications';
 import { pageContext } from '@/server/page-context';
 import { registrationAgenda } from '@/server/province-overview';
@@ -25,7 +31,9 @@ jest.mock('@/server/province', () => {
   return {
     ...actual,
     provincePageEnabled: (href: string) =>
-      href === '/orders' ? mockPartsEnabled : actual.provincePageEnabled(href),
+      href === '/orders' || href === '/returns'
+        ? mockPartsEnabled
+        : actual.provincePageEnabled(href),
   };
 });
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
@@ -108,6 +116,22 @@ const orderNotice = {
   actionPath: '/orders/' + orderId,
 };
 const openOrder = 'مشاهدهٔ سفارش';
+const openReturn = 'مشاهدهٔ درخواست بازگشت';
+const returnId = 'RET_' + '0'.repeat(26);
+const otherReturnId = 'RET_' + '1'.repeat(26);
+
+function returnNotice(subjectId: string): typeof unread & {
+  subjectType: string;
+  subjectId: string;
+  actionPath: string;
+} {
+  return {
+    ...unread,
+    subjectType: 'ReturnRequest',
+    subjectId,
+    actionPath: '/returns/' + subjectId,
+  };
+}
 
 function orderSession(...roles: string[]): WebSession {
   return {
@@ -119,11 +143,15 @@ function orderSession(...roles: string[]): WebSession {
   };
 }
 
-function deliverOrderNotice(fields: Record<string, unknown> = {}): void {
+function deliverNotices(...items: Record<string, unknown>[]): void {
   gateway.mockResolvedValueOnce({
     correlationId: 'test',
-    data: { items: [{ ...orderNotice, ...fields }], hasMore: false, nextCursor: null },
+    data: { items, hasMore: false, nextCursor: null },
   });
+}
+
+function deliverOrderNotice(fields: Record<string, unknown> = {}): void {
+  deliverNotices({ ...orderNotice, ...fields });
 }
 
 async function inboxPage(
@@ -276,6 +304,100 @@ it.each([
   current.mockResolvedValue(orderSession('SUPPLIER'));
   deliverOrderNotice(fields);
   render(await inboxPage());
+  expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
+  expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
+});
+
+it('keeps distinct returns and the order in one inbox, scoped to the acting organization', async () => {
+  const buyer = orderSession('PROCUREMENT_USER');
+  current.mockResolvedValue(buyer);
+  deliverNotices(
+    returnNotice(returnId),
+    { ...returnNotice(otherReturnId), id: 'NTF_second', state: 'READ' },
+    { ...orderNotice, id: 'NTF_order' },
+  );
+  const view = render(await inboxPage());
+  const links = screen.getAllByRole<HTMLAnchorElement>('link', { name: openReturn });
+  const context = pageContext(buyer);
+  expect(links.map((link) => link.getAttribute('href'))).toEqual([
+    '/returns/' + returnId + '?ctx=' + context,
+    '/returns/' + otherReturnId + '?ctx=' + context,
+  ]);
+  for (const link of links) expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(screen.getByRole('link', { name: openOrder })).toHaveAttribute(
+    'href',
+    orderNotice.actionPath + '?ctx=' + context,
+  );
+  expect(screen.getAllByRole('button', { name: /علامت‌گذاری/ })).toHaveLength(2);
+  expect(gateway).toHaveBeenCalledTimes(1);
+
+  const url = new URL(links[0]!.href);
+  const follow = (): ReturnType<typeof ReturnPage> =>
+    ReturnPage({
+      params: Promise.resolve({ id: url.pathname.slice('/returns/'.length) }),
+      searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+    });
+  gateway.mockRejectedValueOnce(new GatewayRequestError(404, 'not-a-party'));
+  view.rerender(await follow());
+  expect(screen.getByText('این درخواست بازگشت پیدا نشد')).toBeVisible();
+  expect(gateway.mock.calls[1]![0].path).toBe('/v1/returns/' + returnId);
+  for (const [request] of gateway.mock.calls) {
+    expect(request.method ?? 'GET').toBe('GET');
+    expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG-TEST-B');
+  }
+  current.mockResolvedValue({ ...buyer, organizationId: 'ORG-TEST-A' });
+  await expect(follow()).rejects.toThrow(/^\/returns$/);
+  current.mockResolvedValue(buyer);
+  url.searchParams.set('ctx', 'tampered');
+  await expect(follow()).rejects.toThrow(/^\/returns$/);
+  expect(gateway).toHaveBeenCalledTimes(2);
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('links a return-only calendar item for a reader without offering a read mutation', async () => {
+  const reader = orderSession('UNION_ADMIN');
+  current.mockResolvedValue(reader);
+  deliverNotices(returnNotice(returnId));
+  render(await calendarPage({ ctx: pageContext(reader), date: '1403-01-01' }));
+  expect(screen.getByRole('link', { name: openReturn })).toHaveAttribute(
+    'href',
+    '/returns/' + returnId + '?ctx=' + pageContext(reader),
+  );
+  expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
+  expect(screen.queryByRole('button', { name: /علامت‌گذاری/ })).toBeNull();
+});
+
+it.each([
+  ['disabled parts', ['SUPPLIER'], false],
+  ['permission in another organization only', ['OPERATOR'], true],
+  ['auditor with a buyer role', ['AUDITOR', 'PROCUREMENT_USER'], true],
+] as const)('omits the return ID and link for %s', async (_label, roles, enabled) => {
+  mockPartsEnabled = enabled;
+  current.mockResolvedValue(orderSession(...roles));
+  deliverNotices(returnNotice(returnId));
+  const view = render(await inboxPage());
+  expect(view.container.innerHTML).not.toContain(returnId);
+  expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+  expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { actionPath: '/returns/' + otherReturnId },
+  { actionPath: '/returns/' + returnId + '?ctx=other' },
+  { actionPath: 'https://external.test/returns/' + returnId },
+  { actionPath: null },
+  { subjectType: 'Order' },
+  { subjectId: [returnId] },
+  { subjectType: null, returnId, detail: { href: '/wallet' } },
+  returnNotice(orderId),
+  returnNotice('../wallet'),
+  returnNotice('RET_' + 'I'.repeat(26)),
+])('keeps the message readable without trusting a return destination %j', async (fields) => {
+  current.mockResolvedValue(orderSession('SUPPLIER'));
+  deliverNotices({ ...returnNotice(returnId), ...fields });
+  render(await inboxPage());
+  expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
   expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
   expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
 });
