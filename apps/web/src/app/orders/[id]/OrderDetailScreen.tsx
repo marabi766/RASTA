@@ -1,5 +1,6 @@
 import {
   Alert,
+  ButtonLink,
   EmptyState,
   ErrorState,
   Identifier,
@@ -286,6 +287,7 @@ function buyerGuidance(status: string, offered: readonly OrderCommand[]): string
 
 function WhatNext({
   order,
+  offered,
   isBuyer,
   csrfToken,
   queueToken,
@@ -293,6 +295,7 @@ function WhatNext({
   demoMode,
 }: {
   order: Order;
+  offered: readonly OrderCommand[];
   isBuyer: boolean;
   csrfToken: string;
   queueToken?: string;
@@ -303,12 +306,6 @@ function WhatNext({
     // An empty action list can simply mean it is another party's turn.
     return <p className="text-sm text-content-muted">در این مرحله اقدامی از سوی شما لازم نیست.</p>;
   }
-
-  // Only simulation permits order holds, settlement and refunds.
-  // a supplier still accepts and records delivery, a buyer still disputes.
-  const offered = order.availableActions.filter((command) =>
-    mayOffer(demoMode, MONEY_EFFECTS.order[command]),
-  );
 
   return (
     <div className="flex flex-col gap-4">
@@ -397,6 +394,13 @@ export function OrderDetailScreen({
   }
 
   const order = result.data;
+  // Finance shortcuts must target only forms offered by the order workflow.
+  const offered = order.availableActions.filter((command) =>
+    mayOffer(demoMode, MONEY_EFFECTS.order[command]),
+  );
+  const dispute = offered.find(
+    (command) => command === 'RAISE_DISPUTE' || command === 'RESOLVE_DISPUTE',
+  );
   const progress: StepperOrder = {
     status: order.status,
     confirmedAt: recordedTime(order.confirmedAt),
@@ -481,6 +485,20 @@ export function OrderDetailScreen({
                   مبلغ برگشت وجه در این صفحه مشخص نیست.
                 </p>
               )}
+              <div className="mt-2 flex flex-wrap gap-2">
+                <ButtonLink
+                  href={finance.transactionHref}
+                  tone="quiet"
+                  referrerPolicy="no-referrer"
+                >
+                  مشاهدهٔ جزئیات تراکنش و راهنمای اعتراض
+                </ButtonLink>
+                {dispute && (
+                  <ButtonLink href={`#command-${dispute}`} tone="quiet">
+                    رفتن به فرم {COMMAND_LABELS[dispute]}
+                  </ButtonLink>
+                )}
+              </div>
             </>
           ) : (
             <p>وضعیت تراکنش قابل تأیید نیست.</p>
@@ -491,6 +509,7 @@ export function OrderDetailScreen({
       <Section headingId="order-next" title="اقدام بعدی شما">
         <WhatNext
           order={order}
+          offered={offered}
           isBuyer={isBuyer}
           csrfToken={csrfToken}
           queueToken={queueToken}
