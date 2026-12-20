@@ -428,20 +428,30 @@ function CeilingFields({
 
 function ReceiptCeilings({
   offer,
+  renewal,
+  recordedPremium = null,
   ...controls
-}: CeilingControls & { offer: OfferAmounts }): ReactElement {
+}: CeilingControls & { offer: OfferAmounts; renewal: boolean }): ReactElement {
   const comparison = parseLimits(controls.limits);
+  const label = renewal ? 'رسید تمدید' : 'رسید خرید بیمهٔ جدید';
   return (
-    <CeilingFields {...controls} comparison={comparison} legend="مقایسهٔ رسید تمدید با سقف‌ها">
-      <ReceiptExcesses offer={offer} comparison={comparison} />
+    <CeilingFields
+      {...controls}
+      recordedPremium={renewal ? recordedPremium : null}
+      comparison={comparison}
+      legend={`مقایسهٔ ${label} با سقف‌ها`}
+    >
+      <ReceiptExcesses label={label} offer={offer} comparison={comparison} />
     </CeilingFields>
   );
 }
 
 function ReceiptExcesses({
+  label,
   offer,
   comparison,
 }: {
+  label: string;
   offer: OfferAmounts;
   comparison: ParsedLimits;
 }): ReactElement | null {
@@ -453,8 +463,8 @@ function ReceiptExcesses({
     <div className="flex flex-col gap-1 break-words">
       <p className="font-medium">
         {premiumExcess === 0n && deductibleExcess === 0n
-          ? 'مبالغ رسید تمدید در محدودهٔ سقف‌های واردشده است.'
-          : 'مبالغ رسید تمدید از یک یا هر دو سقف واردشده بیشتر است.'}
+          ? `مبالغ ${label} در محدودهٔ سقف‌های واردشده است.`
+          : `مبالغ ${label} از یک یا هر دو سقف واردشده بیشتر است.`}
       </p>
       <p>مازاد حق بیمهٔ رسید {premium === undefined ? 'بدون سقف' : formatMoney(premiumExcess)}</p>
       <p>
@@ -1201,13 +1211,15 @@ function ReceiptHistory({
     single?.result.kind === 'SIMULATED' && references.includes(single.reference)
       ? single.reference
       : null;
-  const comparison =
-    !pending &&
-    lookup &&
-    lookup.kind !== 'SINGLE' &&
-    lookup.references.every((ref) => references.includes(ref))
-      ? lookup
-      : null;
+  const pair = !pending && lookup?.kind !== 'SINGLE' ? lookup : null;
+  const comparison = pair?.references.every((ref) => references.includes(ref)) ? pair : null;
+  const removed =
+    (single?.result.kind === 'SIMULATED' && opened === null) ||
+    (pair !== null && comparison === null);
+  useLayoutEffect(() => {
+    // Restoring a removed reference in session storage must require a fresh status check.
+    if (removed) startTransition(() => check(null));
+  }, [removed, check]);
   const unavailable = single?.result.kind === 'RECEIPT_UNAVAILABLE';
   if (!references.length && !unavailable) return null;
   const policyLabel = policyNumber ? ' برای بیمه‌نامهٔ ' + policyNumber : '';
@@ -1265,14 +1277,13 @@ function ReceiptHistory({
                   quote={renewal ? undefined : newSale}
                   salePolicies={salePolicies}
                 />
-                {renewal && (
-                  <ReceiptCeilings
-                    offer={result.offer}
-                    limits={limits}
-                    onChange={setLimits}
-                    recordedPremium={source?.premiumMinor ?? null}
-                  />
-                )}
+                <ReceiptCeilings
+                  renewal={renewal}
+                  offer={result.offer}
+                  limits={limits}
+                  onChange={setLimits}
+                  recordedPremium={source?.premiumMinor ?? null}
+                />
               </>
             ) : (
               <>
@@ -1641,8 +1652,9 @@ function OfferReview({
             salePolicies={reopened ? salePolicies : undefined}
           />
         ) : null}
-        {!pending && reopened && renewal && (
+        {!pending && reopened && (
           <ReceiptCeilings
+            renewal={renewal}
             offer={state.offer}
             limits={limits ?? EMPTY_LIMITS}
             onChange={select}
