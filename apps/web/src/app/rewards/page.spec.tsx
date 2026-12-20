@@ -679,6 +679,13 @@ function ruleToken(html: string): string {
   return token;
 }
 
+function grantRuleLinks(html: string): URL[] {
+  return Array.from(
+    html.matchAll(/href="([^"]+)"[^>]*>خریدهای مشمول همین قاعده<\/a>/g),
+    ([, href]) => new URL(href?.replaceAll('&amp;', '&') ?? '', 'http://portal.test'),
+  );
+}
+
 it('binds purchase rule links to this organization, session, member and purpose', async () => {
   const session = member();
   const history = 'purchases';
@@ -716,6 +723,82 @@ it('binds purchase rule links to this organization, session, member and purpose'
   const stale = await render({ ctx: pageContext(switched), history, rule });
   expect(stale).toContain('بازگشت به امتیازهای اخیر');
   expectNotDisclosed(stale, [rule, '۱٬۲۰۰', 'private-']);
+});
+
+it('opens each grant’s own rule history from a two-rule purchase and refuses both links after a tenant switch', async () => {
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  const sibling = { ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 15 };
+  const rewards = [purchaseGrant, sibling];
+  answer({ balance, purchaseSummary: twiceRewarded, rewards });
+  const detail = detailToken(await render(query));
+  answer({
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: twiceRewarded.grossPoints,
+    grants: rewards.map(({ id, points, grantedAt, triggerEvent }) => ({
+      ...owner,
+      id,
+      points,
+      grantedAt,
+      triggerEvent,
+    })),
+  });
+  const full = await render({ ...query, detail });
+  const hidden = ['private-', 'ruleId', 'ruleGrantId', 'RWD_', 'IRR', balance.lifetimeCreditMinor];
+  expectNotDisclosed(full, hidden);
+  const links = grantRuleLinks(full);
+  expect(links).toHaveLength(2);
+  const switched = {
+    ...session,
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+      sub: 'subject',
+      rasta_uid: owner.userId,
+    }),
+  };
+  for (const [index, row, shown, excluded] of [
+    [0, purchaseGrant, '۱٬۲۰۰ امتیاز', '۱۵ امتیاز'],
+    [1, sibling, '۱۵ امتیاز', '۱٬۲۰۰ امتیاز'],
+  ] as const) {
+    const url = links[index];
+    if (!url) throw new Error('Missing grant rule link');
+    const params = Object.fromEntries(url.searchParams);
+    expect(url.pathname + url.hash).toBe('/rewards#recent-grants');
+    expect(params).toEqual({ ...query, rule: expect.any(String) });
+    const rule = params.rule;
+    if (!rule) throw new Error('Missing grant rule token');
+    const body = Buffer.from(rule.split('.')[0] ?? '', 'base64url').toString();
+    expect(JSON.parse(body)).toEqual({ grantId: row.id, exp: expect.any(Number) });
+
+    jest.mocked(currentSession).mockResolvedValue(session);
+    gateway.mockClear();
+    answer({
+      balance,
+      purchaseSummary: {
+        ...singlePurchase,
+        grossPoints: row.points,
+        byRule: [{ ruleGrantId: row.id, grossPoints: row.points, grantCount: 1 }],
+      },
+      rewards: [row],
+    });
+    const filtered = await render(params);
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+      purchasesUrl + '&ruleGrantId=' + row.id,
+    );
+    expect(filtered).toContain('فقط پاداش‌های قاعدهٔ انتخابی');
+    expect(filtered).toContain(shown);
+    expectNotDisclosed(filtered, [...hidden, excluded]);
+
+    jest.mocked(currentSession).mockResolvedValue(switched);
+    gateway.mockClear();
+    const rejected = await render({ ...params, ctx: pageContext(switched) });
+    expect(rejected).toContain('بازگشت به امتیازهای اخیر');
+    expectNotDisclosed(rejected, [...hidden, shown, excluded, rule]);
+    expect(
+      gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith(purchasesUrl)),
+    ).toEqual([]);
+  }
 });
 
 it('withholds duplicate orders, foreign grants, mixed rules and changed anchors on drill-down', async () => {
@@ -858,6 +941,15 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
   expect(full).toContain('پاداش‌های همهٔ قواعد');
   expect(full).toContain('۱۸ امتیاز');
   expect(full).toContain(href(tailParams));
+  const links = grantRuleLinks(full);
+  expect(links).toHaveLength(2);
+  for (const link of links) {
+    expect(Object.fromEntries(link.searchParams)).toEqual({
+      ctx,
+      ...query,
+      rule: expect.any(String),
+    });
+  }
   answer({
     balance,
     purchaseSummary: { ...summary, grossPoints: 0, orderCount: 0, byRule: [] },

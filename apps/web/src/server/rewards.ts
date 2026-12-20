@@ -64,11 +64,15 @@ function purchaseToken(session: WebSession, grantId: string): string {
   return signPayload(session, purchasePurpose, { grantId }, purchaseLinkSeconds);
 }
 
+function purchaseRuleToken(session: WebSession, grantId: string): string {
+  return signPayload(session, rulePurpose, { grantId }, purchaseLinkSeconds);
+}
+
 export interface PurchaseGroup {
   readonly detailToken?: string;
   readonly outstandingRuleCount?: number;
   subtotal: number;
-  grants: { points: number; grantedAt: string }[];
+  grants: { points: number; grantedAt: string; ruleToken?: string }[];
 }
 
 interface MyRewards {
@@ -273,7 +277,17 @@ export async function fetchMyRewards(
       data: {
         balance: totalPoints,
         rewards,
-        purchaseGroups: [{ subtotal: grossPoints, grants: rewards, outstandingRuleCount }],
+        purchaseGroups: [
+          {
+            subtotal: grossPoints,
+            outstandingRuleCount,
+            grants: grants.map(({ id, points, grantedAt }) => ({
+              points,
+              grantedAt,
+              ruleToken: purchaseRuleToken(session, id),
+            })),
+          },
+        ],
       },
     };
   }
@@ -401,12 +415,7 @@ export async function fetchMyRewards(
               byRule: purchaseSummary.byRule.map(({ ruleGrantId, grossPoints, grantCount }) => ({
                 grossPoints,
                 grantCount,
-                ruleToken: signPayload(
-                  session,
-                  rulePurpose,
-                  { grantId: ruleGrantId },
-                  purchaseLinkSeconds,
-                ),
+                ruleToken: purchaseRuleToken(session, ruleGrantId),
               })),
             },
           }
