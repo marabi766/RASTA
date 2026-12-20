@@ -133,6 +133,7 @@ const maxPollMs = 500;
 export type PreparedSimulation = {
   request: AttemptKey;
   beforeClaim?: () => void;
+  recheckReceipt?: () => Promise<void>;
   beforeDispatch: () => Promise<void>;
 };
 
@@ -181,7 +182,9 @@ export abstract class FixtureIssuanceAdapter<
       const result = await pending;
       // Share the durable outcome, never the caller's authorization. A transfer
       // can happen during provider I/O, the completion write or a replay read.
-      if (result.status === 'SIMULATED') await recheckAccess(prepared.request);
+      if (result.status === 'SIMULATED') {
+        await (prepared.recheckReceipt?.() ?? recheckAccess(prepared.request));
+      }
       return result;
     } catch (error) {
       if (error instanceof RastaError) throw error;

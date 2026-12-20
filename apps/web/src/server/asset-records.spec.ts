@@ -1823,7 +1823,84 @@ describe('reading', () => {
           },
         );
 
-        it('keeps restored terms private when the current policy changes or becomes ineligible', async () => {
+        it('reopens only the saved renewal after expiry with the original scope and key', async () => {
+          const expiry = Date.parse(renewal.validTo);
+          jest.setSystemTime(expiry - 1);
+          const form = await renewalConfirmation();
+          const expired = {
+            ...renewal,
+            status: 'EXPIRED',
+            renewalEligible: false,
+            renewalUnavailableReason: 'EXPIRED',
+          };
+          const posts: { key: string | null; operation: string }[] = [];
+          let closed = false;
+          await withFetch(
+            async (url, init) => {
+              if (String(url) === endpoint + '/insurance-policies') {
+                return answering([closed ? expired : renewal]).impl(url, init);
+              }
+              if (init?.method === 'GET') {
+                expect(closed).toBe(false);
+                return answering(boundRenewal).impl(url, init);
+              }
+              expect(String(url)).toBe(endpoint + '/insurance-simulations');
+              const headers = new Headers(init?.headers);
+              posts.push({
+                key: headers.get('Idempotency-Key'),
+                operation: JSON.parse(String(init?.body)).operation,
+              });
+              return answering(
+                boundReceipt(headers, 'sampleB', {
+                  validFrom: renewing.window.validFrom,
+                  validTo: renewing.window.validTo,
+                  renewalPolicyId: renewal.id,
+                  ownershipBinding: binding,
+                }),
+              ).impl(url, init);
+            },
+            async () => {
+              const policies = () => fetchInsurancePolicies(manager, ASSET);
+              const before = await policies();
+              if (before?.kind !== 'OK') throw new Error('Missing policy');
+              const key = before.data[0]?.renewalRecoveryKey;
+              expect(key).toBeTruthy();
+              const saved = await submit(form, ASSET, renewal.id);
+              expect(saved).toEqual({
+                kind: 'SIMULATED',
+                sample: 'sampleB',
+                window: renewing.window,
+                offer: selected,
+              });
+              closed = true;
+              jest.setSystemTime(expiry);
+              expect(await policies()).toMatchObject({ data: [{ renewalRecoveryKey: key }] });
+              expect(await submit(form, ASSET, renewal.id)).toMatchObject({ kind: 'UNAVAILABLE' });
+              form.delete(SUBMISSION_FIELD);
+              form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);
+              for (const session of [
+                SESSION,
+                {
+                  ...manager,
+                  organizationId: 'ORG_2',
+                  accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+                },
+              ]) {
+                jest.mocked(currentSession).mockResolvedValueOnce(session);
+                expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
+              }
+              expect(await submit(form, ASSET, renewal.id)).toEqual(saved);
+            },
+          );
+          const key = posts[0]?.key;
+          expect(key).toBeTruthy();
+          expect(posts).toEqual([
+            { key, operation: 'RENEWAL_SIMULATION' },
+            { key, operation: 'RENEWAL_STATUS' },
+          ]);
+        });
+
+        it('keeps restored terms private when the current policy changes or ownership is uncertain', async () => {
           const form = await renewalConfirmation();
           form.delete(SUBMISSION_FIELD);
           form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);

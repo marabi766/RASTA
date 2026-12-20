@@ -621,12 +621,12 @@ function PolicyList({
             ) : null}
           </dl>
           {simulationLink}
-          {link && recovery && policy.renewalRecoveryKey && <PolicyReceiptSlot />}
+          {recovery && policy.renewalRecoveryKey && <PolicyReceiptSlot />}
         </VerificationRow>
       );
       return {
         refresh,
-        receipt: view === 'history' && link && recovery && policy.renewalRecoveryKey && (
+        receipt: view === 'history' && recovery && policy.renewalRecoveryKey && (
           <HistoryReceipt
             key={policy.renewalRecoveryKey}
             recoveryKey={policy.renewalRecoveryKey}

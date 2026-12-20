@@ -704,6 +704,22 @@ export function canCompareAfterExpiry(policy: InsurancePolicySummary, now: Date)
   );
 }
 
+// A negative decision without a reason can belong to a prior owner. Only
+// expose recovery for a current owner's policy with an explicit decision.
+function canRecoverRenewal(policy: InsurancePolicySummary, now: Date): boolean {
+  return (
+    canPreviewRenewal(policy, now) ||
+    canCompareAfterExpiry(policy, now) ||
+    (policy.renewalEligible === false &&
+      (policy.renewalUnavailableReason === 'OVERLAP' ||
+        policy.renewalUnavailableReason === 'TOO_EARLY') &&
+      policyId.safeParse(policy.id).success &&
+      policy.coverage === 'THIRD_PARTY' &&
+      policy.status === 'ACTIVE' &&
+      validityWindowOf(policy.validFrom, policy.validTo, now) === 'CURRENT')
+  );
+}
+
 /** Display only. Resolve against this asset's fresh list, never a URL amount or a renewal. */
 export function expiredPolicyBaseline(
   policies: ReadResult<InsurancePolicySummary[]>,
@@ -902,6 +918,7 @@ async function freshReviewContext(
   session: WebSession,
   assetId: string,
   renewalPolicyId: string | null,
+  purpose: 'REVIEW' | 'RECEIPT' = 'REVIEW',
 ): Promise<
   | { kind: 'OK'; renewal?: InsurancePolicySummary }
   | { kind: 'UNAVAILABLE' }
@@ -915,7 +932,8 @@ async function freshReviewContext(
     if (policies?.kind === 'FORBIDDEN' || policies?.kind === 'NOT_FOUND') return undefined;
     if (policies?.kind === 'UNAVAILABLE') return { kind: 'READ_FAILED' };
     const policy = uniquePolicy(policies, renewalPolicyId);
-    if (!policy || !canPreviewRenewal(policy, new Date())) return { kind: 'UNAVAILABLE' };
+    const allowed = purpose === 'RECEIPT' ? canRecoverRenewal : canPreviewRenewal;
+    if (!policy || !allowed(policy, new Date())) return { kind: 'UNAVAILABLE' };
     renewal = policy;
   }
   return { kind: 'OK', renewal };
@@ -1033,7 +1051,12 @@ export async function confirmInsuranceSimulation(
   // Only an interrupted pre-dispatch confirmation may offer another confirmation.
   const readFailure =
     operation === 'CONFIRM' ? { ...retry, retryConfirmation: true as const } : retry;
-  const fresh = await freshReviewContext(session, assetId, renewalPolicyId);
+  const fresh = await freshReviewContext(
+    session,
+    assetId,
+    renewalPolicyId,
+    operation === 'RENEWAL_STATUS' && restored ? 'RECEIPT' : 'REVIEW',
+  );
   if (fresh?.kind === 'READ_FAILED') return readFailure;
   if (!fresh || fresh.kind !== 'OK') return fresh;
   const { renewal } = fresh;
@@ -1265,7 +1288,7 @@ export async function fetchInsurancePolicies(
             },
           }
         : {}),
-      ...(canReview && canPreviewRenewal(row, now)
+      ...(canReview && canRecoverRenewal(row, now)
         ? { renewalRecoveryKey: insuranceRecoveryKey(session, assetId, row.id) }
         : {}),
     })),
