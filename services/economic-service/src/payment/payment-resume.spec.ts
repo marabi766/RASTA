@@ -6,7 +6,11 @@ import responses from '../../../../packages/testing/fixtures/wallet-top-up-respo
 import { refundJournal, topUpJournal } from '../../test/payment-journal.fixture';
 import { paymentJournals, platformId } from '../../test/payment-journals';
 import type { EconomicEnv } from '../config/env';
-import { ECONOMIC_EVENTS, paymentReconciliationEscalatedPayload } from '../events/events';
+import {
+  ECONOMIC_EVENTS,
+  paymentFailedPayload,
+  paymentReconciliationEscalatedPayload,
+} from '../events/events';
 import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
@@ -169,21 +173,14 @@ function retry(
     ownerOf: jest.fn(),
   };
   ledger.ownerOf.mockReturnValue(platformId);
-  const evidence = paymentJournals(
-    intent,
-    wallet.ledgerAccountId,
-    journalId,
-    'sample-reversal',
-  );
+  const evidence = paymentJournals(intent, wallet.ledgerAccountId, journalId, 'sample-reversal');
   tx.journal.findMany.mockImplementation(() =>
     intent.status === 'REFUNDED' || ledger.reverse.mock.calls.length > 0
       ? [{ ...evidence.journal, reversedBy: { id: evidence.reversal.id } }, evidence.reversal]
       : [evidence.journal],
   );
   const wallets = new WalletService(repository, ledger as unknown as LedgerService, prisma, env);
-  const credit = jest
-    .spyOn(wallets, 'credit')
-    .mockResolvedValue({ journalId, balances });
+  const credit = jest.spyOn(wallets, 'credit').mockResolvedValue({ journalId, balances });
   const lock = jest.spyOn(repository, 'lock').mockResolvedValue([wallet]);
   const provider = {
     name: 'mock',
@@ -211,7 +208,12 @@ function retry(
     bearer = 'sample-access',
   ) =>
     runWithContext(actor, async () =>
-      controller.topUp(walletId, key, { amountMinor, instrument }, bearer ? 'Bearer ' + bearer : undefined),
+      controller.topUp(
+        walletId,
+        key,
+        { amountMinor, instrument },
+        bearer ? 'Bearer ' + bearer : undefined,
+      ),
     );
   const refused = async (actor = creator, amountMinor = '2500'): Promise<void> => {
     await expect(request(actor, amountMinor)).rejects.toMatchObject({
@@ -731,7 +733,9 @@ it.each(responses)(
 
 it('rejects a missing bearer before claiming or crediting a top-up', async () => {
   const f = retry('purged', 'AUTHORIZED');
-  await expect(f.request(creator, '2500', undefined, '')).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+  await expect(f.request(creator, '2500', undefined, '')).rejects.toMatchObject({
+    code: 'UNAUTHENTICATED',
+  });
   expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
   expect(f.credit).not.toHaveBeenCalled();
 });
@@ -923,10 +927,9 @@ function topUpReply(reply: unknown) {
       : reply;
 }
 
-function freshTopUp(): ReturnType<typeof retry> {
+function freshTopUp(mock = new MockPaymentProvider()): ReturnType<typeof retry> {
   const f = retry('purged', 'CREATED');
   f.tx.paymentIntent.findUnique.mockResolvedValueOnce(null);
-  const mock = new MockPaymentProvider();
   f.provider.authorize.mockImplementation(mock.authorize.bind(mock));
   f.provider.capture.mockImplementation(mock.capture.bind(mock));
   f.provider.refund.mockImplementation(mock.refund.bind(mock));
@@ -1249,16 +1252,52 @@ it('keeps the hold when the provider switches money mode during the call', async
   expect(f.ledger.reverse).not.toHaveBeenCalled();
 });
 
+function expectSingleFailure(f: ReturnType<typeof retry>, reason: string): void {
+  const failures = f.ledger.enqueue.mock.calls.filter(
+    ([, event]) => event.eventName === ECONOMIC_EVENTS.PAYMENT_FAILED,
+  );
+  expect(failures).toHaveLength(1);
+  const [tx, event] = failures[0]!;
+  expect(tx).toBe(f.tx);
+  expect(event).toMatchObject({ aggregateId: f.intent.id, organizationId });
+  const payload = paymentFailedPayload.strict().parse(event.payload);
+  expect(payload).toEqual({
+    paymentIntentId: f.intent.id,
+    organizationId,
+    amountMinor: '2500',
+    currency: 'IRR',
+    provider: 'mock',
+    simulated: true,
+    reason,
+    failedAt: expect.any(String),
+  });
+  expect(f.intent).toMatchObject({
+    status: 'FAILED',
+    transactionId: null,
+    failureReason: 'CAPTURE_NOT_CREDITED',
+    failedAt: new Date(payload.failedAt),
+  });
+  expect(f.provider.capture).toHaveBeenCalledTimes(1);
+  expect(f.provider.refund).toHaveBeenCalledTimes(1);
+  expect(f.credit).not.toHaveBeenCalled();
+  expect(f.ledger.post).not.toHaveBeenCalled();
+  expect(f.ledger.reverse).not.toHaveBeenCalled();
+}
+
 it('compensates a real mock capture once with the exact uncredited attempt', async () => {
   const f = freshTopUp();
+  retainClaim(f.tx.idempotencyKey);
   f.tx.transaction.create.mockRejectedValueOnce(
     RastaError.internal('sample capture write failure'),
   );
-  await expect(f.request()).resolves.toMatchObject({
+  const receipt = await f.request();
+  expect(receipt).toMatchObject({
     status: 'FAILED',
     failureReason: 'CAPTURE_NOT_CREDITED',
+    balances: null,
   });
-  expect(f.provider.refund).toHaveBeenCalledTimes(1);
+  await expect(f.request()).resolves.toEqual(receipt);
+  expectSingleFailure(f, 'CAPTURE_COMPENSATED');
   expect(f.provider.refund).toHaveBeenCalledWith(
     expect.objectContaining({
       ...defaultTerms,
@@ -1266,7 +1305,34 @@ it('compensates a real mock capture once with the exact uncredited attempt', asy
       paymentIntentId: f.intent.id,
     }),
   );
-  expect(f.credit).not.toHaveBeenCalled();
+  expect(f.reconciliation.recordOutcome).not.toHaveBeenCalled();
+  expect(f.ledger.enqueue.mock.calls.map(([, event]) => event.eventName)).toEqual([
+    'PAYMENT_AUTHORIZED',
+    'PAYMENT_FAILED',
+  ]);
+});
+
+it('preserves the specific wallet limit reason after immediate compensation and replay', async () => {
+  const f = freshTopUp();
+  f.credit.mockRejectedValueOnce(walletBalanceLimit(walletId));
+  const receipt = await f.request();
+  expect(receipt).toMatchObject({
+    status: 'FAILED',
+    failureReason: 'WALLET_BALANCE_LIMIT',
+    balances: null,
+  });
+  await expect(f.request()).resolves.toEqual(receipt);
+  expect(f.intent.failureReason).toBe('WALLET_BALANCE_LIMIT');
+  expect(f.credit).toHaveBeenCalledTimes(1);
+  expect(f.provider.refund).toHaveBeenCalledTimes(1);
+  expect(f.ledger.enqueue).toHaveBeenCalledTimes(2);
+  expect(f.ledger.enqueue).toHaveBeenLastCalledWith(
+    f.tx,
+    expect.objectContaining({
+      eventName: ECONOMIC_EVENTS.PAYMENT_FAILED,
+      payload: expect.objectContaining({ reason: 'WALLET_BALANCE_LIMIT' }),
+    }),
+  );
 });
 
 it('keeps the hold unresolved when the restarted mock has no capture evidence', async () => {
@@ -1615,6 +1681,21 @@ function recovery(kind: ClaimedTask['kind'] = 'REFUND', terms = defaultTerms) {
     f.tx.walletHold.findFirst.mockResolvedValue(null);
     f.tx.walletHold.findUnique.mockResolvedValue(null);
   }
+  const worker = recoveryWorker(f, kind);
+  const { run, ownership, tasks } = worker;
+  const escalated = async (outcome: string): Promise<void> => {
+    await expect(run()).resolves.toBe('escalated');
+    expect(ownership.escalate).toHaveBeenCalledWith(f.tx, outcome, false);
+    expect(ownership.finish).not.toHaveBeenCalled();
+    expect(tasks.recordOutcome).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+  };
+  return { ...f, ...worker, escalated };
+}
+
+function recoveryWorker(f: Omit<ReturnType<typeof retry>, 'request'>, kind: ClaimedTask['kind']) {
   const task: ClaimedTask = {
     id: 'sample-task',
     organizationId,
@@ -1656,16 +1737,7 @@ function recovery(kind: ClaimedTask['kind'] = 'REFUND', terms = defaultTerms) {
     f.env,
   );
   const run = () => runWithContext(creator, () => reconciler.reconcile(task));
-  const escalated = async (outcome: string): Promise<void> => {
-    await expect(run()).resolves.toBe('escalated');
-    expect(ownership.escalate).toHaveBeenCalledWith(f.tx, outcome, false);
-    expect(ownership.finish).not.toHaveBeenCalled();
-    expect(tasks.recordOutcome).not.toHaveBeenCalled();
-    expect(f.release).not.toHaveBeenCalled();
-    expect(f.ledger.reverse).not.toHaveBeenCalled();
-    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
-  };
-  return { ...f, run, escalated, getRefundStatus, query, confirmed, task, ownership, tasks };
+  return { run, getRefundStatus, query, confirmed, task, ownership, tasks };
 }
 
 it('keeps reconciliation pending when a credit contradicts a confirmed return', async () => {
@@ -1685,6 +1757,49 @@ it('keeps reconciliation pending when a credit contradicts a confirmed return', 
 const insufficientFunds = 'fail-refund:INSUFFICIENT_FUNDS';
 const hangingRefund = 'hang-refund:';
 const lostRefund = 'lose-refund:';
+
+it('recovers a lost compensation reply once across duplicate task and top-up delivery', async () => {
+  const mock = new MockPaymentProvider();
+  const f = freshTopUp(mock);
+  f.tx.transaction.create.mockRejectedValueOnce(
+    RastaError.internal('sample capture write failure'),
+  );
+  const request = () => f.request(creator, '2500', lostRefund);
+  await expect(request()).rejects.toMatchObject(unresolvedTopUp);
+  expect(f.intent.failureReason).toBe(CAPTURED_REFUND_UNKNOWN);
+
+  const worker = recoveryWorker(f, 'UNCREDITED_REFUND');
+  worker.getRefundStatus.mockImplementation(mock.getRefundStatus.bind(mock));
+  await expect(worker.run()).resolves.toBe('resolved_uncredited');
+  worker.ownership.verify.mockResolvedValue(false);
+  await expect(worker.run()).resolves.toBe('lost_lease');
+  await expect(request()).resolves.toMatchObject({
+    status: 'FAILED',
+    failureReason: 'CAPTURE_NOT_CREDITED',
+    balances: null,
+  });
+  expectSingleFailure(f, 'CAPTURE_NOT_CREDITED');
+  expect(worker.getRefundStatus).toHaveBeenCalledTimes(1);
+  expect(worker.ownership.finish).toHaveBeenCalledTimes(1);
+  expect(worker.tasks.recordOutcome).toHaveBeenCalledTimes(1);
+  expect(f.ledger.enqueue).toHaveBeenLastCalledWith(
+    f.tx,
+    expect.objectContaining({
+      eventName: ECONOMIC_EVENTS.PAYMENT_RECONCILIATION_RESOLVED,
+      payload: expect.objectContaining({
+        paymentIntentId: f.intent.id,
+        organizationId,
+        resolution: 'UNCREDITED_REFUNDED',
+      }),
+    }),
+  );
+  expect(f.ledger.enqueue.mock.calls.map(([, event]) => event.eventName)).toEqual([
+    'PAYMENT_AUTHORIZED',
+    'PAYMENT_CAPTURE_UNRECONCILED',
+    'PAYMENT_FAILED',
+    'PAYMENT_RECONCILIATION_RESOLVED',
+  ]);
+});
 
 it('releases the hold once for an exact mock decline and its same-key retry', async () => {
   const f = refundRetry('FAILED');
@@ -1868,34 +1983,37 @@ it('keeps the hold if the adapter rewrites the requested amount before replying'
   expect(f.release).not.toHaveBeenCalled();
 });
 
-describe.each([100n, 200n])('unsupported refund currency against a 100 IRR refund %#', (amountMinor) => {
-  const terms = { amountMinor, currency: 'USD' };
+describe.each([100n, 200n])(
+  'unsupported refund currency against a 100 IRR refund %#',
+  (amountMinor) => {
+    const terms = { amountMinor, currency: 'USD' };
 
-  it('refuses the intent before placing a hold or asking for a refund', async () => {
-    const { reply } = await recordedRefund();
-    const f = refundRetry('REFUNDED', terms);
-    f.provider.refund.mockResolvedValue(reply);
-    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
-    expect(f.place).not.toHaveBeenCalled();
-    expect(f.provider.refund).not.toHaveBeenCalled();
-    expect(f.release).not.toHaveBeenCalled();
-    expect(f.ledger.reverse).not.toHaveBeenCalled();
-    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
-  });
-
-  it('escalates before lookup and preserves the original refund', async () => {
-    const { mock, original, reply, status } = await recordedRefund();
-    const f = recovery('REFUND', terms);
-    await expect(mock.getRefundStatus(f.query)).resolves.toMatchObject({
-      refund: 'UNKNOWN',
-      authoritative: false,
+    it('refuses the intent before placing a hold or asking for a refund', async () => {
+      const { reply } = await recordedRefund();
+      const f = refundRetry('REFUNDED', terms);
+      f.provider.refund.mockResolvedValue(reply);
+      await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(f.place).not.toHaveBeenCalled();
+      expect(f.provider.refund).not.toHaveBeenCalled();
+      expect(f.release).not.toHaveBeenCalled();
+      expect(f.ledger.reverse).not.toHaveBeenCalled();
+      expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
     });
-    await f.escalated('INTENT_MISMATCH');
-    expect(f.getRefundStatus).not.toHaveBeenCalled();
-    await expect(mock.refund(original)).resolves.toEqual(reply);
-    await expect(mock.getRefundStatus(original)).resolves.toEqual(status);
-  });
-});
+
+    it('escalates before lookup and preserves the original refund', async () => {
+      const { mock, original, reply, status } = await recordedRefund();
+      const f = recovery('REFUND', terms);
+      await expect(mock.getRefundStatus(f.query)).resolves.toMatchObject({
+        refund: 'UNKNOWN',
+        authoritative: false,
+      });
+      await f.escalated('INTENT_MISMATCH');
+      expect(f.getRefundStatus).not.toHaveBeenCalled();
+      await expect(mock.refund(original)).resolves.toEqual(reply);
+      await expect(mock.getRefundStatus(original)).resolves.toEqual(status);
+    });
+  },
+);
 
 describe('replayed 100 IRR refund against a different amount', () => {
   const terms = { amountMinor: 200n, currency: 'IRR' };

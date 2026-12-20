@@ -741,7 +741,7 @@ export class PaymentService {
       providerReference,
       idempotencyKey,
     } = target;
-    const reason = isWalletBalanceLimit(cause) ? WALLET_BALANCE_LIMIT : 'CAPTURE_NOT_CREDITED';
+    const reason = isWalletBalanceLimit(cause) ? WALLET_BALANCE_LIMIT : CAPTURE_NOT_CREDITED;
     this.logger.error(
       `Payment intent ${intentId} was captured but could not be credited (${reason}); ` +
         'refunding it at the provider',
@@ -1079,7 +1079,10 @@ export class PaymentService {
         currency: updated.currency,
         provider: updated.provider,
         simulated: updated.simulated,
-        reason,
+        // Only reconciliation pairs CAPTURE_NOT_CREDITED with UNCREDITED_REFUNDED.
+        // Preserve the original failure evidence for storage and same-key replay.
+        reason:
+          stage === 'AUTHORIZED' && reason === CAPTURE_NOT_CREDITED ? CAPTURE_COMPENSATED : reason,
         failedAt: updated.failedAt.toISOString(),
       },
     });
@@ -1813,6 +1816,8 @@ export function failureCodeFrom(code: string | undefined, fallback: string): str
 }
 
 const FAILURE_CODE = /^[A-Z][A-Z_]{0,63}$/;
+const CAPTURE_NOT_CREDITED = 'CAPTURE_NOT_CREDITED';
+const CAPTURE_COMPENSATED = 'CAPTURE_COMPENSATED';
 
 /**
  * The idempotency key a refund of this intent is asked of the provider with —
