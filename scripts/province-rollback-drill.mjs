@@ -26,12 +26,13 @@ const PROBE_TIMEOUT_MS = 3_000;
 const UNHEALTHY_EXIT = 75;
 const GATEWAY = 'api-gateway';
 const PREVIOUS = ['parts', 'procurement', 'rfq'];
+const MY_QUOTATIONS = '/v1/rfqs/R1/quotations/mine';
 const ENABLED = [
   '/v1/orders',
   '/v1/demand-requests',
   '/v1/aggregations',
   '/v1/rfqs',
-  '/v1/rfqs/R1/quotations/mine',
+  MY_QUOTATIONS,
 ];
 const REWARDS = '/v1/rewards/me';
 const WAREHOUSES = '/v1/warehouses';
@@ -99,6 +100,9 @@ export async function probeFixture(slot, config) {
     if (path === HEALTH) {
       response.statusCode = scenario === '503' ? 503 : 200;
       response.end(slot);
+    } else if (path === MY_QUOTATIONS && process.env.DRILL_RESTORED_ROUTE === '503') {
+      response.statusCode = 503;
+      response.end();
     } else if (required && profile.modules.includes(required)) {
       response.end(marker);
     } else {
@@ -192,7 +196,7 @@ function stageFixture(stage, app, slot) {
   }
 }
 
-/** @typedef {{selection: string, verify: () => void}} Bundle */
+/** @typedef {{selection: string, binding: import('./province-restore-drill.mjs').Binding, verify: () => void}} Bundle */
 
 /** @param {string} root @param {string} slot @param {string[]} modules @returns {Promise<Bundle>} */
 async function assemble(root, slot, modules) {
@@ -224,6 +228,7 @@ async function assemble(root, slot, modules) {
   );
   return {
     selection: JSON.stringify({ slot, profile, pin }),
+    binding: { pin, profileDigest: selection.digest },
     verify() {
       if (
         deploymentDigest(runtime, apps, selection.digest) !== pin ||
@@ -238,28 +243,43 @@ async function assemble(root, slot, modules) {
 
 class DrillError extends Error {}
 
-/** @param {string[]} enabled @param {string[]} disabled @returns {(string | number)[][]} */
-function routeChecks(enabled, disabled) {
+/** @param {string[]} enabled @param {string[]} disabled @param {Buffer} data @returns {(string | number)[][]} */
+function routeChecks(enabled, disabled, data) {
+  const marker = checksum(data);
   return [
-    ...enabled.map((path) => [path, 200, checksum(SEED)]),
+    ...enabled.map((path) => [path, 200, marker]),
     ...disabled.map((path) => [path, 403, '']),
   ];
 }
 
 /**
+ * With recovery inputs the isolated runner owns destination setup and cleanup.
+ * Only a verified rollback can return recovery evidence. The gateway gets a
+ * digest of the pinned readbacks, never database access or raw tenant rows.
  * @param {(root: string) => void} [onSelection] Synchronous fault injection in the private fixture.
  * @param {Scenario} [scenario]
- * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[]}>}
+ * @param {{bundle: import('./province-restore-drill.mjs').Bundle, drill: import('./province-restore-drill.mjs').Drill & {startFresh: () => Promise<void>}, unhealthyRestoredRoute?: boolean}} [recovery]
+ * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: {pin: string, profileDigest: string, databases: string[]}}>}
  */
-export async function rollbackProvinceDrill(onSelection, scenario = '503') {
+export async function rollbackProvinceDrill(onSelection, scenario = '503', recovery) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-rollback-'));
   let phase = 'assembly';
   try {
     const active = join(root, 'active.json');
     const data = join(root, FIXTURE);
-    writeFileSync(data, SEED, { flag: 'wx' });
     const previous = await assemble(root, 'previous', PREVIOUS);
     const candidate = await assemble(root, 'candidate', [...PREVIOUS, 'rewards']);
+
+    phase = 'restore';
+    let restored;
+    if (recovery !== undefined) {
+      if (scenario !== '503' && scenario !== 'misrouted') throw new Error();
+      previous.verify();
+      const { restoreProvinceFixtures } = await import('./province-restore-drill.mjs');
+      restored = await restoreProvinceFixtures(recovery.bundle, recovery.drill, previous.binding);
+    }
+    const seed = restored ? Buffer.from(restored.markerDigest, 'hex') : SEED;
+    writeFileSync(data, seed, { flag: 'wx' });
 
     /** @param {Bundle} bundle */
     function select(bundle) {
@@ -270,25 +290,30 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503') {
       onSelection?.(root);
     }
 
-    /** @param {Bundle} expected @returns {{status: number | null, results: unknown}} */
-    function boot(expected) {
+    /** @param {Bundle} expected @param {boolean} [unhealthyRoute] @returns {{status: number | null, results: unknown}} */
+    function boot(expected, unhealthyRoute = false) {
       const raw = readFileSync(active, 'utf8');
       if (raw !== expected.selection) throw new Error();
       expected.verify();
       const { slot, profile } = JSON.parse(raw);
       const child = spawnSync(process.execPath, ['start.mjs'], {
         cwd: join(root, slot, 'runtime', GATEWAY),
-        env: { RASTA_PROVINCE_PROFILE: profile, DRILL_DATA: data, DRILL_CANDIDATE: scenario },
+        env: {
+          RASTA_PROVINCE_PROFILE: profile,
+          DRILL_DATA: data,
+          DRILL_CANDIDATE: scenario,
+          ...(unhealthyRoute ? { DRILL_RESTORED_ROUTE: '503' } : {}),
+        },
         encoding: 'utf8',
         timeout: TIMEOUT_MS,
       });
-      if (child.error || child.signal || !readFileSync(data).equals(SEED)) throw new Error();
+      if (child.error || child.signal || !readFileSync(data).equals(seed)) throw new Error();
       return { status: child.status, results: JSON.parse(child.stdout) };
     }
 
-    const previousRoutes = routeChecks(ENABLED, DISABLED);
-    function checkPrevious() {
-      const observed = boot(previous);
+    const previousRoutes = routeChecks(ENABLED, DISABLED, seed);
+    function checkPrevious(unhealthyRoute = false) {
+      const observed = boot(previous, unhealthyRoute);
       const expected = [[HEALTH, 200, 'previous'], ...previousRoutes];
       if (observed.status !== 0 || !isDeepStrictEqual(observed.results, expected))
         throw new Error();
@@ -306,14 +331,14 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503') {
       observed = boot(candidate);
       const expected = [
         [HEALTH, 200, 'candidate'],
-        ...routeChecks(CANDIDATE_ENABLED, CANDIDATE_DISABLED),
+        ...routeChecks(CANDIDATE_ENABLED, CANDIDATE_DISABLED, seed),
       ];
       accepted = observed.status === 0 && isDeepStrictEqual(observed.results, expected);
     } finally {
       if (!accepted) {
         phase = 'rollback';
         select(previous);
-        checkPrevious();
+        checkPrevious(recovery?.unhealthyRestoredRoute);
         phase = 'candidate startup';
       }
     }
@@ -338,10 +363,18 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503') {
       !isDeepStrictEqual(observed.results, expectedFailure)
     )
       throw new Error();
+    if (restored) {
+      phase = 'recovery verification';
+      await restored.recheck();
+      previous.verify();
+      if (readFileSync(active, 'utf8') !== previous.selection || !readFileSync(data).equals(seed))
+        throw new Error();
+    }
     return {
       candidateStatus: misrouted ? 200 : 503,
       ...(misrouted ? { failedRoute: REWARDS } : {}),
       restored: 'previous',
+      ...(restored ? { recovery: { ...previous.binding, databases: restored.databases } } : {}),
       enabled: [...ENABLED],
       disabled: [...DISABLED],
     };
