@@ -2,7 +2,7 @@ import type { JSX } from 'react';
 import { ContextField } from '@/app/ContextField';
 import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
-import type { PaymentPage, PaymentRow } from '@/server/payment-intents';
+import type { PaymentHistoryFilter, PaymentPage, PaymentRow } from '@/server/payment-intents';
 import type { ReadResult, TransactionListQuery } from '@/server/wallet';
 import {
   Alert,
@@ -181,7 +181,7 @@ export function PaymentHistory({
   retryHistory,
   transactions,
   context,
-  unresolved,
+  mode,
   restarted,
 }: {
   result: ReadResult<PaymentPage>;
@@ -189,13 +189,19 @@ export function PaymentHistory({
   retryHistory?: { paymentCursor?: string; paymentId?: string };
   transactions: TransactionListQuery;
   context: string;
-  unresolved: boolean;
+  mode: PaymentHistoryFilter;
   restarted: boolean;
 }): JSX.Element {
   const page = result.kind === 'OK' ? result.data : undefined;
   const { status, transactionType, cursor } = transactions;
   const filters = { status, transactionType, cursor };
-  const filter = { ...filters, unresolved: unresolved ? 'true' : undefined };
+  const unresolved = mode === 'unresolved';
+  const pendingRefund = mode === 'pendingRefund';
+  const filter = {
+    ...filters,
+    unresolved: unresolved ? 'true' : undefined,
+    pendingRefund: pendingRefund ? 'true' : undefined,
+  };
   const current = { ...filter, paymentCursor: page?.cursor };
   const retry = selection?.result.kind === 'UNAVAILABLE';
   const paymentId = retry || selection?.result.kind === 'OK' ? selection.id : undefined;
@@ -203,9 +209,11 @@ export function PaymentHistory({
     <Section
       headingId="payment-history"
       title={
-        unresolved
-          ? 'پرداخت‌ها و بازپرداخت‌های تعیین‌تکلیف‌نشده'
-          : 'سوابق افزایش موجودی و بازپرداخت'
+        pendingRefund
+          ? 'بازپرداخت‌های ناتمام'
+          : unresolved
+            ? 'پرداخت‌ها و بازپرداخت‌های تعیین‌تکلیف‌نشده'
+            : 'سوابق افزایش موجودی و بازپرداخت'
       }
       description="همهٔ پرداخت‌ها و بازپرداخت‌های این فهرست شبیه‌سازی شده‌اند و پول واقعی جابه‌جا نمی‌شود."
       actions={
@@ -218,6 +226,15 @@ export function PaymentHistory({
             })}
           >
             {unresolved ? 'نمایش همهٔ سوابق' : 'فقط موارد تعیین‌تکلیف‌نشده'}
+          </ButtonLink>
+          <ButtonLink
+            tone="secondary"
+            href={contextHref(context, HISTORY, {
+              ...filters,
+              pendingRefund: pendingRefund ? undefined : 'true',
+            })}
+          >
+            {pendingRefund ? 'نمایش همهٔ سوابق' : 'فقط بازپرداخت‌های ناتمام'}
           </ButtonLink>
           <form method="get" action={HISTORY}>
             <ContextField context={context} />

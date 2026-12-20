@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 import type { JSX } from 'react';
-import { AppShell, ErrorState, TopBar } from '@/ui';
+import { Alert, AppShell, ButtonLink, ErrorState, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import {
   fetchHolds,
@@ -14,7 +14,12 @@ import { readReleaseFeedback } from '@/server/release-feedback';
 import { restoreTopUp } from '@/server/top-up-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import { fetchPaymentIntent, fetchPaymentIntents, paymentId } from '@/server/payment-intents';
+import {
+  fetchPaymentIntent,
+  fetchPaymentIntents,
+  paymentHistoryFilter,
+  paymentId,
+} from '@/server/payment-intents';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
 import { PaymentHistory } from './PaymentHistory';
 import { WalletScreen } from './WalletScreen';
@@ -122,10 +127,26 @@ export default async function WalletPage({
     return shell(screen);
   }
 
-  const unresolved = params.unresolved === 'true';
+  const parsed = paymentHistoryFilter.safeParse(params);
+  if (!parsed.success) {
+    return shell(
+      <>
+        {screen}
+        <section id="payment-history">
+          <Alert>فیلتر سوابق پرداخت معتبر نیست</Alert>
+          <ButtonLink tone="secondary" href="/wallet#payment-history">
+            نمایش همهٔ سوابق
+          </ButtonLink>
+        </section>
+      </>,
+    );
+  }
+  const filter = parsed.data;
   const cursor = one(params.paymentCursor);
-  const fetchHistory = unresolved ? fetchUnresolvedPaymentIntents : fetchPaymentIntents;
-  const payments = await fetchHistory(session, wallet.data, cursor);
+  const payments =
+    filter === 'unresolved'
+      ? await fetchUnresolvedPaymentIntents(session, wallet.data, cursor)
+      : await fetchPaymentIntents(session, wallet.data, cursor, filter);
   // A resolved payment can disappear from the filtered page between visits.
   // Its own authorized read still determines the outcome.
   const id = paymentId.safeParse(params.paymentId).data;
@@ -152,8 +173,8 @@ export default async function WalletPage({
         }
         transactions={transactions.kind === 'OK' ? query : {}}
         context={context}
-        unresolved={unresolved}
-        restarted={unresolved && !!cursor && payments.kind === 'OK' && !payments.data.cursor}
+        mode={filter}
+        restarted={filter !== 'all' && !!cursor && payments.kind === 'OK' && !payments.data.cursor}
       />
     </>,
   );
