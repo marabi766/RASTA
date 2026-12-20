@@ -1,10 +1,22 @@
+import { HttpStatus } from '@nestjs/common';
 import { currentActor, getContext, RastaError } from '@rasta/nest-common';
 import { isDeepStrictEqual } from 'node:util';
 import { ulid } from 'ulid';
-import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import type { ProcurementAccess } from '../access/access';
+import { type ProcurementEnv, rfqEnabled } from '../config/env';
+import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import type { PolicySnapshot } from '../policy/policy.state-machine';
+import { assertFreshMemberships, type OpeningMemberships } from '../rfq/opening-memberships.client';
+import { openingId } from '../rfq/opening.dto';
+import type { RfqRepository } from '../rfq/rfq.repository';
 import type { DatabaseClock } from '../shared/clock';
+import {
+  completedTargetToken,
+  type IdempotencyStore,
+  type IdempotentRequest,
+} from '../shared/idempotency';
 import type { ApprovalTerms } from './approval-terms';
+import { selectionSchema } from './selection';
 
 export interface ApprovalRequestPreview {
   readonly terms: ApprovalTerms;
@@ -14,6 +26,94 @@ export interface ApprovalRequestPreview {
 
 export type ApprovalReceipt = Readonly<{ approvalId: string }>;
 type Replay = Readonly<{ stored: unknown; targetId: string | undefined }>;
+
+const APPROVAL_ID = /^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+// The original command's namespace in requestBuyerApproval, never the lookup route.
+const APPROVAL_ENDPOINT = 'POST /v1/rfqs/{id}/purchase-order';
+
+interface ReceiptDependencies {
+  readonly env: ProcurementEnv;
+  readonly access: ProcurementAccess;
+  readonly repository: Pick<RfqRepository, 'findRfq'>;
+  readonly memberships: Pick<OpeningMemberships, 'read'>;
+  readonly clock: Pick<DatabaseClock, 'now'>;
+  readonly prisma: Pick<PrismaService, 'client'>;
+  readonly store: Pick<IdempotencyStore, 'hash'>;
+}
+
+/** Recover evidence of submission only. Never claim a key, open a bid or advance a round. */
+export async function recoverApprovalReceipt(
+  { env, access, repository, memberships, clock, prisma, store }: ReceiptDependencies,
+  rfqId: string,
+  command: unknown,
+  { key, replayDeadlineMs }: IdempotentRequest,
+): Promise<ApprovalReceipt> {
+  if (!rfqEnabled(env.RASTA_PROVINCE_PROFILE)) throw RastaError.forbidden('RFQ is disabled');
+  access.assertProcurementEnabled();
+  const caller = access.assertRfqCaller();
+  const { organizationId } = caller;
+  const actor = currentActor({ requirePlatformUserId: true });
+  const parsed = selectionSchema.safeParse(command);
+  if (!openingId.safeParse(rfqId).success || !parsed.success) throw RastaError.validation([]);
+  const rfq = await repository.findRfq(rfqId);
+  if (!rfq || rfq.organizationId !== organizationId || rfq.id !== rfqId)
+    throw RastaError.notFound('PurchaseOrderApproval');
+
+  function authorize(roles: readonly string[]): void {
+    access.assertRfqBuyerRole({ organizationId, roles }, 'command');
+    access.assertRfqBuyerRole({ organizationId, roles }, 'read');
+    if (
+      roles.includes('UNION_ADMIN') ||
+      !env.PROCUREMENT_RFQ_OPEN_ROLES.some((role) => roles.includes(role))
+    )
+      throw RastaError.forbidden('RFQ opening role required');
+  }
+  authorize(caller.roles);
+  const live = await memberships.read(actor.userId).catch(() => {
+    throw RastaError.upstreamUnavailable('identity-service');
+  });
+  authorize(live.memberships.find((m) => m.organizationId === organizationId)?.roles ?? []);
+  const checkWindow = async (): Promise<Date> => {
+    const now = await clock.now(prisma.client);
+    assertFreshMemberships(live.asOf, now, env);
+    if (replayDeadlineMs !== undefined && now.getTime() > replayDeadlineMs)
+      throw new RastaError('REPLAY_WINDOW_CLOSED', 'The time allowed for this request has passed');
+    return now;
+  };
+  await checkWindow();
+  const hash = store.hash({ rfqId, actor, command: parsed.data });
+  // As in selection, even a withdrawn bid disqualifies a supplier-side member.
+  const organizations = [
+    ...new Set([...getContext().organizationIds, ...live.memberships.map((m) => m.organizationId)]),
+  ];
+  const rows = await prisma.client.$queryRaw<{ id: string; token: string; expiresAt: Date }[]>`
+    SELECT a.id, k.claim_token AS token, k.expires_at AS "expiresAt"
+    FROM idempotency_key k
+    JOIN purchase_order_approval_request a ON a.organization_id = k.organization_id
+      AND k.response_body = jsonb_build_object('approvalId', a.id)
+    WHERE k.organization_id = ${organizationId} AND k.endpoint = ${APPROVAL_ENDPOINT}
+      AND k.key = ${key} AND k.request_hash = ${hash}
+      AND k.state = 'COMPLETED' AND k.response_status = ${HttpStatus.ACCEPTED}
+      AND a.organization_id = ${organizationId} AND a.rfq_id = ${rfqId}
+      AND a.quotation_id = ${parsed.data.quotationId} AND a.requester = ${JSON.stringify(actor)}::jsonb
+      AND NOT EXISTS (
+        SELECT 1 FROM quotation q WHERE q.organization_id = a.organization_id AND q.rfq_id = a.rfq_id
+          AND q.supplier_organization_id = ANY(${organizations}::text[])
+      )`.catch(() => {
+    throw RastaError.internal('Could not read purchase order approval');
+  });
+  const now = await checkWindow();
+  const row = rows[0];
+  if (
+    !row ||
+    rows.length !== 1 ||
+    !APPROVAL_ID.test(row.id) ||
+    !(row.expiresAt > now) ||
+    row.token !== completedTargetToken(organizationId, APPROVAL_ENDPOINT, key, row.id)
+  )
+    throw RastaError.notFound('PurchaseOrderApproval');
+  return { approvalId: row.id };
+}
 
 export interface ApprovalRequestAudit {
   readonly action: 'REQUESTED';
@@ -78,12 +178,7 @@ export async function recordApprovalRequest(
   });
   const existing = rows[0];
   if (existing) {
-    if (
-      rows.length !== 1 ||
-      existing.matches !== true ||
-      !/^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(existing.id)
-    )
-      stale();
+    if (rows.length !== 1 || existing.matches !== true || !APPROVAL_ID.test(existing.id)) stale();
     const receipt = { approvalId: existing.id };
     if (replay && (replay.targetId !== existing.id || !isDeepStrictEqual(replay.stored, receipt)))
       stale();
