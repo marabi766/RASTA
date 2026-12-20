@@ -15,11 +15,12 @@ const evidenceSchema = scopeSchema.extend({
   coverage: z.enum(INSURANCE_COVERAGES),
 });
 
-/** Local, read-only lookup. Never send the recorded terms, financials or documents. */
+/** Local, read-only lookup, synchronous or promised. Never send terms, financials or documents. */
 export interface PolicyVerificationAdapter {
   lookup(scope: Scope): unknown;
 }
 
+const FIXTURE_VERIFICATION_TIMEOUT_MS = 1_000;
 const comparedFields = ['policyNumber', 'insurerName', 'coverage'] as const;
 type ComparedField = (typeof comparedFields)[number];
 
@@ -72,15 +73,23 @@ export const fixtureVerification: PolicyVerificationAdapter = {
 
 type Recorded = Scope & Readonly<{ policyNumber: string; insurerName: string; coverage: string }>;
 
-export function verifyPolicy(
+export async function verifyPolicy(
   adapter: PolicyVerificationAdapter,
   row: Recorded,
-): PolicyVerification {
+): Promise<PolicyVerification> {
   const { organizationId, assetId, id, ownershipGeneration } = row;
   const scope = Object.freeze({ organizationId, assetId, id, ownershipGeneration });
   const unavailable = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' } as const;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const { data } = evidenceSchema.safeParse(adapter.lookup(scope));
+    const expiresAt = performance.now() + FIXTURE_VERIFICATION_TIMEOUT_MS;
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), FIXTURE_VERIFICATION_TIMEOUT_MS);
+    });
+    const reply = await Promise.race([adapter.lookup(scope), deadline]);
+    // A delayed timer must not turn a late reply into a match.
+    if (performance.now() >= expiresAt) return unavailable;
+    const { data } = evidenceSchema.safeParse(reply);
     if (!data || !sameScope(scope, data)) return unavailable;
     const mismatchedFields = comparedFields.filter((field) => data[field] !== row[field]);
     return mismatchedFields.length
@@ -89,5 +98,7 @@ export function verifyPolicy(
   } catch {
     // Neither provider failures nor raw evidence belong in the dossier or logs.
     return unavailable;
+  } finally {
+    clearTimeout(timer);
   }
 }

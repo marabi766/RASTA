@@ -13,6 +13,7 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import { createInsuranceService, InsuranceService } from './insurance.service';
+import { fixtureVerification } from './policy-verification';
 import { AssetController, RECORD_POLICY_ENDPOINT } from '../asset/asset.controller';
 import { IdempotencyStore, responseBinding } from '../asset/idempotency';
 import type { AssetRepository } from '../asset/asset.repository';
@@ -163,6 +164,135 @@ const INSPECTION: CreateInspectionDto = {
 };
 
 describe('InsuranceService', () => {
+  describe('asynchronous dossier verification', () => {
+    const owner = {
+      id: ASSET_ID,
+      organizationId: DEH1,
+      ownershipGeneration: 2,
+      deletedAt: null,
+      status: 'ACTIVE',
+    };
+    const scope = {
+      assetId: ASSET_ID,
+      organizationId: DEH1,
+      ownershipGeneration: owner.ownershipGeneration,
+    };
+    const terms = {
+      policyNumber: POLICY.policyNumber,
+      insurerName: POLICY.insurerName,
+      coverage: POLICY.coverage,
+    };
+    const row = {
+      ...scope,
+      ...terms,
+      id: 'INS-MATCH',
+      status: 'CANCELLED',
+      deletedAt: null,
+      validFrom: new Date(POLICY.validFrom),
+      validTo: new Date(POLICY.validTo),
+      premiumMinor: 9007199254740993n,
+      insuredValueMinor: null,
+    };
+    const timeoutMs = 1_000;
+    const match = { source: 'FIXTURE', result: 'MATCH', live: 'UNCONFIRMED' };
+    const unavailable = { ...match, result: 'UNAVAILABLE' };
+    const delayedMatch = (): Promise<unknown> =>
+      new Promise((resolve) =>
+        setTimeout(() => resolve({ ...scope, id: row.id, ...terms }), timeoutMs - 1),
+      );
+
+    function dossier(rows = [row]) {
+      const findById = jest.fn().mockResolvedValue(owner);
+      const findMany = jest.fn().mockResolvedValue(rows);
+      const { service } = harness({ findById, client: { insurancePolicy: { findMany } } });
+      const lookup = jest.spyOn(fixtureVerification, 'lookup').mockImplementation(delayedMatch);
+      return { findById, lookup, read: () => run(() => service.listPolicies(ASSET_ID)) };
+    }
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+      jest.useRealTimers();
+    });
+
+    it('keeps a match alongside stalled and rejected checks in dossier order', async () => {
+      const stalled = { ...row, id: 'INS-STALL' };
+      const eligible = [stalled, row, { ...row, id: 'INS-REJECT' }];
+      const rows = [{ ...row, id: 'INS-HISTORY', ownershipGeneration: 0 }, ...eligible];
+      const { read, lookup, findById } = dossier(rows);
+      let finish!: (reply: unknown) => void;
+      lookup
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        )
+        .mockImplementationOnce(delayedMatch)
+        .mockImplementationOnce(async () => {
+          throw new Error('private-marker');
+        });
+      const pending = read();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(lookup.mock.calls).toStrictEqual(eligible.map(({ id }) => [{ ...scope, id }]));
+      await jest.advanceTimersByTimeAsync(timeoutMs - 1);
+      expect(findById).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(findById).toHaveBeenCalledTimes(2);
+      const result = await pending;
+      finish({ ...scope, id: stalled.id, ...terms });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(result.map(({ id }) => id)).toEqual(rows.map(({ id }) => id));
+      expect(result.map(({ verification }) => verification)).toStrictEqual([
+        undefined,
+        unavailable,
+        match,
+        unavailable,
+      ]);
+      expect(result[2]).toMatchObject({ status: 'CANCELLED', premiumMinor: '9007199254740993' });
+      expect(JSON.stringify(result)).not.toContain('private-marker');
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('rejects an invalid ownership generation before consulting fixtures', async () => {
+      const { read, findById, lookup } = dossier();
+      findById.mockResolvedValue({ ...owner, ownershipGeneration: -1 });
+      await expect(read()).rejects.toMatchObject({ status: 404 });
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it('keeps only policy history if the asset is retired during the check', async () => {
+      const { read, findById } = dossier();
+      const pending = read();
+      await jest.advanceTimersByTimeAsync(0);
+      findById.mockResolvedValue({ ...owner, status: 'DECOMMISSIONED' });
+      await jest.advanceTimersByTimeAsync(timeoutMs - 1);
+      const [history] = await pending;
+      expect(history).toMatchObject({ id: row.id, renewalEligible: false });
+      expect(history).not.toHaveProperty('verification');
+      expect(history).not.toHaveProperty('renewalUnavailableReason');
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      null,
+      { ...owner, organizationId: 'ORG-B' },
+      { ...owner, ownershipGeneration: owner.ownershipGeneration + 2 },
+    ])('withholds the entire dossier after transfer or return %#', async (changed) => {
+      const { read, findById, lookup } = dossier();
+      const pending = read();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      findById.mockResolvedValue(changed);
+      const denied = expect(pending).rejects.toMatchObject({ status: 404 });
+      await jest.advanceTimersByTimeAsync(timeoutMs - 1);
+      await denied;
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  });
+
   it('refuses disabled policy reads and writes before looking up an asset', async () => {
     const findById = jest.fn();
     const h = harness({ findById }, disabled);
@@ -272,12 +402,7 @@ describe('InsuranceService', () => {
       const save = jest.spyOn(store, 'storeResponse').mockResolvedValue(undefined);
       const release = jest.spyOn(store, 'release').mockResolvedValue(undefined);
       const checkRecordAccess = jest.spyOn(h.service, 'checkRecordAccess');
-      const controller = new AssetController(
-        {} as AssetService,
-        h.service,
-        {} as never,
-        store,
-      );
+      const controller = new AssetController({} as AssetService, h.service, {} as never, store);
       const send = (asset = ASSET_ID, submission = key, organizationId = DEH1) =>
         runWithContext(context({ organizationId }), () =>
           controller.recordPolicy(asset, dto, submission, 'Bearer ' + BEARER),
@@ -323,7 +448,11 @@ describe('InsuranceService', () => {
         organizationId = DEH1,
         roles = ['FLEET_MANAGER'],
       ) {
-        const findFirst = jest.fn(async () => ({ organizationId, status: 'ACTIVE' }));
+        const findFirst = jest.fn(async () => ({
+          organizationId,
+          status: 'ACTIVE',
+          ownershipGeneration: asset.ownershipGeneration,
+        }));
         const findById = jest.fn(async () => ({ ...asset, organizationId }));
         const findMany = jest.fn(async () => [policy]);
         const h = harness(
@@ -333,12 +462,10 @@ describe('InsuranceService', () => {
               asset: { findFirst },
               insurancePolicy: {
                 findMany,
-                findFirst: jest.fn(
-                  async (): Promise<unknown> => ({
-                    ...h.createPolicy.mock.calls.at(-1)?.[0].data,
-                    deletedAt: null,
-                  }),
-                ),
+                findFirst: jest.fn(async (): Promise<unknown> => ({
+                  ...h.createPolicy.mock.calls.at(-1)?.[0].data,
+                  deletedAt: null,
+                })),
               },
             },
           },
@@ -431,7 +558,14 @@ describe('InsuranceService', () => {
           await expect(
             h.service.signPolicyReceipt(ASSET_ID, key, dto, dto, BEARER),
           ).rejects.toThrow(RastaError.forbidden('Insurance unavailable'));
-          for (const lookup of [findFirst, findById, findMany, claim, checkRecordAccess, h.transaction])
+          for (const lookup of [
+            findFirst,
+            findById,
+            findMany,
+            claim,
+            checkRecordAccess,
+            h.transaction,
+          ])
             expect(lookup).not.toHaveBeenCalled();
           expect(h.enqueued).toHaveLength(0);
           expect(h.appended).toHaveLength(0);
@@ -439,7 +573,8 @@ describe('InsuranceService', () => {
       );
 
       it('lists scoped premiums and records only once across a replay when enabled', async () => {
-        const { http, post, h, key, claim, save, checkRecordAccess, findMany } = await start(enabled);
+        const { http, post, h, key, claim, save, checkRecordAccess, findMany } =
+          await start(enabled);
         await http.get(quotePath).expect(200);
         const list = await http.get(path).expect(200);
         expect(list.body).toMatchObject([{ premiumMinor: dto.premiumMinor }]);
