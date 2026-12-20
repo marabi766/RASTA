@@ -176,3 +176,76 @@ it.each([401, 403, 404])(
     expect(comparison()).toBeEmptyDOMElement();
   },
 );
+
+it('retries a private lookup across the entire history and clears the result on access loss', async () => {
+  const view = render(await page(fixture));
+  const input = screen.getByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' });
+  const form = input.closest('form');
+  if (!form) throw new Error('Missing issuance lookup form');
+  expect(form.method).toBe('post');
+  const lookup = within(form);
+  const logs = (['error', 'warn', 'info', 'log'] as const).map((level) =>
+    jest.spyOn(console, level).mockImplementation(() => undefined),
+  );
+  try {
+    gateway.mockClear();
+    stubReads(gateway, member(), fixture, 503, json);
+    fireEvent.change(input, { target: { value: revoked.issuanceId } });
+    fireEvent.click(lookup.getByRole('button'));
+    expect(lookup.getByRole('button')).toBeDisabled();
+    expect(await lookup.findByRole('alert')).toHaveTextContent('دوباره تلاش کنید');
+    expect(input).toHaveValue(revoked.issuanceId);
+    expect(form.innerHTML).not.toContain(revoked.issuanceId);
+
+    stubReads(gateway, member(), fixture, 200, json);
+    fireEvent.click(lookup.getByRole('button', { name: 'تلاش دوباره' }));
+    const result = await lookup.findByRole('status');
+    expect(Array.from(result.querySelectorAll('dd'), (node) => node.textContent)).toEqual([
+      '۲٬۰۰۱',
+      '−۲٬۰۰۱',
+      '۰',
+    ]);
+    expect(input).toHaveValue('');
+    expect(view.container.innerHTML).not.toMatch(/private-active|private-revoked/);
+
+    stubReads(gateway, member(), fixture, 403, json);
+    fireEvent.change(input, { target: { value: issued.issuanceId } });
+    expect(lookup.queryByRole('status')).toBeNull();
+    fireEvent.click(lookup.getByRole('button'));
+    expect(await lookup.findByRole('alert')).toHaveTextContent('تأیید نشد');
+    expect(input).toHaveValue('');
+    expect(form.innerHTML).not.toMatch(/private-active|private-revoked|۲٬۰۰۱/);
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      issuanceUrl,
+      issuanceUrl,
+      issuanceUrl,
+    ]);
+    expect(window.location.href).not.toMatch(/private-active|private-revoked/);
+    for (const log of logs) expect(log).not.toHaveBeenCalled();
+  } finally {
+    for (const log of logs) log.mockRestore();
+  }
+});
+
+it.each(['result', 'draft'])(
+  'drops the private lookup %s when switching organizations',
+  async (state) => {
+    const view = render(await page(fixture));
+    const field = { name: 'شناسهٔ صدور بیمه‌نامه' };
+    const submit = { name: 'جست‌وجوی امتیاز صدور' };
+    fireEvent.change(screen.getByRole('textbox', field), { target: { value: issued.issuanceId } });
+    if (state === 'result') {
+      fireEvent.click(screen.getByRole('button', submit));
+      expect(await screen.findByText('امتیاز آزمایشی این صدور')).toBeVisible();
+    }
+    view.rerender(await page(empty, member('ORG-B')));
+    expect(screen.queryByText('امتیاز آزمایشی این صدور')).toBeNull();
+    const next = screen.getByRole('textbox', field);
+    expect(next).toHaveValue('');
+    fireEvent.change(next, { target: { value: issued.issuanceId } });
+    fireEvent.click(screen.getByRole('button', submit));
+    expect(await screen.findByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
+    expect(next).toHaveValue('');
+    expect(view.container.innerHTML).not.toMatch(/private-active|۱۲٬۳۴۵/);
+  },
+);

@@ -1,0 +1,102 @@
+'use client';
+
+import { Label } from '@radix-ui/react-label';
+import { unstable_rethrow } from 'next/navigation';
+import { useState, type FormEvent } from 'react';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import { Button } from '@/ui/action/Button';
+import { controlClassName } from '@/ui/form/Field';
+import { submitIssuanceLookup } from './actions';
+import { IssuancePoints } from './IssuancePoints';
+
+const messages = {
+  invalid: 'شناسهٔ صدور را کامل و بدون فاصله وارد کنید.',
+  missing: 'این شناسه در سابقهٔ صدور شما پیدا نشد.',
+  forbidden: 'دسترسی به سابقهٔ صدور تأیید نشد. صفحه را دوباره باز کنید.',
+  unavailable: 'دریافت امتیاز صدور ممکن نشد. کمی بعد دوباره تلاش کنید.',
+};
+
+type Result = Awaited<ReturnType<typeof submitIssuanceLookup>>;
+
+function canRetry(result: Result | null): boolean {
+  return (
+    result?.kind === 'unavailable' ||
+    (result?.kind === 'REFUSED' && result.reason === 'SESSION_UNAVAILABLE')
+  );
+}
+
+export function IssuanceLookup({
+  csrf,
+  submission,
+}: {
+  csrf: string;
+  submission: string;
+}): React.JSX.Element {
+  const [result, setResult] = useState<Result | null>(null);
+  const [pending, setPending] = useState(false);
+
+  async function lookup(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (pending) return;
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    data.set(CSRF_FIELD, csrf);
+    data.set(SUBMISSION_FIELD, submission);
+    setResult(null);
+    setPending(true);
+    try {
+      const response = await submitIssuanceLookup(data);
+      if (!canRetry(response) && response.kind !== 'invalid') form.reset();
+      setResult(response);
+    } catch (error) {
+      unstable_rethrow(error);
+      setResult({ kind: 'unavailable' });
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <form method="post" onSubmit={lookup} className="my-4 space-y-2" dir="rtl">
+      <Label id="issuance-label" htmlFor="issuanceReference">
+        شناسهٔ صدور بیمه‌نامه
+      </Label>
+      <p className="text-sm text-content-muted" id="issuance-hint">
+        شناسهٔ کامل را با رعایت بزرگی و کوچکی حروف وارد کنید. جست‌وجو در همهٔ سوابق صدور شما انجام
+        می‌شود.
+      </p>
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <input
+          id="issuanceReference"
+          name="issuanceReference"
+          aria-labelledby="issuance-label"
+          aria-describedby="issuance-hint"
+          dir="ltr"
+          autoComplete="off"
+          autoCapitalize="none"
+          spellCheck={false}
+          required
+          readOnly={pending}
+          onChange={() => setResult(null)}
+          className={controlClassName}
+        />
+        <Button type="submit" disabled={pending}>
+          {pending ? 'در حال جست‌وجو…' : canRetry(result) ? 'تلاش دوباره' : 'جست‌وجوی امتیاز صدور'}
+        </Button>
+      </div>
+      {result?.kind === 'found' ? (
+        <div role="status">
+          <p>امتیاز آزمایشی این صدور</p>
+          <IssuancePoints values={result.points} />
+        </div>
+      ) : result ? (
+        <p role="alert">
+          {result.kind === 'REFUSED'
+            ? SESSION_REFUSAL_MESSAGES[result.reason]
+            : messages[result.kind]}
+        </p>
+      ) : null}
+    </form>
+  );
+}
