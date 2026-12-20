@@ -1,6 +1,7 @@
+import type { JSX } from 'react';
 import { redirect } from 'next/navigation';
 import { assetIdSchema, ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
-import { AppShell, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { moduleEnabled } from '@/server/province';
 import { currentSession } from '@/server/current-session';
 import { fetchDossier, type AssetSummary } from '@/server/assets';
@@ -141,12 +142,35 @@ export default async function AssetDossierPage({
 }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<JSX.Element> {
   const { id } = await params;
 
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/assets/${id}`)}`);
   const page = await pageParamsWithContext(session, searchParams);
+  const shell = {
+    topBar: (
+      <TopBar
+        organizationName={<PortalTenantName session={session} />}
+        logoutCsrfToken={session.csrfToken}
+      />
+    ),
+    sidebar: <PortalSidebar session={session} currentHref="/assets" />,
+  };
+  // A rejected link also invalidates the asset ID in the path, even with no other query state.
+  if (page.kind === 'rejected') {
+    return (
+      <AppShell key={actingScope(session)} {...shell}>
+        <PageHeader
+          title="پروندهٔ دارایی"
+          description="این پیوند برای سازمان فعلی معتبر نیست. دارایی را دوباره از فهرست انتخاب کنید."
+        />
+        <ButtonLink href="/assets" tone="quiet">
+          بازگشت به فهرست دارایی‌ها
+        </ButtonLink>
+      </AppShell>
+    );
+  }
   const query = page.params;
   // What the forms are offered on: the token's roles in the pinned organization (`sessionWriteRoles`),
   // the set the service decides on — not `/v1/users/me`, which runs ahead of the
@@ -219,7 +243,6 @@ export default async function AssetDossierPage({
   const renewal = target?.renewal;
   const claimFocus = historyAnchor(query.claimFocus, 'claim-');
   const canRetryPolicies =
-    page.kind !== 'rejected' &&
     result.kind === 'OK' &&
     policies?.kind === 'UNAVAILABLE' &&
     (policies.status >= 500 || RETRYABLE_POLICY_ERRORS.has(policies.status)) &&
@@ -274,16 +297,7 @@ export default async function AssetDossierPage({
     availability.data !== null;
 
   return (
-    <AppShell
-      key={actingScope(session)}
-      topBar={
-        <TopBar
-          organizationName={<PortalTenantName session={session} />}
-          logoutCsrfToken={session.csrfToken}
-        />
-      }
-      sidebar={<PortalSidebar session={session} currentHref="/assets" />}
-    >
+    <AppShell key={actingScope(session)} {...shell}>
       <DossierScreen
         context={pageContext(session)}
         result={result}
