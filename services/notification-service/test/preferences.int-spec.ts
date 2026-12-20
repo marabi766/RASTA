@@ -1,4 +1,5 @@
 import { parseProvinceProfile } from '@rasta/config';
+import type { EventEnvelope } from '@rasta/contracts';
 import { runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
@@ -20,6 +21,7 @@ import {
   orderFailed,
   orderFulfilled,
 } from './order-fulfilled';
+import { returnResolved } from './return-resolved';
 
 /**
  * `NTF-003` — a preference actually suppresses a delivery.
@@ -92,6 +94,11 @@ describe('preferences decide who is told', () => {
     },
     ...orderDisputes,
     ...disputeResolutions,
+    {
+      scenario: 'physical return resolution',
+      ruleKey: 'return.resolved',
+      makeEvent: returnResolved,
+    },
   ];
   it.each(cases)('delivers $scenario once per opted-in buyer, in-app only', async (testCase) => {
     const buyer = 'ORG_' + ulid();
@@ -132,7 +139,8 @@ describe('preferences decide who is told', () => {
       enabled: false,
     });
 
-    const event = testCase.makeEvent(buyer, supplier);
+    const event: EventEnvelope<Record<string, unknown>> = testCase.makeEvent(buyer, supplier);
+    const isReturn = event.eventName === 'RETURN_RESOLVED';
     await deliver(current, event, SOURCE_TOPICS.marketplace);
     await current.worker.tick();
     for (const replay of [event, { ...event, eventId: ulid() }]) {
@@ -148,7 +156,7 @@ describe('preferences decide who is told', () => {
     const rows = await rowsFor(w.prisma, buyer);
     expect(rows.intents).toHaveLength(1);
     expect(rows.intents[0]?.contextData).toEqual({
-      orderId: event.aggregateId,
+      [isReturn ? 'returnRequestId' : 'orderId']: event.aggregateId,
       ...(event.eventName === 'ORDER_DISPUTE_RESOLVED' ? { outcome: event.payload.outcome } : {}),
     });
     expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(
@@ -158,7 +166,7 @@ describe('preferences decide who is told', () => {
       expect(notice).toMatchObject({
         ruleKey: testCase.ruleKey,
         subjectId: event.aggregateId,
-        actionPath: '/orders/' + event.aggregateId,
+        actionPath: (isReturn ? '/returns/' : '/orders/') + event.aggregateId,
       });
       if (event.eventName === 'ORDER_DISPUTE_RESOLVED') {
         const stored = JSON.stringify(notice);
