@@ -6,6 +6,7 @@ import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import {
   proposeRefund,
+  readRequeueRecord,
   refundObservation,
   rejectRefundProposal,
   requeueRefund,
@@ -24,17 +25,33 @@ async function attempt(
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (form.getAll(CSRF_FIELD).length !== 1 || !verifyCsrf(session, form).ok)
     return { kind: 'REFUSED', reason: 'CSRF' };
-  const reason = reasonSchema.safeParse(form.get('reason'));
-  if (
-    !reason.success ||
-    form.get('confirm') !== operation ||
-    ['reason', 'confirm', 'ticket', SUBMISSION_FIELD].some(
-      (field) => form.getAll(field).length !== 1,
-    )
-  )
-    return { kind: 'INVALID' };
+  const rawReason = form.get('reason');
+  const reason = reasonSchema.safeParse(
+    operation === 'requeue' && typeof rawReason === 'string'
+      ? rawReason.replace(/\r\n?/g, '\n')
+      : rawReason,
+  );
   const ticket = form.get('ticket');
   const submissionId = form.get(SUBMISSION_FIELD);
+  if (
+    !reason.success ||
+    ['reason', 'ticket', SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1)
+  )
+    return { kind: 'INVALID' };
+  if (form.has('checkRequeue')) {
+    if (
+      operation !== 'requeue' ||
+      !retry ||
+      form.has('confirm') ||
+      form.get('checkRequeue') !== '1' ||
+      form.getAll('checkRequeue').length !== 1
+    )
+      return { kind: 'INVALID' };
+    const recordedAt = await readRequeueRecord(session, ticket, submissionId, reason.data);
+    return recordedAt ? { kind: 'REQUEUE_RECORDED', recordedAt } : { kind: 'UNAVAILABLE' };
+  }
+  if (form.get('confirm') !== operation || form.getAll('confirm').length !== 1)
+    return { kind: 'INVALID' };
   if (operation === 'propose') {
     if (['providerOutcome', 'evidenceReference'].some((field) => form.getAll(field).length !== 1))
       return { kind: 'INVALID' };
@@ -63,7 +80,13 @@ async function submit(
     form,
     () => attempt(form, operation, previous.kind === 'UNCONFIRMED'),
     (correlationId, state) =>
-      state.kind === 'CONFIRMED' ? state : { kind: 'UNCONFIRMED', correlationId },
+      state.kind === 'CONFIRMED' || state.kind === 'REQUEUE_RECORDED'
+        ? state
+        : {
+            kind: 'UNCONFIRMED',
+            correlationId,
+            ...(form.has('checkRequeue') && { checked: true }),
+          },
   );
 }
 

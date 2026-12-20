@@ -1,6 +1,7 @@
 'use client';
 
-import { useActionState, useId, useState, type JSX } from 'react';
+import { startTransition, useActionState, useId, useState, type JSX } from 'react';
+import { formatJalaliDateTime } from '@/lib/format';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { ReconciliationState } from '@/server/refund-reconciliation';
@@ -15,6 +16,8 @@ function message(state: ReconciliationState, operation: Operation): string {
   switch (state.kind) {
     case 'IDLE':
       return '';
+    case 'REQUEUE_RECORDED':
+      return 'در سابقهٔ این پرونده، بازگرداندن به صف از سوی شما با همین دلیل ثبت شده است. این به معنی تکمیل بازپرداخت نیست.';
     case 'CONFIRMED':
       if (proposing)
         return 'پیشنهاد ثبت شد و در انتظار تأیید بررسی‌کنندهٔ دیگری است. ثبت پیشنهاد موجودی و مسدودی را تغییر نمی‌دهد. صف را تازه کنید.';
@@ -34,6 +37,10 @@ function message(state: ReconciliationState, operation: Operation): string {
     case 'UNAVAILABLE':
       return 'بررسی درخواست ممکن نشد. کمی بعد صف را تازه کنید.';
     case 'UNCONFIRMED':
+      if (state.checked)
+        return 'بررسی سابقه، بازگرداندن به صف را تأیید نکرد. نتیجه همچنان نامشخص است. می‌توانید دوباره وضعیت را بررسی کنید.';
+      if (operation === 'requeue')
+        return 'نتیجهٔ درخواست مشخص نیست. می‌توانید بدون ارسال دوباره، سابقهٔ همین پرونده را بررسی کنید.';
       return 'نتیجهٔ درخواست مشخص نیست. وضعیت را بررسی کنید. اگر لازم بود، همین درخواست را با همان دلیل دوباره بفرستید.';
     case 'REFUSED':
       return isSessionRefusal(state.reason)
@@ -78,7 +85,7 @@ export function ReconciliationForm({
       } catch {
         // The browser may also lose the server action's answer after dispatch.
         return previous.kind === 'UNCONFIRMED'
-          ? previous
+          ? { ...previous, checked: form.has('checkRequeue') }
           : { kind: 'UNCONFIRMED', correlationId: '-', submissionId };
       }
     },
@@ -86,10 +93,37 @@ export function ReconciliationForm({
   );
   const retry = state.kind === 'UNCONFIRMED';
   const canSend = state.kind === 'IDLE' || state.kind === 'INVALID' || retry;
+  function checkStatus(): void {
+    const form = new FormData();
+    form.set('checkRequeue', '1');
+    form.set(CSRF_FIELD, csrfToken);
+    form.set(SUBMISSION_FIELD, submissionId);
+    form.set('ticket', ticket);
+    form.set('reason', reason);
+    startTransition(() => send(form));
+  }
   return (
     <div dir="rtl" className="mt-4 space-y-3 border-t border-border pt-4 text-sm">
       {state.kind !== 'IDLE' && (
-        <p role={state.kind === 'CONFIRMED' ? 'status' : 'alert'}>{message(state, operation)}</p>
+        <p
+          role={
+            state.kind === 'CONFIRMED' || state.kind === 'REQUEUE_RECORDED' ? 'status' : 'alert'
+          }
+        >
+          {message(state, operation)}
+          {state.kind === 'REQUEUE_RECORDED' && (
+            <>
+              {' '}
+              زمان ثبت{' '}
+              <time dateTime={state.recordedAt}>{formatJalaliDateTime(state.recordedAt)}</time>
+            </>
+          )}
+        </p>
+      )}
+      {retry && operation === 'requeue' && (
+        <Button type="button" disabled={busy} onClick={checkStatus}>
+          بررسی وضعیت بدون ارسال دوباره
+        </Button>
       )}
       {canSend && (
         <form action={send} className="space-y-3" aria-label={label}>
@@ -183,7 +217,7 @@ export function ReconciliationForm({
                 : 'تأیید می‌کنم که تعداد تلاش‌ها صفر شود و وضعیت این بازپرداخت دوباره از ارائه‌دهنده پرسیده شود.'}
           </label>
           <Button type="submit" disabled={busy}>
-            {busy ? 'در حال ارسال…' : retry ? 'ارسال دوبارهٔ همین درخواست' : label}
+            {busy ? 'در حال پردازش…' : retry ? 'ارسال دوبارهٔ همین درخواست' : label}
           </Button>
         </form>
       )}
