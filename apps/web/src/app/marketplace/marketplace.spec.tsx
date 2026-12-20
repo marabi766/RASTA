@@ -329,6 +329,15 @@ describe('ranked marketplace results', () => {
     },
   );
 
+  it('keeps only the scoped sort and normalized quantity in comparison links', async () => {
+    const query = boundQuery(buyer, { ...filters, limit: '50', quantity: '۱۵' });
+    render(await results(query));
+
+    expect(screen.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
+      matches.map(({ id }) => `/marketplace/${id}?sort=LEAD_TIME_ASC&quantity=15&ctx=${query.ctx}`),
+    );
+  });
+
   it('discards the expanded search after switching organizations', async () => {
     const other = {
       ...buyer,
@@ -343,6 +352,9 @@ describe('ranked marketplace results', () => {
     expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue('25');
     expect(screen.getByRole('textbox', { name: /تعداد درخواستی/ })).toHaveValue('');
     expect(screen.getAllByRole('link')[0]).toHaveAttribute('href', '/marketplace/PRD_1');
+    expect(screen.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
+      matches.slice(0, 25).map(({ id }) => `/marketplace/${id}`),
+    );
   });
 
   it('withholds a response exceeding the requested window', async () => {
