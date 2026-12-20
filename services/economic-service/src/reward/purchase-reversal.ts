@@ -113,6 +113,7 @@ const settledOrApplied = Prisma.sql`(status = 'SETTLED' AND NOT ('APPLIED' = ANY
 const applicationsQuery = worklistQuery.extend({
   outstandingOnly: z.boolean().optional(),
   reservationPointMismatchOnly: z.boolean().optional(),
+  missingReservationDetailOnly: z.boolean().optional(),
 });
 
 // Keep discovery and the per-settlement breakdown on the same evidence.
@@ -141,8 +142,11 @@ const reservationDetailKey = Prisma.sql`d.organization_id = e.organization_id
   AND d.rule_id = rule.id`;
 
 // Each filter can match a different rule on the same settlement. A posted
-// grant closes its gap even when its points differ from the frozen amount.
-function frozenRuleIssue(organizationId: string, issue: 'outstanding' | 'mismatch'): Prisma.Sql {
+// grant closes its gap. Only a known reservation can establish a mismatch.
+function frozenRuleIssue(
+  organizationId: string,
+  issue: 'outstanding' | 'mismatch' | 'missingDetail',
+): Prisma.Sql {
   const grant = Prisma.sql`${purchaseGrant(organizationId)}
     AND g.rule_id = rule.id AND g.user_id = e.subject_user_id`;
   const condition =
@@ -150,9 +154,13 @@ function frozenRuleIssue(organizationId: string, issue: 'outstanding' | 'mismatc
       ? Prisma.sql`NOT EXISTS (SELECT 1 FROM reward g WHERE ${grant})`
       : Prisma.sql`EXISTS (
           SELECT 1 FROM reward g
-          JOIN reward_purchase_reservation_detail d ON d.rule_id = g.rule_id
-          WHERE ${grant} AND ${reservationDetailKey}
-            AND d.points > 0 AND g.points <> d.points
+          LEFT JOIN reward_purchase_reservation_detail d
+            ON d.rule_id = g.rule_id AND ${reservationDetailKey}
+          WHERE ${grant} AND ${
+            issue === 'missingDetail'
+              ? Prisma.sql`d.rule_id IS NULL`
+              : Prisma.sql`d.points > 0 AND g.points <> d.points`
+          }
         )`;
   return Prisma.sql`AND EXISTS (
     SELECT 1 FROM reward_source_evaluation e
@@ -175,7 +183,13 @@ export async function readAppliedPurchaseReversals(
   if (!canReviewPurchases(organizationId)) return null;
   const parsed = applicationsQuery.safeParse(query);
   if (!parsed.success) return null;
-  const { limit, cursor, outstandingOnly, reservationPointMismatchOnly } = parsed.data;
+  const {
+    limit,
+    cursor,
+    outstandingOnly,
+    reservationPointMismatchOnly,
+    missingReservationDetailOnly,
+  } = parsed.data;
   const rows = await db.$queryRaw<AppliedItem[]>`
     ${verifiedPurchases(organizationId, { cursor, view: 'applied' })}
     SELECT source_reference AS "orderId", settlement_id AS "settlementId",
@@ -187,6 +201,7 @@ export async function readAppliedPurchaseReversals(
     WHERE ${appliedCoverage}
       ${outstandingOnly ? frozenRuleIssue(organizationId, 'outstanding') : Prisma.empty}
       ${reservationPointMismatchOnly ? frozenRuleIssue(organizationId, 'mismatch') : Prisma.empty}
+      ${missingReservationDetailOnly ? frozenRuleIssue(organizationId, 'missingDetail') : Prisma.empty}
     ORDER BY settlement_id ASC
     LIMIT ${limit + 1}
   `;
