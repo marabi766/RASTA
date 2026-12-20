@@ -20,6 +20,7 @@ import { submitInsuranceReview, type InsuranceReviewState } from './insurance-ac
 
 type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
 type Preview = NonNullable<InsuranceReviewForm['preview']>;
+type Quote = Pick<Preview, 'window' | 'offers'>;
 const SAMPLES = ['sampleA', 'sampleB'] as const;
 const MINUTE_MS = 60_000;
 
@@ -32,11 +33,18 @@ function priceDifference(original: string, fresh: string): string {
 function RepricedOffer({
   change: { sample, original, fresh },
   samples,
+  receipt = false,
 }: {
   change: NonNullable<Extract<InsuranceReviewState, { kind: 'CHANGED' }>['repricing']>;
   samples: Labels;
+  receipt?: boolean;
 }): ReactElement {
-  const caption = `تغییر مبالغ پیشنهادی ${samples[sample]} در همان دورهٔ پوشش`;
+  const caption = receipt
+    ? `مقایسهٔ رسید شبیه‌سازی با پیشنهاد تازهٔ ${samples[sample]} در همان دورهٔ پوشش`
+    : `تغییر مبالغ پیشنهادی ${samples[sample]} در همان دورهٔ پوشش`;
+  const headings = receipt
+    ? ['مورد', 'مبلغ روی رسید', 'پیشنهاد تازه', 'تفاوت']
+    : ['مورد', 'هنگام انتخاب', 'بررسی تازه', 'تفاوت'];
   const rows = [
     ['حق بیمه', original.premiumMinor, fresh.premiumMinor],
     ['فرانشیز', original.deductibleMinor, fresh.deductibleMinor],
@@ -47,7 +55,7 @@ function RepricedOffer({
         <caption className="pb-2 text-start">{caption}</caption>
         <thead>
           <tr>
-            {['مورد', 'هنگام انتخاب', 'بررسی تازه', 'تفاوت'].map((heading) => (
+            {headings.map((heading) => (
               <th key={heading} scope="col" className="p-2 text-start">
                 {heading}
               </th>
@@ -218,7 +226,7 @@ function reviewMessage(state: LocalState): string | null {
 
 type ReviewProps = {
   review: InsuranceReviewForm;
-  newSaleOffers: Preview['offers'] | undefined;
+  newSale: Quote | undefined;
   samples: Labels;
   requireSelection: boolean;
 };
@@ -502,12 +510,22 @@ function OfferTerms({
   state,
   samples,
   renewal,
+  quote,
 }: {
   state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
   samples: Labels;
   renewal: boolean;
+  quote: Quote | undefined;
 }): ReactElement {
   const simulated = state.kind === 'SIMULATED';
+  const fresh = quote?.offers[state.sample];
+  // Both windows are validated UTC midnights. Equivalent wire formats may differ.
+  const comparable =
+    simulated &&
+    fresh?.status === 'AVAILABLE' &&
+    quote?.window.coverage === state.window.coverage &&
+    Date.parse(quote.window.validFrom) === Date.parse(state.window.validFrom) &&
+    Date.parse(quote.window.validTo) === Date.parse(state.window.validTo);
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
       <h4 className="font-bold">
@@ -526,6 +544,13 @@ function OfferTerms({
       </p>
       <p>حق بیمهٔ نمونه {formatMoney(state.offer.premiumMinor)}</p>
       <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
+      {comparable && (
+        <RepricedOffer
+          receipt
+          samples={samples}
+          change={{ sample: state.sample, original: state.offer, fresh }}
+        />
+      )}
     </div>
   );
 }
@@ -535,11 +560,13 @@ export function HistoryReceipt({
   recoveryKey,
   policyNumber,
   samples,
+  newSale,
 }: {
   review: ReceiptScope;
   recoveryKey: string;
   policyNumber?: string;
   samples: Labels;
+  newSale?: Quote | undefined;
 }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
   const reference = useSavedReference(slot);
@@ -560,7 +587,12 @@ export function HistoryReceipt({
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col gap-2">
       {result?.kind === 'SIMULATED' ? (
-        <OfferTerms state={result} samples={samples} renewal={renewal} />
+        <OfferTerms
+          state={result}
+          samples={samples}
+          renewal={renewal}
+          quote={renewal ? undefined : newSale}
+        />
       ) : (
         <form action={action} className="flex flex-col items-start gap-2">
           <Button
@@ -671,7 +703,7 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
-  newSaleOffers,
+  newSale,
   samples,
   requireSelection,
   picked,
@@ -699,8 +731,8 @@ function OfferReview({
   const message = reviewMessage(state);
   const { preview } = review;
   const renewal = review.renewalPolicyId !== null;
-  const offers = renewal ? preview?.offers : newSaleOffers;
-  const comparison = compareOffers(offers, limits);
+  const quote = renewal ? preview : newSale;
+  const comparison = compareOffers(quote?.offers, limits);
   const choices = comparison.matches.filter((id) => review.tokens[id]);
   const explicit = requireSelection || (renewal && comparison.active);
   const reopened = state.kind === 'SIMULATED' && state.reopened;
@@ -732,7 +764,7 @@ function OfferReview({
   const termsId = (id: keyof Labels): string | undefined =>
     renewal ? undefined : `${groupId}-${id}-terms`;
   function saleTerms(id: keyof Labels): ReactElement | null {
-    const offer = newSaleOffers?.[id];
+    const offer = newSale?.offers[id];
     if (renewal || offer?.status !== 'AVAILABLE') return null;
     return (
       <span id={termsId(id)} className="flex flex-col gap-1 break-words text-sm text-content">
@@ -875,7 +907,12 @@ function OfferReview({
             )}
           </div>
         ) : reviewed || simulated ? (
-          <OfferTerms state={state} samples={samples} renewal={renewal} />
+          <OfferTerms
+            state={state}
+            samples={samples}
+            renewal={renewal}
+            quote={restored ? quote : undefined}
+          />
         ) : null}
         {!pending && confirmation && (
           <form action={action} className="mt-3 flex flex-col gap-2">
