@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { formatJalaliDateTime } from '@/lib/format';
 import type { InsuranceQuoteRead } from '@/server/asset-records';
 import { AssetRecords } from './AssetRecords';
 import { InsuranceReview } from './InsuranceReview';
@@ -515,6 +516,81 @@ it('drops an expired receipt without exposing terms or disabling fresh review', 
   expect(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA })).toBeEnabled();
   expect(action).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+  [null, NEW_SALE_STATUS_FIELD],
+  [policyId, RENEWAL_STATUS_FIELD],
+] as const)(
+  'recovers pending A discovered while confirming B and clears the selection (policy %s)',
+  async (renewalPolicyId, field) => {
+    const scope = {
+      ...review,
+      recoveryKey: 'scope',
+      renewalPolicyId,
+      ...(renewalPolicyId && { preview }),
+    };
+    const slot = 'rasta:insurance:scope';
+    const windowA = {
+      ...coverageWindow,
+      validFrom: '2027-01-15T00:00:00Z',
+      validTo: '2028-01-15T00:00:00Z',
+    };
+    action
+      .mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        sample: 'sampleB',
+        window: coverageWindow,
+        offer: preview.offers.sampleB,
+        confirmation: 'dispatch-b',
+        recoveryReference: 'reference-b',
+      })
+      .mockResolvedValueOnce({
+        kind: 'SIMULATED',
+        sample: 'sampleA',
+        window: windowA,
+        offer: { ...offer, premiumMinor: '480000', deductibleMinor: '32000' },
+      });
+    render(<InsuranceReview samples={samples} requireSelection review={scope} />);
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
+    const confirmB = await screen.findByRole('button', confirm);
+    sessionStorage.setItem(slot, 'pending-a');
+    fireEvent.click(confirmB);
+
+    const status = await screen.findByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' });
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(slot)).toBe('pending-a');
+    expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
+    fireEvent.click(status);
+    expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleA)).toBeVisible();
+    expect(screen.getByText('حق بیمهٔ نمونه ۴۸۰٬۰۰۰ ریال')).toBeVisible();
+    expect(screen.getByText('فرانشیز نمونه ۳۲٬۰۰۰ ریال')).toBeVisible();
+    expect(screen.getByText(formatJalaliDateTime(windowA.validFrom))).toBeVisible();
+    expect(screen.getByText(formatJalaliDateTime(windowA.validTo))).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+    ).toBeVisible();
+    if (renewalPolicyId) expect(screen.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+    expect(screen.queryByText(/بیمه‌گر نمونهٔ ب|۵۱۰٬۰۰۰/)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect({ ...sessionStorage }).toEqual({ [slot + ':receipt']: 'pending-a' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'بازگشت به انتخاب پیشنهاد' }));
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(
+      action.mock.calls.map(([asset, policy, , form]) => [asset, policy, ...form.entries()]),
+    ).toEqual([
+      [
+        review.assetId,
+        renewalPolicyId,
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens.sampleB],
+      ],
+      [review.assetId, renewalPolicyId, [CSRF_FIELD, review.csrfToken], [field, 'pending-a']],
+    ]);
+  },
+);
 
 it('keeps a pending request ahead of a saved receipt and promotes only verified status', async () => {
   const slot = 'rasta:insurance:scope';
