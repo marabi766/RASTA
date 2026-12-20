@@ -58,11 +58,13 @@ const WEB_ROUTES = [
   'orders/[id]/page',
   'returns/page',
   'returns/[id]/page',
+  'procurement/aggregation-settings/page',
   'procurement/demands/page',
   'procurement/demands/[id]/page',
   'procurement/discovery/page',
   'procurement/discovery/aggregations/[id]/page',
   'procurement/discovery/[id]/page',
+  'procurement/discovery/approvals/page',
   'rewards/page',
   'rewards/rules/page',
 ];

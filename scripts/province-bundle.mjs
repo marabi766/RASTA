@@ -43,12 +43,13 @@ const REQUIRED_MODULE_PATHS = {
     '/returns/[id]/page',
   ],
   procurement: [
+    '/procurement/aggregation-settings/page',
     '/procurement/demands/page',
     '/procurement/demands/[id]/page',
     '/procurement/discovery/page',
     '/procurement/discovery/aggregations/[id]/page',
   ],
-  rfq: ['/procurement/discovery/[id]/page'],
+  rfq: ['/procurement/discovery/[id]/page', '/procurement/discovery/approvals/page'],
   rewards: ['/rewards/page', '/rewards/rules/page'],
 };
 

@@ -51,14 +51,17 @@ const apiRoutes = {
   inventory: { service: 'INVENTORY_SERVICE_URL', paths: ['warehouses'] },
   rewards: { service: 'ECONOMIC_SERVICE_URL', paths: ['rewards', 'rewards/me'] },
 };
+const approvalsPath = '/procurement/discovery/approvals';
 const pagePaths = {
   parts: ['/orders', '/returns', '/returns/R1'],
   procurement: [
+    '/procurement/aggregation-settings',
     '/procurement/demands',
     '/procurement/discovery',
     '/procurement/discovery?view=aggregations&cursor=next&ctx=abcdefghijklmnop',
   ],
   rfq: [
+    approvalsPath,
     '/procurement/discovery?view=buyer&cursor=next&ctx=abcdefghijklmnop',
     '/procurement/discovery?view=supplier&cursor=next&ctx=abcdefghijklmnop',
   ],
@@ -272,8 +275,8 @@ async function probe(app, port, gateway, webOrigin, modules) {
   for (const path of enabled) {
     const response = await get(path);
     let target;
-    if (response.status === 200 && pagePaths.rewards.includes(path)) {
-      // The rewards loading boundary can start streaming before Next redirects to login.
+    if (response.status === 200 && (path === approvalsPath || pagePaths.rewards.includes(path))) {
+      // Discovery and rewards loading boundaries can start streaming before the login redirect.
       const html = await response.text();
       const redirect =
         /<meta id="__next-page-redirect" http-equiv="refresh" content="1;url=([^"]+)"\/?>/.exec(
