@@ -25,9 +25,12 @@ import { type ExtendedPrismaClient, PrismaService } from '../src/prisma/prisma.s
 import { RewardFixtureRecovery } from '../src/reward/fixture-recovery';
 import { IssuancePostingSimulation } from '../src/reward/issuance-posting-simulation';
 import { LocalPurchaseDispatcher } from '../src/reward/purchase-dispatcher';
-import { PurchasePostingSimulation } from '../src/reward/purchase-posting-simulation';
+import {
+  purchasePostingFixtureProvider,
+  PurchasePostingSimulation,
+} from '../src/reward/purchase-posting-simulation';
 import { RewardService } from '../src/reward/reward.service';
-import { LOGGER } from '../src/tokens';
+import { ENV, LOGGER } from '../src/tokens';
 import { LedgerBalanceAudit } from '../src/wallet/balance-audit';
 import { apiTokenVerifier, bearer } from './api-helpers';
 import { silentLogger } from './helpers';
@@ -351,13 +354,16 @@ function testEnvironment(profile = provinceJson('parts', 'insurance', 'rewards')
   });
 }
 
-function disabledEnvironments() {
+function disabledPurchaseEnvironments() {
+  const purchase = testEnvironment(provinceJson('parts', 'rewards'));
   return [
     { ...testEnvironment(), NODE_ENV: 'production' as const },
     { ...testEnvironment(), NODE_ENV: 'development' as const },
+    { ...purchase, NODE_ENV: 'production' as const },
+    { ...purchase, NODE_ENV: 'development' as const },
+    testEnvironment(provinceJson('parts')),
     testEnvironment(provinceJson('parts', 'insurance')),
     testEnvironment(provinceJson('insurance', 'rewards')),
-    testEnvironment(provinceJson('parts', 'rewards')),
   ];
 }
 
@@ -367,7 +373,7 @@ async function completionRecord(app: INestApplication) {
   const producer = new LedgerService(
     app.get(LedgerRepository),
     app.get(PrismaService),
-    testEnvironment(),
+    app.get(ENV),
     silentLogger,
   );
   const create = jest
@@ -390,8 +396,11 @@ async function completionRecord(app: INestApplication) {
 }
 
 // Keep the real controllers, context middleware, guards and exception filter.
-async function start(adapters?: LocalRewardAdapters, portal?: RequestHandler) {
-  const env = testEnvironment();
+async function start(
+  adapters?: LocalRewardAdapters,
+  portal?: RequestHandler,
+  env = testEnvironment(),
+) {
   const root = adapters ? AppModule.forLocalIntegration(env, adapters) : AppModule.forRoot(env);
 
   const databaseAccess = jest.fn((): never => {
@@ -580,7 +589,10 @@ describe('provincial reward statements through AppModule', () => {
 
   it('rejects local integration outside test or without both sources and rewards', () => {
     const { adapters } = rewardFixture();
-    for (const env of disabledEnvironments()) {
+    for (const env of [
+      ...disabledPurchaseEnvironments(),
+      testEnvironment(provinceJson('parts', 'rewards')),
+    ]) {
       expect(() => AppModule.forLocalIntegration(env, adapters)).toThrow(
         'Local reward integration',
       );
@@ -911,6 +923,63 @@ describe('provincial reward statements through AppModule', () => {
     }
   }, 90_000);
 
+  it('awards and fully reverses a purchase once on redelivery without insurance', async () => {
+    const env = testEnvironment(provinceJson('parts', 'rewards'));
+    harness = await start(undefined, undefined, env);
+    const record = await completionRecord(harness.app);
+    const { adapters, query, commits, readIssuance } = rewardFixture();
+    // The combined integration module also requires issuance. Use only the purchase provider.
+    const simulation = await purchasePostingFixtureProvider(() => {
+      const fixture = adapters.createPurchase();
+      return {
+        ...fixture,
+        reservation: { ...fixture.reservation, profile: env.RASTA_PROVINCE_PROFILE },
+      };
+    }).useFactory();
+    const dispatcher = new LocalPurchaseDispatcher(simulation, env);
+    const purchase = { ...scope, settlementId };
+    await runWithContext(system, async () => {
+      expect(await dispatcher.dispatch(record)).toEqual({ addedPoints: points });
+      expect(await dispatcher.dispatch(record)).toEqual({ addedPoints: 0 });
+      const grants = simulation.reversal(purchase)?.postedGrants(purchase);
+      const [reservation] = commits;
+      if (!reservation || grants?.length !== 1) throw new Error('Expected one reserved grant');
+      const full = {
+        ...reversedBeforePosting,
+        grants: grants.map((grant) => ({ ...grant, userId })),
+        evaluation: {
+          userId: reservation.evaluation.subjectUserId,
+          rules: reservation.details.map((row) => ({
+            ruleId: row.ruleId,
+            reservedPoints: row.points,
+          })),
+        },
+      };
+      for (const compensatedGrants of [1, 0]) {
+        query
+          .mockClear()
+          .mockResolvedValueOnce([target])
+          .mockResolvedValueOnce([target])
+          .mockResolvedValueOnce([full]);
+        expect(await dispatcher.dispatch(applied)).toEqual({ compensatedGrants });
+        expect(query.mock.calls.map(([, selection]) => selection)).toEqual([
+          caseScope,
+          caseScope,
+          grantScope,
+        ]);
+      }
+      expect(await dispatcher.dispatch(record)).toEqual({ addedPoints: 0 });
+      expect(simulation.statement(purchase)).toMatchObject({
+        awardedPoints: BigInt(points),
+        compensationPoints: -BigInt(points),
+        netPoints: 0n,
+        lines: [{ grantId: grants[0].id, ruleId }],
+      });
+    });
+    expect(commits).toHaveLength(1);
+    expect(readIssuance).not.toHaveBeenCalled();
+  });
+
   it('rejects disabled, unauthorized and forged source deliveries before posting', async () => {
     const { adapters, resolveSettlement, query, order, commits } = rewardFixture();
     harness = await start(adapters);
@@ -929,9 +998,12 @@ describe('provincial reward statements through AppModule', () => {
       rejectBoth(dispatcher),
     );
     await runWithContext(system, async () => {
-      for (const env of disabledEnvironments()) {
+      const deliver = jest.spyOn(simulation, 'deliver');
+      for (const env of disabledPurchaseEnvironments()) {
         await rejectBoth(new LocalPurchaseDispatcher(simulation, env));
       }
+      expect(deliver).not.toHaveBeenCalled();
+      deliver.mockRestore();
       const envelope = record.payload;
       const wrongStream = 'TXN_00000000000000000000000002';
       for (const bad of [

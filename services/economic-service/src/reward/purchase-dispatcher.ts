@@ -42,10 +42,7 @@ export class LocalPurchaseDispatcher {
     }: Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>,
   ) {
     this.enabled =
-      NODE_ENV === 'test' &&
-      moduleSelected(profile, 'parts') &&
-      moduleSelected(profile, 'insurance') &&
-      moduleSelected(profile, 'rewards');
+      NODE_ENV === 'test' && moduleSelected(profile, 'parts') && moduleSelected(profile, 'rewards');
   }
 
   async dispatch(input: unknown): ReturnType<PurchasePostingSimulation['deliver']> {
