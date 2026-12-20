@@ -179,8 +179,12 @@ describe('the committed OpenAPI document', () => {
     }
   });
 
-  it('keeps the buyer preview private with a strict selection, string prices and no replay', () => {
+  it('requires bearer auth but no replay headers for the private buyer preview', () => {
     const preview = buildProcurementOpenApiDocument(app).paths[previewPath]!.post!;
+    expect(preview.security).toEqual([{ bearer: [] }]);
+    expect(preview.parameters).toEqual([
+      expect.objectContaining({ name: 'id', in: 'path', required: true }),
+    ]);
     expect(preview.requestBody).toMatchObject({
       required: true,
       content: {
@@ -194,29 +198,46 @@ describe('the committed OpenAPI document', () => {
       },
     });
     const success = preview.responses['200'];
+    const money = expect.objectContaining({ type: 'string', pattern: '^\\d{1,30}$' });
+    const fields = {
+      rfqId: expect.any(Object),
+      rfqVersion: expect.any(Object),
+      quotationId: expect.any(Object),
+      revision: expect.any(Object),
+      supplierOrganizationId: expect.any(Object),
+      quantity: expect.any(Object),
+      unitPriceMinor: money,
+      amountMinor: money,
+      steps: expect.any(Object),
+    };
+    const stepFields = {
+      stepOrder: expect.any(Object),
+      authorityOrganizationId: expect.any(Object),
+      role: expect.any(Object),
+      label: expect.any(Object),
+    };
+    // Exact keys also exclude optional rationale, policy thresholds and evidence.
+    const properties = 'content.application/json.schema.properties';
+    expect(success).toHaveProperty(properties, fields);
+    expect(success).toHaveProperty(`${properties}.steps.items.properties`, stepFields);
     expect(success).toMatchObject({
       headers: { 'Cache-Control': { schema: { enum: ['private, no-store'] } } },
       content: {
         'application/json': {
           schema: {
-            properties: { unitPriceMinor: { type: 'string' }, amountMinor: { type: 'string' } },
-            required: [
-              'rfqId',
-              'rfqVersion',
-              'quotationId',
-              'revision',
-              'supplierOrganizationId',
-              'quantity',
-              'unitPriceMinor',
-              'amountMinor',
-              'steps',
-            ],
+            required: Object.keys(fields),
             additionalProperties: false,
+            properties: {
+              steps: {
+                type: 'array',
+                minItems: 1,
+                items: { required: Object.keys(stepFields), additionalProperties: false },
+              },
+            },
           },
         },
       },
     });
-    expect(success).not.toHaveProperty('content.application/json.schema.properties.justification');
     for (const status of ['400', '401', '403', '404', '409', '422', '503', '504']) {
       expect(preview.responses[status]).toBeDefined();
     }
@@ -309,14 +330,16 @@ describe('the committed OpenAPI document', () => {
     expect(schema.properties.details.items.properties.code.enum).toEqual(codes);
   });
 
-  it('carries the setting snapshot and the total as a bounded integer on an aggregation, and limits prices to submission and opened buyer review', () => {
+  it('limits money fields to sealed submission, opened buyer review and private approval preview', () => {
     const text = readFileSync(committedPath, 'utf8');
-    // No property, parameter or schema named for money — the words may appear in prose only — but
-    // the price a supplier seals and the authorized post-opening review of that same content.
-    const named = [...text.matchAll(/"(\w*(?:amount|price|Amount|Price)\w*)"\s*:/g)].map(
-      (m) => m[1],
-    );
-    expect(named).toEqual(['unitPriceMinor', 'unitPriceMinor']);
+    // Count across the entire document, including components and error schemas.
+    const named = [...text.matchAll(/"([^"]*(?:amount|price)[^"]*)"\s*:/gi)].map((m) => m[1]);
+    expect(named.sort()).toEqual([
+      'amountMinor',
+      'unitPriceMinor',
+      'unitPriceMinor',
+      'unitPriceMinor',
+    ]);
     const review = operations().find((o) => o.key === 'GET /v1/rfqs/{id}/quotations')!;
     const response = review.operation.responses['200'] as {
       content: { 'application/json': { schema: { anyOf: unknown[] } } };
@@ -327,15 +350,19 @@ describe('the committed OpenAPI document', () => {
       /unitPriceMinor|supplierOrganizationId|quotationId|content/,
     );
     expect(opened).toMatchObject({ properties: { opened: { const: true } } });
-    expect(JSON.stringify(opened)).toContain('"unitPriceMinor"');
-    const sealedBody = JSON.stringify(
-      (
-        buildProcurementOpenApiDocument(app).paths?.['/v1/rfqs/{id}/quotations/mine'] as {
-          put: { requestBody: unknown };
-        }
-      ).put.requestBody,
+    expect(opened).toHaveProperty(
+      'properties.items.items.properties.content.properties.unitPriceMinor.type',
+      'string',
     );
-    expect(sealedBody).toContain('"unitPriceMinor"');
+    const sealedBody =
+      buildProcurementOpenApiDocument(app).paths['/v1/rfqs/{id}/quotations/mine']!.put!.requestBody;
+    expect(sealedBody).toHaveProperty(
+      'content.application/json.schema.properties.content.properties.unitPriceMinor.type',
+      'string',
+    );
+  });
+
+  it('carries the setting snapshot and the total as a bounded integer on an aggregation', () => {
     const document = buildProcurementOpenApiDocument(app) as unknown as {
       paths: Record<
         string,

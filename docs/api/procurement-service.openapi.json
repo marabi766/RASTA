@@ -2013,6 +2013,273 @@
         }
       }
     },
+    "/v1/rfqs/{id}/purchase-order/approval-preview": {
+      "post": {
+        "description": "Buyer issuers with quotation opening and read authority only. Each read rechecks the selection and active policy. Prices are decimal strings in rials. No approval request or purchase order is created.",
+        "operationId": "previewPurchaseOrderApproval",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expectedVersion": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2147483647
+                  },
+                  "quotationId": {
+                    "type": "string",
+                    "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                  },
+                  "justification": {
+                    "type": "string",
+                    "pattern": "^[^\\p{Bidi_Control}]*$",
+                    "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                  }
+                },
+                "required": ["expectedVersion", "quotationId"],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": ["private, no-store"]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rfqId": {
+                      "type": "string",
+                      "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                    },
+                    "rfqVersion": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 2147483647
+                    },
+                    "quotationId": {
+                      "type": "string",
+                      "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "supplierOrganizationId": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                          "description": "ORG identifier"
+                        },
+                        {
+                          "type": "string",
+                          "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                        }
+                      ]
+                    },
+                    "quantity": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 2147483647,
+                      "description": "The aggregation's total, frozen at issue: the quantity every quotation prices."
+                    },
+                    "unitPriceMinor": {
+                      "type": "string",
+                      "pattern": "^\\d{1,30}$",
+                      "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                    },
+                    "amountMinor": {
+                      "type": "string",
+                      "pattern": "^\\d{1,30}$",
+                      "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                    },
+                    "steps": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "stepOrder": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "authorityOrganizationId": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                "description": "ORG identifier"
+                              },
+                              {
+                                "type": "string",
+                                "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                              }
+                            ]
+                          },
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "UNION_ADMIN",
+                              "ORGANIZATION_ADMIN",
+                              "FLEET_MANAGER",
+                              "DRIVER",
+                              "OPERATOR",
+                              "PROCUREMENT_USER",
+                              "SUPPLIER",
+                              "WORKSHOP",
+                              "CONTRACTOR"
+                            ]
+                          },
+                          "label": {
+                            "type": "string",
+                            "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                          }
+                        },
+                        "required": ["stepOrder", "authorityOrganizationId", "role", "label"],
+                        "additionalProperties": false
+                      },
+                      "minItems": 1
+                    }
+                  },
+                  "required": [
+                    "rfqId",
+                    "rfqVersion",
+                    "quotationId",
+                    "revision",
+                    "supplierOrganizationId",
+                    "quantity",
+                    "unitPriceMinor",
+                    "amountMinor",
+                    "steps"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid selection or RFQ identifier",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "RFQ, selection or policy changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Selection or approval policy unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Verification unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Verification timed out",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Preview an evaluated quotation and the required approval steps",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/rfqs": {
       "get": {
         "description": "side is required. The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES names (`docs/09`: PROCUREMENT_USER has rfq:read); another role of the buyer is 403. An invited supplier reads the RFQs that invite its organization, by a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER): the product, the total quantity, the criteria and the deadline — never the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an organization the RFQ does not invite, a third organization, an id that does not exist — gets the same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are refused (403). Buyer access requires a permitted role in both the token and current identity membership. SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization (including withdrawn bids) are excluded (403). Identity verification failure returns 503. RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records denied buyer lists without RFQ data.",
