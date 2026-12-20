@@ -187,7 +187,6 @@ const local = links.map((link) => ({
 }));
 const receipt = links[0].receipt;
 const request = {
-  evaluatedAt: null,
   ...pending,
   steps: policy.steps,
   quotationId: identity.quotationId,
@@ -220,15 +219,17 @@ const context: RequestContext = {
 class Harness {
   readonly lookup = jest.fn().mockResolvedValue([request]);
   readonly lockRequest = jest.fn().mockResolvedValue([request]);
+  readonly readOrder = jest.fn().mockResolvedValue([{ evaluatedAt: rfq.updatedAt }]);
   readonly readPrevious = jest.fn().mockResolvedValue([]);
+  readonly query = jest
+    .fn()
+    .mockImplementationOnce(this.lockRequest)
+    .mockImplementation(this.readPrevious);
   readonly findMany = jest.fn().mockResolvedValue(bids);
   readonly receipts = jest.fn().mockResolvedValue(local);
   readonly tx = {
     quotationReceipt: { findMany: this.receipts },
-    $queryRaw: jest
-      .fn()
-      .mockImplementationOnce(this.lockRequest)
-      .mockImplementation(this.readPrevious),
+    $queryRaw: this.query,
     quotation: { findMany: this.findMany },
   } as unknown as ExtendedPrismaClient;
   readonly transaction = jest.fn(async (work) => work(this.tx));
@@ -257,11 +258,11 @@ class Harness {
     evidence: { fetchChain: this.fetchChain },
     standing: { fetchStanding: this.fetchStanding },
   });
-  replay = false;
+  replay: 'APPROVED' | 'REJECTED' | undefined;
   readonly executeStore = jest.fn(async (_endpoint, _request, _body, _status, work, options) => ({
     result: this.replay
       ? await options.project(
-          { approvalId: target.id, stepOrder: 1, decision: 'APPROVED' },
+          { approvalId: target.id, stepOrder: 1, decision: this.replay },
           target.id,
         )
       : await work({ hold: jest.fn(), complete: this.complete }),
@@ -277,11 +278,15 @@ class Harness {
     enqueueAudit: this.enqueueAudit,
     auditRefusal: this.auditRefusal,
   });
-  execute(caller = context, currentStepOrder = 1): ReturnType<ApprovalCommand['execute']> {
+  execute(
+    caller = context,
+    currentStepOrder = 1,
+    input = grant,
+  ): ReturnType<ApprovalCommand['execute']> {
     return runWithContext(caller, () =>
       this.command.execute(
         { ...target, currentStepOrder },
-        grant,
+        input,
         idempotentRequest({ 'idempotency-key': 'sample-key' }),
       ),
     );
@@ -394,7 +399,6 @@ describe('approval decision evidence', () => {
       h.lockRfq,
       h.lockRequest,
       jest.mocked(lockOpeningRows),
-      h.readPrevious,
       jest.mocked(verifyEnvelopes),
       h.record,
       h.enqueueAudit,
@@ -404,8 +408,11 @@ describe('approval decision evidence', () => {
     expect(Math.max(...h.read.mock.invocationCallOrder)).toBeLessThan(
       h.transaction.mock.invocationCallOrder[0],
     );
+    expect(h.readPrevious).not.toHaveBeenCalled();
     for (const query of [h.lookup, h.lockRequest]) {
+      expect(query).toHaveBeenCalledTimes(1);
       const sql = query.mock.calls[0][0];
+      expect(sql.sql).not.toMatch(/\bpurchase_order\b/i);
       expect(sql.values).toEqual([buyer, identity.rfqId, target.id, 1, authority, [step.role]]);
       expect(sql.sql.includes('FOR UPDATE OF r')).toBe(query === h.lockRequest);
     }
@@ -526,9 +533,8 @@ describe('approval decision evidence', () => {
   });
   it('rejects a competing grant after a pending observation loses the RFQ lock race', async () => {
     const h = new Harness();
-    h.lockRequest.mockResolvedValue([
-      { ...request, status: 'CONSUMED', currentStepOrder: null, evaluatedAt: rfq.updatedAt },
-    ]);
+    h.lockRequest.mockResolvedValue([{ ...request, status: 'CONSUMED', currentStepOrder: null }]);
+    h.query.mockImplementationOnce(h.readOrder);
     h.lockRfq.mockResolvedValue({
       ...rfq,
       status: 'AWARDED',
@@ -536,34 +542,82 @@ describe('approval decision evidence', () => {
       updatedAt: now,
     });
     await h.denied(409);
+    expect(h.readOrder).toHaveBeenCalledTimes(1);
   });
 
-  it('revalidates the signed evaluation at its original time after award without reissuing', async () => {
+  function consumedReplay(): Harness {
     const h = new Harness();
-    h.replay = true;
+    h.replay = 'APPROVED';
     const consumed = {
       ...request,
       status: 'CONSUMED',
       currentStepOrder: null,
-      evaluatedAt: rfq.updatedAt,
     };
-    h.lookup.mockResolvedValue([consumed]);
+    h.lookup.mockResolvedValueOnce([consumed]).mockImplementationOnce(h.readOrder);
     h.lockRequest.mockResolvedValue([consumed]);
+    h.query.mockImplementationOnce(h.readOrder);
     h.lockRfq.mockResolvedValue({
       ...rfq,
       status: 'AWARDED',
       version: rfq.version + 1,
       updatedAt: now,
     });
+    return h;
+  }
+
+  it('revalidates the signed evaluation at its original time after award without reissuing', async () => {
+    const h = consumedReplay();
     await expect(h.execute()).resolves.toMatchObject({ decision: 'APPROVED' });
+    expect(h.readOrder).toHaveBeenCalledTimes(2);
+    for (const [sql] of h.readOrder.mock.calls) {
+      expect(sql.sql).toContain('FROM purchase_order po');
+      expect(sql.values).toEqual([
+        buyer,
+        identity.rfqId,
+        target.id,
+        identity.quotationId,
+        supplier,
+        pending.terms.amountMinor,
+      ]);
+    }
     expect(frozenEvaluation).toHaveBeenCalledWith(h.tx, expect.anything(), rfq);
     expect(h.issue).not.toHaveBeenCalled();
     expect(h.record).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['missing', []],
+    ['ambiguous', [{ evaluatedAt: rfq.updatedAt }, { evaluatedAt: rfq.updatedAt }]],
+    ['invalid', [{ evaluatedAt: null }]],
+  ] as const)('refuses a consumed replay with %s locked order evidence', async (_, rows) => {
+    const h = consumedReplay();
+    h.readOrder.mockResolvedValueOnce([{ evaluatedAt: rfq.updatedAt }]).mockResolvedValueOnce(rows);
+    await h.denied(404);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+
+  it('rechecks a rejected first step without reading an order or writing a second decision', async () => {
+    const h = new Harness();
+    h.replay = 'REJECTED';
+    const rejected = { ...request, status: 'REJECTED', currentStepOrder: null };
+    h.lookup.mockResolvedValue([rejected]);
+    h.lockRequest.mockResolvedValue([rejected]);
+    await expect(h.execute(context, 1, { decision: 'REJECT' })).resolves.toEqual({
+      approvalId: target.id,
+      stepOrder: 1,
+      decision: 'REJECTED',
+    });
+    expect(h.lookup).toHaveBeenCalledTimes(1);
+    expect(h.query).toHaveBeenCalledTimes(1);
+    expect(verifyEnvelopes).toHaveBeenCalledTimes(1);
+    expect(h.record).not.toHaveBeenCalled();
+    expect(h.issue).not.toHaveBeenCalled();
+    expect(h.enqueueAudit).not.toHaveBeenCalled();
+  });
+
   it('rechecks the original step for a replay after advancement without writing again', async () => {
     const h = new Harness();
-    h.replay = true;
+    h.replay = 'APPROVED';
     h.lockRequest.mockResolvedValue([{ ...request, currentStepOrder: 2 }]);
     await expect(h.execute()).resolves.toEqual({
       approvalId: target.id,

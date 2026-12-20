@@ -14,6 +14,11 @@ import { EventPublisher } from '../src/events/publisher';
 import { PolicyRepository } from '../src/policy/policy.repository';
 import { PurchaseOrderPolicies } from '../src/policy/policy.service';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
+import { ApprovalActorConflict } from '../src/purchase-order/approval-actors';
+import { APPROVAL_DEPENDENCIES, ApprovalCommand } from '../src/purchase-order/approval-command';
+import { createPrepareApprovalDecision } from '../src/purchase-order/approval-decision-prepare';
+import { recoverApprovalDecision } from '../src/purchase-order/approval-decision-recovery';
+import { createApprovalRefusalAudit } from '../src/purchase-order/approval-refusal-audit';
 import {
   recordApprovalRequest,
   recoverApprovalReceipt,
@@ -355,6 +360,42 @@ it('rejects a revision stale before prefetch and rechecks matching retries under
     expect(await audits()).toBe(0);
 
     const receipt = await submit(revised);
+    // The migrated request is immutable. Exercise a denied rejection and its
+    // retry through the internal command without registering an issuance path.
+    expect(() => api.app.get(APPROVAL_DEPENDENCIES)).toThrow();
+    const decisionDeps = {
+      ...deps,
+      prepare: createPrepareApprovalDecision(deps),
+      auditRefusal: createApprovalRefusalAudit(deps).auditRefusal,
+      record: jest.fn(),
+      enqueueAudit: jest.fn(),
+      issue: jest.fn(),
+    };
+    const command = new ApprovalCommand(decisionDeps);
+    const target = { id: receipt.approvalId, organizationId, rfqId: id, currentStepOrder: 1 };
+    const rejection = { decision: 'REJECT', reason: 'درخواست بررسی دوباره' };
+    const decisionKey = idempotentRequest({ 'idempotency-key': key() });
+    const reject = () =>
+      runWithContext(actor, () => command.execute(target, rejection, decisionKey));
+    await expect(reject()).rejects.toBeInstanceOf(ApprovalActorConflict);
+    await expect(reject()).rejects.toBeInstanceOf(ApprovalActorConflict);
+    await expect(
+      runWithContext(actor, () =>
+        recoverApprovalDecision(decisionDeps, target, rejection, decisionKey),
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(decisionDeps.record).not.toHaveBeenCalled();
+    expect(decisionDeps.enqueueAudit).not.toHaveBeenCalled();
+    expect(decisionDeps.issue).not.toHaveBeenCalled();
+    expect(
+      await api.prisma.client.outboxMessage.count({
+        where: {
+          organizationId,
+          eventName: 'PURCHASE_ORDER_APPROVAL_DENIED',
+          partitionKey: organizationId,
+        },
+      }),
+    ).toBe(3);
     lock.mockClear();
     await expect(recover(revised)).resolves.toStrictEqual(receipt);
     await expect(recover(original)).rejects.toMatchObject({ status: 404 });
