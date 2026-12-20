@@ -2344,9 +2344,14 @@ it('shows recovered renewal dates instead of price deltas when either coverage d
   expect(table.getByText('بدون تغییر')).toBeVisible();
   const shiftedStart = { ...coverageWindow, validFrom: '2027-01-12T00:00:00Z' };
   const shiftedExpiry = { ...coverageWindow, validTo: '2028-01-12T00:00:00Z' };
-  for (const window of [shiftedStart, shiftedExpiry]) {
+  for (const [window, change] of [
+    [shiftedStart, 'تاریخ شروع پوشش تغییر کرده است'],
+    [shiftedExpiry, 'تاریخ پایان پوشش تغییر کرده است'],
+    [{ ...shiftedStart, validTo: shiftedExpiry.validTo }, 'تاریخ شروع و پایان پوشش تغییر کرده است'],
+  ] as const) {
     view.rerender(page(window));
     expectShiftedPeriods(screen.getByRole('group', proposedPeriods), coverageWindow, window);
+    expect(screen.getByRole('group', proposedPeriods)).toHaveTextContent(change);
     expect(screen.queryByRole('table', receiptComparison)).toBeNull();
     expect(screen.queryByText(/افزایش|کاهش|بدون تغییر|۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶/)).toBeNull();
     expect(screen.getByRole('group', renewalComparison)).toHaveTextContent('هم‌زمان');
@@ -2437,6 +2442,79 @@ it.each([
       lookup,
       lookup,
       [review.assetId, renewalPolicyId, csrf, [BASELINE_FIELD, review.tokens.sampleB]],
+    ]);
+  },
+);
+
+it.each([
+  ['sampleA', 'sampleB', '۱ ریال افزایش', '۱ ریال کاهش'],
+  ['sampleB', 'sampleA', '۱ ریال کاهش', '۱ ریال افزایش'],
+] as const)(
+  'compares recovered %s with %s only while available and the receipt is current',
+  async (sample, alternative, premium, deductible) => {
+    const slot = 'rasta:insurance:scope';
+    const saved = slot + ':receipt';
+    const high = '9223372036854775807';
+    const low = '9223372036854775806';
+    const offers = {
+      sampleA: { ...offer, premiumMinor: low, deductibleMinor: high },
+      sampleB: { ...offer, premiumMinor: high, deductibleMinor: low },
+    };
+    sessionStorage.setItem(slot, 'pending');
+    action.mockResolvedValueOnce({
+      kind: 'SIMULATED',
+      sample,
+      window: coverageWindow,
+      offer: offers[sample],
+    });
+    const page = (available: boolean) => (
+      <InsuranceReview
+        samples={samples}
+        newSale={undefined}
+        requireSelection={false}
+        review={{
+          ...review,
+          recoveryKey: 'scope',
+          renewalPolicyId: policyId,
+          tokens: available ? review.tokens : { [sample]: review.tokens[sample] },
+          preview: {
+            ...preview,
+            offers: available ? offers : { ...offers, [alternative]: { status: 'UNAVAILABLE' } },
+          },
+        }}
+      />
+    );
+    const view = render(page(true));
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' }));
+    const table = await screen.findByRole('table', alternativeComparison);
+    expect(table).toHaveAccessibleName(
+      `مقایسهٔ رسید شبیه‌سازی ${samples[sample]} با پیشنهاد جایگزین ${samples[alternative]} در همان دورهٔ پوشش`,
+    );
+    expect(within(table).getByRole('row', { name: /حق بیمه/ })).toHaveTextContent(premium);
+    expect(within(table).getByRole('row', { name: /فرانشیز/ })).toHaveTextContent(deductible);
+    view.rerender(page(false));
+    expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
+    expect(screen.getByRole('table', receiptComparison)).toBeVisible();
+    view.rerender(page(true));
+    expect(screen.getByRole('table', alternativeComparison)).toBeVisible();
+    const updated = JSON.stringify(['newer', 'pending']);
+    sessionStorage.setItem(saved, updated);
+    fireEvent(window, new Event('pageshow'));
+    expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
+    expect(screen.queryByRole('table', receiptComparison)).toBeNull();
+    expect(screen.queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+    sessionStorage.setItem(saved, JSON.stringify(['pending']));
+    fireEvent(window, new Event('pageshow'));
+    expect(screen.queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'بازگشت به بررسی بیمه' }));
+    expect(screen.getByRole('button', reopen)).toBeEnabled();
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect({ ...sessionStorage }).toEqual({ [saved]: JSON.stringify(['pending']) });
+    expect(action).toHaveBeenCalledTimes(1);
+    expect([...reviewCall(0)[3].entries()]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [RENEWAL_STATUS_FIELD, 'pending'],
     ]);
   },
 );
@@ -2584,7 +2662,10 @@ it('keeps a pending request ahead of a saved receipt and promotes only verified 
   });
 });
 
-it('ignores a late receipt after switching organizations', async () => {
+it.each([
+  ['other-org', review.assetId],
+  ['scope', 'AST-OTHER'],
+])('ignores a late receipt after switching to %s / %s', async (key, asset) => {
   sessionStorage.setItem('rasta:insurance:scope:receipt', 'reference');
   let resolve!: (value: Awaited<ReturnType<typeof submitInsuranceReview>>) => void;
   action.mockReturnValueOnce(
@@ -2592,21 +2673,22 @@ it('ignores a late receipt after switching organizations', async () => {
       resolve = complete;
     }),
   );
-  const page = (recoveryKey: string) => (
+  const page = (recoveryKey: string, assetId: string) => (
     <InsuranceReview
       {...choiceProps}
       requireSelection
-      review={{ ...review, recoveryKey, renewalPolicyId: null }}
+      review={{ ...review, assetId, recoveryKey, renewalPolicyId: null }}
     />
   );
-  const view = render(page('scope'));
+  const view = render(page('scope', review.assetId));
   fireEvent.click(screen.getByRole('button', reopen));
   expect(action).toHaveBeenCalledTimes(1);
-  view.rerender(page('other-org'));
+  view.rerender(page(key, asset));
   await act(async () => {
     resolve({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
   });
   expectNoReceipt(null);
+  expect(action).toHaveBeenCalledTimes(1);
   expect({ ...sessionStorage }).toEqual({ 'rasta:insurance:scope:receipt': 'reference' });
 });
 

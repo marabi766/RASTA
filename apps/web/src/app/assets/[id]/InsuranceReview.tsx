@@ -480,8 +480,9 @@ type Selection = {
   // Only an untouched renewal may use the initial default offer.
   limits: Limits | undefined;
   focus: boolean;
+  returnedFromReceipt: boolean;
 };
-type SelectionChange = Selection['picked'] | Limits;
+type SelectionChange = Selection['picked'] | Limits | 'LEAVE_RECEIPT';
 
 const subscribe = (): (() => void) => () => {};
 
@@ -504,8 +505,14 @@ function ScopedReview(props: ReviewProps): ReactElement {
     (current: Selection, change: SelectionChange): Selection =>
       typeof change === 'object'
         ? { ...current, limits: change, picked: undefined, focus: false }
-        : { ...current, picked: change, revision: current.revision + 1, focus: true },
-    { picked: undefined, revision: 0, limits: undefined, focus: false },
+        : {
+            ...current,
+            picked: change === 'LEAVE_RECEIPT' ? undefined : change,
+            returnedFromReceipt: change === 'LEAVE_RECEIPT' || current.returnedFromReceipt,
+            revision: current.revision + 1,
+            focus: true,
+          },
+    { picked: undefined, revision: 0, limits: undefined, focus: false, returnedFromReceipt: false },
   );
   // Invalidate a copied ceiling without remounting a pending review or a recovered receipt.
   const { limits } = selection;
@@ -729,13 +736,23 @@ function CoveragePeriod({ period }: { period: Quote['window'] }): ReactElement {
   );
 }
 
-function sameCoverageDates(first: Quote['window'], second: Quote['window']): boolean {
+function coverageDateChange(
+  first: Quote['window'],
+  second: Quote['window'],
+): 'start' | 'end' | 'both' | null {
   // Both windows are validated UTC midnights. Equivalent wire formats may differ.
-  return (
-    Date.parse(first.validFrom) === Date.parse(second.validFrom) &&
-    Date.parse(first.validTo) === Date.parse(second.validTo)
-  );
+  const start = Date.parse(first.validFrom) !== Date.parse(second.validFrom);
+  const end = Date.parse(first.validTo) !== Date.parse(second.validTo);
+  if (start && end) return 'both';
+  if (start) return 'start';
+  return end ? 'end' : null;
 }
+
+const DATE_CHANGE_LABEL = {
+  start: 'تاریخ شروع پوشش تغییر کرده است.',
+  end: 'تاریخ پایان پوشش تغییر کرده است.',
+  both: 'تاریخ شروع و پایان پوشش تغییر کرده است.',
+};
 
 function currentDifference(first: string, second: string): string {
   const delta = BigInt(first) - BigInt(second);
@@ -761,7 +778,7 @@ function CurrentOfferComparison({
     if (
       selected.status !== 'AVAILABLE' ||
       window.coverage !== reviewed.window.coverage ||
-      !sameCoverageDates(window, reviewed.window) ||
+      coverageDateChange(window, reviewed.window) !== null ||
       selected.premiumMinor !== reviewed.offer.premiumMinor ||
       selected.deductibleMinor !== reviewed.offer.deductibleMinor
     )
@@ -870,7 +887,7 @@ function OfferTerms({
     return fresh?.status === 'AVAILABLE' ? [{ sample, fresh }] : [];
   });
   const shifted =
-    comparable && available.length > 0 && !sameCoverageDates(comparable.window, state.window);
+    comparable && available.length > 0 && coverageDateChange(comparable.window, state.window);
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
       <h4 className="font-bold">
@@ -898,8 +915,8 @@ function OfferTerms({
             <CoveragePeriod period={comparable.window} />
           </p>
           <Alert tone="info">
-            دوره‌های پوشش متفاوت‌اند، بنابراین نمی‌توان حق بیمه و فرانشیز روی رسید را مستقیماً با
-            مبالغ پیشنهادهای تازه مقایسه کرد.
+            {DATE_CHANGE_LABEL[shifted]} دوره‌های پوشش متفاوت‌اند، بنابراین نمی‌توان حق بیمه و
+            فرانشیز روی رسید را مستقیماً با مبالغ پیشنهادهای تازه مقایسه کرد.
           </Alert>
         </div>
       ) : (
@@ -957,7 +974,7 @@ function SavedReceiptComparison({
   const [first, second] = pair.receipts;
   const comparable =
     first.window.coverage === second.window.coverage &&
-    sameCoverageDates(first.window, second.window);
+    coverageDateChange(first.window, second.window) === null;
   const receiptLabel = (reference: string): string =>
     'رسید شمارهٔ ' + toPersianDigits(String(references.indexOf(reference) + 1));
   function difference(label: string, field: 'premiumMinor' | 'deductibleMinor'): string {
@@ -1270,7 +1287,8 @@ async function submitWithRecovery(
     // A surviving reference can only repeat a status check.
   }
   // A pending reference discovered at confirmation may belong to a different offer.
-  if (!sending && result.kind === 'SIMULATED') return { ...result, reopened: true };
+  if (!sending && result.kind === 'SIMULATED')
+    return { ...result, reopened: true, recoveryReference: reference };
   if (!sending && result.kind === 'UNAVAILABLE' && !result.comparisonHref)
     return { kind: 'RECOVERY_FAILED' };
   if (result.kind === 'RETRY') return { ...result, recoveryReference: reference };
@@ -1293,6 +1311,7 @@ function OfferReview({
   picked,
   limits,
   focus,
+  returnedFromReceipt,
   select,
 }: ReviewProps &
   Selection & {
@@ -1301,24 +1320,36 @@ function OfferReview({
   const slot = review.recoveryKey && recoverySlot(review.recoveryKey);
   const saved = useSavedReferences(slot) ?? [];
   const [initial] = useState(() => restore(slot));
-  const [response, action, pending] = useActionState(
+  const [state, action, pending] = useActionState(
     submitWithRecovery.bind(null, review, slot),
     initial,
   );
-  // The other receipt view may have invalidated this lookup while it was in flight.
-  const state: LocalState =
-    response.kind === 'SIMULATED' &&
-    response.recoveryReference &&
-    !saved.includes(response.recoveryReference)
-      ? { kind: 'RECEIPT_UNAVAILABLE' }
-      : response;
+  const groupId = useId();
+  // Once superseded, even a reference that returns to the front needs a fresh status check.
+  const [invalidated, setInvalidated] = useState(false);
+  if (
+    invalidated ||
+    (state.kind === 'SIMULATED' &&
+      state.reopened &&
+      (!state.recoveryReference || state.recoveryReference !== saved[0]))
+  ) {
+    if (!invalidated) setInvalidated(true);
+    return (
+      <div dir="rtl" className="flex flex-col gap-2">
+        <Alert tone="info">آخرین رسید این زبانه تغییر کرده یا دیگر در دسترس نیست.</Alert>
+        <Button type="button" tone="secondary" onClick={() => select('LEAVE_RECEIPT')}>
+          بازگشت به بررسی بیمه
+        </Button>
+      </div>
+    );
+  }
   const message = reviewMessage(state);
   const { preview } = review;
   const renewal = review.renewalPolicyId !== null;
   const quote = renewal ? preview : newSale;
   const comparison = compareOffers(quote?.offers, limits ?? EMPTY_LIMITS);
   const choices = comparison.matches.filter((id) => review.tokens[id]);
-  const explicit = requireSelection || (renewal && limits !== undefined);
+  const explicit = requireSelection || (renewal && (limits !== undefined || returnedFromReceipt));
   const reopened = state.kind === 'SIMULATED' && state.reopened;
   const selected = reopened
     ? state.sample
@@ -1343,7 +1374,6 @@ function OfferReview({
     (state.kind === 'RETRY' && !state.retryConfirmation);
   const statusField = renewal ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD;
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
-  const groupId = useId();
   if (!comparison.active && !choices.length && !restored && initial.kind !== 'SAVED_RECEIPT')
     return null;
   const termsId = (id: keyof Labels): string | undefined =>
@@ -1543,7 +1573,7 @@ function OfferReview({
             type="button"
             tone="secondary"
             className="mt-2 w-full"
-            onClick={() => select(undefined)}
+            onClick={() => select(reopened ? 'LEAVE_RECEIPT' : undefined)}
           >
             {reopened ? 'بازگشت به انتخاب پیشنهاد' : 'کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد'}
           </Button>
