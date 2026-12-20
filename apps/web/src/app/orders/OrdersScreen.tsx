@@ -576,6 +576,39 @@ function EmptyOrders({ query }: Pick<OrdersScreenProps, 'query'>): React.JSX.Ele
   );
 }
 
+function OrderStageSummary({ orders }: { orders: readonly Order[] }): React.JSX.Element {
+  const statuses = [...ORDER_SPINE, ...BRANCH_STATUSES, undefined] as const;
+  const counts = new Map<string | undefined, number>();
+  for (const order of orders) {
+    const status = statuses.find((known) => known === order.status);
+    counts.set(status, (counts.get(status) ?? 0) + 1);
+  }
+
+  return (
+    <section aria-labelledby="order-stage-summary" dir="rtl">
+      <h3 id="order-stage-summary" className="text-sm font-medium">
+        تعداد سفارش‌ها در این صفحه به تفکیک وضعیت
+      </h3>
+      <dl className="mt-2 flex flex-wrap gap-2 text-sm">
+        {statuses.map((status) => {
+          const count = counts.get(status);
+          if (!count) return null;
+
+          return (
+            <div
+              key={status ?? 'unknown'}
+              className="flex flex-wrap gap-x-2 rounded-lg border border-border px-3 py-1"
+            >
+              <dt>{status ? orderStatusLabel(status) : 'وضعیت ناشناخته'}</dt>
+              <dd className="font-medium">{toPersianDigits(String(count))} سفارش</dd>
+            </div>
+          );
+        })}
+      </dl>
+    </section>
+  );
+}
+
 function OrdersBody({
   result,
   query,
@@ -617,6 +650,7 @@ function OrdersBody({
       <OrderLookup key={query.context} query={detailQuery} />
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
       <PickingSummary orders={picks} stockContext={stock ? query.context : null} stock={stock} />
+      {rows.length > 0 ? <OrderStageSummary orders={page.items} /> : null}
       {page.items.length === 0 ? (
         <EmptyOrders query={query} />
       ) : (

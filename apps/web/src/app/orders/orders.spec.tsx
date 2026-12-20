@@ -1821,6 +1821,70 @@ describe('the list', () => {
   });
 });
 
+describe('visible order stages', () => {
+  const summaryName = 'تعداد سفارش‌ها در این صفحه به تفکیک وضعیت';
+  const summary = () => screen.getByRole('region', { name: summaryName });
+
+  it('counts actual stages in lifecycle order for the buyer page', () => {
+    const items = ['DISPUTED', 'FUNDS_HELD', 'COMPLETED', 'FUNDS_HELD', 'FUTURE_STATUS'].map(
+      (status, index) => ({ ...ORDER, id: `ORD_STAGE_${index}`, status, availableActions: [] }),
+    );
+    render(
+      <OrdersScreen
+        result={{ kind: 'OK', data: { items, nextCursor: 'another-page' } }}
+        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+        demoMode="REAL"
+      />,
+    );
+
+    expect(summary()).toHaveAttribute('dir', 'rtl');
+    expect(
+      within(summary())
+        .getAllByRole('term')
+        .map((term) => term.textContent),
+    ).toEqual(['وجه نگه‌داشته شد', 'تکمیل‌شده', 'در اختلاف', 'وضعیت ناشناخته']);
+    expect(
+      within(summary())
+        .getAllByRole('definition')
+        .map((definition) => definition.textContent),
+    ).toEqual(['۲ سفارش', '۱ سفارش', '۱ سفارش', '۱ سفارش']);
+  });
+
+  it('uses only the filtered supplier page even when more pages exist', () => {
+    render(
+      <OrdersScreen
+        result={{
+          kind: 'OK',
+          data: { items: [{ ...ORDER, status: 'FAILED' }], nextCursor: 'another-page' },
+        }}
+        query={{ context: TEST_CONTEXT, role: 'SUPPLIER', status: 'FAILED', cursor: 'prior-page' }}
+        demoMode="REAL"
+      />,
+    );
+
+    expect(within(summary()).getByRole('term')).toHaveTextContent('ناموفق');
+    expect(within(summary()).getByRole('definition')).toHaveTextContent('۱ سفارش');
+  });
+
+  it.each([
+    { kind: 'OK', data: { items: [], nextCursor: 'another-page' } },
+    { kind: 'FORBIDDEN' },
+    { kind: 'NOT_FOUND' },
+    { kind: 'UNAVAILABLE', status: 503, correlationId: 'sample-unavailable' },
+    { kind: 'MALFORMED', correlationId: 'sample-malformed' },
+  ] satisfies ReadResult<OrderPage>[])('omits the summary for %j', (result) => {
+    render(
+      <OrdersScreen
+        result={result}
+        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+        demoMode="REAL"
+      />,
+    );
+
+    expect(screen.queryByRole('region', { name: summaryName })).toBeNull();
+  });
+});
+
 describe('an order that was just placed', () => {
   it('says it was placed and that it is not settled, claiming no payment and no acceptance', () => {
     const { container } = render(
