@@ -107,6 +107,51 @@ describe('intake decision', () => {
     expect(first.intent.dedupeKey).toBe(second.intent.dedupeKey);
   });
 
+  it('distinguishes an expiry warning from its reminder and deduplicates replayed expiry facts', () => {
+    const policyId = `INS_${ulid()}`;
+    const context = {
+      assetId: 'AST-SEED-1',
+      coverage: 'THIRD_PARTY',
+      validTo: '2026-10-17T00:00:00.000Z',
+    };
+    const policy = { ...context, policyId, organizationId: 'ORG-SEED-1' };
+    const reminder = envelope({
+      aggregateId: policyId,
+      tenantId: policy.organizationId,
+      payload: { ...policy, insurerName: 'Insurer', daysRemaining: 30 },
+    });
+    const expiry = envelope({
+      eventName: 'INSURANCE_EXPIRED',
+      occurredAt: '2026-10-17T06:00:00.000Z',
+      aggregateId: policyId,
+      tenantId: policy.organizationId,
+      payload: { ...policy, insurerName: 'Insurer' },
+    });
+    const earlier = decideIntake(reminder, delivery);
+    const expired = decideIntake(expiry, delivery);
+    const replay = decideIntake(
+      { ...expiry, eventId: ulid(), occurredAt: '2026-10-18T06:00:00.000Z' },
+      delivery,
+    );
+    if (earlier.kind !== 'INTENT' || expired.kind !== 'INTENT' || replay.kind !== 'INTENT') {
+      throw new Error('expected intents');
+    }
+
+    expect(earlier.intent.subjectId).toBe(policyId);
+    expect(expired.intent).toMatchObject({
+      organizationId: policy.organizationId,
+      subjectId: policyId,
+      sourceEventName: 'INSURANCE_EXPIRED',
+      ruleKey: 'insurance.expired',
+      templateKey: 'insurance.expired.in-app',
+      severity: 'WARNING',
+    });
+    expect(expired.intent.contextData).toStrictEqual(context);
+    expect(expired.intent.dedupeKey).not.toBe(earlier.intent.dedupeKey);
+    expect(replay.intent.sourceEventId).not.toBe(expired.intent.sourceEventId);
+    expect(replay.intent.dedupeKey).toBe(expired.intent.dedupeKey);
+  });
+
   describe('payment reconciliation resolution', () => {
     const rules = rulesForProfile(
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
