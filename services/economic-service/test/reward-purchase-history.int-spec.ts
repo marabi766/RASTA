@@ -32,6 +32,7 @@ it('lists only the latest owned purchase evaluations even before the first grant
           { ...evaluation(8), subjectUserId: `${ITEST_ACTOR}-PEER` },
           { ...evaluation(9), ruleIds: [] },
           { ...evaluation(10), origin: 'BACKFILL', eventId: null },
+          { ...evaluation(12), ruleIds: [rule, '\u00a0'] },
         ],
       }),
     );
@@ -40,9 +41,12 @@ it('lists only the latest owned purchase evaluations even before the first grant
         data: { ...evaluation(11), organizationId: org.b },
       }),
     );
-    const page = await asActor(member, () => rewards.myRewards(1, undefined, triggerEvent));
+    const page = await asActor(member, () =>
+      rewards.myRewards(1, undefined, triggerEvent, { includeReservedPoints: 'true' }),
+    );
     expect(page).toMatchObject({
       balance: null,
+      outstandingSummary: { ...member, triggerEvent, orderCount: 6, outstandingPoints: null },
       rewards: [],
       purchaseSummary: { grossPoints: 0, orderCount: 0 },
     });
@@ -87,6 +91,167 @@ it('lists only the latest owned purchase evaluations even before the first grant
         }),
       );
     }
+    await prisma.stop();
+  }
+});
+
+// Reservation details are immutable. Keep history reads inside the fixture rollback.
+function transactionHistory(
+  prisma: ReturnType<typeof newPrisma>,
+  tx: ReturnType<typeof newPrisma>['client'],
+): ReturnType<typeof wire>['rewards'] {
+  const scoped = new Proxy(prisma, {
+    get(target, key, receiver): unknown {
+      if (key !== 'client') return Reflect.get(target, key, receiver);
+      return {
+        $transaction: (read: (client: typeof tx) => Promise<unknown>) => read(tx),
+      };
+    },
+  });
+  return wire(scoped).rewards;
+}
+
+it('keeps six frozen purchases across both cursors and subtracts each posted rule once', async () => {
+  const prisma = newPrisma();
+  const member = { organizationId: tenants().a, userId: ITEST_ACTOR };
+  const { organizationId, userId } = member;
+  const triggerEvent = 'ORDER_COMPLETED';
+  const at = new Date('2026-01-15T00:00:00Z');
+  const firstRule = 'RWR_' + ulid();
+  const secondRule = 'RWR_' + ulid();
+  const orders = Array.from({ length: 6 }, () => 'ORD_' + ulid());
+  const oldest = orders[0]!;
+  const rollback = new Error('rollback outstanding fixture');
+  try {
+    await expect(
+      asActor(member, () =>
+        prisma.transaction(async (tx) => {
+          const history = transactionHistory(prisma, tx);
+          await tx.rewardRule.createMany({
+            data: [firstRule, secondRule].map((id) => ({
+              id,
+              organizationId,
+              label: 'private-' + id,
+              triggerEvent,
+              points: 15,
+              validFrom: at,
+              createdBy: userId,
+              updatedBy: userId,
+            })),
+          });
+          await tx.rewardBalance.create({ data: { ...member, totalPoints: 0 } });
+          await tx.rewardSourceEvaluation.createMany({
+            data: orders.map((sourceReference, index) => ({
+              organizationId,
+              subjectUserId: userId,
+              triggerEvent,
+              sourceReference,
+              eventId: 'EVT_' + ulid(),
+              origin: 'EVENT',
+              outcome: 'EVALUATED',
+              occurredAt: at,
+              evaluatedAt: new Date(at.getTime() + index * 1000),
+              ruleIds: [firstRule, secondRule, firstRule],
+            })),
+          });
+          // Only the sixth order, hidden on the next page, lacks one frozen amount.
+          await tx.$executeRaw`
+            INSERT INTO reward_purchase_reservation_detail
+              (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+            SELECT e.organization_id, e.trigger_event, e.source_reference, f.rule_id, f.points, '2026-01'
+            FROM reward_source_evaluation e
+            CROSS JOIN (VALUES (${firstRule}::text, 7), (${secondRule}::text, 5)) AS f(rule_id, points)
+            WHERE e.organization_id = ${organizationId} AND e.subject_user_id = ${userId}
+              AND e.trigger_event = ${triggerEvent}
+              AND (e.source_reference <> ${oldest} OR f.rule_id <> ${firstRule})
+          `;
+          const read = (outstandingCursor?: string) =>
+            history.myRewards(1, undefined, triggerEvent, {
+              includeReservedPoints: 'true',
+              ...(outstandingCursor ? { outstandingCursor } : {}),
+            });
+          expect((await read()).outstandingSummary).toEqual({
+            ...member,
+            triggerEvent,
+            orderCount: 6,
+            outstandingPoints: null,
+          });
+          await tx.$executeRaw`
+            INSERT INTO reward_purchase_reservation_detail
+              (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+            VALUES (${organizationId}, ${triggerEvent}, ${oldest}, ${firstRule}, 7, '2026-01')
+          `;
+          const first = await read();
+          expect(first.outstandingSummary).toEqual({
+            ...member,
+            triggerEvent,
+            orderCount: 6,
+            outstandingPoints: 72,
+          });
+          expect(first.outstandingPurchases).toHaveLength(5);
+          expect(first.nextOutstandingCursor).toBeDefined();
+          const tail = await read(first.nextOutstandingCursor);
+          expect(tail.outstandingPurchases).toHaveLength(1);
+          expect(tail.outstandingSummary).toEqual(first.outstandingSummary);
+
+          async function post(
+            sourceReference: string,
+            ruleId: string,
+            points: number,
+          ): Promise<number> {
+            const { count } = await tx.reward.createMany({
+              data: [
+                {
+                  ...member,
+                  id: 'RWD_' + ulid(),
+                  ruleId,
+                  sourceReference,
+                  points,
+                  triggerEvent,
+                  periodKey: '2026-01',
+                  occurredAt: at,
+                  grantedAt: at,
+                },
+              ],
+              skipDuplicates: true,
+            });
+            if (count)
+              await tx.rewardBalance.updateMany({
+                where: member,
+                data: { totalPoints: { increment: points } },
+              });
+            return count;
+          }
+          expect(await post(oldest, firstRule, 7)).toBe(1);
+          const partial = await read(first.nextOutstandingCursor);
+          expect(partial).toMatchObject({
+            balance: { totalPoints: 7 },
+            outstandingSummary: { orderCount: 6, outstandingPoints: 65 },
+            outstandingPurchases: [{ outstandingRuleCount: 1 }],
+          });
+          expect(await post(oldest, firstRule, 7)).toBe(0);
+          expect(await read()).toMatchObject({
+            balance: { totalPoints: 7 },
+            outstandingSummary: partial.outstandingSummary,
+          });
+          expect(await post(oldest, secondRule, 5)).toBe(1);
+          expect(await read()).toMatchObject({
+            balance: { totalPoints: 12 },
+            outstandingSummary: { orderCount: 5, outstandingPoints: 60 },
+          });
+          expect(await post(orders[1]!, firstRule, 7)).toBe(1);
+          const grants = await read();
+          expect(grants.nextCursor).toBeDefined();
+          const next = await history.myRewards(1, grants.nextCursor, triggerEvent, {
+            includeReservedPoints: 'true',
+          });
+          expect(next.outstandingSummary).toMatchObject({ orderCount: 5, outstandingPoints: 53 });
+          expect(next.outstandingSummary).toEqual(grants.outstandingSummary);
+          throw rollback;
+        }),
+      ),
+    ).rejects.toBe(rollback);
+  } finally {
     await prisma.stop();
   }
 });
@@ -504,15 +669,7 @@ it('counts every purchase grant but each member order once across cursor pages',
                 (${org.a}, ${triggerEvent}, ${otherOrder}, ${localRule}, 7, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${otherOrder}, ${nextRule}, 5, '2026-01')
             `;
-            const scoped = new Proxy(prisma, {
-              get(target, key, receiver): unknown {
-                if (key !== 'client') return Reflect.get(target, key, receiver);
-                return {
-                  $transaction: (read: (client: typeof tx) => Promise<unknown>) => read(tx),
-                };
-              },
-            });
-            const history = wire(scoped).rewards;
+            const history = transactionHistory(prisma, tx);
             const before = await history.myRewards(1, undefined, triggerEvent);
             expect(before.balance?.totalPoints).toBe(77);
             const pending = before.outstandingPurchases?.find(

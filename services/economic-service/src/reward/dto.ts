@@ -235,6 +235,7 @@ export const myRewardsQuerySchema = z
   .object({
     // Purchase grants are readable here but are not configurable reward rule triggers.
     triggerEvent: z.literal('ORDER_COMPLETED').optional(),
+    includeReservedPoints: z.literal('true').optional(),
     discrepancy: z.enum(purchaseDiscrepancies).optional(),
     ruleGrantId: prefixedIdSchema(ID_PREFIXES.reward).optional(),
     grantedFrom: grantDay.optional(),
@@ -249,6 +250,10 @@ export const myRewardsQuerySchema = z
       .describe(cursorQueryParameter.description ?? 'Last reward ID on the previous page.'),
   })
   .strict()
+  .refine(({ triggerEvent, includeReservedPoints }) => !includeReservedPoints || !!triggerEvent, {
+    path: ['includeReservedPoints'],
+    message: 'Requires purchase history',
+  })
   .refine(
     ({
       outstandingCursor,

@@ -1273,6 +1273,7 @@ describe('reward module selection', () => {
         triggerEvent,
       ]);
       expect(tx.$queryRaw.mock.calls[2]?.[0].values).toEqual([
+        expect.any(String),
         owner.organizationId,
         owner.userId,
         triggerEvent,
@@ -1337,6 +1338,67 @@ describe('reward module selection', () => {
       expect(tx.reward.findMany).toHaveBeenCalledTimes(3);
     });
 
+    it('scopes opt-in frozen totals to purchase history and withholds inconsistent snapshots', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = purchase.triggerEvent;
+      const read = () => api('driver').get(root + '/me');
+      const includeReservedPoints = 'true';
+      for (const invalid of [
+        { includeReservedPoints },
+        { triggerEvent, includeReservedPoints: 'false' },
+        { triggerEvent, includeReservedPoints: ['true', 'true'] },
+      ]) {
+        await read().query(invalid).expect(400);
+      }
+      const query = { triggerEvent, includeReservedPoints, grantedFrom: '2026-01-15' };
+      const summary = { ...owner, triggerEvent, orderCount: 6n, outstandingPoints: 72n };
+      const snapshot = (rows: unknown[]) => {
+        tx.$queryRaw
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce(rows);
+        return read().query(query);
+      };
+      const page = await snapshot([{ ...summary, creditAmountMinor: 999n }]).expect(200);
+      expect(page.body.outstandingSummary).toEqual({
+        ...owner,
+        triggerEvent,
+        orderCount: 6,
+        outstandingPoints: 72,
+      });
+      expect(page.body.purchaseSummary).toMatchObject({ grossPoints: 0, orderCount: 0 });
+      expect(page.body).not.toHaveProperty('outstandingPurchases');
+      const sql = tx.$queryRaw.mock.calls[2]?.[0];
+      expect(sql.values).toEqual([
+        1_000_000,
+        expect.stringContaining('\u00a0'),
+        owner.organizationId,
+        owner.userId,
+        triggerEvent,
+      ]);
+      expect(sql.sql).toContain('LEFT JOIN reward_purchase_reservation_detail');
+      expect(sql.sql).not.toMatch(/LIMIT|granted_at/);
+      const unknown = await snapshot([{ ...summary, outstandingPoints: null }]).expect(200);
+      expect(unknown.body.outstandingSummary).toMatchObject({
+        orderCount: 6,
+        outstandingPoints: null,
+      });
+      const empty = await snapshot([]).expect(200);
+      expect(empty.body.outstandingSummary).toMatchObject({ orderCount: 0, outstandingPoints: 0 });
+      for (const invalid of [
+        { organizationId: tenantB },
+        { userId: 'USR_admin' },
+        { triggerEvent: 'USAGE_RECORDED' },
+        { orderCount: 0n },
+        { outstandingPoints: 5n },
+        { outstandingPoints: BigInt(Number.MAX_SAFE_INTEGER) + 1n },
+      ]) {
+        await snapshot([{ ...summary, ...invalid }]).expect(403);
+      }
+      await snapshot([summary, summary]).expect(403);
+    });
+
     it('continues outstanding decisions on an owned tie without moving grant history', async () => {
       harness = await start(profile('rewards'));
       const { api, tx } = harness;
@@ -1357,6 +1419,7 @@ describe('reward module selection', () => {
         .mockResolvedValueOnce(rows.slice(0, 6));
       const first = await read().query({ triggerEvent }).expect(200);
       const outstandingCursor: string = first.body.nextOutstandingCursor;
+      expect(first.body).not.toHaveProperty('outstandingSummary');
       expect(outstandingCursor).toMatch(/^[A-Za-z0-9_-]{32}[a-f0-9]{64}$/);
       expect(first.body).not.toHaveProperty('nextCursor');
       expect(first.body.outstandingPurchases).toHaveLength(5);
@@ -1378,6 +1441,7 @@ describe('reward module selection', () => {
       const sql = tx.$queryRaw.mock.calls[5]?.[0];
       expect(sql.sql).toContain('(e.evaluated_at, e.source_reference) <');
       expect(sql.values).toEqual([
+        expect.any(String),
         owner.organizationId,
         owner.userId,
         triggerEvent,
