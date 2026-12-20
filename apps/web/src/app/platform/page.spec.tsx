@@ -14,7 +14,10 @@ import PlatformPage from './page';
 
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null, visiblePortalNavigation: () => [] }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
-jest.mock('@/server/env', () => ({ webServerEnv: () => ({ API_GATEWAY_URL: 'https://gateway.test' }) }));
+jest.mock('@/server/env', () => {
+  const key = jest.requireActual<typeof import('node:crypto')>('node:crypto').randomBytes(32).toString('hex');
+  return { webServerEnv: () => ({ API_GATEWAY_URL: 'https://gateway.test', WEB_SESSION_SECRET: key }) };
+});
 jest.mock('@/server/gateway', () => ({ ...jest.requireActual('@/server/gateway'), callGateway: jest.fn() }));
 jest.mock('next/navigation', () => ({
   notFound: () => {
