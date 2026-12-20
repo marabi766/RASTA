@@ -462,6 +462,43 @@ describe('the order section', () => {
     }
   });
 
+  it('counts only signed estimates across quantity limits without switching or submitting', () => {
+    const small = { ...first, minimumQuantity: 2, availableQuantity: 4 };
+    const bulk = { ...OFFER('OFR_2', 'ORG_2'), minimumQuantity: 4, availableQuantity: 5 };
+    const unsigned = OFFER('OFR_3', 'ORG_3');
+    const { getByRole } = screen(page(small, bulk, unsigned), {
+      ...ORDERING,
+      stampOffer: (item) => (item.id === unsigned.id ? '' : ORDERING.stampOffer(item)),
+    });
+    const comparison = getByRole('textbox', { name: /تعداد برای مقایسه/ });
+    const status = getByRole('status', { name: 'نتیجهٔ مقایسهٔ تعداد' });
+    const form = within(getByRole('form', { name: 'ثبت سفارش' }));
+    const select = form.getByRole('combobox');
+    const submit = form.getByRole('button');
+    expect(status).toBeEmptyDOMElement();
+    fireEvent.change(comparison, { target: { value: '۲' } });
+    expect(status).toHaveTextContent('از ۲ پیشنهاد قابل مقایسه در این صفحه، ۱ مورد');
+    expect(select).toHaveValue('');
+    fireEvent.click(within(getByRole('table')).getAllByRole('button')[0]!);
+
+    for (const [value, matches, ready] of [
+      ['۴', '۲', true],
+      ['5', '۱', false],
+      ['۶', '۰', false],
+      ['۱٫۵', null, false],
+      ['۲', '۱', true],
+      ['', null, false],
+    ] as const) {
+      fireEvent.change(comparison, { target: { value } });
+      if (matches === null) expect(status).toBeEmptyDOMElement();
+      else expect(status).toHaveTextContent(`${matches} مورد با این تعداد سازگار است`);
+      expect(select).toHaveValue(small.id);
+      if (ready) expect(submit).toBeEnabled();
+      else expect(submit).toBeDisabled();
+    }
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+  });
+
   it('clears invalid estimates and reflects checkout edits at the rial limit', () => {
     const capped = { ...first, unitPriceMinor: String(MAX_AMOUNT_MINOR) };
     const { getByRole } = screen(page(capped));
@@ -474,6 +511,9 @@ describe('the order section', () => {
     fireEvent.click(choose);
     fireEvent.change(form.getByRole('textbox'), { target: { value: '2' } });
     expect(comparison).toHaveValue('2');
+    expect(getByRole('status', { name: 'نتیجهٔ مقایسهٔ تعداد' })).toHaveTextContent(
+      '۰ مورد با این تعداد سازگار است',
+    );
     expect(table).toHaveTextContent('مبلغ سفارش از سقف مجاز بیشتر است');
     expect(choose).toBeDisabled();
     expect(form.getByRole('button')).toBeDisabled();

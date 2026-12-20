@@ -107,11 +107,27 @@ export function ComparisonQuantity(): React.JSX.Element | null {
   const checkout = useContext(ActiveCheckout);
   if (!checkout?.choices.size) return null;
   const invalid = checkout.quantity !== '' && checkout.count === null;
+  const matches =
+    checkout.count === null
+      ? null
+      : Array.from(checkout.choices.values()).filter((choice) => choice.total !== null).length;
   return (
     <Field
       className="my-4 max-w-sm"
       label="تعداد برای مقایسه"
-      hint="جمع برآوردی هر پیشنهاد را ببینید. همین تعداد برای سفارش استفاده می‌شود."
+      hint={
+        <>
+          جمع برآوردی هر پیشنهاد را ببینید. همین تعداد برای سفارش استفاده می‌شود.
+          <span
+            role="status"
+            aria-label="نتیجهٔ مقایسهٔ تعداد"
+            className="block text-sm font-medium text-content"
+          >
+            {matches !== null &&
+              `از ${toPersianDigits(String(checkout.choices.size))} پیشنهاد قابل مقایسه در این صفحه، ${toPersianDigits(String(matches))} مورد با این تعداد سازگار است.`}
+          </span>
+        </>
+      }
       error={
         invalid
           ? `عدد صحیح از ۱ تا ${toPersianDigits(String(PLACE_ORDER_LIMITS.quantity.max))} وارد کنید.`
