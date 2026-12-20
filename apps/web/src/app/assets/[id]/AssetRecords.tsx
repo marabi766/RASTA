@@ -786,6 +786,11 @@ export function AssetRecords({
     quotes.review.renewalPolicyId === (renewal?.id ?? null)
       ? quotes.review
       : undefined;
+  const recoveryOnly =
+    renewal !== null &&
+    (quotes?.kind === 'UNAVAILABLE' || quotes?.kind === 'MALFORMED') &&
+    review?.recoveryKey &&
+    Object.keys(review.tokens).length === 0;
   const canCompareHistory = !!quoteLinks && (!quotes?.review || !!review);
   const baseline =
     policies &&
@@ -877,19 +882,6 @@ export function AssetRecords({
               ) : null}
               <InsuranceQuotes data={quotes.data} baseline={baseline} />
               <OfferDifferences offers={quotes.data.offers} />
-              {quoteLinks && review ? (
-                <InsuranceReview
-                  key={JSON.stringify([
-                    quoteLinks.context,
-                    quoteLinks.requireSelection,
-                    quoteLinks.expiredPolicyId,
-                    review.tokens,
-                  ])}
-                  requireSelection={quoteLinks.requireSelection ?? false}
-                  review={review}
-                  samples={samples}
-                />
-              ) : null}
             </>
           ) : rejectedRenewalId ? (
             <Alert tone="info">
@@ -899,6 +891,19 @@ export function AssetRecords({
           ) : (
             <Alert tone="info">مقایسهٔ بیمه در دسترس نیست.</Alert>
           )}
+          {quoteLinks && review && (validComparison || recoveryOnly) ? (
+            <InsuranceReview
+              key={JSON.stringify([
+                quoteLinks.context,
+                quoteLinks.requireSelection,
+                quoteLinks.expiredPolicyId,
+                review.tokens,
+              ])}
+              requireSelection={quoteLinks.requireSelection ?? false}
+              review={review}
+              samples={samples}
+            />
+          ) : null}
           {renewal !== undefined && quoteLinks ? (
             <a
               className="text-sm underline underline-offset-4"

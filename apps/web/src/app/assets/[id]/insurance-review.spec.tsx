@@ -1,6 +1,8 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import type { InsuranceQuoteRead } from '@/server/asset-records';
+import { AssetRecords } from './AssetRecords';
 import { InsuranceReview } from './InsuranceReview';
 import { submitInsuranceReview } from './insurance-actions';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
@@ -277,6 +279,121 @@ it.each([
       />,
     );
     expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+  },
+);
+
+it.each([
+  [null, NEW_SALE_STATUS_FIELD],
+  ['INS_01J00000000000000000000000', RENEWAL_STATUS_FIELD],
+] as const)(
+  'recovers a lost reply across a quote outage and withdrawn offers (policy %s)',
+  async (renewalPolicyId, field) => {
+    action.mockReset();
+    const recoveryKey = 'test-slot-' + field;
+    const slot = 'rasta:insurance:' + recoveryKey;
+    const reference = 'test-status-reference';
+    const scope = { ...review, recoveryKey, renewalPolicyId };
+    const terms = {
+      sample: 'sampleB',
+      window: coverageWindow,
+      offer: preview.offers.sampleB,
+    } as const;
+    const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+    action
+      .mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        ...terms,
+        confirmation: 'dispatch',
+        recoveryReference: reference,
+      })
+      .mockRejectedValueOnce(new Error('lost response'))
+      .mockResolvedValueOnce({ kind: 'RETRY', confirmation: reference })
+      .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: reference })
+      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+    const first = render(
+      <InsuranceReview
+        samples={samples}
+        requireSelection
+        review={{ ...scope, ...(renewalPolicyId && { preview }) }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
+    fireEvent.click(await screen.findByRole('button', confirm));
+    expect(await screen.findByRole('button', status)).toBeVisible();
+    first.unmount();
+
+    const renewal = renewalPolicyId
+      ? {
+          ...preview.current,
+          id: renewalPolicyId,
+          policyNumber: 'test-policy',
+          insurerName: 'نمونه',
+          status: 'ACTIVE' as const,
+          daysUntilExpiry: 1,
+          renewalEligible: true,
+        }
+      : undefined;
+    const comparison = () => within(screen.getByRole('region', { name: /مقایسهٔ آزمایشی/ }));
+    const reload = (quotes: InsuranceQuoteRead, key = recoveryKey) => (
+      <AssetRecords
+        now={new Date('2027-01-10T08:00:00Z')}
+        inspections={{ kind: 'OK', data: [] }}
+        policies={{ kind: 'OK', data: renewal ? [renewal] : [] }}
+        quoteLinks={{ assetId: scope.assetId, context: 'test-context', requireSelection: true }}
+        renewal={renewal}
+        quotes={{ ...quotes, review: { ...scope, recoveryKey: key, tokens: {} } }}
+      />
+    );
+    const outage = { kind: 'UNAVAILABLE', status: 503, correlationId: 'test-outage' } as const;
+    const second = render(reload(outage));
+    expect(comparison().getAllByRole('button')).toEqual([comparison().getByRole('button', status)]);
+    fireEvent.click(comparison().getByRole('button', status));
+    expect(await comparison().findByRole('button', status)).toBeVisible();
+    expect(sessionStorage.getItem(slot)).toBe(reference);
+    second.rerender(reload({ kind: 'MALFORMED', correlationId: 'test-malformed' }));
+    expect(comparison().getByRole('button', status)).toBeVisible();
+    second.rerender(reload(outage, 'test-other-tenant'));
+    expect(comparison().queryByRole('button')).toBeNull();
+    expect(comparison().queryByText(/شبیه‌سازی|ریال/)).toBeNull();
+    second.unmount();
+
+    const unavailable = { status: 'UNAVAILABLE' } as const;
+    const withdrawn = reload({
+      kind: 'OK',
+      data: {
+        source: 'FIXTURE',
+        window: coverageWindow,
+        offers: { sampleA: unavailable, sampleB: unavailable },
+      },
+    });
+    const third = render(withdrawn);
+    expect(comparison().getAllByText('پیشنهاد در دسترس نیست.')).toHaveLength(2);
+    fireEvent.click(comparison().getByRole('button', status));
+    expect(await comparison().findByText(/نتیجهٔ شبیه‌سازی قبلی هنوز مشخص نیست/)).toBeVisible();
+    expect(comparison().queryByText(/رسید شبیه‌سازی|ریال/)).toBeNull();
+    expect(comparison().queryByRole('radio')).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(reference);
+    fireEvent.click(comparison().getByRole('button', status));
+    expect(await comparison().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    expect(comparison().getByText(/حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال/)).toBeVisible();
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(5);
+    expect(action.mock.calls[1]?.[3].get(SUBMISSION_FIELD)).toBe('dispatch');
+    for (const [asset, policy, , form] of action.mock.calls.slice(2)) {
+      expect([asset, policy, ...form.entries()]).toEqual([
+        scope.assetId,
+        renewalPolicyId,
+        [CSRF_FIELD, scope.csrfToken],
+        [field, reference],
+      ]);
+    }
+    third.rerender(reload(outage, 'test-other-tenant'));
+    expect(comparison().queryByText(/شبیه‌سازی|ریال/)).toBeNull();
+    third.unmount();
+    render(withdrawn);
+    expect(comparison().queryByRole('button')).toBeNull();
+    expect(comparison().queryByText(/شبیه‌سازی|ریال/)).toBeNull();
   },
 );
 

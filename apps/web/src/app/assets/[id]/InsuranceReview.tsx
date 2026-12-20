@@ -305,7 +305,7 @@ function OfferReview({
 }: ReviewProps &
   Selection & {
     select: (id: Selection['picked']) => void;
-  }): ReactElement {
+  }): ReactElement | null {
   const slot = review.recoveryKey && `rasta:insurance:${review.recoveryKey}`;
   const [initial] = useState(() => restore(slot));
   const [state, action, pending] = useActionState(
@@ -325,9 +325,11 @@ function OfferReview({
   const showRadios = chooseOffer && (choices.length > 1 || requireSelection);
   const focusOffer = revision > 0 ? (picked ?? choices[0]) : undefined;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
+  // A verified status receipt can arrive before this page has any fresh offers.
+  const restored = initial.kind === 'RETRY';
   const simulated =
     state.kind === 'SIMULATED' &&
-    choices.includes(state.sample) &&
+    (restored || choices.includes(state.sample)) &&
     (!chooseOffer || state.sample === selected);
   const checking =
     state.kind === 'STATUS_TERMS_CHANGED' ||
@@ -336,6 +338,7 @@ function OfferReview({
   const statusField = renewal ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD;
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const groupId = useId();
+  if (!choices.length && !restored) return null;
   return (
     <div dir="rtl" className="flex flex-col gap-3">
       <h3 className="font-medium text-content">
@@ -343,11 +346,13 @@ function OfferReview({
           ? 'بررسی آزمایشی بیمه‌نامهٔ جدید'
           : 'بررسی آزمایشی تمدید بیمه‌نامه'}
       </h3>
-      <p className="text-sm text-content-muted">
-        با زدن دکمهٔ بررسی، شرایط پیشنهاد نمونه دوباره بررسی می‌شود. هیچ پرداختی انجام نمی‌شود،
-        بیمه‌نامه‌ای صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود.
-      </p>
-      {chooseOffer && !message ? (
+      {!restored && (
+        <p className="text-sm text-content-muted">
+          با زدن دکمهٔ بررسی، شرایط پیشنهاد نمونه دوباره بررسی می‌شود. هیچ پرداختی انجام نمی‌شود،
+          بیمه‌نامه‌ای صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود.
+        </p>
+      )}
+      {chooseOffer && !message && !restored ? (
         <>
           {showRadios && (
             <fieldset disabled={pending} className="flex flex-wrap gap-3">

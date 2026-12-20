@@ -1569,6 +1569,85 @@ describe('reading', () => {
           [null, NEW_SALE_STATUS_FIELD],
           [renewal.id, RENEWAL_STATUS_FIELD],
         ] as const)(
+          'limits recovery during quote outages to scoped status checks (policy %s)',
+          async (policy, field) => {
+            const target = policy ? renewal : undefined;
+            const initial = policy ? boundRenewal : both;
+            const page = await withFetch(answering(initial).impl, () =>
+              fetchInsuranceQuotes(manager, ASSET, target),
+            );
+            const recoveryKey = page?.review?.recoveryKey;
+            expect(recoveryKey).toEqual(expect.any(String));
+            const form = await (policy ? renewalConfirmation() : confirmationForm());
+            form.delete(SUBMISSION_FIELD);
+            form.set(field, form.recoveryReference);
+            const unavailable = { status: 'UNAVAILABLE' };
+            const withdrawn = {
+              ...initial,
+              offers: { sampleA: unavailable, sampleB: unavailable },
+            };
+            for (const [gateway, kind, expected] of [
+              [answering({}, 503), 'UNAVAILABLE', 'RETRY'],
+              [answering({}), 'MALFORMED', 'RETRY'],
+              [answering(withdrawn), 'OK', 'STATUS_TERMS_CHANGED'],
+            ] as const) {
+              const methods: (string | undefined)[] = [];
+              await withFetch(
+                async (url, init) => {
+                  methods.push(init?.method);
+                  return String(url).endsWith('/insurance-policies')
+                    ? answering([renewal]).impl(url, init)
+                    : gateway.impl(url, init);
+                },
+                async () => {
+                  const reload = await fetchInsuranceQuotes(manager, ASSET, target);
+                  expect(reload?.kind).toBe(kind);
+                  expect(reload?.review).toEqual({
+                    recoveryKey,
+                    assetId: ASSET,
+                    renewalPolicyId: policy,
+                    csrfToken: manager.csrfToken,
+                    tokens: {},
+                  });
+                  expect(await submit(form, ASSET, policy)).toEqual({
+                    kind: expected,
+                    confirmation: form.recoveryReference,
+                  });
+                },
+              );
+              expect(methods).toEqual(policy ? ['GET', 'GET', 'GET'] : ['GET', 'GET']);
+            }
+            for (const status of [401, 403, 404]) {
+              const denied = await withFetch(answering({}, status).impl, () =>
+                fetchInsuranceQuotes(manager, ASSET, target),
+              );
+              expect(denied?.review).toBeUndefined();
+            }
+            await withFetch(answering({}, 503).impl, async () => {
+              expect((await fetchInsuranceQuotes(SESSION, ASSET, target))?.review).toBeUndefined();
+              const other = {
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              };
+              const switched = await fetchInsuranceQuotes(other, ASSET, target);
+              expect(switched?.review?.recoveryKey).toEqual(expect.any(String));
+              expect(switched?.review?.recoveryKey).not.toBe(recoveryKey);
+              const nextSession = await fetchInsuranceQuotes(
+                { ...manager, csrfToken: 'different-session' },
+                ASSET,
+                target,
+              );
+              expect(nextSession?.review?.recoveryKey).toEqual(expect.any(String));
+              expect(nextSession?.review?.recoveryKey).not.toBe(recoveryKey);
+            });
+          },
+        );
+
+        it.each([
+          [null, NEW_SALE_STATUS_FIELD],
+          [renewal.id, RENEWAL_STATUS_FIELD],
+        ] as const)(
           'rejects expired, altered or out-of-scope recovery before I/O (policy %s)',
           async (policy, field) => {
             const form = await (policy ? renewalConfirmation() : confirmationForm());
