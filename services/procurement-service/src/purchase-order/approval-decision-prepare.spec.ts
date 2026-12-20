@@ -1,0 +1,460 @@
+import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import { ProcurementAccess } from '../access/access';
+import type { ProcurementEnv } from '../config/env';
+import { WORKFLOW, type PolicySnapshot } from '../policy/policy.state-machine';
+import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { verifyEnvelopes, lockOpeningRows } from '../quotation/opening';
+import { QUOTATION_SEALING } from '../quotation/sealing';
+import { frozenEvaluation } from '../rfq/evaluation-record';
+import { distinctFromSelector } from '../rfq/evaluator-identity';
+import type { RfqKeyProvider } from '../rfq/key-provider';
+import { confirmsReview, confirmsEvaluation } from '../rfq/opening-proof';
+import { inspectEvaluation } from '../rfq/scoring-record';
+import { idempotentRequest } from '../shared/idempotency';
+import { ApprovalCommand, type ApprovalDependencies } from './approval-command';
+import { createPrepareApprovalDecision } from './approval-decision-prepare';
+import { bindApprovalTerms, type VerifiedOpenedBid } from './approval-terms';
+
+jest.mock('../quotation/opening', () => ({
+  ...jest.requireActual('../quotation/opening'),
+  lockOpeningRows: jest.fn(),
+  openingSnapshot: jest.fn(),
+  verifyEnvelopes: jest.fn(),
+}));
+
+jest.mock('../rfq/evaluation-record', () => ({ frozenEvaluation: jest.fn() }));
+jest.mock('../rfq/evaluator-identity', () => ({ distinctFromSelector: jest.fn() }));
+jest.mock('../rfq/opening-proof', () => ({
+  confirmsReview: jest.fn(),
+  confirmsEvaluation: jest.fn(),
+}));
+jest.mock('../rfq/scoring-record', () => ({ inspectEvaluation: jest.fn() }));
+
+const env = {
+  SERVICE_VERSION: '1.0.0',
+  RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
+  PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: 30000,
+  PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: 5000,
+  PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS: 30000,
+  PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS: 5000,
+  PROCUREMENT_COI_RULES: ['SELECTOR_NOT_EVALUATOR'],
+} as unknown as ProcurementEnv;
+const access = new ProcurementAccess(env);
+const now = new Date('2031-02-02T12:00:00Z');
+const requestId = '1'.repeat(26);
+const correlationId = '2'.repeat(26);
+const buyer = 'ORG_' + '1'.repeat(26);
+const supplier = 'ORG_' + '2'.repeat(26);
+const authority = 'ORG-UNION';
+const step = {
+  authorityOrganizationId: authority,
+  role: 'UNION_ADMIN',
+  label: 'تأیید سفارش',
+} as const;
+const threshold = '9007199254740993';
+const policy: PolicySnapshot = {
+  organizationId: buyer,
+  workflowKey: WORKFLOW,
+  policyVersion: 3,
+  hierarchyVersion: 2,
+  policyId: 'POP_' + '1'.repeat(26),
+  steps: [
+    { ...step, stepOrder: 1 },
+    { ...step, stepOrder: 2, minAmountMinor: threshold },
+  ],
+};
+const identity = {
+  organizationId: buyer,
+  supplierOrganizationId: supplier,
+  rfqId: 'RFQ_' + '3'.repeat(26),
+  quotationId: 'QOT_' + '4'.repeat(26),
+  revision: 1,
+};
+const selection = {
+  ...identity,
+  rfqVersion: 4,
+  matrixDigest: 'a'.repeat(64),
+  quantity: 3,
+  rank: 1,
+  tied: false,
+  justification: null,
+};
+const opened: VerifiedOpenedBid = {
+  ...identity,
+  status: 'SUBMITTED',
+  withdrawnAt: null,
+  receivedAt: '2031-01-01T00:00:00.000Z',
+  content: {
+    unitPriceMinor: '3002399751580331',
+    answers: [{ criterionCode: 'fit', answer: 'پاسخ محرمانه' }],
+  },
+};
+function person(id: string): { userId: string; issuer: string; subject: string } {
+  return { userId: 'user-' + id, issuer: 'realm', subject: 'sub-' + id };
+}
+const first = person('first');
+const requester = person('requester');
+const pending = {
+  id: 'POA_' + '5'.repeat(26),
+  policy,
+  terms: bindApprovalTerms(selection, opened),
+  requester,
+  status: 'PENDING',
+  currentStepOrder: 1,
+  previous: [],
+  bidderOrganizationIds: [supplier],
+  selectorConflict: false,
+};
+const target = {
+  id: pending.id,
+  organizationId: buyer,
+  rfqId: identity.rfqId,
+  currentStepOrder: 1,
+};
+const grant = { decision: 'GRANT' };
+const contentCommitment = 'a'.repeat(64);
+const bid = {
+  ...identity,
+  id: identity.quotationId,
+  status: 'SUBMITTED',
+  withdrawnAt: null,
+  contentCommitment,
+};
+const losing = 'ORG_' + '3'.repeat(26);
+const withdrawn = 'ORG_' + '4'.repeat(26);
+const bids = [
+  bid,
+  { ...bid, id: 'QOT_' + '5'.repeat(26), supplierOrganizationId: losing },
+  {
+    ...bid,
+    id: 'QOT_' + '6'.repeat(26),
+    supplierOrganizationId: withdrawn,
+    status: 'WITHDRAWN',
+    withdrawnAt: new Date('2031-01-01T04:00:00Z'),
+  },
+];
+const rfq = {
+  issuedAt: new Date('2030-12-31T00:00:00Z'),
+  quotationClosingAt: new Date('2031-01-02T00:00:00Z'),
+  id: identity.rfqId,
+  organizationId: buyer,
+  closedAt: new Date('2031-01-02T00:00:00Z'),
+  cancelledAt: null,
+  status: 'EVALUATED',
+  version: 4,
+  totalQuantity: 3,
+};
+const standing = {
+  organizationId: supplier,
+  asOf: now.toISOString(),
+  goodsSupplyApprovedAt: opened.receivedAt,
+  contractingApprovedAt: null,
+  suspensions: [],
+};
+
+const genesis = QUOTATION_SEALING.genesisReceipt(rfq.id);
+let head = genesis;
+const links = bids.map(({ id: quotationId, revision, contentCommitment }, index) => {
+  const previousReceipt = head;
+  const ciphertextSha256 = 'c'.repeat(64);
+  const receivedAt = opened.receivedAt;
+  const receipt = QUOTATION_SEALING.nextReceipt(rfq.id, previousReceipt, {
+    entryId: quotationId,
+    revision,
+    receivedAt: new Date(receivedAt),
+    ciphertextSha256,
+    contentCommitment,
+  });
+  head = receipt;
+  return {
+    seq: index + 1,
+    quotationId,
+    revision,
+    receivedAt,
+    ciphertextSha256,
+    contentCommitment,
+    previousReceipt,
+    receipt,
+  };
+});
+const audit = { rfqId: rfq.id, genesis, head, links };
+const local = links.map((link) => ({
+  ...link,
+  organizationId: buyer,
+  rfqId: rfq.id,
+  receivedAt: new Date(link.receivedAt),
+}));
+const receipt = links[0].receipt;
+const request = {
+  ...pending,
+  steps: policy.steps,
+  quotationId: identity.quotationId,
+  contentCommitment,
+  receipt,
+};
+const frozen = {
+  openedAt: '2031-01-03T00:00:00Z',
+  matrixDigest: selection.matrixDigest,
+  evidenceDigest: 'e'.repeat(64),
+  rows: [{ quotationId: identity.quotationId, rank: 1, tied: false }],
+};
+const inspection = {
+  matrix: { rows: frozen.rows, ready: true },
+  evidenceDigest: frozen.evidenceDigest,
+  selectorConflict: false,
+};
+const context: RequestContext = {
+  ...first,
+  organizationId: authority,
+  organizationIds: [authority],
+  roles: [step.role],
+  authType: 'USER',
+  platformUserId: true,
+  startedAt: 0,
+  requestId,
+  correlationId,
+};
+
+class Harness {
+  readonly lookup = jest.fn().mockResolvedValue([request]);
+  readonly lockRequest = jest.fn().mockResolvedValue([request]);
+  readonly findMany = jest.fn().mockResolvedValue(bids);
+  readonly receipts = jest.fn().mockResolvedValue(local);
+  readonly tx = {
+    quotationReceipt: { findMany: this.receipts },
+    $queryRaw: this.lockRequest,
+    quotation: { findMany: this.findMany },
+  } as unknown as ExtendedPrismaClient;
+  readonly transaction = jest.fn(async (work) => work(this.tx));
+  readonly lockRfq = jest.fn().mockResolvedValue(rfq);
+  readonly fetchChain = jest.fn().mockResolvedValue(audit);
+  readonly fetchStanding = jest.fn().mockResolvedValue(standing);
+  readonly readPrevious = jest.fn().mockResolvedValue([]);
+  readonly read = jest.fn().mockResolvedValue({
+    memberships: [{ organizationId: authority, roles: [step.role] }],
+    asOf: now.toISOString(),
+  });
+  readonly record = jest.fn().mockResolvedValue(1);
+  readonly complete = jest.fn(async (_tx, result) => result);
+  readonly enqueueAudit = jest.fn().mockResolvedValue(undefined);
+  readonly auditRefusal = jest.fn().mockResolvedValue(undefined);
+  readonly deps = {
+    access,
+    env,
+    clock: { now: async () => now },
+    memberships: { read: this.read },
+  };
+  readonly prepare = createPrepareApprovalDecision({
+    ...this.deps,
+    prisma: { client: { $queryRaw: this.lookup } as unknown as ExtendedPrismaClient },
+    repository: { lockRfq: this.lockRfq },
+    keys: {} as RfqKeyProvider,
+    evidence: { fetchChain: this.fetchChain },
+    standing: { fetchStanding: this.fetchStanding },
+    readPrevious: this.readPrevious,
+  });
+  replay = false;
+  readonly executeStore = jest.fn(async (_endpoint, _request, _body, _status, work, options) => ({
+    result: this.replay
+      ? await options.project(
+          { approvalId: target.id, stepOrder: 1, decision: 'APPROVED' },
+          target.id,
+        )
+      : await work({ hold: jest.fn(), complete: this.complete }),
+  }));
+  readonly command = new ApprovalCommand({
+    ...this.deps,
+    prepare: this.prepare,
+    prisma: { transaction: this.transaction },
+    store: { execute: this.executeStore } as unknown as ApprovalDependencies['store'],
+    record: this.record,
+    enqueueAudit: this.enqueueAudit,
+    auditRefusal: this.auditRefusal,
+  });
+  execute(caller = context): ReturnType<ApprovalCommand['execute']> {
+    return runWithContext(caller, () =>
+      this.command.execute(target, grant, idempotentRequest({ 'idempotency-key': 'sample-key' })),
+    );
+  }
+  async denied(status: number, caller = context): Promise<void> {
+    await expect(this.execute(caller)).rejects.toMatchObject({ status });
+    expect(this.record).not.toHaveBeenCalled();
+    expect(this.enqueueAudit).not.toHaveBeenCalled();
+    expect(this.complete).not.toHaveBeenCalled();
+    expect(this.auditRefusal).toHaveBeenCalledTimes(1);
+  }
+}
+
+beforeEach(() => {
+  jest.resetAllMocks();
+  jest.mocked(confirmsReview).mockResolvedValue(true);
+  jest.mocked(confirmsEvaluation).mockResolvedValue(true);
+  jest.mocked(distinctFromSelector).mockReturnValue(true);
+  jest
+    .mocked(frozenEvaluation)
+    .mockResolvedValue(frozen as unknown as Awaited<ReturnType<typeof frozenEvaluation>>);
+  jest
+    .mocked(inspectEvaluation)
+    .mockResolvedValue(inspection as unknown as Awaited<ReturnType<typeof inspectEvaluation>>);
+  jest.mocked(verifyEnvelopes).mockImplementation((_keys, _rfq, _rows, _audit, items) => {
+    items?.push(opened);
+  });
+});
+
+describe('approval decision evidence', () => {
+  it('fetches proofs before taking scoped RFQ, request and opening locks, then records only the verified step', async () => {
+    const h = new Harness();
+    const result = await h.execute();
+    expect(result).toEqual({ approvalId: target.id, stepOrder: 1, decision: 'APPROVED' });
+    expect(h.fetchChain).toHaveBeenCalledWith(buyer, identity.rfqId);
+    expect(h.fetchStanding).toHaveBeenCalledWith(supplier);
+    expect(h.lockRfq).toHaveBeenCalledWith(h.tx, buyer, identity.rfqId);
+    const order = [
+      h.lookup,
+      h.fetchChain,
+      h.fetchStanding,
+      h.transaction,
+      h.lockRfq,
+      h.lockRequest,
+      jest.mocked(lockOpeningRows),
+      h.readPrevious,
+      jest.mocked(verifyEnvelopes),
+      h.record,
+      h.enqueueAudit,
+      h.complete,
+    ].map((fn) => fn.mock.invocationCallOrder[0]);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(Math.max(...h.read.mock.invocationCallOrder)).toBeLessThan(
+      h.transaction.mock.invocationCallOrder[0],
+    );
+    for (const query of [h.lookup, h.lockRequest]) {
+      const sql = query.mock.calls[0][0];
+      expect(sql.values).toEqual([buyer, identity.rfqId, target.id, 1, authority, [step.role]]);
+      expect(sql.sql.includes('FOR UPDATE OF r')).toBe(query === h.lockRequest);
+    }
+    expect(h.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { organizationId: buyer, rfqId: identity.rfqId } }),
+    );
+    expect(verifyEnvelopes).toHaveBeenCalledWith(
+      expect.anything(),
+      rfq,
+      [bid],
+      audit,
+      expect.anything(),
+    );
+    expect(h.record).toHaveBeenCalledTimes(1);
+    expect(h.complete).toHaveBeenCalledWith(h.tx, result, target.id);
+  });
+  it('rejects a changed quotation under lock', async () => {
+    const h = new Harness();
+    h.findMany.mockResolvedValue([{ ...bid, revision: 2 }]);
+    await h.denied(422);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+  it('rejects changed price despite an unchanged selection', async () => {
+    jest.mocked(verifyEnvelopes).mockImplementation((_keys, _rfq, _rows, _audit, items) => {
+      items?.push({
+        ...opened,
+        content: { ...opened.content, unitPriceMinor: '3002399751580332' },
+      });
+    });
+    await new Harness().denied(409);
+  });
+  it('denies a different authority before contacting the proof sources', async () => {
+    const h = new Harness();
+    await h.denied(404, { ...context, organizationId: buyer, organizationIds: [buyer] });
+    expect(h.lookup).not.toHaveBeenCalled();
+    expect(h.fetchChain).not.toHaveBeenCalled();
+  });
+  it.each([supplier, losing, withdrawn])(
+    'prevents a bidder member from opening even when the affiliation is only live (%s)',
+    async (organizationId) => {
+      const h = new Harness();
+      h.read.mockResolvedValue({
+        memberships: [
+          { organizationId: authority, roles: [step.role] },
+          { organizationId, roles: [] },
+        ],
+        asOf: now.toISOString(),
+      });
+      await h.denied(403);
+      expect(verifyEnvelopes).not.toHaveBeenCalled();
+    },
+  );
+  it('rejects a stale live grant before the authority-scoped lookup', async () => {
+    const h = new Harness();
+    h.read.mockResolvedValue({
+      memberships: [{ organizationId: authority, roles: [step.role] }],
+      asOf: opened.receivedAt,
+    });
+    await h.denied(503);
+    expect(h.lookup).not.toHaveBeenCalled();
+  });
+  it('denies terms from a different buyer before fetching evidence', async () => {
+    const h = new Harness();
+    h.lookup.mockResolvedValue([
+      { ...request, terms: { ...request.terms, organizationId: losing } },
+    ]);
+    await h.denied(404);
+    expect(h.fetchChain).not.toHaveBeenCalled();
+  });
+  it('rejects receipt substitution between observation and request lock', async () => {
+    const h = new Harness();
+    h.lockRequest.mockResolvedValue([{ ...request, receipt: 'e'.repeat(64) }]);
+    await h.denied(404);
+    expect(lockOpeningRows).not.toHaveBeenCalled();
+  });
+  it('requires the complete local chain including withdrawn quotations', async () => {
+    const h = new Harness();
+    h.receipts.mockResolvedValue(local.slice(0, 2));
+    await h.denied(422);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+  it.each([
+    [{ asOf: opened.receivedAt }, 503],
+    [{ goodsSupplyApprovedAt: null }, 422],
+  ] as const)('rejects invalid supplier proof %j', async (change, status) => {
+    const h = new Harness();
+    h.fetchStanding.mockResolvedValue({ ...standing, ...change });
+    await h.denied(status);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+  it('rejects an evaluator conflict before opening', async () => {
+    jest.mocked(distinctFromSelector).mockReturnValue(false);
+    await new Harness().denied(403);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+  it('rejects changed scoring evidence before opening', async () => {
+    jest
+      .mocked(inspectEvaluation)
+      .mockResolvedValue({ ...inspection, evidenceDigest: 'f'.repeat(64) } as unknown as Awaited<
+        ReturnType<typeof inspectEvaluation>
+      >);
+    await new Harness().denied(422);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+  it('requires the signed review before opening', async () => {
+    jest.mocked(confirmsReview).mockResolvedValue(false);
+    await new Harness().denied(422);
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+  });
+  it('blocks a fresh decision for an advanced round', async () => {
+    const h = new Harness();
+    h.lockRequest.mockResolvedValue([{ ...request, currentStepOrder: 2 }]);
+    await h.denied(409);
+  });
+  it('rechecks the original step for a replay after advancement without writing again', async () => {
+    const h = new Harness();
+    h.replay = true;
+    h.lockRequest.mockResolvedValue([{ ...request, currentStepOrder: 2 }]);
+    await expect(h.execute()).resolves.toEqual({
+      approvalId: target.id,
+      stepOrder: 1,
+      decision: 'APPROVED',
+    });
+    expect(verifyEnvelopes).toHaveBeenCalledTimes(1);
+    expect(h.record).not.toHaveBeenCalled();
+    expect(h.enqueueAudit).not.toHaveBeenCalled();
+    expect(h.complete).not.toHaveBeenCalled();
+  });
+});
