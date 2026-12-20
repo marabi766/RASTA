@@ -309,6 +309,23 @@ it.each([403, 404, 503])(
   },
 );
 
+it('keeps the confirmed issuance posting visible when offset evidence is unavailable', async () => {
+  const section = issuanceSection(
+    await render(member(), {
+      ...fixture,
+      history: [
+        {
+          issuanceId: revoked.issuanceId,
+          originalPoints: revoked.originalPoints,
+        },
+      ],
+      summary: { originalPoints: reversedStatement.originalPoints },
+    }),
+  );
+  expect(section).not.toContain('اصلاح بابت ابطال</dt><dd><bdi dir="ltr">۰</bdi>');
+  expect(section).toMatch(/صدور ۱[^<]*<\/h4>.*امتیاز اولیه<\/dt><dd>۲٬۰۰۱<\/dd>/);
+});
+
 it.each([
   { source: 'LIVE' },
   { history: [issued, { ...revoked, issuanceId: issued.issuanceId }] },
