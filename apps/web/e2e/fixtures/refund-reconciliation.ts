@@ -132,6 +132,7 @@ const snapshots = {
   creditDenied: captured,
   reversing: { ...captured, failureReason: 'REFUNDED_NOT_REVERSED' },
   refunded,
+  refundedWithoutJournal: refunded,
   refundedDelayed: refunded,
   denied: captured,
 };
