@@ -69,7 +69,7 @@ describe('purchase reversal review boundary', () => {
 });
 
 // Shadow only this session's relations. No production triggers or posted records are modified.
-async function seed(tx: Tx, status: TransactionStatus): Promise<void> {
+async function seed(tx: Tx, status: TransactionStatus, purchaseGross: bigint): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE "transaction" ON COMMIT DROP AS TABLE public."transaction" WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement ON COMMIT DROP AS TABLE public.settlement WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE settlement_reversal ON COMMIT DROP AS TABLE public.settlement_reversal WITH NO DATA`;
@@ -85,7 +85,7 @@ async function seed(tx: Tx, status: TransactionStatus): Promise<void> {
     VALUES (${buyer}, 'member-a', 101, 42), (${buyer}, 'member-b', 32, 0),
            (${foreign}, 'member-a', 87, 11)
   `;
-  await seedPurchase(tx, status, buyer, order, transaction, settlement);
+  await seedPurchase(tx, status, buyer, order, transaction, settlement, purchaseGross);
   // Matching only one side of the link, or both in another tenant, cannot create a case.
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
@@ -129,18 +129,19 @@ async function seedPurchase(
   orderId: string,
   transactionId: string,
   settlementId: string,
+  purchaseGross = gross,
 ): Promise<void> {
   await tx.$executeRaw`
     INSERT INTO pg_temp."transaction" (id, organization_id, counterparty_organization_id, source_type,
       source_reference, transaction_type, business_line, status, gross_amount_minor,
       commission_amount_minor, net_amount_minor, currency)
     VALUES (${transactionId}, ${owner}, ${supplier}, 'ORDER', ${orderId}, 'MARKETPLACE_ORDER', 'PARTS',
-            ${status}::"TransactionStatus", ${gross}, 1, ${gross - 1n}, 'IRR')
+            ${status}::"TransactionStatus", ${purchaseGross}, 1, ${purchaseGross - 1n}, 'IRR')
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement (id, organization_id, transaction_id, payer_organization_id,
       payee_organization_id, gross_amount_minor, commission_amount_minor, net_amount_minor, currency)
-    VALUES (${settlementId}, ${owner}, ${transactionId}, ${owner}, ${supplier}, ${gross}, 1, ${gross - 1n}, 'IRR')
+    VALUES (${settlementId}, ${owner}, ${transactionId}, ${owner}, ${supplier}, ${purchaseGross}, 1, ${purchaseGross - 1n}, 'IRR')
   `;
 }
 
@@ -287,10 +288,14 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
   });
   afterAll(async () => db?.$disconnect());
 
-  function check(status: TransactionStatus, run: (tx: Tx) => Promise<void>): Promise<void> {
+  function check(
+    status: TransactionStatus,
+    run: (tx: Tx) => Promise<void>,
+    purchaseGross = gross,
+  ): Promise<void> {
     return asActor({ organizationId: buyer }, () =>
       db.$transaction(async (tx) => {
-        await seed(tx, status);
+        await seed(tx, status, purchaseGross);
         const buyerBefore = await balances(tx, buyer);
         const foreignBefore = await balances(tx, foreign);
         await run(tx);
@@ -814,18 +819,24 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         settlementId: partial.settlementId,
         status: 'PARTIALLY_APPLIED',
         hasPendingCase: false,
+        appliedGrossMinor: 1n,
+        remainingGrossMinor: gross - 1n,
       };
       const second = {
         orderId: full.orderId,
         settlementId: full.settlementId,
         status: 'APPLIED',
         hasPendingCase: false,
+        appliedGrossMinor: gross,
+        remainingGrossMinor: 0n,
       };
       const last = {
         orderId: mixed.orderId,
         settlementId: mixed.settlementId,
         status: 'PARTIALLY_APPLIED',
         hasPendingCase: true,
+        appliedGrossMinor: 1n,
+        remainingGrossMinor: gross - 1n,
       };
       const page = { items: [first, second], nextCursor: full.settlementId };
       const before = await writes(tx);
@@ -845,6 +856,62 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     });
   });
 
+  it('counts only verified applied gross IRR on replay and completion without changing points', async () => {
+    await check(
+      'PARTIALLY_REVERSED',
+      async (tx) => {
+        await applied(tx, 20n, 0n);
+        await applied(tx, 30n, 0n);
+        await applied(tx, 7n, 0n, { organizationId: foreign });
+        await tx.$executeRaw`
+          INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id,
+            status, gross_minor, commission_minor, net_minor)
+          VALUES (${buyer}, ${transaction}, ${settlement}, 'PROPOSED', 50, 1, 49)
+        `;
+
+        async function verify(completed: boolean): Promise<void> {
+          const before = await writes(tx);
+          const page = {
+            items: [
+              {
+                orderId: order,
+                settlementId: settlement,
+                status: completed ? 'APPLIED' : 'PARTIALLY_APPLIED',
+                hasPendingCase: !completed,
+                appliedGrossMinor: completed ? 100n : 50n,
+                remainingGrossMinor: completed ? 0n : 50n,
+              },
+            ],
+          };
+          await expect(applications(tx)).resolves.toStrictEqual(page);
+          await expect(applications(tx)).resolves.toStrictEqual(page);
+          await expect(applications(tx, foreign)).resolves.toStrictEqual({ items: [] });
+          await expect(summary(tx)).resolves.toMatchObject({ matchedGrossPoints: 8n });
+          expect(await writes(tx)).toBe(before);
+        }
+
+        await verify(false);
+        const journal = id('JRN');
+        await tx.$executeRaw`
+          INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
+          VALUES (${journal}, ${buyer}, ${transaction}, 'SETTLEMENT_REVERSAL')
+        `;
+        await tx.$executeRaw`
+          UPDATE pg_temp.settlement_reversal SET status = 'APPLIED', journal_id = ${journal}
+          WHERE organization_id = ${buyer} AND transaction_id = ${transaction}
+            AND settlement_id = ${settlement} AND status = 'PROPOSED'
+        `;
+        await expect(applications(tx)).resolves.toStrictEqual({ items: [] });
+        await tx.$executeRaw`
+          UPDATE pg_temp."transaction" SET status = 'REVERSED'
+          WHERE organization_id = ${buyer} AND id = ${transaction}
+        `;
+        await verify(true);
+      },
+      100n,
+    );
+  });
+
   it('lists a fully applied settlement only with a pending sibling and valid journals', async () => {
     await check('REVERSED', async (tx) => {
       await applied(tx, gross, 1n);
@@ -859,7 +926,14 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       });
       await expect(applications(tx)).resolves.toStrictEqual({
         items: [
-          { orderId: order, settlementId: settlement, status: 'APPLIED', hasPendingCase: true },
+          {
+            orderId: order,
+            settlementId: settlement,
+            status: 'APPLIED',
+            hasPendingCase: true,
+            appliedGrossMinor: gross,
+            remainingGrossMinor: 0n,
+          },
         ],
       });
       expect(await writes(tx)).toBe(before);
@@ -904,6 +978,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
               settlementId: settlement,
               status: 'PARTIALLY_APPLIED',
               hasPendingCase,
+              appliedGrossMinor: gross - 1n,
+              remainingGrossMinor: 1n,
             },
           ],
         });
@@ -945,7 +1021,8 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
 
   it('refuses an applied case backed by a foreign journal', async () => {
     await check('REVERSED', async (tx) => {
-      await applied(tx, gross, 1n, { journalOwner: foreign });
+      await applied(tx, gross - 1n, 1n);
+      await applied(tx, 1n, 0n, { journalOwner: foreign });
       await expect(applications(tx)).resolves.toStrictEqual({ items: [] });
       await expect(readPurchaseReversal(tx, buyer, order, settlement)).resolves.toBeNull();
       await expect(summary(tx)).resolves.toBeNull();

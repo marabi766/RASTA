@@ -93,6 +93,8 @@ type WorklistItem = {
 type AppliedItem = WorklistItem & {
   status: 'PARTIALLY_APPLIED' | 'APPLIED';
   hasPendingCase: boolean;
+  appliedGrossMinor: bigint;
+  remainingGrossMinor: bigint;
 };
 type Page<T> = { items: T[]; nextCursor?: string };
 
@@ -107,7 +109,8 @@ const appliedCoverage = Prisma.sql`('APPLIED' = ANY(cases) AND
     OR (status = 'PARTIALLY_REVERSED' AND NOT "fullyReversed")))`;
 
 /** SYSTEM review of verified applications, including those with no pending
- * siblings. Only the settlement keys, coverage and pending flag leave this read.
+ * siblings. Gross IRR coverage uses the same verified sum as the status.
+ * Keep PostgreSQL's numeric sums exact until bounded by the bigint settlement.
  */
 export async function readAppliedPurchaseReversals(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
@@ -122,7 +125,9 @@ export async function readAppliedPurchaseReversals(
     ${verifiedPurchases(organizationId, { cursor, view: 'applied' })}
     SELECT source_reference AS "orderId", settlement_id AS "settlementId",
            CASE status WHEN 'REVERSED' THEN 'APPLIED' ELSE 'PARTIALLY_APPLIED' END AS status,
-           ('OPEN' = ANY(cases) OR 'PROPOSED' = ANY(cases)) AS "hasPendingCase"
+           ('OPEN' = ANY(cases) OR 'PROPOSED' = ANY(cases)) AS "hasPendingCase",
+           applied_gross::bigint AS "appliedGrossMinor",
+           (gross_amount_minor - applied_gross)::bigint AS "remainingGrossMinor"
     FROM verified
     WHERE ${appliedCoverage}
     ORDER BY settlement_id ASC
@@ -212,7 +217,8 @@ function verifiedPurchases(
           SELECT 1 FROM settlement_creation_quarantine q WHERE q.transaction_id = t.id
         )
     ), verified AS (
-      SELECT t.*, evidence.cases, evidence.gross = t.gross_amount_minor AS "fullyReversed"
+      SELECT t.*, evidence.cases, evidence.gross AS applied_gross,
+             evidence.gross = t.gross_amount_minor AS "fullyReversed"
       FROM candidates t
       CROSS JOIN LATERAL (
         SELECT array_agg(DISTINCT r.status::text) AS cases,
