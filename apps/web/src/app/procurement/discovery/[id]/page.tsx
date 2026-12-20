@@ -54,6 +54,7 @@ import type { WebSession } from '@/server/session';
 import { RfqFinalizeForm } from './RfqFinalizeForm';
 import { mintFinalization, prepareEvaluations } from '@/server/rfq-evaluation';
 import { RfqEvaluationForm } from './RfqEvaluationForm';
+import { FinalistComparison } from './FinalistComparison';
 import { RfqSelectionDraft } from './RfqSelectionDraft';
 import { mintOpening } from '@/server/rfq-opening';
 import { RfqOpeningForm } from './RfqOpeningForm';
@@ -458,11 +459,23 @@ async function evaluationView({
               {comparison.kind === 'OK' ? (
                 <>
                   <p>
-                    اختلاف‌ها برای مقدار درخواستی و نسبت به کمترین مبلغ کل بین پیشنهادهای رتبه‌دار
-                    محاسبه شده‌اند. رتبه‌ها تغییر نمی‌کنند و انتخاب برنده با خریدار است.
+                    {compare === COMPARE_ANSWERS
+                      ? 'مبلغ کل برای مقدار درخواستی محاسبه شده است. در نمای همه پیشنهادها، مبنای اختلاف کمترین مبلغ کل بین پیشنهادهای رتبه‌دار است.'
+                      : 'اختلاف‌ها برای مقدار درخواستی و نسبت به کمترین مبلغ کل بین پیشنهادهای رتبه‌دار محاسبه شده‌اند.'}{' '}
+                    رتبه‌ها تغییر نمی‌کنند و انتخاب برنده با خریدار است.
                   </p>
                   {compare === COMPARE_ANSWERS && (
-                    <QuotationComparison rfq={rfq} finalists={[...comparison.data.values()]} />
+                    <FinalistComparison
+                      key={`${pageContext(session)}:${rfq.id}:${rfq.version}`}
+                      criteria={rfq.criteria.map(({ code, label }) => ({ code, label }))}
+                      finalists={Array.from(comparison.data.values(), (column) => ({
+                        quotationId: column.quotationId,
+                        rank: column.rank,
+                        total: column.total.toString(),
+                        difference: formatMoney(column.difference),
+                        answers: Object.fromEntries(column.answers),
+                      }))}
+                    />
                   )}
                 </>
               ) : comparison.kind === 'MALFORMED' || comparison.kind === 'UNAVAILABLE' ? (
@@ -700,20 +713,18 @@ function RfqDetails({
   );
 }
 
-function QuotationComparison(
-  props: { rfq: Pick<RfqDetail, 'criteria' | 'totalQuantity'> } & (
-    { items: OpenedItems } | { finalists: RankedPrice[] }
-  ),
-): React.JSX.Element {
-  const { rfq } = props;
-  const ranked = 'finalists' in props;
-  const columns = ranked
-    ? props.finalists
-    : props.items.map((item) => ({
-        ...comparisonColumn(item, BigInt(rfq.totalQuantity)),
-        price: formatMoney(item.content.unitPriceMinor),
-      }));
-  const title = ranked ? 'مقایسه پیشنهادهای رتبه‌دار' : 'مقایسه پیشنهادهای گشوده‌شده';
+function QuotationComparison({
+  rfq,
+  items,
+}: {
+  rfq: Pick<RfqDetail, 'criteria' | 'totalQuantity'>;
+  items: OpenedItems;
+}): React.JSX.Element {
+  const columns = items.map((item) => ({
+    ...comparisonColumn(item, BigInt(rfq.totalQuantity)),
+    price: formatMoney(item.content.unitPriceMinor),
+  }));
+  const title = 'مقایسه پیشنهادهای گشوده‌شده';
   const rowHeader = 'sticky start-0 w-32 min-w-28 bg-surface-base p-3 text-start wrap-anywhere';
   return (
     <TableScroll label={title}>
@@ -734,17 +745,17 @@ function QuotationComparison(
         <tbody>
           <tr className="border-t border-border">
             <th scope="row" className={rowHeader}>
-              {ranked ? 'رتبه نهایی' : 'قیمت واحد'}
+              قیمت واحد
             </th>
             {columns.map((column) => (
               <td key={column.quotationId} className="p-3 whitespace-nowrap">
-                <bdi>{'rank' in column ? column.rank : column.price}</bdi>
+                <bdi>{column.price}</bdi>
               </td>
             ))}
           </tr>
           <tr className="border-t border-border">
             <th scope="row" className={rowHeader}>
-              {ranked ? 'مبلغ کل برای مقدار درخواستی' : 'قیمت کل'}
+              قیمت کل
             </th>
             {columns.map(({ quotationId, total }) => (
               <td key={quotationId} className="p-3 whitespace-nowrap">
@@ -752,18 +763,6 @@ function QuotationComparison(
               </td>
             ))}
           </tr>
-          {ranked && (
-            <tr className="border-t border-border">
-              <th scope="row" className={rowHeader}>
-                اختلاف با کمترین مبلغ کل
-              </th>
-              {props.finalists.map(({ quotationId, difference }) => (
-                <td key={quotationId} className="p-3 whitespace-nowrap">
-                  <bdi>{formatMoney(difference)}</bdi>
-                </td>
-              ))}
-            </tr>
-          )}
           {rfq.criteria.map(({ code, label }) => (
             <tr key={code} className="border-t border-border align-top">
               <th scope="row" className={rowHeader}>
