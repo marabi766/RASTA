@@ -305,8 +305,14 @@ export {
   PROCUREMENT_APPROVAL_EVENT_SCHEMAS,
   PURCHASE_ORDER_APPROVAL_AGGREGATE,
   purchaseOrderApprovalActionPayloadSchema,
+  purchaseOrderApprovalDecisionPayloadSchema,
+  purchaseOrderApprovalEventPayloadSchema,
 } from './events/procurement-approval';
-export type { PurchaseOrderApprovalActionPayload } from './events/procurement-approval';
+export type {
+  PurchaseOrderApprovalActionPayload,
+  PurchaseOrderApprovalDecisionPayload,
+  PurchaseOrderApprovalEventPayload,
+} from './events/procurement-approval';
 export {
   INVENTORY_SHIPMENT_EVENTS,
   INVENTORY_SHIPMENT_EVENT_SCHEMAS,
