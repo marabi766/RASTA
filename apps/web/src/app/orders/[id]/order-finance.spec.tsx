@@ -1,5 +1,5 @@
 import { render, screen, within, type RenderResult } from '@testing-library/react';
-import type { ReactNode } from 'react';
+import { Children, isValidElement, type ReactNode } from 'react';
 
 import TransactionPage from '@/app/transactions/[id]/page';
 import { CONTEXT_PARAM } from '@/lib/page-context';
@@ -20,7 +20,7 @@ import {
   SUPPLIER,
 } from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
-import { ReturnCreditCoverage } from './OrderDetailScreen';
+import { OrderDetailScreen, ReturnCreditCoverage } from './OrderDetailScreen';
 import OrderPage from './page';
 
 jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
@@ -559,23 +559,12 @@ describe('buyer reversal coverage', () => {
     expect(document.body).not.toHaveTextContent(/[0-9۰-۹]|ریال|تومان/);
   }
 
-  async function compare(
+  function mockCoverageReads(
     status: string,
-    {
-      snapshot = current,
-      items = [first, second],
-      complete = true,
-      settlements = true,
-      last = {},
-    }: {
-      snapshot?: typeof current;
-      items?: (typeof first)[];
-      complete?: boolean;
-      settlements?: boolean;
-      last?: Record<string, unknown> | GatewayRequestError;
-    } = {},
-  ): Promise<string[]> {
-    const session = sessionFor(BUYER);
+    snapshot: typeof current,
+    last: Record<string, unknown> | GatewayRequestError,
+    settlements = true,
+  ): void {
     const grossAmountMinor = snapshot.totalAmountMinor;
     jest
       .mocked(provincePageEnabled)
@@ -583,6 +572,12 @@ describe('buyer reversal coverage', () => {
     gateway.mockReset().mockImplementation(async ({ path }) => {
       const correlationId = 'test-read';
       if (path === `/v1/orders/${order.id}`) return { data: snapshot, correlationId };
+      if (path.startsWith('/v1/returns?'))
+        return { data: { items: [first, second], nextCursor: null }, correlationId };
+      if (path.startsWith('/v1/shipments?'))
+        return { data: { items: [], nextCursor: null }, correlationId };
+      if (path === '/v1/wallets/provider/disclosure')
+        return { data: { simulated: true }, correlationId };
       if (path === `/v1/transactions/${transaction.id}`)
         return {
           data: { ...transaction, status, grossAmountMinor, netAmountMinor: grossAmountMinor },
@@ -622,6 +617,26 @@ describe('buyer reversal coverage', () => {
       }
       throw new Error('unexpected gateway read');
     });
+  }
+
+  async function compare(
+    status: string,
+    {
+      snapshot = current,
+      items = [first, second],
+      complete = true,
+      settlements = true,
+      last = {},
+    }: {
+      snapshot?: typeof current;
+      items?: (typeof first)[];
+      complete?: boolean;
+      settlements?: boolean;
+      last?: Record<string, unknown> | GatewayRequestError;
+    } = {},
+  ): Promise<string[]> {
+    const session = sessionFor(BUYER);
+    mockCoverageReads(status, snapshot, last, settlements);
     const verified = await readOrderFinance(session, snapshot);
     if (verified?.kind !== 'VERIFIED') throw new Error('expected verified transaction');
     const view = render(
@@ -631,6 +646,11 @@ describe('buyer reversal coverage', () => {
     expect(view.container.textContent).not.toMatch(/[0-9]|تومان/);
     expect(view.container.innerHTML).not.toMatch(/private|ORG-|STL_|TXN_|RET_|RSP_/);
     expect(view.container.querySelector('a,button,form')).toBeNull();
+    expectBuyerReads(session);
+    return gateway.mock.calls.map(([r]) => r.path);
+  }
+
+  function expectBuyerReads(session: WebSession): void {
     for (const [{ credential, method }] of gateway.mock.calls) {
       expect(method ?? 'GET').toBe('GET');
       expect(credentialHeaders(credential)).toEqual({
@@ -639,10 +659,82 @@ describe('buyer reversal coverage', () => {
       });
     }
     expect(callGatewayWrite).not.toHaveBeenCalled();
-    return gateway.mock.calls.map(([r]) => r.path);
   }
 
   const almostHalf = '9000000000000002';
+
+  // Resolve only the async coverage component mounted by the page. The returns
+  // panel independently reads the same credits and could mask a missing retry.
+  function findProps<P>(tree: ReactNode, component: (props: P) => ReactNode): P | undefined {
+    for (const child of Children.toArray(tree)) {
+      if (!isValidElement<{ children?: ReactNode }>(child)) continue;
+      if (child.type === component) return child.props as P;
+      const nested = findProps(child.props.children, component);
+      if (nested) return nested;
+    }
+    return undefined;
+  }
+
+  async function openCoverage(
+    query: Record<string, string>,
+    last: Record<string, unknown> | GatewayRequestError,
+  ): Promise<RenderResult> {
+    const session = sessionFor(BUYER);
+    jest.mocked(currentSession).mockResolvedValue(session);
+    mockCoverageReads('PARTIALLY_REVERSED', current, last);
+    const page = await OrderPage({
+      params: Promise.resolve({ id: current.id }),
+      searchParams: Promise.resolve(query),
+    });
+    const detail = findProps(page, OrderDetailScreen);
+    if (!detail) throw new Error('expected order detail');
+    const props = findProps(OrderDetailScreen(detail), ReturnCreditCoverage);
+    if (!props) throw new Error('expected buyer coverage');
+    const view = render(await ReturnCreditCoverage(props));
+    expectBuyerReads(session);
+    expect(gateway.mock.calls.map(([read]) => read.path)).toEqual(
+      expect.arrayContaining([
+        `/v1/orders/${current.id}`,
+        `/v1/transactions/${transaction.id}`,
+        ...[first, second].map((request) => `${settlementPath}/returns/${request.id}`),
+      ]),
+    );
+    return view;
+  }
+
+  it('rechecks unavailable credits by scoped GET and denies the same link after an organization switch', async () => {
+    const queue = {
+      role: 'BUYER',
+      status: 'COMPLETED',
+      cursor: 'ORD_PREV',
+      [CONTEXT_PARAM]: pageContext(sessionFor(BUYER)),
+    };
+    const failed = await openCoverage(
+      { ...queue, flash: 'private-reason', transactionId: 'TXN_OTHER', returnRequestId: first.id },
+      new GatewayRequestError(503, 'private-reason'),
+    );
+    expectWithheld();
+    expect(failed.container.innerHTML).not.toMatch(/private|TXN_|STL_|RET_/);
+    const retry = screen.getByRole<HTMLAnchorElement>('link', {
+      name: 'بررسی دوبارهٔ پوشش اعتبار بازگشت کالا',
+    });
+    expect(retry).toHaveAttribute('href', `/orders/${current.id}?${new URLSearchParams(queue)}`);
+    expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const query = Object.fromEntries(new URL(retry.href).searchParams);
+    failed.unmount();
+
+    const foreign = await visit({ organizationId: STRANGER, roles: ['SYSTEM_ADMIN'], query });
+    expect(foreign.container).toHaveTextContent('این پیوند برای سازمان فعلی معتبر نیست');
+    expectWithheld();
+    expect(gateway).not.toHaveBeenCalled();
+    foreign.unmount();
+
+    const recovered = await openCoverage(query, {
+      outcome: { ...applied, grossMinor: almostHalf },
+    });
+    expectAmounts('۱۸٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۵ ریال', '۱ ریال');
+    expect(recovered.container.querySelector('a,button,form')).toBeNull();
+  });
 
   it.each([SUPPLIER, STRANGER])(
     'denies even platform readers outside the buyer organization (%#)',
