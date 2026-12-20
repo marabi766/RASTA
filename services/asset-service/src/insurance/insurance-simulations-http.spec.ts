@@ -1,4 +1,6 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { Logger, VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -10,9 +12,10 @@ import { recordTestContext } from '../../test/record-context';
 import { AssetController } from '../asset/asset.controller';
 import { AssetRepository } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
-import { IdempotencyStore } from '../asset/idempotency';
+import { hashRequest, IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
+import { LocalFixtureAcknowledgements } from './fixture-acknowledgements';
 import {
   fixtureOffers as offers,
   fixtureSaleWindow,
@@ -81,7 +84,10 @@ describe('POST insurance-simulations', () => {
   const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
   const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
 
-  function service(profile: typeof enabled): InsuranceService {
+  function service(
+    profile: typeof enabled,
+    fixture?: Parameters<typeof createInsuranceService>[3],
+  ): InsuranceService {
     return createInsuranceService(
       repository,
       {
@@ -94,6 +100,7 @@ describe('POST insurance-simulations', () => {
         EXPIRY_WARNING_DAYS: 30,
         RASTA_PROVINCE_PROFILE: profile,
       },
+      fixture,
     );
   }
 
@@ -101,24 +108,14 @@ describe('POST insurance-simulations', () => {
     return request(app.getHttpServer()).post(path).set('Idempotency-Key', key);
   }
 
-  beforeAll(async () => {
+  async function start(instance: InsuranceService): Promise<void> {
+    insurance = instance;
     const moduleRef = await Test.createTestingModule({
       controllers: [AssetController],
       providers: [
         { provide: AssetRepository, useValue: repository },
         { provide: AssetService, useValue: {} },
-        {
-          provide: InsuranceService,
-          useValue: {
-            compareQuotes: (...args: Parameters<InsuranceService['compareQuotes']>) =>
-              insurance.compareQuotes(...args),
-            assertRenewalStatusAccess: (
-              ...args: Parameters<InsuranceService['assertRenewalStatusAccess']>
-            ) => insurance.assertRenewalStatusAccess(...args),
-            simulateNewSale: (...args: Parameters<InsuranceService['simulateNewSale']>) =>
-              insurance.simulateNewSale(...args),
-          },
-        },
+        { provide: InsuranceService, useValue: insurance },
         { provide: ClaimService, useValue: {} },
         { provide: IdempotencyStore, useValue: {} },
       ],
@@ -130,9 +127,14 @@ describe('POST insurance-simulations', () => {
     const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
     app.useGlobalFilters(new AllExceptionsFilter(logger as never));
     await app.init();
-  });
+  }
 
-  beforeEach(() => {
+  async function restart(instance: InsuranceService): Promise<void> {
+    await app.close();
+    await start(instance);
+  }
+
+  beforeEach(async () => {
     jest.clearAllMocks();
     simulate.mockReset().mockImplementation(recordReply);
     lookup.mockReset().mockImplementation(readReply);
@@ -158,19 +160,19 @@ describe('POST insurance-simulations', () => {
     jest.spyOn(attempts, 'findFirst');
     jest.spyOn(attempts, 'createMany');
     jest.spyOn(attempts, 'updateMany');
-    insurance = service(enabled);
+    await start(service(enabled));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await app.close();
     jest.useRealTimers();
     expect(transaction).not.toHaveBeenCalled();
     expect(writePolicy).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
   });
 
-  afterAll(async () => {
+  afterAll(() => {
     jest.restoreAllMocks();
-    await app.close();
   });
 
   async function checkStatusRecovery(body: SimulationRequest, token: string): Promise<void> {
@@ -262,6 +264,81 @@ describe('POST insurance-simulations', () => {
     await checkStatusRecovery({ selection, receipt: 'BOUND_V1' }, 'sample-credential');
   });
 
+  async function checkLocalRecovery(body: SimulationRequest, token: string): Promise<void> {
+    const directory = await mkdtemp(join(process.cwd(), '.insurance-test-'));
+    const snapshot = join(directory, 'acknowledgements.json');
+    const renewal = 'ownershipBinding' in body;
+    const operation = renewal ? 'RENEWAL_STATUS' : 'NEW_SALE_STATUS';
+    const status = { ...body, operation };
+    const caller = (): request.Test => post().set('Authorization', 'Bearer ' + token);
+    const uncertain = { status: 'UNVERIFIED' };
+    try {
+      await restart(service(enabled, { directory, scenario: 'LOSE_REPLY_AFTER_ACCEPTANCE' }));
+      await caller().send(body).expect(200, uncertain);
+      const raw = await readFile(snapshot, 'utf8');
+      expect(simulate).toHaveBeenCalledTimes(1);
+      const [binding] = simulate.mock.calls[0]!;
+      const evidence = await new LocalFixtureAcknowledgements(directory).lookup(binding);
+      if (!evidence) throw new Error('Missing fixture acknowledgement');
+      const accepted = evidence.reference;
+      const reference = 'SIM-' + accepted;
+      const receiptProof = expectedProof(token, reference, body);
+      const receipt = { status: 'SIMULATED', reference, receiptProof };
+
+      // Only the attempt delegate and private directory survive replacement.
+      await restart(service(enabled));
+      await caller().send(status).expect(200, uncertain);
+
+      // Neither a valid unrelated reply nor a misplaced copy can confirm this request.
+      const foreign = await mkdtemp(join(directory, 'foreign-'));
+      await new LocalFixtureAcknowledgements(foreign).recordIfAbsent({
+        source: 'FIXTURE',
+        binding: hashRequest({ organizationId: 'org-b', key }),
+        reference: randomUUID(),
+      });
+      await restart(service(enabled, { directory: foreign }));
+      await caller().send(status).expect(200, uncertain);
+      await writeFile(join(foreign, 'acknowledgements.json'), raw);
+      await caller().send(status).expect(200, uncertain);
+
+      await restart(service(enabled, { directory }));
+      await caller().send(body).expect(200, uncertain);
+      await caller().set('test-role', 'DRIVER').send(status).expect(403);
+      await caller().set('test-org', 'org-b').send(status).expect(404);
+      await caller()
+        .set('test-user', 'another')
+        .send(status)
+        .expect(renewal ? 404 : 409);
+      expect(lookup).toHaveBeenCalledTimes(3);
+
+      // A structurally valid but altered reference cannot complete the attempt.
+      const damaged = raw.replace(accepted, randomUUID());
+      await writeFile(snapshot, damaged);
+      await caller().send(status).expect(200, uncertain);
+      expect(await readFile(snapshot, 'utf8')).toBe(damaged);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      await writeFile(snapshot, raw);
+      await caller().send(status).expect('Cache-Control', 'private, no-store').expect(200, receipt);
+      await caller().send(body).expect(200, receipt);
+      await caller().send(status).expect(200, receipt);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledTimes(5);
+      for (const call of lookup.mock.calls) expect(call).toEqual([binding]);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+      const logs = JSON.stringify(audit.mock.calls);
+      for (const value of [directory, accepted, receiptProof, token]) {
+        expect(logs).not.toContain(value);
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+
+  it('recovers the original bound sale from private evidence after rebuilding the app', async () => {
+    await checkLocalRecovery({ selection, receipt: 'BOUND_V1' }, 'sample-credential');
+  });
+
   describe('bound renewal', () => {
     const renewalPolicyId = 'INS_01J0000000000000000000000A';
     const token = 'fixture-caller';
@@ -335,9 +412,13 @@ describe('POST insurance-simulations', () => {
       await checkStatusRecovery(await review(), token);
     });
 
+    it('recovers the original bound renewal from private evidence after rebuilding the app', async () => {
+      await checkLocalRecovery(await review(), token);
+    });
+
     it('rechecks the scoped quote and returns one bound receipt on retry and status', async () => {
       const body = await review();
-      insurance = service(enabled);
+      await restart(service(enabled));
       const result = simulationResponseSchema.parse((await submit().send(body).expect(200)).body);
       if (result.status !== 'SIMULATED') throw new Error('Missing receipt');
       expect(result).toEqual({
@@ -391,7 +472,7 @@ describe('POST insurance-simulations', () => {
       const result = simulationResponseSchema.parse((await submit().send(status).expect(200)).body);
       expect(result).toEqual({ status: 'SIMULATED', reference, receiptProof: expect.any(String) });
       expect(compare).not.toHaveBeenCalled();
-      insurance = service(enabled);
+      await restart(service(enabled));
       await submit().send(status).expect(200, result);
       expect(lookup).toHaveBeenCalledTimes(1);
       expect(simulate).toHaveBeenCalledTimes(1);
@@ -463,7 +544,7 @@ describe('POST insurance-simulations', () => {
     const [first, retry] = await Promise.all([submit(), submit()]);
     expect(first.body).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
     expect(retry.body).toEqual(first.body);
-    insurance = service(enabled);
+    await restart(service(enabled));
     expect((await submit()).body).toEqual(first.body);
     expect(simulate).toHaveBeenCalledTimes(1);
     expect(simulate).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/));
@@ -549,10 +630,10 @@ describe('POST insurance-simulations', () => {
 
   it('checks role, module and current organization before any receipt lookup', async () => {
     await post().set('test-role', 'DRIVER').send({ selection }).expect(403);
-    insurance = service(undefined);
+    await restart(service(undefined));
     await post().send({ selection }).expect(403);
     expect(findFirst).not.toHaveBeenCalled();
-    insurance = service(enabled);
+    await restart(service(enabled));
     await post().set('test-org', 'org-b').send({ selection }).expect(404);
     expect(attempts.findFirst).not.toHaveBeenCalled();
     expect(simulate).not.toHaveBeenCalled();
@@ -645,7 +726,7 @@ describe('POST insurance-simulations', () => {
       }),
     );
     expect(JSON.stringify(audit.mock.calls)).not.toContain('sample-credential');
-    insurance = service(enabled);
+    await restart(service(enabled));
     await authorized().send(statusRequest).expect(200, result);
     await authorized().send({ selection, receipt: 'BOUND_V1' }).expect(200, result);
     expect(attempts.createMany).toHaveBeenCalledTimes(1);

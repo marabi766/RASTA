@@ -33,10 +33,13 @@ import {
   type ClaimFence,
 } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
+import { LocalFixtureAcknowledgements } from './fixture-acknowledgements';
 import { NewSaleAttemptStore, type Simulation } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   NewSaleIssuanceAdapter,
+  type FixtureAcknowledgementStore,
+  type FixtureDispatchScenario,
   type InsuranceSimulationBody,
 } from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
@@ -150,7 +153,7 @@ function matchesPolicyTerms(receipt: InsurancePolicyCompletion, dto: CreatePolic
 @Injectable()
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
-  private readonly newSaleProvider = new FixtureNewSaleProvider();
+  private readonly newSaleProvider: FixtureNewSaleProvider;
 
   constructor(
     private readonly repository: AssetRepository,
@@ -159,7 +162,16 @@ export class InsuranceService {
     private readonly profile: AssetEnv['RASTA_PROVINCE_PROFILE'],
     private readonly quotes?: FixtureInsuranceComparison,
     private readonly verification: PolicyVerificationAdapter = fixtureVerification,
-  ) {}
+    readonly simulationFixture?: Readonly<{
+      acknowledgements: FixtureAcknowledgementStore;
+      scenario?: FixtureDispatchScenario;
+    }>,
+  ) {
+    this.newSaleProvider = new FixtureNewSaleProvider(
+      simulationFixture?.acknowledgements,
+      simulationFixture?.scenario,
+    );
+  }
 
   // =========================================================================
   // Policies
@@ -1197,6 +1209,8 @@ export function createInsuranceService(
   assets: AssetService,
   env: Pick<AssetEnv, 'EXPIRY_WARNING_DAYS' | 'RASTA_PROVINCE_PROFILE'> &
     Partial<Pick<AssetEnv, 'profile'>>,
+  // Server-side opt-in only. The default module supplies no private directory.
+  localFixture?: Readonly<{ directory: string; scenario?: FixtureDispatchScenario }>,
 ): InsuranceService {
   const profile =
     env.profile && !env.profile.modules.includes('insurance')
@@ -1208,6 +1222,11 @@ export function createInsuranceService(
     env.EXPIRY_WARNING_DAYS,
     profile,
     FixtureInsuranceComparison.forProfile(profile),
+    fixtureVerification,
+    localFixture && {
+      acknowledgements: new LocalFixtureAcknowledgements(localFixture.directory),
+      scenario: localFixture.scenario,
+    },
   );
 }
 
