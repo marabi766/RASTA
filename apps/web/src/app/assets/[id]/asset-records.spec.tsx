@@ -3646,12 +3646,102 @@ describe('fixture comparison', () => {
       expect(screen.queryByRole('button', { name: receipt })).toBeNull();
     });
 
+    const showReady = () =>
+      fireEvent.click(screen.getByRole('radio', { name: /آمادهٔ بررسی تمدید آزمایشی/ }));
+    const showHistory = () =>
+      fireEvent.click(screen.getByRole('radio', { name: /همهٔ بیمه‌نامه‌ها/ }));
+    const readyCards = () =>
+      within(
+        screen.getByRole('list', { name: /تمدیدهای آزمایشی به ترتیب نزدیک‌ترین انقضا/ }),
+      ).getAllByRole('listitem');
+    const verified = {
+      kind: 'SIMULATED',
+      sample: 'sampleB',
+      window: bothAvailable.window,
+      offer: bothAvailable.offers.sampleB,
+    } as const;
+
+    it('keeps one status lookup across views for the earlier expiry despite a shared number and lost reply', async () => {
+      const earlier = {
+        ...second,
+        policyNumber: first.policyNumber,
+        validTo: '2027-01-10T12:00:00Z',
+      };
+      let reply!: (result: typeof verified) => void;
+      action.mockRejectedValueOnce(new Error('lost reply')).mockReturnValueOnce(
+        new Promise((resolve) => {
+          reply = resolve;
+        }),
+      );
+      const page = render(<AssetRecords {...home} policies={ok([first, earlier])} />);
+      showReady();
+      const [soon, later] = readyCards();
+      const openSoon = () => fireEvent.click(within(soon!).getByRole('button', { name: receipt }));
+      expect(action).not.toHaveBeenCalled();
+      openSoon();
+      expect(await within(soon!).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+      expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      expect(sessionStorage.getItem(otherSaved)).toBe('opaque-b');
+      openSoon();
+      showHistory();
+      const history = within(screen.getByTestId('policy-list')).getAllByRole('listitem');
+      expect(within(history[1]!).getByRole('button', { name: receipt })).toBeDisabled();
+      expect(within(history[0]!).getByRole('button', { name: receipt })).toBeEnabled();
+      await act(async () => reply(verified));
+      const title = 'رسید شبیه‌سازی بیمه‌گر نمونهٔ ب';
+      expect(within(history[1]!).getByText(title)).toBeVisible();
+      showReady();
+      expect(within(soon!).getByText(title)).toBeVisible();
+      expect(
+        within(soon!).getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/),
+      ).toBeVisible();
+      expect(within(later!).queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      expect(screen.getAllByText(title)).toHaveLength(1);
+      expect(action).toHaveBeenCalledTimes(2);
+      for (const [asset, id, previous, form] of action.mock.calls) {
+        expect([asset, id, previous, ...form.entries()]).toEqual([
+          review.assetId,
+          earlier.id,
+          { kind: 'IDLE' },
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, 'opaque-b'],
+        ]);
+      }
+      page.rerender(<AssetRecords {...home} quotes={{ kind: 'FORBIDDEN' }} />);
+      expect(screen.queryByText(title)).toBeNull();
+      expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      expect(screen.queryByRole('button', { name: receipt, hidden: true })).toBeNull();
+    });
+
+    it('ignores a late ready receipt after policy access is revoked', async () => {
+      let reply!: (result: typeof verified) => void;
+      action.mockReturnValueOnce(
+        new Promise((resolve) => {
+          reply = resolve;
+        }),
+      );
+      const page = render(<AssetRecords {...home} />);
+      showReady();
+      fireEvent.click(within(readyCards()[1]!).getByRole('button', { name: receipt }));
+      expect(action).toHaveBeenCalledTimes(1);
+      page.rerender(<AssetRecords {...home} policies={{ kind: 'FORBIDDEN' }} />);
+      await act(async () => reply(verified));
+      expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      expect(screen.queryByRole('button', { name: receipt, hidden: true })).toBeNull();
+      expect(sessionStorage.getItem(otherSaved)).toBe('opaque-b');
+    });
+
     it('gives pending recovery precedence and skips ineligible policies', () => {
       sessionStorage.setItem(slot, 'pending');
       const page = render(<AssetRecords {...home} />);
       expect(row(first).getByRole('link', { name: /پیگیری وضعیت/ })).toBeVisible();
       expect(row(first).queryByRole('button', { name: receipt })).toBeNull();
       expect(row(second).getByRole('button', { name: receipt })).toBeVisible();
+      showReady();
+      const [pending, savedCard] = readyCards();
+      expect(within(pending!).getByRole('link', { name: /پیگیری وضعیت/ })).toBeVisible();
+      expect(within(pending!).queryByRole('button', { name: receipt })).toBeNull();
+      expect(within(savedCard!).getByRole('button', { name: receipt })).toBeVisible();
       page.rerender(
         <AssetRecords {...home} policies={ok([first, { ...second, renewalEligible: false }])} />,
       );

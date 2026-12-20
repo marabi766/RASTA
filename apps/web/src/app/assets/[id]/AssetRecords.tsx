@@ -38,7 +38,7 @@ import {
 } from '@/server/asset-records';
 import { VerificationList, VerificationRow, FixtureStatus } from './InsuranceVerification';
 import { ownValue } from '@/lib/own-key';
-import { CompareBlocker, type PolicyCard } from './AssetRecordsPolicyLookup';
+import { CompareBlocker, PolicyReceiptSlot, type PolicyCard } from './AssetRecordsPolicyLookup';
 import {
   HistoryReceipt,
   InsuranceReview,
@@ -568,21 +568,22 @@ function PolicyList({
             ) : null}
           </dl>
           {simulationLink}
-          {view === 'history' && link && recovery && policy.renewalRecoveryKey && (
-            <HistoryReceipt
-              key={policy.renewalRecoveryKey}
-              recoveryKey={policy.renewalRecoveryKey}
-              review={{ ...recovery, renewalPolicyId: policy.id }}
-              policyNumber={policy.policyNumber}
-              source={renewalSource(policy)}
-              renewalHref={policyRecordHref(quoteLinks, policy.historyAnchor)}
-              samples={samples}
-            />
-          )}
+          {link && recovery && policy.renewalRecoveryKey && <PolicyReceiptSlot />}
         </VerificationRow>
       );
       return {
         refresh,
+        receipt: view === 'history' && link && recovery && policy.renewalRecoveryKey && (
+          <HistoryReceipt
+            key={policy.renewalRecoveryKey}
+            recoveryKey={policy.renewalRecoveryKey}
+            review={{ ...recovery, renewalPolicyId: policy.id }}
+            policyNumber={policy.policyNumber}
+            source={renewalSource(policy)}
+            renewalHref={policyRecordHref(quoteLinks, policy.historyAnchor)}
+            samples={samples}
+          />
+        ),
         id: policy.id,
         number: policy.policyNumber,
         historyAnchor,
