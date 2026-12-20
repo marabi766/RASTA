@@ -70,6 +70,7 @@ const SELLER_LOW_STOCK = 'seller-low-stock';
 const EVALUATED_RFQS = 'evaluated-rfqs';
 const PUBLISHED_INVITATIONS = 'published-invitations';
 const OUTSTANDING_PURCHASES = 'outstanding-purchases';
+const LATEST_OUTSTANDING_PURCHASE = 'latest-outstanding-purchase';
 const PURCHASE_DISCREPANCIES = 'purchase-discrepancies';
 const OUTSIDE_EVALUATION = 'outside-evaluation';
 const DISCREPANCY_PROBE_LIMIT = 1;
@@ -81,7 +82,8 @@ const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, BUYER_RETURNS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK, OUTBOUND_SHIPMENT,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, EVALUATED_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
-  PURCHASE_REWARDS, OUTSTANDING_PURCHASES, ...PURCHASE_FILTERS.map(filter => filter.destination),
+  PURCHASE_REWARDS, OUTSTANDING_PURCHASES, LATEST_OUTSTANDING_PURCHASE,
+  ...PURCHASE_FILTERS.map(filter => filter.destination),
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
@@ -114,6 +116,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [PUBLISHED_INVITATIONS]: 'بررسی مهلت ارسال پیشنهاد محرمانه برای دعوت‌نامه‌های سازمان شما',
   [PURCHASE_REWARDS]: 'مشاهدهٔ امتیازهای شما به تفکیک خرید در این سازمان',
   [OUTSTANDING_PURCHASES]: 'بررسی ارزیابی‌های اخیر شما در این سازمان. دریافت امتیاز قطعی نیست.',
+  [LATEST_OUTSTANDING_PURCHASE]: 'بررسی آخرین خرید دارای امتیاز ثبت‌شده در صف ارزیابی‌های باز',
   [PURCHASE_DISCREPANCIES]: 'بررسی خریدهایی که امتیاز ثبت‌شده با امتیاز رزروشده تفاوت دارد',
   [OUTSIDE_EVALUATION]: 'بررسی خریدهایی که برای آن‌ها پاداشی خارج از قواعد ارزیابی اولیه ثبت شده است',
   '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
@@ -265,6 +268,16 @@ export default async function HomePage() {
       href: pageHref(session, `${PURCHASE_REWARDS}#${OUTSTANDING_PURCHASES}`, { history: PURCHASE_HISTORY }),
       label: 'ارزیابی‌های خرید با امتیاز ثبت‌نشده',
     });
+    // The reader validates newest-first order. Some evaluations have no linked grant yet.
+    const latest = rewards.data.outstandingPurchases.find(row => row.detailToken);
+    if (latest?.detailToken) {
+      queues.set(LATEST_OUTSTANDING_PURCHASE, {
+        href: pageHref(session, `${PURCHASE_REWARDS}#recent-grants`, {
+          history: PURCHASE_HISTORY, detail: latest.detailToken,
+        }),
+        label: 'جزئیات آخرین خرید امتیازدار در صف',
+      });
+    }
   }
   for (const filter of discrepancies) {
     if (!filter) continue;
