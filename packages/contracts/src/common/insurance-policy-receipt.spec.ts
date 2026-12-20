@@ -24,6 +24,25 @@ const receipt: InsurancePolicyReceiptFields = {
 };
 const proof = insurancePolicyReceiptProof(createHmac, credential, scope, receipt);
 
+it('loads the public receipt exports without loading Node crypto', async () => {
+  const loadCrypto = jest.fn(() => {
+    throw new Error('Node crypto unavailable');
+  });
+  jest.doMock('node:crypto', loadCrypto);
+  try {
+    await jest.isolateModulesAsync(async () => {
+      const contracts = await import('../index');
+      expect(contracts.insurancePolicyReceiptProofSchema.parse(proof)).toBe(proof);
+      expect(contracts.insurancePolicyReceiptProof(createHmac, credential, scope, receipt)).toBe(
+        proof,
+      );
+      expect(loadCrypto).not.toHaveBeenCalled();
+    });
+  } finally {
+    jest.dontMock('node:crypto');
+  }
+});
+
 describe('insurance policy receipt', () => {
   it('authenticates only the public projection with the current credential', () => {
     const extended = { ...receipt, documentId: 'DOC_PRIVATE', receiptProof: 'old-proof' };
@@ -38,19 +57,26 @@ describe('insurance policy receipt', () => {
     );
   });
 
-  it('accepts a signed v1 wire receipt only in its original scope', () => {
-    const wire = { ...receipt, receiptProof: proof };
-    expect(scopedPolicyReceiptSchema('ORG_A', 'AST_A', 'sub_a', credential).parse(wire)).toEqual(
-      wire,
-    );
-    expect(
-      scopedPolicyReceiptSchema('ORG_B', 'AST_A', 'sub_a', credential).safeParse(wire).success,
-    ).toBe(false);
+  const wire = { ...receipt, receiptProof: proof };
+  const schema = scopedPolicyReceiptSchema('ORG_A', 'AST_A', 'sub_a', credential);
+
+  it('accepts a signed v1 wire receipt only with the original credential', () => {
+    expect(schema.parse(wire)).toEqual(wire);
+    for (const token of ['synthetic-refreshed', '  ']) {
+      expect(
+        scopedPolicyReceiptSchema('ORG_A', 'AST_A', 'sub_a', token).safeParse(wire).success,
+      ).toBe(false);
+    }
   });
 
   it.each(Object.keys(scope))('binds %s even with the same credential', (field) => {
     const changed = { ...scope, [field]: 'other' };
     expect(insurancePolicyReceiptProof(createHmac, credential, changed, receipt)).not.toBe(proof);
+    const { organizationId, assetId, idempotencyKey } = changed;
+    expect(
+      scopedPolicyReceiptSchema(organizationId, assetId, idempotencyKey, credential).safeParse(wire)
+        .success,
+    ).toBe(false);
   });
 
   const changes: InsurancePolicyReceiptFields = {
@@ -68,6 +94,7 @@ describe('insurance policy receipt', () => {
   it.each(Object.entries(changes))('binds the original %s', (field, value) => {
     const changed = { ...receipt, [field]: value };
     expect(insurancePolicyReceiptProof(createHmac, credential, scope, changed)).not.toBe(proof);
+    expect(schema.safeParse({ ...wire, [field]: value }).success).toBe(false);
   });
 });
 
@@ -119,6 +146,8 @@ describe('insurance policy receipt v2', () => {
     { premiumMinor: '9007199254740992' },
     { insuredValueMinor: '0' },
     { daysUntilExpiry: 301 },
+    { receiptProof: '0'.repeat(43) },
+    { documentId: 'DOC_PRIVATE' },
     { receiptProof: '0'.repeat(64) },
   ])('refuses a change to %j', (change) => {
     expect(schema.safeParse({ ...receipt, ...change }).success).toBe(false);
