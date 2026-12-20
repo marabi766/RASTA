@@ -16,7 +16,7 @@ import { tokenPerson } from './realm-roles';
 import { open, seal, type WebSession } from './session';
 import { signPayload, verifyPayload } from './signed-payload';
 import { sessionAuthority } from './session-organization';
-import { writeThroughGateway } from './write';
+import { writeThroughGateway, type WriteResult } from './write';
 
 const readerRoles = new Set([
   'SYSTEM_ADMIN',
@@ -307,6 +307,23 @@ function rewardOwner(session: WebSession): {
 }
 
 const issuanceReference = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+const issuanceStatement = z
+  .strictObject({
+    originalPoints: z
+      .string()
+      .max(String(maxGrantPoints).length, { abort: true })
+      .regex(/^[1-9][0-9]*$/, { abort: true }),
+    compensationPoints: z.string(),
+    remainingPoints: z.string(),
+  })
+  .refine(({ originalPoints, compensationPoints, remainingPoints }) => {
+    // A single award is either untouched or fully revoked. Keep the exact decimal strings.
+    if (BigInt(originalPoints) > BigInt(maxGrantPoints)) return false;
+    return compensationPoints === '0'
+      ? remainingPoints === originalPoints
+      : compensationPoints === '-' + originalPoints && remainingPoints === '0';
+  });
+
 const issuanceHistory = z
   .strictObject({
     source: z.literal('FIXTURE'),
@@ -353,9 +370,16 @@ export interface IssuanceHistory {
   history: Omit<IssuanceResponse['history'][number], 'issuanceId'>[];
 }
 
-// The /me response has no owner fields. Only the pinned, uncached gateway GET selects the scope.
+function canReadIssuance(session: WebSession): boolean {
+  return (
+    rewardOwner(session) !== null &&
+    moduleEnabled('insurance') &&
+    tokenPerson(session.accessToken)?.platformUser === true
+  );
+}
+
 async function readMyIssuance(session: WebSession): Promise<ReadResult<IssuanceResponse> | null> {
-  if (!rewardOwner(session) || !moduleEnabled('insurance')) return null;
+  if (!canReadIssuance(session)) return null;
   return readFromGateway(session, '/v1/rewards/me/issuance', issuanceHistory);
 }
 
@@ -367,7 +391,7 @@ function issuancePoints({
   return { originalPoints, compensationPoints, remainingPoints };
 }
 
-function issuanceAccessDenied(result: ReadResult<unknown>): boolean {
+function issuanceAccessDenied(result: ReadResult<unknown> | WriteResult<unknown, string>): boolean {
   return (
     result.kind === 'FORBIDDEN' ||
     result.kind === 'NOT_FOUND' ||
@@ -376,20 +400,32 @@ function issuanceAccessDenied(result: ReadResult<unknown>): boolean {
 }
 
 export type IssuanceLookupResult =
-  | { kind: 'found'; points: IssuanceHistory['history'][number] }
+  | { kind: 'found'; points: z.infer<typeof issuanceStatement> }
   | { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
 
 export async function lookupIssuance(
   session: WebSession,
   reference: unknown,
 ): Promise<IssuanceLookupResult> {
+  if (!canReadIssuance(session)) return { kind: 'forbidden' };
   const parsed = issuanceReference.safeParse(reference);
   if (!parsed.success) return { kind: 'invalid' };
-  const result = await readMyIssuance(session);
-  if (!result || issuanceAccessDenied(result)) return { kind: 'forbidden' };
-  if (result.kind !== 'OK') return { kind: 'unavailable' };
-  const match = result.data.history.find((row) => row.issuanceId === parsed.data);
-  return match ? { kind: 'found', points: issuancePoints(match) } : { kind: 'missing' };
+  // Read-only POST keeps the reference out of URLs. Both owner keys come from the session.
+  const result = await writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/issuance/statement',
+    idempotency: 'NONE',
+    body: { issuanceId: parsed.data },
+    schema: z.strictObject({
+      source: z.literal('FIXTURE'),
+      statement: issuanceStatement.nullable(),
+    }),
+    mapping: { paths: {}, fallback: 'دریافت امتیاز صدور ممکن نشد.' },
+  });
+  if (issuanceAccessDenied(result)) return { kind: 'forbidden' };
+  if (result.kind !== 'CREATED') return { kind: 'unavailable' };
+  const { statement } = result.data;
+  return statement ? { kind: 'found', points: statement } : { kind: 'missing' };
 }
 
 export async function fetchMyIssuance(

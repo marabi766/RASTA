@@ -11,8 +11,10 @@ import {
   fixture,
   issuanceUrl,
   issued,
+  issuedStatement,
   member,
   mixed,
+  reversedStatement,
   revoked,
   stubReads,
 } from './issuance.fixtures';
@@ -177,7 +179,7 @@ it.each([401, 403, 404])(
   },
 );
 
-it('retries a private lookup across the entire history and clears the result on access loss', async () => {
+it('retries only the private statement without fetching history and clears it on access loss', async () => {
   const view = render(await page(fixture));
   const input = screen.getByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' });
   const form = input.closest('form');
@@ -189,7 +191,7 @@ it('retries a private lookup across the entire history and clears the result on 
   );
   try {
     gateway.mockClear();
-    stubReads(gateway, member(), fixture, 503, json);
+    gateway.mockResolvedValueOnce(json({}, { status: 503 }));
     fireEvent.change(input, { target: { value: revoked.issuanceId } });
     fireEvent.click(lookup.getByRole('button'));
     expect(lookup.getByRole('button')).toBeDisabled();
@@ -197,7 +199,7 @@ it('retries a private lookup across the entire history and clears the result on 
     expect(input).toHaveValue(revoked.issuanceId);
     expect(form.innerHTML).not.toContain(revoked.issuanceId);
 
-    stubReads(gateway, member(), fixture, 200, json);
+    gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedStatement }));
     fireEvent.click(lookup.getByRole('button', { name: 'تلاش دوباره' }));
     const result = await lookup.findByRole('status');
     expect(Array.from(result.querySelectorAll('dd'), (node) => node.textContent)).toEqual([
@@ -208,18 +210,28 @@ it('retries a private lookup across the entire history and clears the result on 
     expect(input).toHaveValue('');
     expect(view.container.innerHTML).not.toMatch(/private-active|private-revoked/);
 
-    stubReads(gateway, member(), fixture, 403, json);
+    gateway.mockResolvedValueOnce(json({ code: 'FORBIDDEN', message: 'denied' }, { status: 403 }));
     fireEvent.change(input, { target: { value: issued.issuanceId } });
     expect(lookup.queryByRole('status')).toBeNull();
     fireEvent.click(lookup.getByRole('button'));
     expect(await lookup.findByRole('alert')).toHaveTextContent('تأیید نشد');
     expect(input).toHaveValue('');
     expect(form.innerHTML).not.toMatch(/private-active|private-revoked|۲٬۰۰۱/);
-    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
-      issuanceUrl,
-      issuanceUrl,
-      issuanceUrl,
-    ]);
+    expect(
+      gateway.mock.calls.map(([url, { method, cache, body }]) => [
+        String(url),
+        method,
+        cache,
+        body,
+      ]),
+    ).toEqual(
+      [revoked, revoked, issued].map(({ issuanceId }) => [
+        issuanceUrl + '/statement',
+        'POST',
+        'no-store',
+        JSON.stringify({ issuanceId }),
+      ]),
+    );
     expect(window.location.href).not.toMatch(/private-active|private-revoked/);
     for (const log of logs) expect(log).not.toHaveBeenCalled();
   } finally {
@@ -236,9 +248,11 @@ it.each(['result', 'draft', 'missing'])(
     const reference = state === 'missing' ? issued.issuanceId.toUpperCase() : issued.issuanceId;
     fireEvent.change(screen.getByRole('textbox', field), { target: { value: reference } });
     if (state === 'result') {
+      gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedStatement }));
       fireEvent.click(screen.getByRole('button', submit));
       expect(await screen.findByText('امتیاز آزمایشی این صدور')).toBeVisible();
     } else if (state === 'missing') {
+      gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }));
       fireEvent.click(screen.getByRole('button', submit));
       expect(await screen.findByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
       expect(screen.getByRole('textbox', field)).toHaveValue(reference);
@@ -249,6 +263,7 @@ it.each(['result', 'draft', 'missing'])(
     const next = screen.getByRole('textbox', field);
     expect(next).toHaveValue('');
     fireEvent.change(next, { target: { value: issued.issuanceId } });
+    gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }));
     fireEvent.click(screen.getByRole('button', submit));
     expect(await screen.findByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
     expect(next).toHaveValue(issued.issuanceId);

@@ -1,11 +1,11 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import { readFromGateway } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
 import { mintSubmissionId } from '@/server/submission';
-import { fixture, issued, member, revoked } from './issuance.fixtures';
+import { writeThroughGateway } from '@/server/write';
+import { issued, member, reversedStatement, revoked } from './issuance.fixtures';
 import { IssuanceLookup } from './IssuanceLookup';
 
-jest.mock('@/server/assets', () => ({ readFromGateway: jest.fn() }));
+jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({ WEB_SESSION_SECRET: 'test-only-issuance-context' }),
@@ -15,10 +15,18 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   const session = member();
   jest.mocked(currentSession).mockResolvedValue(session);
   jest
-    .mocked(readFromGateway)
-    .mockResolvedValueOnce({ kind: 'OK', data: fixture })
-    .mockResolvedValueOnce({ kind: 'OK', data: fixture })
-    .mockResolvedValueOnce({ kind: 'FORBIDDEN' });
+    .mocked(writeThroughGateway)
+    .mockResolvedValueOnce({
+      kind: 'CREATED',
+      correlationId: 'test',
+      data: { source: 'FIXTURE', statement: null },
+    })
+    .mockResolvedValueOnce({
+      kind: 'CREATED',
+      correlationId: 'test',
+      data: { source: 'FIXTURE', statement: reversedStatement },
+    })
+    .mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'test' });
   const view = render(
     <IssuanceLookup csrf={session.csrfToken} submission={mintSubmissionId(session)} />,
   );
@@ -51,5 +59,5 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   expect(input).toHaveValue('');
   expect(screen.queryByRole('status')).toBeNull();
   expect(view.container.innerHTML).not.toMatch(/private-active|private-revoked|۲٬۰۰۱|۱۲٬۳۴۵/);
-  expect(readFromGateway).toHaveBeenCalledTimes(3);
+  expect(writeThroughGateway).toHaveBeenCalledTimes(3);
 });

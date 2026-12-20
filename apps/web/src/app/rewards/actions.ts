@@ -31,8 +31,9 @@ export async function submitIssuanceLookup(
     !isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
   )
     return { kind: 'forbidden' };
-  if (form.getAll('issuanceReference').length !== 1) return { kind: 'invalid' };
-  return lookupIssuance(session, form.get('issuanceReference'));
+  const references = form.getAll('issuanceReference');
+  if (references.length !== 1) return { kind: 'invalid' };
+  return lookupIssuance(session, references[0]);
 }
 
 export async function findPurchasePoints(

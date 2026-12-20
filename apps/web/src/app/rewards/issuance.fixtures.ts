@@ -17,6 +17,16 @@ export const revoked = {
   compensationPoints: -2001,
   remainingPoints: 0,
 };
+export const issuedStatement = {
+  originalPoints: '12345',
+  compensationPoints: '0',
+  remainingPoints: '12345',
+};
+export const reversedStatement = {
+  originalPoints: '2001',
+  compensationPoints: '-2001',
+  remainingPoints: '0',
+};
 export const summary = {
   originalPoints: '14346',
   compensationPoints: '-2001',
