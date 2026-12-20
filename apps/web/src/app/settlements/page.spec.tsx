@@ -3,7 +3,10 @@ import { render, screen } from '@testing-library/react';
 import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { moduleEnabled } from '@/server/province';
+import { fetchReturn } from '@/server/returns';
 import type { WebSession } from '@/server/session';
+import { signPayload } from '@/server/signed-payload';
 import {
   AUTHORIZED,
   BUYER,
@@ -27,6 +30,19 @@ jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/gateway', () => ({ callGateway: jest.fn(), callGatewayWrite: jest.fn() }));
+jest.mock('@/server/province', () => {
+  const province = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+  return { ...province, moduleEnabled: jest.fn(province.moduleEnabled) };
+});
+jest.mock('@/server/returns', () => {
+  const returns = jest.requireActual<typeof import('@/server/returns')>('@/server/returns');
+  return { ...returns, fetchReturn: jest.fn(returns.fetchReturn) };
+});
+jest.mock('@/server/signed-payload', () => {
+  const signed =
+    jest.requireActual<typeof import('@/server/signed-payload')>('@/server/signed-payload');
+  return { ...signed, signPayload: jest.fn(signed.signPayload) };
+});
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
@@ -140,6 +156,27 @@ beforeEach(() => {
 afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
+
+it.each(['bare', 'submitted'])(
+  'omits refund lookup on the %s settlement URL in a procurement + RFQ profile',
+  async (url) => {
+    const query = url === 'submitted' ? await submittedForm() : {};
+    jest.mocked(signPayload).mockClear();
+    await jest.mocked(moduleEnabled).withImplementation(
+      (name) => name === 'procurement' || name === 'rfq',
+      async () => {
+        respond(settlement, AUTHORIZED);
+        const view = render(await page(query));
+        expect(screen.getByText(settlement.journalId)).toBeInTheDocument();
+        expect(fetchReturn).not.toHaveBeenCalled();
+        expect(signPayload).not.toHaveBeenCalled();
+        expect(screen.queryByRole('form', { name: formName })).toBeNull();
+        expect(view.container.querySelector('[name="lookup"]')).toBeNull();
+        expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([path]);
+      },
+    );
+  },
+);
 
 it('refreshes pending evidence into a single simulated partial credit for the submitted return', async () => {
   const query = await submittedForm();
