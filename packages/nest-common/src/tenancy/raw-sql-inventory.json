@@ -883,21 +883,21 @@
   },
   {
     "file": "services/economic-service/src/commission/commission.service.ts",
-    "line": 461,
+    "line": 508,
     "hash": "a35b68f7f9fdd1750edfde3bb10b3eafbdc09e5029530ce74c15770f1b0da463",
     "occurrence": 0,
     "decision": "platform-wide: nullable global financial governance rule is locked by id before the service checks scope and authority to edit it"
   },
   {
     "file": "services/economic-service/src/commission/commission.service.ts",
-    "line": 611,
+    "line": 738,
     "hash": "91374e6cf48c13e95c30f2939cb35a7294a45e53e64ff38d956fd1a88c32325d",
     "occurrence": 0,
     "decision": "platform-wide: financial pricing locks include nullable global scopes and the tenant subject; fixed reviewed database functions coordinate pricing and rule changes"
   },
   {
     "file": "services/economic-service/src/commission/commission.service.ts",
-    "line": 631,
+    "line": 758,
     "hash": "5ce0dc7fda5cfb7b72e7b29761918b93f098f44fb9d9ad3f084d225b6aad495f",
     "occurrence": 0,
     "decision": "platform-wide: financial pricing locks include nullable global scopes and the tenant subject; fixed reviewed database functions coordinate pricing and rule changes"
@@ -974,14 +974,14 @@
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
-    "line": 178,
+    "line": 180,
     "hash": "612ca2ad1170bb5807b25c85b3e75469cc1fb78c94f651c87154f883c42dce5c",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
-    "line": 191,
+    "line": 193,
     "hash": "63284d3b4ed51e16b4666704151f6d642064055ca01a68b7ab1d8eef29570480",
     "occurrence": 0,
     "decision": "has bound organization predicate"
@@ -1002,14 +1002,14 @@
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
-    "line": 267,
+    "line": 273,
     "hash": "48df634680df58816821e8977272f406062b91f8835a127cf800a6c1640f506e",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
-    "line": 280,
+    "line": 286,
     "hash": "616c1ea4c6c53d7a616ddd01b7cb26b9a0be295db2b19ab1e9062c8691ecd1fd",
     "occurrence": 0,
     "decision": "has bound organization predicate"
@@ -1023,49 +1023,49 @@
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
-    "line": 326,
+    "line": 338,
     "hash": "0b89d90f9c16fca47a7e1fd352168b3a8afbc565f85893e738530cd077bd4e02",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
-    "line": 371,
+    "line": 383,
     "hash": "7ff83f7601e35bdd6109d23a61f2966a5c7eb1b8140c555c9b6f17985af69b07",
     "occurrence": 0,
     "decision": "platform-wide: payment reconciler heals missing tasks across tenants from explicitly eligible payment markers"
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
-    "line": 409,
+    "line": 421,
     "hash": "1b0622aa2a9b65f5c0a13cf168c3a0e548fc73aa0fb9b54fef027fccf208a9ba",
     "occurrence": 0,
     "decision": "platform-wide: heal inserts an explicitly bound organization from its authorized command or source event; no implicit tenant default in raw SQL"
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
-    "line": 434,
+    "line": 446,
     "hash": "3548475f1c5988597f7869a1c2f7c45cac1ecceddf0502ec38e7d245e3e2bc30",
     "occurrence": 0,
     "decision": "platform-wide: payment reconciler retires stale tasks across tenants under row locks when their marker and hold are absent"
   },
   {
     "file": "services/economic-service/src/payment/payment-reconciliation.repository.ts",
-    "line": 498,
+    "line": 510,
     "hash": "0359ec214755d85e66b4cb84106b0e55edab84493b9c48742b11369a951024e3",
     "occurrence": 0,
     "decision": "platform-wide: operational worker backlog metric aggregates due work across tenants; no public domain-row response"
   },
   {
     "file": "services/economic-service/src/payment/payment.service.ts",
-    "line": 396,
+    "line": 544,
     "hash": "d9fe59bd0ca8538a23ad69419059e9d095b890d61681ac1b438fb0a2a744a1a0",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/prisma/prisma.service.ts",
-    "line": 157,
+    "line": 167,
     "hash": "c04412b69a8acbac90fba9b921c9619156c149e22629046812a6658798fd1919",
     "occurrence": 0,
     "decision": "platform-wide: readiness checks a constant or runtime privileges; no tenant rows returned"
@@ -2500,21 +2500,21 @@
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 360,
+    "line": 1088,
     "hash": "749733bdaf9877fcfa64f44e766ab8f666a0fd20ea965d4749ffb7782f5c5432",
     "occurrence": 0,
     "decision": "platform-wide: creates the reward balance for the explicitly supplied organization and user; bound insert values and composite unique key prevent ambiguity"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 384,
+    "line": 1112,
     "hash": "63ca84ff1f56b762278000c15e352936ab077c20ed94c32a10b6b57a3a4ef1b9",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 415,
+    "line": 1143,
     "hash": "d02037f790ea3a082b3c6b5319b4ea0628c2a01a86b88e02056bc3afb5a35600",
     "occurrence": 0,
     "decision": "has bound organization predicate"
@@ -2528,28 +2528,28 @@
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 664,
+    "line": 1455,
     "hash": "cbcec50989c75261ecaae6e7f7726b4d4164796180c8bd35342d75e07a3f24b5",
     "occurrence": 0,
     "decision": "platform-wide: obtains the database clock for rule changes; no domain rows accessed"
   },
   {
     "file": "services/economic-service/src/settlement/settlement.service.ts",
-    "line": 149,
+    "line": 351,
     "hash": "093b00eb92becfbfa8abd17c911bb6d2bfd4e700cab99be439dd4c064cea7f4e",
     "occurrence": 0,
     "decision": "platform-wide: transaction-local timeout, snapshot, planner or savepoint control; no tenant data result"
   },
   {
     "file": "services/economic-service/src/settlement/settlement.service.ts",
-    "line": 185,
+    "line": 387,
     "hash": "e9b6025a8d570725de2e7a272d62f973fa836fe9cf8e3be3932edd156ab91d62",
     "occurrence": 0,
     "decision": "platform-wide: transaction-local timeout, snapshot, planner or savepoint control; no tenant data result"
   },
   {
     "file": "services/economic-service/src/settlement/settlement.service.ts",
-    "line": 292,
+    "line": 498,
     "hash": "3a2847060285accdac0f8ee25bf877009c2b53db2675f19cdf423793226e741e",
     "occurrence": 0,
     "decision": "platform-wide: transaction-local timeout, snapshot, planner or savepoint control; no tenant data result"
@@ -2563,14 +2563,14 @@
   },
   {
     "file": "services/economic-service/src/shared/idempotency.ts",
-    "line": 350,
+    "line": 412,
     "hash": "f9028822b27328c0a677fc7d5722394bd8b4921aa17f6cdc28b3ede01b5b9805",
     "occurrence": 0,
     "decision": "platform-wide: transaction-local timeout, snapshot, planner or savepoint control; no tenant data result"
   },
   {
     "file": "services/economic-service/src/shared/idempotency.ts",
-    "line": 607,
+    "line": 762,
     "hash": "aeb744de90db395a80b4075b80d09eb8910c9f980c83783afc5fe7b7c541deaa",
     "occurrence": 0,
     "decision": "platform-wide: transaction-local timeout, snapshot, planner or savepoint control; no tenant data result"
@@ -2619,28 +2619,28 @@
   },
   {
     "file": "services/economic-service/src/transaction/transaction.repository.ts",
-    "line": 108,
+    "line": 129,
     "hash": "ed2545bc7bd76a4ae872a1e450bec42f5b4a3433dbd8061ecbc1d6909b473590",
     "occurrence": 0,
     "decision": "platform-wide: transaction can be operated on by either financial party; lock by global id precedes assertVisible and command authority checks; it also reads whether that transaction's own ACTIVE wallet hold exists (transaction_holds: purpose TRANSACTION, the payer's, on the payer's wallet), the authority fact a dispute resolution decides from (D-083), and, by transaction id, that transaction's own settlement authority and hold decision (transaction_settlement_authorised, transaction_settlement_barred), which settlement decides from"
   },
   {
     "file": "services/economic-service/src/transaction/transaction.repository.ts",
-    "line": 203,
+    "line": 224,
     "hash": "78c330b495bfc4d4672e18d2604ecf6ca98faeb994017dd290e8036a9bd4a044",
     "occurrence": 0,
     "decision": "platform-wide: by the ids of rows the service has already read for this caller, payer or payee (get asserts visibility first, list is scoped to its party); answers only which of those ids the database proves HELD (transaction_held_proven)"
   },
   {
     "file": "services/economic-service/src/transaction/transaction.repository.ts",
-    "line": 267,
+    "line": 295,
     "hash": "5b01e9caa3c32263dfb553de989235d5ef626132c72e414837d9919e0543078f",
     "occurrence": 0,
     "decision": "platform-wide: transaction-local timeout, snapshot, planner or savepoint control; no tenant data result"
   },
   {
     "file": "services/economic-service/src/wallet/balance-audit.ts",
-    "line": 204,
+    "line": 186,
     "hash": "9b2187b392f5c0540d8797bdc6e5c866fa4fee2c7b01750e6fbbe2c56d412e1d",
     "occurrence": 0,
     "decision": "platform-wide: transaction-local timeout, snapshot, planner or savepoint control; no tenant data result"
