@@ -98,6 +98,98 @@ const OK_WAREHOUSE: ReadResult<WarehouseSummary> = { kind: 'OK', data: WAREHOUSE
 const UNAVAILABLE = { kind: 'UNAVAILABLE', status: 503, correlationId: 'corr-1' } as const;
 const MALFORMED = { kind: 'MALFORMED', correlationId: 'corr-1' } as const;
 
+describe('shipment counts on the current page', () => {
+  const props = {
+    warehouses: warehouses([WAREHOUSE]),
+    selection: null,
+    query: { context: TEST_CONTEXT },
+  };
+  const shipment = (id: string, status: string) => ({
+    id,
+    status,
+    organizationId: 'ORG_ORIGIN',
+    consigneeOrganizationId: 'ORG_CONSIGNEE',
+    originWarehouseId: WAREHOUSE_ID,
+    createdAt: WAREHOUSE.createdAt,
+    dispatchedAt: null,
+    deliveredAt: null,
+    orderReference: null,
+    legs: [],
+    version: 1,
+  });
+  const page = (items: ReturnType<typeof shipment>[], nextCursor: string | null = null) => ({
+    kind: 'OK' as const,
+    data: { items, nextCursor, hasMore: nextCursor !== null },
+  });
+  const statusCounts = () =>
+    within(screen.getByRole('list', { name: 'وضعیت محموله‌های این صفحه' }))
+      .getAllByRole('listitem')
+      .map((item) => item.textContent);
+
+  it('counts mixed rows by the same status labels shown on their badges', () => {
+    render(
+      <InventoryScreen
+        {...props}
+        shipments={page([
+          shipment('SHP_1', 'CREATED'),
+          shipment('SHP_2', 'DISPATCHED'),
+          shipment('SHP_3', 'DELIVERED'),
+          shipment('SHP_4', 'DISPATCHED'),
+          shipment('SHP_5', 'FUTURE_STATUS'),
+        ])}
+      />,
+    );
+
+    expect(screen.getByText('شمار محموله‌های این صفحه: ۵')).toBeInTheDocument();
+    expect(statusCounts()).toEqual([
+      'ایجادشده، هنوز ارسال نشده: ۱',
+      'ارسال‌شده، در راه: ۲',
+      'تحویل‌شده: ۱',
+      'FUTURE_STATUS: ۱',
+    ]);
+  });
+
+  it('replaces counts when the next shipment cursor supplies different rows', () => {
+    const { rerender } = render(
+      <InventoryScreen
+        {...props}
+        shipments={page([shipment('SHP_1', 'DISPATCHED')], 'SHP_NEXT')}
+      />,
+    );
+
+    const next = screen.getByRole('link', { name: 'محموله‌های بعدی' });
+    expect(next).toHaveAttribute('href', withContext(TEST_CONTEXT, '/inventory?scursor=SHP_NEXT'));
+    expect(statusCounts()).toEqual(['ارسال‌شده، در راه: ۱']);
+
+    rerender(
+      <InventoryScreen
+        {...props}
+        query={{ ...props.query, shipmentCursor: 'SHP_NEXT' }}
+        shipments={page([shipment('SHP_2', 'CREATED'), shipment('SHP_3', 'CREATED')])}
+      />,
+    );
+
+    expect(screen.getByText('شمار محموله‌های این صفحه: ۲')).toBeInTheDocument();
+    expect(statusCounts()).toEqual(['ایجادشده، هنوز ارسال نشده: ۲']);
+    expect(screen.queryByRole('link', { name: 'SHP_1' })).toBeNull();
+  });
+
+  it('shows zero on an empty page without inventing statuses', () => {
+    render(<InventoryScreen {...props} shipments={page([])} />);
+
+    expect(screen.getByText('شمار محموله‌های این صفحه: ۰')).toBeInTheDocument();
+    expect(screen.getByText('محموله‌ای نیست')).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'وضعیت محموله‌های این صفحه' })).toBeNull();
+  });
+
+  it('omits shipment counts when the read is forbidden', () => {
+    render(<InventoryScreen {...props} shipments={{ kind: 'FORBIDDEN' }} />);
+
+    expect(screen.getByText('محموله‌های این سازمان در اختیار شما نیست.')).toBeInTheDocument();
+    expect(screen.queryByText(/شمار محموله‌های این صفحه/)).toBeNull();
+  });
+});
+
 describe('quantities', () => {
   it('groups whole numbers as Persian digits and refuses anything else', () => {
     expect(formatQuantity(0)).toBe('۰');
