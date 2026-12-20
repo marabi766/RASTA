@@ -98,6 +98,7 @@ export interface OrderDetailScreenProps {
   readonly isBuyer?: boolean;
   readonly finance?: OrderFinance | null;
   readonly shipments?: OrderShipments | null;
+  readonly canPrepareShipment?: boolean;
   readonly offerLinks?: ReadonlyMap<string, string>;
   readonly csrfToken: string;
   readonly queueToken?: string;
@@ -411,24 +412,25 @@ export function shipmentOrderTag(order: Order): string {
   );
 }
 
+/** Tracking access alone never authorizes preparing an order shipment. */
+export function shipmentOperatorOrganization(session: WebSession): string | null {
+  if (!moduleEnabled('parts') || !provincePageEnabled('/inventory/shipments')) return null;
+  const caller = inventoryCallerOf(session);
+  return mayOperateInventory(caller) ? caller.organizationId : null;
+}
+
 /** Resolve both parties afresh at selection, submission and retry. Never trust URL parties. */
 export async function readShipmentOrder(
   session: WebSession,
   id: unknown,
 ): Promise<OrderDetail | null> {
-  const caller = inventoryCallerOf(session);
-  if (
-    typeof id !== 'string' ||
-    !RETURN_ORDER_ID_PATTERN.test(id) ||
-    !moduleEnabled('parts') ||
-    !provincePageEnabled('/inventory/shipments') ||
-    !mayOperateInventory(caller)
-  )
-    return null;
+  if (typeof id !== 'string' || !RETURN_ORDER_ID_PATTERN.test(id)) return null;
+  const organizationId = shipmentOperatorOrganization(session);
+  if (!organizationId) return null;
 
   const result = await fetchOrder(session, id);
   return result.kind === 'OK' &&
-    result.data.supplierOrganizationId === caller.organizationId &&
+    result.data.supplierOrganizationId === organizationId &&
     shipmentOrderEligible(result.data)
     ? result.data
     : null;
@@ -451,6 +453,7 @@ export function OrderDetailScreen({
   isBuyer = false,
   finance,
   shipments,
+  canPrepareShipment = false,
   offerLinks,
   csrfToken,
   queueToken,
@@ -573,7 +576,7 @@ export function OrderDetailScreen({
             این فهرست بر اساس شمارهٔ سفارش ثبت‌شده در انبار است. تغییر وضعیت محموله، وضعیت سفارش را
             تغییر نمی‌دهد.
           </p>
-          {!isBuyer && shipmentOrderEligible(order) && (
+          {!isBuyer && canPrepareShipment && shipmentOrderEligible(order) && (
             <div className="mt-3">
               <ButtonLink
                 href={contextHref(
