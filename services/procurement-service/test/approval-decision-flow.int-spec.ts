@@ -1,5 +1,7 @@
-import { randomUUID } from 'node:crypto';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
@@ -15,9 +17,11 @@ import {
   AllExceptionsFilter,
   AUTH_OPTIONS,
   AuthGuard,
+  type AuthGuardOptions,
   EXCEPTION_FILTER_LOGGER,
   RequestContextMiddleware,
   RolesGuard,
+  TokenVerifier,
   runWithContext,
 } from '@rasta/nest-common';
 import { expectNotDisclosed } from '@rasta/testing';
@@ -39,6 +43,8 @@ import {
   type ApprovalObservationRepository,
 } from '../src/purchase-order/approval-observation';
 import { approvalDetailSchema } from '../src/purchase-order/approver-inbox';
+import { ApproverInboxController } from '../src/purchase-order/approver-inbox.controller';
+import { approverInboxProvider } from '../src/purchase-order/approver-inbox.providers';
 import { buyerApprovalProvider } from '../src/purchase-order/buyer-approval.providers';
 import { PurchaseOrderController } from '../src/purchase-order/purchase-order.controller';
 import { rfqViewSchema } from '../src/rfq/dto';
@@ -72,16 +78,59 @@ function selector(organizationId: string) {
   };
 }
 
-async function isolated(source: INestApplication): Promise<INestApplication> {
+// Use a disposable issuer for the grant flow. The general API harness decodes unsigned claims.
+async function signedUsers(issuer: string, audience: string) {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const header = { alg: 'RS256', kid: randomUUID() };
+  const jwks = { keys: [{ ...publicKey.export({ format: 'jwk' }), ...header, use: 'sig' }] };
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(jwks));
+  });
+  await once(server.listen(0, '127.0.0.1'), 'listening');
+  const jwksUri = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const encode = (value: object): string =>
+    Buffer.from(JSON.stringify(value)).toString('base64url');
+  return {
+    verifier: new TokenVerifier({ jwksUri, issuer, audience }),
+    token(organizationId: string, userId: string, assignedRole: string): string {
+      const claims = {
+        iss: issuer,
+        aud: audience,
+        exp: Math.floor(Date.now() / 1000) + 300,
+        sub: userId,
+        rasta_uid: userId,
+        org_id: organizationId,
+        org_ids: [organizationId],
+        org_roles: [organizationId + ':' + assignedRole],
+        realm_access: { roles: [assignedRole] },
+      };
+      const input = encode(header) + '.' + encode(claims);
+      return input + '.' + sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url');
+    },
+    close: (): Promise<void> => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function isolated(
+  source: INestApplication,
+  signed?: { verifier: TokenVerifier; lostKey: string },
+): Promise<INestApplication> {
+  const auth = source.get<AuthGuardOptions>(AUTH_OPTIONS);
   const module = await Test.createTestingModule({
-    controllers: [PurchaseOrderController, ApprovalDecisionController],
+    controllers: [PurchaseOrderController, ApproverInboxController, ApprovalDecisionController],
     providers: [
       AllExceptionsFilter,
-      ...[...buyerApprovalProvider.inject, AUTH_OPTIONS].map((provide) => ({
+      ...buyerApprovalProvider.inject.map((provide) => ({
         provide,
         useValue: source.get<unknown>(provide),
       })),
+      {
+        provide: AUTH_OPTIONS,
+        useValue: { ...auth, tokenVerifier: signed?.verifier ?? auth.tokenVerifier },
+      },
       buyerApprovalProvider,
+      approverInboxProvider,
       ...approvalDecisionProviders,
       { provide: APP_GUARD, useClass: AuthGuard },
       { provide: APP_GUARD, useClass: RolesGuard },
@@ -97,7 +146,7 @@ async function isolated(source: INestApplication): Promise<INestApplication> {
   app.useGlobalFilters(module.get(AllExceptionsFilter));
   const context = new RequestContextMiddleware();
   app.use(context.use.bind(context));
-  dropFirstDecisionReply(app);
+  dropFirstDecisionReply(app, signed?.lostKey);
   await app.init();
   return app;
 }
@@ -187,7 +236,7 @@ async function evaluatedRfq(h: RfqHarness, suppliers: string[]) {
 async function activatePolicy(
   { api }: RfqHarness,
   organizationId: string,
-  authorityOrganizationId: string,
+  authorities: readonly string[],
 ): Promise<void> {
   jest.spyOn(api.get(PolicyHierarchy), 'withinVersion').mockResolvedValue(1);
   const author = { userId: 'USR-AUTHOR', issuer: 'realm', subject: 'author' };
@@ -210,22 +259,25 @@ async function activatePolicy(
         active: true,
         status: 'ACTIVE',
         hierarchyVersion: 1n,
-        steps: [
-          {
-            authorityOrganizationId,
-            role: reviewerRole,
-            label,
-          },
-        ],
+        steps: authorities.map((authorityOrganizationId) => ({
+          authorityOrganizationId,
+          role: reviewerRole,
+          label,
+        })),
       },
     });
   });
 }
 
-function dropFirstDecisionReply(app: INestApplication): void {
+function dropFirstDecisionReply(app: INestApplication, lostKey?: string): void {
   let pending = true;
   app.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
-    if (pending && req.method === 'POST' && req.url?.endsWith('/decision')) {
+    if (
+      pending &&
+      req.method === 'POST' &&
+      req.url?.endsWith('/decision') &&
+      (lostKey === undefined || req.headers['idempotency-key'] === lostKey)
+    ) {
       pending = false;
       // Cut the connection only when Nest writes the committed response.
       jest.spyOn(res, 'end').mockImplementationOnce(() => {
@@ -247,7 +299,12 @@ function observation(id: string, authorityOrganizationId: string, issuer: string
 }
 
 it('isolated wiring resolves only the signed observation and keeps production routes closed', async () => {
-  expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(ApprovalDecisionController);
+  for (const controller of [
+    PurchaseOrderController,
+    ApproverInboxController,
+    ApprovalDecisionController,
+  ])
+    expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(controller);
   const authority = newOrganizationId();
   const { scope, caller } = observation('POA_' + ulid(), authority, 'issuer');
   const organizationId = newOrganizationId();
@@ -306,29 +363,89 @@ it('isolated wiring resolves only the signed observation and keeps production ro
   }
 });
 
-it('recovers a lost rejection once, without issuing a PO or disclosing it after authority loss', async () => {
-  const h = await startRfqApi({
+function startApprovalApi(): Promise<RfqHarness> {
+  return startRfqApi({
     AUDIT_SERVICE_URL: 'http://audit.test',
     PROCUREMENT_RFQ_OPEN_FOUR_EYES: 'true',
     PROCUREMENT_COI_RULES: 'SELECTOR_NOT_EVALUATOR',
   });
+}
+
+function approvalEvents(db: PrismaService['client'], organizationId: string) {
+  return db.outboxMessage.findMany({
+    where: { organizationId, eventName: { startsWith: 'PURCHASE_ORDER_' } },
+    select: { eventName: true, partitionKey: true, payload: true },
+    orderBy: { streamSeq: 'asc' },
+  });
+}
+
+async function requestRound(
+  requester: ReturnType<typeof client>,
+  { id, selection, rfqQuantity }: Awaited<ReturnType<typeof evaluatedRfq>>,
+  supplierOrganizationId: string,
+  authorities: readonly string[],
+) {
+  const amountMinor = (BigInt(unitPriceMinor) * BigInt(rfqQuantity)).toString();
+  const accepted = await requester
+    .post('/v1/rfqs/' + id + '/purchase-order', selection, key())
+    .expect(202);
+  const { approvalId } = accepted.body as { approvalId: string };
+  expect(accepted.body).toStrictEqual({ approvalId });
+  const history = '/v1/rfqs/' + id + '/purchase-order-approvals';
+  const round = {
+    steps: authorities.map((authorityOrganizationId, i) => ({
+      stepOrder: i + 1,
+      authorityOrganizationId,
+      role: reviewerRole,
+      label,
+    })),
+    terms: {
+      rfqId: id,
+      rfqVersion: selection.expectedVersion,
+      quotationId: selection.quotationId,
+      revision: selection.expectedRevision,
+      supplierOrganizationId,
+      quantity: rfqQuantity,
+      unitPriceMinor,
+      amountMinor,
+    },
+  };
+  const checkHistory = async (
+    status: 'PENDING' | 'APPROVED' | 'REJECTED',
+    currentStepOrder: number | null,
+  ): Promise<void> => {
+    await requester
+      .get(history)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        items: [{ ...round, status, currentStepOrder }],
+      });
+  };
+  await checkHistory('PENDING', 1);
+  return { approvalId, checkHistory, amountMinor };
+}
+
+it('recovers a lost rejection once, without issuing a PO or disclosing it after authority loss', async () => {
+  const h = await startApprovalApi();
   const suppliers: string[] = [];
   let app: INestApplication | undefined;
   try {
     const { api } = h;
-    const { organizationId, id, selection, rfqQuantity } = await evaluatedRfq(h, suppliers);
-    const amountMinor = (BigInt(unitPriceMinor) * BigInt(rfqQuantity)).toString();
+    const evaluated = await evaluatedRfq(h, suppliers);
+    const { organizationId, id, selection } = evaluated;
     const authority = newOrganizationId();
-    await activatePolicy(h, organizationId, authority);
+    await activatePolicy(h, organizationId, [authority]);
     app = await isolated(api.app);
     const requester = client(
       { app },
       actor(organizationId, [role], { rastaUserId: 'USR_SELECTOR' }),
     );
-    const accepted = await requester
-      .post('/v1/rfqs/' + id + '/purchase-order', selection, key())
-      .expect(202);
-    const { approvalId } = accepted.body as { approvalId: string };
+    const { approvalId, checkHistory, amountMinor } = await requestRound(
+      requester,
+      evaluated,
+      suppliers[0]!,
+      [authority],
+    );
     const db = api.prisma.client;
     const rows = await db.$queryRaw<unknown[]>`
       SELECT id AS "approvalId",current_step_order AS "currentStepOrder",terms
@@ -336,23 +453,6 @@ it('recovers a lost rejection once, without issuing a PO or disclosing it after 
       WHERE organization_id=${organizationId} AND rfq_id=${id} AND id=${approvalId} AND status='PENDING'`;
     const detail = approvalDetailSchema.parse(rows[0]);
     expect(detail.terms.amountMinor).toBe(amountMinor);
-    const history = '/v1/rfqs/' + id + '/purchase-order-approvals';
-    const round = {
-      steps: [{ stepOrder: 1, authorityOrganizationId: authority, role: reviewerRole, label }],
-      terms: {
-        rfqId: id,
-        rfqVersion: selection.expectedVersion,
-        quotationId: selection.quotationId,
-        revision: selection.expectedRevision,
-        supplierOrganizationId: suppliers[0],
-        quantity: rfqQuantity,
-        unitPriceMinor,
-        amountMinor,
-      },
-    };
-    await requester.get(history).expect(200, {
-      items: [{ ...round, status: 'PENDING', currentStepOrder: 1 }],
-    });
     const { scope, caller } = observation(
       approvalId,
       authority,
@@ -378,20 +478,12 @@ it('recovers a lost rejection once, without issuing a PO or disclosing it after 
     const expected = { approvalId, stepOrder: 1, decision: 'REJECTED' };
     for (const url of [path, receipt])
       await client(api, token(authority)).post(url, body, scope.key).expect(404);
-    const events = (tenant: string) =>
-      db.outboxMessage.findMany({
-        where: { organizationId: tenant, eventName: { startsWith: 'PURCHASE_ORDER_' } },
-        select: { eventName: true, partitionKey: true, payload: true },
-        orderBy: { streamSeq: 'asc' },
-      });
     await expect(approver.post(path, body, scope.key)).rejects.toMatchObject({
       code: 'ECONNRESET',
     });
-    const committed = await events(organizationId);
+    const committed = await approvalEvents(db, organizationId);
     expect(committed).toHaveLength(2);
-    await requester.get(history).expect(200, {
-      items: [{ ...round, status: 'REJECTED', currentStepOrder: null }],
-    });
+    await checkHistory('REJECTED', null);
     const requested = purchaseOrderApprovalActionPayloadSchema.parse(
       eventEnvelopeSchema.parse(committed[0]!.payload).payload,
     );
@@ -415,7 +507,7 @@ it('recovers a lost rejection once, without issuing a PO or disclosing it after 
       for (const url of [path, receipt]) {
         failures.push((await denied.post(url, body, scope.key).expect(404)).body);
       }
-      const audits = await events(tenant);
+      const audits = await approvalEvents(db, tenant);
       expect(audits).toHaveLength(2);
       for (const audit of audits) {
         expect(audit).toMatchObject({
@@ -469,7 +561,7 @@ it('recovers a lost rejection once, without issuing a PO or disclosing it after 
       SELECT status,current_step_order AS cursor FROM purchase_order_approval_request
       WHERE organization_id=${organizationId} AND rfq_id=${id} AND id=${approvalId}`,
     ).toStrictEqual([{ status: 'REJECTED', cursor: null }]);
-    const actions = await events(organizationId);
+    const actions = await approvalEvents(db, organizationId);
     expect(actions).toStrictEqual(committed);
     expect(actions).toMatchObject([
       { eventName: 'PURCHASE_ORDER_APPROVAL_ACTION', partitionKey: id },
@@ -497,6 +589,179 @@ it('recovers a lost rejection once, without issuing a PO or disclosing it after 
       await app?.close();
       await cleanup(suppliers);
     } finally {
+      await h.close();
+    }
+  }
+});
+
+it('binds signed reviewer claims to the issuing authority and rejects tenant substitution', async () => {
+  const users = await signedUsers('http://apitest.invalid/realms/rasta', 'rasta-api');
+  try {
+    const authority = newOrganizationId();
+    const userId = 'USR_REVIEWER';
+    const token = users.token(authority, userId, reviewerRole);
+    await expect(users.verifier.verifyUserToken(token)).resolves.toMatchObject({
+      rastaUserId: userId,
+      organizationId: authority,
+      organizationIds: [authority],
+      organizationRoles: [authority + ':' + reviewerRole],
+    });
+    const substituted = users.token(newOrganizationId(), userId, reviewerRole).split('.');
+    substituted[2] = token.split('.')[2]!;
+    await expect(users.verifier.verifyUserToken(substituted.join('.'))).rejects.toMatchObject({
+      code: 'TOKEN_INVALID',
+    });
+  } finally {
+    await users.close();
+  }
+});
+
+it('advances two signed GRANTs once and recovers a lost final response without issuing a PO', async () => {
+  const h = await startApprovalApi();
+  const suppliers: string[] = [];
+  let app: INestApplication | undefined;
+  let users: Awaited<ReturnType<typeof signedUsers>> | undefined;
+  try {
+    const { api } = h;
+    const evaluated = await evaluatedRfq(h, suppliers);
+    const { organizationId, id, selection } = evaluated;
+    const db = api.prisma.client;
+    const { OIDC_ISSUER_URL: issuer, OIDC_AUDIENCE: audience } = api.app.get<ProcurementEnv>(ENV);
+    users = await signedUsers(issuer, audience);
+    const { token, verifier } = users;
+    const authorities = [newOrganizationId(), newOrganizationId()] as const;
+    await activatePolicy(h, organizationId, authorities);
+    const lostKey = key();
+    app = await isolated(api.app, { verifier, lostKey });
+    const http = { app };
+    const buyer = client(http, token(organizationId, 'USR_SELECTOR', role));
+    const { approvalId, checkHistory, amountMinor } = await requestRound(
+      buyer,
+      evaluated,
+      suppliers[0]!,
+      authorities,
+    );
+    const path = '/v1/purchase-order-approvals/' + approvalId;
+    const production = client(
+      api,
+      actor(authorities[0], [reviewerRole], { rastaUserId: 'USR_FIRST' }),
+    );
+    await production.get(path).expect(404);
+    await production.post(path + '/observation', {}).expect(404);
+    const grant = { decision: 'GRANT' };
+    const reviewer = (
+      authority: string,
+      userId: string,
+      stepOrder: number,
+      decisionKey: string,
+    ) => {
+      const caller = client(http, token(authority, userId, reviewerRole));
+      const receipt = { approvalId, stepOrder, decision: 'APPROVED' };
+      return {
+        decisionKey,
+        receipt,
+        evidence: {
+          stepOrder,
+          authority,
+          role: reviewerRole,
+          actor: { userId, subject: userId, issuer },
+          decision: 'APPROVED',
+          reason: null,
+        },
+        async observe() {
+          const response = await caller
+            .get(path)
+            .expect('Cache-Control', 'private, no-store')
+            .expect(200);
+          const detail = approvalDetailSchema.parse(response.body);
+          expect(detail).toMatchObject({ approvalId, currentStepOrder: stepOrder });
+          await caller
+            .post(path + '/observation', detail, decisionKey)
+            .expect('Cache-Control', 'private, no-store')
+            .expect(204);
+          return detail.terms;
+        },
+        decide: () => caller.post(path + '/decision', grant, decisionKey),
+        recover: () => caller.post(path + '/decision/receipt', grant, decisionKey),
+      };
+    };
+    const first = reviewer(authorities[0], 'USR_FIRST', 1, key());
+    const final = reviewer(authorities[1], 'USR_FINAL', 2, lostKey);
+    const terms = await first.observe();
+    expect(terms).toMatchObject({ organizationId, rfqId: id, amountMinor, unitPriceMinor });
+    const checkState = async (status: 'PENDING' | 'APPROVED'): Promise<void> => {
+      const cursor = status === 'PENDING' ? 2 : null;
+      await checkHistory(status, cursor);
+      expect(
+        await db.$queryRaw`
+        SELECT status, current_step_order AS cursor, terms FROM purchase_order_approval_request
+        WHERE organization_id=${organizationId} AND rfq_id=${id} AND id=${approvalId}`,
+      ).toStrictEqual([{ status, cursor, terms }]);
+      expect(
+        await db.$queryRaw`
+        SELECT step_order AS "stepOrder", authority_organization_id AS authority, step_role AS role,
+          actor, decision, reason FROM purchase_order_approval_decision
+        WHERE organization_id=${organizationId} AND rfq_id=${id} AND approval_id=${approvalId}
+        ORDER BY step_order`,
+      ).toStrictEqual(status === 'PENDING' ? [first.evidence] : [first.evidence, final.evidence]);
+    };
+
+    await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
+    await checkState('PENDING');
+    const intermediate = await approvalEvents(db, organizationId);
+    expect(intermediate).toHaveLength(2);
+    await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
+    await checkState('PENDING');
+    expect(await approvalEvents(db, organizationId)).toStrictEqual(intermediate);
+
+    expect(await final.observe()).toStrictEqual(terms);
+    await expect(final.decide()).rejects.toMatchObject({ code: 'ECONNRESET' });
+    // The final decision must exist before either recovery request reaches the server.
+    await checkState('APPROVED');
+    const committed = await approvalEvents(db, organizationId);
+    expect(committed).toHaveLength(3);
+    expect(committed.slice(0, 2)).toStrictEqual(intermediate);
+    for (const { receipt, evidence } of [first, final]) {
+      const event = committed[receipt.stepOrder]!;
+      expect(event).toMatchObject({
+        eventName: 'PURCHASE_ORDER_APPROVAL_ACTION',
+        partitionKey: id,
+      });
+      expect(
+        purchaseOrderApprovalDecisionPayloadSchema.parse(
+          eventEnvelopeSchema.parse(event.payload).payload,
+        ),
+      ).toMatchObject({
+        ...receipt,
+        action: 'DECIDED',
+        organizationId,
+        rfqId: id,
+        actorId: evidence.actor.userId,
+        authorityOrganizationId: evidence.authority,
+      });
+    }
+    expectNotDisclosed(committed, [
+      first.decisionKey,
+      lostKey,
+      answer,
+      unitPriceMinor,
+      amountMinor,
+    ]);
+    await final.decide().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
+    await final.recover().expect('Cache-Control', 'private, no-store').expect(200, final.receipt);
+    await checkState('APPROVED');
+    expect(await approvalEvents(db, organizationId)).toStrictEqual(committed);
+    expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
+      status: 'EVALUATED',
+      version: selection.expectedVersion,
+    });
+  } finally {
+    jest.restoreAllMocks();
+    try {
+      await app?.close();
+      await cleanup(suppliers);
+    } finally {
+      await users?.close();
       await h.close();
     }
   }
