@@ -6,19 +6,38 @@ import { releaseUnresolvedTopUp } from './actions';
 import { CONFIRM_DUPLICATE_FIELD, CONFIRM_DUPLICATE_VALUE } from './form-state';
 
 /** Same explicit, signed compare-and-delete reconciliation as the project/demand notices. */
-type Props = { walletId: string; csrfToken: string; releaseToken: string };
-export function UnresolvedTopUpNotice({ walletId, csrfToken, releaseToken }: Props): JSX.Element {
+type Props = {
+  walletId: string;
+  csrfToken: string;
+  releaseToken: string;
+  paymentRefreshFormId?: string;
+};
+export function UnresolvedTopUpNotice({
+  walletId,
+  csrfToken,
+  releaseToken,
+  paymentRefreshFormId,
+}: Props): JSX.Element {
   const id = 'confirm-duplicate-top-up';
   return (
     <Alert tone="warning">
       <p>
         نتیجهٔ درخواست پیشین مشخص نیست؛ ممکن است موجودی افزایش یافته باشد.{' '}
-        <a className="underline" href="/wallet">
-          تراکنش‌ها و موجودی را دوباره بررسی کنید.
-        </a>{' '}
+        {paymentRefreshFormId ? (
+          'پیش از رها کردن درخواست، جزئیات پرداخت انتخاب‌شده را با درخواست خود مقایسه کنید. '
+        ) : (
+          <a className="underline" href="/wallet">
+            تراکنش‌ها و موجودی را دوباره بررسی کنید.{' '}
+          </a>
+        )}
         فهرست خالی یا فیلترشده ثابت نمی‌کند که درخواست انجام نشده است. درخواست در حال اجرا رها
         نمی‌شود؛ پس از پایان آن دوباره بررسی کنید.
       </p>
+      {paymentRefreshFormId && (
+        <Button type="submit" form={paymentRefreshFormId} tone="secondary">
+          بررسی دوبارهٔ پرداخت انتخاب‌شده
+        </Button>
+      )}
       <form action={releaseUnresolvedTopUp.bind(null, walletId)} className="flex flex-col gap-2">
         <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
         <input type="hidden" name={RELEASE_FIELD} value={releaseToken} />

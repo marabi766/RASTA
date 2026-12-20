@@ -21,7 +21,7 @@ import {
   paymentId,
 } from '@/server/payment-intents';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
-import { PaymentHistory } from './PaymentHistory';
+import { PAYMENT_REFRESH_FORM_ID, PaymentHistory } from './PaymentHistory';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
@@ -103,8 +103,9 @@ export default async function WalletPage({
   const topUp = wallet.kind === 'OK' ? await restoreTopUp(session, wallet.data.id) : undefined;
 
   const context = pageContext(session);
-  const screen = (
+  const screen = (paymentRefreshFormId?: string): JSX.Element => (
     <WalletScreen
+      paymentRefreshFormId={paymentRefreshFormId}
       showReconciliation={mayReadRefundQueue(session)}
       wallet={wallet}
       holds={holds}
@@ -127,14 +128,14 @@ export default async function WalletPage({
     />
   );
   if (wallet.kind !== 'OK' || provider.kind !== 'OK' || !provider.data.simulated) {
-    return shell(screen);
+    return shell(screen());
   }
 
   const parsed = paymentHistoryFilter.safeParse(params);
   if (!parsed.success) {
     return shell(
       <>
-        {screen}
+        {screen()}
         <section id="payment-history">
           <Alert>فیلتر سوابق پرداخت معتبر نیست</Alert>
           <ButtonLink tone="secondary" href="/wallet#payment-history">
@@ -158,13 +159,19 @@ export default async function WalletPage({
     (payments.status === REQUEST_TIMEOUT || payments.status === TOO_MANY_REQUESTS)
       ? paymentId.safeParse(params.paymentId).data
       : undefined;
+  // A held submission has no payment ID. Recheck only the user's selection,
+  // never infer a match from the amount or release the hold based on a read.
+  const refreshPaymentId =
+    selection?.result.kind === 'OK' || selection?.result.kind === 'UNAVAILABLE'
+      ? selection.id
+      : retryPaymentId;
   return shell(
     <>
-      {screen}
+      {screen(refreshPaymentId ? PAYMENT_REFRESH_FORM_ID : undefined)}
       <PaymentHistory
         result={payments}
         selection={selection}
-        retryPaymentId={retryPaymentId}
+        refreshPaymentId={refreshPaymentId}
         retryCursor={payments.kind === 'UNAVAILABLE' ? cursor : undefined}
         transactions={transactions.kind === 'OK' ? query : {}}
         context={context}

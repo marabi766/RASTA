@@ -14,9 +14,10 @@ import { actingAccessToken } from '@/test/session-token';
 import { submitTopUp } from './actions';
 import { IDLE_TOP_UP_FORM } from './form-state';
 import WalletPage from './page';
+import { WalletScreen } from './WalletScreen';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
-jest.mock('./WalletScreen', () => ({ WalletScreen: () => null }));
+jest.mock('./WalletScreen', () => ({ WalletScreen: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
@@ -102,6 +103,7 @@ let requests: Array<{ url: URL; init: RequestInit }>;
 const original = globalThis.fetch;
 
 beforeEach(() => {
+  jest.mocked(WalletScreen).mockReturnValue(<></>);
   useUnresolvedStore(memoryUnresolvedStore());
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
   requests = [];
@@ -627,7 +629,7 @@ it('withholds completion on a failed detail refresh even when history still repo
   expectReadOnlyRequests();
 });
 
-it('rechecks a lost top-up response during a list outage and recovers without another charge', async () => {
+async function loseTopUpResponse(): Promise<{ submissionId: string; form: FormData }> {
   const actor = session();
   const submissionId = mintSubmissionId(actor);
   const form = new FormData();
@@ -638,6 +640,93 @@ it('rechecks a lost top-up response during a list outage and recovers without an
     kind: 'UNCONFIRMED',
     submissionId,
   });
+  return { submissionId, form };
+}
+
+const recheckLabel = 'بررسی دوبارهٔ پرداخت انتخاب‌شده';
+
+function noticeRefreshFields(html: string): Record<string, string> {
+  const button = Array.from(html.matchAll(/<button([^>]*)>([^<]*)<\/button>/g)).find(
+    ([, , label]) => label === recheckLabel,
+  )?.[1];
+  expect(button).toContain('type="submit"');
+  const target = button?.match(/ form="([^"]+)"/)?.[1];
+  expect(target).toBeDefined();
+  const refresh = html.match(/<form[^>]*action="\/wallet#payment-history"[^>]*>/)?.[0];
+  expect(refresh).toContain(`id="${target}"`);
+  return historyRefreshFields(html);
+}
+
+async function prepareHeldWallet(): Promise<number> {
+  jest
+    .mocked(WalletScreen)
+    .mockImplementation(
+      jest.requireActual<typeof import('./WalletScreen')>('./WalletScreen').WalletScreen,
+    );
+  await loseTopUpResponse();
+  items = [];
+  return requests.length;
+}
+
+it('rechecks a held selection through a timeout and repeated posted reads without releasing or charging', async () => {
+  const before = await prepareHeldWallet();
+  const query = {
+    ctx: pageContext(session()),
+    unresolved: 'true',
+    paymentCursor: 'PAY-OLD',
+    paymentId: payment.id,
+  };
+  detailResponse = () => Response.json({ message: 'PRIVATE_CODE' }, { status: 408 });
+  const timeout = await render(query);
+  expect(timeout).toContain('نتیجهٔ پرداخت هنوز مشخص نیست');
+  expect(timeout).not.toContain(creditPosted);
+  const retry = noticeRefreshFields(timeout);
+  expect(retry).toEqual({ ...query, paymentRefresh: 'true' });
+  expect(creditReads()).toEqual([]);
+
+  detailResponse = () => Response.json(payment);
+  const posted = await render(retry);
+  const again = noticeRefreshFields(posted);
+  expect(again).toEqual(query);
+  const repeated = await render(again);
+  for (const html of [posted, repeated]) {
+    expect(html).toContain(creditPosted);
+    expect(html).toContain(formatMoney(payment.amountMinor));
+    expect(html).toContain('رها کردن و ثبت درخواست تازه');
+    expect(html).not.toMatch(/PRIVATE_CODE|private-reference|private-actor/);
+  }
+  expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
+  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+  expectReadOnlyRequests(requests.slice(before));
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+});
+
+it('drops a foreign selection and never treats another payment’s credit as confirmation', async () => {
+  const before = await prepareHeldWallet();
+  const query = { ctx: pageContext(session()), paymentId: payment.id };
+  const stale = await render({ ...query, ctx: pageContext(session('ORG-B')) });
+  expect(stale).not.toContain(recheckLabel);
+  expect(detailReads()).toEqual([]);
+
+  transactionResponse = () => Response.json({ ...topUp, sourceReference: 'PAY-B' });
+  const mismatch = await render(query);
+  expect(mismatch).toContain(creditUnknown);
+  expect(mismatch).not.toContain(creditPosted);
+  expect(mismatch).not.toContain('PAY-B');
+
+  detailResponse = () => Response.json({ ...payment, organizationId: 'ORG-B' });
+  const rejected = await render(noticeRefreshFields(mismatch));
+  expect(rejected).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+  expect(rejected).not.toContain(recheckLabel);
+  expect(rejected).not.toContain(creditPosted);
+  expect(rejected).not.toMatch(/name="paymentId"|ORG-B|private-reference/);
+  expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+  expectReadOnlyRequests(requests.slice(before));
+});
+
+it('rechecks a lost top-up response during a list outage and recovers without another charge', async () => {
+  const actor = session();
+  const { submissionId, form } = await loseTopUpResponse();
   const beforeRecheck = requests.length;
   const query = { ctx: pageContext(actor), unresolved: 'true', paymentCursor: 'PAY-OLD' };
   items = [pending];
