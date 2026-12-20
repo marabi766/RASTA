@@ -30,6 +30,7 @@ if os.getenv('RASTA_IP_HOST'):
     HOSTS[os.environ['RASTA_IP_HOST']] = 3201
 FILES = {'/': 'index.html', '/site/': 'index.html', '/admin': 'admin.html',
          **{'/site/'+f: f for f in ('style.css','app.js','font.woff2','scene.svg','admin.css','admin.js','desk.css','desk.js','builder.js','builder.css','stories.js','stories.css','parts.svg','group.svg','quote.svg','fleet.svg')}}
+FILES.update({'/site/'+f:f for f in ('studio.js','studio.css','hub.js','hub.css')})
 MIME = {'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8',
         '.js':'text/javascript; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml'}
 DEFAULT = {'headline':'','description':'','about':''}
@@ -81,6 +82,9 @@ def init():
           host TEXT NOT NULL, key_hash BLOB NOT NULL,
           inquiry_id INTEGER NOT NULL UNIQUE REFERENCES inquiry_hosts(inquiry_id) ON DELETE CASCADE,
           PRIMARY KEY(host, key_hash));
+        CREATE TABLE IF NOT EXISTS home_studio(scope TEXT PRIMARY KEY,revision INTEGER NOT NULL,draft TEXT);
+        CREATE TABLE IF NOT EXISTS home_history(id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,created INTEGER NOT NULL,data TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS home_history_scope ON home_history(scope,id);
         CREATE TABLE IF NOT EXISTS content(id INTEGER PRIMARY KEY, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS limits(address TEXT,stamp INTEGER);
         CREATE TABLE IF NOT EXISTS documents(
@@ -112,6 +116,7 @@ CMS_PATHS = {
     '/site/articles': 'articles', '/site/manage-articles': 'articles',
 }
 ADMIN_PATHS = {
+    '/site/studio',
     '/site/upload',
     '/site/audiences','/site/summary','/admin', '/site/requests', '/site/status', '/site/manage-forms',
     '/site/manage-articles', '/site/answer-status',
@@ -422,6 +427,59 @@ def record_contact(db, host, key, address, contact):
         return 201
 
 
+def read_home(db,scope):
+    row=db.execute('SELECT data FROM documents WHERE kind=?',(scope,)).fetchone()
+    return json.loads(row[0]) if row else DEFAULT
+
+
+def store_home(db,scope,value):
+    if not db.execute('UPDATE documents SET data=? WHERE kind=?',(value,scope)).rowcount:
+        db.execute('INSERT INTO documents(kind,published,data) VALUES (?,1,?)',(scope,value))
+
+
+def home_studio(handler,db,scope,body,legacy=False):
+    # Serialize writers and read state and history from one consistent snapshot.
+    db.execute('BEGIN IMMEDIATE' if body is not None else 'BEGIN')
+    current=read_home(db,scope)
+    row=db.execute('SELECT revision,draft FROM home_studio WHERE scope=?',(scope,)).fetchone()
+    revision,draft=(row[0],row[1]) if row else (0,None)
+    if body is not None:
+        if not legacy and (type(body.get('revision')) is not int or body['revision']!=revision):
+            db.rollback()
+            return handler.error(409,'نسخهٔ تازه‌تری ذخیره شده است. متن خود را نگه دارید و صفحه را دوباره باز کنید.')
+        action='publish' if legacy else body.get('action')
+        if action not in ('draft','publish','discard'):
+            raise ValueError
+        if action=='discard':
+            draft=None
+        else:
+            content=body if legacy else body.get('content')
+            if not isinstance(content,dict) or (not legacy and set(content)!=set(DEFAULT)):
+                raise ValueError
+            value={k:clean(content,k,n) for k,n in zip(DEFAULT,(100,320,1600))}
+            encoded=json.dumps(value,ensure_ascii=False)
+            if action=='draft':
+                draft=encoded
+            else:
+                if current!=value:
+                    db.execute('INSERT INTO home_history(scope,created,data) VALUES (?,?,?)',
+                               (scope,int(time.time()),json.dumps(current,ensure_ascii=False)))
+                    db.execute('DELETE FROM home_history WHERE scope=? AND id NOT IN (SELECT id FROM home_history WHERE scope=? ORDER BY id DESC LIMIT 30)',(scope,scope))
+                    store_home(db,scope,encoded)
+                    current=value
+                if not legacy:
+                    draft=None
+        revision+=1
+        db.execute('INSERT OR REPLACE INTO home_studio(scope,revision,draft) VALUES (?,?,?)',(scope,revision,draft))
+    history=[dict(id=r[0],created=r[1],content=json.loads(r[2])) for r in db.execute(
+        'SELECT id,created,data FROM home_history WHERE scope=? ORDER BY id DESC LIMIT 30',(scope,))]
+    db.commit()
+    if legacy:
+        return handler.send(current)
+    return handler.send(dict(revision=revision,published=current,draft=json.loads(draft) if draft else None,history=history))
+
+
+
 class Site(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
@@ -638,19 +696,11 @@ class Site(BaseHTTPRequestHandler):
                     return self.error(404,'پاسخ پیدا نشد.')
                 db.commit()
                 return self.send({'ok':True})
-            if path=='/site/content':
-                homepage = document_key(host, 'homepage')
-                if write:
-                    value={k:clean(data,k,n) for k,n in zip(DEFAULT,(100,320,1600))}
-                    saved = json.dumps(value)
-                    db.execute('BEGIN IMMEDIATE')
-                    if not db.execute('UPDATE documents SET data=? WHERE kind=?', (saved, homepage)).rowcount:
-                        db.execute('INSERT INTO documents(kind,published,data) VALUES (?,1,?)',
-                                   (homepage, saved))
-                    db.commit()
-                    return self.send(value)
-                row = db.execute('SELECT data FROM documents WHERE kind=?', (homepage,)).fetchone()
-                return self.send(json.loads(row[0]) if row else DEFAULT)
+            if path in ('/site/content','/site/studio'):
+                home_scope=document_key(host,'homepage')
+                if path=='/site/content' and not write:
+                    return self.send(read_home(db,home_scope))
+                return home_studio(self,db,home_scope,data if write else None,legacy=path=='/site/content')
             if path=='/site/contact' and write:
                 keys = self.headers.get_all('Idempotency-Key', [])
                 if len(keys) != 1 or not CONTACT_KEY.fullmatch(keys[0]) or data.get('website'):

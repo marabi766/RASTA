@@ -219,6 +219,44 @@ class InquiryIsolationTest(SiteTestCase):
                             cookie=SESSIONS[host], method='GET' if data is None else 'POST',
                             body=b'' if data is None else json.dumps(data).encode())
 
+    def test_editor_is_private_and_draft_not_published(self):
+        self.assertEqual(self.request('/site/studio',cookie='').status,403)
+        self.assertEqual(self.request('/site/studio',cookie='',method='POST',body=b'{}').status,403)
+        original=json.load(self.api(HOST,'content'))
+        doc=dict(original,headline='پیش‌نویس ویژه')
+        draft=dict(action='draft',content=doc,revision=0)
+        state=json.load(self.api(HOST,'studio',draft))
+        self.assertEqual(state['draft'],doc)
+        self.assertEqual(json.load(self.api(HOST,'content')),original)
+        self.assertIsNone(json.load(self.api(IP_HOST,'studio'))['draft'])
+        self.assertEqual(self.api(HOST,'studio',dict(draft,action='publish')).status,409)
+        self.assertEqual(self.api(HOST,'studio',dict(draft,revision=True)).status,409)
+        self.assertEqual(self.api(HOST,'studio',dict(draft,revision=1,content={'headline':'partial'})).status,400)
+        self.assertEqual(self.api(HOST,'studio',dict(draft,revision=1,content=dict(doc,headline='a'*101))).status,400)
+        self.assertEqual(json.load(self.api(HOST,'studio'))['draft'],doc)
+        self.assertEqual(self.request('/site/studio',cookie=SESSIONS[HOST],origin='https://untrusted.invalid',method='POST',body=json.dumps(draft).encode()).status,403)
+        restored=json.load(self.api(HOST,'studio',dict(action='discard',revision=1)))
+        self.assertIsNone(restored['draft'])
+        self.assertEqual(restored['published'],original)
+
+    def test_editor_publish_rollback_and_history_limit(self):
+        original=json.load(self.api(HOST,'content'))
+        for i in range(32):
+            state=json.load(self.api(HOST,'studio',dict(action='publish',revision=i,content=dict(original,headline=str(i)))))
+            self.assertEqual(state['revision'],i+1)
+            self.assertEqual(state['published']['headline'],str(i))
+            self.assertIsNone(state['draft'])
+        self.assertEqual(len(state['history']),30)
+        self.assertEqual(state['history'][0]['content']['headline'],'30')
+        prev=state['history'][0]['content']
+        self.assertEqual(json.load(self.api(HOST,'studio',dict(action='publish',revision=32,content=prev)))['published'],prev)
+        self.assertEqual(json.load(self.api(HOST,'content')),prev)
+        self.assertEqual(json.load(self.api(IP_HOST,'studio'))['history'],[])
+        self.assertEqual(json.load(self.api(IP_HOST,'content')),original)
+        self.assertEqual(self.api(HOST,'content',dict(original,headline='legacy')).status,200)
+        self.assertEqual(self.api(HOST,'studio',dict(action='publish',revision=33,content=prev)).status,409)
+
+
     def publish_form(self, owner=HOST):
         form = {'access':{'mode':'public'},'title': 'Feedback', 'published': True, 'host': IP_HOST if owner == HOST else HOST,
                 'fields': [{'key': 'note', 'type': 'text', 'label': 'Note', 'required': True}]}
