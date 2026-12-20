@@ -20,7 +20,9 @@ import { cleanup, sellerSnapshot, testEnv } from './helpers';
 import { OTHER_SUPPLIER } from './order-upstreams';
 import { expectNotDisclosed, recordCalls } from '@rasta/testing';
 import { ORDER_NOTE_NOT_STORED, RECEIPT_NOTE_NOT_STORED } from '../src/order/dto';
+import { OrderService } from '../src/order/order.service';
 import { OrderSagaClient } from '../src/temporal/saga.client';
+import { holdAcceptedOrder } from './fixtures/accepted-order-hold';
 
 /**
  * The order HTTP surface, every path including the refusals.
@@ -661,7 +663,7 @@ describe('order API', () => {
         expect(await ordersOf()).toBe(before);
       });
 
-      it('refuses a stale version with 409 OFFER_VERSION_CHANGED, saying neither price nor version', async () => {
+      it('refuses a stale version with 409 OFFER_VERSION_CHANGED, then holds and receipts the accepted price once', async () => {
         const offerId = await publishOffer({ price: '250000', quantity: 5 });
         expect(await reprice(offerId, '987654')).toBe(2);
         const key = apiKey('api-stale');
@@ -705,6 +707,108 @@ describe('order API', () => {
           .send({ lines: [{ offerId, offerVersion: 2, quantity: 1 }] })
           .expect(201);
         expect(fresh.body.lines[0]).toMatchObject({ offerVersion: 2, unitPriceMinor: '987654' });
+        const orderId = fresh.body.id as string;
+        const accepted = {
+          buyerOrganizationId: buyerOrg,
+          supplierOrganizationId: supplierOrg,
+          totalAmountMinor: '987654',
+          currency: 'IRR',
+        };
+        expect(fresh.body).toMatchObject({ ...accepted, status: 'PENDING' });
+        const transactionId = await holdAcceptedOrder(harness.app.get(OrderService), {
+          ...accepted,
+          orderId,
+          totalAmountMinor: BigInt(accepted.totalAmountMinor),
+        });
+
+        const confirmed = await request(http)
+          .post(`/v1/orders/${orderId}/confirm`)
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`)
+          .set('idempotency-key', apiKey('api-repriced-confirm'))
+          .send({})
+          .expect(200);
+        expect(confirmed.body).toMatchObject({ id: orderId, status: 'CONFIRMED' });
+        const dispatched = await request(http)
+          .post(`/v1/orders/${orderId}/fulfill`)
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`)
+          .set('idempotency-key', apiKey('api-repriced-fulfill'))
+          .send({ trackingReference: 'WB-REPRICED' })
+          .expect(200);
+        expect(dispatched.body).toMatchObject({
+          id: orderId,
+          status: 'AWAITING_RECEIPT_CONFIRMATION',
+        });
+
+        const receiptKey = apiKey('api-repriced-receipt');
+        const receive = (token: string) =>
+          request(http)
+            .post(`/v1/orders/${orderId}/confirm-receipt`)
+            .set('authorization', `Bearer ${token}`)
+            .set('idempotency-key', receiptKey)
+            .send({});
+        const receipt = await receive(buyer(buyerOrg)).expect(200);
+        expect(receipt.body).toMatchObject({
+          ...accepted,
+          id: orderId,
+          status: 'RECEIPT_CONFIRMED',
+          economicTransactionId: transactionId,
+          economicSettlementId: null,
+          receiptConfirmedAt: expect.any(String),
+          completedAt: null,
+        });
+        // Knowing the buyer's key must not reveal their saved receipt to another tenant.
+        await receive(supplier(supplierOrg)).expect(403);
+        await receive(buyer(strangerOrg)).expect(404);
+        const replay = await receive(buyer(buyerOrg)).expect(200);
+        expect(replay.body).toEqual(receipt.body);
+        expect(await available(offerId)).toBe(4);
+
+        await runUnscoped(
+          'verify the buyer’s order and its transactional outbox after retries',
+          async () => {
+            const stored = await harness.prisma.client.order.findUniqueOrThrow({
+              where: { id: orderId, organizationId: buyerOrg },
+              select: {
+                status: true,
+                holdSendClaims: true,
+                economicTransactionId: true,
+                economicSettlementId: true,
+                receiptConfirmedAt: true,
+                completedAt: true,
+              },
+            });
+            expect(stored).toEqual({
+              status: 'RECEIPT_CONFIRMED',
+              holdSendClaims: 1,
+              economicTransactionId: transactionId,
+              economicSettlementId: null,
+              receiptConfirmedAt: new Date(receipt.body.receiptConfirmedAt),
+              completedAt: null,
+            });
+            const events = await harness.prisma.client.outboxMessage.findMany({
+              where: { organizationId: buyerOrg, aggregateId: orderId },
+              select: { eventName: true, payload: true },
+            });
+            // Keep duplicates visible and exclude settlement or completion.
+            expect(events.map((event) => event.eventName).sort()).toEqual([
+              'ORDER_CONFIRMED',
+              'ORDER_CREATED',
+              'ORDER_FULFILLED',
+              'ORDER_FUNDS_HELD',
+              'ORDER_RECEIPT_CONFIRMED',
+            ]);
+            expect(
+              events.find((event) => event.eventName === 'ORDER_FUNDS_HELD')?.payload,
+            ).toMatchObject({
+              payload: { orderId, transactionId },
+            });
+            expect(
+              events.find((event) => event.eventName === 'ORDER_RECEIPT_CONFIRMED')?.payload,
+            ).toMatchObject({
+              payload: { ...accepted, orderId, confirmedAt: receipt.body.receiptConfirmedAt },
+            });
+          },
+        );
       });
 
       it('preserves both prices and committed replay but rejects a new order on stale delivery', async () => {
