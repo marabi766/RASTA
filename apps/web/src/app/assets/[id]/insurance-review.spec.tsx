@@ -319,6 +319,139 @@ it.each([
   },
 );
 
+const reviewSecond = { name: `بررسی پیشنهاد ${samples.sampleB}` };
+const retrySecond = { name: `بررسی دوبارهٔ پیشنهاد ${samples.sampleB}` };
+const freshSecond = {
+  kind: 'REVIEWED',
+  sample: 'sampleB',
+  window: coverageWindow,
+  offer: preview.offers.sampleB,
+  confirmation: 'fresh-b',
+  recoveryReference: 'status-b',
+} as const;
+
+it.each([
+  [null, false],
+  [null, true],
+  [policyId, false],
+  [policyId, true],
+] as const)(
+  'retries only the dropped baseline before enabling confirmation (policy %s, explicit selection %s)',
+  async (renewalPolicyId, requireSelection) => {
+    action.mockRejectedValueOnce(new Error('private error')).mockResolvedValueOnce(freshSecond);
+    const { container } = render(
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection={requireSelection}
+        review={{
+          ...review,
+          recoveryKey: 'scope',
+          renewalPolicyId,
+          ...(renewalPolicyId && { preview }),
+        }}
+      />,
+    );
+    if (requireSelection || renewalPolicyId)
+      fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const retry = await screen.findByRole('button', retrySecond);
+    expect(screen.getByText(/پاسخ بررسی پیشنهاد .* دریافت نشد/)).toBeVisible();
+    expect(screen.queryByText(/private error/)).toBeNull();
+    expect(screen.queryByRole('heading', { name: /شرایط آزمایشی|رسید شبیه‌سازی/ })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    const submission = () => container.querySelector(`input[name="${SUBMISSION_FIELD}"]`);
+    expect(submission()).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(sessionStorage).toHaveLength(0);
+
+    fireEvent.click(retry);
+    expect(await screen.findByRole('button', confirm)).toBeVisible();
+    expect(submission()).toHaveValue(freshSecond.confirmation);
+    expect(screen.getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
+    expect(screen.getByText('فرانشیز نمونه ۳۵٬۰۰۰ ریال')).toBeVisible();
+    expect(screen.queryByRole('button', retrySecond)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+    for (const [asset, policy, previous, form] of action.mock.calls) {
+      expect([asset, policy, previous]).toEqual([
+        review.assetId,
+        renewalPolicyId,
+        { kind: 'IDLE' },
+      ]);
+      expect(Array.from(form.entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens.sampleB],
+      ]);
+    }
+    expect(sessionStorage).toHaveLength(0);
+  },
+);
+
+it.each([
+  [{ ...freshSecond, sample: 'sampleA', offer }, /بررسی این پیشنهاد در دسترس نیست/],
+  [{ kind: 'REFUSED', reason: 'CSRF' }, /فرم معتبر نیست/],
+  [{ kind: 'CHANGED' }, /شرایط پیشنهاد تغییر کرده است/],
+] as const)(
+  'blocks mismatched, refused or stale retry results (case %#)',
+  async (result, message) => {
+    action.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(result);
+    render(
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection={false}
+        review={{ ...review, recoveryKey: 'scope', renewalPolicyId: null }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    fireEvent.click(await screen.findByRole('button', retrySecond));
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.queryByRole('button', retrySecond)).toBeNull();
+    expect(screen.queryByRole('heading', { name: /شرایط آزمایشی|رسید شبیه‌سازی/ })).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(sessionStorage).toHaveLength(0);
+  },
+);
+
+it('drops stale confirmation on a lost recheck and ignores a late retry across organizations', async () => {
+  let resolve!: (value: typeof freshSecond) => void;
+  action
+    .mockResolvedValueOnce({ ...freshSecond, confirmation: 'old-b' })
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockReturnValueOnce(
+      new Promise((complete) => {
+        resolve = complete;
+      }),
+    );
+  const page = (recoveryKey: string) => (
+    <InsuranceReview
+      {...choiceProps}
+      requireSelection
+      review={{ ...review, recoveryKey, renewalPolicyId: null }}
+    />
+  );
+  const view = render(page('scope'));
+  fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+  fireEvent.click(screen.getByRole('button', reviewSecond));
+  expect(await screen.findByRole('button', confirm)).toBeVisible();
+  fireEvent.click(screen.getByRole('button', reviewSecond));
+  const retry = await screen.findByRole('button', retrySecond);
+  expect(screen.queryByRole('button', confirm)).toBeNull();
+  expect(screen.queryByRole('heading', { name: /شرایط آزمایشی/ })).toBeNull();
+  fireEvent.click(retry);
+  expect(retry).toBeDisabled();
+  expect(action).toHaveBeenCalledTimes(3);
+  view.rerender(page('other-org'));
+  await act(async () => {
+    resolve(freshSecond);
+  });
+  expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+  expect(screen.queryByRole('button', retrySecond)).toBeNull();
+  expect(screen.queryByRole('button', confirm)).toBeNull();
+  expect(screen.queryByRole('heading', { name: /شرایط آزمایشی/ })).toBeNull();
+  expectNoReceipt(null);
+  expect(sessionStorage).toHaveLength(0);
+});
+
 it('returns to the only renewal offer without enabling confirmation for review-only terms', async () => {
   action.mockResolvedValueOnce({
     kind: 'REVIEWED',
