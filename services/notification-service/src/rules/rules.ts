@@ -182,6 +182,10 @@ const insuranceClaimOpenedPayload = insuranceClaim.extend({
   claimedAmountMinor: claimAmountMinor,
 });
 
+const insuranceClaimReviewStartedPayload = insuranceClaim.extend({
+  reviewedBy: z.string().trim().min(1),
+});
+
 const insuranceClaimSettlementRecordedPayload = insuranceClaim.extend({
   approvedAmountMinor: claimAmountMinor,
   settledAt: z.iso.datetime(),
@@ -369,6 +373,25 @@ export const INSURANCE_CLAIM_OPENED_RULE: NotificationRule<
     version: TEMPLATE_CATALOGUE_VERSION,
     title: 'پروندهٔ خسارت جدید',
     body: 'برای بررسی پروندهٔ تازه، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+    requiredVariables: ['assetId'],
+    actionPath: CLAIM_ACTION_PATH,
+  },
+};
+
+export const INSURANCE_CLAIM_REVIEW_STARTED_RULE: NotificationRule<
+  z.infer<typeof insuranceClaimReviewStartedPayload>
+> = {
+  ...claimRule,
+  ruleKey: 'insurance.claim-review-started',
+  eventName: 'INSURANCE_CLAIM_REVIEW_STARTED',
+  payloadSchema: insuranceClaimReviewStartedPayload,
+  dedupeBucket: () => 'review-started',
+  contextAllowlist: ['assetId'],
+  template: {
+    key: 'insurance.claim-review-started.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    title: 'پروندهٔ خسارت بیمه',
+    body: 'بررسی پروندهٔ خسارت آغاز شد.',
     requiredVariables: ['assetId'],
     actionPath: CLAIM_ACTION_PATH,
   },
@@ -1272,6 +1295,10 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [INSURANCE_EXPIRING_RULE.eventName, INSURANCE_EXPIRING_RULE as NotificationRule],
   [INSURANCE_EXPIRED_RULE.eventName, INSURANCE_EXPIRED_RULE as NotificationRule],
   [INSURANCE_CLAIM_OPENED_RULE.eventName, INSURANCE_CLAIM_OPENED_RULE as NotificationRule],
+  [
+    INSURANCE_CLAIM_REVIEW_STARTED_RULE.eventName,
+    INSURANCE_CLAIM_REVIEW_STARTED_RULE as NotificationRule,
+  ],
   [INSURANCE_CLAIM_DECIDED_RULE.eventName, INSURANCE_CLAIM_DECIDED_RULE as NotificationRule],
   [
     INSURANCE_CLAIM_SETTLEMENT_RECORDED_RULE.eventName,

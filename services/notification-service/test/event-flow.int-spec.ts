@@ -622,7 +622,10 @@ describeWithKafka('event flow over Kafka', () => {
         { userId: unsubscribed, role: 'FLEET_MANAGER' },
         { userId: driver, role: 'DRIVER' },
       ]);
-      w.recipients.answers.set(foreign, [{ userId: manager, role: 'FLEET_MANAGER' }]);
+      w.recipients.answers.set(foreign, [
+        { userId: manager, role: 'FLEET_MANAGER' },
+        { userId: unsubscribed, role: 'FLEET_MANAGER' },
+      ]);
       await runUnscoped('seed isolated claim subscriptions', () =>
         w.prisma.client.notificationPreference.createMany({
           data: [manager, admin, muted, driver, unsubscribed].map((userId) => ({
@@ -645,7 +648,9 @@ describeWithKafka('event flow over Kafka', () => {
         eventId: ulid(),
         payload: {
           ...event.payload,
-          [outcome === 'OPENED' ? 'claimedAmountMinor' : 'approvedAmountMinor']: 123,
+          ...(outcome === 'REVIEW_STARTED'
+            ? { claimId: 'invalid-claim' }
+            : { [outcome === 'OPENED' ? 'claimedAmountMinor' : 'approvedAmountMinor']: 123 }),
         },
       });
       await publish(INSURANCE_TOPIC, event);
@@ -660,7 +665,23 @@ describeWithKafka('event flow over Kafka', () => {
       await w.worker.tick();
 
       const rows = await rowsFor(w.prisma, organizationId);
-      expect(rows.intents).toMatchObject([{ sourceEventId: event.eventId, status: 'DISPATCHED' }]);
+      expect(rows.intents).toMatchObject([
+        {
+          sourceEventId: event.eventId,
+          subjectId: event.aggregateId,
+          ruleKey,
+          status: 'DISPATCHED',
+        },
+      ]);
+      expect(
+        w.recipients.queries.filter((q) => q.correlationId === event.correlationId),
+      ).toMatchObject([
+        {
+          organizationId,
+          fresh: true,
+          roles: ['FLEET_MANAGER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN'],
+        },
+      ]);
       expect(rows.intents[0]?.contextData).toEqual({
         assetId: event.payload.assetId,
         ...(outcome === 'APPROVED' || outcome === 'REJECTED' ? { decision: outcome } : {}),
@@ -698,6 +719,7 @@ describeWithKafka('event flow over Kafka', () => {
             event.payload.approvedAmountMinor,
             event.payload.policyId,
             event.payload.notes,
+            event.payload.reviewedBy,
             event.payload.decidedBy,
             event.payload.recordedBy,
             event.payload.settlementReference,
@@ -705,8 +727,10 @@ describeWithKafka('event flow over Kafka', () => {
           { input: event.payload },
         );
       }
-      const other = await asUser(foreign, manager, () => inbox.list({ limit: 2 }));
-      expect(other.items).toEqual([]);
+      for (const userId of [manager, unsubscribed]) {
+        const other = await asUser(foreign, userId, () => inbox.list({ limit: 2 }));
+        expect(other.items).toEqual([]);
+      }
       expect(await rowsFor(w.prisma, foreign)).toMatchObject({
         intents: [],
         deliveries: [],

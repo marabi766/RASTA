@@ -1364,6 +1364,7 @@ describe('provincial notification claims', () => {
         'insurance.expiring',
         'insurance.expired',
         'insurance.claim-opened',
+        'insurance.claim-review-started',
         'insurance.claim-decided',
         'insurance.claim-settlement-recorded',
         'inspection.expiring',
