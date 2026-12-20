@@ -1,5 +1,5 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
-import { readPurchaseReversalWorklist } from './purchase-reversal';
+import { readAppliedPurchaseReversals, readPurchaseReversalWorklist } from './purchase-reversal';
 import {
   readPurchaseReversalImpact,
   readPurchaseReversalRuleBreakdown,
@@ -31,6 +31,7 @@ const reviews = [
   readPurchaseReversalSummary,
   readPurchaseReversalRuleBreakdown,
 ];
+const lists = [readPurchaseReversalWorklist, readAppliedPurchaseReversals];
 
 describe('internal purchase reversal impact', () => {
   it.each([
@@ -41,8 +42,10 @@ describe('internal purchase reversal impact', () => {
     { ...principal, organizationId: 'test-foreign' },
   ])('refuses unauthorized member disclosure before reading (case %#)', async (caller) => {
     const db = { $queryRaw: jest.fn() };
-    const list = (): Promise<unknown> => readPurchaseReversalWorklist(db, buyer);
-    await expect(caller ? runWithContext(caller, list) : list()).resolves.toBeNull();
+    for (const list of lists) {
+      const read = (): Promise<unknown> => list(db, buyer);
+      await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
+    }
     for (const review of reviews) {
       for (const settlement of [undefined, 'test-settlement']) {
         const read = (): Promise<unknown> => review(db, buyer, 'test-order', settlement);
@@ -398,12 +401,39 @@ describe('internal purchase reversal worklist', () => {
     { limit: 1.5 },
     { cursor: '' },
     { cursor: 'ORD_invalid' },
+    { limit: 1, organizationId: 'test-foreign' },
   ])('rejects invalid page inputs before reading (case %#)', async (query) => {
     const db = { $queryRaw: jest.fn() };
-    await expect(
-      runWithContext(principal, () => readPurchaseReversalWorklist(db, buyer, query)),
-    ).resolves.toBeNull();
+    for (const list of lists) {
+      await expect(runWithContext(principal, () => list(db, buyer, query))).resolves.toBeNull();
+    }
     expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('pages applied settlements with and without pending cases', async () => {
+    const partial = {
+      settlementId: `STL_${'1'.repeat(26)}`,
+      orderId: `ORD_${'1'.repeat(26)}`,
+      status: 'PARTIALLY_APPLIED',
+      hasPendingCase: true,
+    };
+    const full = {
+      settlementId: `STL_${'2'.repeat(26)}`,
+      orderId: `ORD_${'2'.repeat(26)}`,
+      status: 'APPLIED',
+      hasPendingCase: false,
+    };
+    const db = {
+      $queryRaw: jest.fn().mockResolvedValueOnce([partial, full]).mockResolvedValueOnce([full]),
+    };
+    await runWithContext(principal, async () => {
+      const firstPage = await readAppliedPurchaseReversals(db, buyer, { limit: 1 });
+      expect(firstPage).toStrictEqual({ items: [partial], nextCursor: partial.settlementId });
+      await expect(
+        readAppliedPurchaseReversals(db, buyer, { limit: 1, cursor: firstPage?.nextCursor }),
+      ).resolves.toStrictEqual({ items: [full] });
+    });
+    expect(db.$queryRaw).toHaveBeenCalledTimes(2);
   });
 
   it('uses the last returned settlement as cursor only when a further row exists', async () => {
@@ -432,8 +462,8 @@ describe('internal purchase reversal worklist', () => {
 
   it('does not turn a failed read into an empty worklist', async () => {
     const db = { $queryRaw: jest.fn().mockRejectedValue(new Error('unavailable')) };
-    await expect(
-      runWithContext(principal, () => readPurchaseReversalWorklist(db, buyer)),
-    ).rejects.toThrow('unavailable');
+    for (const list of lists) {
+      await expect(runWithContext(principal, () => list(db, buyer))).rejects.toThrow('unavailable');
+    }
   });
 });

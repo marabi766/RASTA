@@ -87,6 +87,46 @@ type WorklistItem = {
   settlementId: string;
   status: Exclude<PurchaseReversalStatus, 'REJECTED'>;
 };
+type AppliedItem = WorklistItem & {
+  status: 'PARTIALLY_APPLIED' | 'APPLIED';
+  hasPendingCase: boolean;
+};
+type Page<T> = { items: T[]; nextCursor?: string };
+
+function settlementPage<T extends WorklistItem>(rows: T[], limit: number): Page<T> {
+  const items = rows.slice(0, limit);
+  const last = items.at(-1);
+  return rows.length > limit && last ? { items, nextCursor: last.settlementId } : { items };
+}
+
+const appliedCoverage = Prisma.sql`('APPLIED' = ANY(cases) AND
+  ((status = 'REVERSED' AND "fullyReversed")
+    OR (status = 'PARTIALLY_REVERSED' AND NOT "fullyReversed")))`;
+
+/** SYSTEM review of verified applications, including those with no pending
+ * siblings. Only the settlement keys, coverage and pending flag leave this read.
+ */
+export async function readAppliedPurchaseReversals(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  query: z.input<typeof worklistQuery> = {},
+): Promise<Page<AppliedItem> | null> {
+  if (!canReviewPurchases(organizationId)) return null;
+  const parsed = worklistQuery.safeParse(query);
+  if (!parsed.success) return null;
+  const { limit, cursor } = parsed.data;
+  const rows = await db.$queryRaw<AppliedItem[]>`
+    ${verifiedPurchases(organizationId, { cursor, view: 'applied' })}
+    SELECT source_reference AS "orderId", settlement_id AS "settlementId",
+           CASE status WHEN 'REVERSED' THEN 'APPLIED' ELSE 'PARTIALLY_APPLIED' END AS status,
+           ('OPEN' = ANY(cases) OR 'PROPOSED' = ANY(cases)) AS "hasPendingCase"
+    FROM verified
+    WHERE ${appliedCoverage}
+    ORDER BY settlement_id ASC
+    LIMIT ${limit + 1}
+  `;
+  return settlementPage(rows, limit);
+}
 
 /**
  * Internal discovery only. Each row still has an OPEN or PROPOSED case.
@@ -97,28 +137,24 @@ export async function readPurchaseReversalWorklist(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
   query: z.input<typeof worklistQuery> = {},
-): Promise<{ items: WorklistItem[]; nextCursor?: string } | null> {
+): Promise<Page<WorklistItem> | null> {
   if (!canReviewPurchases(organizationId)) return null;
   const parsed = worklistQuery.safeParse(query);
   if (!parsed.success) return null;
   const { limit, cursor } = parsed.data;
   const rows = await db.$queryRaw<WorklistItem[]>`
-    ${verifiedPurchases(organizationId, { cursor })}
+    ${verifiedPurchases(organizationId, { cursor, view: 'pending' })}
     SELECT source_reference AS "orderId", settlement_id AS "settlementId",
            CASE status WHEN 'SETTLED' THEN 'PENDING'
                        WHEN 'REVERSED' THEN 'APPLIED'
                        ELSE 'PARTIALLY_APPLIED' END AS status
     FROM verified
     WHERE (status = 'SETTLED' AND NOT ('APPLIED' = ANY(cases)))
-       OR ('APPLIED' = ANY(cases) AND
-           ((status = 'REVERSED' AND "fullyReversed")
-             OR (status = 'PARTIALLY_REVERSED' AND NOT "fullyReversed")))
+       OR ${appliedCoverage}
     ORDER BY settlement_id ASC
     LIMIT ${limit + 1}
   `;
-  const items = rows.slice(0, limit);
-  const last = items.at(-1);
-  return rows.length > limit && last ? { items, nextCursor: last.settlementId } : { items };
+  return settlementPage(rows, limit);
 }
 
 const ulidSuffix = ULID_REGEX.source.slice(1);
@@ -126,12 +162,14 @@ const orderPattern = `^${ID_PREFIXES.order}_${ulidSuffix}`;
 const settlementPattern = `^STL_${ulidSuffix}`;
 
 /** Count ambiguity before filtering a detail lookup. For discovery, use a
- * semi-join so pending siblings never multiply settlements or applied sums.
+ * semi-join so matching siblings never multiply settlements or applied sums.
  * Both paths check all sibling journals and exact amounts in the same snapshot.
  */
 function verifiedPurchases(
   organizationId: string,
-  lookup: { orderId: string; settlementId: string | undefined } | { cursor: string | undefined },
+  lookup:
+    | { orderId: string; settlementId: string | undefined }
+    | { cursor: string | undefined; view: 'pending' | 'applied' },
 ): Prisma.Sql {
   const detail = 'orderId' in lookup;
   const selection = detail
@@ -140,10 +178,14 @@ function verifiedPurchases(
     : Prisma.sql`AND t.source_reference ~ ${orderPattern} AND s.id ~ ${settlementPattern}
         ${lookup.cursor ? Prisma.sql`AND s.id > ${lookup.cursor}` : Prisma.empty}
         AND EXISTS (
-          SELECT 1 FROM settlement_reversal pending
-          WHERE pending.organization_id = ${organizationId}
-            AND pending.transaction_id = t.id AND pending.settlement_id = s.id
-            AND pending.status IN ('OPEN', 'PROPOSED')
+          SELECT 1 FROM settlement_reversal sibling
+          WHERE sibling.organization_id = ${organizationId}
+            AND sibling.transaction_id = t.id AND sibling.settlement_id = s.id
+            AND ${
+              lookup.view === 'applied'
+                ? Prisma.sql`sibling.status = 'APPLIED'`
+                : Prisma.sql`sibling.status IN ('OPEN', 'PROPOSED')`
+            }
         )`;
   return Prisma.sql`
     WITH candidates AS (
