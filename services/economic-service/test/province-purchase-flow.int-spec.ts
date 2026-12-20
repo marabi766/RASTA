@@ -16,7 +16,10 @@ import { EconomicGaugeSampler } from '../src/observability/gauge-sampler';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
 import { PrismaService } from '../src/prisma/prisma.service';
-import { PurchasePostingSimulation } from '../src/reward/purchase-posting-simulation';
+import {
+  purchasePostingFixtureProvider,
+  PurchasePostingSimulation,
+} from '../src/reward/purchase-posting-simulation';
 import { RewardService } from '../src/reward/reward.service';
 import { LOGGER } from '../src/tokens';
 import { LedgerBalanceAudit } from '../src/wallet/balance-audit';
@@ -53,8 +56,8 @@ function purchaseFixture() {
   };
   const details = [{ ruleId, points, periodKey: '2026-03' }];
   const query = jest.fn();
-  const simulation = new PurchasePostingSimulation(
-    async () => ({
+  const provider = purchasePostingFixtureProvider({
+    readFixture: async () => ({
       settlementId,
       decision: { eligible: true, source, userId, candidates: details },
       evaluation: {
@@ -66,15 +69,20 @@ function purchaseFixture() {
       },
       details,
     }),
-    (purchase) => ({ ...purchase, status: 'SETTLED', cases: [], fullyReversed: false }),
-    { $queryRaw: query },
-  );
-  return { simulation, query };
+    readReversal: (purchase) => ({
+      ...purchase,
+      status: 'SETTLED',
+      cases: [],
+      fullyReversed: false,
+    }),
+    reversalDb: { $queryRaw: query },
+  });
+  return { provider, query };
 }
 
 // Append the optional provider to this application only. Keep the actual controllers,
 // context middleware, global guards and exception filter from AppModule.forRoot.
-async function start(simulation?: PurchasePostingSimulation) {
+async function start(provider?: ReturnType<typeof purchasePostingFixtureProvider>) {
   const env = loadEconomicEnv({
     ...ECONOMIC_TEST_SOURCE,
     NODE_ENV: 'test',
@@ -85,12 +93,7 @@ async function start(simulation?: PurchasePostingSimulation) {
     FLEET_SERVICE_URL: undefined,
   });
   const root = AppModule.forRoot(env);
-  if (simulation) {
-    root.providers = [
-      ...(root.providers ?? []),
-      { provide: PurchasePostingSimulation, useValue: simulation },
-    ];
-  }
+  if (provider) root.providers = [...(root.providers ?? []), provider];
 
   const databaseAccess = jest.fn((): never => {
     throw new Error('Statement fixture must not access the financial database');
@@ -155,10 +158,10 @@ describe('provincial purchase statement through AppModule', () => {
   });
 
   it('rejects unauthorized requests and caller-supplied scope before looking up points', async () => {
-    const { simulation } = purchaseFixture();
-    const read = jest.spyOn(simulation, 'myStatement');
-    harness = await start(simulation);
+    const { provider } = purchaseFixture();
+    harness = await start(provider);
     const { app } = harness;
+    const read = jest.spyOn(app.get(PurchasePostingSimulation), 'myStatement');
     await request(app.getHttpServer()).post(path).send({ orderId }).expect(401);
     await post(app, reader(organizationId, userId, 'SUPPLIER'))
       .send({ orderId })
@@ -175,15 +178,22 @@ describe('provincial purchase statement through AppModule', () => {
   });
 
   it('offsets only verified grants once and keeps the statement private across replay', async () => {
-    const { simulation, query } = purchaseFixture();
-    harness = await start(simulation);
+    const { provider, query } = purchaseFixture();
+    harness = await start(provider);
     const { app } = harness;
+    const simulation = app.get(PurchasePostingSimulation);
     const system = createSystemContext({
       organizationId,
       callerService: SERVICE_NAME,
       correlationId: 'test-purchase-flow',
     });
     const purchase = { ...scope, settlementId };
+    const otherTenant = { ...system, organizationId: foreign };
+    await runWithContext(otherTenant, async () => {
+      expect(await simulation.simulate(scope)).toBeNull();
+      expect(await simulation.compensate(organizationId, reversalId)).toBeNull();
+    });
+    expect(query).not.toHaveBeenCalled();
     const grants = await runWithContext(system, async () => {
       expect(await simulation.simulate(scope)).toBe(points);
       expect(await simulation.simulate(scope)).toBe(0);
@@ -213,6 +223,15 @@ describe('provincial purchase statement through AppModule', () => {
       expect(query).toHaveBeenCalledTimes(reads);
     };
     await checkStatement('0', '5');
+
+    // Reusing a provider definition must not let one app read another's postings.
+    const isolated = await Test.createTestingModule({ providers: [provider] }).compile();
+    try {
+      const second = isolated.get(PurchasePostingSimulation);
+      expect(runWithContext(system, () => second.postedPoints(scope, ruleId))).toBeUndefined();
+    } finally {
+      await isolated.close();
+    }
 
     const target = { reversalId, orderId, settlementId, status: 'APPLIED' };
     const caseScope = expect.objectContaining({
@@ -254,5 +273,12 @@ describe('provincial purchase statement through AppModule', () => {
       if (added === null) await checkStatement('0', '5');
       else await checkStatement('-5', '0');
     }
+
+    // Even a late duplicate with stale SETTLED evidence cannot reopen the award.
+    await runWithContext(system, async () => {
+      expect(await simulation.simulate(scope)).toBe(0);
+      expect(simulation.reversal(purchase)?.postedGrants(purchase)).toEqual(grants);
+    });
+    await checkStatement('-5', '0');
   });
 });
