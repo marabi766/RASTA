@@ -349,6 +349,26 @@ describe('ApprovalCommand', () => {
     },
   );
 
+  it('closes the active step on rejection and prevents a later approval', async () => {
+    const h = new Harness();
+    const input = { decision: 'REJECT', reason: 'دلیل محرمانه' };
+    const receipt = { approvalId: pending.id, stepOrder: 1, decision: 'REJECTED' };
+
+    expect(await h.execute(input)).toStrictEqual(receipt);
+    expect(h.state.round).toMatchObject({ status: 'REJECTED', currentStepOrder: null });
+    expect(h.state.steps).toMatchObject([
+      { status: 'REJECTED', currentStepOrder: null, step: { stepOrder: 1, decision: 'REJECTED' } },
+    ]);
+    expect(h.state.audits).toHaveLength(1);
+    expect(h.state.receipts.size).toBe(1);
+    const rejected = h.state;
+
+    expect(await h.execute(input)).toStrictEqual(receipt);
+    await expect(h.execute(grant, second, 'later-approval-key')).rejects.toMatchObject(stale);
+    expect(h.state).toEqual(rejected);
+    expect(h.allocate).toHaveBeenCalledTimes(1);
+  });
+
   it('replays canonical input after final approval without disclosing terms or advancing again', async () => {
     const h = new Harness();
     const receipt = { approvalId: pending.id, stepOrder: 1, decision: 'APPROVED' };
