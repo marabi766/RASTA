@@ -125,12 +125,14 @@ const credit = {
 // ADR-064 separates provider confirmation from the ledger reversal. These are
 // pinned gateway reads, not a local implementation of a payment processor.
 const refundedAt = '2026-10-10T11:05:00.000Z';
+const refunded = { ...captured, status: 'REFUNDED', failureReason: null, refundedAt };
 const snapshots = {
   delayed: captured,
   unknown: captured,
   creditDenied: captured,
   reversing: { ...captured, failureReason: 'REFUNDED_NOT_REVERSED' },
-  refunded: { ...captured, status: 'REFUNDED', failureReason: null, refundedAt },
+  refunded,
+  refundedDelayed: refunded,
   denied: captured,
 };
 export interface Portal {
@@ -223,8 +225,9 @@ async function serve(
         case '/v1/payment-intents':
           return reply({ items: snapshot === 'denied' ? [] : [intent] });
         case paymentPath:
-          if (snapshot === 'delayed') return reply({}, 504);
+          if (snapshot === 'delayed' || snapshot === 'refundedDelayed') return reply({}, 504);
           if (snapshot === 'denied') return reply({ ...intent, message: 'private-denial' }, 403);
+          if (snapshot === 'refunded') return reply({ ...intent, refundJournal: 'POSTED' });
           return reply(intent);
         case creditPath:
           if (snapshot === 'creditDenied')
@@ -319,7 +322,7 @@ async function serve(
       paymentReads,
       pinPayment(next) {
         if (
-          (next === 'reversing' || next === 'refunded') &&
+          (next === 'reversing' || snapshots[next].status === 'REFUNDED') &&
           (phase !== 'absent' || committed.size !== 1)
         )
           throw new Error('Expected one acknowledged requeue before reconciliation');

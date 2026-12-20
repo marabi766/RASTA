@@ -577,10 +577,11 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
   const refresh = Object.fromEntries(
     [...opened.matchAll(/name="([^"]+)" value="([^"]*)"/g)].map(([, name, value]) => [name, value]),
   );
-  expect(refresh).toEqual(selected);
+  expect(refresh).toEqual({ ...selected, paymentRefresh: 'true' });
   items = [];
   detailResponse = () => Response.json(payment);
   const outcome = await render(refresh);
+  expect(outcome).not.toContain('name="paymentRefresh"');
   expect(outcome).toContain(creditPosted);
   expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
   expect(outcome).toContain(`زمان تأیید پرداخت ${formatJalaliDateTime(payment.capturedAt)}`);
@@ -592,6 +593,32 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
 });
 
 const unavailable = (): Response => Response.json({ message: 'PRIVATE_CODE' }, { status: 503 });
+
+it('withholds completion on a failed detail refresh even when history still reports a refund', async () => {
+  const query = { ctx: pageContext(session()), paymentId: payment.id };
+  const row = { ...reconciled, capturedAt: createdAt };
+  items = [row];
+  const confirmed = (): Response => Response.json({ ...row, refundJournal: 'POSTED' });
+  detailResponse = confirmed;
+  expect(await render(query)).toContain(reversalPosted);
+
+  detailResponse = unavailable;
+  const failed = await render({ ...query, paymentRefresh: 'true' });
+  expect(failed).toContain('تلاش دوباره برای دریافت وضعیت پرداخت');
+  expect(failed).toContain('بازپرداخت در سامانه گزارش شده است');
+  expect(failed).not.toContain(reversalPosted);
+  expect(failed).not.toContain(creditPosted);
+  expect(failed).not.toMatch(/بازپرداخت تکمیل شد|زمان تکمیل بازپرداخت|PRIVATE_CODE/);
+  expect(creditReads()).toHaveLength(1);
+
+  detailResponse = confirmed;
+  const recovered = await render(query);
+  expect(recovered).toContain(reversalPosted);
+  expect(recovered).toContain('بازپرداخت تکمیل شد');
+  expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
+  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+  expectReadOnlyRequests();
+});
 
 it('rechecks a lost top-up response during a list outage and recovers without another charge', async () => {
   const actor = session();
