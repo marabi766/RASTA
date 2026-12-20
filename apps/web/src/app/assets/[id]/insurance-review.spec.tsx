@@ -61,6 +61,7 @@ const preview = {
 };
 const choiceProps = { samples, newSale: { window: coverageWindow, offers: preview.offers } };
 const receiptComparison = { name: /مقایسهٔ رسید شبیه‌سازی با پیشنهاد تازهٔ/ };
+const alternativeComparison = { name: /با پیشنهاد جایگزین/ };
 const proposedPeriods = { name: /دوره‌های پیشنهادی/ };
 const savedComparison = { name: 'مقایسهٔ دو رسید شبیه‌سازی' };
 const savedDifferences = { name: 'تفاوت مبالغ دو رسید' };
@@ -77,10 +78,11 @@ function expectShiftedPeriods(
 ): void {
   const range = ({ validFrom, validTo }: CoverageWindow): string =>
     `از ${formatJalaliDateTime(validFrom)} تا ${formatJalaliDateTime(validTo)} به وقت تهران`;
-  expect(periods).toHaveAccessibleName('دوره‌های پیشنهادی ' + samples.sampleB);
+  expect(periods).toHaveAccessibleName('دوره‌های پیشنهادی برای مقایسه با رسید ' + samples.sampleB);
   expect(periods).toHaveTextContent(`دورهٔ روی رسید ${range(saved)}`);
   expect(periods).toHaveTextContent(`دورهٔ پیشنهاد تازه ${range(proposed)}`);
-  expect(periods).toHaveTextContent(/دوره‌های پوشش متفاوت‌اند.*حق بیمه.*مستقیم/);
+  expect(periods).toHaveTextContent(/دوره‌های پوشش متفاوت‌اند.*حق بیمه.*فرانشیز.*مستقیم/);
+  expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
 }
 function setCeiling(name: string, value: string): void {
   fireEvent.change(screen.getByRole('textbox', { name }), { target: { value } });
@@ -89,6 +91,7 @@ function expectNoReceipt(renewalPolicyId: string | null): void {
   expect(screen.queryByRole('group', proposedPeriods)).toBeNull();
   expect(screen.queryByRole('group', renewalComparison)).toBeNull();
   expect(screen.queryByRole('table', receiptComparison)).toBeNull();
+  expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
   expect(screen.queryByText(/^رسید شبیه‌سازی|هیچ پرداختی انجام نشد/)).toBeNull();
   // Only current new-sale choices may show amounts before a receipt is verified.
   expect(
@@ -1586,10 +1589,10 @@ describe('saved new-sale simulation in policy history', () => {
     expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
   });
 
-  const refreshed = (sampleB: SaleOffers['sampleB']) =>
+  const refreshed = (sampleB: SaleOffers['sampleB'], window: CoverageWindow = coverageWindow) =>
     page({
       kind: 'OK',
-      data: { source: 'FIXTURE', window: coverageWindow, offers: { sampleA: offer, sampleB } },
+      data: { source: 'FIXTURE', window, offers: { sampleA: offer, sampleB } },
       review: { ...scope, tokens: review.tokens },
     });
 
@@ -1666,7 +1669,7 @@ describe('saved new-sale simulation in policy history', () => {
     },
   );
 
-  it('explains shifted new-sale periods only while the verified sample is available', async () => {
+  it('explains shifted new-sale periods even when only the alternative is available', async () => {
     action.mockResolvedValueOnce({ ...receipt, window: earlierWindow });
     const view = render(page());
     fireEvent.click(history().getByRole('button', show));
@@ -1688,7 +1691,11 @@ describe('saved new-sale simulation in policy history', () => {
     expect(screen.queryByRole('button', confirm)).toBeNull();
 
     view.rerender(refreshed({ status: 'UNAVAILABLE' }));
-    expect(history().queryByRole('group', proposedPeriods)).toBeNull();
+    expectShiftedPeriods(
+      history().getByRole('group', proposedPeriods),
+      earlierWindow,
+      coverageWindow,
+    );
     expect(history().queryByRole('table', receiptComparison)).toBeNull();
     expect(history().getByText(formatJalaliDateTime(earlierWindow.validFrom))).toBeVisible();
     expect(action.mock.calls.map(([, , , form]) => [...form.entries()])).toEqual([
@@ -1700,7 +1707,7 @@ describe('saved new-sale simulation in policy history', () => {
     expect({ ...sessionStorage }).toEqual({ [saved]: reference });
   });
 
-  it('compares only the verified sample with equivalent dates without changing the receipt', async () => {
+  it('compares each available sample with equivalent dates without changing the receipt', async () => {
     action.mockResolvedValueOnce({
       ...receipt,
       window: {
@@ -1723,6 +1730,16 @@ describe('saved new-sale simulation in policy history', () => {
         .map((cell) => cell.textContent);
     expect(amounts(/حق بیمه/)).toEqual(['۵۱۰٬۰۰۰ ریال', '۵۱۰٬۰۰۱ ریال', '۱ ریال افزایش']);
     expect(amounts(/فرانشیز/)).toEqual(['۳۵٬۰۰۰ ریال', '۰ ریال', '۳۵٬۰۰۰ ریال کاهش']);
+    const alternative = history().getByRole('table', alternativeComparison);
+    expect(alternative).toHaveAccessibleName(
+      `مقایسهٔ رسید شبیه‌سازی ${samples.sampleB} با پیشنهاد جایگزین ${samples.sampleA} در همان دورهٔ پوشش`,
+    );
+    expect(within(alternative).getByRole('row', { name: /حق بیمه/ })).toHaveTextContent(
+      '۱۰٬۰۰۰ ریال کاهش',
+    );
+    expect(within(alternative).getByRole('row', { name: /فرانشیز/ })).toHaveTextContent(
+      'بدون تغییر',
+    );
     expect(history().getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
     expect(history().getByText('فرانشیز نمونه ۳۵٬۰۰۰ ریال')).toBeVisible();
     expect(screen.queryByRole('button', confirm)).toBeNull();
@@ -1730,7 +1747,13 @@ describe('saved new-sale simulation in policy history', () => {
 
     view.rerender(refreshed({ status: 'UNAVAILABLE' }));
     expect(history().queryByRole('table', receiptComparison)).toBeNull();
+    expect(history().getByRole('table', alternativeComparison)).toHaveTextContent(
+      '۱۰٬۰۰۰ ریال کاهش',
+    );
     expect(history().getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
+    view.rerender(refreshed(offer, { ...coverageWindow, coverage: otherCoverage }));
+    expect(history().queryByRole('table', receiptComparison)).toBeNull();
+    expect(history().queryByRole('table', alternativeComparison)).toBeNull();
     expect(action.mock.calls.map(([, , , form]) => [...form.entries()])).toEqual([
       [
         [CSRF_FIELD, scope.csrfToken],
@@ -1853,6 +1876,7 @@ it.each([
     const receipt = 'رسید شبیه‌سازی ' + samples.sampleB;
     expect(await screen.findByText(receipt)).toBeVisible();
     expect(screen.queryByRole('table', receiptComparison)).toBeNull();
+    expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
     first.unmount();
     expect({ ...sessionStorage }).toEqual({
       'rasta:insurance:scope:receipt': JSON.stringify([reference]),
@@ -1866,6 +1890,7 @@ it.each([
     expect(await screen.findByText(receipt)).toBeVisible();
     const table = within(screen.getByRole('table', receiptComparison));
     expect(table.getAllByText('بدون تغییر')).toHaveLength(2);
+    expect(screen.getByRole('table', alternativeComparison)).toHaveTextContent('۱۰٬۰۰۰ ریال کاهش');
     expect(screen.getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
     expect(screen.getByText('فرانشیز نمونه ۳۵٬۰۰۰ ریال')).toBeVisible();
     expect(
@@ -1944,15 +1969,16 @@ it('shows recovered renewal dates instead of price deltas when either coverage d
     expect(screen.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeVisible();
     expect(screen.queryByRole('button', confirm)).toBeNull();
   }
-  for (const unavailable of [page(shiftedExpiry, false), page()]) {
-    view.rerender(unavailable);
-    expect(screen.queryByRole('group', proposedPeriods)).toBeNull();
-    expect(screen.queryByRole('table', receiptComparison)).toBeNull();
-    expect(screen.queryByText(formatJalaliDateTime(shiftedExpiry.validTo))).toBeNull();
-    expect(screen.getByText(formatJalaliDateTime(coverageWindow.validTo))).toBeVisible();
-    expect(screen.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
-    expect(screen.queryByRole('button', confirm)).toBeNull();
-  }
+  view.rerender(page(shiftedExpiry, false));
+  expectShiftedPeriods(screen.getByRole('group', proposedPeriods), coverageWindow, shiftedExpiry);
+  view.rerender(page());
+  expect(screen.queryByRole('group', proposedPeriods)).toBeNull();
+  expect(screen.queryByRole('table', receiptComparison)).toBeNull();
+  expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
+  expect(screen.queryByText(formatJalaliDateTime(shiftedExpiry.validTo))).toBeNull();
+  expect(screen.getByText(formatJalaliDateTime(coverageWindow.validTo))).toBeVisible();
+  expect(screen.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+  expect(screen.queryByRole('button', confirm)).toBeNull();
   expect(action).toHaveBeenCalledTimes(1);
   const [asset, policy, previous, form] = reviewCall(0);
   expect([asset, policy, previous, ...form.entries()]).toEqual([
@@ -1964,6 +1990,72 @@ it('shows recovered renewal dates instead of price deltas when either coverage d
   ]);
   expect({ ...sessionStorage }).toEqual({ [slot]: reference });
 });
+
+it.each([
+  [null, NEW_SALE_STATUS_FIELD],
+  [policyId, RENEWAL_STATUS_FIELD],
+] as const)(
+  'compares only the available alternative after retry and requires fresh review (policy %s)',
+  async (renewalPolicyId, field) => {
+    const slot = 'rasta:insurance:scope:receipt';
+    sessionStorage.setItem(slot, 'reference');
+    const high = '9223372036854775807';
+    const low = '9223372036854775806';
+    const alternative = { ...offer, premiumMinor: low, deductibleMinor: high };
+    const offers = { sampleA: { status: 'UNAVAILABLE' }, sampleB: alternative } as const;
+    action
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({
+        kind: 'SIMULATED',
+        sample: 'sampleA',
+        window: coverageWindow,
+        offer: { ...offer, premiumMinor: high, deductibleMinor: low },
+      })
+      .mockResolvedValueOnce({ ...freshSecond, offer: alternative });
+    render(
+      <InsuranceReview
+        samples={samples}
+        requireSelection
+        newSale={renewalPolicyId ? undefined : { window: coverageWindow, offers }}
+        review={{
+          ...review,
+          recoveryKey: 'scope',
+          renewalPolicyId,
+          tokens: { sampleB: review.tokens.sampleB },
+          ...(renewalPolicyId && { preview: { ...preview, offers } }),
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', reopen));
+    expect(await screen.findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+    expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(screen.getByRole('button', reopen));
+    const table = within(await screen.findByRole('table', alternativeComparison));
+    expect(screen.queryByRole('table', receiptComparison)).toBeNull();
+    expect(table.getByRole('row', { name: /حق بیمه/ })).toHaveTextContent('۱ ریال کاهش');
+    expect(table.getByRole('row', { name: /فرانشیز/ })).toHaveTextContent('۱ ریال افزایش');
+    expect(screen.getByText(/هیچ پرداختی انجام نشد.*پوششی ایجاد نشد/)).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect({ ...sessionStorage }).toEqual({ [slot]: 'reference' });
+    fireEvent.click(screen.getByRole('button', { name: 'بازگشت به انتخاب پیشنهاد' }));
+    const choice = screen.getByRole('radio', { name: samples.sampleB });
+    expect(choice).not.toBeChecked();
+    fireEvent.click(choice);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    expect(await screen.findByRole('button', confirm)).toBeVisible();
+    const csrf = [CSRF_FIELD, review.csrfToken];
+    const lookup = [review.assetId, renewalPolicyId, csrf, [field, 'reference']];
+    expect(
+      action.mock.calls.map(([asset, policy, , form]) => [asset, policy, ...form.entries()]),
+    ).toEqual([
+      lookup,
+      lookup,
+      [review.assetId, renewalPolicyId, csrf, [BASELINE_FIELD, review.tokens.sampleB]],
+    ]);
+  },
+);
 
 it('retries a receipt lookup without using the selected offer or replaying confirmation', async () => {
   const slot = 'rasta:insurance:scope:receipt';
