@@ -58,6 +58,9 @@ import {
 const GATEWAY = 'src/server/gateway.ts';
 const ACTIVITY_ACTIONS = 'src/app/activity-center/actions.ts';
 const NEXT_CACHE = 'pkg:next/cache';
+const RFQ_DECISION = 'src/server/rfq-approver-decision.ts';
+const JOSE = 'pkg:jose';
+const RFQ_PROOF_EXPORTS = new Set(['EncryptJWT', 'jwtDecrypt']);
 /** The writer, and the module that defines `callGateway`. */
 const EXEMPT = new Set(['src/server/write.ts', GATEWAY]);
 /** What a module may import from the gateway; any other name is a finding until reviewed. */
@@ -152,9 +155,10 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
   'pkg:@rasta/contracts/dist/common/procurement-profile': {
     'src/server/rfq-discovery-policy.ts': 'local province profile parser',
   },
-  'pkg:jose': {
+  [JOSE]: {
     'src/server/asset-records.ts': 'local EncryptJWT and jwtDecrypt for insurance forms',
     'src/server/rfq-approver-inbox.ts': 'local EncryptJWT and jwtDecrypt for inbox actions',
+    [RFQ_DECISION]: 'local EncryptJWT and jwtDecrypt for refresh and recorded review proofs',
     'src/server/oidc.ts': 'the identity provider’s signing keys (a read)',
   },
   'node:module': { 'next.config.mjs': 'loads upload-limit.cjs, itself a checked root' },
@@ -218,7 +222,16 @@ function findingsIn(graph: Graph): string[] {
         const allowed = PACKAGES[edge.to];
         if (allowed === undefined || (allowed !== NO_NETWORK && !Object.hasOwn(allowed, id)))
           findings.push(`${at} uses ${edge.to}, not reviewed for this module`);
-        else if (edge.to === NEXT_CACHE) {
+        else if (edge.to === JOSE && id === RFQ_DECISION) {
+          // Other jose exports can fetch remote keys. Check the original name before aliasing.
+          if (
+            edge.how !== 'import' ||
+            edge.whole ||
+            edge.names.length === 0 ||
+            edge.names.some((name) => !RFQ_PROOF_EXPORTS.has(name.imported))
+          )
+            findings.push(`${at} reaches an unreviewed jose capability`);
+        } else if (edge.to === NEXT_CACHE) {
           // Like transports, revalidatePath may only be called directly, never passed on.
           const [name] = edge.names;
           if (
@@ -370,6 +383,15 @@ it('sends every gateway write through the writer, over every permitted edge', ()
   expect(findingsIn(GRAPH)).toEqual([]);
 });
 
+it('checks the actual RFQ decision module and its local review proof imports', () => {
+  expect(GRAPH.checked).toContain(RFQ_DECISION);
+  const imports = GRAPH.facts
+    .get(RFQ_DECISION)
+    ?.edges.filter((edge) => edge.to === JOSE && !edge.typeOnly)
+    .flatMap((edge) => edge.names.map((name) => name.imported));
+  expect(imports?.sort()).toEqual(['EncryptJWT', 'jwtDecrypt']);
+});
+
 it('sees the reads it lets through, and each reviewed module reaching what it reaches', () => {
   const readers = GRAPH.checked.filter(
     (id) =>
@@ -391,6 +413,9 @@ it('sees the reads it lets through, and each reviewed module reaching what it re
  * the round-1 guard (20de2f10) let through.
  */
 const PROBES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  'an unrelated module importing the RFQ proof helpers': {
+    'a.ts': "import { EncryptJWT, jwtDecrypt } from 'jose';",
+  },
   'an unreviewed cache importer': { 'a.ts': "import { revalidatePath } from 'next/cache';" },
   'an unreviewed image importer': { 'a.ts': "import Image from 'next/image';" },
   'an unreviewed filesystem importer': { 'a.ts': "import { existsSync } from 'node:fs';" },
@@ -636,6 +661,17 @@ describe('the guard, on each way a write could bypass the writer', () => {
     "import { revalidatePath as refresh } from 'next/cache'; export { refresh };",
   ];
   virtual.set(join(WEB_ROOT, ACTIVITY_ACTIONS), cacheEscapes.join('\n'));
+  const proofEscapes = [
+    "import { EncryptJWT, jwtDecrypt, createRemoteJWKSet as keys } from 'jose';",
+    "import { createRemoteJWKSet as jwtDecrypt } from 'jose';",
+    "import * as jose from 'jose';",
+    "import jose from 'jose';",
+    "import 'jose';",
+    "export { EncryptJWT } from 'jose';",
+    "import('jose');",
+    "require('jose');",
+  ];
+  virtual.set(join(WEB_ROOT, RFQ_DECISION), proofEscapes.join('\n'));
   for (const [set, probes] of [
     ['f', PROBES],
     ['ok', ALLOWED],
@@ -650,6 +686,11 @@ describe('the guard, on each way a write could bypass the writer', () => {
   it.each(cacheEscapes)('refuses broader cache access in the activity action: %s', (source) => {
     const line = cacheEscapes.indexOf(source) + 1;
     expect(findings).toContainEqual(expect.stringContaining(`${ACTIVITY_ACTIONS}:${line} `));
+  });
+
+  it.each(proofEscapes)('refuses broader jose access in RFQ decisions: %s', (source) => {
+    const line = proofEscapes.indexOf(source) + 1;
+    expect(findings).toContain(`${RFQ_DECISION}:${line} reaches an unreviewed jose capability`);
   });
 
   it('resolves every probe it means to: only the file outside src/ names no module', () => {
