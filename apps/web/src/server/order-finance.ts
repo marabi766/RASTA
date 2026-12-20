@@ -20,7 +20,14 @@ import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
 import { fetchTransaction } from './transactions';
 
-type CreditCoverage = 'PARTIAL' | 'FULL' | 'INCONSISTENT' | 'UNVERIFIED';
+type CreditCoverage =
+  | { readonly kind: 'UNVERIFIED' }
+  | { readonly kind: 'INCONSISTENT' }
+  | {
+      readonly kind: 'PARTIAL' | 'FULL';
+      readonly appliedMinor: string;
+      readonly unreversedGrossMinor: string;
+    };
 
 export type OrderFinance =
   | {
@@ -97,9 +104,9 @@ async function readCoverage(
     !rolesGuardAdmits(caller.roles, SETTLEMENT_READ_ROLES) ||
     !provincePageEnabled('/settlements')
   )
-    return 'UNVERIFIED';
+    return unverified;
   const resolved = distinctReturns(order, requests);
-  if (!resolved?.length) return 'UNVERIFIED';
+  if (!resolved?.length) return unverified;
 
   let applied = 0n;
   for (let offset = 0; offset < resolved.length; offset += REFUND_BATCH_SIZE) {
@@ -118,15 +125,19 @@ async function readCoverage(
       }),
     );
     for (const refund of refunds) {
-      if (!refund || refund.status === 'UNVERIFIED') return 'UNVERIFIED';
+      if (!refund || refund.status === 'UNVERIFIED') return unverified;
       if (refund.status === 'APPLIED') applied += BigInt(refund.grossMinor);
     }
   }
   const original = BigInt(order.totalAmountMinor);
-  if (applied === 0n || applied > original) return 'UNVERIFIED';
+  if (applied === 0n || applied > original) return unverified;
   const full = applied === original;
-  if (status !== (full ? 'REVERSED' : 'PARTIALLY_REVERSED')) return 'INCONSISTENT';
-  return full ? 'FULL' : 'PARTIAL';
+  if (status !== (full ? 'REVERSED' : 'PARTIALLY_REVERSED')) return { kind: 'INCONSISTENT' };
+  return {
+    kind: full ? 'FULL' : 'PARTIAL',
+    appliedMinor: applied.toString(),
+    unreversedGrossMinor: (original - applied).toString(),
+  };
 }
 
 /** Only the buyer may see this projection, even for platform-wide transaction readers. */

@@ -40,6 +40,8 @@ jest.mock('@/server/env', () => ({
     WEB_PUBLIC_ORIGIN: 'http://portal.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
+    WEB_INVENTORY_ROLES: ['ORGANIZATION_ADMIN'],
+    WEB_INVENTORY_READER_ROLES: ['ORGANIZATION_ADMIN'],
   }),
 }));
 
@@ -79,6 +81,7 @@ const gateway = jest.mocked(callGateway);
 const heading = 'وضعیت تراکنش';
 const unavailable = 'وضعیت تراکنش قابل تأیید نیست.';
 const finance = () => screen.getByRole('region', { name: heading });
+const coverageLabel = 'پوشش مبلغ تراکنش با اعتبار بازگشت کالا';
 const transactionLink = 'مشاهدهٔ جزئیات تراکنش و راهنمای اعتراض';
 
 function sessionFor(organizationId: string, roles = ['ORGANIZATION_ADMIN']): WebSession {
@@ -133,7 +136,7 @@ async function visit({
       first = false;
       return { data, correlationId };
     }
-    if (path.startsWith('/v1/returns?'))
+    if (path.startsWith('/v1/returns?') || path.startsWith('/v1/shipments?'))
       return { data: { items: [], nextCursor: null }, correlationId };
     if (path === '/v1/wallets/provider/disclosure') return { data: { simulated }, correlationId };
     if (path === `/v1/transactions/${transaction.id}`) {
@@ -190,7 +193,9 @@ it.each([
     expect(screen.getByText('حالت نمایشی')).toBeVisible();
     expect(within(finance()).getByText(label)).toBeVisible();
     expect(finance()).toHaveTextContent(explanation);
-    expect(finance()).toHaveTextContent('مبلغ برگشت وجه در این صفحه مشخص نیست.');
+    expect(finance()).toHaveTextContent(
+      'وضعیت تراکنش به‌تنهایی مبلغ اعتبار بازگشت کالا را مشخص نمی‌کند.',
+    );
     expect(finance()).not.toHaveTextContent(/[0-9۰-۹]|ریال|تومان/);
     expect(within(finance()).getAllByRole('link')).toHaveLength(1);
     expect(finance().querySelector('button,form')).toBeNull();
@@ -411,9 +416,12 @@ it.each([
 ])('skips both finance reads and hides the panel for %j', async (options) => {
   await visit(options);
   expect(screen.queryByRole('heading', { name: heading })).toBeNull();
+  expect(screen.queryByLabelText(coverageLabel)).toBeNull();
   const paths = gateway.mock.calls.map(([r]) => r.path);
   expect(paths.filter((path) => path.startsWith('/v1/orders/'))).toHaveLength(1);
-  expect(paths.some((path) => path.startsWith('/v1/transactions'))).toBe(false);
+  expect(
+    paths.some((path) => /^\/v1\/(transactions|settlements|return-shipments)/.test(path)),
+  ).toBe(false);
 });
 
 it('denies the order itself to an auditor even alongside the administrator role', async () => {
@@ -436,8 +444,10 @@ describe('buyer reversal coverage', () => {
     id: 'RET_' + 'B'.repeat(26),
     returnShipmentId: 'RSP_' + 'B'.repeat(26),
   };
-  const half = '26700000';
-  const total = '53400000';
+  // Three units per return. Even one credit exceeds Number.MAX_SAFE_INTEGER.
+  const half = '9000000000000003';
+  const total = '18000000000000006';
+  const halfRials = '۹٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۳ ریال';
   const current = {
     ...order,
     totalAmountMinor: total,
@@ -446,6 +456,7 @@ describe('buyer reversal coverage', () => {
       .map((line) => ({
         ...line,
         quantity: 6,
+        unitPriceMinor: '3000000000000001',
         lineTotalMinor: total,
       })),
   };
@@ -454,6 +465,24 @@ describe('buyer reversal coverage', () => {
   const mismatch = 'هم‌خوان نیست';
   const unknown = 'اطلاعات کافی';
   const applied = { status: 'APPLIED', grossMinor: half };
+
+  function expectAmounts(credited: string, unreversed: string): void {
+    const summary = screen.getByLabelText(coverageLabel);
+    expect(summary.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+    for (const [label, amount] of [
+      ['مجموع اعتبار بازگشت ثبت‌شده در کیف پول خریدار', credited],
+      ['مبلغ ناخالص برگشت‌نخوردهٔ تراکنش', unreversed],
+    ] as const) {
+      expect(within(summary).getByText(label).nextElementSibling?.textContent).toBe(amount);
+    }
+    expect(screen.getByText(/هیچ انتقال بانکی واقعی انجام نشده است/)).toBeVisible();
+    expect(screen.getByText(/به معنی تعهد به بازپرداخت نیست/)).toBeVisible();
+  }
+
+  function expectWithheld(): void {
+    expect(screen.queryByLabelText(coverageLabel)).toBeNull();
+    expect(document.body).not.toHaveTextContent(/[0-9۰-۹]|ریال|تومان/);
+  }
 
   async function compare(
     status: string,
@@ -521,7 +550,8 @@ describe('buyer reversal coverage', () => {
       await ReturnCreditCoverage({ finance: verified, requests: { items, complete } }),
     );
     expect(view.container.querySelector('[dir="rtl"]')).toBeVisible();
-    expect(view.container.textContent).not.toMatch(/[0-9۰-۹]|ریال|تومان|private|ORG-|STL_|TXN_/);
+    expect(view.container.textContent).not.toMatch(/[0-9]|تومان/);
+    expect(view.container.innerHTML).not.toMatch(/private|ORG-|STL_|TXN_|RET_|RSP_/);
     expect(view.container.querySelector('a,button,form')).toBeNull();
     for (const [{ credential, method }] of gateway.mock.calls) {
       expect(method ?? 'GET').toBe('GET');
@@ -534,29 +564,55 @@ describe('buyer reversal coverage', () => {
     return gateway.mock.calls.map(([r]) => r.path);
   }
 
-  it.each([
-    ['PARTIALLY_REVERSED', '26699999', partial],
-    ['REVERSED', half, full],
-    ['REVERSED', '26699999', mismatch],
-    ['PARTIALLY_REVERSED', half, mismatch],
-    ['SETTLED', half, mismatch],
-  ])(
-    'compares %s with the sum through the last rial (%s)',
-    async (status, grossMinor, expected) => {
-      await compare(status, { last: { outcome: { ...applied, grossMinor } } });
-      expect(screen.getByText(expected, { exact: false })).toBeVisible();
+  const almostHalf = '9000000000000002';
+
+  it.each([SUPPLIER, STRANGER])(
+    'denies even platform readers outside the buyer organization (%#)',
+    async (organizationId) => {
+      gateway.mockReset();
+      const session = sessionFor(organizationId, ['SYSTEM_ADMIN']);
+      expect(await readOrderFinance(session, current)).toBeNull();
+      expect(gateway).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
     },
   );
+
+  it('sums two distinct applied credits and preserves the last unreversed rial', async () => {
+    await compare('PARTIALLY_REVERSED', {
+      last: { outcome: { ...applied, grossMinor: almostHalf } },
+    });
+    expect(screen.getByText(partial, { exact: false })).toBeVisible();
+    expectAmounts('۱۸٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۵ ریال', '۱ ریال');
+  });
+
+  it('shows zero unreversed gross on a verified full reversal even with a replay', async () => {
+    const paths = await compare('REVERSED', { items: [first, second, { ...first }] });
+    expect(paths.filter((path) => path.startsWith('/v1/settlements/'))).toHaveLength(2);
+    expect(screen.getByText(full, { exact: false })).toBeVisible();
+    expectAmounts('۱۸٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۰٬۰۰۶ ریال', '۰ ریال');
+  });
+
+  it.each([
+    ['REVERSED', almostHalf],
+    ['PARTIALLY_REVERSED', half],
+    ['SETTLED', half],
+  ])('withholds amounts when %s conflicts with the sum (%s)', async (status, grossMinor) => {
+    await compare(status, { last: { outcome: { ...applied, grossMinor } } });
+    expect(screen.getByText(mismatch, { exact: false })).toBeVisible();
+    expectWithheld();
+  });
 
   it('counts an overlapping page once, even if counting twice would cover the whole order', async () => {
     const paths = await compare('PARTIALLY_REVERSED', { items: [first, { ...first }] });
     expect(paths.filter((path) => path.startsWith('/v1/settlements/'))).toHaveLength(1);
     expect(screen.getByText(partial, { exact: false })).toBeVisible();
+    expectAmounts(halfRials, halfRials);
   });
 
   it.each(['PENDING', 'REJECTED', 'UNLINKED'])('excludes a verified %s outcome', async (status) => {
     await compare('PARTIALLY_REVERSED', { last: { outcome: { status } } });
     expect(screen.getByText(partial, { exact: false })).toBeVisible();
+    expectAmounts(halfRials, halfRials);
   });
 
   it.each([
@@ -565,11 +621,16 @@ describe('buyer reversal coverage', () => {
     { settlementId: 'STL_OTHER' },
     { payerOrganizationId: STRANGER },
     { payeeOrganizationId: STRANGER },
-    { outcome: { ...applied, grossMinor: '26700001' } },
+    { returnRequestId: first.id },
+    { simulated: false },
+    { currency: 'USD' },
+    { outcome: { ...applied, grossMinor: '9000000000000004' } },
+    { outcome: { ...applied, grossMinor: '1.5' } },
   ])('withholds both conclusions when the last credit cannot be verified (%#)', async (last) => {
     await compare('REVERSED', { last });
     expect(screen.getByText(unknown, { exact: false })).toBeVisible();
     expect(screen.queryByText(mismatch, { exact: false })).toBeNull();
+    expectWithheld();
   });
 
   it.each([
@@ -585,5 +646,6 @@ describe('buyer reversal coverage', () => {
     const paths = await compare('REVERSED', options);
     expect(paths).toHaveLength(2);
     expect(screen.getByText(unknown, { exact: false })).toBeVisible();
+    expectWithheld();
   });
 });
