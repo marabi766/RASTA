@@ -43,7 +43,7 @@ import {
   type BuyerReview,
   type RfqDetail,
 } from '@/server/rfqs';
-import { pageContext, pageHref, pageParams } from '@/server/page-context';
+import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import { actingScope, actingOrganizationId } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
@@ -90,7 +90,7 @@ export default async function RfqPage(props: {
   const supplier = views.includes('supplier');
   if (!buyer && !supplier) notFound();
   const { searchParams } = props;
-  const query = await pageParams(session, searchParams);
+  const { params: query, kind: contextKind } = await pageParamsWithContext(session, searchParams);
   await requirePermittedTarget(props, query, views, 'side');
   const hint =
     rfqSide(query.side) ?? (buyer && supplier ? undefined : buyer ? 'BUYER' : 'SUPPLIER');
@@ -150,7 +150,7 @@ export default async function RfqPage(props: {
             <RfqDetails
               rfq={result.data}
               quotation={
-                side === 'SUPPLIER' && canAccessQuotation(session)
+                contextKind !== 'rejected' && side === 'SUPPLIER' && canAccessQuotation(session)
                   ? await readQuotation(session, result.data)
                   : undefined
               }

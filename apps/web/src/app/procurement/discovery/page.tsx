@@ -8,7 +8,7 @@ import {
   requirePermittedTarget,
   requireAggregationView,
 } from '@/server/rfq-navigation';
-import { procurementEnabled, rfqEnabled } from '@/server/rfq-capability';
+import { canAccessQuotation, procurementEnabled, rfqEnabled } from '@/server/rfq-capability';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchAggregations } from '@/server/aggregations';
@@ -81,6 +81,9 @@ export default async function DiscoveryPage(props: {
           views={views}
           view={view}
           context={pageContext(session)}
+          quotationCsrf={
+            view === 'supplier' && canAccessQuotation(session) ? session.csrfToken : undefined
+          }
           cursor={cursor}
           status={filter.status}
           result={result}
