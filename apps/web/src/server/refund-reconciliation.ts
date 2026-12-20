@@ -32,6 +32,10 @@ const requeueTicket = z.object({
 const reviewFlag = z.enum(['true', 'false']).optional();
 const selectionPayload = z.object({ snapshot: z.string() });
 const paymentId = seedIdSchema(ID_PREFIXES.payment);
+const PROPOSE_PURPOSE = 'wallet-refund-propose';
+const proposalTicket = requeueTicket
+  .omit({ baseline: true })
+  .extend({ mode: z.literal('SIMULATED') });
 const REJECT_PURPOSE = 'wallet-refund-reject';
 const rejectionTicket = requeueTicket.extend({
   mode: z.literal('SIMULATED'),
@@ -113,6 +117,12 @@ type Escalation = z.infer<typeof escalation>;
 type QueueItem = Omit<Escalation, 'lastOutcome' | 'status'> & { selection: string };
 export type RefundDetail = {
   paymentIntentId: string;
+  proposalTarget: {
+    taskId: string;
+    escalatedAt: string;
+    submissionId: string;
+    pendingDigest: string | null;
+  } | null;
   requeuedAt: string[];
   rejection: { resolutionId: string; baseline: string; submissionId: string } | null;
   requeue: {
@@ -279,7 +289,41 @@ async function readDetail(
         }),
         baseline: requestDigest(session, REQUEUE_PURPOSE, { task, proposals, requeuedAt }),
       };
-  return { kind: 'OK', detail: { paymentIntentId, proposals, requeuedAt, requeue, rejection } };
+  // Only an unanswered refund can take a provider observation. Economic
+  // remains authoritative for resolver grants and separation of duties.
+  const { failureReason } = parsed.data;
+  const unanswered =
+    task.kind === 'REFUND'
+      ? failureReason === 'REFUND_REQUESTED' || failureReason === 'REFUND_UNKNOWN'
+      : failureReason === 'CAPTURED_REFUND_UNKNOWN';
+  const proposalTarget =
+    unanswered && actorId && (!pending || pending.proposedBy === actorId)
+      ? {
+          taskId: task.id,
+          escalatedAt: task.escalatedAt,
+          // Stable across tabs and a lost reply. A rejection starts a new attempt.
+          submissionId: requestDigest(session, PROPOSE_PURPOSE, {
+            organizationId: actingOrganizationId(session),
+            actorId,
+            paymentIntentId,
+            task,
+            failureReason,
+            requeuedAt,
+            history: resolutions.filter((entry) => entry !== pending),
+          }),
+          pendingDigest: pending
+            ? requestDigest(session, PROPOSE_PURPOSE, {
+                providerOutcome: pending.providerOutcome,
+                evidenceReference: pending.evidenceReference,
+                reason: pending.reason,
+              })
+            : null,
+        }
+      : null;
+  return {
+    kind: 'OK',
+    detail: { paymentIntentId, proposals, requeuedAt, requeue, rejection, proposalTarget },
+  };
 }
 
 export function mayReadRefundQueue(session: WebSession): boolean {
@@ -372,6 +416,35 @@ export async function fetchRefundQueue(
   }
 }
 
+export function proposalOffer(
+  session: WebSession,
+  page: PageParamsResult,
+  result: RefundQueue,
+  mode: DemoMode,
+): { operation: 'propose'; ticket: string; submissionId: string } | null {
+  const { selection, cursor, awaitingReview } = page.params;
+  if (
+    result.kind !== 'OK' ||
+    mode !== 'SIMULATED' ||
+    typeof selection !== 'string' ||
+    awaitingReview === 'true' ||
+    !result.detail?.proposalTarget ||
+    !result.detail.requeue
+  )
+    return null;
+  const { submissionId } = result.detail.proposalTarget;
+  return {
+    operation: 'propose',
+    submissionId,
+    ticket: signPayload(
+      session,
+      PROPOSE_PURPOSE,
+      { selection, cursor: cursor ?? null, mode, submissionId },
+      LINK_TTL_SECONDS,
+    ),
+  };
+}
+
 export function reconciliationOffer(
   session: WebSession,
   page: PageParamsResult,
@@ -420,6 +493,62 @@ export type ReconciliationState =
   | { kind: 'IDLE' | 'CONFIRMED' | 'CONFLICT' | 'STALE' | 'INVALID' | 'UNAVAILABLE' }
   | { kind: 'REFUSED'; reason: SessionRefusal | 'ACCESS' | 'CSRF' }
   | UnconfirmedWriteState;
+
+export const refundObservation = z.strictObject({
+  providerOutcome: proposal.shape.providerOutcome,
+  evidenceReference: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{2,127}$/),
+  reason: z.string().trim().min(3).max(500),
+});
+
+export async function proposeRefund(
+  session: WebSession,
+  ticket: FormDataEntryValue | null,
+  submissionId: FormDataEntryValue | null,
+  body: z.infer<typeof refundObservation>,
+): Promise<ReconciliationState> {
+  const actorId = resolverId(session);
+  if (!mayReadRefundQueue(session) || !actorId) return { kind: 'REFUSED', reason: 'ACCESS' };
+  const signed = verifyPayload(session, PROPOSE_PURPOSE, ticket, proposalTicket);
+  if (
+    !signed ||
+    signed.submissionId !== submissionId ||
+    (await fetchDemoMode(session)) !== signed.mode
+  )
+    return { kind: 'STALE' };
+  const result = await fetchRefundQueue(session, {
+    kind: 'valid',
+    params: { selection: signed.selection, cursor: signed.cursor ?? undefined },
+  });
+  if (result.kind === 'FORBIDDEN') return { kind: 'REFUSED', reason: 'ACCESS' };
+  if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') return { kind: 'UNAVAILABLE' };
+  if (result.kind !== 'OK' || !result.detail?.proposalTarget) return { kind: 'STALE' };
+  const { paymentIntentId, proposalTarget: target } = result.detail;
+  if (target.submissionId !== submissionId) return { kind: 'STALE' };
+  if (target.pendingDigest !== null)
+    return target.pendingDigest === requestDigest(session, PROPOSE_PURPOSE, body)
+      ? { kind: 'CONFIRMED' }
+      : { kind: 'CONFLICT' };
+
+  const receipt = proposal.refine(
+    (entry) =>
+      entry.paymentIntentId === paymentIntentId &&
+      entry.taskId === target.taskId &&
+      Date.parse(entry.proposedAt) >= Date.parse(target.escalatedAt) &&
+      entry.proposedBy === actorId &&
+      entry.status === 'PENDING_APPROVAL' &&
+      entry.fourEyes &&
+      entry.decidedBy === null &&
+      entry.decidedAt === null &&
+      entry.decisionReason === null &&
+      entry.providerOutcome === body.providerOutcome &&
+      entry.evidenceReference === body.evidenceReference &&
+      entry.reason === body.reason,
+  );
+  return sendCommand(session, paymentIntentId, 'resolutions', submissionId, body, receipt);
+}
 
 export async function requeueRefund(
   session: WebSession,
@@ -546,7 +675,7 @@ export async function rejectRefundProposal(
 async function sendCommand(
   session: WebSession,
   paymentIntentId: string,
-  command: 'requeue' | `resolutions/${string}/reject`,
+  command: 'requeue' | 'resolutions' | `resolutions/${string}/reject`,
   submissionId: string,
   body: Record<string, string>,
   receipt: z.ZodTypeAny,
