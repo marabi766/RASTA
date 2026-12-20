@@ -332,6 +332,8 @@ async function submitWithRecovery(
   } catch {
     // A surviving reference can only repeat a status check.
   }
+  // A pending reference discovered at confirmation may belong to a different offer.
+  if (!sending && result.kind === 'SIMULATED') return { ...result, reopened: true };
   if (!sending && result.kind === 'UNAVAILABLE' && !result.comparisonHref)
     return { kind: 'RECOVERY_FAILED' };
   if (result.kind === 'RETRY') return { ...result, recoveryReference: reference };
