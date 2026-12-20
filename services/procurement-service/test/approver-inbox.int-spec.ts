@@ -12,13 +12,17 @@ import {
   recordApprovalRequest,
   type ApprovalRequestPreview,
 } from '../src/purchase-order/approval-request';
+import { createEnqueueRequestAudit } from '../src/purchase-order/approval-request-audit';
 import {
   getApproverInboxDetail,
   listApproverInbox,
   type ApproverInboxDependencies,
 } from '../src/purchase-order/approver-inbox';
+import { createApproverInboxReader } from '../src/purchase-order/approver-inbox.reader';
 import { rfqViewSchema } from '../src/rfq/dto';
 import type { RfqKeyProvider } from '../src/rfq/key-provider';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
+import { ENV, RFQ_KEY_PROVIDER } from '../src/tokens';
 import { actor, key } from './api-helpers';
 import { newOrganizationId } from './helpers';
 import { startRfqApi, type RfqHarness } from './rfq-helpers';
@@ -52,9 +56,10 @@ function preview(
   supplierOrganizationId = supplier,
   revision = 1,
   quantity = 3,
+  authorityOrganizationId = authority,
 ): ApprovalRequestPreview {
   const step = {
-    authorityOrganizationId: authority,
+    authorityOrganizationId,
     role,
     label: 'بررسی سفارش',
     stepOrder: 2,
@@ -90,6 +95,7 @@ function preview(
 
 function fixture() {
   const env = {
+    SERVICE_VERSION: '1.0.0',
     RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
     PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: 30000,
     PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: 5000,
@@ -132,6 +138,60 @@ function fixture() {
 }
 
 describe('approver inbox', () => {
+  it('binds reads to the current caller and fails closed if the independent outbox write fails', async () => {
+    const f = fixture();
+    const insert = jest.fn().mockResolvedValue({});
+    const tx = {
+      $queryRaw: f.query,
+      $queryRawUnsafe: async () => [{ allocated: 1n }],
+      outboxMessage: { create: insert },
+    } as unknown as ExtendedPrismaClient;
+    const reader = createApproverInboxReader({
+      ...f.deps,
+      prisma: { transaction: async (run) => run(tx) },
+    });
+    const { approvalId, currentStepOrder, terms } = f.row;
+    const detail = () => reader.detail(approvalId);
+    await expect(runWithContext(caller, reader.list)).resolves.toStrictEqual({
+      items: [{ approvalId, currentStepOrder, terms }],
+      nextCursor: null,
+    });
+    await expect(runWithContext(caller, detail)).resolves.toStrictEqual({
+      approvalId,
+      currentStepOrder,
+      terms,
+    });
+    expect(insert).not.toHaveBeenCalled();
+
+    const bidder = { ...caller, organizationIds: [authority, supplier] };
+    await expect(runWithContext(bidder, detail)).rejects.toMatchObject({ status: 404 });
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(insert.mock.calls[0]![0].data).toMatchObject({
+      organizationId: authority,
+      eventName: 'PURCHASE_ORDER_APPROVAL_DENIED',
+      payload: {
+        payload: {
+          action: 'INBOX',
+          organizationId: authority,
+          actorId: caller.userId,
+          requestId: caller.requestId,
+          correlationId: caller.correlationId,
+          refusalCode: 'FORBIDDEN',
+        },
+      },
+    });
+    insert.mockRejectedValueOnce(new Error(unitPriceMinor));
+    const failure: unknown = await runWithContext(bidder, reader.list).catch(
+      (error: unknown) => error,
+    );
+    expect(failure).toMatchObject({ status: 500 });
+    expectNotDisclosed(
+      [failure, insert.mock.calls],
+      [approvalId, supplier, unitPriceMinor, terms.amountMinor],
+    );
+    expect(f.audit).not.toHaveBeenCalled();
+  });
+
   it('rechecks the applicable step and the requester for every detail read', async () => {
     const f = fixture();
     const { approvalId, currentStepOrder, terms } = f.row;
@@ -327,14 +387,25 @@ describe('approver inbox', () => {
 describe('PostgreSQL approver inbox', () => {
   let h: RfqHarness;
   beforeAll(async () => {
-    h = await startRfqApi();
+    // This synthetic round keeps the quotation open for the withdrawal check below.
+    h = await startRfqApi({ PROCUREMENT_COI_RULES: 'EVALUATOR_NOT_RFQ_ISSUER' });
   });
   afterAll(async () => {
     await h?.close();
   });
 
   it('scopes a stored pending round to its current authority and role, then rechecks live conflicts', async () => {
-    const { organizationId, aggregation } = await h.readyAggregation();
+    // Guarded PO history retains the quotation. Use a fresh buyer on disposable PostgreSQL.
+    const { organizationId, aggregation } = await h.readyAggregation(newOrganizationId());
+    const reviewer = { organizationId: h.org(), roles: [role] };
+    const foreign = { organizationId: h.org(), roles: [role] };
+    const context = (scope = reviewer): RequestContext => ({
+      ...caller,
+      ...scope,
+      organizationIds: [scope.organizationId],
+      requestId: randomUUID(),
+      correlationId: randomUUID(),
+    });
     const body = h.issueBody(aggregation);
     const { id: rfqId, totalQuantity } = rfqViewSchema.parse(
       (await h.admin(organizationId).issueRfq(aggregation.id, body).expect(201)).body,
@@ -359,7 +430,15 @@ describe('PostgreSQL approver inbox', () => {
         (event) => event.rfqId === rfqId,
       ),
     );
-    const stored = preview(organizationId, rfqId, quotationId, bidder, revision, totalQuantity);
+    const stored = preview(
+      organizationId,
+      rfqId,
+      quotationId,
+      bidder,
+      revision,
+      totalQuantity,
+      reviewer.organizationId,
+    );
     const buyer = {
       ...caller,
       ...requester,
@@ -367,69 +446,120 @@ describe('PostgreSQL approver inbox', () => {
       organizationIds: [organizationId],
       roles: [laterRole],
     };
-    const { prisma } = h.api;
+    const { prisma, app } = h.api;
+    const env = app.get<ProcurementEnv>(ENV);
     const { approvalId } = await runWithContext(buyer, () =>
       prisma.transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM rfq WHERE organization_id=${organizationId} AND id=${rfqId} FOR UPDATE`;
         return recordApprovalRequest(tx, stored, {
           clock: h.clock,
-          enqueueAudit: jest.fn().mockResolvedValue(undefined),
+          enqueueAudit: createEnqueueRequestAudit(env),
         });
       }),
     );
-    const f = fixture();
-    const asOf = (await h.clock.now(prisma.client)).toISOString();
-    const deps = { ...f.deps, prisma, clock: h.clock };
-    const list = (ctx: RequestContext = caller) =>
-      runWithContext(ctx, () => listApproverInbox(deps));
-    const detail = (ctx: RequestContext = caller, id = approvalId) =>
-      runWithContext(ctx, () => getApproverInboxDetail(deps, id));
-    f.read.mockResolvedValue({ asOf, memberships: [grant] });
-    await expect(detail()).resolves.toStrictEqual({
-      approvalId,
-      currentStepOrder: 2,
-      terms: stored.terms,
+    const memberships = h.api.get(OpeningMemberships);
+    const reader = createApproverInboxReader({
+      access: h.api.get(ProcurementAccess),
+      memberships,
+      env,
+      prisma,
+      clock: h.clock,
+      keys: app.get<RfqKeyProvider>(RFQ_KEY_PROVIDER),
     });
-    await expect(detail(caller, 'POA_' + ulid())).rejects.toMatchObject({ status: 404 });
-    await expect(list()).resolves.toStrictEqual({
-      items: [{ approvalId, currentStepOrder: 2, terms: stored.terms }],
+    const detail = () => reader.detail(approvalId);
+    const item = { approvalId, currentStepOrder: 2, terms: stored.terms };
+    await expect(runWithContext(context(), detail)).resolves.toStrictEqual(item);
+    await expect(runWithContext(context(), reader.list)).resolves.toStrictEqual({
+      items: [item],
       nextCursor: null,
     });
-    const later = { ...grant, roles: [laterRole] };
-    const other = { ...grant, organizationId: newOrganizationId() };
-    for (const outsider of [later, other]) {
-      const ctx = { ...caller, ...outsider, organizationIds: [outsider.organizationId] };
-      f.read.mockResolvedValueOnce({ asOf, memberships: [outsider] });
-      await expect(detail(ctx)).rejects.toMatchObject({ status: 404 });
-      f.read.mockResolvedValueOnce({ asOf, memberships: [outsider] });
-      await expect(list(ctx)).resolves.toStrictEqual({ items: [], nextCursor: null });
+
+    const denied = 'PURCHASE_ORDER_APPROVAL_DENIED';
+    const privateValues = [
+      organizationId,
+      approvalId,
+      rfqId,
+      quotationId,
+      bidder,
+      unitPriceMinor,
+      stored.terms.amountMinor,
+      stored.terms.matrixDigest,
+      requester.userId,
+      'پاسخ محرمانه',
+    ];
+    const expected = new Map<string, object[]>();
+    async function refused(
+      ctx: RequestContext,
+      read: () => Promise<unknown>,
+      refusalCode: 'NOT_FOUND' | 'FORBIDDEN' | 'UPSTREAM_UNAVAILABLE',
+      status: number,
+    ): Promise<void> {
+      const result = runWithContext(ctx, read);
+      await expect(result).rejects.toMatchObject({
+        status,
+        code: status === 404 ? 'NOT_FOUND' : refusalCode,
+      });
+      const failure: unknown = await result.catch((error: unknown) => error);
+      expectNotDisclosed(failure, privateValues);
+      const scope = ctx.organizationId!;
+      const entries = expected.get(scope) ?? [];
+      entries.push({
+        action: 'INBOX',
+        organizationId: scope,
+        actorId: ctx.userId,
+        requestId: ctx.requestId,
+        correlationId: ctx.correlationId,
+        refusalCode,
+      });
+      expected.set(scope, entries);
+      const events = await h.events(scope, denied);
+      expectNotDisclosed(events, privateValues);
+      expect(events).toStrictEqual(entries);
     }
+
+    await expect(h.events(reviewer.organizationId, denied)).resolves.toEqual([]);
+    await refused(context(), () => reader.detail('POA_' + ulid()), 'NOT_FOUND', 404);
+    for (const outsider of [{ ...reviewer, roles: [laterRole] }, foreign]) {
+      await refused(context(outsider), detail, 'NOT_FOUND', 404);
+      await expect(runWithContext(context(outsider), reader.list)).resolves.toStrictEqual({
+        items: [],
+        nextCursor: null,
+      });
+    }
+
+    const read = jest.spyOn(memberships, 'read');
+    const instant = await h.clock.now(prisma.client);
     const conflict = {
-      asOf,
-      memberships: [grant, { organizationId: bidder, roles: [] }],
+      asOf: instant.toISOString(),
+      memberships: [reviewer, { organizationId: bidder, roles: [] }],
     };
-    f.read.mockResolvedValueOnce(conflict).mockResolvedValueOnce(conflict);
-    await expect(detail()).rejects.toMatchObject({ status: 404 });
-    await expect(list()).rejects.toMatchObject({
-      status: 403,
-      details: [{ code: 'CONFLICT_OF_INTEREST' }],
-    });
-    f.read.mockRejectedValueOnce(new Error(unitPriceMinor));
-    await expect(list()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    read.mockResolvedValueOnce(conflict).mockResolvedValueOnce(conflict);
+    await refused(context(), detail, 'FORBIDDEN', 404);
+    await refused(context(), reader.list, 'FORBIDDEN', 403);
+    const stale = {
+      asOf: new Date(
+        instant.getTime() - env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS - 1,
+      ).toISOString(),
+      memberships: [reviewer],
+    };
+    read.mockResolvedValueOnce(stale).mockResolvedValueOnce(stale);
+    await refused(context(), detail, 'UPSTREAM_UNAVAILABLE', 503);
+    await refused(context(), reader.list, 'UPSTREAM_UNAVAILABLE', 503);
+    read.mockRejectedValueOnce(new Error(unitPriceMinor));
+    await refused(context(), reader.list, 'UPSTREAM_UNAVAILABLE', 503);
+    read.mockRestore();
     await http(h.api.app.getHttpServer())
       .post('/v1/rfqs/' + rfqId + '/quotations/mine/withdraw')
       .set('authorization', 'Bearer ' + actor(bidder, ['SUPPLIER']))
       .set('idempotency-key', key())
       .send({ expectedRevision: revision })
       .expect(200);
-    await expect(detail()).rejects.toMatchObject({ status: 404 });
-    expect(f.audit).toHaveBeenCalledTimes(7);
-    expectNotDisclosed(f.audit.mock.calls, [
-      approvalId,
-      rfqId,
-      quotationId,
-      unitPriceMinor,
-      stored.terms.amountMinor,
-    ]);
+    await refused(context(), detail, 'NOT_FOUND', 404);
+    await expect(runWithContext(context(), reader.list)).resolves.toStrictEqual({
+      items: [],
+      nextCursor: null,
+    });
+    await expect(h.events(organizationId, denied)).resolves.toEqual([]);
+    await expect(h.events(bidder, denied)).resolves.toEqual([]);
   });
 });
