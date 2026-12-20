@@ -7,6 +7,8 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
+  useId,
   useRef,
   useState,
   useSyncExternalStore,
@@ -197,12 +199,12 @@ function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyI
   );
 }
 
-interface BlockerComparison {
+interface HistoryComparison {
   readonly byId: ReadonlyMap<string, PolicyItem>;
-  readonly open: (source: PolicyItem, blocker: PolicyItem) => void;
+  readonly open: (first: PolicyItem, second: PolicyItem) => void;
 }
 
-const BlockerContext = createContext<BlockerComparison | null>(null);
+const BlockerContext = createContext<HistoryComparison | null>(null);
 const COMPARE_RECORDS = 'مقایسهٔ دو بیمه‌نامهٔ ثبت‌شده';
 
 export function CompareBlocker({
@@ -237,29 +239,41 @@ export function CompareBlocker({
   );
 }
 
+function comparablePolicies(history: readonly PolicyItem[]): PolicyItem[] {
+  const counts = new Map<string, number>();
+  for (const { coverage } of history) counts.set(coverage, (counts.get(coverage) ?? 0) + 1);
+  return history.filter(
+    ({ coverage }) =>
+      POLICY_COVERAGES.some((known) => known === coverage) && (counts.get(coverage) ?? 0) >= 2,
+  );
+}
+
 function useHistoryComparison(history: readonly PolicyItem[]): {
   controls: ReactNode;
-  blockers: BlockerComparison | null;
+  comparison: HistoryComparison | null;
 } {
   const field = useRef<HTMLFieldSetElement>(null);
   const scope = JSON.stringify(history.map((p) => [p.id, selectionKey(p), p.coverage, p.blockers]));
   const [selection, select] = useState({ scope, firstId: '', secondId: '' });
   if (selection.scope !== scope) select({ scope, firstId: '', secondId: '' });
   const { firstId, secondId } = selection;
-  const counts = new Map<string, number>();
-  for (const { coverage } of history) counts.set(coverage, (counts.get(coverage) ?? 0) + 1);
-  const choices = history.filter(
-    ({ coverage }) =>
-      POLICY_COVERAGES.some((known) => known === coverage) && (counts.get(coverage) ?? 0) >= 2,
-  );
+  const choices = comparablePolicies(history);
   const keys = new Set(history.map(selectionKey));
-  if (!choices.length || keys.has('') || keys.size !== history.length)
-    return { controls: null, blockers: null };
+  const byId = new Map(choices.map((p) => [p.id, p]));
+  if (
+    !choices.length ||
+    keys.has('') ||
+    keys.size !== history.length ||
+    byId.size !== choices.length
+  )
+    return { controls: null, comparison: null };
 
-  const blockers: BlockerComparison = {
-    byId: new Map(choices.map((p) => [p.id, p])),
-    open(source, blocker) {
-      select({ scope, firstId: selectionKey(source), secondId: selectionKey(blocker) });
+  const comparison: HistoryComparison = {
+    byId,
+    open(a, b) {
+      if (byId.get(a.id) !== a || byId.get(b.id) !== b || a === b || a.coverage !== b.coverage)
+        return;
+      select({ scope, firstId: selectionKey(a), secondId: selectionKey(b) });
       field.current?.focus({ preventScroll: true });
       field.current?.scrollIntoView?.({ block: 'start' });
     },
@@ -318,7 +332,7 @@ function useHistoryComparison(history: readonly PolicyItem[]): {
       {first && second && <ComparisonTable first={first} second={second} />}
     </fieldset>
   );
-  return { controls, blockers };
+  return { controls, comparison };
 }
 
 const REVEAL_POLICY = 'نمایش در فهرست بیمه‌نامه‌ها';
@@ -356,30 +370,34 @@ function tehranMidnight(day: string, offset: 0 | 1): number {
 
 function HistoryDateField({
   label,
+  day,
   error,
   reset,
   focusOnReset = false,
   onDay,
 }: {
   label: string;
+  day: string | null;
   error: string | undefined;
   reset: number;
   focusOnReset?: boolean;
   onDay: (value: string | null) => void;
 }): ReactNode {
   const field = useRef<HTMLDivElement>(null);
+  const syncCalendar = useEffectEvent((value: string) => {
+    // Typing also updates the hidden field. Only apply a distinct calendar change.
+    if (value && value !== day) onDay(value);
+  });
   useEffect(() => {
     const canonical = field.current?.querySelector<HTMLInputElement>('input[type="hidden"]');
     if (!canonical) return;
     if (reset && focusOnReset)
       field.current?.querySelector<HTMLInputElement>('input[type="text"]')?.focus();
     // Calendar selection updates the canonical value without a text change event.
-    const observer = new MutationObserver(() => {
-      if (canonical.value) onDay(canonical.value);
-    });
+    const observer = new MutationObserver(() => syncCalendar(canonical.value));
     observer.observe(canonical, { attributeFilter: ['value'] });
     return () => observer.disconnect();
-  }, [reset, focusOnReset, onDay]);
+  }, [reset, focusOnReset]);
 
   return (
     <div ref={field} className="min-w-0">
@@ -402,15 +420,18 @@ function HistoryDateField({
 
 function HistoryByDate({
   history,
+  comparison,
   onReveal,
 }: {
   history: readonly PolicyItem[];
+  comparison: HistoryComparison | null;
   onReveal: (anchor: string | undefined) => void;
 }): ReactNode {
   const [reset, setReset] = useState(0);
   const [first, setFirst] = useState<string | null>('');
   const [last, setLast] = useState<string | null>('');
   const [coverage, setCoverage] = useState('');
+  const resultPrefix = useId();
   // A blank end preserves single-day lookup. An invalid edit must never fall back to one day.
   const finalDay = last === '' ? first : last;
   const reversed = Boolean(first && finalDay && finalDay < first);
@@ -428,6 +449,43 @@ function HistoryByDate({
       })
     : [];
   const gaps = range && coverage ? missingPeriods(range, matches) : null;
+  // Only offer pairs within these results. Never retain policy data across a history refresh.
+  const choices = comparison ? comparablePolicies(matches.map(({ policy }) => policy)) : [];
+  const scope = JSON.stringify([
+    first,
+    last,
+    coverage,
+    choices.map((p) => [p.id, selectionKey(p), p.coverage, p.validFrom, p.validTo, p.status]),
+  ]);
+  const [picked, setPicked] = useState<{ scope: string; ids: string[] }>({ scope, ids: [] });
+  if (picked.scope !== scope) setPicked({ scope, ids: [] });
+  const byId = new Map(choices.map((p) => [p.id, p]));
+  const [primary, secondary] = picked.ids.map((id) => byId.get(id));
+  const pick = (p: PolicyItem, resultId: string): ReactNode => {
+    if (!byId.has(p.id)) return null;
+    const checked = p === primary || p === secondary;
+    const disabled = !checked && (!!secondary || (!!primary && p.coverage !== primary.coverage));
+    const label =
+      p === primary ? 'بیمه‌نامهٔ اول' : p === secondary ? 'بیمه‌نامهٔ دوم' : 'انتخاب برای مقایسه';
+    const checkboxId = `${resultId}-pick`;
+    return (
+      <label htmlFor={checkboxId} className="flex min-h-11 items-center gap-2">
+        <input
+          id={checkboxId}
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          aria-labelledby={`${checkboxId}-label ${resultId}`}
+          onChange={() => {
+            if (disabled) return;
+            const ids = checked ? picked.ids.filter((id) => id !== p.id) : [...picked.ids, p.id];
+            setPicked({ scope, ids });
+          }}
+        />
+        <span id={`${checkboxId}-label`}>{label}</span>
+      </label>
+    );
+  };
   const invalidDate = 'تاریخ شمسی معتبر وارد کنید.';
   return (
     <fieldset
@@ -441,6 +499,7 @@ function HistoryByDate({
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
         <HistoryDateField
+          day={first}
           label="تاریخ آغاز شمسی به وقت تهران"
           error={
             first === null
@@ -454,6 +513,7 @@ function HistoryByDate({
           onDay={setFirst}
         />
         <HistoryDateField
+          day={last}
           label="تاریخ پایان شمسی به وقت تهران (اختیاری)"
           error={
             last === null
@@ -543,17 +603,23 @@ function HistoryByDate({
           )}
         </section>
       )}
+      {choices.length > 0 && (
+        <p>برای مقایسه، دو بیمه‌نامه با پوشش یکسان را به ترتیب دلخواه انتخاب کنید.</p>
+      )}
       {matches.length > 0 && (
         <ul className="divide-y divide-border [overflow-wrap:anywhere]">
-          {matches.map(({ policy: p }) => (
+          {matches.map(({ policy: p }, index) => (
             <li key={p.id} className="space-y-1 py-2">
-              <p className="font-medium">
-                <Identifier>{p.number}</Identifier> — <IsolatedText>{p.insurer}</IsolatedText> —{' '}
-                {policyCoverageLabel(p.coverage)}
-              </p>
-              <p>{p.period}</p>
-              <p>وضعیت هنگام نمایش صفحه: {p.status}</p>
+              <div id={`${resultPrefix}-${index}`} className="space-y-1">
+                <p className="font-medium">
+                  <Identifier>{p.number}</Identifier> — <IsolatedText>{p.insurer}</IsolatedText> —{' '}
+                  {policyCoverageLabel(p.coverage)}
+                </p>
+                <p>{p.period}</p>
+                <p>وضعیت هنگام نمایش صفحه: {p.status}</p>
+              </div>
               <p>نتیجهٔ ثبت‌شدهٔ مقایسهٔ شبیه‌سازی‌شده: {p.verification ?? UNKNOWN}</p>
+              {pick(p, `${resultPrefix}-${index}`)}
               {p.historyAnchor && (
                 <Button
                   type="button"
@@ -567,6 +633,19 @@ function HistoryByDate({
             </li>
           ))}
         </ul>
+      )}
+      {comparison && choices.length > 0 && (
+        <Button
+          type="button"
+          disabled={!primary || !secondary}
+          onClick={() => {
+            if (!primary || !secondary) return;
+            comparison.open(primary, secondary);
+            setPicked({ scope, ids: [] });
+          }}
+        >
+          مقایسهٔ بیمه‌نامه‌های انتخاب‌شده
+        </Button>
       )}
     </fieldset>
   );
@@ -657,7 +736,7 @@ export function AssetRecordsPolicyLookup({
     () => true,
     () => false,
   );
-  const comparison = useHistoryComparison(history);
+  const { controls, comparison } = useHistoryComparison(history);
   const searching = query.trim() !== '';
   const number = canonicalNumber(query);
   const matches = (row: PolicyCard): boolean =>
@@ -750,8 +829,8 @@ export function AssetRecordsPolicyLookup({
   const resetHint = 'برای بررسی وضعیت هر بیمه‌نامه، «همهٔ بیمه‌نامه‌ها» را انتخاب کنید.';
   return (
     <>
-      {hydrated && comparison.controls}
-      {hydrated && <HistoryByDate history={history} onReveal={reveal} />}
+      {hydrated && controls}
+      {hydrated && <HistoryByDate history={history} comparison={comparison} onReveal={reveal} />}
       {lookup}
       {filters}
       {rows.length > 0 && (
@@ -805,7 +884,7 @@ export function AssetRecordsPolicyLookup({
               />
             </div>
           ) : null}
-          <BlockerContext.Provider value={hydrated ? comparison.blockers : null}>
+          <BlockerContext.Provider value={hydrated ? comparison : null}>
             {list}
           </BlockerContext.Provider>
         </>

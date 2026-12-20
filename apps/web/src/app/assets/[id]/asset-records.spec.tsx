@@ -796,6 +796,128 @@ describe('fixture comparison', () => {
       const gapTimes = (): string[] =>
         Array.from(summary().querySelectorAll('time'), (time) => time.dateTime);
 
+      const activeRecord = another(1, {
+        historyAnchor: 'policy-active',
+        validTo: '2027-01-11T20:30:00.001Z',
+        premiumMinor: null,
+      });
+      const cancelledRecord = another(2, {
+        historyAnchor: 'policy-cancelled',
+        policyNumber: activeRecord.policyNumber,
+        validFrom: '2027-01-11T20:29:59.999Z',
+        validTo: '2027-01-14T20:30:00.000Z',
+        status: 'CANCELLED',
+      });
+      const pairProps = {
+        now: NOW,
+        inspections: ok([]),
+        policies: ok([activeRecord, cancelledRecord]),
+        quoteLinks,
+      };
+      const pick = (name: RegExp): HTMLElement => byDate().getByRole('checkbox', { name });
+      const comparePicked = (): HTMLElement =>
+        byDate().getByRole('button', { name: 'مقایسهٔ بیمه‌نامه‌های انتخاب‌شده' });
+      const comparisonTable = { name: /مقایسهٔ سوابق بیمه/ };
+
+      it('opens the existing comparison in pick order with full periods for repeated numbers', () => {
+        const action = jest.mocked(submitInsuranceReview).mockClear();
+        const url = window.location.href;
+        render(<AssetRecords {...pairProps} />);
+        enterDate(day);
+        fireEvent.click(pick(/۲۳:۵۹:۵۹٫۹۹۹.*لغوشده/));
+        expect(comparePicked()).toBeDisabled();
+        fireEvent.click(pick(/۰۰:۰۰:۰۰٫۰۰۱.*معتبر/));
+        expect(comparePicked()).toBeEnabled();
+        fireEvent.click(comparePicked());
+        expect(
+          screen.getByRole('group', { name: 'مقایسهٔ دو بیمه‌نامه با پوشش یکسان' }),
+        ).toHaveFocus();
+        const table = screen.getByRole('table', comparisonTable);
+        expect(within(table).getAllByText(activeRecord.policyNumber)).toHaveLength(2);
+        expect(Array.from(table.querySelectorAll('time'), (t) => t.dateTime)).toEqual([
+          cancelledRecord.validFrom,
+          activeRecord.validFrom,
+          cancelledRecord.validTo,
+          activeRecord.validTo,
+          cancelledRecord.validFrom,
+          activeRecord.validTo,
+        ]);
+        const status = within(table).getByRole('row', { name: /وضعیت بر اساس سوابق/ });
+        expect(
+          within(status)
+            .getAllByRole('cell')
+            .map((cell) => cell.textContent),
+        ).toEqual(['لغوشده', 'معتبر']);
+        expect(table).toHaveTextContent('نسبت به بیمه‌نامهٔ اول نامشخص');
+        expect(byDate().getByRole('list')).not.toHaveTextContent(formatMoney('120000000'));
+        expect(comparePicked()).toBeDisabled();
+        expect(window.location.href).toBe(url);
+        expect(action).not.toHaveBeenCalled();
+      });
+
+      it('limits picks to two visible records of one coverage and resets on range or filter edits', () => {
+        const policies = ok([
+          activeRecord,
+          cancelledRecord,
+          another(3, { validTo: end }),
+          another(4, { coverage: 'COMPREHENSIVE', validTo: end }),
+          another(5, { coverage: 'COMPREHENSIVE', validTo: end }),
+          another(6, { coverage: 'LIABILITY', validTo: end }),
+          another(7, { coverage: 'LIABILITY', validTo: start }),
+        ]);
+        render(<AssetRecords {...pairProps} policies={policies} />);
+        enterDate(day);
+        expect(byDate().getAllByRole('checkbox')).toHaveLength(5);
+        expect(byDate().queryByRole('checkbox', { name: /POL-TEST-6/ })).toBeNull();
+        fireEvent.click(pick(/لغوشده/));
+        expect(pick(/POL-TEST-4/)).toBeDisabled();
+        fireEvent.click(pick(/POL-TEST-3/));
+        expect(pick(/POL-TEST-1.*معتبر/)).toBeDisabled();
+        fireEvent.click(pick(/لغوشده/));
+        expect(pick(/POL-TEST-3/)).toHaveAccessibleName(/بیمه‌نامهٔ اول/);
+        expect(comparePicked()).toBeDisabled();
+        enterEnd('۱۴۰۵/۱۰/۲۲');
+        expect(pick(/POL-TEST-3/)).not.toBeChecked();
+        fireEvent.click(pick(/POL-TEST-4/));
+        selectCoverage('COMPREHENSIVE');
+        expect(pick(/POL-TEST-4/)).not.toBeChecked();
+        expect(byDate().getAllByRole('checkbox')).toHaveLength(2);
+      });
+
+      it.each([
+        { ...quoteLinks, assetId: 'AST-OTHER' },
+        { ...quoteLinks, context: 'other-org' },
+      ])('drops both open and pending pairs when the asset or context changes to %j', (next) => {
+        const { rerender } = render(<AssetRecords {...pairProps} />);
+        enterDate(day);
+        fireEvent.click(pick(/معتبر/));
+        fireEvent.click(pick(/لغوشده/));
+        fireEvent.click(comparePicked());
+        fireEvent.click(pick(/لغوشده/));
+        rerender(<AssetRecords {...pairProps} quoteLinks={next} />);
+        expect(screen.queryByRole('table', comparisonTable)).toBeNull();
+        enterDate(day);
+        expect(pick(/لغوشده/)).not.toBeChecked();
+        expect(comparePicked()).toBeDisabled();
+      });
+
+      it('invalidates pending picks on a changed history anchor or revoked policy access', () => {
+        const { rerender } = render(<AssetRecords {...pairProps} />);
+        enterDate(day);
+        fireEvent.click(pick(/معتبر/));
+        fireEvent.click(pick(/لغوشده/));
+        const refreshed = ok([activeRecord, { ...cancelledRecord, historyAnchor: 'new-anchor' }]);
+        rerender(<AssetRecords {...pairProps} policies={refreshed} />);
+        expect(comparePicked()).toBeDisabled();
+        expect(pick(/معتبر/)).not.toBeChecked();
+        fireEvent.click(pick(/لغوشده/));
+        rerender(<AssetRecords {...pairProps} policies={{ kind: 'FORBIDDEN' }} />);
+        expect(screen.queryByRole('checkbox', { name: /لغوشده/ })).toBeNull();
+        rerender(<AssetRecords {...pairProps} policies={refreshed} />);
+        enterDate(day);
+        expect(pick(/لغوشده/)).not.toBeChecked();
+      });
+
       it('joins adjacent and overlapping periods across midnight only within one coverage', () => {
         const finish = '2027-01-13T20:30:00.000Z';
         const gapStart = '2027-01-12T20:30:00.000Z';
