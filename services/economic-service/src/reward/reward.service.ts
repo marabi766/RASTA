@@ -113,6 +113,7 @@ export interface PurchaseDetail extends RewardOwner {
   totalPoints: number;
   grossPoints: number;
   outstandingRuleCount?: number;
+  outstandingPoints?: number;
   grants: (RewardOwner & {
     id: string;
     triggerEvent: typeof PURCHASE_TRIGGER;
@@ -201,6 +202,22 @@ async function purchaseReservationPoints(
     reserved.set(ruleId, points);
   }
   return reserved;
+}
+
+// A posted rule is discharged even if its grant differs from its reservation.
+// Only missing evidence for a still-unposted rule makes the remainder unknown.
+function outstandingReservationPoints(
+  outstanding: ReadonlySet<string>,
+  reserved: ReadonlyMap<string, number>,
+): number | undefined {
+  let total = 0;
+  for (const id of outstanding) {
+    const points = reserved.get(id);
+    if (points === undefined) return undefined;
+    total += points;
+  }
+  if (!Number.isSafeInteger(total)) throw RastaError.forbidden();
+  return total;
 }
 
 // An opaque discriminator for simultaneous decisions, never an authorization credential.
@@ -1518,12 +1535,18 @@ export class RewardService {
           if (frozen.has(ruleId)) matchedGrants.set(id, ruleId);
           outstanding.delete(ruleId);
         }
-        const reserved = matchedGrants.size
-          ? await purchaseReservationPoints(tx, scope, anchor.sourceReference, frozen)
-          : undefined;
+        const reserved =
+          matchedGrants.size || includeReservedPoints
+            ? await purchaseReservationPoints(tx, scope, anchor.sourceReference, frozen)
+            : undefined;
+        const outstandingPoints =
+          includeReservedPoints && reserved
+            ? outstandingReservationPoints(outstanding, reserved)
+            : undefined;
         return {
           ...detail,
           outstandingRuleCount: outstanding.size,
+          ...(outstandingPoints !== undefined && { outstandingPoints }),
           grants: grants.map((grant) => {
             const ruleId = matchedGrants.get(grant.id);
             const expected = ruleId === undefined ? undefined : reserved?.get(ruleId);

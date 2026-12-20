@@ -2114,17 +2114,31 @@ it('shows outstanding rules separately from posted purchase points and omits una
   const history = await render(query);
   const label = 'تعداد قواعدی که هنوز امتیازشان ثبت نشده است';
   expect(history).not.toContain(label);
+  expect(history).not.toContain('امتیاز رزروشده در انتظار ثبت');
   expect(history).not.toContain('ارزیابی اولیه');
   const detail = detailToken(history);
   const read = () => render({ ...query, detail });
   const { id, triggerEvent, points, grantedAt } = purchaseGrant;
   const row = { ...owner, id, triggerEvent, points, grantedAt };
   const posted = { ...owner, totalPoints: 1234, grossPoints: 1200, grants: [row] };
+  answer({
+    ...posted,
+    grants: [{ ...row, matchesEvaluation: true }],
+    outstandingRuleCount: 1,
+    outstandingPoints: 5,
+  });
+  const partial = await read();
+  expect(partial).toMatch(/امتیاز رزروشده در انتظار ثبت<\/span><strong[^>]*>۵ امتیاز<\/strong>/);
+  expect(partial).toContain('در جمع این خرید و موجودی فعلی شما محاسبه نشده‌اند');
+  expect(partial).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱٬۲۰۰ امتیاز<\/strong>/);
+  expect(partial).toContain('>۱٬۲۳۴</dd>');
+  expectNotDisclosed(partial, [id, 'IRR', '۱٬۲۰۵', '۱٬۲۳۹', 'includeReservedPoints']);
   answer({ ...posted, outstandingRuleCount: 1 });
   for (const page of [await read(), await read()]) {
     expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۱٬۲۰۰ امتیاز.*تعداد قواعدی.*>۱<\/strong>/);
     expect(page).toContain('>۱٬۲۳۴</dd>');
     expect(page).not.toContain('۱۵ امتیاز');
+    expect(page).toMatch(/امتیاز رزروشده در انتظار ثبت<\/span><strong[^>]*>نامشخص<\/strong>/);
     expect(page).toContain('تطبیق با ارزیابی اولیه نامشخص است');
   }
   answer({
@@ -2136,12 +2150,14 @@ it('shows outstanding rules separately from posted purchase points and omits una
       { ...row, matchesEvaluation: false },
     ],
     outstandingRuleCount: 0,
+    outstandingPoints: 0,
   });
   for (const page of [await read(), await read()]) {
     expect(page).toMatch(
       /جمع ناخالص امتیازهای این خرید.*۱٬۲۱۵ امتیاز.*تعداد قواعدی.*>۰<\/strong>.*۱۵ امتیاز.*۱٬۲۰۰ امتیاز/,
     );
     expect(page).toContain('>۱٬۲۴۹</dd>');
+    expect(page).toMatch(/امتیاز رزروشده در انتظار ثبت<\/span><strong[^>]*>۰ امتیاز<\/strong>/);
     expect(page).toMatch(
       /۱۵ امتیاز.*مطابق با قواعد ارزیابی اولیه.*۱٬۲۰۰ امتیاز.*خارج از قواعد ارزیابی اولیه/,
     );
@@ -2159,6 +2175,7 @@ it('shows outstanding rules separately from posted purchase points and omits una
     'grants=',
   ]);
   expect(unknown).not.toContain(label);
+  expect(unknown).toMatch(/امتیاز رزروشده در انتظار ثبت<\/span><strong[^>]*>نامشخص<\/strong>/);
 });
 
 it('keeps excess and shortfall separate across all matched grants even when only unmatched rows are shown', async () => {
@@ -2341,6 +2358,14 @@ it('rejects invalid purchase links, mismatched owners, missing anchors and inexa
     { outstandingRuleCount: null },
     { outstandingRuleCount: '1' },
     { outstandingRuleCount: Number.MAX_SAFE_INTEGER + 1 },
+    ...[-1, 0, 1.5, 1_000_001, '5', null].map((outstandingPoints) => ({ outstandingPoints })),
+    { outstandingRuleCount: undefined, outstandingPoints: 5 },
+    { outstandingRuleCount: 0, outstandingPoints: 5, grants: [verified] },
+    { outstandingRuleCount: 2, outstandingPoints: 1 },
+    {
+      outstandingRuleCount: Number.MAX_SAFE_INTEGER,
+      outstandingPoints: Number.MAX_SAFE_INTEGER + 1,
+    },
     { evaluation: { subjectUserId: 'USR-B', ruleIds: ['private-rule'] } },
     { grants: [{ ...row, matchesEvaluation: true, ruleId: 'private-rule' }] },
     { grants: [{ ...row, matchesEvaluation: true, userId: 'USR-B' }] },
