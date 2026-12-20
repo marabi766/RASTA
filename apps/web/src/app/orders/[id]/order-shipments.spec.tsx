@@ -107,6 +107,7 @@ const listPath = '/v1/shipments?limit=20&side=consignee';
 const gateway = jest.mocked(callGateway);
 const heading = 'رهگیری محموله فیزیکی';
 const warning = /فهرست محموله‌ها کامل نیست/;
+const shipmentList = { name: /مشاهدهٔ فهرست محموله‌های/ };
 const receipt = { name: 'تأیید دریافت' };
 
 function page(items: object[], nextCursor: string | null = null): object {
@@ -219,6 +220,7 @@ it('reads successive consignee pages without warehouse access and binds each tra
   }
   expect(document.body.innerHTML).not.toMatch(/private-carrier|private-code|WHS_PRIVATE/);
   expect(screen.queryByText(warning)).toBeNull();
+  expect(screen.queryByRole('link', shipmentList)).toBeNull();
   const form = screen.getByRole('form', receipt);
   const check = within(form).getByRole('checkbox');
   expect(check).toBeRequired();
@@ -381,6 +383,7 @@ it('skips unrelated references and suppliers and never grants receipt from deliv
 it('distinguishes no visible matches from delivery or an incomplete read', async () => {
   await visit([page([])]);
   expect(screen.getByText(/در فهرست قابل مشاهده/)).toBeVisible();
+  expect(screen.queryByRole('link', shipmentList)).toBeNull();
   expect(screen.queryByText(warning)).toBeNull();
   expect(screen.queryByText('تحویل‌شده')).toBeNull();
   expect(screen.getByRole('form', receipt)).toBeVisible();
@@ -422,9 +425,113 @@ it('bounds pagination and marks partial evidence without changing the order', as
   expect(screen.queryByRole('form', receipt)).toBeNull();
 });
 
+async function followShipmentList(link: HTMLAnchorElement) {
+  const url = new URL(link.href);
+  expect(url.pathname).toBe('/inventory');
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const result = await InventoryPage({
+    searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+  });
+  const { children } = result.props as { children: ReactNode };
+  return within(render(<>{children}</>).container);
+}
+
+it.each([
+  ['consignee', 'ورودی', 'BUYER', { current: { ...order, availableActions: [] } }],
+  [
+    'origin',
+    'خروجی',
+    'SUPPLIER',
+    { ...supplier, roles: ['SUPPLIER', 'FLEET_MANAGER'] as string[] },
+  ],
+] as const)(
+  'opens the %s shipment beyond the order scan without granting receipt',
+  async (side, label, role, viewer) => {
+    const cursors = Array.from({ length: 5 }, (_, i) => created.id.slice(0, -1) + i);
+    const prefix = cursors.map((id) => page([{ ...created, id, orderReference: null }], id));
+    const session = await visit(prefix, viewer);
+    expect(inventoryReads()).toHaveLength(prefix.length);
+    expect(screen.getByText(/نمی‌توان تحویل کل سفارش را نتیجه گرفت/)).toBeVisible();
+    expect(screen.queryByText(delivered.id)).toBeNull();
+    expect(screen.queryByRole('form', receipt)).toBeNull();
+    let link = screen.getByRole<HTMLAnchorElement>('link', shipmentList);
+    const context = pageContext(session);
+    expect(link).toHaveAccessibleName(`مشاهدهٔ فهرست محموله‌های ${label} سازمان`);
+    expect(link).toHaveAttribute(
+      'href',
+      `/inventory?side=${side}&${CONTEXT_PARAM}=${context}#shipments`,
+    );
+
+    const path = `/v1/shipments/${delivered.id}`;
+    const list = `/v1/shipments?limit=20&side=${side}`;
+    const pages = [...prefix, page([delivered])];
+    gateway.mockClear();
+    gateway.mockImplementation(async ({ path: request }) => {
+      const correlationId = 'test-read';
+      if (request.startsWith('/v1/warehouses?')) return { data: page([]), correlationId };
+      if (request.startsWith('/v1/shipments?')) return { data: pages.shift(), correlationId };
+      if (request === path) return { data: delivered, correlationId };
+      if (request === `${path}/tracking`)
+        return { data: { ...delivered, shipmentId: delivered.id, events: [] }, correlationId };
+      if (request === `/v1/orders/${ORDER_ID}`) return { data: viewer.current, correlationId };
+      throw new Error('Unexpected read');
+    });
+    let inventory = await followShipmentList(link);
+    expect(inventory.getByRole('heading', { name: 'محموله‌ها' })).toHaveAttribute(
+      'id',
+      'shipments',
+    );
+    expect(inventoryReads()[0]?.path).toBe(list);
+    for (const cursor of cursors) {
+      link = inventory.getByRole<HTMLAnchorElement>('link', { name: 'محموله‌های بعدی' });
+      expect(link).toHaveAttribute(
+        'href',
+        `/inventory?side=${side}&scursor=${cursor}&${CONTEXT_PARAM}=${context}`,
+      );
+      inventory = await followShipmentList(link);
+      expect(inventoryReads().at(-1)?.path).toBe(`${list}&cursor=${cursor}`);
+    }
+    const detail = inventory.getByRole<HTMLAnchorElement>('link', { name: delivered.id });
+    expect(detail).toHaveAttribute(
+      'href',
+      `/inventory/shipments/${delivered.id}?from=inventory&${CONTEXT_PARAM}=${context}`,
+    );
+    const url = new URL(detail.href);
+    const result = await ShipmentPage({
+      params: Promise.resolve({ id: url.pathname.slice('/inventory/shipments/'.length) }),
+      searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+    });
+    const { children } = result.props as { children: ReactNode };
+    const view = within(render(<>{children}</>).container);
+    expect(view.getByRole('link', { name: 'مشاهدهٔ سفارش' })).toHaveAttribute(
+      'href',
+      `/orders/${ORDER_ID}?role=${role}&${CONTEXT_PARAM}=${context}`,
+    );
+    expect(screen.queryByRole('form', receipt)).toBeNull();
+    for (const { credential } of inventoryReads()) {
+      expect(credentialHeaders(credential)['x-organization-id']).toBe(session.organizationId);
+    }
+  },
+);
+
+it('rejects the incomplete list link before reads after an organization switch', async () => {
+  const session = await visit([page([], 'loop'), page([], 'loop')]);
+  const link = screen.getByRole<HTMLAnchorElement>('link', shipmentList);
+  jest.mocked(currentSession).mockResolvedValue({
+    ...session,
+    organizationId: STRANGER,
+    accessToken: actingAccessToken(STRANGER, ['ORGANIZATION_ADMIN']),
+  });
+  gateway.mockClear();
+  const inventory = await followShipmentList(link);
+  expect(gateway).not.toHaveBeenCalled();
+  expect(inventory.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+});
+
 it('discards earlier matches if the inventory service denies the next page', async () => {
   await visit([page([delivered], 'next'), new GatewayRequestError(403, 'test-read')]);
   expect(inventoryReads()).toHaveLength(2);
+  expect(screen.queryByRole('link', shipmentList)).toBeNull();
   expect(screen.queryByText(heading)).toBeNull();
   expect(screen.queryByText(delivered.id)).toBeNull();
   expect(screen.getByRole('form', receipt)).toBeVisible();
@@ -465,6 +572,7 @@ it.each([
 ])('does not request shipments for %s', async (_reason, options) => {
   await visit([page([delivered])], options);
   expect(inventoryReads()).toHaveLength(0);
+  expect(screen.queryByRole('link', shipmentList)).toBeNull();
   expect(screen.queryByText(heading)).toBeNull();
   expect(screen.queryByRole('link', { name: /انتخاب انبار/ })).toBeNull();
   expect(screen.queryByText(delivered.id)).toBeNull();
