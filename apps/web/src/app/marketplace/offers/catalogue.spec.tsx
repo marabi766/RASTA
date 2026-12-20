@@ -1,7 +1,7 @@
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { SUBMISSION_FIELD } from '@/lib/form-fields';
+import { BASELINE_FIELD, FLASH_PARAM, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatMoney } from '@/lib/format';
 import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
@@ -661,6 +661,121 @@ it('retries an uncertain receipt with the same absolute stock, revision and key'
   }
 });
 
+async function confirmedFilters(
+  fields: FormData,
+  expected: Record<string, string>,
+): Promise<Record<string, string>> {
+  const redirect = await submitSellerOffer({ kind: 'IDLE' }, fields).catch(
+    (error: Error & { digest: string }) => {
+      expect(error.message).toBe('NEXT_REDIRECT');
+      return error.digest.split(';')[2];
+    },
+  );
+  if (typeof redirect !== 'string') throw new Error('Missing redirect');
+  const url = new URL(redirect, 'http://portal.test');
+  expect(url.origin + url.pathname).toBe('http://portal.test/marketplace/offers');
+  const params = Object.fromEntries(url.searchParams);
+  expect(params).toEqual({ ...boundQuery(seller, expected), [FLASH_PARAM]: expect.any(String) });
+  return params;
+}
+
+const draftSearch = 'لنت &ctx=ORG_B';
+
+async function openDraft(filters: Record<string, string>): Promise<FormData> {
+  jest.clearAllMocks();
+  jest.mocked(currentSession).mockResolvedValue(seller);
+  jest.mocked(callGatewayWrite).mockReset();
+  jest
+    .mocked(callGateway)
+    .mockReset()
+    .mockResolvedValueOnce(response({ items: [{ ...saved, status: 'DRAFT' }], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const view = render(await sellerPage(boundQuery(seller, { ...filters, cursor: 'OFR_2' })));
+  fireEvent.click(screen.getByText('ویرایش پیشنهاد'));
+  fireEvent.click(screen.getByRole('checkbox', { name: 'انتشار پیش‌نویس برای خریداران' }));
+  const button = screen.getByRole<HTMLButtonElement>('button', { name: 'ذخیره و انتشار' });
+  const fields = new FormData(button.form!);
+  view.unmount();
+  return fields;
+}
+
+it.each([
+  { status: 'DRAFT', offerQ: draftSearch },
+  { status: 'DRAFT', offerQ: '' },
+  { status: '', offerQ: draftSearch },
+])(
+  'refreshes the first matching page after publishing with $status / $offerQ',
+  async ({ status, offerQ }) => {
+    const filters: Record<string, string> = status ? { status } : {};
+    const fields = await openDraft({ ...filters, offerQ: `  ${offerQ}  ` });
+    const published = { ...saved, revision: '2026-10-20T12:00:00.001Z' };
+    jest.mocked(callGatewayWrite).mockResolvedValueOnce(response(published));
+    const params = await confirmedFilters(fields, { ...filters, ...(offerQ && { offerQ }) });
+    expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+    expect(jest.mocked(callGatewayWrite).mock.calls[0]![0].body).toStrictEqual({
+      status: 'PUBLISHED',
+      expectedRevision: saved.revision,
+    });
+    const reads = jest
+      .mocked(callGateway)
+      .mockResolvedValueOnce(response({ items: status ? [] : [published], nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const view = render(await sellerPage(params));
+    const query = new URLSearchParams({ ...filters, ...(offerQ && { q: offerQ }) });
+    expect(reads.mock.calls[2]![0].path).toBe('/v1/offers?' + query);
+    expect(screen.getByText('درخواست شما ثبت شد')).toBeInTheDocument();
+    if (status) {
+      expect(screen.queryByText(saved.id)).not.toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'پیش‌نویس' })).toHaveAttribute(
+        'aria-current',
+        'page',
+      );
+    } else {
+      expect(screen.getByText(saved.id)).toBeInTheDocument();
+    }
+    view.unmount();
+
+    const other = {
+      ...seller,
+      organizationId: 'ORG_B',
+      accessToken: actingAccessToken('ORG_B', ['SUPPLIER']),
+    };
+    prepareSearch();
+    jest.mocked(currentSession).mockResolvedValue(other);
+    render(await sellerPage(params));
+    expect(reads.mock.calls[0]![0]).toMatchObject({
+      path: '/v1/offers',
+      credential: { organizationId: other.organizationId },
+    });
+    expect(screen.queryByText('درخواست شما ثبت شد')).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue(draftSearch)).not.toBeInTheDocument();
+  },
+);
+
+it('rejects forged return fields, altered signed search and another tenant before writing', async () => {
+  const fields = await openDraft({ status: 'DRAFT', offerQ: draftSearch });
+  for (const field of ['status', 'offerQ', 'cursor', 'ctx', 'returnTo']) {
+    fields.set(field, '//other.test');
+    await expect(submitSellerOffer({ kind: 'IDLE' }, fields)).resolves.toEqual({ kind: 'INVALID' });
+    fields.delete(field);
+  }
+  const stamp = String(fields.get(BASELINE_FIELD));
+  const [body, signature] = stamp.split('.');
+  const original = Buffer.from(body!, 'base64url').toString();
+  expect(original).toContain(draftSearch);
+  const changed = Buffer.from(original.replace(draftSearch, 'other')).toString('base64url');
+  fields.set(BASELINE_FIELD, changed + '.' + signature);
+  await expect(submitSellerOffer({ kind: 'IDLE' }, fields)).resolves.toEqual({ kind: 'STALE' });
+  fields.set(BASELINE_FIELD, stamp);
+  jest.mocked(currentSession).mockResolvedValue({
+    ...seller,
+    organizationId: 'ORG_B',
+    accessToken: actingAccessToken('ORG_B', ['SUPPLIER']),
+  });
+  await expect(submitSellerOffer({ kind: 'IDLE' }, fields)).resolves.toEqual({ kind: 'STALE' });
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
 it.each([0, 2])(
   'keeps stock %i visible until explicit save and reopens the filtered list without a stale cursor',
   async (initial) => {
@@ -718,13 +833,7 @@ it.each([0, 2])(
         revision: '2026-10-20T12:00:00.001Z',
       }),
     );
-    const redirect = await submitSellerOffer({ kind: 'IDLE' }, fields).catch(
-      (error: Error & { digest: string }) => {
-        expect(error.message).toBe('NEXT_REDIRECT');
-        return error.digest.split(';')[2];
-      },
-    );
-    if (typeof redirect !== 'string') throw new Error('Missing redirect');
+    const params = await confirmedFilters(fields, query);
     expect(callGatewayWrite).toHaveBeenCalledTimes(1);
     const [patch] = jest.mocked(callGatewayWrite).mock.calls[0]!;
     expect(patch).toMatchObject({
@@ -738,9 +847,6 @@ it.each([0, 2])(
       expectedRevision: original.revision,
     });
     view.unmount();
-    const params = Object.fromEntries(new URL(redirect, 'http://portal.test').searchParams);
-    expect(params).toMatchObject(boundQuery(seller, query));
-    expect(params).not.toHaveProperty('cursor');
     reads
       .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
       .mockResolvedValueOnce(response({ simulated: true }));

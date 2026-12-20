@@ -26,7 +26,7 @@ export async function submitSellerOffer(previous: OfferState, form: FormData): P
       if (retry && typeof previous.values !== 'string') return { kind: 'STALE' };
       const result = await saveSellerOffer(session, form, retry ? previous.values : undefined);
       if (result.kind === 'SAVED')
-        redirect(flashHref(session, '/marketplace/offers', 'offers', OFFER_SAVED, result.worklist));
+        redirect(flashHref(session, '/marketplace/offers', 'offers', OFFER_SAVED, result.filters));
       return result;
     },
     (correlationId, _attempt, held) => ({
