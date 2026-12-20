@@ -52,10 +52,20 @@ const preview = {
   offers: { sampleA: offer, sampleB: { ...offer, premiumMinor: '510000' } },
 };
 const choiceProps = { samples, newSaleOffers: preview.offers };
+const premiumLabel = 'سقف حق بیمه (ریال)';
+const deductibleLabel = 'سقف فرانشیز (ریال)';
+function setCeiling(name: string, value: string): void {
+  fireEvent.change(screen.getByRole('textbox', { name }), { target: { value } });
+}
 function expectNoReceipt(renewalPolicyId: string | null): void {
   expect(screen.queryByText(/^رسید شبیه‌سازی|هیچ پرداختی انجام نشد/)).toBeNull();
   // Only current new-sale choices may show amounts before a receipt is verified.
-  expect(screen.queryAllByText(/ریال/).map((node) => node.textContent)).toEqual(
+  expect(
+    screen
+      .queryAllByText(/ریال/)
+      .map((node) => node.textContent)
+      .filter((text) => text !== premiumLabel && text !== deductibleLabel),
+  ).toEqual(
     renewalPolicyId === null
       ? [
           'حق بیمه ۵۰۰٬۰۰۰ ریال',
@@ -149,6 +159,136 @@ describe('new-sale choices', () => {
   const firstTerms = 'حق بیمه ۵۰۰٬۰۰۰ ریال فرانشیز ۳۵٬۰۰۰ ریال';
   const secondTerms = 'حق بیمه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال فرانشیز ۰ ریال';
   const reviewB = { name: 'بررسی پیشنهاد ' + samples.sampleB };
+  const reviewA = { name: 'بررسی پیشنهاد ' + samples.sampleA };
+  const noMatch = /هیچ‌یک از پیشنهادهای موجود با سقف‌های واردشده/;
+
+  it('applies both inclusive ceilings exactly, including zero and a one-rial difference above safe integer precision', () => {
+    render(salePage(offers, false));
+    setCeiling(premiumLabel, '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶');
+    expect(screen.queryByRole('button', reviewB)).toBeNull();
+    expect(screen.getByRole('button', reviewA)).toHaveAccessibleDescription(firstTerms);
+    setCeiling(deductibleLabel, '٣٤٩٩٩');
+    expect(screen.getByText(noMatch)).toBeVisible();
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    setCeiling(deductibleLabel, '۳۵٬۰۰۰');
+    setCeiling(premiumLabel, '500,000');
+    expect(screen.getByRole('button', reviewA)).toHaveAccessibleDescription(firstTerms);
+    setCeiling(premiumLabel, '499999');
+    expect(screen.getByText(noMatch)).toBeVisible();
+    setCeiling(deductibleLabel, '۰');
+    setCeiling(premiumLabel, '9223372036854775807');
+    expect(screen.getByRole('button', reviewB)).toHaveAccessibleDescription(secondTerms);
+    expect(screen.queryByRole('button', reviewA)).toBeNull();
+    setCeiling(premiumLabel, '');
+    setCeiling(deductibleLabel, '');
+    expect(screen.getAllByRole('button', { name: /^بررسی پیشنهاد/ })).toHaveLength(2);
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('blocks malformed, negative, fractional or overflowing limits without silently dropping the constraint', () => {
+    render(salePage(offers, false));
+    for (const invalid of ['-1', '1e6', '۲٫۵', '500,00', '9223372036854775808']) {
+      setCeiling(premiumLabel, invalid);
+      expect(screen.getByRole('textbox', { name: premiumLabel })).toBeInvalid();
+      expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+      expect(screen.queryByText(noMatch)).toBeNull();
+    }
+    setCeiling(premiumLabel, '');
+    setCeiling(deductibleLabel, '1.0');
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toBeInvalid();
+    expect(screen.queryByRole('button', reviewB)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('ignores a withdrawn sample and cannot submit the remaining unsigned match', () => {
+    const { rerender } = render(salePage({ ...offers, sampleB: { status: 'UNAVAILABLE' } }, false));
+    setCeiling(deductibleLabel, '0');
+    expect(screen.getByText(noMatch)).toBeVisible();
+    rerender(salePage(offers, false, { sampleA: review.tokens.sampleA }));
+    setCeiling(deductibleLabel, '0');
+    expect(screen.getByText(/بررسی پیشنهادهای مطابق با سقف‌ها در دسترس نیست/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('clears stale choices and sends only the explicitly reviewed matching baseline and CSRF', async () => {
+    action.mockResolvedValueOnce({
+      kind: 'REVIEWED',
+      sample: 'sampleB',
+      window: coverageWindow,
+      offer: second,
+      confirmation: 'signed-b',
+    });
+    render(salePage(offers, true));
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
+    setCeiling(deductibleLabel, '0');
+    expect(screen.queryByRole('radio', { name: samples.sampleA })).toBeNull();
+    const radio = screen.getByRole('radio', { name: samples.sampleB });
+    expect(radio).not.toBeChecked();
+    expect(screen.queryByRole('button', reviewB)).toBeNull();
+    fireEvent.click(radio);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', reviewB));
+    expect(await screen.findByRole('button', confirm)).toBeVisible();
+    expect(screen.queryByRole('textbox', { name: deductibleLabel })).toBeNull();
+    const [assetId, policy, , form] = action.mock.calls[0]!;
+    expect([assetId, policy]).toEqual([review.assetId, null]);
+    expect(Array.from(form.entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, review.tokens.sampleB],
+    ]);
+    fireEvent.click(screen.getByRole('button', discard));
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('0');
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires an explicit choice for a single matching renewal and resets ceilings across scopes', () => {
+    const page = (recoveryKey: string) => (
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection={false}
+        review={{ ...review, recoveryKey, renewalPolicyId: policyId, preview }}
+      />
+    );
+    const { rerender } = render(page('scope-a'));
+    setCeiling(premiumLabel, '500000');
+    expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+    expect(screen.queryByRole('radio', { name: samples.sampleB })).toBeNull();
+    expect(screen.queryByRole('button', reviewA)).toBeNull();
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
+    expect(screen.getByRole('button', reviewA)).toBeVisible();
+    rerender(page('scope-b'));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('');
+    expect(screen.getByRole('radio', { name: samples.sampleB })).not.toBeChecked();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('can compare read-only offers without exposing any review or persisting ceilings across contexts', () => {
+    const page = (context: string) => (
+      <AssetRecords
+        now={new Date('2027-01-10T08:00:00Z')}
+        inspections={{ kind: 'OK', data: [] }}
+        policies={{ kind: 'OK', data: [] }}
+        quoteLinks={{ assetId: review.assetId, context }}
+        renewal={undefined}
+        quotes={{ kind: 'OK', data: { source: 'FIXTURE', window: coverageWindow, offers } }}
+      />
+    );
+    const { rerender } = render(page('context-a'));
+    setCeiling(deductibleLabel, '0');
+    const matches = screen.getByText(/پیشنهادهای مطابق با سقف‌ها/);
+    expect(matches).toHaveTextContent(samples.sampleB);
+    expect(matches).not.toHaveTextContent(samples.sampleA);
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    rerender(page('context-b'));
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('');
+    expect(action).not.toHaveBeenCalled();
+  });
 
   it('describes each direct review button with its own exact amounts', () => {
     render(salePage(offers, false));
