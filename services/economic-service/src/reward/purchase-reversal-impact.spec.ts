@@ -9,6 +9,7 @@ import {
 import {
   readPurchaseReversalImpact,
   readPurchaseReversalRuleBreakdown,
+  readPurchaseReversalRuleReport,
   readPurchaseReversalSummary,
 } from './purchase-reversal-impact';
 
@@ -16,6 +17,7 @@ const buyer = 'test-buyer';
 const order = `ORD_${'1'.repeat(26)}`;
 const settlement = `STL_${'2'.repeat(26)}`;
 const reversalId = `SRV_${'3'.repeat(26)}`;
+const frozenRuleId = `RWR_${'4'.repeat(26)}`;
 const principal = createSystemContext({
   organizationId: buyer,
   callerService: 'economic-service',
@@ -68,6 +70,8 @@ describe('internal purchase reversal impact', () => {
     const db = { $queryRaw: jest.fn() };
     const resolve = () => readPurchaseReversalCase(db, buyer, reversalId);
     await expect(caller ? runWithContext(caller, resolve) : resolve()).resolves.toBeNull();
+    const report = () => readPurchaseReversalRuleReport(db, buyer, frozenRuleId);
+    await expect(caller ? runWithContext(caller, report) : report()).resolves.toBeNull();
     for (const cases of caseReaders) {
       const read = (): Promise<unknown> => cases(db, buyer, order, settlement);
       await expect(caller ? runWithContext(caller, read) : read()).resolves.toBeNull();
@@ -86,6 +90,64 @@ describe('internal purchase reversal impact', () => {
       }
     }
     expect(db.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  describe('frozen rule report', () => {
+    const totals = {
+      settlementCount: 2n,
+      purchaseCount: 2n,
+      postedGrantCount: 1n,
+      postedGrossPoints: 5n,
+      missingReservationDetailCount: 1n,
+      knownOutstandingFrozenPoints: 7n,
+      missingOutstandingReservationDetailCount: 0n,
+    };
+
+    it('requires an exact rule identifier before querying', async () => {
+      const db = { $queryRaw: jest.fn() };
+      await runWithContext(principal, async () => {
+        for (const key of ['', ' ', order, 'RWR_invalid', frozenRuleId + ' ']) {
+          await expect(readPurchaseReversalRuleReport(db, buyer, key)).resolves.toBeNull();
+        }
+      });
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('projects only rule totals from one snapshot', async () => {
+      const db = {
+        $queryRaw: jest.fn().mockResolvedValue([{ ...totals, userId: 'private', order }]),
+      };
+      await expect(
+        runWithContext(principal, () => readPurchaseReversalRuleReport(db, buyer, frozenRuleId)),
+      ).resolves.toStrictEqual({
+        ruleId: frozenRuleId,
+        settlementCount: 2,
+        purchaseCount: 2,
+        postedGrantCount: 1,
+        postedGrossPoints: 5n,
+        missingReservationDetailCount: 1,
+        outstandingFrozenGrantCount: 1,
+        knownOutstandingFrozenPoints: 7n,
+        missingOutstandingReservationDetailCount: 0,
+      });
+      expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { rows: [] },
+      { rows: [totals, totals] },
+      { rows: [{ ...totals, settlementCount: 1n }] },
+      { rows: [{ ...totals, settlementCount: 9007199254740992n }] },
+      { rows: [{ ...totals, postedGrantCount: 3n }] },
+      { rows: [{ ...totals, postedGrossPoints: 0n }] },
+      { rows: [{ ...totals, missingReservationDetailCount: 2n }] },
+      { rows: [{ ...totals, missingOutstandingReservationDetailCount: 1n }] },
+    ])('refuses absent or inconsistent aggregates (case %#)', async ({ rows }) => {
+      const db = { $queryRaw: jest.fn().mockResolvedValue(rows) };
+      await expect(
+        runWithContext(principal, () => readPurchaseReversalRuleReport(db, buyer, frozenRuleId)),
+      ).resolves.toBeNull();
+    });
   });
 
   it('rejects blank keys instead of falling back to an order lookup', async () => {
