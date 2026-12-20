@@ -9,6 +9,8 @@ import { ProcurementAccess } from '../src/access/access';
 import type { ProcurementEnv } from '../src/config/env';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
 import type { ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import { createEnqueueDecisionAudit } from '../src/purchase-order/approval-decision-audit';
+import { createRecordApprovalDecision } from '../src/purchase-order/approval-decision-store';
 import {
   recordApprovalRequest,
   type ApprovalRequestPreview,
@@ -59,6 +61,7 @@ const authority = newOrganizationId();
 const supplier = newOrganizationId();
 const withdrawn = newOrganizationId();
 const grant = { organizationId: authority, roles: [role] };
+const firstReviewer = { userId: 'USR_FIRST_REVIEWER', issuer: 'issuer', subject: 'first-reviewer' };
 const caller: RequestContext = {
   ...grant,
   organizationIds: [authority],
@@ -82,6 +85,7 @@ function preview(
   revision = 1,
   quantity = 3,
   authorityOrganizationId = authority,
+  nextAuthority = authorityOrganizationId,
 ): ApprovalRequestPreview {
   const step = {
     authorityOrganizationId,
@@ -89,7 +93,13 @@ function preview(
     label: 'بررسی سفارش',
     stepOrder: 2,
   } as const;
-  const steps: ApprovalRequestPreview['steps'] = [step, { ...step, role: laterRole, stepOrder: 3 }];
+  const last = {
+    ...step,
+    authorityOrganizationId: nextAuthority,
+    role: laterRole,
+    stepOrder: 4,
+  } as const;
+  const belowThreshold = { ...step, maxAmountMinor: '100' };
   return {
     terms: {
       organizationId,
@@ -112,9 +122,9 @@ function preview(
       policyId: 'POP_' + ulid(),
       policyVersion: 2,
       hierarchyVersion: 1,
-      steps: [{ ...step, stepOrder: 1, maxAmountMinor: '100' }, ...steps],
+      steps: [{ ...belowThreshold, stepOrder: 1 }, step, { ...belowThreshold, stepOrder: 3 }, last],
     },
-    steps,
+    steps: [step, last],
   };
 }
 
@@ -319,6 +329,68 @@ describe('approver inbox', () => {
       [approvalId, supplier, unitPriceMinor, terms.amountMinor],
     );
     expect(f.audit).not.toHaveBeenCalled();
+  });
+
+  const prior = {
+    stepOrder: 2,
+    authorityOrganizationId: authority,
+    role,
+    actor: firstReviewer,
+    decision: 'APPROVED',
+  };
+  const later = { roles: [laterRole] };
+  function advancedFixture(history: unknown[]) {
+    const f = fixture();
+    f.read.mockResolvedValue({
+      asOf: now.toISOString(),
+      memberships: [{ ...grant, roles: [role, laterRole] }],
+    });
+    const advanced = { ...f.row, currentStepOrder: 4 };
+    f.query.mockImplementation(async (sql) =>
+      sql.join('').includes('FROM purchase_order_approval_decision') ? history : [advanced],
+    );
+    return f;
+  }
+
+  it('advances from applicable step 2 to 4 with buyer and round scoped evidence', async () => {
+    const f = advancedFixture([prior]);
+    const { approvalId, terms, organizationId, rfqId } = f.row;
+    const item = { approvalId, currentStepOrder: 4, terms };
+    await expect(f.list(later)).resolves.toStrictEqual({ items: [item], nextCursor: null });
+    await expect(f.detail(later)).resolves.toStrictEqual(item);
+    expect(f.query.mock.calls[1]!.slice(1)).toEqual([organizationId, rfqId, approvalId, 2]);
+  });
+
+  it('excludes the former role and the former actor even with the new role', async () => {
+    const f = advancedFixture([prior]);
+    await expect(f.detail()).rejects.toMatchObject({ status: 404 });
+    await expect(f.detail({ ...firstReviewer, ...later })).rejects.toMatchObject({ status: 404 });
+    await expect(f.list({ ...firstReviewer, ...later })).rejects.toMatchObject({ status: 403 });
+    expect(f.open).not.toHaveBeenCalled();
+    expect(f.audit).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    { kind: 'missing', history: [] },
+    { kind: 'duplicate', history: [prior, prior] },
+    { kind: 'skipped', history: [{ ...prior, stepOrder: 3 }] },
+    { kind: 'foreign authority', history: [{ ...prior, authorityOrganizationId: supplier }] },
+    { kind: 'wrong role', history: [{ ...prior, role: laterRole }] },
+    { kind: 'rejected', history: [{ ...prior, decision: 'REJECTED' }] },
+    { kind: 'unknown actor', history: [{ ...prior, actor: null }] },
+  ])('withholds prices for $kind approval evidence', async ({ history }) => {
+    const f = advancedFixture(history);
+    await expect(f.detail(later)).rejects.toMatchObject({ status: 404 });
+    expect(f.open).not.toHaveBeenCalled();
+  });
+
+  it('rejects duplicate current ordinals even when just one has the caller role', async () => {
+    const f = fixture();
+    const duplicate = { ...f.row.steps[0]!, role: laterRole };
+    f.query.mockResolvedValue([{ ...f.row, steps: [...f.row.steps, duplicate] }]);
+    await expect(f.detail()).rejects.toMatchObject({ status: 404 });
+    await expect(f.list()).rejects.toMatchObject({ status: 404 });
+    expect(f.open).not.toHaveBeenCalled();
   });
 
   it('rechecks the applicable step and the requester for every detail read', async () => {
@@ -653,9 +725,15 @@ describe('PostgreSQL approver inbox', () => {
 
   it('checks authority and live conflicts against an evaluated RFQ', () =>
     checkPendingRound('evaluated'));
+  it('moves the inbox across a skipped threshold and excludes the former reviewer', () =>
+    checkPendingRound('advanced'));
+  it('filters duplicate current ordinals before applying the role filter', () =>
+    checkPendingRound('duplicate'));
   it('withholds open and withdrawn quotations', () => checkPendingRound('withdrawn'));
 
-  async function checkPendingRound(state: 'evaluated' | 'withdrawn'): Promise<void> {
+  async function checkPendingRound(
+    state: 'evaluated' | 'withdrawn' | 'advanced' | 'duplicate',
+  ): Promise<void> {
     h.clock.set(null);
     const { api, clock } = h;
     const now = await clock.now(api.prisma.client);
@@ -665,7 +743,8 @@ describe('PostgreSQL approver inbox', () => {
       newOrganizationId(),
       new Date(now.getTime() - 13 * HOUR),
     );
-    const biddingWindowMs = state === 'evaluated' ? 8000 : HOUR;
+    const evaluated = state !== 'withdrawn';
+    const biddingWindowMs = evaluated ? 8000 : HOUR;
     const deadline = new Date(now.getTime() + biddingWindowMs);
     const body = h.issueBody(aggregation, {
       quotationClosingAt: deadline.toISOString(),
@@ -712,7 +791,7 @@ describe('PostgreSQL approver inbox', () => {
       ),
     );
     const { quotationId, revision } = bid;
-    if (state === 'evaluated') {
+    if (evaluated) {
       jest.spyOn(api.get(RfqEvidenceClient), 'fetchChain').mockResolvedValue({
         rfqId: rfqId,
         genesis: bid.previousReceipt,
@@ -756,7 +835,7 @@ describe('PostgreSQL approver inbox', () => {
 
       await evaluator.evaluate(rfqId, { expectedVersion: closed.version + 1 }).expect(200);
     }
-    const draft = preview(
+    const original = preview(
       organizationId,
       rfqId,
       quotationId,
@@ -764,7 +843,17 @@ describe('PostgreSQL approver inbox', () => {
       revision,
       totalQuantity,
       reviewer.organizationId,
+      foreign.organizationId,
     );
+    const duplicate = { ...original.steps[0]!, role: laterRole } as const;
+    const draft =
+      state === 'duplicate'
+        ? {
+            ...original,
+            steps: [...original.steps, duplicate],
+            policy: { ...original.policy, steps: [...original.policy.steps, duplicate] },
+          }
+        : original;
     const buyer = {
       ...caller,
       ...requester,
@@ -779,18 +868,17 @@ describe('PostgreSQL approver inbox', () => {
       prisma.transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM rfq WHERE organization_id=${organizationId} AND id=${rfqId} FOR UPDATE`;
         const rfq = await tx.rfq.findFirstOrThrow({ where: { organizationId, id: rfqId } });
-        const stored =
-          state === 'evaluated'
-            ? {
-                ...draft,
-                terms: {
-                  ...draft.terms,
-                  rank: 1,
-                  rfqVersion: rfq.version,
-                  matrixDigest: (await evaluation.frozenEvaluation(tx, keys, rfq)).matrixDigest,
-                },
-              }
-            : draft;
+        const stored = evaluated
+          ? {
+              ...draft,
+              terms: {
+                ...draft.terms,
+                rank: 1,
+                rfqVersion: rfq.version,
+                matrixDigest: (await evaluation.frozenEvaluation(tx, keys, rfq)).matrixDigest,
+              },
+            }
+          : draft;
         const result = await recordApprovalRequest(tx, stored, {
           clock: h.clock,
           enqueueAudit: createEnqueueRequestAudit(env),
@@ -852,6 +940,14 @@ describe('PostgreSQL approver inbox', () => {
     }
 
     await expect(h.events(reviewer.organizationId, denied)).resolves.toEqual([]);
+    if (state === 'duplicate') {
+      await refused(context(), detail, 'NOT_FOUND', 404);
+      await expect(runWithContext(context(), reader.list)).resolves.toStrictEqual({
+        items: [],
+        nextCursor: null,
+      });
+      return;
+    }
     if (state === 'withdrawn') {
       // A pending row alone cannot authorize an open or withdrawn quotation.
       await refused(context(), detail, 'NOT_FOUND', 404);
@@ -878,6 +974,65 @@ describe('PostgreSQL approver inbox', () => {
       items: [item],
       nextCursor: null,
     });
+
+    if (state === 'advanced') {
+      const former = { ...context(), ...firstReviewer };
+      await runWithContext(former, () =>
+        prisma.transaction(async (tx) => {
+          const decidedAt = (await h.clock.now(tx)).toISOString();
+          const authorityOrganizationId = reviewer.organizationId;
+          const stepOrder = item.currentStepOrder;
+          const decision = 'APPROVED' as const;
+          const changed = await createRecordApprovalDecision()(
+            tx,
+            {
+              organizationId,
+              rfqId,
+              id: approvalId,
+              currentStepOrder: stepOrder,
+              authorityOrganizationId,
+              roles: reviewer.roles,
+              actor: firstReviewer,
+            },
+            {
+              status: 'PENDING',
+              currentStepOrder: 4,
+              step: { stepOrder, actor: firstReviewer, decision, reason: null, decidedAt },
+            },
+          );
+          expect(changed).toBe(1);
+          await createEnqueueDecisionAudit(env)(tx, {
+            organizationId,
+            rfqId,
+            approvalId,
+            authorityOrganizationId,
+            stepOrder,
+            decision,
+            actorId: firstReviewer.userId,
+            decidedAt,
+            requestId: former.requestId,
+            correlationId: former.correlationId,
+          });
+        }),
+      );
+      await refused({ ...context(), ...firstReviewer }, detail, 'NOT_FOUND', 404);
+      await expect(
+        runWithContext({ ...context(), ...firstReviewer }, reader.list),
+      ).resolves.toStrictEqual({
+        items: [],
+        nextCursor: null,
+      });
+      await refused(context({ ...reviewer, roles: [laterRole] }), detail, 'NOT_FOUND', 404);
+      const next = (): RequestContext => context({ ...foreign, roles: [laterRole] });
+      await refused({ ...next(), ...firstReviewer }, detail, 'FORBIDDEN', 404);
+      const advanced = { ...item, currentStepOrder: 4 };
+      await expect(runWithContext(next(), detail)).resolves.toStrictEqual(advanced);
+      await expect(runWithContext(next(), reader.list)).resolves.toStrictEqual({
+        items: [advanced],
+        nextCursor: null,
+      });
+      return;
+    }
 
     await refused(context(), () => reader.detail('POA_' + ulid()), 'NOT_FOUND', 404);
     for (const outsider of [{ ...reviewer, roles: [laterRole] }, foreign]) {
