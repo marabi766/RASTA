@@ -44,6 +44,7 @@ function ledger(overrides = {}) {
       { currency: 'SENTINEL_CURRENCY_XYZ', total: '7777777' },
     ],
     fixtureAmount: '9007199254740993',
+    purchaseReward: { reservedPoints: '40', compensationPoints: '-15', remainingPoints: '25' },
     ...overrides,
   };
 }
@@ -137,6 +138,8 @@ test('every gate has a mutation that turns exactly it red, and the verdict with 
     ['fixed-point', oneDatabase('fixedPointEqual', false)],
     // Restored per-currency total differs from the source's: equality fails, balance still holds.
     ['ledger-equality', (r) => (r.restoredLedger.amountsByCurrency[0].total = '1')],
+    ['purchase-reward-reversal', (r) => (r.restoredLedger.purchaseReward = null)],
+    ['purchase-reward-reversal', (r) => (r.sourceLedger.purchaseReward = null)],
     // A restored wallet no longer matching its postings or holds.
     ['wallet-escrow-and-holds', (r) => (r.restoredLedger.walletMismatches = '1')],
     ['wallet-escrow-and-holds', (r) => (r.restoredLedger.journalMismatches = '1')],
@@ -182,6 +185,7 @@ test('the per-gate split is the CLI predicate: all gates but cleanup green <=> d
     (r) => (r.sourceLedger.journalMismatches = '2'),
     (r) => (r.restoredLedger.entriesChecked = '0'),
     (r) => (r.restoredLedger.fixtureAmount = '1'),
+    (r) => (r.restoredLedger.purchaseReward.remainingPoints = '40'),
     (r) => (r.sourceLedger = null),
     (r) => (r.restoredLedger.amountsByCurrency = []),
   );
@@ -465,6 +469,7 @@ function sandboxedSummary(directory, { without = [] } = {}) {
   for (const name of [
     'backup-restore-drill-summary.mjs',
     'backup-restore-drill-lib.mjs',
+    'restore-targets.mjs',
     'infra-preflight-lib.mjs',
     'check-kafka-credential-scope-lib.mjs',
     'database-services.mjs',

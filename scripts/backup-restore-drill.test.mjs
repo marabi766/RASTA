@@ -202,6 +202,7 @@ function ledger() {
     walletMismatches: '0',
     amountsByCurrency: [{ currency: 'IRR', total: '18014398509486986' }],
     fixtureAmount: '9007199254740993',
+    purchaseReward: { reservedPoints: '40', compensationPoints: '-15', remainingPoints: '25' },
   };
 }
 
@@ -251,6 +252,20 @@ test('separates application, migration and extension counts using BigInt', () =>
     migration: { tables: 1, nonEmptyTables: 1, rows: '1' },
     extension: { tables: 1, nonEmptyTables: 1, rows: '8500' },
   });
+});
+
+test('purchase reward requires both signed entries and the exact outstanding reservation', () => {
+  for (const purchaseReward of [
+    undefined,
+    null,
+    { reservedPoints: '40', remainingPoints: '25' },
+    { reservedPoints: '41', compensationPoints: '-16', remainingPoints: '25' },
+    { reservedPoints: '40', compensationPoints: '-15', remainingPoints: '40' },
+  ]) {
+    const damaged = { ...ledger(), purchaseReward };
+    assert.equal(compareLedgers(ledger(), damaged), false);
+    assert.equal(compareLedgers(damaged, structuredClone(damaged)), false);
+  }
 });
 
 test('compares source and restored ledger, amounts and counts even if both balance', () => {

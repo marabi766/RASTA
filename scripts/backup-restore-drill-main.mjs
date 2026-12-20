@@ -47,6 +47,7 @@ import {
   DATABASES_SQL,
   EXCLUDED_DATABASES,
   ledgerPassed,
+  purchaseRewardPassed,
   INVENTORY_SQL,
   MIGRATIONS_SQL,
   LEDGER_SQL,
@@ -230,7 +231,7 @@ const report = {
   passed: false,
   fixture: province
     ? 'synthetic provincial tenant markers'
-    : 'existing demo seeds plus synthetic 9007199254740993 IRR journal and wallet',
+    : 'existing demo seeds plus synthetic 9007199254740993 IRR journal, wallet and partially reversed purchase reward',
   databases: [],
   cleanup: { passed: false },
 };
@@ -858,6 +859,8 @@ async function runDrill() {
   );
   report.sourceLedger = JSON.parse(await psql(source, 'rasta_economic', LEDGER_SQL));
   if (!ledgerPassed(report.sourceLedger)) throw new Error('Source ledger invariant failed');
+  if (!purchaseRewardPassed(report.sourceLedger))
+    throw new Error('Source purchase reward invariant failed');
   // No running services or writers: all snapshots and dumps see this quiescent fixture.
   for (const service of services) {
     progress(`dump rasta_${service}`);

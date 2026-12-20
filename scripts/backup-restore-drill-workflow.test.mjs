@@ -472,6 +472,7 @@ function sandbox(drillBody) {
   for (const file of [
     'backup-restore-drill-summary.mjs',
     'backup-restore-drill-lib.mjs',
+    'restore-targets.mjs',
     'infra-preflight-lib.mjs',
     'check-kafka-credential-scope-lib.mjs',
     'database-services.mjs',
