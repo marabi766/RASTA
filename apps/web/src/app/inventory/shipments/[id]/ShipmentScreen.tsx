@@ -27,7 +27,9 @@ import type { Binding } from '@/lib/unresolved-order';
 import type { ReadResult, ShipmentSummary, ShipmentTracking } from '@/server/inventory';
 
 import { InventoryCommands, type OfferedInventoryCommand } from '../../InventoryCommands';
-import { contextHref } from '@/lib/page-context';
+import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
+
+const SHIPMENT_PATH = /^\/inventory\/shipments\/SHP_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 /**
  * One shipment, its legs and its tracking history, with the dispatch and the
@@ -85,11 +87,24 @@ export function ShipmentScreen({
     return <NoAccessState description="محموله‌ها در اختیار نقش شما نیست." />;
   }
   if (shipment.kind === 'UNAVAILABLE' || shipment.kind === 'MALFORMED') {
+    // The shipment is unverified. Keep only the canonical path and the acting organization tag.
+    const retryHref =
+      shipment.kind === 'UNAVAILABLE' && SHIPMENT_PATH.test(pageHref)
+        ? `${pageHref}?${new URLSearchParams({ [CONTEXT_PARAM]: context })}`
+        : null;
     return (
-      <ErrorState
-        description="این محموله خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={shipment.correlationId}
-      />
+      <div dir="rtl" className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full"
+          description="این محموله خوانده نشد. کمی بعد دوباره تلاش کنید."
+          correlationId={shipment.correlationId}
+        />
+        {retryHref && (
+          <ButtonLink href={retryHref} tone="secondary" referrerPolicy="no-referrer">
+            تلاش دوباره برای مشاهدهٔ محموله
+          </ButtonLink>
+        )}
+      </div>
     );
   }
 

@@ -1,4 +1,4 @@
-import { render, screen, within, type RenderResult } from '@testing-library/react';
+import { fireEvent, render, screen, within, type RenderResult } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
 import OrderPage from '@/app/orders/[id]/page';
@@ -60,6 +60,7 @@ const shipmentPath = `/v1/shipments/${delivered.id}`;
 const dispatched = { ...delivered, status: 'DISPATCHED', deliveredAt: null, version: 2 };
 const orderPath = `/v1/orders/${ORDER_ID}`;
 const linkName = 'مشاهدهٔ سفارش';
+const retryShipment = { name: 'تلاش دوباره برای مشاهدهٔ محموله' };
 const retryName = 'تلاش دوباره برای پیگیری محموله';
 const trackingEvents = [
   { id: 'T1', type: 'CREATED', occurredAt: delivered.createdAt, recordedAt: delivered.createdAt },
@@ -100,7 +101,10 @@ function reads(
 ): void {
   gateway.mockImplementation(async ({ path }) => {
     const correlationId = 'test-read';
-    if (path === shipmentPath) return { data: shipment, correlationId };
+    if (path === shipmentPath) {
+      if (shipment instanceof GatewayRequestError) throw shipment;
+      return { data: shipment, correlationId };
+    }
     if (path === `${shipmentPath}/tracking`) {
       if (tracking instanceof GatewayRequestError) throw tracking;
       return { data: { ...shipment, shipmentId: delivered.id, ...tracking }, correlationId };
@@ -185,10 +189,7 @@ afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
-function expectBuyerReads(buyer: WebSession): void {
-  expect(gateway.mock.calls.map(([request]) => request.path).sort()).toEqual(
-    [shipmentPath, `${shipmentPath}/tracking`, orderPath].sort(),
-  );
+function expectBuyerGets(buyer: WebSession): void {
   for (const [{ credential, method }] of gateway.mock.calls) {
     expect(method ?? 'GET').toBe('GET');
     expect(credentialHeaders(credential)).toEqual({
@@ -197,6 +198,117 @@ function expectBuyerReads(buyer: WebSession): void {
     });
   }
 }
+
+function expectBuyerReads(buyer: WebSession): void {
+  expect(gateway.mock.calls.map(([request]) => request.path).sort()).toEqual(
+    [shipmentPath, `${shipmentPath}/tracking`, orderPath].sort(),
+  );
+  expectBuyerGets(buyer);
+}
+
+async function retryAfterOutage(
+  buyer: WebSession,
+  shipment: object,
+  order: object = awaitingReceipt,
+  switchTo?: string,
+): Promise<RenderResult> {
+  reads(new GatewayRequestError(503, 'shipment-unavailable'));
+  const first = await visit(ShipmentPage, delivered.id, {
+    [CONTEXT_PARAM]: pageContext(buyer),
+    organizationId: STRANGER,
+    role: 'SUPPLIER',
+  });
+  expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([shipmentPath]);
+  expectBuyerGets(buyer);
+  expect(screen.getByRole('alert')).toHaveTextContent('shipment-unavailable');
+  expect(first.container.querySelector('form')).toBeNull();
+  const link = screen.getByRole<HTMLAnchorElement>('link', retryShipment);
+  expect(link.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(link).toHaveAttribute(
+    'href',
+    `/inventory/shipments/${delivered.id}?ctx=${pageContext(buyer)}`,
+  );
+  // jsdom cannot navigate. Replay the clicked URL through the server page.
+  let target = '';
+  link.addEventListener('click', (event) => {
+    event.preventDefault();
+    target = link.href;
+  });
+  fireEvent.click(link);
+  const url = new URL(target);
+  first.unmount();
+  gateway.mockClear();
+  if (switchTo) actAs(switchTo);
+  reads(shipment, order);
+  return visit(
+    ShipmentPage,
+    url.pathname.slice('/inventory/shipments/'.length),
+    Object.fromEntries(url.searchParams),
+  );
+}
+
+it.each([awaitingReceipt, COMPLETED_ORDER])(
+  'recovers the same shipment after a 503 and preserves the $status receipt state with GETs only',
+  async (order) => {
+    const buyer = actAs(BUYER);
+    const view = await retryAfterOutage(buyer, delivered, order);
+    expectBuyerReads(buyer);
+    const summary = within(screen.getByRole('region', { name: 'وضعیت محموله' }));
+    expect(summary.getByText(delivered.id)).toBeVisible();
+    expect(summary.getByText('تحویل‌شده')).toBeVisible();
+    expect(screen.queryByRole('link', retryShipment)).toBeNull();
+    expect(view.container.querySelector('form')).toBeNull();
+    expect(view.container.innerHTML).not.toMatch(/totalAmountMinor|unitPriceMinor|ریال/);
+    const url = new URL(summary.getByRole<HTMLAnchorElement>('link', { name: linkName }).href);
+    view.unmount();
+    gateway.mockClear();
+    await visit(
+      OrderPage,
+      url.pathname.slice('/orders/'.length),
+      Object.fromEntries(url.searchParams),
+    );
+    expect(gateway).toHaveBeenCalledWith(expect.objectContaining({ path: orderPath }));
+    expectBuyerGets(buyer);
+    const receipt = screen.getByText('تأیید دریافت توسط خریدار').nextElementSibling;
+    const form = { name: 'تأیید دریافت' };
+    if (order.receiptConfirmedAt) {
+      expect(receipt?.querySelector('time')).toHaveAttribute('datetime', order.receiptConfirmedAt);
+      expect(screen.queryByRole('form', form)).toBeNull();
+    } else {
+      expect(receipt).toHaveTextContent('نامشخص');
+      expect(within(screen.getByRole('form', form)).getByRole('checkbox')).not.toBeChecked();
+    }
+  },
+);
+
+it.each([
+  [new GatewayRequestError(404, 'private-reason'), 'این محموله پیدا نشد'],
+  [new GatewayRequestError(403, 'private-reason'), 'محموله‌ها در اختیار نقش شما نیست.'],
+  [{ ...delivered, consigneeOrganizationId: STRANGER }, /این محموله خوانده نشد/],
+] as const)(
+  'withholds order, tracking and commands on a rejected shipment retry %#',
+  async (result, message) => {
+    const buyer = actAs(BUYER);
+    const view = await retryAfterOutage(buyer, result);
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([shipmentPath]);
+    expectBuyerGets(buyer);
+    expect(screen.getByText(message)).toBeVisible();
+    expect(screen.queryByRole('link', retryShipment)).toBeNull();
+    expect(view.container.querySelector('form')).toBeNull();
+    for (const hidden of [ORDER_ID, delivered.originWarehouseId, STRANGER, 'private-reason']) {
+      expect(view.container.innerHTML).not.toContain(hidden);
+    }
+  },
+);
+
+it('rejects the retry before reading a shared shipment after an organization switch', async () => {
+  const view = await retryAfterOutage(actAs(BUYER), delivered, awaitingReceipt, SUPPLIER);
+  expect(gateway).not.toHaveBeenCalled();
+  expect(screen.getByText('این محموله پیدا نشد')).toBeVisible();
+  expect(view.container.querySelector('form')).toBeNull();
+  expect(screen.queryByRole('link', retryShipment)).toBeNull();
+});
 
 function trackingRegion(): HTMLElement {
   return screen.getByRole('region', { name: 'پیگیری محموله' });
