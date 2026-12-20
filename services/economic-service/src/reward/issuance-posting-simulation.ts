@@ -12,6 +12,7 @@ type SimulationResult =
 const fixtureSchema = z.strictObject({
   rule: z.looseObject({
     kind: z.string(),
+    validFrom: z.string(),
     points: z.number(),
     periodCap: z.number(),
     periodType: z.string(),
@@ -64,8 +65,8 @@ export class IssuancePostingSimulation {
     const issuanceKey = JSON.stringify([organizationId, issuanceId]);
     const ruleKey = JSON.stringify([organizationId, ruleId]);
     const bucket = JSON.stringify([organizationId, ruleId, beneficiaryUserId, periodKey]);
-    const { kind, points, periodType, periodCap } = terms.rule;
-    const signature = JSON.stringify([kind, points, periodType, periodCap]);
+    const { kind, validFrom, points, periodType, periodCap } = terms.rule;
+    const signature = JSON.stringify([kind, Date.parse(validFrom), points, periodType, periodCap]);
     const pinned = this.ruleTerms.get(ruleKey);
     if (pinned !== undefined && pinned !== signature) return conflict;
 

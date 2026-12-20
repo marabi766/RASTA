@@ -119,6 +119,33 @@ describe('isolated issuance awards', () => {
     ).resolves.toStrictEqual(first);
   });
 
+  it('refuses a backdated rule without taking the remaining points from a valid issuance', async () => {
+    const { readIssuance, simulate } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    const early = { ...request, issuanceId: 'test-march-30' };
+    const evidence = { ...issued, ...early, issuedAt: '2026-03-30T12:00:00Z' };
+    readIssuance.mockResolvedValueOnce(evidence).mockResolvedValueOnce(evidence);
+    await expect(simulate(early)).resolves.toStrictEqual(exhausted);
+    const backdated = { rule: { ...rule, validFrom: '2026-03-01T00:00:00Z' }, usage };
+    await expect(simulate(early, backdated)).resolves.toStrictEqual(refused);
+
+    const valid = { ...request, issuanceId: 'test-march-31' };
+    await expect(simulate(valid)).resolves.toStrictEqual({
+      status: 'SIMULATED',
+      addedPoints: 30,
+      frozenPoints: 30,
+    });
+  });
+
+  it('accepts only the same rule start instant on replay', async () => {
+    const { simulate } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    const changed = { rule: { ...rule, validFrom: '2026-03-31T23:59:58.999Z' }, usage };
+    await expect(simulate(request, changed)).resolves.toStrictEqual(refused);
+    const equivalent = { rule: { ...rule, validFrom: '2026-03-31T23:59:59Z' }, usage };
+    await expect(simulate(request, equivalent)).resolves.toStrictEqual(replay);
+  });
+
   it('rejects changed opening usage, rule terms or a second rule for the same issuance', async () => {
     const { simulate } = setup();
     const terms = { rule: { ...rule }, usage: { ...usage } };
