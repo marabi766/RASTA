@@ -335,6 +335,7 @@ describe('economic purchase rewards', () => {
 
   it.each<[string, string, number]>([
     ['purchase-points.spec.ts', 'tx.$executeRaw', 21],
+    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 47],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
     ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 21],
   ])('does not extend mock reviews in %s to SQL calls', (name, reference, count) => {
@@ -721,12 +722,13 @@ describe('ADR-070 approval and policy SQL', () => {
   const observation = 'purchase-order/approval-observation.repository.ts';
   const request = 'purchase-order/approval-request.ts';
   const status = 'purchase-order/approval-status.ts';
+  const issue = 'purchase-order/issue-purchase-order.ts';
   const buyer = /^has bound organization predicate$/;
   const insert = /^platform-wide: INSERT binds /;
 
   it.each<[string, RegExp[]]>([
     [policy, [/^platform-wide: ADR-070 transaction advisory lock /]],
-    [prepare, [buyer]], // History has its own review below.
+    [prepare, [buyer, buyer]],
     [store, [insert, buyer, buyer]],
     [
       observation,
@@ -734,10 +736,12 @@ describe('ADR-070 approval and policy SQL', () => {
     ],
     [request, [buyer, buyer, insert]],
     [status, [buyer]],
+    [issue, [buyer]],
   ])('matches reviewed decisions to live calls in %s', (name, decisions) => {
     const file = procurement + name;
     const actual = sites(readFileSync(join(root, file), 'utf8'), file);
     const reviewed = inventory.filter((row) => row.file === file);
+    expect(actual).toHaveLength(decisions.length);
     expect(reviewed.map(key)).toEqual(actual.map(key));
     decisions.forEach((decision, index) => expect(reviewed[index]!.decision).toMatch(decision));
   });
@@ -747,6 +751,14 @@ describe('ADR-070 approval and policy SQL', () => {
     [policy, '${slot}', '${WORKFLOW}'],
     [prepare, 'r.organization_id = ${organizationId} AND r.rfq_id = ${rfqId} AND r.id = ${id}'],
     [prepare, 'f.organization_id = r.organization_id AND f.id = r.rfq_id'],
+    [prepare, 'po.organization_id = r.organization_id AND po.rfq_id = r.rfq_id'],
+    [prepare, 'po.approval_request_id = r.id AND po.quotation_id = r.quotation_id'],
+    [prepare, "po.supplier_organization_id = r.terms->>'supplierOrganizationId'"],
+    [prepare, "po.amount_minor::text = r.terms->>'amountMinor'"],
+    [prepare, "r.status <> 'CONSUMED' AND f.status = 'EVALUATED' AND po.id IS NULL"],
+    [prepare, "r.status = 'CONSUMED' AND f.status = 'AWARDED' AND po.id IS NOT NULL"],
+    [prepare, "to_jsonb(f.version - 1) = r.terms->'rfqVersion'"],
+    [prepare, 'approval_id = ${id} AND step_order < ${currentStepOrder}'],
     [prepare, 'q.organization_id = r.organization_id AND q.rfq_id = r.rfq_id'],
     [prepare, 'c.organization_id = q.organization_id AND c.rfq_id = q.rfq_id'],
     [prepare, 'c.revision = q.revision AND c.content_commitment = q.content_commitment'],
@@ -839,7 +851,42 @@ describe('ADR-070 approval and policy SQL', () => {
     [status, 'q.organization_id = r.organization_id AND q.rfq_id = r.id'],
     [status, 'q.supplier_organization_id = ANY(${organizations}::text[])'],
     [status, 'CASE WHEN ${canReadTerms}::boolean', 'CASE WHEN TRUE'],
+    [status, "a.id IS NOT NULL AND r.status = 'EVALUATED'"],
+    [status, "WHEN a.status = 'CONSUMED' THEN 'APPROVED'", "WHEN TRUE THEN 'APPROVED'"],
     [status, "a.terms->'quantity' = to_jsonb(r.total_quantity)"],
+    // The final authority acts for the buyer. Only the consumed buyer grant can
+    // supply the tenant to the award and each dependent insert.
+    [issue, 'r.organization_id = ${organizationId}', 'r.organization_id = ${authority}'],
+    [issue, 'r.rfq_id = ${rfqId} AND r.id = ${id}'],
+    [issue, "r.status = 'APPROVED' AND r.current_step_order IS NULL"],
+    [issue, 'r.quotation_id = ${quotationId} AND r.terms = ${JSON.stringify(terms)}::jsonb'],
+    [issue, 'd.organization_id = r.organization_id AND d.rfq_id = r.rfq_id'],
+    [issue, 'd.approval_id = r.id AND d.step_order = ${currentStepOrder}'],
+    [issue, "d.decision = 'APPROVED' AND d.authority_organization_id = ${authority}"],
+    [issue, 'd.actor = ${JSON.stringify(actor)}::jsonb AND d.request_id = ${requestId}'],
+    [issue, 'd.correlation_id = ${correlationId} AND d.decided_at = ${issuedAt}::timestamptz'],
+    [issue, 'f.organization_id = c.organization_id AND f.id = c.rfq_id'],
+    [issue, "f.status = 'EVALUATED' AND f.version = ${terms.rfqVersion}"],
+    [issue, 'f.total_quantity = ${quantity} AND f.updated_at = ${evaluatedAt}'],
+    [
+      issue,
+      'SELECT organization_id, ${purchaseOrderId}',
+      'SELECT ${authority}, ${purchaseOrderId}',
+    ],
+    [issue, '${BigInt(terms.amountMinor)}', '0'],
+    [issue, 'SELECT organization_id, id, ${quantity}', 'SELECT ${authority}, id, ${quantity}'],
+    [issue, '${BigInt(terms.unitPriceMinor)}', '0'],
+    [issue, 'SELECT i.organization_id, i.id, q.id', 'SELECT ${authority}, i.id, q.id'],
+    [issue, 'q.organization_id = i.organization_id AND q.rfq_id = i.rfq_id'],
+    [issue, 'q.id = ANY(${qualifiedIds}::text[])'],
+    [issue, "q.status = 'SUBMITTED' AND q.withdrawn_at IS NULL"],
+    [
+      issue,
+      'SELECT organization_id, id, ${supplierOrganizationId}',
+      'SELECT ${authority}, id, ${supplierOrganizationId}',
+    ],
+    [issue, '(SELECT count(*) FROM line) = 1'],
+    [issue, '(SELECT count(*) FROM outcomes) = ${qualifiedIds.length}'],
   ])('rejects changes in %s to %s', (name, guard, replacement = 'TRUE', count = 1) => {
     const file = procurement + name;
     const source = readFileSync(join(root, file), 'utf8');
@@ -873,7 +920,15 @@ describe('ADR-070 approval and policy SQL', () => {
       "uniqueOrdinal = Prisma.sql`(SELECT count(*) FROM jsonb_array_elements(r.steps) AS candidate(item) WHERE candidate.item->'stepOrder' = s.item->'stepOrder') = 1`",
     ],
     [request, conflicts],
+    [status, '{ organizationId } = access.assertRfqBuyerReader()'],
     [status, conflicts],
+    [issue, '{ organizationId, rfqId, id, authorityOrganizationId, currentStepOrder } = scope'],
+    [issue, '{ requestId, correlationId, organizationId: authority } = getContext()'],
+    [issue, 'actor = currentActor({ requirePlatformUserId: true })'],
+    [issue, '{ round, qualifiedIds, standingAsOf, evaluatedAt } = evidence'],
+    [issue, '{ terms } = round'],
+    [issue, '{ quotationId, supplierOrganizationId, quantity } = terms'],
+    [issue, 'issuedAt = final.step.decidedAt'],
     [
       status,
       'canReadTerms = [getContext().roles, roles].every((grants) => env.PROCUREMENT_RFQ_OPEN_ROLES.some((role) => grants.includes(role)), )',
