@@ -11,6 +11,7 @@ import {
   ORDER_CANCELLED_RULE,
   ORDER_COMPLETED_RULE,
   ORDER_CONFIRMED_RULE,
+  ORDER_CREATED_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
@@ -65,6 +66,7 @@ const RULES = [
   ORDER_CANCELLED_RULE,
   ORDER_COMPLETED_RULE,
   ORDER_CONFIRMED_RULE,
+  ORDER_CREATED_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
@@ -91,6 +93,21 @@ const financeEvents = [
 ];
 
 describe('rule catalogue', () => {
+  it.each([
+    ['RULE', 'order.created'],
+    ['CATEGORY', 'ORDERS'],
+    ['GLOBAL', null],
+  ] as const)('honours %s opt-outs for order placement', (scope, scopeKey) => {
+    const disabled = { scope, scopeKey, channel: 'IN_APP', enabled: false } as const;
+    expect(
+      resolvePreference([disabled], ORDER_CREATED_RULE, 'IN_APP', CHANNEL_DEFAULTS),
+    ).toMatchObject({
+      enabled: false,
+      layer: scope,
+      suppressionReason: 'PREFERENCE_OPT_OUT',
+    });
+  });
+
   it.each([
     ['RULE', 'return.resolved'],
     ['CATEGORY', 'ORDERS'],
@@ -131,6 +148,7 @@ describe('rule catalogue', () => {
       'ORDER_CANCELLED',
       'ORDER_COMPLETED',
       'ORDER_CONFIRMED',
+      'ORDER_CREATED',
       'ORDER_DISPUTED',
       'ORDER_DISPUTE_RESOLVED',
       'ORDER_FAILED',
@@ -155,6 +173,7 @@ describe('rule catalogue', () => {
       modules: ['parts'],
       events: [
         ...financeEvents,
+        'ORDER_CREATED',
         'ORDER_CONFIRMED',
         'ORDER_FULFILLED',
         'ORDER_RECEIPT_CONFIRMED',
@@ -225,14 +244,35 @@ describe('rule catalogue', () => {
   });
 
   it('gives each rule a template whose placeholders are all declared', () => {
-    for (const rule of RULES) {
-      const placeholders = [
-        ...`${rule.template.title} ${rule.template.body} ${rule.template.actionPath ?? ''}`.matchAll(
-          /\{\{\s*(\w+)\s*\}\}/g,
-        ),
-      ].map((match) => match[1]);
-      for (const name of placeholders) expect(rule.template.requiredVariables).toContain(name);
+    function checkPlaceholders(text: string, declared: readonly string[]): void {
+      for (const match of text.matchAll(/\{\{\s*(\w+)\s*\}\}/g)) {
+        expect(declared).toContain(match[1]);
+      }
     }
+
+    for (const rule of RULES) {
+      const { title, body, bodyWithoutDate, dateVariable, actionPath, requiredVariables } =
+        rule.template;
+      checkPlaceholders(title, requiredVariables);
+      checkPlaceholders(actionPath ?? '', requiredVariables);
+      if (bodyWithoutDate && dateVariable) {
+        expect(rule.contextAllowlist).toContain(dateVariable);
+        expect(requiredVariables).not.toContain(dateVariable);
+        checkPlaceholders(bodyWithoutDate, requiredVariables);
+        checkPlaceholders(body, [...requiredVariables, dateVariable]);
+      } else {
+        expect(bodyWithoutDate).toBeUndefined();
+        checkPlaceholders(body, requiredVariables);
+      }
+    }
+  });
+
+  it('only omits the placement date when absent and still requires the order reference', () => {
+    const { template } = ORDER_CREATED_RULE;
+    expect(() =>
+      renderInApp(template, { orderId: 'ORD_1', promisedDeliveryAt: 'bad-date' }),
+    ).toThrow(RenderError);
+    expect(() => renderInApp(template, {})).toThrow(RenderError);
   });
 
   it('renders each rule from a payload its producer would send', () => {
@@ -362,7 +402,8 @@ describe('the producers still declare the fields the catalogue reads', () => {
 
   function fieldsOf(source: string, schemaName: string): string[] {
     const block = source.match(
-      new RegExp(`export const ${schemaName} = z\\.object\\(\\{([\\s\\S]*?)\\}\\)`),
+      // Stop at the outer object, past any nested line-item schemas.
+      new RegExp(`export const ${schemaName} = z\\.object\\(\\{([\\s\\S]*?)^\\}\\)`, 'm'),
     );
     if (!block) throw new Error(`${schemaName} not found in producer source`);
     const fields = (block[1] as string).replace('...orderParties,', () => {
@@ -370,7 +411,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
       if (!parties) throw new Error('orderParties not found in producer source');
       return parties[1] as string;
     });
-    return [...fields.matchAll(/^\s*(\w+)[:,]/gm)].map((match) => match[1] as string);
+    return [...fields.matchAll(/^ {2}(\w+)[:,]/gm)].map((match) => match[1] as string);
   }
 
   it('INSURANCE_EXPIRING', () => {
@@ -399,6 +440,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
     ['orderCancelledPayload', ORDER_CANCELLED_RULE],
     ['orderCompletedPayload', ORDER_COMPLETED_RULE],
     ['orderConfirmedPayload', ORDER_CONFIRMED_RULE],
+    ['orderCreatedPayload', ORDER_CREATED_RULE],
     ['orderDisputedPayload', ORDER_DISPUTED_RULE],
     ['orderDisputeResolvedPayload', ORDER_DISPUTE_RESOLVED_RULE],
     ['orderFailedPayload', ORDER_FAILED_RULE],

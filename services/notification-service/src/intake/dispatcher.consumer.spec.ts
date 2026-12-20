@@ -6,6 +6,7 @@ import {
   orderCancelled,
   orderCompleted,
   orderConfirmed,
+  orderCreated,
   orderDisputes,
   orderFailed,
   orderFulfilled,
@@ -18,6 +19,7 @@ import {
   ORDER_CANCELLED_RULE,
   ORDER_COMPLETED_RULE,
   ORDER_CONFIRMED_RULE,
+  ORDER_CREATED_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
@@ -235,6 +237,115 @@ describe('DispatcherConsumer.handle', () => {
           input: { ...payload, reason: 'PRIVATE-REASON' },
         },
       );
+    });
+
+    it('shows placement and the Tehran promise date separately from acceptance, without prices', async () => {
+      const { consumer, ingest, logger } = setup();
+      const placed = orderCreated(buyer, supplier);
+      const orderId = placed.aggregateId;
+      const payload = { ...placed.payload, quotationAmount: '123456789', note: 'PRIVATE-NOTE' };
+      await consumer.handle({ ...placed, payload }, marketplace);
+      await consumer.handle(
+        {
+          ...confirmation,
+          aggregateId: orderId,
+          streamKey: orderId,
+          streamSeq: 2,
+          payload: { ...confirmation.payload, orderId },
+        },
+        marketplace,
+      );
+      const intent = ingest.mock.calls[0]![0];
+      const accepted = ingest.mock.calls[1]![0];
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.created',
+        subjectType: 'Order',
+        subjectId: orderId,
+        classification: 'ROUTINE',
+        severity: 'INFO',
+      });
+      expect(accepted.ruleKey).toBe('order.confirmed');
+      expect(intent.dedupeKey).not.toBe(accepted.dedupeKey);
+      expect(intent.contextData).toEqual({
+        orderId,
+        promisedDeliveryAt: placed.payload.promisedDeliveryAt,
+      });
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_CREATED_RULE.template, intent.contextData);
+      expect(notice).toEqual({
+        title: 'سفارش قطعات ثبت شد',
+        body: `شمارهٔ سفارش شما ${orderId} است. تاریخ وعده‌داده‌شده برای تحویل 1405/06/30 است.`,
+        actionPath: '/orders/' + orderId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        [
+          supplier,
+          'PRIVATE-OFFER',
+          'PRIVATE-PRODUCT',
+          '918273646',
+          '459136823',
+          '123456789',
+          'PRIVATE-NOTE',
+        ],
+        { input: payload },
+      );
+    });
+
+    it('keeps legacy placement undated and deduplicates a zero-lead-time replay', async () => {
+      const { consumer, ingest } = setup();
+      const placed = orderCreated(buyer, supplier);
+      const payload = { ...placed.payload };
+      delete payload.promisedDeliveryAt;
+      await consumer.handle({ ...placed, payload }, marketplace);
+      await consumer.handle(
+        {
+          ...placed,
+          eventId: ulid(),
+          payload: { ...payload, promisedDeliveryAt: placed.occurredAt },
+        },
+        retry,
+      );
+      const legacy = ingest.mock.calls[0]![0];
+      const replay = ingest.mock.calls[1]![0];
+      expect(legacy.contextData).toEqual({ orderId: placed.aggregateId });
+      expect(renderInApp(ORDER_CREATED_RULE.template, legacy.contextData).body).toBe(
+        `شمارهٔ سفارش شما ${placed.aggregateId} است.`,
+      );
+      expect(replay.contextData.promisedDeliveryAt).toBe(placed.occurredAt);
+      expect(replay.dedupeKey).toBe(legacy.dedupeKey);
+    });
+
+    it('refuses foreign, mismatched and malformed placements before ingest', async () => {
+      const { consumer, ingest, logger } = setup();
+      const placed = orderCreated(buyer, supplier);
+      const { payload } = placed;
+      for (const override of [
+        { tenantId: supplier },
+        { tenantId: 'ORG-FOREIGN' },
+        { producer: 'economic-service' },
+        { eventVersion: 2 },
+        { aggregateType: 'Offer' },
+        { aggregateId: 'ORD_' + ulid() },
+        { streamKey: 'ORD_' + ulid() },
+        { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, buyerOrganizationId: 'ORG-FOREIGN' } },
+        { payload: { ...payload, orderId: '../offers' } },
+        { payload: { ...payload, createdAt: undefined } },
+        ...[null, 'PRIVATE-DATE', '2026-02-30T06:00:00Z', '2026-09-17T05:59:59Z'].map(
+          (promisedDeliveryAt) => ({ payload: { ...payload, promisedDeliveryAt } }),
+        ),
+      ]) {
+        await expect(consumer.handle({ ...placed, ...override }, retry)).rejects.toBeInstanceOf(
+          PoisonEventError,
+        );
+      }
+      await expect(consumer.handle(placed, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [supplier, 'PRIVATE-DATE', 'PRIVATE-OFFER', '459136823'], {
+        input: { ...payload, promisedDeliveryAt: 'PRIVATE-DATE' },
+      });
     });
 
     it('announces supplier acceptance with only the buyer order link', async () => {

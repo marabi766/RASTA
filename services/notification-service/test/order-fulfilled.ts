@@ -32,6 +32,36 @@ export function orderFulfilled(
   };
 }
 
+export function orderCreated(
+  buyerOrganizationId: string,
+  supplierOrganizationId: string,
+): EventEnvelope<Record<string, unknown>> {
+  const envelope = orderFulfilled(buyerOrganizationId, supplierOrganizationId);
+  return {
+    ...envelope,
+    eventName: 'ORDER_CREATED',
+    payload: {
+      orderId: envelope.aggregateId,
+      buyerOrganizationId,
+      supplierOrganizationId,
+      createdAt: envelope.occurredAt,
+      promisedDeliveryAt: '2026-09-20T22:00:00.000Z',
+      totalAmountMinor: '918273646',
+      currency: 'IRR',
+      lines: [
+        {
+          offerId: 'PRIVATE-OFFER',
+          productId: 'PRIVATE-PRODUCT',
+          quantity: 2,
+          unitPriceMinor: '459136823',
+          lineTotalMinor: '918273646',
+          offerVersion: 1,
+        },
+      ],
+    },
+  };
+}
+
 export function orderConfirmed(
   buyerOrganizationId: string,
   supplierOrganizationId: string,

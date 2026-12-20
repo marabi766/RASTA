@@ -38,6 +38,8 @@ export interface InAppTemplate {
   readonly requiredVariables: readonly string[];
   /** Display a recorded date in the inbox without changing the stored context. */
   readonly dateVariable?: string;
+  /** Use only when an optional date was omitted from the source event. */
+  readonly bodyWithoutDate?: string;
   /** Display only known labels for a closed set of context codes. */
   readonly choice?: { readonly variable: string; readonly labels: ReadonlyMap<string, string> };
   /** A relative path template, resolved by the web app against its origin. */
@@ -75,8 +77,11 @@ export function renderInApp(template: InAppTemplate, context: ContextData): Rend
   }
 
   let display = context;
+  let bodyTemplate = template.body;
   const { dateVariable } = template;
-  if (dateVariable) {
+  if (dateVariable && context[dateVariable] === undefined && template.bodyWithoutDate) {
+    bodyTemplate = template.bodyWithoutDate;
+  } else if (dateVariable) {
     const date = recordedDateSchema.safeParse(context[dateVariable]);
     if (!date.success) throw new RenderError(template.key, [dateVariable]);
     display = { ...context, [dateVariable]: inboxDate.format(new Date(date.data)) };
@@ -91,7 +96,7 @@ export function renderInApp(template: InAppTemplate, context: ContextData): Rend
   }
 
   const title = clamp(interpolate(template.title, display, template.key), MAX_TITLE_LENGTH);
-  const body = clamp(interpolate(template.body, display, template.key), MAX_BODY_LENGTH);
+  const body = clamp(interpolate(bodyTemplate, display, template.key), MAX_BODY_LENGTH);
   const actionPath = template.actionPath
     ? toRelativePath(interpolate(template.actionPath, context, template.key, encodePathSegment))
     : null;

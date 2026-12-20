@@ -15,7 +15,7 @@ import {
 } from '@rasta/contracts';
 import { z } from 'zod';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
-import type { ContextData } from './context-sanitiser';
+import { MAX_CONTEXT_STRING_LENGTH, type ContextData } from './context-sanitiser';
 import { recordedDateSchema, type InAppTemplate } from './render';
 
 /**
@@ -275,6 +275,22 @@ const orderParties = z.object({
   supplierOrganizationId: organizationIdSchema,
 });
 
+// ADR-052 § 1-a. Older placements lack a promise and zero lead time is valid.
+// Project away offer lines and prices before constructing the intent.
+const orderCreatedPayload = orderParties
+  .extend({
+    createdAt: z.iso.datetime(),
+    promisedDeliveryAt: z.iso.datetime().max(MAX_CONTEXT_STRING_LENGTH).optional(),
+  })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  })
+  .refine(
+    ({ createdAt, promisedDeliveryAt }) =>
+      promisedDeliveryAt === undefined || Date.parse(promisedDeliveryAt) >= Date.parse(createdAt),
+    { path: ['promisedDeliveryAt'] },
+  );
+
 const orderConfirmedPayload = orderParties
   .extend({ confirmedAt: z.iso.datetime() })
   .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
@@ -428,6 +444,26 @@ export const RETURN_RESOLVED_RULE: NotificationRule<ReturnResolvedPayload> = {
     title: 'تکلیف کالای مرجوعی مشخص شد',
     body: 'برای مشاهدهٔ نتیجه، صفحهٔ درخواست مرجوعی را ببینید.',
     actionPath: '/returns/{{returnRequestId}}',
+  },
+};
+
+const placementBody = 'شمارهٔ سفارش شما {{orderId}} است.';
+
+export const ORDER_CREATED_RULE: NotificationRule<z.infer<typeof orderCreatedPayload>> = {
+  ...buyerOrderRule,
+  ruleKey: 'order.created',
+  eventName: 'ORDER_CREATED',
+  eventVersion: 1,
+  payloadSchema: orderCreatedPayload,
+  dedupeBucket: () => 'created',
+  contextAllowlist: ['orderId', 'promisedDeliveryAt'],
+  template: {
+    ...orderTemplate,
+    key: 'order.created.in-app',
+    title: 'سفارش قطعات ثبت شد',
+    dateVariable: 'promisedDeliveryAt',
+    body: `${placementBody} تاریخ وعده‌داده‌شده برای تحویل {{promisedDeliveryAt}} است.`,
+    bodyWithoutDate: placementBody,
   },
 };
 
@@ -844,6 +880,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
     PAYMENT_RECONCILIATION_ESCALATED_RULE.eventName,
     PAYMENT_RECONCILIATION_ESCALATED_RULE as NotificationRule,
   ],
+  [ORDER_CREATED_RULE.eventName, ORDER_CREATED_RULE as NotificationRule],
   [ORDER_CONFIRMED_RULE.eventName, ORDER_CONFIRMED_RULE as NotificationRule],
   [ORDER_FULFILLED_RULE.eventName, ORDER_FULFILLED_RULE as NotificationRule],
   [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
