@@ -1218,11 +1218,100 @@ it('keeps the points discrepancy filter on a mixed purchase, signed detail and r
   }
 });
 
+it('finds an older mixed purchase once and returns from signed detail to its evaluation filter', async () => {
+  const session = member();
+  const ctx = pageContext(session);
+  const history = { history: 'purchases', limit: '1' };
+  const query = { ...history, discrepancy: 'evaluation' };
+  const href = (params: Record<string, string>): string =>
+    'href="' + pageHref(session, '/rewards', params).replaceAll('&', '&amp;') + '#recent-grants"';
+  answer({ balance, purchaseSummary: singlePurchase, rewards: [purchaseGrant] });
+  const all = await render({ ctx, ...history });
+  expect(all).toContain('فقط خریدهای دارای پاداش خارج از قواعد ارزیابی');
+  expect(all).toContain(href(query));
+  const newer = {
+    ...purchaseGrant,
+    id: rewardId(501),
+    sourceReference: 'private-newer',
+    points: 10,
+    grantedAt: '2026-04-05T10:00:00.000Z',
+  };
+  const rewards = [
+    purchaseGrant,
+    { ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 15 },
+  ];
+  const purchaseSummary = {
+    ...twiceRewarded,
+    grossPoints: 1225,
+    orderCount: 2,
+    byRule: [
+      { ruleGrantId: purchaseGrant.id, grossPoints: 1210, grantCount: 2 },
+      { ruleGrantId: rewardId(1), grossPoints: 15, grantCount: 1 },
+    ],
+  };
+  answer({ balance, purchaseSummary, rewards: [newer], nextCursor: newer.id });
+  const first = await render({ ctx, ...query });
+  const continued = { ...query, cursor: newer.id };
+  expect(first).toContain(href(continued));
+  expect(first).toContain(href(history));
+  expect(first).toContain('name="discrepancy" value="evaluation"');
+  answer({ balance, purchaseSummary, rewards });
+  const last = await render({ ctx, ...continued });
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED&discrepancy=evaluation&cursor=' + newer.id,
+  );
+  for (const html of [first, last]) {
+    expect(html.match(/جمع امتیازهای این خرید/g)).toHaveLength(1);
+    expect(html).toContain('>۱٬۲۲۵</dd>');
+    expect(html).toContain('>۲</dd>');
+  }
+  expect(first).not.toContain('۱٬۲۱۵ امتیاز');
+  expect(last).toContain('۱٬۲۱۵ امتیاز');
+  expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
+  const detail = detailToken(last);
+  expect(last).toContain(href({ ...continued, detail }));
+  answer({
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: twiceRewarded.grossPoints,
+    outstandingRuleCount: 0,
+    grants: rewards.map(({ id, points, grantedAt, triggerEvent }, index) => ({
+      ...owner,
+      id,
+      points,
+      grantedAt,
+      triggerEvent,
+      matchesEvaluation: index === 0,
+    })),
+  });
+  const full = await render({ ctx, ...continued, detail });
+  const filter = purchaseFilterQuery(full);
+  expect(filter).toEqual({ ctx, ...continued, detail, grants: 'unmatched' });
+  const narrowed = await render(filter);
+  expect(narrowed).toContain('۱۵ از ۱٬۲۱۵ امتیاز');
+  for (const html of [full, narrowed]) {
+    expect(html).toContain(href(continued));
+    expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱٬۲۱۵ امتیاز</);
+  }
+  for (const html of [first, last, full, narrowed]) {
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expectNotDisclosed(html, [
+      'private-',
+      'IRR',
+      balance.lifetimeCreditMinor,
+      purchaseGrant.id,
+      rewardId(1),
+    ]);
+  }
+});
+
 it('rejects invalid or repeated discrepancy filters without requesting reward history', async () => {
   const ctx = pageContext(member());
   answer({ balance, purchaseSummary: singlePurchase, rewards: [purchaseGrant] });
   for (const params of [
     { discrepancy: 'points' },
+    { discrepancy: 'evaluation' },
+    { history: 'purchases', discrepancy: ['points', 'evaluation'] },
     { history: 'purchases', discrepancy: 'unknown' },
     { history: 'purchases', discrepancy: ['points', 'points'] },
     { history: 'purchases', discrepancy: 'points', outstandingCursor: 'invalid' },

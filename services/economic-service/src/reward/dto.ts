@@ -229,12 +229,13 @@ export const listRewardRulesQuerySchema = z
 export type ListRewardRulesQuery = z.infer<typeof listRewardRulesQuerySchema>;
 
 const grantDay = z.iso.date().refine((day) => !day.startsWith('0000-'));
+export const purchaseDiscrepancies = ['points', 'evaluation'] as const;
 
 export const myRewardsQuerySchema = z
   .object({
     // Purchase grants are readable here but are not configurable reward rule triggers.
     triggerEvent: z.literal('ORDER_COMPLETED').optional(),
-    discrepancy: z.literal('points').optional(),
+    discrepancy: z.enum(purchaseDiscrepancies).optional(),
     ruleGrantId: prefixedIdSchema(ID_PREFIXES.reward).optional(),
     grantedFrom: grantDay.optional(),
     grantedThrough: grantDay.optional(),

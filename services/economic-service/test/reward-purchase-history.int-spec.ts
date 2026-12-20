@@ -164,7 +164,8 @@ it('counts every purchase grant but each member order once across cursor pages',
       hiddenRule,
       `RWD_${ulid(end.getTime())}`,
     );
-    const after = await seed(member, 19, order(), triggerEvent, end, hiddenRule);
+    const unknownOrder = order();
+    const after = await seed(member, 19, unknownOrder, triggerEvent, end, hiddenRule);
     const otherOrder = order();
     const other = await seed(
       member,
@@ -421,11 +422,13 @@ it('counts every purchase grant but each member order once across cursor pages',
       ).toMatchObject({ rewards: [], purchaseSummary: { grossPoints: 0, orderCount: 0 } });
 
       // Detail is immutable. Bind the read to the fixture transaction and roll it back.
+      const outsideRule = await createRule(member, 3);
       const rollback = new Error('rollback purchase detail fixture');
       await expect(
         asActor(member, () =>
           prisma.transaction(async (tx) => {
             const matchingOrder = order();
+            const malformedOrder = order();
             await tx.reward.create({
               data: {
                 ...member,
@@ -442,6 +445,8 @@ it('counts every purchase grant but each member order once across cursor pages',
             // Same order key as the member, but different owners of the evidence.
             for (const [actor, sourceReference, ruleIds] of [
               [member, matchingOrder, [localRule]],
+              [member, unknownOrder, []],
+              [member, malformedOrder, [localRule, '\u00a0']],
               [peer, sharedOrder, [peerRule, localRule]],
               [foreign, sharedOrder, [foreignRule, hiddenRule]],
             ] as const) {
@@ -496,6 +501,63 @@ it('counts every purchase grant but each member order once across cursor pages',
                 matchesReservationPoints: grant.id === next,
               })),
             });
+            const extraGrant = (sourceReference: string) => ({
+              ...member,
+              id: `RWD_${ulid()}`,
+              ruleId: outsideRule,
+              triggerEvent,
+              sourceReference,
+              points: 3,
+              periodKey: '2026-01',
+              occurredAt: at,
+              grantedAt: at,
+            });
+            await tx.reward.create({ data: extraGrant(malformedOrder) });
+            // Foreign grants on an owned source must not qualify it either.
+            for (const [actor, ruleId] of [
+              [peer, peerRule],
+              [foreign, foreignRule],
+            ] as const) {
+              await asActor(actor, () =>
+                tx.reward.create({ data: { ...extraGrant(matchingOrder), ...actor, ruleId } }),
+              );
+            }
+            const outside = { discrepancy: 'evaluation' } as const;
+            const page = (cursor?: string) => history.myRewards(1, cursor, triggerEvent, outside);
+            expect(await page()).toMatchObject({
+              rewards: [],
+              purchaseSummary: { grossPoints: 0, orderCount: 0 },
+            });
+            // Only older siblings fall outside the evaluation. Neither has a reservation.
+            const oldest = extraGrant(otherOrder);
+            await tx.reward.createMany({ data: [extraGrant(matchingOrder), oldest] });
+            const first = await page();
+            expect(first.rewards.map((row) => row.sourceReference)).toEqual([
+              matchingOrder,
+              matchingOrder,
+            ]);
+            expect(first.nextCursor).toBe(first.rewards[0]?.id);
+            expect(first.purchaseSummary).toMatchObject({ grossPoints: 31, orderCount: 2 });
+            const last = await page(first.nextCursor);
+            expect(last.rewards.map((row) => row.id)).toEqual([next, other, oldest.id]);
+            expect(last.nextCursor).toBeUndefined();
+            expect(last.purchaseSummary).toEqual(first.purchaseSummary);
+            expect(last.balance?.totalPoints).toBe(77);
+            expect(await history.myPurchase(next)).toMatchObject({
+              grossPoints: 21,
+              totalPoints: 77,
+              grants: [
+                { id: next, matchesEvaluation: true },
+                { id: other, matchesEvaluation: true },
+                { id: oldest.id, matchesEvaluation: false },
+              ],
+            });
+            const narrowed = await history.myRewards(1, undefined, triggerEvent, {
+              ...outside,
+              ruleGrantId: next,
+            });
+            expect(narrowed.rewards.map((row) => row.id)).toEqual([next]);
+            expect(narrowed.purchaseSummary).toMatchObject({ grossPoints: 5, orderCount: 1 });
             throw rollback;
           }),
         ),
