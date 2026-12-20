@@ -353,6 +353,35 @@ describe('demand requests', () => {
     expect(aggregation.body).toMatchObject({ totalQuantity: 0, demandCount: 0 });
   });
 
+  it('pages only live contributions to one buyer window with its current total', async () => {
+    const as = client(api, buyer(org()));
+    const productId = newProductId();
+    const first = await as.submit({ productId, quantity: 4 }).expect(201);
+    const removed = await as.submit({ productId, quantity: 7 }).expect(201);
+    await as.withdraw(removed.body.id, 1).expect(200);
+    await as.submit({ productId: newProductId(), quantity: 13 }).expect(201);
+    const last = await as.submit({ productId, quantity: 2 }).expect(201);
+    const { aggregationId } = first.body;
+    const query = '?limit=1&aggregationId=' + aggregationId;
+    const page = await as.demands(query).expect(200);
+    expect(page.body).toEqual({
+      items: [expect.objectContaining({ id: last.body.id, quantity: 2 })],
+      nextCursor: last.body.id,
+    });
+    const rest = await as.demands(query + '&cursor=' + page.body.nextCursor).expect(200);
+    expect(rest.body).toEqual({
+      items: [expect.objectContaining({ id: first.body.id, quantity: 4 })],
+      nextCursor: null,
+    });
+    expect((await as.aggregation(aggregationId).expect(200)).body).toMatchObject({
+      totalQuantity: 6,
+      demandCount: 2,
+    });
+    const empty = { items: [], nextCursor: null };
+    expect((await as.demands(query + '&status=WITHDRAWN').expect(200)).body).toEqual(empty);
+    expect((await client(api, buyer(org())).demands(query).expect(200)).body).toEqual(empty);
+  });
+
   it('lists the organization’s own demands and aggregations, newest first, by status and in pages', async () => {
     const a = org();
     const as = client(api, buyer(a));

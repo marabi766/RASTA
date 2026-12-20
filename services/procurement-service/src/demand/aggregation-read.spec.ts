@@ -227,6 +227,48 @@ async function startApp(
   return app.init();
 }
 
+it('pages only contributions, checking the window and withdrawal even on lookahead', async () => {
+  const app = await startApp(enabled, buyer);
+  try {
+    const api = request(app.getHttpServer());
+    const repo = jest.mocked(app.get(DemandRepository));
+    const query = { aggregationId: demand.aggregationId, limit: 1 };
+    const older = { ...demand, id: 'DMD_01JABCDEFGHJKMNPQRSTVWXYZ2' };
+    for (const aggregationId of ['bad/id', '', [query.aggregationId, 'AGG_2']]) {
+      await api.get(requests).query({ aggregationId }).expect(400);
+    }
+    expect(repo.listDemands).not.toHaveBeenCalled();
+    repo.listDemands.mockResolvedValueOnce([demand, older]).mockResolvedValueOnce([older]);
+    const first = await api.get(requests).query(query).expect(200);
+    expect(first.body).toEqual({
+      items: [expect.objectContaining({ id: demand.id })],
+      nextCursor: demand.id,
+    });
+    const next = { ...query, cursor: first.body.nextCursor, status: 'SUBMITTED' };
+    const last = await api.get(requests).query(next).expect(200);
+    expect(last.body).toEqual({
+      items: [expect.objectContaining({ id: older.id })],
+      nextCursor: null,
+    });
+    expect(repo.listDemands).toHaveBeenNthCalledWith(1, query);
+    expect(repo.listDemands).toHaveBeenNthCalledWith(2, next);
+    for (const invalid of [
+      { ...older, aggregationId: 'AGG_2' },
+      { ...withdrawn, id: older.id },
+      { ...older, withdrawReason: reason.reason },
+    ]) {
+      repo.listDemands.mockResolvedValueOnce([demand, invalid]);
+      const rejected = await api.get(requests).query(query).expect(500);
+      expect(rejected.body).not.toHaveProperty('items');
+      expect(rejected.text).not.toContain(reason.reason);
+    }
+    repo.listDemands.mockResolvedValueOnce([demand, { ...older, organizationId: 'ORG-B' }]);
+    await api.get(requests).query(query).expect(404);
+  } finally {
+    await app.close();
+  }
+});
+
 it.each([
   { url: requests, resource: 'DemandRequest', first: demand },
   { url: path, resource: 'DemandAggregation', first: cancelled },

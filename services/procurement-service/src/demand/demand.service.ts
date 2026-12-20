@@ -133,7 +133,14 @@ function buyerPage<Row extends DemandRequest | DemandAggregation, View>(
     if (
       !row.id?.trim() ||
       (upperBound !== undefined && row.id >= upperBound) ||
-      (filter.status !== undefined && row.status !== filter.status)
+      (filter.status !== undefined && row.status !== filter.status) ||
+      (filter.aggregationId !== undefined &&
+        (!('aggregationId' in row) ||
+          row.aggregationId !== filter.aggregationId ||
+          row.status === 'WITHDRAWN' ||
+          row.withdrawnAt !== null ||
+          row.withdrawReason !== null ||
+          row.withdrawnBy !== null))
     ) {
       throw RastaError.internal('Demand page is inconsistent');
     }
@@ -592,6 +599,7 @@ export class DemandService {
   async listDemands(query: ListDemandsQuery): Promise<CursorPage<DemandView>> {
     const acting = this.access.assertBuyer();
     const filter = {
+      ...(query.aggregationId !== undefined ? { aggregationId: query.aggregationId } : {}),
       ...(query.status ? { status: query.status } : {}),
       ...(query.cursor ? { cursor: query.cursor } : {}),
       limit: query.limit,

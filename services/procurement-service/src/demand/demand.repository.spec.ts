@@ -9,6 +9,25 @@ const window = {
   demandsToFollow: 2,
 } as DemandAggregation;
 
+it('restricts contributions before ordering and taking the lookahead row', async () => {
+  const findMany = jest.fn().mockResolvedValue([]);
+  const repository = new DemandRepository({
+    client: { demandRequest: { findMany } },
+  } as unknown as PrismaService);
+  const cursor = 'DMD_01JABCDEFGHJKMNPQRSTVWXYZ3';
+  await repository.listDemands({ aggregationId: window.id, status: 'REFERRED', cursor, limit: 1 });
+  expect(findMany).toHaveBeenCalledWith({
+    where: {
+      aggregationId: window.id,
+      NOT: { status: 'WITHDRAWN' },
+      status: 'REFERRED',
+      id: { lt: cursor },
+    },
+    orderBy: { id: 'desc' },
+    take: 2,
+  });
+});
+
 function fixture(rows: unknown, changed = 1) {
   const repository = new DemandRepository({} as PrismaService);
   const update = jest.fn(async (_sql: TemplateStringsArray, ..._values: unknown[]) => changed);
