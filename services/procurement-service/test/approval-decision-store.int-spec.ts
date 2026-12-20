@@ -449,6 +449,30 @@ describe('PostgreSQL approval decision scope', () => {
     `).rejects.toThrow(protectedRow);
     await expect(attempt(undefined, 'PENDING')).resolves.toBe(1);
     const committed = await evidence();
+    // The first grant cannot stand in for the final grant.
+    await expect(db.$executeRaw`
+      UPDATE purchase_order_approval_request SET status='APPROVED', current_step_order=NULL
+      WHERE organization_id=${organizationId} AND rfq_id=${rfqId} AND id=${id}
+    `).rejects.toThrow(protectedRow);
+    // Exercise the database boundary directly, without the adapter's scoped lock.
+    const foreign = (await pending()).target;
+    for (const [buyer, rfq, ordinal, violation] of [
+      [organizationId, rfqId, 1, /Code: `(?:23505|23514|42501)`/],
+      [foreign.organizationId, rfqId, 3, /Code: `(?:23503|23514|42501)`/],
+      [organizationId, foreign.rfqId, 3, /Code: `(?:23503|23514|42501)`/],
+    ] as const) {
+      const { actor, context } = caller(target.authorityOrganizationId, ulid());
+      await expect(db.$executeRaw`
+        INSERT INTO purchase_order_approval_decision
+          (organization_id, rfq_id, approval_id, step_order, authority_organization_id,
+           step_role, actor, decision, reason, decided_at, request_id, correlation_id)
+        SELECT ${buyer}, ${rfq}, approval_id, ${ordinal}::int, authority_organization_id,
+               step_role, ${JSON.stringify(actor)}::jsonb, decision, reason, decided_at,
+               ${context.requestId}, ${context.correlationId}
+        FROM purchase_order_approval_decision
+        WHERE organization_id=${organizationId} AND rfq_id=${rfqId} AND approval_id=${id} AND step_order=1
+      `).rejects.toThrow(violation);
+    }
     await expect(db.$executeRaw`
       UPDATE purchase_order_approval_request SET terms=jsonb_set(terms, '{amountMinor}', '"1"'::jsonb)
       WHERE organization_id=${organizationId} AND rfq_id=${rfqId} AND id=${id}
