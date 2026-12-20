@@ -96,6 +96,14 @@ const rejected = {
   decidedBy: 'private-decider',
   decisionReason: 'private-decision',
 };
+const earlier = {
+  ...rejected,
+  id: 'PRR_' + '4'.repeat(26),
+  proposedAt: '2026-10-10T08:00:00.000Z',
+  decidedAt: '2026-10-10T08:15:00.000Z',
+  providerOutcome: 'REFUNDED',
+};
+const earlierHeading = 'پیشنهادهای ردشده در ارجاع‌های قبلی';
 
 function session(organizationId = 'ORG-A', roles = ['UNION_ADMIN']): WebSession {
   return {
@@ -318,6 +326,7 @@ it('uses API membership for mixed queues and drops a rejected review on refresh'
     resolutions: [
       { ...pending, id: 'PRR_' + '2'.repeat(26), proposedAt: '2026-10-10T10:30:00.000Z' },
       { ...rejected, providerOutcome: 'DECLINED' },
+      earlier,
     ],
   };
   const open = await render(params);
@@ -326,6 +335,8 @@ it('uses API membership for mixed queues and drops a rejected review on refresh'
   expect(open).not.toContain('ارائه‌دهنده درخواست بازپرداخت را رد کرده است');
   expect(open).toContain(formatJalaliDateTime(requeue.createdAt));
   expect(open).not.toContain('پیشنهاد رد شده');
+  expect(open).not.toContain(earlierHeading);
+  expect(open).not.toContain(formatJalaliDateTime(earlier.decidedAt));
 
   detailResponse = { ...detail(), resolutions: [rejected] };
   const stale = await render(params);
@@ -528,7 +539,6 @@ it('rereads the credited refund and its current proposals on every open', async 
   expect(open).toContain('برای این مورد بازگشتی به صف ثبت نشده است');
   expect(open).not.toContain('زمان تصمیم');
 
-  const older = '2026-10-10T08:00:00.000Z';
   const later = '2026-10-10T10:30:00.000Z';
   detailResponse = {
     ...detail(),
@@ -541,13 +551,7 @@ it('rereads the credited refund and its current proposals on every open', async 
         taskId: 'PRT_PAY-OLD',
         providerOutcome: 'REFUNDED',
       },
-      {
-        ...rejected,
-        id: 'PRR_' + '4'.repeat(26),
-        proposedAt: older,
-        decidedAt: older,
-        providerOutcome: 'REFUNDED',
-      },
+      earlier,
     ],
     requeues: [requeue],
   };
@@ -557,8 +561,18 @@ it('rereads the credited refund and its current proposals on every open', async 
   expect(reread.match(/پیشنهاد رد شده/g)).toHaveLength(1);
   expect(reread).toContain('ارائه‌دهنده درخواست بازپرداخت را رد کرده است');
   expect(reread).toContain('درخواست بازپرداخت به ارائه‌دهنده نرسیده است');
-  expect(reread).not.toContain('ارائه‌دهنده وجه را بازپرداخت کرده است');
-  expect(reread).not.toContain(formatJalaliDateTime(older));
+  const [current, history] = reread.split(earlierHeading);
+  expect(current).not.toContain('ارائه‌دهنده وجه را بازپرداخت کرده است');
+  expect(history).toContain('طبق ادعای پیشنهاددهنده، ارائه‌دهنده وجه را بازپرداخت کرده است');
+  expect(history?.split('</ol>')[0]).not.toMatch(/زمان پیشنهاد|<form|<input|<button|<a /);
+  expect(detailTimes(reread)).toEqual([
+    later,
+    proposedAt,
+    decidedAt,
+    earlier.decidedAt,
+    requeue.createdAt,
+  ]);
+  expect(reread).not.toContain(formatJalaliDateTime(earlier.proposedAt));
   expect(requests.map(({ url }) => url.pathname)).toEqual([
     QUEUE,
     DISCLOSURE,
@@ -573,13 +587,13 @@ it('rereads the credited refund and its current proposals on every open', async 
 
 it('shows only this task’s prior requeue times newest first, even without proposals', async () => {
   const params = selected(await render());
-  const earlier = '2026-10-10T07:15:00.000Z';
+  const firstReturn = '2026-10-10T07:15:00.000Z';
   const unrelated = '2026-10-10T08:45:00.000Z';
   detailResponse = {
     ...detail(),
     resolutions: [],
     requeues: [
-      { ...requeue, id: 'PRQ_' + '2'.repeat(26), createdAt: earlier },
+      { ...requeue, id: 'PRQ_' + '2'.repeat(26), createdAt: firstReturn },
       { ...requeue, id: 'PRQ_' + '3'.repeat(26), taskId: items[1]!.id, createdAt: unrelated },
       requeue,
     ],
@@ -587,7 +601,7 @@ it('shows only this task’s prior requeue times newest first, even without prop
   const result = await fetchRefundQueue(actor, { kind: 'valid', params });
   expect(result).toMatchObject({
     kind: 'OK',
-    detail: { requeuedAt: [requeue.createdAt, earlier], proposals: [] },
+    detail: { requeuedAt: [requeue.createdAt, firstReturn], proposals: [] },
   });
   expect(JSON.stringify(result)).not.toMatch(/private-|PRQ_|NOT_REACHED/);
 
@@ -595,16 +609,20 @@ it('shows only this task’s prior requeue times newest first, even without prop
   expect(html).toContain('پیشنهادی ثبت نشده است');
   expect(html).toContain('۲ بار به صف بررسی بازگشته است');
   expect(html).toContain(formatJalaliDateTime(requeue.createdAt));
-  expect(html).toContain(formatJalaliDateTime(earlier));
-  expect(detailTimes(html)).toEqual([requeue.createdAt, earlier]);
+  expect(html).toContain(formatJalaliDateTime(firstReturn));
+  expect(detailTimes(html)).toEqual([requeue.createdAt, firstReturn]);
   expect(html).not.toContain(formatJalaliDateTime(unrelated));
   expect(html).toContain('name="ticket"');
 });
 
-it('cannot carry visible requeues into another organization even with a fresh context', async () => {
-  detailResponse = { ...detail(), requeues: [requeue] };
+it('cannot carry earlier decisions into another organization or a revoked role', async () => {
+  detailResponse = { ...detail(), resolutions: [pending, earlier], requeues: [requeue] };
   const params = selected(await render());
-  expect(await render(params)).toContain(formatJalaliDateTime(requeue.createdAt));
+  expect(detailTimes(await render(params))).toEqual([
+    proposedAt,
+    earlier.decidedAt,
+    requeue.createdAt,
+  ]);
   const count = requests.length;
   actor = session('ORG-B');
   for (const ctx of [params.ctx, pageContext(actor)]) {
@@ -614,6 +632,11 @@ it('cannot carry visible requeues into another organization even with a fresh co
     expect(html).not.toContain('طبق ادعای پیشنهاددهنده');
     expect(html).not.toContain(formatJalaliDateTime(requeue.createdAt));
   }
+  actor = session('ORG-A', ['OPERATOR']);
+  const denied = await render({ ...params, ctx: pageContext(actor) });
+  expect(denied).toContain('دسترسی ندارید');
+  expect(detailTimes(denied)).toEqual([]);
+  expect(denied).not.toContain(earlierHeading);
   expect(requests).toHaveLength(count);
 });
 
@@ -701,6 +724,7 @@ it.each([
   { requeues: [{ ...requeue, createdAt: proposedAt }] },
   { requeues: [{ ...requeue, createdAt: escalatedAt }] },
   { resolutions: [{ ...rejected, status: 'APPROVED' }] },
+  { resolutions: [{ ...earlier, status: 'APPROVED' }], requeues: [requeue] },
 ])('discards stale detail after a concurrent change %#', async (change) => {
   const params = selected(await render());
   detailResponse = { ...detail(), ...change };
@@ -723,6 +747,37 @@ it.each([
 });
 
 it.each([
+  { decidedAt: null },
+  { decidedAt: '2026-10-10T07:59:00.000Z' },
+  { decidedAt: '2026-10-10T08:31:00.000Z' },
+  { decidedAt: escalatedAt },
+  { proposedAt: '2026-10-10T06:59:00.000Z' },
+  { decidedBy: ' ' },
+  { decidedBy: earlier.proposedBy },
+  { proposedBy: ' ' },
+  { status: 'PENDING_APPROVAL', decidedAt: null, decidedBy: null, decisionReason: null },
+  { decisionReason: null },
+  { fourEyes: false },
+  { paymentIntentId: 'PAY-B' },
+  { id: pending.id },
+])('withholds the entire case on inconsistent earlier decision %#', async (change) => {
+  actor = asResolver();
+  const params = selected(await render());
+  detailResponse = {
+    ...detail(),
+    resolutions: [pending, { ...earlier, ...change }],
+    requeues: [
+      requeue,
+      { ...requeue, id: 'PRQ_' + '2'.repeat(26), createdAt: '2026-10-10T08:45:00.000Z' },
+    ],
+  };
+  const html = await render(params);
+  expect(html).toContain('CONTRACT_MISMATCH');
+  expect(html).not.toMatch(/PAY-|طبق ادعای پیشنهاددهنده/);
+});
+
+it.each([
+  [earlier],
   [pending, pending],
   [{ ...pending, providerOutcome: 'private-invalid' }],
   [pending, { ...rejected, id: 'PRR_' + '2'.repeat(26), providerOutcome: null }],
@@ -749,9 +804,11 @@ it.each([
   [503, 'دریافت صف بازپرداخت‌ها ممکن نشد'],
 ] as const)('withholds queue and history on detail error %i', async (code, message) => {
   const params = selected(await render());
+  detailResponse = { ...detail(), resolutions: [pending, earlier], requeues: [requeue] };
   detailStatus = code;
   const html = await render(params);
   expect(html).toContain(message);
+  expect(html).not.toContain(earlierHeading);
   expect(html).not.toMatch(
     /PAY-|سابقهٔ پیشنهادها|name="cursor"|حالت نمایشی|طبق ادعای پیشنهاددهنده/,
   );
@@ -1082,6 +1139,51 @@ describe('second resolver rejection', () => {
     form.set('confirm', 'reject');
     return form;
   }
+
+  it('keeps the first rejection read-only after re-escalation and targets only the new proposal', async () => {
+    const firstEscalation = '2026-10-10T07:30:00.000Z';
+    response = { ...empty, items: [{ ...items[0]!, escalatedAt: firstEscalation }] };
+    detailResponse = {
+      ...detail(),
+      task: { ...detail().task, escalatedAt: firstEscalation, nextAttemptAt: firstEscalation },
+      resolutions: [
+        {
+          ...pending,
+          id: earlier.id,
+          proposedAt: earlier.proposedAt,
+          providerOutcome: earlier.providerOutcome,
+        },
+      ],
+    };
+    const stale = await rejectionForm(false);
+
+    response = first;
+    detailResponse = { ...detail(), resolutions: [earlier], requeues: [requeue] };
+    const params = selected(await render());
+    const result = await fetchRefundQueue(actor, { kind: 'valid', params });
+    expect(result).toMatchObject({
+      kind: 'OK',
+      detail: { proposals: [], rejection: null, requeue: { escalatedAt } },
+    });
+    expect(result.kind === 'OK' && result.detail?.earlierRejections).toEqual([
+      { providerOutcome: earlier.providerOutcome, decidedAt: earlier.decidedAt },
+    ]);
+    expect(JSON.stringify(result)).not.toMatch(/private-|PRR_|PRQ_/);
+    const reopened = await render(params, true);
+    expect(reopened).toContain(earlierHeading);
+    expect(reopened).toContain('به معنی تأیید تسویه نیست');
+    expect(reopened).not.toContain('دلیل رد پیشنهاد');
+    expect(detailTimes(await render(params, true))).toEqual([earlier.decidedAt, requeue.createdAt]);
+
+    detailResponse = { ...detail(), resolutions: [pending, earlier], requeues: [requeue] };
+    onReject = jest.fn(() => Response.json(receipt));
+    expect(await submitRejection(idle, stale)).toEqual({ kind: 'STALE' });
+    expect(onReject).not.toHaveBeenCalled();
+    const fresh = await rejectionForm(false);
+    expect(await submitRejection(idle, fresh)).toEqual({ kind: 'CONFIRMED' });
+    expect(onReject).toHaveBeenCalledTimes(1);
+    expect(requests.at(-1)?.url.pathname).toBe(REJECT);
+  });
 
   it('sends only a reason to reject the selected proposal and requires a matching decision', async () => {
     const form = await rejectionForm();
