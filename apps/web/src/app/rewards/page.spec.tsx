@@ -188,6 +188,7 @@ function answer(
       String(url) === rewardsUrl ||
       String(url) === purchasesUrl ||
       String(url).startsWith(rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED') ||
+      String(url).startsWith(purchasesUrl + '&ruleGrantId=') ||
       String(url).startsWith(purchasesUrl + '&granted') ||
       String(url).startsWith(expandedPurchasesUrl + '&granted') ||
       String(url).startsWith(rewardsUrl + '/purchase?grantId=') ||
@@ -471,12 +472,12 @@ const singlePurchase = {
   triggerEvent: 'ORDER_COMPLETED',
   grossPoints: 1200,
   orderCount: 1,
-  byRule: [{ grossPoints: 1200, grantCount: 1 }],
+  byRule: [{ ruleGrantId: purchaseGrant.id, grossPoints: 1200, grantCount: 1 }],
 };
 const twiceRewarded = {
   ...singlePurchase,
   grossPoints: 1215,
-  byRule: [...singlePurchase.byRule, { grossPoints: 15, grantCount: 1 }],
+  byRule: [...singlePurchase.byRule, { ruleGrantId: rewardId(1), grossPoints: 15, grantCount: 1 }],
 };
 
 function detailToken(html: string): string {
@@ -668,6 +669,81 @@ describe('exact purchase lookup', () => {
   });
 });
 
+function ruleToken(html: string): string {
+  const match = html.match(/href="([^"]*[?&](?:amp;)?rule=[^"]+)"/);
+  if (!match?.[1]) throw new Error('Missing rule link');
+  const token = new URL(match[1].replaceAll('&amp;', '&'), 'http://portal.test').searchParams.get(
+    'rule',
+  );
+  if (!token) throw new Error('Missing rule token');
+  return token;
+}
+
+it('binds purchase rule links to this organization, session, member and purpose', async () => {
+  const session = member();
+  const history = 'purchases';
+  answer({ balance, purchaseSummary: singlePurchase, rewards: [purchaseGrant] });
+  const html = await render({ ctx: pageContext(session), history });
+  const rule = ruleToken(html);
+  gateway.mockClear();
+  const switched = {
+    ...session,
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+      sub: 'subject',
+      rasta_uid: owner.userId,
+    }),
+  };
+  for (const actor of [
+    switched,
+    { ...session, csrfToken: 'changed' },
+    { ...member(['DRIVER'], { sub: 'another', rasta_uid: 'USR-B' }), subject: 'another' },
+  ]) {
+    expect(await fetchMyRewards(actor, undefined, undefined, history, undefined, {}, rule)).toEqual(
+      { kind: 'INVALID_HISTORY' },
+    );
+  }
+  for (const invalid of [rule + 'x', [rule, rule], detailToken(html)]) {
+    expect(
+      await fetchMyRewards(session, undefined, undefined, history, undefined, {}, invalid),
+    ).toEqual({ kind: 'INVALID_HISTORY' });
+  }
+  expect(
+    await fetchMyRewards(session, undefined, undefined, undefined, undefined, {}, rule),
+  ).toEqual({ kind: 'INVALID_HISTORY' });
+  expect(gateway).not.toHaveBeenCalled();
+  jest.mocked(currentSession).mockResolvedValue(switched);
+  const stale = await render({ ctx: pageContext(switched), history, rule });
+  expect(stale).toContain('بازگشت به امتیازهای اخیر');
+  expectNotDisclosed(stale, [rule, '۱٬۲۰۰', 'private-']);
+});
+
+it('withholds duplicate orders, foreign grants, mixed rules and changed anchors on drill-down', async () => {
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+  answer({ balance, purchaseSummary: singlePurchase, rewards: [purchaseGrant] });
+  const rule = ruleToken(await render(query));
+  const other = { ...purchaseGrant, id: rewardId(2), sourceReference: 'private-other', points: 15 };
+  const summary = {
+    ...singlePurchase,
+    grossPoints: 1215,
+    orderCount: 2,
+    byRule: [{ ruleGrantId: purchaseGrant.id, grossPoints: 1215, grantCount: 2 }],
+  };
+  for (const change of [
+    { rewards: [purchaseGrant, { ...other, sourceReference: purchaseGrant.sourceReference }] },
+    { rewards: [purchaseGrant, { ...other, organizationId: 'ORG-B' }] },
+    { rewards: [purchaseGrant, { ...other, userId: 'USR-B' }] },
+    { rewards: [purchaseGrant, { ...other, ruleId: 'private-other-rule' }] },
+    { purchaseSummary: { ...summary, byRule: [{ ...summary.byRule[0], ruleGrantId: other.id }] } },
+    { purchaseSummary: { ...twiceRewarded, orderCount: 2 } },
+  ]) {
+    answer({ balance, purchaseSummary: summary, rewards: [purchaseGrant, other], ...change });
+    const rejected = await render({ ...query, rule });
+    expect(rejected).toContain('دریافت امتیازها ممکن نشد');
+    expectNotDisclosed(rejected, ['۱٬۲۰۰', 'private-', 'ORG-B', 'USR-B']);
+  }
+});
+
 it('shows each tied purchase once across Tehran-filtered single-order pages', async () => {
   const session = member();
   const ctx = pageContext(session);
@@ -675,18 +751,30 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
   const head = {
     ...purchaseGrant,
     id: rewardId(3),
+    ruleId: 'private-second-rule',
     points: 11,
     grantedAt: '2026-03-01T20:29:59.999Z',
   };
-  const sibling = { ...head, id: rewardId(1), points: 7, grantedAt: '2026-02-28T20:30:00.000Z' };
-  const other = { ...head, id: rewardId(2), points: 13, sourceReference: 'private-other' };
+  const sibling = {
+    ...purchaseGrant,
+    id: rewardId(1),
+    points: 7,
+    grantedAt: '2026-02-28T20:30:00.000Z',
+  };
+  const other = {
+    ...sibling,
+    grantedAt: head.grantedAt,
+    id: rewardId(2),
+    points: 13,
+    sourceReference: 'private-other',
+  };
   const purchaseSummary = {
     ...singlePurchase,
     grossPoints: 31,
     orderCount: 2,
     byRule: [
-      { grossPoints: 20, grantCount: 2 },
-      { grossPoints: 11, grantCount: 1 },
+      { ruleGrantId: rewardId(1), grossPoints: 20, grantCount: 2 },
+      { ruleGrantId: rewardId(3), grossPoints: 11, grantCount: 1 },
     ],
   };
   const response = { balance, purchaseSummary, rewards: [head, sibling], nextCursor: head.id };
@@ -717,6 +805,73 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
     expectNotDisclosed(html, ['private-', 'IRR']);
   }
   expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
+
+  const rule = ruleToken(last);
+  const selected = { ...query, rule };
+  const href = (params: Record<string, string>): string =>
+    'href="' + pageHref(session, '/rewards', params).replaceAll('&', '&amp;') + '#recent-grants"';
+  expect(last).toContain(href(selected));
+  expect(last).toContain('نمایش خریدهای قاعدهٔ ۱');
+  const summary = { ...purchaseSummary, grossPoints: 20, byRule: [purchaseSummary.byRule[0]] };
+  answer({ balance, purchaseSummary: summary, rewards: [other], nextCursor: other.id });
+  const match = await render({ ctx, ...selected });
+  expect(match).toContain(href({ ...selected, cursor: other.id }));
+  expect(match).toContain('۱۳ امتیاز');
+  answer({ balance, purchaseSummary: summary, rewards: [sibling] });
+  const tail = await render({ ctx, ...selected, cursor: other.id });
+  expect(tail).toContain('۷ امتیاز');
+  expect(tail).not.toContain('نمایش امتیازهای قدیمی‌تر');
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    rewardsUrl +
+      '?limit=1&triggerEvent=ORDER_COMPLETED&grantedFrom=2026-03-01&grantedThrough=2026-03-01&ruleGrantId=' +
+      sibling.id +
+      '&cursor=' +
+      other.id,
+  );
+  for (const html of [match, tail]) {
+    expect(html).toContain('فقط پاداش‌های قاعدهٔ انتخابی');
+    expect(html).toContain('فقط امتیاز قاعدهٔ انتخابی برای هر خرید');
+    expect(html).toContain('>۲۰</dd>');
+    expect(html).toContain('>۲</dd>');
+    expect(html).toContain(href(query));
+    expect(html).toContain(href({ history: query.history, rule, limit: query.limit }));
+    expect(html).toContain('name="rule" value="' + rule + '"');
+    expect(html.match(/جمع امتیازهای این خرید/g)).toHaveLength(1);
+    expectNotDisclosed(html, ['private-', 'IRR', '۱۱ امتیاز', '۱۸ امتیاز', '۳۱ امتیاز']);
+  }
+  const detail = detailToken(tail);
+  const tailParams = { ...selected, cursor: other.id };
+  expect(tail).toContain(href({ ...tailParams, detail }));
+  answer({
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: 18,
+    grants: [head, sibling].map(({ id, points, grantedAt, triggerEvent }) => ({
+      ...owner,
+      id,
+      points,
+      grantedAt,
+      triggerEvent,
+    })),
+  });
+  const full = await render({ ctx, ...tailParams, detail });
+  expect(full).toContain('پاداش‌های همهٔ قواعد');
+  expect(full).toContain('۱۸ امتیاز');
+  expect(full).toContain(href(tailParams));
+  answer({
+    balance,
+    purchaseSummary: { ...summary, grossPoints: 0, orderCount: 0, byRule: [] },
+    rewards: [],
+  });
+  const empty = await render({
+    ctx,
+    ...selected,
+    grantedFrom: '2026-02-01',
+    grantedThrough: '2026-02-01',
+  });
+  expect(empty).toContain('نمایش همهٔ قواعد');
+  expect(empty).toContain('در این فهرست امتیازی برای نمایش وجود ندارد');
+  expect(empty).toContain('>۰</dd>');
   for (const change of [
     { nextCursor: sibling.id },
     { rewards: [head, other, sibling] },
@@ -748,7 +903,7 @@ it('keeps Tehran grant dates and totals across pages and full purchase detail, r
     ...singlePurchase,
     grossPoints: 101,
     orderCount: 101,
-    byRule: [{ grossPoints: 101, grantCount: 101 }],
+    byRule: [{ ruleGrantId: rewardId(1), grossPoints: 101, grantCount: 101 }],
   };
   answer({ balance, purchaseSummary, rewards: rows, nextCursor: continued.cursor });
   const first = await render({ ctx, ...expanded });
@@ -864,8 +1019,8 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
     grossPoints: 148,
     orderCount: 101,
     byRule: [
-      { grossPoints: 101, grantCount: 101 },
-      { grossPoints: 47, grantCount: 1 },
+      { ruleGrantId: rewardId(2), grossPoints: 101, grantCount: 101 },
+      { ruleGrantId: rewardId(1), grossPoints: 47, grantCount: 1 },
     ],
   };
   const purchases = fullPage.map(({ id }, index) => ({
@@ -1112,8 +1267,8 @@ it('groups interleaved purchase grants by source and projects only visible compo
       grossPoints: 1224,
       orderCount: 2,
       byRule: [
-        { grossPoints: 1209, grantCount: 2 },
-        { grossPoints: 15, grantCount: 1 },
+        { ruleGrantId: rewardId(2), grossPoints: 1209, grantCount: 2 },
+        { ruleGrantId: rewardId(1), grossPoints: 15, grantCount: 1 },
       ],
     },
   });
@@ -1177,18 +1332,35 @@ it.each([
   { ...singlePurchase, orderCount: 2 },
   { ...singlePurchase, orderCount: 0.5 },
   { ...singlePurchase, byRule: undefined },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1 }] },
+  { ...singlePurchase, byRule: [{ ...singlePurchase.byRule[0], ruleGrantId: 'private-input' }] },
   { ...singlePurchase, byRule: [] },
-  { ...singlePurchase, byRule: [{ grossPoints: 1199, grantCount: 1 }] },
-  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 0 }] },
-  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 2 }] },
-  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1, organizationId: 'ORG-B' }] },
-  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1, label: 'private-label' }] },
-  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1, ruleId: 'private-rule' }] },
+  { ...singlePurchase, byRule: [{ ruleGrantId: rewardId(1), grossPoints: 1199, grantCount: 1 }] },
+  { ...singlePurchase, byRule: [{ ruleGrantId: rewardId(1), grossPoints: 1200, grantCount: 0 }] },
+  { ...singlePurchase, byRule: [{ ruleGrantId: rewardId(1), grossPoints: 1200, grantCount: 2 }] },
   {
     ...singlePurchase,
     byRule: [
-      { grossPoints: 800, grantCount: 1 },
-      { grossPoints: 400, grantCount: 1 },
+      { ruleGrantId: rewardId(1), grossPoints: 1200, grantCount: 1, organizationId: 'ORG-B' },
+    ],
+  },
+  {
+    ...singlePurchase,
+    byRule: [
+      { ruleGrantId: rewardId(1), grossPoints: 1200, grantCount: 1, label: 'private-label' },
+    ],
+  },
+  {
+    ...singlePurchase,
+    byRule: [
+      { ruleGrantId: rewardId(1), grossPoints: 1200, grantCount: 1, ruleId: 'private-rule' },
+    ],
+  },
+  {
+    ...singlePurchase,
+    byRule: [
+      { ruleGrantId: rewardId(1), grossPoints: 800, grantCount: 1 },
+      { ruleGrantId: rewardId(2), grossPoints: 400, grantCount: 1 },
     ],
   },
 ])('withholds the page on an invalid purchase summary (case %#)', async (purchaseSummary) => {

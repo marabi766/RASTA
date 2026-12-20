@@ -77,17 +77,20 @@ export interface PurchaseSummary extends RewardOwner {
   triggerEvent: typeof PURCHASE_TRIGGER;
   grossPoints: number;
   orderCount: number;
-  byRule: { grossPoints: number; grantCount: number }[];
+  byRule: { ruleGrantId: string; grossPoints: number; grantCount: number }[];
 }
 
 interface PurchaseAggregate extends RewardOwner {
   triggerEvent: typeof PURCHASE_TRIGGER;
   isTotal: boolean;
+  ruleGrantId: string;
+  ruleId: string | null;
   grossPoints: bigint;
   count: bigint;
 }
 
 type GrantBounds = { gte?: Date; lt?: Date };
+type PurchaseFilter = GrantBounds & { rule?: { id: string; grantId: string } };
 const tehranDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tehran' });
 const DAY_MS = 86_400_000;
 
@@ -111,21 +114,22 @@ function inGrantRange(at: Date, bounds: GrantBounds): boolean {
   return (!bounds.gte || at >= bounds.gte) && (!bounds.lt || at < bounds.lt);
 }
 
-function purchaseScope(owner: RewardOwner, bounds: GrantBounds): Prisma.Sql {
+function purchaseScope(owner: RewardOwner, bounds: PurchaseFilter): Prisma.Sql {
   return Prisma.sql`WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
        AND trigger_event = ${PURCHASE_TRIGGER}
+       ${bounds.rule ? Prisma.sql`AND rule_id = ${bounds.rule.id}` : Prisma.empty}
        ${bounds.gte ? Prisma.sql`AND granted_at >= ${bounds.gte}` : Prisma.empty}
        ${bounds.lt ? Prisma.sql`AND granted_at < ${bounds.lt}` : Prisma.empty}`;
 }
 
-type PurchaseHead = Pick<Reward, keyof typeof purchaseIdentity | 'grantedAt'>;
+type PurchaseHead = Pick<Reward, keyof typeof purchaseIdentity | 'grantedAt' | 'ruleId'>;
 
 // Pick each order's newest matching grant BEFORE applying the keyset. Otherwise
 // an older sibling could become the head again on every subsequent page.
 async function purchaseHeads(
   tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
   owner: RewardOwner,
-  bounds: GrantBounds,
+  bounds: PurchaseFilter,
   boundary: KeysetBoundary | undefined,
   limit: number,
 ): Promise<PurchaseHead[]> {
@@ -133,7 +137,7 @@ async function purchaseHeads(
     SELECT * FROM (
       SELECT DISTINCT ON (source_reference) id, organization_id AS "organizationId",
              user_id AS "userId", trigger_event AS "triggerEvent",
-             source_reference AS "sourceReference", granted_at AS "grantedAt"
+             rule_id AS "ruleId", source_reference AS "sourceReference", granted_at AS "grantedAt"
         FROM reward
         ${purchaseScope(owner, bounds)}
        ORDER BY source_reference, granted_at DESC, id DESC
@@ -145,7 +149,10 @@ async function purchaseHeads(
   assertOwnRewardRows(rows);
   if (
     rows.some(
-      (row) => row.triggerEvent !== PURCHASE_TRIGGER || !inGrantRange(row.grantedAt, bounds),
+      (row) =>
+        (bounds.rule && row.ruleId !== bounds.rule.id) ||
+        row.triggerEvent !== PURCHASE_TRIGGER ||
+        !inGrantRange(row.grantedAt, bounds),
     )
   ) {
     throw RastaError.forbidden();
@@ -161,12 +168,13 @@ async function purchaseHeads(
 async function purchaseTotals(
   tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
   owner: RewardOwner,
-  bounds: GrantBounds,
+  bounds: PurchaseFilter,
 ): Promise<PurchaseSummary> {
   // Number rules by contribution within this filter. Never read mutable rule
   // labels (including inaccessible legacy metadata) or project rule IDs.
   const rows = await tx.$queryRaw<PurchaseAggregate[]>(Prisma.sql`
     SELECT organization_id AS "organizationId", user_id AS "userId", trigger_event AS "triggerEvent",
+           rule_id AS "ruleId", MIN(id) AS "ruleGrantId",
            GROUPING(rule_id) = 1 AS "isTotal", SUM(points) AS "grossPoints",
            CASE WHEN GROUPING(rule_id) = 1 THEN COUNT(DISTINCT source_reference)
                 ELSE COUNT(*) END AS "count"
@@ -194,6 +202,9 @@ async function purchaseTotals(
     // by the checked grand total once the exact sums reconcile.
     if (
       row.isTotal !== false ||
+      !row.ruleGrantId ||
+      (bounds.rule &&
+        (rules.length !== 1 || row.ruleId !== bounds.rule.id || row.count !== total.count)) ||
       row.count < 1n ||
       row.count > total.count ||
       row.grossPoints < row.count
@@ -202,7 +213,11 @@ async function purchaseTotals(
     }
     points += row.grossPoints;
     grants += row.count;
-    return { grossPoints: Number(row.grossPoints), grantCount: Number(row.count) };
+    return {
+      ruleGrantId: bounds.rule?.grantId ?? row.ruleGrantId,
+      grossPoints: Number(row.grossPoints),
+      grantCount: Number(row.count),
+    };
   });
   if (points !== total.grossPoints || grants < total.count) throw RastaError.forbidden();
   return { ...summary, grossPoints, orderCount, byRule };
@@ -1226,20 +1241,51 @@ export class RewardService {
     limit: number,
     cursor?: string,
     triggerEvent?: MyRewardsQuery['triggerEvent'],
-    range: Pick<MyRewardsQuery, 'grantedFrom' | 'grantedThrough'> = {},
+    range: Pick<MyRewardsQuery, 'grantedFrom' | 'grantedThrough' | 'ruleGrantId'> = {},
   ): Promise<RewardStanding> {
     const scope = this.standingReader();
     const bounds: GrantBounds = {};
     if (range.grantedFrom) bounds.gte = grantBoundary(range.grantedFrom, 'start');
     if (range.grantedThrough) bounds.lt = grantBoundary(range.grantedThrough, 'end');
-    const history = {
-      ...scope,
-      ...(triggerEvent ? { triggerEvent } : {}),
-      ...(bounds.gte || bounds.lt ? { grantedAt: bounds } : {}),
-    };
     // A grant committed between reads must never appear against an older balance.
     return this.prisma.client.$transaction(
       async (tx) => {
+        // Ranks change with the date range. Resolve the rule from an owned grant
+        // in this snapshot, even when the new range excludes that grant.
+        const filter: PurchaseFilter = { ...bounds };
+        if (range.ruleGrantId) {
+          const anchor = await tx.reward.findFirst({
+            where: { ...scope, triggerEvent: PURCHASE_TRIGGER, id: range.ruleGrantId },
+            select: {
+              id: true,
+              organizationId: true,
+              userId: true,
+              triggerEvent: true,
+              ruleId: true,
+            },
+          });
+          if (
+            triggerEvent !== PURCHASE_TRIGGER ||
+            !anchor ||
+            anchor.id !== range.ruleGrantId ||
+            anchor.organizationId !== scope.organizationId ||
+            anchor.userId !== scope.userId ||
+            anchor.triggerEvent !== PURCHASE_TRIGGER ||
+            !anchor.ruleId
+          ) {
+            throw RastaError.validation(
+              [{ path: 'ruleGrantId', message: 'Invalid purchase grant' }],
+              'Invalid purchase grant',
+            );
+          }
+          filter.rule = { id: anchor.ruleId, grantId: anchor.id };
+        }
+        const history = {
+          ...scope,
+          ...(triggerEvent ? { triggerEvent } : {}),
+          ...(filter.rule ? { ruleId: filter.rule.id } : {}),
+          ...(bounds.gte || bounds.lt ? { grantedAt: bounds } : {}),
+        };
         const boundary = await resolveCursor(cursor, async (id) => {
           const row = await tx.reward.findFirst({
             where: { ...history, id },
@@ -1248,6 +1294,7 @@ export class RewardService {
               organizationId: true,
               userId: true,
               grantedAt: true,
+              ruleId: true,
               triggerEvent: true,
             },
           });
@@ -1256,6 +1303,7 @@ export class RewardService {
             row.id !== id ||
             row.organizationId !== scope.organizationId ||
             row.userId !== scope.userId ||
+            (filter.rule && row.ruleId !== filter.rule.id) ||
             !inGrantRange(row.grantedAt, bounds) ||
             (triggerEvent !== undefined && row.triggerEvent !== triggerEvent)
           ) {
@@ -1278,7 +1326,7 @@ export class RewardService {
           : null;
         const heads =
           triggerEvent === PURCHASE_TRIGGER
-            ? await purchaseHeads(tx, scope, bounds, boundary, limit)
+            ? await purchaseHeads(tx, scope, filter, boundary, limit)
             : undefined;
         const page = heads?.slice(0, limit);
         const rewards = await tx.reward.findMany({
@@ -1288,7 +1336,13 @@ export class RewardService {
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
           ...(page ? {} : { take: limit + 1 }),
         });
-        if (rewards.some((row) => !inGrantRange(row.grantedAt, bounds)))
+        if (
+          rewards.some(
+            (row) =>
+              (filter.rule && row.ruleId !== filter.rule.id) ||
+              !inGrantRange(row.grantedAt, bounds),
+          )
+        )
           throw RastaError.forbidden();
         if (page) {
           const first = new Map<string, string>();
@@ -1296,6 +1350,7 @@ export class RewardService {
             if (!first.has(row.sourceReference)) first.set(row.sourceReference, row.id);
           }
           if (
+            (filter.rule && rewards.length !== page.length) ||
             first.size !== page.length ||
             page.some((row) => first.get(row.sourceReference) !== row.id)
           ) {
@@ -1307,7 +1362,7 @@ export class RewardService {
         const standing = {
           balance: balance === null ? null : { ...balance, level },
           ...(triggerEvent === PURCHASE_TRIGGER
-            ? { purchaseSummary: await purchaseTotals(tx, scope, bounds) }
+            ? { purchaseSummary: await purchaseTotals(tx, scope, filter) }
             : {}),
           rewards,
           hasMore,

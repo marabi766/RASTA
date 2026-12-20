@@ -58,10 +58,12 @@ function points(value: number): string {
 function PurchaseHistory({
   groups,
   detail,
+  ruleFiltered,
   detailHref,
 }: {
   groups: PurchaseGroup[];
   detail: boolean;
+  ruleFiltered: boolean;
   detailHref: (token: string) => string;
 }): React.JSX.Element {
   return (
@@ -69,7 +71,9 @@ function PurchaseHistory({
       <p className="mb-3 text-sm text-content-muted">
         {detail
           ? 'این جمع شامل همهٔ پاداش‌های این خرید است. موجودی فعلی شما جداگانه نمایش داده می‌شود.'
-          : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
+          : ruleFiltered
+            ? 'هر خرید یک‌بار نمایش داده می‌شود. فقط امتیاز قاعدهٔ انتخابی برای هر خرید محاسبه شده است.'
+            : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
       </p>
       <ol className="space-y-3">
         {groups.map(({ subtotal, grants, detailToken }, index) => (
@@ -301,7 +305,28 @@ export default async function RewardsPage({
   const grantedFrom = typeof range.grantedFrom === 'string' ? range.grantedFrom : undefined;
   const grantedThrough =
     typeof range.grantedThrough === 'string' ? range.grantedThrough : undefined;
-  const clearDatesHref = pageHref(session, '/rewards#recent-grants', { history: PURCHASE_HISTORY });
+  const [result, participation, recognition] = await Promise.all([
+    fetchMyRewards(
+      session,
+      pageLimit,
+      params.cursor,
+      params.history,
+      params.detail,
+      range,
+      params.rule,
+    ),
+    fetchMyParticipation(session),
+    fetchMyRecognition(session),
+  ]);
+  const rule =
+    (result.kind === 'OK' || result.kind === 'UNAVAILABLE') && typeof params.rule === 'string'
+      ? params.rule
+      : undefined;
+  const clearDatesHref = pageHref(session, '/rewards#recent-grants', {
+    history: PURCHASE_HISTORY,
+    rule,
+    limit: rule && expanded ? String(pageLimit) : undefined,
+  });
   const returnCursor = typeof params.cursor === 'string' ? params.cursor : undefined;
   const historyHref = (expand: boolean, cursor?: string, token?: string): string =>
     pageHref(session, '/rewards#recent-grants', {
@@ -309,17 +334,21 @@ export default async function RewardsPage({
       limit: expand ? String(pageLimit ?? EXPANDED_GRANT_LIMIT) : undefined,
       grantedFrom,
       grantedThrough,
+      rule,
       cursor,
       detail: token,
     });
   const toggleHistoryHref = pageHref(session, '/rewards#recent-grants', {
     history: purchases ? undefined : PURCHASE_HISTORY,
   });
-  const [result, participation, recognition] = await Promise.all([
-    fetchMyRewards(session, pageLimit, params.cursor, params.history, params.detail, range),
-    fetchMyParticipation(session),
-    fetchMyRecognition(session),
-  ]);
+  const ruleHref = (token?: string): string =>
+    pageHref(session, '/rewards#recent-grants', {
+      history: PURCHASE_HISTORY,
+      limit: expanded ? String(pageLimit) : undefined,
+      grantedFrom,
+      grantedThrough,
+      rule: token,
+    });
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
 
   return (
@@ -409,6 +438,7 @@ export default async function RewardsPage({
                 <form method="get" action="/rewards#recent-grants" className="mb-4 space-y-3">
                   <ContextField context={pageContext(session)} />
                   <input type="hidden" name="history" value={PURCHASE_HISTORY} />
+                  {rule && <input type="hidden" name="rule" value={rule} />}
                   {expanded && <input type="hidden" name="limit" value={pageLimit} />}
                   <fieldset className="space-y-2">
                     <legend className="font-medium">تاریخ دریافت امتیاز خرید</legend>
@@ -487,6 +517,19 @@ export default async function RewardsPage({
                   )}
                 </form>
               )}
+              {rule &&
+                (detail ? (
+                  <p className="mb-2 text-sm text-content-muted">
+                    جزئیات این خرید پاداش‌های همهٔ قواعد را نشان می‌دهد.
+                  </p>
+                ) : (
+                  <div className="mb-3 flex flex-wrap items-center gap-2">
+                    <strong>فقط پاداش‌های قاعدهٔ انتخابی</strong>
+                    <ButtonLink tone="quiet" href={ruleHref()}>
+                      نمایش همهٔ قواعد
+                    </ButtonLink>
+                  </div>
+                ))}
               {detail && (grantedFrom || grantedThrough) && (
                 <p className="mb-2 text-sm text-content-muted">
                   جزئیات این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
@@ -496,7 +539,9 @@ export default async function RewardsPage({
                 <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
                   <dl className="grid gap-4 sm:grid-cols-2">
                     <div>
-                      <dt className="text-sm text-content-muted">کل امتیازهای کسب‌شده از خرید</dt>
+                      <dt className="text-sm text-content-muted">
+                        {rule ? 'امتیاز خرید از قاعدهٔ انتخابی' : 'کل امتیازهای کسب‌شده از خرید'}
+                      </dt>
                       <dd className="mt-1 text-xl font-bold tabular-nums">
                         {points(result.data.purchaseSummary.grossPoints)}
                       </dd>
@@ -509,12 +554,14 @@ export default async function RewardsPage({
                     </div>
                   </dl>
                   <p className="mt-3 text-sm text-content-muted">
-                    {grantedFrom || grantedThrough
-                      ? 'این آمار پاداش‌های دریافتی در بازهٔ انتخابی را در همهٔ صفحه‌ها در بر می‌گیرد.'
-                      : 'این آمار همهٔ خریدهای تکمیل‌شده را در بر می‌گیرد.'}{' '}
+                    {rule
+                      ? 'این آمار فقط پاداش‌های قاعدهٔ انتخابی را با فیلترهای فعلی در همهٔ صفحه‌ها در بر می‌گیرد.'
+                      : grantedFrom || grantedThrough
+                        ? 'این آمار پاداش‌های دریافتی در بازهٔ انتخابی را در همهٔ صفحه‌ها در بر می‌گیرد.'
+                        : 'این آمار همهٔ خریدهای تکمیل‌شده را در بر می‌گیرد.'}{' '}
                     هر سفارش با چند پاداش هم فقط یک بار شمرده می‌شود.
                   </p>
-                  {result.data.purchaseSummary.byRule.length > 0 && (
+                  {!rule && result.data.purchaseSummary.byRule.length > 0 && (
                     <>
                       <h3 className="mt-4 font-semibold">امتیاز و تعداد پاداش به تفکیک قاعده</h3>
                       <p className="mt-1 text-sm text-content-muted">
@@ -522,7 +569,7 @@ export default async function RewardsPage({
                       </p>
                       <dl className="mt-2 divide-y divide-border">
                         {result.data.purchaseSummary.byRule.map(
-                          ({ grossPoints, grantCount }, index) => (
+                          ({ grossPoints, grantCount, ruleToken }, index) => (
                             <div
                               key={index}
                               className="flex flex-wrap items-center justify-between gap-2 py-2"
@@ -531,6 +578,10 @@ export default async function RewardsPage({
                               <dd className="flex flex-wrap gap-x-4 tabular-nums">
                                 <strong>{`${points(grossPoints)} امتیاز`}</strong>
                                 <span className="text-content-muted">{`${points(grantCount)} پاداش`}</span>
+                                <ButtonLink
+                                  tone="quiet"
+                                  href={ruleHref(ruleToken)}
+                                >{`نمایش خریدهای قاعدهٔ ${points(index + 1)}`}</ButtonLink>
                               </dd>
                             </div>
                           ),
@@ -546,6 +597,7 @@ export default async function RewardsPage({
                 <PurchaseHistory
                   groups={result.data.purchaseGroups}
                   detail={detail}
+                  ruleFiltered={!!rule}
                   detailHref={(token) => historyHref(expanded, returnCursor, token)}
                 />
               ) : (

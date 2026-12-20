@@ -234,6 +234,7 @@ export const myRewardsQuerySchema = z
   .object({
     // Purchase grants are readable here but are not configurable reward rule triggers.
     triggerEvent: z.literal('ORDER_COMPLETED').optional(),
+    ruleGrantId: prefixedIdSchema(ID_PREFIXES.reward).optional(),
     grantedFrom: grantDay.optional(),
     grantedThrough: grantDay.optional(),
     limit: numberInput(z.number().int().min(1).max(100)).prefault(25),
@@ -243,9 +244,9 @@ export const myRewardsQuerySchema = z
   })
   .strict()
   .refine(
-    ({ triggerEvent, grantedFrom, grantedThrough }) =>
-      triggerEvent !== undefined || (!grantedFrom && !grantedThrough),
-    { message: 'Grant dates require purchase history' },
+    ({ triggerEvent, grantedFrom, grantedThrough, ruleGrantId }) =>
+      triggerEvent !== undefined || (!grantedFrom && !grantedThrough && !ruleGrantId),
+    { message: 'Rule and date filters require purchase history' },
   )
   .refine(
     ({ grantedFrom, grantedThrough }) =>
