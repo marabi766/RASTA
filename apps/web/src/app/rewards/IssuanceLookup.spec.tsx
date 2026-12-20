@@ -51,10 +51,27 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
       .map((item) => item.textContent),
   ).toEqual(['۲٬۰۰۱', '−۲٬۰۰۱', '۰']);
   expect(input).toHaveValue('');
+  expect(writeThroughGateway).toHaveBeenNthCalledWith(
+    2,
+    session,
+    expect.objectContaining({
+      method: 'POST',
+      path: '/v1/rewards/me/issuance/statement',
+      idempotency: 'NONE',
+      body: { issuanceId: revoked.issuanceId },
+    }),
+  );
+  const privateEvidence = /private-|issuanceId|recheckRef|990001|۹۹۰٬۰۰۱|12345|۱۲٬۳۴۵/i;
+  expect(view.container.innerHTML).not.toMatch(privateEvidence);
+  for (const link of view.container.querySelectorAll('a[href]')) {
+    expect(link.getAttribute('href')).not.toMatch(privateEvidence);
+  }
+  expect(window.location.href).not.toMatch(privateEvidence);
 
   fireEvent.change(input, { target: { value: issued.issuanceId } });
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.queryByRole('button', { name: /بررسی دوباره/ })).toBeNull();
+  expect(writeThroughGateway).toHaveBeenCalledTimes(2);
   fireEvent.click(submit);
   expect(await screen.findByRole('alert')).toHaveTextContent('تأیید نشد');
   expect(input).toHaveValue('');
