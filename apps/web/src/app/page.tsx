@@ -72,10 +72,12 @@ const PUBLISHED_INVITATIONS = 'published-invitations';
 const OUTSTANDING_PURCHASES = 'outstanding-purchases';
 const LATEST_OUTSTANDING_PURCHASE = 'latest-outstanding-purchase';
 const PURCHASE_DISCREPANCIES = 'purchase-discrepancies';
+const PURCHASE_SHORTFALLS = 'purchase-shortfalls';
 const OUTSIDE_EVALUATION = 'outside-evaluation';
 const DISCREPANCY_PROBE_LIMIT = 1;
 const PURCHASE_FILTERS = [
   { destination: PURCHASE_DISCREPANCIES, discrepancy: POINT_DISCREPANCY, label: 'خریدهای دارای مغایرت امتیاز' },
+  { destination: PURCHASE_SHORTFALLS, discrepancy: 'shortfall', label: 'خریدهای دارای کسری امتیاز' },
   { destination: OUTSIDE_EVALUATION, discrepancy: EVALUATION_DISCREPANCY, label: 'خریدهای دارای پاداش خارج از ارزیابی' },
 ] as const;
 const ORGANIZATION_WORK = [
@@ -118,6 +120,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [OUTSTANDING_PURCHASES]: 'بررسی ارزیابی‌های اخیر شما در این سازمان. دریافت امتیاز قطعی نیست.',
   [LATEST_OUTSTANDING_PURCHASE]: 'بررسی آخرین خرید دارای امتیاز ثبت‌شده در صف ارزیابی‌های باز',
   [PURCHASE_DISCREPANCIES]: 'بررسی خریدهایی که امتیاز ثبت‌شده با امتیاز رزروشده تفاوت دارد',
+  [PURCHASE_SHORTFALLS]: 'بررسی خریدهایی که امتیاز ثبت‌شدهٔ دست‌کم یک پاداش کمتر از مقدار رزروشده برای همان پاداش است',
   [OUTSIDE_EVALUATION]: 'بررسی خریدهایی که برای آن‌ها پاداشی خارج از قواعد ارزیابی اولیه ثبت شده است',
   '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
   '/returns': 'پیگیری درخواست‌های بازگشت کالا',
