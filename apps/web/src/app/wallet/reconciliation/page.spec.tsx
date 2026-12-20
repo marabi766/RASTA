@@ -855,6 +855,12 @@ describe('admin requeue', () => {
 
   const record = { ...requeue, reason, requestedBy: 'USR-SECOND', createdAt: decidedAt };
   const recorded = { ...detail(), task: receipt, resolutions: [], requeues: [record] };
+  const retried = {
+    ...receipt,
+    attempts: 1,
+    lastOutcome: 'PROVIDER_OUTCOME_UNKNOWN',
+    nextAttemptAt: '2026-10-10T10:16:00.000Z',
+  };
 
   async function timedOutRequeue() {
     actor = asResolver();
@@ -869,22 +875,67 @@ describe('admin requeue', () => {
     return { lost, form };
   }
 
-  it('reads the matching history after timeout without replaying or claiming a POST receipt', async () => {
+  it.each([
+    receipt,
+    retried,
+    { ...retried, lastOutcome: 'PROVIDER_UNREACHABLE', attempts: 2 },
+    { ...retried, lastOutcome: 'PROVIDER_NOT_FOUND_UNCERTAIN' },
+    { ...retried, lastOutcome: 'APPLY_FAILED' },
+  ])(
+    'reads only matching history after a lost reply ($lastOutcome), without replay or a POST receipt',
+    async (task) => {
+      const { lost, form } = await timedOutRequeue();
+      const before = requests.length;
+      detailResponse = {
+        ...recorded,
+        task,
+        resolutions: [earlier],
+        requeues: [record, { ...requeue, id: 'PRQ_' + '2'.repeat(26) }],
+      };
+      expect(await submitRequeue(lost, form)).toEqual({
+        kind: 'REQUEUE_RECORDED',
+        recordedAt: record.createdAt,
+        submissionId: form.get('submission'),
+      });
+      expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+        DISCLOSURE,
+        detailPath(0),
+      ]);
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ['missing record', { requeues: [] }],
+    ['foreign record', { requeues: [{ ...record, taskId: items[1]!.id }] }],
+    ['uncounted retry', { task: { ...retried, attempts: 0 } }],
+    ['unknown outcome', { task: { ...retried, lastOutcome: 'private' } }],
+    ['inconsistent reset', { task: { ...retried, lastOutcome: 'REQUEUED' } }],
+    ['completed refund', { task: { ...retried, status: 'DONE' } }],
+    ['resolved task', { task: { ...retried, resolution: 'REFUNDED' } }],
+    ['later escalation', { task: { ...retried, escalatedAt: proposedAt } }],
+    ['another task', { task: { ...retried, id: items[1]!.id } }],
+    ['foreign payment', { paymentIntentId: items[1]!.paymentIntentId }],
+    ['foreign actor', { requeues: [{ ...record, requestedBy: 'USR-OTHER' }] }],
+    ['different reason', { requeues: [{ ...record, reason: 'private' }] }],
+    ['same instant as escalation', { requeues: [{ ...record, createdAt: escalatedAt }] }],
+    ['duplicate decision', { resolutions: [rejected, rejected] }],
+    [
+      'foreign decision',
+      { resolutions: [{ ...rejected, paymentIntentId: items[1]!.paymentIntentId }] },
+    ],
+    ['missing decision time', { resolutions: [{ ...rejected, decidedAt: null }] }],
+    ['reversed decision times', { resolutions: [{ ...rejected, decidedAt: escalatedAt }] }],
+    ['later decision', { resolutions: [{ ...rejected, decidedAt: retried.nextAttemptAt }] }],
+    ['open proposal', { resolutions: [pending] }],
+    [
+      'competing entry',
+      { requeues: [record, { ...requeue, id: 'PRQ_' + '2'.repeat(26), createdAt: proposedAt }] },
+    ],
+  ])('does not infer a requeue from a worker retry with %s', async (_label, change) => {
     const { lost, form } = await timedOutRequeue();
-    const before = requests.length;
-    detailResponse = {
-      ...recorded,
-      requeues: [{ ...requeue, id: 'PRQ_' + '2'.repeat(26) }, record],
-    };
-    expect(await submitRequeue(lost, form)).toEqual({
-      kind: 'REQUEUE_RECORDED',
-      recordedAt: decidedAt,
-      submissionId: form.get('submission'),
-    });
-    expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
-      DISCLOSURE,
-      detailPath(0),
-    ]);
+    detailResponse = { ...recorded, task: retried, ...change };
+    expect(await submitRequeue(lost, form)).toEqual({ ...lost, checked: true });
     expect(onRequeue).toHaveBeenCalledTimes(1);
   });
 
@@ -1094,6 +1145,7 @@ describe('admin requeue', () => {
 
   it.each([
     { id: items[1]!.id },
+    retried,
     { attempts: 1 },
     { lastOutcome: null },
     { resolution: 'private-resolution' },

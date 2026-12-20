@@ -611,24 +611,45 @@ export async function proposeRefund(
   );
 }
 
-function requeueReceipt(
-  target: Omit<z.infer<typeof requeueTarget>, 'paymentIntentId'>,
-): z.ZodType<NonNullable<z.infer<typeof reconciliation>['task']>> {
+type RequeueTarget = Omit<z.infer<typeof requeueTarget>, 'paymentIntentId'>;
+type ReconciliationTask = NonNullable<z.infer<typeof reconciliation>['task']>;
+
+function samePendingEscalation(task: ReconciliationTask, target: RequeueTarget): boolean {
+  return (
+    task.id === target.id &&
+    task.kind === target.kind &&
+    task.createdAt === target.createdAt &&
+    task.escalatedAt === target.escalatedAt &&
+    task.status === 'PENDING' &&
+    task.doneAt === null &&
+    task.resolution === null &&
+    task.resolvedBy === null
+  );
+}
+
+function justRequeued(task: ReconciliationTask): boolean {
+  return task.attempts === 0 && task.lastOutcome === 'REQUEUED';
+}
+
+function requeueReceipt(target: RequeueTarget): z.ZodType<ReconciliationTask> {
   return reconciliation.shape.task
     .unwrap()
-    .refine(
-      (task) =>
-        task.id === target.id &&
-        task.kind === target.kind &&
-        task.createdAt === target.createdAt &&
-        task.escalatedAt === target.escalatedAt &&
-        task.status === 'PENDING' &&
-        task.attempts === 0 &&
-        task.lastOutcome === 'REQUEUED' &&
-        task.doneAt === null &&
-        task.resolution === null &&
-        task.resolvedBy === null,
-    );
+    .refine((task) => samePendingEscalation(task, target) && justRequeued(task));
+}
+
+// PaymentReconciler.retry updates the attempt counter and outcome together.
+// Only the read path may observe this later state. A deferral is not a retry.
+const workerRetryOutcomes = new Set([
+  'PROVIDER_OUTCOME_UNKNOWN',
+  'PROVIDER_UNREACHABLE',
+  'PROVIDER_NOT_FOUND_UNCERTAIN',
+  'APPLY_FAILED',
+]);
+
+function retriedByWorker(task: ReconciliationTask): boolean {
+  return (
+    task.attempts > 0 && task.lastOutcome !== null && workerRetryOutcomes.has(task.lastOutcome)
+  );
 }
 
 // Detail has no idempotency key. Report only corroborated history, never
@@ -653,12 +674,10 @@ export async function readRequeueRecord(
     const { paymentIntentId, task, resolutions, requeues } = parsed.data;
     if (
       paymentIntentId !== target.paymentIntentId ||
-      !requeueReceipt(target).safeParse(task).success ||
-      resolutions.some(
-        (entry) =>
-          entry.paymentIntentId !== paymentIntentId ||
-          (entry.taskId === target.id && entry.status !== 'REJECTED'),
-      ) ||
+      !task ||
+      !samePendingEscalation(task, target) ||
+      (!justRequeued(task) && !retriedByWorker(task)) ||
+      new Set(resolutions.map((entry) => entry.id)).size !== resolutions.length ||
       new Set(requeues.map((entry) => entry.id)).size !== requeues.length
     )
       return null;
@@ -667,15 +686,32 @@ export async function readRequeueRecord(
       (entry) => entry.taskId === target.id && Date.parse(entry.createdAt) >= since,
     );
     const [entry] = current;
-    return current.length === 1 &&
-      entry &&
-      entry.id.startsWith(REQUEUE_PREFIX) &&
-      ULID_REGEX.test(entry.id.slice(REQUEUE_PREFIX.length)) &&
-      Date.parse(entry.createdAt) > since &&
-      entry.requestedBy === actorId &&
-      entry.reason === reason
-      ? entry.createdAt
-      : null;
+    if (
+      current.length !== 1 ||
+      !entry ||
+      !entry.id.startsWith(REQUEUE_PREFIX) ||
+      !ULID_REGEX.test(entry.id.slice(REQUEUE_PREFIX.length)) ||
+      Date.parse(entry.createdAt) <= since ||
+      entry.requestedBy !== actorId ||
+      entry.reason !== reason
+    )
+      return null;
+
+    // The detail reads can straddle a new escalation. All decisions on this
+    // task must have closed before it could have been put back in the queue.
+    const recordedAt = Date.parse(entry.createdAt);
+    for (const decision of resolutions) {
+      if (decision.paymentIntentId !== paymentIntentId) return null;
+      if (decision.taskId !== target.id) continue;
+      if (
+        decision.status !== 'REJECTED' ||
+        !decision.decidedAt ||
+        Date.parse(decision.decidedAt) < Date.parse(decision.proposedAt) ||
+        Date.parse(decision.decidedAt) > recordedAt
+      )
+        return null;
+    }
+    return entry.createdAt;
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;
     return null;
