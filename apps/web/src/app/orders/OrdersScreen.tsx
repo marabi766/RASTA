@@ -110,7 +110,15 @@ function SideTabs({ query }: { query: InContext<OrderListQuery> }) {
   );
 }
 
-const STATUS_FILTERS = [undefined, ...ORDER_SPINE, ...BRANCH_STATUSES] as const;
+const ORDER_STAGES = [...ORDER_SPINE, ...BRANCH_STATUSES] as const;
+const STATUS_FILTERS = [undefined, ...ORDER_STAGES] as const;
+
+function statusFilterHref(
+  query: OrdersScreenProps['query'],
+  status: (typeof STATUS_FILTERS)[number],
+): string {
+  return hrefWith(query, { status, cursor: undefined });
+}
 
 // Marketplace pages by the preceding order ID. Never carry a URL, a second
 // query, or a cursor detached from the side and filter that produced it.
@@ -150,7 +158,7 @@ function StatusFilters({ query }: Pick<OrdersScreenProps, 'query'>): React.JSX.E
         return (
           <ButtonLink
             key={status ?? 'all'}
-            href={hrefWith(query, { status, cursor: undefined })}
+            href={statusFilterHref(query, status)}
             aria-current={selected ? true : undefined}
             tone={selected ? 'primary' : 'secondary'}
             className="px-3"
@@ -576,8 +584,14 @@ function EmptyOrders({ query }: Pick<OrdersScreenProps, 'query'>): React.JSX.Ele
   );
 }
 
-function OrderStageSummary({ orders }: { orders: readonly Order[] }): React.JSX.Element {
-  const statuses = [...ORDER_SPINE, ...BRANCH_STATUSES, undefined] as const;
+function OrderStageSummary({
+  orders,
+  query,
+}: {
+  orders: readonly Order[];
+  query: OrdersScreenProps['query'];
+}): React.JSX.Element {
+  const statuses = [...ORDER_STAGES, undefined] as const;
   const counts = new Map<string | undefined, number>();
   for (const order of orders) {
     const status = statuses.find((known) => known === order.status);
@@ -593,14 +607,28 @@ function OrderStageSummary({ orders }: { orders: readonly Order[] }): React.JSX.
         {statuses.map((status) => {
           const count = counts.get(status);
           if (!count) return null;
+          const label = status ? orderStatusLabel(status) : 'وضعیت ناشناخته';
+          const total = `${toPersianDigits(String(count))} سفارش`;
 
           return (
             <div
               key={status ?? 'unknown'}
               className="flex flex-wrap gap-x-2 rounded-lg border border-border px-3 py-1"
             >
-              <dt>{status ? orderStatusLabel(status) : 'وضعیت ناشناخته'}</dt>
-              <dd className="font-medium">{toPersianDigits(String(count))} سفارش</dd>
+              <dt>{label}</dt>
+              <dd className="font-medium">
+                {status === undefined ? (
+                  total
+                ) : (
+                  <Link
+                    href={statusFilterHref(query, status)}
+                    aria-label={`${total} در این صفحه، نمایش سفارش‌های با وضعیت «${label}»`}
+                    className="underline"
+                  >
+                    {total}
+                  </Link>
+                )}
+              </dd>
             </div>
           );
         })}
@@ -650,7 +678,7 @@ function OrdersBody({
       <OrderLookup key={query.context} query={detailQuery} />
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
       <PickingSummary orders={picks} stockContext={stock ? query.context : null} stock={stock} />
-      {rows.length > 0 ? <OrderStageSummary orders={page.items} /> : null}
+      {rows.length > 0 ? <OrderStageSummary orders={page.items} query={query} /> : null}
       {page.items.length === 0 ? (
         <EmptyOrders query={query} />
       ) : (

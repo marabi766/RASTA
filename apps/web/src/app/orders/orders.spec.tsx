@@ -1825,14 +1825,14 @@ describe('visible order stages', () => {
   const summaryName = 'تعداد سفارش‌ها در این صفحه به تفکیک وضعیت';
   const summary = () => screen.getByRole('region', { name: summaryName });
 
-  it('counts actual stages in lifecycle order for the buyer page', () => {
+  it('links only supported buyer counts in lifecycle order and resets pagination', () => {
     const items = ['DISPUTED', 'FUNDS_HELD', 'COMPLETED', 'FUNDS_HELD', 'FUTURE_STATUS'].map(
       (status, index) => ({ ...ORDER, id: `ORD_STAGE_${index}`, status, availableActions: [] }),
     );
     render(
       <OrdersScreen
         result={{ kind: 'OK', data: { items, nextCursor: 'another-page' } }}
-        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+        query={{ context: TEST_CONTEXT, role: 'BUYER', cursor: 'prior-page' }}
         demoMode="REAL"
       />,
     );
@@ -1843,14 +1843,25 @@ describe('visible order stages', () => {
         .getAllByRole('term')
         .map((term) => term.textContent),
     ).toEqual(['وجه نگه‌داشته شد', 'تکمیل‌شده', 'در اختلاف', 'وضعیت ناشناخته']);
-    expect(
-      within(summary())
-        .getAllByRole('definition')
-        .map((definition) => definition.textContent),
-    ).toEqual(['۲ سفارش', '۱ سفارش', '۱ سفارش', '۱ سفارش']);
+    const counts = within(summary()).getAllByRole('definition');
+    expect(counts.map((count) => count.textContent)).toEqual([
+      '۲ سفارش',
+      '۱ سفارش',
+      '۱ سفارش',
+      '۱ سفارش',
+    ]);
+    const links = within(summary()).getAllByRole('link');
+    expect(links.map((link) => link.getAttribute('href'))).toEqual([
+      withContext(TEST_CONTEXT, '/orders?role=BUYER&status=FUNDS_HELD'),
+      withContext(TEST_CONTEXT, '/orders?role=BUYER&status=COMPLETED'),
+      withContext(TEST_CONTEXT, '/orders?role=BUYER&status=DISPUTED'),
+    ]);
+    expect(links[0]).toHaveAccessibleName(/۲ سفارش.*وجه نگه‌داشته شد/);
+    expect(within(counts[3]).queryByRole('link')).toBeNull();
+    expect(summary().querySelector('button, form')).toBeNull();
   });
 
-  it('uses only the filtered supplier page even when more pages exist', () => {
+  it('links the filtered supplier count back to the first page of the same queue', () => {
     render(
       <OrdersScreen
         result={{
@@ -1864,6 +1875,11 @@ describe('visible order stages', () => {
 
     expect(within(summary()).getByRole('term')).toHaveTextContent('ناموفق');
     expect(within(summary()).getByRole('definition')).toHaveTextContent('۱ سفارش');
+    expect(within(summary()).getByRole('link', { name: /۱ سفارش.*ناموفق/ })).toHaveAttribute(
+      'href',
+      withContext(TEST_CONTEXT, '/orders?role=SUPPLIER&status=FAILED'),
+    );
+    expect(summary().querySelector('button, form')).toBeNull();
   });
 
   it.each([
