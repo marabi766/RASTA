@@ -584,6 +584,29 @@ describe('internal reversal rule breakdown', () => {
           knownOutstandingFrozenPoints: 0n,
           missingOutstandingReservationDetailCount: missing,
         });
+        const firstRuleMatched = snapshot === matched || snapshot === full;
+        expect(review?.rules.slice(1)).toStrictEqual([
+          {
+            ruleId: first.ruleId,
+            matchedGrossPoints: firstRuleMatched ? 2_147_483_647n : 0n,
+            frozenMatchedGrossPoints: firstRuleMatched ? 2_147_483_647n : 0n,
+            unattributedGrossPoints: 0n,
+            ...noReservationIssues,
+            outstandingFrozenGrantCount: firstRuleMatched ? 0 : 1,
+            knownOutstandingFrozenPoints: firstRuleMatched ? 0n : 2_147_483_647n,
+            missingOutstandingReservationDetailCount: 0,
+          },
+          {
+            ruleId: waitingRule.ruleId,
+            matchedGrossPoints: 0n,
+            frozenMatchedGrossPoints: 0n,
+            unattributedGrossPoints: 0n,
+            ...noReservationIssues,
+            outstandingFrozenGrantCount: 1,
+            knownOutstandingFrozenPoints: 2_147_483_647n,
+            missingOutstandingReservationDetailCount: 0,
+          },
+        ]);
         expect(
           review?.rules.reduce((sum, rule) => sum + rule.knownOutstandingFrozenPoints, 0n),
         ).toBe(known);
