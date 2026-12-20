@@ -17,9 +17,9 @@ export type OwnPerformance =
   | { status: 'UNAVAILABLE'; reason: 'NO_ACTIVE_FORMULA' | 'INCOMPATIBLE_FORMULA' };
 
 /**
- * ADR-052 §§9,12,16. Read-only owner preview, never publication. An earlier
+ * ADR-052 §§9,12,16. Read-only owner preview, never publication. A legacy
  * snapshot cannot establish which ORDER_COMPLETED rows contributed because
- * its source links currently target only performance_event.
+ * its source links target only performance_event.
  */
 @Injectable()
 export class PerformanceReadService {

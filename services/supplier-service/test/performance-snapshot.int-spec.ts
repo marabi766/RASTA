@@ -77,14 +77,14 @@ describe('score snapshots (ADR-052 step 4)', () => {
   }
 
   /** Records a real performance fact for `organizationId`, for a snapshot to cite. */
-  async function fact(organizationId: string): Promise<string> {
+  async function fact(organizationId: string, outcomeKey = `ORD_${ulid()}`): Promise<string> {
     const input: PerformanceEventInput = {
       organizationId,
       sourceEventId: `EVT_${ulid()}`,
       sourceEventName: 'REVIEW_SUBMITTED',
       component: 'CUSTOMER_SATISFACTION',
       outcomeKind: 'ORDER',
-      outcomeKey: `ORD_${ulid()}`,
+      outcomeKey,
       responsibility: null,
       rating: 4,
       promisedAt: null,
@@ -284,6 +284,8 @@ describe('score snapshots (ADR-052 step 4)', () => {
       'performance_score_snapshot',
       'performance_score_component',
       'performance_score_source_event',
+      'performance_score_private_snapshot',
+      'performance_score_source_outcome',
     ])('refuses TRUNCATE of %s', async (table) => {
       await expect(exec(`TRUNCATE "${table}" CASCADE`)).rejects.toThrow(APPEND_ONLY);
     });
@@ -577,6 +579,128 @@ describe('score snapshots (ADR-052 step 4)', () => {
         correlationId: ulid(),
       };
     }
+
+    it('replays one private snapshot, seals its evidence and isolates both tenants', async () => {
+      const organizationId = newOrganizationId();
+      const other = newOrganizationId();
+      const supplierId = ulid();
+      const replayKey = ulid();
+      const outcomes = new ConcludedOutcomeRepository(prisma);
+      const own = completion(organizationId, ulid());
+      const event = await fact(organizationId, own.outcomeKey);
+      const unrelated = completion(organizationId, ulid());
+      const rest = Array.from({ length: published(organizationId).eligibleSampleCount - 1 }, () =>
+        completion(organizationId, ulid()),
+      );
+      const otherIds = rest.map((row) => row.sourceEventId);
+      const foreign = completion(other, ulid());
+      const ambiguous = completion(organizationId, await fact(organizationId));
+      const outside = {
+        ...completion(organizationId, ulid()),
+        occurredAt: published(organizationId).windowEnd,
+      };
+      for (const row of [own, foreign, ambiguous, outside, unrelated, ...rest]) {
+        await asSupplier(row.organizationId, () =>
+          prisma.transaction((tx) => outcomes.record(tx, row)),
+        );
+      }
+      await asSupplier(organizationId, () =>
+        prisma.transaction((tx) =>
+          tx.supplier.create({
+            data: {
+              id: supplierId,
+              organizationId,
+              displayName: 'Synthetic',
+              registeredBy: ulid(),
+              registeredCorrelationId: ulid(),
+            },
+          }),
+        ),
+      );
+      function save(sourceEventId: string, additional = otherIds): Promise<string> {
+        return asSupplier(organizationId, () =>
+          prisma.transaction((tx) =>
+            snapshots.insertPrivate(
+              tx,
+              published(organizationId, [event, sourceEventId, ...additional]),
+              {
+                supplierId,
+                replayKey,
+                provenance: {
+                  kind: 'PRIVATE_REPLAY',
+                  organizationId,
+                  performanceEventIds: [event],
+                  concludedOutcomeEventIds: [sourceEventId, ...additional],
+                },
+              },
+            ),
+          ),
+        );
+      }
+      await expect(save(foreign.sourceEventId)).rejects.toMatchObject({ code: 'P2003' });
+      expect(await snapshotCount(organizationId)).toBe(0);
+      for (const row of [ambiguous, outside]) {
+        await expect(save(row.sourceEventId)).rejects.toThrow(/invalid private snapshot evidence/);
+        expect(await snapshotCount(organizationId)).toBe(0);
+      }
+      await expect(save(unrelated.sourceEventId)).rejects.toThrow(
+        /inconsistent private snapshot orders/,
+      );
+      await expect(save(own.sourceEventId, [])).rejects.toThrow(
+        /inconsistent private snapshot orders/,
+      );
+      expect(await snapshotCount(organizationId)).toBe(0);
+      const id = await save(own.sourceEventId);
+      expect(await save(own.sourceEventId)).toBe(id);
+      await expect(save(ulid())).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+      expect(await snapshotCount(organizationId)).toBe(1);
+      expect(await asSupplier(other, () => snapshots.findById(id))).toBeNull();
+      const stored = await asSupplier(organizationId, () => snapshots.findById(id));
+      expect(stored?.provenance).toEqual({
+        kind: 'PRIVATE_SNAPSHOT',
+        supplierId,
+        organizationId,
+        performanceEventIds: [event],
+        concludedOutcomeEventIds: [own.sourceEventId, ...otherIds].sort(),
+      });
+      expect(JSON.stringify(stored)).not.toContain(replayKey);
+      // The schema owner cannot graft a foreign profile or amend committed evidence.
+      await expect(
+        raw(
+          () => owner.client.$executeRaw`INSERT INTO "performance_score_private_snapshot"
+        ("organization_id","snapshot_id","supplier_id","replay_key")
+        VALUES (${other},${id},${supplierId},${ulid()})`,
+        ),
+      ).rejects.toThrow(/performance_score_private_snapshot_supplier_fkey/);
+      await expect(
+        raw(
+          () => owner.client.$executeRaw`DELETE FROM "performance_score_source_outcome"
+        WHERE "organization_id"=${organizationId} AND "snapshot_id"=${id}`,
+        ),
+      ).rejects.toThrow(APPEND_ONLY);
+      await expect(
+        raw(
+          () => owner.client
+            .$executeRaw`UPDATE "performance_score_private_snapshot" SET "replay_key"=${ulid()}
+        WHERE "organization_id"=${organizationId} AND "snapshot_id"=${id}`,
+        ),
+      ).rejects.toThrow(APPEND_ONLY);
+      await expect(
+        raw(
+          () => owner.client.$executeRaw`INSERT INTO "performance_score_source_outcome"
+        ("organization_id","snapshot_id","supplier_id","source_event_id")
+        VALUES (${organizationId},${id},${supplierId},${ulid()})`,
+        ),
+      ).rejects.toThrow(/is sealed/);
+      const historical = await insert(published(organizationId));
+      await expect(
+        raw(
+          () => owner.client.$executeRaw`INSERT INTO "performance_score_private_snapshot"
+        ("organization_id","snapshot_id","supplier_id","replay_key")
+        VALUES (${organizationId},${historical},${supplierId},${ulid()})`,
+        ),
+      ).rejects.toThrow(/is sealed/);
+    });
 
     it('treats a foreign completion like an unknown event and rolls back all snapshot rows', async () => {
       const supplier = newOrganizationId();

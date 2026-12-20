@@ -141,8 +141,10 @@ describe('a model without a tenant column is a written decision', () => {
       'PerformanceConcludedOutcome',
       'PerformanceEvent',
       'PerformanceScoreComponent',
+      'PerformanceScorePrivateSnapshot',
       'PerformanceScoreSnapshot',
       'PerformanceScoreSourceEvent',
+      'PerformanceScoreSourceOutcome',
     ];
     const defined = [...models(SCHEMA).keys()];
 

@@ -37,9 +37,11 @@ export const TENANT_SCOPED_MODELS = [
   // ADR-052 step 5 — a concluded order, scoped by its supplier like the facts.
   'PerformanceConcludedOutcome',
   // ADR-052 step 4 — a snapshot and its provenance, scoped the same way.
+  'PerformanceScorePrivateSnapshot',
   'PerformanceScoreSnapshot',
   'PerformanceScoreComponent',
   'PerformanceScoreSourceEvent',
+  'PerformanceScoreSourceOutcome',
 ] as const;
 
 /**

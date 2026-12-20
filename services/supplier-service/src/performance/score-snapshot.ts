@@ -35,7 +35,7 @@ export interface ScoreSnapshotInput {
   eligibleSampleCount: number;
   coverageBp: number;
   components: readonly ScoreComponentInput[];
-  /** Only performance_event references fit the legacy composite FK.
+  /** Legacy inserts cite events only. Private inserts verify the combined list against both sets.
    * Neither a private replay nor a historical read is a write command. */
   sourceEventIds: readonly string[];
   provenance?: never;
