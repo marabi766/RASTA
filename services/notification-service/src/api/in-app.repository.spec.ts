@@ -296,6 +296,7 @@ describe('in-app deployment scope', () => {
             'insurance.expired',
             'insurance.claim-opened',
             'insurance.claim-decided',
+            'insurance.claim-settlement-recorded',
             ...scope.ruleKey.in,
           ],
         },

@@ -3,7 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
-import { insuranceClaimDecided } from '../../test/insurance-claim-opened';
+import { claimNotices } from '../../test/insurance-claim-opened';
 import {
   disputeResolutions,
   orderCancelled,
@@ -221,14 +221,14 @@ describe('notification dedupe window', () => {
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
 
-  it.each(['APPROVED', 'REJECTED'] as const)('deduplicates %s claim replays', async (outcome) => {
+  it.each(claimNotices)('deduplicates $outcome claim replays', async ({ makeEvent }) => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
-      const event = insuranceClaimDecided('ORG_' + ulid(), outcome);
+      const event = makeEvent('ORG_' + ulid());
       const ingest = async (envelope: EventEnvelope): Promise<string> => {
         const decision = decideIntake(envelope, inspectionDelivery);
-        if (decision.kind !== 'INTENT') throw new Error('Expected a claim decision intent');
+        if (decision.kind !== 'INTENT') throw new Error('Expected a claim intent');
         return (await repository.ingest(decision.intent, 1)).kind;
       };
       expect(await ingest(event)).toBe('CREATED');
@@ -765,13 +765,13 @@ describe('notification dispatch transaction', () => {
     };
   }
 
-  it.each(['APPROVED', 'REJECTED'] as const)(
-    'writes one %s notice per opted-in reviewer',
-    async (outcome) => {
+  it.each(claimNotices)(
+    'writes one $outcome notice per opted-in reviewer',
+    async ({ makeEvent, ruleKey, body }) => {
       const h = fixture({ module: 'insurance' });
-      const event = insuranceClaimDecided('ORG_' + ulid(), outcome);
+      const event = makeEvent('ORG_' + ulid());
       const decision = decideIntake(event, inspectionDelivery);
-      if (decision.kind !== 'INTENT') throw new Error('Expected a claim decision intent');
+      if (decision.kind !== 'INTENT') throw new Error('Expected a claim intent');
       Object.assign(h.intent, decision.intent);
       h.preferences.length = 0;
       h.preferences.push(
@@ -791,9 +791,9 @@ describe('notification dispatch transaction', () => {
           expect.objectContaining({
             organizationId: event.tenantId,
             userId,
-            ruleKey: 'insurance.claim-decided',
+            ruleKey,
             actionPath: `/assets/${event.payload.assetId}#insurance-claims`,
-            body: expect.stringContaining(outcome === 'APPROVED' ? 'تأیید شد' : 'رد شد'),
+            body,
           }),
         ),
       });
@@ -1365,6 +1365,7 @@ describe('provincial notification claims', () => {
         'insurance.expired',
         'insurance.claim-opened',
         'insurance.claim-decided',
+        'insurance.claim-settlement-recorded',
         'inspection.expiring',
         ...paymentKeys,
         'order.created',

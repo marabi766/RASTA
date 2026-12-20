@@ -13,7 +13,7 @@ import { InAppRepository } from '../src/api/in-app.repository';
 import { NotificationApiService } from '../src/api/notification.service';
 import type { NotificationEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
-import { insuranceClaimDecided, insuranceClaimOpened } from './insurance-claim-opened';
+import { claimNotices } from './insurance-claim-opened';
 import { refundEvents } from './refund-events';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
@@ -603,17 +603,13 @@ describeWithKafka('event flow over Kafka', () => {
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
-  it.each(['OPENED', 'APPROVED', 'REJECTED'] as const)(
-    'delivers one private %s claim notice per opted-in tenant reviewer across broker replays',
-    async (outcome) => {
+  it.each(claimNotices)(
+    'delivers one private $outcome claim notice per opted-in tenant reviewer across broker replays',
+    async ({ outcome, makeEvent, ruleKey, title, body }) => {
       const organizationId = 'ORG_' + ulid();
       const foreign = 'ORG_' + ulid();
       organizations.push(organizationId, foreign);
-      const event =
-        outcome === 'OPENED'
-          ? insuranceClaimOpened(organizationId)
-          : insuranceClaimDecided(organizationId, outcome);
-      const ruleKey = outcome === 'OPENED' ? 'insurance.claim-opened' : 'insurance.claim-decided';
+      const event = makeEvent(organizationId);
       const manager = newUserId();
       const admin = newUserId();
       const muted = newUserId();
@@ -667,7 +663,7 @@ describeWithKafka('event flow over Kafka', () => {
       expect(rows.intents).toMatchObject([{ sourceEventId: event.eventId, status: 'DISPATCHED' }]);
       expect(rows.intents[0]?.contextData).toEqual({
         assetId: event.payload.assetId,
-        ...(outcome === 'OPENED' ? {} : { decision: outcome }),
+        ...(outcome === 'APPROVED' || outcome === 'REJECTED' ? { decision: outcome } : {}),
       });
       expect(rows.dedupe).toMatchObject([{ seenCount: 2 }]);
       expect(rows.resolutions.every((row) => row.emailSnapshot === null)).toBe(true);
@@ -687,13 +683,8 @@ describeWithKafka('event flow over Kafka', () => {
             ? [
                 {
                   ruleKey,
-                  body: expect.stringContaining(
-                    {
-                      OPENED: 'پروندهٔ تازه',
-                      APPROVED: 'تأیید شد',
-                      REJECTED: 'رد شد',
-                    }[outcome],
-                  ),
+                  title,
+                  body,
                   subjectId: event.aggregateId,
                   actionPath: `/assets/${event.payload.assetId}#insurance-claims`,
                 },
@@ -708,6 +699,8 @@ describeWithKafka('event flow over Kafka', () => {
             event.payload.policyId,
             event.payload.notes,
             event.payload.decidedBy,
+            event.payload.recordedBy,
+            event.payload.settlementReference,
           ].filter((field): field is string => typeof field === 'string'),
           { input: event.payload },
         );

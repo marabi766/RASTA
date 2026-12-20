@@ -182,6 +182,13 @@ const insuranceClaimOpenedPayload = insuranceClaim.extend({
   claimedAmountMinor: claimAmountMinor,
 });
 
+const insuranceClaimSettlementRecordedPayload = insuranceClaim.extend({
+  approvedAmountMinor: claimAmountMinor,
+  settledAt: z.iso.datetime(),
+  settlementReference: plainText().min(1).max(120).nullable(),
+  recordedBy: z.string().trim().min(1),
+});
+
 const insuranceClaimDecidedPayload = insuranceClaim
   .extend({
     decision: z.enum(['APPROVED', 'REJECTED']),
@@ -362,6 +369,25 @@ export const INSURANCE_CLAIM_OPENED_RULE: NotificationRule<
     version: TEMPLATE_CATALOGUE_VERSION,
     title: 'پروندهٔ خسارت جدید',
     body: 'برای بررسی پروندهٔ تازه، بخش خسارت‌های بیمهٔ دستگاه را ببینید.',
+    requiredVariables: ['assetId'],
+    actionPath: CLAIM_ACTION_PATH,
+  },
+};
+
+export const INSURANCE_CLAIM_SETTLEMENT_RECORDED_RULE: NotificationRule<
+  z.infer<typeof insuranceClaimSettlementRecordedPayload>
+> = {
+  ...claimRule,
+  ruleKey: 'insurance.claim-settlement-recorded',
+  eventName: 'INSURANCE_CLAIM_SETTLEMENT_RECORDED',
+  payloadSchema: insuranceClaimSettlementRecordedPayload,
+  dedupeBucket: () => 'settlement-recorded',
+  contextAllowlist: ['assetId'],
+  template: {
+    key: 'insurance.claim-settlement-recorded.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    title: 'پروندهٔ خسارت بیمه',
+    body: 'وضعیت تسویه در پروندهٔ خسارت ثبت شد.',
     requiredVariables: ['assetId'],
     actionPath: CLAIM_ACTION_PATH,
   },
@@ -1247,6 +1273,10 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [INSURANCE_EXPIRED_RULE.eventName, INSURANCE_EXPIRED_RULE as NotificationRule],
   [INSURANCE_CLAIM_OPENED_RULE.eventName, INSURANCE_CLAIM_OPENED_RULE as NotificationRule],
   [INSURANCE_CLAIM_DECIDED_RULE.eventName, INSURANCE_CLAIM_DECIDED_RULE as NotificationRule],
+  [
+    INSURANCE_CLAIM_SETTLEMENT_RECORDED_RULE.eventName,
+    INSURANCE_CLAIM_SETTLEMENT_RECORDED_RULE as NotificationRule,
+  ],
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
   [PAYMENT_COMPLETED_RULE.eventName, PAYMENT_COMPLETED_RULE as NotificationRule],
