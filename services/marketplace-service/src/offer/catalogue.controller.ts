@@ -175,7 +175,9 @@ export class OfferController {
       'Optional products lists active catalogue entries referenced on this page, keyed by productId. ' +
       'Optional q (1–200 trimmed characters) searches offers for active products by exact, case-sensitive offer ID ' +
       'or a case-insensitive literal substring of the product name or SKU. ' +
-      'Pass nextCursor as cursor with the same status and q. Restart when either filter changes. ' +
+      'Optional productId (1–64 ASCII letters, digits, hyphens or underscores) matches the exact product ID ' +
+      'and combines with status and q before pagination. ' +
+      'Pass nextCursor as cursor with the same status, q and productId. Restart when any filter changes. ' +
       'A null nextCursor ends the list.',
   })
   async listOwn(
