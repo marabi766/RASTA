@@ -8,18 +8,23 @@
   const q = (s) => document.querySelector(s),
     fa = (n) => n.toLocaleString('fa-IR');
   const api = async (path, data) => {
+    const policy = { mode: 'same-origin', redirect: 'error', cache: 'no-store' };
     const r = await fetch(
       '/site/' + path,
       data
         ? {
+            ...policy,
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(data),
           }
-        : {},
+        : policy,
     );
     const j = await r.json();
-    if (!r.ok) throw Error(j.error || 'ثبت اطلاعات انجام نشد.');
+    if (!r.ok)
+      throw Object.assign(Error(j.error || 'ثبت اطلاعات انجام نشد.'), {
+        stale: j.code === 'STALE_FORM' || r.status === 401 || r.status === 404,
+      });
     return j;
   };
   const dialog = q('#reader'),
@@ -42,8 +47,16 @@
     i.loading = 'lazy';
     return i;
   };
+  const submitted = new WeakSet();
+  function reloadPrompt(target, message) {
+    const reload = el('button', 'بارگذاری دوبارهٔ صفحه', 'button');
+    reload.onclick = () => location.reload();
+    target.replaceChildren(el('p', message), reload);
+  }
   function viewForm(f) {
     open(f.title);
+    if (submitted.has(f))
+      return reloadPrompt(body, 'برای ارسال پاسخ جدید، صفحه را دوباره بارگذاری کنید.');
     body.append(el('small', f.group), el('p', f.description));
     const form = el('form');
     form.method = 'post';
@@ -120,10 +133,26 @@
       send.disabled = true;
       status.textContent = 'در حال ثبت اطلاعات…';
       try {
-        await api('answers', { formId: f.id, answers, website: '' });
+        const result = await api('answers', { formId: f.id, answers, website: '', nonce: f.nonce });
+        if (!result.ok || (f.nonce && !result.reference)) throw Error('ثبت پاسخ تأیید نشد.');
+        if (f.nonce) submitted.add(f);
+        if (!body.contains(form)) return;
         body.replaceChildren(el('p', 'پاسخ شما با موفقیت ثبت شد.', 'success'));
         dialog.scrollTop = 0;
       } catch (err) {
+        if (err.stale) {
+          const message = 'فرم یا دسترسی شما تغییر کرده است. صفحه را دوباره بارگذاری کنید.';
+          const groups = q('#groups');
+          groups.onchange = null;
+          groups.replaceChildren();
+          groups.disabled = true;
+          reloadPrompt(q('#formlist'), message);
+          if (body.querySelector('form')) {
+            q('#topic').textContent = 'فرم‌ها';
+            reloadPrompt(body, message);
+          }
+          return;
+        }
         status.textContent = /[آ-ی]/.test(err.message)
           ? err.message
           : 'ثبت پاسخ انجام نشد. لطفاً اتصال به اینترنت را بررسی کنید.';

@@ -54,6 +54,35 @@ class AudienceIntegrationTest(SiteTestCase):
         directory = json.load(self.api('admin', 'audiences'))
         self.assertEqual(directory['organizations'], [{'id': 'ORG-ONE', 'name': 'یک'}])
 
+    def test_same_person_switching_organizations_must_reload_before_submitting(self):
+        saved = self.api('admin', 'manage-forms', {
+            'title': 'بازخورد', 'published': True, 'access': {'mode': 'public'},
+            'fields': [{'key': 'note', 'type': 'text', 'label': 'نظر', 'required': True}],
+        })
+        self.assertEqual(saved.status, 200)
+        form, = json.load(self.api('driver', 'mine'))['forms']
+        data = dict(formId=form['id'], nonce=form['nonce'], answers={'note': 'پاسخ اول'})
+        first = self.api('driver', 'mine', data)
+        self.assertEqual(first.status, 201)
+        reference = json.load(first)['reference']
+        retry = self.api('driver', 'mine', data)
+        self.assertEqual(retry.status, 200)
+        self.assertEqual(json.load(retry)['reference'], reference)
+
+        self.assertEqual(server.membership(self.cookies['switched'])['org'], 'ORG-TWO')
+        stale = self.api('switched', 'mine', data)
+        self.assertEqual(stale.status, 409)
+        self.assertEqual(json.load(stale)['code'], 'STALE_FORM')
+        inbox = json.load(self.api('switched', 'mine'))
+        self.assertEqual(inbox['requests'], [])
+        self.assertEqual(json.load(self.api('admin', 'summary'))['answers'], 1)
+
+        fresh = dict(data, nonce=inbox['forms'][0]['nonce'], answers={'note': 'پاسخ دوم'})
+        self.assertEqual(self.api('switched', 'mine', fresh).status, 201)
+        for visitor, expected in [('driver', data), ('switched', fresh)]:
+            receipt, = json.load(self.api(visitor, 'mine'))['requests']
+            self.assertEqual(receipt['answers'], expected['answers'])
+
     def test_restricted_form_rechecks_active_membership_before_accepting_answer(self):
         audience = self.api('admin', 'audiences', {'name': 'رانندگان', 'orgs': ['ORG-ONE']})
         self.assertEqual(audience.status, 200)
@@ -75,5 +104,5 @@ class AudienceIntegrationTest(SiteTestCase):
                 self.assertEqual(form['id'], form_id)
                 self.assertTrue(form['restricted'])
                 self.assertNotIn('access', form)
-                self.assertEqual(self.api(visitor, 'answers', answer).status, status)
+                self.assertEqual(self.api(visitor, 'answers', dict(answer, nonce=form['nonce'])).status, status)
         self.assertEqual(json.load(self.api('admin', 'summary'))['answers'], 1)

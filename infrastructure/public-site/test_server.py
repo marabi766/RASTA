@@ -97,6 +97,7 @@ class SiteTestCase(unittest.TestCase):
         directory = TemporaryDirectory(dir=server.ROOT)
         self.addCleanup(directory.cleanup)
         self.enterContext(patch.object(server, 'DB', str(Path(directory.name) / 'test.db')))
+        self.enterContext(patch.object(server, 'AUDIENCE_SOCKET', str(Path(directory.name) / 'unused.sock')))
         self.enterContext(patch.dict(server.HOSTS, PORTALS, clear=True))
         self.connection = self.enterContext(patch.object(server, 'HTTPConnection'))
         self.client = self.connection.return_value
@@ -234,9 +235,9 @@ class InquiryIsolationTest(SiteTestCase):
             group = json.load(self.api(HOST,'audiences',dict(name='Editors',orgs=[],members=[dict(code=code,label='')])) )
         form['access']=dict(mode='restricted',roles=[],groups=[group['id']])
         self.assertEqual(self.api(HOST,'manage-forms',form).status,200)
-        data = dict(formId=form['id'],answers={'note':'check'},nonce=uuid4().hex)
         with patch.object(server,'membership',return_value=member):
-            self.assertEqual(len(json.load(self.api(HOST,'mine'))['forms']),1)
+            visible, = json.load(self.api(HOST,'mine'))['forms']
+            data = dict(formId=form['id'],answers={'note':'check'},nonce=visible['nonce'])
             ref=json.load(self.api(HOST,'mine',data))['reference']
             self.assertEqual(json.load(self.api(HOST,'mine',data))['reference'],ref)
             self.assertEqual(len(json.load(self.api(HOST,'mine'))['requests']),1)
@@ -249,6 +250,41 @@ class InquiryIsolationTest(SiteTestCase):
             self.assertFalse(json.load(self.api(HOST,'mine'))['requests'])
         self.assertEqual(self.api(HOST,'mine').status,401)
 
+
+    def test_signed_answers_reject_stale_context_before_first_insert_or_replay(self):
+        form = self.publish_form()
+        member = dict(id='one', org='org', roles=['DRIVER'])
+        with patch.object(server, 'membership', return_value=member):
+            visible, = json.load(self.api(HOST, 'forms'))['forms']
+            definition, = json.load(self.api(HOST, 'manage-forms'))['forms']
+            nonce = visible['nonce']
+            data = dict(formId=form['id'], nonce=nonce, answers={'note': 'private'})
+            other = self.publish_form()
+            altered = ('A' if nonce[0] != 'A' else 'B') + nonce[1:]
+            for invalid in [dict(formId=form['id'], answers=data['answers']),
+                            dict(data, nonce=altered), dict(data, nonce=['invalid']),
+                            dict(data, nonce=uuid4().hex), dict(data, formId=other['id'])]:
+                self.assertEqual(self.api(HOST, 'answers', invalid).status, 409)
+            self.assertTrue(server.valid_nonce(HOST, member, definition, nonce))
+            self.assertFalse(server.valid_nonce(IP_HOST, member, definition, nonce))
+        for visitor in [dict(member, id='two'), dict(member, org='other'), dict(member, org=None), {}]:
+            with patch.object(server, 'membership', return_value=visitor):
+                response = self.api(HOST, 'answers', data)
+                self.assertEqual(response.status, 409)
+                self.assertEqual(json.load(response)['code'], 'STALE_FORM')
+        with closing(server.connect()) as db:
+            self.assertIsNone(server.member_code(db, dict(id='two'), create=False))
+        self.assertEqual(json.load(self.api(HOST, 'summary'))['answers'], 0)
+        with patch.object(server, 'membership', return_value=member):
+            self.assertEqual(self.api(HOST, 'answers', data).status, 201)
+            changed = dict(data, answers={'note': 'different'})
+            self.assertEqual(self.api(HOST, 'answers', changed).status, 409)
+            form['title'] = 'Edited'
+            self.assertEqual(self.api(HOST, 'manage-forms', form).status, 200)
+            stale = self.api(HOST, 'answers', data)
+            self.assertEqual(stale.status, 409)
+            self.assertEqual(json.load(stale)['code'], 'STALE_FORM')
+            self.assertEqual(json.load(self.api(HOST, 'summary'))['answers'], 1)
 
     def test_audience_is_checked_on_listing_and_again_on_submission(self):
         form = self.publish_form()
@@ -269,6 +305,7 @@ class InquiryIsolationTest(SiteTestCase):
         with patch.object(server,'membership',return_value=good):
             visible, = json.load(self.api(HOST,'forms'))['forms']
             self.assertNotIn('access',visible)
+            reply['nonce'] = visible['nonce']
             self.assertEqual(self.api(HOST,'answers',reply).status,201)
         with patch.object(server,'membership',return_value=directory):
             self.assertEqual(self.api(HOST,'audiences',{'id':key,'name':'Operators','orgs':['two']}).status,200)

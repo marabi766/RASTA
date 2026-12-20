@@ -16,6 +16,7 @@ import styles from './my-forms.module.css';
 type Field = { key: string; type: string; label: string; required: boolean; options: string[] };
 type Survey = {
   id: number;
+  nonce: string;
   title: string;
   description: string;
   group: string;
@@ -108,19 +109,23 @@ export function MyForms(): React.JSX.Element {
     [error, setError] = useState(''),
     [note, setNote] = useState(''),
     [copy, setCopy] = useState(false);
-  const nonce = useRef(''),
-    serial = useRef(0);
-  async function load(): Promise<void> {
+  const serial = useRef(0);
+  async function load(reference?: string): Promise<void> {
     const n = ++serial.current;
     setBusy(true);
     setError('');
+    setNote('');
     setBox(null);
     setForm(null);
     try {
       const r = await readMyForms();
       if (!r.ok) throw Error();
       const v = (await r.json()) as Inbox;
-      if (n === serial.current) setBox(v);
+      if (n !== serial.current) return;
+      if (!v.forms.every((f) => typeof f.nonce === 'string' && f.nonce)) throw Error();
+      setBox(v);
+      if (reference && v.requests.some((request) => request.reference === reference))
+        setNote('پاسخ شما ثبت شد. کد پیگیری ' + reference);
     } catch {
       if (n === serial.current)
         setError(
@@ -156,20 +161,33 @@ export function MyForms(): React.JSX.Element {
     }
     setBusy(true);
     setError('');
+    const n = ++serial.current;
     try {
-      const r = await sendMyForm(form.id, answers, nonce.current);
-      const result = (await r.json()) as { ok?: boolean; reference?: string; error?: string };
+      const r = await sendMyForm(form.id, answers, form.nonce);
+      const result = (await r.json()) as {
+        ok?: boolean;
+        reference?: string;
+        error?: string;
+        code?: string;
+      };
+      if (n !== serial.current) return;
+      if (result.code === 'STALE_FORM' || r.status === 401 || r.status === 404) {
+        setBox(null);
+        setForm(null);
+        setError('فرم یا دسترسی شما تغییر کرده است. صفحه را دوباره بارگذاری کنید.');
+        return;
+      }
       if (!r.ok || !result.ok || !result.reference) {
         setError(result.error || 'ثبت پاسخ تأیید نشد. اطلاعات فرم و دسترسی خود را بررسی کنید.');
         return;
       }
       setHistory(true);
-      setNote('پاسخ شما ثبت شد. کد پیگیری ' + result.reference);
-      await load();
+      await load(result.reference);
     } catch {
-      setError('ثبت پاسخ تأیید نشد. پیش از ارسال مجدد، بخش پیگیری درخواست‌ها را بررسی کنید.');
+      if (n === serial.current)
+        setError('ثبت پاسخ تأیید نشد. پیش از ارسال مجدد، بخش پیگیری درخواست‌ها را بررسی کنید.');
     } finally {
-      setBusy(false);
+      if (n === serial.current) setBusy(false);
     }
   }
   const tab = (v: boolean) => {
@@ -214,18 +232,18 @@ export function MyForms(): React.JSX.Element {
         )}
       </div>
       <div className={styles.toolbar}>
-        <button disabled={busy} aria-pressed={!history} onClick={() => tab(false)}>
+        <button disabled={busy || !box} aria-pressed={!history} onClick={() => tab(false)}>
           <ClipboardList size={18} />
           فرم‌ها {box && box.forms.length.toLocaleString('fa-IR')}
         </button>
-        <button disabled={busy} aria-pressed={history} onClick={() => tab(true)}>
+        <button disabled={busy || !box} aria-pressed={history} onClick={() => tab(true)}>
           <History size={18} />
           پیگیری درخواست‌ها
         </button>
         {!form && (
           <button
             disabled={busy}
-            onClick={() => void load()}
+            onClick={() => (box ? void load() : window.location.reload())}
             aria-label="به‌روزرسانی"
             title="به‌روزرسانی"
           >
@@ -308,7 +326,6 @@ export function MyForms(): React.JSX.Element {
                 <button
                   className={styles.primary}
                   onClick={() => {
-                    nonce.current = crypto.randomUUID();
                     setForm(f);
                     setError('');
                     setNote('');
