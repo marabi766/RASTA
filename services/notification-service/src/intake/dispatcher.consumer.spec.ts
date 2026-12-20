@@ -12,6 +12,7 @@ import {
   orderFulfilled,
   orderFundsHolds,
   orderReceiptConfirmed,
+  orderSettlementStarted,
 } from '../../test/order-fulfilled';
 import { returnResolved } from '../../test/return-resolved';
 import { emailTemplateForRule } from '../channels/email-templates';
@@ -25,6 +26,7 @@ import {
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
+  ORDER_SETTLEMENT_STARTED_RULE,
   ORDER_FULFILLED_RULE,
   ORDER_FUNDS_HELD_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
@@ -151,6 +153,11 @@ describe('DispatcherConsumer.handle', () => {
     const failure = {
       ...failed,
       payload: { ...failed.payload, refusalReason: 'PRIVATE-REFUSAL' },
+    };
+    const start = orderSettlementStarted(buyer, supplier);
+    const started = {
+      ...start,
+      payload: { ...start.payload, refusalReason: 'PRIVATE-REFUSAL' },
     };
     const settlement = { ...failure, eventName: 'ORDER_SETTLEMENT_FAILED' };
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
@@ -773,6 +780,40 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
+    it('announces only the start of an attempt with a private buyer order link', async () => {
+      const { consumer, ingest, logger } = setup();
+      await consumer.handle(started, marketplace);
+      const intent = ingest.mock.calls[0]![0];
+      expect(intent).toMatchObject({
+        organizationId: buyer,
+        ruleKey: 'order.settlement-started',
+        subjectType: 'Order',
+        subjectId: started.aggregateId,
+        severity: 'INFO',
+      });
+      expect(intent.contextData).toEqual({ orderId: started.aggregateId });
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const notice = renderInApp(ORDER_SETTLEMENT_STARTED_RULE.template, intent.contextData);
+      expect(notice).toMatchObject({
+        title: 'تلاش برای تسویهٔ سفارش قطعات آغاز شد',
+        body: 'برای بررسی نتیجه، جزئیات سفارش را ببینید.',
+        actionPath: '/orders/' + started.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        ['PRIVATE-REFUSAL', supplier, '918273645', 'IRR'],
+        { input: started.payload },
+      );
+    });
+
+    it('refuses an unknown settlement start version', async () => {
+      const { consumer, ingest } = setup();
+      await expect(
+        consumer.handle({ ...started, eventVersion: 2 }, marketplace),
+      ).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
     const settlementNotice = {
       title: 'نتیجهٔ تلاش برای تسویهٔ سفارش قطعات تأیید نشد',
       body: 'برای بررسی وضعیت فعلی، جزئیات سفارش را ببینید.',
@@ -833,16 +874,19 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
-    it('uses failedAt to distinguish settlement attempts without a stream position', async () => {
+    it.each([
+      { candidate: started, timestamp: 'startedAt' },
+      { candidate: settlement, timestamp: 'failedAt' },
+    ])('deduplicates legacy attempts by $timestamp', async ({ candidate, timestamp }) => {
       const { consumer, ingest } = setup();
-      const { streamSeq: _seq, streamKey: _key, ...legacy } = settlement;
+      const { streamSeq: _seq, streamKey: _key, ...legacy } = candidate;
       await consumer.handle(legacy, marketplace);
       await consumer.handle({ ...legacy, eventId: ulid() }, retry);
       await consumer.handle(
         {
           ...legacy,
           eventId: ulid(),
-          payload: { ...legacy.payload, failedAt: '2026-09-17T06:01:00.000Z' },
+          payload: { ...legacy.payload, [timestamp]: '2026-09-17T06:01:00.000Z' },
         },
         marketplace,
       );
@@ -852,9 +896,13 @@ describe('DispatcherConsumer.handle', () => {
       expect(keys[2]).not.toBe(keys[0]);
     });
 
-    it.each([failure, settlement])(
-      'rejects misbound or malformed $eventName before storing an intent',
-      async (candidate) => {
+    it.each([
+      { candidate: failure, timestamp: 'failedAt' },
+      { candidate: settlement, timestamp: 'failedAt' },
+      { candidate: started, timestamp: 'startedAt' },
+    ])(
+      'rejects misbound or malformed $candidate.eventName before storing an intent',
+      async ({ candidate, timestamp }) => {
         const { consumer, ingest, logger } = setup();
         const invalidId = '../private';
         for (const override of [
@@ -872,7 +920,7 @@ describe('DispatcherConsumer.handle', () => {
           { payload: { ...candidate.payload, supplierOrganizationId: buyer } },
           { payload: { ...candidate.payload, totalAmountMinor: '1.50' } },
           { payload: { ...candidate.payload, currency: '' } },
-          { payload: { ...candidate.payload, failedAt: null } },
+          { payload: { ...candidate.payload, [timestamp]: null } },
         ]) {
           await expect(
             consumer.handle({ ...candidate, ...override }, retry),
@@ -880,7 +928,7 @@ describe('DispatcherConsumer.handle', () => {
         }
         await expect(consumer.handle(candidate, delivery)).rejects.toBeInstanceOf(PoisonEventError);
         expect(ingest).not.toHaveBeenCalled();
-        expectNotDisclosed(logger.lines, ['PRIVATE-REFUSAL', supplier, '918273645'], {
+        expectNotDisclosed(logger.lines, ['PRIVATE-REFUSAL', supplier, '918273645', 'IRR'], {
           input: candidate.payload,
         });
       },
@@ -1061,6 +1109,7 @@ describe('DispatcherConsumer.handle', () => {
         await expect(consumer.handle(receipt, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(completion, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(failure, source)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle(started, source)).resolves.toBe('SKIPPED');
         await expect(consumer.handle(settlement, source)).resolves.toBe('SKIPPED');
         for (const { makeEvent } of [...orderDisputes, ...disputeResolutions]) {
           await expect(consumer.handle(makeEvent(buyer, supplier), source)).resolves.toBe(

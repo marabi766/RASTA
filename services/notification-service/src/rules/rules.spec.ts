@@ -19,6 +19,7 @@ import {
   ORDER_FUNDS_HELD_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
+  ORDER_SETTLEMENT_STARTED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_RECONCILIATION_ESCALATED_RULE,
   PAYMENT_RECONCILIATION_RESOLVED_RULE,
@@ -75,6 +76,7 @@ const RULES = [
   ORDER_FUNDS_HELD_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
+  ORDER_SETTLEMENT_STARTED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_RECONCILIATION_ESCALATED_RULE,
@@ -158,6 +160,7 @@ describe('rule catalogue', () => {
       'ORDER_FUNDS_HELD',
       'ORDER_RECEIPT_CONFIRMED',
       'ORDER_SETTLEMENT_FAILED',
+      'ORDER_SETTLEMENT_STARTED',
       'PAYMENT_CAPTURE_UNRECONCILED',
       'PAYMENT_RECONCILIATION_ESCALATED',
       'PAYMENT_RECONCILIATION_RESOLVED',
@@ -184,6 +187,7 @@ describe('rule catalogue', () => {
         'ORDER_CANCELLED',
         'ORDER_COMPLETED',
         'ORDER_FAILED',
+        'ORDER_SETTLEMENT_STARTED',
         'ORDER_SETTLEMENT_FAILED',
         'ORDER_DISPUTED',
         'ORDER_DISPUTE_RESOLVED',
@@ -452,6 +456,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
     ['orderFundsHeldPayload', ORDER_FUNDS_HELD_RULE],
     ['orderReceiptConfirmedPayload', ORDER_RECEIPT_CONFIRMED_RULE],
     ['orderSettlementFailedPayload', ORDER_SETTLEMENT_FAILED_RULE],
+    ['orderSettlementStartedPayload', ORDER_SETTLEMENT_STARTED_RULE],
   ] as const)('%s', (schema, rule) => {
     const upstream = fieldsOf(producerSource('marketplace-service/src/events/events.ts'), schema);
     for (const key of declaredKeys(rule)) expect(upstream).toContain(key);

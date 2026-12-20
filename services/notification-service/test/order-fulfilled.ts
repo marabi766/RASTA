@@ -209,6 +209,25 @@ export function orderFailed(
   };
 }
 
+export function orderSettlementStarted(
+  buyerOrganizationId: string,
+  supplierOrganizationId: string,
+): ReturnType<typeof orderFulfilled> {
+  const envelope = orderFulfilled(buyerOrganizationId, supplierOrganizationId);
+  return {
+    ...envelope,
+    eventName: 'ORDER_SETTLEMENT_STARTED',
+    payload: {
+      orderId: envelope.aggregateId,
+      buyerOrganizationId,
+      supplierOrganizationId,
+      totalAmountMinor: '918273645',
+      currency: 'IRR',
+      startedAt: envelope.occurredAt,
+    },
+  };
+}
+
 export function orderSettlementFailed(
   buyerOrganizationId: string,
   supplierOrganizationId: string,
