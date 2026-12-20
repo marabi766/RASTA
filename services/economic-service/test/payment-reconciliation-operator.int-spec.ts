@@ -163,54 +163,117 @@ describe('the payment reconciliation operator path (real database)', () => {
       ),
     ).rejects.toThrow('provider response lost');
     jest.restoreAllMocks();
-    await runUnscoped('the suite escalates the task', () =>
-      prisma.client.$executeRawUnsafe(
-        `UPDATE payment_reconciliation_task
-            SET status = 'ESCALATED', escalated_at = now(), attempts = 12,
-                last_outcome = 'PROVIDER_OUTCOME_UNKNOWN'
-          WHERE payment_intent_id = $1 AND status = 'PENDING'`,
-        topUp.paymentIntentId,
-      ),
-    );
-    const task = await as(organizationId, creator, () =>
-      prisma.client.paymentReconciliationTask.findFirstOrThrow({
-        where: { organizationId, paymentIntentId: topUp.paymentIntentId, status: 'ESCALATED' },
-      }),
-    );
-    return {
-      walletId: wallet.id,
-      intentId: topUp.paymentIntentId,
-      review: {
+    const review = await escalate(organizationId, topUp.paymentIntentId);
+    return { walletId: wallet.id, intentId: topUp.paymentIntentId, review };
+  }
+
+  /** Simulate the reconciler giving up, then read the exact escalation for review. */
+  async function escalate(
+    organizationId: string,
+    paymentIntentId: string,
+    escalatedAt = new Date(),
+  ) {
+    return as(organizationId, 'USR-ALICE', async () => {
+      const where = { organizationId, paymentIntentId };
+      const updated = await prisma.client.paymentReconciliationTask.updateMany({
+        where: { ...where, status: 'PENDING' },
+        data: {
+          status: 'ESCALATED',
+          escalatedAt,
+          attempts: 12,
+          lastOutcome: 'PROVIDER_OUTCOME_UNKNOWN',
+        },
+      });
+      expect(updated.count).toBe(1);
+      const task = await prisma.client.paymentReconciliationTask.findFirstOrThrow({
+        where: { ...where, status: 'ESCALATED' },
+      });
+      return {
         expectedTaskId: task.id,
         expectedStatus: 'ESCALATED' as const,
         expectedEscalatedAt: task.escalatedAt!.toISOString(),
-      },
-    };
+      };
+    });
   }
 
-  /** The reconciler gives the task up to a person, as at its attempt or age limit. */
-  const escalate = (paymentIntentId: string) =>
-    runUnscoped('the suite escalates the task', () =>
-      prisma.client.$executeRawUnsafe(
-        `UPDATE payment_reconciliation_task
-            SET status = 'ESCALATED', escalated_at = now(), last_outcome = 'PROVIDER_OUTCOME_UNKNOWN'
-          WHERE payment_intent_id = $1 AND status = 'PENDING'`,
-        paymentIntentId,
-      ),
-    );
-
-  const proposal = (providerOutcome: 'REFUNDED' | 'DECLINED' | 'NOT_REACHED') => ({
+  const proposal = (
+    providerOutcome: 'REFUNDED' | 'DECLINED' | 'NOT_REACHED',
+    {
+      expectedTaskId,
+      expectedEscalatedAt,
+    }: { expectedTaskId: string; expectedEscalatedAt: string },
+  ) => ({
+    expectedTaskId,
+    expectedEscalatedAt,
     providerOutcome,
     evidenceReference: `TICKET-${ulid().slice(-6)}`,
     reason: 'Provider statement attached to the ticket',
   });
 
   describe('four-eyes: propose, then a second resolver decides', () => {
+    it('refuses a stale proposal after re-escalation and leaves exactly one fresh proposal pending without moving funds', async () => {
+      const organizationId = org.a + '-REVIEW';
+      const made = await escalatedUnknown(organizationId);
+      const operator = operatorWith();
+      const stale = proposal('REFUNDED', made.review);
+      const submit = (body: typeof stale) =>
+        as(organizationId, 'USR-ALICE', () => operator.propose(made.intentId, body));
+      await as(organizationId, 'USR-BOB', () =>
+        operator.requeue(made.intentId, {
+          ...made.review,
+          reason: 'Provider records available again',
+        }),
+      );
+      const next = await escalate(
+        organizationId,
+        made.intentId,
+        new Date(Date.parse(made.review.expectedEscalatedAt) + 1),
+      );
+      expect(next.expectedTaskId).toBe(stale.expectedTaskId);
+      expect(next.expectedEscalatedAt).not.toBe(stale.expectedEscalatedAt);
+      const where = { organizationId, paymentIntentId: made.intentId };
+      const resolutions = () =>
+        as(organizationId, 'USR-ALICE', () =>
+          prisma.client.paymentReconciliationResolution.findMany({ where }),
+        );
+      const actions = () =>
+        eventsOf(organizationId, ECONOMIC_EVENTS.PAYMENT_RECONCILIATION_OPERATOR_ACTION);
+      const state = async () => ({
+        task: await taskOf(made.intentId),
+        intent: await intentOf(made.intentId),
+        balances: await readBalances(prisma, made.walletId),
+        reversals: await reversalsOf(made.intentId),
+      });
+      const before = await state();
+      const priorActions = await actions();
+      await expect(submit(stale)).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
+      expect(await resolutions()).toHaveLength(0);
+      expect(await actions()).toEqual(priorActions);
+      expect(await state()).toEqual(before);
+
+      const fresh = { ...stale, expectedEscalatedAt: next.expectedEscalatedAt };
+      const pending = await submit(fresh);
+      expect(pending.status).toBe('PENDING_APPROVAL');
+      await expect(submit(fresh)).rejects.toMatchObject({ code: 'ALREADY_EXISTS' });
+      expect(await resolutions()).toEqual([
+        expect.objectContaining({
+          id: pending.id,
+          status: 'PENDING_APPROVAL',
+          taskId: next.expectedTaskId,
+        }),
+      ]);
+      expect(await actions()).toEqual([
+        ...priorActions,
+        expect.objectContaining({ action: 'PROPOSED', resolutionId: pending.id }),
+      ]);
+      expect(await state()).toEqual(before);
+    });
+
     it('moves nothing on a proposal; the approval records the refund, naming both actors', async () => {
       const organizationId = `${org.a}-APPROVE`;
       const made = await escalatedUnknown(organizationId);
       const operator = operatorWith();
-      const evidence = proposal('REFUNDED');
+      const evidence = proposal('REFUNDED', made.review);
 
       const proposed = await as(organizationId, 'USR-ALICE', () =>
         operator.propose(made.intentId, evidence),
@@ -283,7 +346,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 320n);
       const operator = operatorWith();
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal(outcome)),
+        operator.propose(made.intentId, proposal(outcome, made.review)),
       );
       await as(organizationId, 'USR-BOB', () =>
         operator.approve(made.intentId, proposed.id, 'Checked against the provider'),
@@ -307,7 +370,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 330n);
       const operator = operatorWith();
       const first = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
 
       const rejected = await as(organizationId, 'USR-BOB', () =>
@@ -331,7 +394,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       ]);
 
       const second = await as(organizationId, 'USR-CAROL', () =>
-        operator.propose(made.intentId, proposal('REFUNDED')),
+        operator.propose(made.intentId, proposal('REFUNDED', made.review)),
       );
       expect(second.status).toBe('PENDING_APPROVAL');
     });
@@ -341,11 +404,11 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 340n);
       const operator = operatorWith();
       await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
       await expect(
         as(organizationId, 'USR-CAROL', () =>
-          operator.propose(made.intentId, proposal('REFUNDED')),
+          operator.propose(made.intentId, proposal('REFUNDED', made.review)),
         ),
       ).rejects.toMatchObject({ code: 'ALREADY_EXISTS' });
     });
@@ -355,7 +418,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 350n);
       const operator = operatorWith();
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
       await as(organizationId, 'USR-BOB', () =>
         operator.approve(made.intentId, proposed.id, 'Checked against the provider'),
@@ -383,12 +446,12 @@ describe('the payment reconciliation operator path (real database)', () => {
 
       await expect(
         as(organizationId, 'USR-CREATOR', () =>
-          operator.propose(made.intentId, proposal('DECLINED')),
+          operator.propose(made.intentId, proposal('DECLINED', made.review)),
         ),
       ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
       await expect(
         as(organizationId, 'USR-ALICE', () =>
@@ -415,7 +478,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const proposed = await as(
         organizationId,
         'USR-ALICE',
-        () => operator.propose(made.intentId, proposal('DECLINED')),
+        () => operator.propose(made.intentId, proposal('DECLINED', made.review)),
         ['SYSTEM_ADMIN'],
         'sub-alice',
       );
@@ -454,7 +517,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 366n);
       const operator = operatorWith();
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
 
       // The guard's fallback (`userId` = the subject), and no subject at all.
@@ -464,7 +527,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       ]) {
         for (const attempt of [
           (): Promise<unknown> => operator.view(made.intentId),
-          () => operator.propose(made.intentId, proposal('DECLINED')),
+          () => operator.propose(made.intentId, proposal('DECLINED', made.review)),
           () => operator.approve(made.intentId, proposed.id, 'Checked'),
           () => operator.reject(made.intentId, proposed.id, 'Checked'),
           () => operator.requeue(made.intentId, { ...made.review, reason: 'Ask again' }),
@@ -506,7 +569,7 @@ describe('the payment reconciliation operator path (real database)', () => {
         as(
           organizationId,
           'USR-ZED',
-          () => operator.propose(made.intentId, proposal('DECLINED')),
+          () => operator.propose(made.intentId, proposal('DECLINED', made.review)),
           ['SYSTEM_ADMIN'],
           'sub-zed',
         ),
@@ -525,7 +588,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       });
       const operator = operatorWith();
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
 
       // A later token for the same subject carries another platform id.
@@ -534,7 +597,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       for (const attempt of [
         () => operator.approve(made.intentId, proposed.id, 'Approving my own payment'),
         () => operator.reject(made.intentId, proposed.id, 'Rejecting on my own payment'),
-        () => operator.propose(made.intentId, proposal('DECLINED')),
+        () => operator.propose(made.intentId, proposal('DECLINED', made.review)),
       ]) {
         await expect(laterZoe(attempt)).rejects.toMatchObject({ code: 'FORBIDDEN' });
       }
@@ -551,7 +614,7 @@ describe('the payment reconciliation operator path (real database)', () => {
           as(
             organizationId,
             'USR-ALICE',
-            () => operator.propose(made.intentId, proposal('DECLINED')),
+            () => operator.propose(made.intentId, proposal('DECLINED', made.review)),
             roles,
           ),
         ).rejects.toMatchObject({ code: 'FORBIDDEN' });
@@ -572,7 +635,7 @@ describe('the payment reconciliation operator path (real database)', () => {
             roles: ['SYSTEM_ADMIN'],
             authType: 'SERVICE',
           },
-          () => operator.propose(made.intentId, proposal('DECLINED')),
+          () => operator.propose(made.intentId, proposal('DECLINED', made.review)),
         ),
       ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
@@ -583,7 +646,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const proposed = await as(
         organizationId,
         'USR-UNION',
-        () => widened.propose(made.intentId, proposal('DECLINED')),
+        () => widened.propose(made.intentId, proposal('DECLINED', made.review)),
         ['UNION_ADMIN'],
       );
       expect(proposed.status).toBe('PENDING_APPROVAL');
@@ -597,7 +660,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       });
 
       const resolved = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
 
       expect(resolved).toMatchObject({
@@ -628,7 +691,13 @@ describe('the payment reconciliation operator path (real database)', () => {
 
       await expect(
         as(organizationId, 'USR-ALICE', () =>
-          operatorWith().propose(topUp.paymentIntentId, proposal('DECLINED')),
+          operatorWith().propose(
+            topUp.paymentIntentId,
+            proposal('DECLINED', {
+              expectedTaskId: 'PRT_stale',
+              expectedEscalatedAt: new Date(0).toISOString(),
+            }),
+          ),
         ),
       ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
     });
@@ -645,13 +714,13 @@ describe('the payment reconciliation operator path (real database)', () => {
       await setStatus('FROZEN');
       await expect(
         as(organizationId, 'USR-ALICE', () =>
-          operator.propose(made.intentId, proposal('REFUNDED')),
+          operator.propose(made.intentId, proposal('REFUNDED', made.review)),
         ),
       ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
 
       await setStatus('ACTIVE');
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('REFUNDED')),
+        operator.propose(made.intentId, proposal('REFUNDED', made.review)),
       );
       await setStatus('FROZEN');
       await expect(
@@ -673,7 +742,7 @@ describe('the payment reconciliation operator path (real database)', () => {
         operator.reject(made.intentId, proposed.id, 'Wrong outcome stated'),
       );
       const declined = await as(organizationId, 'USR-CAROL', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
       await as(organizationId, 'USR-DAVE', () =>
         operator.approve(made.intentId, declined.id, 'Checked against the provider'),
@@ -686,7 +755,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 410n);
       const operator = operatorWith();
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
       await runUnscoped('the suite leases the task as a sweeper would', () =>
         prisma.client.$executeRawUnsafe(
@@ -710,7 +779,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 415n);
       const operator = operatorWith();
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
       // The marker is gone, its hold still out: not a state this resolution applies to.
       await plantPaymentIntent(
@@ -748,7 +817,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       await setTask(eligibilityClockSql`status = 'PENDING', next_attempt_at = now()`);
       await expect(
         as(organizationId, 'USR-ALICE', () =>
-          operator.propose(made.intentId, proposal('DECLINED')),
+          operator.propose(made.intentId, proposal('DECLINED', made.review)),
         ),
       ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
 
@@ -758,15 +827,15 @@ describe('the payment reconciliation operator path (real database)', () => {
       );
       await expect(
         as(organizationId, 'USR-ALICE', () =>
-          operator.propose(made.intentId, proposal('DECLINED')),
+          operator.propose(made.intentId, proposal('DECLINED', made.review)),
         ),
       ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
 
       // ESCALATED but still leased (a sweeper that has not yet let go).
-      await setTask(`status = 'ESCALATED', escalated_at = now()`);
+      await setTask(`status = 'ESCALATED'`);
       await expect(
         as(organizationId, 'USR-ALICE', () =>
-          operator.propose(made.intentId, proposal('DECLINED')),
+          operator.propose(made.intentId, proposal('DECLINED', made.review)),
         ),
       ).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
       expect(
@@ -783,7 +852,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 412n);
       const operator = operatorWith();
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
 
       // The sweeper's own claim never takes an ESCALATED task, so it cannot
@@ -831,7 +900,7 @@ describe('the payment reconciliation operator path (real database)', () => {
           subject: 'sub-alice',
           issuer: 'http://old-issuer.invalid/realms/rasta',
         },
-        () => operator.propose(made.intentId, proposal('DECLINED')),
+        () => operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
       await expect(
         as(organizationId, 'USR-BOB', () =>
@@ -855,7 +924,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       );
       const operator = operatorWith();
       const proposed = await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
       await expect(
         as(organizationId, 'USR-BOB', () =>
@@ -872,7 +941,7 @@ describe('the payment reconciliation operator path (real database)', () => {
         as(organizationId, 'USR-ALICE', () =>
           operatorWith({ ECONOMIC_PAYMENT_RECONCILIATION_RESOLUTION_FOUR_EYES: false }).propose(
             made.intentId,
-            proposal('DECLINED'),
+            proposal('DECLINED', made.review),
           ),
         ),
       ).rejects.toMatchObject({ code: 'ACTOR_IDENTITY_UNKNOWN' });
@@ -902,11 +971,11 @@ describe('the payment reconciliation operator path (real database)', () => {
           prisma.client.paymentIntent.findMany({ where: { organizationId } }),
         );
         expect(intent?.failureReason).toBe('CAPTURED_REFUND_UNKNOWN');
-        await escalate(intent!.id);
+        const review = await escalate(organizationId, intent!.id);
 
         const operator = operatorWith();
         const proposed = await as(organizationId, 'USR-ALICE', () =>
-          operator.propose(intent!.id, proposal(outcome)),
+          operator.propose(intent!.id, proposal(outcome, review)),
         );
         await as(organizationId, 'USR-BOB', () =>
           operator.approve(intent!.id, proposed.id, 'Checked against the provider'),
@@ -1071,7 +1140,7 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(organizationId, 425n);
       const operator = operatorWith();
       await as(organizationId, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
       await expect(
         as(organizationId, 'USR-BOB', () =>
@@ -1122,12 +1191,12 @@ describe('the payment reconciliation operator path (real database)', () => {
       const made = await escalatedUnknown(mine, 430n);
       const operator = operatorWith();
       const proposed = await as(mine, 'USR-ALICE', () =>
-        operator.propose(made.intentId, proposal('DECLINED')),
+        operator.propose(made.intentId, proposal('DECLINED', made.review)),
       );
 
       for (const attempt of [
         (): Promise<unknown> => operator.view(made.intentId),
-        () => operator.propose(made.intentId, proposal('DECLINED')),
+        () => operator.propose(made.intentId, proposal('DECLINED', made.review)),
         () => operator.approve(made.intentId, proposed.id, 'Across tenants'),
         () => operator.reject(made.intentId, proposed.id, 'Across tenants'),
         () => operator.requeue(made.intentId, { ...made.review, reason: 'Across tenants' }),

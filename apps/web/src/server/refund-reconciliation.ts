@@ -568,7 +568,14 @@ export async function proposeRefund(
       entry.evidenceReference === body.evidenceReference &&
       entry.reason === body.reason,
   );
-  return sendCommand(session, paymentIntentId, 'resolutions', submissionId, body, receipt);
+  return sendCommand(
+    session,
+    paymentIntentId,
+    'resolutions',
+    submissionId,
+    { ...body, expectedTaskId: target.taskId, expectedEscalatedAt: target.escalatedAt },
+    receipt,
+  );
 }
 
 function requeueReceipt(

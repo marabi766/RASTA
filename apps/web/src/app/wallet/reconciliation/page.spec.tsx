@@ -116,6 +116,7 @@ const originalFetch = globalThis.fetch;
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 let actor: WebSession;
 let requests: { url: URL; init: RequestInit; session: WebSession }[];
+let proposalEscalation: string;
 let response: unknown;
 let reviewResponse: unknown;
 let status: number;
@@ -140,6 +141,7 @@ beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
   actor = session();
   requests = [];
+  proposalEscalation = escalatedAt;
   response = first;
   reviewResponse = first;
   status = 200;
@@ -181,7 +183,11 @@ afterEach(() => {
     if (write)
       expect(JSON.parse(String(init.body))).toEqual(
         url.pathname === PROPOSE
-          ? observation
+          ? {
+              ...observation,
+              expectedTaskId: items[0]!.id,
+              expectedEscalatedAt: proposalEscalation,
+            }
           : url.pathname === REJECT
             ? { reason: rejectionReason }
             : {
@@ -1229,6 +1235,30 @@ describe('simulated refund proposal', () => {
     form.set('providerOutcome', observation.providerOutcome);
     return form;
   }
+
+  it('requires a new review after the same task escalates again and submits just once', async () => {
+    const stale = await proposalForm();
+    proposalEscalation = new Date(Date.parse(escalatedAt) + 1).toISOString();
+    response = {
+      ...first,
+      items: items.map((item, index) =>
+        index === 0 ? { ...item, escalatedAt: proposalEscalation } : item,
+      ),
+    };
+    const next = { ...open, task: { ...open.task, escalatedAt: proposalEscalation } };
+    detailResponse = next;
+    onPropose = jest.fn(() => {
+      detailResponse = { ...next, resolutions: [receipt] };
+      return Response.json(receipt);
+    });
+    expect(await submitProposal(idle, stale)).toEqual({ kind: 'STALE' });
+    expect(onPropose).not.toHaveBeenCalled();
+    const fresh = await proposalForm();
+    expect(fresh.get('submission')).not.toBe(stale.get('submission'));
+    expect(await submitProposal(idle, fresh)).toEqual({ kind: 'CONFIRMED' });
+    expect(await submitProposal(idle, fresh)).toEqual({ kind: 'CONFIRMED' });
+    expect(onPropose).toHaveBeenCalledTimes(1);
+  });
 
   it('creates only one pending proposal across tabs, with no approval, balance write or evidence echo', async () => {
     const form = await proposalForm();

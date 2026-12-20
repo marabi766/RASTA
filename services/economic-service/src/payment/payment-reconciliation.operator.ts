@@ -27,7 +27,7 @@ import {
   type PaymentReconciliationTask,
 } from '../generated/prisma';
 import { refundTermsSchema, type PaymentProvider } from './provider';
-import type { ListEscalatedReconciliationsQuery, RequeueDto } from './dto';
+import type { ListEscalatedReconciliationsQuery, ProposeResolutionDto, RequeueDto } from './dto';
 import { PaymentService, REFUND_HOLD_REFERENCE_TYPE } from './payment.service';
 import {
   matchesPaymentWallet,
@@ -52,12 +52,7 @@ const PRISMA_RECORD_NOT_FOUND = 'P2025';
 /** What the provider did with the refund attempt, as the operator's evidence shows it. */
 export type OperatorProviderOutcome = RefundOutcome;
 
-export interface ProposeResolution {
-  providerOutcome: OperatorProviderOutcome;
-  /** A reference to the evidence (a ticket, a document id) — pattern-checked, never free text. */
-  evidenceReference: string;
-  reason: string;
-}
+export type ProposeResolution = ProposeResolutionDto;
 
 export interface ResolutionView {
   id: string;
@@ -430,6 +425,7 @@ export class PaymentReconciliationOperator {
     }
     if (!decision) {
       if (
+        row.taskId !== input.expectedTaskId ||
         row.proposedBy !== actor.userId ||
         row.proposedByIssuer !== actor.issuer ||
         row.proposedBySubject !== actor.subject ||
@@ -489,11 +485,7 @@ export class PaymentReconciliationOperator {
       if (task.leased) throw sweeperHolds('REQUEUED');
       // A retry preserves escalatedAt and a later escalation reuses the task id.
       // Compare both and the state under the same row lock as the reset.
-      if (
-        task.status !== 'ESCALATED' ||
-        task.id !== input.expectedTaskId ||
-        task.escalatedAt?.toISOString() !== input.expectedEscalatedAt
-      ) {
+      if (!matchesReview(task, input)) {
         throw RastaError.invalidStateTransition(
           'PaymentReconciliationTask',
           task.status,
@@ -587,12 +579,12 @@ export class PaymentReconciliationOperator {
       // round 2 on #175). Checked under the task's row lock; the sweeper
       // never claims an ESCALATED task, and requeue is refused while a
       // proposal is pending.
-      if (task.status !== 'ESCALATED' || task.leased) {
+      if (task.leased || !matchesReview(task, input)) {
         throw RastaError.invalidStateTransition(
           'PaymentReconciliationTask',
           task.leased ? 'LEASED' : task.status,
           'PROPOSED',
-          'Only a reconciliation the reconciler escalated to a person may be resolved by one',
+          'The reviewed escalation is no longer current',
         );
       }
       const hold = await this.walletRepository.findActiveHold(tx, {
@@ -1027,6 +1019,18 @@ function refuseUnlessEffect(verdict: Verdict): void {
         'The payment is no longer in a state this resolution applies to',
       );
   }
+}
+
+function matchesReview(
+  task: OpenTaskRow,
+  input: Pick<RequeueDto, 'expectedTaskId' | 'expectedEscalatedAt'>,
+): boolean {
+  return (
+    task.status === 'ESCALATED' &&
+    task.id === input.expectedTaskId &&
+    task.escalatedAt != null &&
+    task.escalatedAt.toISOString() === input.expectedEscalatedAt
+  );
 }
 
 function noOpenTask(to: string): RastaError {

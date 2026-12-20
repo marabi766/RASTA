@@ -156,15 +156,23 @@ describe('zod-3 golden: idempotent request bodies and their hashes', () => {
         ok: { amountMinor: '500', idempotencyKey: ' key-00000001 ' },
       }),
       paymentRefund: cases(refundPaymentSchema, { ok: { reason: ' customer asked ' } }),
-      propose: cases(proposeResolutionSchema, {
-        ok: { providerOutcome: 'REFUNDED', evidenceReference: 'TICKET-42/a', reason: 'statement' },
-        badEvidence: {
-          providerOutcome: 'REFUNDED',
-          evidenceReference: 'has spaces in it',
-          reason: 'abc',
+      // The Zod 3 oracle predates the required escalation review fields.
+      propose: cases(
+        proposeResolutionSchema.omit({ expectedTaskId: true, expectedEscalatedAt: true }),
+        {
+          ok: {
+            providerOutcome: 'REFUNDED',
+            evidenceReference: 'TICKET-42/a',
+            reason: 'statement',
+          },
+          badEvidence: {
+            providerOutcome: 'REFUNDED',
+            evidenceReference: 'has spaces in it',
+            reason: 'abc',
+          },
+          badOutcome: { providerOutcome: 'MAYBE', evidenceReference: 'TICKET-42', reason: 'abc' },
         },
-        badOutcome: { providerOutcome: 'MAYBE', evidenceReference: 'TICKET-42', reason: 'abc' },
-      }),
+      ),
       decision: cases(operatorDecisionSchema, {
         ok: { reason: ' checked ' },
         extra: { reason: 'abc', x: 1 },

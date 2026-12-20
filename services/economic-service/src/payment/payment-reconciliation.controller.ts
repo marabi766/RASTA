@@ -154,7 +154,8 @@ export class PaymentReconciliationController {
   @ApiOperation({
     summary: 'Propose a resolution: what the provider did, on evidence',
     description:
-      'Records the provider’s outcome as the evidence shows it — `REFUNDED`, `DECLINED` or ' +
+      'Requires the reviewed expectedTaskId and expectedEscalatedAt (UTC with milliseconds). ' +
+      'A changed escalation returns 409. Records the provider’s outcome as the evidence shows it — `REFUNDED`, `DECLINED` or ' +
       '`NOT_REACHED` — with a mandatory evidence reference. Moves nothing: the resolution is ' +
       '`PENDING_APPROVAL` until a second resolver, neither the proposer nor the payment’s ' +
       'creator, approves it. Refused with 422 for an outcome that is already known, or for a ' +
