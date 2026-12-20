@@ -370,16 +370,15 @@ export interface IssuanceHistory {
   history: Omit<IssuanceResponse['history'][number], 'issuanceId'>[];
 }
 
-function canReadIssuance(session: WebSession): boolean {
-  return (
-    rewardOwner(session) !== null &&
-    moduleEnabled('insurance') &&
-    tokenPerson(session.accessToken)?.platformUser === true
-  );
+function issuanceActor(session: WebSession): string | null {
+  const owner = rewardOwner(session);
+  if (!owner || !moduleEnabled('insurance') || !tokenPerson(session.accessToken)?.platformUser)
+    return null;
+  return owner.userId.value;
 }
 
 async function readMyIssuance(session: WebSession): Promise<ReadResult<IssuanceResponse> | null> {
-  if (!canReadIssuance(session)) return null;
+  if (!issuanceActor(session)) return null;
   return readFromGateway(session, '/v1/rewards/me/issuance', issuanceHistory);
 }
 
@@ -399,23 +398,46 @@ function personalReadDenied(result: ReadResult<unknown> | WriteResult<unknown, s
   );
 }
 
+const issuancePurpose = 'reward-personal-issuance-statement';
+const issuanceRecheckSeconds = 60 * 60;
+
 export type IssuanceLookupResult =
-  | { kind: 'found'; points: z.infer<typeof issuanceStatement> }
+  | { kind: 'found'; points: z.infer<typeof issuanceStatement>; recheckRef: string }
   | { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
 
 export async function lookupIssuance(
   session: WebSession,
-  reference: unknown,
+  request: { reference: unknown } | { recheckRef: unknown },
 ): Promise<IssuanceLookupResult> {
-  if (!canReadIssuance(session)) return { kind: 'forbidden' };
-  const parsed = issuanceReference.safeParse(reference);
-  if (!parsed.success) return { kind: 'invalid' };
+  const actor = issuanceActor(session);
+  if (!actor) return { kind: 'forbidden' };
+  let issuanceId: string;
+  if ('recheckRef' in request) {
+    const link = verifyPayload(session, issuancePurpose, request.recheckRef, comparisonReference);
+    const target =
+      link &&
+      open(
+        link.sealed,
+        webServerEnv().WEB_SESSION_SECRET,
+        z.strictObject({
+          actor: z.literal(actor),
+          issuedAt: z.literal(session.issuedAt),
+          issuanceId: issuanceReference,
+        }),
+      );
+    if (!target) return { kind: 'forbidden' };
+    issuanceId = target.issuanceId;
+  } else {
+    const parsed = issuanceReference.safeParse(request.reference);
+    if (!parsed.success) return { kind: 'invalid' };
+    issuanceId = parsed.data;
+  }
   // Read-only POST keeps the reference out of URLs. Both owner keys come from the session.
   const result = await writeThroughGateway(session, {
     method: 'POST',
     path: '/v1/rewards/me/issuance/statement',
     idempotency: 'NONE',
-    body: { issuanceId: parsed.data },
+    body: { issuanceId },
     schema: z.strictObject({
       source: z.literal('FIXTURE'),
       statement: issuanceStatement.nullable(),
@@ -425,7 +447,17 @@ export async function lookupIssuance(
   if (personalReadDenied(result)) return { kind: 'forbidden' };
   if (result.kind !== 'CREATED') return { kind: 'unavailable' };
   const { statement } = result.data;
-  return statement ? { kind: 'found', points: statement } : { kind: 'missing' };
+  if (!statement) return { kind: 'missing' };
+  // The signed envelope is readable. Seal the target and never replay cached points.
+  const sealed = seal(
+    { actor, issuedAt: session.issuedAt, issuanceId },
+    webServerEnv().WEB_SESSION_SECRET,
+  );
+  return {
+    kind: 'found',
+    points: statement,
+    recheckRef: signPayload(session, issuancePurpose, { sealed }, issuanceRecheckSeconds),
+  };
 }
 
 export async function fetchMyIssuance(

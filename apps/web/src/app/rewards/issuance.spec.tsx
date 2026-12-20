@@ -322,13 +322,112 @@ it.each([
     const session = member();
     jest.mocked(currentSession).mockResolvedValue(session);
     gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: points }));
-    expect(await submitIssuanceLookup(lookupForm(issuanceId))).toStrictEqual({
+    const result = await submitIssuanceLookup(lookupForm(issuanceId));
+    expect(result).toStrictEqual({
       kind: 'found',
       points,
+      recheckRef: expect.any(String),
     });
+    if (result.kind !== 'found') throw new Error('Expected issuance match');
+    const envelope = Buffer.from(result.recheckRef.split('.')[0]!, 'base64url').toString();
+    expect(JSON.parse(envelope)).toStrictEqual({
+      exp: expect.any(Number),
+      sealed: expect.any(String),
+    });
+    expectNotDisclosed(envelope, [issuanceId, 'USR-TEST', 'ORG-A', 'originalPoints']);
     expectStatements(session, [issuanceId]);
   },
 );
+
+function recheckForm(ref: string, session = member()): FormData {
+  const form = lookupForm(issued.issuanceId, session);
+  form.delete('issuanceReference');
+  form.set('recheckRef', ref);
+  return form;
+}
+
+async function awardReference(): Promise<string> {
+  jest.mocked(currentSession).mockResolvedValue(member());
+  gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: issuedStatement }));
+  const result = await submitIssuanceLookup(lookupForm());
+  if (result.kind !== 'found') throw new Error('Expected issuance match');
+  return result.recheckRef;
+}
+
+it('reads the same personal award on every replay and never substitutes stale points', async () => {
+  const form = recheckForm(await awardReference());
+  const reversal = { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' };
+  for (const statement of [issuedStatement, reversal, reversal]) {
+    gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement }));
+    expect(await submitIssuanceLookup(form)).toStrictEqual({
+      kind: 'found',
+      points: statement,
+      recheckRef: expect.any(String),
+    });
+  }
+  gateway
+    .mockResolvedValueOnce(Response.json({ source: 'LIVE', statement: issuedStatement }))
+    .mockResolvedValueOnce(
+      Response.json({ source: 'FIXTURE', statement: { ...reversal, remainingPoints: '1' } }),
+    )
+    .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: null }))
+    .mockResolvedValueOnce(
+      Response.json({ code: 'FORBIDDEN', message: 'denied' }, { status: 403 }),
+    );
+  for (const kind of ['unavailable', 'unavailable', 'unavailable', 'missing', 'forbidden']) {
+    expect(await submitIssuanceLookup(form)).toStrictEqual({ kind });
+  }
+  expectStatements(member(), Array<string>(9).fill(issued.issuanceId));
+});
+
+it('rejects a recheck with fresh form proofs for another actor, tenant, login or denied role', async () => {
+  const ref = await awardReference();
+  for (const session of [
+    {
+      ...member(),
+      accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+        sub: 'subject',
+        rasta_uid: 'USR-OTHER',
+      }),
+    },
+    member('ORG-B'),
+    { ...member(), csrfToken: 'new-login' },
+    { ...member(), issuedAt: member().issuedAt + 1 },
+    member('ORG-A', ['DRIVER', 'AUDITOR']),
+  ]) {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    expect(await submitIssuanceLookup(recheckForm(ref, session))).toStrictEqual({
+      kind: 'forbidden',
+    });
+  }
+  expectStatements(member(), [issued.issuanceId]);
+});
+
+it('refuses ambiguous, tampered, expired or unbound rechecks before sending credentials', async () => {
+  const ref = await awardReference();
+  for (const field of ['issuanceReference', 'recheckRef']) {
+    const form = recheckForm(ref);
+    form.append(field, field === 'recheckRef' ? ref : revoked.issuanceId);
+    expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'invalid' });
+  }
+  for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+    const form = recheckForm(ref);
+    form.set(field, 'invalid');
+    expect(await submitIssuanceLookup(form)).toStrictEqual({ kind: 'forbidden' });
+  }
+  for (const invalid of [issued.issuanceId, 'x' + ref]) {
+    expect(await submitIssuanceLookup(recheckForm(invalid))).toStrictEqual({ kind: 'forbidden' });
+  }
+  const later = Date.now() + 61 * 60 * 1000;
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+  try {
+    expect(await submitIssuanceLookup(recheckForm(ref))).toStrictEqual({ kind: 'forbidden' });
+  } finally {
+    clock.mockRestore();
+  }
+  expectStatements(member(), [issued.issuanceId]);
+});
 
 it('rejects stale forms and treats foreign and absent references identically in the current tenant', async () => {
   const other = member('ORG-B');
