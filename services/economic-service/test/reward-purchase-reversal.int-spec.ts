@@ -197,6 +197,8 @@ function breakdown(
 
 const noReservationIssues = {
   reservationPointMismatchCount: 0,
+  reservationExcessPoints: 0n,
+  reservationShortfallPoints: 0n,
   missingReservationDetailCount: 0,
 };
 const globalRule = {
@@ -305,17 +307,79 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     );
   }
 
+  it('keeps opposite discrepancies separate on partial replay within the buyer tenant', async () => {
+    await check('PARTIALLY_REVERSED', async (tx) => {
+      await applied(tx, 5n, 1n);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_source_evaluation
+          (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids, subject_user_id)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'EVENT', ${id('EVT')}, 'EVALUATED',
+                ARRAY['local', 'global'], 'member-a')
+      `;
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.reward_purchase_reservation_detail
+          (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+        VALUES (${buyer}, 'ORDER_COMPLETED', ${order}, 'global', 5, '2026-01'),
+               (${buyer}, 'ORDER_COMPLETED', ${order}, 'local', 3, '2026-01'),
+               (${foreign}, 'ORDER_COMPLETED', ${order}, 'global', 3, '2026-01')
+      `;
+      const totals = {
+        status: 'PARTIALLY_APPLIED',
+        hasPendingCase: false,
+        matchedGrossPoints: 8n,
+        frozenMatchedGrossPoints: 8n,
+        unattributedGrossPoints: 0n,
+        affectedMemberCount: 1,
+        outstandingFrozenGrantCount: 0,
+        reservationPointMismatchCount: 2,
+        reservationExcessPoints: 2n,
+        reservationShortfallPoints: 2n,
+        missingReservationDetailCount: 0,
+      };
+      const expected = {
+        ...totals,
+        rules: [
+          {
+            ...globalRule,
+            frozenMatchedGrossPoints: 3n,
+            unattributedGrossPoints: 0n,
+            reservationPointMismatchCount: 1,
+            reservationShortfallPoints: 2n,
+          },
+          {
+            ...localRule,
+            frozenMatchedGrossPoints: 5n,
+            unattributedGrossPoints: 0n,
+            reservationPointMismatchCount: 1,
+            reservationExcessPoints: 2n,
+          },
+        ],
+      };
+      const before = await writes(tx);
+      await expect(summary(tx)).resolves.toStrictEqual(totals);
+      await expect(breakdown(tx)).resolves.toStrictEqual(expected);
+      await expect(summary(tx, foreign)).resolves.toBeNull();
+      await expect(breakdown(tx, foreign)).resolves.toBeNull();
+      await expect(breakdown(tx)).resolves.toStrictEqual(expected);
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
   it.each([
     { label: 'matching', points: 5, issues: noReservationIssues },
     {
       label: 'mismatched',
       points: 6,
-      issues: { reservationPointMismatchCount: 1, missingReservationDetailCount: 0 },
+      issues: {
+        ...noReservationIssues,
+        reservationPointMismatchCount: 1,
+        reservationShortfallPoints: 1n,
+      },
     },
     {
       label: 'legacy',
       points: null,
-      issues: { reservationPointMismatchCount: 0, missingReservationDetailCount: 1 },
+      issues: { ...noReservationIssues, missingReservationDetailCount: 1 },
     },
   ])('replays $label reservations across partial, full and late posting', async (scenario) => {
     await check('PARTIALLY_REVERSED', async (tx) => {
