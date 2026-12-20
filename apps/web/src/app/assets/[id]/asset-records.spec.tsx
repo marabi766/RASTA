@@ -954,12 +954,54 @@ describe('fixture comparison', () => {
     const props = { ...renewalProps, renewal: undefined, policies: ok([expired]) };
     const name = /مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید/;
     const difference = 'تفاوت با حق بیمهٔ ثبت‌شده';
+    const interval = 'فاصلهٔ پایان ثبت‌شدهٔ بیمه‌نامهٔ انتخابی تا شروع پیشنهادی بیمهٔ جدید';
     const second = {
       ...expired,
       id: 'INS_01J00000000000000000000001',
       policyNumber: 'POL-SECOND',
       premiumMinor: '9223372036854775806',
     };
+    const selectedLinks = { ...quoteLinks, expiredPolicyId: second.id, requireSelection: true };
+
+    it.each([
+      ['2027-01-10T20:29:59.999Z', '۱۴۰۵/۱۰/۲۰ ۲۳:۵۹:۵۹٫۹۹۹', null],
+      ['2027-01-10T20:30:00Z', '۱۴۰۵/۱۰/۲۱ ۰۰:۰۰', '۳ ساعت و ۳۰ دقیقه'],
+    ] as const)(
+      'shows the selected dates across Tehran midnight without a premium (%s)',
+      (validTo, end, duration) => {
+        render(
+          <AssetRecords
+            {...props}
+            now={new Date('2027-01-10T21:00:00Z')}
+            policies={ok([expired, { ...second, validTo, premiumMinor: null }])}
+            quoteLinks={selectedLinks}
+          />,
+        );
+        const section = within(screen.getByRole('region', { name: title }));
+        const period = section.getByText(interval).nextElementSibling!;
+        expect(period).toHaveTextContent(`از ${end} تا پیش از ۱۴۰۵/۱۰/۲۱ ۰۳:۳۰ به وقت تهران`);
+        expect(period.querySelector('strong')?.textContent ?? null).toBe(duration);
+        expect(section.getByText(/وضعیت واقعی پوشش/)).toBeInTheDocument();
+        expect(section.queryByText(difference)).toBeNull();
+        expect(section.queryByText(second.policyNumber)).toBeNull();
+      },
+    );
+
+    it('withholds both comparisons when the review belongs to another asset', () => {
+      render(
+        <AssetRecords
+          {...props}
+          policies={ok([second])}
+          quoteLinks={selectedLinks}
+          quotes={{ ...selectable, review: { ...selectable.review, assetId: 'AST-OTHER' } }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: title }));
+      expect(section.queryByText(interval)).toBeNull();
+      expect(section.queryByText(second.policyNumber)).toBeNull();
+      expect(section.queryByText(difference)).toBeNull();
+      expect(section.queryByRole('radio')).toBeNull();
+    });
 
     it('uses the second expired record for exact fixture differences but reviews a new sale', async () => {
       const policies = ok([expired, second]);
@@ -998,6 +1040,7 @@ describe('fixture comparison', () => {
       );
       expect(section.queryByText(expired.policyNumber)).toBeNull();
       expect(section.getAllByText(difference)).toHaveLength(2);
+      expect(section.getByText(interval).nextElementSibling).toHaveTextContent('۱۶ ساعت');
       expect(section.getByText('۱ ریال بیشتر').closest('li')).toHaveTextContent(
         'بیمه‌گر نمونهٔ الف',
       );
@@ -1020,21 +1063,16 @@ describe('fixture comparison', () => {
 
     it.each([
       ['foreign ID', ok([expired])],
-      ['no premium', ok([{ ...second, premiumMinor: null }])],
+      ['duplicate ID', ok([second, { ...second, policyNumber: 'POL-DUPLICATE' }])],
       ['prior owner', ok([{ ...second, renewalUnavailableReason: undefined }])],
       ['cancelled', ok([{ ...second, status: 'CANCELLED' as const }])],
       ['different coverage', ok([{ ...second, coverage: 'COMPREHENSIVE' }])],
       ['still active', ok([{ ...second, validTo: renewal.validTo }])],
       ['unavailable list', { kind: 'UNAVAILABLE' as const, status: 503, correlationId: 'test' }],
     ] as const)('omits a stale or unavailable baseline (%s)', (_, policies) => {
-      render(
-        <AssetRecords
-          {...props}
-          policies={policies}
-          quoteLinks={{ ...quoteLinks, expiredPolicyId: second.id, requireSelection: true }}
-        />,
-      );
+      render(<AssetRecords {...props} policies={policies} quoteLinks={selectedLinks} />);
       const section = within(screen.getByRole('region', { name: title }));
+      expect(section.queryByText(interval)).toBeNull();
       expect(section.queryByText(second.policyNumber)).toBeNull();
       expect(section.queryByText(difference)).toBeNull();
       expect(

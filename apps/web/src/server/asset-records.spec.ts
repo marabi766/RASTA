@@ -10,6 +10,7 @@ import {
   POLICY_EXPIRED_MESSAGE,
   RECORD_KEY_REUSED_MESSAGE,
   canRecordAssetCompliance,
+  expiredPolicyBaseline,
   fetchInspections,
   fetchInsurancePolicies,
   fetchInsuranceQuotes,
@@ -993,6 +994,46 @@ describe('reading', () => {
       status: 'ACTIVE',
       daysUntilExpiry: 1,
     } as const;
+
+    describe('selected expired policy', () => {
+      const expired = {
+        ...renewal,
+        status: 'EXPIRED',
+        renewalEligible: false,
+        renewalUnavailableReason: 'EXPIRED',
+        premiumMinor: '0',
+      } as const;
+      const proposedStart = comparison.window.validFrom;
+
+      it.each([
+        ['adjacent', '2027-01-11T03:30:00+03:30'],
+        ['overlapping', '2027-01-11T00:00:00.001Z'],
+        ['date only', '2027-01-10'],
+        ['reversed policy', '2026-02-28T00:00:00Z'],
+      ])('keeps a zero premium without displaying an interval (%s)', (_, validTo) => {
+        const policies = { kind: 'OK' as const, data: [{ ...expired, validTo }] };
+        expect(
+          expiredPolicyBaseline(
+            policies,
+            expired.id,
+            new Date('2027-01-12T00:00:00Z'),
+            proposedStart,
+          ),
+        ).toEqual({
+          premium: { policyNumber: expired.policyNumber, premiumMinor: '0' },
+          interval: undefined,
+        });
+      });
+
+      it('preserves a one-millisecond interval without a premium', () => {
+        const policy = { ...expired, validTo: '2027-01-11T03:29:59.999+03:30', premiumMinor: null };
+        const policies = { kind: 'OK' as const, data: [policy] };
+        expect(expiredPolicyBaseline(policies, policy.id, new Date(), proposedStart)).toEqual({
+          premium: undefined,
+          interval: { start: Date.now(), end: Date.parse(proposedStart) },
+        });
+      });
+    });
 
     describe('signed insurance review', () => {
       const manager = {

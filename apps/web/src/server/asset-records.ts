@@ -445,15 +445,34 @@ export function canCompareAfterExpiry(policy: InsurancePolicySummary, now: Date)
 }
 
 /** Display only. Resolve against this asset's fresh list, never a URL amount or a renewal. */
-export function expiredPremiumBaseline(
+export function expiredPolicyBaseline(
   policies: ReadResult<InsurancePolicySummary[]>,
   id: string,
   now: Date,
-): { policyNumber: string; premiumMinor: string } | undefined {
+  proposedStart: string,
+):
+  | {
+      premium: { policyNumber: string; premiumMinor: string } | undefined;
+      interval: { start: number; end: number } | undefined;
+    }
+  | undefined {
   const policy = uniquePolicy(policies, id);
-  if (!policy || !canCompareAfterExpiry(policy, now) || policy.premiumMinor === null)
-    return undefined;
-  return { policyNumber: policy.policyNumber, premiumMinor: policy.premiumMinor };
+  if (!policy || !canCompareAfterExpiry(policy, now)) return undefined;
+  const premium =
+    policy.premiumMinor === null
+      ? undefined
+      : { policyNumber: policy.policyNumber, premiumMinor: policy.premiumMinor };
+  // Legacy date-only values cannot establish an exact interval between two instants.
+  const start = Date.parse(policy.validTo);
+  const end = Date.parse(proposedStart);
+  const interval =
+    utcInstant.safeParse(policy.validTo).success &&
+    utcInstant.safeParse(proposedStart).success &&
+    Date.parse(policy.validFrom) < start &&
+    start < end
+      ? { start, end }
+      : undefined;
+  return premium || interval ? { premium, interval } : undefined;
 }
 
 /** A distinct URL forces a document GET and a new selection even at the same anchor. */
