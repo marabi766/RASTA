@@ -746,12 +746,20 @@ export class RewardService {
     return false;
   }
 
-  get orderRuleCreationAvailable(): boolean {
+  get grantsAvailable(): boolean {
+    return this.moduleEnabled === true && this.grantsEnabled === true;
+  }
+
+  // Purchase history can be read even when the rule engine rejects its trigger.
+  get purchaseTriggerAvailable(): boolean {
     return (
-      this.moduleEnabled &&
-      this.grantsEnabled &&
+      this.moduleEnabled === true &&
       createRewardRuleSchema.shape.triggerEvent.safeParse(PURCHASE_TRIGGER).success
     );
+  }
+
+  get orderRuleCreationAvailable(): boolean {
+    return this.grantsAvailable && this.purchaseTriggerAvailable;
   }
 
   assertAwardsAvailable(): void {
