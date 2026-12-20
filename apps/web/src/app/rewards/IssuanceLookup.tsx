@@ -18,6 +18,7 @@ const messages = {
 };
 
 type Result = Awaited<ReturnType<typeof submitIssuanceLookup>>;
+type RecheckTarget = { recheckRef: string; compensationPoints: string };
 
 function canRetry(result: Result | null): boolean {
   return (
@@ -33,17 +34,19 @@ export function IssuanceLookup({
 }: {
   csrf: string;
   submission: string;
-  row?: { number: string; recheckRef: string };
+  row?: RecheckTarget & { number: string };
 }): React.JSX.Element {
-  const [result, setResult] = useState<Result | null>(null);
+  const [result, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(null);
   const [pending, setPending] = useState(false);
-  const [recheckRef, setRecheckRef] = useState<string | null>(row?.recheckRef ?? null);
+  // The protected reference rotates on success. Keep its baseline local across retries.
+  const [target, setTarget] = useState<RecheckTarget | null>(row ?? null);
 
   async function lookup(form?: HTMLFormElement): Promise<void> {
     if (pending) return;
     const data = new FormData(form);
-    if (form) setRecheckRef(null);
-    else if (recheckRef) data.set('recheckRef', recheckRef);
+    const previous = form ? null : target;
+    if (form) setTarget(null);
+    else if (previous) data.set('recheckRef', previous.recheckRef);
     else return;
     data.set(CSRF_FIELD, csrf);
     data.set(SUBMISSION_FIELD, submission);
@@ -51,12 +54,21 @@ export function IssuanceLookup({
     setPending(true);
     try {
       const response = await submitIssuanceLookup(data);
-      if (response.kind === 'found') setRecheckRef(response.recheckRef);
-      else if (!canRetry(response)) setRecheckRef(null);
+      if (response.kind === 'found') {
+        const { compensationPoints } = response.points;
+        setTarget({ recheckRef: response.recheckRef, compensationPoints });
+        setResult(
+          previous
+            ? { ...response, offsetChanged: previous.compensationPoints !== compensationPoints }
+            : response,
+        );
+      } else {
+        if (!canRetry(response)) setTarget(null);
+        setResult(response);
+      }
       if (!canRetry(response) && response.kind !== 'invalid' && response.kind !== 'missing') {
         form?.reset();
       }
-      setResult(response);
     } catch (error) {
       unstable_rethrow(error);
       setResult({ kind: 'unavailable' });
@@ -70,6 +82,13 @@ export function IssuanceLookup({
       <div role="status" className="space-y-2 rounded-lg bg-surface-sunken p-3">
         <p>{row ? `نتیجهٔ بررسی دوبارهٔ صدور ${row.number}` : 'امتیاز آزمایشی این صدور'}</p>
         <IssuancePoints values={result.points} />
+        {result.offsetChanged !== undefined && (
+          <p>
+            {result.offsetChanged
+              ? 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییر کرده است.'
+              : 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییری نکرده است.'}
+          </p>
+        )}
         {row && (
           <p className="text-sm text-content-muted">
             این بررسی فقط برای همین صدور است. برای دیدن تغییرات در فهرست و جمع امتیازها،
@@ -84,7 +103,7 @@ export function IssuanceLookup({
           : messages[result.kind]}
       </p>
     ) : null;
-  const recheck = recheckRef && (
+  const recheck = target && (
     <Button type="button" tone="secondary" disabled={pending} onClick={() => void lookup()}>
       {pending
         ? 'در حال بررسی…'
@@ -133,14 +152,14 @@ export function IssuanceLookup({
           readOnly={pending}
           onChange={() => {
             setResult(null);
-            setRecheckRef(null);
+            setTarget(null);
           }}
           className={controlClassName}
         />
         <Button type="submit" disabled={pending}>
-          {pending && !recheckRef
+          {pending && !target
             ? 'در حال جست‌وجو…'
-            : canRetry(result) && !recheckRef
+            : canRetry(result) && !target
               ? 'تلاش دوباره'
               : 'جست‌وجوی امتیاز صدور'}
         </Button>

@@ -960,7 +960,11 @@ function IssuanceDetails({
                   key={row.recheckRef}
                   csrf={session.csrfToken}
                   submission={mintSubmissionId(session)}
-                  row={{ number: points(number), recheckRef: row.recheckRef }}
+                  row={{
+                    number: points(number),
+                    recheckRef: row.recheckRef,
+                    compensationPoints: String(row.compensationPoints),
+                  }}
                 />
               </li>
             ))}
