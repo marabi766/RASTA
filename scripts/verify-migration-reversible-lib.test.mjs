@@ -194,6 +194,30 @@ test('assertionScript stays silent about object kinds a service does not list', 
   assert.match(script, /tablename = 't_one'/);
 });
 
+test('supplier private snapshot DDL is covered by both deploy and reversal assertions', () => {
+  const migration = serviceMigrations('supplier').read(
+    '20261220090000_performance_snapshot_outcomes',
+  );
+  const sql = withoutComments(migration);
+  const up = assertionScript(EXPECTED.supplier, true, SCHEMA);
+  const down = assertionScript(EXPECTED.supplier, false, SCHEMA);
+  // Pin the counts too, so a missing declaration cannot silently shrink the inventory.
+  for (const [kind, pattern, count] of [
+    ['table', /CREATE TABLE "(\w+)"/g, 2],
+    ['trigger', /CREATE (?:CONSTRAINT )?TRIGGER "(\w+)"/g, 7],
+    ['function', /CREATE FUNCTION "(\w+)"/g, 2],
+    ['index', /CREATE (?:UNIQUE )?INDEX "(\w+)"/g, 5],
+    ['constraint', /CONSTRAINT "(\w+)"/g, 5],
+  ]) {
+    const names = Array.from(sql.matchAll(pattern), (match) => match[1]);
+    assert.equal(new Set(names).size, count, kind);
+    for (const name of names) {
+      assert.ok(up.includes(`${kind} % is missing', '${name}'`), name);
+      assert.ok(down.includes(`${kind} % is still present', '${name}'`), name);
+    }
+  }
+});
+
 test('purchase reservation objects are checked in both directions, with data only on up', () => {
   const up = assertionScript(EXPECTED.economic, true, SCHEMA);
   const down = assertionScript(EXPECTED.economic, false, SCHEMA);
