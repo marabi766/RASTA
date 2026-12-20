@@ -13,7 +13,8 @@ import {
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from '../page';
-import { submitRewardRule } from './actions';
+import { mintSubmissionId } from '@/server/submission';
+import { submitRewardRule, submitRewardRuleReview } from './actions';
 import RewardRulesPage from './page';
 
 jest.mock('@/server/current-session', () => ({
@@ -899,6 +900,99 @@ describe('inactive order rule creation', () => {
       }
     },
   );
+
+  it('recovers the original signed inactive rule after total response loss with no grant calls', async () => {
+    const original = await drawnForm();
+    const fresh = await drawnForm();
+    const saved = await submitRewardRuleReview(original, null);
+    if (saved.kind !== 'READY') throw new Error('Review failed');
+    expect(saved.fields).not.toHaveProperty('csrf');
+    expect(saved.token).not.toContain(saved.fields.submission);
+    expect(gateway).not.toHaveBeenCalled();
+    const stored = new Map<string, typeof receipt>();
+    gateway.mockImplementation(async (_url, init) => {
+      if (init.method === 'GET') return availableRules();
+      const key = new Headers(init.headers).get('idempotency-key') ?? '';
+      if (!stored.has(key)) stored.set(key, { ...receipt, ...JSON.parse(String(init.body)) });
+      return Response.json(stored.get(key), { status: 201 });
+    });
+
+    // Lose the entire first action response, including the definitive receipt.
+    await submitRewardRule({ kind: 'IDLE' }, original);
+    fresh.set('points', '999');
+    const recovered = await submitRewardRuleReview(fresh, saved.token);
+    if (recovered.kind !== 'READY') throw new Error('Recovery failed');
+    expect(gateway).toHaveBeenCalledTimes(2);
+    const retry = new FormData();
+    retry.set('csrf', admin.csrfToken);
+    for (const [name, value] of Object.entries(recovered.fields)) retry.set(name, value);
+    expect(Object.fromEntries(retry)).toEqual(Object.fromEntries(original));
+    expect(
+      await submitRewardRule(
+        { kind: 'UNCONFIRMED', correlationId: '-', submissionId: String(retry.get('submission')) },
+        retry,
+      ),
+    ).toEqual({ kind: 'CREATED' });
+    expect(gateway.mock.calls.map(([url, init]) => [String(url), init.method])).toEqual([
+      [rulesUrl, 'GET'],
+      [rulesUrl, 'POST'],
+      [rulesUrl, 'GET'],
+      [rulesUrl, 'POST'],
+    ]);
+    const writes = gateway.mock.calls.filter(([, init]) => init.method === 'POST');
+    for (const [, init] of writes) {
+      expect(JSON.parse(String(init.body))).toStrictEqual(request);
+      expect(new Headers(init.headers).get('idempotency-key')).toBe(original.get('submission'));
+    }
+    expect([...stored.values()]).toEqual([
+      { ...receipt, status: 'INACTIVE', creditPerPointMinor: null },
+    ]);
+  });
+
+  it('reveals no fields across organizations, logins, role loss, tampering, CSRF failure or expiry', async () => {
+    const original = await drawnForm();
+    const fresh = await drawnForm();
+    const saved = await submitRewardRuleReview(original, null);
+    if (saved.kind !== 'READY') throw new Error('Review failed');
+    original.append('points', '88');
+    expect(await submitRewardRuleReview(original, null)).toEqual({ kind: 'INVALID' });
+    expect(await submitRewardRuleReview(fresh, 'bad' + saved.token)).toEqual({ kind: 'INVALID' });
+    fresh.set('csrf', 'wrong');
+    expect(await submitRewardRuleReview(fresh, saved.token)).toEqual({ kind: 'REFUSED' });
+    fresh.set('csrf', admin.csrfToken);
+    jest.mocked(currentSession).mockResolvedValueOnce(member());
+    expect(await submitRewardRuleReview(fresh, saved.token)).toEqual({ kind: 'REFUSED' });
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    expect(await submitRewardRuleReview(fresh, saved.token)).toEqual({
+      kind: 'REFUSED',
+      reason: 'NO_SESSION',
+    });
+    for (const changed of [
+      { ...admin, csrfToken: 'another-login' },
+      {
+        ...admin,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+          ...system,
+          sub: 'subject',
+          rasta_uid: 'USR-A',
+        }),
+      },
+    ]) {
+      const context = new FormData();
+      context.set('csrf', changed.csrfToken);
+      context.set('submission', mintSubmissionId(changed));
+      jest.mocked(currentSession).mockResolvedValueOnce(changed);
+      expect(await submitRewardRuleReview(context, saved.token)).toEqual({ kind: 'INVALID' });
+    }
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600000);
+    try {
+      expect(await submitRewardRuleReview(fresh, saved.token)).toEqual({ kind: 'EXPIRED' });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
 
   it('replays a lost receipt for exactly one inactive tenant rule with no credit or grant', async () => {
     const form = await drawnForm();

@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { TZDate } from '@date-fns/tz';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { DISPLAY_TIME_ZONE, toLatinDigits } from '@/lib/format';
@@ -12,7 +13,7 @@ import { readFromGateway, type ReadResult } from './assets';
 import { utcInstant } from './instant';
 import { tokenPerson } from './realm-roles';
 import { participationRulesSchema, rewardsEnabled } from './rewards';
-import type { WebSession } from './session';
+import { open, seal, type WebSession } from './session';
 import { sessionAuthority } from './session-organization';
 
 const administrators = new Set(['SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN']);
@@ -212,15 +213,12 @@ export type RuleOutcome =
   | { kind: CreationBlocked | 'CREATED' | 'REFUSED' | 'EXPIRED' | 'INVALID' | 'REJECTED' }
   | { kind: 'UNCONFIRMED'; correlationId: string; submissionId: string };
 
-export async function createInactiveOrderRule(
-  session: WebSession,
-  form: FormData,
-): Promise<RuleOutcome> {
+function checkRuleRequest(session: WebSession, form: FormData) {
   const creator = ruleCreator(session);
   if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
-    return { kind: 'REFUSED' };
+    return 'REFUSED' as const;
   const submissionId = form.get(SUBMISSION_FIELD);
-  if (!isBoundSubmissionId(submissionId, session)) return { kind: 'REFUSED' };
+  if (!isBoundSubmissionId(submissionId, session)) return 'REFUSED' as const;
   const now = Date.now();
   const terms = stamps.terms(
     session,
@@ -230,14 +228,14 @@ export async function createInactiveOrderRule(
     now,
     rewardReplayEnv(),
   );
-  if (!terms) return { kind: 'REFUSED' };
-  if (now >= terms.deadline) return { kind: 'EXPIRED' };
+  if (!terms) return 'REFUSED' as const;
+  if (now >= terms.deadline) return 'EXPIRED' as const;
 
   // Every control is scalar. Never silently collapse duplicates or forward extra fields.
   const entries = Array.from(form.entries());
-  if (new Set(form.keys()).size !== entries.length) return { kind: 'INVALID' };
+  if (new Set(form.keys()).size !== entries.length) return 'INVALID' as const;
   const parsed = input.safeParse(Object.fromEntries(entries));
-  if (!parsed.success) return { kind: 'INVALID' };
+  if (!parsed.success) return 'INVALID' as const;
   const { points, periodCap, periodType } = parsed.data;
   const validFrom = rewardRuleTime(parsed.data.validFrom)?.utc;
   const validTo = rewardRuleTime(parsed.data.validTo)?.utc;
@@ -247,7 +245,73 @@ export async function createInactiveOrderRule(
     (periodCap === '') !== (periodType === '') ||
     (validTo && Date.parse(validTo) <= Date.parse(validFrom))
   )
-    return { kind: 'INVALID' };
+    return 'INVALID' as const;
+
+  return { creator, submissionId, terms, points, periodCap, periodType, validFrom, validTo };
+}
+
+const maxRecoveryLength = 4096;
+const recoveryFields = z.record(z.string(), z.string());
+
+export type RuleReview =
+  | { kind: 'REFUSED' | 'EXPIRED' | 'INVALID' }
+  | { kind: 'READY'; token: string; fields: Record<string, string>; remainingMs: number };
+
+// Read-only. Only the same login, actor and acting organization can recover reviewed terms.
+// The original signed replay stamp sets the deadline even when the page minted a fresh form.
+export function reviewInactiveOrderRule(
+  session: WebSession,
+  form: FormData,
+  token: string | null,
+): RuleReview {
+  const creator = ruleCreator(session);
+  if (
+    !creator ||
+    !(form instanceof FormData) ||
+    !verifyCsrf(session, form).ok ||
+    !isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
+  )
+    return { kind: 'REFUSED' };
+
+  const secret = createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        'rasta-web/reward-rule-recovery/v1',
+        session.subject,
+        session.csrfToken,
+        creator.organizationId,
+        creator.actor,
+      ]),
+    )
+    .digest('base64url');
+  let request = form;
+  if (token !== null) {
+    if (typeof token !== 'string' || token.length > maxRecoveryLength || !/^[\w-]+$/.test(token))
+      return { kind: 'INVALID' };
+    const saved = open(token, secret, recoveryFields);
+    if (!saved) return { kind: 'INVALID' };
+    request = new FormData();
+    request.set(CSRF_FIELD, session.csrfToken);
+    for (const [name, value] of Object.entries(saved)) request.set(name, value);
+  }
+
+  const checked = checkRuleRequest(session, request);
+  if (typeof checked === 'string') return { kind: checked };
+  const fields = recoveryFields.parse(Object.fromEntries(request));
+  delete fields[CSRF_FIELD];
+  const sealed = token ?? seal(fields, secret);
+  if (sealed.length > maxRecoveryLength) return { kind: 'INVALID' };
+  return { kind: 'READY', token: sealed, fields, remainingMs: checked.terms.deadline - Date.now() };
+}
+
+export async function createInactiveOrderRule(
+  session: WebSession,
+  form: FormData,
+): Promise<RuleOutcome> {
+  const checked = checkRuleRequest(session, form);
+  if (typeof checked === 'string') return { kind: checked };
+  const { creator, submissionId, terms, points, periodCap, periodType, validFrom, validTo } =
+    checked;
 
   // A signed form can outlive the service policy. Recheck on every attempt, including retries.
   const availability = orderRuleAvailability(await fetchRewardRules(session));
