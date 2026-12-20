@@ -1,4 +1,5 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
+import type { SettlementEvidence } from '@/server/settlement-evidence';
 import { settlementHref } from '@/app/settlements/settlement-href';
 import Link from 'next/link';
 
@@ -70,6 +71,7 @@ const NOTICE_MESSAGES: Readonly<Record<DisputeCommand, string>> = {
 export interface TransactionDetailScreenProps {
   readonly result: ReadResult<Transaction>;
   readonly context: string;
+  readonly settlementEvidence?: SettlementEvidence | undefined;
   /** The commands to draw a form for — computed by the page, for this viewer. */
   readonly commands: readonly DisputeCommand[];
   readonly csrfToken: string;
@@ -97,6 +99,7 @@ function Row({ term, children }: { term: string; children: React.ReactNode }) {
 export function TransactionDetailScreen({
   result,
   context,
+  settlementEvidence,
   commands,
   csrfToken,
   mintSubmission,
@@ -150,7 +153,9 @@ export function TransactionDetailScreen({
           <Row term="مبلغ خالص">{money(t.netAmountMinor)}</Row>
           <Row term="زمان رخداد">{formatJalaliDateLong(t.occurredAt)}</Row>
           <Row term="زمان ثبت">{formatJalaliDateLong(t.createdAt)}</Row>
-          {t.settledAt ? <Row term="زمان تسویه">{formatJalaliDateLong(t.settledAt)}</Row> : null}
+          {settlementEvidence === 'VERIFIED' && t.settledAt ? (
+            <Row term="زمان تسویه">{formatJalaliDateLong(t.settledAt)}</Row>
+          ) : null}
           {t.failureReason !== null ? (
             <Row term="دلیل ثبت‌شده برای لغو، بازگشت وجه یا ناموفقی">
               <IsolatedText>{transactionReasonLabel(t.failureReason)}</IsolatedText>
@@ -181,14 +186,18 @@ export function TransactionDetailScreen({
               {t.sourceReference !== null ? <Identifier>{t.sourceReference}</Identifier> : null}
             </Row>
           ) : null}
-          {t.settlement !== null ? (
+          {settlementEvidence === 'VERIFIED' && t.settlement !== null ? (
             <Row term="تسویه">
               <Link
                 href={settlementHref(context, t.settlement.id, 'transaction')}
                 className="underline"
               >
-                <Identifier>{t.settlement.id}</Identifier>
+                مشاهدهٔ سند تسویه <Identifier>{t.settlement.id}</Identifier>
               </Link>
+            </Row>
+          ) : settlementEvidence === 'UNVERIFIED' ? (
+            <Row term="تسویه">
+              سند تسویه قابل تأیید نیست. کمی بعد این صفحه را دوباره بارگذاری کنید.
             </Row>
           ) : null}
         </dl>

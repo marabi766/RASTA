@@ -207,6 +207,105 @@ afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
+async function openTransaction(): Promise<ReturnType<typeof render>> {
+  return render(
+    await TransactionPage({
+      params: Promise.resolve({ id: transaction.id }),
+      searchParams: Promise.resolve({}),
+    }),
+  );
+}
+
+function expectUnverified(): void {
+  expect(screen.getByText(/سند تسویه قابل تأیید نیست/)).toBeVisible();
+  expect(document.querySelector('a[href^="/settlements/"]')).toBeNull();
+  expect(document.body).not.toHaveTextContent(settlement.id);
+  expect(document.body).not.toHaveTextContent(settlement.journalId);
+  expect(document.body).not.toHaveTextContent(STRANGER);
+}
+
+it.each([
+  ['missing reference', { settlement: null }],
+  ['missing payee', { counterpartyOrganizationId: null }],
+  ['inconsistent time', { settlement: { id: settlement.id, settledAt: resolvedAt } }],
+] as const)('offers recovery without a settlement read for %s', async (_, patch) => {
+  respond({ ...transaction, ...patch });
+  await openTransaction();
+  expectUnverified();
+  expect(callGateway).toHaveBeenCalledTimes(1);
+});
+
+it('ignores a posting hint while settlement is pending', async () => {
+  respond({ ...transaction, status: 'PENDING_SETTLEMENT', netAmountMinor: '0' });
+  await openTransaction();
+  expect(screen.getByText('در انتظار تسویه')).toBeVisible();
+  expect(screen.queryByText('زمان تسویه')).toBeNull();
+  expect(screen.queryByText(/سند تسویه/)).toBeNull();
+  expect(document.body).not.toHaveTextContent(settlement.id);
+  expect(callGateway).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ['another organization', { payerOrganizationId: STRANGER }],
+  ['another payee', { payeeOrganizationId: STRANGER }],
+  ['swapped parties', { payerOrganizationId: SUPPLIER, payeeOrganizationId: BUYER }],
+  ['another transaction', { transactionId: 'TXN-2' }],
+  ['another settlement', { id: 'STL_' + 'C'.repeat(26) }],
+  ['another instant', { settledAt: resolvedAt }],
+  ['another currency', { currency: 'USD' }],
+  [
+    'different split',
+    {
+      commissionAmountMinor: '1',
+      netAmountMinor: (BigInt(settlement.netAmountMinor) - 1n).toString(),
+    },
+  ],
+] as const)('withholds settlement evidence for %s', async (_, patch) => {
+  respond(transaction, { ...settlement, ...patch });
+  await openTransaction();
+  expectUnverified();
+  expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
+    transactionPath,
+    path,
+  ]);
+});
+
+it('distinguishes a one-rial difference above Number.MAX_SAFE_INTEGER', async () => {
+  const amount = '9007199254740993';
+  const other = '9007199254740992';
+  respond(
+    { ...transaction, grossAmountMinor: amount, netAmountMinor: amount },
+    { ...settlement, grossAmountMinor: other, netAmountMinor: other },
+  );
+  await openTransaction();
+  expectUnverified();
+  expect(document.body).toHaveTextContent(formatMoney(amount));
+});
+
+it.each([403, 404, 503])(
+  'keeps the transaction readable on settlement error %i',
+  async (status) => {
+    respond(transaction);
+    jest
+      .mocked(callGateway)
+      .mockRejectedValueOnce(new GatewayRequestError(status, 'private-trace'));
+    await openTransaction();
+    expect(screen.getByText(transaction.id)).toBeVisible();
+    expectUnverified();
+    expect(document.body).not.toHaveTextContent('private-trace');
+  },
+);
+
+it('lets the payee inspect the original posting after a full reversal', async () => {
+  jest.mocked(currentSession).mockResolvedValue(session(SUPPLIER));
+  respond({ ...transaction, status: 'REVERSED' }, settlement);
+  await openTransaction();
+  expect(screen.getByRole('link', { name: /مشاهدهٔ سند تسویه/ })).toHaveAttribute(
+    'href',
+    `/settlements/${settlement.id}?from=transaction&ctx=${pageContext(session(SUPPLIER))}`,
+  );
+});
+
 it.each(['transaction', 'PAID', 'RECEIVED'] as const)(
   'binds the settlement link from %s to the issuing organization before any detail reads',
   async (source) => {
@@ -214,7 +313,8 @@ it.each(['transaction', 'PAID', 'RECEIVED'] as const)(
     const counterparty = session(source === 'RECEIVED' ? BUYER : SUPPLIER);
     jest.mocked(currentSession).mockResolvedValue(issuer);
     const context = pageContext(issuer);
-    respond(source === 'transaction' ? transaction : { items: [settlement] });
+    if (source === 'transaction') respond(transaction, settlement);
+    else respond({ items: [settlement] });
     const origin = render(
       source === 'transaction'
         ? await TransactionPage({
@@ -390,9 +490,13 @@ it('follows a simulated partial credit to its transaction and dispute only in th
       searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
     });
   jest.mocked(callGateway).mockClear();
-  respond(credited);
+  respond(credited, settlement);
   const detail = render(await follow());
-  expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([transactionPath]);
+  expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
+    transactionPath,
+    path,
+  ]);
+  expect(screen.getByRole('link', { name: /مشاهدهٔ سند تسویه/ })).toBeVisible();
   expect(screen.getByText('برگشت‌خورده جزئی')).toBeInTheDocument();
   expect(screen.getByText(/اعتراض ثبت شده بود/)).toBeInTheDocument();
   detail.unmount();
