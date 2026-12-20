@@ -270,6 +270,8 @@ function trackPosting(
 export class PurchasePostingFixtureStore {
   // A case can precede both the buyer evaluation and the simulated grant IDs.
   private readonly reversedSettlements = new Set<string>();
+  // A verified settlement cannot be rerouted to another order on redelivery.
+  private readonly completions = new Map<string, { orderId: string; claim: SettlementClaim }>();
   private readonly postedIdsByBuyer = new Map<string, string[]>();
   private readonly postedIdsByTenant = new Map<string, string[]>();
 
@@ -457,6 +459,57 @@ export class PurchasePostingFixtureStore {
     }
   }
 
+  async complete(
+    scope: Scope,
+    claim: SettlementClaim,
+    readFixture: ReadFixture,
+    readReversal: ReadReversal,
+  ): Promise<number | null> {
+    const authorized = authorizedScope(scope);
+    if (!authorized) return null;
+    const { organizationId, orderId, userId } = authorized;
+    if (claim.organizationId !== organizationId || claim.payerOrganizationId !== organizationId)
+      return null;
+    const { settlementId } = claim;
+    const purchase = { ...authorized, settlementId };
+    const key = JSON.stringify([organizationId, settlementId]);
+    const orderKey = JSON.stringify([organizationId, orderId]);
+
+    // A fully reversed order can no longer pass reservation. Only a posting
+    // verified against this exact completion may take the reconciliation path.
+    const route = (): 'VERIFY' | Reversal | null => {
+      const original = this.completions.get(key);
+      if (original && (original.orderId !== orderId || !isDeepStrictEqual(original.claim, claim)))
+        return null;
+      const prior = this.orders.get(orderKey);
+      if (!prior) return 'VERIFY';
+      if (prior.userId !== userId || prior.settlementId !== settlementId) return null;
+      if (!prior.posted) return 'VERIFY';
+      const state = postingState(purchase, readReversal);
+      if (!state) return null;
+      if (state === 'CLEAR') return 'VERIFY';
+      return original && prior.posting ? prior.posting.reversal : null;
+    };
+
+    let target = route();
+    if (target === 'VERIFY') {
+      const evidence = await readFixture({ ...authorized }, { ...claim });
+      if (evidence?.settlementId !== settlementId || !canAccessPurchaseReservation(organizationId))
+        return null;
+      // Another delivery may have posted or reversed during the owner read.
+      target = route();
+      if (target === 'VERIFY') {
+        const added = this.record(authorized, evidence, readReversal);
+        if (added !== null && added > 0)
+          this.completions.set(key, { orderId, claim: { ...claim } });
+        return added;
+      }
+    }
+    if (!target) return null;
+    const result = await target.reconcile(purchase);
+    return result?.status === 'COMPENSATED' || result?.status === 'ALREADY_COMPENSATED' ? 0 : null;
+  }
+
   /** Recheck scope and current reversal state after the asynchronous read.
    * Validation, replay comparison and insertion form one synchronous step. */
   record(scope: Scope, evidence: unknown, readReversal: ReadReversal): number | null {
@@ -591,7 +644,14 @@ export class PurchasePostingSimulation {
 
   /** Added fixture points, zero on replay or full reversal, null if unresolved. */
   async simulate(scope: Scope): Promise<number | null> {
-    return this.post(scope);
+    const authorized = authorizedScope(scope);
+    if (!authorized) return null;
+    try {
+      const evidence = await this.readFixture({ ...authorized });
+      return this.store.record(authorized, evidence, this.readReversal);
+    } catch {
+      return null;
+    }
   }
 
   /** Opt-in, in-process delivery only. A replay must pass the owner checks again. */
@@ -624,20 +684,13 @@ export class PurchasePostingSimulation {
         settledAt !== claim.settledAt
       )
         return null;
-      const addedPoints = await this.post(scope, claim);
+      const addedPoints = await this.store.complete(
+        scope,
+        claim,
+        this.readFixture,
+        this.readReversal,
+      );
       return addedPoints === null ? null : { addedPoints };
-    } catch {
-      return null;
-    }
-  }
-
-  private async post(scope: Scope, settlement?: SettlementClaim): Promise<number | null> {
-    const authorized = authorizedScope(scope);
-    if (!authorized) return null;
-    try {
-      const evidence = await this.readFixture({ ...authorized }, settlement);
-      if (settlement && evidence?.settlementId !== settlement.settlementId) return null;
-      return this.store.record(authorized, evidence, this.readReversal);
     } catch {
       return null;
     }
