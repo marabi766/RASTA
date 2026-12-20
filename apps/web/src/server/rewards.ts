@@ -1099,20 +1099,34 @@ export async function fetchMyRewards(
         if (!prior || prior.evidence.length !== batch.length) return { kind: 'INVALID_HISTORY' };
         reversalReview = { ...reversalReview, priorEvidence: prior.evidence };
       }
-      const ids = new Set<string>();
-      const reads = await Promise.all(
-        batch.map(({ detailToken }) =>
-          detailToken ? readDetail(detailToken, ids, rewards) : undefined,
-        ),
-      );
-      if (reads.some((read) => read?.kind === 'FORBIDDEN')) return { kind: 'FORBIDDEN' };
-      if (reads.some((read) => read?.kind === 'INVALID_HISTORY'))
-        return { kind: 'INVALID_HISTORY' };
-      const evidence = reads.map((read) =>
-        read?.kind === 'OK'
-          ? (read.data.purchaseGroups?.[0]?.reversal ?? 'MISSING')
-          : 'UNAVAILABLE',
-      );
+      const grantIds: string[] = [];
+      for (const { detailToken } of batch) {
+        const link = detailToken && verifyPayload(session, detailScope, detailToken, purchaseLink);
+        if (!link || grantIds.includes(link.grantId)) return { kind: 'INVALID_HISTORY' };
+        grantIds.push(link.grantId);
+      }
+      // This read-only POST keeps the signed selection's grant IDs out of URLs.
+      const reply = await writeThroughGateway(session, {
+        method: 'POST',
+        path: '/v1/rewards/me/purchase/reversals',
+        idempotency: 'NONE',
+        body: { grantIds },
+        schema: z.strictObject({
+          ...owner,
+          items: z
+            .array(z.strictObject({ grantId: grantCursor, reversal: purchaseReversal.optional() }))
+            .length(grantIds.length)
+            .refine((items) => items.every(({ grantId }, index) => grantId === grantIds[index])),
+        }),
+        mapping: { paths: {}, fallback: 'بررسی برگشت تسویه انجام نشد.' },
+      });
+      if (reply.kind === 'FORBIDDEN') return { kind: 'FORBIDDEN' };
+      if (reply.kind === 'INVALID') return { kind: 'INVALID_HISTORY' };
+      // A bare ID can also mean an unknown grant. It cannot confirm absence of a reversal.
+      const evidence: z.infer<typeof reviewEvidence>[] =
+        reply.kind === 'CREATED'
+          ? reply.data.items.map(({ reversal }) => reversal ?? 'UNAVAILABLE')
+          : grantIds.map(() => 'UNAVAILABLE');
       reversalReview = {
         ...reversalReview,
         ...(start > 0 && { previous: sign(start - reviewBatchSize) }),
