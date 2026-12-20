@@ -326,7 +326,8 @@ export class RewardController {
     name: 'includeReservedPoints',
     required: false,
     enum: ['true'],
-    description: 'Include verified post-cap points for matched grants and the unposted remainder.',
+    description:
+      'Include post-cap reservations, separate posted shortfall and excess totals, and the unposted remainder. Both posted totals require at least one matched grant and complete evidence for every matched grant. They do not affect gross points or balance.',
   })
   @ApiOkResponse({
     schema: {
@@ -338,6 +339,18 @@ export class RewardController {
         userId: { type: 'string' },
         totalPoints: { type: 'integer', minimum: 0 },
         grossPoints: { type: 'integer', minimum: 1 },
+        reservationShortfallPoints: {
+          type: 'integer',
+          minimum: 0,
+          description:
+            'With includeReservedPoints=true, sum of reserved minus posted points for matched grants below their reservation. Excludes unposted rules.',
+        },
+        reservationExcessPoints: {
+          type: 'integer',
+          minimum: 0,
+          description:
+            'With includeReservedPoints=true, sum of posted minus reserved points for matched grants above their reservation. Excludes unposted rules.',
+        },
         outstandingRuleCount: {
           type: 'integer',
           minimum: 0,
