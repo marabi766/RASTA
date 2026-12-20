@@ -3,10 +3,11 @@ import { ID_PREFIXES, prefixedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { readFromGateway, type ReadResult } from './assets';
 import { localDateFromIso } from './drivers';
+import { webServerEnv } from './env';
 import { utcInstant } from './instant';
 import { moduleEnabled } from './province';
 import { tokenPerson } from './realm-roles';
-import type { WebSession } from './session';
+import { open, seal, type WebSession } from './session';
 import { signPayload, verifyPayload } from './signed-payload';
 import { sessionAuthority } from './session-organization';
 import { writeThroughGateway } from './write';
@@ -71,14 +72,26 @@ const evaluationPurpose = 'reward-purchase-evaluation';
 const recheckPurpose = 'reward-purchase-recheck';
 const evaluationRef = z.string().regex(/^[a-f0-9]{64}$/);
 const evaluationSeconds = 5 * 60;
-const evaluationNotice = z
-  .object({
-    evaluation: z.enum(['NO_RULE', 'EVALUATED']),
-    outstandingRuleCount: z.number().int().positive().safe().optional(),
-  })
-  .strict()
+
+function validOutstandingPoints(count: number | undefined, points: number | undefined): boolean {
+  return (
+    points === undefined ||
+    (count !== undefined && points >= count && points <= count * maxGrantPoints)
+  );
+}
+
+const evaluationFields = z.strictObject({
+  evaluation: z.enum(['NO_RULE', 'EVALUATED']),
+  outstandingRuleCount: z.number().int().positive().safe().optional(),
+});
+const evaluationLink = evaluationFields.extend({ sealedPoints: z.string().optional() });
+const reservedTotal = z.number().int().positive().safe();
+const evaluationNotice = evaluationFields
+  .extend({ outstandingPoints: reservedTotal.optional() })
   .refine(
-    (notice) => notice.evaluation === 'EVALUATED' || notice.outstandingRuleCount === undefined,
+    ({ evaluation, outstandingRuleCount, outstandingPoints }) =>
+      (evaluation === 'EVALUATED' || outstandingRuleCount === undefined) &&
+      validOutstandingPoints(outstandingRuleCount, outstandingPoints),
   );
 
 function purchaseToken(session: WebSession, grantId: string): string {
@@ -189,7 +202,14 @@ export function readPurchaseEvaluation(
   token: unknown,
 ): z.infer<typeof evaluationNotice> | undefined {
   if (!token || !rewardOwner(session)) return undefined;
-  return verifyPayload(session, evaluationPurpose, token, evaluationNotice) ?? undefined;
+  const link = verifyPayload(session, evaluationPurpose, token, evaluationLink);
+  if (!link) return undefined;
+  const { sealedPoints, ...notice } = link;
+  const outstandingPoints =
+    sealedPoints === undefined
+      ? undefined
+      : open(sealedPoints, webServerEnv().WEB_SESSION_SECRET, reservedTotal);
+  return evaluationNotice.safeParse({ ...notice, outstandingPoints }).data;
 }
 
 type LookupResult =
@@ -243,7 +263,7 @@ async function readPurchaseLookup(
   // This read uses POST solely to keep purchase references out of request URLs.
   const reply = await writeThroughGateway(session, {
     method: 'POST',
-    path: '/v1/rewards/me/purchase/lookup',
+    path: '/v1/rewards/me/purchase/lookup?includeReservedPoints=true',
     idempotency: 'NONE',
     body,
     schema: z.union([
@@ -256,13 +276,17 @@ async function readPurchaseLookup(
   if (reply.kind !== 'CREATED') return { lookup: 'unavailable' };
   if (reply.data.grantId !== null) return { detail: purchaseToken(session, reply.data.grantId) };
   if (!('evaluation' in reply.data)) return { lookup: 'missing' };
-  // Signed notices are readable. Never carry owner, order or rule identifiers.
-  const { evaluation, outstandingRuleCount } = reply.data;
+  // The redirect is signed but readable. Seal the total and omit all identifiers.
+  const { evaluation, outstandingRuleCount, outstandingPoints } = reply.data;
+  const sealedPoints =
+    outstandingPoints === undefined
+      ? undefined
+      : seal(outstandingPoints, webServerEnv().WEB_SESSION_SECRET);
   return {
     evaluation: signPayload(
       session,
       evaluationPurpose,
-      { evaluation, outstandingRuleCount },
+      { evaluation, outstandingRuleCount, sealedPoints },
       evaluationSeconds,
     ),
   };
@@ -362,13 +386,7 @@ export async function fetchMyRewards(
       })
       .strict()
       .refine(({ grossPoints, grants, outstandingRuleCount, outstandingPoints }) => {
-        if (
-          outstandingPoints !== undefined &&
-          (outstandingRuleCount === undefined ||
-            outstandingPoints < outstandingRuleCount ||
-            outstandingPoints > outstandingRuleCount * maxGrantPoints)
-        )
-          return false;
+        if (!validOutstandingPoints(outstandingRuleCount, outstandingPoints)) return false;
         if (
           grants.some(
             ({ matchesEvaluation, matchesReservationPoints, reservedPoints, points }) =>

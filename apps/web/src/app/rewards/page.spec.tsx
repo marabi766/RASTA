@@ -8,7 +8,12 @@ import { credentialFetch } from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref } from '@/server/page-context';
-import { fetchMyParticipation, fetchMyRecognition, fetchMyRewards } from '@/server/rewards';
+import {
+  fetchMyParticipation,
+  fetchMyRecognition,
+  fetchMyRewards,
+  readPurchaseEvaluation,
+} from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { signPayload } from '@/server/signed-payload';
 import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
@@ -582,7 +587,10 @@ describe('exact purchase lookup', () => {
     return { ...history, outstandingCursor };
   }
 
-  async function pendingForm(params: Record<string, string> = history): Promise<FormData> {
+  async function pendingForm(
+    params: Record<string, string> = history,
+    hasReservedPoints = false,
+  ): Promise<FormData> {
     answer({
       ...emptyHistory,
       outstandingPurchases: [{ ...pendingPurchase, evaluationRef }],
@@ -593,6 +601,9 @@ describe('exact purchase lookup', () => {
     expect(html).not.toMatch(/detail=|موجودی فعلی امتیازهای من/);
     if (params.evaluation) {
       expect(html).toContain('در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.');
+      expect(html.includes('۲۰ امتیاز رزرو شده بود و در موجودی شما لحاظ نشده بود.')).toBe(
+        hasReservedPoints,
+      );
     }
     return renderedRecheck(html);
   }
@@ -687,25 +698,27 @@ describe('exact purchase lookup', () => {
   it('rechecks an empty evaluation without awarding points and opens a later grant in the same history', async () => {
     let form = await pendingForm();
     for (let attempt = 0; attempt < 2; attempt++) {
+      const hasReservedPoints = attempt === 0;
       gateway.mockResolvedValueOnce(
         Response.json({
           ...owner,
           grantId: null,
           evaluation: 'EVALUATED',
           outstandingRuleCount: 2,
+          ...(hasReservedPoints && { outstandingPoints: 20 }),
         }),
       );
       const url = await submit(form);
       expect(gateway).toHaveBeenCalledTimes(1);
       const request = gateway.mock.calls[0];
-      expect(String(request?.[0])).toBe(rewardsUrl + '/purchase/lookup');
+      expect(String(request?.[0])).toBe(rewardsUrl + '/purchase/lookup?includeReservedPoints=true');
       expect(request?.[1]).toMatchObject({
         method: 'POST',
         body: JSON.stringify({ evaluationRef, evaluatedAt: pendingPurchase.evaluatedAt }),
       });
       const params = Object.fromEntries(url.searchParams);
       expect(params).toEqual({ ...history, evaluation: expect.any(String) });
-      form = await pendingForm(params);
+      form = await pendingForm(params, hasReservedPoints);
     }
     gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: purchaseGrant.id }));
     const url = await submit(form);
@@ -920,7 +933,7 @@ describe('exact purchase lookup', () => {
     gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: rewardId(101) }));
     const url = await submit(form);
     const request = gateway.mock.calls[0];
-    expect(String(request?.[0])).toBe(rewardsUrl + '/purchase/lookup');
+    expect(String(request?.[0])).toBe(rewardsUrl + '/purchase/lookup?includeReservedPoints=true');
     expect(request?.[1]).toMatchObject({ method: 'POST', body: JSON.stringify({ orderId }) });
     const headers = new Headers(request?.[1].headers);
     expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
@@ -951,6 +964,10 @@ describe('exact purchase lookup', () => {
       { evaluation: 'EVALUATED', outstandingRuleCount: 2 },
       'برای این سفارش، ۲ قاعدهٔ امتیازدهی در نظر گرفته شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.',
     ],
+    [
+      { evaluation: 'EVALUATED', outstandingRuleCount: 2, outstandingPoints: 20 },
+      'برای این سفارش، ۲ قاعدهٔ امتیازدهی در نظر گرفته شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود. ۲۰ امتیاز رزرو شده بود و در موجودی شما لحاظ نشده بود.',
+    ],
   ])(
     'shows %j only to the searching session without adding points or links',
     async (notice, message) => {
@@ -960,7 +977,27 @@ describe('exact purchase lookup', () => {
       if (!token) throw new Error('Missing evaluation notice');
       expect(Object.fromEntries(url.searchParams)).toEqual({ ...query, evaluation: token });
       const body = Buffer.from(token.split('.')[0] ?? '', 'base64url').toString();
-      expect(JSON.parse(body)).toEqual({ ...notice, exp: expect.any(Number) });
+      const visible =
+        'outstandingPoints' in notice
+          ? {
+              evaluation: notice.evaluation,
+              outstandingRuleCount: notice.outstandingRuleCount,
+              sealedPoints: expect.any(String),
+            }
+          : notice;
+      expect(JSON.parse(body)).toEqual({ ...visible, exp: expect.any(Number) });
+      if ('outstandingPoints' in notice) {
+        const purpose = 'reward-purchase-evaluation';
+        const session = member();
+        const damaged = { ...visible, sealedPoints: 'invalid' };
+        for (const invalid of [
+          signPayload(session, purpose, notice, 60),
+          signPayload(session, purpose, damaged, 60),
+          signPayload(session, purpose, JSON.parse(body), -1),
+        ]) {
+          expect(readPurchaseEvaluation(session, invalid)).toBeUndefined();
+        }
+      }
       answer({
         balance,
         purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
@@ -1003,7 +1040,18 @@ describe('exact purchase lookup', () => {
       { ...valid, sourceReference: orderId },
       { ...valid, evaluation: 'NO_RULE' },
       { ...valid, outstandingRuleCount: 2 },
+      { ...valid, outstandingPoints: 20 },
       { ...owner, grantId: null, outstandingRuleCount: 2 },
+      { ...owner, grantId: null, evaluation: 'NO_RULE', outstandingPoints: 20 },
+      { ...owner, grantId: null, evaluation: 'EVALUATED', outstandingPoints: 20 },
+      { ...evaluated, outstandingPoints: 20, organizationId: 'ORG-B' },
+      { ...evaluated, outstandingPoints: 20, userId: 'USR-B' },
+      ...[0, -1, 1, 1.5, '20', null, 2_000_001, Number.MAX_SAFE_INTEGER + 1].map(
+        (outstandingPoints) => ({
+          ...evaluated,
+          outstandingPoints,
+        }),
+      ),
       { ...evaluated, evaluation: 'NO_RULE' },
       { ...evaluated, userId: 'USR-B' },
       { ...evaluated, organizationId: 'ORG-B' },

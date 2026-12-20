@@ -825,6 +825,8 @@ export default async function RewardsPage({
                       {notice.outstandingRuleCount === undefined
                         ? 'این سفارش بررسی شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.'
                         : `برای این سفارش، ${points(notice.outstandingRuleCount)} قاعدهٔ امتیازدهی در نظر گرفته شد. در زمان جست‌وجو، امتیازی برای آن ثبت نشده بود.`}
+                      {notice.outstandingPoints !== undefined &&
+                        ` ${points(notice.outstandingPoints)} امتیاز رزرو شده بود و در موجودی شما لحاظ نشده بود.`}
                     </p>
                   )}
                 </form>

@@ -22,12 +22,13 @@ it('lists only the latest owned purchase evaluations even before the first grant
     occurredAt: instant(1),
     evaluatedAt: instant(day),
   });
+  const noRule = { ...evaluation(7), outcome: 'NO_RULE' };
   try {
     await asActor(member, () =>
       prisma.client.rewardSourceEvaluation.createMany({
         data: [
           ...[1, 2, 3, 4, 5, 6].map(evaluation),
-          { ...evaluation(7), outcome: 'NO_RULE' },
+          noRule,
           { ...evaluation(8), subjectUserId: `${ITEST_ACTOR}-PEER` },
           { ...evaluation(9), ruleIds: [] },
           { ...evaluation(10), origin: 'BACKFILL', eventId: null },
@@ -59,6 +60,13 @@ it('lists only the latest owned purchase evaluations even before the first grant
     const latest = page.outstandingPurchases?.[0];
     if (!latest?.evaluationRef) throw new Error('Expected recheck reference');
     const input = { evaluatedAt: latest.evaluatedAt, evaluationRef: latest.evaluationRef };
+    expect(
+      await asActor(member, () => rewards.lookupPurchase(noRule.sourceReference, true)),
+    ).toEqual({
+      ...member,
+      grantId: null,
+      evaluation: 'NO_RULE',
+    });
     expect(await asActor(member, () => rewards.lookupPurchase(input))).toEqual({
       ...member,
       grantId: null,
@@ -429,6 +437,8 @@ it('counts every purchase grant but each member order once across cursor pages',
         asActor(member, () =>
           prisma.transaction(async (tx) => {
             const matchingOrder = order();
+            const pendingOrder = order();
+            const pendingAt = new Date('2026-01-16T00:00:00Z');
             const malformedOrder = order();
             const matchingGrant = await tx.reward.create({
               data: {
@@ -446,6 +456,7 @@ it('counts every purchase grant but each member order once across cursor pages',
             // Same order key as the member, but different owners of the evidence.
             for (const [actor, sourceReference, ruleIds] of [
               [member, matchingOrder, [localRule, nextRule]],
+              [member, pendingOrder, [nextRule, localRule, nextRule]],
               [member, unknownOrder, []],
               [member, malformedOrder, [localRule, '\u00a0']],
               [peer, sharedOrder, [peerRule, localRule]],
@@ -463,7 +474,7 @@ it('counts every purchase grant but each member order once across cursor pages',
                     origin: 'EVENT',
                     outcome: 'EVALUATED',
                     occurredAt: at,
-                    evaluatedAt: at,
+                    evaluatedAt: sourceReference === pendingOrder ? pendingAt : at,
                   },
                 }),
               );
@@ -474,6 +485,7 @@ it('counts every purchase grant but each member order once across cursor pages',
               VALUES
                 (${org.a}, ${triggerEvent}, ${matchingOrder}, ${localRule}, 7, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${matchingOrder}, ${nextRule}, 5, '2026-01'),
+                (${org.a}, ${triggerEvent}, ${pendingOrder}, ${nextRule}, 15, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${sharedOrder}, ${peerRule}, 1, '2026-01'),
                 (${org.a}, ${triggerEvent}, ${sharedOrder}, ${localRule}, 1, '2026-01'),
                 (${org.b}, ${triggerEvent}, ${sharedOrder}, ${foreignRule}, 1, '2026-01'),
@@ -490,6 +502,42 @@ it('counts every purchase grant but each member order once across cursor pages',
               },
             });
             const history = wire(scoped).rewards;
+            const before = await history.myRewards(1, undefined, triggerEvent);
+            expect(before.balance?.totalPoints).toBe(77);
+            const pending = before.outstandingPurchases?.find(
+              (row) => row.evaluatedAt === pendingAt.toISOString(),
+            );
+            if (!pending?.evaluationRef) throw new Error('Expected pending purchase reference');
+            const recheck = {
+              evaluatedAt: pending.evaluatedAt,
+              evaluationRef: pending.evaluationRef,
+            };
+            const counted = {
+              ...member,
+              grantId: null,
+              evaluation: 'EVALUATED',
+              outstandingRuleCount: 2,
+            };
+            expect(await history.lookupPurchase(pendingOrder, true)).toEqual(counted);
+            expect(await history.lookupPurchase(recheck, true)).toEqual(counted);
+            await tx.$executeRaw`
+              INSERT INTO reward_purchase_reservation_detail
+                (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+              VALUES (${org.a}, ${triggerEvent}, ${pendingOrder}, ${localRule}, 5, '2026-01')
+            `;
+            for (const input of [pendingOrder, recheck]) {
+              expect(await history.lookupPurchase(input, true)).toEqual({
+                ...counted,
+                outstandingPoints: 20,
+              });
+              for (const actor of [peer, foreign]) {
+                expect(await asActor(actor, () => history.lookupPurchase(input, true))).toEqual({
+                  ...actor,
+                  grantId: null,
+                });
+              }
+            }
+            expect(await history.myRewards(1, undefined, triggerEvent)).toEqual(before);
             // nextRule is configured for 15, but only 5 survived the cap at evaluation.
             expect(await history.myPurchase(matchingGrant.id, true)).toMatchObject({
               grossPoints: 7,
