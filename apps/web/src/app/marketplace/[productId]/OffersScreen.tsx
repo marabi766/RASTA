@@ -23,7 +23,7 @@ import {
   type OfferSupplierState,
 } from '@/lib/offer-supplier-standing';
 import { formatMoney, toPersianDigits } from '@/lib/format';
-import { CONTEXT_PARAM } from '@/lib/page-context';
+import { contextHref } from '@/lib/page-context';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import type { SupplierSummary } from '@/server/suppliers';
 
@@ -327,6 +327,9 @@ function OrderSection({
 
 const NO_SUPPLIERS: ReadonlyMap<string, SupplierSummary> = new Map();
 
+// contextHref leaves a bare path unbound. Even an unfiltered retry belongs to this organization.
+const OFFERS_NAVIGATION = { from: 'offers' } as const;
+
 export function OffersScreen({
   context,
   product,
@@ -338,14 +341,14 @@ export function OffersScreen({
   ordering,
   demoMode,
 }: OffersScreenProps) {
-  // Keep the organization tag even when there are no filters. A bare retry
-  // would otherwise read this product under a newly switched organization.
-  const query = new URLSearchParams({ [CONTEXT_PARAM]: context });
-  if (sort) query.set('sort', sort);
-  if (ordering?.initialQuantity) query.set('quantity', ordering.initialQuantity);
+  const quantity = ordering?.initialQuantity;
   const retry = (
     <ButtonLink
-      href={`/marketplace/${encodeURIComponent(productId)}?${query}`}
+      href={contextHref(
+        context,
+        `/marketplace/${encodeURIComponent(productId)}`,
+        sort || quantity ? { sort, quantity } : OFFERS_NAVIGATION,
+      )}
       tone="secondary"
       referrerPolicy="no-referrer"
     >
