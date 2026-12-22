@@ -1,6 +1,12 @@
-import { envEnumProbes } from '@rasta/config';
+import type * as Config from '@rasta/config';
+import { envEnumProbes, provinceServices } from '@rasta/config';
 import { assetEnvSchema, loadAssetEnv } from './env';
 import { assetOperationBudgets } from './operation-budgets';
+
+jest.mock('@rasta/config', () => {
+  const config = jest.requireActual<typeof Config>('@rasta/config');
+  return { ...config, provinceServices: jest.fn(config.provinceServices) };
+});
 
 /**
  * #268 r4: DATABASE_STATEMENT_TIMEOUT_MS is opt-in, and when set it must be
@@ -22,6 +28,26 @@ describe('DATABASE_STATEMENT_TIMEOUT_MS against the operation budgets', () => {
     DOCUMENT_SERVICE_URL: 'http://localhost:3107',
   };
   const load = (overrides: NodeJS.ProcessEnv) => () => loadAssetEnv({ ...BASE, ...overrides });
+
+  it.each([
+    ['fleet', 'FLEET_SERVICE_URL', 'MAINTENANCE_SERVICE_URL'],
+    ['maintenance', 'MAINTENANCE_SERVICE_URL', 'FLEET_SERVICE_URL'],
+  ] as const)('requires a valid base for selected %s only', (owner, required, excluded) => {
+    // Exercise work-owner selection without adding a deployment profile.
+    const select = (): void => {
+      jest.mocked(provinceServices).mockReturnValueOnce(new Set([owner]));
+    };
+    const source = { ...BASE, [excluded]: 'invalid' };
+    select();
+    const env = loadAssetEnv(source);
+    expect(env[required]).toBe(BASE[required]);
+    expect(env[excluded]).toBeUndefined();
+    expect(source[excluded]).toBe('invalid');
+    for (const value of [undefined, 'http://user:sentinel@localhost:3104']) {
+      select();
+      expect(load({ [required]: value })).toThrow(new RegExp(required));
+    }
+  });
 
   it('boots parts without work owners and ignores their stale URLs, but requires documents', () => {
     const isolated = { ...BASE, FLEET_SERVICE_URL: undefined, MAINTENANCE_SERVICE_URL: undefined };

@@ -21,6 +21,12 @@ import { assetOperationBudgets } from './operation-budgets';
 /** The fixed texts this schema refuses with; `loadEnv` keeps only these verbatim (#385 r2 F2). */
 const { fixed, seal } = fixedEnvMessages();
 
+// Required only for selected work owners. Clearance still needs both (ADR-062).
+const optionalWorkOwners = {
+  FLEET_SERVICE_URL: serviceUrlSchema.optional(),
+  MAINTENANCE_SERVICE_URL: serviceUrlSchema.optional(),
+};
+
 /**
  * asset-service configuration.
  */
@@ -130,9 +136,7 @@ export const assetEnvSchema = baseEnvSchema
           }),
       ),
 
-    // Required only for selected work owners. Clearance still needs both (ADR-062).
-    FLEET_SERVICE_URL: serviceUrlSchema.optional(),
-    MAINTENANCE_SERVICE_URL: serviceUrlSchema.optional(),
+    ...optionalWorkOwners,
     /**
      * document-service, asked who owns a document before a reference to it is
      * stored (EXP-002 slice 7). Required: without it nothing can be verified,
@@ -187,14 +191,20 @@ export type AssetEnv = z.infer<typeof assetEnvSchema> & { readonly profile: Prov
 export function loadAssetEnv(source: NodeJS.ProcessEnv = process.env): AssetEnv {
   const profile = loadProvinceProfile(source);
   const services = provinceServices(profile);
-  const excludedUrl = z.transform(() => undefined);
+  const fleet = services.has('fleet');
+  const maintenance = services.has('maintenance');
+  // Discard stale settings before validation, without mutating the caller's environment.
+  const selected = { ...source };
+  if (!fleet) delete selected.FLEET_SERVICE_URL;
+  if (!maintenance) delete selected.MAINTENANCE_SERVICE_URL;
   const env = loadEnv(
     assetEnvSchema.extend({
-      FLEET_SERVICE_URL: services.has('fleet') ? serviceUrlSchema : excludedUrl,
-      MAINTENANCE_SERVICE_URL: services.has('maintenance') ? serviceUrlSchema : excludedUrl,
+      ...optionalWorkOwners,
+      ...(fleet ? { FLEET_SERVICE_URL: serviceUrlSchema } : {}),
+      ...(maintenance ? { MAINTENANCE_SERVICE_URL: serviceUrlSchema } : {}),
     }),
     {
-      ...source,
+      ...selected,
       SERVICE_NAME: source.SERVICE_NAME ?? 'asset-service',
       PORT: source.PORT ?? source.PORT_ASSET ?? '3103',
       DATABASE_URL: source.DATABASE_URL ?? source.DATABASE_URL_ASSET,
