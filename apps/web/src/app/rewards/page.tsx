@@ -12,7 +12,7 @@ import {
   toPersianDigits,
 } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
-import { pageContext, pageHref, pageParams } from '@/server/page-context';
+import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import {
   EXPANDED_GRANT_LIMIT,
   PURCHASE_HISTORY,
@@ -1282,7 +1282,7 @@ export default async function RewardsPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/rewards');
   if (!sessionOrganization(session)) notFound();
-  const params = await pageParams(session, searchParams);
+  const { kind: context, params } = await pageParamsWithContext(session, searchParams);
   const purchases = params.history === PURCHASE_HISTORY;
   const discrepancy =
     purchases && isPurchaseDiscrepancy(params.discrepancy) ? params.discrepancy : undefined;
@@ -1319,7 +1319,7 @@ export default async function RewardsPage({
   const inputDates = comparisonInput === 'INVALID' ? undefined : comparisonInput;
   const requestedComparison =
     comparisonInput && (!grantedFrom || !grantedThrough) ? 'INVALID' : comparisonInput;
-  const [result, participation, recognition, issuance] = await Promise.all([
+  const [result, participation, recognition, issuanceRead] = await Promise.all([
     fetchMyRewards(
       session,
       pageLimit,
@@ -1341,6 +1341,15 @@ export default async function RewardsPage({
     fetchMyRecognition(session),
     fetchMyIssuance(session, params.issuancePage),
   ]);
+  const purchaseOutage = result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status);
+  // During an outage, show only independently verified postings in the current context.
+  const issuance =
+    result.kind === 'OK' ||
+    (purchaseOutage &&
+      context !== 'rejected' &&
+      (issuanceRead?.kind === 'OK' || issuanceRead?.kind === 'ORIGINAL_ONLY'))
+      ? issuanceRead
+      : null;
   const refresh = issuance && issuanceRefresh(session, issuance);
   // The statement authenticates separately. A failed history read is never proof of access.
   const historyOutage = issuance?.kind === 'UNAVAILABLE' && isHistoryOutage(issuance.status);
@@ -1521,7 +1530,7 @@ export default async function RewardsPage({
           }
           description="اینجا امتیازهای خود را در سازمان فعال می‌بینید. این امتیازها موجودی کیف پول نیستند."
         />
-        {result.kind === 'OK' ? (
+        {result.kind === 'OK' && (
           <>
             {result.data.balance !== null && (
               <dl className="rounded-lg border border-border bg-surface-base p-5">
@@ -1553,40 +1562,44 @@ export default async function RewardsPage({
                 })}
               />
             </Section>
-            {issuance && (
-              <Section
-                headingId="issuance"
-                title="امتیازهای من از صدور بیمه‌نامه (شبیه‌سازی)"
-                description="این امتیازها آزمایشی‌اند و جدا از امتیاز خرید نمایش داده می‌شوند. قابل خرج یا تبدیل به اعتبار نیستند."
-              >
-                {refresh && (
-                  <IssuanceRefresh
-                    key={refresh.scope}
-                    readId={refresh.readId}
-                    summary={refresh.summary}
-                  />
-                )}
-                {lookupRead && (
-                  <IssuanceLookup
-                    key={lookupRead.readId}
-                    initialResult={issuanceDetail}
-                    historyUnavailable={historyOutage}
-                    csrf={session.csrfToken}
-                    submission={mintSubmissionId(session)}
-                  />
-                )}
-                <IssuanceDetails
-                  session={session}
-                  result={issuance}
-                  filter={
-                    params.issuance === 'retained' || params.issuance === 'compensated'
-                      ? params.issuance
-                      : undefined
-                  }
-                  page={typeof params.issuancePage === 'string' ? params.issuancePage : undefined}
-                />
-              </Section>
+          </>
+        )}
+        {issuance && (
+          <Section
+            headingId="issuance"
+            title="امتیازهای من از صدور بیمه‌نامه (شبیه‌سازی)"
+            description="این امتیازها آزمایشی‌اند و جدا از امتیاز خرید نمایش داده می‌شوند. قابل خرج یا تبدیل به اعتبار نیستند."
+          >
+            {refresh && (
+              <IssuanceRefresh
+                key={refresh.scope}
+                readId={refresh.readId}
+                summary={refresh.summary}
+              />
             )}
+            {lookupRead && (
+              <IssuanceLookup
+                key={lookupRead.readId}
+                initialResult={issuanceDetail}
+                historyUnavailable={historyOutage}
+                csrf={session.csrfToken}
+                submission={mintSubmissionId(session)}
+              />
+            )}
+            <IssuanceDetails
+              session={session}
+              result={issuance}
+              filter={
+                params.issuance === 'retained' || params.issuance === 'compensated'
+                  ? params.issuance
+                  : undefined
+              }
+              page={typeof params.issuancePage === 'string' ? params.issuancePage : undefined}
+            />
+          </Section>
+        )}
+        {result.kind === 'OK' ? (
+          <>
             <Section
               headingId="recent-grants"
               title={
@@ -2137,7 +2150,7 @@ export default async function RewardsPage({
             >
               تلاش دوباره
             </ButtonLink>
-            {orderLookup && result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status) && (
+            {orderLookup && purchaseOutage && (
               <Section headingId="order-lookup" title="جست‌وجوی امتیاز یک سفارش">
                 {orderLookup}
               </Section>
