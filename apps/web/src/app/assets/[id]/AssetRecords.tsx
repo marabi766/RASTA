@@ -25,6 +25,7 @@ import {
   activeOverlaps,
   canCompareAfterExpiry,
   canPreviewRenewal,
+  canRecoverRenewal,
   expiredPolicyBaseline,
   freshInsuranceComparisonHref,
   insuranceComparisonSchemaFor,
@@ -632,6 +633,7 @@ function PolicyList({
             key={policy.renewalRecoveryKey}
             recoveryKey={policy.renewalRecoveryKey}
             review={{ ...recovery, renewalPolicyId: policy.id }}
+            allowPendingRenewal={!canPreviewRenewal(policy, now) && canRecoverRenewal(policy, now)}
             policyNumber={policy.policyNumber}
             refresh={refresh}
             source={renewalSource(policy)}

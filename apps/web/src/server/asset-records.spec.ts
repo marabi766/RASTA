@@ -1930,7 +1930,9 @@ describe('reading', () => {
           }
         });
 
-        it('checks a lost renewal reply with the original key and amounts after repricing', async () => {
+        async function checkLostRenewal(afterExpiry: boolean): Promise<void> {
+          const expiry = Date.parse(renewal.validTo);
+          if (afterExpiry) jest.setSystemTime(expiry - 1);
           const form = await renewalConfirmation();
           const confirmation = String(form.get(SUBMISSION_FIELD));
           form.set('premiumMinor', '1');
@@ -1939,6 +1941,7 @@ describe('reading', () => {
           const posts: { key: string | null; body: unknown }[] = [];
           let quoteReads = 0;
           let policyReads = 0;
+          let transferred = false;
           await withFetch(
             async (url, init) => {
               const headers = new Headers(init?.headers);
@@ -1947,6 +1950,16 @@ describe('reading', () => {
               if (init?.method === 'GET') {
                 if (String(url) === endpoint + '/insurance-policies') {
                   policyReads++;
+                  if (afterExpiry && posts.length) {
+                    return answering([
+                      {
+                        ...renewal,
+                        status: 'EXPIRED',
+                        renewalEligible: false,
+                        ...(!transferred && { renewalUnavailableReason: 'EXPIRED' }),
+                      },
+                    ]).impl(url, init);
+                  }
                   return answering([renewal]).impl(url, init);
                 }
                 expect(String(url)).toBe(
@@ -1984,9 +1997,18 @@ describe('reading', () => {
                 confirmation,
               });
               const retry = { kind: 'RETRY', confirmation: form.recoveryReference };
+              if (afterExpiry) jest.setSystemTime(expiry);
               form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);
               expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
               form.delete(SUBMISSION_FIELD);
+              if (afterExpiry) {
+                transferred = true;
+                expect(await submit(form, ASSET, renewal.id)).toMatchObject({
+                  kind: 'UNAVAILABLE',
+                });
+                expect(posts).toHaveLength(1);
+                transferred = false;
+              }
               expect(await submit(form, ASSET, renewal.id)).toEqual({
                 kind: 'UNVERIFIED',
                 confirmation: form.recoveryReference,
@@ -2019,8 +2041,14 @@ describe('reading', () => {
           const check = { key, body: { ...body, operation: 'RENEWAL_STATUS' } };
           expect(posts).toEqual([{ key, body }, check, check, check, check, check]);
           expect(quoteReads).toBe(1);
-          expect(policyReads).toBe(posts.length);
-        });
+          expect(policyReads).toBe(posts.length + (afterExpiry ? 1 : 0));
+        }
+
+        it('checks a lost renewal reply with the original key and amounts after repricing', () =>
+          checkLostRenewal(false));
+
+        it('rejects transferred or mismatched ownership before recovering a lost renewal after expiry by status only', () =>
+          checkLostRenewal(true));
 
         it.each(['policies', 'quotes'])(
           'keeps renewal status lookup-only across %s outages',
