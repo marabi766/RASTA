@@ -1,3 +1,5 @@
+// Import the standalone reader so the Edge bundle stays free of Node-only config dependencies.
+import { readUrl } from '@rasta/config/dist/url-reader';
 import { RFQ_STATES } from '@rasta/contracts';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
@@ -135,7 +137,7 @@ function ordersReturnTo(query: URLSearchParams): string {
 }
 
 function redirectToLogin(target: string): NextResponse {
-  const login = new URL('/login', webServerEnv().WEB_PUBLIC_ORIGIN);
+  const login = readUrl('/login', { base: webServerEnv().WEB_PUBLIC_ORIGIN });
   login.searchParams.set('returnTo', target);
   const response = NextResponse.redirect(login);
   response.headers.set('Cache-Control', 'private, no-store');
@@ -273,7 +275,7 @@ function tenantGateFor(request: NextRequest): TenantGate {
 
 /** The configured public origin also works behind a TLS-terminating proxy. */
 function noOrganizationUrl() {
-  return new URL(NO_ORGANIZATION_PATH, webServerEnv().WEB_PUBLIC_ORIGIN);
+  return readUrl(NO_ORGANIZATION_PATH, { base: webServerEnv().WEB_PUBLIC_ORIGIN });
 }
 
 function applyRenewal(response: NextResponse, renewal: SessionRenewal): void {

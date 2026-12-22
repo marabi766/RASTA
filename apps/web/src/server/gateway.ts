@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { refusedBeforeSending } from '@rasta/config';
+import { readUrl, refusedBeforeSending } from '@rasta/config';
 import { z } from 'zod';
 
 import { readBoundedJson } from './bounded-body';
@@ -160,7 +160,7 @@ function resolveGatewayTarget(
   baseUrl: string,
   path: string,
 ): { url: string; pathname: string; apiPath: string; search: string } {
-  const base = new URL(baseUrl);
+  const base = readUrl(baseUrl);
   const mount = base.pathname.replace(/\/+$/, '');
   // Both spellings name an application route. A mount can itself be /v1,
   // so only a complete mount followed by the API prefix is already mounted.
@@ -168,7 +168,7 @@ function resolveGatewayTarget(
   const rebase =
     applicationPath.startsWith(API_PREFIX) && !applicationPath.startsWith(mount + API_PREFIX);
   if (rebase) base.pathname = mount + '/';
-  const resolved = new URL(rebase ? '.' + applicationPath : applicationPath, base);
+  const resolved = readUrl(rebase ? '.' + applicationPath : applicationPath, { base });
   const { pathname, search } = resolved;
   if (
     resolved.origin !== base.origin ||

@@ -42,6 +42,7 @@ export const VALUE_KINDS = Object.freeze({
 
 /** Options passed to another program whose name looks like a credential's, and why each is not one. */
 export const OTHER_NAMED_LIKE_CREDENTIALS = Object.freeze({
+  '--no-password': 'PostgreSQL client switch disabling password prompts, takes no value',
   '--restrict-key':
     "pg_dump/psql's \\restrict key: a random value the drill generates per dump, not configuration",
   '--passWithNoTests': "jest's option: `pass` as in a passing run",
@@ -70,6 +71,13 @@ export const CLI_CONTRACT = Object.freeze({
   },
   // --- apps -----------------------------------------------------------------
   'apps/web/e2e/contract-fixture.ts': { other: ['-X', '-f', '-q', '-v'] },
+  'apps/web/e2e/economic-fixture.ts': { other: ['-r'] },
+  // Node preloads the test harness. The fixture selects an owner and an action.
+  'apps/web/e2e/fixtures/credited-return.ts': {
+    positionals: ['enum', 'enum'],
+    other: ['-e', '-r', '-service'],
+  },
+  'apps/web/e2e/sealed-quotation.fixture.mjs': { positionals: ['enum'] },
   // The launcher that starts each Playwright server and proves it is the port's only holder
   // (TASK 325): one port argument, checked as an integer in range. `ss` and `ps` options name
   // the listening sockets and the process tree.
@@ -81,9 +89,11 @@ export const CLI_CONTRACT = Object.freeze({
   // it reads no command line.
   'apps/web/scripts/capture-next-config.cjs': { other: ['--require'] },
   'apps/web/scripts/build-supervisor.mjs': { other: ['-axo'] },
-  'apps/web/src/app/fonts.ts': { other: ['--font-vazirmatn'] },
+  'apps/web/src/app/wallet/reconciliation/RequeueForm.tsx': { other: ['-label'] },
   // Test helper of the build-binding specs: runs the build scripts in a child Node.
   'apps/web/src/test/build-scripts.ts': { other: ['--input-type', '-axo', '-e'] },
+  'apps/web/src/test/procurement/rfq-loopback.integration.ts': { other: ['-r'] },
+  'apps/web/src/ui/form/JalaliDateInput.tsx': { other: ['-day', '-month', '-time', '-year'] },
 
   // --- packages: test fixtures run by their specs ----------------------------
   // The stock-zod oracle's build child (PR #444 r4): its input arrives on stdin.
@@ -299,7 +309,12 @@ export const CLI_CONTRACT = Object.freeze({
   },
   'scripts/backup-restore-drill-main.mjs': {
     positionals: [],
-    accepts: { '--report': 'path', '--cleanup-from': 'path' },
+    accepts: {
+      '--report': 'path',
+      '--cleanup-from': 'path',
+      '--province-fixtures': 'path',
+      '--trusted-manifests': 'path',
+    },
     other: [
       '--concurrency',
       '--create',
@@ -569,6 +584,62 @@ export const CLI_CONTRACT = Object.freeze({
   },
   'scripts/prisma.mjs': { positionals: ['forwarded'], other: ['--schema', '--stdin'] },
   'scripts/progress.mjs': { positionals: ['enum'] },
+  'scripts/province-build-digest.mjs': { positionals: ['path'], other: ['-service'] },
+  'scripts/province-bundle.mjs': { positionals: ['path', 'path'], other: ['-service'] },
+  // Restore modes consume stdin alone. Dump modes also require a directory.
+  'scripts/province-bundle-plan.mjs': {
+    positionals: [],
+    accepts: {
+      '--check-restore-targets': 'switch',
+      '--create-restore-manifest': 'switch',
+      '--check-restore-manifest': 'switch',
+      '--create-dump-manifest': 'path',
+      '--check-dump-manifest': 'path',
+    },
+  },
+  'scripts/province-change-plan.mjs': { positionals: [] },
+  'scripts/province-integration-inputs.mjs': {
+    positionals: ['sha', 'sha'],
+    other: [
+      '--disambiguate',
+      '--name-only',
+      '--no-ext-diff',
+      '--no-renames',
+      '--no-replace-objects',
+      '--no-textconv',
+      '--verify',
+      '-t',
+      '-z',
+    ],
+  },
+  // Options for the planner, PostgreSQL clients and git, plus directory suffixes.
+  'scripts/province-restore-drill.mjs': {
+    other: [
+      '--check-dump-manifest',
+      '--check-restore-manifest',
+      '--exit-on-error',
+      '--format',
+      '--no-acl',
+      '--no-owner',
+      '--no-password',
+      '--no-tablespaces',
+      '--single-transaction',
+      '--template',
+      '-U',
+      '-X',
+      '-d',
+      '-i',
+      '-qAt',
+      '-restored',
+      '-v',
+      '-w',
+    ],
+  },
+  'scripts/province-rollback-drill.mjs': {
+    other: ['--no-replace-objects', '--verify', '-stage'],
+  },
+  // Replaces argv with the fixed Next.js start command when launching the web bundle.
+  'scripts/province-start.mjs': { positionals: [], other: ['--port', '-service'] },
   // The name of a DATABASE_URL_* variable, never its value, then the few flags it passes on to psql.
   'scripts/psql-prisma-url.mjs': {
     positionals: ['identifier', 'forwarded'],
@@ -710,6 +781,7 @@ export const CLI_CONTRACT = Object.freeze({
   },
   'services/construction-service/src/openapi/document.ts': { other: PRETTIER },
   'services/contract-service/src/openapi/document.ts': { other: PRETTIER },
+  'services/economic-service/test/portal-history.ts': { positionals: ['enum'] },
   'services/economic-service/src/transaction/resolved-dispute-backfill.cli.ts': {
     positionals: [],
   },
