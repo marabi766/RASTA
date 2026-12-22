@@ -11,11 +11,13 @@ import {
   RETURN_REQUEST_AGGREGATE,
   RETURN_REQUEST_EVENTS,
   returnAuthorizedPayloadSchema,
+  returnInspectedPayloadSchema,
   returnInTransitPayloadSchema,
   returnReceivedPayloadSchema,
   returnRejectedPayloadSchema,
   returnResolvedPayloadSchema,
   type ReturnAuthorizedPayload,
+  type ReturnInspectedPayload,
   type ReturnInTransitPayload,
   type ReturnReceivedPayload,
   type ReturnRejectedPayload,
@@ -691,7 +693,7 @@ const orderTemplate = {
   actionPath: '/orders/{{orderId}}',
 } as const;
 
-// ADR-048: the supplier decision, transit, receipt and resolution are separate facts per return.
+// ADR-048: the supplier decision, transit, receipt, inspection and resolution are separate facts per return.
 const buyerReturnRule = {
   ...buyerOrderRule,
   eventVersion: 1,
@@ -770,6 +772,22 @@ export const RETURN_RECEIVED_RULE: NotificationRule<ReturnReceivedPayload> = {
     key: 'return.received.in-app',
     title: 'تأمین‌کننده دریافت مرسولهٔ مرجوعی را ثبت کرد',
     body: 'برای مشاهدهٔ جزئیات، صفحهٔ درخواست مرجوعی را ببینید.',
+  },
+};
+
+export const RETURN_INSPECTED_RULE: NotificationRule<ReturnInspectedPayload> = {
+  ...buyerReturnRule,
+  ruleKey: 'return.inspected',
+  eventName: RETURN_REQUEST_EVENTS.RETURN_INSPECTED,
+  payloadSchema: returnInspectedPayloadSchema.refine(distinctReturnParties, {
+    path: ['supplierOrganizationId'],
+  }),
+  dedupeBucket: () => 'inspected',
+  template: {
+    ...returnTemplate,
+    key: 'return.inspected.in-app',
+    title: 'بازرسی کالای مرجوعی ثبت شد',
+    body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
   },
 };
 
@@ -1489,6 +1507,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [RETURN_REJECTED_RULE.eventName, RETURN_REJECTED_RULE as NotificationRule],
   [RETURN_IN_TRANSIT_RULE.eventName, RETURN_IN_TRANSIT_RULE as NotificationRule],
   [RETURN_RECEIVED_RULE.eventName, RETURN_RECEIVED_RULE as NotificationRule],
+  [RETURN_INSPECTED_RULE.eventName, RETURN_INSPECTED_RULE as NotificationRule],
   [RETURN_RESOLVED_RULE.eventName, RETURN_RESOLVED_RULE as NotificationRule],
 ]);
 

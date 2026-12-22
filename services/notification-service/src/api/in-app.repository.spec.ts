@@ -100,6 +100,7 @@ describe('in-app deployment scope', () => {
         'return.rejected',
         'return.in-transit',
         'return.received',
+        'return.inspected',
         'return.resolved',
       ],
     },
