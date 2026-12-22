@@ -580,9 +580,14 @@ export default async function RewardRulesPage({
           </Section>
         )}
         {creation?.kind === 'UNAVAILABLE' && (
-          <p role="status" className="text-sm text-content-muted">
-            امکان ثبت قاعده تأیید نشد. برای بررسی دوباره، صفحه را تازه کنید.
-          </p>
+          <div className="flex flex-wrap items-center gap-3">
+            <p role="status" className="text-sm text-content-muted">
+              امکان ثبت قاعده تأیید نشد.
+            </p>
+            <ButtonLink href={retryHref} tone="quiet">
+              بررسی دوبارهٔ امکان ثبت قاعدهٔ تکمیل سفارش
+            </ButtonLink>
+          </div>
         )}
         <Section
           headingId="participation-rules"
