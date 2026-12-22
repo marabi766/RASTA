@@ -4,6 +4,7 @@ import AssetDossierPage from '@/app/assets/[id]/page';
 import CalendarPage from '@/app/calendar/page';
 import OrderPage from '@/app/orders/[id]/page';
 import ReturnPage from '@/app/returns/[id]/page';
+import RewardsPage from '@/app/rewards/page';
 import { currentSession } from '@/server/current-session';
 import {
   callGateway,
@@ -29,14 +30,18 @@ jest.mock('@/app/PortalSidebar', () => ({
 let mockPartsEnabled = true;
 let mockAssetsEnabled = true;
 let mockInsuranceEnabled = true;
+let mockRewardsEnabled = true;
 jest.mock('@/server/province', () => {
   const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
   return {
     ...actual,
-    moduleEnabled: (required: Parameters<typeof actual.moduleEnabled>[0]) =>
-      required === 'insurance' ? mockInsuranceEnabled : actual.moduleEnabled(required),
+    moduleEnabled: (required: Parameters<typeof actual.moduleEnabled>[0]) => {
+      if (required === 'rewards') return mockRewardsEnabled;
+      return required === 'insurance' ? mockInsuranceEnabled : actual.moduleEnabled(required);
+    },
     provincePageEnabled: (href: string) => {
       if (href === '/assets') return mockAssetsEnabled;
+      if (href.startsWith('/rewards?')) return true;
       if (href === '/orders' || href === '/returns') return mockPartsEnabled;
       return actual.provincePageEnabled(href);
     },
@@ -77,6 +82,9 @@ jest.mock('@/server/gateway', () => ({
 }));
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('next/navigation', () => ({
+  notFound: () => {
+    throw new Error('not found');
+  },
   redirect: (url: string) => {
     throw new Error(url);
   },
@@ -192,6 +200,7 @@ beforeEach(() => {
   mockPartsEnabled = true;
   mockAssetsEnabled = true;
   mockInsuranceEnabled = true;
+  mockRewardsEnabled = true;
   current.mockResolvedValue(session);
   gateway.mockImplementation(async ({ path }) => {
     const params = new URL(path, 'https://gateway.test').searchParams;
@@ -204,6 +213,143 @@ beforeEach(() => {
       data: { items, hasMore, nextCursor: hasMore ? 'opaque' : null },
     };
   });
+});
+
+const openRewards = 'مشاهدهٔ پاداش‌ها';
+const rewardNotice = {
+  ...unread,
+  ruleKey: 'reward.granted',
+  subjectType: 'Reward',
+  subjectId: 'ab'.repeat(32),
+  actionPath: '/rewards',
+};
+const levelNotice = {
+  ...rewardNotice,
+  ruleKey: 'reward.level-changed',
+  subjectType: 'RewardBalance',
+};
+const member = { organizationId: 'ORG-TEST-B', userId: 'USR-TEST' };
+
+function rewardSession(roles = ['OPERATOR'], actor = member.userId): WebSession {
+  return {
+    ...session,
+    accessToken: actingAccessToken('ORG-TEST-A', [], {
+      org_ids: organizations,
+      org_roles: ['ORG-TEST-A:OPERATOR', ...roles.map((role) => 'ORG-TEST-B:' + role)],
+      rasta_uid: actor,
+    }),
+  };
+}
+
+it.each([rewardNotice, levelNotice])(
+  'opens $ruleKey only for the notified owner',
+  async (notice) => {
+    const owner = rewardSession();
+    current.mockResolvedValue(owner);
+    mockInsuranceEnabled = false;
+    deliverNotices(notice);
+    const view = render(await inboxPage());
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name: openRewards });
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(link.href);
+    expect(url.pathname).toBe('/rewards');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ctx: pageContext(owner),
+      noticeOwner: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    expect(view.container.innerHTML).not.toContain(notice.subjectId);
+    expect(link.href).not.toMatch(/ORG-TEST|USR-TEST|test-reader|NTF_/);
+    const follow = (): ReturnType<typeof RewardsPage> =>
+      RewardsPage({ searchParams: Promise.resolve(Object.fromEntries(url.searchParams)) });
+    const empty = { ...member, asOf: unread.createdAt, status: 'NO_RULE', rule: null };
+    gateway.mockImplementation(async ({ path }) => {
+      switch (path) {
+        case '/v1/rewards/me':
+          return {
+            correlationId: 'points',
+            data: {
+              balance: { ...member, totalPoints: 1234, lifetimeCreditMinor: '990001' },
+              rewards: [],
+            },
+          };
+        case '/v1/rewards/me/participation':
+          return {
+            correlationId: 'participation',
+            data: {
+              ...empty,
+              spendable: false,
+              score: null,
+              window: null,
+              breakdown: [],
+              recentFacts: [],
+            },
+          };
+        case '/v1/rewards/me/recognition':
+          return {
+            correlationId: 'level',
+            data: { ...empty, basis: null, level: null, badges: [] },
+          };
+        default:
+          throw new Error('unexpected gateway path');
+      }
+    });
+    view.rerender(await follow());
+    expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
+    expect(view.container.innerHTML).not.toMatch(
+      /990001|۹۹۰٬۰۰۱|lifetimeCreditMinor|USR-TEST|ORG-TEST/,
+    );
+    for (const [request] of gateway.mock.calls) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(request.credential)['x-organization-id']).toBe(
+        member.organizationId,
+      );
+    }
+    gateway.mockClear();
+    current.mockResolvedValue({ ...owner, organizationId: 'ORG-TEST-A' });
+    await expect(follow()).rejects.toThrow('not found');
+    current.mockResolvedValue(rewardSession(['OPERATOR'], 'USR-OTHER'));
+    await expect(follow()).rejects.toThrow('not found');
+    current.mockResolvedValue(owner);
+    mockRewardsEnabled = false;
+    await expect(follow()).rejects.toThrow('not found');
+    mockRewardsEnabled = true;
+    url.searchParams.delete('ctx');
+    await expect(follow()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { ...rewardNotice, subjectType: levelNotice.subjectType },
+  { ...levelNotice, subjectType: rewardNotice.subjectType },
+  { ...rewardNotice, subjectId: member.userId },
+  { ...levelNotice, subjectId: null },
+  { ...rewardNotice, actionPath: '/rewards?history=purchases' },
+  { ...levelNotice, actionPath: 'https://external.test/rewards' },
+  { ...orderNotice, ruleKey: rewardNotice.ruleKey },
+])('keeps invalid reward notice %# readable without a destination', async (notice) => {
+  current.mockResolvedValue(rewardSession(['OPERATOR', 'PROCUREMENT_USER']));
+  deliverNotices(notice);
+  render(await inboxPage());
+  expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
+  expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
+  expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
+});
+
+it.each([
+  ['disabled rewards', rewardSession(), false],
+  ['reader in another organization only', rewardSession(['SUPPLIER']), true],
+  ['auditor with a reader role', rewardSession(['OPERATOR', 'AUDITOR']), true],
+  ['missing actor', session, true],
+] as const)('hides both reward links for %s', async (_label, viewer, enabled) => {
+  current.mockResolvedValue(viewer);
+  mockRewardsEnabled = enabled;
+  deliverNotices(rewardNotice, { ...levelNotice, id: 'NTF_level' });
+  render(await inboxPage());
+  expect(screen.getAllByText(unread.title)).toHaveLength(2);
+  expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(1);
 });
 
 it('opens the notified order only in the signed organization even when both are parties', async () => {

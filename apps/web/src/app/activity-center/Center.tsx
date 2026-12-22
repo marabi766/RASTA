@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { Presentation } from '@/app/Presentation';
+import { PURCHASE_REWARDS } from '@/app/nav';
 import { returnDetailHref } from '@/app/returns/ReturnsScreen';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits, withoutBidiControls } from '@/lib/format';
@@ -13,7 +14,7 @@ import { contextHref } from '@/lib/page-context';
 import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
 import { canRecordAssetCompliance } from '@/server/asset-records';
 import { personalInbox } from '@/server/notifications';
-import { pageContext } from '@/server/page-context';
+import { pageContext, personalNoticeHref } from '@/server/page-context';
 import { canReadPlatformOrganizations } from '@/server/platform-organizations';
 import { moduleEnabled } from '@/server/province';
 import { registrationAgenda } from '@/server/province-overview';
@@ -64,11 +65,16 @@ export async function Center({
   const inbox = personal ? await personalInbox(session, unreadOnly) : null;
   const hasInsurance = inbox?.items.some(({ insurance }) => insurance);
   const navigation =
-    hasInsurance || inbox?.items.some(({ orderId, returnId }) => orderId || returnId)
+    hasInsurance ||
+    inbox?.items.some(({ orderId, returnId, reward }) => orderId || returnId || reward)
       ? visiblePortalNavigation(session)
       : [];
   const canOpenOrders = navigation.some(({ href }) => href === '/orders');
   const canOpenReturns = navigation.some(({ href }) => href === '/returns');
+  // Notices can cover any activity, so open the owner's unfiltered rewards page.
+  const rewardsHref = navigation.some(({ destination }) => destination === PURCHASE_REWARDS)
+    ? personalNoticeHref(session, PURCHASE_REWARDS)
+    : undefined;
   const canOpenInsurance =
     hasInsurance &&
     navigation.some(({ href }) => href === '/assets') &&
@@ -89,6 +95,9 @@ export async function Center({
         stamp: formatJalaliDateTime(message.createdAt),
         unread: message.state === 'UNREAD',
         priority: message.severity !== 'INFO',
+        ...(rewardsHref && message.reward
+          ? { detail: { href: rewardsHref, label: 'مشاهدهٔ پاداش‌ها' } }
+          : {}),
         ...(canOpenOrders && message.orderId
           ? { detail: { href: disputeOrderHref(context, message.orderId), label: 'مشاهدهٔ سفارش' } }
           : {}),
