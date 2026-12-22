@@ -54,6 +54,7 @@ jest.mock('@/server/suppliers', () => ({
     correlationId: 'c',
   }),
   fetchSupplier: async () => ({ kind: 'OK', data: mockDetail, correlationId: 'c' }),
+  fetchOwnPerformance: async () => undefined,
 }));
 
 /* eslint-disable @typescript-eslint/no-require-imports */
