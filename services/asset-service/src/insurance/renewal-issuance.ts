@@ -14,6 +14,7 @@ import {
   FixtureNewSaleProvider,
   fixtureCommandSchema,
   insuranceSimulationBodySchema,
+  type NewSaleProvider,
   type Operation,
   type PreparedSimulation,
 } from './new-sale-issuance';
@@ -114,21 +115,28 @@ export const simulationResponseSchema = z.union([
 ]);
 export type SimulationResponse = z.infer<typeof simulationResponseSchema>;
 
+// Both operations take only an opaque binding. The adapter validates all
+// replies, including those from a provider supplied by the service factory.
+export type RenewalIssuanceProvider = NewSaleProvider;
+
 export class InsuranceSimulations {
   private readonly logger = new Logger(InsuranceSimulations.name);
   private readonly renewals?: RenewalIssuanceAdapter;
 
   constructor(
-    private readonly insurance: InsuranceService,
+    private readonly insurance: InsuranceService & {
+      readonly renewalProvider?: RenewalIssuanceProvider;
+    },
     repository?: AssetRepository,
-    // Only an explicitly shared fixture can recover lost replies across instances.
+    // The offline default needs shared evidence to recover across instances.
     renewalAcknowledgements = insurance.simulationFixture?.acknowledgements,
     renewalScenario = insurance.simulationFixture?.scenario,
   ) {
     if (repository) {
       this.renewals = new RenewalIssuanceAdapter(
         insurance,
-        new FixtureNewSaleProvider(renewalAcknowledgements, renewalScenario),
+        insurance.renewalProvider ??
+          new FixtureNewSaleProvider(renewalAcknowledgements, renewalScenario),
         IN_FLIGHT_WAIT_MS,
         new NewSaleAttemptStore(repository),
       );
