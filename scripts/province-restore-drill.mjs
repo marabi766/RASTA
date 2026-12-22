@@ -40,6 +40,7 @@ const TENANTS = ['ORG-DRILL-A', 'ORG-DRILL-B'];
 const SNAPSHOT_FORMAT = 'province-postgres-v1';
 const MARKETPLACE = 'rasta_marketplace';
 const PROCUREMENT = 'rasta_procurement';
+const ECONOMIC = 'rasta_economic';
 const MARKETPLACE_SQL = `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -66,6 +67,23 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
      FROM public.quotation t WHERE t.organization_id = tenant)
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+// Each ledger leg belongs to its own organization, even in a shared journal.
+// Empty aggregates stay NULL so absent payment evidence cannot pass preflight.
+const ECONOMIC_SQL = `
+SET TIME ZONE 'UTC';
+SET DateStyle = 'ISO, YMD';
+SET bytea_output = 'hex';
+SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.payment_intent t WHERE t.organization_id = tenant),
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.payment_reconciliation_task t WHERE t.organization_id = tenant),
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.payment_reconciliation_resolution t WHERE t.organization_id = tenant),
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.ledger_entry t WHERE t.organization_id = tenant)
+) ORDER BY tenant COLLATE "C"))
+FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 
 // The isolated source runner saves the second element of each result under
 // transactions[database] before export. Only digests leave PostgreSQL.
@@ -74,6 +92,7 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 export const TRANSACTION_CHECKS = new Map([
   [MARKETPLACE, { columns: 2, sql: MARKETPLACE_SQL }],
   [PROCUREMENT, { columns: 4, sql: PROCUREMENT_SQL }],
+  [ECONOMIC, { columns: 4, sql: ECONOMIC_SQL }],
 ]);
 
 /**
@@ -333,12 +352,10 @@ export async function restoreProvinceFixtures(
         database + '/' + id + (binding ? '/' + binding.revision : ''),
       ]);
       if (!isDeepStrictEqual(actual, [database, expected])) throw new Error();
-      if (source && TRANSACTION_CHECKS.has(database)) {
+      const check = TRANSACTION_CHECKS.get(database);
+      if (source && check) {
         phase = 'transaction check';
-        const records = await query(
-          database === MARKETPLACE ? MARKETPLACE_SQL : PROCUREMENT_SQL,
-          database,
-        );
+        const records = await query(check.sql, database);
         if (!isDeepStrictEqual(records, [database, source.transactions[database]]))
           throw new Error();
         return [actual, records];
