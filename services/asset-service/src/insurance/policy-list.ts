@@ -2,6 +2,25 @@ import { insurancePolicyCompletionSchema } from '@rasta/contracts/dist/common/in
 import { z } from 'zod';
 import { POLICY_COMPARISON_FIELDS } from './policy-verification';
 
+export const policyListQuerySchema = z
+  .strictObject({
+    checkId: z.uuid().optional(),
+    documentCheck: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{43}$/)
+      .optional(),
+  })
+  .refine(
+    ({ checkId, documentCheck }) => (checkId === undefined) === (documentCheck === undefined),
+  );
+
+const documentLink = z.strictObject({
+  checkId: z.uuid(),
+  policyId: z.string().min(1),
+  result: z.enum(['LINKED', 'ABSENT', 'DIFFERENT']),
+});
+export type DocumentLink = z.infer<typeof documentLink>;
+
 const fixture = z.strictObject({
   source: z.literal('FIXTURE'),
   live: z.literal('UNCONFIRMED'),
@@ -24,6 +43,7 @@ export const insurancePolicyListSchema = z.array(
   insurancePolicyCompletionSchema.extend({
     status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
     verification: verification.optional(),
+    documentLink: documentLink.optional(),
     renewalEligible: z.boolean(),
     renewalOpensAt: z.iso.datetime().optional(),
     renewalUnavailableReason: z

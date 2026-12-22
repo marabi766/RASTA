@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -431,6 +432,7 @@ describe('InsuranceService', () => {
       const policy = {
         ...dto,
         id: 'POL_1',
+        documentId: null as string | null,
         assetId: ASSET_ID,
         organizationId: DEH1,
         ownershipGeneration: asset.ownershipGeneration,
@@ -441,6 +443,19 @@ describe('InsuranceService', () => {
         validFrom: new Date(dto.validFrom),
         validTo: new Date(dto.validTo),
       };
+      const ref = {
+        organizationId: DEH1,
+        assetId: ASSET_ID,
+        deletedAt: null as Date | null,
+        kind: 'INSURANCE_POLICY',
+        documentId: 'DOC_POLICY',
+      };
+      const checkId = 'c60497c9-57c5-45eb-8e38-b20496d66a36';
+      const documentCheck = createHmac('sha256', BEARER)
+        .update(
+          JSON.stringify(['rasta:insurance-document:v1', DEH1, ASSET_ID, checkId, ref.documentId]),
+        )
+        .digest('base64url');
       let app: INestApplication;
 
       async function start(
@@ -455,11 +470,13 @@ describe('InsuranceService', () => {
         }));
         const findById = jest.fn(async () => ({ ...asset, organizationId }));
         const findMany = jest.fn(async () => [policy]);
+        const findRefs = jest.fn(async () => [ref]);
         const h = harness(
           {
             findById,
             client: {
               asset: { findFirst },
+              assetDocumentRef: { findMany: findRefs },
               insurancePolicy: {
                 findMany,
                 findFirst: jest.fn(async (): Promise<unknown> => ({
@@ -503,7 +520,12 @@ describe('InsuranceService', () => {
             .set('Authorization', 'Bearer ' + token)
             .set('Idempotency-Key', replay.key)
             .send(dto);
-        return { ...replay, findFirst, findById, findMany, http, post };
+        const check = (token = BEARER) =>
+          http
+            .get(path)
+            .set('Authorization', 'Bearer ' + token)
+            .query({ checkId, documentCheck });
+        return { ...replay, findFirst, findById, findMany, findRefs, http, post, check };
       }
 
       afterEach(async () => {
@@ -683,10 +705,96 @@ describe('InsuranceService', () => {
         expect(response.text).not.toContain(policy.policyNumber);
       });
 
+      it.each([
+        ['DOC_POLICY', 'LINKED'],
+        [null, 'ABSENT'],
+        ['DOC_OTHER', 'DIFFERENT'],
+      ] as const)(
+        'compares the selected dossier document with %s without writing or exposing references',
+        async (documentId, result) => {
+          const { h, check, findMany, findRefs, claim, http } = await start(enabled);
+          findMany.mockResolvedValue([{ ...policy, documentId }]);
+          h.findDocument.mockResolvedValue(registered);
+          const plain = await http.get(path).expect(200);
+          expect(plain.body[0]).not.toHaveProperty('documentLink');
+          expect(findRefs).not.toHaveBeenCalled();
+          const response = await check().expect(200);
+          expect(findRefs).toHaveBeenCalledWith(
+            expect.objectContaining({
+              where: { organizationId: DEH1, assetId: ASSET_ID, deletedAt: null },
+            }),
+          );
+          expect(h.findDocument).toHaveBeenCalledWith(ref.documentId, DEH1);
+          expect(response.body[0]).toEqual({
+            ...plain.body[0],
+            documentLink: { checkId, policyId: policy.id, result },
+          });
+          expect(response.headers['cache-control']).toContain('no-store');
+          expect(response.text).not.toMatch(/DOC_POLICY|DOC_OTHER|documentId|synthetic-current/);
+          expect(response.text).not.toContain(documentCheck);
+          expect(claim).not.toHaveBeenCalled();
+          expect(h.createPolicy).not.toHaveBeenCalled();
+        },
+      );
+
+      it('withholds linkage for inaccessible, ambiguous or out-of-scope dossier selections', async () => {
+        const { h, check, findRefs, http } = await start(enabled);
+        for (const refs of [
+          [],
+          [ref, ref],
+          [{ ...ref, kind: 'OTHER' }],
+          [{ ...ref, assetId: 'AST_OTHER' }],
+          [{ ...ref, organizationId: 'ORG_OTHER' }],
+          [{ ...ref, deletedAt: new Date() }],
+        ]) {
+          findRefs.mockResolvedValueOnce(refs);
+          expect((await check().expect(200)).body[0]).not.toHaveProperty('documentLink');
+        }
+        expect((await check('other-token').expect(200)).body[0]).not.toHaveProperty('documentLink');
+        expect(h.findDocument).not.toHaveBeenCalled();
+        h.findDocument
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({ ...registered, documentClass: 'OTHER' })
+          .mockRejectedValueOnce(RastaError.forbidden('denied'));
+        for (let attempt = 0; attempt < 3; attempt++) {
+          expect((await check().expect(200)).body[0]).not.toHaveProperty('documentLink');
+        }
+        for (const query of [
+          { checkId },
+          { documentCheck },
+          { checkId, documentCheck: 'invalid' },
+        ]) {
+          await http.get(path).query(query).expect(400);
+        }
+      });
+
+      it('does not resolve dossier selections without comparison access', async () => {
+        const { check, findRefs } = await start(enabled, DEH1, ['DRIVER']);
+        expect((await check().expect(200)).body[0]).not.toHaveProperty('documentLink');
+        expect(findRefs).not.toHaveBeenCalled();
+      });
+
+      it('withholds the whole read after transfer and return during document resolution', async () => {
+        const { h, check, findById } = await start(enabled);
+        h.findDocument.mockImplementationOnce(async () => {
+          findById.mockResolvedValueOnce({
+            ...asset,
+            ownershipGeneration: asset.ownershipGeneration + 2,
+          });
+          return registered;
+        });
+        const response = await check().expect(404);
+        expect(response.text).not.toMatch(/documentLink|DOC_POLICY|9007199254740993/);
+      });
+
       it('shows a transferred policy recorded under an earlier ownership generation', async () => {
-        const { http, findMany } = await start(enabled);
-        findMany.mockResolvedValueOnce([{ ...policy, ownershipGeneration: 1 }]);
-        const response = await http.get(path).expect(200);
+        const { check, findMany, findRefs } = await start(enabled);
+        findMany.mockResolvedValueOnce([
+          { ...policy, ownershipGeneration: 1, documentId: ref.documentId },
+        ]);
+        const response = await check().expect(200);
+        expect(findRefs).not.toHaveBeenCalled();
+        expect(response.body[0]).not.toHaveProperty('documentLink');
         expect(response.body).toMatchObject([
           { policyNumber: policy.policyNumber, premiumMinor: dto.premiumMinor },
         ]);
