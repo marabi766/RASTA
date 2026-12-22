@@ -196,6 +196,57 @@ describe('completed-order reward terms', () => {
     },
   );
 
+  it.each([
+    ['eligible', 503, true],
+    ['restricted', 503, false],
+    ['read-only', 200, true],
+  ] as const)(
+    'rechecks creation with only scoped reads and retains the purchase preview when %s',
+    async (outcome, status, orderRuleCreationAvailable) => {
+      const admin = member(['DRIVER'], system);
+      jest.mocked(currentSession).mockResolvedValue(admin);
+      grants
+        .mockResolvedValueOnce(Response.json({ items: [order] }, { status }))
+        .mockResolvedValueOnce(
+          Response.json({ items: [scheduled, platform], orderRuleCreationAvailable }),
+        );
+
+      const view = { ...effective(), asOf, compareAt };
+      const failed = await render({ ...view, extra: 'private-input' });
+      expect(failed).toContain('امکان ثبت قاعده تأیید نشد');
+      expect(failed).not.toMatch(/name="(points|submission|replay)"|private-input/);
+      const href = failed.match(
+        /<a [^>]*href="([^"]+)"[^>]*>بررسی دوبارهٔ امکان ثبت قاعدهٔ تکمیل سفارش<\/a>/u,
+      )?.[1];
+      if (!href) throw new Error('Missing rule availability retry link');
+      const retry = new URL(href.replaceAll('&amp;', '&'), 'https://portal.test');
+      expect(retry.origin + retry.pathname).toBe('https://portal.test/rewards/rules');
+      expect([...retry.searchParams]).toEqual(expect.arrayContaining(Object.entries(view)));
+      expect(retry.searchParams.size).toBe(Object.keys(view).length);
+
+      if (outcome === 'read-only') jest.mocked(currentSession).mockResolvedValue(member());
+      const retried = await render(Object.fromEntries(retry.searchParams));
+      expect(retried).toContain('قواعد معتبر پاداش تکمیل سفارش');
+      expect(retried).toContain('فقط در زمان دوم معتبر است');
+      expect(retried).not.toMatch(/امکان ثبت قاعده تأیید نشد|بررسی دوبارهٔ امکان ثبت/);
+      if (outcome === 'eligible') {
+        expect(retried).toContain('name="points"');
+        expect(retried).toContain('name="submission"');
+        expect(retried).toContain('name="replay"');
+      } else {
+        expect(retried).not.toMatch(/name="(points|submission|replay)"/);
+        expect(retried).toContain(outcome === 'restricted' ? creationClosed : 'با نقش فعلی فقط');
+      }
+      expect(grants).toHaveBeenCalledTimes(2);
+      expect(gateway).toHaveBeenCalledTimes(ruleUrls.length * 2);
+      for (const [url, init] of gateway.mock.calls) {
+        expect(ruleUrls).toContain(String(url));
+        expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+        expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-A');
+      }
+    },
+  );
+
   describe.each([false, true])('orderRuleCreationAvailable=%s', (orderRuleCreationAvailable) => {
     it.each([
       [false, false, purchaseBlocked],
