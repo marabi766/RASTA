@@ -5,8 +5,18 @@ import {
   getOrganizationId,
   runUnscoped,
   runWithNestedTenantWrite,
+  tryGetContext,
 } from '@rasta/nest-common';
-import { currencySchema, ERROR_CODES, MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import {
+  currencySchema,
+  ERROR_CODES,
+  ID_PREFIXES,
+  MAX_AMOUNT_MINOR,
+  organizationIdSchema,
+  prefixedIdSchema,
+  userIdSchema,
+} from '@rasta/contracts';
+import { RETURN_STATUSES_HOLDING_UNITS, RETURN_TERMINAL_STATUSES } from '../returns/state-machine';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { MARKETPLACE_EVENTS } from '../events/events';
@@ -93,6 +103,62 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** One Idempotency-Key, at most one order per organization (review of #141). */
 const ORDER_KEY_INDEX = 'uq_order_org_idempotency_key';
+
+const purchaseOrderId = prefixedIdSchema(ID_PREFIXES.order);
+const clearedReturns = RETURN_TERMINAL_STATUSES.filter(
+  (status) => !RETURN_STATUSES_HOLDING_UNITS.includes(status),
+);
+
+const completedPurchase = z
+  .object({
+    id: purchaseOrderId,
+    organizationId: organizationIdSchema,
+    supplierOrganizationId: organizationIdSchema,
+    placedBy: userIdSchema,
+    createdBy: userIdSchema,
+    status: z.literal('COMPLETED'),
+    linesSealed: z.literal(true),
+    totalAmountMinor: z.bigint(),
+    currency: z.literal('IRR'),
+    economicSettlementId: z.string().regex(/^STL_[0-9A-HJKMNP-TV-Z]{26}$/),
+    economicTransactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+    createdAt: z.date(),
+    confirmedAt: z.date(),
+    fulfilledAt: z.date(),
+    receiptConfirmedAt: z.date(),
+    receiptConfirmedBy: userIdSchema,
+    completedAt: z.date(),
+    cancelledAt: z.null(),
+    cancellationCause: z.null(),
+    cancellationReason: z.null(),
+    failureReason: z.null(),
+  })
+  .refine(
+    (row) =>
+      row.createdBy === row.placedBy &&
+      row.createdAt <= row.confirmedAt &&
+      row.confirmedAt <= row.fulfilledAt &&
+      row.fulfilledAt <= row.receiptConfirmedAt &&
+      row.receiptConfirmedAt <= row.completedAt,
+  );
+
+export interface OrderPurchaseEvidence {
+  id: string;
+  buyerOrganizationId: string;
+  supplierOrganizationId: string;
+  placedBy: string;
+  status: 'COMPLETED';
+  totalAmountMinor: string;
+  currency: 'IRR';
+  economicSettlementId: string;
+  economicTransactionId: string;
+  confirmedAt: string;
+  receiptConfirmedAt: string;
+  completedAt: string;
+  cancelledAt: null;
+  openDisputeId: null;
+  returnClear: true;
+}
 
 /**
  * Who may issue each party command on an order — the object check every
@@ -427,6 +493,109 @@ export class OrderService {
   // =========================================================================
   // Reads
   // =========================================================================
+
+  /**
+   * ADR-061 owner evidence for economic-service. Only the authenticated buyer
+   * tenant may obtain it. Absence or doubt yields null, storage errors propagate.
+   * Clearance describes this snapshot alone and must be read afresh on retry.
+   */
+  async purchaseEvidence(orderId: string): Promise<OrderPurchaseEvidence | null> {
+    const context = tryGetContext();
+    if (
+      context?.authType !== 'SERVICE' ||
+      context.callerService !== ECONOMIC_SERVICE ||
+      !Array.isArray(context.roles) ||
+      context.roles.length !== 1 ||
+      context.roles[0] !== 'SERVICE' ||
+      !organizationIdSchema.safeParse(context.organizationId).success ||
+      !purchaseOrderId.safeParse(orderId).success
+    )
+      return null;
+
+    const organizationId = getOrganizationId();
+    return this.prisma.client.$transaction(
+      async (tx): Promise<OrderPurchaseEvidence | null> => {
+        const row = await tx.order.findUnique({
+          where: { id: orderId, organizationId },
+          include: { lines: { where: { organizationId, orderId } } },
+        });
+        if (
+          !row ||
+          row.id !== orderId ||
+          row.organizationId !== organizationId ||
+          !hasVerifiedLines(row)
+        )
+          return null;
+        const facts = completedPurchase.safeParse(row);
+        if (!facts.success) return null;
+        const order = facts.data;
+
+        const dispute = await tx.orderDispute.findFirst({
+          where: {
+            organizationId,
+            orderId,
+            OR: [
+              { status: { not: 'RESOLVED_SETTLE' } },
+              { raisedFromStatus: null },
+              { responsibility: null },
+              { resolution: null },
+              { resolvedAt: null },
+              { resolvedBy: null },
+              { resolvedAt: { gt: order.completedAt } },
+            ],
+          },
+          select: { id: true },
+        });
+        if (dispute !== null) return null;
+
+        // Even a RESOLVED return consumed units. Only refusal or withdrawal
+        // before goods moved can clear a request. Unknown statuses block too.
+        const blockingReturn = await tx.returnRequest.findFirst({
+          where: {
+            organizationId,
+            orderId,
+            OR: [
+              { status: { notIn: clearedReturns } },
+              { supplierOrganizationId: { not: order.supplierOrganizationId } },
+              { status: 'REJECTED', rejectedAt: null },
+              { status: 'REJECTED', rejectedBy: null },
+              { status: 'REJECTED', cancelledAt: { not: null } },
+              { status: 'CANCELLED', cancelledAt: null },
+              { status: 'CANCELLED', cancelledBy: null },
+              { status: 'CANCELLED', rejectedAt: { not: null } },
+              { dispatchReservationId: { not: null } },
+              { returnShipmentId: { not: null } },
+              { inTransitAt: { not: null } },
+              { receivedAt: { not: null } },
+              { inspectedAt: { not: null } },
+              { resolvedAt: { not: null } },
+            ],
+          },
+          select: { id: true },
+        });
+        if (blockingReturn !== null) return null;
+
+        return {
+          id: order.id,
+          buyerOrganizationId: order.organizationId,
+          supplierOrganizationId: order.supplierOrganizationId,
+          placedBy: order.placedBy,
+          status: order.status,
+          totalAmountMinor: order.totalAmountMinor.toString(),
+          currency: order.currency,
+          economicSettlementId: order.economicSettlementId,
+          economicTransactionId: order.economicTransactionId,
+          confirmedAt: order.confirmedAt.toISOString(),
+          receiptConfirmedAt: order.receiptConfirmedAt.toISOString(),
+          completedAt: order.completedAt.toISOString(),
+          cancelledAt: order.cancelledAt,
+          openDisputeId: null,
+          returnClear: true,
+        };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
+  }
 
   async get(orderId: string): Promise<OrderView & { trackingReference?: string }> {
     const row = await this.repository.findForParty(orderId);
@@ -2316,7 +2485,12 @@ function hasIdentifier(value: string): boolean {
 
 // Reconcile the original price snapshot before disclosure or use by the saga.
 // Current offers may have changed since placement (ADR-037 § 5).
-function hasVerifiedLines(row: OrderRow): boolean {
+function hasVerifiedLines(
+  row: Pick<
+    OrderRow,
+    'id' | 'organizationId' | 'supplierOrganizationId' | 'currency' | 'totalAmountMinor' | 'lines'
+  >,
+): boolean {
   if (
     !hasIdentifier(row.id) ||
     !hasIdentifier(row.organizationId) ||
