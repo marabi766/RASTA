@@ -3523,6 +3523,57 @@ describe('fixture comparison', () => {
     expect(screen.getAllByText('پیشنهاد در دسترس نیست.').length).toBeGreaterThan(0);
   });
 
+  it.each([null, renewal.id])(
+    'clears a directly verified receipt when switching offers (policy %s)',
+    async (renewalPolicyId) => {
+      const terms = {
+        sample: 'sampleA',
+        window: bothAvailable.window,
+        offer: bothAvailable.offers.sampleA,
+      } as const;
+      const action = jest
+        .mocked(submitInsuranceReview)
+        .mockClear()
+        .mockResolvedValueOnce({
+          kind: 'REVIEWED',
+          ...terms,
+          confirmation: 'signed-confirmation',
+          recoveryReference: 'direct-status',
+        })
+        .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+      const review = {
+        ...selectable.review,
+        recoveryKey: renewalPolicyId ? 'direct-renewal' : 'direct-sale',
+        renewalPolicyId,
+        tokens: { sampleA: 'selection', sampleB: 'second-selection' },
+        ...(renewalPolicyId && {
+          preview: { current: renewal, window: bothAvailable.window, offers: bothAvailable.offers },
+        }),
+      };
+      render(
+        <AssetRecords
+          {...renewalProps}
+          renewal={renewalPolicyId ? renewal : undefined}
+          quoteLinks={{ ...quoteLinks, requireSelection: true }}
+          quotes={{ ...ok(bothAvailable), review }}
+        />,
+      );
+      const section = within(
+        screen.getByRole('region', { name: renewalPolicyId ? 'مقایسهٔ آزمایشی تمدید' : title }),
+      );
+      fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
+      fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+      fireEvent.click(await section.findByRole('button', { name: /تأیید شبیه‌سازی/ }));
+      expect(
+        await section.findByRole('heading', { name: 'رسید شبیه‌سازی بیمه‌گر نمونهٔ الف' }),
+      ).toBeVisible();
+      expect(section.queryByRole('button')).toBeNull();
+      fireEvent.click(section.getByRole('radio', { checked: false }));
+      expect(section.queryByText(/^رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it.each([
     ['SIMULATED', 'sampleA', 'بیمه‌گر نمونهٔ الف'],
     ['SIMULATED', 'sampleB', 'بیمه‌گر نمونهٔ ب'],
@@ -3531,6 +3582,7 @@ describe('fixture comparison', () => {
     'shows only verified terms for %s on %s after checking the original simulation',
     async (kind, sample, label) => {
       const confirmation = 'signed-confirmation';
+      const recoveryReference = 'sale-status';
       const terms = { sample, window: bothAvailable.window, offer: bothAvailable.offers[sample] };
       const action = jest
         .mocked(submitInsuranceReview)
@@ -3539,11 +3591,13 @@ describe('fixture comparison', () => {
           kind: 'REVIEWED',
           ...terms,
           confirmation,
+          recoveryReference,
         })
         .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
         .mockResolvedValueOnce(kind === 'SIMULATED' ? { kind, ...terms } : { kind, confirmation });
       const review = {
         ...selectable.review,
+        recoveryKey: `sale-${kind}-${sample}`,
         tokens: { sampleA: 'selection', sampleB: 'second-selection' },
       };
       render(
@@ -3570,6 +3624,7 @@ describe('fixture comparison', () => {
         const heading = await section.findByRole('heading', { name: `رسید شبیه‌سازی ${label}` });
         expect(heading).toBeVisible();
         const receipt = within(heading.parentElement!);
+        expect(receipt.queryByRole('button')).toBeNull();
         expect(section.getByText(disclaimer)).toBeVisible();
         expect(section.getByText(/پوشش پیشنهادی .*شخص ثالث/)).toBeVisible();
         expect(receipt.getByText(formatJalaliDateTime(terms.window.validFrom))).toBeVisible();
@@ -3587,9 +3642,13 @@ describe('fixture comparison', () => {
       if (kind === 'UNVERIFIED') {
         expect(section.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' })).toBeVisible();
       } else {
-        expect(section.queryByRole('button')).toBeNull();
-        fireEvent.click(section.getByRole('radio', { checked: false }));
-        expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
+        const back = section.getByRole('button', { name: 'بازگشت به انتخاب پیشنهاد' });
+        expect(section.getAllByRole('button')).toEqual([back]);
+        fireEvent.click(back);
+        const other = sample === 'sampleA' ? 'بیمه‌گر نمونهٔ ب' : 'بیمه‌گر نمونهٔ الف';
+        fireEvent.click(section.getByRole('radio', { checked: false, name: other }));
+        expect(section.queryByText(/^رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
+        expect(section.getByRole('button', { name: /نمایش آخرین رسید شبیه‌سازی/ })).toBeVisible();
       }
       expect(action).toHaveBeenCalledTimes(3);
       for (const [index, [assetId, renewalId, , form]] of action.mock.calls.slice(1).entries()) {
@@ -3597,7 +3656,7 @@ describe('fixture comparison', () => {
         expect(renewalId).toBeNull();
         expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
         expect(form.getAll(SUBMISSION_FIELD)).toEqual(index === 0 ? [confirmation] : []);
-        expect(form.getAll(NEW_SALE_STATUS_FIELD)).toEqual(index === 1 ? [confirmation] : []);
+        expect(form.getAll(NEW_SALE_STATUS_FIELD)).toEqual(index === 1 ? [recoveryReference] : []);
         expect(form.has(BASELINE_FIELD)).toBe(false);
       }
     },
@@ -3611,13 +3670,18 @@ describe('fixture comparison', () => {
       .mockResolvedValueOnce({
         kind: 'REVIEWED',
         confirmation: 'signed-confirmation',
+        recoveryReference: 'changed-status',
         sample: 'sampleA',
         window: comparison.window,
         offer: comparison.offers.sampleA,
       })
       .mockResolvedValueOnce({ kind: 'CHANGED', comparisonHref });
     const { container, rerender } = render(
-      <AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />,
+      <AssetRecords
+        {...renewalProps}
+        renewal={undefined}
+        quotes={{ ...selectable, review: { ...selectable.review, recoveryKey: 'changed-sale' } }}
+      />,
     );
     const section = within(screen.getByRole('region', { name: title }));
     expect(section.queryByText(/هم‌پوشانی دارد/)).toBeNull();
@@ -4613,12 +4677,18 @@ describe('fixture comparison', () => {
     const action = jest
       .mocked(submitInsuranceReview)
       .mockClear()
-      .mockResolvedValueOnce({ kind: 'REVIEWED', ...terms, confirmation: 'signed-renewal' })
+      .mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        ...terms,
+        confirmation: 'signed-renewal',
+        recoveryReference: 'renewal-status',
+      })
       .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'signed-renewal' })
       .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: 'signed-renewal' })
       .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
     const review = {
       ...selectable.review,
+      recoveryKey: 'uncertain-renewal',
       renewalPolicyId: renewal.id,
       tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
       preview: { current: renewal, window: bothAvailable.window, offers: bothAvailable.offers },
@@ -4635,22 +4705,33 @@ describe('fixture comparison', () => {
       expect(section.queryByRole('button', { name: 'تأیید شبیه‌سازی تمدید' })).toBeNull();
       fireEvent.click(section.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' }));
     }
-    expect(
-      await section.findByRole('heading', { name: 'رسید شبیه‌سازی بیمه‌گر نمونهٔ الف' }),
-    ).toBeInTheDocument();
+    const heading = await section.findByRole('heading', {
+      name: 'رسید شبیه‌سازی بیمه‌گر نمونهٔ الف',
+    });
+    expect(heading).toBeInTheDocument();
     expect(section.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeInTheDocument();
-    expect(section.queryByRole('button')).toBeNull();
+    expect(within(heading.parentElement!).queryByRole('button')).toBeNull();
+    const back = section.getByRole('button', { name: 'بازگشت به انتخاب پیشنهاد' });
+    expect(section.getAllByRole('button')).toEqual([
+      section.getByRole('button', { name: 'استفاده از حق بیمهٔ فعلی به‌عنوان سقف' }),
+      section.getByRole('button', { name: 'پاک کردن سقف حق بیمه' }),
+      back,
+    ]);
     expect(section.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد/)).toBeInTheDocument();
     expect(action).toHaveBeenCalledTimes(4);
     for (const [index, [assetId, policyId, , form]] of action.mock.calls.slice(1).entries()) {
       expect([assetId, policyId]).toEqual([quoteLinks.assetId, renewal.id]);
       expect(Array.from(form.entries())).toEqual([
         [CSRF_FIELD, review.csrfToken],
-        [index === 0 ? SUBMISSION_FIELD : RENEWAL_STATUS_FIELD, 'signed-renewal'],
+        index === 0
+          ? [SUBMISSION_FIELD, 'signed-renewal']
+          : [RENEWAL_STATUS_FIELD, 'renewal-status'],
       ]);
     }
+    fireEvent.click(back);
     fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
-    expect(section.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+    expect(section.queryByText(/^رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
+    expect(section.getByRole('button', { name: /نمایش آخرین رسید شبیه‌سازی/ })).toBeVisible();
   });
 
   it('requires a fresh review after switching renewal offers and a new comparison on changed terms', async () => {
@@ -4659,6 +4740,7 @@ describe('fixture comparison', () => {
     const reviewedA = {
       kind: 'REVIEWED',
       confirmation: 'signed-renewal',
+      recoveryReference: 'changed-renewal-status',
       sample: 'sampleA',
       window: bothAvailable.window,
       offer: bothAvailable.offers.sampleA,
@@ -4670,6 +4752,7 @@ describe('fixture comparison', () => {
       .mockResolvedValueOnce({ kind: 'CHANGED', comparisonHref });
     const review = {
       ...selectable.review,
+      recoveryKey: 'changed-renewal',
       renewalPolicyId: renewal.id,
       tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
       preview: { current: renewal, window: bothAvailable.window, offers: bothAvailable.offers },
