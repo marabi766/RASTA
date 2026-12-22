@@ -122,6 +122,17 @@ const evidenceSchema = z.strictObject({
   }),
   details: z.array(detail).nonempty(),
 });
+const noRuleEvidence = evidenceSchema.extend({
+  decision: z.strictObject({
+    eligible: z.literal(false),
+    reason: z.literal('NO_ELIGIBLE_RULE'),
+  }),
+  evaluation: evidenceSchema.shape.evaluation.extend({
+    outcome: z.literal('NO_RULE'),
+    ruleIds: z.tuple([]),
+  }),
+  details: z.tuple([]),
+});
 
 // Return the original verified reservePurchasePoints result together with its
 // frozen evaluation and source-scoped detail rows. A preview alone cannot post.
@@ -182,7 +193,9 @@ const fixtureEvent = z.discriminatedUnion('eventName', [
   purchaseSettlementDelivery,
   purchaseReversalSignal,
 ]);
-type DeliveryResult = { addedPoints: number } | { compensatedGrants: number } | null;
+const noRule = Object.freeze({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' } as const);
+export type PurchaseCompletionResult = { addedPoints: number } | typeof noRule | null;
+type DeliveryResult = PurchaseCompletionResult | { compensatedGrants: number };
 
 // Synchronous projection of the fixture's current verified economic evidence.
 // As in purchase-reversal, cases are distinct statuses across all siblings.
@@ -557,7 +570,7 @@ export class PurchasePostingFixtureStore {
     claim: SettlementClaim,
     readFixture: ReadFixture,
     readReversal: ReadReversal,
-  ): Promise<number | null> {
+  ): Promise<number | typeof noRule | null> {
     const authorized = authorizedScope(scope);
     if (!authorized) return null;
     const { organizationId, orderId, userId } = authorized;
@@ -592,6 +605,21 @@ export class PurchasePostingFixtureStore {
       // Another delivery may have posted or reversed during the owner read.
       target = route();
       if (target === 'VERIFY') {
+        // Only a committed, empty evaluation can end replay without a posting.
+        // Conflicting evidence for an existing reservation must stay pending.
+        if (!evidence.decision.eligible) {
+          const evaluation = noRuleEvidence.safeParse(evidence).data?.evaluation;
+          if (
+            !evaluation ||
+            evaluation.organizationId !== organizationId ||
+            evaluation.subjectUserId !== userId ||
+            evaluation.sourceReference !== orderId ||
+            this.orders.has(orderKey) ||
+            this.completions.has(key)
+          )
+            return null;
+          return noRule;
+        }
         const added = this.record(authorized, evidence, readReversal);
         if (added !== null && added > 0)
           this.completions.set(key, { orderId, claim: { ...claim } });
@@ -788,13 +816,13 @@ export class PurchasePostingSimulation {
         settledAt !== claim.settledAt
       )
         return null;
-      const addedPoints = await this.store.complete(
+      const completion = await this.store.complete(
         scope,
         claim,
         this.readFixture,
         this.readReversal,
       );
-      return addedPoints === null ? null : { addedPoints };
+      return typeof completion === 'number' ? { addedPoints: completion } : completion;
     } catch {
       return null;
     }
@@ -822,10 +850,12 @@ interface PurchaseFixtureAdapters {
 const delivery = eventEnvelopeSchema.extend({
   payload: z.looseObject({ settlementId: settlementIdSchema, completedAt: z.string() }),
 });
-const frozenEvaluation = evidenceSchema.shape.evaluation.extend({
+const provenance = {
   eventId: eventEnvelopeSchema.shape.eventId,
   occurredAt: z.date(),
-});
+};
+const frozenEvaluation = evidenceSchema.shape.evaluation.extend(provenance);
+const frozenNoRule = noRuleEvidence.shape.evaluation.extend(provenance);
 
 function reservationReader({
   reservation,
@@ -837,7 +867,11 @@ function reservationReader({
   const originals = new Map<
     string,
     {
-      decision: Extract<PurchasePointsDecision, { eligible: true }>;
+      decision: Extract<
+        PurchasePointsDecision,
+        { eligible: true } | { reason: 'NO_ELIGIBLE_RULE' }
+      >;
+      userId: string;
       eventId: string;
       payload: z.infer<typeof delivery>['payload'];
     }
@@ -882,21 +916,26 @@ function reservationReader({
       z.date().parse(input.asOf),
     );
 
-    if (decision.eligible) {
-      if (originals.has(key) || decision.userId !== userId) return null;
-      originals.set(key, { decision, eventId: event.eventId, payload: event.payload });
+    if (decision.eligible || decision.reason === 'NO_ELIGIBLE_RULE') {
+      if (originals.has(key) || (decision.eligible && decision.userId !== userId)) return null;
+      originals.set(key, { decision, userId, eventId: event.eventId, payload: event.payload });
     } else if (decision.reason !== 'ALREADY_EVALUATED') return null;
 
     const original = originals.get(key);
     if (
       !original ||
-      original.decision.userId !== userId ||
+      original.userId !== userId ||
       !isDeepStrictEqual(original.payload, event.payload)
     )
       return null;
-    const frozen = await readFrozen({ ...original.decision.source });
+    const frozen = await readFrozen({
+      organizationId,
+      triggerEvent: 'ORDER_COMPLETED',
+      sourceReference: orderId,
+    });
     if (!frozen) return null;
-    const { eventId, occurredAt, ...evaluation } = frozenEvaluation.parse(frozen.evaluation);
+    const schema = original.decision.eligible ? frozenEvaluation : frozenNoRule;
+    const { eventId, occurredAt, ...evaluation } = schema.parse(frozen.evaluation);
     if (
       eventId !== original.eventId ||
       occurredAt.getTime() !== Date.parse(event.payload.completedAt)

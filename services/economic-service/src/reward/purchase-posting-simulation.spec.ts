@@ -1,6 +1,7 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import {
+  purchasePostingFixtureProvider,
   PurchasePostingFixtureStore,
   PurchasePostingSimulation,
 } from './purchase-posting-simulation';
@@ -31,11 +32,12 @@ const buyer = {
 
 // Run the reservation path with synthetic owner/settlement responses. Capture
 // the actual evaluation and detail insert parameters independently of its return.
-async function reserve(
+function reservationFixture(
   { organizationId, orderId, userId }: typeof first,
   used: bigint,
   returnClear = true,
   additionalRules: { id: string; used: bigint }[] = [],
+  evaluated = false,
 ) {
   const settlementId = orderId.replace('ORD', 'STL');
   const transactionId = orderId.replace('ORD', 'TXN');
@@ -119,7 +121,7 @@ async function reserve(
           historyId: BigInt(index + 1),
           effectiveAt: at,
           cutoverAt: at,
-          evaluated: false,
+          evaluated,
           used,
           reservations: 0n,
         })),
@@ -139,6 +141,21 @@ async function reserve(
     },
   };
   const profile = { provinceId: 'test', modules: ['parts', 'rewards'] };
+  return { event, marketplace, db, profile, tx, settlementId };
+}
+
+async function reserve(
+  scope: typeof first,
+  used: bigint,
+  returnClear = true,
+  additionalRules: { id: string; used: bigint }[] = [],
+) {
+  const { event, marketplace, db, profile, tx, settlementId } = reservationFixture(
+    scope,
+    used,
+    returnClear,
+    additionalRules,
+  );
   const decision = await reservePurchasePoints(event, { marketplace, db, profile }, at);
   if (!decision.eligible) return { settlementId, decision, evaluation: null, details: [] };
   const [, tenant, trigger, reference, , outcome, ruleIds, subjectUserId] =
@@ -234,6 +251,89 @@ describe('isolated purchase posting simulation', () => {
     };
     return { purchase, route, settled };
   }
+
+  it('requires the original capped decision and matching frozen proof on duplicate deliveries', () =>
+    runWithContext(principal, async () => {
+      const { purchase, route, settled } = settlementFor(first);
+      const { event, marketplace, db, profile, tx } = reservationFixture(first, 20n);
+      const reservation = { db, marketplace, profile };
+      const readFrozen = jest.fn().mockResolvedValueOnce(null);
+      const provider = purchasePostingFixtureProvider(() => ({
+        reservation,
+        readDelivery: async () => ({ event, asOf: at }),
+        resolveSettlement: async () => route,
+        readFrozen,
+        readReversal: clear,
+        reversalDb: { $queryRaw: jest.fn() },
+      }));
+      const simulation = await provider.useFactory();
+      expect(await simulation.deliver(settled)).toBeNull();
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+      const source = { organizationId, triggerEvent, sourceReference: first.orderId };
+      expect(readFrozen).toHaveBeenCalledWith(source);
+      const [, tenant, trigger, reference, eventId, outcome, ruleIds, subjectUserId, occurredAt] =
+        tx.$executeRaw.mock.calls[1];
+      expect([
+        tenant,
+        trigger,
+        reference,
+        eventId,
+        outcome,
+        ruleIds,
+        subjectUserId,
+        occurredAt,
+      ]).toEqual([
+        organizationId,
+        triggerEvent,
+        first.orderId,
+        event.eventId,
+        'NO_RULE',
+        [],
+        userId,
+        at,
+      ]);
+      const evaluation = {
+        ...source,
+        eventId,
+        outcome,
+        ruleIds,
+        subjectUserId,
+        occurredAt,
+        origin: 'EVENT',
+      };
+      const duplicate = async (target = simulation) => {
+        const retry = reservationFixture(first, 0n, true, [], true);
+        reservation.db = retry.db;
+        const result = await target.deliver(settled);
+        expect(retry.tx.$executeRaw).toHaveBeenCalledTimes(1);
+        return result;
+      };
+      readFrozen.mockResolvedValue({ evaluation, details: [] });
+      // Another app has no authenticated original, even if the rows look valid.
+      expect(await duplicate(await provider.useFactory())).toBeNull();
+      for (const mismatch of [
+        { organizationId: supplier },
+        { subjectUserId: 'USR-TEST-OTHER' },
+        { sourceReference: second.orderId },
+        { eventId: 'another-event' },
+        { occurredAt: new Date(at.getTime() + 1) },
+        { ruleIds: [ruleId] },
+        { outcome: 'EVALUATED' },
+      ]) {
+        readFrozen.mockResolvedValueOnce({
+          evaluation: { ...evaluation, ...mismatch },
+          details: [],
+        });
+        expect(await duplicate()).toBeNull();
+      }
+      readFrozen.mockResolvedValueOnce({
+        evaluation,
+        details: [{ ruleId, points: 15, periodKey: '2026-03' }],
+      });
+      expect(await duplicate()).toBeNull();
+      expect(await duplicate()).toStrictEqual({ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' });
+      expect(simulation.reversal(purchase)).toBeNull();
+    }));
 
   async function postedSettlement() {
     const { purchase, route, settled } = settlementFor(first);
