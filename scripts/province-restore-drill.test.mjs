@@ -28,6 +28,15 @@ test('snapshot queries fingerprint each transaction table separately for both fi
   const tables = new Map([
     ['rasta_marketplace', ['"order"', 'order_line']],
     ['rasta_procurement', ['demand_request', 'demand_aggregation', 'rfq', 'quotation']],
+    [
+      'rasta_economic',
+      [
+        'payment_intent',
+        'payment_reconciliation_task',
+        'payment_reconciliation_resolution',
+        'ledger_entry',
+      ],
+    ],
   ]);
   assert.deepEqual([...TRANSACTION_CHECKS.keys()], [...tables.keys()]);
   for (const [database, { sql, columns }] of TRANSACTION_CHECKS) {
@@ -38,6 +47,7 @@ test('snapshot queries fingerprint each transaction table separately for both fi
       tables.get(database),
     );
     assert.equal(columns, scoped.length);
+    assert.equal(sql.match(/encode\(sha256\(convert_to\(jsonb_agg/g)?.length, columns);
     assert.equal(
       sql.match(/jsonb_agg\(to_jsonb\(t\) ORDER BY t\.id COLLATE "C"\)/g)?.length,
       columns,
@@ -54,6 +64,7 @@ const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }
 // the same table order as TRANSACTION_CHECKS. JSON here is local to the fixture.
 const tenants = ['ORG-DRILL-A', 'ORG-DRILL-B'];
 const firstQuoteRial = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
+const paymentMinor = BigInt(Number.MAX_SAFE_INTEGER) + 10n;
 /** @type {Record<string, {organizationId: string, id: string}[][]>} */
 const records = {
   rasta_marketplace: tenants.map((organizationId, i) => [
@@ -71,13 +82,42 @@ const records = {
       amountRial: (firstQuoteRial + BigInt(i)).toString(),
     },
   ]),
+  rasta_economic: tenants.map((organizationId, i) => [
+    {
+      organizationId,
+      id: 'intent-' + i,
+      simulated: true,
+      amountMinor: paymentMinor.toString(),
+      currency: 'IRR',
+    },
+    { organizationId, id: 'task-' + i, paymentIntentId: 'intent-' + i },
+    {
+      organizationId,
+      id: 'resolution-' + i,
+      paymentIntentId: 'intent-' + i,
+      taskId: 'task-' + i,
+      evidenceReference: 'private synthetic reference ' + i,
+    },
+    {
+      organizationId,
+      id: 'entry-' + i,
+      journalId: 'synthetic-journal',
+      direction: i === 0 ? 'DEBIT' : 'CREDIT',
+      amountMinor: paymentMinor.toString(),
+      currency: 'IRR',
+    },
+  ]),
 };
 
-/** @param {{organizationId: string}[][]} rows @returns {string[][]} */
+// An empty table for one tenant produces SQL NULL, never a hash of an empty row.
+/** @overload @param {{organizationId: string}[][]} rows @returns {string[][]} */
+/** @param {({organizationId: string} | null)[][]} rows @returns {(string | null)[][]} */
 function fingerprints(rows) {
   return rows.map((tables) => [
-    tables[0].organizationId,
-    ...tables.map((row) => createHash('sha256').update(JSON.stringify(row)).digest('hex')),
+    tables.find((row) => row !== null)?.organizationId ?? null,
+    ...tables.map((row) =>
+      row === null ? null : createHash('sha256').update(JSON.stringify(row)).digest('hex'),
+    ),
   ]);
 }
 const transactions = Object.fromEntries(
@@ -294,11 +334,21 @@ test('misrouted upgrade recovers the pinned build with all restored markers and 
     '/v1/rfqs',
     '/v1/rfqs/R1/quotations/mine',
   ]);
-  assert.doesNotMatch(
-    JSON.stringify(report),
-    /ORG-DRILL-|آزمایش|quote-|amountRial|900719925474099/,
-  );
+  const output = JSON.stringify(report);
+  assert.doesNotMatch(output, /ORG-DRILL-|آزمایش|quote-|amountRial|900719925474099/);
+  assertNoPaymentDetails(output);
 });
+
+/** @param {string} output */
+function assertNoPaymentDetails(output) {
+  assert.doesNotMatch(
+    output,
+    /intent-[01]|task-[01]|resolution-[01]|entry-[01]|synthetic-journal|private synthetic|amountMinor|evidenceReference/,
+  );
+  assert.ok(!output.includes(paymentMinor.toString()));
+  for (const [, ...hashes] of transactions.rasta_economic)
+    for (const hash of hashes) assert.ok(!output.includes(hash));
+}
 
 test('snapshot rejects cross-revision, cross-archive and incomplete source evidence before startup', async (t) => {
   const { bundle, drill, state } = fixture(t, 'clean', profile, true);
@@ -310,11 +360,19 @@ test('snapshot rejects cross-revision, cross-archive and incomplete source evide
     profileDigest: JSON.parse(trusted.restoreManifest).profileDigest,
   };
   let started = false;
+  const withoutEconomic = { ...transactions };
+  delete withoutEconomic.rasta_economic;
   for (const restoreManifest of [
     raw.replace(revision, '0'.repeat(40)),
     raw.replace(trusted.dumpManifestSha256, '0'.repeat(64)),
     raw.replace('{', '{"revision":"duplicate",'),
     raw.replace(JSON.stringify(transactions.rasta_procurement[1][2]), 'null'),
+    JSON.stringify({ ...trusted, transactions: withoutEconomic }),
+    raw.replace(JSON.stringify(transactions.rasta_economic[1][3]), 'null'),
+    raw.replace(
+      JSON.stringify(transactions.rasta_economic[0]),
+      JSON.stringify(transactions.rasta_economic[1]),
+    ),
   ]) {
     await assert.rejects(
       restoreProvinceFixtures(
@@ -434,6 +492,51 @@ for (const fault of [
     assert.equal(selections, fault === 'changed build' ? 2 : 3);
     assert.equal(existsSync(directory), false);
     assert.deepEqual(source.state.restores, databases);
+  });
+}
+
+for (const fault of [
+  'missing payment intent',
+  'changed payment amount',
+  'detached reconciliation task',
+  'missing reconciliation resolution',
+  'swapped resolution evidence',
+  'changed ledger amount',
+]) {
+  test(`recovery rejects ${fault} with both economic markers intact`, async (t) => {
+    const source = fixture(t, 'clean', profile, true);
+    const file = join(source.root, 'rasta_economic');
+    let selections = 0;
+    await assert.rejects(
+      rollbackProvinceDrill(
+        () => {
+          if (++selections !== 3) return;
+          const data = JSON.parse(readFileSync(file, 'utf8'));
+          const [a, b] = data.records;
+          if (fault === 'missing payment intent') b[0] = null;
+          if (fault === 'changed payment amount') a[0].amountMinor = (paymentMinor + 1n).toString();
+          if (fault === 'detached reconciliation task') a[1].paymentIntentId = b[0].id;
+          if (fault === 'missing reconciliation resolution') a[2] = null;
+          if (fault === 'swapped resolution evidence')
+            [a[2].evidenceReference, b[2].evidenceReference] = [
+              b[2].evidenceReference,
+              a[2].evidenceReference,
+            ];
+          if (fault === 'changed ledger amount') b[3].amountMinor = (paymentMinor - 1n).toString();
+          writeFileSync(file, JSON.stringify(data));
+        },
+        'misrouted',
+        disposable(source),
+      ),
+      { message: 'Province rollback drill failed during recovery verification.' },
+    );
+    assert.equal(selections, 3);
+    assert.deepEqual(source.state.restores, databases);
+    assert.equal(source.state.readbacks.at(-1), 'rasta_economic');
+    assert.deepEqual(
+      JSON.parse(readFileSync(file, 'utf8')).rows,
+      tenants.map((id) => [id, 'rasta_economic/' + id + '/' + revision]),
+    );
   });
 }
 
@@ -647,6 +750,7 @@ function guardedFixture(t, markers = 'clean', versioned = false) {
     );
     assert.ifError(result.error);
     const raw = readFileSync(reportPath, 'utf8');
+    assertNoPaymentDetails(raw + result.stdout + result.stderr);
     assert.doesNotMatch(
       raw + result.stdout + result.stderr,
       /ORG-DRILL-|private synthetic|آزمایش|900719925474099[34]|quote-[01]/,
@@ -686,7 +790,7 @@ const restoredDatabase = (db) => [
 ];
 const restored = databases.flatMap(restoredDatabase);
 
-test('guarded snapshot CLI verifies both transaction owners and tenants again after route rollback', (t) => {
+test('guarded snapshot CLI verifies all transaction owners and both tenants again after route rollback', (t) => {
   const { execute, bundle } = guardedFixture(t, 'clean', true);
   const { report, operations, status, stderr } = execute();
   assert.equal(status, 0, stderr);
@@ -705,7 +809,11 @@ test('guarded snapshot CLI verifies both transaction owners and tenants again af
   assert.equal(report.province.restored, 'previous');
   assert.equal(report.province.failedRoute, '/v1/rewards/me');
   assert.equal(report.province.enabled.length, 5);
-  const owners = ['transactions rasta_marketplace', 'transactions rasta_procurement'];
+  const owners = [
+    'transactions rasta_economic',
+    'transactions rasta_marketplace',
+    'transactions rasta_procurement',
+  ];
   assert.deepEqual(
     operations.filter((op) => op.startsWith('transactions ')),
     [...owners, ...owners],
@@ -716,6 +824,22 @@ test('guarded snapshot CLI verifies both transaction owners and tenants again af
     [...checks, ...checks],
   );
   t.diagnostic(JSON.stringify(recovery));
+});
+
+test('guarded snapshot CLI rejects payment evidence from the other tenant before selection', (t) => {
+  const { execute, trusted, bundle } = guardedFixture(t, 'clean', true);
+  const [a, b] = transactions.rasta_economic;
+  writeFileSync(join(trusted, 'restore-manifest.json'), bundle.restoreManifest.replace(a[1], b[1]));
+  const { report, operations, status } = execute();
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.equal(report.province, undefined);
+  assert.equal(report.cleanup.passed, true);
+  assert.deepEqual(operations.slice(-3), [
+    'marker rasta_economic/ORG-DRILL-A/' + revision,
+    'marker rasta_economic/ORG-DRILL-B/' + revision,
+    'transactions rasta_economic',
+  ]);
 });
 
 test('guarded snapshot CLI refuses a different bundle revision before destination setup', (t) => {
