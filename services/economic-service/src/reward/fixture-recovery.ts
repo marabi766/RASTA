@@ -30,7 +30,7 @@ const start = z.strictObject({
   purchaseLimit: purchaseHistoryRequest.shape.limit,
   issuanceLimit: issuanceHistoryRequest.shape.limit.unwrap().prefault(issuanceHistoryDefaultLimit),
 });
-const tenantScope = start.pick({ organizationId: true });
+export const tenantScope = start.pick({ organizationId: true });
 // Check length before Zod walks the array, including sparse or invalid batches.
 function boundedSignals<T extends z.ZodType>(limit: number, signal: T) {
   return z
@@ -46,6 +46,26 @@ const retained = tenantScope.extend({
     }),
   ),
 });
+export const retainedSignals = retained.refine(
+  ({ organizationId, purchases, issuances }) =>
+    purchases.every(
+      ({ organizationId: tenant, payload: event }) =>
+        tenant === organizationId &&
+        event.tenantId === organizationId &&
+        event.payload.organizationId === organizationId &&
+        event.payload.payerOrganizationId === organizationId,
+    ) && issuances.every((signal) => signal.organizationId === organizationId),
+);
+// Only the trusted journal wire format converts JSON strings into dates.
+export const storedSignals = retained.extend({
+  purchases: boundedSignals(
+    purchaseHistoryMaxLimit,
+    completionRecord.extend({
+      createdAt: z.iso.datetime({ precision: 3 }),
+    }),
+  ),
+});
+
 type ReplayResult = {
   purchases: PurchaseCompletionResult[];
   issuances: Awaited<ReturnType<LocalIssuanceDispatcher['dispatch']>>[];
@@ -125,21 +145,9 @@ export class RewardFixtureRecovery {
       !(this.issuances instanceof IssuancePostingSimulation)
     )
       return null;
-    const batch = retained.safeParse(input).data;
+    const batch = retainedSignals.safeParse(input).data;
     if (!batch || !canAccessPurchaseReservation(batch.organizationId)) return null;
     const { organizationId } = batch;
-    if (
-      batch.purchases.some(
-        ({ organizationId: tenant, payload: event }) =>
-          tenant !== organizationId ||
-          event.tenantId !== organizationId ||
-          event.payload.organizationId !== organizationId ||
-          event.payload.payerOrganizationId !== organizationId,
-      ) ||
-      batch.issuances.some((signal) => signal.organizationId !== organizationId)
-    )
-      return null;
-
     const purchases = new LocalPurchaseDispatcher(this.purchases, env);
     const issuances = new LocalIssuanceDispatcher(this.issuances, env);
     const result: ReplayResult = { purchases: [], issuances: [], retry: false };

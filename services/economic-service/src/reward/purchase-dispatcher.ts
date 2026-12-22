@@ -29,6 +29,23 @@ export const completionRecord = z.strictObject({
   streamSeq: z.number().int().positive(),
 });
 
+// Journal admission checks the entire batch before either stream can post.
+export function matchesCompletion(source: z.infer<typeof completionRecord>): boolean {
+  const event = source.payload;
+  return (
+    !event.anonymous &&
+    source.id === event.eventId &&
+    source.organizationId === event.tenantId &&
+    source.aggregateId === event.aggregateId &&
+    source.correlationId === event.correlationId &&
+    source.createdAt.toISOString() === event.occurredAt &&
+    source.streamSeq === event.streamSeq &&
+    source.partitionKey === event.streamKey &&
+    source.partitionKey === resolvePartitionKey(event.eventName, event.payload).key &&
+    isDeepStrictEqual(source.headers, envelopeHeaders(event))
+  );
+}
+
 const reversalRecord = purchaseReversalSignal.strict();
 
 /** Explicit test harness only. Never subscribes, publishes or establishes a caller context. */
@@ -60,22 +77,9 @@ export class LocalPurchaseDispatcher {
     const parsed = completionRecord.safeParse(input);
     if (!parsed.success) return null;
     const source = parsed.data;
-    const event = source.payload;
-    if (
-      event.anonymous ||
-      source.id !== event.eventId ||
-      source.organizationId !== event.tenantId ||
-      source.aggregateId !== event.aggregateId ||
-      source.correlationId !== event.correlationId ||
-      source.createdAt.toISOString() !== event.occurredAt ||
-      source.streamSeq !== event.streamSeq ||
-      source.partitionKey !== event.streamKey ||
-      source.partitionKey !== resolvePartitionKey(event.eventName, event.payload).key ||
-      !isDeepStrictEqual(source.headers, envelopeHeaders(event))
-    )
-      return null;
+    if (!matchesCompletion(source)) return null;
 
-    const result = await this.simulation.deliver(event);
+    const result = await this.simulation.deliver(source.payload);
     return result && 'compensatedGrants' in result ? null : result;
   }
 }
