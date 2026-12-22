@@ -35,7 +35,9 @@ const CLAIM_PATH = /^\/assets\/([^/#]+)#insurance-claims$/;
 const POLICY_PATH = /^\/assets\/([^/?#]+)$/;
 const expiringPolicyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 const expiredPolicyId = prefixedIdSchema(ID_PREFIXES.insurancePolicy);
+const rewardSubject = z.string().regex(/^[a-f0-9]{64}$/);
 type InboxItem = z.infer<typeof message> & {
+  reward?: true;
   orderId?: string;
   returnId?: string;
   insurance?: { kind: 'claims' | 'expiry'; assetId: string };
@@ -49,6 +51,15 @@ function inboxItem({
   actionPath,
   ...item
 }: z.infer<typeof notification>): InboxItem {
+  if (ruleKey === 'reward.granted' || ruleKey === 'reward.level-changed') {
+    const expected = ruleKey === 'reward.granted' ? 'Reward' : 'RewardBalance';
+    // The subject is a private recipient digest. Only the destination flag reaches the UI.
+    return subjectType === expected &&
+      actionPath === '/rewards' &&
+      rewardSubject.safeParse(subjectId).success
+      ? { ...item, reward: true }
+      : item;
+  }
   if (ruleKey === 'insurance.expiring' || ruleKey === 'insurance.expired') {
     const policyId = ruleKey === 'insurance.expiring' ? expiringPolicyId : expiredPolicyId;
     if (

@@ -1,10 +1,13 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+import { notFound } from 'next/navigation';
 
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { RELEASE_QUERY } from '@/lib/release-messages';
 
 import { contextTagFor } from './context-tag';
 import { webServerEnv } from './env';
+import { tokenPerson } from './realm-roles';
 import type { WebSession } from './session';
 import { actingOrganizationId } from './session-organization';
 
@@ -53,6 +56,22 @@ export function pageContext(session: WebSession): string {
 }
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
+const NOTICE_OWNER = 'noticeOwner';
+
+function noticeOwnerTag(session: WebSession): string | undefined {
+  const actor = tokenPerson(session.accessToken)?.actorId;
+  const organization = actingOrganizationId(session);
+  if (!actor || !organization) return undefined;
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(JSON.stringify(['rasta-web/notice-owner/v1', organization, session.subject, actor]))
+    .digest('base64url');
+}
+
+/** Personal notices must stop before a page falls back to another owner's default view. */
+export function personalNoticeHref(session: WebSession, path: string): string | undefined {
+  const owner = noticeOwnerTag(session);
+  return owner ? pageHref(session, path, { [NOTICE_OWNER]: owner }) : undefined;
+}
 
 /**
  * Whether `received` is the tag `expected`. Anything that is not a canonical
@@ -103,10 +122,17 @@ function validateQuery(session: WebSession, query: Params): PageParamsResult {
   // Resolve the session's pinned organization even for a bare link.
   const expected = pageContext(session);
   const tag = query[CONTEXT_PARAM];
+  const valid = sameTag(tag, expected);
+  if (query[NOTICE_OWNER] !== undefined) {
+    const owner = noticeOwnerTag(session);
+    if (!valid || !owner || !sameTag(query[NOTICE_OWNER], owner)) notFound();
+  }
   if (tag === undefined) return { kind: 'bare', params: {} };
-  if (!sameTag(tag, expected)) return { kind: 'rejected', params: {} };
+  if (!valid) return { kind: 'rejected', params: {} };
   const params: PageParams = Object.fromEntries(
-    Object.entries(query).filter(([name]) => name !== CONTEXT_PARAM && name !== RELEASE_QUERY),
+    Object.entries(query).filter(
+      ([name]) => name !== CONTEXT_PARAM && name !== RELEASE_QUERY && name !== NOTICE_OWNER,
+    ),
   );
   // The release outcome is signed and read by one function; to a page the key does not exist.
   const token = query[RELEASE_QUERY];
