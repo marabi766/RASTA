@@ -3,23 +3,37 @@
 import { CheckCircle2, Files, RotateCcw, ShieldCheck } from 'lucide-react';
 import { useId, useRef, useState, type ChangeEvent, type ReactElement } from 'react';
 import { Button } from '@/ui';
-import { inspectBackup, MAX_LIST_BYTES, type BackupTarget } from './province-backup';
+import { databaseName, inspectFiles, MAX_LIST_BYTES, type BackupTarget } from './province-backup';
+import { inspectDrill, type Evidence } from './province-drill';
 
 const fa = new Intl.NumberFormat('fa-IR');
-type Result = ReturnType<typeof inspectBackup> | { kind: 'reading' | 'unreadable' } | null;
+type Result = Awaited<ReturnType<typeof inspectFiles>> | { kind: 'reading' | 'unreadable' } | null;
+const pickerStyle =
+  'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
+const messages: Record<Evidence | 'reading', string> = {
+  reading: 'در حال بررسی گزارش تمرین…',
+  unverified:
+    'شواهد تأیید نشد. گزارش نهایی تمرین نسخه‌دار را پس از پایان موفق تمرین و پاک‌سازی انتخاب کنید.',
+  mismatch:
+    'شواهد با فهرست، نمایه یا مشخصات ساخت‌ها هم‌خوانی ندارد. گزارش مربوط به همین فهرست و نمایه را پیدا کنید و شناسه‌های ساخت را با مرجع معتبر بسنجید.',
+  incomplete:
+    'پوشش سرویس‌ها در گزارش ناقص است. تمرین را با مجموعهٔ کامل سرویس‌ها در محیط جداگانه تکرار کنید.',
+  matching:
+    'شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است. طبق گزارش، ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد و ساخت قبلی بازگردانده شد. نسخهٔ کد را با نسخهٔ مورد تأیید بسنجید و بازیابی فایل‌های اصلی را در محیط جداگانه بیازمایید.',
+};
 
 function Findings({ result }: { result: Result }): ReactElement | null {
   if (!result) return null;
   switch (result.kind) {
     case 'reading':
-      return <p>در حال بررسی دو فهرست…</p>;
+      return <p>در حال بررسی فهرست‌ها…</p>;
     case 'unreadable':
-      return <p>خواندن فایل‌ها ممکن نشد. دو فهرست را دوباره انتخاب کنید.</p>;
+      return <p>خواندن فایل‌ها ممکن نشد. دوباره انتخاب کنید.</p>;
     case 'invalid':
       return (
         <p>
-          دو فهرست معتبر از نوع JSON انتخاب کنید. حجم هر فایل باید حداکثر ۶۴ کیلوبایت باشد. موارد
-          تکراری یا خارج از پیکربندی پذیرفته نمی‌شوند.
+          دو فهرست معتبر یا فقط فهرست پشتیبان را از نوع JSON انتخاب کنید. حجم هر فایل باید حداکثر ۶۴
+          کیلوبایت باشد. موارد تکراری یا خارج از پیکربندی پذیرفته نمی‌شوند.
         </p>
       );
     case 'mismatch':
@@ -41,6 +55,13 @@ function Findings({ result }: { result: Result }): ReactElement | null {
           )}
         </div>
       );
+    case 'dump':
+      return (
+        <p>
+          فهرست پشتیبان شامل {fa.format(result.count)} سرویس و {fa.format(result.bytes)} بایت است.
+          فهرست بازیابی بررسی نشده است.
+        </p>
+      );
     case 'listed':
       return (
         <div className="space-y-1">
@@ -58,42 +79,69 @@ function Findings({ result }: { result: Result }): ReactElement | null {
   }
 }
 
-export function ProvinceBackup({
-  services,
-  source,
-}: {
+interface Props {
   services: readonly BackupTarget[];
   source: string;
-}): ReactElement {
+}
+
+export function ProvinceBackup(props: Props): ReactElement {
+  const key = JSON.stringify([props.source, props.services.map(databaseName)]);
+  return <BackupView key={key} {...props} />;
+}
+
+function BackupView({ services, source }: Props): ReactElement {
   const hint = useId();
   const picker = useId();
   const label = useId();
+  const reportHint = useId();
+  const reportPicker = useId();
+  const reportLabel = useId();
   const ticket = useRef(0);
   const control = useRef<HTMLInputElement>(null);
   const [result, setResult] = useState<Result>(null);
-  function reset() {
+  const [evidence, setEvidence] = useState<Evidence | 'reading' | null>(null);
+  const coverage = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
+  function reset(): void {
     ticket.current++;
     setResult(null);
+    setEvidence(null);
   }
-  async function select(event: ChangeEvent<HTMLInputElement>) {
+  async function select(event: ChangeEvent<HTMLInputElement>): Promise<void> {
     const current = ++ticket.current;
     const files = Array.from(event.currentTarget.files ?? []);
     event.currentTarget.value = '';
-    if (files.length !== 2 || files.some((f) => !f.size || f.size > MAX_LIST_BYTES)) {
-      setResult({ kind: 'invalid' });
-      return;
-    }
+    setEvidence(null);
     setResult({ kind: 'reading' });
     try {
-      const both = await Promise.all(files.map((file) => file.text()));
-      if (current === ticket.current) setResult(inspectBackup(both, source, services));
+      const next = await inspectFiles(files, source, services);
+      if (current === ticket.current) setResult(next);
     } catch {
       if (current === ticket.current) setResult({ kind: 'unreadable' });
     }
   }
 
+  async function selectReport(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const current = ++ticket.current;
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = '';
+    const [file] = files;
+    if (!coverage?.manifestHash || files.length !== 1 || !file.size || file.size > MAX_LIST_BYTES) {
+      setEvidence('unverified');
+      return;
+    }
+    setEvidence('reading');
+    try {
+      const raw = await file.text();
+      if (current === ticket.current)
+        setEvidence(inspectDrill(raw, coverage.manifestHash, source, services));
+    } catch {
+      if (current === ticket.current) setEvidence('unverified');
+    }
+  }
+
   return (
     <details
+      dir="rtl"
       className="min-w-0 border-t border-border pt-3"
       onToggle={(event) => {
         if (!event.currentTarget.open) reset();
@@ -106,16 +154,15 @@ export function ProvinceBackup({
       </summary>
       <div className="mt-3 space-y-3 text-sm leading-7 text-content">
         <p id={hint} className="text-content-muted">
-          دو فهرست بازیابی و پشتیبان را هم‌زمان انتخاب کنید. مرورگر فقط فهرست‌های JSON را با
-          پیکربندی فعلی مقایسه می‌کند. هیچ فایلی به سرور فرستاده نمی‌شود.
+          دو فهرست بازیابی و پشتیبان را هم‌زمان انتخاب کنید. برای بررسی گزارش تمرین، فهرست پشتیبان
+          به‌تنهایی کافی است. بررسی فایل‌های JSON در همین مرورگر انجام می‌شود. فایل‌ها و نام آن‌ها
+          به سرور فرستاده نمی‌شوند.
         </p>
         <div className="flex flex-wrap items-center gap-3">
-          <label
-            htmlFor={picker}
-            className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2"
-          >
+          <label htmlFor={picker} className={pickerStyle}>
             <Files size={17} aria-hidden />
             <span id={label}>انتخاب دو فهرست</span>
+            <span>یا فقط فهرست پشتیبان</span>
             <input
               id={picker}
               aria-labelledby={label}
@@ -143,7 +190,39 @@ export function ProvinceBackup({
         </div>
         <div role="status" aria-atomic="true" className="break-words">
           <Findings result={result} />
+          {coverage && !coverage.manifestHash && (
+            <p>
+              محاسبهٔ اثر انگشت فهرست ممکن نشد. برای بررسی گزارش، فایل اصلی را در مرورگری با
+              پشتیبانی از محاسبهٔ هش و روی اتصال امن انتخاب کنید.
+            </p>
+          )}
         </div>
+        {coverage?.manifestHash && (
+          <div className="space-y-2 border-t border-border pt-3">
+            <p className="font-semibold">شواهد تمرین بازیابی و بازگشت</p>
+            <p id={reportHint} className="text-content-muted">
+              گزارش نهایی تمرین با داده‌های ساختگی را در قالب JSON تا ۶۴ کیلوبایت انتخاب کنید. این
+              مقایسه اصالت یا تازگی گزارش، سلامت پشتیبان یا بازیابی واقعی پایگاه داده را تأیید
+              نمی‌کند.
+            </p>
+            <label htmlFor={reportPicker} className={pickerStyle}>
+              <Files size={17} aria-hidden />
+              <span id={reportLabel}>انتخاب گزارش تمرین</span>
+              <input
+                id={reportPicker}
+                type="file"
+                accept=".json,application/json"
+                aria-labelledby={reportLabel}
+                aria-describedby={reportHint}
+                className="sr-only"
+                onChange={selectReport}
+              />
+            </label>
+            <div role="status" aria-atomic="true">
+              {evidence && <p>{messages[evidence]}</p>}
+            </div>
+          </div>
+        )}
       </div>
     </details>
   );

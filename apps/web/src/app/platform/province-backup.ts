@@ -1,4 +1,4 @@
-// This reads two small CLI manifests, never a database archive. Keep validation
+// This reads small CLI manifests, never a database archive. Keep validation
 // aligned with scripts/{province-bundle-plan,restore-targets}.mjs.
 const digest = /^[a-f0-9]{64}$/;
 export const MAX_LIST_BYTES = 64 * 1024;
@@ -9,7 +9,11 @@ export interface BackupTarget {
 type Coverage =
   | { kind: 'mismatch' | 'invalid' }
   | { kind: 'incomplete'; restore: string[]; dumps: string[] }
-  | { kind: 'listed'; count: number; bytes: bigint };
+  | { kind: 'listed' | 'dump'; count: number; bytes: bigint };
+
+export function databaseName({ service }: BackupTarget): string {
+  return 'rasta_' + service.replaceAll('-', '_');
+}
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -21,10 +25,9 @@ export function inspectBackup(
   services: readonly BackupTarget[],
 ): Coverage {
   const invalid = { kind: 'invalid' } as const;
-  if (contents.length !== 2 || !digest.test(source) || services.length === 0) return invalid;
-  const expected = new Map(
-    services.map(({ service, label }) => ['rasta_' + service.replaceAll('-', '_'), label]),
-  );
+  if (contents.length < 1 || contents.length > 2 || !digest.test(source) || !services.length)
+    return invalid;
+  const expected = new Map(services.map((target) => [databaseName(target), target.label]));
   if (expected.size !== services.length) return invalid;
   const seen = new Set<string>();
   const missing = { targets: [] as string[], dumps: [] as string[] };
@@ -81,8 +84,36 @@ export function inspectBackup(
     }
     missing[key] = [...remaining.values()];
   }
+  if (!seen.has('dumps')) return invalid;
   if (missing.targets.length || missing.dumps.length) {
     return { kind: 'incomplete', restore: missing.targets, dumps: missing.dumps };
   }
-  return { kind: 'listed', count: expected.size, bytes };
+  return { kind: seen.has('targets') ? 'listed' : 'dump', count: expected.size, bytes };
+}
+
+// Hash only a validated dump list. Never reserialize it or retain the file.
+// Valid manifest text is ASCII. File.text() strips a BOM, so refuse to bind
+// evidence if encoding the validated text does not account for every byte.
+export async function inspectFiles(
+  files: File[],
+  source: string,
+  services: readonly BackupTarget[],
+): Promise<Coverage & { manifestHash?: string }> {
+  if (!files.length || files.length > 2 || files.some((f) => !f.size || f.size > MAX_LIST_BYTES))
+    return { kind: 'invalid' };
+  const contents = await Promise.all(files.map((file) => file.text()));
+  const coverage = inspectBackup(contents, source, services);
+  if (coverage.kind !== 'listed' && coverage.kind !== 'dump') return coverage;
+  const index = contents.findIndex((raw) => Object.hasOwn(JSON.parse(raw), 'dumps'));
+  const bytes = new TextEncoder().encode(contents[index]);
+  if (bytes.length !== files[index].size || !globalThis.crypto?.subtle) return coverage;
+  try {
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    const manifestHash = Array.from(new Uint8Array(hash), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('');
+    return { ...coverage, manifestHash };
+  } catch {
+    return coverage;
+  }
 }
