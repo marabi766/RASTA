@@ -3,6 +3,7 @@ import { axe } from 'jest-axe';
 
 import { formatQuantity, isWarehouseId } from '@/lib/inventory-fields';
 import type {
+  MovementPage,
   ReadResult,
   StockItemSummary,
   StockPage,
@@ -14,14 +15,17 @@ import {
   InventoryScreen,
   inventoryHref,
   inventoryView,
+  type InventoryScreenProps,
   type InventorySelection,
+  type InventoryWriteView,
 } from './InventoryScreen';
 import { submitInventoryCommand } from './inventory-actions';
-import { pageContext } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { TEST_CONTEXT } from '@/test/page-context';
+import { bindingOf } from '@/test/unresolved-binding';
 import { withContext } from '@/lib/page-context';
 
 /**
@@ -110,6 +114,127 @@ function followReadLink(name: string, href: string, context: string): void {
   fireEvent.click(link);
   expect(submitInventoryCommand).not.toHaveBeenCalled();
 }
+
+describe('movement history recovery', () => {
+  const retry = 'تلاش دوباره برای خواندن دفتر حرکت موجودی';
+  const older = 'حرکت‌های قدیمی‌تر';
+  const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
+  const movementCursor = 'SMV_01HZZZZZZZZZZZZZZZZZZZZZZZ';
+  const operator = (organizationId: string): WebSession => ({
+    subject: 'USR_1',
+    username: 'operator',
+    organizationId,
+    accessToken: actingAccessToken(organizationId, ['ORGANIZATION_ADMIN']),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'test-refresh',
+    csrfToken: 'test-csrf',
+    issuedAt: 1_900_000_000,
+  });
+  const session = operator('ORG_A');
+  const context = pageContext(session);
+  const query = { context, warehouse: WAREHOUSE_ID, productId };
+  const later = { ...query, movementCursor };
+  const href = `/inventory?warehouse=${WAREHOUSE_ID}&productId=${productId}&mcursor=${movementCursor}`;
+  const write: InventoryWriteView = {
+    canOperate: true,
+    csrfToken: session.csrfToken,
+    binding: bindingOf('owner-tag', 'session-tag'),
+    sessionMaxAgeSeconds: 43_200,
+    warehouseForms: [],
+    selectionForms: [
+      {
+        command: 'RECEIVE_STOCK',
+        submission: {
+          id: 'sub_sample_receipt',
+          replay: { token: 'sample-stamp', until: Date.now() + 60_000 },
+        },
+      },
+    ],
+    pageHref: `/inventory?warehouse=${WAREHOUSE_ID}`,
+  };
+  const view = (
+    movements: ReadResult<MovementPage>,
+    current: InventoryScreenProps['query'] = later,
+  ) => (
+    <InventoryScreen
+      warehouses={warehouses([WAREHOUSE])}
+      selection={{ ...selection(OK_WAREHOUSE, stock([{ ...ITEM, productId }])), movements }}
+      query={current}
+      write={write}
+    />
+  );
+  const ledger = (
+    sourceReference: string,
+    nextCursor: string | null = null,
+  ): ReadResult<MovementPage> => ({
+    kind: 'OK',
+    data: {
+      items: [
+        {
+          id: `SMV_${sourceReference}`,
+          stockItemId: ITEM.id,
+          type: 'RECEIPT',
+          onHandDelta: 5,
+          reservedDelta: 0,
+          onHandAfter: 15,
+          reservedAfter: 0,
+          itemVersion: 2,
+          reservationId: null,
+          sourceReference,
+          createdAt: ITEM.updatedAt,
+          bySystem: false,
+        },
+      ],
+      hasMore: nextCursor !== null,
+      nextCursor,
+    },
+  });
+
+  it.each([UNAVAILABLE, MALFORMED])(
+    'recovers the same older page after $kind without repeating a command',
+    async (failure) => {
+      const { rerender } = render(view(ledger('REF_NEW', movementCursor), query));
+      expect(screen.getByRole('link', { name: older })).toHaveAttribute(
+        'href',
+        withContext(context, href),
+      );
+      rerender(view(failure));
+      expect(await screen.findByRole('form', { name: 'ثبت رسید کالا' })).toBeInTheDocument();
+      expect(screen.getByRole('alert')).toHaveTextContent(failure.correlationId);
+      expect(screen.queryByText('REF_NEW')).toBeNull();
+      expect(screen.queryByRole('link', { name: older })).toBeNull();
+      followReadLink(retry, href, context);
+
+      rerender(view(ledger('REF_OLDER')));
+      expect(screen.getByRole('cell', { name: 'REF_OLDER' })).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: retry })).toBeNull();
+      expect(screen.queryByText(failure.correlationId)).toBeNull();
+      expect(submitInventoryCommand).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects the retry selection and cursor after switching organizations', async () => {
+    render(view(UNAVAILABLE));
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name: retry });
+    const params = Object.fromEntries(new URL(link.href).searchParams);
+    await expect(pageParamsWithContext(session, params)).resolves.toEqual({
+      kind: 'valid',
+      params: { warehouse: WAREHOUSE_ID, productId, mcursor: movementCursor },
+    });
+    await expect(pageParamsWithContext(operator('ORG_B'), params)).resolves.toEqual({
+      kind: 'rejected',
+      params: {},
+    });
+    expect(submitInventoryCommand).not.toHaveBeenCalled();
+  });
+
+  it.each(['FORBIDDEN', 'NOT_FOUND'] as const)('withdraws retry on %s', (kind) => {
+    const { rerender } = render(view(UNAVAILABLE));
+    rerender(view({ kind }));
+    expect(screen.queryByRole('link', { name: retry })).toBeNull();
+    expect(screen.queryByRole('link', { name: older })).toBeNull();
+  });
+});
 
 describe('shipments on the current page', () => {
   const props = {
