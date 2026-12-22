@@ -25,7 +25,11 @@ import { createInsuranceService, InsuranceService } from './insurance.service';
 import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import { FixtureNewSaleProvider, InMemoryFixtureAcknowledgements } from './new-sale-issuance';
 import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
-import { simulationResponseSchema, type SimulationRequest } from './renewal-issuance';
+import {
+  simulationResponseSchema,
+  type RenewalIssuanceProvider,
+  type SimulationRequest,
+} from './renewal-issuance';
 
 const assetId = 'AST_01J00000000000000000000000';
 const path = `/v1/assets/${assetId}/insurance-simulations`;
@@ -463,6 +467,10 @@ describe('POST insurance-simulations', () => {
     };
     const quotePath = `/v1/assets/${assetId}/insurance-quotes`;
     const submit = () => post().set('Authorization', `Bearer ${token}`);
+    function renewalService(renewalProvider: RenewalIssuanceProvider): InsuranceService {
+      return Object.assign(service(enabled), { renewalProvider });
+    }
+
     async function review() {
       findFirst.mockImplementation(({ where }) =>
         where.organizationId === asset.organizationId &&
@@ -537,6 +545,89 @@ describe('POST insurance-simulations', () => {
     it('recovers one bound renewal receipt only by status after disconnect and a lookup outage', async () => {
       await checkStatusRecovery(await review(), token);
     });
+
+    it('recovers one lost reply from the injected renewal provider across an app restart', async () => {
+      const evidence = new InMemoryFixtureAcknowledgements();
+      const accepted = randomUUID();
+      const provider = {
+        simulate: jest.fn(async (binding: string) => {
+          await evidence.recordIfAbsent({ source: 'FIXTURE', binding, reference: accepted });
+          throw new Error('Lost fixture response');
+        }),
+        lookup: jest.fn((binding: string) => evidence.lookup(binding)),
+      };
+      await restart(renewalService(provider));
+      const body = await review();
+      const status = { ...body, operation: 'RENEWAL_STATUS' };
+      const uncertain = { status: 'UNVERIFIED' };
+      await post().send(body).expect(401);
+      await submit().set('test-role', 'DRIVER').send(body).expect(403);
+      await submit().set('test-org', 'org-b').send(body).expect(404);
+      expect(provider.simulate).not.toHaveBeenCalled();
+      await submit().send(body).expect(200, uncertain);
+      const [binding] = provider.simulate.mock.calls[0]!;
+      expect(binding).toMatch(/^[a-f0-9]{64}$/);
+      expect(attempts.createMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ organizationId: 'org-a', requestHash: binding }),
+        }),
+      );
+
+      await restart(renewalService(provider));
+      await submit().send(body).expect(200, uncertain);
+      await post().send(status).expect(401);
+      await submit().set('test-org', 'org-b').send(status).expect(404);
+      await submit().set('test-user', 'another').send(status).expect(404);
+      await submit().set('test-role', 'DRIVER').send(status).expect(403);
+      expect(provider.lookup).not.toHaveBeenCalled();
+      const reference = `SIM-${accepted}`;
+      const receipt = {
+        status: 'SIMULATED',
+        reference,
+        receiptProof: expectedProof(token, reference, body),
+      };
+      await submit().send(status).expect('Cache-Control', 'private, no-store').expect(200, receipt);
+      await submit().send(status).expect(200, receipt);
+      await submit().send(body).expect(200, receipt);
+      expect(provider.simulate.mock.calls).toEqual([[binding]]);
+      expect(provider.lookup.mock.calls).toEqual([[binding]]);
+      expect(simulate).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['malformed', 'foreign'] as const)(
+      'keeps %s provider acknowledgements unverified on renewal dispatch and status',
+      async (kind) => {
+        const reference = randomUUID();
+        const reply = async (binding: string): Promise<unknown> => ({
+          source: 'FIXTURE',
+          binding: kind === 'foreign' ? hashRequest({ organizationId: 'org-b', key }) : binding,
+          reference,
+          ...(kind === 'malformed' ? { unexpected: 'private-provider-data' } : {}),
+        });
+        const provider = { simulate: jest.fn(reply), lookup: jest.fn(reply) };
+        await restart(renewalService(provider));
+        const body = await review();
+        const status = { ...body, operation: 'RENEWAL_STATUS' };
+        for (const command of [body, status, body]) {
+          await submit().send(command).expect(200, { status: 'UNVERIFIED' });
+        }
+        expect(provider.simulate).toHaveBeenCalledTimes(1);
+        expect(provider.lookup.mock.calls).toEqual(provider.simulate.mock.calls);
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+        expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+        expect(attempts.updateMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ responseBody: { status: 'TIMED_OUT' } }),
+          }),
+        );
+        const logs = JSON.stringify(audit.mock.calls);
+        expect(logs).not.toContain(reference);
+        expect(logs).not.toContain('private-provider-data');
+      },
+    );
 
     it('recovers the original bound renewal from private evidence after rebuilding the app', async () => {
       await checkLocalRecovery(await review(), token);
