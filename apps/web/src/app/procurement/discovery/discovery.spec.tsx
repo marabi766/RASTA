@@ -7,6 +7,7 @@ import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RfqPage from './[id]/page';
 import { DiscoveryScreen } from './DiscoveryScreen';
+import DiscoveryPage from './page';
 import { checkQuotationStatus } from './quotation-status-actions';
 
 const mockRefresh = jest.fn();
@@ -422,7 +423,7 @@ it('links an aggregation to its RFQ with buyer context', () => {
   );
 });
 
-describe('RFQ detail', () => {
+describe('RFQ pages', () => {
   const gateway = jest.mocked(callGateway);
   const buyer: WebSession = {
     subject: 'user',
@@ -526,7 +527,7 @@ describe('RFQ detail', () => {
     });
   }
 
-  describe('supplier quotation retry', () => {
+  describe('supplier list and quotation retry', () => {
     const supplier = {
       ...buyer,
       organizationId: 'ORG-B',
@@ -548,10 +549,77 @@ describe('RFQ detail', () => {
       query = { ctx: pageContext(supplier), side: 'SUPPLIER' };
       jest.mocked(currentSession).mockResolvedValue(supplier);
       mockRefresh.mockReset();
+      jest.mocked(checkQuotationStatus).mockClear();
     });
     afterEach(() => {
       jest.useRealTimers();
     });
+
+    async function retryList(): Promise<void> {
+      const searchParams = Promise.resolve({
+        ctx: pageContext(supplier),
+        view: 'supplier',
+        status: 'PUBLISHED',
+        cursor: 'RFQ-2+&side=BUYER',
+      });
+      const list = (): Promise<React.JSX.Element> => DiscoveryPage({ searchParams });
+      const { rerender } = render(await list());
+      expect(screen.getByText('COR-503')).toBeInTheDocument();
+      expect(screen.getByRole('combobox')).toHaveValue('PUBLISHED');
+      expect(screen.queryByText('product-marker')).toBeNull();
+      expect(gateway).toHaveBeenCalledTimes(1);
+
+      // An unapplied edit must not change the page being retried or mislabel its rows.
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: 'CLOSED' } });
+      let refreshed: Promise<React.JSX.Element> | undefined;
+      mockRefresh.mockImplementationOnce(() => {
+        refreshed = list();
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره' }));
+      expect(mockRefresh).toHaveBeenCalledTimes(1);
+      if (!refreshed) throw new Error('Expected a fresh supplier list read');
+      rerender(await refreshed);
+
+      expect(gateway).toHaveBeenCalledTimes(2);
+      for (const [call] of gateway.mock.calls) {
+        expect(call.method ?? 'GET').toBe('GET');
+        expect(call.credential.organizationId).toBe(supplier.organizationId);
+        expect(call.path).toBe(
+          '/v1/rfqs?side=SUPPLIER&limit=20&status=PUBLISHED&cursor=RFQ-2%2B%26side%3DBUYER',
+        );
+      }
+      expect(checkQuotationStatus).not.toHaveBeenCalled();
+      expect(screen.getByRole('main').innerHTML).not.toMatch(
+        /COR-503|COR-DENIED|AGG-1|QOT-2|ORG-C|private-note|987654321|۹۸۷٬۶۵۴٬۳۲۱/,
+      );
+      expect(screen.queryByRole('button', { name: 'تلاش دوباره' })).toBeNull();
+    }
+
+    it('restores the filtered supplier list and its detail link on retry after 503', async () => {
+      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-503'));
+      respond({ items: [published], nextCursor: null });
+      await retryList();
+      expect(screen.getByRole('combobox')).toHaveValue('PUBLISHED');
+      expect(screen.getByText('product-marker')).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: /RFQ-1/ })).toHaveAttribute(
+        'href',
+        `/procurement/discovery/RFQ-1?side=SUPPLIER&status=PUBLISHED&cursor=RFQ-2%2B%26side%3DBUYER&ctx=${pageContext(supplier)}`,
+      );
+    });
+
+    it.each([401, 403, 404])(
+      'offers no further retry or write after %i on refresh',
+      async (status) => {
+        gateway
+          .mockRejectedValueOnce(new GatewayRequestError(503, 'COR-503'))
+          .mockRejectedValueOnce(new GatewayRequestError(status, 'COR-DENIED'));
+        await retryList();
+        const main = screen.getByRole('main');
+        expect(main).toHaveTextContent(/در دسترس نیست/);
+        expect(main.querySelector('form, button, [name="operation"]')).toBeNull();
+        expect(main.innerHTML).not.toMatch(/RFQ-1|product-marker|cursor=/);
+      },
+    );
 
     function failReceipt(error = new GatewayRequestError(503, 'COR-503')): void {
       respond(published);

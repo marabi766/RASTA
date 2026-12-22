@@ -114,6 +114,7 @@ export function DiscoveryScreen({
 }): React.JSX.Element {
   if (
     !views.includes(view) ||
+    (view !== 'aggregations' && result.kind === 'UNAVAILABLE' && result.status === 401) ||
     (result.kind === 'OK' &&
       result.data.items.some((row) => 'demandCount' in row !== (view === 'aggregations')))
   )
@@ -148,6 +149,8 @@ export function DiscoveryScreen({
           <label htmlFor="rfq-status" className="flex flex-col gap-1.5 text-sm font-medium">
             {view === 'aggregations' ? 'وضعیت پنجره تجمیع' : 'وضعیت استعلام'}
             <select
+              // A refresh keeps the URL. Restore its applied filter when RFQ rows return.
+              key={view === 'aggregations' ? view : result.kind}
               id="rfq-status"
               name="status"
               defaultValue={status ?? ''}
