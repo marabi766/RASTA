@@ -9,7 +9,7 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits, withoutBidiControls } from '@/lib/format';
 import { formatJalaliDate, formatJalaliDateTime } from '@/lib/format/datetime';
 import { currentJalaliDate } from '@/lib/format/jalali-input';
-import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
+import { contextHref } from '@/lib/page-context';
 import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
 import { canRecordAssetCompliance } from '@/server/asset-records';
 import { personalInbox } from '@/server/notifications';
@@ -103,7 +103,12 @@ export async function Center({
         ...(canOpenInsurance && message.insurance
           ? {
               detail: {
-                href: `/assets/${encodeURIComponent(message.insurance.assetId)}?${CONTEXT_PARAM}=${encodeURIComponent(context)}${message.insurance.kind === 'claims' ? '#insurance-claims' : ''}`,
+                href: contextHref(
+                  context,
+                  `/assets/${encodeURIComponent(message.insurance.assetId)}${message.insurance.kind === 'claims' ? '#insurance-claims' : ''}`,
+                  {},
+                  { bindPath: true },
+                ),
                 label: (
                   <>
                     {message.insurance.kind === 'claims'
