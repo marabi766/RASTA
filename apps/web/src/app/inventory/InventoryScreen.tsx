@@ -463,10 +463,20 @@ function MovementsSection({
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
     return (
       <Section headingId="movements" title="دفتر حرکت موجودی">
-        <ErrorState
-          description="دفتر حرکت موجودی خوانده نشد. کمی بعد دوباره تلاش کنید."
-          correlationId={result.correlationId}
-        />
+        <div className="flex flex-col gap-3">
+          <ErrorState
+            description="دفتر حرکت موجودی خوانده نشد. کمی بعد دوباره تلاش کنید."
+            correlationId={result.correlationId}
+          />
+          <ButtonLink
+            href={inventoryHref(query, {})}
+            referrerPolicy="no-referrer"
+            tone="secondary"
+            className="self-center"
+          >
+            تلاش دوباره برای خواندن دفتر حرکت موجودی
+          </ButtonLink>
+        </div>
       </Section>
     );
   }
