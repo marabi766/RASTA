@@ -369,16 +369,19 @@ const issuanceSummary = z.strictObject({
     .regex(/^(0|-[1-9]\d*)$/, { abort: true }),
   remainingPoints: issuanceTotal,
 });
+const issuanceRow = originalPosting
+  .extend({
+    compensationPoints: z.int().nonpositive(),
+    remainingPoints: z.int().nonnegative(),
+  })
+  .refine(
+    ({ originalPoints, compensationPoints, remainingPoints }) =>
+      (compensationPoints === 0 || compensationPoints === -originalPoints) &&
+      remainingPoints === originalPoints + compensationPoints,
+  );
 const issuanceHistory = z.strictObject({
   source: z.literal('FIXTURE'),
-  history: z
-    .array(
-      originalPosting.extend({
-        compensationPoints: z.int().nonpositive(),
-        remainingPoints: z.int().nonnegative(),
-      }),
-    )
-    .max(issuanceLimit),
+  history: z.array(issuanceRow).max(issuanceLimit),
   summary: issuanceSummary,
   nextCursor: issuanceReference.optional(),
 });
@@ -386,6 +389,7 @@ const issuanceHistory = z.strictObject({
 const issuancePosition = z.strictObject({
   cursor: issuanceReference,
   offset: positiveCount,
+  seen: z.union([z.array(issuanceReference), z.string().regex(/^[A-Za-z0-9_-]{43}$/)]),
   summary: issuanceSummary,
   unseenRetained: issuanceTotal,
   unseenRevoked: issuanceTotal,
@@ -399,10 +403,67 @@ export interface IssuanceHistory {
   nextPage?: string;
 }
 
+// Leave space for the cursor, totals, actor and both base64url envelopes under
+// signed-payload's 4096-character limit. IDs are ASCII and stay inside the seal.
+const inlineIssuanceBytes = 1500;
+const issuanceReadLimit = 100; // Economic service's maximum history page size.
+const issuancePath = '/v1/rewards/me/issuance';
+
+function issuanceProof(ids: string[]): IssuancePosition['seen'] {
+  const encoded = JSON.stringify(ids);
+  return encoded.length <= inlineIssuanceBytes
+    ? ids
+    : createHash('sha256').update(encoded).digest('base64url');
+}
+
+// For longer histories, reconstruct the exact ordered prefix with scoped,
+// bounded reads. Never trust a replacement prefix with the same point totals.
+async function priorIssuances(
+  session: WebSession,
+  previous: IssuancePosition,
+): Promise<ReadResult<string[]>> {
+  if (Array.isArray(previous.seen)) return { kind: 'OK', data: previous.seen };
+  const ids: string[] = [];
+  let retained = BigInt(previous.unseenRetained);
+  let revoked = BigInt(previous.unseenRevoked);
+  while (ids.length < previous.offset) {
+    const limit = Math.min(issuanceReadLimit, previous.offset - ids.length);
+    const query = new URLSearchParams({ limit: String(limit) });
+    const cursor = ids.at(-1);
+    if (cursor) query.set('cursor', cursor);
+    const prefix = issuanceHistory
+      .extend({ history: z.array(issuanceRow).length(limit), nextCursor: issuanceReference })
+      .refine(({ history, nextCursor, summary }) => {
+        if (
+          nextCursor !== history.at(-1)?.issuanceId ||
+          summary.originalPoints !== previous.summary.originalPoints ||
+          summary.compensationPoints !== previous.summary.compensationPoints ||
+          summary.remainingPoints !== previous.summary.remainingPoints
+        )
+          return false;
+        for (const row of history) {
+          ids.push(row.issuanceId);
+          retained += BigInt(row.remainingPoints);
+          revoked -= BigInt(row.compensationPoints);
+        }
+        return (
+          ids.length < previous.offset ||
+          (issuanceProof(ids) === previous.seen &&
+            retained === BigInt(summary.remainingPoints) &&
+            revoked === -BigInt(summary.compensationPoints))
+        );
+      });
+    const result = await readFromGateway(session, issuancePath + '?' + query.toString(), prefix);
+    if (result.kind !== 'OK') return result;
+  }
+  return { kind: 'OK', data: ids };
+}
+
 // Reconcile both kinds of award independently. A later reversal or grant changes
 // the whole-history snapshot, so the reader must restart instead of mixing pages.
 function reconcileIssuance(
   { history, summary, nextCursor }: IssuanceResponse,
+  priorIds: readonly string[],
   previous?: IssuancePosition,
 ): IssuancePosition | null | false {
   const offset = (previous?.offset ?? 0) + history.length;
@@ -418,14 +479,9 @@ function reconcileIssuance(
   if (retained + revoked !== BigInt(summary.originalPoints)) return false;
   let unseenRetained = previous ? BigInt(previous.unseenRetained) : retained;
   let unseenRevoked = previous ? BigInt(previous.unseenRevoked) : revoked;
-  const seen = new Set([previous?.cursor]);
-  for (const { issuanceId, originalPoints, compensationPoints, remainingPoints } of history) {
-    if (
-      seen.has(issuanceId) ||
-      (compensationPoints !== 0 && compensationPoints !== -originalPoints) ||
-      remainingPoints !== originalPoints + compensationPoints
-    )
-      return false;
+  const seen = new Set(priorIds);
+  for (const { issuanceId, compensationPoints, remainingPoints } of history) {
+    if (seen.has(issuanceId)) return false;
     seen.add(issuanceId);
     unseenRetained -= BigInt(remainingPoints);
     unseenRevoked += BigInt(compensationPoints);
@@ -442,6 +498,7 @@ function reconcileIssuance(
   return {
     cursor: nextCursor,
     offset,
+    seen: issuanceProof([...seen]),
     summary,
     unseenRetained: String(unseenRetained),
     unseenRevoked: String(unseenRevoked),
@@ -552,6 +609,7 @@ export async function fetchMyIssuance(
   const secret = webServerEnv().WEB_SESSION_SECRET;
   const query = new URLSearchParams({ limit: String(issuanceLimit) });
   let previous: IssuancePosition | undefined;
+  let priorIds: string[] = [];
   if (page !== undefined) {
     const link = verifyPayload(session, issuancePagePurpose, page, comparisonReference);
     const position =
@@ -565,6 +623,9 @@ export async function fetchMyIssuance(
         }),
       );
     if (!position) return { kind: 'STALE' };
+    const prior = await priorIssuances(session, position);
+    if (prior.kind !== 'OK') return prior;
+    priorIds = prior.data;
     previous = position;
     query.set('cursor', position.cursor);
   }
@@ -573,7 +634,7 @@ export async function fetchMyIssuance(
   let continuation: IssuancePosition | null = null;
   const full = issuanceHistory
     .refine((data) => {
-      const next = reconcileIssuance(data, previous);
+      const next = reconcileIssuance(data, priorIds, previous);
       if (next === false) return false;
       continuation = next;
       return true;
@@ -581,7 +642,7 @@ export async function fetchMyIssuance(
     .transform((data) => ({ ...data, next: continuation }));
   const result = await readFromGateway(
     session,
-    '/v1/rewards/me/issuance?' + query.toString(),
+    issuancePath + '?' + query.toString(),
     previous ? full : z.union([full, originalOnlyIssuance]),
   );
   if (result.kind !== 'OK') return result;

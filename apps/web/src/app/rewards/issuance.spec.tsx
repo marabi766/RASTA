@@ -819,6 +819,89 @@ describe('personal issuance pages', () => {
     expect(gateway).not.toHaveBeenCalled();
   });
 
+  it.each([1, 2])('rejects an equal-value non-cursor replay following page %i', async (pages) => {
+    const points = String(size * pages + 1);
+    const summary = { originalPoints: points, compensationPoints: '0', remainingPoints: points };
+    let query: Record<string, string> = { ctx: filter.ctx };
+    for (const page of [first, second].slice(0, pages)) {
+      query = follow(await show({ ...page, summary }, query), next);
+    }
+
+    const terminal = { ...fixture, summary, history: [first.history[0]] };
+    const error = await show(terminal, query);
+    expect(error).toContain('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد');
+    expect(error).not.toMatch(/جمع امتیاز|فیلتر سابقه|<form|صفحهٔ بعدی/);
+    expect(follow(error, reset)).toEqual({});
+
+    const distinct = { ...first.history[0], issuanceId: 'private-second-final' };
+    const end = await show({ ...terminal, history: [distinct] }, query);
+    expect(end).toContain(pages === 1 ? 'صدور ۲۶<' : 'صدور ۵۱<');
+    expect(end).not.toContain(next);
+  });
+
+  it('verifies a long sealed history across bounded reads before accepting another award', async () => {
+    const count = 5 * size;
+    const points = String(count + 1);
+    const summary = { originalPoints: points, compensationPoints: '0', remainingPoints: points };
+    const rows = Array.from({ length: count + 1 }, (_, index) => ({
+      ...first.history[0],
+      issuanceId: ('private-first-' + index).padEnd(128, 'x'),
+    }));
+    function response(start: number, end: number, history = rows.slice(start, end)): Response {
+      return Response.json({
+        ...fixture,
+        history,
+        summary,
+        ...(end <= count && { nextCursor: rows[end - 1]?.issuanceId }),
+      });
+    }
+
+    let page: string | undefined;
+    for (let offset = 0; offset < count; offset += size) {
+      if (offset) gateway.mockResolvedValueOnce(response(0, offset));
+      gateway.mockResolvedValueOnce(response(offset, offset + size));
+      const result = await fetchMyIssuance(member(), page);
+      if (result?.kind !== 'OK' || !result.data.nextPage) throw new Error('Missing continuation');
+      expect(JSON.stringify(result.data)).not.toContain('private-first');
+      page = result.data.nextPage;
+      expect(page.length).toBeLessThanOrEqual(4096);
+    }
+
+    gateway.mockClear();
+    expect(await fetchMyIssuance(member('ORG-B'), page)).toEqual({ kind: 'STALE' });
+    expect(gateway).not.toHaveBeenCalled();
+    gateway.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    expect(await fetchMyIssuance(member(), page)).toMatchObject({
+      kind: 'UNAVAILABLE',
+      status: 503,
+    });
+    expect(gateway).toHaveBeenCalledTimes(1);
+
+    const changed = rows.slice(0, 100);
+    changed[0] = { ...changed[0]!, originalPoints: 2, remainingPoints: 2 };
+    for (const prefix of [response(1, 101), response(0, 100, changed)]) {
+      gateway.mockClear();
+      gateway.mockResolvedValueOnce(prefix).mockResolvedValueOnce(response(100, count));
+      expect(await fetchMyIssuance(member(), page)).toMatchObject({ kind: 'MALFORMED' });
+      expect(gateway).toHaveBeenCalledTimes(2);
+    }
+
+    for (const index of [0, count]) {
+      gateway.mockClear();
+      gateway
+        .mockResolvedValueOnce(response(0, 100))
+        .mockResolvedValueOnce(response(100, count))
+        .mockResolvedValueOnce(Response.json({ ...fixture, summary, history: [rows[index]] }));
+      const result = await fetchMyIssuance(member(), page);
+      expect(result?.kind).toBe(index === count ? 'OK' : 'MALFORMED');
+      expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+        issuanceUrl + '?limit=100',
+        issuancePageUrl + '&cursor=' + rows[99]?.issuanceId,
+        issuancePageUrl + '&cursor=' + rows[count - 1]?.issuanceId,
+      ]);
+    }
+  });
+
   it('withholds inconsistent, replayed or incomplete pages and provides a clean restart', async () => {
     const query = follow(await show(first), next);
     for (const response of [
