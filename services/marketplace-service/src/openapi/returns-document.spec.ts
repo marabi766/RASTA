@@ -1,6 +1,8 @@
 import { VersioningType } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swagger';
+import { InternalOrderController } from '../order/internal-order.controller';
+import { OrderService } from '../order/order.service';
 import { ENV } from '../tokens';
 import { IdempotencyStore } from '../shared/idempotency';
 import { OrderReturnsController, ReturnController } from '../returns/return.controller';
@@ -20,8 +22,14 @@ import { INTERNAL_TOKEN_SCHEME, enrichOpenApiDocument, publishOperationSecurity 
  */
 async function servedDocument(): Promise<OpenAPIObject> {
   const moduleRef = await Test.createTestingModule({
-    controllers: [OrderReturnsController, ReturnController, InternalReturnController],
+    controllers: [
+      OrderReturnsController,
+      ReturnController,
+      InternalReturnController,
+      InternalOrderController,
+    ],
     providers: [
+      { provide: OrderService, useValue: {} },
       { provide: ENV, useValue: {} },
       { provide: ReturnService, useValue: {} },
       { provide: ReturnDispatchSourceService, useValue: {} },
@@ -81,8 +89,9 @@ describe('the served return-request routes', () => {
     document = await servedDocument();
   });
 
-  it('publishes all six routes, and the two internal ones, under the parameter names the controllers use', () => {
+  it('publishes all six routes, and the three internal ones, under the parameter names the controllers use', () => {
     expect(Object.keys(document.paths).sort()).toEqual([
+      '/v1/internal/orders/{id}/purchase-evidence',
       '/v1/internal/returns/{id}',
       '/v1/internal/returns/{id}/dispatch-reservation',
       '/v1/orders/{orderId}/returns',
@@ -208,6 +217,9 @@ describe('the served return-request routes', () => {
     expect(document.components?.securitySchemes?.[INTERNAL_TOKEN_SCHEME]).toEqual(
       expect.objectContaining({ type: 'apiKey', in: 'header', name: 'X-Internal-Token' }),
     );
+    const purchase = operation('/v1/internal/orders/{id}/purchase-evidence', 'get');
+    expect(purchase.security).toEqual([{ [INTERNAL_TOKEN_SCHEME]: [] }]);
+    expect(purchase.responses['404']?.description).toMatch(/signed buyer/);
     const read = operation('/v1/internal/returns/{id}', 'get');
     const reserve = operation('/v1/internal/returns/{id}/dispatch-reservation', 'post');
     for (const internal of [read, reserve]) {
