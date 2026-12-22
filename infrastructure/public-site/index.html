@@ -10,7 +10,7 @@
     />
     <link rel="icon" href="/brand/rasta.svg" />
     <link rel="stylesheet" href="/site/style.css" />
-    <script defer src="/site/app.js"></script>
+    <script defer src="/site/app.js?v=services1"></script>
     <link rel="stylesheet" href="/site/stories.css" />
     <script defer src="/site/stories.js?v=2"></script>
     <link rel="stylesheet" href="/site/hub.css" />
@@ -21,7 +21,7 @@
     <script src="/site/theme.js?v=dark2"></script>
     <link rel="stylesheet" href="/site/guide-links.css" />
     <script defer src="/site/guide-links.js"></script>
-    <link rel="stylesheet" href="/site/finish.css?v=prose2" />
+    <link rel="stylesheet" href="/site/finish.css?v=services1" />
   </head>
   <body>
     <a class="skip" href="#main">رفتن به محتوا</a>
@@ -54,46 +54,198 @@
         <div class="actions">
           <a class="button" href="#contact"
             >درخواست جلسهٔ معرفی <svg viewBox="0 0 24 24"><path d="M21 12H3m7-7-7 7 7 7" /></svg></a
-          ><a class="text" href="#services"
-            >معرفی خدمات <svg viewBox="0 0 24 24"><path d="M5 8l7 7 7-7" /></svg
+          ><a class="text" href="#platform-services"
+            >انتخاب خدمت <svg viewBox="0 0 24 24"><path d="M5 8l7 7 7-7" /></svg
           ></a>
         </div>
       </main>
-      <a class="down" href="#services" aria-label="مشاهده خدمات"
-        ><svg viewBox="0 0 24 24"><path d="M12 3v18m-7-7 7 7 7-7" /></svg
-      ></a>
+      <svg aria-hidden="true" focusable="false" class="service-defs" width="0" height="0">
+        <defs>
+          <symbol id="icon-market" viewBox="0 0 48 48">
+            <path
+              class="rasta-service-shade"
+              d="M5 18l4-11h30l4 11c0 6-7 8-10 3-3 5-7 5-9 0-3 5-7 5-10 0-3 5-9 3-9-3Z"
+            />
+            <path d="M8 24v16h32V24M17 40V29h9v11M31 30h4" />
+            <path
+              class="rasta-service-stroke"
+              d="M5 18l4-11h30l4 11a5 5 0 0 1-9.5 2 5 5 0 0 1-9.5 0 5 5 0 0 1-9.5 0A5 5 0 0 1 5 18ZM14.5 20l2-13M24 20V7M33.5 20l-2-13"
+            />
+          </symbol>
+          <symbol id="icon-quote" viewBox="0 0 48 48">
+            <path
+              d="M23 41H10a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3h17l8 8v5M26 6v9h9M14 15h6M14 22h7M14 29h3"
+            />
+            <circle class="rasta-service-shade" cx="30" cy="30" r="9" />
+            <g class="rasta-service-stroke">
+              <circle cx="30" cy="30" r="9" />
+              <path d="m37 37 6 6M27 31l2 2 4-5" />
+            </g>
+          </symbol>
+          <symbol id="icon-group" viewBox="0 0 48 48">
+            <g class="rasta-service-stroke">
+              <path class="rasta-service-shade" d="m24 4 9 5-9 5-9-5Z" />
+              <path d="m24 4 9 5v10l-9 5-9-5V9Zm-9 5 9 5 9-5M24 14v10" />
+            </g>
+            <path
+              d="m13 21 9 5v10l-9 5-9-5V26Zm-9 5 9 5 9-5M13 31v10M35 21l9 5v10l-9 5-9-5V26Zm-9 5 9 5 9-5M35 31v10"
+            />
+          </symbol>
+          <symbol id="icon-orders" viewBox="0 0 48 48">
+            <path class="rasta-service-shade" d="M4 10h24v22H4z" />
+            <path d="M5 15v-5h23v23H17M7 33H4v-6m24-10h8l7 9v7h-3m-12 0h3m12-7h-9v-9" />
+            <g class="rasta-service-stroke">
+              <circle cx="12" cy="34" r="4.5" />
+              <circle cx="35.5" cy="34" r="4.5" />
+              <path d="M3 20h9M5 24h4m7-3 3 3 5-6" />
+            </g>
+          </symbol>
+          <symbol id="icon-supply" viewBox="0 0 48 48">
+            <path class="rasta-service-shade" d="m5 17 19-11 19 11v5L24 12 5 22Z" />
+            <path d="M7 21v19h34V21M4 17 24 6l20 11M5 22l19-10 19 10" />
+            <path class="rasta-service-stroke" d="M15 40V25h18v15M15 30h18M15 35h18M22 20h4" />
+          </symbol>
+          <symbol id="icon-wallet" viewBox="0 0 48 48">
+            <path class="rasta-service-shade" d="M7 15l24-10 4 10Z" />
+            <path
+              d="M39 22v-3a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v17a4 4 0 0 0 4 4h26a4 4 0 0 0 4-4v-3M5 19q0-5 5-6l21-8 4 10"
+            />
+            <path class="rasta-service-stroke" d="M43 22H30a5.5 5.5 0 0 0 0 11h13Z" />
+            <circle class="rasta-service-stroke" cx="31" cy="27.5" r="1" />
+          </symbol>
+          <symbol id="icon-reward" viewBox="0 0 48 48">
+            <path d="m14 29-5 13 8-3 4 5 4-11m9-4 5 13-8-3-4 5-3-8" />
+            <circle class="rasta-service-shade" cx="24" cy="18.5" r="14" />
+            <circle class="rasta-service-stroke" cx="24" cy="18.5" r="14" />
+            <path d="m24 10.5 2.4 5 5.6.8-4 4 .9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-4 5.6-.8Z" />
+          </symbol>
+          <symbol id="icon-insurance" viewBox="0 0 48 48">
+            <path class="rasta-service-shade" d="M24 4C18 8 12 10 7 11v10c0 11 8 18 17 23Z" />
+            <path
+              d="M24 4C18 8 12 10 7 11v10c0 11 8 18 17 23 9-5 17-12 17-23V11C36 10 30 8 24 4Z"
+            />
+            <path class="rasta-service-stroke" d="m16 23 5.5 5.5L33 17" />
+          </symbol>
+        </defs>
+      </svg>
+      <ul class="service-index" id="platform-services" aria-label="خدمات رستا">
+        <li>
+          <a href="#service-market"
+            ><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+              <use href="#icon-market" /></svg
+            ><span>بازارگاه</span></a
+          >
+        </li>
+        <li>
+          <a href="#service-quote"
+            ><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+              <use href="#icon-quote" /></svg
+            ><span>استعلام قیمت</span></a
+          >
+        </li>
+        <li>
+          <a href="#service-group"
+            ><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+              <use href="#icon-group" /></svg
+            ><span>خرید تجمیعی</span></a
+          >
+        </li>
+        <li>
+          <a href="#service-orders"
+            ><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+              <use href="#icon-orders" /></svg
+            ><span>سفارش‌ها</span></a
+          >
+        </li>
+        <li>
+          <a href="#service-supply"
+            ><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+              <use href="#icon-supply" /></svg
+            ><span>تأمین‌کنندگان</span></a
+          >
+        </li>
+        <li>
+          <a href="#service-wallet"
+            ><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+              <use href="#icon-wallet" /></svg
+            ><span>کیف پول</span></a
+          >
+        </li>
+        <li>
+          <a href="#service-reward"
+            ><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+              <use href="#icon-reward" /></svg
+            ><span>پاداش</span></a
+          >
+        </li>
+        <li>
+          <a href="#service-insurance"
+            ><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+              <use href="#icon-insurance" /></svg
+            ><span>بیمه</span></a
+          >
+        </li>
+      </ul>
     </section>
     <section class="wrap features" id="services">
-      <div class="key">خدمات رستا</div>
-      <h2>مراحل خرید در رستا</h2>
+      <div class="key">راهنمای سامانه</div>
+      <h2>خدمات رستا</h2>
       <div class="two">
         <div class="choices">
-          <details open>
+          <details name="services" id="service-market" open>
             <summary>جست‌وجوی کالا در بازارگاه</summary>
             <p>
               کارشناس خرید، کالای مورد نیاز را در بازارگاه جست‌وجو و قیمت و موجودی اعلام‌شدهٔ
               تأمین‌کنندگان را بررسی می‌کند.
             </p>
           </details>
-          <details>
+          <details name="services" id="service-quote">
             <summary>استعلام قیمت</summary>
             <p>
               واحد تدارکات مشخصات فنی کالا و مقدار مورد نیاز را ثبت می‌کند. تأمین‌کنندگان دعوت‌شده
               پیشنهاد می‌دهند و کارشناس خرید، قیمت و شرایط تحویل را مقایسه می‌کند.
             </p>
           </details>
-          <details>
+          <details name="services" id="service-group">
             <summary>خرید تجمیعی</summary>
             <p>
               واحدهای سازمان می‌توانند درخواست‌های خرید یک کالای مشترک را تجمیع کنند. تأمین‌کننده
               قیمت را برای کل سفارش اعلام می‌کند و سهم هر واحد مشخص می‌ماند.
             </p>
           </details>
-          <details>
+          <details name="services" id="service-orders">
             <summary>سفارش و تحویل</summary>
             <p>
               مسئول خرید می‌تواند وضعیت ارسال و شمارهٔ پیگیری سفارش را بررسی کند. مسئول تحویل نیز پس
               از تطبیق اقلام دریافتی با سفارش، تحویل کالا را تأیید می‌کند.
+            </p>
+          </details>
+          <details name="services" id="service-supply">
+            <summary>همکاری با تأمین‌کنندگان</summary>
+            <p>
+              تأمین‌کننده مشخصات کالا، موجودی و شرایط تحویل را اعلام می‌کند. خریدار می‌تواند
+              پیشنهادهای دریافتی را با نیاز سازمان تطبیق دهد.
+            </p>
+          </details>
+          <details name="services" id="service-wallet">
+            <summary>کیف پول و تراکنش‌ها</summary>
+            <p>
+              در کیف پول، کاربر مجاز می‌تواند گردش حساب و وجوه در وثیقه را بررسی کند و وضعیت هر
+              پرداخت را جداگانه پیگیری کند.
+            </p>
+          </details>
+          <details name="services" id="service-reward">
+            <summary>امتیاز و پاداش</summary>
+            <p>
+              تاریخچهٔ امتیازها نشان می‌دهد هر امتیاز بابت چه فعالیتی ثبت شده و پس از برگشت خرید چه
+              تغییری کرده است. قواعد پاداش را سازمان تعیین می‌کند.
+            </p>
+          </details>
+          <details name="services" id="service-insurance">
+            <summary>بیمه و پیگیری سررسید</summary>
+            <p>
+              در پروندهٔ هر وسیله می‌توانید سوابق بیمه‌نامه، تاریخ پایان پوشش و وضعیت خسارت را بررسی
+              کنید و برای تمدید بیمه‌نامه برنامه‌ریزی کنید.
             </p>
           </details>
         </div>
@@ -117,10 +269,7 @@
               stroke-width="4"
               stroke-linejoin="round"
             >
-              <path
-                id="symbol"
-                d="M0-57l52 28v58L0 57l-52-28v-58zM-52-29L0 0l52-29M0 0v57M-26-43l52 29v24"
-              />
+              <use id="symbol" href="#icon-market" x="-60" y="-60" width="120" height="120" />
             </g>
             <g fill="#eaffc6">
               <circle cx="139" cy="70" r="6" />

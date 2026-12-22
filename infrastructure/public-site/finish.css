@@ -135,3 +135,219 @@ body p,
   text-justify: inter-word;
   overflow-wrap: anywhere;
 }
+
+/* Public service shortcuts and linked service descriptions. */
+#home .service-index {
+  --line: var(--ink);
+  --accent: var(--green);
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  padding: clamp(16px, 2.1vw, 36px) var(--pad) clamp(18px, 2.3vw, 40px);
+  margin: 0;
+  list-style: none;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--page) 76%, transparent) 31%,
+    var(--page) 94%
+  );
+}
+.service-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+.service-index a {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-direction: column;
+  gap: 10px;
+  padding: 6px 1px;
+  font:
+    650 clamp(14px, 1.08vw, 17px)/1.7 RastaSub,
+    V,
+    sans-serif;
+  text-align: center;
+  color: var(--ink);
+  border-radius: 12px;
+}
+.service-index a svg {
+  display: block;
+  width: clamp(39px, 3.55vw, 56px);
+  height: auto;
+  fill: none;
+  color: var(--line);
+  stroke: currentColor;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  stroke-width: 2.05;
+  transition:
+    transform 0.24s ease,
+    color 0.24s ease;
+}
+.rasta-service-stroke {
+  stroke: var(--accent, currentColor);
+}
+.rasta-service-shade {
+  stroke: none;
+  fill: var(--accent, currentColor);
+  opacity: 0.2;
+}
+#services .diagram {
+  --accent: #f1db9e;
+}
+#services .diagram #symbol {
+  color: #b4ffdb;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+#services .choices details {
+  padding: 14px 0;
+  scroll-margin-block-start: 32px;
+}
+#services .choices summary {
+  font-size: clamp(17px, 1.4vw, 22px);
+  line-height: 1.8;
+}
+#services .choices details p {
+  font-size: 16px;
+}
+#services .choices summary::after {
+  line-height: 1.4;
+}
+#home .service-index a:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 3px;
+}
+#home .service-index a:is(:hover, :focus-visible) {
+  color: var(--accent);
+}
+@media (hover: hover) {
+  .service-index a:hover svg {
+    transform: translateY(-5px);
+    color: var(--accent);
+  }
+}
+@media (min-width: 821px) {
+  #home.hero main {
+    padding: clamp(27px, 3vw, 48px) 0;
+  }
+  #home.hero::after {
+    height: clamp(178px, 15vw, 230px);
+  }
+  #home .service-index {
+    flex: none;
+  }
+  #services.wrap {
+    padding-top: clamp(52px, 5vw, 82px);
+  }
+}
+@media (max-width: 1050px) and (min-width: 821px) {
+  #home .service-index {
+    padding-inline: 3vw;
+  }
+  .service-index a {
+    font-size: 13px;
+  }
+}
+@media (max-width: 820px) {
+  #home.hero {
+    padding-bottom: 0;
+  }
+  #home .actions .text {
+    background: transparent;
+  }
+  #home .service-index span {
+    white-space: normal;
+  }
+  #home .service-index {
+    margin-top: min(85vw, 540px);
+    min-height: var(--index-space);
+    align-content: center;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    row-gap: 14px;
+    padding: 8px 3vw 8px;
+    background: var(--page);
+  }
+  #home .art {
+    bottom: var(--index-space);
+  }
+  #home.hero {
+    --index-space: 214px;
+  }
+  #home.hero::after {
+    bottom: calc(var(--index-space) - 1px);
+  }
+  .service-index a {
+    font-size: clamp(12px, 3.2vw, 15px);
+    gap: 7px;
+    line-height: 1.7;
+  }
+  .service-index a svg {
+    width: 39px;
+  }
+  #services.wrap {
+    padding-top: 42px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .service-index a {
+    animation: appear 0.55s both;
+    animation-delay: 0.3s;
+  }
+  .service-index li:nth-child(n + 3) a {
+    animation-delay: 0.39s;
+  }
+  .service-index li:nth-child(n + 5) a {
+    animation-delay: 0.48s;
+  }
+  .service-index li:nth-child(n + 7) a {
+    animation-delay: 0.57s;
+  }
+  #services .diagram #symbol {
+    transition: opacity 0.2s ease;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .service-index a svg {
+    transition: none;
+    transform: none;
+  }
+}
+
+@media (max-width: 359px) {
+  #home .service-index {
+    padding-inline: 1vw;
+  }
+  #home .service-index a {
+    font-size: 11.5px;
+  }
+  #home .service-index span {
+    white-space: normal;
+  }
+}
+#services .two {
+  scroll-margin-top: 24px;
+}
+@media (prefers-reduced-motion: reduce) {
+  html:has(.service-index) {
+    scroll-behavior: auto;
+  }
+}
+#platform-services {
+  scroll-margin-top: 14px;
+}
+@media (min-width: 821px) and (max-height: 760px) {
+  #home.hero main {
+    padding-block: 26px;
+  }
+  #home .service-index {
+    padding-block: 16px 21px;
+  }
+}
