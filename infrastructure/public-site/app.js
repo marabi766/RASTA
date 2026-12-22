@@ -1,4 +1,4 @@
-/* global document, fetch, sessionStorage, AbortController, setTimeout, clearTimeout, FormData, crypto, Node */
+/* global document, fetch, sessionStorage, AbortController, setTimeout, clearTimeout, FormData, crypto, Node, HTMLDetailsElement, MouseEvent */
 /** @param {string} selector */
 function q(selector) {
   const element = document.querySelector(selector);
@@ -29,24 +29,57 @@ fetch('/site/content')
       if (data[k]) q('#' + k).textContent = data[k];
   })
   .catch(() => {});
-const paths = [
-  q('#symbol').getAttribute('d') ?? '',
-  'M-40-54H28L40-42V54H-40ZM-24-30H18M-24-10H9M-21 17L-8 30L21 1',
-  'M0-57L27-42V-12L0 3L-27-12V-42ZM-30-3L-3 12V42L-30 57L-57 42V12ZM30-3L57 12V42L30 57L3 42V12Z',
-  'M-60-34H14V24H-60ZM14-15H40L59 6V24H14ZM-26 30a11 11 0 1 1-22 0a11 11 0 1 1 22 0M48 30a11 11 0 1 1-22 0a11 11 0 1 1 22 0',
-];
-const items = document.querySelectorAll('details');
-items.forEach(
-  (d, i) =>
-    (d.ontoggle = () => {
-      if (d.open) {
-        items.forEach((x) => {
-          if (x !== d) x.open = false;
-        });
-        q('#symbol').setAttribute('d', paths[i]);
-      }
-    }),
-);
+const serviceLinks = document.querySelectorAll('.service-index a');
+const serviceDetails = document.querySelectorAll('#services details');
+const symbol = q('#symbol');
+/** @param {HTMLDetailsElement} active */
+function describeService(active) {
+  for (const other of serviceDetails) {
+    if (other !== active && other.hasAttribute('open')) other.removeAttribute('open');
+  }
+  symbol.setAttribute('href', '#icon-' + active.id.slice('service-'.length));
+}
+/** @param {string} hash @param {boolean} focus */
+function visitService(hash, focus) {
+  const panel = document.getElementById(hash.slice(1));
+  if (!(panel instanceof HTMLDetailsElement) || !panel.matches('#services details')) return;
+  panel.open = true;
+  describeService(panel);
+  if (focus) panel.querySelector('summary')?.focus({ preventScroll: true });
+  const area = q('#services .two');
+  const viewport = document.documentElement.clientHeight;
+  const target = area.getBoundingClientRect().height + 48 <= viewport ? area : panel;
+  target.scrollIntoView?.({ block: target === panel ? 'start' : 'center' });
+}
+for (const el of serviceDetails) {
+  el.addEventListener('toggle', () => {
+    if (el instanceof HTMLDetailsElement && el.open) describeService(el);
+  });
+}
+for (const link of serviceLinks) {
+  link.addEventListener('click', (event) => {
+    if (
+      !(event instanceof MouseEvent) ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.shiftKey ||
+      event.button !== 0
+    )
+      return;
+    const hash = link.getAttribute('href');
+    if (!hash) return;
+    event.preventDefault();
+    if (document.location.hash !== hash) document.defaultView?.history.pushState(null, '', hash);
+    visitService(hash, true);
+  });
+}
+function followServiceHash() {
+  if (document.location.hash.startsWith('#service-')) visitService(document.location.hash, false);
+}
+document.defaultView?.addEventListener('hashchange', followServiceHash);
+followServiceHash();
+
 const form = /** @type {HTMLFormElement} */ (q('#contact form')),
   out = q('#contact form output'),
   send = /** @type {HTMLButtonElement} */ (q('#contact form button')),

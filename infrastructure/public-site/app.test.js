@@ -136,3 +136,27 @@ test('company identifiers stay separate from managed prose and are readable with
   ]);
   expect(register.querySelector('a, address, object, iframe, img')).toBeNull();
 });
+
+test('each public service shortcut opens exactly its own description and switches the diagram', () => {
+  load();
+  const links = Array.from(document.querySelectorAll('#platform-services a'));
+  const fragments = links.map((link) => link.getAttribute('href'));
+  expect(links).toHaveLength(8);
+  expect(new Set(fragments).size).toBe(links.length);
+  for (const link of links) {
+    const href = link.getAttribute('href');
+    const panel = document.querySelector(href);
+    expect(panel.tagName).toBe('DETAILS');
+    expect(link.textContent.trim()).not.toBe('');
+    expect(link.querySelector('svg').getAttribute('aria-hidden')).toBe('true');
+    const icon = link.querySelector('use').getAttribute('href');
+    expect(document.querySelector(icon).tagName.toLowerCase()).toBe('symbol');
+    link.click();
+    expect(Array.from(document.querySelectorAll('#services details[open]'))).toEqual([panel]);
+    expect(document.activeElement).toBe(panel.querySelector('summary'));
+    expect(document.querySelector('#symbol').getAttribute('href')).toBe(icon);
+    expect(document.location.hash).toBe(href);
+  }
+  expect(contact).not.toHaveBeenCalled();
+  document.defaultView.history.replaceState(null, '', '/');
+});
