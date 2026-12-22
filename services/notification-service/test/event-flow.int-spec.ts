@@ -17,6 +17,7 @@ import { claimNotices } from './insurance-claim-opened';
 import { rewardGranted, rewardLevelChanged } from './reward-granted';
 import { refundEvents } from './refund-events';
 import { returnInspected } from './return-inspected';
+import { cancellationCases, returnReceipts } from './return-receipts';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
 import {
@@ -265,26 +266,136 @@ describeWithKafka('event flow over Kafka', () => {
     );
   }
 
+  async function returnAudience() {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    organizations.push(buyer, supplier);
+    const foreign = organization();
+    const userId = newUserId();
+    const muted = newUserId();
+    const driver = newUserId();
+    w.recipients.answers.set(buyer, [
+      { userId, role: 'PROCUREMENT_USER' },
+      { userId: muted, role: 'ORGANIZATION_ADMIN' },
+      { userId: driver, role: 'DRIVER' },
+    ]);
+    for (const tenant of [supplier, foreign]) {
+      w.recipients.answers.set(tenant, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
+    }
+    await optOutOfCategory(buyer, muted, 'ORDERS');
+    return { buyer, supplier, foreign, userId, muted, driver };
+  }
+
+  async function expectPrivateReturns(
+    { buyer, supplier, foreign, userId, muted, driver }: Awaited<ReturnType<typeof returnAudience>>,
+    notices: readonly { id: string }[],
+  ): Promise<void> {
+    for (const tenant of [supplier, foreign]) {
+      expect(await rowsFor(w.prisma, tenant)).toMatchObject({
+        intents: [],
+        deliveries: [],
+        emailDeliveries: [],
+        inApp: [],
+      });
+    }
+    for (const [tenant, actor] of [
+      [buyer, muted],
+      [buyer, driver],
+      [supplier, userId],
+      [foreign, userId],
+    ] as const) {
+      await asUser(tenant, actor, async () => {
+        expect((await inbox.list({ limit: 2 })).items).toEqual([]);
+        for (const notice of notices) {
+          await expect(inbox.get(notice.id)).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+            status: 404,
+          });
+        }
+      });
+    }
+  }
+
+  it.each(cancellationCases)(
+    'delivers one filing and one cancellation receipt from $cancelledFrom across replays',
+    async ({ cancelledFrom, body }) => {
+      const audience = await returnAudience();
+      const { buyer, supplier, userId, muted } = audience;
+      const { requested, cancelled } = returnReceipts(buyer, supplier, cancelledFrom);
+      const topic = SOURCE_TOPICS.marketplace;
+      for (const event of [requested, cancelled]) {
+        await publish(topic, event);
+        await waitFor(event.eventName, intentFor(event.eventId, buyer), DELIVERY_TIMEOUT_MS, 250);
+        await w.worker.tick();
+        await replayAndWait(topic, buyer, event);
+        await w.worker.tick();
+      }
+
+      const rows = await rowsFor(w.prisma, buyer);
+      expect(rows.intents).toMatchObject([
+        { sourceEventId: requested.eventId, ruleKey: 'return.requested', status: 'DISPATCHED' },
+        { sourceEventId: cancelled.eventId, ruleKey: 'return.cancelled', status: 'DISPATCHED' },
+      ]);
+      expect(rows.deliveries).toHaveLength(4);
+      for (const { id: intentId } of rows.intents) {
+        expect(rows.deliveries).toContainEqual(
+          expect.objectContaining({ intentId, userId, status: 'SENT', attemptCount: 1 }),
+        );
+        expect(rows.deliveries).toContainEqual(
+          expect.objectContaining({
+            intentId,
+            userId: muted,
+            status: 'SUPPRESSED',
+            attemptCount: 0,
+            suppressionReason: 'PREFERENCE_OPT_OUT',
+          }),
+        );
+      }
+      for (const email of rows.emailDeliveries) {
+        expect(email).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+      }
+
+      const subject = {
+        organizationId: buyer,
+        userId,
+        subjectType: 'ReturnRequest',
+        subjectId: requested.aggregateId,
+        actionPath: '/returns/' + requested.aggregateId,
+      };
+      expect(rows.inApp).toMatchObject([
+        {
+          ...subject,
+          ruleKey: 'return.requested',
+          title: 'درخواست مرجوعی ثبت شد',
+          body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
+        },
+        { ...subject, ruleKey: 'return.cancelled', title: 'درخواست مرجوعی لغو شد', body },
+      ]);
+      const page = await asUser(buyer, userId, () => inbox.list({ limit: 3 }));
+      expect(page.items.map(({ id }) => id).sort()).toEqual(rows.inApp.map(({ id }) => id).sort());
+      expectNotDisclosed(
+        page,
+        [
+          supplier,
+          requested.payload.orderId,
+          requested.payload.requestedBy,
+          cancelled.payload.cancelledBy,
+          'PRIVATE-LINE',
+          'PRIVATE-PRODUCT',
+          cancelledFrom,
+        ],
+        { input: [requested.payload, cancelled.payload] },
+      );
+      await expectPrivateReturns(audience, rows.inApp);
+    },
+    4 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
   it(
     'persists one buyer inspection notice across replay and respects roles, consent and tenant scope',
     async () => {
-      const buyer = 'ORG_' + ulid();
-      const supplier = 'ORG_' + ulid();
-      organizations.push(buyer, supplier);
-      const foreign = organization();
-      const userId = newUserId();
-      const muted = newUserId();
-      const driver = newUserId();
-      w.recipients.answers.set(buyer, [
-        { userId, role: 'PROCUREMENT_USER' },
-        { userId: muted, role: 'ORGANIZATION_ADMIN' },
-        { userId: driver, role: 'DRIVER' },
-      ]);
-      for (const tenant of [supplier, foreign]) {
-        w.recipients.answers.set(tenant, [{ userId, role: 'ORGANIZATION_ADMIN' }]);
-      }
-      await optOutOfCategory(buyer, muted, 'ORDERS');
-
+      const audience = await returnAudience();
+      const { buyer, supplier, userId, muted } = audience;
       const event = returnInspected(buyer, supplier);
       const topic = SOURCE_TOPICS.marketplace;
       await publish(topic, event);
@@ -347,28 +458,7 @@ describeWithKafka('event flow over Kafka', () => {
         expect(await inbox.list({ limit: 2 })).toEqual(original);
         expect(await inbox.get(notice.id)).toEqual(notice);
       });
-      for (const tenant of [supplier, foreign]) {
-        expect(await rowsFor(w.prisma, tenant)).toMatchObject({
-          intents: [],
-          deliveries: [],
-          emailDeliveries: [],
-          inApp: [],
-        });
-      }
-      for (const [tenant, actor] of [
-        [buyer, muted],
-        [buyer, driver],
-        [supplier, userId],
-        [foreign, userId],
-      ] as const) {
-        await asUser(tenant, actor, async () => {
-          expect((await inbox.list({ limit: 2 })).items).toEqual([]);
-          await expect(inbox.get(notice.id)).rejects.toMatchObject({
-            code: 'NOT_FOUND',
-            status: 404,
-          });
-        });
-      }
+      await expectPrivateReturns(audience, rows.inApp);
     },
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );

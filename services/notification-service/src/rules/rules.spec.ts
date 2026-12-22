@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseProvinceProfile } from '@rasta/config';
+import { ulid } from 'ulid';
 import { z } from 'zod';
 import { returnInspected } from '../../test/return-inspected';
+import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { decideIntake, PoisonEventError } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import { resolvePreference } from '../preferences/precedence';
@@ -37,10 +39,12 @@ import {
   PAYMENT_REFUND_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
   RETURN_AUTHORIZED_RULE,
+  RETURN_CANCELLED_RULE,
   RETURN_INSPECTED_RULE,
   RETURN_IN_TRANSIT_RULE,
   RETURN_RECEIVED_RULE,
   RETURN_REJECTED_RULE,
+  RETURN_REQUESTED_RULE,
   RETURN_RESOLVED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
@@ -109,10 +113,12 @@ const RULES = [
   PAYMENT_REFUNDED_RULE,
   PAYMENT_REFUND_FAILED_RULE,
   RETURN_AUTHORIZED_RULE,
+  RETURN_CANCELLED_RULE,
   RETURN_INSPECTED_RULE,
   RETURN_IN_TRANSIT_RULE,
   RETURN_RECEIVED_RULE,
   RETURN_REJECTED_RULE,
+  RETURN_REQUESTED_RULE,
   RETURN_RESOLVED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
@@ -169,6 +175,8 @@ describe('rule catalogue', () => {
   });
 
   describe.each([
+    RETURN_REQUESTED_RULE,
+    RETURN_CANCELLED_RULE,
     RETURN_AUTHORIZED_RULE,
     RETURN_REJECTED_RULE,
     RETURN_IN_TRANSIT_RULE,
@@ -188,6 +196,93 @@ describe('rule catalogue', () => {
         layer: scope,
         suppressionReason: 'PREFERENCE_OPT_OUT',
       });
+    });
+  });
+
+  describe('buyer return receipts', () => {
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const delivery = { topic: 'rasta.marketplace.v1', partition: 0 };
+    const buyer = 'ORG-BUYER';
+    const supplier = 'ORG-SUPPLIER';
+
+    it.each(cancellationCases)(
+      'distinguishes filing from cancellation at $cancelledFrom without disclosing line or actor data',
+      ({ cancelledFrom, body }) => {
+        const { requested, cancelled } = returnReceipts(buyer, supplier, cancelledFrom);
+        const { returnRequestId } = requested.payload;
+        const keys = new Set<string>();
+        for (const [event, ruleKey, context, title, text] of [
+          [
+            requested,
+            'return.requested',
+            { returnRequestId },
+            'درخواست مرجوعی ثبت شد',
+            'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
+          ],
+          [
+            cancelled,
+            'return.cancelled',
+            { returnRequestId, cancelledFrom },
+            'درخواست مرجوعی لغو شد',
+            body,
+          ],
+        ] as const) {
+          const decision = decideIntake(event, delivery, rules);
+          if (decision.kind !== 'INTENT') throw new Error('Expected a buyer return receipt');
+          const { rule, intent } = decision;
+          expect(rule.recipientRoles).toEqual(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
+          expect(emailTemplateForRule(ruleKey)).toBeUndefined();
+          expect(intent).toMatchObject({
+            organizationId: buyer,
+            ruleKey,
+            subjectType: 'ReturnRequest',
+            subjectId: returnRequestId,
+          });
+          expect(intent.contextData).toEqual(context);
+          expect(renderInApp(rule.template, intent.contextData)).toEqual({
+            title,
+            body: text,
+            actionPath: '/returns/' + returnRequestId,
+          });
+          expect(decideIntake({ ...event, eventId: ulid() }, delivery, rules)).toMatchObject({
+            kind: 'INTENT',
+            intent: { dedupeKey: intent.dedupeKey },
+          });
+          keys.add(intent.dedupeKey);
+        }
+        expect(keys.size).toBe(2);
+      },
+    );
+
+    it.each(cancellationCases)('rejects invalid facts for $cancelledFrom', ({ cancelledFrom }) => {
+      const { requested, cancelled } = returnReceipts(buyer, supplier, cancelledFrom);
+      for (const event of [requested, cancelled]) {
+        const { payload } = event;
+        for (const patch of [
+          { tenantId: supplier },
+          { producer: 'inventory-service' },
+          { aggregateId: payload.orderId },
+          { streamKey: payload.orderId },
+          { payload: { ...payload, supplierOrganizationId: buyer } },
+          { payload: { ...payload, returnVersion: payload.returnVersion === 2 ? 3 : 2 } },
+          { payload: { ...payload, note: 'PRIVATE-NOTE' } },
+        ]) {
+          expect(() => decideIntake({ ...event, ...patch }, delivery, rules)).toThrow(
+            PoisonEventError,
+          );
+        }
+      }
+    });
+
+    it('never renders a missing or unknown cancellation stage', () => {
+      const { returnRequestId } = returnReceipts(buyer, supplier, 'REQUESTED').requested.payload;
+      const { template } = RETURN_CANCELLED_RULE;
+      expect(() => renderInApp(template, { returnRequestId })).toThrow(RenderError);
+      expect(() => renderInApp(template, { returnRequestId, cancelledFrom: 'UNKNOWN' })).toThrow(
+        RenderError,
+      );
     });
   });
 
@@ -296,10 +391,12 @@ describe('rule catalogue', () => {
       'PAYMENT_REFUND_FAILED',
       'PAYMENT_REFUND_UNRECONCILED',
       'RETURN_AUTHORIZED',
+      'RETURN_CANCELLED',
       'RETURN_INSPECTED',
       'RETURN_IN_TRANSIT',
       'RETURN_RECEIVED',
       'RETURN_REJECTED',
+      'RETURN_REQUESTED',
       'RETURN_RESOLVED',
       'REWARD_GRANTED',
       'REWARD_LEVEL_CHANGED',
@@ -326,8 +423,10 @@ describe('rule catalogue', () => {
         'ORDER_SETTLEMENT_FAILED',
         'ORDER_DISPUTED',
         'ORDER_DISPUTE_RESOLVED',
+        'RETURN_REQUESTED',
         'RETURN_AUTHORIZED',
         'RETURN_REJECTED',
+        'RETURN_CANCELLED',
         'RETURN_IN_TRANSIT',
         'RETURN_RECEIVED',
         'RETURN_INSPECTED',

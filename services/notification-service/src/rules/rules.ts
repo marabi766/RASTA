@@ -11,16 +11,20 @@ import {
   RETURN_REQUEST_AGGREGATE,
   RETURN_REQUEST_EVENTS,
   returnAuthorizedPayloadSchema,
+  returnCancelledPayloadSchema,
   returnInspectedPayloadSchema,
   returnInTransitPayloadSchema,
   returnReceivedPayloadSchema,
   returnRejectedPayloadSchema,
+  returnRequestedPayloadSchema,
   returnResolvedPayloadSchema,
   type ReturnAuthorizedPayload,
+  type ReturnCancelledPayload,
   type ReturnInspectedPayload,
   type ReturnInTransitPayload,
   type ReturnReceivedPayload,
   type ReturnRejectedPayload,
+  type ReturnRequestedPayload,
   type ReturnResolvedPayload,
   TRANSACTION_TEXT_BOUNDS,
   ULID_REGEX,
@@ -693,7 +697,7 @@ const orderTemplate = {
   actionPath: '/orders/{{orderId}}',
 } as const;
 
-// ADR-048: the supplier decision, transit, receipt, inspection and resolution are separate facts per return.
+// ADR-048: each step, from filing through cancellation or resolution, is a separate fact per return.
 const buyerReturnRule = {
   ...buyerOrderRule,
   eventVersion: 1,
@@ -712,6 +716,22 @@ const returnTemplate = {
 function distinctReturnParties(payload: z.infer<typeof orderParties>): boolean {
   return payload.buyerOrganizationId !== payload.supplierOrganizationId;
 }
+
+export const RETURN_REQUESTED_RULE: NotificationRule<ReturnRequestedPayload> = {
+  ...buyerReturnRule,
+  ruleKey: 'return.requested',
+  eventName: RETURN_REQUEST_EVENTS.RETURN_REQUESTED,
+  payloadSchema: returnRequestedPayloadSchema.refine(distinctReturnParties, {
+    path: ['supplierOrganizationId'],
+  }),
+  dedupeBucket: () => 'requested',
+  template: {
+    ...returnTemplate,
+    key: 'return.requested.in-app',
+    title: 'درخواست مرجوعی ثبت شد',
+    body: 'برای پیگیری، صفحهٔ درخواست مرجوعی را ببینید.',
+  },
+};
 
 export const RETURN_AUTHORIZED_RULE: NotificationRule<ReturnAuthorizedPayload> = {
   ...buyerReturnRule,
@@ -740,6 +760,31 @@ export const RETURN_REJECTED_RULE: NotificationRule<ReturnRejectedPayload> = {
     ...returnTemplate,
     key: 'return.rejected.in-app',
     title: 'تأمین‌کننده درخواست مرجوعی را رد کرد',
+  },
+};
+
+export const RETURN_CANCELLED_RULE: NotificationRule<ReturnCancelledPayload> = {
+  ...buyerReturnRule,
+  ruleKey: 'return.cancelled',
+  eventName: RETURN_REQUEST_EVENTS.RETURN_CANCELLED,
+  payloadSchema: returnCancelledPayloadSchema.refine(distinctReturnParties, {
+    path: ['supplierOrganizationId'],
+  }),
+  dedupeBucket: () => 'cancelled',
+  contextAllowlist: ['returnRequestId', 'cancelledFrom'],
+  template: {
+    ...returnTemplate,
+    key: 'return.cancelled.in-app',
+    title: 'درخواست مرجوعی لغو شد',
+    requiredVariables: ['returnRequestId', 'cancelledFrom'],
+    body: '{{cancelledFrom}}',
+    choice: {
+      variable: 'cancelledFrom',
+      labels: new Map([
+        ['REQUESTED', 'خریدار پیش از تأیید تأمین‌کننده درخواست را لغو کرد.'],
+        ['AUTHORIZED', 'خریدار پس از تأیید تأمین‌کننده درخواست را لغو کرد.'],
+      ]),
+    },
   },
 };
 
@@ -1503,8 +1548,10 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],
   [ORDER_DISPUTED_RULE.eventName, ORDER_DISPUTED_RULE as NotificationRule],
   [ORDER_DISPUTE_RESOLVED_RULE.eventName, ORDER_DISPUTE_RESOLVED_RULE as NotificationRule],
+  [RETURN_REQUESTED_RULE.eventName, RETURN_REQUESTED_RULE as NotificationRule],
   [RETURN_AUTHORIZED_RULE.eventName, RETURN_AUTHORIZED_RULE as NotificationRule],
   [RETURN_REJECTED_RULE.eventName, RETURN_REJECTED_RULE as NotificationRule],
+  [RETURN_CANCELLED_RULE.eventName, RETURN_CANCELLED_RULE as NotificationRule],
   [RETURN_IN_TRANSIT_RULE.eventName, RETURN_IN_TRANSIT_RULE as NotificationRule],
   [RETURN_RECEIVED_RULE.eventName, RETURN_RECEIVED_RULE as NotificationRule],
   [RETURN_INSPECTED_RULE.eventName, RETURN_INSPECTED_RULE as NotificationRule],
