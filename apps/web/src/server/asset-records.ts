@@ -1161,12 +1161,11 @@ export async function confirmInsuranceSimulation(
   }
 }
 
+type CheckedPolicy = InsurancePolicySummary & { documentLink?: unknown };
+
 // The display list tolerates older responses without amounts. A comparison
 // must distinguish omitted fields from an explicitly empty amount.
-function policyCheckSchema(
-  organizationId: string,
-  assetId: string,
-): z.ZodType<InsurancePolicySummary[]> {
+function policyCheckSchema(organizationId: string, assetId: string): z.ZodType<CheckedPolicy[]> {
   return policyListSchema.and(
     z.array(
       z.object({
@@ -1176,19 +1175,22 @@ function policyCheckSchema(
         assetId: z.literal(assetId).optional(),
         premiumMinor: z.string().nullable(),
         insuredValueMinor: z.string().nullable(),
+        // Validate separately against the fresh challenge and the matching row.
+        documentLink: z.unknown().optional(),
       }),
     ),
   );
 }
 
-function readPolicyList(
+function readPolicyList<T extends InsurancePolicySummary>(
   session: WebSession,
   assetId: string,
-  schema: z.ZodType<InsurancePolicySummary[]>,
-): Promise<ReadResult<InsurancePolicySummary[]>> {
+  schema: z.ZodType<T[]>,
+  query?: URLSearchParams,
+): Promise<ReadResult<T[]>> {
   return readFromGateway(
     session,
-    `/v1/assets/${encodeURIComponent(assetId)}/insurance-policies`,
+    `/v1/assets/${encodeURIComponent(assetId)}/insurance-policies${query ? '?' + query.toString() : ''}`,
     schema,
   );
 }
@@ -1740,9 +1742,28 @@ function samePolicyTerms(row: PolicyTerms, body: RecordPolicyBody): boolean {
   );
 }
 
+const linkResult = z.enum(['LINKED', 'ABSENT', 'DIFFERENT']);
 export type PolicyHistoryCheck =
-  | { readonly history: 'MATCH'; readonly historyHref: string }
-  | { readonly history: 'CONFLICT' | 'ABSENT' | 'UNAVAILABLE' };
+  | {
+      readonly history: 'MATCH';
+      readonly historyHref: string;
+      readonly documentLink?: z.infer<typeof linkResult> | 'UNKNOWN';
+    }
+  | { readonly history: 'CONFLICT' | 'ABSENT' | 'UNAVAILABLE'; readonly documentLink?: 'UNKNOWN' };
+
+function checkedDocumentLink(
+  row: CheckedPolicy,
+  checkId: string,
+): z.infer<typeof linkResult> | 'UNKNOWN' {
+  const link = z
+    .strictObject({
+      checkId: z.literal(checkId),
+      policyId: z.literal(row.id),
+      result: linkResult,
+    })
+    .safeParse(row.documentLink);
+  return link.success ? link.data.result : 'UNKNOWN';
+}
 
 /** History cannot identify the submission that created a row or prove issuance. */
 export async function checkPolicyHistory(
@@ -1750,21 +1771,47 @@ export async function checkPolicyHistory(
   assetId: string,
   body: RecordPolicyBody,
 ): Promise<PolicyHistoryCheck> {
-  const unavailable = { history: 'UNAVAILABLE' } as const;
+  const unknown = body.documentId === undefined ? {} : { documentLink: 'UNKNOWN' as const };
+  const unavailable = { history: 'UNAVAILABLE', ...unknown } as const;
   if (!insuranceEnabled() || !canReviewInsurance(session, assetId)) return unavailable;
   const organizationId = actingOrganizationId(session);
   if (!organizationId) return unavailable;
-  const result = await readPolicyList(session, assetId, policyCheckSchema(organizationId, assetId));
+  // Match asset-service's per-read selector. A file ID must never enter a URL.
+  const checkId = body.documentId === undefined ? undefined : randomUUID();
+  const query = checkId
+    ? new URLSearchParams({
+        checkId,
+        documentCheck: createHmac('sha256', session.accessToken)
+          .update(
+            JSON.stringify([
+              'rasta:insurance-document:v1',
+              organizationId,
+              assetId,
+              checkId,
+              body.documentId,
+            ]),
+          )
+          .digest('base64url'),
+      })
+    : undefined;
+  const result = await readPolicyList(
+    session,
+    assetId,
+    policyCheckSchema(organizationId, assetId),
+    query,
+  );
   if (result.kind !== 'OK') return unavailable;
   // listPolicies only includes verification for comparison-authorized rows
   // in this ownership generation. Its fixture verdict is irrelevant here.
   const candidates = result.data.filter((entry) => samePolicyKey(entry, body));
   const row = candidates.find((entry) => entry.verification);
-  if (!row) return { history: 'ABSENT' };
-  if (candidates.length !== 1 || !samePolicyTerms(row, body)) return { history: 'CONFLICT' };
+  if (!row) return { history: 'ABSENT', ...unknown };
+  if (candidates.length !== 1 || !samePolicyTerms(row, body))
+    return { history: 'CONFLICT', ...unknown };
   const anchor = policyHistoryAnchor(session, assetId, row.id);
   return {
     history: 'MATCH',
+    ...(checkId ? { documentLink: checkedDocumentLink(row, checkId) } : {}),
     historyHref: pageHref(session, `/assets/${encodeURIComponent(assetId)}#${anchor}`, {
       policyFocus: anchor,
     }),

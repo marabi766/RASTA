@@ -246,6 +246,21 @@ it('publishes a closed set of fixture differences for mixed policy histories', a
   };
   const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' };
   const mismatch = { ...fixture, result: 'MISMATCH', mismatchedFields: ['validFrom', 'validTo'] };
+  const documentLink = {
+    checkId: 'c60497c9-57c5-45eb-8e38-b20496d66a36',
+    policyId: policy.id,
+    result: 'LINKED',
+  };
+  expect(accepts([{ ...policy, verification: mismatch, documentLink }])).toBe(true);
+  expect(
+    accepts([
+      {
+        ...policy,
+        verification: mismatch,
+        documentLink: { ...documentLink, documentId: 'DOC_PRIVATE' },
+      },
+    ]),
+  ).toBe(false);
   expect(
     accepts([
       { ...policy, verification: mismatch },
@@ -475,9 +490,9 @@ describe('every validated input is published from its validator (FU-078)', () =>
     return operation;
   }
 
-  it('finds every validated input of the real controllers (16 bodies, 5 queries)', () => {
+  it('finds every validated input of the real controllers (16 bodies, 6 queries)', () => {
     expect(validated.filter((input) => input.kind === 'body')).toHaveLength(16);
-    expect(validated.filter((input) => input.kind === 'query')).toHaveLength(5);
+    expect(validated.filter((input) => input.kind === 'query')).toHaveLength(6);
   });
 
   it('publishes every validated body as its validator, converted', () => {

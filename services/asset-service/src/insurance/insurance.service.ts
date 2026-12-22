@@ -1,8 +1,10 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
+import { referenceId } from '@rasta/contracts/dist/common/text';
+import type { DocumentLink } from './policy-list';
 import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quotes';
 import {
   INSURANCE_QUOTE_ROLES,
@@ -115,8 +117,25 @@ type RenewalDecision =
   | { eligible: false; reason: 'NOT_STARTED' | 'TOO_EARLY'; opensAt: string }
   | { eligible: false; reason: 'OVERLAP'; opensAt: string; blockingPolicyIds: string[] };
 
+type DocumentCheck = { checkId: string; documentCheck: string; bearer: string };
+const documentReference = referenceId()
+  .min(1)
+  .max(64)
+  .regex(/^\P{Bidi_Control}+$/u);
+
+function documentLinkResult(
+  selected: string,
+  stored: string | null,
+): DocumentLink['result'] | undefined {
+  if (stored === null) return 'ABSENT';
+  const parsed = documentReference.safeParse(stored);
+  if (!parsed.success || parsed.data !== stored) return undefined;
+  return stored === selected ? 'LINKED' : 'DIFFERENT';
+}
+
 type ListedPolicy = InsurancePolicyView & {
   verification?: PolicyVerification;
+  documentLink?: DocumentLink;
   renewalEligible: boolean;
   renewalOpensAt?: string;
   renewalUnavailableReason?: Extract<RenewalDecision, { eligible: false }>['reason'];
@@ -564,7 +583,64 @@ export class InsuranceService {
     return { eligible: true, window, opensAt };
   }
 
-  async listPolicies(assetId: string): Promise<ListedPolicy[]> {
+  // Resolve only within the live dossier. The query contains neither a file ID
+  // nor a stable fingerprint, and an inaccessible selection proves nothing.
+  private async selectedDocument(
+    organizationId: string,
+    assetId: string,
+    check: DocumentCheck,
+  ): Promise<string | undefined> {
+    const refs = await this.repository.client.assetDocumentRef.findMany({
+      where: { organizationId, assetId, deletedAt: null },
+      select: {
+        documentId: true,
+        kind: true,
+        organizationId: true,
+        assetId: true,
+        deletedAt: true,
+      },
+    });
+    const supplied = Buffer.from(check.documentCheck);
+    const matches = refs.filter(({ documentId }) => {
+      const expected = createHmac('sha256', check.bearer)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-document:v1',
+            organizationId,
+            assetId,
+            check.checkId,
+            documentId,
+          ]),
+        )
+        .digest('base64url');
+      return timingSafeEqual(Buffer.from(expected), supplied);
+    });
+    const ref = matches[0];
+    if (
+      !ref ||
+      matches.length !== 1 ||
+      ref.organizationId !== organizationId ||
+      ref.assetId !== assetId ||
+      ref.deletedAt !== null ||
+      ref.kind !== POLICY_DOCUMENT_CLASS
+    )
+      return undefined;
+    const parsed = documentReference.safeParse(ref.documentId);
+    if (!parsed.success || parsed.data !== ref.documentId) return undefined;
+    try {
+      const document = await this.assets.assertDocumentIsTheirs(
+        organizationId,
+        assetId,
+        ref.documentId,
+      );
+      return document.documentClass === POLICY_DOCUMENT_CLASS ? ref.documentId : undefined;
+    } catch (error) {
+      if (error instanceof RastaError) return undefined;
+      throw error;
+    }
+  }
+
+  async listPolicies(assetId: string, check?: DocumentCheck): Promise<ListedPolicy[]> {
     this.assertInsuranceEnabled();
     const { organizationId, ownershipGeneration, status } = await this.ownedAsset(assetId);
     if (!Number.isSafeInteger(ownershipGeneration) || ownershipGeneration < 0) {
@@ -598,6 +674,10 @@ export class InsuranceService {
       ),
     );
 
+    const selected =
+      check && checks.some(Boolean)
+        ? await this.selectedDocument(organizationId, assetId, check)
+        : undefined;
     // A transfer and return can leave the tenant unchanged. Withhold the entire stale dossier.
     const current = await this.ownedAsset(assetId);
     if (
@@ -610,12 +690,19 @@ export class InsuranceService {
     const canCompare = mayVerify && current.status !== 'DECOMMISSIONED' && this.canCompare();
     return rows.map((row, index) => {
       const verification = checks[index];
+      const result =
+        canCompare && verification && selected
+          ? documentLinkResult(selected, row.documentId)
+          : undefined;
       const decision = canCompare
         ? this.renewalDecision(ownershipGeneration, row, rows, now)
         : undefined;
       return {
         ...toPolicyView(row, now.getTime()),
         ...(canCompare && verification ? { verification } : {}),
+        ...(check && result
+          ? { documentLink: { checkId: check.checkId, policyId: row.id, result } }
+          : {}),
         renewalEligible: decision?.eligible === true,
         ...(decision?.opensAt ? { renewalOpensAt: decision.opensAt } : {}),
         ...(decision && !decision.eligible ? { renewalUnavailableReason: decision.reason } : {}),

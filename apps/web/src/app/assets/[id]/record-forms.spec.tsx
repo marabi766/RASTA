@@ -78,6 +78,7 @@ it('allows an optional dossier document and never silently clears a stale choice
   const select = screen.getByRole('combobox', { name: /سند بیمه‌نامه/ });
   expect(select).toHaveValue('');
   expect(screen.getByRole('option', { name: /بیمه بدنه/ })).toHaveValue(doc.documentId);
+  expect(select).not.toHaveTextContent(doc.documentId);
   fireEvent.change(select, { target: { value: doc.documentId } });
   rerender(<RecordPolicyForm {...IDENTITY} documents={[]} />);
   const posted = () => new FormData(container.querySelector('form')!).getAll('documentId');
@@ -563,7 +564,10 @@ describe('the policy form', () => {
     const historyHref = `/assets/${ASSET}?policyFocus=policy-opaque&ctx=pinned#policy-opaque`;
     const onSubmit = jest.fn();
     form.addEventListener('submit', onSubmit);
-    for (const [history, message] of [
+    for (const [history, message, documentLink, attachment] of [
+      ['MATCH', 'همین مشخصات پیدا شد', 'LINKED', 'سند انتخاب‌شده به این سابقه پیوست شده است'],
+      ['MATCH', 'همین مشخصات پیدا شد', 'ABSENT', 'این سابقه پیوست ندارد'],
+      ['MATCH', 'همین مشخصات پیدا شد', 'DIFFERENT', 'سند دیگری به این سابقه پیوست شده است'],
       ['MATCH', 'همین مشخصات پیدا شد'],
       ['CONFLICT', 'مشخصات متفاوت است'],
       ['ABSENT', 'پیدا نشد'],
@@ -575,12 +579,14 @@ describe('the policy form', () => {
         submissionId: SUBMISSION,
         values,
         history,
-        ...(history === 'MATCH' ? { historyHref } : {}),
+        ...(history === 'MATCH' ? { historyHref, documentLink } : {}),
       } as const;
       setState(state);
       rerender(<RecordPolicyForm {...IDENTITY} submissionId="sub_BBBBBBBBBBBBBBBBBBBB" />);
       const alert = screen.getByRole('alert');
       expect(alert).toHaveTextContent(message);
+      expect(alert).toHaveTextContent(attachment ?? 'وضعیت پیوست سند انتخاب‌شده مشخص نیست');
+      expect(alert).not.toHaveTextContent(values.documentId);
       expect(alert).toHaveTextContent('صدور بیمه‌نامه را تأیید نمی‌کند');
       expect(alert).toHaveTextContent('corr-lost');
       if (history === 'MATCH') {
@@ -600,6 +606,7 @@ describe('the policy form', () => {
       expect(replay).toBeEnabled();
       setState(state, true);
       rerender(<RecordPolicyForm {...IDENTITY} />);
+      expect(screen.getByRole('alert')).toHaveTextContent('وضعیت پیوست سند انتخاب‌شده مشخص نیست');
       expect(screen.queryByRole('link')).not.toBeInTheDocument();
       expect(refresh).toBeDisabled();
       expect(replay).toBeDisabled();

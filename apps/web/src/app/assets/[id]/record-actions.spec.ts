@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { insurancePolicyReceiptProof } from '@rasta/contracts';
 import type { RecordNotice } from '@/lib/asset-record-fields';
 import { BASELINE_FIELD } from '@/lib/form-fields';
@@ -861,6 +862,104 @@ describe('manual policy replay', () => {
       expect(await actions.submitRecordPolicy(ASSET_ID, held, valid)).toEqual(unavailable);
       expect(read).not.toHaveBeenCalled();
       expect(sent()).toEqual([]);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it('checks only fresh, row-bound document evidence after a lost reply without replaying the write', async () => {
+    recordInsurancePolicy.mockResolvedValue({ kind: 'UNKNOWN_OUTCOME', correlationId: 'lost' });
+    const submission = mintSubmissionId(SESSION);
+    const values = { ...policy.valid, documentId: 'DOC_POLICY' };
+    const first = await actions.submitRecordPolicy(
+      ASSET_ID,
+      IDLE_RECORD_FORM,
+      formData(policy, values, { submission }),
+    );
+    expect(first).toMatchObject({ kind: 'UNCONFIRMED', submissionId: submission, values });
+    const refresh = formData(policy, { ...values, policyIntent: 'refresh' }, { submission });
+    const row = {
+      ...POLICY_BODY,
+      id: 'INS_01J00000000000000000000001',
+      insuredValueMinor: null,
+      status: 'ACTIVE',
+      daysUntilExpiry: 362,
+      verification: { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' },
+    };
+    const read = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected read'));
+    const seen = new Set<string>();
+    let checked = first;
+    try {
+      for (const [result, history, documentLink] of [
+        ['LINKED', 'MATCH', 'LINKED'],
+        ['DENIED', 'UNAVAILABLE', 'UNKNOWN'],
+        ['ABSENT', 'MATCH', 'ABSENT'],
+        ['DIFFERENT', 'MATCH', 'DIFFERENT'],
+        ['MISSING', 'MATCH', 'UNKNOWN'],
+        ['STALE', 'MATCH', 'UNKNOWN'],
+        ['OTHER_ROW', 'MATCH', 'UNKNOWN'],
+        ['EXTRA', 'MATCH', 'UNKNOWN'],
+        ['TERMS_CHANGED', 'CONFLICT', 'UNKNOWN'],
+        ['PRIOR_OWNER', 'ABSENT', 'UNKNOWN'],
+        ['TRANSFERRED', 'UNAVAILABLE', 'UNKNOWN'],
+      ] as const) {
+        read.mockImplementationOnce(async (input) => {
+          const checkId = new URL(String(input)).searchParams.get('checkId');
+          const link = { checkId, policyId: row.id, result: 'LINKED' };
+          const linked = { ...row, documentLink: link };
+          switch (result) {
+            case 'DENIED':
+              return new Response(null, { status: 403 });
+            case 'TRANSFERRED':
+              return new Response(null, { status: 404 });
+            case 'MISSING':
+              return Response.json([row]);
+            case 'STALE':
+              return Response.json([{ ...row, documentLink: { ...link, checkId: [...seen][0] } }]);
+            case 'OTHER_ROW':
+              return Response.json([{ ...row, documentLink: { ...link, policyId: 'OTHER' } }]);
+            case 'EXTRA':
+              return Response.json([
+                { ...row, documentLink: { ...link, documentId: 'DOC_PRIVATE' } },
+              ]);
+            case 'TERMS_CHANGED':
+              return Response.json([{ ...linked, insuredValueMinor: '0' }]);
+            case 'PRIOR_OWNER':
+              return Response.json([{ ...linked, verification: undefined }]);
+            default:
+              return Response.json([{ ...row, documentLink: { ...link, result } }]);
+          }
+        });
+        checked = await actions.submitRecordPolicy(ASSET_ID, checked, refresh);
+        expect(checked).toMatchObject({ ...first, history, documentLink });
+        expect(JSON.stringify(checked)).not.toContain('DOC_PRIVATE');
+        expect(read).toHaveBeenCalledTimes(1);
+        const [url, init] = read.mock.calls[0]!;
+        const checkId = new URL(String(url)).searchParams.get('checkId')!;
+        expect(checkId).toBeTruthy();
+        expect(seen.has(checkId)).toBe(false);
+        seen.add(checkId);
+        const proof = createHmac('sha256', SESSION.accessToken)
+          .update(
+            JSON.stringify([
+              'rasta:insurance-document:v1',
+              SESSION.organizationId,
+              ASSET_ID,
+              checkId,
+              values.documentId,
+            ]),
+          )
+          .digest('base64url');
+        expect(String(url)).toBe(
+          `http://gateway.test:3000/v1/assets/${ASSET_ID}/insurance-policies?checkId=${checkId}&documentCheck=${proof}`,
+        );
+        expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+        expect(init?.body).toBeUndefined();
+        expect(new Headers(init?.headers).has('Idempotency-Key')).toBe(false);
+        expect(recordInsurancePolicy).toHaveBeenCalledTimes(1);
+        expect(redirect).not.toHaveBeenCalled();
+        read.mockClear();
+      }
     } finally {
       read.mockRestore();
     }
