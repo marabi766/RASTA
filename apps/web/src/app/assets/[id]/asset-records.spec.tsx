@@ -1,5 +1,5 @@
 import tailwind from '@tailwindcss/postcss';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import postcss from 'postcss';
 import type { ReactElement } from 'react';
@@ -4219,14 +4219,153 @@ describe('fixture comparison', () => {
       offer: bothAvailable.offers.sampleB,
     } as const;
 
+    const expired = {
+      ...first,
+      status: 'EXPIRED',
+      renewalEligible: false,
+      renewalUnavailableReason: 'EXPIRED',
+    } as const;
+    const expiredHome = {
+      ...home,
+      now: new Date(first.validTo),
+      policies: ok([expired]),
+      quotes: { ...outage, review },
+    };
+    const followUp = /پیگیری وضعیت شبیه‌سازی تمدید/;
+
+    it('recovers a lost reply after expiry with one status check and no second submission', async () => {
+      const reference = 'pending-expired';
+      sessionStorage.removeItem(saved);
+      const terms = {
+        sample: 'sampleA',
+        window: comparison.window,
+        offer: comparison.offers.sampleA,
+      } as const;
+      action
+        .mockResolvedValueOnce({
+          kind: 'REVIEWED',
+          ...terms,
+          confirmation: 'signed-renewal',
+          recoveryReference: reference,
+        })
+        .mockRejectedValueOnce(new Error('lost acknowledgement'))
+        .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+      const scoped = {
+        ...review,
+        renewalPolicyId: first.id,
+        recoveryKey: first.renewalRecoveryKey,
+        tokens: { sampleA: 'first-selection' },
+        preview: { current: first, window: comparison.window, offers: comparison.offers },
+      };
+      const original = render(
+        <AssetRecords
+          {...renewalProps}
+          renewal={first}
+          policies={ok([first])}
+          quotes={{ ...ok(comparison), review: scoped }}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'تأیید شبیه‌سازی تمدید' }));
+      expect(await screen.findByText(/نتیجهٔ شبیه‌سازی مشخص نیست/)).toBeVisible();
+      expect(sessionStorage.getItem(slot)).toBe(reference);
+      original.unmount();
+
+      const page = render(<AssetRecords {...expiredHome} />);
+      expect(action).toHaveBeenCalledTimes(2);
+      expect(row(first).queryByRole('link', { name: /تمدید/ })).toBeNull();
+      expect(row(first).queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+      expect(page.container.innerHTML).not.toContain(reference);
+      fireEvent.click(row(first).getByRole('button', { name: followUp }));
+      expect(await row(first).findByText('رسید شبیه‌سازی بیمه‌گر نمونهٔ الف')).toBeVisible();
+      expect(
+        row(first).getByText(
+          /هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.*بیمه‌نامهٔ فعلی تمدید نشد/,
+        ),
+      ).toBeVisible();
+      expect(row(first).queryByRole('button', { name: /تأیید شبیه‌سازی|پیگیری وضعیت/ })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(sessionStorage.getItem(saved)).toBe(JSON.stringify([reference]));
+      expect(page.container.innerHTML).not.toContain(reference);
+      expect(action).toHaveBeenCalledTimes(3);
+      expect(action.mock.calls.flatMap(([, , , form]) => form.getAll(SUBMISSION_FIELD))).toEqual([
+        'signed-renewal',
+      ]);
+      const [asset, id, previous, form] = action.mock.calls[2]!;
+      expect([asset, id, previous, ...form.entries()]).toEqual([
+        review.assetId,
+        first.id,
+        { kind: 'IDLE' },
+        [CSRF_FIELD, review.csrfToken],
+        [RENEWAL_STATUS_FIELD, reference],
+      ]);
+    });
+
+    it('keeps unresolved checks private and preserves both the pending and saved references', async () => {
+      sessionStorage.setItem(slot, 'opaque-pending');
+      action
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'opaque-pending' })
+        .mockRejectedValueOnce(new Error('lost status'))
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+      const page = render(<AssetRecords {...expiredHome} />);
+      const button = row(first).getByRole('button', { name: followUp });
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        fireEvent.click(button);
+        await waitFor(() => expect(button).toBeEnabled());
+        expect(action).toHaveBeenCalledTimes(attempt);
+        expect(Array.from(action.mock.calls[attempt - 1]![3].entries())).toEqual([
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, 'opaque-pending'],
+        ]);
+        expect(row(first).queryByText(/حق بیمهٔ نمونه|رسید شبیه‌سازی بیمه‌گر/)).toBeNull();
+        expect(row(first).queryByRole('button', { name: receipt })).toBeNull();
+        expect(page.container.innerHTML).not.toContain('opaque-pending');
+        expect(sessionStorage.getItem(slot)).toBe('opaque-pending');
+        expect(sessionStorage.getItem(saved)).toBe('opaque-a');
+      }
+      expect(row(first).getByText(/فرم معتبر نیست/)).toBeVisible();
+    });
+
+    it.each(['transfer', 'replacement', 'organization'])(
+      'ignores a late renewal status after %s',
+      async (change) => {
+        let reply!: (result: typeof verified) => void;
+        action.mockReturnValueOnce(
+          new Promise((resolve) => {
+            reply = resolve;
+          }),
+        );
+        sessionStorage.setItem(slot, 'opaque-pending');
+        const page = render(<AssetRecords {...expiredHome} />);
+        const button = row(first).getByRole('button', { name: followUp });
+        fireEvent.click(button);
+        expect(button).toBeDisabled();
+        if (change === 'replacement') {
+          sessionStorage.setItem(slot, 'newer-request');
+          act(() => {
+            window.dispatchEvent(new Event('pageshow'));
+          });
+        } else {
+          const policy =
+            change === 'transfer'
+              ? { ...first, status: 'EXPIRED' as const, renewalEligible: false }
+              : { ...expired, renewalRecoveryKey: 'foreign-scope' };
+          page.rerender(<AssetRecords {...expiredHome} policies={ok([policy])} />);
+          expect(screen.queryByRole('button', { name: followUp })).toBeNull();
+        }
+        await act(async () => reply(verified));
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(screen.queryByText(/حق بیمهٔ نمونه|رسید شبیه‌سازی بیمه‌گر/)).toBeNull();
+        expect(sessionStorage.getItem(slot)).toBe(
+          change === 'replacement' ? 'newer-request' : 'opaque-pending',
+        );
+        expect(sessionStorage.getItem(saved)).toBe('opaque-a');
+      },
+    );
+
     it('shows a saved receipt in expired history without offering renewal or verification', async () => {
       action.mockResolvedValueOnce(verified);
-      const expired = {
-        ...first,
-        status: 'EXPIRED',
-        renewalEligible: false,
-        renewalUnavailableReason: 'EXPIRED',
-      } as const;
       const page = render(
         <AssetRecords
           {...home}

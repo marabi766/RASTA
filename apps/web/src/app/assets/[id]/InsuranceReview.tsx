@@ -737,13 +737,28 @@ function subscribeToReceipts(refresh: () => void): () => void {
 
 function receiptSnapshot(slot: string | undefined): string | null {
   try {
-    // An empty history can still show an expiry notice. Pending recovery must unmount it.
+    // Pending recovery takes precedence over all saved receipts.
     return slot && !sessionStorage.getItem(slot)
       ? (sessionStorage.getItem(receiptSlot(slot)) ?? '')
       : null;
   } catch {
     return null;
   }
+}
+
+function pendingSnapshot(slot: string | undefined): string | null {
+  if (!slot) return null;
+  const state = restore(slot);
+  return state.kind === 'RETRY' && isReference(state.confirmation) ? state.confirmation : null;
+}
+
+function finishPending(slot: string, reference: string, save: boolean): boolean {
+  // A late reply cannot replace a newer request or receipt.
+  if (sessionStorage.getItem(slot) !== reference) return false;
+  if (save && isReference(reference)) updateReceipts(slot, reference, 'SAVE');
+  sessionStorage.removeItem(slot);
+  window.dispatchEvent(new Event(RECEIPT_CHANGE));
+  return true;
 }
 
 function useSavedReferences(slot: string | undefined): string[] | null {
@@ -801,11 +816,14 @@ async function reopenReceipt(
   slot: string,
   reference: string,
   isActive: () => boolean,
+  source: 'SAVED' | 'PENDING_RENEWAL' = 'SAVED',
 ): Promise<LocalState> {
   const retry = { kind: 'RECEIPT_RETRY', reference } as const;
   if (!isActive()) return retry;
   // Storage is untrusted. Only the scoped status action can supply receipt terms.
-  if (!receiptReferences(receiptSnapshot(slot)).includes(reference))
+  if (source === 'PENDING_RENEWAL') {
+    if (review.renewalPolicyId === null || pendingSnapshot(slot) !== reference) return retry;
+  } else if (!receiptReferences(receiptSnapshot(slot)).includes(reference))
     return { kind: 'RECEIPT_UNAVAILABLE' };
   const form = new FormData();
   form.set(CSRF_FIELD, review.csrfToken);
@@ -827,6 +845,15 @@ async function reopenReceipt(
   // Ignore responses for a discarded scope before changing its saved references.
   if (!isActive()) return retry;
   if (result.kind === 'REFUSED') return result;
+  if (source === 'PENDING_RENEWAL') {
+    // A failed lookup says nothing about whether the original request completed.
+    if (result.kind !== 'SIMULATED') return retry;
+    try {
+      if (!finishPending(slot, reference, true)) return retry;
+    } catch {
+      return { kind: 'STORAGE_FAILED' };
+    }
+  }
   if (result.kind === 'SIMULATED')
     return { ...result, reopened: true, recoveryReference: reference };
   if (result.kind !== 'UNAVAILABLE' && result.kind !== 'CHANGED') return retry;
@@ -1322,6 +1349,7 @@ function SavedReceiptComparison({
 }
 
 type HistoryProps = {
+  allowPendingRenewal?: boolean;
   refresh?: InsurancePolicySummary['verificationRefresh'];
   review: ReceiptScope;
   recoveryKey: string;
@@ -1334,14 +1362,22 @@ type HistoryProps = {
 };
 
 export function HistoryReceipt(props: HistoryProps): ReactElement | null {
-  const references = useSavedReferences(recoverySlot(props.recoveryKey));
-  if (!references) return null;
   const { assetId, renewalPolicyId } = props.review;
+  const slot = recoverySlot(props.recoveryKey);
+  const references = useSavedReferences(slot);
+  const pendingSlot = props.allowPendingRenewal && renewalPolicyId !== null ? slot : undefined;
+  const pendingReference = useSyncExternalStore(
+    pendingSlot ? subscribeToReceipts : subscribe,
+    () => pendingSnapshot(pendingSlot),
+    () => null,
+  );
+  if (!references && !pendingReference) return null;
   return (
     <ReceiptHistory
       key={JSON.stringify([props.recoveryKey, assetId, renewalPolicyId])}
       {...props}
-      references={references}
+      references={references ?? []}
+      pendingReference={pendingReference}
     />
   );
 }
@@ -1357,7 +1393,8 @@ function ReceiptHistory({
   newSale,
   overlapCandidates,
   references,
-}: HistoryProps & { references: string[] }): ReactElement | null {
+  pendingReference,
+}: HistoryProps & { references: string[]; pendingReference: string | null }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
   const [limits, setLimits] = useState(EMPTY_LIMITS);
   if (limits.fromPolicy && limits.premium !== source?.premiumMinor) {
@@ -1374,7 +1411,8 @@ function ReceiptHistory({
       if (!selection || !isActive()) return null;
       const [reference] = selection;
       if (selection.length === 1) {
-        const result = await reopenReceipt(review, slot, reference, isActive);
+        const source = reference === pendingReference ? 'PENDING_RENEWAL' : 'SAVED';
+        const result = await reopenReceipt(review, slot, reference, isActive, source);
         return { kind: 'SINGLE', reference, result };
       }
       const other = selection[1];
@@ -1407,8 +1445,38 @@ function ReceiptHistory({
     if (removed) startTransition(() => check(null));
   }, [removed, check]);
   const unavailable = single?.result.kind === 'RECEIPT_UNAVAILABLE';
-  if (!references.length && !unavailable) return null;
   const policyLabel = policyNumber ? ' برای بیمه‌نامهٔ ' + policyNumber : '';
+  if (pendingReference) {
+    const result = single?.reference === pendingReference ? single.result : undefined;
+    const label = 'پیگیری وضعیت شبیه‌سازی تمدید';
+    return (
+      <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
+        <Alert tone="info">
+          {result?.kind === 'REFUSED'
+            ? reviewMessage({
+                kind: 'STATUS_REFUSED',
+                reason: result.reason,
+                confirmation: pendingReference,
+              })
+            : result?.kind === 'STORAGE_FAILED'
+              ? reviewMessage(result)
+              : result
+                ? RECEIPT_RETRY_MESSAGE
+                : 'نتیجهٔ شبیه‌سازی تمدید مشخص نیست. فقط وضعیت همان درخواست بررسی می‌شود.'}
+        </Alert>
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={pending}
+          aria-label={label + policyLabel}
+          onClick={() => startTransition(() => check([pendingReference]))}
+        >
+          {pending ? 'در حال بررسی وضعیت…' : label}
+        </Button>
+      </div>
+    );
+  }
+  if (!references.length && !unavailable) return null;
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {unavailable && <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>}
@@ -1570,13 +1638,7 @@ async function submitWithRecovery(
   )
     return { ...result, confirmation: reference };
   try {
-    if (sessionStorage.getItem(slot) === reference) {
-      // Promote only the matching pending lookup. A late reply cannot replace a newer receipt.
-      if (result.kind === 'SIMULATED' && isReference(reference))
-        updateReceipts(slot, reference, 'SAVE');
-      sessionStorage.removeItem(slot);
-      window.dispatchEvent(new Event(RECEIPT_CHANGE));
-    }
+    finishPending(slot, reference, result.kind === 'SIMULATED');
   } catch {
     // A surviving reference can only repeat a status check.
   }

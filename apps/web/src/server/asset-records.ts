@@ -723,7 +723,7 @@ export function canCompareAfterExpiry(policy: InsurancePolicySummary, now: Date)
 
 // A negative decision without a reason can belong to a prior owner. Only
 // expose recovery for a current owner's policy with an explicit decision.
-function canRecoverRenewal(policy: InsurancePolicySummary, now: Date): boolean {
+export function canRecoverRenewal(policy: InsurancePolicySummary, now: Date): boolean {
   return (
     canPreviewRenewal(policy, now) ||
     canCompareAfterExpiry(policy, now) ||
