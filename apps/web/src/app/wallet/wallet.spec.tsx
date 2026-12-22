@@ -3,12 +3,14 @@ import { axe } from 'jest-axe';
 import type { ReactNode } from 'react';
 
 import { WalletScreen } from './WalletScreen';
+import WalletPage from './page';
+import { releaseUnresolvedTopUp, submitTopUp } from './actions';
 import TransactionDetailPage from '@/app/transactions/[id]/page';
 import { formatMoney } from '@/lib/format';
 import { providerNotice } from '@/lib/wallet-fields';
 import { currentSession } from '@/server/current-session';
-import { callGateway, callGatewayWrite } from '@/server/gateway';
-import { pageContext } from '@/server/page-context';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import { pageContext, pageParams } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import type {
@@ -32,6 +34,16 @@ import { RELEASE_TEMPLATES, releaseMessage, type ReleaseFeedbackKey } from '@/li
  */
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('./actions', () => ({ submitTopUp: jest.fn(), releaseUnresolvedTopUp: jest.fn() }));
+jest.mock('@/server/top-up-request', () => ({
+  ...jest.requireActual<typeof import('@/server/top-up-request')>('@/server/top-up-request'),
+  restoreTopUp: async () => ({
+    kind: 'HELD',
+    releaseToken: 'signed-record',
+    submissionId: 'sub_AAAAAAAAAAAAAAAAAAAA',
+    values: { amountMinor: '12345' },
+  }),
+}));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
   callGateway: jest.fn(),
@@ -242,6 +254,181 @@ describe('escrow holds', () => {
   });
 });
 
+function buyerSession(): WebSession {
+  return {
+    subject: 'USR_TEST',
+    username: 'test',
+    organizationId: BUYER,
+    accessToken: actingAccessToken(BUYER, ['ORGANIZATION_ADMIN'], {
+      org_ids: [BUYER, SUPPLIER],
+      org_roles: [BUYER, SUPPLIER].map((id) => `${id}:ORGANIZATION_ADMIN`),
+    }),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'test-refresh',
+    csrfToken: 'test-csrf',
+    issuedAt: 1_900_000_000,
+  };
+}
+
+describe('wallet collection recovery after payment return', () => {
+  const transactionsRetry = 'تلاش دوباره برای دریافت تراکنش‌ها';
+  const holdsRetry = 'تلاش دوباره برای دریافت وجوه در وثیقه';
+
+  function retryFields(button: HTMLElement): Record<string, string> {
+    const form = button.closest('form')!;
+    expect(button).toHaveAttribute('type', 'submit');
+    expect((button as HTMLButtonElement).form).toBe(form);
+    expect(form).toHaveAttribute('method', 'get');
+    expect(form).toHaveAttribute('action', '/wallet');
+    expect(button).not.toHaveAttribute('formaction');
+    expect(button).not.toHaveAttribute('formmethod');
+    const fields = new FormData(form, button);
+    return Object.fromEntries(Array.from(fields, ([name, value]) => [name, String(value)]));
+  }
+
+  it('re-reads each list, keeps failures explicit and never replays a payment or release', async () => {
+    const buyer = buyerSession();
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+    const navigation = {
+      ctx: pageContext(buyer),
+      status: 'SETTLED',
+      transactionType: 'WALLET_TOP_UP',
+      cursor: 'TXN-2',
+    };
+    const posted = {
+      ...TRANSACTIONS.items[0]!,
+      id: 'TXN-1',
+      organizationId: BUYER,
+      counterpartyOrganizationId: null,
+      transactionType: navigation.transactionType,
+      businessLine: null,
+      grossAmountMinor: '9007199254740993',
+      netAmountMinor: '9007199254740993',
+    };
+    const wallet = { ...WALLET, id: 'WLT-A', organizationId: BUYER };
+    const hold = { ...HOLDS.items[0]!, walletId: wallet.id };
+    let transactionsDown = true;
+    let holdsDown = true;
+    const gateway = jest
+      .mocked(callGateway)
+      .mockImplementation(async ({ path, credential, method }) => {
+        expect(method ?? 'GET').toBe('GET');
+        expect(credentialHeaders(credential)['x-organization-id']).toBe(BUYER);
+        const { pathname, searchParams } = new URL(path, document.baseURI);
+        const correlationId = 'test-read';
+        switch (pathname) {
+          case '/v1/wallets/me':
+            return { data: wallet, correlationId };
+          case '/v1/wallets/provider':
+            return { data: PROVIDER, correlationId };
+          case '/v1/payment-intents':
+            return { data: { items: [] }, correlationId };
+          case '/v1/payment-intents/PAY-A':
+            throw new GatewayRequestError(503, 'COR_PAYMENT');
+          case '/v1/wallets/WLT-A/holds':
+            if (holdsDown) throw new GatewayRequestError(503, 'COR_HOLDS');
+            return { data: { items: [hold] }, correlationId };
+          case '/v1/transactions':
+            expect(Object.fromEntries(searchParams)).toEqual({
+              status: navigation.status,
+              transactionType: navigation.transactionType,
+              cursor: navigation.cursor,
+              limit: '20',
+            });
+            if (transactionsDown) throw new GatewayRequestError(503, 'COR_TXNS');
+            return { data: { ...TRANSACTIONS, items: [posted] }, correlationId };
+          default:
+            throw new Error('Unexpected wallet request');
+        }
+      });
+    const view = render(<></>);
+    async function open(query: Record<string, string>): Promise<void> {
+      gateway.mockClear();
+      const page = await WalletPage({ searchParams: Promise.resolve(query) });
+      view.rerender(<>{(page.props as { children: ReactNode }).children}</>);
+      expect(gateway).toHaveBeenCalledTimes(query.paymentId ? 6 : 5);
+      expect(view.getByRole('button', { name: /افزایش موجودی نمایشی/ })).toBeDisabled();
+      expect(view.getByRole('checkbox', { name: /دوباره افزایش دهد/ })).toBeRequired();
+    }
+    async function retry(name: string): Promise<void> {
+      const fields = retryFields(view.getByRole('button', { name }));
+      expect(fields).toEqual(navigation);
+      expect(await pageParams({ ...buyer, organizationId: SUPPLIER }, fields)).toEqual({});
+      await open(fields);
+    }
+
+    await open({
+      ...navigation,
+      paymentId: 'PAY-A',
+      callback: 'untrusted',
+      paymentRefresh: 'true',
+      release: 'stale',
+    });
+    expect(view.getByText('COR_PAYMENT')).toBeVisible();
+    expect(view.getByRole('button', { name: holdsRetry })).toBeVisible();
+    await retry(transactionsRetry);
+    expect(view.queryByText('COR_PAYMENT')).toBeNull();
+    expect(view.getByText('فهرست تراکنش‌ها در دسترس نیست')).toBeVisible();
+    expect(view.getByText('فهرست وجوه در وثیقه در دسترس نیست')).toBeVisible();
+    expect(view.getByText('COR_TXNS')).toBeVisible();
+    expect(view.getByText('COR_HOLDS')).toBeVisible();
+    expect(view.queryByText('هیچ وجهی در وثیقه نیست')).toBeNull();
+    expect(view.queryByText('چیزی با این پالایش پیدا نشد')).toBeNull();
+    expect(view.queryByRole('row')).toBeNull();
+
+    transactionsDown = false;
+    await retry(transactionsRetry);
+    const row = view.getByRole('row', { name: /افزایش موجودی/ });
+    expect(row).toHaveTextContent(formatMoney(posted.netAmountMinor));
+    expect(row).toHaveTextContent('تسویه‌شده');
+    const detail = new URL(
+      view.getByRole('link', { name: 'افزایش موجودی' }).getAttribute('href')!,
+      document.baseURI,
+    );
+    expect(detail.pathname).toBe('/transactions/TXN-1');
+    expect(Object.fromEntries(detail.searchParams)).toEqual({ ...navigation, from: 'wallet' });
+    expect(view.queryByRole('button', { name: transactionsRetry })).toBeNull();
+    expect(view.getByText('COR_HOLDS')).toBeVisible();
+
+    holdsDown = false;
+    await retry(holdsRetry);
+    const outstanding = view.getByRole('row', { name: /ORD_1/ });
+    expect(outstanding).toHaveTextContent(formatMoney(hold.amountMinor));
+    expect(outstanding).toHaveTextContent('در وثیقه');
+    expect(view.getByRole('row', { name: /افزایش موجودی/ })).toBeVisible();
+    expect(view.queryByRole('button', { name: holdsRetry })).toBeNull();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+    expect(submitTopUp).not.toHaveBeenCalled();
+    expect(releaseUnresolvedTopUp).not.toHaveBeenCalled();
+  });
+
+  it('keeps active holds visible during a transaction outage', () => {
+    const unavailable = { kind: 'UNAVAILABLE', status: 503, correlationId: 'COR_TXNS' } as const;
+    const view = render_({ transactions: unavailable });
+    expect(view.getByText('ORD_1')).toBeVisible();
+    expect(view.getByRole('button', { name: transactionsRetry })).toBeVisible();
+    expect(view.queryByRole('button', { name: holdsRetry })).toBeNull();
+  });
+
+  it('offers no retry for denied reads', () => {
+    const denied = render_({ transactions: { kind: 'FORBIDDEN' }, holds: { kind: 'FORBIDDEN' } });
+    expect(denied.queryByRole('button', { name: transactionsRetry })).toBeNull();
+    expect(denied.queryByRole('button', { name: holdsRetry })).toBeNull();
+  });
+
+  it('discards invalid navigation independently of the failed collection', () => {
+    const unavailable = { kind: 'UNAVAILABLE', status: 503, correlationId: 'COR_TEST' } as const;
+    const view = render_({
+      transactions: unavailable,
+      holds: unavailable,
+      query: { status: 'unknown', transactionType: 'unknown', cursor: 'TXN-2&callback=1' },
+    });
+    for (const name of [transactionsRetry, holdsRetry]) {
+      expect(retryFields(view.getByRole('button', { name }))).toEqual({ ctx: TEST_CONTEXT });
+    }
+  });
+});
+
 describe('transaction history', () => {
   it('limits the Persian type filter to enabled history', () => {
     const { getByRole, queryByRole } = render_();
@@ -278,19 +465,7 @@ describe('transaction history', () => {
   });
 
   it('opens the buyer’s transaction but rejects the same link after switching to its supplier', async () => {
-    const buyer: WebSession = {
-      subject: 'USR_TEST',
-      username: 'test',
-      organizationId: BUYER,
-      accessToken: actingAccessToken(BUYER, ['ORGANIZATION_ADMIN'], {
-        org_ids: [BUYER, SUPPLIER],
-        org_roles: [BUYER, SUPPLIER].map((id) => `${id}:ORGANIZATION_ADMIN`),
-      }),
-      accessTokenExpiresAt: 2_000_000_000,
-      refreshToken: 'test-refresh',
-      csrfToken: 'test-csrf',
-      issuedAt: 1_900_000_000,
-    };
+    const buyer = buyerSession();
     const supplier = { ...buyer, organizationId: SUPPLIER };
     const row = {
       ...TRANSACTIONS.items[0]!,

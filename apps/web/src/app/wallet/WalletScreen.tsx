@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import type { JSX } from 'react';
 
 import {
   Alert,
@@ -166,6 +167,37 @@ function HoldRows({ holds }: { holds: HoldsPage }) {
         </tbody>
       </table>
     </TableScroll>
+  );
+}
+
+function CollectionUnavailable({
+  collection,
+  failure,
+  query,
+}: {
+  collection: 'تراکنش‌ها' | 'وجوه در وثیقه';
+  failure: Extract<ReadResult<unknown>, { kind: 'UNAVAILABLE' }>;
+  query: InContext<TransactionListQuery>;
+}): JSX.Element {
+  return (
+    <>
+      <ErrorState
+        title={`فهرست ${collection} در دسترس نیست`}
+        description="دریافت دوبارهٔ فهرست، پرداخت را تکرار نمی‌کند."
+        correlationId={failure.correlationId}
+        code={`UPSTREAM_${failure.status}`}
+      />
+      {/* Omit the fragment so even identical retries make a fresh request. */}
+      <form method="get" action="/wallet" className="flex justify-center">
+        <ContextField context={query.context} />
+        {Object.entries(walletFilters(query)).map(([name, value]) =>
+          value ? <input key={name} type="hidden" name={name} value={value} /> : null,
+        )}
+        <Button type="submit" tone="secondary">
+          تلاش دوباره برای دریافت {collection}
+        </Button>
+      </form>
+    </>
   );
 }
 
@@ -362,7 +394,7 @@ export function WalletScreen({
             {holds.kind === 'OK' ? <HoldRows holds={holds.data} /> : null}
             {holds.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
             {holds.kind === 'UNAVAILABLE' ? (
-              <ErrorState correlationId={holds.correlationId} code={`UPSTREAM_${holds.status}`} />
+              <CollectionUnavailable collection="وجوه در وثیقه" failure={holds} query={query} />
             ) : null}
           </Section>
 
@@ -404,10 +436,7 @@ export function WalletScreen({
 
         {transactions.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
         {transactions.kind === 'UNAVAILABLE' ? (
-          <ErrorState
-            correlationId={transactions.correlationId}
-            code={`UPSTREAM_${transactions.status}`}
-          />
+          <CollectionUnavailable collection="تراکنش‌ها" failure={transactions} query={query} />
         ) : null}
         {transactions.kind === 'MALFORMED' ? (
           <ErrorState correlationId={transactions.correlationId} code="CONTRACT_MISMATCH" />
