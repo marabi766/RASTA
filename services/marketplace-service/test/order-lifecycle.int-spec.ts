@@ -15,6 +15,8 @@ import {
 } from './helpers';
 import type { OrderView } from '../src/order/dto';
 import type { PrismaService } from '../src/prisma/prisma.service';
+import { ReturnMirrorConsumer } from '../src/returns/return-mirror.consumer';
+import { ReturnRepository } from '../src/returns/return.repository';
 
 /**
  * The order lifecycle against a real PostgreSQL.
@@ -44,6 +46,17 @@ describe('order lifecycle (real database)', () => {
 
   const asSupplier = <T>(fn: () => Promise<T>, organizationId = org.supplier) =>
     asActor({ organizationId, roles: ['SUPPLIER'], userId: 'USR-SUPPLIER' }, fn);
+
+  const evidence = (orderId: string, organizationId = org.buyer) =>
+    asActor(
+      {
+        organizationId,
+        authType: 'SERVICE',
+        callerService: 'economic-service',
+        roles: ['SERVICE'],
+      },
+      () => wiring.orders.purchaseEvidence(orderId),
+    );
 
   /**
    * The context a Temporal activity establishes before calling the domain.
@@ -274,6 +287,28 @@ describe('order lifecycle (real database)', () => {
     expect(final.economicSettlementId).toBeTruthy();
     expect(final.receiptConfirmedAt).toBeTruthy();
 
+    await expect(evidence(order.id)).resolves.toStrictEqual({
+      id: order.id,
+      buyerOrganizationId: org.buyer,
+      supplierOrganizationId: org.supplier,
+      placedBy: 'USR-BUYER',
+      status: 'COMPLETED',
+      totalAmountMinor: '300000',
+      currency: 'IRR',
+      economicTransactionId: transactionId,
+      economicSettlementId: final.economicSettlementId,
+      confirmedAt: final.confirmedAt,
+      receiptConfirmedAt: final.receiptConfirmedAt,
+      completedAt: final.completedAt,
+      cancelledAt: null,
+      openDisputeId: null,
+      returnClear: true,
+    });
+    await expect(evidence(order.id, org.supplier)).resolves.toBeNull();
+    await expect(evidence(order.id, org.other)).resolves.toBeNull();
+    await expect(asBuyer(() => wiring.orders.purchaseEvidence(order.id))).resolves.toBeNull();
+    await expect(asSaga(() => wiring.orders.purchaseEvidence(order.id))).resolves.toBeNull();
+
     const rows = await outboxFor(prisma, org.buyer);
     const forThisOrder = rows.filter(
       (row) => (row.payload as { payload?: { orderId?: string } })?.payload?.orderId === order.id,
@@ -294,6 +329,151 @@ describe('order lifecycle (real database)', () => {
     // The whole lifecycle on one partition, which is what lets a consumer
     // rebuild the order in the sequence it happened.
     expect(new Set(forThisOrder.map((row) => row.partitionKey))).toEqual(new Set([order.id]));
+  });
+
+  async function applyReturnShipment(order: OrderView, returnRequestId: string): Promise<void> {
+    const mirror = new ReturnMirrorConsumer(
+      () => {
+        throw new Error('Unexpected subscription in direct delivery');
+      },
+      prisma,
+      new ReturnRepository(prisma),
+      wiring.events,
+      { partialDispatchAllowed: false },
+      { info: jest.fn(), warn: jest.fn(), debug: jest.fn() },
+    );
+    const shipmentId = `RSP_${ulid()}`;
+    const warehouseId = `WHS_${ulid()}`;
+    const line = {
+      orderLineId: order.lines[0]!.id,
+      productId: order.lines[0]!.productId,
+      expectedQuantity: 1,
+    };
+    const at = new Date().toISOString();
+    const steps = [
+      ['DISPATCHED', { lines: [line], dispatchedAt: at, dispatchedBy: 'USR-WH-1' }],
+      [
+        'RECEIVED',
+        { lines: [{ ...line, receivedQuantity: 1 }], receivedAt: at, receivedBy: 'USR-WH-2' },
+      ],
+      [
+        'INSPECTED',
+        { reportDocumentId: `DOC_${ulid()}`, inspectedAt: at, inspectedBy: 'USR-WH-3' },
+      ],
+      [
+        'RESOLVED',
+        {
+          dispositions: [{ orderLineId: line.orderLineId, disposition: 'RESTOCK', quantity: 1 }],
+          resolvedAt: at,
+          resolvedBy: 'USR-WH-4',
+        },
+      ],
+    ] as const;
+    for (const [index, [step, facts]] of steps.entries()) {
+      const correlationId = `COR_${ulid()}`;
+      const producer = 'inventory-service';
+      const version = index + 1;
+      await expect(
+        asActor(
+          {
+            organizationId: org.supplier,
+            authType: 'SERVICE',
+            callerService: producer,
+            roles: ['SERVICE'],
+            correlationId,
+          },
+          () =>
+            mirror.handle({
+              eventId: ulid(),
+              eventName: `RETURN_SHIPMENT_${step}`,
+              eventVersion: 1,
+              occurredAt: at,
+              producer,
+              producerVersion: '1.0.0',
+              aggregateType: 'ReturnShipment',
+              aggregateId: shipmentId,
+              tenantId: org.supplier,
+              correlationId,
+              streamKey: shipmentId,
+              streamSeq: version,
+              payload: {
+                returnShipmentId: shipmentId,
+                organizationId: org.supplier,
+                returnRequestId,
+                orderId: order.id,
+                buyerOrganizationId: org.buyer,
+                destinationWarehouseId: warehouseId,
+                trackingEventId: `RTK_${ulid()}`,
+                returnShipmentVersion: version,
+                ...facts,
+              },
+            }),
+        ),
+      ).resolves.toBeUndefined();
+      await expect(evidence(order.id)).resolves.toBeNull();
+    }
+  }
+
+  it('rechecks disputes and every return on each purchase evidence read', async () => {
+    const { returns } = wire(prisma, { MARKETPLACE_RETURN_WINDOW_DAYS: 30 });
+    const { offerId } = await publishOffer(wiring, org.supplier, { unitPriceMinor: '100000' });
+    const order = await placeOrder(offerId, 1);
+    await asSaga(() => wiring.orders.markFundsHeld(order.id, `TXN_${ulid()}`, sagaStep()));
+    await asSupplier(() => wiring.orders.confirm(order.id));
+    await asSupplier(() => wiring.orders.fulfill(order.id, {}));
+    await asBuyer(() =>
+      wiring.orders.raiseDispute(order.id, { reason: 'part number requires verification' }),
+    );
+    await expect(evidence(order.id)).resolves.toBeNull();
+    await asActor({ organizationId: org.other, roles: ['SYSTEM_ADMIN'], userId: 'USR-OPS' }, () =>
+      resolveOpenDispute(wiring, order.id, {
+        outcome: 'SETTLE',
+        resolution: 'the supplier demonstrated the correct part number',
+        responsibility: 'BUYER',
+      }),
+    );
+    await asBuyer(() => wiring.orders.confirmReceipt(order.id, {}));
+    await asSaga(() => wiring.orders.markSettling(order.id, sagaStep()));
+    await expect(evidence(order.id)).resolves.toBeNull();
+    await asSaga(() =>
+      wiring.orders.markCompleted(
+        order.id,
+        { settlementId: `STL_${ulid()}`, commissionAmountMinor: '2500', netAmountMinor: '97500' },
+        sagaStep(),
+      ),
+    );
+    const clear = await evidence(order.id);
+    expect(clear).toMatchObject({ id: order.id, returnClear: true });
+
+    const request = () =>
+      asBuyer(() =>
+        returns.request(
+          order.id,
+          {
+            reason: 'قطعه با سفارش مطابقت ندارد',
+            lines: [{ orderLineId: order.lines[0]!.id, quantity: 1 }],
+          },
+          key('request'),
+        ),
+      );
+    const first = await request();
+    await expect(evidence(order.id)).resolves.toBeNull();
+    await asSupplier(() => returns.reject(first.id, key('reject')));
+    await expect(evidence(order.id)).resolves.toStrictEqual(clear);
+    const second = await request();
+    await asSupplier(() => returns.authorize(second.id, key('authorize')));
+    await expect(evidence(order.id)).resolves.toBeNull();
+    await asBuyer(() => returns.cancel(second.id, { expectedStatus: 'AUTHORIZED' }, key('cancel')));
+    await expect(evidence(order.id)).resolves.toStrictEqual(clear);
+
+    // Apply real mirror transitions without a broker. A RESOLVED return is
+    // terminal like REJECTED, but the goods have actually been returned.
+    const third = await request();
+    await asSupplier(() => returns.authorize(third.id, key('authorize')));
+    await applyReturnShipment(order, third.id);
+    await expect(asBuyer(() => returns.get(third.id))).resolves.toMatchObject({
+      status: 'RESOLVED',
+    });
   });
 
   it('refuses to complete an order nobody confirmed receipt of', async () => {
@@ -494,6 +674,7 @@ describe('order lifecycle (real database)', () => {
 
       const closed = await asBuyer(() => wiring.orders.get(order.id));
       expect(closed.status).toBe('CANCELLED');
+      await expect(evidence(order.id)).resolves.toBeNull();
       const offer = await asSupplier(() =>
         prisma.client.offer.findUniqueOrThrow({
           where: { id: offerId, organizationId: org.supplier },
