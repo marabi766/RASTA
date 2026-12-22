@@ -15,7 +15,13 @@ import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from '../page';
 import { mintSubmissionId } from '@/server/submission';
-import { submitRecognitionRule, submitRewardRule, submitRewardRuleReview } from './actions';
+import {
+  submitParticipationReview,
+  submitParticipationRule,
+  submitRecognitionRule,
+  submitRewardRule,
+  submitRewardRuleReview,
+} from './actions';
 import RewardRulesPage from './page';
 
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
@@ -1793,6 +1799,252 @@ describe('platform recognition configuration', () => {
     ]) {
       recognition.mockResolvedValueOnce(Response.json({ ...receipt, ...change }, { status: 201 }));
       expect(await submitRecognitionRule(form)).toBe('UNCONFIRMED');
+    }
+    expect(revalidatePath).not.toHaveBeenCalled();
+  });
+});
+
+describe('platform participation rule review and confirmation', () => {
+  const admin = member(['DRIVER'], system);
+  const title = 'ثبت نسخهٔ جدید شاخص مشارکت';
+  const receipt = {
+    ...latest,
+    id: 'PRL_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+    createdBy: 'USR-A',
+    version: 1,
+    label: null,
+  };
+  const writes = () => gateway.mock.calls.filter(([, init]) => init.method === 'POST');
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    grants.mockImplementation(async () => Response.json({ items: [], grantsAvailable: true }));
+  });
+
+  async function draft(): Promise<FormData> {
+    const section =
+      (await render())
+        .split('aria-labelledby="participation-rules"')[1]
+        ?.split('aria-labelledby="recognition-rules"')[0] ?? '';
+    expect(section).toContain(title);
+    expect(section).toContain('بلافاصله برای همهٔ سازمان‌ها');
+    expect(section).not.toMatch(/USR-A|PRL_|value="(EXCLUDED|UNLIMITED|CAPPED)" selected/u);
+    const form = new FormData();
+    for (const name of ['csrf', 'submission', 'replay', 'expectedCurrentVersion']) {
+      const value = section.match(new RegExp(`name="${name}" value="([^"]+)"`))?.[1];
+      if (!value) throw new Error('Missing ' + name);
+      form.set(name, value);
+    }
+    form.set('windowDays', '۳۰');
+    form.set('usage', 'UNLIMITED');
+    form.set('usageWeight', '٥');
+    form.set('maintenance', 'CAPPED');
+    form.set('maintenanceWeight', '۱۲');
+    form.set('maintenanceCap', '۲');
+    gateway.mockClear();
+    return form;
+  }
+
+  function approval(): FormData {
+    const form = new FormData();
+    form.set('csrf', admin.csrfToken);
+    return form;
+  }
+
+  async function reviewed(form: FormData): Promise<string> {
+    const review = await submitParticipationReview(form, null);
+    if (review.kind !== 'READY') throw new Error(review.kind);
+    return review.token;
+  }
+
+  it('replays a timeout from version zero with identical terms, key and deadline, confirming one version', async () => {
+    const form = await draft();
+    expect(form.get('expectedCurrentVersion')).toBe('0');
+    const token = await reviewed(form);
+    const body = {
+      expectedCurrentVersion: 0,
+      windowDays: 30,
+      contributions: [{ triggerEvent: 'USAGE_RECORDED', weight: 5 }, latest.contributions[1]],
+    };
+    expect(await submitParticipationReview(approval(), token)).toEqual({
+      kind: 'READY',
+      token,
+      ...body,
+    });
+    expect(gateway).not.toHaveBeenCalled();
+    versions
+      .mockResolvedValueOnce(new Response(null, { status: 504 }))
+      .mockResolvedValueOnce(Response.json(receipt, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ items: [receipt] }));
+    expect(await submitParticipationRule(approval(), token)).toEqual({ kind: 'UNCONFIRMED' });
+    expect(revalidatePath).not.toHaveBeenCalled();
+    expect(await submitParticipationRule(approval(), token)).toEqual({
+      kind: 'CREATED',
+      version: 1,
+    });
+    expect(writes()).toHaveLength(2);
+    const deadlines = new Set<string | null>();
+    for (const [url, init] of writes()) {
+      expect(String(url)).toBe(versionsUrl);
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + admin.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      const deadline = headers.get('idempotency-replay-deadline');
+      deadlines.add(deadline);
+      expect(Number(deadline)).toBeGreaterThan(Date.now());
+      expect(JSON.parse(String(init.body))).toEqual(body);
+    }
+    expect(deadlines.size).toBe(1);
+    expect(revalidatePath).toHaveBeenCalledTimes(1);
+    expect(revalidatePath).toHaveBeenCalledWith('/rewards/rules');
+    expect((await render()).match(/<h3[^>]*>نسخهٔ ۱<\/h3>/gu)).toHaveLength(1);
+  });
+
+  it('requires fresh review after a stale replacement and permits explicit exclusion', async () => {
+    versions.mockResolvedValueOnce(Response.json({ items: [latest, previous] }));
+    const first = await draft();
+    const token = await reviewed(first);
+    versions.mockResolvedValueOnce(
+      Response.json({ code: 'OPTIMISTIC_LOCK_FAILED', message: 'stale' }, { status: 409 }),
+    );
+    expect(await submitParticipationRule(approval(), token)).toEqual({ kind: 'STALE' });
+    expect(JSON.parse(String(writes()[0]?.[1].body))).toMatchObject({ expectedCurrentVersion: 3 });
+    expect(revalidatePath).not.toHaveBeenCalled();
+    versions.mockResolvedValueOnce(Response.json({ items: [{ ...latest, version: 4 }, latest] }));
+    const fresh = await draft();
+    expect(fresh.get('submission')).not.toBe(first.get('submission'));
+    expect(fresh.get('expectedCurrentVersion')).toBe('4');
+    fresh.set('usage', 'EXCLUDED');
+    fresh.delete('usageWeight');
+    fresh.set('windowDays', '366');
+    fresh.set('maintenanceWeight', '1000');
+    fresh.set('maintenanceCap', '100000');
+    const contributions = [
+      { triggerEvent: 'MAINTENANCE_COMPLETED', weight: 1000, maxPerWindow: 100000 },
+    ];
+    versions.mockResolvedValueOnce(
+      Response.json({ ...receipt, version: 5, windowDays: 366, contributions }, { status: 201 }),
+    );
+    expect(await submitParticipationRule(approval(), await reviewed(fresh))).toEqual({
+      kind: 'CREATED',
+      version: 5,
+    });
+    expect(JSON.parse(String(writes()[0]?.[1].body))).toEqual({
+      expectedCurrentVersion: 4,
+      windowDays: 366,
+      contributions,
+    });
+  });
+
+  it('rejects absent, duplicate, inconsistent, extraneous or out-of-range terms before review', async () => {
+    const form = await draft();
+    for (const [key, value] of [
+      ['windowDays', '367'],
+      ['windowDays', '0'],
+      ['usageWeight', '1001'],
+      ['usageWeight', '1.5'],
+      ['usage', 'EXCLUDED'],
+      ['usageCap', '1'],
+      ['maintenanceCap', '100001'],
+      ['maintenanceCap', '0'],
+      ['maintenance', 'UNLIMITED'],
+      ['organizationId', 'ORG-B'],
+      ['points', '1'],
+      ['usage', ''],
+    ] as const) {
+      const original = form.get(key);
+      form.set(key, value);
+      expect(await submitParticipationReview(form, null)).toEqual({ kind: 'INVALID' });
+      if (original === null) form.delete(key);
+      else form.set(key, original);
+    }
+    form.append('maintenanceCap', '2');
+    expect(await submitParticipationReview(form, null)).toEqual({ kind: 'INVALID' });
+    form.delete('maintenanceCap');
+    expect(await submitParticipationReview(form, null)).toEqual({ kind: 'INVALID' });
+    for (const key of ['usage', 'maintenance']) {
+      form.set(key, 'EXCLUDED');
+      form.delete(key + 'Weight');
+    }
+    expect(await submitParticipationReview(form, null)).toEqual({ kind: 'INVALID' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('requires CSRF, a purpose-bound version, an unmodified review and the same authorized actor and scope', async () => {
+    const form = await draft();
+    const token = await reviewed(form);
+    for (const field of ['csrf', 'submission', 'replay', 'expectedCurrentVersion']) {
+      const original = String(form.get(field));
+      form.set(field, '8');
+      expect(await submitParticipationReview(form, null)).toEqual({ kind: 'REFUSED' });
+      form.set(field, original);
+    }
+    expect(await submitParticipationRule(new FormData(), token)).toEqual({ kind: 'REFUSED' });
+    expect(await submitParticipationRule(approval(), 'invalid')).toEqual({ kind: 'REFUSED' });
+    expect(await submitParticipationRule(form, token)).toEqual({ kind: 'REFUSED' });
+    for (const session of [
+      null,
+      member(),
+      member(['UNION_ADMIN']),
+      member(['SYSTEM_ADMIN']),
+      member(['AUDITOR'], system),
+      member(['DRIVER'], { ...system, rasta_uid: 'USR-B' }),
+      {
+        ...admin,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+          ...system,
+          sub: 'subject',
+          rasta_uid: 'USR-A',
+        }),
+      },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      expect(await submitParticipationReview(approval(), token)).toEqual({ kind: 'REFUSED' });
+      expect(await submitParticipationRule(approval(), token)).toEqual({ kind: 'REFUSED' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('never restores or posts an expired participation review', async () => {
+    const token = await reviewed(await draft());
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600000);
+    try {
+      expect(await submitParticipationReview(approval(), token)).toEqual({ kind: 'EXPIRED' });
+      expect(await submitParticipationRule(approval(), token)).toEqual({ kind: 'EXPIRED' });
+      expect(gateway).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('hides controls for readers and untrusted history, rechecking grants before dispatch', async () => {
+    const token = await reviewed(await draft());
+    jest.mocked(currentSession).mockResolvedValue(member());
+    expect(await render()).not.toContain(title);
+    jest.mocked(currentSession).mockResolvedValue(admin);
+    versions.mockResolvedValueOnce(Response.json({ items: [latest, latest] }));
+    expect(await render()).not.toContain(title);
+    for (const grantsAvailable of [false, undefined, 'true']) {
+      grants.mockImplementation(async () => Response.json({ items: [], grantsAvailable }));
+      expect(await render()).not.toContain(title);
+      expect(await submitParticipationRule(approval(), token)).toEqual({ kind: 'UNAVAILABLE' });
+    }
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('never confirms a different version, actor, scope, window, weight or cap', async () => {
+    const token = await reviewed(await draft());
+    for (const change of [
+      { version: 2 },
+      { createdBy: 'USR-B' },
+      { organizationId: 'ORG-B' },
+      { windowDays: 7 },
+      { contributions: [{ ...usage, weight: 6 }, latest.contributions[1]] },
+      { contributions: [usage, { ...latest.contributions[1], maxPerWindow: null }] },
+    ]) {
+      versions.mockResolvedValueOnce(Response.json({ ...receipt, ...change }, { status: 201 }));
+      expect(await submitParticipationRule(approval(), token)).toEqual({ kind: 'UNCONFIRMED' });
     }
     expect(revalidatePath).not.toHaveBeenCalled();
   });

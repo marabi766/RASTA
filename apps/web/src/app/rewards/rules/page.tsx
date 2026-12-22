@@ -20,10 +20,12 @@ import {
   fetchRewardRules,
   rewardRuleTime,
   newRewardRuleSubmission,
+  newParticipationSubmission,
   newRecognitionSubmission,
 } from '@/server/rewards-rules';
 import { actingScope } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
+import { ParticipationRuleForm } from './ParticipationRuleForm';
 import { RecognitionRuleForm } from './RecognitionRuleForm';
 import { RewardRuleForm } from './RewardRuleForm';
 import {
@@ -332,6 +334,7 @@ export default async function RewardRulesPage({
 
   const creation = newRewardRuleSubmission(session, result);
   const recognitionSubmission = newRecognitionSubmission(session, result, recognition);
+  const participationSubmission = newParticipationSubmission(session, result, participation);
   const params = await pageParams(session, searchParams);
   const ordersOnly = params.trigger === orderTrigger;
   const effectiveOnly = ordersOnly && params.validity === 'EFFECTIVE';
@@ -633,6 +636,14 @@ export default async function RewardRulesPage({
                 </li>
               ))}
             </ol>
+          )}
+          {participationSubmission && (
+            <ParticipationRuleForm
+              key={submissionBinding(session).session}
+              binding={submissionBinding(session).session}
+              csrf={session.csrfToken}
+              submission={participationSubmission}
+            />
           )}
         </Section>
         <Section

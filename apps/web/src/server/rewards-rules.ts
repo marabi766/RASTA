@@ -8,7 +8,7 @@ import { webServerEnv } from './env';
 import { replayStamps, type ReplayEnv } from './replay-stamp';
 import { isBoundSubmissionId } from './submission';
 import { localDateTimeToIso } from './usage';
-import { writeThroughGateway } from './write';
+import { writeThroughGateway, type WriteResult } from './write';
 import { z } from 'zod';
 import { readFromGateway, type ReadResult } from './assets';
 import { utcInstant } from './instant';
@@ -75,11 +75,13 @@ export async function fetchRewardRules(
   return readFromGateway(session, '/v1/rewards/rules', rulesFor(organizationId));
 }
 
+const participationPath = '/v1/rewards/participation-rules';
+
 export async function fetchParticipationRules(
   session: WebSession,
 ): Promise<ReadResult<z.infer<typeof participationRulesSchema>>> {
   if (!canReadRewardRules(session)) return { kind: 'FORBIDDEN' };
-  return readFromGateway(session, '/v1/rewards/participation-rules', participationRulesSchema);
+  return readFromGateway(session, participationPath, participationRulesSchema);
 }
 
 // Platform configuration only. Strip authors, labels and all non-display metadata.
@@ -384,6 +386,25 @@ export function newRecognitionSubmission(
   rules: RuleList,
   history: Awaited<ReturnType<typeof fetchRecognitionRules>>,
 ): { id: string; replay: string; expectedCurrentVersion: number } | null {
+  return versionSubmission(session, rules, history, recognitionStamps);
+}
+
+const participationStamps = replayStamps('participation-rule-create/v1');
+
+export function newParticipationSubmission(
+  session: WebSession,
+  rules: RuleList,
+  history: Awaited<ReturnType<typeof fetchParticipationRules>>,
+): { id: string; replay: string; expectedCurrentVersion: number } | null {
+  return versionSubmission(session, rules, history, participationStamps);
+}
+
+function versionSubmission(
+  session: WebSession,
+  rules: RuleList,
+  history: Awaited<ReturnType<typeof fetchRecognitionRules | typeof fetchParticipationRules>>,
+  versionStamps: typeof recognitionStamps,
+) {
   const creator = ruleCreator(session);
   if (
     !creator ||
@@ -394,7 +415,7 @@ export function newRecognitionSubmission(
     return null;
   const version = history.data.items[0]?.version ?? null;
   return {
-    ...recognitionStamps.mintSubmission(
+    ...versionStamps.mintSubmission(
       session,
       creator.organizationId,
       Date.now(),
@@ -468,18 +489,20 @@ export type RecognitionOutcome =
   | 'UNCONFIRMED'
   | 'UNAVAILABLE'
   | 'REJECTED';
-const staleRecognition = 'نسخهٔ جاری تغییر کرده است.';
+const staleVersion = 'نسخهٔ جاری تغییر کرده است.';
 
-export async function createRecognitionRule(
+function checkVersion(
   session: WebSession,
   form: FormData,
-): Promise<RecognitionOutcome> {
+  versionStamps: typeof recognitionStamps,
+) {
   const creator = ruleCreator(session);
-  if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok) return 'REFUSED';
+  if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
+    return 'REFUSED' as const;
   const submissionId = form.get(SUBMISSION_FIELD);
-  if (!isBoundSubmissionId(submissionId, session)) return 'REFUSED';
+  if (!isBoundSubmissionId(submissionId, session)) return 'REFUSED' as const;
   const now = Date.now();
-  const terms = recognitionStamps.terms(
+  const terms = versionStamps.terms(
     session,
     form.get(REPLAY_FIELD),
     submissionId,
@@ -487,10 +510,29 @@ export async function createRecognitionRule(
     now,
     rewardReplayEnv(),
   );
-  if (!terms) return 'REFUSED';
-  if (now >= terms.deadline) return 'EXPIRED';
+  if (!terms) return 'REFUSED' as const;
+  if (now >= terms.deadline) return 'EXPIRED' as const;
   const expectedCurrentVersion = terms.version ?? 0;
-  if (form.get('expectedCurrentVersion') !== String(expectedCurrentVersion)) return 'REFUSED';
+  if (form.get('expectedCurrentVersion') !== String(expectedCurrentVersion))
+    return 'REFUSED' as const;
+  return { creator, submissionId, terms, expectedCurrentVersion };
+}
+
+function versionOutcome(result: WriteResult<unknown, string>): RecognitionOutcome {
+  if (result.kind === 'CREATED') return 'CREATED';
+  if (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS') return 'UNCONFIRMED';
+  if (result.kind === 'UNAVAILABLE' && result.replayWindowClosed) return 'EXPIRED';
+  if (result.kind === 'INVALID' && result.message === staleVersion) return 'STALE';
+  return result.kind === 'FORBIDDEN' ? 'REFUSED' : 'REJECTED';
+}
+
+export async function createRecognitionRule(
+  session: WebSession,
+  form: FormData,
+): Promise<RecognitionOutcome> {
+  const checked = checkVersion(session, form, recognitionStamps);
+  if (typeof checked === 'string') return checked;
+  const { creator, submissionId, terms, expectedCurrentVersion } = checked;
   const definition = recognitionFields(form);
   if (!definition) return 'INVALID';
 
@@ -502,7 +544,7 @@ export async function createRecognitionRule(
     body: { expectedCurrentVersion, ...definition },
     submissionId,
     replayDeadline: terms.deadline,
-    mapping: { paths: {}, byCode: { OPTIMISTIC_LOCK_FAILED: staleRecognition } },
+    mapping: { paths: {}, byCode: { OPTIMISTIC_LOCK_FAILED: staleVersion } },
     schema: z.strictObject({
       id: z.string().regex(/^RCR_[0-9A-HJKMNP-TV-Z]{26}$/),
       createdAt: utcInstant,
@@ -519,9 +561,164 @@ export async function createRecognitionRule(
       badges: z.array(z.unknown()).refine((rows) => isDeepStrictEqual(rows, definition.badges)),
     }),
   });
-  if (result.kind === 'CREATED') return 'CREATED';
-  if (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS') return 'UNCONFIRMED';
-  if (result.kind === 'UNAVAILABLE' && result.replayWindowClosed) return 'EXPIRED';
-  if (result.kind === 'INVALID' && result.message === staleRecognition) return 'STALE';
-  return result.kind === 'FORBIDDEN' ? 'REFUSED' : 'REJECTED';
+  return versionOutcome(result);
+}
+
+// ADR-047. Neither a missing cap nor a missing event is an implicit choice.
+const countingMode = z.enum(['EXCLUDED', 'UNLIMITED', 'CAPPED']);
+const weight = pointCount(1000);
+const cap = pointCount(100_000);
+const participationInput = z.strictObject({
+  [CSRF_FIELD]: z.string(),
+  [SUBMISSION_FIELD]: z.string(),
+  [REPLAY_FIELD]: z.string(),
+  expectedCurrentVersion: z.string(),
+  windowDays: pointCount(366),
+  usage: countingMode,
+  usageWeight: weight.optional(),
+  usageCap: cap.optional(),
+  maintenance: countingMode,
+  maintenanceWeight: weight.optional(),
+  maintenanceCap: cap.optional(),
+});
+
+const participationEvents = {
+  usage: 'USAGE_RECORDED',
+  maintenance: 'MAINTENANCE_COMPLETED',
+} as const;
+type Contribution = {
+  triggerEvent: (typeof participationEvents)[keyof typeof participationEvents];
+  weight: number;
+  maxPerWindow?: number;
+};
+
+export type ParticipationReview =
+  | {
+      kind: 'READY';
+      token: string;
+      expectedCurrentVersion: number;
+      windowDays: number;
+      contributions: Contribution[];
+    }
+  | { kind: 'INVALID' | 'REFUSED' | 'EXPIRED' };
+
+function checkedParticipation(session: WebSession, form: FormData, token: string | null) {
+  const creator = ruleCreator(session);
+  if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
+    return 'REFUSED' as const;
+  const secret = createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        'rasta-web/participation-review/v1',
+        session.subject,
+        session.csrfToken,
+        creator.organizationId,
+        creator.actor,
+      ]),
+    )
+    .digest('base64url');
+
+  // A confirmation can only send the reviewed fields, including the original key and deadline.
+  let request = form;
+  if (token !== null) {
+    if (
+      typeof token !== 'string' ||
+      token.length > maxRecoveryLength ||
+      !/^[\w-]+$/.test(token) ||
+      [...form.keys()].length !== 1
+    )
+      return 'REFUSED' as const;
+    const saved = open(token, secret, recoveryFields);
+    if (!saved) return 'REFUSED' as const;
+    request = new FormData();
+    for (const [name, value] of Object.entries(saved)) request.set(name, value);
+    request.set(CSRF_FIELD, session.csrfToken);
+  }
+  const checked = checkVersion(session, request, participationStamps);
+  if (typeof checked === 'string') return checked;
+  const fields = Object.fromEntries(request);
+  if (Object.keys(fields).length !== [...request.keys()].length) return 'INVALID' as const;
+  const parsed = participationInput.safeParse(fields);
+  if (!parsed.success) return 'INVALID' as const;
+  const data = parsed.data;
+  const contributions: Contribution[] = [];
+  for (const key of ['usage', 'maintenance'] as const) {
+    const mode = data[key];
+    const value = data[`${key}Weight`];
+    const limit = data[`${key}Cap`];
+    if (
+      (mode === 'CAPPED') !== (limit !== undefined) ||
+      (mode === 'EXCLUDED') !== (value === undefined)
+    )
+      return 'INVALID' as const;
+    if (value !== undefined)
+      contributions.push({
+        triggerEvent: participationEvents[key],
+        weight: value,
+        ...(limit !== undefined && { maxPerWindow: limit }),
+      });
+  }
+  if (!contributions.length) return 'INVALID' as const;
+  delete fields[CSRF_FIELD];
+  const sealed = token ?? seal(fields, secret);
+  if (sealed.length > maxRecoveryLength) return 'INVALID' as const;
+  return {
+    ...checked,
+    token: sealed,
+    body: {
+      expectedCurrentVersion: checked.expectedCurrentVersion,
+      windowDays: data.windowDays,
+      contributions,
+    },
+  };
+}
+
+export function reviewParticipationRule(
+  session: WebSession,
+  form: FormData,
+  token: string | null,
+): ParticipationReview {
+  const checked = checkedParticipation(session, form, token);
+  if (typeof checked === 'string') return { kind: checked };
+  return { kind: 'READY', token: checked.token, ...checked.body };
+}
+
+export type ParticipationOutcome =
+  { kind: 'CREATED'; version: number } | { kind: Exclude<RecognitionOutcome, 'CREATED'> };
+
+export async function createParticipationRule(
+  session: WebSession,
+  form: FormData,
+  token: string,
+): Promise<ParticipationOutcome> {
+  if (typeof token !== 'string') return { kind: 'REFUSED' };
+  const checked = checkedParticipation(session, form, token);
+  if (typeof checked === 'string') return { kind: checked };
+  const { creator, submissionId, terms, body } = checked;
+  const rules = await fetchRewardRules(session);
+  if (rules.kind !== 'OK' || rules.data.grantsAvailable !== true) return { kind: 'UNAVAILABLE' };
+  const version = body.expectedCurrentVersion + 1;
+  const result = await writeThroughGateway(session, {
+    path: participationPath,
+    body,
+    submissionId,
+    replayDeadline: terms.deadline,
+    mapping: { paths: {}, byCode: { OPTIMISTIC_LOCK_FAILED: staleVersion } },
+    schema: z.strictObject({
+      id: z.string().regex(/^PRL_[0-9A-HJKMNP-TV-Z]{26}$/),
+      createdAt: utcInstant,
+      createdBy: z.literal(creator.actor),
+      version: z.literal(version),
+      label: z.null(),
+      windowDays: z.literal(body.windowDays),
+      contributions: z.array(z.unknown()).refine((rows) =>
+        isDeepStrictEqual(
+          rows,
+          body.contributions.map((row) => ({ ...row, maxPerWindow: row.maxPerWindow ?? null })),
+        ),
+      ),
+    }),
+  });
+  const kind = versionOutcome(result);
+  return kind === 'CREATED' ? { kind, version } : { kind };
 }
