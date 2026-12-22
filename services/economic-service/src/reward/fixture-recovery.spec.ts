@@ -1,3 +1,5 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { envelopeHeaders, runWithContext } from '@rasta/nest-common';
 import {
   asOf,
@@ -10,6 +12,7 @@ import {
   userId,
 } from '../../test/reward-fixture-recovery.fixture';
 import { ECONOMIC_TOPIC, SERVICE_NAME } from '../config/env';
+import { type PendingFixtureStore, RewardFixtureJournal } from './fixture-journal';
 import { RewardFixtureRecovery } from './fixture-recovery';
 import {
   IssuancePostingFixtureStore,
@@ -333,6 +336,7 @@ function retainedFixture() {
     batch,
     balances,
     purchases,
+    issuances,
     readFixture,
     resolveSettlement,
     readReversal,
@@ -535,4 +539,171 @@ describe('retained initial reward signals', () => {
       });
       expect(balances()).toEqual([undefined, undefined]);
     }));
+});
+
+describe('pending local reward deliveries', () => {
+  const scope = { organizationId };
+  let directory: string;
+  beforeEach(() => {
+    directory = mkdtempSync(join(process.cwd(), '.reward-fixture-'));
+  });
+  afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+  // Single-process fixture. Each restart opens the private directory afresh.
+  function openStore(): PendingFixtureStore {
+    const file = (tenant: string) => join(directory, encodeURIComponent(tenant) + '.json');
+    const read = (tenant: string) =>
+      existsSync(file(tenant)) ? readFileSync(file(tenant), 'utf8') : null;
+    return {
+      read,
+      create(tenant, record) {
+        writeFileSync(file(tenant), record, { flag: 'wx', mode: 0o600 });
+        return true;
+      },
+      remove(tenant, expected) {
+        if (read(tenant) !== expected) return false;
+        unlinkSync(file(tenant));
+        return true;
+      },
+    };
+  }
+
+  it('reopens before dispatch and after lost acknowledgement, rechecking both owners without double credit', () =>
+    runWithContext(system, async () => {
+      const { batch, balances, purchases, issuances, resolveSettlement, readIssuance } =
+        retainedFixture();
+      const restart = () => new RewardFixtureRecovery(purchases, issuances);
+      const journal = new RewardFixtureJournal(openStore(), env);
+      expect(journal.stage(batch, asOf)).toBe(true);
+      batch.purchases[0].createdAt.setTime(0);
+      batch.issuances.length = 0;
+      expect(resolveSettlement).not.toHaveBeenCalled();
+      expect(readIssuance).not.toHaveBeenCalled();
+
+      const interrupted = new RewardFixtureJournal({ ...openStore(), remove: () => false }, env);
+      expect(await interrupted.resume(scope, restart())).toMatchObject({
+        purchases: [{ addedPoints: points }],
+        issuances: [{ addedPoints: points }],
+        acknowledged: false,
+      });
+      const resumed = new RewardFixtureJournal(openStore(), env);
+      const results = await Promise.all([
+        resumed.resume(scope, restart()),
+        resumed.resume(scope, restart()),
+      ]);
+      expect(results.map((result) => result?.acknowledged).sort()).toEqual([false, true]);
+      for (const result of results)
+        expect(result).toMatchObject({
+          purchases: [{ addedPoints: 0 }],
+          issuances: [{ status: 'REPLAY', addedPoints: 0 }],
+          retry: false,
+        });
+      expect(await resumed.resume(scope, restart())).toBeNull();
+      expect(resolveSettlement).toHaveBeenCalledTimes(3);
+      expect(readIssuance).toHaveBeenCalledTimes(3);
+      expect(balances()).toEqual([BigInt(points), points]);
+    }));
+
+  it('cannot acknowledge a newly staged copy with a stale delivery', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, balances } = retainedFixture();
+      const store = openStore();
+      const journal = new RewardFixtureJournal(store, env);
+      expect(journal.stage(batch, asOf)).toBe(true);
+      const original = store.read(organizationId)!;
+      const delayed = journal.resume(scope, recovery);
+      expect(store.remove(organizationId, original)).toBe(true);
+      expect(journal.stage(batch, asOf)).toBe(true);
+      expect(await delayed).toMatchObject({ acknowledged: false });
+      expect(await journal.resume(scope, recovery)).toMatchObject({ acknowledged: true });
+      expect(balances()).toEqual([BigInt(points), points]);
+    }));
+
+  it('holds the original cutoff through an outage and refuses to replace a pending batch', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, balances, readIssuance } = retainedFixture();
+      const cutoff = new Date(Date.parse(settledAt) - 1);
+      const journal = new RewardFixtureJournal(openStore(), env);
+      expect(journal.stage(batch, cutoff)).toBe(true);
+      cutoff.setTime(asOf.getTime());
+      readIssuance.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await journal.resume(scope, recovery)).toMatchObject({
+        retry: true,
+        acknowledged: false,
+      });
+      const restarted = new RewardFixtureJournal(openStore(), env);
+      expect(restarted.stage(batch, asOf)).toBe(false);
+      expect(await restarted.resume(scope, recovery)).toMatchObject({
+        purchases: [{ addedPoints: 0 }],
+        issuances: [{ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' }],
+        acknowledged: true,
+      });
+      expect(balances()).toEqual([BigInt(points), undefined]);
+    }));
+
+  it('rejects invalid siblings before saving and never dispatches damaged or foreign records', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, resolveSettlement, readIssuance, balances } = retainedFixture();
+      const store = openStore();
+      const journal = new RewardFixtureJournal(store, env);
+      const record = batch.purchases[0];
+      const foreign = 'ORG-TEST-OTHER';
+      const changedClaim = (changes: Partial<typeof record.payload.payload>) => ({
+        ...record,
+        payload: { ...record.payload, payload: { ...record.payload.payload, ...changes } },
+      });
+      for (const invalid of [
+        { purchases: [record, { ...record, headers: {} }] },
+        { purchases: [changedClaim({ netAmountMinor: '98' })] },
+        { purchases: [changedClaim({ payerOrganizationId: foreign })] },
+        { purchases: [changedClaim({ settlementId: rows[1].purchase.settlementId })] },
+        { issuances: [{ ...batch.issuances[0], organizationId: foreign }] },
+        { issuances: [{ ...batch.issuances[0], status: 'REVOKED' }] },
+        { purchases: [], issuances: [] },
+      ])
+        expect(journal.stage({ ...batch, ...invalid }, asOf)).toBe(false);
+      expect(store.read(organizationId)).toBeNull();
+      expect(journal.stage(batch, asOf)).toBe(true);
+      const saved = store.read(organizationId)!;
+      const resume = () => journal.resume(scope, recovery);
+      expect(await runWithContext({ ...system, roles: [] }, resume)).toBeNull();
+      for (const profile of [
+        { ...env.RASTA_PROVINCE_PROFILE, provinceId: 'other' },
+        { provinceId: 'test', modules: ['parts', 'rewards'] as const },
+      ]) {
+        const other = new RewardFixtureJournal(store, { ...env, RASTA_PROVINCE_PROFILE: profile });
+        expect(await other.resume(scope, recovery)).toBeNull();
+      }
+      expect(
+        await runWithContext({ ...system, organizationId: foreign }, async () => {
+          store.create(foreign, saved);
+          return journal.resume({ organizationId: foreign }, recovery);
+        }),
+      ).toBeNull();
+      expect(store.remove(organizationId, saved)).toBe(true);
+      for (const corrupted of [saved.slice(0, -1), saved.replace(String(asOf.getTime()), '0')]) {
+        store.create(organizationId, corrupted);
+        expect(await resume()).toBeNull();
+        expect(store.remove(organizationId, corrupted)).toBe(true);
+      }
+      expect(resolveSettlement).not.toHaveBeenCalled();
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(balances()).toEqual([undefined, undefined]);
+    }));
+
+  it('keeps production and non-SYSTEM callers out of storage', async () => {
+    const { batch, recovery } = retainedFixture();
+    const store = { read: jest.fn(), create: jest.fn(), remove: jest.fn() };
+    const denied = async (journal: RewardFixtureJournal) => {
+      expect(journal.stage(batch, asOf)).toBe(false);
+      expect(await journal.resume(scope, recovery)).toBeNull();
+    };
+    await denied(new RewardFixtureJournal(store, env));
+    await runWithContext(system, () =>
+      denied(new RewardFixtureJournal(store, { ...env, NODE_ENV: 'production' })),
+    );
+    expect(store.create).not.toHaveBeenCalled();
+    expect(store.read).not.toHaveBeenCalled();
+    expect(store.remove).not.toHaveBeenCalled();
+  });
 });
