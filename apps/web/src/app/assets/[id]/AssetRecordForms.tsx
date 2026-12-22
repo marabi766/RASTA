@@ -278,6 +278,17 @@ const HISTORY_MESSAGES: Record<PolicyHistoryCheck['history'], string> = {
   UNAVAILABLE: 'بررسی سوابق ممکن نشد. بعداً دوباره بررسی کنید.',
 };
 
+const DOCUMENT_LINK_MESSAGES: Record<NonNullable<PolicyHistoryCheck['documentLink']>, string> = {
+  LINKED: 'سند انتخاب‌شده به این سابقه پیوست شده است.',
+  ABSENT: 'این سابقه پیوست ندارد.',
+  DIFFERENT: 'سند دیگری به این سابقه پیوست شده است.',
+  UNKNOWN: 'وضعیت پیوست سند انتخاب‌شده مشخص نیست.',
+};
+
+function documentLinkMessage(link?: PolicyHistoryCheck['documentLink']): string {
+  return DOCUMENT_LINK_MESSAGES[link ?? 'UNKNOWN'];
+}
+
 const subscribeNever = (): (() => void) => () => {};
 type DraftCheck = {
   baseline: string;
@@ -396,6 +407,10 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
             {state.history
               ? HISTORY_MESSAGES[state.history]
               : 'می‌توانید بدون ارسال دوبارهٔ درخواست، سوابق را بررسی کنید.'}{' '}
+            {documentId &&
+              documentLinkMessage(
+                state.history === 'MATCH' && !pending ? state.documentLink : undefined,
+              )}{' '}
             بررسی سوابق، ثبت این درخواست یا صدور بیمه‌نامه را تأیید نمی‌کند. کد پیگیری:{' '}
             {state.correlationId}
             {state.history === 'MATCH' && !pending && <HistoryLink href={state.historyHref} />}
@@ -492,7 +507,7 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
             <Field
               label="سند بیمه‌نامه (اختیاری)"
               error={errors.documentId}
-              hint="بررسی سوابق فقط مشخصات بیمه‌نامه را می‌سنجد و پیوست سند را تأیید نمی‌کند."
+              hint="اگر مشخصات بیمه‌نامه با یک سابقه مطابقت داشته باشد، وضعیت پیوست سند انتخاب‌شده هم بررسی می‌شود."
             >
               {(control) => (
                 <select
@@ -508,11 +523,9 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
                   {documentId && !documents.some((doc) => doc.documentId === documentId) && (
                     <option value={documentId}>سند انتخاب‌شده دیگر در فهرست نیست</option>
                   )}
-                  {documents.map((doc) => (
+                  {documents.map((doc, index) => (
                     <option key={doc.documentId} value={doc.documentId}>
-                      {doc.title} — {'\u2066'}
-                      {doc.documentId}
-                      {'\u2069'}
+                      {(index + 1).toLocaleString('fa-IR')} ـ {doc.title}
                     </option>
                   ))}
                 </select>
@@ -586,6 +599,10 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
             {result.history === 'INVALID'
               ? 'برای بررسی سوابق، خطاهای فرم را برطرف کنید.'
               : HISTORY_MESSAGES[result.history]}{' '}
+            {documentId &&
+              documentLinkMessage(
+                result.history === 'MATCH' ? result.documentLink : undefined,
+              )}{' '}
             این بررسی چیزی ثبت نمی‌کند و صدور بیمه‌نامه را تأیید نمی‌کند.
             {result.history === 'MATCH' && <HistoryLink href={result.historyHref} />}
           </Alert>
