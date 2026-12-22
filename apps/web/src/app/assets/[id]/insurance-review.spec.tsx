@@ -184,13 +184,14 @@ it.each([
       window: period,
       offer,
       confirmation: 'signed-renewal',
+      recoveryReference: 'status-renewal',
     });
     render(
       <InsuranceReview
         requireSelection={false}
         samples={samples}
         newSale={undefined}
-        review={{ ...review, renewalPolicyId: policyId, preview }}
+        review={{ ...review, recoveryKey: 'renewal-scope', renewalPolicyId: policyId, preview }}
         source={preview.current}
       />,
     );
@@ -268,7 +269,7 @@ function salePage(
       quotes={{
         kind: 'OK',
         data: { source: 'FIXTURE', window: coverageWindow, offers },
-        review: { ...review, renewalPolicyId: null, tokens },
+        review: { ...review, recoveryKey: 'sale-scope', renewalPolicyId: null, tokens },
       }}
     />
   );
@@ -427,8 +428,16 @@ describe('new-sale choices', () => {
   it('adjusts both exceeded ceilings locally and requires fresh selection, review and confirmation', async () => {
     const terms = { kind: 'REVIEWED', sample: 'sampleA', window: coverageWindow, offer } as const;
     action
-      .mockResolvedValueOnce({ ...terms, confirmation: 'prior-confirmation' })
-      .mockResolvedValueOnce({ ...terms, confirmation: 'fresh-confirmation' });
+      .mockResolvedValueOnce({
+        ...terms,
+        confirmation: 'prior-confirmation',
+        recoveryReference: 'prior-status',
+      })
+      .mockResolvedValueOnce({
+        ...terms,
+        confirmation: 'fresh-confirmation',
+        recoveryReference: 'fresh-status',
+      });
     render(salePage(offers, true));
     const radioA = () => screen.getByRole('radio', { name: samples.sampleA });
     fireEvent.click(radioA());
@@ -567,6 +576,7 @@ describe('new-sale choices', () => {
       window: coverageWindow,
       offer: second,
       confirmation: 'signed-b',
+      recoveryReference: 'status-b',
     });
     render(salePage(offers, true));
     fireEvent.click(screen.getByRole('radio', { name: samples.sampleA }));
@@ -690,6 +700,7 @@ describe('new-sale choices', () => {
         window: coverageWindow,
         offer: second,
         confirmation: 'signed-b',
+        recoveryReference: 'status-b',
       })
       .mockResolvedValueOnce({
         kind: 'CHANGED',
@@ -780,13 +791,22 @@ it.each([
       offer: preview.offers[sample],
     } as const;
     action
-      .mockResolvedValueOnce({ ...terms, confirmation: 'discarded' })
-      .mockResolvedValueOnce({ ...terms, confirmation: 'fresh' });
+      .mockResolvedValueOnce({
+        ...terms,
+        confirmation: 'discarded',
+        recoveryReference: 'old-status',
+      })
+      .mockResolvedValueOnce({ ...terms, confirmation: 'fresh', recoveryReference: 'new-status' });
     const { container } = render(
       <InsuranceReview
         {...choiceProps}
         requireSelection={requireSelection}
-        review={{ ...review, renewalPolicyId, ...(renewalPolicyId && { preview }) }}
+        review={{
+          ...review,
+          recoveryKey: 'discard-scope',
+          renewalPolicyId,
+          ...(renewalPolicyId && { preview }),
+        }}
       />,
     );
     const reviewOffer = (): void => {
@@ -1241,6 +1261,7 @@ it('adjusts renewal limits locally and drops confirmation when switching offers'
     sample: 'sampleA',
     offer,
     confirmation: 'fresh-a',
+    recoveryReference: 'status-a',
   });
   render(
     <InsuranceReview
@@ -1530,6 +1551,7 @@ it.each([
   'allows only status recovery for uncertain submissions (policy %s)',
   async (renewalPolicyId, statusField) => {
     const confirmation = 'original';
+    const recoveryReference = 'original-status';
     action
       .mockResolvedValueOnce({
         kind: 'REVIEWED',
@@ -1537,6 +1559,7 @@ it.each([
         window: coverageWindow,
         offer,
         confirmation,
+        recoveryReference,
       })
       .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
       .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation })
@@ -1547,7 +1570,12 @@ it.each([
       <InsuranceReview
         {...choiceProps}
         requireSelection={false}
-        review={{ ...review, renewalPolicyId, ...(renewalPolicyId && { preview }) }}
+        review={{
+          ...review,
+          recoveryKey: 'retry-scope',
+          renewalPolicyId,
+          ...(renewalPolicyId && { preview }),
+        }}
       />,
     );
     fireEvent.click(screen.getByRole('button', { name: `بررسی پیشنهاد ${samples.sampleA}` }));
@@ -1580,7 +1608,7 @@ it.each([
       expect([asset, policy]).toEqual([review.assetId, renewalPolicyId]);
       expect(Array.from(form.entries())).toEqual([
         [CSRF_FIELD, review.csrfToken],
-        [statusField, confirmation],
+        [statusField, recoveryReference],
       ]);
     }
   },
@@ -1652,6 +1680,10 @@ it.each([
     expectReceiptRecord(renewalPolicyId);
     expect(action).toHaveBeenCalledTimes(4);
     expect(action.mock.calls[1]?.[3].get(SUBMISSION_FIELD)).toBe('dispatch');
+    expect(Array.from(reviewCall(1)[3].entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, 'dispatch'],
+    ]);
     for (const [asset, policy, , form] of action.mock.calls.slice(2)) {
       expect([asset, policy]).toEqual([review.assetId, renewalPolicyId]);
       expect(Array.from(form.entries())).toEqual([
@@ -3749,36 +3781,113 @@ it('clears a rejected recovery reference without suggesting success or resubmitt
   expect(action).toHaveBeenCalledTimes(1);
 });
 
-it('stops before dispatch if the tab cannot retain the status reference', async () => {
-  action.mockResolvedValueOnce({
-    kind: 'REVIEWED',
-    sample: 'sampleA',
-    window: coverageWindow,
-    offer,
-    confirmation: 'dispatch',
-    recoveryReference: 'reference',
-  });
-  render(
+it.each([
+  { reason: 'missing scope', scope: {}, reference: freshSecond.recoveryReference },
+  { reason: 'blank scope', scope: { recoveryKey: ' ' }, reference: freshSecond.recoveryReference },
+  { reason: 'empty reference', scope: { recoveryKey: 'sale-scope' }, reference: '' },
+])(
+  'keeps new sale terms readable and requires a fresh scoped review ($reason)',
+  async ({ scope, reference }) => {
+    const unscoped = { ...review, renewalPolicyId: null, ...scope };
+    action
+      .mockResolvedValueOnce({ ...freshSecond, recoveryReference: reference })
+      .mockResolvedValueOnce({
+        ...freshSecond,
+        confirmation: 'new-confirmation',
+        recoveryReference: 'new-reference',
+      });
+    const view = render(<InsuranceReview {...choiceProps} requireSelection review={unscoped} />);
+    const selectSecond = (): void => {
+      fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    };
+    selectSecond();
+    expect(await screen.findByRole('button', discard)).toBeVisible();
+    expect(screen.getByText(/حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال/)).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(view.container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toBeNull();
+    expect(screen.getByText(/پیگیری شبیه‌سازی برای این دارایی/)).toHaveTextContent(
+      'صفحه را تازه کنید و پیشنهاد را دوباره بررسی کنید',
+    );
+    expect(sessionStorage.length).toBe(0);
+    expect(action).toHaveBeenCalledTimes(1);
+    view.rerender(
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection
+        review={{ ...unscoped, recoveryKey: 'available-scope' }}
+      />,
+    );
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+    selectSecond();
+    expect((await screen.findByRole('button', confirm)).closest('form')).toHaveFormValues({
+      [SUBMISSION_FIELD]: 'new-confirmation',
+    });
+    expect(action).toHaveBeenCalledTimes(2);
+    for (const [, , , form] of action.mock.calls) {
+      expect(Array.from(form.entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens.sampleB],
+      ]);
+    }
+  },
+);
+
+it('rejects a new sale submission without a recovery scope even through an altered form', async () => {
+  const view = render(
     <InsuranceReview
       {...choiceProps}
       requireSelection={false}
-      review={{ ...review, renewalPolicyId: null, recoveryKey: 'full' }}
+      review={{ ...review, renewalPolicyId: null }}
     />,
   );
-  fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }));
-  const button = await screen.findByRole('button', confirm);
-  const storage = jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
-    throw new Error('full');
-  });
-  try {
-    fireEvent.click(button);
-    expect(await screen.findByText(/ذخیرهٔ شناسهٔ پیگیری/)).toBeVisible();
-    expect(action).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole('button')).toBeNull();
-  } finally {
-    storage.mockRestore();
-  }
+  const baseline = view.container.querySelector<HTMLInputElement>(
+    `input[name="${BASELINE_FIELD}"]`,
+  )!;
+  baseline.name = SUBMISSION_FIELD;
+  baseline.value = 'dispatch';
+  fireEvent.submit(baseline.form!);
+  expect(await screen.findByText(/ذخیرهٔ شناسهٔ پیگیری/)).toBeVisible();
+  expect(action).not.toHaveBeenCalled();
+  expect(sessionStorage.length).toBe(0);
 });
+
+it.each(['throws', 'drops the write'])(
+  'stops before dispatch if the tab cannot retain the status reference (%s)',
+  async (failure) => {
+    action.mockResolvedValueOnce({
+      kind: 'REVIEWED',
+      sample: 'sampleA',
+      window: coverageWindow,
+      offer,
+      confirmation: 'dispatch',
+      recoveryReference: 'reference',
+    });
+    render(
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection={false}
+        review={{ ...review, renewalPolicyId: null, recoveryKey: 'full' }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleA }));
+    const button = await screen.findByRole('button', confirm);
+    const storage = jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+      if (failure === 'throws') throw new Error('full');
+    });
+    try {
+      fireEvent.click(button);
+      expect(await screen.findByText(/ذخیرهٔ شناسهٔ پیگیری/)).toBeVisible();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(reviewCall(0)[3].has(SUBMISSION_FIELD)).toBe(false);
+      expect(sessionStorage.length).toBe(0);
+      expect(screen.queryByRole('button')).toBeNull();
+    } finally {
+      storage.mockRestore();
+    }
+  },
+);
 
 it('permits a pre-dispatch retry then restores only status for an uncertain response', async () => {
   const recoveryKey = 'retry';

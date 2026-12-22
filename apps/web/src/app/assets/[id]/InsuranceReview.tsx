@@ -232,7 +232,7 @@ const STATUS_GUIDANCE: Record<RefusalReason, string> = {
 function reviewMessage(state: LocalState): string | null {
   switch (state.kind) {
     case 'STORAGE_FAILED':
-      return 'ذخیرهٔ شناسهٔ پیگیری در این زبانه ممکن نیست. دسترسی مرورگر به حافظهٔ نشست را بررسی و صفحه را تازه کنید.';
+      return 'ذخیرهٔ شناسهٔ پیگیری در این زبانه ممکن نیست. دسترسی مرورگر به حافظهٔ نشست را بررسی و صفحه را تازه کنید. سپس پیشنهاد را دوباره بررسی کنید.';
     case 'RECOVERY_FAILED':
       return 'شناسهٔ پیگیری معتبر نیست یا مهلت پیگیری پایان یافته است. نتیجهٔ شبیه‌سازی قبلی مشخص نیست.';
     case 'STATUS_REFUSED':
@@ -1600,19 +1600,21 @@ async function submitWithRecovery(
       return { kind: 'REVIEW_RETRY', sample };
     }
   }
-  if (!slot && sending) return submit();
-  if (slot && (previous.kind === 'SAVED_RECEIPT' || previous.kind === 'RECEIPT_RETRY'))
+  if (!slot) return { kind: 'STORAGE_FAILED' };
+  if (previous.kind === 'SAVED_RECEIPT' || previous.kind === 'RECEIPT_RETRY')
     return reopenReceipt(review, slot, previous.reference, isActive);
   const reference = sending
     ? 'recoveryReference' in previous && previous.recoveryReference
     : form.get(review.renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD);
   if (!reference || typeof reference !== 'string') return { kind: 'STORAGE_FAILED' };
-  if (sending && slot) {
+  if (sending) {
+    if (!isReference(reference)) return { kind: 'STORAGE_FAILED' };
     const existing = restore(slot);
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return existing;
     try {
       // Persist before dispatch, including when navigation interrupts the action itself.
       sessionStorage.setItem(slot, reference);
+      if (sessionStorage.getItem(slot) !== reference) return { kind: 'STORAGE_FAILED' };
       window.dispatchEvent(new Event(RECEIPT_CHANGE));
     } catch {
       return { kind: 'STORAGE_FAILED' };
@@ -1630,7 +1632,6 @@ async function submitWithRecovery(
     return { kind: 'STATUS_REFUSED', confirmation: reference, reason: result.reason };
   if (result.kind === 'UNCONFIRMED' || result.kind === 'IN_PROGRESS')
     return { kind: 'RETRY', confirmation: reference };
-  if (!slot) return result;
   if (
     result.kind === 'UNVERIFIED' ||
     result.kind === 'STATUS_TERMS_CHANGED' ||
@@ -1677,7 +1678,7 @@ function OfferReview({
     recordedPremium: string | null;
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
-  const slot = review.recoveryKey && recoverySlot(review.recoveryKey);
+  const slot = isReference(review.recoveryKey) ? recoverySlot(review.recoveryKey) : undefined;
   const saved = useSavedReferences(slot) ?? [];
   const [initial] = useState(() => restore(slot));
   const isActive = useReceiptScopeActive();
@@ -1735,6 +1736,8 @@ function OfferReview({
     (state.kind === 'RETRY' && !state.retryConfirmation);
   const statusField = renewal ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD;
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
+  const recoveryUnavailable =
+    !checking && (!slot || !('recoveryReference' in state && isReference(state.recoveryReference)));
   if (!comparison.active && !choices.length && !restored && initial.kind !== 'SAVED_RECEIPT')
     return null;
   const termsId = (id: keyof Labels): string | undefined =>
@@ -1918,7 +1921,13 @@ function OfferReview({
             recordedPremium={recordedPremium}
           />
         )}
-        {!pending && confirmation && (
+        {!pending && confirmation && recoveryUnavailable && (
+          <Alert tone="info">
+            پیگیری شبیه‌سازی برای این دارایی در سازمان فعلی در دسترس نیست. پس از فعال شدن پیگیری،
+            صفحه را تازه کنید و پیشنهاد را دوباره بررسی کنید.
+          </Alert>
+        )}
+        {!pending && confirmation && !recoveryUnavailable && (
           <form action={action} className="mt-3 flex flex-col gap-2">
             <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
             <input
