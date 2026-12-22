@@ -18,12 +18,14 @@ export const CONTEXT_PARAM = 'ctx';
 
 /**
  * `path` with `params` — empty and undefined ones left out — and, when any is
- * left, the page's context tag. A bare path needs none: it is the default view.
+ * left, the page's context tag. Use bindPath when the path itself carries an
+ * organization-specific selection, even without query parameters.
  */
 export function contextHref(
   context: string,
   path: string,
   params: Readonly<Record<string, string | null | undefined>> = {},
+  options: { readonly bindPath?: boolean } = {},
 ): string {
   const query = new URLSearchParams();
   for (const [name, value] of Object.entries(params)) {
@@ -31,7 +33,8 @@ export function contextHref(
       query.set(name, value);
     }
   }
-  if (query.size === 0) return path;
+  // Some URLSearchParams implementations (including jsdom) lack size.
+  if (!options.bindPath && query.keys().next().done) return path;
   query.set(CONTEXT_PARAM, context);
   const [base, hash] = path.split('#', 2);
   return `${base}?${query.toString()}${hash === undefined ? '' : `#${hash}`}`;
