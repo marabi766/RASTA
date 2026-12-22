@@ -6,6 +6,7 @@ import { MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
 import { referenceId } from '@rasta/contracts/dist/common/text';
 import type { DocumentLink } from './policy-list';
 import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quotes';
+import { InsuranceQuoteComparison } from './insurance-quote-comparison';
 import {
   INSURANCE_QUOTE_ROLES,
   FixtureInsuranceComparison,
@@ -179,7 +180,7 @@ export class InsuranceService {
     private readonly assets: AssetService,
     private readonly expiryWarningDays: number,
     private readonly profile: AssetEnv['RASTA_PROVINCE_PROFILE'],
-    private readonly quotes?: FixtureInsuranceComparison,
+    private readonly quotes?: InsuranceQuoteComparison,
     private readonly verification: PolicyVerificationAdapter = fixtureVerification,
     readonly simulationFixture?: Readonly<{
       acknowledgements: FixtureAcknowledgementStore;
@@ -245,7 +246,7 @@ export class InsuranceService {
     if (!this.insuranceEnabled) throw RastaError.forbidden('Insurance unavailable');
   }
 
-  private comparisonAccess(): { organizationId: string; quotes: FixtureInsuranceComparison } {
+  private comparisonAccess(): { organizationId: string; quotes: InsuranceQuoteComparison } {
     const { authType, userId, organizationId, roles } = getContext();
     if (!this.quotes || authType !== 'USER' || !userId || !organizationId) {
       throw RastaError.forbidden('Insurance comparison unavailable');

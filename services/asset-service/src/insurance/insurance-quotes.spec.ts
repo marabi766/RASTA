@@ -27,9 +27,10 @@ import {
   type TransferInsurancePolicy,
 } from './ownership';
 import { FixtureInsuranceComparison, type InsuranceQuoteResponse } from './insurance-quotes';
+import { InsuranceQuoteComparison } from './insurance-quote-comparison';
 
 const now = new Date('2028-02-28T23:59:59.999Z');
-const expectedWindow = {
+const expectedWindow: InsuranceWindow = {
   coverage: 'THIRD_PARTY',
   validFrom: '2028-02-29T00:00:00.000Z',
   validTo: '2029-02-28T00:00:00.000Z',
@@ -130,7 +131,7 @@ function service(
   profile: string | undefined,
   warningDays = 30,
   transfer: TransferInsurancePolicy = { coveragesFollowingVehicle: [] },
-  quotes?: FixtureInsuranceComparison,
+  quotes?: InsuranceQuoteComparison,
 ): InsuranceService {
   const selection = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile);
   const repository = {
@@ -164,11 +165,16 @@ describe('asynchronous local comparisons', () => {
     premiumMinor: '9007199254740993',
     deductibleMinor: '0',
   };
+  const renewalWindow = {
+    ...expectedWindow,
+    validFrom: policy.validTo.toISOString(),
+    validTo: '2029-03-01T00:00:00.000Z',
+  };
   const delayed = (window: InsuranceWindow): Promise<unknown> =>
     new Promise((resolve) => setTimeout(() => resolve({ window, offer }), replyMs));
 
   function compare(
-    quotes: FixtureInsuranceComparison,
+    quotes: InsuranceQuoteComparison,
     policyId?: string,
     includeOverlap = false,
     bindOwnership = false,
@@ -193,17 +199,95 @@ describe('asynchronous local comparisons', () => {
     );
   });
 
+  it('rejects an invalid requested term before either provider sees it', async () => {
+    const quote = jest.fn();
+    const comparison = new FixtureInsuranceComparison({ quote }, { quote });
+    await expect(
+      comparison.compareWindow({ ...expectedWindow, validTo: expectedWindow.validFrom }),
+    ).rejects.toThrow('Invalid quote window');
+    expect(quote).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('sends only frozen terms and preserves sample identities when replies arrive in reverse order', async () => {
+    const request = { ...expectedWindow, assetId, organizationId: actor.organizationId };
+    const otherOffer = { ...offer, premiumMinor: '9007199254740994' };
+    const slow = jest.fn(delayed);
+    const fast = jest.fn(async (window: InsuranceWindow) => ({ window, offer: otherOffer }));
+    const comparison = new FixtureInsuranceComparison({ quote: slow }, { quote: fast }, timeoutMs);
+    const pending = comparison.compareWindow(request);
+    request.validTo = renewalWindow.validTo;
+    for (const quote of [slow, fast]) {
+      expect(quote).toHaveBeenCalledWith(expectedWindow);
+      expect(Object.isFrozen(quote.mock.calls[0][0])).toBe(true);
+    }
+    await jest.advanceTimersByTimeAsync(replyMs);
+    await expect(pending).resolves.toEqual({
+      source: 'FIXTURE',
+      window: expectedWindow,
+      offers: { sampleA: offer, sampleB: otherOffer },
+    });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('keeps concurrent sale and renewal replies separate even when both terms are valid', async () => {
+    const saleOnly = jest.fn(async () => ({ window: expectedWindow, offer }));
+    const renewalOnly = jest.fn(async () => ({ window: renewalWindow, offer }));
+    const comparison = new InsuranceQuoteComparison(
+      'FIXTURE',
+      { sampleA: { quote: saleOnly }, sampleB: { quote: renewalOnly } },
+      timeoutMs,
+    );
+    const [sale, renewal] = await Promise.all([
+      compare(comparison),
+      compare(comparison, policy.id),
+    ]);
+    for (const quote of [saleOnly, renewalOnly]) {
+      expect(quote).toHaveBeenCalledTimes(2);
+      expect(quote).toHaveBeenCalledWith(expectedWindow);
+      expect(quote).toHaveBeenCalledWith(renewalWindow);
+    }
+    expect(sale).toEqual({
+      source: 'FIXTURE',
+      window: expectedWindow,
+      offers: { sampleA: offer, sampleB: unavailable },
+    });
+    expect(renewal).toEqual({
+      source: 'FIXTURE',
+      window: renewalWindow,
+      offers: { sampleA: unavailable, sampleB: offer },
+    });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['explicit unavailability', { window: expectedWindow, offer: unavailable }],
+    ['missing window', { offer }],
+    ['missing end', { window: { ...expectedWindow, validTo: undefined }, offer }],
+    [
+      'missing deductible',
+      { window: expectedWindow, offer: { ...offer, deductibleMinor: undefined } },
+    ],
+    ['private metadata', { window: expectedWindow, offer, note: 'confidential' }],
+  ])('isolates %s alongside a delayed exact rial quote', async (_, reply) => {
+    const comparison = new FixtureInsuranceComparison(
+      { quote: async () => reply },
+      { quote: delayed },
+      timeoutMs,
+    );
+    const pending = compare(comparison);
+    await jest.advanceTimersByTimeAsync(replyMs);
+    await expect(pending).resolves.toEqual({
+      source: 'FIXTURE',
+      window: expectedWindow,
+      offers: { sampleA: unavailable, sampleB: offer },
+    });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   describe.each([
     { kind: 'sale', policyId: undefined, window: expectedWindow },
-    {
-      kind: 'renewal',
-      policyId: policy.id,
-      window: {
-        ...expectedWindow,
-        validFrom: policy.validTo.toISOString(),
-        validTo: '2029-03-01T00:00:00.000Z',
-      },
-    },
+    { kind: 'renewal', policyId: policy.id, window: renewalWindow },
   ])('$kind', ({ policyId, window }) => {
     it('starts both providers together and ignores a late matching price', async () => {
       let finish!: () => void;
