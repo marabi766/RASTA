@@ -3,7 +3,6 @@ import { axe } from 'jest-axe';
 
 import { GatewayRequestError } from '@/server/gateway';
 import {
-  fetchOwnPerformance,
   fetchSupplier,
   fetchSuppliers,
   type ReadResult,
@@ -16,7 +15,8 @@ import {
 import { SuppliersScreen } from './SuppliersScreen';
 import { supplierRecordScope } from './supplier-record-link';
 import { SupplierDetailScreen } from './[id]/SupplierDetailScreen';
-import { TEST_CONTEXT } from '@/test/page-context';
+import SupplierDetailPage from './[id]/page';
+import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
 import { withContext } from '@/lib/page-context';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -43,6 +43,12 @@ jest.mock('next/link', () => ({
 }));
 
 const mockCallGateway = jest.fn();
+const mockCurrentSession = jest.fn();
+const mockReadUnresolved = jest.fn();
+jest.mock('@/server/current-session', () => ({ currentSession: () => mockCurrentSession() }));
+jest.mock('@/server/unresolved-request', () => ({
+  readUnresolved: (...args: unknown[]) => mockReadUnresolved(...args),
+}));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: (...args: unknown[]) => mockCallGateway(...args),
@@ -542,7 +548,7 @@ describe('supplier reads from the response to the page', () => {
     suspensions: [SUSPENSION_WIRE],
   };
 
-  describe('private performance retry', () => {
+  describe('private supplier retries', () => {
     const owner = {
       ...session,
       accessToken: actingAccessToken(session.organizationId, ['SUPPLIER']),
@@ -573,46 +579,200 @@ describe('supplier reads from the response to the page', () => {
       return within(screen.getByRole('region', { name: 'عملکرد تأمین‌کننده' }));
     }
 
-    async function readPage(id: string, viewer = owner): Promise<React.ReactElement> {
-      const result = await fetchSupplier(viewer, id);
-      const performance = await fetchOwnPerformance(viewer, id, result);
-      return <SupplierDetailScreen result={result} performance={performance} />;
+    const switched = {
+      ...owner,
+      organizationId: 'ORG_OTHER',
+      accessToken: actingAccessToken('ORG_OTHER', ['SUPPLIER']),
+    };
+    const detailPath = '/v1/suppliers/SUP_1';
+    const performancePath = `${detailPath}/performance`;
+    const initialHref = '/suppliers/SUP_1?flash=ignored&filter=private';
+
+    beforeEach(() => {
+      mockReadUnresolved.mockReset().mockResolvedValue({ kind: 'NONE' });
+    });
+
+    async function readPage(href: string, viewer = owner): Promise<React.ReactElement> {
+      const url = new URL(href, window.location.origin);
+      mockCurrentSession.mockResolvedValueOnce(viewer);
+      const page: React.ReactElement<{ children: React.ReactNode }> = await SupplierDetailPage({
+        params: Promise.resolve({
+          id: decodeURIComponent(url.pathname.slice('/suppliers/'.length)),
+        }),
+        searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+      });
+      return <>{page.props.children}</>;
     }
+
+    function expectOwnerReads(...paths: string[]): void {
+      expect(mockCallGateway).toHaveBeenCalledTimes(paths.length);
+      paths.forEach((path, index) => {
+        const [request] = mockCallGateway.mock.calls[index]!;
+        expect(request).toMatchObject({
+          path,
+          credential: { organizationId: owner.organizationId },
+        });
+        expect(request.method ?? 'GET').toBe('GET');
+        expect(request.body).toBeUndefined();
+      });
+    }
+
+    function retryHref(link: HTMLAnchorElement): string {
+      expect(link.pathname).toBe('/suppliers/SUP_1');
+      expect(Object.fromEntries(new URL(link.href).searchParams)).toEqual(boundQuery(owner));
+      expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+      return link.href;
+    }
+
+    function expectNoPrivateRecord(): void {
+      expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
+      expect(document.body).not.toHaveTextContent(SUSPENSION_WIRE.reason);
+      expect(document.body).not.toHaveTextContent(QUALIFICATION_WIRE.statement);
+      expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
+      expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
+      expect(document.querySelector('form')).toBeNull();
+    }
+
+    async function failedDetailRead(): Promise<string> {
+      mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(503, 'corr-detail-outage'));
+      const view = render(await readPage(initialHref));
+      expect(screen.getByRole('alert')).toHaveTextContent('corr-detail-outage');
+      expect(document.querySelector('form')).toBeNull();
+      expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
+      const href = retryHref(screen.getByRole('link', { name: /تلاش دوباره برای دریافت پرونده/ }));
+      view.unmount();
+      return href;
+    }
+
+    it.each(['MEASURED', 'UNAVAILABLE'] as const)(
+      'recovers the selected detail after a 503 with %s performance',
+      async (status) => {
+        const href = await failedDetailRead();
+        const data =
+          status === 'MEASURED'
+            ? measured
+            : {
+                supplierId: SUPPLIER.id,
+                organizationId: owner.organizationId,
+                status,
+                reason: 'INSUFFICIENT_DATA',
+              };
+        mockCallGateway
+          .mockResolvedValueOnce({ data: DETAIL_WIRE })
+          .mockResolvedValueOnce({ data });
+        render(await readPage(href));
+
+        expectOwnerReads(detailPath, detailPath, performancePath);
+        expect(screen.getByRole('heading', { name: SUPPLIER.displayName })).toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
+        if (status === 'MEASURED') {
+          expect(panel().getAllByText('۹۲٫۴۰')).toHaveLength(2);
+          expect(panel().getByText('۱۷ سفارش واجد شرایط')).toBeInTheDocument();
+          expect(panel().getByText(/۱۲ نمونه/)).toBeInTheDocument();
+        } else {
+          expect(panel().getByText(/تعداد سفارش‌های واجد شرایط.*کافی نیست/)).toBeInTheDocument();
+          expect(panel().queryByRole('progressbar')).toBeNull();
+          expect(panel().queryByText(/۹۲٫۴۰|نمونه/)).toBeNull();
+        }
+      },
+    );
+
+    it.each([401, 403, 404])(
+      'withholds the record and pending controls after %i',
+      async (status) => {
+        const href = await failedDetailRead();
+        mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(status, 'corr-denied'));
+        mockReadUnresolved.mockResolvedValueOnce({
+          kind: 'PENDING',
+          request: { ref: 'private-ref' },
+        });
+        render(await readPage(href));
+        expectOwnerReads(detailPath, detailPath);
+        expectNoPrivateRecord();
+        expect(document.body).not.toHaveTextContent('private-ref');
+      },
+    );
+
+    it.each([{ id: 'SUP_OTHER' }, { organizationId: 'ORG_OTHER' }])(
+      'withholds a mismatched detail response %j',
+      async (mismatch) => {
+        const href = await failedDetailRead();
+        mockCallGateway.mockResolvedValueOnce({ data: { ...DETAIL_WIRE, ...mismatch } });
+        render(await readPage(href));
+        expectOwnerReads(detailPath, detailPath);
+        expectNoPrivateRecord();
+      },
+    );
+
+    it('rejects a switched organization before looking up the supplier or a pending write', async () => {
+      const href = await failedDetailRead();
+      render(await readPage(href, switched));
+      expectOwnerReads(detailPath);
+      expect(mockReadUnresolved).toHaveBeenCalledTimes(1);
+      expectNoPrivateRecord();
+      expect(screen.getByText('این تأمین‌کننده پیدا نشد')).toBeInTheDocument();
+    });
+
+    it('rechecks the current scope even when the organization tag still matches', async () => {
+      const href = await failedDetailRead();
+      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
+      render(
+        await readPage(href, {
+          ...owner,
+          accessToken: actingAccessToken(owner.organizationId, ['SUPPLIER', 'AUDITOR']),
+        }),
+      );
+      expectOwnerReads(detailPath, detailPath);
+      expectNoPrivateRecord();
+    });
+
+    it('preserves a platform read across organizations without requesting private performance', async () => {
+      const href = await failedDetailRead();
+      mockCallGateway.mockResolvedValueOnce({
+        data: { ...DETAIL_WIRE, organizationId: 'ORG_OTHER' },
+      });
+      render(
+        await readPage(href, {
+          ...owner,
+          accessToken: actingAccessToken(owner.organizationId, ['UNION_ADMIN']),
+        }),
+      );
+      expectOwnerReads(detailPath, detailPath);
+      expect(screen.getByRole('heading', { name: SUPPLIER.displayName })).toBeInTheDocument();
+      expect(panel().getByText(/در دسترس نیست/)).toBeInTheDocument();
+      expect(panel().queryByRole('progressbar')).toBeNull();
+    });
+
+    it('does not make a retry path from an unsafe selection', async () => {
+      mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(503, 'corr-detail-outage'));
+      render(await readPage('/suppliers/other%2Fpath'));
+      expectNoPrivateRecord();
+      expectOwnerReads('/v1/suppliers/other%2Fpath');
+    });
 
     async function failedRead(): Promise<string> {
       mockCallGateway
         .mockResolvedValueOnce({ data: DETAIL_WIRE })
         .mockRejectedValueOnce(new GatewayRequestError(503, 'corr-test-outage'));
-      const view = render(await readPage(SUPPLIER.id));
+      const view = render(await readPage(initialHref));
       expect(panel().getByText(/دریافت امتیاز ممکن نشد/)).toBeInTheDocument();
       expect(panel().queryByRole('progressbar')).toBeNull();
       const retry = panel().getByRole<HTMLAnchorElement>('link', {
         name: 'تلاش دوباره برای دریافت عملکرد',
       });
-      expect(retry).toHaveAttribute('href', '/suppliers/SUP_1');
-      expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
-      const id = retry.pathname.slice('/suppliers/'.length);
+      const href = retryHref(retry);
       view.unmount();
-      return id;
+      return href;
     }
 
     it('recovers from 503 with a fresh owner read and distinct order and component counts', async () => {
-      const id = await failedRead();
+      const href = await failedRead();
       mockCallGateway
         .mockResolvedValueOnce({ data: DETAIL_WIRE })
         .mockResolvedValueOnce({ data: measured });
-      render(await readPage(id));
+      render(await readPage(href));
 
-      expect(mockCallGateway).toHaveBeenCalledTimes(4);
-      for (const call of [2, 4]) {
-        expect(mockCallGateway).toHaveBeenNthCalledWith(
-          call,
-          expect.objectContaining({
-            path: '/v1/suppliers/SUP_1/performance',
-            credential: expect.objectContaining({ organizationId: owner.organizationId }),
-          }),
-        );
-      }
+      expectOwnerReads(detailPath, performancePath, detailPath, performancePath);
       expect(panel().getAllByText('۹۲٫۴۰')).toHaveLength(2);
       expect(panel().getByRole('progressbar', { name: 'تحویل به‌موقع' })).toHaveAttribute(
         'value',
@@ -630,13 +790,13 @@ describe('supplier reads from the response to the page', () => {
       ['wrong supplier', { ...measured, supplierId: 'SUP_OTHER' }],
       ['wrong organization', { ...measured, organizationId: 'ORG_OTHER' }],
     ] as const)('withholds metrics after a %s response', async (_, response) => {
-      const id = await failedRead();
+      const href = await failedRead();
       mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
       if (response instanceof GatewayRequestError) mockCallGateway.mockRejectedValueOnce(response);
       else mockCallGateway.mockResolvedValueOnce({ data: response });
-      render(await readPage(id));
+      render(await readPage(href));
 
-      expect(mockCallGateway).toHaveBeenCalledTimes(4);
+      expectOwnerReads(detailPath, performancePath, detailPath, performancePath);
       expect(panel().getByText(/در دسترس نیست/)).toBeInTheDocument();
       expect(panel().queryByRole('link')).toBeNull();
       expect(panel().queryByRole('progressbar')).toBeNull();
@@ -646,19 +806,10 @@ describe('supplier reads from the response to the page', () => {
     });
 
     it('skips the performance request if the active organization changed before retry', async () => {
-      const id = await failedRead();
-      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
-      render(
-        await readPage(id, {
-          ...owner,
-          organizationId: 'ORG_OTHER',
-          accessToken: actingAccessToken('ORG_OTHER', ['SUPPLIER']),
-        }),
-      );
-      expect(mockCallGateway).toHaveBeenCalledTimes(3);
-      expect(panel().getByText(/در دسترس نیست/)).toBeInTheDocument();
-      expect(panel().queryByRole('link')).toBeNull();
-      expect(panel().queryByRole('progressbar')).toBeNull();
+      const href = await failedRead();
+      render(await readPage(href, switched));
+      expectOwnerReads(detailPath, performancePath);
+      expectNoPrivateRecord();
     });
   });
 

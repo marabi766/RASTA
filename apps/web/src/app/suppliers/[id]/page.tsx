@@ -13,10 +13,11 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
+import { supplierRecordScope } from '../supplier-record-link';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
 import { actingScope } from '@/server/session-organization';
 import { NO_COMMANDS, supplierCommandsFor } from './SupplierCommands';
-import { pageParams } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 
 /**
  * The `/suppliers/[id]` route — پرونده‌ی تأمین‌کننده (docs/16 § ۱۶٫۶).
@@ -30,6 +31,7 @@ import { pageParams } from '@/server/page-context';
  * (`supplierCommandsFor`); it decides again on every send.
  */
 export const dynamic = 'force-dynamic';
+const HTTP_UNAUTHORIZED = 401;
 
 export default async function SupplierPage({
   params,
@@ -41,14 +43,31 @@ export default async function SupplierPage({
   const { id } = await params;
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/suppliers/${id}`)}`);
-  const query = await pageParams(session, searchParams);
+  const { kind, params: query } = await pageParamsWithContext(session, searchParams);
 
-  const [result, unresolved] = await Promise.all([
-    fetchSupplier(session, id),
-    // A write on this supplier whose answer was lost: shown whatever the read says.
-    readUnresolved(session, supplierWriteScope(id)),
-  ]);
+  // An old retry must not select a record or a pending write in a new organization.
+  const [record, unresolved] =
+    kind === 'rejected'
+      ? ([{ kind: 'NOT_FOUND' }, null] as const)
+      : await Promise.all([
+          fetchSupplier(session, id),
+          readUnresolved(session, supplierWriteScope(id)),
+        ]);
 
+  // Before drawing private fields or commands, match the response to the
+  // selection and the same organization or platform scope as the directory.
+  const scope = supplierRecordScope(session);
+  const result =
+    record.kind === 'OK' &&
+    (record.data.id !== id ||
+      !scope ||
+      (scope.kind === 'ORGANIZATION' && record.data.organizationId !== scope.organizationId))
+      ? ({ kind: 'NOT_FOUND' } as const)
+      : record;
+  const showPending =
+    result.kind !== 'FORBIDDEN' &&
+    result.kind !== 'NOT_FOUND' &&
+    !(result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED);
   const performance = await fetchOwnPerformance(session, id, result);
 
   return (
@@ -68,17 +87,20 @@ export default async function SupplierPage({
           بازگشت به فهرست تأمین‌کنندگان
         </ButtonLink>
       </div>
-      <div className="mt-4 flex flex-col gap-4">
-        <SupplierPendingNotices
-          session={session}
-          pending={unresolved}
-          supplierId={id}
-          query={query}
-        />
-      </div>
+      {showPending && unresolved ? (
+        <div className="mt-4 flex flex-col gap-4">
+          <SupplierPendingNotices
+            session={session}
+            pending={unresolved}
+            supplierId={id}
+            query={query}
+          />
+        </div>
+      ) : null}
       <div className="mt-4">
         <SupplierDetailScreen
           result={result}
+          retry={{ id, context: pageContext(session) }}
           performance={performance}
           notice={readFlash(
             session,
@@ -91,7 +113,7 @@ export default async function SupplierPage({
               ? supplierCommandsFor(
                   session,
                   result.data,
-                  unresolved.kind !== 'NONE',
+                  unresolved?.kind !== 'NONE',
                   supplierActor(session),
                 )
               : NO_COMMANDS

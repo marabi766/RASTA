@@ -53,7 +53,13 @@ jest.mock('@/server/suppliers', () => ({
     data: { items: [], nextCursor: null },
     correlationId: 'c',
   }),
-  fetchSupplier: async () => ({ kind: 'OK', data: mockDetail, correlationId: 'c' }),
+  // Keep the record readable even when the pending-write test changes organizations.
+  fetchSupplier: async ({ organizationId }: { organizationId: string }) => ({
+    kind: 'OK',
+    data: { ...mockDetail, organizationId },
+    correlationId: 'c',
+  }),
+  fetchOwnPerformance: async () => undefined,
 }));
 
 /* eslint-disable @typescript-eslint/no-require-imports */

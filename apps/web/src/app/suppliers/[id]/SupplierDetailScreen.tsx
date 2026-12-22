@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 
 import {
   Alert,
+  ButtonLink,
   EmptyState,
   ErrorState,
   Identifier,
@@ -27,6 +28,10 @@ import type {
 } from '@/server/suppliers';
 import { PerformancePanel } from './PerformancePanel';
 import { ownValue } from '@/lib/own-key';
+import { contextHref } from '@/lib/page-context';
+
+const HTTP_SERVER_ERROR_MIN = 500;
+const SUPPLIER_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 /**
  * The supplier's private record (docs/16 § ۱۶٫۶, `/suppliers/[id]`):
@@ -42,6 +47,7 @@ import { ownValue } from '@/lib/own-key';
 
 export interface SupplierDetailScreenProps {
   readonly result: ReadResult<SupplierDetail>;
+  readonly retry?: { readonly id: string; readonly context: string };
   readonly performance?: ReadResult<SupplierPerformance> | undefined;
   /**
    * What the write that sent the person here did — decided by the page, which
@@ -54,6 +60,7 @@ export interface SupplierDetailScreenProps {
 
 export function SupplierDetailScreen({
   result,
+  retry,
   notice,
   performance,
   commands = NO_COMMANDS,
@@ -71,24 +78,38 @@ export function SupplierDetailScreen({
     );
   }
 
+  // Both retries re-read the selected record with a fresh session. Carry only
+  // the organization tag, never the incoming query or a write acknowledgement.
+  const retryHref =
+    retry?.context && SUPPLIER_ID_PATTERN.test(retry.id)
+      ? contextHref(
+          retry.context,
+          `/suppliers/${encodeURIComponent(retry.id)}`,
+          {},
+          { bindPath: true },
+        )
+      : undefined;
+
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
     return (
-      <ErrorState
-        description="پرونده‌ی تأمین‌کننده خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full"
+          description="پرونده‌ی تأمین‌کننده خوانده نشد. کمی بعد دوباره تلاش کنید."
+          correlationId={result.correlationId}
+        />
+        {result.kind === 'UNAVAILABLE' && result.status >= HTTP_SERVER_ERROR_MIN && retryHref ? (
+          <ButtonLink href={retryHref} tone="secondary" referrerPolicy="no-referrer">
+            تلاش دوباره برای دریافت پرونده‌ی تأمین‌کننده
+          </ButtonLink>
+        ) : null}
+      </div>
     );
   }
 
   const supplier = result.data;
-  // A bare detail GET rechecks the current session and supplier before reading
-  // private performance. Never carry a write notice or tenant data in the URL.
   const performanceRetryHref =
-    performance?.kind === 'UNAVAILABLE' &&
-    supplier.organizationId &&
-    /^[A-Za-z0-9_-]+$/.test(supplier.id)
-      ? `/suppliers/${encodeURIComponent(supplier.id)}`
-      : undefined;
+    supplier.organizationId && retry?.id === supplier.id ? retryHref : undefined;
 
   return (
     <div className="flex flex-col gap-6">
