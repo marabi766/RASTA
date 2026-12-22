@@ -45,7 +45,12 @@ jest.mock('@/server/credential-fetch', () => ({
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
-jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
+jest.mock('next/navigation', () => ({
+  notFound: () => {
+    throw new Error('not found');
+  },
+  useRouter: () => ({ refresh: jest.fn() }),
+}));
 
 const gateway = jest.mocked(credentialFetch);
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
@@ -371,6 +376,95 @@ const originalOnly = {
   history: [originalIssued, originalRevoked],
   summary: { originalPoints: summary.originalPoints },
 };
+
+describe('issuance during a purchase history outage', () => {
+  const purchasesUrl = rewardsUrl + '?triggerEvent=ORDER_COMPLETED&includeReservedPoints=true';
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases' };
+
+  async function show({
+    actor = session,
+    params = query,
+    purchases = 503,
+    issuance = 200,
+    data = fixture,
+  }: {
+    actor?: WebSession;
+    params?: Record<string, string>;
+    purchases?: number;
+    issuance?: number;
+    data?: unknown;
+  } = {}): Promise<string> {
+    jest.mocked(currentSession).mockResolvedValue(actor);
+    gateway.mockImplementation(async (url) => {
+      if (String(url) === issuancePageUrl) return Response.json(data, { status: issuance });
+      if (String(url) === purchasesUrl || String(url) === rewardsUrl)
+        return Response.json({ message: 'private-outage' }, { status: purchases });
+      return Response.json({}, { status: 403 });
+    });
+    const html = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(params) }));
+    expect(nonStandardSpelling(html)).toBeNull();
+    expect(html).toContain('دریافت امتیازها ممکن نشد');
+    expect(html).toContain('تلاش دوباره');
+    expectNotDisclosed(html, [
+      'private-outage',
+      issued.issuanceId,
+      revoked.issuanceId,
+      'موجودی فعلی امتیازهای من',
+      'ریال',
+    ]);
+    return html;
+  }
+
+  afterEach(() => {
+    for (const [, init] of gateway.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+    }
+  });
+
+  it('keeps the scoped award and full offset alongside the purchase 503 and retry', async () => {
+    const section = issuanceSection(await show());
+    expect(section).toContain('قابل خرج یا تبدیل به اعتبار نیستند');
+    expect(section).toMatch(/صدور ۱.*۱۲٬۳۴۵.*صدور ۲ \(باطل‌شده\).*۲٬۰۰۱.*−۲٬۰۰۱.*>۰</);
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(purchasesUrl);
+    const reads = gateway.mock.calls.filter(([url]) => String(url) === issuancePageUrl);
+    expect(reads).toHaveLength(1);
+    const headers = new Headers(reads[0]?.[1].headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+    expect(headers.get('x-organization-id')).toBe(session.organizationId);
+  });
+
+  it('keeps an original-only posting without inventing an offset on a bare link', async () => {
+    const section = issuanceSection(await show({ params: {}, data: originalOnly }));
+    expect(section).toContain('۱۲٬۳۴۵');
+    expect(section).toContain('وضعیت ابطال مشخص نیست');
+    expect(section).not.toMatch(/−۲٬۰۰۱|name="issuanceReference"/);
+  });
+
+  it.each([
+    ['denied issuance', { issuance: 403 }],
+    ['expired purchase authorization', { purchases: 401 }],
+    ['foreign organization link', { actor: member('ORG-B') }],
+    ['stale page', { params: { ...query, issuancePage: 'stale' } }],
+    [
+      'unverified offset',
+      { data: { ...fixture, summary: { ...summary, compensationPoints: '0' } } },
+    ],
+  ] as const)('withholds both postings for %s', async (_reason, options) => {
+    expect(await show(options)).not.toMatch(/۱۲٬۳۴۵|۲٬۰۰۱|۱۴٬۳۴۶|name="issuanceReference"/);
+  });
+
+  it('keeps a purchase denial closed even if issuance succeeds', async () => {
+    await expect(show({ purchases: 403 })).rejects.toThrow('not found');
+  });
+
+  it('rejects a lost organization grant before reading either history', async () => {
+    await expect(show({ actor: { ...session, organizationId: 'ORG-B' } })).rejects.toThrow(
+      'not found',
+    );
+    expect(gateway).not.toHaveBeenCalled();
+  });
+});
 
 it.each(['retained', 'compensated'])(
   'shows only verified postings without inferring a %s filter or enabling rechecks',
