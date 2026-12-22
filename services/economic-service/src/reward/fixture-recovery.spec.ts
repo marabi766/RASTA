@@ -202,12 +202,11 @@ const env = {
   RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['parts', 'insurance', 'rewards'] },
 } as const;
 
-function retainedFixture() {
-  const { purchase, award } = rows[0];
-  const { orderId, settlementId } = purchase;
+const settledAt = '2026-03-31T23:59:59.000Z';
+
+function retainedRecord({ orderId, settlementId }: (typeof rows)[number]['purchase']) {
   const journalId = orderId.replace('ORD_', 'JRN_');
   const transactionId = orderId.replace('ORD_', 'TXN_');
-  const settledAt = '2026-03-31T23:59:59.000Z';
   const event = {
     eventId: orderId.slice(4),
     eventName: 'SETTLEMENT_COMPLETED',
@@ -235,7 +234,7 @@ function retainedFixture() {
       currency: 'IRR',
     },
   };
-  const record = {
+  return {
     id: event.eventId,
     aggregateType: event.aggregateType,
     aggregateId: settlementId,
@@ -250,6 +249,13 @@ function retainedFixture() {
     createdAt: new Date(settledAt),
     streamSeq: 1,
   };
+}
+
+function retainedFixture() {
+  const { purchase, award } = rows[0];
+  const { orderId, settlementId } = purchase;
+  const record = retainedRecord(purchase);
+  const { journalId } = record.payload.payload;
   const signal = { organizationId, issuanceId: award.issuanceId, status: 'ISSUED' };
   const batch = { organizationId, purchases: [record], issuances: [signal] };
   const route = { ...purchase, journalId, settledAt };
@@ -264,19 +270,20 @@ function retainedFixture() {
   const readReversal = jest
     .fn()
     .mockReturnValue({ ...purchase, status: 'SETTLED', cases: [], fullyReversed: false });
+  const readFixture = jest.fn().mockResolvedValue({
+    settlementId,
+    decision: { eligible: true, source, userId, candidates: [detail] },
+    evaluation: {
+      ...source,
+      origin: 'EVENT',
+      outcome: 'EVALUATED',
+      subjectUserId: userId,
+      ruleIds: [ruleId],
+    },
+    details: [detail],
+  });
   const purchases = new PurchasePostingSimulation(
-    async () => ({
-      settlementId,
-      decision: { eligible: true, source, userId, candidates: [detail] },
-      evaluation: {
-        ...source,
-        origin: 'EVENT',
-        outcome: 'EVALUATED',
-        subjectUserId: userId,
-        ruleIds: [ruleId],
-      },
-      details: [detail],
-    }),
+    readFixture,
     readReversal,
     { $queryRaw: jest.fn() },
     resolveSettlement,
@@ -325,6 +332,8 @@ function retainedFixture() {
     replay,
     batch,
     balances,
+    purchases,
+    readFixture,
     resolveSettlement,
     readReversal,
     readIssuance,
@@ -355,6 +364,64 @@ describe('retained initial reward signals', () => {
       expect(balances()).toEqual([BigInt(points), points]);
       expect(resolveSettlement).toHaveBeenCalledTimes(2);
       expect(readIssuance).toHaveBeenCalledTimes(2);
+    }));
+
+  it('pauses purchases during an outage, then passes a frozen refusal and posts the next order once', () =>
+    runWithContext(system, async () => {
+      const { batch, replay, balances, purchases, resolveSettlement, readFixture } =
+        retainedFixture();
+      const refused = rows[1].purchase;
+      const record = retainedRecord(refused);
+      batch.purchases.unshift(record);
+      const route = { ...refused, journalId: record.payload.payload.journalId, settledAt };
+      const evidence = {
+        settlementId: refused.settlementId,
+        decision: { eligible: false, reason: 'NO_ELIGIBLE_RULE' },
+        evaluation: {
+          organizationId,
+          triggerEvent: 'ORDER_COMPLETED',
+          sourceReference: refused.orderId,
+          origin: 'EVENT',
+          outcome: 'NO_RULE',
+          subjectUserId: userId,
+          ruleIds: [],
+        },
+        details: [],
+      };
+      resolveSettlement.mockResolvedValueOnce(route);
+      readFixture.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await replay()).toMatchObject({
+        purchases: [null],
+        issuances: [{ addedPoints: points }],
+        retry: true,
+      });
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(balances()).toEqual([undefined, points]);
+
+      // Empty rows cannot turn an unconfirmed decision into a final refusal.
+      resolveSettlement.mockResolvedValueOnce(route);
+      readFixture.mockResolvedValueOnce({
+        ...evidence,
+        decision: { eligible: false, reason: 'SOURCE_UNCONFIRMED' },
+      });
+      expect(await replay()).toMatchObject({
+        purchases: [null],
+        issuances: [{ status: 'REPLAY', addedPoints: 0 }],
+        retry: true,
+      });
+      expect(resolveSettlement).toHaveBeenCalledTimes(2);
+
+      for (const addedPoints of [points, 0]) {
+        resolveSettlement.mockResolvedValueOnce(route);
+        readFixture.mockResolvedValueOnce(evidence);
+        expect(await replay()).toMatchObject({
+          purchases: [{ status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' }, { addedPoints }],
+          issuances: [{ status: 'REPLAY', addedPoints: 0 }],
+          retry: false,
+        });
+        expect(purchases.reversal(refused)).toBeNull();
+        expect(balances()).toEqual([BigInt(points), points]);
+      }
     }));
 
   it('pauses each unavailable stream and safely retries the original batch', () =>
@@ -389,10 +456,9 @@ describe('retained initial reward signals', () => {
       });
       expect(balances()).toEqual([undefined, points]);
       const results = await Promise.all([replay(), replay()]);
-      expect(results.map((result) => result?.purchases[0]?.addedPoints).sort()).toEqual([
-        0,
-        points,
-      ]);
+      expect(results.map((result) => result?.purchases[0])).toEqual(
+        expect.arrayContaining([{ addedPoints: 0 }, { addedPoints: points }]),
+      );
       for (const result of results)
         expect(result).toMatchObject({
           issuances: [{ status: 'REPLAY', addedPoints: 0 }],

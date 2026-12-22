@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { ECONOMIC_TOPIC, type EconomicEnv, moduleSelected } from '../config/env';
 import { resolvePartitionKey } from '../events/routing';
 import {
+  type PurchaseCompletionResult,
   type PurchasePostingSimulation,
   purchaseReversalSignal,
   purchaseSettlementDelivery,
@@ -28,7 +29,7 @@ export const completionRecord = z.strictObject({
   streamSeq: z.number().int().positive(),
 });
 
-const localSource = z.union([completionRecord, purchaseReversalSignal.strict()]);
+const reversalRecord = purchaseReversalSignal.strict();
 
 /** Explicit test harness only. Never subscribes, publishes or establishes a caller context. */
 export class LocalPurchaseDispatcher {
@@ -47,13 +48,18 @@ export class LocalPurchaseDispatcher {
 
   async dispatch(input: unknown): ReturnType<PurchasePostingSimulation['deliver']> {
     if (!this.enabled) return null;
-    const parsed = localSource.safeParse(input);
-    if (!parsed.success) return null;
-    const source = parsed.data;
+    const reversal = reversalRecord.safeParse(input);
+    if (!reversal.success) return this.dispatchCompletion(input);
     // The local signal is only a case pointer. deliver() re-reads the applied
     // case and frozen grants in the ambient SYSTEM tenant, including on replay.
-    if (!('topic' in source)) return source.anonymous ? null : this.simulation.deliver(source);
+    return reversal.data.anonymous ? null : this.simulation.deliver(reversal.data);
+  }
 
+  async dispatchCompletion(input: unknown): Promise<PurchaseCompletionResult> {
+    if (!this.enabled) return null;
+    const parsed = completionRecord.safeParse(input);
+    if (!parsed.success) return null;
+    const source = parsed.data;
     const event = source.payload;
     if (
       event.anonymous ||
@@ -69,6 +75,7 @@ export class LocalPurchaseDispatcher {
     )
       return null;
 
-    return this.simulation.deliver(event);
+    const result = await this.simulation.deliver(event);
+    return result && 'compensatedGrants' in result ? null : result;
   }
 }

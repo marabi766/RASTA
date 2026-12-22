@@ -10,6 +10,7 @@ import {
 } from './issuance-posting-simulation';
 import { completionRecord, LocalPurchaseDispatcher } from './purchase-dispatcher';
 import {
+  type PurchaseCompletionResult,
   purchaseHistoryRequest,
   purchaseHistoryMaxLimit,
   PurchasePostingSimulation,
@@ -46,7 +47,7 @@ const retained = tenantScope.extend({
   ),
 });
 type ReplayResult = {
-  purchases: ({ addedPoints: number } | null)[];
+  purchases: PurchaseCompletionResult[];
   issuances: Awaited<ReturnType<LocalIssuanceDispatcher['dispatch']>>[];
   retry: boolean;
 };
@@ -143,15 +144,14 @@ export class RewardFixtureRecovery {
     const issuances = new LocalIssuanceDispatcher(this.issuances, env);
     const result: ReplayResult = { purchases: [], issuances: [], retry: false };
     for (const record of batch.purchases) {
-      const delivery = await purchases.dispatch(record);
+      const delivery = await purchases.dispatchCompletion(record);
       if (!canAccessPurchaseReservation(organizationId)) return null;
-      // A null purchase can mean missing evidence OR an outage. Never infer zero.
-      if (!delivery || !('addedPoints' in delivery)) {
-        result.purchases.push(null);
+      result.purchases.push(delivery);
+      // Only a verified posting, replay or frozen refusal advances purchase order.
+      if (!delivery) {
         result.retry = true;
         break;
       }
-      result.purchases.push(delivery);
     }
     for (const signal of batch.issuances) {
       const delivery = await issuances.dispatch(signal, new Date(cutoff));
