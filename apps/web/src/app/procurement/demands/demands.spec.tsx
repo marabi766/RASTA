@@ -6,18 +6,27 @@ import { act, render, screen, within } from '@testing-library/react';
 
 import * as nav from '@/app/nav';
 import * as demandCommands from '@/lib/demand-commands';
+import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import * as labels from '@/lib/labels';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import * as unconfirmed from '@/lib/unconfirmed-write';
 import { currentSession } from '@/server/current-session';
+import { submitDemand } from '@/server/demand-commands';
+import { mintDemandSubmission } from '@/server/demand-replay';
 import {
   fetchDemand,
   fetchDemandAggregation,
   type AggregationRecord,
   type DemandRecord,
 } from '@/server/demands';
+import { callGateway, GatewayRequestError } from '@/server/gateway';
 import { pageContext, type PageParams } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
+import { useUnresolvedStore } from '@/server/unresolved-request';
+import {
+  memoryUnresolvedStore,
+  UnresolvedStoreUnavailable,
+} from '@/server/unresolved-request-store';
 import { nonStandardSpelling } from '@/test/orthography';
 import { procurementProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
@@ -26,7 +35,9 @@ import { DemandDetailScreen } from './[id]/DemandDetailScreen';
 import DemandPage from './[id]/page';
 import { DemandForm } from './DemandForm';
 import type { DemandFormState } from './demand-form-state';
+import { runSubmitDemand } from './demand-runner';
 import { DemandsScreen } from './DemandsScreen';
+import DemandsPage from './page';
 import { UnresolvedDemandNotice } from './UnresolvedDemandNotice';
 
 jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
@@ -35,8 +46,17 @@ jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/demands', () => ({
+  ...jest.requireActual('@/server/demands'),
   fetchDemand: jest.fn(),
   fetchDemandAggregation: jest.fn(),
+}));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+}));
+jest.mock('@/server/demand-commands', () => ({
+  ...jest.requireActual('@/server/demand-commands'),
+  submitDemand: jest.fn(),
 }));
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- CommonJS, shared with the .mjs checks
@@ -176,7 +196,7 @@ describe('the list', () => {
   });
 });
 
-describe('returning from a grouped demand', () => {
+describe('buyer demand pages', () => {
   const buyer: WebSession = {
     subject: 'user-1',
     username: 'buyer',
@@ -192,10 +212,122 @@ describe('returning from a grouped demand', () => {
   };
 
   beforeEach(() => {
+    jest.clearAllMocks();
     jest.mocked(currentSession).mockResolvedValue(buyer);
     jest.mocked(fetchDemand).mockResolvedValue({ kind: 'OK', data: DEMAND });
     jest.mocked(fetchDemandAggregation).mockResolvedValue({ kind: 'OK', data: AGGREGATION });
   });
+
+  afterEach(() => {
+    useUnresolvedStore();
+  });
+
+  it.each(['list 503', 'unreadable hold'])(
+    'rechecks after %s by GET without a second write or disclosure after a switch',
+    async (failure) => {
+      const store = memoryUnresolvedStore();
+      useUnresolvedStore(store);
+      const original = {
+        ...DEMAND,
+        status: 'SUBMITTED',
+        withdrawnAt: null,
+        withdrawReason: null,
+        version: 1,
+      };
+      const { id, replay } = mintDemandSubmission(buyer);
+      const form = new FormData();
+      form.set(CSRF_FIELD, buyer.csrfToken);
+      form.set(SUBMISSION_FIELD, id);
+      form.set(REPLAY_FIELD, replay);
+      form.set('productId', original.productId);
+      form.set('quantity', String(original.quantity));
+      form.set('note', original.note ?? '');
+      jest
+        .mocked(submitDemand)
+        .mockResolvedValue({ kind: 'UNKNOWN_OUTCOME', correlationId: 'lost' });
+      expect(await runSubmitDemand(form)).toMatchObject({ kind: 'UNCONFIRMED' });
+      expect(submitDemand).toHaveBeenCalledWith(
+        buyer,
+        { productId: original.productId, quantity: original.quantity, note: original.note },
+        id,
+        expect.any(Number),
+      );
+
+      const empty = { data: { items: [], nextCursor: null }, correlationId: 'empty' };
+      const gateway = jest.mocked(callGateway).mockResolvedValue({
+        data: { items: [original], nextCursor: null },
+        correlationId: 'list',
+      });
+      if (failure === 'list 503') {
+        gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'unavailable'));
+      } else {
+        gateway.mockResolvedValueOnce(empty);
+        jest.spyOn(store, 'read').mockRejectedValueOnce(new UnresolvedStoreUnavailable());
+      }
+      const view = render(
+        await DemandsPage({
+          searchParams: Promise.resolve({
+            ctx: pageContext(buyer),
+            status: 'LAPSED',
+            cursor: 'old',
+          }),
+        }),
+      );
+      const retry = screen.getByRole('link', { name: 'بررسی دوباره وضعیت ثبت نیاز' });
+      expect(retry).toHaveAttribute('href', '/procurement/demands');
+      expect(screen.queryByRole('searchbox')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'ثبت نیاز' })).toBeNull();
+      expect(screen.queryByRole('checkbox')).toBeNull();
+      expectNotDisclosed(view.container.innerHTML, [id, replay]);
+
+      const params = Object.fromEntries(new URL((retry as HTMLAnchorElement).href).searchParams);
+      const recheck = () => DemandsPage({ searchParams: Promise.resolve(params) });
+      view.rerender(await recheck());
+      expect(screen.queryByRole('searchbox')).toBeNull();
+      expect(screen.getByRole('link', { name: /DMR_1/ })).toHaveAttribute(
+        'href',
+        '/procurement/demands/DMR_1',
+      );
+      expect(screen.getByTestId('unresolved-demand')).toHaveTextContent(id);
+      const held = new FormData(screen.getByRole('button', { name: 'ثبت نیاز' }).closest('form')!);
+      for (const field of [CSRF_FIELD, SUBMISSION_FIELD, REPLAY_FIELD]) {
+        expect(held.get(field)).toBe(form.get(field));
+      }
+
+      const organizationId = 'ORG-OTHER';
+      jest.mocked(currentSession).mockResolvedValue({
+        ...buyer,
+        organizationId,
+        accessToken: actingAccessToken(organizationId, ['PROCUREMENT_USER'], {
+          sub: buyer.subject,
+          rasta_uid: 'USR_1',
+        }),
+      });
+      // Check B's healthy empty list as well as a gateway mistakenly returning A's row.
+      gateway.mockResolvedValueOnce(empty);
+      for (const message of [
+        'هنوز نیازی برای این سازمان ثبت نشده است.',
+        /فهرست نیازها خوانده نشد/,
+      ]) {
+        view.rerender(await recheck());
+        expect(screen.getByText(message)).toBeInTheDocument();
+        expect(screen.queryByTestId('unresolved-demand')).toBeNull();
+        expectNotDisclosed(view.container.innerHTML, [
+          id,
+          replay,
+          original.id,
+          original.productId,
+          original.note!,
+        ]);
+      }
+      expect(gateway).toHaveBeenCalledTimes(4);
+      for (const [request] of gateway.mock.calls) {
+        expect(request.method ?? 'GET').toBe('GET');
+        expect(request.path).toMatch(/^\/v1\/demand-requests\?/);
+      }
+      expect(submitDemand).toHaveBeenCalledTimes(1);
+    },
+  );
 
   async function renderDetail(searchParams: PageParams): Promise<void> {
     render(

@@ -234,10 +234,22 @@ export default async function DemandsPage({
                   pending.kind === 'NONE',
                 )}
               />
-              {pending.kind === 'UNAVAILABLE' ? (
-                // Not "nothing held": the store could not say, so no form is
-                // drawn (and no fresh key minted); the action refuses too.
-                <Alert tone="warning">{PENDING_UNCHECKED_MESSAGE}</Alert>
+              {pending.kind === 'UNAVAILABLE' ||
+              (pending.kind === 'PENDING' && result.kind !== 'OK') ? (
+                // A fresh GET checks both reads under the current pin. Keep the
+                // hold untouched and offer neither release nor replay meanwhile.
+                <Alert tone="warning">
+                  <div className="flex flex-col items-start gap-3">
+                    <p>
+                      {pending.kind === 'UNAVAILABLE'
+                        ? PENDING_UNCHECKED_MESSAGE
+                        : 'وضعیت ثبت نیاز پیشین هنوز روشن نیست. تا زمانی که فهرست نیازها در دسترس نباشد، امکان ارسال دوباره یا ثبت نیاز تازه وجود ندارد.'}
+                    </p>
+                    <ButtonLink href={recoveryHref} tone="secondary">
+                      بررسی دوباره وضعیت ثبت نیاز
+                    </ButtonLink>
+                  </div>
+                </Alert>
               ) : pending.kind === 'PENDING' ? (
                 <>
                   <UnresolvedDemandNotice
