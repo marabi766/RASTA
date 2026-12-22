@@ -89,9 +89,24 @@ const ALLOWED = Object.freeze([
     reason: "the stub server's incoming request path against a literal base; no configuration",
   },
   {
+    file: 'apps/web/e2e/fixtures/refund-reconciliation.ts',
+    call: "new URL(req.url ?? '/', 'http://127.0.0.1')",
+    reason: "the refund stub's incoming request path against a literal loopback base",
+  },
+  {
     file: 'apps/web/src/test/landing.ts',
     call: "new URL(url, 'http://portal.test')",
     reason: 'test helper: a redirect the portal drew, against a literal base; no configuration',
+  },
+  {
+    file: 'apps/web/src/test/procurement/rfq-loopback.integration.ts',
+    call: 'new URL(redirect.message, origin)',
+    reason: 'the asserted login path against the literal loopback portal origin',
+  },
+  {
+    file: 'apps/web/src/test/procurement/rfq-loopback.integration.ts',
+    call: "new URL(start.headers.get('location') ?? '')",
+    reason: "the loopback login response's redirect to the synthetic issuer",
   },
   {
     file: 'services/identity-service/test/keycloak-http-stub.ts',
@@ -108,6 +123,11 @@ const ALLOWED = Object.freeze([
     file: 'apps/web/src/app/ConsumedFlash.tsx',
     call: 'new URL(window.location.href)',
     reason: "browser: the page's own location; no configuration",
+  },
+  {
+    file: 'apps/web/src/app/assets/[id]/AssetRecordsPolicyLookup.tsx',
+    call: 'new URL(window.location.href)',
+    reason: 'browser: the current page location, no configuration',
   },
   {
     file: 'apps/web/src/app/auth/callback/route.ts',
@@ -127,6 +147,11 @@ const ALLOWED = Object.freeze([
       '(apps/web/src/server/env.ts httpUrl); a path is appended to it',
   },
   {
+    file: 'apps/web/src/app/work-report/export/route.ts',
+    call: 'new URL(request.url)',
+    reason: 'the incoming request URL, built by Next.js; no configuration',
+  },
+  {
     file: 'apps/web/src/server/asset-documents.ts',
     call: 'new URL(value)',
     reason: "inside try/catch returning false; the value is document-service's signed URL",
@@ -135,18 +160,6 @@ const ALLOWED = Object.freeze([
     file: 'apps/web/src/server/env.ts',
     call: 'new URL(value)',
     reason: 'inside try/catch returning true (`.url()` refuses it): the native error is discarded',
-  },
-  {
-    file: 'apps/web/src/server/gateway.ts',
-    call: 'new URL(baseUrl)',
-    reason:
-      'API_GATEWAY_URL, refused at boot unless it parses as http(s) without credentials ' +
-      '(apps/web/src/server/env.ts httpUrl)',
-  },
-  {
-    file: 'apps/web/src/server/gateway.ts',
-    call: 'new URL(path, base)',
-    reason: "the portal's own path against the boot-validated gateway base",
   },
   {
     file: 'apps/web/src/server/oidc.ts',
@@ -164,6 +177,11 @@ const ALLOWED = Object.freeze([
     reason: 'inside try/catch returning undefined: the native error is discarded',
   },
   {
+    file: 'apps/web/e2e/sealed-quotation.fixture.mjs',
+    call: 'createRequire(import.meta.url)',
+    reason: 'loads Next.js, fixture dependencies and local service builds, no URL parser',
+  },
+  {
     file: 'apps/web/next.config.mjs',
     call: 'createRequire(import.meta.url)',
     reason: 'loads only the local upload-limit.cjs constant from this repository',
@@ -179,6 +197,21 @@ const ALLOWED = Object.freeze([
     call: 'Object.assign(globalThis, { TextEncoder: globalThis.TextEncoder ?? TextEncoder, TextDecoder: globalThis.TextDecoder ?? TextDecoder, })',
     reason:
       'installs only TextEncoder/TextDecoder test globals with static keys; no parser is read or returned',
+  },
+  {
+    file: 'services/procurement-service/test/rfq-loopback.ts',
+    call: 'createRequire(__filename)',
+    reason: 'loads compiled gateway modules for the loopback test, no URL parser',
+  },
+  {
+    file: 'scripts/__tests__/province-smoke-preload.mjs',
+    call: "createRequire(join(root, 'start.mjs'))",
+    reason: "loads the bundle's generated Prisma client, no URL parser",
+  },
+  {
+    file: 'scripts/province-start.mjs',
+    call: 'createRequire(import.meta.url)',
+    reason: 'loads the bundle manifest, @rasta/config and the Next.js or service entry point',
   },
   {
     file: 'packages/observability/src/__tests__/telemetry-boundary.fixture.ts',
