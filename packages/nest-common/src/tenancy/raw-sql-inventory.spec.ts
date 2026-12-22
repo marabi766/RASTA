@@ -728,7 +728,7 @@ describe('ADR-070 approval and policy SQL', () => {
 
   it.each<[string, RegExp[]]>([
     [policy, [/^platform-wide: ADR-070 transaction advisory lock /]],
-    [prepare, [buyer, buyer]],
+    [prepare, [buyer, buyer, buyer]],
     [store, [insert, buyer, buyer]],
     [
       observation,
@@ -749,18 +749,26 @@ describe('ADR-070 approval and policy SQL', () => {
   it.each<[string, string, string?, number?]>([
     [policy, 'pg_advisory_xact_lock', 'pg_advisory_lock'],
     [policy, '${slot}', '${WORKFLOW}'],
+    [prepare, 'po.organization_id = ${scope.organizationId}'],
+    [prepare, '${scope.organizationId}', '${scope.authorityOrganizationId}'],
+    [prepare, 'po.rfq_id = ${scope.rfqId}'],
+    [prepare, 'po.approval_request_id = ${scope.id}'],
+    [prepare, 'po.quotation_id = ${terms.quotationId}'],
+    [prepare, 'po.supplier_organization_id = ${terms.supplierOrganizationId}'],
+    [prepare, 'po.amount_minor::text = ${terms.amountMinor}'],
     [prepare, 'r.organization_id = ${organizationId} AND r.rfq_id = ${rfqId} AND r.id = ${id}'],
     [prepare, 'f.organization_id = r.organization_id AND f.id = r.rfq_id'],
-    [prepare, 'po.organization_id = r.organization_id AND po.rfq_id = r.rfq_id'],
-    [prepare, 'po.approval_request_id = r.id AND po.quotation_id = r.quotation_id'],
-    [prepare, "po.supplier_organization_id = r.terms->>'supplierOrganizationId'"],
-    [prepare, "po.amount_minor::text = r.terms->>'amountMinor'"],
-    [prepare, "r.status <> 'CONSUMED' AND f.status = 'EVALUATED' AND po.id IS NULL"],
-    [prepare, "r.status = 'CONSUMED' AND f.status = 'AWARDED' AND po.id IS NOT NULL"],
+    [prepare, "r.status <> 'CONSUMED' AND f.status = 'EVALUATED'"],
+    [prepare, "to_jsonb(f.version) = r.terms->'rfqVersion'"],
+    [prepare, "r.status = 'CONSUMED' AND f.status = 'AWARDED'"],
     [prepare, "to_jsonb(f.version - 1) = r.terms->'rfqVersion'"],
     [prepare, 'approval_id = ${id} AND step_order < ${currentStepOrder}'],
     [prepare, 'q.organization_id = r.organization_id AND q.rfq_id = r.rfq_id'],
+    [prepare, "q.id = r.quotation_id AND q.status = 'SUBMITTED' AND q.withdrawn_at IS NULL"],
+    [prepare, "q.supplier_organization_id = r.terms->>'supplierOrganizationId'"],
+    [prepare, "to_jsonb(q.revision) = r.terms->'revision'"],
     [prepare, 'c.organization_id = q.organization_id AND c.rfq_id = q.rfq_id'],
+    [prepare, 'c.quotation_id = q.id'],
     [prepare, 'c.revision = q.revision AND c.content_commitment = q.content_commitment'],
     [prepare, "s.item->'stepOrder' = to_jsonb(${currentStepOrder}::int)"],
     [prepare, "s.item->>'authorityOrganizationId' = ${authorityOrganizationId}"],
@@ -907,6 +915,10 @@ describe('ADR-070 approval and policy SQL', () => {
     [prepare, 'signed = context.roles.filter((role) => input.roles.includes(role))'],
     [prepare, 'grant = live.memberships.find((m) => m.organizationId === authorityOrganizationId)'],
     [prepare, 'roles = signed.filter((role) => grant?.roles.includes(role))'],
+    [
+      prepare,
+      "evaluatedAt: row.status === 'CONSUMED' ? await readConsumedEvaluation(db, scope, row.terms) : null",
+    ],
     [prepare, 'request = await readRequest(tx, scope, true)'],
     [store, 'allowed = roles.filter((role) => scope.roles.includes(role))'],
     [observation, 'scope = signedScope(input)', 2],
@@ -941,6 +953,7 @@ describe('ADR-070 approval and policy SQL', () => {
     function visit(node: ts.Node): void {
       if (
         ts.isVariableDeclaration(node) ||
+        ts.isPropertyAssignment(node) ||
         (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken)
       ) {
         bindings.push(node.getText(parsed).replace(/\s+/g, ' '));
