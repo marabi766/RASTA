@@ -76,13 +76,13 @@ export const insurancePolicyReceiptSchema = insurancePolicyCompletionSchema.exte
 export type InsurancePolicyCompletion = z.infer<typeof insurancePolicyCompletionSchema>;
 export type InsurancePolicyReceipt = z.infer<typeof insurancePolicyReceiptSchema>;
 
-// Keep the synchronous Node dependency literal and typed. The portal can
+// Keep the synchronous CommonJS dependency literal and typed. The portal can
 // discard this branch from client bundles that import the contracts barrel.
 type ReceiptCrypto = { createHmac: typeof createHmac; timingSafeEqual: typeof timingSafeEqual };
 declare const window: unknown;
 
 function serverCrypto(): ReceiptCrypto {
-  if (typeof window === 'undefined') return process.getBuiltinModule('node:crypto');
+  if (typeof window === 'undefined') return require('node:crypto') as ReceiptCrypto;
   throw new Error('Receipt authentication requires a server runtime');
 }
 
