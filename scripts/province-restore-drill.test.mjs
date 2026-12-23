@@ -624,12 +624,34 @@ test('failed command stops the drill and keeps diagnostics private', async (t) =
 // socket, credentials or inherited CLI configuration are needed for these tests.
 const inject = `
 import child from 'node:child_process';
+import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { dirname, join } from 'node:path';
 const spawn = child.spawn;
 child.spawn = (command, args, options) => {
   if (command === 'docker') return spawn(process.execPath, ['transport.cjs', ...args], options);
   if (command !== process.execPath || !args[0].endsWith('/province-bundle-plan.mjs')) throw Error();
   return spawn(command, args, options);
+};
+// Observe real guarded gateway starts. Disturb only the disposable fixture after rejection.
+const spawnSync = child.spawnSync;
+child.spawnSync = (command, args, options) => {
+  const result = spawnSync(command, args, options);
+  if (args[0] !== 'start.mjs' || !options.env?.DRILL_DATA) return result;
+  const root = dirname(options.env.DRILL_DATA);
+  const { slot, pin } = JSON.parse(fs.readFileSync(join(root, 'active.json'), 'utf8'));
+  if (slot === 'candidate' && fs.existsSync('change-build')) {
+    fs.appendFileSync(join(root, 'previous/runtime/api-gateway/dist/main.js'), '\\n// changed');
+  }
+  if (slot === 'candidate' && fs.existsSync('lose-marker')) {
+    const path = join('db', '${first}');
+    const data = JSON.parse(fs.readFileSync(path, 'utf8'));
+    data.rows.shift();
+    fs.writeFileSync(path, JSON.stringify(data));
+  }
+  const [[, status]] = JSON.parse(result.stdout);
+  fs.appendFileSync('boots', [slot, pin, status].join(' ') + '\\n');
+  return result;
 };
 syncBuiltinESMExports();
 `;
@@ -721,8 +743,9 @@ function guardedFixture(t, markers = 'clean', versioned = false) {
   );
   const cli = fileURLToPath(new URL('./backup-restore-drill.mjs', import.meta.url));
   const reportPath = join(root, 'report.json');
-  const execute = (trustedDir = trusted) => {
-    const result = spawnSync(
+  /** @param {string[]} extra */
+  const invoke = (extra, trustedDir = trusted) =>
+    spawnSync(
       process.execPath,
       [
         '--import',
@@ -734,6 +757,7 @@ function guardedFixture(t, markers = 'clean', versioned = false) {
         bundle.directory,
         '--trusted-manifests',
         trustedDir,
+        ...extra,
       ],
       {
         cwd: root,
@@ -748,6 +772,9 @@ function guardedFixture(t, markers = 'clean', versioned = false) {
         timeout: 60_000,
       },
     );
+  /** @param {string} [trustedDir] @param {string[]} [extra] */
+  const execute = (trustedDir = trusted, extra = []) => {
+    const result = invoke(extra, trustedDir);
     assert.ifError(result.error);
     const raw = readFileSync(reportPath, 'utf8');
     assertNoPaymentDetails(raw + result.stdout + result.stderr);
@@ -778,7 +805,7 @@ function guardedFixture(t, markers = 'clean', versioned = false) {
       stdout: result.stdout,
     };
   };
-  return { root, trusted, bundle, execute };
+  return { root, trusted, bundle, execute, invoke };
 }
 
 const created = databases.map((db) => 'create ' + db);
@@ -790,9 +817,13 @@ const restoredDatabase = (db) => [
 ];
 const restored = databases.flatMap(restoredDatabase);
 
-test('guarded snapshot CLI verifies all transaction owners and both tenants again after route rollback', (t) => {
-  const { execute, bundle } = guardedFixture(t, 'clean', true);
-  const { report, operations, status, stderr } = execute();
+/** @param {import('node:test').TestContext} t @param {'misrouted' | '503'} [fault] */
+function verifySnapshotRollback(t, fault) {
+  const { execute, bundle, root } = guardedFixture(t, 'clean', true);
+  const { report, operations, status, stderr } = execute(
+    undefined,
+    fault === undefined ? [] : ['--province-fault', fault],
+  );
   assert.equal(status, 0, stderr);
   assert.equal(report.passed, true);
   const { recovery, disabled } = report.province;
@@ -800,15 +831,39 @@ test('guarded snapshot CLI verifies all transaction owners and both tenants agai
   assert.equal(recovery.rejected.revision, revision);
   assert.equal(recovery.profileDigest, JSON.parse(bundle.dumpManifest).profileDigest);
   assert.notEqual(recovery.rejected.profileDigest, recovery.profileDigest);
+  assert.equal(
+    recovery.rejected.profileDigest,
+    digestProfile({ provinceId: 'آزمایش', modules: [...modules, 'rewards'] }),
+  );
   assert.match(recovery.pin, /^[a-f0-9]{64}$/);
   assert.match(recovery.rejected.pin, /^[a-f0-9]{64}$/);
   assert.notEqual(recovery.rejected.pin, recovery.pin);
+  const candidateStatus = fault === '503' ? 503 : 200;
+  assert.deepEqual(readFileSync(join(root, 'boots'), 'utf8').trim().split('\n'), [
+    `previous ${recovery.pin} 200`,
+    `candidate ${recovery.rejected.pin} ${candidateStatus}`,
+    `previous ${recovery.pin} 200`,
+  ]);
   assert.equal(recovery.dumpManifestSha256, JSON.parse(bundle.restoreManifest).dumpManifestSha256);
   assert.deepEqual(disabled, ['/v1/rewards/me', '/v1/warehouses', '/v1/insurance-policies']);
   assert.deepEqual(report.province.databases, databases);
+  assert.deepEqual(recovery.databases, databases);
   assert.equal(report.province.restored, 'previous');
-  assert.equal(report.province.failedRoute, '/v1/rewards/me');
+  assert.equal(report.province.candidateStatus, candidateStatus);
+  if (fault === '503') assert.ok(!Object.hasOwn(report.province, 'failedRoute'));
+  else assert.equal(report.province.failedRoute, '/v1/rewards/me');
   assert.equal(report.province.enabled.length, 5);
+  assert.deepEqual(report.province.enabled, [
+    '/v1/orders',
+    '/v1/demand-requests',
+    '/v1/aggregations',
+    '/v1/rfqs',
+    '/v1/rfqs/R1/quotations/mine',
+  ]);
+  assert.deepEqual(
+    operations.filter((op) => op.startsWith('restore ')),
+    databases.map((db) => 'restore ' + db),
+  );
   const owners = [
     'transactions rasta_economic',
     'transactions rasta_marketplace',
@@ -824,6 +879,64 @@ test('guarded snapshot CLI verifies all transaction owners and both tenants agai
     [...checks, ...checks],
   );
   t.diagnostic(JSON.stringify(recovery));
+}
+
+test('guarded snapshot CLI verifies all transaction owners and both tenants again after route rollback', (t) => {
+  verifySnapshotRollback(t);
+});
+
+for (const fault of /** @type {const} */ (['misrouted', '503'])) {
+  test(`guarded snapshot CLI binds ${fault} recovery to the restored databases and both builds`, (t) => {
+    verifySnapshotRollback(t, fault);
+  });
+
+  for (const damage of ['lose-marker', 'change-build']) {
+    test(`guarded snapshot CLI rejects ${fault} recovery after ${damage}`, (t) => {
+      const { execute, root } = guardedFixture(t, 'clean', true);
+      writeFileSync(join(root, damage), '');
+      const { report, operations, status } = execute(undefined, ['--province-fault', fault]);
+      assert.equal(status, 1);
+      assert.equal(report.passed, false);
+      assert.equal(report.province, undefined);
+      assert.equal(report.cleanup.passed, true);
+      const boots = readFileSync(join(root, 'boots'), 'utf8').trim().split('\n');
+      assert.equal(boots[1]?.split(' ')[2], fault === '503' ? '503' : '200');
+      assert.deepEqual(
+        boots.map((line) => line.split(' ')[0]),
+        damage === 'lose-marker'
+          ? ['previous', 'candidate', 'previous']
+          : ['previous', 'candidate'],
+      );
+      if (damage === 'lose-marker')
+        assert.equal(operations.at(-1), 'marker ' + first + '/ORG-DRILL-B/' + revision);
+    });
+  }
+}
+
+test('guarded CLI refuses explicit faults on unversioned fixtures before setup', (t) => {
+  const { execute } = guardedFixture(t);
+  const { report, operations, status } = execute(undefined, ['--province-fault', '503']);
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.equal(report.province, undefined);
+  assert.deepEqual(operations, []);
+});
+
+test('guarded CLI rejects malformed fault options without writing a report', (t) => {
+  const { root, invoke } = guardedFixture(t, 'clean', true);
+  for (const extra of [
+    ['--province-fault'],
+    ['--province-fault', 'good'],
+    ['--province-fault', 'private synthetic'],
+    ['--province-fault', '503', '--province-fault', 'misrouted'],
+  ]) {
+    const result = invoke(extra);
+    assert.ifError(result.error);
+    assert.equal(result.status, 2);
+    assert.doesNotMatch(result.stdout + result.stderr, /private synthetic/);
+    assert.equal(existsSync(join(root, 'report.json')), false);
+    assert.equal(existsSync(join(root, 'trace')), false);
+  }
 });
 
 test('guarded snapshot CLI rejects payment evidence from the other tenant before selection', (t) => {
@@ -929,5 +1042,6 @@ test('guarded provincial CLI rejects an unconfirmed cleanup even after all readb
   assert.equal(status, 1);
   assert.equal(report.passed, false);
   assert.deepEqual(report.cleanup.leftovers, ['volume']);
+  assert.deepEqual(report.province, { databases }, 'restore must finish before cleanup fails');
   assert.deepEqual(operations, ['up', ...created, ...restored]);
 });
