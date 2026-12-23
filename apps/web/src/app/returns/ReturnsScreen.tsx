@@ -52,12 +52,16 @@ export interface ReturnsScreenProps {
   readonly refunds?: ReadonlyMap<string, ListRefund>;
 }
 
+function listParams(query: ReturnListQuery): URLSearchParams {
+  const params = new URLSearchParams({ role: query.side });
+  if (query.status) params.set('status', query.status);
+  if (query.orderId) params.set('orderId', query.orderId);
+  if (query.cursor) params.set('cursor', query.cursor);
+  return params;
+}
+
 function hrefWith(query: InContext<ReturnListQuery>, changes: Partial<ReturnListQuery>): string {
-  const merged = { ...query, ...changes };
-  const params = new URLSearchParams({ role: merged.side });
-  if (merged.status) params.set('status', merged.status);
-  if (merged.orderId) params.set('orderId', merged.orderId);
-  if (merged.cursor) params.set('cursor', merged.cursor);
+  const params = listParams({ ...query, ...changes });
   return withContext(query.context, `/returns?${params.toString()}`);
 }
 
@@ -274,40 +278,61 @@ function ReturnRow({
   );
 }
 
-export function ReturnsScreen(props: ReturnsScreenProps): React.JSX.Element {
-  const { query } = props;
-  return (
-    <div className="flex flex-col gap-4">
-      <SideTabs query={query} />
-      <StatusFilter query={query} />
-      <OrderFilter query={query} />
-      <ReturnsBody {...props} />
-    </div>
-  );
-}
+const HTTP_UNAUTHORIZED = 401;
 
-function ReturnsBody({
-  result,
-  query,
-  actionable,
-  refunds,
-}: ReturnsScreenProps): React.JSX.Element {
+export function ReturnsScreen({ query, result, ...props }: ReturnsScreenProps): React.JSX.Element {
+  // The reader reports 401 as unavailable. Never replay a refused query or
+  // echo its order ID in the search field and filter links.
+  if (result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED) {
+    return (
+      <NoAccessState
+        description="برای دیدن درخواست‌های بازگشت دوباره وارد شوید."
+        correlationId={result.correlationId}
+      />
+    );
+  }
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="درخواست‌های بازگشت این سازمان در اختیار نقش شما نیست." />;
   }
   if (result.kind === 'NOT_FOUND') {
     return <EmptyState title="درخواستی یافت نشد" description="این نشست سازمان فعالی ندارد." />;
   }
-  if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
-    return (
-      <ErrorState
-        description="فهرست درخواست‌های بازگشت خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
-    );
-  }
+  return (
+    <div className="flex flex-col gap-4">
+      <SideTabs query={query} />
+      <StatusFilter query={query} />
+      <OrderFilter query={query} />
+      {result.kind === 'OK' ? (
+        <ReturnsBody {...props} query={query} page={result.data} />
+      ) : (
+        <div className="flex flex-col gap-3">
+          <ErrorState
+            description="فهرست درخواست‌های بازگشت خوانده نشد. کمی بعد دوباره تلاش کنید."
+            correlationId={result.correlationId}
+          />
+          {result.kind === 'UNAVAILABLE' && (
+            <form method="get" action="/returns" rel="noreferrer">
+              <ContextField context={query.context} />
+              {Array.from(listParams(query), ([name, value]) => (
+                <input key={name} type="hidden" name={name} value={value} />
+              ))}
+              <Button type="submit" tone="secondary">
+                تلاش دوباره برای خواندن فهرست بازگشت‌ها
+              </Button>
+            </form>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
-  const page = result.data;
+function ReturnsBody({
+  page,
+  query,
+  actionable,
+  refunds,
+}: Omit<ReturnsScreenProps, 'result'> & { readonly page: ReturnPage }): React.JSX.Element {
   const rows = page.items.map((request) => ({
     request,
     refund:
