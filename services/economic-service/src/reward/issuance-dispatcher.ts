@@ -2,7 +2,7 @@ import { insuranceIssuanceSignalSchema } from '@rasta/contracts';
 import { type EconomicEnv, moduleSelected } from '../config/env';
 import type { IssuancePostingSimulation } from './issuance-posting-simulation';
 
-type Delivery = IssuancePostingSimulation['deliverIssuance' | 'deliverRevocation'];
+type Delivery = IssuancePostingSimulation['deliverPendingIssuance' | 'deliverRevocation'];
 
 /** Test-only, points-only adapter. The caller supplies the SYSTEM context and
  * cutoff. Both handlers re-read owner evidence even on replay (ADR-061). */
@@ -28,7 +28,7 @@ export class LocalIssuanceDispatcher {
     if (!parsed.success) return null;
     const { status, ...key } = parsed.data;
     return status === 'ISSUED'
-      ? this.simulation.deliverIssuance(key, asOf)
+      ? this.simulation.deliverPendingIssuance(key, asOf)
       : this.simulation.deliverRevocation(key, asOf);
   }
 }
