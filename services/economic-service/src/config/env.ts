@@ -377,8 +377,8 @@ export type EconomicEnv = Omit<EconomicEnvInput, keyof ResolvedEconomicSettings>
   ResolvedEconomicSettings;
 
 /** HTTP and background work share the selection validated at startup. */
-export function moduleSelected(profile: ProvinceProfile, module: ProvinceModule): boolean {
-  return profile.modules.includes(module);
+export function moduleSelected(profile: ProvinceProfile, moduleName: ProvinceModule): boolean {
+  return profile.modules.includes(moduleName);
 }
 
 export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): EconomicEnv {
