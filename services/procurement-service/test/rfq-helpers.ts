@@ -177,9 +177,15 @@ export async function startRfqApi(env: Record<string, string> = {}): Promise<Rfq
         })
       ).map((row) => eventEnvelopeSchema.parse(row.payload).payload as Record<string, unknown>),
     close: async () => {
-      await cleanup(organizations);
-      await api.close();
-      await supplier.close();
+      try {
+        await cleanup(organizations);
+      } finally {
+        try {
+          await api.close();
+        } finally {
+          await supplier.close();
+        }
+      }
     },
   };
 }
