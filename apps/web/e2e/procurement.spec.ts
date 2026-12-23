@@ -6,11 +6,11 @@ import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 
-import { SESSION_COOKIE, newCsrfToken, sealSession } from '../src/server/session';
 import { procurementProfile, rfqProfile } from '../src/test/procurement/profiles';
-import { BUYER, accessToken as fixtureToken } from '../src/test/return-fixtures';
+import { BUYER } from '../src/test/return-fixtures';
 import { expect, test, type Locator } from './expect';
-import { isFixtureSession } from './fixtures/settlement-session';
+import { buyer, currentMember, supplier } from './fixtures/procurement-session';
+import { isFixtureSession, signInMember } from './fixtures/settlement-session';
 import { installLiveSession } from './live-session';
 
 function fact(region: Locator, label: string): Locator {
@@ -145,8 +145,6 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
 }) => {
   test.setTimeout(60_000);
   const organizationId = BUYER;
-  const buyer = fixtureToken(organizationId, ['ORGANIZATION_ADMIN']);
-  const supplier = fixtureToken(organizationId, ['SUPPLIER']);
   const secret = randomBytes(32).toString('hex');
   const quotationClosingAt = '2026-12-20T08:00:00.000Z';
   const records = ['RFQ-3', 'RFQ-2', 'RFQ-1'].map((id) => {
@@ -185,7 +183,9 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     if (request.method !== 'GET') writes.push(request.method ?? 'unknown');
     let body: unknown;
-    if (url.pathname.startsWith('/v1/rfqs')) {
+    if (request.method === 'GET' && request.url === '/v1/users/me') {
+      body = currentMember(request.headers['x-organization-id'], request.headers.authorization);
+    } else if (url.pathname.startsWith('/v1/rfqs')) {
       reads.push(url.pathname + url.search);
       if (
         request.method === 'GET' &&
@@ -208,23 +208,11 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
   });
 
   async function visitHome(origin: string, accessToken: string): Promise<void> {
-    const issuedAt = Math.floor(Date.now() / 1000);
-    const value = sealSession(
-      {
-        subject: 'fixture',
-        username: 'operator',
-        organizationId,
-        accessToken,
-        issuedAt,
-        accessTokenExpiresAt: issuedAt + 3600,
-        refreshToken: 'fixture',
-        csrfToken: newCsrfToken(),
-      },
-      secret,
-    );
-    await context.addCookies([
-      { name: SESSION_COOKIE, value, url: origin, httpOnly: true, sameSite: 'Strict' },
-    ]);
+    await signInMember(context, origin, secret, {
+      subject: 'fixture',
+      organizationId,
+      accessToken,
+    });
     await page.goto(origin);
     await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
   }
@@ -242,16 +230,27 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
     const filtered = shortcuts.getByRole('link', { name: 'استعلام‌های ارزیابی‌شده', exact: true });
     await visitHome(origin, buyer);
     await expect(full).toBeVisible();
+    await expect(full).toHaveAttribute('href', /^\/procurement\/discovery\?view=buyer&ctx=[\w-]+$/);
+    await expect(filtered).toBeVisible();
     await expect(filtered).toHaveAttribute(
       'href',
       /^\/procurement\/discovery\?view=buyer&status=EVALUATED&ctx=[\w-]+$/,
     );
+    const fullHref = await full.getAttribute('href');
     const href = await filtered.getAttribute('href');
-    if (!href) throw new Error('Missing evaluated RFQ destination');
-    await filtered.click();
+    if (!fullHref || !href) throw new Error('Missing buyer RFQ destination');
     const main = page.getByRole('main');
-    await expect(main.locator('#rfq-status')).toHaveValue('EVALUATED');
     const details = main.locator('a[href^="/procurement/discovery/RFQ-"]');
+    expect(reads).toEqual([]);
+    await full.click();
+    await expect(main.locator('#rfq-status')).toHaveValue('');
+    await expect(details).toHaveText([/RFQ-3/, /RFQ-2/, /RFQ-1/]);
+    expect(new Set(reads)).toEqual(new Set(['/v1/rfqs?side=BUYER&limit=20']));
+
+    reads.length = 0;
+    await page.goto(origin);
+    await filtered.click();
+    await expect(main.locator('#rfq-status')).toHaveValue('EVALUATED');
     await expect(details).toHaveText([/RFQ-3/, /RFQ-1/]);
     await expect(main.getByText(/RFQ-2/)).toHaveCount(0);
     const list = '/v1/rfqs?side=BUYER&limit=20&status=EVALUATED';
@@ -276,17 +275,19 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
       await expect(shortcuts.getByRole('link', { name: allowed, exact: true })).toBeVisible();
       await expect(full).toHaveCount(0);
       await expect(filtered).toHaveCount(0);
-      const denied = await page.goto(site + href);
-      if (site === disabled) {
-        expect(denied?.status()).toBe(404);
-        expect(denied?.headers()['cache-control']).toContain('no-store');
-        await expect(page).toHaveTitle('صفحه پیدا نشد');
-      } else {
-        // Next can stream the shell before the role check calls notFound().
-        await expect(page.getByRole('heading', { name: '404', exact: true })).toBeVisible();
+      for (const destination of [fullHref, href]) {
+        const denied = await page.goto(site + destination);
+        if (site === disabled) {
+          expect(denied?.status()).toBe(404);
+          expect(denied?.headers()['cache-control']).toContain('no-store');
+          await expect(page).toHaveTitle('صفحه پیدا نشد');
+        } else {
+          // Next can stream the shell before the role check calls notFound().
+          await expect(page.getByRole('heading', { name: '404', exact: true })).toBeVisible();
+        }
+        await expect(details).toHaveCount(0);
+        expect(reads).toEqual([]);
       }
-      await expect(details).toHaveCount(0);
-      expect(reads).toEqual([]);
     }
     expect(writes).toEqual([]);
   } finally {
