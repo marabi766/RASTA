@@ -16,9 +16,8 @@ import {
  * FU-074: the raw-HTTP boundary reaches every executable file a lint command
  * reaches. Asked of ESLint (calculateConfigForFile), never inferred from globs:
  *
- *  - every tracked file is classified by extension; an extension that is
- *    neither executable nor listed as inert FAILS, so a new kind of code cannot
- *    slip past unclassified;
+ *  - every tracked file is classified by extension or by exact path for
+ *    reviewed source formats outside ESLint;
  *  - every tracked executable file must be reached by its workspace's `lint`
  *    command (or the root `lint:scripts`), unless UNLINTED names its EXACT path
  *    with a reason; a path the boundary policy requires can never be UNLINTED;
@@ -35,8 +34,22 @@ const RULE = 'internal/raw-http';
 const INERT = new Set(
   `sql md json yml yaml prisma toml snap txt sh bash gitkeep db example conf go swcrc
    sum prettierignore png patch npmrc mod gitleaksignore gitignore gitattributes
-   editorconfig dockerignore css nvmrc svg ico lock`.split(/\s+/),
+   editorconfig dockerignore css nvmrc svg ico lock woff2 properties service timer`.split(/\s+/),
 );
+// FreeMarker, HTML with external scripts, and Python are outside the JS/TS
+// parser. Review new sources individually. Their JS assets still require lint.
+const NON_JS_SOURCES = new Set([
+  'infrastructure/docker/keycloak/themes/rasta-v22/login/error.ftl',
+  'infrastructure/public-site/admin.html',
+  'infrastructure/public-site/index.html',
+  'infrastructure/public-site/cms-directory.py',
+  'infrastructure/public-site/cms_auth.py',
+  'infrastructure/public-site/convert_media.py',
+  'infrastructure/public-site/server.py',
+  'infrastructure/public-site/test_audience.py',
+  'infrastructure/public-site/test_routing.py',
+  'infrastructure/public-site/test_server.py',
+]);
 /** Extensionless tracked files: basenames, plus exact paths with what they are. */
 const EXTENSIONLESS = { Dockerfile: 'container build', 'scripts/backup-restore-drill': 'bash' };
 /** Executable exemptions are reviewed exact paths; stale entries fail below. */
@@ -234,12 +247,16 @@ async function coverageProblem(roots, path) {
 }
 
 test('every tracked extension is classified, executable or inert', () => {
+  for (const path of NON_JS_SOURCES) {
+    assert.ok(tracked.includes(path), `stale non-JS source: ${path}`);
+    assert.ok(!isExecutable(path), `ESLint must cover ${path}`);
+  }
   const unknown = tracked.filter((f) => {
     const ext = extensionOf(f);
     if (ext === null) return !(posix.basename(f) in EXTENSIONLESS || f in EXTENSIONLESS);
-    return !EXECUTABLE_EXTENSIONS.includes(ext) && !INERT.has(ext);
+    return !EXECUTABLE_EXTENSIONS.includes(ext) && !INERT.has(ext) && !NON_JS_SOURCES.has(f);
   });
-  assert.deepEqual(unknown, [], 'classify these extensions in INERT or lint-extensions.mjs');
+  assert.deepEqual(unknown, [], 'review unclassified files and their lint coverage');
 });
 
 test('every tracked executable file is linted, with the boundary where the policy requires it', async () => {
@@ -304,6 +321,7 @@ test('the policy: protected suites win over unit-test names; exemptions stay exa
       assert.deepEqual(requiredBoundary(path), { playwright: true }, path);
     for (const path of [
       `services/identity-service/test/keycloak-live/x.live-spec.${ext}`,
+      `infrastructure/docker/keycloak/themes/rasta-v22/login/resources/js/test/x.spec.${ext}`,
       `services/notification-service/test/x.live-spec.${ext}`,
       `apps/web/src/test/x.live-spec.${ext}`,
       `packages/testing/src/__tests__/x.live-spec.${ext}`,

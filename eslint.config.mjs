@@ -198,6 +198,24 @@ const base = tseslint.config(
   },
   ...INTERNAL_TOKEN_SOURCE,
   {
+    // Login assets execute in the browser, including files with test-like names.
+    files: [code('infrastructure/docker/keycloak/themes/**/*')],
+    languageOptions: { globals: globals.browser },
+    plugins: { internal: internalPlugin },
+    rules: { 'internal/raw-http': 'error', 'internal/transport': 'error' },
+  },
+  {
+    files: ['infrastructure/public-site/*.js'],
+    // Both app entry points already declare their own browser globals inline.
+    ignores: ['infrastructure/public-site/app.js', 'infrastructure/public-site/app.test.js'],
+    languageOptions: { globals: globals.browser },
+  },
+  {
+    // admin.html loads the classic admin.js script before studio.js.
+    files: ['infrastructure/public-site/studio.js'],
+    languageOptions: { globals: { tab: 'readonly', loaded: 'readonly' } },
+  },
+  {
     // Live suites aim at an endpoint the environment names (KEYCLOAK_URL), with
     // real credentials — an admin password grant, an admin bearer — so they get
     // the boundary too (PR #492 r2 F2): they send through guardedFetch, or
@@ -213,6 +231,7 @@ const base = tseslint.config(
       '**/src/url-reader.js',
       '**/src/command-failure.js',
       '**/src/credential-environment.js',
+      'infrastructure/public-site/*.cjs',
     ],
     languageOptions: { sourceType: 'commonjs', globals: { ...globals.node } },
   },
