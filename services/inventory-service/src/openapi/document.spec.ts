@@ -208,7 +208,7 @@ describe('the committed OpenAPI document', () => {
     for (const header of published) expect(policy).toContain(`'${header}'`);
   });
 
-  it('publishes the two internal routes for marketplace-service under the X-Internal-Token scheme, with no Idempotency-Key and no 404 (Q-133 (9))', () => {
+  it('publishes the internal routes for marketplace-service under the X-Internal-Token scheme, with no Idempotency-Key and no 404', () => {
     const document = buildInventoryOpenApiDocument(app);
     expect(document.components?.securitySchemes?.internalToken).toEqual(
       expect.objectContaining({ type: 'apiKey', in: 'header', name: 'X-Internal-Token' }),
@@ -219,12 +219,14 @@ describe('the committed OpenAPI document', () => {
         .map((entry) => entry.key)
         .sort(),
     ).toEqual([
+      'GET /v1/internal/return-requests/{id}/return-mirror',
       'GET /v1/internal/return-requests/{id}/return-shipment',
       'POST /v1/internal/return-requests/{id}/dispatch-withdrawal',
     ]);
+    const mirror = operation('GET /v1/internal/return-requests/{id}/return-mirror');
     const read = operation('GET /v1/internal/return-requests/{id}/return-shipment');
     const withdraw = operation('POST /v1/internal/return-requests/{id}/dispatch-withdrawal');
-    for (const internal of [read, withdraw]) {
+    for (const internal of [mirror, read, withdraw]) {
       expect(internal.security).toEqual([{ internalToken: [] }]);
       expect(internal.parameters.filter((p) => p.in === 'header')).toEqual([]);
       expect(internal.responses['404']).toBeUndefined();
@@ -232,6 +234,15 @@ describe('the committed OpenAPI document', () => {
     }
     const statuses = (op: Operation) => Object.keys(op.responses).sort();
     expect(statuses(read)).toEqual(['200', '400', '401', '403', '500']);
+    expect(statuses(mirror)).toEqual(statuses(read));
+    expect(mirror.responses['200']?.content?.['application/json']?.schema).toMatchObject({
+      additionalProperties: false,
+      required: ['receipt', 'resolution'],
+      properties: {
+        receipt: { nullable: true, properties: { lines: { type: 'array' } } },
+        resolution: { nullable: true, properties: { dispositions: { type: 'array' } } },
+      },
+    });
     expect(statuses(withdraw)).toEqual(['200', '400', '401', '403', '409', '422', '500']);
     expect(
       Object.keys(
