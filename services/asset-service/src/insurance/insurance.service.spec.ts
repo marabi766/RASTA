@@ -762,6 +762,7 @@ describe('InsuranceService', () => {
         for (const query of [
           { checkId },
           { documentCheck },
+          { checkId: 'not-a-uuid', documentCheck },
           { checkId, documentCheck: 'invalid' },
         ]) {
           await http.get(path).query(query).expect(400);
