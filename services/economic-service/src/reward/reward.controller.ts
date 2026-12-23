@@ -1072,13 +1072,12 @@ export class RewardController {
   @Patch('rules/:id')
   @Roles('SYSTEM_ADMIN')
   @ApiOperation({
-    summary: 'Close, deactivate or relabel a reward rule',
+    summary: 'Correct the label or end date of an inactive purchase points draft',
     description:
-      '`points`, `creditPerPointMinor` and `periodCap` cannot be changed — sending one is a ' +
-      '400, because a grant reads them when its event is processed and an edit reached back ' +
-      'to occurrences not yet granted. docs/24 Q-09 is answered by closing the points-only ' +
-      'rule and creating one with `creditPerPointMinor` from the same instant — still no code ' +
-      'change and no deployment. `validTo` only moves forward. Every change publishes ' +
+      'While grants are disabled, a system administrator may patch only `label` and ' +
+      '`validTo` on an inactive, non-monetary ORDER_COMPLETED points rule owned by the ' +
+      'current organization. Status changes, backdating and reopening ended rules are ' +
+      'forbidden. Economic terms are immutable. Every change publishes ' +
       '`REWARD_RULE_CHANGED` with the actor and the terms before and after. Answers the rule ' +
       'as POST does. Retry with the same Idempotency-Key to recover the original response.',
   })
@@ -1088,15 +1087,15 @@ export class RewardController {
     @Body(canonicalBodyPipe(updateRewardRuleSchema)) dto: UpdateRewardRuleDto,
   ): Promise<RewardRuleApiView> {
     this.assertAccess();
-    this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
+    const scope = this.rewards.ruleUpdateScope(dto, key);
     return this.idempotency.run<RewardRuleApiView>(
       RULE_ENDPOINT.update,
       key,
       targeted(id, dto),
       200,
       (answer) => this.rewards.updateRule(id, dto, answer.map(toRewardRuleView), key),
-      ruleReplay((stored) => this.replays.update(key, id, dto, stored)),
+      ruleReplay((stored) => this.replays.update(key, id, dto, stored, scope)),
     );
   }
 }

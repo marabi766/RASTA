@@ -160,15 +160,18 @@ async function start(
   }
   const rewardRule = rules();
   const snapshot = {
-    $queryRaw: jest.fn().mockImplementation(async (sql: TemplateStringsArray, id, tenant) => {
-      if (sql.join('').includes('FROM reward_rule')) {
-        const row = await rewardRule.findUnique();
-        return row?.id === id && (row.organizationId === null || row.organizationId === tenant)
-          ? [{ id, organizationId: row.organizationId }]
-          : [];
-      }
-      return [{ now: new Date(), at: new Date() }];
-    }),
+    $queryRaw: jest
+      .fn()
+      .mockImplementation(async (sql: TemplateStringsArray, id, tenant, allowGlobal) => {
+        if (sql.join('').includes('FROM reward_rule')) {
+          const row = await rewardRule.findUnique();
+          return row?.id === id &&
+            ((allowGlobal && row.organizationId === null) || row.organizationId === tenant)
+            ? [{ id, organizationId: row.organizationId }]
+            : [];
+        }
+        return [{ now: new Date(), at: new Date() }];
+      }),
     participationRule: rules(),
     recognitionRule: rules(),
     rewardRule: {
@@ -3403,7 +3406,8 @@ describe('reward module selection', () => {
       await admin.post(root + '/participation-rules').send(participation),
       await admin.post(root + '/recognition-rules').send(recognition),
       await admin.patch(root + '/rules/RUL_1').send({ status: 'ACTIVE' }),
-      await admin.patch(root + '/rules/RUL_1').send({ validTo: null }),
+      await admin.patch(root + '/rules/RUL_1').send({ status: 'INACTIVE' }),
+      await admin.patch(root + '/rules/RUL_1').send({}),
     ]) {
       expect(response.status).toBe(403);
       expect(response.body).toMatchObject({ message: expect.stringContaining(unavailable) });
@@ -3460,6 +3464,166 @@ describe('reward module selection', () => {
       updatedBy: 'USR_creator',
     };
   }
+
+  describe('purchase draft corrections with grants disabled', () => {
+    const row = {
+      ...storedRule(tenantA),
+      ...orderDraft,
+      validFrom: new Date(orderDraft.validFrom),
+      creditPerPointMinor: null,
+      periodType: 'MONTH',
+      periodCap: 100,
+    };
+    const correction = { label: 'خرید قطعات', validTo: '2099-05-01T00:00:00.000Z' };
+    const patch = (actor = 'admin', token = key) =>
+      harness
+        .api(actor)
+        .patch(root + '/rules/' + row.id)
+        .set('Idempotency-Key', token);
+
+    beforeEach(async () => {
+      harness = await start(profile('rewards'));
+      harness.db.rewardRule.findUnique.mockResolvedValue(row);
+    });
+
+    it('locks the tenant draft and replays one audited correction without a grant or status change', async () => {
+      const { db, tx, enqueue, revoked } = harness;
+      const first = await patch().send(correction).expect(200);
+      const lock = db.$queryRaw.mock.calls.find(([sql]) =>
+        sql.join('').includes('FROM reward_rule'),
+      );
+      expect(lock?.[0].join('')).toContain('FOR UPDATE');
+      expect(lock?.slice(1)).toEqual([row.id, tenantA, false]);
+      const terms = {
+        ...orderDraft,
+        creditPerPointMinor: null,
+        periodType: 'MONTH',
+        periodCap: 100,
+      };
+      expect(first.body).toMatchObject({ ...terms, ...correction, updatedBy: 'USR_admin' });
+      await patch()
+        .send({ ...correction, validTo: '2099-05-01T00:00:00Z' })
+        .expect(200, first.body);
+      expect(db.rewardRule.findFirst).toHaveBeenLastCalledWith({
+        where: { id: row.id, organizationId: tenantA },
+      });
+      await patch().send({ label: 'دیگر' }).expect(409);
+      await patch('second').send(correction).expect(409);
+      for (const change of [
+        { status: 'ACTIVE' },
+        { organizationId: null },
+        { organizationId: tenantB },
+        { creditPerPointMinor: 1n },
+      ]) {
+        db.rewardRule.findFirst.mockResolvedValueOnce({ ...row, ...change });
+        await patch().send(correction).expect(409);
+      }
+      revoked.add('admin');
+      await patch().send(correction).expect(403);
+      expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+      expect(db.rewardRule.update).toHaveBeenCalledWith({
+        where: { id: row.id, organizationId: tenantA },
+        data: {
+          ...correction,
+          validTo: new Date(correction.validTo),
+          updatedBy: 'USR_admin',
+          updatedAt: expect.any(Date),
+        },
+      });
+      expect(db.rewardRuleStatusHistory.create).not.toHaveBeenCalled();
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue.mock.calls[0][1]).toMatchObject({
+        eventName: 'REWARD_RULE_CHANGED',
+        organizationId: tenantA,
+        aggregateId: row.id,
+        payload: {
+          change: 'UPDATED',
+          changedBy: 'USR_admin',
+          before: { ...terms, label: null, validTo: null },
+          after: { ...terms, ...correction },
+        },
+      });
+      expect(tx.reward.create).not.toHaveBeenCalled();
+      expect(tx.ledgerEntry.create).not.toHaveBeenCalled();
+      expect(tx.ledgerEntry.createMany).not.toHaveBeenCalled();
+    });
+
+    it('recovers the first draft response without undoing a later correction', async () => {
+      const { db, enqueue } = harness;
+      const first = await patch().send(correction).expect(200);
+      const later = { label: 'خرید لوازم یدکی', validTo: null };
+      await patch('admin', 'later-draft-correction').send(later).expect(200);
+      await patch().send(correction).expect(200, first.body);
+      expect(await db.rewardRule.findUnique()).toMatchObject({ ...later, status: 'INACTIVE' });
+      expect(db.rewardRule.update).toHaveBeenCalledTimes(2);
+      expect(db.rewardRuleStatusHistory.create).not.toHaveBeenCalled();
+      expect(enqueue).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects a matching receipt and audit from an active rule even if it is now inactive', async () => {
+      const { receipt, enqueue, db } = harness;
+      const change = { label: correction.label };
+      const first = await patch().send(change).expect(200);
+      const audit = enqueue.mock.calls[0][1].payload;
+      audit.before.status = 'ACTIVE';
+      audit.after.status = 'ACTIVE';
+      receipt().responseBody = { ...first.body, status: 'ACTIVE' };
+      await patch().send(change).expect(409);
+      expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows clearing a future end but refuses backdating or reopening an ended draft', async () => {
+      const { db } = harness;
+      const past = '2000-01-01T00:00:00.000Z';
+      await patch().send({ validTo: past }).expect(422);
+      db.rewardRule.findUnique.mockResolvedValue({ ...row, validTo: new Date(past) });
+      await patch().send({ validTo: null }).expect(422);
+      db.rewardRule.findUnique.mockResolvedValue({ ...row, validTo: new Date(correction.validTo) });
+      const cleared = await patch().send({ validTo: null }).expect(200);
+      expect(cleared.body).toMatchObject({ validTo: null, status: 'INACTIVE', label: null });
+      await patch().send({ validTo: null }).expect(200, cleared.body);
+      expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('checks role, key, status, immutable terms and the locked rule before any change', async () => {
+      const { api, db, enqueue, run } = harness;
+      await api('admin')
+        .patch(root + '/rules/' + row.id)
+        .send(correction)
+        .expect(400);
+      for (const actor of ['driver', 'orgAdmin', 'auditor']) {
+        await patch(actor).send(correction).expect(403);
+      }
+      for (const field of [
+        { points: 2 },
+        { periodCap: 99 },
+        { creditPerPointMinor: '1' },
+        { organizationId: tenantB },
+      ]) {
+        await patch()
+          .send({ ...correction, ...field })
+          .expect(400);
+      }
+      await patch()
+        .send({ ...correction, status: 'ACTIVE' })
+        .expect(403);
+      expect(run).not.toHaveBeenCalled();
+      await patch('other').send(correction).expect(404);
+      db.rewardRule.findUnique.mockResolvedValue({ ...row, organizationId: null });
+      await patch().send(correction).expect(404);
+      for (const change of [
+        { status: 'ACTIVE' },
+        { triggerEvent: 'USAGE_RECORDED' },
+        { rewardType: 'CASHBACK' },
+        { creditPerPointMinor: 1n },
+      ]) {
+        db.rewardRule.findUnique.mockResolvedValue({ ...row, ...change });
+        await patch().send(correction).expect(403);
+      }
+      expect(db.rewardRule.update).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+  });
 
   describe('reward rule visibility', () => {
     const own = storedRule(tenantA);
@@ -3796,7 +3960,7 @@ describe('reward module selection', () => {
         : [{ at: new Date() }],
     );
     await patch('other').send(deactivate).expect(404);
-    expect(db.$queryRaw.mock.calls.at(-1)?.slice(1)).toEqual([row.id, tenantB]);
+    expect(db.$queryRaw.mock.calls.at(-1)?.slice(1)).toEqual([row.id, tenantB, true]);
     db.rewardRule.findFirst.mockResolvedValueOnce({ ...row, organizationId: tenantB });
     await patch().send(deactivate).expect(409);
     run.mockClear();

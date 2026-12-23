@@ -111,6 +111,18 @@ const purchaseEvaluation = {
   ruleIds: true,
 } as const;
 
+export type RuleUpdateScope = 'purchase-draft' | 'legacy';
+
+export function isPurchaseDraft(row: RewardRuleRow, organizationId: string): boolean {
+  return (
+    row.organizationId === organizationId &&
+    row.triggerEvent === PURCHASE_TRIGGER &&
+    row.status === 'INACTIVE' &&
+    row.rewardType === 'POINTS' &&
+    row.creditPerPointMinor === null
+  );
+}
+
 function frozenPurchaseRules(ruleIds: readonly string[]): Set<string> | undefined {
   if (!ruleIds.length || ruleIds.some((id) => !id || /\s/u.test(id))) return undefined;
   return new Set(ruleIds);
@@ -819,11 +831,7 @@ export class RewardService {
     return this.purchaseTriggerAvailable;
   }
 
-  // Check before receipt lookup and again at the write boundary. A draft can
-  // never inherit the platform-wide scope or ACTIVE default of a legacy rule.
-  assertRuleCreationAllowed(dto: CreateRewardRuleDto, key?: string): void {
-    if (dto.triggerEvent !== PURCHASE_TRIGGER) return this.assertAwardsAvailable();
-
+  private assertPurchaseDraftAdmin(key?: string): void {
     assertNotAuditor();
     const actor = getContext();
     if (
@@ -831,7 +839,19 @@ export class RewardService {
       actor.authType !== 'USER' ||
       !actor.userId ||
       !RULE_ADMIN_ROLES.some((role) => actor.roles.includes(role)) ||
-      !key ||
+      !key
+    ) {
+      throw RastaError.forbidden('ویرایش پیش‌نویس پاداش خرید مجاز نیست.');
+    }
+  }
+
+  // Check before receipt lookup and again at the write boundary. A draft can
+  // never inherit the platform-wide scope or ACTIVE default of a legacy rule.
+  assertRuleCreationAllowed(dto: CreateRewardRuleDto, key?: string): void {
+    if (dto.triggerEvent !== PURCHASE_TRIGGER) return this.assertAwardsAvailable();
+
+    this.assertPurchaseDraftAdmin(key);
+    if (
       !dto.organizationId ||
       dto.organizationId !== getOrganizationId() ||
       dto.status !== 'INACTIVE' ||
@@ -844,10 +864,21 @@ export class RewardService {
     }
   }
 
+  ruleUpdateScope(dto: UpdateRewardRuleDto, key?: string): RuleUpdateScope {
+    if (this.grantsEnabled) return 'legacy';
+    if (dto.status !== undefined || (dto.label === undefined && dto.validTo === undefined)) {
+      throw RastaError.forbidden(
+        'تا زمان تأیید رویدادهای مجاز، فقط اصلاح عنوان و پایان اعتبار پیش‌نویس پاداش خرید مجاز است.',
+      );
+    }
+    this.assertPurchaseDraftAdmin(key);
+    return 'purchase-draft';
+  }
+
   assertAwardsAvailable(): void {
     if (!this.grantsEnabled) {
       throw RastaError.forbidden(
-        'تا زمان تأیید رویدادهای مجاز، اعطای پاداش و تغییر قواعد آن در دسترس نیست.',
+        'تا زمان تأیید رویدادهای مجاز، اعطای پاداش و تغییر قواعد فعال در دسترس نیست.',
       );
     }
   }
@@ -1533,7 +1564,7 @@ export class RewardService {
     answer: IdempotentAnswer<RewardRuleRow>,
     key?: string,
   ): Promise<RewardRuleRow> {
-    this.assertAwardsAvailable();
+    const scope = this.ruleUpdateScope(dto, key);
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma.transaction(async (tx) => {
@@ -1544,10 +1575,13 @@ export class RewardService {
         () =>
           tx.$queryRaw<Pick<RewardRuleRow, 'id' | 'organizationId'>[]>`
             SELECT id, organization_id AS "organizationId" FROM reward_rule
-            WHERE id = ${id} AND (organization_id = ${organizationId} OR organization_id IS NULL)
+            WHERE id = ${id} AND (organization_id = ${organizationId}
+              OR (${scope === 'legacy'} AND organization_id IS NULL))
             FOR UPDATE`,
       );
-      if (!locked) throw RastaError.notFound('RewardRule', id);
+      if (!locked || (scope === 'purchase-draft' && locked.organizationId === null)) {
+        throw RastaError.notFound('RewardRule', id);
+      }
       if (
         locked.id !== id ||
         (locked.organizationId !== null && locked.organizationId !== organizationId)
@@ -1561,6 +1595,9 @@ export class RewardService {
       );
       if (existing.id !== id || existing.organizationId !== locked.organizationId) {
         throw RastaError.internal('Locked reward rule could not be verified');
+      }
+      if (scope === 'purchase-draft' && !isPurchaseDraft(existing, organizationId)) {
+        throw RastaError.forbidden('فقط پیش‌نویس غیرفعال پاداش امتیازی خرید قابل ویرایش است.');
       }
       if (existing.triggerEvent === PURCHASE_TRIGGER && dto.status === 'ACTIVE') {
         throw RastaError.forbidden('فعال‌سازی پاداش خرید مجاز نیست.');
