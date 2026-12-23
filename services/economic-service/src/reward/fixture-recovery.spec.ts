@@ -301,29 +301,32 @@ function retainedFixture() {
     revokedAt: null,
   };
   const readIssuance = jest.fn().mockResolvedValue(issued);
-  const issuances = new IssuancePostingSimulation(
-    new IssuancePostingFixtureStore({ profile: env.RASTA_PROVINCE_PROFILE, readIssuance }, () => ({
-      rule: {
-        organizationId,
-        ruleId,
-        source: 'FIXTURE',
-        status: 'ACTIVE',
-        kind: issued.kind,
-        validFrom: settledAt,
-        validTo: null,
-        points,
-        periodType: 'MONTH',
-        periodCap: points,
-      },
-      usage: {
-        organizationId,
-        beneficiaryUserId: userId,
-        ruleId,
-        periodKey: detail.periodKey,
-        usedPoints: 0,
-      },
-    })),
+  const resolveFixture = jest.fn().mockReturnValue({
+    rule: {
+      organizationId,
+      ruleId,
+      source: 'FIXTURE',
+      status: 'ACTIVE',
+      kind: issued.kind,
+      validFrom: settledAt,
+      validTo: null,
+      points,
+      periodType: 'MONTH',
+      periodCap: points,
+    },
+    usage: {
+      organizationId,
+      beneficiaryUserId: userId,
+      ruleId,
+      periodKey: detail.periodKey,
+      usedPoints: 0,
+    },
+  });
+  const issuanceStore = new IssuancePostingFixtureStore(
+    { profile: env.RASTA_PROVINCE_PROFILE, readIssuance },
+    resolveFixture,
   );
+  const issuances = new IssuancePostingSimulation(issuanceStore);
   const recovery = new RewardFixtureRecovery(purchases, issuances);
   const replay = () => recovery.replayRetained(batch, asOf, env);
   const balances = () => [
@@ -341,6 +344,8 @@ function retainedFixture() {
     resolveSettlement,
     readReversal,
     readIssuance,
+    resolveFixture,
+    issuanceStore,
     route,
     issued,
   };
@@ -602,6 +607,101 @@ describe('pending local reward deliveries', () => {
       expect(resolveSettlement).toHaveBeenCalledTimes(3);
       expect(readIssuance).toHaveBeenCalledTimes(3);
       expect(balances()).toEqual([BigInt(points), points]);
+    }));
+
+  it('keeps a failed rule lookup pending, then restores the tenant and awards only once within the cap', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, purchases, issuanceStore, resolveFixture, readIssuance, issued } =
+        retainedFixture();
+      const [first, second] = rows.map(({ award }) => award);
+      batch.issuances.push({ ...batch.issuances[0], issuanceId: second.issuanceId });
+      readIssuance.mockImplementation(async (_tenant: string, issuanceId: string) => ({
+        ...issued,
+        issuanceId,
+      }));
+      resolveFixture.mockImplementationOnce(() => {
+        throw new Error('private resolver details');
+      });
+      const store = openStore();
+      const journal = new RewardFixtureJournal(store, env);
+      expect(journal.stage(batch, asOf)).toBe(true);
+      const pending = store.read(organizationId);
+      expect(await journal.resume(scope, recovery)).toStrictEqual({
+        purchases: [expect.objectContaining({ addedPoints: points })],
+        issuances: [{ status: 'REFUSED', reason: 'RULE_UNAVAILABLE' }],
+        retry: true,
+        acknowledged: false,
+      });
+      expect(store.read(organizationId)).toBe(pending);
+      const checkpoint = issuanceStore.checkpoint(scope);
+      expect(checkpoint?.awards).toEqual([]);
+      const restarted = new RewardFixtureJournal(openStore(), env);
+      const foreign = { ...system, organizationId: 'ORG-TEST-OTHER' };
+      await runWithContext(foreign, async () => {
+        expect(await restarted.resume(scope, recovery)).toBeNull();
+        expect(
+          IssuancePostingFixtureStore.restore(
+            issuanceStore.owner,
+            scope,
+            checkpoint,
+            asOf,
+            resolveFixture,
+          ),
+        ).toBeNull();
+      });
+      expect(readIssuance.mock.calls).toEqual([[organizationId, first.issuanceId]]);
+      const restored = IssuancePostingFixtureStore.restore(
+        issuanceStore.owner,
+        scope,
+        checkpoint,
+        asOf,
+        resolveFixture,
+      );
+      if (!restored) throw new Error('Missing restored issuance fixture');
+      const resume = new RewardFixtureRecovery(purchases, new IssuancePostingSimulation(restored));
+      const capped = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' };
+      const interrupted = new RewardFixtureJournal({ ...openStore(), remove: () => false }, env);
+      expect(await interrupted.resume(scope, resume)).toMatchObject({
+        purchases: [{ addedPoints: 0 }],
+        issuances: [{ status: 'SIMULATED', addedPoints: points, frozenPoints: points }, capped],
+        retry: false,
+        acknowledged: false,
+      });
+      expect(await restarted.resume(scope, resume)).toMatchObject({
+        purchases: [{ addedPoints: 0 }],
+        issuances: [{ status: 'REPLAY', addedPoints: 0, frozenPoints: points }, capped],
+        retry: false,
+        acknowledged: true,
+      });
+      expect(readIssuance.mock.calls).toEqual(
+        [first, first, second, first, second].map(({ issuanceId }) => [organizationId, issuanceId]),
+      );
+      expect(restored.reversal(first)?.balance(first)?.netPoints).toBe(points);
+      expect(restored.reversal(second)).toBeNull();
+      expect(store.read(organizationId)).toBeNull();
+    }));
+
+  it('advances past a confirmed missing rule without consuming the next issuance’s capacity', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, resolveFixture, readIssuance, issued, issuances } =
+        retainedFixture();
+      const second = rows[1].award;
+      batch.issuances.push({ ...batch.issuances[0], issuanceId: second.issuanceId });
+      readIssuance.mockResolvedValueOnce(issued).mockResolvedValueOnce({ ...issued, ...second });
+      resolveFixture.mockReturnValueOnce(null);
+      const journal = new RewardFixtureJournal(openStore(), env);
+      expect(journal.stage(batch, asOf)).toBe(true);
+      expect(await journal.resume(scope, recovery)).toMatchObject({
+        issuances: [
+          { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' },
+          { status: 'SIMULATED', addedPoints: points, frozenPoints: points },
+        ],
+        retry: false,
+        acknowledged: true,
+      });
+      expect(issuances.reversal(rows[0].award)).toBeNull();
+      expect(issuances.reversal(second)?.balance(second)?.netPoints).toBe(points);
+      expect(await journal.resume(scope, recovery)).toBeNull();
     }));
 
   it('cannot acknowledge a newly staged copy with a stale delivery', () =>

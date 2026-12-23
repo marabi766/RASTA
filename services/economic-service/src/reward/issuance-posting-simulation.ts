@@ -26,6 +26,7 @@ type DeliveryResult = ReturnType<typeof IssuanceReversalSimulation.deliverRevoca
 type SimulationResult =
   | { status: 'REFUSED'; reason: Extract<Preview, { eligible: false }>['reason'] }
   | { status: 'SIMULATED' | 'REPLAY'; addedPoints: number; frozenPoints: number };
+type IssuanceDeliveryResult = SimulationResult | { status: 'REFUSED'; reason: 'RULE_UNAVAILABLE' };
 
 // Copy the terms used after the owner lookup. Preserve all remaining fields
 // for the preview's strict schemas, including any disallowed extra fields.
@@ -453,7 +454,7 @@ export class IssuancePostingFixtureStore {
 
   /** SYSTEM delivery is opt-in. Only authenticated owner evidence can select
    * the beneficiary and the local rule/usage snapshot (ADR-061). */
-  async deliverIssuance(input: unknown, asOf: Date): Promise<SimulationResult> {
+  async deliverIssuance(input: unknown, asOf: Date): Promise<IssuanceDeliveryResult> {
     const key = issuanceDelivery.safeParse(input).data;
     const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
     if (!key || !Number.isFinite(cutoff) || !canAccessPurchaseReservation(key.organizationId))
@@ -483,7 +484,8 @@ export class IssuancePostingFixtureStore {
     try {
       terms = fixtureSchema.safeParse(this.resolveFixture(issued)).data;
     } catch {
-      return exhausted;
+      // No rule decision was made. Never expose the resolver's error or consume the cap.
+      return { status: 'REFUSED', reason: 'RULE_UNAVAILABLE' };
     }
     if (!terms) return exhausted;
     // Reuse the same verified snapshot for preview. A second owner read could
@@ -637,7 +639,14 @@ export class IssuancePostingSimulation {
     return this.store.deliverRevocation(input, asOf);
   }
 
-  deliverIssuance(input: unknown, asOf: Date): Promise<SimulationResult> {
+  /** Direct simulations retain their original refusal contract. Dispatchers
+   * need the precise outcome before acknowledging a pending signal. */
+  async deliverIssuance(input: unknown, asOf: Date): Promise<SimulationResult> {
+    const result = await this.deliverPendingIssuance(input, asOf);
+    return result.status === 'REFUSED' && result.reason === 'RULE_UNAVAILABLE' ? exhausted : result;
+  }
+
+  deliverPendingIssuance(input: unknown, asOf: Date): Promise<IssuanceDeliveryResult> {
     return this.store.deliverIssuance(input, asOf);
   }
 

@@ -228,9 +228,11 @@ export class RewardFixtureRecovery {
       const delivery = await issuances.dispatch(signal, new Date(cutoff));
       if (!canAccessPurchaseReservation(organizationId)) return null;
       result.issuances.push(delivery);
+      // Preserve order within a shared period cap until both lookups are conclusive.
       if (
         !delivery ||
-        (delivery.status === 'REFUSED' && delivery.reason === 'UPSTREAM_UNAVAILABLE')
+        (delivery.status === 'REFUSED' &&
+          (delivery.reason === 'UPSTREAM_UNAVAILABLE' || delivery.reason === 'RULE_UNAVAILABLE'))
       ) {
         result.retry = true;
         break;
