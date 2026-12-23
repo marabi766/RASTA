@@ -7,6 +7,7 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { AllExceptionsFilter, getContext, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
+import { expectNotDisclosed } from '@rasta/testing';
 import { attemptDelegate } from '../../test/insurance-attempt-store';
 import { recordTestContext } from '../../test/record-context';
 import { AssetController } from '../asset/asset.controller';
@@ -23,7 +24,11 @@ import {
 } from './insurance-quotes';
 import { createInsuranceService, InsuranceService } from './insurance.service';
 import { NewSaleAttemptStore } from './new-sale-attempt-store';
-import { FixtureNewSaleProvider, InMemoryFixtureAcknowledgements } from './new-sale-issuance';
+import {
+  FixtureNewSaleProvider,
+  InMemoryFixtureAcknowledgements,
+  type NewSaleProvider,
+} from './new-sale-issuance';
 import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
 import {
   simulationResponseSchema,
@@ -92,6 +97,7 @@ describe('POST insurance-simulations', () => {
   function service(
     profile: typeof enabled,
     fixture?: Parameters<typeof createInsuranceService>[3],
+    newSaleProvider?: NewSaleProvider,
   ): InsuranceService {
     return createInsuranceService(
       repository,
@@ -106,6 +112,7 @@ describe('POST insurance-simulations', () => {
         RASTA_PROVINCE_PROFILE: profile,
       },
       fixture,
+      newSaleProvider,
     );
   }
 
@@ -934,6 +941,87 @@ describe('POST insurance-simulations', () => {
     }
     expect(simulate).toHaveBeenCalledTimes(1);
     expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('recovers a lost reply from the injected provider only for the reviewed sale and owner', async () => {
+    const accepted = new InMemoryFixtureAcknowledgements();
+    const id = randomUUID();
+    const provider = {
+      simulate: jest.fn(async (binding: string) => {
+        await accepted.recordIfAbsent({ source: 'FIXTURE', binding, reference: id });
+        throw new Error('private dispatch detail');
+      }),
+      lookup: jest.fn((binding: string) => accepted.lookup(binding)),
+    } satisfies NewSaleProvider;
+    await restart(service(enabled, undefined, provider));
+
+    const response = await request(app.getHttpServer())
+      .get(`/v1/assets/${assetId}/insurance-quotes`)
+      .expect(200);
+    const { window, offers } = insuranceComparisonSchema.parse(response.body);
+    const offer = offers.sampleA;
+    if (offer.status !== 'AVAILABLE') throw new Error('Missing new-sale offer');
+    const reviewed = { ...selection, window, offer };
+    const sale = { selection: reviewed, receipt: 'BOUND_V1' } as const;
+    const status = { ...sale, operation: 'NEW_SALE_STATUS' };
+    const premiumMinor = (BigInt(offer.premiumMinor) + 1n).toString();
+    const changed = { ...reviewed, offer: { ...offer, premiumMinor } };
+    await authorized()
+      .send({ ...sale, selection: changed })
+      .expect(422);
+    await authorized().set('test-org', 'org-b').send(sale).expect(404);
+    expect(attempts.createMany).not.toHaveBeenCalled();
+    expect(provider.simulate).not.toHaveBeenCalled();
+
+    const uncertain = { status: 'UNVERIFIED' };
+    await authorized().send(sale).expect(200, uncertain);
+    const [binding] = provider.simulate.mock.calls[0]!;
+    expect(binding).toMatch(/^[a-f0-9]{64}$/);
+    expect(attempts.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ organizationId: 'org-a', requestHash: binding }),
+      }),
+    );
+
+    await restart(service(enabled, undefined, provider));
+    await authorized().send(sale).expect(200, uncertain);
+    for (const command of [sale, status]) {
+      await post().send(command).expect(401);
+      await authorized().set('test-role', 'DRIVER').send(command).expect(403);
+      await authorized()
+        .send({ ...command, selection: changed })
+        .expect(409);
+      await authorized().set('test-org', 'org-b').send(command).expect(404);
+      await authorized().set('test-user', 'another').send(command).expect(409);
+    }
+    expect(provider.lookup).not.toHaveBeenCalled();
+
+    const reference = `SIM-${id}`;
+    const receipt = {
+      status: 'SIMULATED',
+      reference,
+      receiptProof: expectedProof('sample-credential', reference, sale),
+    };
+    await authorized()
+      .send(status)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, receipt);
+    await authorized().send(status).expect(200, receipt);
+    await authorized().send(sale).expect(200, receipt);
+    expect(provider.simulate.mock.calls).toEqual([[binding]]);
+    expect(provider.lookup.mock.calls).toEqual([[binding]]);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+    expect(simulate).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+    expectNotDisclosed(audit.mock.calls, [
+      'private dispatch detail',
+      offer.premiumMinor,
+      premiumMinor,
+      binding,
+      reference,
+      receipt.receiptProof,
+    ]);
   });
 
   it('recovers the stored new-sale reply only for the original caller and selection', async () => {
