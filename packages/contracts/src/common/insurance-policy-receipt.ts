@@ -82,7 +82,10 @@ type ReceiptCrypto = { createHmac: typeof createHmac; timingSafeEqual: typeof ti
 declare const window: unknown;
 
 function serverCrypto(): ReceiptCrypto {
-  if (typeof window === 'undefined') return require('node:crypto') as ReceiptCrypto;
+  if (typeof window === 'undefined') {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports -- A static import would bundle Node crypto into the browser via the shared barrel.
+    return require('node:crypto') as ReceiptCrypto;
+  }
   throw new Error('Receipt authentication requires a server runtime');
 }
 
