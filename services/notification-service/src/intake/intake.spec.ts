@@ -40,6 +40,20 @@ describe('policy recording intake', () => {
     expect(first.intent.dedupeKey).not.toBe(returned.intent.dedupeKey);
   });
 
+  it.each([0, Number.MAX_SAFE_INTEGER])(
+    'retains the exact ownership generation at the safe integer boundary %i',
+    (ownershipGeneration) => {
+      const intake = decideIntake(
+        { ...event, payload: { ...event.payload, ownershipGeneration } },
+        delivery,
+      );
+      expect(intake).toMatchObject({
+        kind: 'INTENT',
+        intent: { contextData: { ownershipGeneration } },
+      });
+    },
+  );
+
   it.each([undefined, null, -1, 0.1, '1', Number.MAX_SAFE_INTEGER + 1])(
     'rejects invalid ownership generation %#',
     (ownershipGeneration) => {

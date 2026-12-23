@@ -18,7 +18,7 @@ import {
   reversedStatement,
   revoked,
   stubReads,
-} from './issuance.fixtures';
+} from '@/test/reward-issuance';
 import { IssuanceRefresh } from './IssuanceRefresh';
 import RewardsPage from './page';
 
