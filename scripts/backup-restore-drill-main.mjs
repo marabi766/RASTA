@@ -90,7 +90,10 @@ const reporting = args[0] === '--report' && pathArgument(args[1]);
 // provisioned independently of the synthetic archive delivery. Never create either here.
 const province =
   reporting &&
-  args.length === 6 &&
+  (args.length === 6 ||
+    (args.length === 8 &&
+      args[6] === '--province-fault' &&
+      (args[7] === 'misrouted' || args[7] === '503'))) &&
   args[2] === '--province-fixtures' &&
   pathArgument(args[3]) &&
   args[4] === '--trusted-manifests' &&
@@ -98,7 +101,8 @@ const province =
 if (!cleanupOnly && !province && (!reporting || args.length !== 2)) {
   console.error(
     'Usage: scripts/backup-restore-drill --report /path/to/new-report.json\n' +
-      '       scripts/backup-restore-drill --report FILE --province-fixtures DIR --trusted-manifests DIR (requires RASTA_PROVINCE_PROFILE)\n' +
+      '       scripts/backup-restore-drill --report FILE --province-fixtures DIR --trusted-manifests DIR [--province-fault misrouted|503] (requires RASTA_PROVINCE_PROFILE)\n' +
+      '       --province-fault requires a versioned snapshot and defaults to misrouted.\n' +
       '       scripts/backup-restore-drill --cleanup-from /path/to/that-report.json',
   );
   process.exit(2);
@@ -708,7 +712,7 @@ function prepareCompose(YAML) {
 async function runProvince(YAML) {
   const { restoreProvinceDrill, MAX_MANIFEST_BYTES } = await import('./province-restore-drill.mjs');
   progress('verify provincial fixtures');
-  const [, , , archives, , manifests] = args;
+  const [, , , archives, , manifests, , fault] = args;
   if ([archives, manifests].some((path) => path.split(sep).includes('..'))) throw new Error();
   // Planner children run from ROOT. Pin the caller's directory before switching cwd.
   const directory = resolve(archives);
@@ -752,6 +756,7 @@ async function runProvince(YAML) {
         progress('restore provincial fixtures');
       },
     },
+    fault,
   );
   report.province = result;
   report.passed = true;
