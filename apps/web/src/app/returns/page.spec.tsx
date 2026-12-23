@@ -467,6 +467,7 @@ describe('resolved return to payer settlement', () => {
   const credit = formatMoney(reversal.outcome.grossMinor);
   const name = 'مشاهدهٔ تسویهٔ این سفارش';
   const retryName = 'تلاش دوباره برای خواندن درخواست بازگشت';
+  const retryListName = 'تلاش دوباره برای خواندن فهرست بازگشت‌ها';
   const refreshName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
   const evidence = [
     `/v1/returns/${RETURN_ID}`,
@@ -479,7 +480,106 @@ describe('resolved return to payer settlement', () => {
     for (const data of rows) gateway.mockResolvedValueOnce({ data, correlationId: 'fixture' });
   }
 
+  function expectScopedReads(session: WebSession, paths: readonly string[]): void {
+    expect(gateway.mock.calls.map(([call]) => call.path)).toEqual(paths);
+    for (const [{ method, credential }] of gateway.mock.calls) {
+      expect(method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(credential)).toEqual({
+        authorization: `Bearer ${session.accessToken}`,
+        'x-organization-id': session.organizationId,
+      });
+    }
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  }
+
+  it('retries the supplier list without adding filters or reading payer evidence', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    const filters = { ctx: pageContext(payee), role: 'SUPPLIER' };
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'list-unavailable'));
+    await visit(payee, filters);
+    const url = submitGet(retryListName, '/returns');
+    expect([...url.searchParams]).toEqual(Object.entries(filters));
+    respond({ items: [request] });
+    await visit(payee, Object.fromEntries(url.searchParams));
+    const row = screen.getByRole('listitem');
+    expect(row).toHaveTextContent(RETURN_ID);
+    expect(row).not.toHaveTextContent(/ریال|کیف پول|تسویه|بازپرداخت/);
+    const path = `/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}`;
+    expectScopedReads(payee, [path, path]);
+  });
+
   describe('buyer return list', () => {
+    const listPath = `/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED&orderId=${ORDER_ID}&cursor=${second.id}`;
+
+    async function retryAfterListOutage(): Promise<Record<string, string>> {
+      jest.mocked(callGatewayWrite).mockClear();
+      const filters = {
+        ctx: pageContext(payer),
+        role: 'BUYER',
+        status: 'RESOLVED',
+        orderId: ORDER_ID,
+        cursor: second.id,
+      };
+      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'list-unavailable'));
+      await visit(payer, { ...filters, orderId: ` ${ORDER_ID} `, cursor: ` ${second.id} ` });
+      expect(screen.getByRole('alert')).toHaveTextContent('list-unavailable');
+      expect(screen.queryByRole('listitem')).toBeNull();
+      expect(document.body).not.toHaveTextContent(/ریال/);
+      expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([listPath]);
+
+      // Changing the search draft must not change the page being retried.
+      screen.getByRole<HTMLInputElement>('textbox', { name: 'شناسهٔ سفارش' }).value =
+        second.orderId;
+      const url = submitGet(retryListName, '/returns');
+      expect([...url.searchParams]).toHaveLength(Object.keys(filters).length);
+      const submitted = Object.fromEntries(url.searchParams);
+      expect(submitted).toEqual(filters);
+      return submitted;
+    }
+
+    it('retries the filtered page and opens the matching return’s verified refund with GETs', async () => {
+      const params = await retryAfterListOutage();
+      respond({ items: [request] }, order, shipments, reversal);
+      await visit(payer, params);
+      expect(screen.queryByRole('button', { name: retryListName })).toBeNull();
+      const row = screen.getByRole('listitem');
+      expect(row).toHaveTextContent(RETURN_ID);
+      expect(row).toHaveTextContent(credit);
+      expect(row).toHaveTextContent('هیچ انتقال بانکی واقعی');
+      expectNotDisclosed(document.body.innerHTML, [settlement.id, settlement.transactionId]);
+      const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: new RegExp(RETURN_ID) });
+      const url = new URL(anchor.href);
+      expect(url.origin).toBe(window.location.origin);
+      expect(url.pathname).toBe(`/returns/${RETURN_ID}`);
+      expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
+      await verifyRecovery(url, [listPath, listPath, ...evidence.slice(1)]);
+    });
+
+    it.each([
+      ['changed organization', payee, null, /بازنشانی فیلترها/],
+      ['expired credentials', payer, 401, /دسترسی ندارید/],
+      ['denied role', payer, 403, /در اختیار نقش شما نیست/],
+      ['missing organization', payer, 404, /نشست سازمان فعالی ندارد/],
+    ] as const)(
+      'withholds records and refund reads on list retry with %s',
+      async (_, actor, status, message) => {
+        const params = await retryAfterListOutage();
+        if (status) gateway.mockRejectedValueOnce(new GatewayRequestError(status, 'list-denied'));
+        await visit(actor, params);
+        expect(screen.getByText(message)).toBeVisible();
+        expect(screen.queryByRole('button', { name: retryListName })).toBeNull();
+        expect(screen.queryByRole('listitem')).toBeNull();
+        expectNotDisclosed(document.body.innerHTML, [
+          ORDER_ID,
+          second.id,
+          RETURN_ID,
+          settlement.id,
+          credit,
+        ]);
+        expectScopedReads(payer, status ? [listPath, listPath] : [listPath]);
+      },
+    );
+
     function resolvedRow(index: number): typeof request {
       return {
         ...request,
@@ -598,6 +698,7 @@ describe('resolved return to payer settlement', () => {
       respond({ items: [{ ...request, buyerOrganizationId: STRANGER }] });
       await visit(payer, {});
       expect(screen.queryByRole('listitem')).toBeNull();
+      expect(screen.queryByRole('button', { name: retryListName })).toBeNull();
       expect(gateway).toHaveBeenCalledTimes(1);
     });
 
@@ -628,10 +729,10 @@ describe('resolved return to payer settlement', () => {
     );
   }
 
-  function submitRefresh(label = refreshName): URL {
+  function submitGet(label: string, path: string): URL {
     const button = screen.getByRole<HTMLButtonElement>('button', { name: label });
     const form = button.form;
-    if (!form) throw new Error('Missing return detail refresh form');
+    if (!form) throw new Error('Missing return refresh form');
     expect(form.method).toBe('get');
     expect(form).toHaveAttribute('rel', 'noreferrer');
     expect(button).not.toHaveAttribute('formaction');
@@ -643,9 +744,14 @@ describe('resolved return to payer settlement', () => {
 
     const url = new URL(form.action);
     expect(url.origin).toBe(window.location.origin);
-    expect(url.pathname).toBe(`/returns/${RETURN_ID}`);
+    expect(url.pathname).toBe(path);
     expect(url.search).toBe('');
     new FormData(form, button).forEach((value, key) => url.searchParams.append(key, String(value)));
+    return url;
+  }
+
+  function submitRefresh(label = refreshName): URL {
+    const url = submitGet(label, `/returns/${RETURN_ID}`);
     expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
     return url;
   }
@@ -712,15 +818,7 @@ describe('resolved return to payer settlement', () => {
     expect(screen.getByText(/در تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
     expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
     expect(screen.queryByRole('button', { name: retryName })).toBeNull();
-    expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([...firstReads, ...evidence]);
-    for (const [{ method, credential }] of gateway.mock.calls) {
-      expect(method ?? 'GET').toBe('GET');
-      expect(credentialHeaders(credential)).toEqual({
-        authorization: `Bearer ${payer.accessToken}`,
-        'x-organization-id': BUYER,
-      });
-    }
-    expect(callGatewayWrite).not.toHaveBeenCalled();
+    expectScopedReads(payer, [...firstReads, ...evidence]);
   }
 
   it('recovers the same return and verified refund with scoped GETs after a primary 503', async () => {
