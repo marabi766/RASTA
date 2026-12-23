@@ -2,6 +2,7 @@ import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 import { ContextField } from '@/app/ContextField';
 import { toPersianDigits } from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import {
@@ -315,7 +316,12 @@ export default async function SellerOffersPage({
               </span>
             )}
             <ButtonLink
-              href={pageHref(session, '/marketplace/offers', { status, offerQ })}
+              href={contextHref(
+                pageContext(session),
+                '/marketplace/offers',
+                { status, offerQ },
+                { bindPath: true },
+              )}
               tone="quiet"
             >
               پاک کردن فیلتر کالا یا خدمت

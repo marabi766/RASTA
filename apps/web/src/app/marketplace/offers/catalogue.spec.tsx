@@ -161,7 +161,27 @@ it('opens all own offers for an exact same-name choice and keeps that product wh
   expect(reads.mock.calls[5]?.[0].path).toBe('/v1/offers?productId=PRD_B&cursor=OFR_1');
   expect(screen.getByText(older.id)).toBeInTheDocument();
   expect(offerLink('صفحهٔ نخست')).toEqual(selected);
-  expect(offerLink('پاک کردن فیلتر کالا یا خدمت')).toEqual(boundQuery(seller));
+  const reset = offerLink('پاک کردن فیلتر کالا یا خدمت');
+  expect(reset).toEqual(boundQuery(seller));
+  reads
+    .mockClear()
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  view.rerender(await sellerPage(reset));
+  expect(reads.mock.calls[0]?.[0]).toMatchObject({
+    path: '/v1/offers',
+    credential: { organizationId: seller.organizationId },
+  });
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it('keeps seller status and search when clearing the product and page cursor', async () => {
+  const filters = { status: 'DRAFT', offerQ: 'لنت' };
+  prepareSearch();
+  render(
+    await sellerPage(boundQuery(seller, { ...filters, productId: second.id, cursor: saved.id })),
+  );
+  expect(offerLink('پاک کردن فیلتر کالا یا خدمت')).toEqual(boundQuery(seller, filters));
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
