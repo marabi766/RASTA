@@ -1458,6 +1458,7 @@ describe('fixture comparison', () => {
   } as const;
   const title = 'مقایسهٔ آزمایشی بیمه';
   const retryComparison = { name: 'تلاش دوباره برای مقایسهٔ بیمه' };
+  const retryProviders = { name: 'دریافت دوبارهٔ پیشنهادهای بیمه' };
   const outage = { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' } as const;
   const managerSession = (organizationId: string) => ({
     subject: 'USR_1',
@@ -2905,7 +2906,7 @@ describe('fixture comparison', () => {
       ['expired', 429, { expiredPolicyId: second.id }],
       ['general', 408, {}],
     ] as const)(
-      'retries a transient %s comparison with fresh offers only',
+      'retries a transient %s comparison, keeps usable offers on provider timeout and requires a fresh choice on recovery',
       async (_, status, selection) => {
         jest.useFakeTimers({ now: NOW });
         try {
@@ -2914,6 +2915,8 @@ describe('fixture comparison', () => {
           const policies = ok([renewal, second]);
           const action = jest.mocked(submitInsuranceReview).mockClear();
           const fresh = { ...comparison.offers.sampleA, premiumMinor: '1234567' };
+          const updated = { ...fresh, premiumMinor: '2345678' };
+          const recovered = { ...fresh, premiumMinor: '3456789', deductibleMinor: '45000' };
           const gateway = jest.mocked(readFromGateway).mockClear();
           const binding =
             'renewalPolicyId' in selection ? { ownershipBinding: 'x'.repeat(43) } : {};
@@ -2923,6 +2926,9 @@ describe('fixture comparison', () => {
             .mockResolvedValueOnce({ ...outage, status })
             .mockResolvedValueOnce(
               ok({ ...comparison, ...binding, offers: { ...comparison.offers, sampleA: fresh } }),
+            )
+            .mockResolvedValueOnce(
+              ok({ ...comparison, ...binding, offers: { sampleA: updated, sampleB: recovered } }),
             );
 
           async function load(params: Record<string, string>): Promise<AssetRecordsProps> {
@@ -2948,17 +2954,8 @@ describe('fixture comparison', () => {
                 name: 'renewalPolicyId' in selection ? 'مقایسهٔ آزمایشی تمدید' : title,
               }),
             );
-          const previous = formatMoney(comparison.offers.sampleA.premiumMinor);
-          const { rerender } = render(<AssetRecords {...await load(params)} />);
-          expect(section().getAllByText(previous)[0]).toBeVisible();
-          fireEvent.click(section().getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
-          expect(section().getByRole('button', { name: /بررسی پیشنهاد/ })).toBeEnabled();
-          for (let attempt = 0; attempt < 2; attempt++) {
-            rerender(<AssetRecords {...await load(params)} />);
-            expect(section().queryByText(previous)).toBeNull();
-            expect(section().queryByRole('radio')).toBeNull();
-            expect(section().queryByRole('button')).toBeNull();
-            const link = section().getByRole<HTMLAnchorElement>('link', retryComparison);
+          function followRetry(label: { name: string }): void {
+            const link = section().getByRole<HTMLAnchorElement>('link', label);
             const url = new URL(link.href);
             expect(url.pathname).toBe(`/assets/${assetId}`);
             expect(url.hash).toBe('#insurance-quotes');
@@ -2973,6 +2970,18 @@ describe('fixture comparison', () => {
               insuranceComparisonTarget({ kind: 'rejected', params }, policies),
             ).toBeUndefined();
           }
+          const previous = formatMoney(comparison.offers.sampleA.premiumMinor);
+          const { rerender } = render(<AssetRecords {...await load(params)} />);
+          expect(section().getAllByText(previous)[0]).toBeVisible();
+          fireEvent.click(section().getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
+          expect(section().getByRole('button', { name: /بررسی پیشنهاد/ })).toBeEnabled();
+          for (let attempt = 0; attempt < 2; attempt++) {
+            rerender(<AssetRecords {...await load(params)} />);
+            expect(section().queryByText(previous)).toBeNull();
+            expect(section().queryByRole('radio')).toBeNull();
+            expect(section().queryByRole('button')).toBeNull();
+            followRetry(retryComparison);
+          }
           rerender(<AssetRecords {...await load(params)} />);
           expect(gateway).toHaveBeenCalledTimes(4);
           expect(gateway.mock.calls[3]?.[1]).toBe(gateway.mock.calls[0]?.[1]);
@@ -2982,11 +2991,61 @@ describe('fixture comparison', () => {
           expect(section().getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).not.toBeChecked();
           expect(section().queryByRole('button', { name: /بررسی پیشنهاد/ })).toBeNull();
           expect(action).not.toHaveBeenCalled();
+
+          // A provider timeout is deliberately exposed only as an unavailable offer.
+          expect(section().getByText('پیشنهاد در دسترس نیست.')).toBeVisible();
+          expect(section().queryByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' })).toBeNull();
+          fireEvent.click(section().getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
+          expect(
+            section().getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }),
+          ).toBeEnabled();
+          followRetry(retryProviders);
+          rerender(<AssetRecords {...await load(params)} />);
+          expect(gateway).toHaveBeenCalledTimes(5);
+          expect(gateway.mock.calls[4]?.[1]).toBe(gateway.mock.calls[0]?.[1]);
+          expect(section().queryByRole('link', retryProviders)).toBeNull();
+          expect(section().queryByText(formatMoney(fresh.premiumMinor))).toBeNull();
+          for (const amount of [
+            updated.premiumMinor,
+            recovered.premiumMinor,
+            recovered.deductibleMinor,
+          ])
+            expect(section().getAllByText(formatMoney(amount))[0]).toBeVisible();
+          expect(section().getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).not.toBeChecked();
+          const provider = section().getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' });
+          expect(provider).not.toBeChecked();
+          expect(section().queryByRole('button', { name: /بررسی پیشنهاد/ })).toBeNull();
+          fireEvent.click(provider);
+          expect(
+            section().getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' }),
+          ).toBeEnabled();
+          expect(action).not.toHaveBeenCalled();
         } finally {
           jest.useRealTimers();
         }
       },
     );
+
+    it('allows retry with no usable offers only for an authorized, matching comparison', () => {
+      const unavailable = comparison.offers.sampleB;
+      const quotes = {
+        ...ok({ ...comparison, offers: { sampleA: unavailable, sampleB: unavailable } }),
+        review: { ...selectable.review, tokens: {} },
+      };
+      const { rerender } = render(<AssetRecords {...props} quotes={quotes} />);
+      expect(screen.getByRole('link', retryProviders)).toBeVisible();
+      expect(screen.queryByRole('button', { name: /بررسی پیشنهاد/ })).toBeNull();
+      for (const restricted of [
+        { quotes: ok(comparison) },
+        { quotes: { ...quotes, review: { ...quotes.review, assetId: 'AST-OTHER' } } },
+        { quotes: { ...quotes, review: { ...quotes.review, renewalPolicyId: renewal.id } } },
+        { quotes, policies: { kind: 'FORBIDDEN' as const } },
+        { quotes, quoteLinks: selectedLinks },
+      ]) {
+        rerender(<AssetRecords {...props} {...restricted} />);
+        expect(screen.queryByRole('link', retryProviders)).toBeNull();
+      }
+    });
 
     it('never retries a missing, ambiguous or ineligible comparison selection', () => {
       const { rerender } = render(
@@ -3798,6 +3857,7 @@ describe('fixture comparison', () => {
     jest.mocked(submitInsuranceReview).mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
     render(<AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />);
     const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByRole('link', retryProviders)).toBeVisible();
     fireEvent.click(section.getByRole('button'));
     expect(await section.findByText(/بررسی این پیشنهاد در دسترس نیست/)).toBeInTheDocument();
     expect(section.queryByRole('link')).toBeNull();
