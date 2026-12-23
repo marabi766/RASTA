@@ -1485,6 +1485,14 @@ export default async function RewardsPage({
       : undefined;
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
 
+  const personalHistory = statements && lookupSubmission && (
+    <PersonalPurchaseHistory
+      key={lookupSubmission}
+      csrf={session.csrfToken}
+      submission={lookupSubmission}
+      loadAction={purchaseHistoryAction}
+    />
+  );
   const orderLookup = lookupSubmission && (
     <form action={findPurchasePoints} className="mb-4 space-y-2">
       <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
@@ -1747,14 +1755,7 @@ export default async function RewardsPage({
                   )}
                 </form>
               )}
-              {statements && lookupSubmission && (
-                <PersonalPurchaseHistory
-                  key={lookupSubmission}
-                  csrf={session.csrfToken}
-                  submission={lookupSubmission}
-                  loadAction={purchaseHistoryAction}
-                />
-              )}
+              {personalHistory}
               {orderLookup}
               {rule &&
                 (detail ? (
@@ -2152,6 +2153,7 @@ export default async function RewardsPage({
             </ButtonLink>
             {orderLookup && purchaseOutage && (
               <Section headingId="order-lookup" title="جست‌وجوی امتیاز یک سفارش">
+                {personalHistory}
                 {orderLookup}
               </Section>
             )}

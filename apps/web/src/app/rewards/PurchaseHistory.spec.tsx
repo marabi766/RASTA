@@ -2,15 +2,19 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { currentSession, missingSessionReason } from '@/server/current-session';
-import { callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
 import { purchaseStatementsEnabled, readPurchaseHistory } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { mintSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
 import { submitPurchaseStatementRefresh } from './actions';
+import RewardsPage from './page';
 import { PurchaseHistory } from './PurchaseHistory';
 
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(),
   missingSessionReason: jest.fn(),
@@ -23,6 +27,7 @@ jest.mock('@/server/env', () => ({
 }));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+  callGateway: jest.fn(),
   callGatewayWrite: jest.fn(),
 }));
 
@@ -327,6 +332,76 @@ function expectChanges(row: HTMLElement, expected: [string, string, string]): vo
   ]);
   expect(changes.getAllByRole('definition').map((value) => value.textContent)).toEqual(expected);
 }
+
+async function showHistoryDuringOutage(): Promise<ReturnType<typeof within>> {
+  jest.mocked(callGateway).mockReset().mockRejectedValue(new GatewayRequestError(503, 'test'));
+  const searchParams = Promise.resolve({ ctx: pageContext(member()), history: 'purchases' });
+  render(await RewardsPage({ searchParams }));
+  expect(screen.getByText('دریافت امتیازها ممکن نشد')).toBeInTheDocument();
+  expect(document.querySelector('input[name="orderId"]')).toHaveValue('');
+  expect(gateway).not.toHaveBeenCalled();
+  const history = within(screen.getByRole('region', { name: 'سابقهٔ آزمایشی خریدهای من' }));
+  reply({ source: 'FIXTURE', items: [secondOrder] });
+  fireEvent.click(history.getByText(start));
+  await history.findByText('222222');
+  expect(history.getByText(/به موجودی پاداش شما اضافه نمی‌شوند/)).toBeInTheDocument();
+  expect(document.body.innerHTML).not.toContain(secondOrder.orderId);
+  return history;
+}
+
+it('reads personal history without an order ID during a 503 and rechecks compensation without writes', async () => {
+  const history = await showHistoryDuringOutage();
+  reply({
+    source: 'FIXTURE',
+    statement: { originalPoints: '75', compensationPoints: '-12', netPoints: '63' },
+  });
+  fireEvent.click(history.getByText(refresh));
+  await history.findByText('۶۳');
+  const totals = within(history.getByLabelText('امتیازهای فعلی سفارش'));
+  expect(totals.getAllByRole('definition').map((value) => value.textContent)).toEqual([
+    '۷۵',
+    '−۱۲',
+    '۶۳',
+  ]);
+  expectChanges(history.getByRole('listitem'), ['۰', '−۱۲', '−۱۲']);
+  expect(document.body.innerHTML).not.toContain(secondOrder.orderId);
+  expect(gateway.mock.calls.map(([{ path, body }]) => ({ path, body }))).toEqual([
+    { path: '/v1/rewards/me/purchase/history', body: { limit: 5 } },
+    { path: '/v1/rewards/me/purchase/statement', body: { orderId: secondOrder.orderId } },
+  ]);
+  for (const [call] of gateway.mock.calls) {
+    expect(call.method).toBe('POST');
+    expect(call.idempotencyKey).toBeUndefined();
+    expect(credentialHeaders(call.credential)).toEqual({
+      authorization: 'Bearer ' + member().accessToken,
+      'x-organization-id': 'ORG-A',
+    });
+  }
+});
+
+it.each(['denial', 'tenant change', 'disabled fixtures'])(
+  'clears personal history during a 503 on %s',
+  async (reason) => {
+    const history = await showHistoryDuringOutage();
+    if (reason === 'denial') {
+      gateway.mockRejectedValueOnce(
+        new GatewayRequestError(403, 'test', { code: 'FORBIDDEN', message: secondOrder.orderId }),
+      );
+    } else if (reason === 'tenant change') {
+      session.mockResolvedValue(member('ORG-B'));
+    } else {
+      delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+    }
+    fireEvent.click(history.getByText(refresh));
+    expect(await history.findByRole('alert')).toHaveTextContent(/دسترسی/);
+    expect(history.queryByRole('listitem')).toBeNull();
+    expect(history.queryByRole('button')).toBeNull();
+    expect(history.queryByText('222222')).toBeNull();
+    expect(history.queryByText('۷۵')).toBeNull();
+    expect(document.body.innerHTML).not.toContain(secondOrder.orderId);
+    expect(gateway).toHaveBeenCalledTimes(reason === 'denial' ? 2 : 1);
+  },
+);
 
 it('reads just the selected order across later reversals even with identical masked suffixes', async () => {
   await showFirst(sameSuffix);
