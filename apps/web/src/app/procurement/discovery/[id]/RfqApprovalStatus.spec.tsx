@@ -123,6 +123,14 @@ const terms = {
 };
 const pending = { status: 'PENDING', currentStepOrder: 2, steps: [step, later], terms: null };
 const rejected = { ...pending, status: 'REJECTED' as const, currentStepOrder: null, terms };
+const awarded = { ...rfq, status: 'AWARDED' as const, version: rfq.version + 1 };
+const receipt = {
+  purchaseOrderId: 'PO_' + '4'.repeat(26),
+  approvalRequestId: 'POA_' + '3'.repeat(26),
+  issuedAt: '2026-12-16T08:30:12.345Z',
+};
+const issued = { ...rejected, status: 'APPROVED' as const, receipt };
+const receiptTitle = 'رسید صدور سفارش خرید';
 const comparison = 'مقایسه با درخواست ردشدهٔ';
 const empty = 'درخواست تأییدی برای این استعلام ثبت نشده است.';
 const unavailable = 'مراحل تأیید خوانده نشد. دوباره تلاش کنید.';
@@ -157,7 +165,66 @@ it('keeps the unregistered GET out of buyer links, deep links and direct reads',
     view.unmount();
   }
   expect(await approvalStatus.fetchRfqApprovalStatus(buyer, rfq)).toEqual({ kind: 'FORBIDDEN' });
+  expect(await approvalStatus.fetchRfqApprovalStatus(buyer, awarded)).toEqual({
+    kind: 'FORBIDDEN',
+  });
   expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, root]);
+});
+
+it('opens an awarded buyer receipt with the exact frozen terms and both stored identities', async () => {
+  reply(awarded);
+  const view = render(await page({}));
+  expect(screen.getByRole('link', { name: /بررسی رسید صدور/ })).toBeInTheDocument();
+  expect(screen.queryByText(receiptTitle)).toBeNull();
+  reply(awarded);
+  reply({ items: [issued, { ...rejected, terms: null }] });
+  view.rerender(await page());
+  expect(screen.getByRole('heading', { name: receiptTitle })).toBeInTheDocument();
+  expect(screen.getByText(receipt.purchaseOrderId)).toBeInTheDocument();
+  expect(screen.getByText(receipt.approvalRequestId)).toBeInTheDocument();
+  expect(view.container.querySelector(`time[datetime="${receipt.issuedAt}"]`)).toBeInTheDocument();
+  expect(screen.getByText(terms.quotationId)).toBeInTheDocument();
+  expect(screen.getByText(terms.supplierOrganizationId)).toBeInTheDocument();
+  expect(view.container).toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+  expect(view.container).toHaveTextContent('۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال');
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, root, endpoint]);
+});
+
+it('shows approval alone without disclosing any proof or money on an award', async () => {
+  reply(awarded);
+  reply({ items: [{ ...rejected, status: 'APPROVED', terms: null }] });
+  const view = render(await page());
+  expect(screen.getByText('درخواست تأیید شد.')).toBeInTheDocument();
+  expect(screen.queryByText(receiptTitle)).toBeNull();
+  expect(view.container).not.toHaveTextContent('ریال');
+});
+
+it.each([
+  ['unavailable storage', awarded, null],
+  ['before award', rfq, [issued]],
+  ['foreign RFQ', awarded, [{ ...issued, terms: { ...terms, rfqId: 'RFQ_' + '2'.repeat(26) } }]],
+  ['stale award', awarded, [{ ...issued, terms: { ...terms, rfqVersion: 3 } }]],
+  ['wrong total', awarded, [{ ...issued, terms: { ...terms, amountMinor: '27021597764222978' } }]],
+  ['missing terms', awarded, [{ ...issued, terms: null }]],
+  ['missing proof', awarded, [{ ...rejected, status: 'APPROVED' }]],
+  [
+    'invalid identity',
+    awarded,
+    [{ ...issued, receipt: { ...receipt, purchaseOrderId: receipt.approvalRequestId } }],
+  ],
+  ['premature issuance', awarded, [{ ...issued, receipt: { ...receipt, issuedAt: rfq.issuedAt } }]],
+  ['rejected round', awarded, [{ ...rejected, receipt }]],
+  ['duplicate proof', awarded, [issued, issued]],
+] as const)('withholds the receipt and prices for %s', async (_reason, detail, items) => {
+  reply(detail);
+  if (items) reply({ items });
+  else read.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-test'));
+  const view = render(await page());
+  expect(screen.getByText(unavailable)).toBeInTheDocument();
+  expect(screen.queryByText(receiptTitle)).toBeNull();
+  expect(view.container).not.toHaveTextContent(receipt.purchaseOrderId);
+  expect(view.container).not.toHaveTextContent(receipt.approvalRequestId);
+  expect(view.container).not.toHaveTextContent('ریال');
 });
 
 function selectedBid(): string {
@@ -610,6 +677,9 @@ it.each(['SUPPLIER', 'UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'])(
 );
 
 it('refuses foreign, premature and unlinked reads before the gateway', async () => {
+  expect(
+    await approvalStatus.fetchRfqApprovalStatus(buyer, { ...awarded, organizationId: 'ORG-B' }),
+  ).toEqual({ kind: 'FORBIDDEN' });
   expect(
     await approvalStatus.fetchRfqApprovalStatus(buyer, { ...rfq, organizationId: 'ORG-B' }),
   ).toEqual({

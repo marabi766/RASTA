@@ -393,7 +393,7 @@ async function checkOrder(
   approvalId: string,
   issued: boolean,
   amountMinor: string,
-): Promise<unknown> {
+): Promise<{ rows: { id: string; issuedAt: Date }[]; events: unknown[] }> {
   const rows = await db.$queryRaw<
     {
       id: string;
@@ -479,14 +479,23 @@ async function requestRound(
   const checkHistory = async (
     status: 'PENDING' | 'APPROVED' | 'REJECTED',
     currentStepOrder: number | null,
+    order?: { id: string; issuedAt: Date },
   ): Promise<void> => {
+    expect(Boolean(order)).toBe(status === 'APPROVED');
+    const issuance = order
+      ? {
+          receipt: {
+            purchaseOrderId: order.id,
+            approvalRequestId: approvalId,
+            issuedAt: order.issuedAt.toISOString(),
+          },
+        }
+      : {};
     await requester
       .get(history)
       .expect('Cache-Control', 'private, no-store')
       .expect(200, {
-        items: [
-          { ...round, terms: status === 'APPROVED' ? null : round.terms, status, currentStepOrder },
-        ],
+        items: [{ ...round, status, currentStepOrder, ...issuance }],
       });
   };
   await checkHistory('PENDING', 1);
@@ -814,8 +823,15 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
     expect(terms).toMatchObject({ organizationId, rfqId: id, amountMinor, unitPriceMinor });
     const checkState = async (status: 'PENDING' | typeof outcome): Promise<void> => {
       const cursor = status === 'PENDING' ? 2 : null;
-      await checkHistory(status, cursor);
-      await checkOrder(db, organizationId, id, approvalId, status === 'APPROVED', amountMinor);
+      const stored = await checkOrder(
+        db,
+        organizationId,
+        id,
+        approvalId,
+        status === 'APPROVED',
+        amountMinor,
+      );
+      await checkHistory(status, cursor, stored.rows[0]);
       expect(
         await db.$queryRaw`
         SELECT status, current_step_order AS cursor, terms FROM purchase_order_approval_request
@@ -1064,7 +1080,6 @@ it.each(['GRANT', 'REJECT'] as const)(
       });
       let snapshot: unknown;
       const checkState = async (): Promise<void> => {
-        await checkHistory(winner.receipt.decision, null);
         const stored = await checkOrder(
           db,
           organizationId,
@@ -1073,6 +1088,7 @@ it.each(['GRANT', 'REJECT'] as const)(
           leading === 'GRANT',
           amountMinor,
         );
+        await checkHistory(winner.receipt.decision, null, stored.rows[0]);
         if (snapshot) expect(stored).toStrictEqual(snapshot);
         else snapshot = stored;
         expect(
