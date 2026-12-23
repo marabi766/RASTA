@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { Label } from '@radix-ui/react-label';
 import { notFound, redirect } from 'next/navigation';
 import { ContextField } from '@/app/ContextField';
@@ -17,6 +16,7 @@ import {
   EXPANDED_GRANT_LIMIT,
   PURCHASE_HISTORY,
   type IssuanceHistory,
+  type IssuanceNavigation,
   type OutstandingStatus,
   type PurchaseComparison,
   type PurchaseDiscrepancy,
@@ -28,6 +28,7 @@ import {
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
+  issuanceNavigation,
   issuanceRefresh,
   isOutstandingStatus,
   isPurchaseDiscrepancy,
@@ -884,8 +885,6 @@ function PurchaseHistory({
   );
 }
 
-type IssuanceFilter = 'retained' | 'compensated';
-
 const retryableHistoryClientErrors = new Set([408, 429]);
 const firstServerError = 500;
 
@@ -896,15 +895,14 @@ function isHistoryOutage(status: number): boolean {
 function IssuanceDetails({
   session,
   result,
-  filter,
-  page,
+  navigation,
 }: {
   session: WebSession;
   result: NonNullable<Awaited<ReturnType<typeof fetchMyIssuance>>>;
-  filter: IssuanceFilter | undefined;
-  page: string | undefined;
+  navigation: IssuanceNavigation;
 }): React.JSX.Element {
-  const href = (issuance?: IssuanceFilter, issuancePage?: string): string =>
+  const { issuance: filter, issuancePage: page } = navigation;
+  const href = (issuance?: IssuanceNavigation['issuance'], issuancePage?: string): string =>
     pageHref(session, '/rewards#issuance', { issuance, issuancePage });
   if (result.kind === 'ORIGINAL_ONLY')
     return (
@@ -932,18 +930,6 @@ function IssuanceDetails({
             title="دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد"
             correlationId={result.correlationId}
           />
-        )}
-        {result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status) && (
-          // A link to the same URL with #issuance would only scroll, without a new read.
-          <ButtonLink
-            href={pageHref(session, '/rewards#issuance', {
-              issuance: filter,
-              issuancePage: page,
-              issuanceRetry: randomUUID(),
-            })}
-          >
-            تلاش دوباره برای همین صفحه
-          </ButtonLink>
         )}
         {(page || result.kind === 'STALE') && (
           <ButtonLink href={href(filter)} tone="secondary">
@@ -1008,6 +994,7 @@ function IssuanceDetails({
                 <IssuancePoints values={row} />
                 <IssuanceLookup
                   key={row.recheckRef}
+                  navigation={navigation}
                   csrf={session.csrfToken}
                   submission={mintSubmissionId(session)}
                   row={{
@@ -1353,6 +1340,7 @@ export default async function RewardsPage({
       ? issuanceRead
       : null;
   const refresh = issuance && issuanceRefresh(session, issuance);
+  const navigation = issuanceNavigation(session, issuance, params);
   // The statement authenticates separately. A failed history read is never proof of access.
   const lookupRead = issuance?.kind === 'OK' || historyOutage ? refresh : null;
   const issuanceDetail =
@@ -1590,21 +1578,13 @@ export default async function RewardsPage({
               <IssuanceLookup
                 key={lookupRead.readId}
                 initialResult={issuanceDetail}
-                historyUnavailable={historyOutage}
+                navigation={navigation}
+                historyRetry={historyOutage ? lookupRead.readId : undefined}
                 csrf={session.csrfToken}
                 submission={mintSubmissionId(session)}
               />
             )}
-            <IssuanceDetails
-              session={session}
-              result={issuance}
-              filter={
-                params.issuance === 'retained' || params.issuance === 'compensated'
-                  ? params.issuance
-                  : undefined
-              }
-              page={typeof params.issuancePage === 'string' ? params.issuancePage : undefined}
-            />
+            <IssuanceDetails session={session} result={issuance} navigation={navigation} />
           </Section>
         )}
         {result.kind === 'OK' ? (

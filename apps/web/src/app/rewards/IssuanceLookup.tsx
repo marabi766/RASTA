@@ -4,7 +4,9 @@ import { Label } from '@radix-ui/react-label';
 import { unstable_rethrow } from 'next/navigation';
 import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import type { IssuanceNavigation } from '@/server/rewards';
 import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
 import { submitIssuanceLookup } from './actions';
@@ -21,6 +23,34 @@ type Result =
   Awaited<ReturnType<typeof submitIssuanceLookup>> | { kind: 'unavailable'; retryHref?: never };
 type RecheckTarget = { recheckRef: string; compensationPoints: string };
 
+function recoveryLinks(
+  result: Result | null,
+  navigation: IssuanceNavigation | undefined,
+  historyRetry: string | undefined,
+): { detail: string | undefined; history: string | undefined } {
+  const retryHref = result?.kind === 'unavailable' ? result.retryHref : undefined;
+  if (!navigation) return { detail: retryHref, history: undefined };
+
+  // Read only the freshly sealed reference from the action's same-context retry link.
+  const retry = retryHref ? new URLSearchParams(retryHref.split(/[?#]/)[1]) : null;
+  const detailRef =
+    retry?.get(CONTEXT_PARAM) === navigation.context ? retry.get('issuanceRef') : null;
+  const { context, issuance, issuancePage } = navigation;
+  const issuanceRef = result?.kind === 'found' ? result.recheckRef : detailRef;
+  const href = (issuanceRetry?: string): string =>
+    contextHref(context, '/rewards#issuance', {
+      issuance,
+      issuancePage,
+      issuanceRef,
+      issuanceRetry,
+    });
+  return {
+    detail: detailRef ? href() : undefined,
+    // A changed query makes even a repeated history failure trigger a fresh read.
+    history: historyRetry ? href(historyRetry) : undefined,
+  };
+}
+
 function canRetry(result: Result | null): boolean {
   return (
     result?.kind === 'unavailable' ||
@@ -31,13 +61,15 @@ function canRetry(result: Result | null): boolean {
 export function IssuanceLookup({
   csrf,
   submission,
-  historyUnavailable = false,
+  navigation,
+  historyRetry,
   initialResult,
   row,
 }: {
   csrf: string;
   submission: string;
-  historyUnavailable?: boolean;
+  navigation?: IssuanceNavigation;
+  historyRetry?: string | undefined;
   initialResult?: Result | undefined;
   row?: RecheckTarget & { number: string };
 }): React.JSX.Element {
@@ -92,6 +124,7 @@ export function IssuanceLookup({
     }
   }
 
+  const links = recoveryLinks(result, navigation, historyRetry);
   const feedback =
     result?.kind === 'found' ? (
       <div role="status" className="space-y-2 rounded-lg bg-surface-sunken p-3">
@@ -118,8 +151,8 @@ export function IssuanceLookup({
             ? SESSION_REFUSAL_MESSAGES[result.reason]
             : messages[result.kind]}
         </p>
-        {result.kind === 'unavailable' && result.retryHref && (
-          <ButtonLink href={result.retryHref} tone="quiet" referrerPolicy="no-referrer">
+        {links.detail && (
+          <ButtonLink href={links.detail} tone="quiet" referrerPolicy="no-referrer">
             دریافت دوبارهٔ جزئیات این صدور
           </ButtonLink>
         )}
@@ -157,8 +190,7 @@ export function IssuanceLookup({
         شناسهٔ صدور بیمه‌نامه
       </Label>
       <p className="text-sm text-content-muted" id="issuance-hint">
-        {historyUnavailable &&
-          'تا زمان دریافت سابقه، می‌توانید امتیاز هر صدور را جداگانه بررسی کنید. '}
+        {historyRetry && 'تا زمان دریافت سابقه، می‌توانید امتیاز هر صدور را جداگانه بررسی کنید. '}
         برای دیدن امتیاز همین صدور و اصلاح بابت ابطال، شناسهٔ کامل را با رعایت بزرگی و کوچکی حروف
         وارد کنید.
       </p>
@@ -190,6 +222,11 @@ export function IssuanceLookup({
       </div>
       {feedback}
       {recheck}
+      {!pending && links.history && (
+        <ButtonLink href={links.history} referrerPolicy="no-referrer">
+          تلاش دوباره برای همین صفحه
+        </ButtonLink>
+      )}
     </form>
   );
 }

@@ -115,9 +115,17 @@ async function render(
   data: unknown,
   status = 200,
   query: Record<string, string | string[]> = { ctx: pageContext(member()) },
+  statementResponse?: Response,
 ): Promise<string> {
   jest.mocked(currentSession).mockResolvedValue(session);
   stubReads(gateway, session, data, status);
+  if (statementResponse) {
+    const read = gateway.getMockImplementation();
+    if (!read) throw new Error('Missing fixture reader');
+    gateway.mockImplementation(async (...args) =>
+      String(args[0]) === issuanceUrl + '/statement' ? statementResponse : read(...args),
+    );
+  }
   const html = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(query) }));
   expect(nonStandardSpelling(html)).toBeNull();
   expectNotDisclosed(html, [
@@ -697,10 +705,10 @@ function recheckForm(ref: string, session = member()): FormData {
   return form;
 }
 
-async function awardReference(): Promise<string> {
-  jest.mocked(currentSession).mockResolvedValue(member());
+async function awardReference(session = member()): Promise<string> {
+  jest.mocked(currentSession).mockResolvedValue(session);
   gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: issuedStatement }));
-  const result = await submitIssuanceLookup(lookupForm());
+  const result = await submitIssuanceLookup(lookupForm(issued.issuanceId, session));
   if (result.kind !== 'found') throw new Error('Expected issuance match');
   return result.recheckRef;
 }
@@ -896,6 +904,7 @@ describe('personal issuance pages', () => {
   const next = 'صفحهٔ بعدی سابقهٔ صدور';
   const reset = 'صفحهٔ اول سابقهٔ صدور';
   const retry = 'تلاش دوباره برای همین صفحه';
+  const detailRetry = 'دریافت دوبارهٔ جزئیات این صدور';
 
   function follow(section: string, label: string): Record<string, string> {
     const href = Array.from(section.matchAll(/href="([^"]*#issuance)"[^>]*>([^<]*)<\/a>/g)).find(
@@ -905,8 +914,9 @@ describe('personal issuance pages', () => {
     const link = new URL(href.replaceAll('&amp;', '&'), 'https://portal.test');
     expect(link.pathname).toBe('/rewards');
     const query = Object.fromEntries(link.searchParams);
-    if (query.issuancePage) {
-      const body = Buffer.from(query.issuancePage.split('.')[0] ?? '', 'base64url').toString();
+    for (const token of [query.issuancePage, query.issuanceRef]) {
+      if (!token) continue;
+      const body = Buffer.from(token.split('.')[0] ?? '', 'base64url').toString();
       expect(JSON.parse(body)).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
       expect(body).not.toMatch(/private-|cursor|originalPoints|USR-TEST/i);
     }
@@ -917,11 +927,92 @@ describe('personal issuance pages', () => {
     data: unknown,
     query: Record<string, string> = filter,
     status = 200,
+    statementResponse?: Response,
   ): Promise<string> {
-    const html = await render(member(), data, status, query);
+    const html = await render(member(), data, status, query, statementResponse);
     expect(html).not.toMatch(/private-first|private-second|nextCursor|[?&]cursor=/);
     return issuanceSection(html);
   }
+
+  const reversedAward = { ...issued, compensationPoints: -12345, remainingPoints: 0 };
+  const reversal = { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' };
+  const pageTotals = {
+    originalPoints: '12370',
+    compensationPoints: '-12345',
+    remainingPoints: '25',
+  };
+  const beforeReversalPage = { ...first, summary: pageTotals };
+  const reversalPage = { ...fixture, history: [reversedAward], summary: pageTotals };
+
+  it.each([
+    [retry, 503, 200],
+    [detailRetry, 200, 503],
+    [retry, 503, 503],
+    [detailRetry, 503, 503],
+  ] as const)(
+    'rereads the same award and filtered page two via %s (history %i, detail %i)',
+    async (label, historyStatus, detailStatus) => {
+      const issuanceRef = await awardReference();
+      const page = follow(await show(beforeReversalPage), next);
+      gateway.mockClear();
+      const statement = (): Response => Response.json({ source: 'FIXTURE', statement: reversal });
+      const outage = await show(
+        reversalPage,
+        { ...page, issuanceRef },
+        historyStatus,
+        detailStatus === 503 ? Response.json({}, { status: 503 }) : statement(),
+      );
+      const again = follow(outage, label);
+      expect(again).toEqual({
+        ...page,
+        issuanceRef: expect.any(String),
+        ...(label === retry && { issuanceRetry: expect.any(String) }),
+      });
+      expect(outage).not.toContain(issuanceRef);
+      expect(again.issuanceRef).not.toBe(issuanceRef);
+      const recovered = await show(reversalPage, again, 200, statement());
+      expect(recovered.split('</form>')[0]).toMatch(
+        /امتیاز آزمایشی این صدور.*۱۲٬۳۴۵.*−۱۲٬۳۴۵.*>۰</,
+      );
+      expect(recovered).toMatch(
+        /جمع امتیازهای ۱ مورد انتخاب‌شده در این صفحه.*۱۲٬۳۴۵.*−۱۲٬۳۴۵.*>۰<.*صدور ۲۶ \(باطل‌شده\)/,
+      );
+      expect(recovered).not.toContain(retry);
+      expect(recovered).not.toContain(detailRetry);
+      expect(follow(recovered, reset)).toEqual(filter);
+      expectStatements(
+        member(),
+        [issued.issuanceId, issued.issuanceId],
+        gateway.mock.calls.filter(([, init]) => init.method === 'POST'),
+      );
+      const reads = gateway.mock.calls.filter(
+        ([url, init]) => String(url).startsWith(issuancePageUrl) && init.method === 'GET',
+      );
+      expect(reads).toHaveLength(2);
+      for (const [url, init] of reads) {
+        expect(String(url)).toBe(issuancePageUrl + '&cursor=' + first.nextCursor);
+        expect(init.cache).toBe('no-store');
+        const headers = new Headers(init.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+        expect(headers.get('x-organization-id')).toBe(member().organizationId);
+      }
+    },
+  );
+
+  it('discards a foreign selection before retrying the current owner’s filtered page', async () => {
+    const issuanceRef = await awardReference(member('ORG-B'));
+    const page = follow(await show(beforeReversalPage), next);
+    gateway.mockClear();
+    const outage = await show(reversalPage, { ...page, issuanceRef }, 503);
+    expect(outage).not.toContain(issuanceRef);
+    expect(outage).not.toContain(detailRetry);
+    const again = follow(outage, retry);
+    expect(again).toEqual({ ...page, issuanceRetry: expect.any(String) });
+    const recovered = await show(reversalPage, again);
+    expect(recovered).toContain('صدور ۲۶ (باطل‌شده)');
+    expect(recovered).not.toContain('امتیاز آزمایشی این صدور');
+    expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+  });
 
   it('keeps global fixture totals separate from page counts and reaches a later reversal after an outage', async () => {
     const start = await show(first);
