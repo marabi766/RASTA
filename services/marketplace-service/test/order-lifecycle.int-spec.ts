@@ -331,7 +331,11 @@ describe('order lifecycle (real database)', () => {
     expect(new Set(forThisOrder.map((row) => row.partitionKey))).toEqual(new Set([order.id]));
   });
 
-  async function applyReturnShipment(order: OrderView, returnRequestId: string): Promise<void> {
+  async function applyReturnShipment(
+    order: OrderView,
+    returnRequestId: string,
+    returns: Wiring['returns'],
+  ): Promise<void> {
     const mirror = new ReturnMirrorConsumer(
       () => {
         throw new Error('Unexpected subscription in direct delivery');
@@ -410,12 +414,21 @@ describe('order lifecycle (real database)', () => {
             }),
         ),
       ).resolves.toBeUndefined();
+      await expect(asBuyer(() => returns.get(returnRequestId))).resolves.toMatchObject({
+        status: step === 'DISPATCHED' ? 'IN_TRANSIT' : step,
+      });
       await expect(evidence(order.id)).resolves.toBeNull();
     }
   }
 
   it('rechecks disputes and every return on each purchase evidence read', async () => {
-    const { returns } = wire(prisma, { MARKETPLACE_RETURN_WINDOW_DAYS: 30 });
+    const { returns } = wire(prisma, {
+      MARKETPLACE_RETURN_WINDOW_DAYS: 30,
+      RASTA_PROVINCE_PROFILE: JSON.stringify({
+        provinceId: 'test',
+        modules: ['parts', 'inventory', 'return-shipments'],
+      }),
+    });
     const { offerId } = await publishOffer(wiring, org.supplier, { unitPriceMinor: '100000' });
     const order = await placeOrder(offerId, 1);
     await asSaga(() => wiring.orders.markFundsHeld(order.id, `TXN_${ulid()}`, sagaStep()));
@@ -463,17 +476,16 @@ describe('order lifecycle (real database)', () => {
     const second = await request();
     await asSupplier(() => returns.authorize(second.id, key('authorize')));
     await expect(evidence(order.id)).resolves.toBeNull();
-    await asBuyer(() => returns.cancel(second.id, { expectedStatus: 'AUTHORIZED' }, key('cancel')));
+    await expect(
+      asBuyer(() => returns.cancel(second.id, { expectedStatus: 'AUTHORIZED' }, key('cancel'))),
+    ).resolves.toMatchObject({ status: 'CANCELLED', cancelledFrom: 'AUTHORIZED' });
     await expect(evidence(order.id)).resolves.toStrictEqual(clear);
 
     // Apply real mirror transitions without a broker. A RESOLVED return is
     // terminal like REJECTED, but the goods have actually been returned.
     const third = await request();
     await asSupplier(() => returns.authorize(third.id, key('authorize')));
-    await applyReturnShipment(order, third.id);
-    await expect(asBuyer(() => returns.get(third.id))).resolves.toMatchObject({
-      status: 'RESOLVED',
-    });
+    await applyReturnShipment(order, third.id, returns);
   });
 
   it('refuses to complete an order nobody confirmed receipt of', async () => {
