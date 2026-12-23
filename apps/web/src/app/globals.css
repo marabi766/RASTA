@@ -1,4 +1,5 @@
 @import 'tailwindcss';
+@import './policy-filters.css';
 
 /*
  * The design tokens of docs/16 § 16.4.
@@ -538,10 +539,6 @@
 }
 @custom-variant current-date (&[aria-current="date"]);
 @custom-variant current-page (&[aria-current="page"]);
-@custom-variant filter-ready (&:is(:where(.peer):has(.ready:checked) ~ *));
-@custom-variant filter-mismatch (&:is(:where(.peer):has(.mismatch:checked) ~ *));
-@custom-variant filter-upcoming (&:is(:where(.peer):has(.upcoming:checked) ~ *));
-@custom-variant filter-unavailable (&:is(:where(.peer):has(.unavailable:checked) ~ *));
 /* County label anchors in the 595 by 575 map viewBox. */
 .yazd-seat[data-seat='Ardakan'] {
   left: calc(157 * 100% / 595);

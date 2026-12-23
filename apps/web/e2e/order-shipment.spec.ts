@@ -295,8 +295,23 @@ test('پذیرش سفارش و بازیابی ایجاد محموله با ره�
       'true',
       { timeout: 15_000 },
     );
-    await accept.click();
-    await expect.poll(() => writes, { timeout: 15_000 }).toEqual(['/v1' + orderPath + '/confirm']);
+    // A gateway write is only the first hop. Next redirects the browser to the
+    // order with a signed flash, then the refreshed order exposes the dispatch link.
+    const [confirmation] = await Promise.all([
+      seller.waitForResponse(
+        (response) =>
+          response.request().method() === 'POST' && new URL(response.url()).pathname === orderPath,
+        { timeout: 45_000 },
+      ),
+      accept.click(),
+    ]);
+    expect(confirmation.status()).toBeGreaterThanOrEqual(200);
+    expect(confirmation.status()).toBeLessThan(400);
+    expect(writes).toEqual(['/v1' + orderPath + '/confirm']);
+    await seller.waitForURL((url) => url.pathname === orderPath && url.searchParams.has('flash'), {
+      timeout: 30_000,
+      waitUntil: 'commit',
+    });
     await expect(seller.getByText('سفارش پذیرفته شد.', { exact: true })).toBeVisible({
       timeout: 15_000,
     });

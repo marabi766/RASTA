@@ -1504,7 +1504,7 @@ describe('fixture comparison', () => {
   const styles = document.createElement('style');
   beforeAll(async () => {
     const result = await postcss([tailwind({ optimize: true })]).process(
-      '@tailwind utilities source(none); @source "./AssetRecords.tsx"; @source "./AssetRecordsPolicyLookup.tsx";',
+      '@import "../../policy-filters.css"; @tailwind utilities source(none); @source "./AssetRecords.tsx"; @source "./AssetRecordsPolicyLookup.tsx";',
       { from: __filename },
     );
     // jsdom rejects Tailwind's @layer for custom properties. The utilities are top-level rules.
