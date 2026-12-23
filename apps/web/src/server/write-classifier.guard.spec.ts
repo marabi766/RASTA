@@ -57,6 +57,11 @@ import {
 
 const GATEWAY = 'src/server/gateway.ts';
 const ACTIVITY_ACTIONS = 'src/app/activity-center/actions.ts';
+const RULE_ACTIONS = 'src/app/rewards/rules/actions.ts';
+const REWARDS_RULES = 'src/server/rewards-rules.ts';
+const MIDDLEWARE = 'src/middleware.ts';
+const URL_READER = 'pkg:@rasta/config/dist/url-reader';
+const NODE_UTIL = 'node:util';
 const REACT_DOM = 'pkg:react-dom';
 const POLICY_LOOKUP = 'src/app/assets/[id]/AssetRecordsPolicyLookup.tsx';
 const PURCHASE_LOOKUP = 'src/app/rewards/PurchaseLookup.tsx';
@@ -134,6 +139,10 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
   [NEXT_CACHE]: {
     [ACTIVITY_ACTIONS]:
       'revalidates /activity-center and /calendar only after the writer confirms the matching READ',
+    [RULE_ACTIONS]: 'revalidates /rewards/rules only after confirmed creation',
+  },
+  [URL_READER]: {
+    [MIDDLEWARE]: 'parses redirect URLs with redacted errors without the Node config barrel',
   },
   'node:fs': {
     'discovery-pages.cjs': 'checks only the two fixed discovery page paths at build time',
@@ -144,7 +153,8 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
     'src/server/session-refresh.ts': 'Redis (session refresh lock), not the gateway',
     'src/server/unresolved-request.ts': 'Redis (unresolved-request store), not the gateway',
   },
-  'node:util': {
+  [NODE_UTIL]: {
+    [REWARDS_RULES]: 'compares rule receipts with the submitted definitions via isDeepStrictEqual',
     'src/server/order-finance.ts': 'compares order data via isDeepStrictEqual',
     'src/server/return-refund.ts': 'compares return data via isDeepStrictEqual',
     'src/app/assets/[id]/record-actions.ts': 'compares record inputs via isDeepStrictEqual',
@@ -229,7 +239,16 @@ function findingsIn(graph: Graph): string[] {
         const allowed = PACKAGES[edge.to];
         if (allowed === undefined || (allowed !== NO_NETWORK && !Object.hasOwn(allowed, id)))
           findings.push(`${at} uses ${edge.to}, not reviewed for this module`);
-        else if (edge.to === REACT_DOM) {
+        else if (edge.to === URL_READER || edge.to === NODE_UTIL) {
+          const reviewed = edge.to === URL_READER ? 'readUrl' : 'isDeepStrictEqual';
+          if (
+            edge.how !== 'import' ||
+            edge.whole ||
+            edge.names.length !== 1 ||
+            edge.names[0]?.imported !== reviewed
+          )
+            findings.push(`${at} reaches an unreviewed ${edge.to} capability`);
+        } else if (edge.to === REACT_DOM) {
           if (
             edge.how !== 'import' ||
             edge.whole ||
@@ -435,6 +454,10 @@ const PROBES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   'an unreviewed cache importer': { 'a.ts': "import { revalidatePath } from 'next/cache';" },
   'an unreviewed image importer': { 'a.ts': "import Image from 'next/image';" },
   'an unreviewed filesystem importer': { 'a.ts': "import { existsSync } from 'node:fs';" },
+  'an unreviewed URL reader importer': {
+    'a.ts': "import { readUrl } from '@rasta/config/dist/url-reader';",
+  },
+  'an unreviewed equality importer': { 'a.ts': "import { isDeepStrictEqual } from 'node:util';" },
   'a write method': {
     'a.ts':
       "import { callGateway } from '@/server/gateway';\ncallGateway({ path, method: 'POST' });",
@@ -677,6 +700,27 @@ describe('the guard, on each way a write could bypass the writer', () => {
     "import { revalidatePath as refresh } from 'next/cache'; export { refresh };",
   ];
   virtual.set(join(WEB_ROOT, ACTIVITY_ACTIONS), cacheEscapes.join('\n'));
+  virtual.set(join(WEB_ROOT, RULE_ACTIONS), cacheEscapes.join('\n'));
+  const reviewedHelpers = [
+    [MIDDLEWARE, URL_READER, 'readUrl', 'tryReadUrl'],
+    [REWARDS_RULES, NODE_UTIL, 'isDeepStrictEqual', 'inspect'],
+  ] as const;
+  const helperEscapes = reviewedHelpers.flatMap(([id, target, reviewed, other]) => {
+    const specifier = target.replace(/^pkg:/, '');
+    const sources = [
+      `import { ${other} as ${reviewed} } from '${specifier}';`,
+      `import { ${reviewed}, ${other} } from '${specifier}';`,
+      `import * as helpers from '${specifier}';`,
+      `import helper from '${specifier}';`,
+      `import '${specifier}';`,
+      `export { ${reviewed} } from '${specifier}';`,
+      `import('${specifier}');`,
+    ];
+    // Scoped require() is rejected during resolution, covered by the loader probes.
+    if (target === NODE_UTIL) sources.push(`require('${specifier}');`);
+    virtual.set(join(WEB_ROOT, id), sources.join('\n'));
+    return sources.map((source, index) => ({ id, target, source, line: index + 1 }));
+  });
   const domEscapes = [
     "import { prefetchDNS as useFormStatus } from 'react-dom';",
     "import { useFormStatus, preload } from 'react-dom';",
@@ -716,9 +760,14 @@ describe('the guard, on each way a write could bypass the writer', () => {
   const inProbe = (set: string, label: string) =>
     findings.filter((finding) => finding.startsWith(`${dirOf(set, label)}/`));
 
-  it.each(cacheEscapes)('refuses broader cache access in the activity action: %s', (source) => {
+  it.each(cacheEscapes)('refuses broader cache access in the reviewed actions: %s', (source) => {
     const line = cacheEscapes.indexOf(source) + 1;
     expect(findings).toContainEqual(expect.stringContaining(`${ACTIVITY_ACTIONS}:${line} `));
+    expect(findings).toContainEqual(expect.stringContaining(`${RULE_ACTIONS}:${line} `));
+  });
+
+  it.each(helperEscapes)('refuses broader access in $id: $source', ({ id, target, line }) => {
+    expect(findings).toContain(`${id}:${line} reaches an unreviewed ${target} capability`);
   });
 
   it.each(portalEscapes)('rejects broader react-dom access in policy receipts: %s', (source) => {
@@ -916,6 +965,7 @@ describe('PR-949 F1: what webpack loads, not what the specifier says', () => {
       'b.ts': 'export {};',
     },
     'a query by require': { 'a.cjs': "require('./b.cjs?x');", 'b.cjs': '' },
+    'a scoped URL reader by require': { 'a.cjs': "require('@rasta/config/dist/url-reader');" },
     'require.context': {
       'a.js': "const c = require.context('../test', true); c.keys().forEach(c);",
     },
