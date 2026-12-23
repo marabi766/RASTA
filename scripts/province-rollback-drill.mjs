@@ -20,6 +20,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { credentialFetch } from './credential-fetch.mjs';
 import { deploymentApps, deploymentDigest } from './province-build-digest.mjs';
 import { prepareBundle } from './province-bundle-plan.mjs';
+import { recoveryPreflight } from './province-start.mjs';
 
 const TIMEOUT_MS = 30_000;
 const PROBE_TIMEOUT_MS = 3_000;
@@ -198,8 +199,10 @@ function stageFixture(stage, app, slot) {
 
 /**
  * @typedef {import('./province-restore-drill.mjs').Binding} Binding
- * @typedef {{selection: string, binding: Binding, verify: () => void}} Bundle
+ * @typedef {ReturnType<typeof recoveryPreflight>} Restores
+ * @typedef {{selection: string, binding: Binding, verify: () => void, preflight: () => Restores}} Bundle
  * @typedef {Binding & {databases: string[], dumpManifestSha256: string, rejected: Binding}} Recovery
+ * @typedef {{scope: 'isolated-rehearsal', slot: 'previous', requiredRestores: Restores}} Recommendation
  */
 
 /** Resolve the checkout independently of the snapshot and the runner's cwd.
@@ -258,6 +261,12 @@ async function assemble(root, slot, modules, revision) {
   return {
     selection: JSON.stringify({ slot, profile, pin, revision }),
     binding: { pin, profileDigest: selection.digest, revision },
+    preflight() {
+      return recoveryPreflight(selection.plan.services, selection.digest, (app) => ({
+        name: JSON.parse(readFileSync(join(runtime, app, 'package.json'), 'utf8')).name,
+        selection: JSON.parse(readFileSync(join(runtime, app, 'selection.json'), 'utf8')),
+      }));
+    },
     verify() {
       if (
         deploymentDigest(runtime, apps, selection.digest) !== pin ||
@@ -287,8 +296,8 @@ function routeChecks(enabled, disabled, data) {
  * digest of the pinned readbacks, never database access or raw tenant rows.
  * @param {(root: string) => void} [onSelection] Synchronous fault injection in the private fixture.
  * @param {Scenario} [scenario]
- * @param {{restore: (binding: Binding) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>, unhealthyRestoredRoute?: boolean}} [recovery]
- * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: Recovery}>}
+ * @param {{restore: (plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>, unhealthyRestoredRoute?: boolean}} [recovery]
+ * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: Recovery, restartRecommendation?: Recommendation}>}
  */
 export async function rollbackProvinceDrill(onSelection, scenario = '503', recovery) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-rollback-'));
@@ -302,10 +311,19 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
 
     phase = 'restore';
     let restored;
+    let requiredRestores;
     if (recovery !== undefined) {
       if (scenario !== '503' && scenario !== 'misrouted') throw new Error();
       previous.verify();
-      restored = await recovery.restore(previous.binding);
+      requiredRestores = previous.preflight();
+      restored = await recovery.restore({ binding: previous.binding, requiredRestores });
+      if (
+        !isDeepStrictEqual(
+          restored.databases,
+          requiredRestores.map(({ database }) => database),
+        )
+      )
+        throw new Error();
     }
     const seed = restored ? Buffer.from(restored.markerDigest, 'hex') : SEED;
     writeFileSync(data, seed, { flag: 'wx' });
@@ -412,7 +430,15 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
       candidateStatus: misrouted ? 200 : 503,
       ...(misrouted ? { failedRoute: REWARDS } : {}),
       restored: 'previous',
-      ...(evidence && { recovery: evidence }),
+      ...(evidence &&
+        requiredRestores && {
+          recovery: evidence,
+          restartRecommendation: {
+            scope: 'isolated-rehearsal',
+            slot: 'previous',
+            requiredRestores,
+          },
+        }),
       enabled: [...ENABLED],
       disabled: [...DISABLED],
     };

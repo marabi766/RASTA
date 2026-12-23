@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
+import { profileDigest, recoveryPreflight } from './province-start.mjs';
 
 const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
 const combined = [...shared, 'economic', 'marketplace', 'procurement', 'supplier'];
@@ -282,6 +283,7 @@ for (const [modules, services] of [
       assert.doesNotMatch(data, /offline-private-canary|آزمایش/);
       if (relative(output, path) !== 'provisioning.json') assert.doesNotMatch(data, /_MIGRATOR/);
     }
+    const applications = new Map();
     for (const app of readdirSync(runtime)) {
       const staged = JSON.parse(readFileSync(join(stage, app, 'package.json'), 'utf8'));
       const bundled = JSON.parse(readFileSync(join(runtime, app, 'package.json'), 'utf8'));
@@ -293,11 +295,17 @@ for (const [modules, services] of [
         workspaceVersion('@rasta/config'),
       );
       const selection = JSON.parse(readFileSync(join(runtime, app, 'selection.json'), 'utf8'));
+      applications.set(app, { name: bundled.name, selection });
       assert.equal(
         selection.databaseSetting,
         app.endsWith('-service') ? 'DATABASE_URL_' + app.split('-')[0].toUpperCase() : null,
       );
     }
+    const digest = profileDigest(JSON.parse(profile(modules)));
+    assert.deepEqual(
+      recoveryPreflight(services, digest, (app) => applications.get(app)),
+      services.map((service) => ({ service, database: 'rasta_' + service })),
+    );
     assert.equal(pack(['insurance']).status, 1);
     assert.ok(existsSync(join(runtime, 'supplier-service/dist/main.js')));
   });

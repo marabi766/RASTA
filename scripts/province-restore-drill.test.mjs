@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -140,6 +141,10 @@ const databases = [
   'procurement',
   'supplier',
 ].map((name) => 'rasta_' + name);
+const requiredRestores = databases.map((database) => ({
+  service: database.slice('rasta_'.length),
+  database,
+}));
 const first = databases[0];
 const last = databases[databases.length - 1];
 // Both offline transports return all rows, so require the same unfiltered SQL.
@@ -263,8 +268,8 @@ function fixture(t, markers = 'clean', source = profile, versioned = false) {
 /** @param {ReturnType<typeof fixture>} source */
 function disposable({ bundle, drill, state }) {
   return {
-    /** @param {import('./province-restore-drill.mjs').Binding} binding */
-    restore: (binding) =>
+    /** @param {import('./province-restore-drill.mjs').RecoveryPlan} plan */
+    restore: (plan) =>
       restoreProvinceFixtures(
         bundle,
         {
@@ -274,7 +279,7 @@ function disposable({ bundle, drill, state }) {
             state.inventory = [];
           },
         },
-        binding,
+        plan,
       ),
   };
 }
@@ -388,7 +393,7 @@ test('snapshot rejects cross-revision, cross-archive and incomplete source evide
             started = true;
           },
         },
-        binding,
+        { binding, requiredRestores },
       ),
       { message: 'Province restore drill failed during preflight.' },
     );
@@ -425,6 +430,23 @@ test('valid manifests for a different province cannot start the disposable desti
   });
   assert.equal(source.state.calls, 0);
   assert.deepEqual(source.state.inventory, [...databases].reverse());
+});
+
+test('matching planner outputs cannot omit a database required by the packaged services', async (t) => {
+  const { bundle, drill, state } = fixture(t, 'clean', profile, true);
+  let started = false;
+  await assert.rejects(
+    restoreProvinceDrill(bundle, {
+      ...drill,
+      runPlanner: async () => JSON.stringify({ restoreTargets: requiredRestores.slice(1) }),
+      async startFresh() {
+        started = true;
+      },
+    }),
+    { message: 'Province rollback drill failed during restore.' },
+  );
+  assert.equal(started, false);
+  assert.equal(state.calls, 0);
 });
 
 test('a valid archive missing one tenant blocks even baseline selection', async (t) => {
@@ -642,6 +664,13 @@ child.spawn = (command, args, options) => {
 const spawnSync = child.spawnSync;
 child.spawnSync = (command, args, options) => {
   const result = spawnSync(command, args, options);
+  if (args[0]?.endsWith('/province-bundle.mjs') && args[2].endsWith('/previous') &&
+      fs.existsSync('wrong-owner')) {
+    const file = join(args[2], 'runtime/marketplace-service/selection.json');
+    const selection = JSON.parse(fs.readFileSync(file, 'utf8'));
+    selection.databaseSetting = 'DATABASE_URL_PROCUREMENT';
+    fs.writeFileSync(file, JSON.stringify(selection));
+  }
   if (args[0] !== 'start.mjs' || !options.env?.DRILL_DATA) return result;
   const root = dirname(options.env.DRILL_DATA);
   const { slot, pin } = JSON.parse(fs.readFileSync(join(root, 'active.json'), 'utf8'));
@@ -652,6 +681,12 @@ child.spawnSync = (command, args, options) => {
     const path = join('db', '${first}');
     const data = JSON.parse(fs.readFileSync(path, 'utf8'));
     data.rows.shift();
+    fs.writeFileSync(path, JSON.stringify(data));
+  }
+  if (slot === 'candidate' && fs.existsSync('change-quote')) {
+    const path = join('db', 'rasta_procurement');
+    const data = JSON.parse(fs.readFileSync(path, 'utf8'));
+    data.records[0][3].amountRial = data.records[1][3].amountRial;
     fs.writeFileSync(path, JSON.stringify(data));
   }
   const [[, status]] = JSON.parse(result.stdout);
@@ -731,8 +766,8 @@ if (args[0] === 'compose') {
 `;
 
 /** @param {import('node:test').TestContext} t @param {'clean' | 'extra'} [markers] */
-function guardedFixture(t, markers = 'clean', versioned = false) {
-  const { root, bundle } = fixture(t, markers, profile, versioned);
+function guardedFixture(t, markers = 'clean', versioned = false, source = profile) {
+  const { root, bundle } = fixture(t, markers, source, versioned);
   const trusted = join(root, 'trusted');
   mkdirSync(trusted, { mode: 0o700 });
   mkdirSync(join(root, 'db'));
@@ -771,7 +806,7 @@ function guardedFixture(t, markers = 'clean', versioned = false) {
           HOME: root,
           PATH: root,
           RASTA_DRILL_ROOT: root,
-          RASTA_PROVINCE_PROFILE: profile,
+          RASTA_PROVINCE_PROFILE: source,
         },
         encoding: 'utf8',
         timeout: 60_000,
@@ -790,6 +825,8 @@ function guardedFixture(t, markers = 'clean', versioned = false) {
     for (const [, ...hashes] of Object.values(transactions).flat())
       for (const hash of hashes) assert.ok(!(raw + result.stdout + result.stderr).includes(hash));
     const report = JSON.parse(raw);
+    if (!report.passed || !versioned)
+      assert.equal(report.province?.restartRecommendation, undefined);
     const leftover = existsSync(join(root, 'leftover'));
     assert.equal(report.cleanup.passed, !leftover, result.stderr);
     assert.equal(existsSync(report.temporary), leftover);
@@ -832,6 +869,11 @@ function verifySnapshotRollback(t, fault) {
   assert.equal(status, 0, stderr);
   assert.equal(report.passed, true);
   const { recovery, disabled } = report.province;
+  assert.deepEqual(report.province.restartRecommendation, {
+    scope: 'isolated-rehearsal',
+    slot: 'previous',
+    requiredRestores,
+  });
   assert.equal(recovery.revision, revision);
   assert.equal(recovery.rejected.revision, revision);
   assert.equal(recovery.profileDigest, JSON.parse(bundle.dumpManifest).profileDigest);
@@ -895,7 +937,7 @@ for (const fault of /** @type {const} */ (['misrouted', '503'])) {
     verifySnapshotRollback(t, fault);
   });
 
-  for (const damage of ['lose-marker', 'change-build']) {
+  for (const damage of ['lose-marker', 'change-build', 'change-quote']) {
     test(`guarded snapshot CLI rejects ${fault} recovery after ${damage}`, (t) => {
       const { execute, root } = guardedFixture(t, 'clean', true);
       writeFileSync(join(root, damage), '');
@@ -908,12 +950,14 @@ for (const fault of /** @type {const} */ (['misrouted', '503'])) {
       assert.equal(boots[1]?.split(' ')[2], fault === '503' ? '503' : '200');
       assert.deepEqual(
         boots.map((line) => line.split(' ')[0]),
-        damage === 'lose-marker'
-          ? ['previous', 'candidate', 'previous']
-          : ['previous', 'candidate'],
+        damage === 'change-build'
+          ? ['previous', 'candidate']
+          : ['previous', 'candidate', 'previous'],
       );
       if (damage === 'lose-marker')
         assert.equal(operations.at(-1), 'marker ' + first + '/ORG-DRILL-B/' + revision);
+      if (damage === 'change-quote')
+        assert.equal(operations.at(-1), 'transactions rasta_procurement');
     });
   }
 }
@@ -943,6 +987,23 @@ test('guarded CLI rejects malformed fault options without writing a report', (t)
     assert.equal(existsSync(join(root, 'trace')), false);
   }
 });
+
+for (const fault of ['missing dump', 'different profile', 'wrong-owner']) {
+  test(`guarded snapshot CLI blocks ${fault} before setup or restart`, (t) => {
+    const source =
+      fault === 'different profile' ? JSON.stringify({ provinceId: 'نمونه', modules }) : profile;
+    const { root, bundle, execute } = guardedFixture(t, 'clean', true, source);
+    if (fault === 'missing dump')
+      renameSync(join(bundle.directory, last + '.dump'), join(root, 'withheld.dump'));
+    if (fault === 'wrong-owner') writeFileSync(join(root, fault), '');
+    const { report, operations, status } = execute();
+    assert.equal(status, 1);
+    assert.equal(report.passed, false);
+    assert.equal(report.province, undefined);
+    assert.deepEqual(operations, []);
+    assert.equal(existsSync(join(root, 'boots')), false);
+  });
+}
 
 test('guarded snapshot CLI rejects payment evidence from the other tenant before selection', (t) => {
   const { execute, trusted, bundle } = guardedFixture(t, 'clean', true);
@@ -1038,6 +1099,16 @@ test('guarded provincial CLI never regenerates a trusted digest for changed arch
   assert.equal(status, 1);
   assert.equal(report.passed, false);
   assert.deepEqual(operations, []);
+});
+
+test('guarded snapshot CLI withholds restart on failed cleanup after verified rollback', (t) => {
+  const { root, execute } = guardedFixture(t, 'clean', true);
+  writeFileSync(join(root, 'leftover'), '');
+  const { report, status } = execute();
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.province.recovery.databases, databases);
+  assert.equal(report.province.restartRecommendation, undefined);
 });
 
 test('guarded provincial CLI rejects an unconfirmed cleanup even after all readbacks', (t) => {

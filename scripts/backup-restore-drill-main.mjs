@@ -224,6 +224,7 @@ let interrupted = false;
 let cleaning = false;
 process.stderr.on('error', () => {});
 let composeReady = false;
+let pendingRestartRecommendation;
 // Cleanup ownership serializes first: a torn or partial rewrite still names what to remove.
 const report = {
   project: undefined,
@@ -253,9 +254,15 @@ function writeReport({ durable = false, final = false } = {}) {
   }
   let synced;
   try {
-    synced = writeReportAtomically(reportPath, final ? report : { ...report, passed: false }, {
-      durable,
-    });
+    const snapshot = { ...report, passed: final && report.passed };
+    // A provisional report or failed cleanup must never suggest a restart.
+    if (snapshot.passed && report.cleanup.passed && pendingRestartRecommendation) {
+      snapshot.province = {
+        ...report.province,
+        restartRecommendation: pendingRestartRecommendation,
+      };
+    }
+    synced = writeReportAtomically(reportPath, snapshot, { durable });
   } catch (error) {
     noteForeign(error);
     throw error;
@@ -758,7 +765,9 @@ async function runProvince(YAML) {
     },
     fault,
   );
-  report.province = result;
+  const { restartRecommendation, ...evidence } = result;
+  pendingRestartRecommendation = restartRecommendation;
+  report.province = evidence;
   report.passed = true;
 }
 
