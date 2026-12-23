@@ -12,7 +12,8 @@ function identifierPatterns(
   schema: z.ZodType,
   path: (string | number)[] = [],
 ): IdentifierPattern[] {
-  if (schema instanceof z.ZodString) {
+  // The optional insurance checkId uses standalone z.uuid(), a separate string class.
+  if (schema instanceof z.ZodString || schema instanceof z.ZodUUID) {
     const prefix = Object.values(ID_PREFIXES).find((p) => schema.description === `${p} identifier`);
     if (prefix) return [{ path, pattern: `^${prefix}_${ULID_REGEX.source.slice(1, -1)}$` }];
     return (schema.def.checks ?? []).flatMap((check) => {

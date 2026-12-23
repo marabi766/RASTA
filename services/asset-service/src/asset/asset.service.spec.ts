@@ -19,6 +19,7 @@ import {
 } from './dto';
 import type { ClearanceAnswer, TransferClearance, WorkOwner } from './transfer-clearance';
 import { transferClearanceTotal } from '../observability/metrics';
+import { createInsuranceService } from '../insurance/insurance.service';
 
 /**
  * Asset service behaviour, with the repository stubbed.
@@ -536,7 +537,10 @@ describe('AssetService', () => {
       const patch = async (h: Harness, body: unknown) => {
         const controller = new AssetController(
           h.service,
-          undefined as never,
+          createInsuranceService(h.repository, h.service, {
+            EXPIRY_WARNING_DAYS: 30,
+            RASTA_PROVINCE_PROFILE: undefined,
+          }),
           undefined as never,
           undefined as never,
         );

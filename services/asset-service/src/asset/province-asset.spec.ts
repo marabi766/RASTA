@@ -18,7 +18,7 @@ import request from 'supertest';
 import type * as Ulid from 'ulid';
 import { Prisma } from '../generated/prisma';
 import { ClaimService } from '../insurance/claim.service';
-import { InsuranceService } from '../insurance/insurance.service';
+import { createInsuranceService, InsuranceService } from '../insurance/insurance.service';
 import { TENANT_SCOPED_MODELS } from '../prisma/prisma.service';
 import {
   AssetController,
@@ -310,12 +310,20 @@ describe('parts-only asset HTTP surface', () => {
 
 describe('insurance-enabled asset HTTP surface', () => {
   let app: INestApplication;
+  const owner = {
+    id: 'AST_1',
+    organizationId: 'org-a',
+    ownershipGeneration: 0,
+    status: 'ACTIVE',
+    deletedAt: null,
+  };
   const scope = createTenantGuardExtension({
     scalarFkFamily: 'asset',
     scopedModels: TENANT_SCOPED_MODELS,
     datamodel: Prisma.dmmf.datamodel,
   }).query.$allModels.$allOperations;
   const findMany = jest.fn().mockResolvedValue([]);
+  const findRefs = jest.fn().mockResolvedValue([]);
   const repository = new AssetRepository({
     client: {
       asset: {
@@ -325,13 +333,14 @@ describe('insurance-enabled asset HTTP surface', () => {
             operation: 'findFirst',
             args,
             query: async ({ where }) =>
-              (where as { organizationId: string }).organizationId === 'org-a'
-                ? { id: 'AST_1', organizationId: 'org-a', deletedAt: null }
+              (where as { organizationId: string }).organizationId === owner.organizationId
+                ? owner
                 : null,
           }),
       },
       insurancePolicy: { findMany },
       insuranceClaim: { findMany },
+      assetDocumentRef: { findMany: findRefs },
     },
   } as never);
   const assets = new AssetService(repository);
@@ -340,9 +349,9 @@ describe('insurance-enabled asset HTTP surface', () => {
     execute.mockReset().mockImplementation(executeFresh);
   });
   beforeAll(async () => {
-    const insurance = new InsuranceService(repository, assets, 30, {
-      provinceId: 'example',
-      modules: ['insurance'],
+    const insurance = createInsuranceService(repository, assets, {
+      EXPIRY_WARNING_DAYS: 30,
+      RASTA_PROVINCE_PROFILE: { provinceId: 'example', modules: ['insurance'] },
     });
     const claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: [],
@@ -363,6 +372,61 @@ describe('insurance-enabled asset HTTP surface', () => {
         .set('test-org', 'org-b')
         .expect(404);
       expect(findMany).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([false, true])(
+    'restricts populated history to the owner when no document is available (compare=%s)',
+    async (compare) => {
+      const where = { assetId: owner.id, organizationId: owner.organizationId, deletedAt: null };
+      const { premiumMinor } = policyTerms;
+      findMany.mockResolvedValueOnce([
+        {
+          ...POLICY,
+          ...where,
+          id: CLAIM.policyId,
+          ownershipGeneration: owner.ownershipGeneration,
+          status: 'ACTIVE',
+          validFrom: new Date(POLICY.validFrom),
+          validTo: new Date(POLICY.validTo),
+          documentId: DOCUMENT.documentId,
+          premiumMinor: BigInt(premiumMinor),
+          insuredValueMinor: null,
+        },
+      ]);
+      const bearer = 'synthetic-current';
+      const checkId = 'c60497c9-57c5-45eb-8e38-b20496d66a36';
+      const documentCheck = createHmac('sha256', bearer)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-document:v1',
+            owner.organizationId,
+            owner.id,
+            checkId,
+            DOCUMENT.documentId,
+          ]),
+        )
+        .digest('base64url');
+      const read = (organizationId: string) =>
+        request(app.getHttpServer())
+          .get(ASSET + '/insurance-policies')
+          .set('test-org', organizationId)
+          .set('Authorization', 'Bearer ' + bearer)
+          .query(compare ? { checkId, documentCheck } : {});
+
+      const response = await read(owner.organizationId).expect(200);
+      expect(response.body).toMatchObject([{ id: CLAIM.policyId, premiumMinor }]);
+      expect(response.headers['cache-control']).toContain('no-store');
+      expect(response.body[0]).not.toHaveProperty('documentLink');
+      expect(response.text).not.toContain(DOCUMENT.documentId);
+      expect(response.text).not.toContain(documentCheck);
+      const denied = await read('org-b').expect(404);
+      expect(denied.text).not.toContain(premiumMinor);
+      expect(findMany).toHaveBeenCalledTimes(1);
+      expect(findMany).toHaveBeenCalledWith(expect.objectContaining({ where }));
+      expect(findRefs).toHaveBeenCalledTimes(compare ? 1 : 0);
+      if (compare) expect(findRefs).toHaveBeenCalledWith(expect.objectContaining({ where }));
+      expect(execute).not.toHaveBeenCalled();
     },
   );
 
