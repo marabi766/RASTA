@@ -130,6 +130,14 @@ const REVIEWED_READERS: Record<string, Record<string, string>> = {
     'const bytes = new Uint8Array(await call.file.arrayBuffer());':
       "the user's own upload, already parsed by Next under its server-action body limit; not a peer answer",
   },
+  'apps/web/src/app/platform/ProvinceBackup.tsx': {
+    'const raw = await file.text();':
+      'single local file selected by the operator, checked against MAX_LIST_BYTES before reading',
+  },
+  'apps/web/src/app/platform/province-backup.ts': {
+    'const contents = await Promise.all(files.map((file) => file.text()));':
+      'one or two operator-selected local files, each checked against MAX_LIST_BYTES',
+  },
   'apps/web/src/app/auth/logout/route.ts': {
     'const form = await request.formData().catch(() => null);':
       "the browser's own logout form posted to this route, not a peer answer",

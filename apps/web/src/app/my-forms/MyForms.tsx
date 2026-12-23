@@ -11,6 +11,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
+import { readBoundedJson } from '../../server/bounded-body';
 import { readMyForms, sendMyForm } from './form-transport';
 import styles from './my-forms.module.css';
 type Field = { key: string; type: string; label: string; required: boolean; options: string[] };
@@ -120,7 +121,7 @@ export function MyForms(): React.JSX.Element {
     try {
       const r = await readMyForms();
       if (!r.ok) throw Error();
-      const v = (await r.json()) as Inbox;
+      const v = (await readBoundedJson(r, 2 * 1024 * 1024, performance.now() + 15000)) as Inbox;
       if (n !== serial.current) return;
       if (!v.forms.every((f) => typeof f.nonce === 'string' && f.nonce)) throw Error();
       setBox(v);
@@ -164,7 +165,7 @@ export function MyForms(): React.JSX.Element {
     const n = ++serial.current;
     try {
       const r = await sendMyForm(form.id, answers, form.nonce);
-      const result = (await r.json()) as {
+      const result = (await readBoundedJson(r, 2 * 1024 * 1024, performance.now() + 15000)) as {
         ok?: boolean;
         reference?: string;
         error?: string;

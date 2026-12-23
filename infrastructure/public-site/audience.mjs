@@ -1,7 +1,7 @@
-'use strict';
-const http = require('node:http'),
-  fs = require('node:fs');
-const { createRequire } = require('node:module');
+import http from 'node:http';
+import fs from 'node:fs';
+import { createRequire, registerHooks } from 'node:module';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 const req = createRequire(process.cwd() + '/package.json');
 const ts = req('typescript');
 // Exact local dependencies of the portal session boundary, including its query validators.
@@ -12,20 +12,45 @@ const portalModules = new Set([
   'organization-directory-query',
   'pending-registration-query',
 ]);
+
+const paths = new Map(
+  [...portalModules].map((name) => [
+    name,
+    pathToFileURL(process.cwd() + '/src/server/' + name + '.ts'),
+  ]),
+);
+const sources = new Map([...paths.values()].map((url) => [url.href, url]));
+function source(name) {
+  if (!paths.has(name)) throw Error('Unsupported portal module: ' + name);
+  return paths.get(name);
+}
+// Restrict resolution and transpilation to this adapter's synchronous bootstrap.
+const hooks = registerHooks({
+  resolve(id, context, next) {
+    if (sources.has(context.parentURL) && id.startsWith('.')) {
+      if (!id.startsWith('./')) throw Error('Unsupported portal module: ' + id);
+      return { url: source(id.slice(2)).href, shortCircuit: true };
+    }
+    return next(id, context);
+  },
+  load(url, context, next) {
+    if (!sources.has(url)) return next(url, context);
+    const src = fs.readFileSync(sources.get(url), 'utf8');
+    const js = ts.transpileModule(src, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    return { format: 'commonjs', source: js, shortCircuit: true };
+  },
+});
 const cache = new Map();
+try {
+  for (const [name, url] of paths) cache.set(name, req(fileURLToPath(url)));
+} finally {
+  hooks.deregister();
+}
 function portal(name) {
-  if (!portalModules.has(name)) throw Error('Unsupported portal module: ' + name);
-  if (cache.has(name)) return cache.get(name);
-  const src = fs.readFileSync('src/server/' + name + '.ts', 'utf8');
-  const js = ts.transpileModule(src, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  const mod = {};
-  cache.set(name, mod);
-  new Function('exports', 'require', js)(mod, (id) =>
-    id.startsWith('./') ? portal(id.slice(2)) : req(id),
-  );
-  return mod;
+  source(name);
+  return cache.get(name);
 }
 const { openSession, sessionSecondsLeft } = portal('session');
 const { sessionRoles, personalCredential, credentialHeaders, actingOrganizationId } =
@@ -93,9 +118,9 @@ function listen(sock) {
   return server.listen(sock, () => fs.chmodSync(sock, 0o660));
 }
 
-if (require.main === module) {
+if (import.meta.main) {
   const sock = '/run/rasta-audience/check.sock';
   fs.rmSync(sock, { force: true });
   listen(sock);
 }
-module.exports = { listen, portal };
+export { listen, portal };

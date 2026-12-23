@@ -21,7 +21,7 @@ class AudienceIntegrationTest(SiteTestCase):
         sock = Path(directory) / 'check.sock'
         self.enterContext(patch.object(server, 'AUDIENCE_SOCKET', os.path.relpath(sock)))
         adapter = self.enterContext(Popen(
-            ['node', site / 'audience-fixture.cjs', os.path.relpath(sock, web)],
+            ['node', site / 'audience-fixture.mjs', os.path.relpath(sock, web)],
             cwd=web, env={'PATH': os.environ['PATH']}, stdout=PIPE, text=True,
         ))
         self.addCleanup(adapter.terminate)

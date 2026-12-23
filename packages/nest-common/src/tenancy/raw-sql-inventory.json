@@ -2605,30 +2605,37 @@
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3484,
+    "line": 3492,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
     "occurrence": 0,
+    "decision": "platform-wide: Jest mock inspects the tenant-bound draft lock parameters. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/reward.controller.spec.ts",
+    "line": 3737,
+    "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
+    "occurrence": 1,
     "decision": "platform-wide: Jest mock supplies a synthetic rule identifier, owner and timestamp for PATCH. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3704,
+    "line": 3957,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 1,
+    "occurrence": 2,
     "decision": "platform-wide: Jest mock simulates a missing rule for another tenant during PATCH. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3710,
+    "line": 3963,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 2,
+    "occurrence": 3,
     "decision": "platform-wide: Jest mock checks the recorded PATCH rule and tenant bindings. No database access."
   },
   {
     "file": "services/economic-service/src/reward/reward.controller.spec.ts",
-    "line": 3903,
+    "line": 4156,
     "hash": "917bf41f02eb3e978bf3d53e595d3cc0d3e2227c70d44ccb58971920ae7795a2",
-    "occurrence": 3,
+    "occurrence": 4,
     "decision": "platform-wide: Jest mock supplies changed rule evidence during PATCH authorization checks. No database access."
   },
   {
@@ -2689,8 +2696,8 @@
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 1434,
-    "hash": "5534c7c30933ac01c453afaa156be9ba39bb2794d9f01e59223f0c317cc600a3",
+    "line": 1576,
+    "hash": "7eff152ccb06a43258cee35bfc47f91ffdfb95638929d48592eb347c2400b932",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },

@@ -1,12 +1,11 @@
-'use strict';
-// Started from apps/web by test_audience.py with a private socket and an empty environment.
-const assert = require('node:assert/strict');
-const { randomBytes } = require('node:crypto');
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+// Load the adapter after configuring its isolated test environment.
 const gateway = 'https://gateway.invalid';
 const secret = randomBytes(32).toString('hex');
 process.env.API_GATEWAY_URL = gateway;
 process.env.WEB_SESSION_SECRET = secret;
-const { listen, portal } = require('./audience.cjs');
+const { listen, portal } = await import('./audience.mjs');
 const { sealSession } = portal('session');
 assert.throws(() => portal('../server/session'), /Unsupported portal module/);
 

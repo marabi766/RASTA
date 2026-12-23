@@ -184,7 +184,7 @@ const insuranceExpiredPayload = z.object({
 
 export const policyRecordingContext = z.object({
   assetId: assetIdSchema,
-  ownershipGeneration: z.number().int().nonnegative().safe(),
+  ownershipGeneration: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
 });
 
 const insuranceRecordedPayload = insuranceExpiredPayload.extend({

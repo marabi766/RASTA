@@ -288,8 +288,18 @@ test('پذیرش سفارش و بازیابی ایجاد محموله با ره�
     await expect(seller.locator('html')).toHaveAttribute('dir', 'rtl');
     const prepare = { name: /انتخاب انبار برای ایجاد محموله/ };
     await expect(seller.getByRole('link', prepare)).toHaveCount(0);
-    await seller.getByRole('button', { name: 'پذیرش سفارش' }).click();
-    await expect(seller.getByText('سفارش پذیرفته شد.', { exact: true })).toBeVisible();
+    // The server-rendered button may be visible before the action handler is attached.
+    const accept = seller.getByRole('button', { name: 'پذیرش سفارش' });
+    await expect(seller.locator('form').filter({ has: accept })).toHaveAttribute(
+      'data-ready',
+      'true',
+      { timeout: 15_000 },
+    );
+    await accept.click();
+    await expect.poll(() => writes, { timeout: 15_000 }).toEqual(['/v1' + orderPath + '/confirm']);
+    await expect(seller.getByText('سفارش پذیرفته شد.', { exact: true })).toBeVisible({
+      timeout: 15_000,
+    });
     await seller.getByRole('link', prepare).click();
     await seller.getByRole('link', { name: new RegExp(warehouse.name) }).click();
     const form = seller.getByRole('form', { name: 'ایجاد محموله' });
