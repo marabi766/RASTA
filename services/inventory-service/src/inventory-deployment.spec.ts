@@ -16,7 +16,7 @@ import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { PrismaService } from './prisma/prisma.service';
 import { ReservationExpiry } from './reservation/expiry';
-import { ReservationRepository } from './reservation/reservation.repository';
+import { ReservationRepository, type ReservationRow } from './reservation/reservation.repository';
 import { ReservationSweeper } from './reservation/reservation.sweeper';
 import { IdempotencyStore } from './shared/idempotency';
 import { StockRepository } from './stock/stock.repository';
@@ -64,21 +64,49 @@ function fixture() {
     onHandQuantity: 2,
     reservedQuantity: 2,
   };
-  const due = ['one', 'two'].map((id) => ({
+  const createdAt = new Date('2026-01-01T11:00:00Z');
+  const due = ['one', 'two'].map<ReservationRow>((id) => ({
     id,
     organizationId: owner,
     holderOrganizationId: owner,
+    warehouseId,
     stockItemId,
     status: 'ACTIVE',
     expiresAt: at,
     quantity: 1,
     orderReference: null,
+    createdAt,
+    createdBy: 'USR_TEST',
+    endedAt: null,
+    endedBy: null,
+    updatedAt: createdAt,
+    version: 1,
   }));
+  const end: ReservationRepository['end'] = async (_tx, key, status, actor, endedAt) => {
+    const index = due.findIndex(
+      (row) =>
+        row.organizationId === key.organizationId &&
+        row.id === key.id &&
+        row.status === 'ACTIVE' &&
+        row.version === key.version,
+    );
+    const row = due[index];
+    if (!row) return null;
+    due.splice(index, 1);
+    return {
+      ...row,
+      status,
+      endedBy: actor,
+      endedAt,
+      updatedAt: endedAt,
+      version: row.version + 1,
+    };
+  };
   const reservations = {
     // Even a stale second scan must not release the same reservation twice.
     dueItems: jest.fn(async () => [{ organizationId: owner, stockItemId }]),
     lockExpirable: jest.fn(async () => due.slice()),
-    end: jest.fn(async () => due.shift()),
+    end: jest.fn(end),
     dueQuantity: jest.fn(async () => due.length),
     overdueCount: jest.fn(async () => due.length),
   };
@@ -283,7 +311,9 @@ it.each([
         f.sampleOutbox,
         f.client,
         f.reservations.dueItems,
+        f.reservations.end,
         f.prisma.transaction,
+        f.stock.move,
         f.stock.insertMovement,
         f.enqueue,
       ])
@@ -311,14 +341,25 @@ it.each([
         failed: 0,
         backlogged: 0,
       });
-      await expect(sweeper.runOnce()).resolves.toMatchObject({ expired: 0, failed: 0 });
+      await expect(sweeper.runOnce()).resolves.toMatchObject({ due: 1, expired: 0, failed: 0 });
       expect(f.stock.lock).toHaveBeenCalledWith(f.tx, owner, stockItemId, { skipLocked: true });
       expect(f.reservations.lockExpirable).toHaveBeenCalledWith(f.tx, owner, stockItemId, 2);
-      expect(f.item.reservedQuantity).toBe(0);
+      expect(f.item).toMatchObject({ onHandQuantity: 2, reservedQuantity: 0 });
       expect(f.reservations.end).toHaveBeenCalledTimes(2);
+      expect(f.stock.move).toHaveBeenCalledTimes(2);
       expect(f.stock.insertMovement).toHaveBeenCalledTimes(2);
       expect(f.enqueue).toHaveBeenCalledTimes(2);
       for (const reservationId of ['one', 'two']) {
+        expect(f.stock.insertMovement).toHaveBeenCalledWith(
+          f.tx,
+          expect.objectContaining({
+            type: 'RELEASE',
+            reservationId,
+            onHandDelta: 0,
+            reservedDelta: -1,
+            actor: SERVICE_NAME,
+          }),
+        );
         expect(f.enqueue).toHaveBeenCalledWith(
           f.tx,
           expect.objectContaining({
