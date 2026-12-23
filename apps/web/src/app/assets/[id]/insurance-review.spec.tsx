@@ -11,7 +11,7 @@ import {
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession } from '@/server/current-session';
 import { AssetRecords } from './AssetRecords';
-import { InsuranceReview } from './InsuranceReview';
+import { HistoryReceipt, InsuranceReview } from './InsuranceReview';
 import type * as InsuranceActions from './insurance-actions';
 import { submitInsuranceReview } from './insurance-actions';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
@@ -2098,6 +2098,123 @@ describe('saved renewal simulation against its source policy', () => {
   };
 
   const receiptLimits = { name: 'مقایسهٔ رسید تمدید با سقف‌ها' };
+
+  const pendingSlot = 'rasta:insurance:renewal';
+  const pending = 'opaque-pending-renewal';
+  const earlier = { name: /^مشاهدهٔ رسید قبلی تمدید شمارهٔ ۱/ };
+  const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+  const recoveryView = (history: boolean) => {
+    const policyReview = { ...review, renewalPolicyId: source.id, recoveryKey: 'renewal', preview };
+    return history ? (
+      <HistoryReceipt
+        allowPending
+        review={policyReview}
+        recoveryKey={policyReview.recoveryKey}
+        policyNumber={source.policyNumber}
+        samples={samples}
+      />
+    ) : (
+      <InsuranceReview {...choiceProps} requireSelection review={policyReview} />
+    );
+  };
+
+  it.each([false, true])(
+    'reads older renewals after a failed status check and retries only the pending request (history %s)',
+    async (history) => {
+      const foreign = 'opaque-foreign';
+      const saved = JSON.stringify([pending, reference, foreign, reference]);
+      sessionStorage.setItem(pendingSlot, pending);
+      sessionStorage.setItem(slot, saved);
+      sessionStorage.setItem('rasta:insurance:other:receipt', 'other-policy');
+      const original = { ...sessionStorage };
+      if (history) action.mockRejectedValueOnce(new Error('lost status'));
+      else action.mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'substituted' });
+      action
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockResolvedValueOnce({ ...receipt, sample: 'sampleA', offer });
+
+      const retry = history ? { name: /پیگیری وضعیت شبیه‌سازی تمدید/ } : status;
+      const { container } = render(recoveryView(history));
+      expect(screen.getAllByRole('button')).toEqual([screen.getByRole('button', retry)]);
+      fireEvent.click(screen.getByRole('button', retry));
+      const older = await screen.findByRole('button', earlier);
+      const denied = screen.getByRole('button', { name: /^مشاهدهٔ رسید قبلی تمدید شمارهٔ ۲/ });
+      expect(screen.getAllByRole('button')).toEqual([
+        screen.getByRole('button', retry),
+        older,
+        denied,
+      ]);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(container).not.toHaveTextContent(/ریال|opaque-|other-policy/);
+      fireEvent.click(older);
+      expect(
+        await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB }),
+      ).toBeVisible();
+      expect(container).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect(container).toHaveTextContent('بیمه‌نامهٔ فعلی تمدید نشد.');
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.queryByRole('radio')).toBeNull();
+      expect({ ...sessionStorage }).toEqual(original);
+
+      fireEvent.click(denied);
+      expect(await screen.findByText(/رسید در دسترس نیست/)).toBeVisible();
+      expect(container).not.toHaveTextContent(/ریال|رسید شبیه‌سازی بیمه‌گر/);
+      expect(container.innerHTML).not.toContain(foreign);
+      expect({ ...sessionStorage }).toEqual(original);
+      fireEvent.click(screen.getByRole('button', retry));
+      expect(
+        await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleA }),
+      ).toBeVisible();
+      expect(screen.queryByRole('button', earlier)).toBeNull();
+      expect(screen.queryByRole('button', retry)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(sessionStorage.getItem(pendingSlot)).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(JSON.stringify([pending, reference, foreign]));
+      expect(
+        action.mock.calls.map(([asset, policy, previous, form]) => [
+          asset,
+          policy,
+          previous,
+          ...form.entries(),
+        ]),
+      ).toEqual(
+        [pending, reference, foreign, pending].map((ref) => [
+          review.assetId,
+          source.id,
+          { kind: 'IDLE' },
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, ref],
+        ]),
+      );
+    },
+  );
+
+  it('hides earlier renewal terms on a scope change and requires fresh verification on return', async () => {
+    sessionStorage.setItem(pendingSlot, pending);
+    sessionStorage.setItem(slot, reference);
+    action
+      .mockRejectedValueOnce(new Error('lost status'))
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_ORGANIZATION' });
+    const view = render(recoveryView(false));
+    fireEvent.click(screen.getByRole('button', status));
+    fireEvent.click(await screen.findByRole('button', earlier));
+    expect(
+      await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB }),
+    ).toBeVisible();
+    view.rerender(page(source.validTo, null, false, 'another-scope'));
+    expect(screen.queryByRole('button', earlier)).toBeNull();
+    expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    view.rerender(recoveryView(false));
+    expect(screen.queryByRole('button', earlier)).toBeNull();
+    fireEvent.click(screen.getByRole('button', status));
+    expect(await screen.findByText(/عضویت در همان سازمان/)).toBeVisible();
+    expect(screen.queryByRole('button', earlier)).toBeNull();
+    expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    expect({ ...sessionStorage }).toEqual({ [pendingSlot]: pending, [slot]: reference });
+    expect(action).toHaveBeenCalledTimes(3);
+  });
 
   it('clears the open history receipt when the same policy changes recovery scope', async () => {
     sessionStorage.setItem(slot, reference);

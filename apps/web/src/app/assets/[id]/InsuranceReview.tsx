@@ -217,13 +217,14 @@ function RenewalComparison({
 type LocalState =
   | (InsuranceReviewState & {
       recoveryReference?: string;
+      statusRetry?: boolean;
       reopened?: true;
       restarted?: true;
       restartFailed?: true;
     })
   | { kind: 'REVIEW_RETRY'; sample: keyof Labels }
   | { kind: 'STATUS_REFUSED'; confirmation: string; reason: RefusalReason }
-  | { kind: 'SAVED_RECEIPT' | 'RECEIPT_RETRY'; reference: string }
+  | { kind: 'SAVED_RECEIPT' | 'RECEIPT_RETRY'; reference: string; statusRetry?: boolean }
   | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' | 'RECEIPT_UNAVAILABLE' };
 
 type RefusalReason = Extract<InsuranceReviewState, { kind: 'REFUSED' }>['reason'];
@@ -745,10 +746,10 @@ function subscribeToReceipts(refresh: () => void): () => void {
   };
 }
 
-function receiptSnapshot(slot: string | undefined): string | null {
+function receiptSnapshot(slot: string | undefined, pendingReference = ''): string | null {
   try {
-    // Pending recovery takes precedence over all saved receipts.
-    return slot && !sessionStorage.getItem(slot)
+    // Only the read-only history for this exact unresolved request can opt in.
+    return slot && (sessionStorage.getItem(slot) ?? '') === pendingReference
       ? (sessionStorage.getItem(receiptSlot(slot)) ?? '')
       : null;
   } catch {
@@ -821,6 +822,32 @@ function useReceiptScopeActive(): () => boolean {
   return () => active.current;
 }
 
+async function readReceiptStatus(
+  review: ReceiptScope,
+  reference: string,
+): Promise<InsuranceReviewState> {
+  const form = new FormData();
+  form.set(CSRF_FIELD, review.csrfToken);
+  form.set(
+    review.renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD,
+    reference,
+  );
+  try {
+    return await submitInsuranceReview(
+      review.assetId,
+      review.renewalPolicyId,
+      { kind: 'IDLE' },
+      form,
+    );
+  } catch {
+    return { kind: 'RETRY', confirmation: reference };
+  }
+}
+
+function isTransientStatus(result: InsuranceReviewState): boolean {
+  return result.kind === 'RETRY' || result.kind === 'UNCONFIRMED' || result.kind === 'IN_PROGRESS';
+}
+
 async function reopenReceipt(
   review: ReceiptScope,
   slot: string,
@@ -835,29 +862,13 @@ async function reopenReceipt(
     if (pendingSnapshot(slot) !== reference) return retry;
   } else if (!receiptReferences(receiptSnapshot(slot)).includes(reference))
     return { kind: 'RECEIPT_UNAVAILABLE' };
-  const form = new FormData();
-  form.set(CSRF_FIELD, review.csrfToken);
-  form.set(
-    review.renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD,
-    reference,
-  );
-  let result: InsuranceReviewState;
-  try {
-    result = await submitInsuranceReview(
-      review.assetId,
-      review.renewalPolicyId,
-      { kind: 'IDLE' },
-      form,
-    );
-  } catch {
-    return retry;
-  }
+  const result = await readReceiptStatus(review, reference);
   // Ignore responses for a discarded scope before changing its saved references.
   if (!isActive()) return retry;
   if (result.kind === 'REFUSED') return result;
   if (source === 'PENDING') {
     // A failed lookup says nothing about whether the original request completed.
-    if (result.kind !== 'SIMULATED') return retry;
+    if (result.kind !== 'SIMULATED') return { ...retry, statusRetry: isTransientStatus(result) };
     try {
       if (!finishPending(slot, reference, true)) return retry;
     } catch {
@@ -1358,6 +1369,100 @@ function SavedReceiptComparison({
   );
 }
 
+type EarlierRenewalsProps = {
+  review: ReceiptScope;
+  samples: Labels;
+  slot: string;
+  pendingReference: string;
+  policyLabel?: string;
+};
+
+function EarlierRenewals(props: EarlierRenewalsProps): ReactElement | null {
+  const { slot, pendingReference, review } = props;
+  const raw = useSyncExternalStore(
+    subscribeToReceipts,
+    () => receiptSnapshot(slot, pendingReference),
+    () => null,
+  );
+  if (!raw || review.renewalPolicyId === null || !isReference(pendingReference)) return null;
+  const references = receiptReferences(raw).filter((ref) => ref !== pendingReference);
+  if (!references.length) return null;
+  // Discard verified terms on any change to the pending request or saved list.
+  return (
+    <EarlierReceiptList
+      key={JSON.stringify([pendingReference, references])}
+      {...props}
+      references={references}
+    />
+  );
+}
+
+function EarlierReceiptList({
+  review,
+  samples,
+  slot,
+  pendingReference,
+  policyLabel = '',
+  references,
+}: EarlierRenewalsProps & { references: string[] }): ReactElement {
+  const [lookup, check, busy] = useActionState(
+    async (_previous: unknown, reference: string): Promise<InsuranceReviewState | null> => {
+      const current = () =>
+        receiptReferences(receiptSnapshot(slot, pendingReference)).includes(reference);
+      if (reference === pendingReference || !current()) return null;
+      // Reading an older receipt must never finish recovery or modify saved references.
+      const result = await readReceiptStatus(review, reference);
+      return current() ? result : null;
+    },
+    null,
+  );
+  const result = busy ? null : lookup;
+  return (
+    <div dir="rtl" aria-live="polite" className="mt-3 flex flex-col items-start gap-2">
+      <p className="text-sm">
+        این رسیدها مربوط به تمدیدهای آزمایشی قبلی‌اند و نتیجهٔ درخواست در انتظار را نشان نمی‌دهند.
+      </p>
+      {references.map((reference, index) => {
+        const title = 'مشاهدهٔ رسید قبلی تمدید شمارهٔ ' + toPersianDigits(String(index + 1));
+        return (
+          <Button
+            key={reference}
+            type="button"
+            tone="secondary"
+            disabled={busy}
+            aria-label={title + policyLabel}
+            onClick={() => startTransition(() => check(reference))}
+          >
+            {title}
+          </Button>
+        );
+      })}
+      {busy && <p>در حال بررسی رسید قبلی…</p>}
+      {result?.kind === 'SIMULATED' ? (
+        <OfferTerms
+          state={result}
+          eligibleSamples={SAMPLES}
+          samples={samples}
+          review={review}
+          refresh={undefined}
+          renewalHref={undefined}
+          source={undefined}
+          quote={undefined}
+          overlapCandidates={undefined}
+        />
+      ) : result ? (
+        <Alert tone="info">
+          {result.kind === 'REFUSED'
+            ? reviewMessage(result)
+            : isTransientStatus(result)
+              ? RECEIPT_RETRY_MESSAGE
+              : RECEIPT_UNAVAILABLE_MESSAGE}
+        </Alert>
+      ) : null}
+    </div>
+  );
+}
+
 type HistoryProps = {
   allowPending: boolean;
   refresh?: InsurancePolicySummary['verificationRefresh'];
@@ -1488,6 +1593,15 @@ function ReceiptHistory({
         >
           {pending ? 'در حال بررسی وضعیت…' : label}
         </Button>
+        {renewal && result?.kind === 'RECEIPT_RETRY' && result.statusRetry && (
+          <EarlierRenewals
+            review={review}
+            samples={samples}
+            slot={slot}
+            pendingReference={pendingReference}
+            policyLabel={policyLabel}
+          />
+        )}
       </div>
     );
   }
@@ -1644,19 +1758,18 @@ async function submitWithRecovery(
   try {
     result = await submit();
   } catch {
-    return { kind: 'RETRY', confirmation: reference };
+    return { kind: 'RETRY', confirmation: reference, statusRetry: !sending };
   }
   // Only a refused confirmation proves dispatch never started. A refused lookup
   // leaves the original request unresolved and must keep its status reference.
   if (result.kind === 'REFUSED' && !sending)
     return { kind: 'STATUS_REFUSED', confirmation: reference, reason: result.reason };
-  if (result.kind === 'UNCONFIRMED' || result.kind === 'IN_PROGRESS')
-    return { kind: 'RETRY', confirmation: reference };
   if (
-    result.kind === 'UNVERIFIED' ||
-    result.kind === 'STATUS_TERMS_CHANGED' ||
-    (result.kind === 'RETRY' && !result.retryConfirmation)
+    isTransientStatus(result) &&
+    !(sending && result.kind === 'RETRY' && result.retryConfirmation)
   )
+    return { kind: 'RETRY', confirmation: reference, statusRetry: !sending };
+  if (result.kind === 'UNVERIFIED' || result.kind === 'STATUS_TERMS_CHANGED')
     return { ...result, confirmation: reference };
   try {
     finishPending(slot, reference, result.kind === 'SIMULATED');
@@ -2022,6 +2135,14 @@ function OfferReview({
                     : 'تأیید شبیه‌سازی پیشنهاد'}
             </Button>
           </form>
+        )}
+        {!pending && renewal && slot && state.kind === 'RETRY' && state.statusRetry && (
+          <EarlierRenewals
+            review={review}
+            samples={samples}
+            slot={slot}
+            pendingReference={state.confirmation}
+          />
         )}
         {!pending &&
           (reviewed || (reopened && (choices.length > 0 || (comparison.active && quote)))) && (
