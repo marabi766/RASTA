@@ -73,7 +73,7 @@ const helpers = [
     'string',
     { exact: true },
   ],
-  // `z.string().trim().regex(...)`: a string schema that refuses bidi controls. Its output is a
+  // `z.string().regex(...).trim()`: a string schema that refuses bidi controls. Its output is a
   // string, so a chain through `.pipe(plainText())` keeps the string proof. It is a schema factory,
   // never a callback, and never a string value. Reached through the contracts barrel, pinned below.
   ['@rasta/contracts', 'packages/contracts/src/common/text.ts', ['plainText'], 'string-schema'],
@@ -102,6 +102,9 @@ const pins = {
   'packages/contracts/src/common/text.ts':
     '34eafe5378f3a41f3aaa19510f970df9d520119a90a000fd2a67b7d4b510fbe7',
   'packages/contracts/src/index.ts': [
+    // Provincial receipts, issuance evidence, directory names and procurement approvals.
+    // plainText and isoDateTime still come directly from common/text and common/iso-datetime.
+    '6cf8997db194fbd6c89bb8b53218d509704b0ce1f0cd4ebb96ad03ba33c4b907',
     // Shared inventory refusal export only; existing plainText/ISO helper exports unchanged.
     '123fae53aedb2976376d30cef65d48c3d3ee4ceca5cff7f514c6fe4d6fa5dc64',
     // Fleet source-seal event exports only; existing callback helper implementations unchanged.

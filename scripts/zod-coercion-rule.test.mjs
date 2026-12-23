@@ -392,21 +392,33 @@ it('reviewed helper provenance refuses unknown, missing and changed source', () 
   }
 });
 
-it('FU-069b reviewed ISO check refuses contracts barrel or package entry drift', () => {
+it('FU-069b ISO check and plainText refuse contracts barrel or package entry drift', () => {
   const root = mkdtempSync(join(tmpdir(), 'rasta-zod-contract-check-'));
   try {
     for (const file of [
       'packages/contracts/src/index.ts',
       'packages/contracts/src/common/iso-datetime.ts',
+      'packages/contracts/src/common/text.ts',
       'packages/contracts/package.json',
       'packages/contracts/src/common/pattern-refinement.ts',
     ])
       cpSync(join(ROOT, file), join(root, file));
-    const proof = () => imported(root, '@rasta/contracts', 'isoDateTime');
+    const assertBindings = (kept, message) => {
+      assert.equal(
+        imported(root, '@rasta/contracts', 'isoDateTime'),
+        kept ? 'check' : undefined,
+        message,
+      );
+      assert.equal(
+        imported(root, '@rasta/contracts', 'plainText'),
+        kept ? 'string-schema' : undefined,
+        message,
+      );
+    };
     // r1 F1: the dist entry is checked on every grant, an importer is never optional.
-    assert.equal(proof(), undefined);
+    assertBindings(false);
     contractsEntry(root);
-    assert.equal(proof(), 'check');
+    assertBindings(true);
     assert.equal(verifiedCallbackHelper(root, '@rasta/contracts', 'isoDateTime'), undefined);
     // A linted file whose own path spells the package never stands in for the import.
     mkdirSync(join(root, '@rasta'));
@@ -428,13 +440,14 @@ it('FU-069b reviewed ISO check refuses contracts barrel or package entry drift',
       [(m) => ({ ...m, unclassified: true }), false],
     ]) {
       writeFileSync(manifest, JSON.stringify(edit(original), null, 2) + '\n');
-      assert.equal(proof(), kept ? 'check' : undefined, String(edit));
+      assertBindings(kept, String(edit));
     }
     writeFileSync(manifest, '{');
-    assert.equal(proof(), undefined);
+    assertBindings(false);
     cpSync(join(ROOT, 'packages/contracts/package.json'), manifest);
+    assertBindings(true);
     appendFileSync(join(root, 'packages/contracts/src/index.ts'), '\n// changed barrel\n');
-    assert.equal(proof(), undefined);
+    assertBindings(false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -446,12 +459,14 @@ it('FU-181 refuses the stale partial contracts barrel', () => {
     for (const file of [
       'packages/contracts/src/index.ts',
       'packages/contracts/src/common/iso-datetime.ts',
+      'packages/contracts/src/common/text.ts',
       'packages/contracts/src/common/pattern-refinement.ts',
       'packages/contracts/package.json',
     ])
       cpSync(join(ROOT, file), join(root, file));
     contractsEntry(root);
     assert.equal(imported(root, '@rasta/contracts', 'isoDateTime'), 'check');
+    assert.equal(imported(root, '@rasta/contracts', 'plainText'), 'string-schema');
     const barrel = join(root, 'packages/contracts/src/index.ts');
     const stale = readFileSync(barrel, 'utf8')
       .replace(
@@ -470,10 +485,11 @@ it('FU-181 refuses the stale partial contracts barrel', () => {
     writeFileSync(barrel, stale);
     assert.equal(
       createHash('sha256').update(stale).digest('hex'),
-      // Full-run, source-seal and inventory-refusal exports remain in this derived stale fixture.
-      '3534776c084380eaa64cfe08c9f2ce48a6b0ca97f0f34aaec7c69b0556924731',
+      // Only the four exports above regress. The provincial additions remain in this rejected fixture.
+      'cdd3733b0b5fc256679c672f1480c78b34943edc913617b824a2e38b64f4cd88',
     );
     assert.equal(imported(root, '@rasta/contracts', 'isoDateTime'), undefined);
+    assert.equal(imported(root, '@rasta/contracts', 'plainText'), undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
