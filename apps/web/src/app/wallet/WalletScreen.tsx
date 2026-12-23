@@ -24,6 +24,7 @@ import {
 } from '@/lib/labels';
 import { formatJalaliDateLong, formatMoney } from '@/lib/format';
 import { transactionScope } from '@/server/province';
+import type { PaymentHistoryFilter } from '@/server/payment-intents';
 import type {
   HoldsPage,
   PaymentProviderDisclosure,
@@ -74,6 +75,13 @@ export interface WalletScreenProps {
   readonly holds: ReadResult<HoldsPage>;
   readonly transactions: ReadResult<TransactionPage>;
   readonly provider: ReadResult<PaymentProviderDisclosure>;
+  readonly scopeRejected?: boolean;
+  readonly providerRetry?: {
+    paymentId: string;
+    paymentCursor?: string;
+    mode: PaymentHistoryFilter;
+    refreshRequested: boolean;
+  };
   readonly query: InContext<TransactionListQuery>;
   readonly csrfToken: string;
   readonly submissionId: string;
@@ -198,6 +206,41 @@ function CollectionUnavailable({
         </Button>
       </form>
     </>
+  );
+}
+
+function ProviderRetry({
+  query,
+  retry,
+}: {
+  query: InContext<TransactionListQuery>;
+  retry: NonNullable<WalletScreenProps['providerRetry']>;
+}): JSX.Element {
+  // Alternate the flag so repeated GETs with the same fragment reload the page.
+  const fields = {
+    ...walletFilters(query),
+    unresolved: retry.mode === 'unresolved' ? 'true' : undefined,
+    pendingRefund: retry.mode === 'pendingRefund' ? 'true' : undefined,
+    paymentCursor: retry.paymentCursor,
+    paymentId: retry.paymentId,
+    paymentRefresh: retry.refreshRequested ? undefined : 'true',
+  };
+  return (
+    <div id="payment-history" dir="rtl" className="space-y-2">
+      <Alert tone="warning">
+        اطلاعات روش پرداخت دریافت نشد. نتیجهٔ پرداخت هنوز مشخص نیست. بررسی دوباره، پرداخت را تکرار
+        نمی‌کند.
+      </Alert>
+      <form method="get" action="/wallet#payment-history">
+        <ContextField context={query.context} />
+        {Object.entries(fields).map(([name, value]) =>
+          value ? <input key={name} type="hidden" name={name} value={value} /> : null,
+        )}
+        <Button type="submit" tone="secondary">
+          تلاش دوباره برای دریافت اطلاعات روش پرداخت
+        </Button>
+      </form>
+    </div>
   );
 }
 
@@ -342,6 +385,8 @@ export function WalletScreen({
   holds,
   transactions,
   provider,
+  providerRetry,
+  scopeRejected,
   query,
   csrfToken,
   submissionId,
@@ -407,7 +452,14 @@ export function WalletScreen({
                 releaseToken={releaseKey}
               />
             ) : null}
-            {provider.kind === 'OK' ? (
+            {scopeRejected ? (
+              <Alert tone="warning">
+                این پیوند برای سازمان فعال معتبر نیست. برای ادامه، کیف پول سازمان فعال را باز کنید.
+                <ButtonLink tone="secondary" href="/wallet">
+                  کیف پول سازمان فعال
+                </ButtonLink>
+              </Alert>
+            ) : provider.kind === 'OK' && provider.data.simulated ? (
               <>
                 {/* Worded here from the provider's `simulated` flag, never the service's
                     English sentence; the «حالت نمایشی» label itself is drawn once, above. */}
@@ -421,6 +473,8 @@ export function WalletScreen({
                   paymentRefreshFormId={paymentRefreshFormId}
                 />
               </>
+            ) : provider.kind === 'UNAVAILABLE' && providerRetry ? (
+              <ProviderRetry query={query} retry={providerRetry} />
             ) : (
               // Withheld rather than shown without its disclosure — an amount
               // field with nothing above it would look like an ordinary
