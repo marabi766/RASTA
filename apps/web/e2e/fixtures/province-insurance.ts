@@ -39,7 +39,39 @@ const offers = {
   },
 };
 
-function contract() {
+// An independently verified posting supplied by the rewards contract. Simulation
+// receipts never create postings, and a revocation offsets the same issuance once.
+export class VerifiedIssuanceFixture {
+  readonly issuanceId = 'private-verified-issuance-417';
+  readonly originalPoints = 12_345;
+  private revoked = false;
+
+  revoke(): void {
+    this.revoked = true;
+  }
+
+  get compensationPoints(): number {
+    return this.revoked ? -this.originalPoints : 0;
+  }
+}
+
+function issuanceHistory(award?: VerifiedIssuanceFixture) {
+  const { originalPoints = 0, compensationPoints = 0 } = award ?? {};
+  const remainingPoints = originalPoints + compensationPoints;
+  return {
+    source: 'FIXTURE',
+    history: award
+      ? [{ issuanceId: award.issuanceId, originalPoints, compensationPoints, remainingPoints }]
+      : [],
+    summary: {
+      originalPoints: String(originalPoints),
+      compensationPoints: String(compensationPoints),
+      remainingPoints: String(remainingPoints),
+    },
+  };
+}
+
+function contract(verified?: VerifiedIssuanceFixture) {
   const today = new Date();
   function midnight(offset: number): string {
     const date = new Date(today);
@@ -122,6 +154,7 @@ function contract() {
     resolved: [] as string[],
     rewardReads: 0,
     issuanceReads: 0,
+    stranger: { rewardReads: 0, issuanceReads: 0 },
   };
 
   // Match the exact reviewed terms for each call. A status lookup cannot mint a receipt.
@@ -213,20 +246,17 @@ function contract() {
         updatedAt: midnight(-1),
       });
     }
-    if (org === BUYER && req.url === '/v1/rewards/me') {
-      evidence.rewardReads++;
+    const rewardEvidence = org === BUYER ? evidence : evidence.stranger;
+    if (req.url === '/v1/rewards/me') {
+      rewardEvidence.rewardReads++;
       return respond(res, 200, {
-        balance: { organizationId: BUYER, userId, totalPoints: 0, lifetimeCreditMinor: '0' },
+        balance: { organizationId: org, userId, totalPoints: 0, lifetimeCreditMinor: '0' },
         rewards: [],
       });
     }
-    if (org === BUYER && req.url === '/v1/rewards/me/issuance?limit=25') {
-      evidence.issuanceReads++;
-      return respond(res, 200, {
-        source: 'FIXTURE',
-        history: [],
-        summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
-      });
+    if (req.url === '/v1/rewards/me/issuance?limit=25') {
+      rewardEvidence.issuanceReads++;
+      return respond(res, 200, issuanceHistory(org === BUYER ? verified : undefined));
     }
     if (!req.url?.startsWith(api)) return respond(res, 404);
     const resource = req.url.slice(api.length);
@@ -275,15 +305,16 @@ export function buildId(): string {
 interface InsurancePortal {
   url: string;
   evidence: ReturnType<typeof contract>['evidence'];
-  switchTenant: () => Promise<void>;
+  switchTenant: (target?: BrowserContext) => Promise<void>;
   foreignLookup: (operation: Lookup) => Promise<Response>;
 }
 
 export async function withInsurancePortal(
   context: BrowserContext,
   run: (portal: InsurancePortal) => Promise<void>,
+  verified?: VerifiedIssuanceFixture,
 ): Promise<void> {
-  const { handle, evidence, foreignLookup } = contract();
+  const { handle, evidence, foreignLookup } = contract(verified);
   const gateway = createServer(handle);
   const secret = randomBytes(32).toString('hex');
   let child: ChildProcess | undefined;
@@ -329,7 +360,7 @@ export async function withInsurancePortal(
     await run({
       url: url + path,
       evidence,
-      switchTenant: () => signInMember(context, url, secret, customer(STRANGER)),
+      switchTenant: (target = context) => signInMember(target, url, secret, customer(STRANGER)),
       foreignLookup: (operation) => foreignLookup(origin, operation),
     });
   } finally {

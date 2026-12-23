@@ -6,11 +6,18 @@ import {
   ownerName,
   policyNumber,
   strangerName,
+  VerifiedIssuanceFixture,
   withInsurancePortal,
 } from './fixtures/province-insurance';
 
 const sale = { sample: 'بیمه‌گر نمونهٔ ب', premium: '۵۱۰٬۰۰۰', deductible: '۲۵٬۰۰۰' };
 const renewal = { sample: 'بیمه‌گر نمونهٔ الف', premium: '۵۰۰٬۰۰۰', deductible: '۳۵٬۰۰۰' };
+
+async function checkNoPurchaseRewards(page: Page): Promise<void> {
+  await expect(page.getByText('در این فهرست امتیازی برای نمایش وجود ندارد')).toBeVisible();
+  const balance = page.locator('dl').filter({ hasText: 'موجودی فعلی امتیازهای من' });
+  await expect(balance.locator('dd')).toHaveText('۰');
+}
 
 async function checkHistory(page: Page): Promise<void> {
   const row = page.getByTestId('policy-list').locator(':scope > li');
@@ -42,7 +49,7 @@ test('provincial insurance | contract fixture | sale and renewal recover once wi
     async function checkNoRewards(): Promise<void> {
       const { rewardReads, issuanceReads } = evidence;
       await rewards.goto(new URL('/rewards', url).href);
-      await expect(rewards.getByText('در این فهرست امتیازی برای نمایش وجود ندارد')).toBeVisible();
+      await checkNoPurchaseRewards(rewards);
       await expect(
         rewards.getByText('هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است'),
       ).toBeVisible();
@@ -183,4 +190,90 @@ test('provincial insurance | contract fixture | sale and renewal recover once wi
     expect(evidence.issued).toEqual(['NEW_SALE', 'RENEWAL_SIMULATION']);
     expect(buildId()).toBe(pinned);
   });
+});
+
+test('provincial insurance | verified issuance contract | only the owner sees the award and its reversal on refresh', async ({
+  page,
+  browser,
+}, info) => {
+  test.setTimeout(60_000);
+  const pinned = buildId();
+  info.annotations.push({ type: 'fixture web build', description: pinned });
+  const award = new VerifiedIssuanceFixture();
+  const points = '۱۲٬۳۴۵';
+  const privateFields = [award.issuanceId, 'issuanceId', policyNumber, insurerName];
+  await withInsurancePortal(
+    page.context(),
+    async ({ url, evidence, switchTenant }) => {
+      const rewards = new URL('/rewards', url).href;
+      const history = page.locator('section[aria-labelledby="issuance"]');
+      const summary = history.locator('h3 + dl dd');
+      const row = history.locator('details li');
+      const other = await browser.newPage();
+
+      async function checkOtherTenant(): Promise<void> {
+        const { rewardReads, issuanceReads } = evidence.stranger;
+        const response = await other.goto(rewards);
+        expect(response?.status()).toBe(200);
+        await expect(other.getByText(strangerName, { exact: true })).toBeVisible();
+        await checkNoPurchaseRewards(other);
+        await expect(
+          other.getByText('هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است'),
+        ).toBeVisible();
+        expect(evidence.stranger.rewardReads).toBeGreaterThan(rewardReads);
+        expect(evidence.stranger.issuanceReads).toBeGreaterThan(issuanceReads);
+        const hidden = [
+          ...privateFields,
+          ownerName,
+          points,
+          String(award.originalPoints),
+          'صدور ۱',
+          'باطل‌شده',
+          'جمع امتیازهای صدور در کل سابقه',
+        ];
+        expectNotDisclosed(await response?.text(), hidden);
+        expectNotDisclosed(await other.content(), hidden);
+      }
+
+      try {
+        await switchTenant(other.context());
+        const initial = await page.goto(rewards);
+        expect(initial?.status()).toBe(200);
+        await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+        await expect(page.getByText(ownerName, { exact: true })).toBeVisible();
+        await checkNoPurchaseRewards(page);
+        await expect(history.getByText(/قابل خرج یا تبدیل به اعتبار نیستند/)).toBeVisible();
+        await expect(summary).toHaveText([points, '۰', points]);
+        await history.getByText('جزئیات ۱ مورد صدور', { exact: true }).click();
+        await expect(row.getByRole('heading', { name: 'صدور ۱', exact: true })).toBeVisible();
+        await expect(row.locator('dd')).toHaveText([points, '۰', points]);
+        expectNotDisclosed(await initial?.text(), privateFields);
+        expectNotDisclosed(await page.content(), privateFields);
+        await checkOtherTenant();
+
+        const { rewardReads, issuanceReads } = evidence;
+        award.revoke();
+        const reloaded = await page.reload();
+        expect(reloaded?.status()).toBe(200);
+        await expect(page.getByText(ownerName, { exact: true })).toBeVisible();
+        const corrected = [points, '−' + points, '۰'];
+        await expect(summary).toHaveText(corrected);
+        await history.getByText('جزئیات ۱ مورد صدور', { exact: true }).click();
+        await expect(row.getByRole('heading', { name: 'صدور ۱ (باطل‌شده)' })).toBeVisible();
+        await expect(row.locator('dd')).toHaveText(corrected);
+        expect(evidence.rewardReads).toBeGreaterThan(rewardReads);
+        expect(evidence.issuanceReads).toBeGreaterThan(issuanceReads);
+        await checkNoPurchaseRewards(page);
+        expectNotDisclosed(await page.content(), privateFields);
+        expectNotDisclosed(await reloaded?.text(), privateFields);
+        await checkOtherTenant();
+        expect(evidence.calls).toEqual([]);
+        expect(evidence.issued).toEqual([]);
+        expect(buildId()).toBe(pinned);
+      } finally {
+        await other.close();
+      }
+    },
+    award,
+  );
 });
