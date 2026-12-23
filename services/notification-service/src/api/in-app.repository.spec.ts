@@ -278,7 +278,7 @@ describe('in-app deployment scope', () => {
     expect(enqueue).not.toHaveBeenCalled();
   });
 
-  it('denies all rows for an empty selection and accepts both enabled policy rules', async () => {
+  it('denies all rows for an empty selection and accepts enabled insurance rules', async () => {
     const empty = harness(new Map());
     await empty.repository.findOwned(actor, 'NTN_RETAINED', now);
     expect(empty.findFirst).toHaveBeenCalledWith({
@@ -297,6 +297,7 @@ describe('in-app deployment scope', () => {
           in: [
             'insurance.expiring',
             'insurance.expired',
+            'insurance.recorded',
             'insurance.claim-opened',
             'insurance.claim-document-attached',
             'insurance.claim-review-started',

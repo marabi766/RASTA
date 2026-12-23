@@ -14,6 +14,7 @@ import type { NotificationRepository } from '../notification/notification.reposi
 import { LeaseLostError, type ResolvedRecipient } from '../notification/notification.repository';
 import type { RecipientPort } from '../recipients/recipient.port';
 import { RecipientResolutionError } from '../recipients/recipient.port';
+import { isCurrentPolicyOwner, type ReadPolicyStanding } from './policy-standing';
 import { ruleForKey, TEMPLATE_CATALOGUE_VERSION, type NotificationRule } from '../rules/rules';
 import { renderInApp, RenderError, type RenderedInApp } from '../rules/render';
 import { emailTemplateForRule } from '../channels/email-templates';
@@ -34,6 +35,7 @@ import {
 } from '../observability/metrics';
 
 export interface ResolutionWorkerOptions {
+  readonly readPolicyStanding?: ReadPolicyStanding;
   readonly pollIntervalMs: number;
   readonly batchSize: number;
   readonly leaseSeconds: number;
@@ -246,6 +248,24 @@ export class ResolutionWorker implements OnApplicationShutdown {
     if (candidates.length === 0) {
       await this.suppress(intent, SUPPRESSION_REASONS.NO_ELIGIBLE_RECIPIENT);
       return;
+    }
+
+    if (rule.requiresCurrentPolicyOwner) {
+      let current;
+      try {
+        current = await workerOperation(() =>
+          isCurrentPolicyOwner(intent, this.options.readPolicyStanding),
+        );
+      } catch (error) {
+        this.boundary.assertActive();
+        await this.defer(intent, error);
+        return;
+      }
+      this.boundary.assertActive();
+      if (!current) {
+        await this.suppress(intent, SUPPRESSION_REASONS.NO_ELIGIBLE_RECIPIENT);
+        return;
+      }
     }
 
     const rendered = this.render(rule, intent);

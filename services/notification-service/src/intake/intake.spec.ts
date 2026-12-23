@@ -2,10 +2,84 @@ import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { rewardGranted, rewardLevelChanged } from '../../test/reward-granted';
+import { insuranceRecorded } from '../../test/insurance-recorded';
 import { rulesForProfile } from '../rules/rules';
 import { decideIntake, ID_PREFIX, newId, PoisonEventError, POISON_REASONS } from './intake';
 
 const delivery = Object.freeze({ topic: 'rasta.insurance.v1', partition: 0 });
+
+describe('policy recording intake', () => {
+  const event = insuranceRecorded('ORG-SEED-1', 0);
+
+  it('deduplicates within one tenure, keeping only the link and ownership check', () => {
+    const first = decideIntake(
+      {
+        ...event,
+        payload: { ...event.payload, premiumMinor: '123456789', policyNumber: 'private' },
+      },
+      delivery,
+    );
+    const replay = decideIntake({ ...event, eventId: ulid(), streamSeq: 2 }, delivery);
+    const returned = decideIntake(
+      {
+        ...event,
+        eventId: ulid(),
+        streamSeq: 3,
+        payload: { ...event.payload, ownershipGeneration: 2 },
+      },
+      delivery,
+    );
+    if (first.kind !== 'INTENT' || replay.kind !== 'INTENT' || returned.kind !== 'INTENT') {
+      throw new Error('expected recording intents');
+    }
+    expect(first.intent.contextData).toStrictEqual({
+      assetId: 'AST-SEED-1',
+      ownershipGeneration: 0,
+    });
+    expect(first.intent.dedupeKey).toBe(replay.intent.dedupeKey);
+    expect(first.intent.dedupeKey).not.toBe(returned.intent.dedupeKey);
+  });
+
+  it.each([undefined, null, -1, 0.1, '1', Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid ownership generation %#',
+    (ownershipGeneration) => {
+      expect(() =>
+        decideIntake(
+          {
+            ...event,
+            payload: { ...event.payload, ownershipGeneration },
+          },
+          delivery,
+        ),
+      ).toThrow(PoisonEventError);
+    },
+  );
+
+  it.each([
+    { tenantId: 'ORG-SEED-2' },
+    { eventVersion: 2 },
+    { producer: 'other-service' },
+    { aggregateType: 'Asset' },
+    { aggregateId: 'INS_' + ulid() },
+    { streamKey: 'INS_' + ulid() },
+    { streamSeq: undefined },
+    { streamSeq: 0 },
+    { payload: { ...event.payload, assetId: '../private' } },
+    { payload: { ...event.payload, policyId: 'invalid' } },
+  ])('refuses mismatched policy or source %#', (overrides) => {
+    expect(() => decideIntake({ ...event, ...overrides }, delivery)).toThrow(PoisonEventError);
+  });
+
+  it('requires the insurance topic and module', () => {
+    expect(() => decideIntake(event, { ...delivery, topic: 'rasta.economic.v1' })).toThrow(
+      PoisonEventError,
+    );
+    const parts = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    expect(decideIntake(event, delivery, parts)).toEqual({ kind: 'IGNORED' });
+  });
+});
 
 describe('reward grant intake', () => {
   const rules = rulesForProfile(
@@ -179,7 +253,7 @@ function envelope(overrides: Partial<EventEnvelope> = {}): EventEnvelope {
 
 describe('intake decision', () => {
   it('ignores an event no rule claims, writing nothing', () => {
-    expect(decideIntake(envelope({ eventName: 'INSURANCE_RECORDED' }), delivery)).toEqual({
+    expect(decideIntake(envelope({ eventName: 'MAINTENANCE_CREATED' }), delivery)).toEqual({
       kind: 'IGNORED',
     });
   });

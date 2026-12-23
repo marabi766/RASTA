@@ -2,6 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { registry } from '@rasta/observability';
 import { InternalTokenService, tryGetContext } from '@rasta/nest-common';
 import type { NotificationIntent } from '../generated/prisma';
+import { insuranceRecorded } from '../../test/insurance-recorded';
+import { decideIntake } from '../intake/intake';
+import type { ReadPolicyStanding } from './policy-standing';
 import {
   LeaseLostError,
   type NotificationRepository,
@@ -159,6 +162,93 @@ async function counter(name: string, labels: Record<string, string>): Promise<nu
   );
   return sample?.value ?? 0;
 }
+
+describe('policy recording at dispatch', () => {
+  const organizationId = 'ORG-SEED-1';
+  const event = insuranceRecorded(organizationId, 2);
+  const standing = {
+    transferred: false,
+    counts: true,
+    organizationId,
+    assetId: event.payload.assetId,
+    policyId: event.aggregateId,
+    ownershipGeneration: 2,
+  };
+
+  async function resolveRecording(readPolicyStanding?: ReadPolicyStanding) {
+    const decision = decideIntake(event, { topic: 'rasta.insurance.v1', partition: 0 });
+    if (decision.kind !== 'INTENT') throw new Error('Expected recording intent');
+    const repo = fakeRepository([intent(decision.intent)]);
+    const directory = port(async () => ({
+      recipients: [
+        { userId: 'USR-ONE', role: 'FLEET_MANAGER', email: 'synthetic@example.invalid' },
+        { userId: 'USR-TWO', role: 'DRIVER', email: null },
+      ],
+      truncated: false,
+    }));
+    const logger = silent();
+    const settings = readPolicyStanding ? { ...options, readPolicyStanding } : options;
+    await new ResolutionWorker(repo.repository, directory, settings, logger).tick();
+    return { repo, directory, logger };
+  }
+
+  it('checks current standing and fresh roles before a scoped inbox-only dispatch', async () => {
+    const read = jest.fn(async () => standing);
+    const { repo, directory } = await resolveRecording(read);
+    expect(read).toHaveBeenCalledWith({
+      organizationId,
+      assetId: event.payload.assetId,
+      policyId: event.aggregateId,
+      correlationId: event.correlationId,
+    });
+    expect(directory.queries).toMatchObject([{ organizationId, fresh: true }]);
+    expect(repo.dispatched).toMatchObject([
+      {
+        recipients: [{ userId: 'USR-ONE', role: 'FLEET_MANAGER', email: null }],
+        emailTemplate: null,
+        rule: { requiresScopedOptIn: true, category: 'POLICIES' },
+        rendered: {
+          title: 'ثبت بیمه‌نامه در رستا',
+          body: expect.stringContaining('به معنای تأیید صدور بیمه‌نامه از سوی بیمه‌گر نیست'),
+          actionPath: '/assets/AST-SEED-1',
+        },
+      },
+    ]);
+  });
+
+  it.each([
+    { transferred: false, counts: false, reason: 'NOT_CURRENT_OWNER' },
+    { ...standing, organizationId: 'ORG-SEED-2' },
+    { ...standing, assetId: 'AST-SEED-2' },
+    { ...standing, policyId: 'INS_01ARZ3NDEKTSV4RRFFQ69G5FAV' },
+    { ...standing, ownershipGeneration: 4 },
+    { ...standing, ownershipGeneration: 1 },
+  ])('suppresses a non-owner or mismatched standing %#', async (response) => {
+    const { repo } = await resolveRecording(async () => response);
+    expect(repo.suppressed).toMatchObject([{ reason: 'NO_ELIGIBLE_RECIPIENT' }]);
+    expect(repo.dispatched).toEqual([]);
+    expect(repo.deferred).toEqual([]);
+  });
+
+  it.each([
+    { read: undefined, reason: 'UNREACHABLE' },
+    {
+      read: async () => {
+        throw new Error('private upstream content');
+      },
+      reason: 'UNREACHABLE',
+    },
+    {
+      read: async () => ({ ...standing, ownershipGeneration: undefined }),
+      reason: 'MALFORMED_RESPONSE',
+    },
+  ])('defers without disclosing authority failures %#', async ({ read, reason }) => {
+    const { repo, logger } = await resolveRecording(read);
+    expect(repo.dispatched).toEqual([]);
+    expect(repo.deferred).toMatchObject([{ errorClass: reason }]);
+    expect(logger.lines.join(' ')).not.toContain('private upstream content');
+  });
+});
 
 describe('ResolutionWorker', () => {
   it.each([
