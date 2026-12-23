@@ -1,6 +1,6 @@
 import { insuranceIssuanceSignalSchema, organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
-import type { EconomicEnv } from '../config/env';
+import { type EconomicEnv, moduleSelected } from '../config/env';
 import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
   issuanceHistoryDefaultLimit,
@@ -8,7 +8,11 @@ import {
   issuanceHistoryMaxLimit,
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
-import { completionRecord, LocalPurchaseDispatcher } from './purchase-dispatcher';
+import {
+  completionRecord,
+  LocalPurchaseDispatcher,
+  matchesCompletion,
+} from './purchase-dispatcher';
 import {
   type PurchaseCompletionResult,
   purchaseHistoryRequest,
@@ -66,6 +70,11 @@ export const storedSignals = retained.extend({
   ),
 });
 
+const retainedStart = retainedSignals.safeExtend({
+  purchaseLimit: start.shape.purchaseLimit,
+  issuanceLimit: start.shape.issuanceLimit,
+});
+type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
 type ReplayResult = {
   purchases: PurchaseCompletionResult[];
   issuances: Awaited<ReturnType<LocalIssuanceDispatcher['dispatch']>>[];
@@ -133,20 +142,74 @@ export class RewardFixtureRecovery {
    * sources with no posted history. Results follow input order. Pause each
    * stream on uncertainty so later awards cannot consume its cap first.
    * Retry the original batch and cutoff. No payloads enter checkpoints. */
-  async replayRetained(
+  async replayRetained(input: unknown, asOf: Date, env: FixtureEnv): Promise<ReplayResult | null> {
+    const cutoff = z.date().safeParse(asOf).data?.getTime();
+    const batch = retainedSignals.safeParse(input).data;
+    if (cutoff === undefined || !batch) return null;
+    return this.#replay(batch, cutoff, env);
+  }
+
+  /** Retry the entire retained input on delivery uncertainty. Once delivered,
+   * resume only the scan via runTenant(scan.next) or its saved checkpoint. */
+  async runRetained(
     input: unknown,
     asOf: Date,
-    env: Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>,
-  ): Promise<ReplayResult | null> {
+    maxPages: number,
+    env: FixtureEnv,
+  ): Promise<{ delivery: ReplayResult; scan: RecoveryRun | null } | null> {
     const cutoff = z.date().safeParse(asOf).data?.getTime();
+    const budget = pageBudget.safeParse(maxPages).data;
+    const profile = env.RASTA_PROVINCE_PROFILE;
     if (
       cutoff === undefined ||
+      !budget ||
+      env.NODE_ENV !== 'test' ||
+      !moduleSelected(profile, 'rewards')
+    )
+      return null;
+    const batch = retainedStart.safeParse(input).data;
+    const parts = moduleSelected(profile, 'parts');
+    const insurance = moduleSelected(profile, 'insurance');
+    if (
+      !batch ||
+      (!batch.purchases.length && !batch.issuances.length) ||
+      (!parts && batch.purchases.length) ||
+      (!insurance && batch.issuances.length) ||
+      !batch.purchases.every((record) => {
+        const claim = record.payload.payload;
+        return (
+          matchesCompletion(record) &&
+          record.aggregateId === claim.settlementId &&
+          BigInt(claim.grossAmountMinor) ===
+            BigInt(claim.commissionAmountMinor) + BigInt(claim.netAmountMinor)
+        );
+      })
+    )
+      return null;
+
+    const delivery = await this.#replay(batch, cutoff, env);
+    if (!delivery) return null;
+    if (delivery.retry) return { delivery, scan: null };
+    const position = {
+      organizationId: batch.organizationId,
+      purchases: parts ? { limit: batch.purchaseLimit } : null,
+      issuances: insurance ? { limit: batch.issuanceLimit } : null,
+    };
+    const scan = await this.#run({ position, cutoff }, budget);
+    return scan && { delivery, scan };
+  }
+
+  async #replay(
+    batch: z.infer<typeof retainedSignals>,
+    cutoff: number,
+    env: FixtureEnv,
+  ): Promise<ReplayResult | null> {
+    if (
+      !canAccessPurchaseReservation(batch.organizationId) ||
       !(this.purchases instanceof PurchasePostingSimulation) ||
       !(this.issuances instanceof IssuancePostingSimulation)
     )
       return null;
-    const batch = retainedSignals.safeParse(input).data;
-    if (!batch || !canAccessPurchaseReservation(batch.organizationId)) return null;
     const { organizationId } = batch;
     const purchases = new LocalPurchaseDispatcher(this.purchases, env);
     const issuances = new LocalIssuanceDispatcher(this.issuances, env);
@@ -241,7 +304,10 @@ export class RewardFixtureRecovery {
     const budget = pageBudget.safeParse(maxPages).data;
     const request = this.#request(input, asOf);
     if (!budget || !request) return null;
+    return this.#run(request, budget);
+  }
 
+  async #run(request: RecoveryRequest, budget: number): Promise<RecoveryRun | null> {
     const pages: PageItems[] = [];
     let position = request.position;
     while (pages.length < budget) {
