@@ -4,6 +4,7 @@ import { Label } from '@radix-ui/react-label';
 import { useRef, useState, type FormEvent, type ReactElement } from 'react';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
+import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
 import type { RecognitionOutcome } from '@/server/rewards-rules';
 import { Button, controlClassName } from '@/ui';
 import { submitRecognitionRule } from './actions';
@@ -120,24 +121,32 @@ export function RecognitionRuleForm(props: Props): ReactElement {
   // Keep the version the administrator saw, even when the route refreshes during a retry.
   const [{ csrf, submission }] = useState(props);
   const [outcome, setOutcome] = useState<RecognitionOutcome | 'UNRESOLVED' | null>(null);
+  const [refusal, setRefusal] = useState<SessionRefusal | null>(null);
   const [pending, setPending] = useState(false);
   const sending = useRef(false);
   const held = useRef<FormData | null>(null);
   const retry = outcome === 'UNCONFIRMED';
-  const closed = outcome !== null && !retry && outcome !== 'INVALID' && outcome !== 'UNAVAILABLE';
+  const closed =
+    (refusal !== null && refusal !== 'SESSION_UNAVAILABLE') ||
+    (outcome !== null && !retry && outcome !== 'INVALID' && outcome !== 'UNAVAILABLE');
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (sending.current || closed) return;
     const request = held.current ?? new FormData(event.currentTarget);
     sending.current = true;
     setPending(true);
-    let result: RecognitionOutcome;
+    let result: Awaited<ReturnType<typeof submitRecognitionRule>>;
     try {
       result = await submitRecognitionRule(request);
     } catch {
       result = 'UNCONFIRMED';
     }
-    if (result === 'UNCONFIRMED' || (held.current && result === 'UNAVAILABLE')) {
+    setRefusal(typeof result === 'string' ? null : result.reason);
+    if (typeof result !== 'string') {
+      const temporary = result.reason === 'SESSION_UNAVAILABLE';
+      setOutcome(held.current ? (temporary ? 'UNCONFIRMED' : 'UNRESOLVED') : null);
+      if (!temporary) held.current = null;
+    } else if (result === 'UNCONFIRMED' || (held.current && result === 'UNAVAILABLE')) {
       held.current = request;
       setOutcome('UNCONFIRMED');
     } else {
@@ -197,7 +206,11 @@ export function RecognitionRuleForm(props: Props): ReactElement {
       ) : outcome === 'CREATED' ? (
         <p role="status">ثبت نسخهٔ {toPersianDigits(String(version + 1))} تأیید شد.</p>
       ) : (
-        outcome && <p role="alert">{messages[outcome]}</p>
+        (refusal || outcome) && (
+          <p role="alert">
+            {refusal && SESSION_REFUSAL_MESSAGES[refusal]} {outcome && messages[outcome]}
+          </p>
+        )
       )}
       {closed ? (
         <Button type="button" tone="secondary" onClick={() => window.location.reload()}>

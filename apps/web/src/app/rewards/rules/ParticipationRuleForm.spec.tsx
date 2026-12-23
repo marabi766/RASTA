@@ -25,6 +25,8 @@ const ready = {
 const preview = 'بازبینی قاعدهٔ مشارکت';
 const confirm = 'تأیید و ثبت مشارکت برای همهٔ سازمان‌ها';
 const retry = 'تلاش دوباره با همان درخواست';
+const unavailable = { kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' } as const;
+const storageKey = 'rewards.participation.v1.' + props.binding;
 
 beforeEach(() => {
   sessionStorage.clear();
@@ -32,7 +34,7 @@ beforeEach(() => {
   submit.mockReset();
 });
 
-async function fill(): Promise<void> {
+async function enterDraft(): Promise<void> {
   await waitFor(() => expect(screen.getByText(preview)).toBeEnabled());
   for (const select of screen.getAllByRole('combobox')) expect(select).toHaveValue('');
   expect(screen.queryByText(confirm)).toBeNull();
@@ -43,9 +45,47 @@ async function fill(): Promise<void> {
   fireEvent.change(screen.getByLabelText('شمارش تکمیل تعمیر و نگهداری'), {
     target: { value: 'EXCLUDED' },
   });
+}
+
+async function fill(): Promise<void> {
+  await enterDraft();
   fireEvent.click(screen.getByText(preview));
   await screen.findByText(confirm);
 }
+
+it('keeps the draft for review and pins the same sealed confirmation through refresh outages', async () => {
+  review.mockResolvedValueOnce(unavailable);
+  submit.mockResolvedValueOnce(unavailable).mockResolvedValueOnce({ kind: 'CREATED', version: 4 });
+  render(<ParticipationRuleForm {...props} />);
+  await enterDraft();
+  fireEvent.click(screen.getByText(preview));
+  expect(await screen.findByRole('alert')).toHaveTextContent('در دسترس نیست');
+  expect(screen.getByLabelText(/طول بازه/)).toHaveValue('۳۰');
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText(preview));
+  fireEvent.click(await screen.findByText(confirm));
+  expect(await screen.findByRole('alert')).toHaveTextContent('در دسترس نیست');
+  expect(screen.getByRole('alert')).not.toHaveTextContent('نامشخص');
+  expect(sessionStorage.getItem(storageKey)).toBe(ready.token);
+  expect(screen.queryByText('ویرایش پیش از ثبت')).toBeNull();
+  expect(submit).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByText(retry));
+  expect(await screen.findByRole('status')).toHaveTextContent('ثبت نسخهٔ ۴');
+  expect(submit.mock.calls.map(([, token]) => token)).toEqual([ready.token, ready.token]);
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+});
+
+it('closes on an ended session without claiming a previously uncertain request failed', async () => {
+  sessionStorage.setItem(storageKey, ready.token);
+  submit.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+  render(<ParticipationRuleForm {...props} />);
+  fireEvent.click(await screen.findByText(retry));
+  expect(await screen.findByText(/نشست شما پایان یافته/)).toHaveTextContent(
+    'نتیجهٔ ثبت قبلی نامشخص',
+  );
+  expect(screen.queryByText(retry)).toBeNull();
+  expect(sessionStorage.getItem(storageKey)).toBe(ready.token);
+});
 
 it('reviews the immediate global replacement and allows edits only before confirmation', async () => {
   render(<ParticipationRuleForm {...props} />);
@@ -88,6 +128,7 @@ it('closes stale drafts and offers refresh without automatic resubmission', asyn
 it('recovers only the sealed attempt on reload, replays explicitly and shows a single confirmed version', async () => {
   submit
     .mockRejectedValueOnce(new Error('timeout'))
+    .mockResolvedValueOnce(unavailable)
     .mockResolvedValueOnce({ kind: 'CREATED', version: 4 });
   const view = render(<ParticipationRuleForm {...props} />);
   await fill();
@@ -96,21 +137,30 @@ it('recovers only the sealed attempt on reload, replays explicitly and shows a s
   expect(sessionStorage.length).toBe(1);
   expect(sessionStorage.getItem(sessionStorage.key(0)!)).toBe(ready.token);
   view.unmount();
+  review.mockResolvedValueOnce(unavailable);
   render(
     <ParticipationRuleForm
       {...props}
       submission={{ id: 'new', replay: 'new', expectedCurrentVersion: 4 }}
     />,
   );
-  const button = await screen.findByText(retry);
+  expect(await screen.findByRole('alert')).toHaveTextContent('در دسترس نیست');
+  expect(sessionStorage.getItem(storageKey)).toBe(ready.token);
   expect(submit).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByText('بازیابی دوبارهٔ درخواست'));
+  fireEvent.click(await screen.findByText(retry));
+  expect(await screen.findByText(/در دسترس نیست/)).toHaveTextContent('نتیجهٔ ثبت نامشخص');
+  expect(sessionStorage.getItem(storageKey)).toBe(ready.token);
+  const button = screen.getByText(retry);
+  expect(submit).toHaveBeenCalledTimes(2);
   expect(review.mock.calls[1]?.[1]).toBe(ready.token);
+  expect(review.mock.calls[2]?.[1]).toBe(ready.token);
   expect(screen.queryByText('ویرایش پیش از ثبت')).toBeNull();
   expect(screen.getByText(/نسخهٔ مبنا ۳/)).toBeVisible();
   fireEvent.click(button);
   fireEvent.click(button);
   expect(await screen.findByRole('status')).toHaveTextContent('ثبت نسخهٔ ۴ شاخص مشارکت تأیید شد');
-  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit).toHaveBeenCalledTimes(3);
   for (const [form, token] of submit.mock.calls) {
     expect(Object.fromEntries(form)).toEqual({ csrf: 'csrf' });
     expect(token).toBe(ready.token);
@@ -119,14 +169,26 @@ it('recovers only the sealed attempt on reload, replays explicitly and shows a s
   expect(sessionStorage.length).toBe(0);
 });
 
+it('does not switch attempts when storage changes during a restore outage', async () => {
+  sessionStorage.setItem(storageKey, ready.token);
+  review.mockResolvedValueOnce(unavailable);
+  render(<ParticipationRuleForm {...props} />);
+  const restore = await screen.findByText('بازیابی دوبارهٔ درخواست');
+  sessionStorage.setItem(storageKey, 'other-attempt');
+  fireEvent.click(restore);
+  expect(await screen.findByRole('alert')).toHaveTextContent('نتیجهٔ ثبت قبلی نامشخص');
+  expect(sessionStorage.getItem(storageKey)).toBe('other-attempt');
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
+});
+
 it('preserves a different pending attempt in this tab without dispatching', async () => {
   render(<ParticipationRuleForm {...props} />);
   await fill();
-  const key = 'rewards.participation.v1.' + props.binding;
-  sessionStorage.setItem(key, 'other-attempt');
+  sessionStorage.setItem(storageKey, 'other-attempt');
   fireEvent.click(screen.getByText(confirm));
   expect(await screen.findByRole('alert')).toHaveTextContent('نتیجهٔ ثبت قبلی نامشخص');
-  expect(sessionStorage.getItem(key)).toBe('other-attempt');
+  expect(sessionStorage.getItem(storageKey)).toBe('other-attempt');
   expect(submit).not.toHaveBeenCalled();
 });
 
