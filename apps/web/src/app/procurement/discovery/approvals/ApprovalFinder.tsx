@@ -122,7 +122,7 @@ export function ApprovalFinder({
           <p className="text-sm text-content-muted">
             تمام یا بخشی از یک یا هر دو شناسه را وارد کنید.
           </p>
-          <div className="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_auto]">
+          <div className="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-pair-action">
             <Field label="شناسهٔ سازمان خریدار">
               {(control) => (
                 <input

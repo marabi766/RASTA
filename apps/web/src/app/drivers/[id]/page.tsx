@@ -7,6 +7,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { DriverDetailScreen } from './DriverDetailScreen';
 import {
+  actingOrganizationId,
   actingScope,
   sessionWriteRoles,
 } from '@/server/session-organization';
@@ -35,6 +36,7 @@ export default async function DriverDetailPage({ params }: { params: Promise<{ i
   // What the forms are offered on: the token's roles in the pinned organization (`sessionWriteRoles`),
   // the set the service decides on — not `/v1/users/me`, which runs ahead of the
   // token until it is refreshed.
+  actingOrganizationId(session);
   const roles = sessionWriteRoles(session);
 
   const [result, assignments] = await Promise.all([
@@ -50,7 +52,10 @@ export default async function DriverDetailPage({ params }: { params: Promise<{ i
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/drivers" />}
     >

@@ -1,3 +1,5 @@
+import { Buffer } from 'node:buffer';
+import process from 'node:process';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 // Load the adapter after configuring its isolated test environment.
@@ -52,7 +54,7 @@ const cookies = {
 };
 
 // Only the upstream gateway is simulated. Never forward a request to the network.
-global.fetch = async (url, { headers, redirect }) => {
+globalThis.fetch = async (url, { headers, redirect }) => {
   const profile = profiles.get(headers.authorization);
   if (
     !profile ||
@@ -65,7 +67,7 @@ global.fetch = async (url, { headers, redirect }) => {
   if (url.pathname === '/v1/users/me') {
     profile.reads++;
     const revoked = profile.id === 'revoked' && profile.reads > 1;
-    return Response.json({
+    return globalThis.Response.json({
       id: profile.id,
       status: 'ACTIVE',
       memberships: [
@@ -80,7 +82,7 @@ global.fetch = async (url, { headers, redirect }) => {
   }
   if (url.pathname === '/v1/organizations' && url.searchParams.get('limit') === '100') {
     // The adapter must independently deny non-admins even if the gateway returns data.
-    return Response.json({ items: [{ id: first, name: 'یک', privateField: 'omit' }] });
+    return globalThis.Response.json({ items: [{ id: first, name: 'یک', privateField: 'omit' }] });
   }
   throw Error('Unexpected gateway path');
 };

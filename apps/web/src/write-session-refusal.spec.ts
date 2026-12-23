@@ -31,6 +31,11 @@ import {
 
 let forwarded = new Headers();
 
+// The quotation action seals the form before its session lookup.
+jest.mock('@/server/env', () => ({
+  ...jest.requireActual('@/server/env'),
+  webServerEnv: () => ({ WEB_SESSION_SECRET: globalThis.crypto.randomUUID() }),
+}));
 jest.mock('next/headers', () => ({
   headers: async () => forwarded,
   cookies: async () => ({ get: () => undefined }),
@@ -85,7 +90,79 @@ const CASES = EXPORTS.filter(
  * return; it must be listed here (by `actionKey`) with the arguments to call it with and where
  * it sends a request that has no session. A new non-`submit*` export that is not listed fails the coverage case below.
  */
+const NO_SESSION_READS = new Map<string, unknown>([
+  [
+    actionKey('apps/web/src/app/assets/[id]/record-actions.ts', 'preflightPolicy'),
+    { history: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey('apps/web/src/app/procurement/discovery/[id]/cancel-actions.ts', 'checkRfqCancel'),
+    { kind: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey('apps/web/src/app/procurement/discovery/[id]/close-actions.ts', 'checkRfqClose'),
+    { kind: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/[id]/evaluation-actions.ts',
+      'checkEvaluation',
+    ),
+    { status: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/[id]/evaluation-actions.ts',
+      'checkFinalization',
+    ),
+    { kind: 'UNCONFIRMED', correlationId: '-', status: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/[id]/quotation-actions.ts',
+      'checkQuotationReceipt',
+    ),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/procurement/discovery/[id]/opening-actions.ts', 'checkRfqOpening'),
+    { kind: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/aggregations/[id]/issue-actions.ts',
+      'checkRfqIssue',
+    ),
+    null,
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/aggregations/[id]/issue-actions.ts',
+      'loadRfqSuppliers',
+    ),
+    { kind: 'REFUSED' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/quotation-status-actions.ts',
+      'checkQuotationStatus',
+    ),
+    { kind: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'purchaseHistoryAction'),
+    { kind: 'forbidden' },
+  ],
+]);
 const NO_SESSION_REDIRECTS = new Map<string, { args: () => unknown[]; to: string }>([
+  [
+    actionKey('apps/web/src/app/activity-center/actions.ts', 'markNotificationRead'),
+    { args: () => [new FormData()], to: '/login' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'findPurchasePoints'),
+    { args: () => [new FormData()], to: '/login?returnTo=/rewards' },
+  ],
   [
     actionKey('apps/web/src/app/assets/actions.ts', 'releaseUnresolvedAssetRegistration'),
     { args: () => [new FormData()], to: '/login?returnTo=/assets' },
@@ -116,8 +193,23 @@ const NO_SESSION_REDIRECTS = new Map<string, { args: () => unknown[]; to: string
   ],
 ]);
 
+const READ_CASES = EXPORTS.filter(({ key }) => NO_SESSION_READS.has(key));
+it.each(READ_CASES)(
+  '$label returns no private result without a session',
+  async ({ key, value }) => {
+    const network = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected dispatch'));
+    try {
+      expect(await call(value as Action)).toEqual(NO_SESSION_READS.get(key));
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      network.mockRestore();
+    }
+  },
+);
 const REDIRECT_CASES = EXPORTS.filter(
-  ({ exported, value }) => !exported.startsWith('submit') && typeof value === 'function',
+  ({ key, value }) => NO_SESSION_REDIRECTS.has(key) && typeof value === 'function',
 ).map(({ key, label, value }) => ({ key, label, action: value as Action }));
 
 /** The action's own leading arguments (ids), then the previous state, then the form. */
@@ -125,7 +217,10 @@ function call(action: Action): Promise<unknown> {
   const ids = Array.from({ length: Math.max(0, action.length - 2) }, (_, i) => `ID_${i + 1}`);
   return (action as (...args: unknown[]) => Promise<unknown>)(
     ...ids,
-    { kind: 'IDLE' },
+    action ===
+      ACTIONS['apps/web/src/app/procurement/discovery/[id]/quotation-actions.ts']?.submitQuotation
+      ? null
+      : { kind: 'IDLE' },
     new FormData(),
   );
 }
@@ -159,7 +254,7 @@ it('has no inline server action: a function-scoped directive is outside the case
 it('has a refusal case for exactly the (module, export) pairs discovery finds', () => {
   // Both sides are `actionKey` identities (tuples), never display text.
   expect([...coveredActions(DISCOVERED)].sort()).toEqual(
-    [...CASES, ...REDIRECT_CASES].map(({ key }) => key).sort(),
+    [...CASES, ...READ_CASES, ...REDIRECT_CASES].map(({ key }) => key).sort(),
   );
 });
 
@@ -357,7 +452,8 @@ describe('discovery (negative control)', () => {
 it('covers every exported action of every module: a `submit*` function or a listed redirect', () => {
   // A `'use server'` export that is not exercised below would be an
   // unguarded write, so the exports and the cases must be the same set.
-  const covered = new Set([...CASES, ...REDIRECT_CASES].map(({ key }) => key));
+  expect(READ_CASES.map(({ key }) => key).sort()).toEqual([...NO_SESSION_READS.keys()].sort());
+  const covered = new Set([...CASES, ...READ_CASES, ...REDIRECT_CASES].map(({ key }) => key));
   const uncovered = EXPORTS.filter(({ key }) => !covered.has(key)).map(({ label }) => label);
   expect(uncovered).toEqual([]);
   // A listed redirect that no longer exists is a stale entry, not a silent pass.

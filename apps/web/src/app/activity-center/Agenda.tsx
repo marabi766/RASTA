@@ -122,7 +122,7 @@ export function Agenda({
                   aria-pressed={day === n}
                   aria-current={date === displayJalaliInput(...today) ? 'date' : undefined}
                   aria-label={fa(n) + ' ' + monthLabel + '، ' + fa(count) + ' مورد'}
-                  className="flex min-h-14 flex-col items-center justify-center rounded-lg border border-current/15 hover:bg-current/5 aria-pressed:ring-2 aria-pressed:text-accent-on-surface aria-[current=date]:font-bold"
+                  className="flex min-h-14 flex-col items-center justify-center rounded-lg border border-current/15 hover:bg-current/5 aria-pressed:ring-2 aria-pressed:text-accent-on-surface current-date:font-bold"
                   onClick={() => select([year, month, day === n ? 0 : n])}
                 >
                   {fa(n)}

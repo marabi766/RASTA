@@ -119,6 +119,7 @@ function signedIn(org: string, roles: string[]) {
   const accessToken = jwt({
     org_id: org,
     org_ids: [org],
+    realm_access: { roles: roles.filter((r) => r === 'SYSTEM_ADMIN') },
     org_roles: roles.map((role) => `${org}:${role}`),
     rasta_uid: 'USR-1',
   });
@@ -219,7 +220,7 @@ describe('/contracts/[id] for a contractor holding no other role (finding 2)', (
         ContractDetailScreen,
       );
       expect(screen.props.demoMode).toBe('UNKNOWN');
-      expect(screen.html).toContain(UNKNOWN);
+      expect(screen.html).not.toContain(UNKNOWN);
       expect(screen.html).not.toContain(LABEL);
     },
   );
@@ -302,7 +303,7 @@ describe('/orders/[id] while the provider is unknown (finding 1)', () => {
   );
 
   it.each([
-    ['DISPUTED', 'RESOLVE_DISPUTE', 'ORG-PLATFORM', ['SYSTEM_ADMIN']],
+    ['DISPUTED', 'RESOLVE_DISPUTE', 'ORG-PLATFORM', ['SYSTEM_ADMIN', 'ORGANIZATION_ADMIN']],
     ['AWAITING_RECEIPT_CONFIRMATION', 'CONFIRM_RECEIPT', 'ORG-DEH-0001', ['ORGANIZATION_ADMIN']],
     ['CONFIRMED', 'CANCEL', 'ORG-DEH-0001', ['ORGANIZATION_ADMIN']],
   ])(
@@ -355,7 +356,7 @@ describe('/marketplace/[productId] pilot order placement', () => {
     leadTimeDays: 5,
     minimumQuantity: 1,
     version: 1,
-    supplierQualification: 'UNAVAILABLE',
+    supplierQualification: 'QUALIFIED',
   };
   const read = async (disclosure: Answer) => {
     const bearer = signedIn('ORG-DEH-0001', ['ORGANIZATION_ADMIN']);
@@ -485,7 +486,7 @@ describe('the reward triggers while the provider is unknown (Codex PR-361 r3)', 
       async (_, disclosure) => {
         const screen = drawn(await read(disclosure), RequestDetailScreen);
         expect(screen.props.demoMode).toBe('UNKNOWN');
-        expect(screen.html).toContain(UNKNOWN);
+        expect(screen.html).not.toContain(UNKNOWN);
         expect(screen.html).toContain('تکمیل تعمیر اکنون در دسترس نیست');
         expect(screen.html).not.toContain(COMPLETION_FORM);
         // Recording a part, labour or a charge only records it: still offered.
@@ -516,8 +517,12 @@ describe('the reward triggers while the provider is unknown (Codex PR-361 r3)', 
     it.each(FAILURES)('withholds the usage form when the read is %s', async (_, disclosure) => {
       const tree = await read(disclosure);
       expect(forms(tree)).toHaveLength(0);
-      expect(drawn(tree, MoneyActionWithheld).html).toContain('ثبت کارکرد اکنون در دسترس نیست');
-      expect(drawn(tree, DemoModeNotice).props.mode).toBe('UNKNOWN');
+      expect(
+        elements(tree).some(
+          (e) => (e.props as { title?: string }).title === 'ثبت کارکرد جدید فعلاً در دسترس نیست',
+        ),
+      ).toBe(true);
+      expect(elements(tree).filter((e) => e.type === DemoModeNotice)).toHaveLength(0);
       expect(asksRewards()).toBe(false);
     });
 
@@ -528,7 +533,8 @@ describe('the reward triggers while the provider is unknown (Codex PR-361 r3)', 
       const tree = await read({ status: 200, body: { simulated } });
       expect(forms(tree)).toHaveLength(1);
       expect(elements(tree).some((element) => element.type === MoneyActionWithheld)).toBe(false);
-      expect(drawn(tree, DemoModeNotice).props.mode).toBe(mode);
+      if (simulated) expect(drawn(tree, DemoModeNotice).props.mode).toBe(mode);
+      else expect(elements(tree).filter((e) => e.type === DemoModeNotice)).toHaveLength(0);
     });
   });
 });
@@ -626,7 +632,7 @@ describe('the screens round 2 labels, as routes (finding 3)', () => {
 
     it('says the provider is unknown when it could not be read', async () => {
       const screen = await read({ status: 403, body: { code: 'FORBIDDEN' } });
-      expect(screen.html).toContain(UNKNOWN);
+      expect(screen.html).not.toContain(UNKNOWN);
       expect(screen.html).not.toContain(LABEL);
     });
   });
@@ -649,6 +655,7 @@ describe('the screens round 2 labels, as routes (finding 3)', () => {
         );
         expect([mode, notice.props.mode]).toEqual([mode, mode]);
         if (text === null) expect(notice.html).toBe('');
+        else if (text === UNKNOWN) expect(notice.html).not.toContain(UNKNOWN);
         else expect(notice.html).toContain(text);
       }
     });

@@ -1,7 +1,8 @@
+import process from 'node:process';
 import http from 'node:http';
 import fs from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
-import { pathToFileURL, fileURLToPath } from 'node:url';
+import { pathToFileURL } from 'node:url';
 const req = createRequire(process.cwd() + '/package.json');
 const ts = req('typescript');
 // Exact local dependencies of the portal session boundary, including its query validators.
@@ -44,7 +45,11 @@ const hooks = registerHooks({
 });
 const cache = new Map();
 try {
-  for (const [name, url] of paths) cache.set(name, req(fileURLToPath(url)));
+  cache.set('session', req('./src/server/session.ts'));
+  cache.set('session-organization', req('./src/server/session-organization.ts'));
+  cache.set('realm-roles', req('./src/server/realm-roles.ts'));
+  cache.set('organization-directory-query', req('./src/server/organization-directory-query.ts'));
+  cache.set('pending-registration-query', req('./src/server/pending-registration-query.ts'));
 } finally {
   hooks.deregister();
 }
@@ -73,10 +78,10 @@ const server = http.createServer(async (r, res) => {
       return send({});
     const headers = credentialHeaders(personalCredential(session));
     async function api(path) {
-      const a = await fetch(new URL(path, base), {
+      const a = await globalThis.fetch(new globalThis.URL(path, base), {
         headers,
         redirect: 'error',
-        signal: AbortSignal.timeout(4500),
+        signal: globalThis.AbortSignal.timeout(4500),
       });
       if (!a.ok) throw Error('http' + a.status);
       return a.json();
@@ -110,7 +115,7 @@ const server = http.createServer(async (r, res) => {
     }
     send({ id: me.id, org: member ? org : null, roles });
   } catch (e) {
-    if (/^http[0-9]{3}$/.test(e.message)) console.warn(e.message);
+    if (/^http[0-9]{3}$/.test(e.message)) globalThis.console.warn(e.message);
     send({});
   }
 });

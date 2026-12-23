@@ -393,7 +393,10 @@ describe('who may do what', () => {
     const refused = squash(method('notMovable').getText());
     expect(refused).toContain('this.access.readsAsConsignee()');
     expect(refused).toContain('{organizationId,asOrigin:false,asConsignee:true}');
-    expect(refused).toContain('returnRastaError.forbidden(');
+    expect(refused).toContain('if(asConsignee)returnconsigneeCannotMove()');
+    expect(squash(service.getText())).toContain(
+      'functionconsigneeCannotMove():RastaError{returnRastaError.forbidden(',
+    );
     expect(refused).toContain("returnRastaError.notFound('Shipment',id)");
     expect(refused).not.toContain('advance(');
     // The documented answers the portal says it with are the same.

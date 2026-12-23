@@ -326,7 +326,11 @@ describe('every select that takes its default from action state is keyed by it',
   const fromState = selects.filter(({ tag }) => /defaultValue=\{values\./.test(tag));
 
   it('finds the selects it is meant to guard', () => {
-    expect(fromState).toHaveLength(CASES.length);
+    const controlled = selects.filter(
+      ({ tag }) => tag.includes('name="offerId"') && tag.includes('value={offerId}'),
+    );
+    expect(controlled).toHaveLength(1);
+    expect(fromState).toHaveLength(CASES.filter(({ select }) => select !== 'offerId').length);
   });
 
   it.each(fromState.map(({ path, tag }) => [path, tag] as const))('%s', (_path, tag) => {

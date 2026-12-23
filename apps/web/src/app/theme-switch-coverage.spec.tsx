@@ -58,7 +58,19 @@ describe('the theme switch is on every page', () => {
         expect(source).toContain(`import { Center } from '${path}'`);
         expect(source).toMatch(/<Center\s+session=\{session\}/);
       }
-      const shell = sharedCenter ? read('activity-center/Center.tsx') : source;
+      const sharedOffers = [
+        'marketplace/offers/continue/page.tsx',
+        'marketplace/offers/page.tsx',
+      ].includes(page);
+      if (sharedOffers) {
+        expect(source).toMatch(/from ['"]\.\.?\/SellerOffersView['"]/);
+        expect(source).toContain('return sellerShell(session,');
+      }
+      const shell = sharedOffers
+        ? read('marketplace/offers/SellerOffersView.tsx')
+        : sharedCenter
+          ? read('activity-center/Center.tsx')
+          : source;
       expect(shell).toContain('<TopBar');
       // The shell page names its owner through the sidebar it draws.
       expect(shell).toContain('<PortalSidebar');

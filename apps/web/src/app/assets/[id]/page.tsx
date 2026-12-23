@@ -155,19 +155,19 @@ export default async function AssetDossierPage({
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/assets/${id}`)}`);
   const page = await pageParamsWithContext(session, searchParams);
-  const shell = {
-    topBar: (
-      <TopBar
-        organizationName={<PortalTenantName session={session} />}
-        logoutCsrfToken={session.csrfToken}
-      />
-    ),
-    sidebar: <PortalSidebar session={session} currentHref="/assets" />,
-  };
   // A rejected link also invalidates the asset ID in the path, even with no other query state.
   if (page.kind === 'rejected') {
     return (
-      <AppShell key={actingScope(session)} {...shell}>
+      <AppShell
+        key={actingScope(session)}
+        topBar={
+          <TopBar
+            organizationName={<PortalTenantName session={session} />}
+            logoutCsrfToken={session.csrfToken}
+          />
+        }
+        sidebar={<PortalSidebar session={session} currentHref="/assets" />}
+      >
         <PageHeader
           title="پروندهٔ دارایی"
           description="این پیوند برای سازمان فعلی معتبر نیست. دارایی را دوباره از فهرست انتخاب کنید."
@@ -319,7 +319,16 @@ export default async function AssetDossierPage({
     availability.data !== null;
 
   return (
-    <AppShell key={actingScope(session)} {...shell}>
+    <AppShell
+      key={actingScope(session)}
+      topBar={
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
+      }
+      sidebar={<PortalSidebar session={session} currentHref="/assets" />}
+    >
       <DossierScreen
         context={pageContext(session)}
         result={result}

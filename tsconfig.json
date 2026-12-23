@@ -1,5 +1,6 @@
 {
   "extends": "./tsconfig.base.json",
-  "include": [],
+  "compilerOptions": { "allowJs": true, "noEmit": true },
+  "include": ["infrastructure/public-site/audience*.mjs"],
   "exclude": ["node_modules", "dist"]
 }

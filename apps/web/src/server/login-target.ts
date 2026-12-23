@@ -1,3 +1,4 @@
+import { setOwn } from '@/lib/own-key';
 import { cursorPaginationSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
@@ -23,7 +24,7 @@ export function returnsLoginTarget(query: URLSearchParams): string {
     const values = query.getAll(name);
     // Dropping just one ambiguous filter could replay a cursor against a different list.
     if (values.length > 1) return RETURNS_PATH;
-    if (values[0] !== undefined) fields[name] = values[0];
+    if (values[0] !== undefined) setOwn(fields, name, values[0]);
   }
   const parsed = returnsSearch.safeParse(fields);
   if (!parsed.success) return RETURNS_PATH;

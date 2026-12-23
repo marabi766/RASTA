@@ -82,10 +82,10 @@ const ASSIGNMENT = {
 };
 
 describe('a driver assignment history', () => {
-  it('reads via the driver-scoped endpoint, encoding the id', async () => {
+  it('refuses malformed path identifiers before sending a assignments request', async () => {
     const { impl, urls } = answering({ items: [ASSIGNMENT], nextCursor: null, hasMore: false });
     await withFetch(impl, () => fetchDriverAssignments(SESSION, 'DRV/../secret'));
-    expect(new URL(urls[0]!).pathname).toBe('/v1/drivers/DRV%2F..%2Fsecret/assignments');
+    expect(urls).toEqual([]);
   });
 
   it('keeps what the screen shows and drops the assignee', async () => {

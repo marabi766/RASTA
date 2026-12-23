@@ -107,7 +107,7 @@ export function Sidebar({
       className={cn(
         'flex flex-col gap-1 border-b border-border bg-surface-raised p-3 md:border-b-0 md:border-e',
         collapsible && 'md:w-56 md:shrink-0',
-        compact && 'md:w-[4.75rem]! md:px-2!',
+        compact && 'md:w-19! md:px-2!',
         className,
       )}
     >
@@ -150,7 +150,11 @@ export function Sidebar({
           className="mb-2 hidden min-h-11 w-full items-center justify-center rounded-xl border border-border text-content-muted hover:bg-surface-sunken hover:text-content md:flex"
           onClick={() => writeCompact(!compact)}
         >
-          {!compact ? <span aria-hidden="true" className="text-sm font-semibold">منوی اصلی</span> : null}
+          {!compact ? (
+            <span aria-hidden="true" className="text-sm font-semibold">
+              منوی اصلی
+            </span>
+          ) : null}
           {compact ? (
             <PanelRightOpen size={19} aria-hidden="true" className="ltr:-scale-x-100" />
           ) : (

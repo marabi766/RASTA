@@ -446,12 +446,12 @@ describe('what is sent to the gateway', () => {
     ).toBe('INVALID');
   });
 
-  it('encodes the ids into the path', async () => {
+  it('refuses malformed path identifiers before sending a project-commands request', async () => {
     const { impl, seen } = gateway(200, OK);
     await startProject(S, '../x?y', 1, impl);
-    expect(seen[0]!.url).toBe('http://gateway.test:3000/v1/projects/..%2Fx%3Fy/start');
+    expect(seen).toEqual([]);
     await grantApproval(S, 'a/b', {}, 1, impl);
-    expect(seen[1]!.url).toBe('http://gateway.test:3000/v1/approvals/a%2Fb/decision');
+    expect(seen[0]!.url).toBe('http://gateway.test:3000/v1/approvals/a%2Fb/decision');
   });
 
   it.each(CALLS)('$name: a 2xx that is not an answer is unconfirmed, not saved', async (call) => {

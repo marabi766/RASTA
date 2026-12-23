@@ -114,7 +114,7 @@ async function newOffer(
         method="get"
         action="/marketplace/offers"
         aria-label="جست‌وجوی کالا و خدمت"
-        className="my-3 grid gap-3 sm:grid-cols-[1fr_auto_auto] sm:items-end"
+        className="my-3 grid gap-3 sm:grid-cols-field-actions sm:items-end"
       >
         <ContextField context={pageContext(session)} />
         {status && <input type="hidden" name="status" value={status} />}

@@ -109,10 +109,7 @@ export function ProvincePlanner({
         {!open ? (
           <div className="space-y-5">{children}</div>
         ) : (
-          <div
-            className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]"
-            dir="rtl"
-          >
+          <div className="grid min-w-0 items-start gap-5 lg:grid-cols-summary-detail" dir="rtl">
             <fieldset className="min-w-0" aria-describedby={helpId}>
               <legend className="font-semibold text-content">ماژول‌های پیشنهادی</legend>
               <p className="mb-3 mt-1 text-sm leading-6 text-content-muted" id={helpId}>

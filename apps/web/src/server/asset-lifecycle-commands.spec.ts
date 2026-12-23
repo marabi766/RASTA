@@ -299,12 +299,10 @@ describe('writing', () => {
     },
   );
 
-  it('encodes the asset id into the path, so an id with a slash cannot address another endpoint', async () => {
+  it('refuses malformed path identifiers before sending a asset-lifecycle-commands request', async () => {
     const { impl, calls } = recording(200, OK);
     await activateAsset(SESSION, '../../maintenance-requests/x', 1, 's', impl);
-    expect(calls[0]!.url).toBe(
-      'http://gateway.test:3000/v1/assets/..%2F..%2Fmaintenance-requests%2Fx/activate',
-    );
+    expect(calls).toEqual([]);
   });
 
   it('treats an answer that does not look like the asset as unconfirmed, never as "nothing happened"', async () => {

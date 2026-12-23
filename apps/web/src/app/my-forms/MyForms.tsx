@@ -1,4 +1,5 @@
 'use client';
+import { ownValue } from '@/lib/own-key';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowRight,
@@ -295,7 +296,7 @@ export function MyForms(): React.JSX.Element {
               </summary>
               <dl>
                 {r.fields.map((f) => {
-                  const a = r.answers[f.key];
+                  const a = ownValue(r.answers, f.key);
                   return (
                     <div key={f.key}>
                       <dt>{f.label}</dt>

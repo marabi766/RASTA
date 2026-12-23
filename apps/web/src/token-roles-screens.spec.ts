@@ -399,12 +399,12 @@ describe('the sidebar every page draws', () => {
   it('follows the token: a role removed in identity still shows its link', async () => {
     mockSession.current = signedInWith(['ORGANIZATION_ADMIN']);
     identityReports(['DRIVER']);
-    expect(sidebarOf(await run('./app/assets/page'))).toContain('/projects');
+    expect(sidebarOf(await run('./app/assets/page'))).toContain('/marketplace/products/new');
   });
 
   it('follows the token: a role added in identity shows no link yet', async () => {
     mockSession.current = signedInWith(['DRIVER']);
     identityReports(['ORGANIZATION_ADMIN']);
-    expect(sidebarOf(await run('./app/assets/page'))).not.toContain('/projects');
+    expect(sidebarOf(await run('./app/assets/page'))).not.toContain('/marketplace/products/new');
   });
 });

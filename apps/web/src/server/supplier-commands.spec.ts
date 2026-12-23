@@ -597,12 +597,10 @@ describe('what is sent to the gateway', () => {
     expect((await approveQualification(S, 'SUP_1', '   ', {}, impl)).kind).toBe('UNKNOWN_OUTCOME');
   });
 
-  it('encodes ids in the path but matches the original qualification id in the answer', async () => {
+  it('refuses malformed path identifiers before sending a supplier-commands request', async () => {
     const { impl, seen } = gateway(200, { id: 'a/b', state: 'APPROVED' });
-    expect((await approveQualification(S, '../x?y', 'a/b', {}, impl)).kind).toBe('CREATED');
-    expect(seen[0]!.url).toBe(
-      'http://gateway.test:3000/v1/suppliers/..%2Fx%3Fy/qualifications/a%2Fb/approve',
-    );
+    expect((await approveQualification(S, '../x?y', 'a/b', {}, impl)).kind).toBe('FORBIDDEN');
+    expect(seen).toEqual([]);
   });
 
   it.each(CALLS)(

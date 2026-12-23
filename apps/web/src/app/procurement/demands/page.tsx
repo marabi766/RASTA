@@ -108,7 +108,7 @@ async function newDemand(
         method="get"
         action="/procurement/demands"
         aria-label="جست‌وجوی کالا"
-        className="grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end"
+        className="grid gap-3 sm:grid-cols-field-action sm:items-end"
       >
         <ContextField context={list.context} />
         {list.status && <input type="hidden" name="status" value={list.status} />}
