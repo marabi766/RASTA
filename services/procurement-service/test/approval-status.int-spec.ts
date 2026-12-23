@@ -114,6 +114,18 @@ describe('isolated HTTP approval status', () => {
     amountMinor: '27021597764222979',
   };
   const pending = { status: 'PENDING', currentStepOrder: 2, steps, terms };
+  const approved = { ...pending, status: 'APPROVED', currentStepOrder: null };
+  const consumed = { ...approved, consumedId: 'POA_' + '3'.repeat(26) };
+  const order = {
+    purchaseOrderId: 'PO_' + '4'.repeat(26),
+    approvalRequestId: consumed.consumedId,
+    issuedAt: new Date('2026-12-16T08:30:12.345Z'),
+    quotationId: terms.quotationId,
+    supplierOrganizationId: terms.supplierOrganizationId,
+    quantity: terms.quantity,
+    unitPriceMinor,
+    amountMinor: terms.amountMinor,
+  };
   const chain = steps.map((step, index) => ({ ...step, stepOrder: index === 0 ? 1 : 3 }));
   const query = jest.fn<Promise<unknown[]>, [TemplateStringsArray, ...unknown[]]>();
   let f: Awaited<ReturnType<typeof isolated>>;
@@ -153,6 +165,84 @@ describe('isolated HTTP approval status', () => {
       /\b(insert|update|delete|quotation_id|requester|policy_snapshot|justification|matrixDigest)\b|q\.revision/i,
     );
     expect(f.audit).not.toHaveBeenCalled();
+  });
+
+  it('binds the consumed snapshot to the stored issued order and its selected line', async () => {
+    const previous = { ...approved, status: 'REJECTED', terms: null };
+    query.mockResolvedValueOnce([consumed, previous]).mockResolvedValueOnce([order]);
+    const receipt = {
+      purchaseOrderId: order.purchaseOrderId,
+      approvalRequestId: consumed.consumedId,
+      issuedAt: order.issuedAt.toISOString(),
+    };
+    await f
+      .get(rfqId)
+      .expect(200, { items: [{ ...approved, receipt }, previous] })
+      .expect('Cache-Control', 'private, no-store');
+    const [sql, org, id, approvalId, snapshot, version, memberships] = query.mock.calls[1]!;
+    expect([org, id, approvalId, snapshot, version]).toEqual([
+      organizationId,
+      rfqId,
+      consumed.consumedId,
+      JSON.stringify(terms),
+      terms.rfqVersion + 1,
+    ]);
+    expect(memberships).toContain(organizationId);
+    const statement = sql.join('?');
+    for (const predicate of [
+      'p.organization_id = ? AND p.rfq_id = ?',
+      "p.status = 'ISSUED'",
+      "a.status = 'CONSUMED'",
+      "r.status = 'AWARDED'",
+      'r.updated_at = p.issued_at',
+      "outcome.status = 'SELECTED'",
+      'a.quotation_id = p.quotation_id',
+      'q.supplier_organization_id = ANY',
+    ])
+      expect(statement).toContain(predicate);
+    expect(statement).not.toMatch(/\b(insert|update|delete|issued_by|justification|requester)\b/i);
+    expect(f.audit).not.toHaveBeenCalled();
+  });
+
+  it('never queries issuance storage for approval alone or a redacted award', async () => {
+    query.mockResolvedValueOnce([approved]).mockResolvedValueOnce([{ ...consumed, terms: null }]);
+    await f.get(rfqId).expect(200, { items: [approved] });
+    await f.get(rfqId).expect(200, { items: [{ ...approved, terms: null }] });
+    expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(
+    [
+      [],
+      [{ ...order, approvalRequestId: 'POA_' + '5'.repeat(26) }],
+      [{ ...order, quotationId: 'QOT_' + '6'.repeat(26) }],
+      [{ ...order, supplierOrganizationId: newOrganizationId() }],
+      [{ ...order, quantity: order.quantity + 1 }],
+      [{ ...order, unitPriceMinor: '9007199254740992' }],
+      [{ ...order, amountMinor: '27021597764222978' }],
+    ].map((rows) => ({ rows })),
+  )('withholds proof and money for an absent or mismatched order %#', async ({ rows }) => {
+    query.mockResolvedValueOnce([consumed]).mockResolvedValueOnce(rows);
+    await f.get(rfqId).expect(200, { items: [{ ...approved, terms: null }] });
+  });
+
+  it('audits unavailable issuance storage without publishing its contents', async () => {
+    query.mockResolvedValueOnce([consumed]).mockRejectedValueOnce(new Error(order.purchaseOrderId));
+    const denied = await f.get(rfqId).expect(500);
+    expect(f.audit).toHaveBeenCalledTimes(1);
+    expectNotDisclosed(
+      [denied.body, f.audit.mock.calls],
+      [order.purchaseOrderId, consumed.consumedId, unitPriceMinor, terms.quotationId],
+    );
+  });
+
+  it('rechecks membership freshness after reading the issued order', async () => {
+    query.mockResolvedValueOnce([consumed]).mockImplementationOnce(async () => {
+      f.clock.set(new Date(Date.parse(f.live.asOf) + 60_000));
+      return [order];
+    });
+    const denied = await f.get(rfqId).expect(503);
+    expectNotDisclosed([denied.body, f.audit.mock.calls], [order.purchaseOrderId, unitPriceMinor]);
   });
 
   it.each(['signed', 'live'])('redacts prices without the %s opening grant', async (source) => {

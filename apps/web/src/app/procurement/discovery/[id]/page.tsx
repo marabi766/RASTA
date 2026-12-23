@@ -299,7 +299,11 @@ export default async function RfqPage(props: {
                 query.ranked === undefined ? (
                   await approvalProgress(session, result.data)
                 ) : (
-                  <ButtonLink href={approvalHref}>مشاهده مراحل تأیید</ButtonLink>
+                  <ButtonLink href={approvalHref}>
+                    {result.data.status === 'AWARDED'
+                      ? 'مشاهده مراحل تأیید و بررسی رسید صدور'
+                      : 'مشاهده مراحل تأیید'}
+                  </ButtonLink>
                 )}
               </Section>
             )}
@@ -370,10 +374,26 @@ async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<Re
   if (!result.data.items.length) return <p>درخواست تأییدی برای این استعلام ثبت نشده است.</p>;
   return (
     <div dir="rtl" className="space-y-4">
-      {result.data.items.map(({ status, currentStepOrder, steps, terms }, index) => (
+      {result.data.items.map(({ status, currentStepOrder, steps, terms, ...details }, index) => (
         <div key={result.data.items.length - index} className="space-y-3">
           <h3 className="font-semibold">درخواست {formatCount(result.data.items.length - index)}</h3>
           {status === 'APPROVED' && <p className="font-medium">درخواست تأیید شد.</p>}
+          {'receipt' in details && (
+            <>
+              <h4 className="font-semibold">رسید صدور سفارش خرید</h4>
+              <dl className="grid gap-3 sm:grid-cols-2">
+                <Fact label="شناسه سفارش خرید">
+                  <Identifier>{details.receipt.purchaseOrderId}</Identifier>
+                </Fact>
+                <Fact label="شناسه درخواست تأیید">
+                  <Identifier>{details.receipt.approvalRequestId}</Identifier>
+                </Fact>
+                <Fact label="زمان صدور سفارش خرید">
+                  <ProcurementTime value={details.receipt.issuedAt} />
+                </Fact>
+              </dl>
+            </>
+          )}
           {status === 'REJECTED' && (
             <Alert tone="warning">
               <strong>درخواست رد شد.</strong> مرحلهٔ رد درخواست مشخص نیست.

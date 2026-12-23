@@ -9,9 +9,12 @@ import { ROLE_LABELS } from '@/lib/organization-fields';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
+import { utcInstant } from './instant';
 import { tokenPerson } from './realm-roles';
 import { rfqApprovalStatusRegistered } from './rfq-capability';
-import { canReadEvaluation, type RfqDetail } from './rfqs';
+import { compareRfqInstants } from './rfq-instant';
+import { rfqIdSchema } from './rfq-links';
+import { canRequestReview, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
 import { tenantCredential } from './session-organization';
 
@@ -68,14 +71,26 @@ const approval = z.union([
     steps,
     terms,
   }),
+  z.strictObject({
+    status: z.literal('APPROVED'),
+    currentStepOrder: z.literal(null),
+    steps,
+    terms: terms.unwrap(),
+    receipt: z.strictObject({
+      purchaseOrderId: z.string().regex(/^PO_[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
+      approvalRequestId: z.string().regex(/^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
+      issuedAt: utcInstant,
+    }),
+  }),
 ]);
 const approvals = z.strictObject({ items: z.array(approval) });
 
 export function canReadRfqApprovalStatus(session: WebSession, rfq: RfqDetail): boolean {
   return (
     rfqApprovalStatusRegistered() &&
-    rfq.status === 'EVALUATED' &&
-    canReadEvaluation(session, rfq) &&
+    (rfq.status === 'EVALUATED' || rfq.status === 'AWARDED') &&
+    rfqIdSchema.safeParse(rfq.id).success &&
+    canRequestReview(session, rfq) &&
     !!tokenPerson(session.accessToken)?.platformUser
   );
 }
@@ -94,13 +109,24 @@ export async function fetchRfqApprovalStatus(
     const parsed = approvals.safeParse(response.data);
     if (
       !parsed.success ||
-      parsed.data.items.some(
-        ({ terms: snapshot }) =>
-          snapshot !== null &&
-          (snapshot.rfqId !== rfq.id ||
-            snapshot.supplierOrganizationId === rfq.organizationId ||
-            snapshot.quantity !== rfq.totalQuantity),
-      )
+      parsed.data.items.filter((item) => 'receipt' in item).length > 1 ||
+      parsed.data.items.some((item) => {
+        const snapshot = item.terms;
+        if (!snapshot) return false;
+        if (
+          snapshot.rfqId !== rfq.id ||
+          snapshot.supplierOrganizationId === rfq.organizationId ||
+          snapshot.quantity !== rfq.totalQuantity
+        )
+          return true;
+        if (!('receipt' in item)) return rfq.status === 'AWARDED';
+        return (
+          rfq.status !== 'AWARDED' ||
+          snapshot.rfqVersion + 1 !== rfq.version ||
+          !rfq.closedAt ||
+          compareRfqInstants(item.receipt.issuedAt, rfq.closedAt) < 0
+        );
+      })
     )
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     return { kind: 'OK', data: parsed.data };
