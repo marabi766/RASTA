@@ -96,6 +96,8 @@ function session(organizationId = 'ORG-A', roles = ['ORGANIZATION_ADMIN']): WebS
 }
 
 let items: unknown[];
+const simulatedProvider = (): Response => Response.json({ provider: 'mock', simulated: true });
+let providerResponse: () => Response;
 let detailResponse: () => Response;
 let transactionResponse: () => Response;
 let historyResponse: ((url: URL) => Response) | undefined;
@@ -107,6 +109,7 @@ beforeEach(() => {
   useUnresolvedStore(memoryUnresolvedStore());
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
   requests = [];
+  providerResponse = simulatedProvider;
   historyResponse = undefined;
   detailResponse = () => Response.json(payment);
   transactionResponse = () => Response.json(topUp);
@@ -130,7 +133,7 @@ beforeEach(() => {
           updatedAt: createdAt,
         });
       case '/v1/wallets/provider':
-        return Response.json({ provider: 'mock', simulated: true });
+        return providerResponse();
       case '/v1/wallets/WLT-A/top-up':
         throw new TypeError('lost response');
       case '/v1/payment-intents':
@@ -668,6 +671,109 @@ async function prepareHeldWallet(): Promise<number> {
   items = [];
   return requests.length;
 }
+
+const retryDisclosure = 'تلاش دوباره برای دریافت اطلاعات روش پرداخت';
+const paymentActions = /name="amountMinor"|رها کردن و ثبت درخواست تازه/;
+
+it('retries disclosure by scoped GET and verifies the returned payment separately from its posting', async () => {
+  const before = await prepareHeldWallet();
+  const selected = {
+    ctx: pageContext(session()),
+    paymentId: payment.id,
+    unresolved: 'true',
+    paymentCursor: 'PAY-OLD',
+    status: 'SETTLED',
+    transactionType: 'WALLET_TOP_UP',
+    cursor: 'TXN-OTHER',
+  };
+  providerResponse = unavailable;
+  const down = await render({
+    ...selected,
+    providerReference: payment.providerReference,
+    amountMinor: '123',
+    release: 'stale',
+  });
+  expect(down).toContain(retryDisclosure);
+  expect(down).not.toMatch(paymentActions);
+  expect(down).not.toMatch(/حالت نمایشی|PRIVATE_CODE|private-reference/);
+  const retry = historyRefreshFields(down);
+  expect(retry).toEqual({ ...selected, paymentRefresh: 'true' });
+  const again = historyRefreshFields(await render(retry));
+  expect(again).toEqual(selected);
+  expect(
+    requests.slice(before).some(({ url }) => url.pathname.startsWith('/v1/payment-intents')),
+  ).toBe(false);
+  expect(creditReads()).toEqual([]);
+
+  providerResponse = simulatedProvider;
+  transactionResponse = () => Response.json({ ...topUp, organizationId: 'ORG-B' });
+  const recovered = await render(again);
+  expect(recovered).toContain('حالت نمایشی');
+  expect(recovered).toContain(`زمان تأیید پرداخت ${formatJalaliDateTime(payment.capturedAt)}`);
+  expect(recovered).toContain(creditUnknown);
+  expect(recovered).not.toContain(creditPosted);
+  transactionResponse = () => Response.json(topUp);
+  const posted = await render(noticeRefreshFields(recovered));
+  expect(posted).toContain(creditPosted);
+  expect(posted).not.toContain(creditUnknown);
+  expect(posted).not.toMatch(/private-reference|private-actor/);
+  expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
+  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+  expectReadOnlyRequests(requests.slice(before));
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+});
+
+it('withholds payment actions when disclosure is invalid or the retry crosses organizations', async () => {
+  const before = await prepareHeldWallet();
+  const selected = {
+    ctx: pageContext(session()),
+    paymentId: payment.id,
+    pendingRefund: 'true',
+    paymentCursor: 'PAY-OLD',
+  };
+  providerResponse = unavailable;
+  const retry = historyRefreshFields(await render(selected));
+  expect(retry).toEqual({ ...selected, paymentRefresh: 'true' });
+  providerResponse = () => Response.json({ provider: 'mock', simulated: false });
+  const unconfirmed = await render(retry);
+  expect(unconfirmed).not.toContain(retryDisclosure);
+  expect(unconfirmed).not.toMatch(paymentActions);
+  expect(unconfirmed).not.toContain('حالت نمایشی');
+  expectReadOnlyRequests(requests.slice(before));
+
+  const switchAt = requests.length;
+  providerResponse = simulatedProvider;
+  jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
+  const switched = await render(retry);
+  expect(switched).toContain('کیف پول سازمان فعال');
+  expect(switched).not.toMatch(paymentActions);
+  expect(switched).not.toContain(retryDisclosure);
+  expect(switched).not.toMatch(/PAY-A|PAY-OLD/);
+  for (const { init, url } of requests.slice(switchAt)) {
+    expect(init.method).toBe('GET');
+    expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
+    expect(url.search).not.toMatch(/pendingRefund|PAY-OLD|PAY-A/);
+  }
+  expect(detailReads()).toEqual([]);
+  expect(creditReads()).toEqual([]);
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+});
+
+it('never carries an ambiguous selection, cursor or filter into a disclosure retry', async () => {
+  const before = await prepareHeldWallet();
+  providerResponse = unavailable;
+  const selected = { ctx: pageContext(session()), paymentId: payment.id };
+  for (const invalid of [
+    { paymentId: [payment.id, 'PAY-B'] },
+    { paymentCursor: 'TXN-OTHER' },
+    { unresolved: 'true', pendingRefund: 'true' },
+  ]) {
+    const html = await render({ ...selected, ...invalid });
+    expect(html).not.toContain(retryDisclosure);
+    expect(html).not.toMatch(paymentActions);
+  }
+  expectReadOnlyRequests(requests.slice(before));
+});
 
 it('rechecks a held selection through a timeout and repeated posted reads without releasing or charging', async () => {
   const before = await prepareHeldWallet();

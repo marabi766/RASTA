@@ -24,7 +24,7 @@ import { mayReadRefundQueue } from '@/server/refund-reconciliation';
 import { PAYMENT_REFRESH_FORM_ID, PaymentHistory } from './PaymentHistory';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
-import { pageContext, pageParams } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 
 /**
  * The `/wallet` route — کیف پول و تراکنش (docs/16 § ۱۶٫۶, role
@@ -40,6 +40,7 @@ export const dynamic = 'force-dynamic';
 
 const REQUEST_TIMEOUT = 408;
 const TOO_MANY_REQUESTS = 429;
+const SERVER_ERROR = 500;
 
 function one(value: string | string[] | undefined): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -55,7 +56,7 @@ export default async function WalletPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/wallet');
 
-  const params = await pageParams(session, searchParams);
+  const { kind: scope, params } = await pageParamsWithContext(session, searchParams);
   const query: TransactionListQuery = {
     status: one(params.status),
     transactionType: one(params.transactionType),
@@ -100,11 +101,39 @@ export default async function WalletPage({
     fetchTransactions(session, query),
     fetchPaymentProvider(session),
   ]);
-  const topUp = wallet.kind === 'OK' ? await restoreTopUp(session, wallet.data.id) : undefined;
+  const parsed = paymentHistoryFilter.safeParse(params);
+  const simulated = provider.kind === 'OK' && provider.data.simulated;
+  // A stale link must not offer a fresh submission in the new organization.
+  // On a payment return, keep the hold intact until disclosure is confirmed.
+  const topUp =
+    wallet.kind === 'OK' && scope !== 'rejected' && (simulated || params.paymentId === undefined)
+      ? await restoreTopUp(session, wallet.data.id)
+      : undefined;
+
+  const selected = paymentId.safeParse(params.paymentId).data;
+  const paymentCursor = paymentId.optional().safeParse(params.paymentCursor);
+  const providerRetry =
+    wallet.kind === 'OK' &&
+    provider.kind === 'UNAVAILABLE' &&
+    (provider.status >= SERVER_ERROR ||
+      provider.status === REQUEST_TIMEOUT ||
+      provider.status === TOO_MANY_REQUESTS) &&
+    selected &&
+    parsed.success &&
+    paymentCursor.success
+      ? {
+          paymentId: selected,
+          paymentCursor: paymentCursor.data,
+          mode: parsed.data,
+          refreshRequested: params.paymentRefresh === 'true',
+        }
+      : undefined;
 
   const context = pageContext(session);
   const screen = (paymentRefreshFormId?: string): JSX.Element => (
     <WalletScreen
+      scopeRejected={scope === 'rejected'}
+      providerRetry={providerRetry}
       paymentRefreshFormId={paymentRefreshFormId}
       showReconciliation={mayReadRefundQueue(session)}
       wallet={wallet}
@@ -116,22 +145,21 @@ export default async function WalletPage({
       submissionId={topUp?.submissionId ?? ''}
       topUpState={topUp}
       releaseOutcome={
-        wallet.kind === 'OK'
+        wallet.kind === 'OK' && topUp
           ? readReleaseFeedback(
               session,
               { surface: 'wallet', target: wallet.data.id },
               params,
-              topUp?.kind === 'IDLE',
+              topUp.kind === 'IDLE',
             )
           : undefined
       }
     />
   );
-  if (wallet.kind !== 'OK' || provider.kind !== 'OK' || !provider.data.simulated) {
+  if (wallet.kind !== 'OK' || !simulated) {
     return shell(screen());
   }
 
-  const parsed = paymentHistoryFilter.safeParse(params);
   if (!parsed.success) {
     return shell(
       <>
@@ -157,7 +185,7 @@ export default async function WalletPage({
   const retryPaymentId =
     payments.kind === 'UNAVAILABLE' &&
     (payments.status === REQUEST_TIMEOUT || payments.status === TOO_MANY_REQUESTS)
-      ? paymentId.safeParse(params.paymentId).data
+      ? selected
       : undefined;
   // A held submission has no payment ID. Recheck only the user's selection,
   // never infer a match from the amount or release the hold based on a read.
