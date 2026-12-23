@@ -89,6 +89,7 @@ export const CLI_CONTRACT = Object.freeze({
   // it reads no command line.
   'apps/web/scripts/capture-next-config.cjs': { other: ['--require'] },
   'apps/web/scripts/build-supervisor.mjs': { other: ['-axo'] },
+  'apps/web/src/app/rewards/rules/ParticipationRuleForm.tsx': { other: ['-label'] },
   'apps/web/src/app/wallet/reconciliation/RequeueForm.tsx': { other: ['-label'] },
   // Test helper of the build-binding specs: runs the build scripts in a child Node.
   'apps/web/src/test/build-scripts.ts': { other: ['--input-type', '-axo', '-e'] },
@@ -314,6 +315,7 @@ export const CLI_CONTRACT = Object.freeze({
       '--cleanup-from': 'path',
       '--province-fixtures': 'path',
       '--trusted-manifests': 'path',
+      '--province-fault': 'enum',
     },
     other: [
       '--concurrency',
@@ -781,6 +783,8 @@ export const CLI_CONTRACT = Object.freeze({
   },
   'services/construction-service/src/openapi/document.ts': { other: PRETTIER },
   'services/contract-service/src/openapi/document.ts': { other: PRETTIER },
+  // Kafka client ID suffix for the purchase reward consumer.
+  'services/economic-service/src/app.module.ts': { other: ['-purchase-reward'] },
   'services/economic-service/test/portal-history.ts': { positionals: ['enum'] },
   'services/economic-service/src/transaction/resolved-dispute-backfill.cli.ts': {
     positionals: [],
