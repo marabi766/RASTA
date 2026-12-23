@@ -59,7 +59,8 @@ const E2E_EXEMPT = /^tests\/e2e\/(?:eslint\.config\.mjs|src\/[^/]+\.test\.ts)$/;
 export function requiredBoundary(path) {
   if (!isExecutable(path)) return null;
   if (E2E_TREE.test(path)) return E2E_EXEMPT.test(path) ? null : { playwright: true };
-  if (LIVE_SUITE.test(path)) return { playwright: false };
+  if (LIVE_SUITE.test(path) || path.startsWith('infrastructure/docker/keycloak/themes/'))
+    return { playwright: false };
   if (UNIT_TEST.some((pattern) => pattern.test(path))) return null;
   return PRODUCTION.test(path) ? { playwright: false } : null;
 }

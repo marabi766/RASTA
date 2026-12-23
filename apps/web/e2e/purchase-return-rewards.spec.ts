@@ -1,8 +1,6 @@
 import { fork, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-// eslint-disable-next-line internal/transport -- inbound loopback listener only. All credentialed requests use guardedFetch.
-import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
@@ -43,6 +41,7 @@ import {
   seedPurchase,
   type Purchase,
 } from './fixtures/credited-return';
+import { listenOnLoopback } from './fixtures/loopback-http';
 import { settlement, settlementPath, transactionPath } from './fixtures/settlement-return';
 import { isFixtureSession, signIn, signInMember } from './fixtures/settlement-session';
 import { installLiveSession, type LiveSession } from './live-session';
@@ -1020,7 +1019,7 @@ test('mixed reversals keep verified return coverage private on reopen and eviden
   let evidenceReads = 0;
   let supplierFinanceReads = 0;
   let rejected = 0;
-  const api = createServer((req, res) => {
+  const api = listenOnLoopback((req, res) => {
     const org = req.headers['x-organization-id'];
     const path = req.url ?? '';
     let data: unknown;
@@ -1038,7 +1037,6 @@ test('mixed reversals keep verified return coverage private on reopen and eviden
   });
   let portal: ChildProcess | undefined;
   try {
-    api.listen(0, '127.0.0.1');
     await once(api, 'listening');
     const address = api.address();
     if (!address || typeof address === 'string') throw new Error('Missing fixture address');

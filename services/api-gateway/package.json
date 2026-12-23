@@ -9,7 +9,7 @@
     "clean": "rimraf dist .turbo",
     "dev": "node -r @swc-node/register -r ./dev/telemetry.ts --watch --env-file=../../.env src/main.ts",
     "start": "node --env-file=../../.env dist/main.js",
-    "lint": "eslint src dev",
+    "lint": "eslint src dev test",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
     "test": "jest --selectProjects unit --passWithNoTests",
     "test:unit": "jest --selectProjects unit",
