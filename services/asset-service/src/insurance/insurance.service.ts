@@ -44,6 +44,7 @@ import {
   type FixtureAcknowledgementStore,
   type FixtureDispatchScenario,
   type InsuranceSimulationBody,
+  type NewSaleProvider,
 } from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import {
@@ -173,7 +174,6 @@ function matchesPolicyTerms(receipt: InsurancePolicyCompletion, dto: CreatePolic
 @Injectable()
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
-  private readonly newSaleProvider: FixtureNewSaleProvider;
 
   constructor(
     private readonly repository: AssetRepository,
@@ -186,12 +186,11 @@ export class InsuranceService {
       acknowledgements: FixtureAcknowledgementStore;
       scenario?: FixtureDispatchScenario;
     }>,
-  ) {
-    this.newSaleProvider = new FixtureNewSaleProvider(
+    private readonly newSaleProvider: NewSaleProvider = new FixtureNewSaleProvider(
       simulationFixture?.acknowledgements,
       simulationFixture?.scenario,
-    );
-  }
+    ),
+  ) {}
 
   // =========================================================================
   // Policies
@@ -1313,6 +1312,7 @@ export function createInsuranceService(
     Partial<Pick<AssetEnv, 'profile'>>,
   // Server-side opt-in only. The default module supplies no private directory.
   localFixture?: Readonly<{ directory: string; scenario?: FixtureDispatchScenario }>,
+  newSaleProvider?: NewSaleProvider,
 ): InsuranceService {
   const profile =
     env.profile && !env.profile.modules.includes('insurance')
@@ -1329,6 +1329,7 @@ export function createInsuranceService(
       acknowledgements: new LocalFixtureAcknowledgements(localFixture.directory),
       scenario: localFixture.scenario,
     },
+    newSaleProvider,
   );
 }
 
