@@ -5,6 +5,12 @@
 // restore-manifest.json and dump-manifest.json, and RASTA_PROVINCE_DUMPS to the
 // separate immutable dump directory. Never take these paths from the proposal.
 // Verification covers selection and bytes only, not provenance, age or a restore.
+//
+// With both backup paths set, save the reverse proposal in private storage:
+// RASTA_PROVINCE_CHANGE_OUTPUT=reverse node scripts/province-change-plan.mjs < change.json > reverse.json
+// Keep stdout only on exit 0. Review reverse.json with the normal command
+// against the upgraded profile and its own backup before considering rollback.
+// The file binds a module selection only. It cannot restore services or data.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
@@ -14,6 +20,7 @@ import { prepareBundle } from './province-bundle-plan.mjs';
 import { matchRestoreTargets } from './restore-targets.mjs';
 
 const FORMAT = 'province-change-v1';
+const REVERSE_OUTPUT = 'reverse';
 const LIMIT = 4096;
 const MANIFEST_LIMIT = 64 * 1024;
 const DUMP_FIELDS = ['database', 'bytes', 'sha256'];
@@ -150,7 +157,7 @@ function databaseNames(services) {
  * @param {string} raw
  * @param {NodeJS.ProcessEnv} source
  */
-export async function checkProvinceChange(raw, source) {
+async function validateChange(raw, source) {
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > LIMIT) return { error: invalid };
   let input;
   try {
@@ -171,23 +178,61 @@ export async function checkProvinceChange(raw, source) {
       JSON.stringify({ format: FORMAT, source: input.source, modules: [...input.modules].sort() })
   )
     return { error: invalid };
-  const before = await prepareBundle(source);
+  const profile = source.RASTA_PROVINCE_PROFILE;
+  const before = await prepareBundle({ RASTA_PROVINCE_PROFILE: profile });
   if ('error' in before) return before;
   if (before.digest !== input.source) return { error: stale };
-  const current = JSON.parse(source.RASTA_PROVINCE_PROFILE ?? '');
-  const after = await prepareBundle({
+  const current = JSON.parse(profile ?? '');
+  const targetProfile = {
     RASTA_PROVINCE_PROFILE: JSON.stringify({
       provinceId: current.provinceId,
       modules: input.modules,
     }),
-  });
+  };
+  const after = await prepareBundle(targetProfile);
   if ('error' in after || after.digest === before.digest) return { error: invalid };
+  const rollbackBackup = await checkBackup(source, before.digest, before.plan.services).catch(
+    () => null,
+  );
+  if (!rollbackBackup) return { error: invalidBackup };
+  return { before, after, targetProfile, rollbackBackup };
+}
+
+/**
+ * @param {string} raw
+ * @param {NodeJS.ProcessEnv} source
+ * @returns {Promise<{selection: string} | {error: string}>}
+ */
+export async function createReverseSelection(raw, source) {
+  const change = await validateChange(raw, source);
+  if ('error' in change) return change;
+  const { before, after, targetProfile, rollbackBackup } = change;
+  if (rollbackBackup !== 'verified') return { error: invalidBackup };
+
+  const selection = JSON.stringify({
+    format: FORMAT,
+    source: after.digest,
+    modules: before.plan.modules,
+  });
+  // Validate the exact bytes as a proposal from the upgraded selection. The
+  // current dumps cover the original profile only, never the upgraded one.
+  const reverse = await validateChange(selection, targetProfile);
+  if ('error' in reverse || reverse.after.digest !== before.digest) return { error: invalid };
+  return { selection };
+}
+
+/**
+ * @param {string} raw
+ * @param {NodeJS.ProcessEnv} source
+ */
+export async function checkProvinceChange(raw, source) {
+  const change = await validateChange(raw, source);
+  if ('error' in change) return change;
+  const { before, after, rollbackBackup } = change;
   const prior = before.plan;
   const target = after.plan;
   const start = target.services.filter((name) => !prior.services.includes(name));
   const retireCandidates = prior.services.filter((name) => !target.services.includes(name));
-  const rollbackBackup = await checkBackup(source, before.digest, prior.services).catch(() => null);
-  if (!rollbackBackup) return { error: invalidBackup };
   return {
     kind: 'change-preview',
     enable: target.modules.filter((key) => !prior.modules.includes(key)),
@@ -206,6 +251,8 @@ export async function checkProvinceChange(raw, source) {
 
 async function cli() {
   if (process.argv.length !== 2 || process.stdin.isTTY) return { error: invalid };
+  const output = process.env.RASTA_PROVINCE_CHANGE_OUTPUT;
+  if (output !== undefined && output !== REVERSE_OUTPUT) return { error: invalid };
   const chunks = [];
   let bytes = 0;
   for await (const chunk of process.stdin) {
@@ -213,13 +260,18 @@ async function cli() {
     if (bytes > LIMIT) return { error: invalid };
     chunks.push(chunk);
   }
-  return checkProvinceChange(Buffer.concat(chunks).toString('utf8'), process.env);
+  const raw = Buffer.concat(chunks).toString('utf8');
+  return output === REVERSE_OUTPUT
+    ? createReverseSelection(raw, process.env)
+    : checkProvinceChange(raw, process.env);
 }
 if (import.meta.main) {
   const result = await cli().catch(() => ({ error: invalid }));
   if ('error' in result) {
     process.stderr.write(result.error + '\n');
     process.exitCode = 1;
+  } else if ('selection' in result) {
+    process.stdout.write(result.selection + '\n');
   } else {
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   }
