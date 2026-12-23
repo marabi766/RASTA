@@ -335,7 +335,7 @@ describe('economic purchase rewards', () => {
 
   it.each<[string, string, number]>([
     ['purchase-points.spec.ts', 'tx.$executeRaw', 21],
-    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 47],
+    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 50],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
     ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 21],
   ])('does not extend mock reviews in %s to SQL calls', (name, reference, count) => {
