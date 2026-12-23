@@ -1,6 +1,6 @@
 import { EnvValidationError, envEnumProbes } from '@rasta/config';
-import { corsOrigins, economicEnvSchema, loadEconomicEnv } from './env';
-import { ECONOMIC_TEST_SOURCE as base, TEST_PROVINCE } from '../../test/province';
+import { corsOrigins, economicEnvSchema, loadEconomicEnv, moduleSelected } from './env';
+import { ECONOMIC_TEST_SOURCE as base, provinceJson, TEST_PROVINCE } from '../../test/province';
 import { economicOperationBudgets } from './operation-budgets';
 import { withUtcSession } from '@rasta/config';
 
@@ -20,6 +20,15 @@ describe('loadEconomicEnv', () => {
     expect(profile).toEqual(JSON.parse(TEST_PROVINCE));
     expect(Object.isFrozen(profile)).toBe(true);
     expect(Object.isFrozen(profile.modules)).toBe(true);
+  });
+
+  it('checks each module against the supplied deployment profile', () => {
+    const { RASTA_PROVINCE_PROFILE: profile } = loadEconomicEnv({
+      ...base,
+      RASTA_PROVINCE_PROFILE: provinceJson('parts'),
+    });
+    expect(moduleSelected(profile, 'parts')).toBe(true);
+    expect(moduleSelected(profile, 'rfq')).toBe(false);
   });
 
   it.each([undefined, 'private-sentinel', '{"provinceId":"test","modules":["rfq"]}'])(
