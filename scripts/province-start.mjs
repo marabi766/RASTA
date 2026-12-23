@@ -1,9 +1,11 @@
+// @ts-check
 // Copied beside each application's production entry point.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 
 const WEB_PACKAGE = '@rasta/web';
+const GATEWAY_PACKAGE = '@rasta/api-gateway';
 const DATABASE_PREFIX = 'DATABASE_URL_';
 const TARGET_PARAMETERS = new Set([
   'user',
@@ -31,7 +33,7 @@ export function profileDigest(profile) {
  * @returns {string | null}
  */
 function runtimeDatabaseSetting(packageName, services) {
-  if (packageName === WEB_PACKAGE || packageName === '@rasta/api-gateway') return null;
+  if (packageName === WEB_PACKAGE || packageName === GATEWAY_PACKAGE) return null;
   for (const service of services) {
     if (packageName === '@rasta/' + service + '-service') {
       return DATABASE_PREFIX + service.replaceAll('-', '_').toUpperCase();
@@ -40,23 +42,68 @@ function runtimeDatabaseSetting(packageName, services) {
   throw new Error('Unexpected province application.');
 }
 
+/** @param {string} setting @returns {string} */
+function databaseOwner(setting) {
+  return 'rasta_' + setting.slice(DATABASE_PREFIX.length).toLowerCase();
+}
+
+/**
+ * @typedef {{digest: string, databaseSetting: string | null}} Selection
+ * @param {ReadonlySet<string>} services
+ * @param {string} digest
+ * @param {string} packageName
+ * @param {Selection} selection
+ * @returns {string | null}
+ */
+function checkedSetting(services, digest, packageName, selection) {
+  if (digest !== selection.digest) throw new Error('Province profile mismatch.');
+  // Selection metadata must agree with the package, never grant it database access.
+  const own = runtimeDatabaseSetting(packageName, services);
+  if (selection.databaseSetting !== own) throw new Error('Unexpected database setting.');
+  return own;
+}
+
+/**
+ * Inspect a validated bundle offline. No runtime environment or connections are needed.
+ * @param {readonly string[]} services
+ * @param {string} digest
+ * @param {(app: string) => {name: string, selection: Selection}} readApplication
+ * @returns {{service: string, database: string}[]}
+ */
+export function recoveryPreflight(services, digest, readApplication) {
+  const selected = new Set(services);
+  if (!selected.size || selected.size !== services.length) throw new Error('Invalid service list.');
+  /** @param {string} app @returns {string | null} */
+  function inspect(app) {
+    const { name, selection } = readApplication(app);
+    if (name !== '@rasta/' + app) throw new Error('Unexpected province application.');
+    return checkedSetting(selected, digest, name, selection);
+  }
+  inspect('web');
+  inspect('api-gateway');
+  return services.map((service) => {
+    const setting = inspect(service + '-service');
+    if (!setting) throw new Error('Missing database setting.');
+    return { service, database: databaseOwner(setting) };
+  });
+}
+
 /**
  * @param {typeof import('../packages/config/dist/index.js')} config
  * @param {string} packageName
- * @param {{digest: string, databaseSetting: string | null}} selection
+ * @param {Selection} selection
  * @param {NodeJS.ProcessEnv} env
  * @returns {void}
  */
 function checkRuntime(config, packageName, selection, env) {
   config.assertNoMigratorCredentials(env);
   const profile = config.loadProvinceProfile(env);
-  if (profileDigest(profile) !== selection.digest) {
-    throw new Error('Province profile mismatch.');
-  }
-
-  // Selection metadata must agree with the package, never grant it database access.
-  const own = runtimeDatabaseSetting(packageName, config.provinceServices(profile));
-  if (selection.databaseSetting !== own) throw new Error('Unexpected database setting.');
+  const own = checkedSetting(
+    config.provinceServices(profile),
+    profileDigest(profile),
+    packageName,
+    selection,
+  );
   if (packageName === '@rasta/marketplace-service') {
     // The internal client supplies the path. Do not let a query or fragment swallow it.
     const supplier = config.serviceUrlSchema.parse(env.SUPPLIER_SERVICE_URL);
@@ -77,7 +124,7 @@ function checkRuntime(config, packageName, selection, env) {
     const value = env[own] ?? '';
     const url = config.readUrl(value);
     // matchRestoreTargets uses the same service stem for the database as for the role.
-    const owner = 'rasta_' + own.slice(DATABASE_PREFIX.length).toLowerCase();
+    const owner = databaseOwner(own);
     // Check the literal path too. URL parsing collapses dot segments, including %2e%2e.
     const rawPath = /^postgres(?:ql)?:\/\/[^/?#]+(\/[^?#]*)/i.exec(value)?.[1];
     if (

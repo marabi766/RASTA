@@ -19,6 +19,7 @@ import { DATABASES_SQL, matchRestoreTargets } from './backup-restore-drill-lib.m
  * @typedef {(command: string, argv: string[], options: {input: string, env: NodeJS.ProcessEnv, timeout: number, privateOutput: true}) => Promise<string>} PlannerRun
  * @typedef {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>}} Drill
  * @typedef {{pin: string, profileDigest: string, revision: string}} Binding
+ * @typedef {{binding: Binding, requiredRestores: Target[]}} RecoveryPlan
  * @typedef {Record<string, string[][]>} Transactions
  */
 
@@ -223,9 +224,10 @@ export async function restoreProvinceDrill(bundle, drill, fault) {
   if (versioned) {
     const { rollbackProvinceDrill } = await import('./province-rollback-drill.mjs');
     const report = await rollbackProvinceDrill(undefined, fault ?? 'misrouted', {
-      restore: (binding) => restoreProvinceFixtures(bundle, drill, binding),
+      restore: (plan) => restoreProvinceFixtures(bundle, drill, plan),
     });
-    if (!report.recovery) throw new Error('Missing recovery evidence.');
+    if (!report.recovery || !report.restartRecommendation)
+      throw new Error('Missing recovery evidence.');
     return { databases: report.recovery.databases, ...report };
   }
   const { databases } = await restoreProvinceFixtures(bundle, drill);
@@ -237,13 +239,13 @@ export async function restoreProvinceDrill(bundle, drill, fault) {
  * use a fresh destination and the profile pinned before assembling the runtime.
  * @param {Bundle} bundle
  * @param {Drill} drill
- * @param {Binding} [binding]
+ * @param {RecoveryPlan} [plan]
  * @returns {Promise<{databases: string[], dumpManifestSha256: string, markerDigest: string, recheck: () => Promise<void>}>}
  */
 export async function restoreProvinceFixtures(
   { profile, directory, restoreManifest, dumpManifest },
   { project, run, runPlanner, startFresh },
-  binding,
+  plan,
 ) {
   let phase = 'preflight';
   try {
@@ -254,6 +256,7 @@ export async function restoreProvinceFixtures(
       typeof directory !== 'string'
     )
       throw new Error();
+    const binding = plan?.binding;
     const source = binding && snapshot(restoreManifest, dumpManifest, binding);
     if (source) restoreManifest = source.restoreManifest;
     const targets = await verify(
@@ -270,8 +273,10 @@ export async function restoreProvinceFixtures(
     );
     if (!targets.length || !isDeepStrictEqual(targets, checked)) throw new Error();
     if (
-      binding !== undefined &&
-      (typeof startFresh !== 'function' ||
+      plan !== undefined &&
+      (!binding ||
+        !isDeepStrictEqual(targets, plan.requiredRestores) ||
+        typeof startFresh !== 'function' ||
         ![...TRANSACTION_CHECKS.keys()].every((db) =>
           targets.some((target) => target.database === db),
         ) ||
