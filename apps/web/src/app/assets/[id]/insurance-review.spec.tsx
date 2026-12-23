@@ -1348,6 +1348,126 @@ it('stops at renewal review when eligibility expires after adjustment, even with
   expect(sessionStorage.length).toBe(0);
 });
 
+describe('same-offer repricing', () => {
+  const restart = { name: `بررسی دوبارهٔ پیشنهاد ${samples.sampleB} با مبالغ تازه` };
+  const changed = {
+    kind: 'CHANGED',
+    restartToken: 'review-repriced-b',
+    comparisonHref: '/assets/AST-TEST#insurance-quotes',
+    repricing: {
+      sample: 'sampleB',
+      original: freshSecond.offer,
+      fresh: { premiumMinor: '510001', deductibleMinor: '35001' },
+    },
+  } as const;
+
+  it.each([null, policyId])(
+    'reviews only the fresh baseline before explicit reconfirmation (policy %s)',
+    async (renewalPolicyId) => {
+      const updated = {
+        ...freshSecond,
+        offer: { ...freshSecond.offer, ...changed.repricing.fresh },
+        confirmation: 'confirm-repriced-b',
+        recoveryReference: 'status-repriced-b',
+      };
+      action
+        .mockResolvedValueOnce(freshSecond)
+        .mockResolvedValueOnce(changed)
+        .mockResolvedValueOnce(updated)
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+      render(
+        <InsuranceReview
+          {...choiceProps}
+          requireSelection
+          review={{
+            ...review,
+            recoveryKey: 'scope',
+            renewalPolicyId,
+            ...(renewalPolicyId && { preview }),
+          }}
+        />,
+      );
+      fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      fireEvent.click(await screen.findByRole('button', confirm));
+      const button = await screen.findByRole('button', restart);
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(sessionStorage.length).toBe(0);
+      expect(reviewCall(1)[3].get(SUBMISSION_FIELD)).toBe(freshSecond.confirmation);
+      fireEvent.click(button);
+      const reconfirm = await screen.findByRole('button', confirm);
+      expect(action).toHaveBeenCalledTimes(3);
+      const [asset, policy, previous, baseline] = reviewCall(2);
+      expect([asset, policy, previous]).toEqual([
+        review.assetId,
+        renewalPolicyId,
+        { kind: 'IDLE' },
+      ]);
+      expect([...baseline.entries()]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, changed.restartToken],
+      ]);
+      expect(sessionStorage.length).toBe(0);
+      expect(screen.getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۱ ریال')).toBeVisible();
+      expect(screen.getByText('فرانشیز نمونه ۳۵٬۰۰۱ ریال')).toBeVisible();
+      expect(screen.queryByText(/۵۱۰٬۰۰۰ ریال|۳۵٬۰۰۰ ریال/)).toBeNull();
+      expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+      fireEvent.click(reconfirm);
+      await screen.findByText(/بررسی این پیشنهاد در دسترس نیست/);
+      expect([...reviewCall(3)[3].entries()]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [SUBMISSION_FIELD, updated.confirmation],
+      ]);
+      expect(action).toHaveBeenCalledTimes(4);
+      expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+    },
+  );
+
+  it('retries the same read after a lost reply and returns to comparison on withdrawal', async () => {
+    action
+      .mockResolvedValueOnce(changed)
+      .mockRejectedValueOnce(new Error('private error'))
+      .mockResolvedValueOnce({ kind: 'UNAVAILABLE', comparisonHref: changed.comparisonHref });
+    render(salePage(preview.offers, false));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    fireEvent.click(await screen.findByRole('button', restart));
+    await screen.findByText(/پاسخ بررسی مبالغ تازه دریافت نشد/);
+    fireEvent.click(screen.getByRole('button', restart));
+    await screen.findByText(/بررسی این پیشنهاد در دسترس نیست/);
+    expect(screen.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ بیمه' })).toHaveAttribute(
+      'href',
+      changed.comparisonHref,
+    );
+    for (const index of [1, 2]) {
+      expect([...reviewCall(index)[3].entries()]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, changed.restartToken],
+      ]);
+    }
+    expect(screen.queryByRole('button', restart)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it.each([
+    [premiumLabel, '510000'],
+    [deductibleLabel, '35000'],
+  ] as const)('keeps the comparison escape when repricing exceeds %s', async (label, amount) => {
+    action.mockResolvedValueOnce(changed);
+    render(salePage(preview.offers, false));
+    setCeiling(label, amount);
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    await screen.findByText(/مبالغ تازه با سقف‌های انتخابی شما سازگار نیست/);
+    expect(screen.queryByRole('button', restart)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ بیمه' })).toHaveAttribute(
+      'href',
+      changed.comparisonHref,
+    );
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+});
+
 it('compares the reviewed renewal fixture at confirmation and requires fresh selection', async () => {
   const comparisonHref = '/assets/AST-TEST?renewalPolicyId=INS-TEST#insurance-quotes';
   action.mockResolvedValueOnce(freshSecond).mockResolvedValueOnce({

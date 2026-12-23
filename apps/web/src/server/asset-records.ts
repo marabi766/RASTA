@@ -831,6 +831,30 @@ function termsDigest(
     .digest('base64url');
 }
 
+function signReviewSelection(
+  session: WebSession,
+  assetId: string,
+  data: InsuranceQuoteResponse,
+  sample: Sample,
+  renewal?: InsurancePolicySummary,
+): string | undefined {
+  const offer = data.offers[sample];
+  if (offer.status !== 'AVAILABLE') return undefined;
+  return signPayload(
+    session,
+    REVIEW_PURPOSE,
+    {
+      assetId,
+      renewalPolicyId: renewal?.id ?? null,
+      sample,
+      terms: termsDigest(data, sample, renewal),
+      // Signed payloads are readable. Keep current policy terms in the digest only.
+      original: amountsOf(offer),
+    },
+    webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+  );
+}
+
 export async function fetchInsuranceQuotes(
   session: WebSession,
   assetId: string,
@@ -867,21 +891,8 @@ export async function fetchInsuranceQuotes(
   if (!review) return comparison;
 
   for (const sample of reviewSelection.shape.sample.options) {
-    const offer = result.data.offers[sample];
-    if (offer.status !== 'AVAILABLE') continue;
-    review.tokens[sample] = signPayload(
-      session,
-      REVIEW_PURPOSE,
-      {
-        assetId,
-        renewalPolicyId,
-        sample,
-        terms: termsDigest(result.data, sample, renewal),
-        // Signed payloads are readable. Keep current policy terms in the digest only.
-        original: amountsOf(offer),
-      },
-      webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
-    );
+    const token = signReviewSelection(session, assetId, result.data, sample, renewal);
+    if (token) review.tokens[sample] = token;
   }
   if (!renewal || !Object.keys(review.tokens).length) return { ...comparison, review };
   return {
@@ -894,12 +905,14 @@ type ReviewFailure =
   | { kind: 'UNAVAILABLE' }
   | {
       kind: 'CHANGED';
+      restartToken?: string;
       repricing?: { sample: Sample; original: SampleAmounts; fresh: SampleAmounts };
     };
 
 function changedQuote(
+  session: WebSession,
   data: InsuranceQuoteResponse,
-  { sample, original, terms }: z.infer<typeof reviewSelection>,
+  { assetId, sample, original, terms }: z.infer<typeof reviewSelection>,
   renewal?: InsurancePolicySummary,
 ): ReviewFailure {
   const offer = data.offers[sample];
@@ -909,7 +922,14 @@ function changedQuote(
     original &&
     termsDigest(data, sample, renewal, original) === terms
   ) {
-    return { kind: 'CHANGED', repricing: { sample, original, fresh: amountsOf(offer) } };
+    // A restart authorizes another scoped read only. Confirmation requires that read.
+    return {
+      kind: 'CHANGED',
+      repricing: { sample, original, fresh: amountsOf(offer) },
+      ...((!renewal || data.ownershipBinding) && {
+        restartToken: signReviewSelection(session, assetId, data, sample, renewal),
+      }),
+    };
   }
   return { kind: 'CHANGED' };
 }
@@ -984,7 +1004,7 @@ export async function reviewInsuranceQuote(
   const offer = result.data.offers[sample];
   if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
   if (termsDigest(result.data, sample, renewal) !== selection.terms) {
-    return changedQuote(result.data, selection, renewal);
+    return changedQuote(session, result.data, selection, renewal);
   }
   const { window, ownershipBinding, coverageOverlap } = result.data;
   const reviewed = { kind: 'REVIEWED' as const, sample, window, offer };
@@ -1098,7 +1118,7 @@ export async function confirmInsuranceSimulation(
   ) {
     // A changed quote cannot establish the outcome of an earlier dispatch.
     return operation === 'CONFIRM' && 'offers' in data
-      ? changedQuote(data, selection, renewal)
+      ? changedQuote(session, data, selection, renewal)
       : { kind: 'STATUS_TERMS_CHANGED', confirmation: token };
   }
 

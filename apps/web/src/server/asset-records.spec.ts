@@ -2079,27 +2079,41 @@ describe('reading', () => {
         );
 
         it.each([null, renewal.id])(
-          'returns only signed fixture amounts on confirmation repricing without dispatch (policy %s)',
+          'returns signed fixture amounts and restarts review without dispatch on confirmation repricing (policy %s)',
           async (policy) => {
             const form = await (policy ? renewalConfirmation() : confirmationForm());
             form.set('premiumMinor', '1');
             form.set('deductibleMinor', '0');
             const current = policy ? { ...repricedRenewal, ownershipBinding: binding } : repriced;
             const methods: (string | undefined)[] = [];
-            const result = await withFetch(
-              async (url, init) => {
-                methods.push(init?.method);
-                return answering(
-                  String(url).endsWith('/insurance-policies') ? [renewal] : current,
-                ).impl(url, init);
-              },
-              () => submit(form, ASSET, policy),
-            );
+            const read: typeof fetch = async (url, init) => {
+              methods.push(init?.method);
+              return answering(
+                String(url).endsWith('/insurance-policies') ? [renewal] : current,
+              ).impl(url, init);
+            };
+            const result = await withFetch(read, () => submit(form, ASSET, policy));
             expect(methods).toEqual(policy ? ['GET', 'GET'] : ['GET']);
             if (result.kind !== 'CHANGED') throw new Error('Expected fresh review');
-            const { repricing, ...recovery } = result;
+            const { repricing, restartToken, ...recovery } = result;
             expect(repricing).toEqual({ sample: 'sampleB', original, fresh });
             expectRecovery(recovery, 'CHANGED', policy ?? undefined);
+            if (!restartToken) throw new Error('Missing restart selection');
+            const restart = new FormData();
+            restart.set(CSRF_FIELD, manager.csrfToken);
+            restart.set(BASELINE_FIELD, restartToken);
+            const reviewed = await withFetch(read, () => submit(restart, ASSET, policy));
+            expect(methods).toEqual(policy ? ['GET', 'GET', 'GET', 'GET'] : ['GET', 'GET']);
+            expect(reviewed).toMatchObject({
+              kind: 'REVIEWED',
+              sample: 'sampleB',
+              offer: current.offers.sampleB,
+              confirmation: expect.any(String),
+              recoveryReference: expect.any(String),
+            });
+            if (reviewed.kind !== 'REVIEWED') throw new Error('Expected fresh terms');
+            expect(reviewed.confirmation).not.toEqual(form.get(SUBMISSION_FIELD));
+            expect(reviewed.recoveryReference).not.toEqual(form.recoveryReference);
           },
         );
 
@@ -2541,22 +2555,68 @@ describe('reading', () => {
       });
 
       it.each([{ premiumMinor: '9223372036854775806' }, { deductibleMinor: '35001' }])(
-        'requires a fresh selection and compares both amounts on a one-rial change %j',
+        'requires explicit reconfirmation after restarting a one-rial change %j',
         async (change) => {
           const form = await selection();
           form.set('premiumMinor', '1');
           form.set('deductibleMinor', '2');
           form.set('sample', 'sampleA');
-          const { impl } = answering({
+          const current = {
             ...both,
             offers: { ...both.offers, sampleB: { ...selected, ...change } },
-          });
-          const result = await withFetch(impl, () => submit(form));
+          };
+          const methods: (string | undefined)[] = [];
+          const posts: { key: string | null; body: unknown }[] = [];
+          const gateway: typeof fetch = async (url, init) => {
+            methods.push(init?.method);
+            if (init?.method === 'GET') return answering(current).impl(url, init);
+            posts.push({
+              key: new Headers(init?.headers).get('Idempotency-Key'),
+              body: JSON.parse(String(init?.body)),
+            });
+            return answering({ status: 'UNVERIFIED' }).impl(url, init);
+          };
+          const result = await withFetch(gateway, () => submit(form));
           expect(result).toEqual({
             kind: 'CHANGED',
             repricing: { sample: 'sampleB', original, fresh: { ...original, ...change } },
+            restartToken: expect.any(String),
             comparisonHref: expect.any(String),
           });
+          if (result.kind !== 'CHANGED' || !result.restartToken) throw new Error('Missing restart');
+          form.set(BASELINE_FIELD, result.restartToken);
+          const reviewed = await withFetch(gateway, () => submit(form));
+          expect(methods).toEqual(['GET', 'GET']);
+          expect(reviewed).toMatchObject({
+            kind: 'REVIEWED',
+            sample: 'sampleB',
+            offer: current.offers.sampleB,
+          });
+          if (reviewed.kind !== 'REVIEWED' || !reviewed.confirmation)
+            throw new Error('Missing confirmation');
+          form.delete(BASELINE_FIELD);
+          form.set(SUBMISSION_FIELD, reviewed.confirmation);
+          for (const attempt of [1, 2]) {
+            expect(await withFetch(gateway, () => submit(form))).toEqual({
+              kind: 'UNVERIFIED',
+              confirmation: reviewed.confirmation,
+            });
+            expect(posts).toHaveLength(attempt);
+          }
+          expect(methods).toEqual(['GET', 'GET', 'GET', 'POST', 'GET', 'POST']);
+          expect(posts[0]).toEqual({
+            key: expect.any(String),
+            body: {
+              selection: {
+                kind: 'REVIEWED',
+                sample: 'sampleB',
+                window: both.window,
+                offer: current.offers.sampleB,
+              },
+              receipt: 'BOUND_V1',
+            },
+          });
+          expect(posts[1]).toEqual(posts[0]);
         },
       );
 
@@ -2576,7 +2636,8 @@ describe('reading', () => {
             const second = await replay();
             for (const result of [first, second]) {
               if (result.kind !== 'CHANGED') throw new Error('Expected fresh selection');
-              const { repricing, ...recovery } = result;
+              const { repricing, restartToken, ...recovery } = result;
+              expect(restartToken).toEqual(expect.any(String));
               expect(repricing).toEqual({
                 sample: 'sampleB',
                 original,
@@ -2675,32 +2736,73 @@ describe('reading', () => {
         expect(urls).toEqual([]);
       });
 
-      it('rejects foreign assets, changed authority, tampering and ambiguous choices before any read', async () => {
+      async function restartForm(): Promise<FormData> {
         const form = await selection();
-        const { impl, urls } = answering(both);
-        await withFetch(impl, async () => {
-          expect(await submit(form, 'AST_01J00000000000000000000001')).toEqual({
-            kind: 'UNAVAILABLE',
-          });
-          for (const session of [
-            SESSION,
-            { ...manager, subject: 'USR_2' },
-            {
-              ...manager,
-              organizationId: 'ORG_2',
-              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+        const result = await withFetch(answering(repriced).impl, () => submit(form));
+        if (result.kind !== 'CHANGED' || !result.restartToken) throw new Error('Missing restart');
+        form.set(BASELINE_FIELD, result.restartToken);
+        return form;
+      }
+
+      it('rechecks withdrawal, overlap and further repricing before issuing a new confirmation', async () => {
+        const form = await restartForm();
+        const methods: (string | undefined)[] = [];
+        const check = (quote: unknown) =>
+          withFetch(
+            async (url, init) => {
+              methods.push(init?.method);
+              return answering(quote).impl(url, init);
             },
-          ]) {
-            jest.mocked(currentSession).mockResolvedValueOnce(session);
-            expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
-          }
-          form.append(BASELINE_FIELD, 'forged');
-          expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
-          form.set(BASELINE_FIELD, 'forged');
-          expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+            () => submit(form),
+          );
+        expectRecovery(await check(comparison), 'UNAVAILABLE');
+        expectRecovery(await check({ ...repriced, coverageOverlap: true }), 'CHANGED');
+        expect(await check(both)).toEqual({
+          kind: 'CHANGED',
+          repricing: { sample: 'sampleB', original: fresh, fresh: original },
+          restartToken: expect.any(String),
+          comparisonHref: expect.any(String),
         });
-        expect(urls).toEqual([]);
+        expect(methods).toEqual(['GET', 'GET', 'GET']);
       });
+
+      it.each([false, true])(
+        'rejects foreign assets, changed authority, tampering and ambiguous choices before any read (restart %s)',
+        async (restart) => {
+          const form = await (restart ? restartForm() : selection());
+          const { impl, urls } = answering(both);
+          await withFetch(impl, async () => {
+            const wrongPurpose = new FormData();
+            wrongPurpose.set(CSRF_FIELD, manager.csrfToken);
+            wrongPurpose.set(SUBMISSION_FIELD, String(form.get(BASELINE_FIELD)));
+            expect(await submit(wrongPurpose)).toEqual({ kind: 'UNAVAILABLE' });
+            form.set(CSRF_FIELD, 'wrong');
+            expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+            form.set(CSRF_FIELD, manager.csrfToken);
+            expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await submit(form, 'AST_01J00000000000000000000001')).toEqual({
+              kind: 'UNAVAILABLE',
+            });
+            for (const session of [
+              SESSION,
+              { ...manager, subject: 'USR_2' },
+              {
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              },
+            ]) {
+              jest.mocked(currentSession).mockResolvedValueOnce(session);
+              expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+            }
+            form.append(BASELINE_FIELD, 'forged');
+            expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+            form.set(BASELINE_FIELD, 'forged');
+            expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+          });
+          expect(urls).toEqual([]);
+        },
+      );
     });
 
     it.each([
