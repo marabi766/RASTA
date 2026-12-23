@@ -34,6 +34,7 @@ describe('published security equals the guard decision (FU-075)', () => {
           Reflect.getMetadata(key, handler) ?? Reflect.getMetadata(key, controller);
         const isPublic = (read(IS_PUBLIC_KEY) as { public?: boolean } | undefined)?.public;
         const services = read(ALLOW_SERVICE_KEY) as string[] | undefined;
+        if (services) expect(services).toEqual(['marketplace-service']);
         expected.set(`${controller.name}_${name}`, [
           ...(isPublic ? [] : ['bearer']),
           ...(services ? ['internalToken'] : []),
@@ -57,6 +58,6 @@ describe('published security equals the guard decision (FU-075)', () => {
       }
     }
     expect(seen.sort()).toEqual(Object.keys(SERVICE_ROUTES).sort());
-    expect(seen.length).toBe(2);
+    expect(seen.length).toBe(3);
   });
 });
