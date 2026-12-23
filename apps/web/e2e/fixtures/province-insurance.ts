@@ -21,6 +21,8 @@ const api = '/v1' + path + '/';
 const policyId = 'INS-TEST-1';
 export const policyNumber = 'POL-TEST-417';
 export const insurerName = 'بیمه نمونه';
+export const ownerName = 'سازمان مالک نمونه';
+export const strangerName = 'سازمان دوم نمونه';
 const daysUntilExpiry = 5;
 const offers = {
   sampleA: {
@@ -190,7 +192,7 @@ function contract() {
 
   function handle(req: IncomingMessage, res: ServerResponse): void {
     const org = req.headers['x-organization-id'];
-    if (!isCustomer(org, req.headers.authorization)) {
+    if ((org !== BUYER && org !== STRANGER) || !isCustomer(org, req.headers.authorization)) {
       evidence.calls.push('invalid session');
       return respond(res, 401);
     }
@@ -201,6 +203,16 @@ function contract() {
       evidence.calls.push('unexpected mutation');
       return respond(res, 405);
     }
+    if (req.url === '/v1/organizations/' + org) {
+      return respond(res, 200, {
+        id: org,
+        name: org === BUYER ? ownerName : strangerName,
+        type: 'COMPANY',
+        status: 'ACTIVE',
+        createdAt: midnight(-1),
+        updatedAt: midnight(-1),
+      });
+    }
     if (org === BUYER && req.url === '/v1/rewards/me') {
       evidence.rewardReads++;
       return respond(res, 200, {
@@ -208,7 +220,7 @@ function contract() {
         rewards: [],
       });
     }
-    if (org === BUYER && req.url === '/v1/rewards/me/issuance') {
+    if (org === BUYER && req.url === '/v1/rewards/me/issuance?limit=25') {
       evidence.issuanceReads++;
       return respond(res, 200, {
         source: 'FIXTURE',

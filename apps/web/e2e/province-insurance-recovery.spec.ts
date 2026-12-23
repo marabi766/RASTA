@@ -3,7 +3,9 @@ import { expect, test, type Page } from './expect';
 import {
   buildId,
   insurerName,
+  ownerName,
   policyNumber,
+  strangerName,
   withInsurancePortal,
 } from './fixtures/province-insurance';
 
@@ -51,6 +53,7 @@ test('provincial insurance | contract fixture | sale and renewal recover once wi
     await checkNoRewards();
     await page.goto(url);
     await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+    await expect(page.getByText(ownerName, { exact: true })).toBeVisible();
     await checkHistory(page);
     for (const choice of [sale, renewal]) {
       const renew = choice === renewal;
@@ -148,11 +151,9 @@ test('provincial insurance | contract fixture | sale and renewal recover once wi
     }
     expect(evidence.denied.filter((item) => item === 'insurance-simulations')).toHaveLength(2);
     expect(evidence.resolved).toEqual(resolved);
-    const denied = await page.reload();
-    await expect(page.getByText('این دارایی پیدا نشد', { exact: true })).toBeVisible();
-    expect(evidence.denied).toEqual(expect.arrayContaining(['dossier', 'insurance-policies']));
     const privateFields = [
       ...evidence.originals,
+      ownerName,
       policyNumber,
       insurerName,
       'لودر نمونه',
@@ -160,6 +161,19 @@ test('provincial insurance | contract fixture | sale and renewal recover once wi
       renewal.premium,
       '۴۲۰٬۰۰۰',
     ];
+    // The renewal link is pinned to the former organization. Reject it before reading the asset.
+    const before = [...evidence.denied];
+    const stale = await page.reload();
+    await expect(page.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+    await expect(page.getByText(strangerName, { exact: true })).toBeVisible();
+    expect(evidence.denied).toEqual(before);
+    expectNotDisclosed(await stale?.text(), privateFields);
+    expectNotDisclosed(await page.content(), privateFields);
+
+    // A direct link reaches the tenant-scoped reads and must look like an unknown asset.
+    const denied = await page.goto(url);
+    await expect(page.getByText('این دارایی پیدا نشد', { exact: true })).toBeVisible();
+    expect(evidence.denied).toEqual(expect.arrayContaining(['dossier', 'insurance-policies']));
     expectNotDisclosed(await denied?.text(), privateFields);
     expectNotDisclosed(await page.content(), privateFields);
     await expect(page.getByTestId('policy-list')).toHaveCount(0);
