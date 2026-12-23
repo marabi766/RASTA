@@ -3,7 +3,7 @@ import { revalidatePath } from 'next/cache';
 import { renderToStaticMarkup } from 'react-dom/server';
 import * as credentials from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import {
   canReadRewardRules,
@@ -27,7 +27,7 @@ import RewardRulesPage from './page';
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('@/server/current-session', () => ({
   currentSession: jest.fn(),
-  missingSessionReason: async () => 'NO_SESSION',
+  missingSessionReason: jest.fn(),
 }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
@@ -86,6 +86,7 @@ beforeEach(() => {
   jest.mocked(revalidatePath).mockClear();
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
   jest.mocked(currentSession).mockReset().mockResolvedValue(member());
+  jest.mocked(missingSessionReason).mockReset().mockResolvedValue('NO_SESSION');
   for (const read of [grants, versions, recognition])
     read.mockReset().mockImplementation(async () => Response.json({ items: [] }));
   gateway.mockReset().mockImplementation(async (url) => {
@@ -1670,6 +1671,34 @@ describe('platform recognition configuration', () => {
     return form;
   }
 
+  it('resumes recognition with the original signed submission only in the same session', async () => {
+    const form = await drawnForm();
+    jest
+      .mocked(currentSession)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        ...admin,
+        csrfToken: 'new-login',
+      });
+    jest.mocked(missingSessionReason).mockResolvedValueOnce('SESSION_UNAVAILABLE');
+    expect(await submitRecognitionRule(form)).toEqual({
+      kind: 'REFUSED',
+      reason: 'SESSION_UNAVAILABLE',
+    });
+    form.set('csrf', 'new-login');
+    expect(await submitRecognitionRule(form)).toBe('REFUSED');
+    expect(gateway).not.toHaveBeenCalled();
+    expect(revalidatePath).not.toHaveBeenCalled();
+    form.set('csrf', admin.csrfToken);
+    recognition.mockResolvedValueOnce(Response.json(receipt, { status: 201 }));
+    expect(await submitRecognitionRule(form)).toBe('CREATED');
+    expect(writes()).toHaveLength(1);
+    expect(new Headers(writes()[0]?.[1].headers).get('idempotency-key')).toBe(
+      form.get('submission'),
+    );
+    expect(revalidatePath).toHaveBeenCalledTimes(1);
+  });
+
   it('sends one scoped identity on both SYSTEM_ADMIN attempts and reads back the new version', async () => {
     const form = await drawnForm();
     expect(form.get('expectedCurrentVersion')).toBe('0');
@@ -1754,8 +1783,9 @@ describe('platform recognition configuration', () => {
       expect(await submitRecognitionRule(form)).toBe('REFUSED');
       form.set(field, original);
     }
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    expect(await submitRecognitionRule(form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
     for (const session of [
-      null,
       member(),
       member(['UNION_ADMIN']),
       member(['SYSTEM_ADMIN']),
@@ -1876,6 +1906,18 @@ describe('platform participation rule review and confirmation', () => {
       .mockResolvedValueOnce(Response.json(receipt, { status: 201 }))
       .mockResolvedValueOnce(Response.json({ items: [receipt] }));
     expect(await submitParticipationRule(approval(), token)).toEqual({ kind: 'UNCONFIRMED' });
+    jest.mocked(currentSession).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    jest.mocked(missingSessionReason).mockResolvedValue('SESSION_UNAVAILABLE');
+    const refusal = { kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' };
+    expect(await submitParticipationReview(approval(), token)).toEqual(refusal);
+    expect(await submitParticipationRule(approval(), token)).toEqual(refusal);
+    const changed = approval();
+    changed.set('csrf', 'new-login');
+    const newSession = { ...admin, csrfToken: 'new-login' };
+    jest.mocked(currentSession).mockResolvedValueOnce(newSession).mockResolvedValueOnce(newSession);
+    expect(await submitParticipationReview(changed, token)).toEqual({ kind: 'REFUSED' });
+    expect(await submitParticipationRule(changed, token)).toEqual({ kind: 'REFUSED' });
+    expect(writes()).toHaveLength(1);
     expect(revalidatePath).not.toHaveBeenCalled();
     expect(await submitParticipationRule(approval(), token)).toEqual({
       kind: 'CREATED',
@@ -1982,8 +2024,11 @@ describe('platform participation rule review and confirmation', () => {
     expect(await submitParticipationRule(new FormData(), token)).toEqual({ kind: 'REFUSED' });
     expect(await submitParticipationRule(approval(), 'invalid')).toEqual({ kind: 'REFUSED' });
     expect(await submitParticipationRule(form, token)).toEqual({ kind: 'REFUSED' });
+    jest.mocked(currentSession).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    const ended = { kind: 'REFUSED', reason: 'NO_SESSION' };
+    expect(await submitParticipationReview(approval(), token)).toEqual(ended);
+    expect(await submitParticipationRule(approval(), token)).toEqual(ended);
     for (const session of [
-      null,
       member(),
       member(['UNION_ADMIN']),
       member(['SYSTEM_ADMIN']),

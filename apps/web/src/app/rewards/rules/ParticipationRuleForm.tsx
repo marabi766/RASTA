@@ -4,7 +4,8 @@ import { Label } from '@radix-ui/react-label';
 import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
-import type { ParticipationOutcome, ParticipationReview } from '@/server/rewards-rules';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import type { ParticipationReview } from '@/server/rewards-rules';
 import { Button, controlClassName } from '@/ui';
 import { submitParticipationReview, submitParticipationRule } from './actions';
 
@@ -15,9 +16,10 @@ type Props = {
 };
 type Review = Extract<ParticipationReview, { kind: 'READY' }>;
 type State =
-  | { kind: 'RESTORING' }
+  | { kind: 'RESTORING'; token?: string }
+  | { kind: 'RESTORE_UNAVAILABLE'; token: string }
   | { kind: 'EDIT'; error?: string }
-  | { kind: 'REVIEW' | 'RETRY'; review: Review }
+  | { kind: 'REVIEW' | 'RETRY'; review: Review; sessionUnavailable?: boolean }
   | { kind: 'CLOSED'; error: string }
   | { kind: 'CREATED'; version: number };
 
@@ -120,11 +122,20 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
   const storageKey = 'rewards.participation.v1.' + binding;
 
   useEffect(() => {
+    if (state.kind !== 'RESTORING') return;
+    const expectedToken = state.token;
     let active = true;
     async function restore(): Promise<State> {
       const token = sessionStorage.getItem(storageKey);
+      if (expectedToken !== undefined && token !== expectedToken)
+        return { kind: 'CLOSED', error: unresolved };
       if (token === null) return { kind: 'EDIT' };
       const review = await submitParticipationReview(confirmation(csrf), token);
+      if ('reason' in review) {
+        return review.reason === 'SESSION_UNAVAILABLE'
+          ? { kind: 'RESTORE_UNAVAILABLE', token }
+          : { kind: 'CLOSED', error: SESSION_REFUSAL_MESSAGES[review.reason] + ' ' + unresolved };
+      }
       if (active && review.kind === 'EXPIRED') {
         discard(storageKey, token);
         return { kind: 'CLOSED', error: errors.EXPIRED + ' ' + unresolved };
@@ -144,7 +155,7 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
     return () => {
       active = false;
     };
-  }, [csrf, storageKey]);
+  }, [csrf, storageKey, state]);
 
   async function reviewDraft(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -154,6 +165,11 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
     try {
       const review = await submitParticipationReview(new FormData(event.currentTarget), null);
       if (review.kind === 'READY') setState({ kind: 'REVIEW', review });
+      else if ('reason' in review)
+        setState({
+          kind: review.reason === 'SESSION_UNAVAILABLE' ? 'EDIT' : 'CLOSED',
+          error: SESSION_REFUSAL_MESSAGES[review.reason],
+        });
       else
         setState({
           kind: review.kind === 'INVALID' ? 'EDIT' : 'CLOSED',
@@ -175,19 +191,29 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
     setBusy(true);
     try {
       // A stale page must never replace a different pending attempt in this tab.
-      if (!retry && sessionStorage.getItem(storageKey) === null)
+      if (!retry && !state.sessionUnavailable && sessionStorage.getItem(storageKey) === null)
         sessionStorage.setItem(storageKey, review.token);
       if (sessionStorage.getItem(storageKey) !== review.token) {
         setState({ kind: 'CLOSED', error: unresolved });
         return;
       }
-      let result: ParticipationOutcome;
+      let result: Awaited<ReturnType<typeof submitParticipationRule>>;
       try {
         result = await submitParticipationRule(confirmation(csrf), review.token);
       } catch {
         result = { kind: 'UNCONFIRMED' };
       }
-      if (result.kind === 'UNCONFIRMED' || (retry && result.kind === 'UNAVAILABLE')) {
+      if ('reason' in result) {
+        if (result.reason === 'SESSION_UNAVAILABLE') {
+          setState({ ...state, sessionUnavailable: true });
+        } else {
+          if (!retry) discard(storageKey, review.token);
+          setState({
+            kind: 'CLOSED',
+            error: SESSION_REFUSAL_MESSAGES[result.reason] + (retry ? ' ' + unresolved : ''),
+          });
+        }
+      } else if (result.kind === 'UNCONFIRMED' || (retry && result.kind === 'UNAVAILABLE')) {
         setState({ kind: 'RETRY', review });
       } else if (retry && result.kind === 'EXPIRED') {
         discard(storageKey, review.token);
@@ -213,12 +239,22 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
   }
 
   const review = state.kind === 'REVIEW' || state.kind === 'RETRY' ? state.review : null;
+  const sessionUnavailable = 'sessionUnavailable' in state && state.sessionUnavailable;
   const version = review?.expectedCurrentVersion ?? base.expectedCurrentVersion;
   return (
     <div dir="rtl" className="space-y-4 border-t border-border pt-4" aria-busy={busy}>
       <h3 className="font-bold">ثبت نسخهٔ جدید شاخص مشارکت</h3>
       {state.kind === 'CREATED' ? (
         <p role="status">ثبت نسخهٔ {digits(state.version)} شاخص مشارکت تأیید شد.</p>
+      ) : state.kind === 'RESTORE_UNAVAILABLE' ? (
+        <>
+          <p role="alert">
+            {SESSION_REFUSAL_MESSAGES.SESSION_UNAVAILABLE} {unresolved}
+          </p>
+          <Button type="button" onClick={() => setState({ kind: 'RESTORING', token: state.token })}>
+            بازیابی دوبارهٔ درخواست
+          </Button>
+        </>
       ) : state.kind === 'CLOSED' ? (
         <>
           <p role="alert">{state.error}</p>
@@ -277,16 +313,20 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
                   );
                 })}
               </ul>
-              {state.kind === 'RETRY' && (
-                <p role="alert">نتیجهٔ ثبت نامشخص است. فقط همان درخواست را دوباره بفرستید.</p>
+              {(sessionUnavailable || state.kind === 'RETRY') && (
+                <p role="alert">
+                  {sessionUnavailable && SESSION_REFUSAL_MESSAGES.SESSION_UNAVAILABLE}{' '}
+                  {state.kind === 'RETRY' &&
+                    'نتیجهٔ ثبت نامشخص است. فقط همان درخواست را دوباره بفرستید.'}
+                </p>
               )}
               <div className="flex flex-wrap gap-3">
                 <Button type="button" disabled={busy} onClick={confirm}>
-                  {state.kind === 'RETRY'
+                  {state.kind === 'RETRY' || sessionUnavailable
                     ? 'تلاش دوباره با همان درخواست'
                     : 'تأیید و ثبت مشارکت برای همهٔ سازمان‌ها'}
                 </Button>
-                {state.kind === 'REVIEW' && (
+                {state.kind === 'REVIEW' && !sessionUnavailable && (
                   <Button
                     type="button"
                     tone="quiet"

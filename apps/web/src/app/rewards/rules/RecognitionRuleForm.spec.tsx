@@ -45,8 +45,30 @@ it('keeps entered terms when a row is removed and sends explicit empty badges', 
   expect(screen.queryByRole('button', { name: 'ثبت نسخه برای همهٔ سازمان‌ها' })).toBeNull();
 });
 
-it('locks ambiguous requests across rerenders and retries the same form only', async () => {
-  submit.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce('CREATED');
+it('keeps the signed draft through a refresh outage but closes on logout', async () => {
+  submit
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' })
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+  fill();
+  const send = screen.getByText('ثبت نسخه برای همهٔ سازمان‌ها');
+  fireEvent.click(send);
+  expect(await screen.findByRole('alert')).toHaveTextContent('در دسترس نیست');
+  expect(screen.getByLabelText('نام سطح ۱')).toHaveValue('همراه');
+  expect(send).toBeEnabled();
+  fireEvent.click(send);
+  expect(await screen.findByText(/نشست شما پایان یافته/)).toBeVisible();
+  expect(screen.getByRole('combobox')).toBeDisabled();
+  expect(screen.queryByText('ثبت نسخه برای همهٔ سازمان‌ها')).toBeNull();
+  expect(Object.fromEntries(submit.mock.calls[1]![0])).toEqual(
+    Object.fromEntries(submit.mock.calls[0]![0]),
+  );
+});
+
+it('locks ambiguous requests across rerenders and a refresh outage and retries the same form only', async () => {
+  submit
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' })
+    .mockResolvedValueOnce('CREATED');
   const view = render(<RecognitionRuleForm csrf="csrf" submission={submission} />);
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'PARTICIPATION_SCORE' } });
   fireEvent.click(screen.getByText('افزودن نشان'));
@@ -63,8 +85,12 @@ it('locks ambiguous requests across rerenders and retries the same form only', a
   );
   expect(screen.getByRole('combobox')).toBeDisabled();
   fireEvent.click(screen.getByText('ارسال دوبارهٔ همین درخواست'));
+  expect(await screen.findByText(/در دسترس نیست/)).toHaveTextContent('نتیجهٔ ثبت مشخص نیست');
+  expect(screen.getByRole('combobox')).toBeDisabled();
+  fireEvent.click(screen.getByText('ارسال دوبارهٔ همین درخواست'));
   expect(await screen.findByText('ثبت نسخهٔ ۴ تأیید شد.')).toBeVisible();
-  expect(submit).toHaveBeenCalledTimes(2);
+  expect(submit).toHaveBeenCalledTimes(3);
+  expect(submit.mock.calls[2]?.[0]).toBe(submit.mock.calls[0]?.[0]);
   expect(submit.mock.calls[1]?.[0]).toBe(submit.mock.calls[0]?.[0]);
   expect(Object.fromEntries(submit.mock.calls[1]![0])).toMatchObject({
     submission: 'original',

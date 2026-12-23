@@ -18,17 +18,19 @@ import {
 } from '@/server/rewards-rules';
 import { keepUnconfirmedWith } from '@/server/unconfirmed-retry';
 
+type SessionDenied = { kind: 'REFUSED'; reason: SessionRefusal };
+
 export type RuleState =
   | { kind: 'IDLE' }
   | Exclude<RuleOutcome, { kind: 'UNCONFIRMED' }>
-  | { kind: 'REFUSED'; reason: SessionRefusal }
+  | SessionDenied
   | { kind: 'IN_PROGRESS'; submissionId: string; correlationId: string }
   | (UnconfirmedWriteState & { expired?: boolean });
 
 export async function submitRewardRuleReview(
   form: FormData,
   token: string | null,
-): Promise<RuleReview | { kind: 'REFUSED'; reason: SessionRefusal }> {
+): Promise<RuleReview | SessionDenied> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   return reviewInactiveOrderRule(session, form, token);
@@ -58,9 +60,11 @@ export async function submitRewardRule(previous: RuleState, form: FormData): Pro
   return { kind: 'CREATED' };
 }
 
-export async function submitRecognitionRule(form: FormData): Promise<RecognitionOutcome> {
+export async function submitRecognitionRule(
+  form: FormData,
+): Promise<RecognitionOutcome | SessionDenied> {
   const session = await currentSession();
-  if (!session) return 'REFUSED';
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   const outcome = await createRecognitionRule(session, form);
   if (outcome === 'CREATED') revalidatePath('/rewards/rules');
   return outcome;
@@ -69,17 +73,18 @@ export async function submitRecognitionRule(form: FormData): Promise<Recognition
 export async function submitParticipationReview(
   form: FormData,
   token: string | null,
-): Promise<ParticipationReview> {
+): Promise<ParticipationReview | SessionDenied> {
   const session = await currentSession();
-  return session ? reviewParticipationRule(session, form, token) : { kind: 'REFUSED' };
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  return reviewParticipationRule(session, form, token);
 }
 
 export async function submitParticipationRule(
   form: FormData,
   token: string,
-): Promise<ParticipationOutcome> {
+): Promise<ParticipationOutcome | SessionDenied> {
   const session = await currentSession();
-  if (!session) return { kind: 'REFUSED' };
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   const result = await createParticipationRule(session, form, token);
   if (result.kind === 'CREATED') revalidatePath('/rewards/rules');
   return result;
