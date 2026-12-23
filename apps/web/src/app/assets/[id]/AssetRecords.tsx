@@ -633,7 +633,7 @@ function PolicyList({
             key={policy.renewalRecoveryKey}
             recoveryKey={policy.renewalRecoveryKey}
             review={{ ...recovery, renewalPolicyId: policy.id }}
-            allowPendingRenewal={!canPreviewRenewal(policy, now) && canRecoverRenewal(policy, now)}
+            allowPending={!canPreviewRenewal(policy, now) && canRecoverRenewal(policy, now)}
             policyNumber={policy.policyNumber}
             refresh={refresh}
             source={renewalSource(policy)}
@@ -1159,6 +1159,7 @@ export function AssetRecords({
               ])}
               recoveryKey={review.recoveryKey}
               review={{ ...historyRecovery, renewalPolicyId: null }}
+              allowPending
               newSale={newSale}
               overlapCandidates={overlapCandidates}
               samples={samples}

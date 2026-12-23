@@ -816,13 +816,13 @@ async function reopenReceipt(
   slot: string,
   reference: string,
   isActive: () => boolean,
-  source: 'SAVED' | 'PENDING_RENEWAL' = 'SAVED',
+  source: 'SAVED' | 'PENDING' = 'SAVED',
 ): Promise<LocalState> {
   const retry = { kind: 'RECEIPT_RETRY', reference } as const;
   if (!isActive()) return retry;
   // Storage is untrusted. Only the scoped status action can supply receipt terms.
-  if (source === 'PENDING_RENEWAL') {
-    if (review.renewalPolicyId === null || pendingSnapshot(slot) !== reference) return retry;
+  if (source === 'PENDING') {
+    if (pendingSnapshot(slot) !== reference) return retry;
   } else if (!receiptReferences(receiptSnapshot(slot)).includes(reference))
     return { kind: 'RECEIPT_UNAVAILABLE' };
   const form = new FormData();
@@ -845,7 +845,7 @@ async function reopenReceipt(
   // Ignore responses for a discarded scope before changing its saved references.
   if (!isActive()) return retry;
   if (result.kind === 'REFUSED') return result;
-  if (source === 'PENDING_RENEWAL') {
+  if (source === 'PENDING') {
     // A failed lookup says nothing about whether the original request completed.
     if (result.kind !== 'SIMULATED') return retry;
     try {
@@ -1349,7 +1349,7 @@ function SavedReceiptComparison({
 }
 
 type HistoryProps = {
-  allowPendingRenewal?: boolean;
+  allowPending: boolean;
   refresh?: InsurancePolicySummary['verificationRefresh'];
   review: ReceiptScope;
   recoveryKey: string;
@@ -1365,7 +1365,7 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
   const { assetId, renewalPolicyId } = props.review;
   const slot = recoverySlot(props.recoveryKey);
   const references = useSavedReferences(slot);
-  const pendingSlot = props.allowPendingRenewal && renewalPolicyId !== null ? slot : undefined;
+  const pendingSlot = props.allowPending ? slot : undefined;
   const pendingReference = useSyncExternalStore(
     pendingSlot ? subscribeToReceipts : subscribe,
     () => pendingSnapshot(pendingSlot),
@@ -1411,7 +1411,7 @@ function ReceiptHistory({
       if (!selection || !isActive()) return null;
       const [reference] = selection;
       if (selection.length === 1) {
-        const source = reference === pendingReference ? 'PENDING_RENEWAL' : 'SAVED';
+        const source = reference === pendingReference ? 'PENDING' : 'SAVED';
         const result = await reopenReceipt(review, slot, reference, isActive, source);
         return { kind: 'SINGLE', reference, result };
       }
@@ -1448,7 +1448,12 @@ function ReceiptHistory({
   const policyLabel = policyNumber ? ' برای بیمه‌نامهٔ ' + policyNumber : '';
   if (pendingReference) {
     const result = single?.reference === pendingReference ? single.result : undefined;
-    const label = 'پیگیری وضعیت شبیه‌سازی تمدید';
+    const label = renewal
+      ? 'پیگیری وضعیت شبیه‌سازی تمدید'
+      : 'پیگیری وضعیت شبیه‌سازی خرید بیمهٔ جدید';
+    const unknown = renewal
+      ? 'نتیجهٔ شبیه‌سازی تمدید مشخص نیست. فقط وضعیت همان درخواست بررسی می‌شود.'
+      : 'نتیجهٔ شبیه‌سازی خرید بیمهٔ جدید مشخص نیست. فقط وضعیت همان درخواست بررسی می‌شود.';
     return (
       <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
         <Alert tone="info">
@@ -1462,7 +1467,7 @@ function ReceiptHistory({
               ? reviewMessage(result)
               : result
                 ? RECEIPT_RETRY_MESSAGE
-                : 'نتیجهٔ شبیه‌سازی تمدید مشخص نیست. فقط وضعیت همان درخواست بررسی می‌شود.'}
+                : unknown}
         </Alert>
         <Button
           type="button"
@@ -1734,6 +1739,15 @@ function OfferReview({
     state.kind === 'STATUS_TERMS_CHANGED' ||
     state.kind === 'UNVERIFIED' ||
     (state.kind === 'RETRY' && !state.retryConfirmation);
+  // History may have verified this request while the comparison was still open.
+  // Retire its status form without deriving any receipt terms from storage.
+  if (!pending && checking && state.confirmation === saved[0]) {
+    return quote ? (
+      <Button type="button" tone="secondary" onClick={() => select('LEAVE_RECEIPT')}>
+        بازگشت به بررسی بیمه
+      </Button>
+    ) : null;
+  }
   const statusField = renewal ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD;
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const recoveryUnavailable =
