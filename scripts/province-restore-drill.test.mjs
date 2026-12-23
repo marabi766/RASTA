@@ -16,6 +16,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { createProcessRunner, DATABASES_SQL } from './backup-restore-drill-lib.mjs';
+import { fixtureGitEnv } from './fixture-git-env.mjs';
 import {
   restoreProvinceDrill,
   restoreProvinceFixtures,
@@ -59,7 +60,11 @@ const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.
 const project = 'restore-drill-0123456789abcdef';
 const modules = ['parts', 'procurement', 'rfq'];
 const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
-const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
+  cwd: fileURLToPath(new URL('../', import.meta.url)),
+  env: fixtureGitEnv(),
+  encoding: 'utf8',
+}).trim();
 // Both offline transports archive rows, never the expected fingerprints. Keep
 // the same table order as TRANSACTION_CHECKS. JSON here is local to the fixture.
 const tenants = ['ORG-DRILL-A', 'ORG-DRILL-B'];
