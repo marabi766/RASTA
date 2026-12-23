@@ -37,8 +37,8 @@ import { COMPILED_EXTENSIONS, workspacePackageDirs } from './server-action-disco
  * `String.fromCharCode`, copy that arrives from a service.
  *
  * FAIL CLOSED: a parse error, a relative or `@/` import that resolves to no file,
- * a workspace sub-path import, or a computed `import()`/`require()` is reported
- * as a failure with its file:line, never skipped.
+ * an unreviewed or unresolved workspace sub-path, or a computed import or
+ * require is reported as a failure with its file:line, never skipped.
  */
 
 const OUTPUT_DIRECTORIES = new Set([
@@ -51,6 +51,38 @@ const OUTPUT_DIRECTORIES = new Set([
 ]);
 const CHECKED = new RegExp(`\\.(${[...COMPILED_EXTENSIONS, 'json', 'css'].join('|')})$`);
 const DECLARATION = /\.d\.(ts|cts|mts)$/;
+
+// Each reviewed dist import must have its source in the workspace scan.
+// A stale build alone cannot satisfy this check.
+const REVIEWED_SUBPATHS = [
+  ['src/middleware.ts', '@rasta/config/dist/url-reader', 'src/url-reader.js'],
+  [
+    'src/server/province.ts',
+    '@rasta/contracts/dist/common/procurement-profile',
+    'src/common/procurement-profile.ts',
+  ],
+  [
+    'src/server/asset-records.ts',
+    '@rasta/contracts/dist/common/insurance-policy-receipt',
+    'src/common/insurance-policy-receipt.ts',
+  ],
+  [
+    'src/server/asset-records.ts',
+    '@rasta/contracts/dist/common/insurance-quotes',
+    'src/common/insurance-quotes.ts',
+  ],
+  [
+    'src/app/assets/[id]/AssetRecords.tsx',
+    '@rasta/contracts/dist/common/insurance-quotes',
+    'src/common/insurance-quotes.ts',
+  ],
+  [
+    'src/app/assets/[id]/InsuranceReview.tsx',
+    '@rasta/contracts/dist/common/money',
+    'src/common/money.ts',
+  ],
+] as const;
+
 /**
  * Test-only by name, relative to its scan root: a spec file (`*.spec.*`,
  * `*.test.*`), a `__tests__`/`__mocks__` directory, the web app's spec support
@@ -369,11 +401,17 @@ export function scanOrthography(repoRoot: string, appDir: string): OrthographySc
           .split('/')
           .slice(0, specifier.startsWith('@') ? 2 : 1)
           .join('/');
-        if (!workspaceNames.has(name)) continue; // a third-party package: not authored here
-        if (name !== specifier) {
+        if (name === specifier) continue; // package roots are already scanned
+        const dir = workspaceNames.get(name);
+        if (!dir && !REVIEWED_SUBPATHS.some(([, path]) => path.startsWith(name + '/'))) continue;
+        const reviewed = REVIEWED_SUBPATHS.find(
+          ([from, path]) => specifier === path && file === join(appDir, from),
+        );
+        const target = dir && reviewed && join(dir, reviewed[2]);
+        if (!target || all.get(target) !== dir) {
           failures.push(`${at}:${line}: workspace sub-path import '${specifier}'`);
-        }
-        continue; // the package's whole directory is a root already
+        } else pending.push(target);
+        continue;
       }
       const target = resolveFile(base);
       if (target === undefined) failures.push(`${at}:${line}: cannot resolve '${specifier}'`);

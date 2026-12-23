@@ -29,20 +29,28 @@ const STANDARD = [
 ]; // prettier-ignore
 
 describe('the shipped sources', () => {
-  it('hold no non-standard spelling, and every file was analysed completely', () => {
-    const scan = scanOrthography(REPO, APP);
+  let scan: ReturnType<typeof scanOrthography>;
+  beforeAll(() => {
+    scan = scanOrthography(REPO, APP);
+  });
+
+  it('include the reviewed workspace sources and can be analysed completely', () => {
     expect(scan.failures).toEqual([]);
-    expect(scan.offenders).toEqual([]);
     // Not a count: one file of each kind the build ships, from the app and a package.
     for (const file of [
       'apps/web/src/app/layout.tsx',
       'apps/web/src/app/globals.css',
       'apps/web/next.config.mjs',
       'apps/web/package.json',
+      'packages/config/src/url-reader.js',
       'packages/contracts/src/index.ts',
     ]) {
       expect(scan.checked).toContain(file);
     }
+  });
+
+  it('hold no non-standard spelling', () => {
+    expect(scan.offenders).toEqual([]);
   });
 });
 
@@ -279,6 +287,57 @@ describe('the scan, on a fixture workspace', () => {
     return scanOrthography(root, join(root, 'apps/web'));
   }
   afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  const readerWorkspace = {
+    'apps/web/package.json': JSON.stringify({ dependencies: { '@rasta/config': 'workspace:*' } }),
+    'packages/config/package.json': JSON.stringify({ name: '@rasta/config' }),
+    'apps/web/src/middleware.ts': "import { readUrl } from '@rasta/config/dist/url-reader';",
+  };
+  it('scans the authored source of the middleware URL reader', () => {
+    const scan = workspace({
+      ...readerWorkspace,
+      'packages/config/src/url-reader.js': `exports.text = '${word}';`,
+    });
+    expect(scan.failures).toEqual([]);
+    expect(scan.offenders).toContainEqual(
+      expect.stringContaining('packages/config/src/url-reader.js:1:'),
+    );
+  });
+
+  it('refuses a built URL reader without its authored source', () => {
+    const scan = workspace({
+      ...readerWorkspace,
+      'packages/config/dist/url-reader.js': 'exports.readUrl = URL;',
+    });
+    expect(scan.failures).toEqual([
+      "apps/web/src/middleware.ts:1: workspace sub-path import '@rasta/config/dist/url-reader'",
+    ]);
+  });
+
+  it('refuses a URL reader that is outside the declared dependency graph', () => {
+    const scan = workspace({
+      ...readerWorkspace,
+      'apps/web/package.json': '{}',
+      'packages/config/src/url-reader.js': 'exports.readUrl = URL;',
+    });
+    expect(scan.failures).toEqual([
+      "apps/web/src/middleware.ts:1: workspace sub-path import '@rasta/config/dist/url-reader'",
+    ]);
+  });
+
+  it('refuses other importers and sibling sub-paths even when their sources exist', () => {
+    const scan = workspace({
+      ...readerWorkspace,
+      'packages/config/src/url-reader.js': 'exports.readUrl = URL;',
+      'packages/config/src/other.js': 'exports.other = URL;',
+      'apps/web/src/middleware.ts': "import { other } from '@rasta/config/dist/other';",
+      'apps/web/src/other.ts': readerWorkspace['apps/web/src/middleware.ts'],
+    });
+    expect(scan.failures.sort()).toEqual([
+      "apps/web/src/middleware.ts:1: workspace sub-path import '@rasta/config/dist/other'",
+      "apps/web/src/other.ts:1: workspace sub-path import '@rasta/config/dist/url-reader'",
+    ]);
+  });
 
   it.each([
     [
