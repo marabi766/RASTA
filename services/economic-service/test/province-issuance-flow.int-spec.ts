@@ -651,6 +651,7 @@ it('recovers a missed issuance revocation from PostgreSQL with one linked fixtur
       });
     } finally {
       await db.$transaction(async (tx) => {
+        // ISOLATION-ALLOW-UNBOUNDED: both drops target only this run’s UUID-named fixture schema, without CASCADE.
         await tx.$executeRaw`DROP TABLE ${schema}.offsets`;
         await tx.$executeRaw`DROP SCHEMA ${schema}`;
         await tx.reward.deleteMany({ where });

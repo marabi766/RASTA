@@ -20,6 +20,12 @@ interface ReservationDependencies {
   /** Authenticated tenant-bound owner read, including explicit return clearance. */
   marketplace: Pick<PurchasePointsReader, 'order'>;
   profile: ProvinceProfileInput;
+  /** Same transaction as the frozen decision. Failure rolls back every rule and its outbox. */
+  onReserved?: (
+    tx: ExtendedPrismaClient,
+    decision: Extract<PurchasePointsDecision, { eligible: true }>,
+    occurredAt: Date,
+  ) => Promise<void>;
 }
 
 type Subject = Parameters<PurchasePointsReader['snapshot']>;
@@ -57,11 +63,11 @@ async function lockedSnapshot(
 
 /**
  * Internal only. Freeze the first verified source decision, including NO_RULE.
- * The evaluation is the reservation record. No grant, credit or event is issued.
+ * With no posting callback this only reserves. A replay never invokes the callback.
  */
 export async function reservePurchasePoints(
   event: unknown,
-  { db, marketplace, profile }: ReservationDependencies,
+  { db, marketplace, profile, onReserved }: ReservationDependencies,
   asOf: Date,
 ): Promise<PurchasePointsDecision> {
   try {
@@ -102,6 +108,7 @@ export async function reservePurchasePoints(
         decision.eligible ? decision.candidates : [],
       );
       if (!inserted) throw new Refusal(duplicate);
+      if (decision.eligible && onReserved) await onReserved(tx, decision, subject[2]);
       return decision;
     });
   } catch (error) {

@@ -1185,10 +1185,9 @@ it('counts every purchase grant but each member order once across cursor pages',
   } finally {
     for (const organizationId of [org.a, org.b]) {
       await asActor({ organizationId }, async () => {
-        const where = { organizationId };
-        await prisma.client.reward.deleteMany({ where });
-        await prisma.client.rewardBalance.deleteMany({ where });
-        await prisma.client.rewardRule.deleteMany({ where });
+        await prisma.client.reward.deleteMany({ where: { organizationId } });
+        await prisma.client.rewardBalance.deleteMany({ where: { organizationId } });
+        await prisma.client.rewardRule.deleteMany({ where: { organizationId } });
       });
     }
     await prisma.stop();

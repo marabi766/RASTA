@@ -237,6 +237,9 @@ export const economicEnvSchema = baseEnvSchema
     ),
 
     // Only selected owners must be reachable for confirmation (ADR-061 § 4).
+    // A verified owner read is independent of subscriptions to legacy topics.
+    MARKETPLACE_SERVICE_URL: serviceUrlSchema.refine((value) => !/[?#]/.test(value)).optional(),
+    ECONOMIC_PURCHASE_REWARD_MODE: z.enum(['OFF', 'RESERVE', 'POINTS']).optional(),
     MAINTENANCE_SERVICE_URL: serviceUrlSchema.optional(),
     FLEET_SERVICE_URL: serviceUrlSchema.optional(),
     CONTRACT_SERVICE_URL: serviceUrlSchema.optional(),
@@ -387,6 +390,16 @@ export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): Econom
   // Excluded owners leave no key in the deployment snapshot. A selected
   // owner must supply a valid URL before any consumer can start (ADR-061).
   const settings = { ...source };
+  if (!moduleSelected(profile, 'parts') || !moduleSelected(profile, 'rewards')) {
+    delete settings.MARKETPLACE_SERVICE_URL;
+    delete settings.ECONOMIC_PURCHASE_REWARD_MODE;
+  } else if (
+    settings.ECONOMIC_PURCHASE_REWARD_MODE &&
+    settings.ECONOMIC_PURCHASE_REWARD_MODE !== 'OFF'
+  ) {
+    // Refuse to boot an enabled worker without its authenticated owner.
+    settings.MARKETPLACE_SERVICE_URL ??= '';
+  }
   for (const [owner, key] of [
     ['maintenance', 'MAINTENANCE_SERVICE_URL'],
     ['fleet', 'FLEET_SERVICE_URL'],

@@ -49,8 +49,14 @@ describe('TOPIC_CONSUMERS', () => {
           'economic-service.settlement-authority',
           'economic-service.statement-settlement',
           'economic-service.reward-trigger',
+          'economic-service.purchase-reward',
         ],
-        subscribes: ['rasta.maintenance.v1', 'rasta.fleet.v1', 'rasta.contract.v1'],
+        subscribes: [
+          'rasta.maintenance.v1',
+          'rasta.fleet.v1',
+          'rasta.contract.v1',
+          'rasta.marketplace.v1',
+        ],
         deadLetterTopic: 'rasta.economic.v1.dlq',
       },
       'notification-service': {

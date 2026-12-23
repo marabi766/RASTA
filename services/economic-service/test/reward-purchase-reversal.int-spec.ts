@@ -633,6 +633,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         }),
       );
     } finally {
+      // ISOLATION-ALLOW-UNBOUNDED: both drops target only this run’s UUID-named fixture schema, without CASCADE.
       await db.$executeRaw`DROP TABLE ${schema}.fixture`;
       await db.$executeRaw`DROP SCHEMA ${schema}`;
     }

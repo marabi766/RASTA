@@ -135,6 +135,9 @@ const GUARDED = [
   // the aggregation's reference (`fk_demand_aggregation_rfq`) is deferred for the cleanup's
   // transaction, so the RFQ goes first and its aggregation after.
   // A quotation's chain, then the quotation (plan PR 8): both before the invitation they name.
+  // The pending approval references its exact quotation via fk_po_request_quotation.
+  // Remove only this test's buyer rows in the owner transaction before the quote.
+  ['purchase_order_approval_request', ['tg_po_request_preserve']],
   ['quotation_receipt', ['tg_quotation_receipt_guard']],
   ['quotation', ['tg_quotation_guard']],
   ['rfq_criterion', ['tg_rfq_criterion_guard']],

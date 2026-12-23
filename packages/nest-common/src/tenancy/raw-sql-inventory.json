@@ -5146,8 +5146,15 @@
   },
   {
     "file": "services/procurement-service/src/purchase-order/approval-status.ts",
-    "line": 88,
-    "hash": "cd3be7bcee8e13cc21a406a13fddf0328c04b5cb0e2b699f6b26f1b21fc31631",
+    "line": 103,
+    "hash": "a8f9dd776669e56fa73fc3d5b29d80d7a58c9960b1a04a454f9a11fefc448daa",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/procurement-service/src/purchase-order/approval-status.ts",
+    "line": 174,
+    "hash": "50f1172a600a0effb4e1d5c542ed3d0764fa77d0bf6156aab6073f52ca65cd7b",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
