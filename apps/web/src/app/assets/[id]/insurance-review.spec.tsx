@@ -2292,6 +2292,7 @@ describe('saved new-sale simulation in policy history', () => {
     offer: preview.offers.sampleB,
   } as const;
   const show = { name: 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید' };
+  const track = { name: 'پیگیری وضعیت شبیه‌سازی خرید بیمهٔ جدید' };
   const saleLimits = { name: 'مقایسهٔ رسید خرید بیمهٔ جدید با سقف‌ها' };
   const earlierWindow = {
     ...coverageWindow,
@@ -2964,6 +2965,135 @@ describe('saved new-sale simulation in policy history', () => {
       review: { ...scope, tokens: review.tokens },
     });
 
+  it('recovers one sale from history after a lost reply and quote outage without redispatch', async () => {
+    sessionStorage.removeItem(saved);
+    const { submitInsuranceReview: submit } =
+      jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+    action.mockImplementation(async (...args) => {
+      const result = await submit(...args);
+      if (args[3].has(SUBMISSION_FIELD)) throw new Error('lost reply');
+      return result;
+    });
+    const session = jest.mocked(currentSession).mockClear();
+    const csrf = jest.mocked(verifyCsrf).mockClear();
+    const check = jest.mocked(confirmInsuranceSimulation).mockClear();
+    csrf
+      .mockReturnValueOnce({ ok: true })
+      .mockReturnValueOnce({ ok: true })
+      .mockReturnValueOnce({ ok: true });
+    jest.mocked(reviewInsuranceQuote).mockResolvedValueOnce({
+      ...receipt,
+      kind: 'REVIEWED',
+      confirmation: 'dispatch',
+      recoveryReference: reference,
+    });
+    check.mockResolvedValueOnce(receipt).mockResolvedValueOnce(receipt);
+
+    const sale = render(refreshed(preview.offers.sampleB));
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
+    fireEvent.click(await screen.findByRole('button', confirm));
+    const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+    expect(await screen.findByRole('button', status)).toBeEnabled();
+    expect({ ...sessionStorage }).toEqual({ [slot]: reference });
+    sale.unmount();
+
+    const view = render(page());
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(history().queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
+    expect(history().getByText(/نتیجهٔ شبیه‌سازی خرید بیمهٔ جدید مشخص نیست/)).toBeVisible();
+    expect(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }).innerHTML).not.toContain(reference);
+    fireEvent.click(history().getByRole('button', track));
+    expect(await history().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    expect(screen.getAllByText(/^رسید شبیه‌سازی/)).toHaveLength(1);
+    expect(history().getByText('حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال')).toBeVisible();
+    expect(
+      history().getByText('هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.'),
+    ).toBeVisible();
+    expect(screen.queryByRole('button', status)).toBeNull();
+    expect(screen.queryByRole('button', track)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect({ ...sessionStorage }).toEqual({ [saved]: JSON.stringify([reference]) });
+    expect([...reviewCall(2)[3].entries()]).toEqual([
+      [CSRF_FIELD, scope.csrfToken],
+      [NEW_SALE_STATUS_FIELD, reference],
+    ]);
+    expect(check.mock.calls.map(([, ...args]) => args)).toEqual([
+      [scope.assetId, null, 'dispatch', 'CONFIRM'],
+      [scope.assetId, null, reference, 'NEW_SALE_STATUS'],
+    ]);
+    expect(session).toHaveBeenCalledTimes(3);
+    expect(csrf).toHaveBeenCalledTimes(3);
+
+    view.rerender(page({ ...outage, review: { ...scope, recoveryKey: 'other-org' } }, 'org-b'));
+    expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
+    expect(screen.queryByRole('button', track)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    { kind: 'UNVERIFIED', confirmation: 'pending' },
+    { kind: 'STATUS_TERMS_CHANGED', confirmation: 'pending' },
+    { kind: 'UNAVAILABLE' },
+    { kind: 'REFUSED', reason: 'CSRF' },
+  ] as const)(
+    'keeps the original sale pending after $kind without exposing older terms',
+    async (result) => {
+      sessionStorage.setItem(slot, 'pending');
+      action.mockResolvedValueOnce(result);
+      render(page());
+      fireEvent.click(history().getByRole('button', track));
+      const message = result.kind === 'REFUSED' ? /فرم معتبر نیست/ : /تأیید رسید فعلاً ممکن نیست/;
+      expect(await history().findByText(message)).toBeVisible();
+      expect(history().getByRole('button', track)).toBeEnabled();
+      expect(history().queryByRole('button', show)).toBeNull();
+      expect(screen.queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect({ ...sessionStorage }).toEqual({ [slot]: 'pending', [saved]: reference });
+      expect(action).toHaveBeenCalledTimes(1);
+      expect([...reviewCall(0)[3].entries()]).toEqual([
+        [CSRF_FIELD, scope.csrfToken],
+        [NEW_SALE_STATUS_FIELD, 'pending'],
+      ]);
+    },
+  );
+
+  it('returns to fresh offers after history resolves the pending sale without selecting one', async () => {
+    sessionStorage.setItem(slot, reference);
+    action.mockResolvedValueOnce(receipt);
+    render(refreshed(preview.offers.sampleB));
+    fireEvent.click(history().getByRole('button', track));
+    expect(await history().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'بازگشت به بررسی بیمه' }));
+    expect(screen.getByRole('radio', { name: samples.sampleB })).not.toBeChecked();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.getAllByText(/^رسید شبیه‌سازی/)).toHaveLength(1);
+    expect({ ...sessionStorage }).toEqual({ [saved]: JSON.stringify([reference]) });
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops pending sale access and ignores a late status reply after switching tenants', async () => {
+    sessionStorage.setItem(slot, 'pending');
+    let resolve!: (value: InsuranceActions.InsuranceReviewState) => void;
+    action.mockReturnValueOnce(
+      new Promise((complete) => {
+        resolve = complete;
+      }),
+    );
+    const view = render(page());
+    fireEvent.click(history().getByRole('button', track));
+    expect(history().getByRole('button', track)).toBeDisabled();
+    view.rerender(page({ ...outage, review: { ...scope, recoveryKey: 'other-org' } }, 'org-b'));
+    expect(screen.queryByRole('button', track)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' })).toBeNull();
+    await act(async () => {
+      resolve(receipt);
+    });
+    expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
+    expect({ ...sessionStorage }).toEqual({ [slot]: 'pending', [saved]: reference });
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
   it.each([show, reopen])(
     'links only visible active policies intersecting the verified sale via $name',
     async ({ name }) => {
@@ -3240,8 +3370,15 @@ describe('saved new-sale simulation in policy history', () => {
     view.rerender(page({ ...outage, review: { ...scope, renewalPolicyId: policyId } }));
     expect(history().queryByRole('button', show)).toBeNull();
     sessionStorage.setItem(slot, 'pending-request');
+    view.rerender(page(outage));
+    expect(history().queryByRole('button', track)).toBeNull();
+    view.rerender(page({ ...outage, review: { ...scope, assetId: 'AST-OTHER' } }));
+    expect(history().queryByRole('button', track)).toBeNull();
+    view.rerender(page({ ...outage, review: { ...scope, renewalPolicyId: policyId } }));
+    expect(history().queryByRole('button', track)).toBeNull();
     view.rerender(page());
     expect(history().queryByRole('button', show)).toBeNull();
+    expect(history().getByRole('button', track)).toBeEnabled();
     expect(action).not.toHaveBeenCalled();
   });
 });
