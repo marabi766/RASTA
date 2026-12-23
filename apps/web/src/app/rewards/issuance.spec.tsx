@@ -441,6 +441,49 @@ describe('issuance during a purchase history outage', () => {
     expect(section).not.toMatch(/−۲٬۰۰۱|name="issuanceReference"/);
   });
 
+  it('offers an independent lookup and history retry during dual 503s without assuming totals', async () => {
+    const section = issuanceSection(await show({ issuance: 503 }));
+    expect(section).toContain('name="issuanceReference"');
+    expect(section).toContain('می‌توانید امتیاز هر صدور را جداگانه بررسی کنید');
+    expect(section).toContain('تلاش دوباره برای همین صفحه');
+    expect(section).not.toMatch(/جمع امتیاز|هنوز امتیازی|<dd|۱۲٬۳۴۵|۲٬۰۰۱|۱۴٬۳۴۶/);
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual(
+      expect.arrayContaining([purchasesUrl, issuancePageUrl]),
+    );
+  });
+
+  it.each([
+    ['denied issuance', { issuance: 403 }],
+    ['invalid issuance request', { issuance: 400 }],
+    ['expired purchase authorization', { purchases: 401 }],
+    ['invalid purchase request', { purchases: 400 }],
+    ['invalid context', { params: { ...query, ctx: 'invalid' } }],
+    ['switched organization', { actor: member('ORG-B') }],
+  ] as const)(
+    'blocks sealed detail and lookup during outages with %s',
+    async (_reason, options) => {
+      const issuanceRef = await awardReference();
+      gateway.mockClear();
+      const params = { ...('params' in options ? options.params : query), issuanceRef };
+      const html = await show({ issuance: 503, ...options, params });
+      expect(html).not.toMatch(/name="issuanceReference"|امتیاز آزمایشی این صدور|۱۲٬۳۴۵|۲٬۰۰۱/);
+      expect(html).not.toContain(issuanceRef);
+    },
+  );
+
+  it.each(['invalid', 'foreign'])(
+    'rejects a %s reference even with a fresh context and dual 503s',
+    async (reason) => {
+      const actor = reason === 'foreign' ? member('ORG-B') : session;
+      const issuanceRef = reason === 'foreign' ? await awardReference() : 'invalid';
+      gateway.mockClear();
+      const params = { ...query, ctx: pageContext(actor), issuanceRef };
+      const section = issuanceSection(await show({ actor, params, issuance: 503 }));
+      expect(section).toContain('دسترسی به سابقهٔ صدور تأیید نشد');
+      expect(section).not.toMatch(/امتیاز آزمایشی این صدور|<dd|جمع امتیاز/);
+    },
+  );
+
   it.each([
     ['denied issuance', { issuance: 403 }],
     ['expired purchase authorization', { purchases: 401 }],
@@ -465,6 +508,48 @@ describe('issuance during a purchase history outage', () => {
     expect(gateway).not.toHaveBeenCalled();
   });
 });
+
+it.each([
+  { issuanceId: issued.issuanceId, statement: issuedStatement, display: /۱۲٬۳۴۵.*>۰<.*۱۲٬۳۴۵/ },
+  { issuanceId: revoked.issuanceId, statement: reversedStatement, display: /۲٬۰۰۱.*−۲٬۰۰۱.*>۰</ },
+])(
+  'reopens only the verified statement during dual 503s (case %#)',
+  async ({ issuanceId, statement, display }) => {
+    const session = member();
+    jest.mocked(currentSession).mockResolvedValue(session);
+    gateway.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    const result = await submitIssuanceLookup(lookupForm(issuanceId, session));
+    expect(result).toStrictEqual(unavailableDetail);
+    expectStatements(session, [issuanceId]);
+    if (result.kind !== 'unavailable') throw new Error('Expected a sealed retry');
+    const params = Object.fromEntries(
+      new URL(result.retryHref, 'https://portal.test').searchParams,
+    );
+    gateway.mockClear();
+    gateway.mockImplementation(async (url) =>
+      String(url) === issuanceUrl + '/statement'
+        ? Response.json({ source: 'FIXTURE', statement })
+        : Response.json({}, { status: 503 }),
+    );
+    const html = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(params) }));
+    const section = issuanceSection(html);
+    expect(section).toContain('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد');
+    expect(section).toContain('امتیاز آزمایشی این صدور');
+    expect(section).toMatch(display);
+    expect(section.match(/<dl\b/g)).toHaveLength(1);
+    expect(html).not.toMatch(/جمع امتیاز|موجودی فعلی امتیازهای من|هنوز امتیازی|۱۴٬۳۴۶/);
+    expectNotDisclosed(html, [issued.issuanceId, revoked.issuanceId, 'ریال']);
+    const reads = gateway.mock.calls.filter(([, init]) => init.method === 'GET');
+    expect(reads.map(([url]) => String(url))).toEqual(
+      expect.arrayContaining([rewardsUrl, issuancePageUrl]),
+    );
+    expectStatements(
+      session,
+      [issuanceId],
+      gateway.mock.calls.filter(([, init]) => init.method !== 'GET'),
+    );
+  },
+);
 
 it.each(['retained', 'compensated'])(
   'shows only verified postings without inferring a %s filter or enabling rechecks',
@@ -559,9 +644,13 @@ it('rejects a previously valid form after the session loses its tenant grant', a
   expect(gateway).not.toHaveBeenCalled();
 });
 
-function expectStatements(session: WebSession, references: string[]): void {
-  expect(gateway.mock.calls).toHaveLength(references.length);
-  gateway.mock.calls.forEach(([url, init], index) => {
+function expectStatements(
+  session: WebSession,
+  references: string[],
+  calls = gateway.mock.calls,
+): void {
+  expect(calls).toHaveLength(references.length);
+  calls.forEach(([url, init], index) => {
     expect(String(url)).toBe(issuanceUrl + '/statement');
     expect(init).toMatchObject({
       method: 'POST',

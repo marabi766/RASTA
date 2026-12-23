@@ -1342,17 +1342,18 @@ export default async function RewardsPage({
     fetchMyIssuance(session, params.issuancePage),
   ]);
   const purchaseOutage = result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status);
-  // During an outage, show only independently verified postings in the current context.
+  const historyOutage =
+    issuanceRead?.kind === 'UNAVAILABLE' && isHistoryOutage(issuanceRead.status);
+  // Two transient failures still allow a separately authenticated statement in this context.
   const issuance =
     result.kind === 'OK' ||
     (purchaseOutage &&
       context !== 'rejected' &&
-      (issuanceRead?.kind === 'OK' || issuanceRead?.kind === 'ORIGINAL_ONLY'))
+      (issuanceRead?.kind === 'OK' || issuanceRead?.kind === 'ORIGINAL_ONLY' || historyOutage))
       ? issuanceRead
       : null;
   const refresh = issuance && issuanceRefresh(session, issuance);
   // The statement authenticates separately. A failed history read is never proof of access.
-  const historyOutage = issuance?.kind === 'UNAVAILABLE' && isHistoryOutage(issuance.status);
   const lookupRead = issuance?.kind === 'OK' || historyOutage ? refresh : null;
   const issuanceDetail =
     lookupRead && params.issuanceRef !== undefined
