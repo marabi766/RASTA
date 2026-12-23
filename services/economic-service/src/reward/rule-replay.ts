@@ -21,6 +21,7 @@ import type {
 import { REWARD_FINGERPRINT_VERSION, updateRewardRuleSchema } from './dto';
 import { toParticipationRuleApiView } from './participation-views';
 import { toRecognitionRuleApiView } from './recognition-views';
+import { isPurchaseDraft, type RuleUpdateScope } from './reward.service';
 
 import { RULE_ENDPOINT, rewardChangeCause } from './rule-reservation';
 type RewardRequest = CreateRewardRuleDto | z.infer<typeof legacyCreateRewardRuleSchema>;
@@ -293,6 +294,7 @@ export class RuleReplay {
     id: string,
     dto: UpdateRewardRuleDto,
     stored: unknown,
+    scope: RuleUpdateScope,
   ): Promise<RewardRuleApiView> {
     const receipt = await this.receipt(RULE_ENDPOINT.update, key, stored);
     const request = targeted(id, dto);
@@ -301,14 +303,19 @@ export class RuleReplay {
     const actor = getContext().userId;
     const row = await runUnscoped('recheck access to the tenant or platform rule', () =>
       this.prisma.client.rewardRule.findFirst({
-        where: { id, OR: [{ organizationId }, { organizationId: null }] },
+        where:
+          scope === 'purchase-draft'
+            ? { id, organizationId }
+            : { id, OR: [{ organizationId }, { organizationId: null }] },
       }),
     );
     requireMatch(
       actor &&
         row &&
         row.id === id &&
-        (row.organizationId === null || row.organizationId === organizationId),
+        (scope === 'purchase-draft'
+          ? isPurchaseDraft(row, organizationId)
+          : row.organizationId === null || row.organizationId === organizationId),
     );
 
     const cause = rewardChangeCause(receipt);
@@ -340,6 +347,8 @@ export class RuleReplay {
     requireMatch(envelope.success);
     const { ruleId, change, changedBy } = envelope.data.payload;
     requireMatch(change === 'UPDATED' && ruleId === id && changedBy === actor);
+    // The current status may differ from the original audit after another PATCH.
+    if (scope === 'purchase-draft') requireMatch(envelope.data.payload.after.status === 'INACTIVE');
     verifyPatch(dto, envelope.data.payload, receipt);
     return this.verifiedChange(stored, row, envelope.data.payload);
   }

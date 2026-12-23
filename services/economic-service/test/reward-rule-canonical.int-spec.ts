@@ -3,7 +3,7 @@ import type { Server } from 'node:http';
 import { ulid } from 'ulid';
 import { runUnscoped, zodPipe } from '@rasta/nest-common';
 import { bearer, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id, ITEST_REWARD_PROFILE } from './helpers';
+import { cleanup, id, ITEST_ACTOR, ITEST_REWARD_PROFILE } from './helpers';
 import { RewardService } from '../src/reward/reward.service';
 import { createRewardRuleSchema, type CreateRewardRuleDto } from '../src/reward/dto';
 import { hashRequestBody } from '../src/shared/idempotency';
@@ -25,15 +25,16 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
   let http: Server;
 
   const org = apiTenant('CANON');
+  const otherOrg = apiTenant('OTHER');
   const person = `canon-${ulid().slice(-8)}`;
   // ADR-060: DRIVER establishes tenant membership and cannot administer
   // reward rules. SYSTEM_ADMIN is the separate realm-level permission.
-  const asSystem = () =>
+  const asSystem = (tenant = org) =>
     `Bearer ${bearer({
       sub: `sub-${person}`,
       rastaUserId: `USR-${person}`,
-      organizationId: org,
-      organizationIds: [org],
+      organizationId: tenant,
+      organizationIds: [tenant],
       roles: ['SYSTEM_ADMIN', 'DRIVER'],
     })}`;
 
@@ -103,11 +104,11 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [org]);
+    await cleanup(harness.prisma, [org, otherOrg]);
     await harness.close();
   });
 
-  it('persists one inactive purchase draft after a lost response and no grants or ledger entries', async () => {
+  it('persists one purchase draft and one audited correction across retries without granting points or money', async () => {
     const label = 'draft-' + ulid();
     const key = id('draft');
     const draft = {
@@ -116,8 +117,10 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
       status: 'INACTIVE',
       rewardType: 'POINTS',
       points: 37,
+      periodType: 'MONTH',
+      periodCap: 100,
       label,
-    };
+    } as const;
     // This suite otherwise opts in to the legacy engine.
     const grants = jest
       .spyOn(harness.app.get(RewardService), 'grantsEnabled', 'get')
@@ -126,33 +129,89 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
       await createRule(draft, key).expect(201);
       const retry = await createRule(draft, key).expect(201);
       await createRule({ ...draft, status: 'ACTIVE' }, key).expect(403);
-      await request(http)
-        .patch('/v1/rewards/rules/' + retry.body.id)
-        .set('authorization', asSystem())
-        .set('idempotency-key', id('activate'))
-        .send({ status: 'ACTIVE' })
-        .expect(403);
+      const ruleId: string = retry.body.id;
+      const globalId = 'RWR_' + ulid();
+      const monetaryId = 'RWR_' + ulid();
+      const actor = ITEST_ACTOR + '-' + ulid();
+      const fixture = {
+        ...draft,
+        label: null,
+        validFrom: new Date(),
+        createdBy: actor,
+        updatedBy: actor,
+      };
+      await runUnscoped('seed isolated global and monetary rule fixtures', () =>
+        harness.prisma.client.rewardRule.createMany({
+          data: [
+            { ...fixture, id: globalId, organizationId: null },
+            { ...fixture, id: monetaryId, creditPerPointMinor: 10n },
+          ],
+        }),
+      );
+      const patch = (target: string, token: string, tenant = org) =>
+        request(http)
+          .patch('/v1/rewards/rules/' + target)
+          .set('authorization', asSystem(tenant))
+          .set('idempotency-key', token);
+      const correction = { label: label + '-corrected', validTo: '2099-05-01T00:00:00.000Z' };
+      const updateKey = id('correct');
+      await patch(ruleId, id('activate')).send({ status: 'ACTIVE' }).expect(403);
+      await patch(globalId, id('global')).send(correction).expect(404);
+      await patch(monetaryId, id('monetary')).send(correction).expect(403);
+      await patch(ruleId, id('terms')).send({ points: 38 }).expect(400);
+      const updated = await patch(ruleId, updateKey).send(correction).expect(200);
+      expect(updated.body).toEqual({ ...retry.body, ...correction, updatedAt: expect.any(String) });
+      await patch(ruleId, updateKey)
+        .send({ ...correction, validTo: '2099-05-01T00:00:00Z' })
+        .expect(200, updated.body);
+      await patch(ruleId, updateKey, otherOrg).send(correction).expect(404);
+      await patch(ruleId, updateKey).send({ label }).expect(409);
       await runUnscoped(
         'verify the synthetic tenant’s purchase draft and financial effects',
         async () => {
           const db = harness.prisma.client;
           const where = { organizationId: org };
           const rows = await db.rewardRule.findMany({
-            where: { ...where, label },
+            where: { ...where, label: { startsWith: label } },
             include: { statusHistory: { select: { status: true } } },
           });
           expect(rows).toHaveLength(1);
           expect(rows[0]).toMatchObject({
             ...draft,
-            id: retry.body.id,
+            id: ruleId,
+            label: correction.label,
+            validTo: new Date(correction.validTo),
+            validFrom: new Date(retry.body.validFrom),
             creditPerPointMinor: null,
             statusHistory: [{ status: 'INACTIVE' }],
           });
-          expect(
-            await db.outboxMessage.count({
-              where: { ...where, eventName: 'REWARD_RULE_CHANGED', aggregateId: retry.body.id },
-            }),
-          ).toBe(1);
+          const events = await db.outboxMessage.findMany({
+            where: { ...where, eventName: 'REWARD_RULE_CHANGED', aggregateId: ruleId },
+            select: { payload: true },
+          });
+          expect(events).toHaveLength(2);
+          expect(events.map((event) => event.payload)).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ payload: expect.objectContaining({ change: 'CREATED' }) }),
+              expect.objectContaining({
+                payload: expect.objectContaining({
+                  ruleId,
+                  change: 'UPDATED',
+                  changedBy: 'USR-' + person,
+                  before: expect.objectContaining({
+                    ...draft,
+                    creditPerPointMinor: null,
+                    validTo: null,
+                  }),
+                  after: expect.objectContaining({
+                    ...draft,
+                    ...correction,
+                    creditPerPointMinor: null,
+                  }),
+                }),
+              }),
+            ]),
+          );
           expect(await db.reward.count({ where })).toBe(0);
           expect(await db.ledgerEntry.count({ where })).toBe(0);
         },
