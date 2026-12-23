@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkProvinceChange } from './province-change-plan.mjs';
+import { checkProvinceChange, createReverseSelection } from './province-change-plan.mjs';
 import { profileDigest } from './province-start.mjs';
 import { provinceBundlePlan } from './province-bundle-plan.mjs';
 
@@ -48,7 +48,11 @@ test('a plan from the platform is accepted only in its original province and sel
   assert.deepEqual(same, value);
 });
 
-const upgrade = JSON.stringify({ ...example, modules: ['parts', 'procurement', 'rfq'] });
+const upgraded = { ...base, modules: ['parts', 'procurement', 'rfq'] };
+const upgrade = JSON.stringify({ ...example, modules: upgraded.modules });
+const exportMode = { RASTA_PROVINCE_CHANGE_OUTPUT: 'reverse' };
+const invalidProposal = 'Invalid province change proposal.';
+const staleProposal = 'The proposal does not match this deployment selection.';
 const retained = [
   'rasta_asset',
   'rasta_audit',
@@ -70,8 +74,9 @@ const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.
  * @param {string} input
  * @param {NodeJS.ProcessEnv} env
  * @param {number} [status]
+ * @param {string} [error]
  */
-function offline(args, input, env, status = 0) {
+function offline(args, input, env, status = 0, error = invalidBackup.error) {
   const result = spawnSync(process.execPath, ['--permission', '--allow-fs-read=.', ...args], {
     env,
     input,
@@ -80,28 +85,33 @@ function offline(args, input, env, status = 0) {
   });
   assert.ifError(result.error);
   assert.equal(result.status, status);
-  assert.equal(result.stderr, status === 0 ? '' : invalidBackup.error + '\n');
+  assert.equal(result.stderr, status === 0 ? '' : error + '\n');
   if (status !== 0) assert.equal(result.stdout, '');
   return result.stdout;
 }
 
-/** @param {import('node:test').TestContext} t */
-function fixture(t) {
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {typeof base} [profile]
+ * @param {string} [additionalDatabase]
+ */
+function fixture(t, profile = base, additionalDatabase = retiring) {
+  const settings = { RASTA_PROVINCE_PROFILE: JSON.stringify(profile) };
   const root = mkdtempSync(join(process.cwd(), '.synthetic-private-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const trusted = join(root, 'trusted');
   const directory = join(root, 'dumps');
   mkdirSync(trusted, { mode: 0o700 });
   mkdirSync(directory);
-  const names = [...retained, retiring].reverse();
+  const names = [...retained, additionalDatabase].reverse();
   for (const name of names) {
     writeFileSync(join(directory, name + '.dump'), Buffer.from('synthetic-private-' + name));
   }
-  const restore = offline([planner, '--create-restore-manifest'], JSON.stringify(names), config);
+  const restore = offline([planner, '--create-restore-manifest'], JSON.stringify(names), settings);
   const dumps = offline(
     [planner, '--create-dump-manifest', directory],
     JSON.stringify(names),
-    config,
+    settings,
   );
   function install(targets = restore, backup = dumps) {
     writeFileSync(join(trusted, 'restore-manifest.json'), targets, { mode: 0o600 });
@@ -109,7 +119,11 @@ function fixture(t) {
   }
   install();
   return {
-    env: { ...config, RASTA_PROVINCE_TRUSTED_MANIFESTS: trusted, RASTA_PROVINCE_DUMPS: directory },
+    env: {
+      ...settings,
+      RASTA_PROVINCE_TRUSTED_MANIFESTS: trusted,
+      RASTA_PROVINCE_DUMPS: directory,
+    },
     root,
     directory,
     trusted,
@@ -132,6 +146,87 @@ test('offline upgrade verifies the current bundle and separates provisioning fro
   assert.deepEqual(preview.enable, ['procurement', 'rfq']);
   assert.deepEqual(preview.disable, ['inventory']);
   assert.doesNotMatch(output, /private-province|synthetic-private|[0-9a-f]{64}/);
+});
+
+test('reverse export round-trips the exact module selection with independent backup coverage', async (t) => {
+  const original = fixture(t);
+  const next = fixture(t, upgraded, required);
+  const reverse = offline([script], upgrade, { ...original.env, ...exportMode });
+  assert.equal(
+    reverse,
+    JSON.stringify({
+      format: 'province-change-v1',
+      source: profileDigest(upgraded),
+      modules: ['inventory', 'parts'],
+    }) + '\n',
+  );
+  const preview = await checkProvinceChange(reverse, next.env);
+  assert.ok(!('error' in preview));
+  assert.equal(preview.rollbackBackup, 'verified');
+  assert.deepEqual(preview.target, await provinceBundlePlan(config));
+  assert.deepEqual(preview.enable, ['inventory']);
+  assert.deepEqual(preview.disable, ['procurement', 'rfq']);
+  assert.deepEqual(preview.start, ['inventory']);
+  assert.deepEqual(preview.retireCandidates, ['procurement']);
+  assert.deepEqual(preview.databases, {
+    retained,
+    newlyRequired: [retiring],
+    retiring: [required],
+  });
+  assert.equal(offline([script], reverse, { ...next.env, ...exportMode }), upgrade + '\n');
+
+  // A matching upgraded digest cannot make an edited, incomplete selection valid.
+  const edited = JSON.stringify({ ...JSON.parse(reverse), modules: ['rfq'] });
+  offline([script], edited, next.env, 1, invalidProposal);
+
+  // The old coverage is not valid for the upgraded selection.
+  const oldBackup = { ...original.env, RASTA_PROVINCE_PROFILE: JSON.stringify(upgraded) };
+  assert.deepEqual(await checkProvinceChange(reverse, oldBackup), invalidBackup);
+  renameSync(join(next.directory, required + '.dump'), join(next.root, 'outside'));
+  offline([script], reverse, { ...next.env, ...exportMode }, 1);
+});
+
+test('reverse proposal rejects replay before upgrade, across provinces or after module drift', async (t) => {
+  const { env } = fixture(t);
+  const reverse = await createReverseSelection(upgrade, env);
+  assert.ok(!('error' in reverse));
+  for (const profile of [
+    base,
+    { ...upgraded, provinceId: 'another-province' },
+    { ...upgraded, modules: [...upgraded.modules, 'insurance'] },
+  ]) {
+    const source = { RASTA_PROVINCE_PROFILE: JSON.stringify(profile) };
+    assert.deepEqual(await checkProvinceChange(reverse.selection, source), {
+      error: staleProposal,
+    });
+  }
+  offline([script], reverse.selection, { ...env, ...exportMode }, 1, staleProposal);
+});
+
+test('reverse export requires a valid change and a complete verified backup, even for module-only changes', async (t) => {
+  const { env, directory } = fixture(t);
+  const exportEnv = { ...env, ...exportMode };
+  offline([script], upgrade, { ...config, ...exportMode }, 1);
+  offline([script], upgrade, { ...env, RASTA_PROVINCE_CHANGE_OUTPUT: 'typo' }, 1, invalidProposal);
+  const broken = { ...base, modules: ['rfq'] };
+  offline(
+    [script],
+    JSON.stringify({ ...example, source: profileDigest(broken) }),
+    { ...exportEnv, RASTA_PROVINCE_PROFILE: JSON.stringify(broken) },
+    1,
+    'Invalid or missing RASTA_PROVINCE_PROFILE.',
+  );
+  for (const modules of [['rfq'], ['parts', 'return-shipments'], ['inventory', 'parts']]) {
+    const proposal = JSON.stringify({ ...example, modules });
+    offline([script], proposal, exportEnv, 1, invalidProposal);
+  }
+  const modules = ['insurance', 'inventory', 'parts'];
+  const moduleOnly = JSON.stringify({ ...example, modules });
+  const result = await createReverseSelection(moduleOnly, env);
+  assert.ok(!('error' in result));
+  assert.equal(JSON.parse(result.selection).source, profileDigest({ ...base, modules }));
+  writeFileSync(join(directory, retiring + '.dump'), 'synthetic-private-' + retiring.toUpperCase());
+  offline([script], moduleOnly, exportEnv, 1);
 });
 
 test('both trusted manifests must match the current province and selection even with identical owners', async (t) => {
