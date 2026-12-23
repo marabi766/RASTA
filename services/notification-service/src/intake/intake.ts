@@ -18,7 +18,7 @@ import {
  *
  * Three outcomes, and they are answered in this order:
  *
- *   IGNORED   no matching rule for this event variant. `INSURANCE_RECORDED`,
+ *   IGNORED   no matching rule for this event variant.
  *             `MAINTENANCE_CREATED` and other events on subscribed topics are simply
  *             not this service's concern yet; nothing is written.
  *   POISON    the envelope carries no tenant, the payload fails the rule's

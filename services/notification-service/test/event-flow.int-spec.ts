@@ -14,6 +14,7 @@ import { NotificationApiService } from '../src/api/notification.service';
 import type { NotificationEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
 import { claimNotices } from './insurance-claim-opened';
+import { insuranceRecorded } from './insurance-recorded';
 import { rewardGranted, rewardLevelChanged } from './reward-granted';
 import { refundEvents } from './refund-events';
 import { returnInspected } from './return-inspected';
@@ -43,7 +44,7 @@ import {
  *
  * Publish → the shared `EventConsumer` → `DispatcherConsumer.handle` →
  * intent → worker → in-app row. Nothing between the producer and the table is
- * substituted except identity-service, behind the port.
+ * substituted except the identity and policy standing lookups behind their ports.
  *
  * ## Isolation
  *
@@ -1103,6 +1104,138 @@ describeWithKafka('event flow over Kafka', () => {
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
+  it(
+    'persists one recording across replays only for an opted-in reviewer in the current tenure',
+    async () => {
+      const organizationId = 'ORG_' + ulid();
+      const foreign = 'ORG_' + ulid();
+      organizations.push(organizationId, foreign);
+      // A → B → A. Both messages from A refer to the same policy.
+      const stale = insuranceRecorded(organizationId, 0);
+      const current = { ...insuranceRecorded(organizationId, 2, stale.aggregateId), streamSeq: 2 };
+      const other = insuranceRecorded(foreign, 2, stale.aggregateId);
+      const { worker, recipients } = wire(
+        silentLogger,
+        {
+          readPolicyStanding: async ({ organizationId: tenant, assetId, policyId }) => {
+            if (policyId !== current.aggregateId || assetId !== current.payload.assetId) {
+              throw new Error('Unexpected policy lookup');
+            }
+            return tenant === organizationId
+              ? {
+                  transferred: false,
+                  counts: true,
+                  organizationId,
+                  assetId,
+                  policyId,
+                  ownershipGeneration: 2,
+                }
+              : {
+                  transferred: false,
+                  counts: false,
+                  assetId,
+                  policyId,
+                  reason: 'NOT_CURRENT_OWNER',
+                };
+          },
+        },
+        rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['insurance'] })),
+        w.prisma,
+      );
+      const manager = newUserId();
+      const muted = newUserId();
+      const unsubscribed = newUserId();
+      const driver = newUserId();
+      recipients.answers.set(organizationId, [
+        { userId: manager, role: 'FLEET_MANAGER' },
+        { userId: muted, role: 'ORGANIZATION_ADMIN' },
+        { userId: unsubscribed, role: 'UNION_ADMIN' },
+        { userId: driver, role: 'DRIVER' },
+      ]);
+      recipients.answers.set(foreign, [{ userId: manager, role: 'FLEET_MANAGER' }]);
+      await runUnscoped('seed isolated policy subscriptions', () =>
+        w.prisma.client.notificationPreference.createMany({
+          data: [
+            { organizationId, userId: manager },
+            { organizationId, userId: muted },
+            { organizationId, userId: driver },
+            { organizationId: foreign, userId: manager },
+          ].map((subscriber) => ({
+            ...subscriber,
+            id: 'NPF_' + ulid(),
+            scope: 'RULE' as const,
+            scopeKey: 'insurance.recorded',
+            channel: 'IN_APP' as const,
+            enabled: subscriber.userId !== muted,
+            updatedBy: subscriber.userId,
+          })),
+        }),
+      );
+
+      for (const [event, tenant] of [
+        [stale, organizationId],
+        [other, foreign],
+        [current, organizationId],
+      ] as const) {
+        await publish(INSURANCE_TOPIC, event);
+        await waitFor(
+          'recording intent',
+          intentFor(event.eventId, tenant),
+          DELIVERY_TIMEOUT_MS,
+          250,
+        );
+      }
+      await worker.tick();
+      await replayAndWait(INSURANCE_TOPIC, organizationId, current);
+      await worker.tick();
+
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(rows.intents).toHaveLength(2);
+      expect(rows.intents.find((row) => row.sourceEventId === stale.eventId)).toMatchObject({
+        status: 'SUPPRESSED',
+        terminalReason: 'NO_ELIGIBLE_RECIPIENT',
+      });
+      expect(rows.intents.find((row) => row.sourceEventId === current.eventId)).toMatchObject({
+        status: 'DISPATCHED',
+        contextData: { assetId: current.payload.assetId, ownershipGeneration: 2 },
+      });
+      expect(rows.inApp).toHaveLength(1);
+      expect(rows.attempts).toHaveLength(1);
+      expect(rows.resolutions.every((row) => row.emailSnapshot === null)).toBe(true);
+      expect(rows.deliveries).toHaveLength(3);
+      for (const userId of [muted, unsubscribed]) {
+        expect(rows.deliveries.find((row) => row.userId === userId)).toMatchObject({
+          status: 'SUPPRESSED',
+          suppressionReason: 'PREFERENCE_OPT_OUT',
+          attemptCount: 0,
+        });
+      }
+      const page = await asUser(organizationId, manager, () => inbox.list({ limit: 2 }));
+      expect(page.items).toMatchObject([
+        {
+          ruleKey: 'insurance.recorded',
+          title: 'ثبت بیمه‌نامه در رستا',
+          subjectId: current.aggregateId,
+          actionPath: '/assets/AST-SEED-1',
+        },
+      ]);
+      for (const userId of [muted, unsubscribed, driver]) {
+        expect(
+          (await asUser(organizationId, userId, () => inbox.list({ limit: 2 }))).items,
+        ).toEqual([]);
+      }
+      expect((await asUser(foreign, manager, () => inbox.list({ limit: 2 }))).items).toEqual([]);
+      expect(await rowsFor(w.prisma, foreign)).toMatchObject({
+        intents: [{ status: 'SUPPRESSED', terminalReason: 'NO_ELIGIBLE_RECIPIENT' }],
+        inApp: [],
+        deliveries: [],
+        attempts: [],
+        resolutions: [],
+      });
+    },
+    2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
   it.each(claimNotices)(
     'delivers one private $outcome claim notice per opted-in tenant reviewer across broker replays',
     async ({ outcome, makeEvent, ruleKey, title, body }) => {
@@ -1349,7 +1482,7 @@ describeWithKafka('event flow over Kafka', () => {
     const organizationId = organization();
     const unclaimed = {
       ...insuranceExpiring({ organizationId, policyId: `POL_${ulid()}`, daysRemaining: 20 }),
-      eventName: 'INSURANCE_RECORDED',
+      eventName: 'INSURANCE_UNHANDLED',
     };
     const claimed = insuranceExpiring({
       organizationId,

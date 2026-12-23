@@ -4,6 +4,7 @@ import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { claimNotices } from '../../test/insurance-claim-opened';
+import { insuranceRecorded } from '../../test/insurance-recorded';
 import {
   disputeResolutions,
   orderCancelled,
@@ -26,6 +27,7 @@ import { DispatcherConsumer } from '../intake/dispatcher.consumer';
 import { decideIntake, type IntentInput } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import type { PrismaService } from '../prisma/prisma.service';
+import type { ReadPolicyStanding } from '../resolution/policy-standing';
 import { ResolutionWorker } from '../resolution/resolution.worker';
 import { INSPECTION_EXPIRING_RULE, rulesForProfile } from '../rules/rules';
 import { LeaseLostError, NotificationRepository } from './notification.repository';
@@ -228,6 +230,32 @@ describe('notification dedupe window', () => {
     } as unknown as PrismaService;
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
+
+  it('stores one intent per policy tenure across exact and regenerated deliveries', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { repository, create } = dedupeRepository(db, () => start);
+      const organizationId = 'ORG_' + ulid();
+      const first = insuranceRecorded(organizationId, 0);
+      const returned = { ...insuranceRecorded(organizationId, 2, first.aggregateId), streamSeq: 2 };
+      const ingest = async (event: EventEnvelope): Promise<string> => {
+        const decision = decideIntake(event, inspectionDelivery);
+        if (decision.kind !== 'INTENT') throw new Error('Expected a policy recording intent');
+        return (await repository.ingest(decision.intent, 1)).kind;
+      };
+      expect(await ingest(first)).toBe('CREATED');
+      expect(await ingest(first)).toBe('DUPLICATE_EVENT');
+      expect(await ingest({ ...first, eventId: ulid() })).toBe('DEDUPED');
+      expect(await ingest(returned)).toBe('CREATED');
+      expect(await ingest({ ...returned, eventId: ulid() })).toBe('DEDUPED');
+      expect(create.mock.calls.map(([{ data }]) => data.sourceEventId)).toEqual([
+        first.eventId,
+        returned.eventId,
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 
   it.each(claimNotices)('deduplicates $outcome claim replays', async ({ makeEvent }) => {
     const db = new DatabaseSync(':memory:');
@@ -670,6 +698,7 @@ describe('notification dispatch transaction', () => {
   function fixture(
     options: {
       shortWrite?: Batch;
+      readPolicyStanding?: ReadPolicyStanding;
       suppressAll?: boolean;
       module?: 'insurance' | 'parts' | 'rewards';
     } = {},
@@ -762,6 +791,7 @@ describe('notification dispatch transaction', () => {
       repository,
       { resolve },
       {
+        ...(options.readPolicyStanding ? { readPolicyStanding: options.readPolicyStanding } : {}),
         owner: 'resolution',
         batchSize: 1,
         leaseSeconds: 60,
@@ -803,6 +833,46 @@ describe('notification dispatch transaction', () => {
       logger,
     };
   }
+
+  it('writes only the scoped policy opt-in to the inbox batch', async () => {
+    const event = insuranceRecorded('ORG_' + ulid(), 2);
+    const decision = decideIntake(event, inspectionDelivery);
+    if (decision.kind !== 'INTENT') throw new Error('Expected a policy recording intent');
+    const h = fixture({
+      module: 'insurance',
+      readPolicyStanding: async ({ organizationId, assetId, policyId }) => ({
+        transferred: false,
+        counts: true,
+        organizationId,
+        assetId,
+        policyId,
+        ownershipGeneration: 2,
+      }),
+    });
+    Object.assign(h.intent, decision.intent);
+    h.preferences.length = 0;
+    for (const userId of ['one', 'two'])
+      h.preferences.push({
+        userId,
+        scope: 'RULE',
+        scopeKey: 'insurance.recorded',
+        channel: 'IN_APP',
+        enabled: userId === 'one',
+      });
+    await h.run();
+    expect(h.inbox).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          userId: 'one',
+          organizationId: event.tenantId,
+          ruleKey: 'insurance.recorded',
+          subjectId: event.aggregateId,
+          title: 'ثبت بیمه‌نامه در رستا',
+        }),
+      ],
+    });
+    expect(h.writes.deliveryAttempt).toBe(1);
+  });
 
   it.each([true, false])(
     'limits same-label notices to the owner with consent=%s',
@@ -1448,6 +1518,7 @@ describe('provincial notification claims', () => {
       keys: [
         'insurance.expiring',
         'insurance.expired',
+        'insurance.recorded',
         'insurance.claim-opened',
         'insurance.claim-document-attached',
         'insurance.claim-review-started',

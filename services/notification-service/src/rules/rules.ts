@@ -89,6 +89,7 @@ export const NOTIFICATION_CATEGORIES = [
   'FINANCE',
   'ORDERS',
   'CLAIMS',
+  'POLICIES',
 ] as const;
 export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
 
@@ -131,6 +132,8 @@ export interface NotificationRule<TPayload = unknown> {
   readonly category: NotificationCategory;
   /** Sensitive notices require rule or category consent and fresh membership. */
   readonly requiresScopedOptIn?: boolean;
+  /** Verify the recording tenant's tenure immediately before dispatch. */
+  readonly requiresCurrentPolicyOwner?: true;
   /**
    * Channels a `MANDATORY` rule delivers on whatever the person prefers.
    *
@@ -177,6 +180,16 @@ const insuranceExpiredPayload = z.object({
   policyId: prefixedIdSchema(ID_PREFIXES.insurancePolicy),
   coverage: z.enum(Object.keys(coverageLabels)),
   validTo: recordedDateSchema,
+});
+
+export const policyRecordingContext = z.object({
+  assetId: assetIdSchema,
+  ownershipGeneration: z.number().int().nonnegative().safe(),
+});
+
+const insuranceRecordedPayload = insuranceExpiredPayload.extend({
+  ...policyRecordingContext.shape,
+  validFrom: recordedDateSchema,
 });
 
 const claimIdentity = z.object({
@@ -356,6 +369,41 @@ export const INSURANCE_EXPIRED_RULE: NotificationRule<z.infer<typeof insuranceEx
   mandatoryChannels: [],
   recipientRoles: ASSET_WARNING_RECIPIENTS,
   template: insuranceExpiredTemplate,
+};
+
+export const INSURANCE_RECORDED_RULE: NotificationRule<z.infer<typeof insuranceRecordedPayload>> = {
+  ruleKey: 'insurance.recorded',
+  eventName: 'INSURANCE_RECORDED',
+  eventVersion: 1,
+  subjectProducer: 'asset-service',
+  topic: SOURCE_TOPICS.insurance,
+  payloadSchema: insuranceRecordedPayload,
+  organizationId: ({ organizationId }) => organizationId,
+  subjectType: 'InsurancePolicy',
+  subjectId: ({ policyId }) => policyId,
+  sourceIdentity: ({ policyId }) => ({
+    aggregateId: policyId,
+    streamKey: policyId,
+    requireSequence: true,
+  }),
+  // A replay from a previous tenure must not consume the new owner's notice.
+  dedupeBucket: ({ ownershipGeneration }) => `ownership:${ownershipGeneration}`,
+  contextAllowlist: ['assetId', 'ownershipGeneration'],
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'POLICIES',
+  mandatoryChannels: [],
+  requiresScopedOptIn: true,
+  requiresCurrentPolicyOwner: true,
+  recipientRoles: ['FLEET_MANAGER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN'],
+  template: {
+    key: 'insurance.recorded.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    title: 'ثبت بیمه‌نامه در رستا',
+    body: 'اطلاعات بیمه‌نامه در رستا ثبت شد. این پیام به معنای تأیید صدور بیمه‌نامه از سوی بیمه‌گر نیست.',
+    requiredVariables: ['assetId'],
+    actionPath: '/assets/{{assetId}}',
+  },
 };
 
 const CLAIM_ACTION_PATH = '/assets/{{assetId}}#insurance-claims';
@@ -1498,6 +1546,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
 >([
   [INSURANCE_EXPIRING_RULE.eventName, INSURANCE_EXPIRING_RULE as NotificationRule],
   [INSURANCE_EXPIRED_RULE.eventName, INSURANCE_EXPIRED_RULE as NotificationRule],
+  [INSURANCE_RECORDED_RULE.eventName, INSURANCE_RECORDED_RULE as NotificationRule],
   [INSURANCE_CLAIM_OPENED_RULE.eventName, INSURANCE_CLAIM_OPENED_RULE as NotificationRule],
   [
     INSURANCE_CLAIM_DOCUMENT_ATTACHED_RULE.eventName,
@@ -1574,6 +1623,7 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
             : financeEnabled)) ||
         ((event === INSURANCE_EXPIRING_RULE.eventName ||
           event === INSURANCE_EXPIRED_RULE.eventName ||
+          event === INSURANCE_RECORDED_RULE.eventName ||
           rule.category === 'CLAIMS') &&
           profile.modules.includes('insurance')),
     ),

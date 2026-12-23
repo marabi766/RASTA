@@ -11,6 +11,7 @@ import { resolvePreference } from '../preferences/precedence';
 import {
   INSPECTION_EXPIRING_RULE,
   INSURANCE_EXPIRED_RULE,
+  INSURANCE_RECORDED_RULE,
   INSURANCE_CLAIM_OPENED_RULE,
   INSURANCE_CLAIM_DOCUMENT_ATTACHED_RULE,
   INSURANCE_CLAIM_REVIEW_STARTED_RULE,
@@ -85,6 +86,7 @@ function declaredKeys(rule: NotificationRule): string[] {
 const RULES = [
   INSURANCE_EXPIRING_RULE,
   INSURANCE_EXPIRED_RULE,
+  INSURANCE_RECORDED_RULE,
   INSURANCE_CLAIM_OPENED_RULE,
   INSURANCE_CLAIM_DOCUMENT_ATTACHED_RULE,
   INSURANCE_CLAIM_REVIEW_STARTED_RULE,
@@ -137,7 +139,7 @@ const financeEvents = [
 ];
 
 describe('rule catalogue', () => {
-  it.each([REWARD_GRANTED_RULE, REWARD_LEVEL_CHANGED_RULE])(
+  it.each([REWARD_GRANTED_RULE, REWARD_LEVEL_CHANGED_RULE, INSURANCE_RECORDED_RULE])(
     'requires scoped in-app consent for $ruleKey and honours a more specific refusal',
     (rule) => {
       const enabled = {
@@ -146,15 +148,17 @@ describe('rule catalogue', () => {
         channel: 'IN_APP',
         enabled: true,
       } as const;
-      const finance = { ...enabled, scope: 'CATEGORY', scopeKey: 'FINANCE' } as const;
-      const grant = { ...enabled, scope: 'RULE', scopeKey: rule.ruleKey } as const;
+      const category = { ...enabled, scope: 'CATEGORY', scopeKey: rule.category } as const;
+      const specific = { ...enabled, scope: 'RULE', scopeKey: rule.ruleKey } as const;
       const allowed = (rows: Parameters<typeof resolvePreference>[0]): boolean =>
         resolvePreference(rows, rule, 'IN_APP', CHANNEL_DEFAULTS).enabled;
       expect(allowed([])).toBe(false);
       expect(allowed([enabled])).toBe(false);
-      expect(allowed([finance])).toBe(true);
-      expect(allowed([grant])).toBe(true);
-      expect(allowed([finance, { ...grant, enabled: false }])).toBe(false);
+      expect(allowed([{ ...category, scopeKey: 'EXPIRY' }])).toBe(false);
+      expect(allowed([{ ...category, scopeKey: 'CLAIMS' }])).toBe(false);
+      expect(allowed([category])).toBe(true);
+      expect(allowed([specific])).toBe(true);
+      expect(allowed([category, { ...specific, enabled: false }])).toBe(false);
       expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
     },
   );
@@ -369,6 +373,7 @@ describe('rule catalogue', () => {
       'INSURANCE_CLAIM_SETTLEMENT_RECORDED',
       'INSURANCE_EXPIRED',
       'INSURANCE_EXPIRING',
+      'INSURANCE_RECORDED',
       'MAINTENANCE_DUE',
       'ORDER_CANCELLED',
       'ORDER_COMPLETED',
@@ -441,6 +446,7 @@ describe('rule catalogue', () => {
       events: [
         'INSURANCE_EXPIRING',
         'INSURANCE_EXPIRED',
+        'INSURANCE_RECORDED',
         'INSURANCE_CLAIM_OPENED',
         'INSURANCE_CLAIM_DOCUMENT_ATTACHED',
         'INSURANCE_CLAIM_REVIEW_STARTED',
@@ -936,6 +942,11 @@ describe('the producers still declare the fields the catalogue reads', () => {
   it('INSURANCE_CLAIM_DECIDED', () => {
     const upstream = fieldsOf(assetEvents, 'insuranceClaimDecidedPayload');
     for (const key of declaredKeys(INSURANCE_CLAIM_DECIDED_RULE)) expect(upstream).toContain(key);
+  });
+
+  it('INSURANCE_RECORDED', () => {
+    const upstream = fieldsOf(assetEvents, 'insuranceRecordedPayload');
+    for (const key of declaredKeys(INSURANCE_RECORDED_RULE)) expect(upstream).toContain(key);
   });
 
   it('INSURANCE_EXPIRED', () => {
