@@ -208,19 +208,12 @@ function comparisonPath(assetId: string): string {
 const RETRYABLE_QUOTE_ERRORS = new Set([408, 429]);
 
 function comparisonRetryHref(
-  quotes: InsuranceQuoteRead | undefined,
   links: NonNullable<AssetRecordsProps['quoteLinks']>,
   policies: AssetRecordsProps['policies'],
   renewal: AssetRecordsProps['renewal'],
   now: Date,
 ): string | undefined {
-  if (
-    quotes?.kind !== 'UNAVAILABLE' ||
-    !(quotes.status >= 500 || RETRYABLE_QUOTE_ERRORS.has(quotes.status)) ||
-    policies?.kind !== 'OK' ||
-    renewal === null
-  )
-    return undefined;
+  if (policies?.kind !== 'OK' || renewal === null) return undefined;
 
   // A stale selection must never silently become a general comparison.
   const { context, assetId, expiredPolicyId } = links;
@@ -1106,9 +1099,14 @@ export function AssetRecords({
     renewal && policies?.kind === 'OK' && hasUniquePolicyReferences(policies.data)
       ? policies.data.find((policy) => policy.id === renewal.id)
       : undefined;
-  const retryHref = canCompareHistory
-    ? comparisonRetryHref(quotes, quoteLinks, policies, renewal, now)
-    : undefined;
+  const retryableComparison = validComparison
+    ? !!review && Object.values(quotes.data.offers).some((offer) => offer.status === 'UNAVAILABLE')
+    : quotes?.kind === 'UNAVAILABLE' &&
+      (quotes.status >= 500 || RETRYABLE_QUOTE_ERRORS.has(quotes.status));
+  const retryHref =
+    canCompareHistory && retryableComparison
+      ? comparisonRetryHref(quoteLinks, policies, renewal, now)
+      : undefined;
   // The reviewed or recovered window may differ from the comparison. Exclude
   // the renewal source by ID before dropping IDs and financial details.
   const overlapCandidates =
@@ -1296,6 +1294,7 @@ export function AssetRecords({
                 review.tokens,
               ])}
               requireSelection={quoteLinks.requireSelection ?? false}
+              comparisonRetryHref={validComparison ? retryHref : undefined}
               newSale={newSale}
               overlapCandidates={overlapCandidates}
               refresh={originalPolicy && policyRefresh(originalPolicy, verificationAssetId)}

@@ -284,6 +284,7 @@ type ActivePolicy = {
 };
 
 type ReviewProps = {
+  comparisonRetryHref?: string | undefined;
   refresh?: InsurancePolicySummary['verificationRefresh'];
   review: InsuranceReviewForm;
   source?: RenewalSource | undefined;
@@ -1679,6 +1680,7 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
+  comparisonRetryHref,
   refresh,
   renewalHref,
   source,
@@ -1782,8 +1784,20 @@ function OfferReview({
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const recoveryUnavailable =
     !checking && (!slot || !('recoveryReference' in state && isReference(state.recoveryReference)));
+  const retry =
+    comparisonRetryHref && !pending && state.kind === 'IDLE' ? (
+      <p dir="rtl" className="text-sm text-content">
+        با تلاش دوباره، همهٔ پیشنهادها به‌روز می‌شوند و باید پیشنهاد را دوباره انتخاب کنید.
+        <a
+          className="mt-2 block font-medium underline underline-offset-4"
+          href={comparisonRetryHref}
+        >
+          دریافت دوبارهٔ پیشنهادهای بیمه
+        </a>
+      </p>
+    ) : null;
   if (!comparison.active && !choices.length && !restored && initial.kind !== 'SAVED_RECEIPT')
-    return null;
+    return retry;
   const termsId = (id: keyof Labels): string | undefined =>
     renewal ? undefined : `${groupId}-${id}-terms`;
   function saleTerms(id: keyof Labels): ReactElement | null {
@@ -1798,6 +1812,7 @@ function OfferReview({
   }
   return (
     <div dir="rtl" className="flex flex-col gap-3">
+      {retry}
       <h3 className="font-medium text-content">
         {review.renewalPolicyId === null
           ? 'بررسی آزمایشی بیمه‌نامهٔ جدید'
