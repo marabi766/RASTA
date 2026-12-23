@@ -71,7 +71,7 @@ export function PerformancePanel({
       title={title}
       description="گزارش خصوصی سازمان شما بر پایهٔ سفارش‌های ثبت‌شده در دورهٔ ارزیابی"
     >
-      <div className="grid gap-5 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+      <div className="grid gap-5 md:grid-cols-performance">
         <div className="rounded-xl border border-border bg-surface-sunken p-4">
           <p className="text-sm text-content-muted">امتیاز کل از ۱۰۰</p>
           <strong className="block py-2 text-4xl tabular-nums">

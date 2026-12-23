@@ -7,6 +7,8 @@ import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
 import {
+  readPurchaseHistory,
+  type PurchaseHistoryResult,
   type IssuanceLookupResult,
   lookupIssuance,
   lookupPurchase,
@@ -79,4 +81,8 @@ export async function findPurchasePoints(
     ? await recheckPurchase(session, form.get('recheck'))
     : await lookupPurchase(session, form.get('orderId'));
   redirect(pageHref(session, path, { history, ...result }));
+}
+
+export async function purchaseHistoryAction(form: FormData): Promise<PurchaseHistoryResult> {
+  return readPurchaseHistory(form);
 }

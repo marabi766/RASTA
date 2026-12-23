@@ -1,0 +1,4 @@
+@custom-variant filter-ready (&:is(:where(.peer):has(.ready:checked) ~ *));
+@custom-variant filter-mismatch (&:is(:where(.peer):has(.mismatch:checked) ~ *));
+@custom-variant filter-upcoming (&:is(:where(.peer):has(.upcoming:checked) ~ *));
+@custom-variant filter-unavailable (&:is(:where(.peer):has(.unavailable:checked) ~ *));

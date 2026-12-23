@@ -23,7 +23,7 @@ const WEB_ROOT = path.resolve(__dirname, '../..');
 const SPEC = 'e2e/tenant-isolation.spec.ts';
 const FILE = path.basename(SPEC);
 const GATE = 'CI runs every live tenant-isolation scenario, none skipped';
-const EXP004 = 'EXP-004 — projects and inventory, created live for this run';
+const EXP004 = 'EXP-004 — tenant isolation for enabled modules';
 /** `playwright.config.ts`: the desktop project and the phone one, which this file joins. */
 const PROJECTS = ['chromium', 'mobile'];
 const EXP004_SCENARIOS = 5;

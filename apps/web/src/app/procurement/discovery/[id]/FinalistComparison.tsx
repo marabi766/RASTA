@@ -1,5 +1,6 @@
 'use client';
 
+import { ownValue } from '@/lib/own-key';
 import { amountMinorSchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { useId, useState } from 'react';
 import { formatMoney, toLatinDigits, toPersianDigits } from '@/lib/format';
@@ -85,7 +86,9 @@ export function FinalistComparison({
   const columns = pair ?? finalists;
   const filterAnswers = columns.length === 2 && differencesOnly;
   const visibleCriteria = filterAnswers
-    ? criteria.filter(({ code }) => columns[0].answers[code] !== columns[1].answers[code])
+    ? criteria.filter(
+        ({ code }) => ownValue(columns[0].answers, code) !== ownValue(columns[1].answers, code),
+      )
     : criteria;
   const title = pair ? 'مقایسه دو پیشنهاد' : 'مقایسه پیشنهادهای رتبه‌دار';
   const rowHeader = 'sticky start-0 w-32 min-w-28 bg-surface-base p-3 text-start wrap-anywhere';
@@ -125,7 +128,7 @@ export function FinalistComparison({
   return (
     <div dir="rtl" className="flex flex-col gap-3">
       {finalists.length > 2 && (
-        <fieldset className="grid min-w-0 items-end gap-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_auto]">
+        <fieldset className="grid min-w-0 items-end gap-3 sm:grid-cols-2 lg:grid-cols-pair-action">
           <legend className="mb-2 font-semibold">دو پیشنهاد را برای مقایسه انتخاب کنید</legend>
           {picker('پیشنهاد اول', firstId, secondId, setFirstId)}
           {picker('پیشنهاد دوم', secondId, firstId, setSecondId)}
@@ -253,7 +256,7 @@ export function FinalistComparison({
                 </th>
                 {columns.map(({ quotationId, answers }) => (
                   <td key={quotationId} className="max-w-80 p-3 whitespace-pre-wrap wrap-anywhere">
-                    <IsolatedText>{answers[code]}</IsolatedText>
+                    <IsolatedText>{ownValue(answers, code)}</IsolatedText>
                   </td>
                 ))}
               </tr>

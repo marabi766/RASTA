@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MyForms } from './MyForms';
 
@@ -13,7 +14,12 @@ const inbox = { memberCode: 'R-TEST', forms: [form], requests: [] };
 const reference = 'RF-TEST';
 
 function response(data: unknown, status = 200): Response {
-  return { ok: status < 300, status, json: async () => data } as Response;
+  return {
+    ok: status < 300,
+    status,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    body: Readable.toWeb(Readable.from([Buffer.from(JSON.stringify(data))])),
+  } as unknown as Response;
 }
 
 beforeEach(() => {
@@ -81,4 +87,14 @@ it('does not disclose a reference missing from the refreshed history', async () 
   expect(await screen.findByText('R-SECOND')).toBeInTheDocument();
   expect(screen.queryByText(/RF-TEST/)).not.toBeInTheDocument();
   expect(screen.queryByText(/پاسخ شما ثبت شد/)).not.toBeInTheDocument();
+});
+
+it('does not render a form from an oversized inbox', async () => {
+  request
+    .mockReset()
+    .mockResolvedValueOnce(response({ ...inbox, ignored: 'a'.repeat(2 * 1024 * 1024) }));
+  render(<MyForms />);
+  expect(await screen.findByText(/دریافت اطلاعات ممکن نشد/)).toBeVisible();
+  expect(screen.queryByRole('button', { name: /تکمیل فرم/ })).toBeNull();
+  expect(request).toHaveBeenCalledTimes(1);
 });

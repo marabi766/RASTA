@@ -85,8 +85,8 @@ describe('the report form at rest', () => {
     expect(screen.getByLabelText(/عنوان/)).toBeRequired();
     expect(screen.getByLabelText(/شدت خرابی/)).not.toBeRequired();
     expect(screen.getByLabelText(/شرح/)).toBeInTheDocument();
-    expect(screen.getByLabelText(/روزی که ماشین از کار افتاد/)).toHaveAttribute('type', 'date');
-    expect(screen.getByLabelText(/مهلت انجام/)).toHaveAttribute('type', 'date');
+    expect(screen.getByLabelText(/روزی که ماشین از کار افتاد/)).toHaveAttribute('type', 'text');
+    expect(screen.getByLabelText(/مهلت انجام/)).toHaveAttribute('type', 'text');
   });
 
   it('offers a breakdown by default and every severity, with a blank for planned work', () => {
@@ -207,7 +207,12 @@ describe('the report form after an attempt', () => {
     const form = container.querySelector('form') as HTMLFormElement;
 
     for (const name of Object.keys(VALUES)) {
-      const control = form.querySelector(`[name="${name}"]:not([type="hidden"])`);
+      const control =
+        name === 'outOfServiceAt'
+          ? screen.getByLabelText(/روزی که ماشین از کار افتاد/)
+          : name === 'dueDate'
+            ? screen.getByLabelText(/مهلت انجام/)
+            : form.querySelector(`[name="${name}"]:not([type="hidden"])`);
       expect([name, control]).toEqual([name, expect.anything()]);
       expect(control).toBeDisabled();
     }

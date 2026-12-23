@@ -836,7 +836,11 @@ function unreviewed(reports, read = (file) => fs.readFileSync(path.join(ROOT, fi
  * or reached by no lint script.
  */
 function coverage(tracked = trackedFiles(ROOT).filter((file) => /\.[cm]?[jt]sx?$/.test(file))) {
-  const owners = [{ workspace: '.', targets: ['scripts'] }];
+  // Use the same typed lint roots as CI. A newly added root must never
+  // silently fall back to the separate untyped scan for uncovered files.
+  const { scripts } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const rootTargets = lintTargets('.', scripts['lint:scripts'].split('&&')[0].trim());
+  const owners = [{ workspace: '.', targets: rootTargets }];
   for (const { workspace, lint } of lintWorkspaces())
     owners.push({ workspace, targets: lintTargets(workspace, lint) });
   const on = new Set();
@@ -864,6 +868,13 @@ function coverage(tracked = trackedFiles(ROOT).filter((file) => /\.[cm]?[jt]sx?$
 
 test('coverage: the exemptions are test-only code, and the rest is held to the rule', async () => {
   const { tracked, on, off, unlinted } = coverage();
+  for (const entry of [
+    'infrastructure/public-site/audience.mjs',
+    'infrastructure/public-site/audience-fixture.mjs',
+    'infrastructure/public-site/builder.js',
+  ]) {
+    assert.ok(on.has(entry), entry + ' must be linted with the source rule');
+  }
   // At #503 r2: 1435 on, the rest exempt (specs, test trees) or unreached.
   assert.ok(on.size > 1200, `only ${on.size} files linted with the rule`);
   assert.ok(

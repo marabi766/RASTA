@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { TestWorkflowEnvironment } from '@temporalio/testing';
+import type { TestWorkflowEnvironment } from '@temporalio/testing';
 import { bundleWorkflowCode, Worker } from '@temporalio/worker';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { CallContext, Connection, WorkflowQueryInput } from '@temporalio/client';
@@ -221,8 +221,17 @@ describe('a query through the Temporal test environment', () => {
               );
             // Its signals never land on a timer about to fire either (FU-214).
             const current = signalling(env, latest());
+            let drained = 0;
             while (runs.size < 40) {
               await atRest();
+              // Bound the number of concurrent rollover queries on busy CI hosts.
+              // Each query still starts in the activity racing continue-as-new.
+              // Preserve every result and the original per-attempt and run deadlines.
+              if (queries.length - drained >= 8) {
+                const end = queries.length;
+                await deadline.guard(Promise.all(queries.slice(drained, end)));
+                drained = end;
+              }
               await current.signal(retryDisputeRelease);
               runs.add((await latest().describe()).runId);
             }

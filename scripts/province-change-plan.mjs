@@ -65,12 +65,12 @@ async function checkFile(path, dump) {
       current.size === stat.size;
     if (!unchanged(await file.stat({ bigint: true }))) throw new Error(invalidBackup);
     const hash = dump && createHash('sha256');
-    const chunks = [];
+    const manifest = hash ? undefined : Buffer.alloc(size);
     let read = 0;
     for await (const chunk of file.createReadStream({ autoClose: false, end: size - 1 })) {
       read += chunk.length;
       if (hash) hash.update(chunk);
-      else chunks.push(chunk);
+      else manifest.set(chunk, read - chunk.length);
     }
     if (
       read !== size ||
@@ -78,7 +78,7 @@ async function checkFile(path, dump) {
       (hash && hash.digest('hex') !== dump?.sha256)
     )
       throw new Error(invalidBackup);
-    return Buffer.concat(chunks).toString('utf8');
+    return manifest?.toString('utf8', 0, read) ?? '';
   } finally {
     await file.close();
   }
@@ -253,14 +253,14 @@ async function cli() {
   if (process.argv.length !== 2 || process.stdin.isTTY) return { error: invalid };
   const output = process.env.RASTA_PROVINCE_CHANGE_OUTPUT;
   if (output !== undefined && output !== REVERSE_OUTPUT) return { error: invalid };
-  const chunks = [];
+  const input = Buffer.alloc(LIMIT);
   let bytes = 0;
   for await (const chunk of process.stdin) {
     bytes += chunk.length;
     if (bytes > LIMIT) return { error: invalid };
-    chunks.push(chunk);
+    input.set(chunk, bytes - chunk.length);
   }
-  const raw = Buffer.concat(chunks).toString('utf8');
+  const raw = input.toString('utf8', 0, bytes);
   return output === REVERSE_OUTPUT
     ? createReverseSelection(raw, process.env)
     : checkProvinceChange(raw, process.env);

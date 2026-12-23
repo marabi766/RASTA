@@ -894,8 +894,11 @@ describe('coverage before confirmation', () => {
     fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
     expect(screen.queryByRole('list', overlaps)).toBeNull();
     expect(action).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', reviewSecond));
-    const confirmation = await screen.findByRole('button', confirm);
+    // Flush the resolved quote and React's transition before checking the reviewed window.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    const confirmation = screen.getByRole('button', confirm);
     expect(confirmation).toBeVisible();
     expect(confirmation).toBeEnabled();
     expect(screen.getByRole('radio', { name: samples.sampleB })).toBeChecked();

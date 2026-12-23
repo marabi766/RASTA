@@ -367,10 +367,10 @@ describe('revoking', () => {
     expect(g.calls[0]!.body).toBeUndefined();
   });
 
-  it('encodes the window id into the path rather than interpolating it', async () => {
+  it('refuses malformed path identifiers before sending a fleet-availability request', async () => {
     const g = gateway([json(200, { id: WINDOW })]);
     await revokeAvailability(SESSION, 'a/../b', SUBMISSION, g.fetchImpl);
-    expect(new URL(g.calls[0]!.url).pathname).toBe('/v1/fleet/availability/a%2F..%2Fb/revoke');
+    expect(g.calls).toEqual([]);
   });
 
   it('says a declaration that is already withdrawn is already withdrawn — a replay is a refusal, not a second change', async () => {

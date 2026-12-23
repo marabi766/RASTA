@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { currentSession } from '@/server/current-session';
 import { mintSubmissionId } from '@/server/submission';
 import { writeThroughGateway } from '@/server/write';
-import { issued, issuedStatement, member, reversedStatement, revoked } from './issuance.fixtures';
+import { issued, issuedStatement, member, reversedStatement, revoked } from '@/test/reward-issuance';
 import { IssuanceLookup } from './IssuanceLookup';
 
 jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));

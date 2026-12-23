@@ -55,8 +55,9 @@ jest.mock('@/server/demands', () => ({
   fetchDemands: async () => ({ kind: 'FORBIDDEN' }),
 }));
 jest.mock('@/server/suppliers', () => ({
+  fetchOwnPerformance: async () => ({ kind: 'FORBIDDEN' }),
   fetchSuppliers: async () => ({ kind: 'FORBIDDEN' }),
-  fetchSupplier: async () => ({ kind: 'FORBIDDEN' }),
+  fetchSupplier: async () => ({ kind: 'UNAVAILABLE', status: 503 }),
 }));
 
 /* eslint-disable @typescript-eslint/no-require-imports */

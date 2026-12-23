@@ -78,7 +78,9 @@ export function OrderCommandForm({
 
   useEffect(() => {
     const form = formRef.current;
-    if (!form || state.kind === 'IDLE') return;
+    if (!form) return;
+    form.dataset.ready = 'true';
+    if (state.kind === 'IDLE') return;
     // Disabling the pending submit button can move focus to the body. Leave
     // anyone who has moved on to another command or the line items there.
     if (document.activeElement !== document.body && !form.contains(document.activeElement)) return;

@@ -194,10 +194,10 @@ describe('how a refusal comes back', () => {
 });
 
 describe('the detail', () => {
-  it('encodes the id into the path rather than interpolating it', async () => {
+  it('refuses malformed path identifiers before sending a drivers request', async () => {
     const { impl, urls } = answering(DRIVER);
     await withFetch(impl, () => fetchDriver(SESSION, 'DRV/../secret'));
-    expect(new URL(urls[0]!).pathname).toBe('/v1/drivers/DRV%2F..%2Fsecret');
+    expect(urls).toEqual([]);
   });
 
   it('keeps the notes and status reason, drops the audit actors', async () => {

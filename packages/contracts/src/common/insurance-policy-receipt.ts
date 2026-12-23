@@ -79,11 +79,13 @@ export type InsurancePolicyReceipt = z.infer<typeof insurancePolicyReceiptSchema
 // Keep the synchronous CommonJS dependency literal and typed. The portal can
 // discard this branch from client bundles that import the contracts barrel.
 type ReceiptCrypto = { createHmac: typeof createHmac; timingSafeEqual: typeof timingSafeEqual };
-declare function require(id: 'node:crypto'): ReceiptCrypto;
 declare const window: unknown;
 
 function serverCrypto(): ReceiptCrypto {
-  if (typeof window === 'undefined') return require('node:crypto');
+  if (typeof window === 'undefined') {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports -- A static import would bundle Node crypto into the browser via the shared barrel.
+    return require('node:crypto') as ReceiptCrypto;
+  }
   throw new Error('Receipt authentication requires a server runtime');
 }
 

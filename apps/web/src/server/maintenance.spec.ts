@@ -203,10 +203,10 @@ describe('the detail', () => {
     ],
   };
 
-  it('encodes the id into the path rather than interpolating it', async () => {
+  it('refuses malformed path identifiers before sending a maintenance request', async () => {
     const { impl, urls } = answering(DETAIL);
     await withFetch(impl, () => fetchMaintenanceRequest(SESSION, 'MREQ/../secret'));
-    expect(new URL(urls[0]!).pathname).toBe('/v1/maintenance-requests/MREQ%2F..%2Fsecret');
+    expect(urls).toEqual([]);
   });
 
   it('keeps the repair order and its cost, dropping the assignee', async () => {

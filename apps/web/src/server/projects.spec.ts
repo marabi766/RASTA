@@ -122,10 +122,10 @@ describe('reading projects', () => {
     expect(bare.urls[0]).toBe('http://gateway.test:3000/v1/projects?limit=20');
   });
 
-  it('encodes the id into the path', async () => {
+  it('refuses malformed path identifiers before sending a projects request', async () => {
     const { impl, urls } = answering(PROJECT);
     await withFetch(impl, () => fetchProject(SESSION, '../x?y'));
-    expect(urls[0]).toBe('http://gateway.test:3000/v1/projects/..%2Fx%3Fy');
+    expect(urls).toEqual([]);
   });
 
   it.each([

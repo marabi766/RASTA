@@ -53,7 +53,7 @@ function FilterForm({ filters, context }: FilterProps): React.JSX.Element {
     <form
       action={PLATFORM_ORGANIZATIONS_PATH}
       method="get"
-      className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_auto]"
+      className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-directory-filters"
     >
       <ContextField context={context} />
       {filters.parentId ? <input name="parentId" value={filters.parentId} type="hidden" /> : null}
@@ -80,7 +80,9 @@ function FilterForm({ filters, context }: FilterProps): React.JSX.Element {
         >
           <option value="">همهٔ انواع</option>
           {Object.entries(ORGANIZATION_TYPE_LABELS).map(([value, label]) => (
-            <option key={value} value={value}>{label}</option>
+            <option key={value} value={value}>
+              {label}
+            </option>
           ))}
         </select>
       </label>
@@ -95,7 +97,9 @@ function FilterForm({ filters, context }: FilterProps): React.JSX.Element {
         >
           <option value="">همهٔ وضعیت‌ها</option>
           {Object.entries(ORGANIZATION_STATUS_LABELS).map(([value, label]) => (
-            <option key={value} value={value}>{label}</option>
+            <option key={value} value={value}>
+              {label}
+            </option>
           ))}
         </select>
       </label>
@@ -105,7 +109,9 @@ function FilterForm({ filters, context }: FilterProps): React.JSX.Element {
           جست‌وجو
         </Button>
         {filters.q || filters.type || filters.status ? (
-          <ButtonLink href={resetHref} tone="quiet" className="min-h-11">پاک‌کردن فیلترها</ButtonLink>
+          <ButtonLink href={resetHref} tone="quiet" className="min-h-11">
+            پاک‌کردن فیلترها
+          </ButtonLink>
         ) : null}
       </div>
     </form>
@@ -121,7 +127,9 @@ function OrganizationCard({
   organization: PlatformOrganization;
   parentName?: string;
 }): React.JSX.Element {
-  const detailLink = platformOrganizationsHref(context, { ...filters, organization: organization.id }) + detailFragment;
+  const detailLink =
+    platformOrganizationsHref(context, { ...filters, organization: organization.id }) +
+    detailFragment;
   const childrenLink = platformOrganizationsHref(context, { parentId: organization.id });
   return (
     <li className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-surface-base p-4">
@@ -131,21 +139,31 @@ function OrganizationCard({
             <Building2 size={20} aria-hidden="true" />
           </span>
           <div className="min-w-0">
-            <h3 dir="auto" className="break-words text-base font-bold text-content">{organization.name}</h3>
-            <p className="mt-1 text-sm text-content-muted">{ORGANIZATION_TYPE_LABELS[organization.type]}</p>
+            <h3 dir="auto" className="break-words text-base font-bold text-content">
+              {organization.name}
+            </h3>
+            <p className="mt-1 text-sm text-content-muted">
+              {ORGANIZATION_TYPE_LABELS[organization.type]}
+            </p>
           </div>
         </div>
-        <StatusBadge status={organization.status} label={ORGANIZATION_STATUS_LABELS[organization.status]} />
+        <StatusBadge
+          status={organization.status}
+          label={ORGANIZATION_STATUS_LABELS[organization.status]}
+        />
       </div>
       <dl className="grid min-w-0 gap-2 text-sm">
         <div className="flex flex-wrap items-baseline gap-x-2">
           <dt className="text-content-muted">شناسه</dt>
-          <dd className="min-w-0 break-all"><Identifier>{organization.id}</Identifier></dd>
+          <dd className="min-w-0 break-all">
+            <Identifier>{organization.id}</Identifier>
+          </dd>
         </div>
         <div className="flex flex-wrap items-baseline gap-x-2">
           <dt className="text-content-muted">سازمان بالادست</dt>
           <dd className="min-w-0 break-words">
-            {parentName ?? (organization.parentId ? <Identifier>{organization.parentId}</Identifier> : 'ریشه')}
+            {parentName ??
+              (organization.parentId ? <Identifier>{organization.parentId}</Identifier> : 'ریشه')}
           </dd>
         </div>
       </dl>
@@ -158,12 +176,18 @@ function OrganizationCard({
           <Users aria-hidden="true" size={16} />
           اعضا و متقاضیان<span className="sr-only"> {organization.name}</span>
         </Link>
-        <Link href={detailLink} className="inline-flex min-h-11 items-center gap-2 rounded text-sm font-bold text-accent-on-surface">
+        <Link
+          href={detailLink}
+          className="inline-flex min-h-11 items-center gap-2 rounded text-sm font-bold text-accent-on-surface"
+        >
           <GitBranch size={16} aria-hidden="true" />
           مسیر سازمان
           <span className="sr-only">{organization.name}</span>
         </Link>
-        <Link href={childrenLink} className="inline-flex min-h-11 items-center rounded text-sm text-content-muted underline underline-offset-4">
+        <Link
+          href={childrenLink}
+          className="inline-flex min-h-11 items-center rounded text-sm text-content-muted underline underline-offset-4"
+        >
           زیرمجموعه‌ها
           <span className="sr-only">{organization.name}</span>
         </Link>
@@ -183,7 +207,11 @@ function OrganizationDetail({
     <Section
       headingId="platform-organization-detail"
       title={report.kind === 'OK' ? report.data.name : 'مسیر سازمان'}
-      actions={<ButtonLink href={closeHref} tone="secondary" className="min-h-11">بستن جزئیات</ButtonLink>}
+      actions={
+        <ButtonLink href={closeHref} tone="secondary" className="min-h-11">
+          بستن جزئیات
+        </ButtonLink>
+      }
     >
       {report.kind === 'OK' ? (
         <dl className="grid gap-4 text-sm sm:grid-cols-2">
@@ -203,7 +231,9 @@ function OrganizationDetail({
       ) : report.kind === 'NOT_FOUND' ? (
         <Alert tone="info">سازمان در فهرست سرویس پیدا نشد.</Alert>
       ) : (
-        <Alert tone="warning">جزئیات خوانده نشد. کد پیگیری <Identifier>{report.correlationId}</Identifier></Alert>
+        <Alert tone="warning">
+          جزئیات خوانده نشد. کد پیگیری <Identifier>{report.correlationId}</Identifier>
+        </Alert>
       )}
     </Section>
   );
@@ -225,7 +255,11 @@ export default async function PlatformOrganizationsPage({
     filters.organization ? fetchPlatformOrganization(session, filters.organization) : null,
   ]);
   const closeHref = platformOrganizationsHref(context, { ...filters, organization: undefined });
-  const firstPageHref = platformOrganizationsHref(context, { ...filters, cursor: undefined, organization: undefined });
+  const firstPageHref = platformOrganizationsHref(context, {
+    ...filters,
+    cursor: undefined,
+    organization: undefined,
+  });
   const organizationNames = new Map(
     report.kind === 'OK' ? report.data.items.map(({ id, name }) => [id, name] as const) : [],
   );
@@ -245,7 +279,10 @@ export default async function PlatformOrganizationsPage({
         }
         description="فهرست سازمان‌های ثبت‌شده و جایگاه هر سازمان در سلسله‌مراتب رستا."
         breadcrumb={
-          <Link href="/platform" className="w-fit rounded text-sm text-accent-on-surface underline underline-offset-4">
+          <Link
+            href="/platform"
+            className="w-fit rounded text-sm text-accent-on-surface underline underline-offset-4"
+          >
             مدیریت سامانه
           </Link>
         }
@@ -253,8 +290,12 @@ export default async function PlatformOrganizationsPage({
       <Section headingId="platform-organization-filters" title="پالایش فهرست">
         {filters.parentId ? (
           <div className="flex min-w-0 flex-wrap items-center gap-3 text-sm">
-            <p className="min-w-0 break-all">زیرمجموعه‌های <Identifier>{filters.parentId}</Identifier></p>
-            <ButtonLink href={PLATFORM_ORGANIZATIONS_PATH} tone="quiet" className="min-h-11">همهٔ سازمان‌ها</ButtonLink>
+            <p className="min-w-0 break-all">
+              زیرمجموعه‌های <Identifier>{filters.parentId}</Identifier>
+            </p>
+            <ButtonLink href={PLATFORM_ORGANIZATIONS_PATH} tone="quiet" className="min-h-11">
+              همهٔ سازمان‌ها
+            </ButtonLink>
           </div>
         ) : null}
         <FilterForm filters={filters} context={context} />
@@ -267,8 +308,12 @@ export default async function PlatformOrganizationsPage({
           <Alert tone="warning">مسیر فهرست در سرویس سازمان پیدا نشد.</Alert>
         ) : report.kind === 'BAD_QUERY' || report.kind === 'UNAVAILABLE' ? (
           <div className="flex flex-col items-start gap-3">
-            <Alert tone="warning">فهرست سازمان‌ها خوانده نشد. کد پیگیری <Identifier>{report.correlationId}</Identifier></Alert>
-            <ButtonLink href={firstPageHref} tone="secondary">بازخوانی از ابتدای فهرست</ButtonLink>
+            <Alert tone="warning">
+              فهرست سازمان‌ها خوانده نشد. کد پیگیری <Identifier>{report.correlationId}</Identifier>
+            </Alert>
+            <ButtonLink href={firstPageHref} tone="secondary">
+              بازخوانی از ابتدای فهرست
+            </ButtonLink>
           </div>
         ) : report.data.items.length === 0 ? (
           <EmptyState
@@ -283,7 +328,9 @@ export default async function PlatformOrganizationsPage({
                 <OrganizationCard
                   key={organization.id}
                   organization={organization}
-                  parentName={organization.parentId ? organizationNames.get(organization.parentId) : undefined}
+                  parentName={
+                    organization.parentId ? organizationNames.get(organization.parentId) : undefined
+                  }
                   filters={filters}
                   context={context}
                 />

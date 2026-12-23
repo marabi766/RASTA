@@ -36,8 +36,6 @@ import {
   purchaseDiscrepancies,
   purchaseStatementsEnabled,
   readPurchaseEvaluation,
-  readPurchaseHistory,
-  type PurchaseHistoryResult,
   rewardsEnabled,
 } from '@/server/rewards';
 import { canReadRewardRules } from '@/server/rewards-rules';
@@ -62,7 +60,7 @@ import { IssuanceRefresh } from './IssuanceRefresh';
 import { ReviewedPurchases } from './ReviewedPurchases';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
 import { PurchaseLookup } from './PurchaseLookup';
-import { findPurchasePoints } from './actions';
+import { findPurchasePoints, purchaseHistoryAction } from './actions';
 
 export const dynamic = 'force-dynamic';
 
@@ -1253,11 +1251,6 @@ function RecognitionDetails({
       </p>
     </div>
   );
-}
-
-async function purchaseHistoryAction(form: FormData): Promise<PurchaseHistoryResult> {
-  'use server';
-  return readPurchaseHistory(form);
 }
 
 export default async function RewardsPage({

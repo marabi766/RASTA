@@ -127,7 +127,7 @@ export function DiscoveryScreen({
       <nav aria-label="بخش تدارکات" className="flex flex-wrap gap-2">
         {views.map((key) => (
           <Link
-            className="rounded-md border border-border px-3 py-2 aria-[current=page]:bg-surface-sunken aria-[current=page]:font-bold aria-[current=page]:underline aria-[current=page]:underline-offset-4"
+            className="rounded-md border border-border px-3 py-2 current-page:bg-surface-sunken current-page:font-bold current-page:underline current-page:underline-offset-4"
             aria-current={view === key ? 'page' : undefined}
             key={key}
             href={view === key ? firstPage : discoveryHref(context, key)}

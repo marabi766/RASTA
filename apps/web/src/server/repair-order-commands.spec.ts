@@ -473,10 +473,10 @@ describe('writing', () => {
     expect(calls[0].body).toEqual({ workPerformed: 'انجام شد', expectedTotalCostMinor: '750000' });
   });
 
-  it('percent-encodes the order id: a slash must not address another endpoint', async () => {
+  it('refuses malformed path identifiers before sending a repair-order-commands request', async () => {
     const { impl, calls } = recording(200, { id: 'X_1' });
     await startRepair(SESSION, 'RPO/../x', NO_SUMMARY, 's', impl);
-    expect(calls[0].url).toBe('http://gateway.test:3000/v1/repair-orders/RPO%2F..%2Fx/start');
+    expect(calls).toEqual([]);
   });
 
   describe.each([

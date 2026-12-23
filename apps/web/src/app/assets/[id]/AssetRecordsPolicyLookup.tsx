@@ -149,7 +149,7 @@ function ComparisonTable({ first, second }: { first: PolicyItem; second: PolicyI
   return (
     <>
       <TableScroll label="مقایسهٔ سوابق بیمه">
-        <table className="w-full min-w-[32rem] table-fixed text-start [overflow-wrap:anywhere] [&_td]:p-2 [&_th]:p-2 [&_th]:text-start">
+        <table className="w-full min-w-128 table-fixed text-start [overflow-wrap:anywhere] [&_td]:p-2 [&_th]:p-2 [&_th]:text-start">
           <caption className="py-2 font-medium">
             مقایسهٔ سوابق بیمهٔ {policyCoverageLabel(first.coverage)}
           </caption>
@@ -928,14 +928,14 @@ export function AssetRecordsPolicyLookup({
   const list = (
     <ul
       ref={historyList}
-      className={`flex flex-col gap-4 peer-has-[.ready:checked]:hidden peer-has-[.upcoming:checked]:hidden ${
+      className={`flex flex-col gap-4 filter-ready:hidden filter-upcoming:hidden ${
         mismatchCount === 0
-          ? 'peer-has-[.mismatch:checked]:hidden'
-          : 'peer-has-[.mismatch:checked]:[&>li[data-mismatch=false]]:hidden'
+          ? 'filter-mismatch:hidden'
+          : 'filter-mismatch:[&>li[data-mismatch=false]]:hidden'
       } ${
         unavailableCount === 0
-          ? 'peer-has-[.unavailable:checked]:hidden'
-          : 'peer-has-[.unavailable:checked]:[&>li[data-unavailable=false]]:hidden'
+          ? 'filter-unavailable:hidden'
+          : 'filter-unavailable:[&>li[data-unavailable=false]]:hidden'
       }`}
       data-testid="policy-list"
     >
@@ -998,7 +998,7 @@ export function AssetRecordsPolicyLookup({
           view === 'ready' ? ready : view === 'all' || view === 'unavailable' ? rows : [],
         )}
       {hydrated && renewals && (renewals.ready.length > 0 || expiryDay !== '') && (
-        <div dir="rtl" className="hidden peer-has-[.ready:checked]:block">
+        <div dir="rtl" className="hidden filter-ready:block">
           <div className="flex flex-wrap items-end gap-2">
             <HistoryDateField
               label="انقضا تا پایان روز (تاریخ شمسی به وقت تهران)"
@@ -1033,7 +1033,7 @@ export function AssetRecordsPolicyLookup({
       {rows.length > 0 && (
         <>
           {ready.length > 0 ? (
-            <div dir="rtl" className="hidden peer-has-[.ready:checked]:block">
+            <div dir="rtl" className="hidden filter-ready:block">
               <h3 className="mb-3 font-medium text-content" id="renewal-order">
                 تمدیدهای آزمایشی به ترتیب نزدیک‌ترین انقضا
               </h3>
@@ -1042,7 +1042,7 @@ export function AssetRecordsPolicyLookup({
               </ol>
             </div>
           ) : renewals && matchingReady.length === 0 ? (
-            <div className="hidden peer-has-[.ready:checked]:block">
+            <div className="hidden filter-ready:block">
               <EmptyState
                 title="بیمه‌نامه‌ای آمادهٔ بررسی تمدید آزمایشی نیست"
                 description={resetHint}
@@ -1050,7 +1050,7 @@ export function AssetRecordsPolicyLookup({
             </div>
           ) : null}
           {renewals && (
-            <div dir="rtl" className="hidden peer-has-[.upcoming:checked]:block">
+            <div dir="rtl" className="hidden filter-upcoming:block">
               {upcoming.length > 0 ? (
                 <>
                   <h3 className="mb-3 font-medium text-content" id="upcoming-order">
@@ -1069,12 +1069,12 @@ export function AssetRecordsPolicyLookup({
             </div>
           )}
           {hasVerification && mismatchCount === 0 ? (
-            <div className="hidden peer-has-[.mismatch:checked]:block">
+            <div className="hidden filter-mismatch:block">
               <EmptyState title="مغایرتی با نمونه گزارش نشده است" description={resetHint} />
             </div>
           ) : null}
           {hasVerification && unavailableCount === 0 ? (
-            <div className="hidden peer-has-[.unavailable:checked]:block">
+            <div className="hidden filter-unavailable:block">
               <EmptyState
                 title="موردی از نبود اطلاعات نمونه گزارش نشده است"
                 description={resetHint}

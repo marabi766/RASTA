@@ -128,7 +128,10 @@ describe('the replay key', () => {
     expect(text).toContain('this.idempotency.execute');
     // The asset is part of what the key is bound to; the stored answer is a 201.
     expect(text).toContain('{assetId:id,...dto}');
-    expect(text).toContain(',201,');
+    expect(text).toContain(',CREATED_STATUS,');
+    expect(
+      squash(readSource('services', 'asset-service', 'src', 'asset', 'idempotency.ts')),
+    ).toContain('exportconstCREATED_STATUS=201;');
     expect(
       decoratorOf(assetController, 'attachDocument', 'ApiHeader')?.arguments[0]?.getText(),
     ).toBe('IDEMPOTENCY_KEY_HEADER');

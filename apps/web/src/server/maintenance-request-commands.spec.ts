@@ -364,14 +364,11 @@ describe('writing', () => {
     },
   );
 
-  it('percent-encodes the request id: a slash must not address another endpoint', async () => {
+  it('refuses malformed path identifiers before sending a maintenance-request-commands request', async () => {
     const { impl, calls } = recording(200, { id: 'X_1' });
 
     await cancelRequest(SESSION, 'MNT/../x', { reason: 'فروخته شد' }, 'sub_abc', impl);
-
-    expect(calls[0].url).toBe(
-      'http://gateway.test:3000/v1/maintenance-requests/MNT%2F..%2Fx/cancel',
-    );
+    expect(calls).toEqual([]);
   });
 
   it('sends the echoed total in the body, as the service reads it', async () => {

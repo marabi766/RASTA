@@ -122,7 +122,16 @@ export async function probeFixture(slot, config) {
       const response = await credentialFetch(`http://${host}:${address.port}${path}`, {
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
       });
-      results.push([path, response.status, await response.text()]);
+      // Loopback probes carry small route summaries. Bound bytes even for a chunked reply.
+      const bytes = Buffer.alloc(64 * 1024);
+      let used = 0;
+      if (response.body)
+        for await (const part of response.body) {
+          if (part.byteLength > bytes.length - used) throw new Error('Probe response too large');
+          bytes.set(part, used);
+          used += part.byteLength;
+        }
+      results.push([path, response.status, bytes.toString('utf8', 0, used)]);
       if (path === HEALTH && !response.ok) {
         process.exitCode = UNHEALTHY_EXIT;
         break;

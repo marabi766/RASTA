@@ -57,7 +57,9 @@ function consumeCompletion(value: object & { [completionHandle]: unknown }): {
   binding: string;
   view: object;
 } {
-  const { [completionHandle]: handle, ...view } = value;
+  const handle = value[completionHandle];
+  const view = { ...value };
+  Reflect.deleteProperty(view, completionHandle);
   if (!handle || typeof handle !== 'object') throw RastaError.internal('Invalid write completion');
   const evidence = completions.get(handle);
   completions.delete(handle);

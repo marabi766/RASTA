@@ -103,14 +103,14 @@ export async function prepareBundle(source, readStems = databaseServiceStems) {
 /** @returns {Promise<string>} */
 async function readRestoreInput() {
   if (process.stdin.isTTY) return '';
-  const chunks = [];
+  const input = Buffer.alloc(MAX_RESTORE_BYTES);
   let bytes = 0;
   for await (const chunk of process.stdin) {
     bytes += chunk.length;
     if (bytes > MAX_RESTORE_BYTES) return '';
-    chunks.push(chunk);
+    input.set(chunk, bytes - chunk.length);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return input.toString('utf8', 0, bytes);
 }
 
 /**

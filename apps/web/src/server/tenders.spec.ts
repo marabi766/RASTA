@@ -146,17 +146,19 @@ describe('the owner’s side', () => {
     expect(JSON.stringify(result)).not.toContain('scopeOfWork');
   });
 
-  it('reads the criteria from the owner’s criteria route and encodes the id into the path', async () => {
+  it('reads the criteria from the owner’s criteria route and refuses malformed ids before dispatch', async () => {
     const { impl, urls } = answering({
-      tenderId: 'x',
+      tenderId: 'TND_1',
       items: [{ ...CRITERION, id: 'CRT_1', position: 1, templateId: 'TPL_SECRET' }],
       totalWeightBp: 6000,
       complete: false,
       version: 3,
     });
-    const result = await withFetch(impl, () => fetchTenderCriteria(SESSION, '../x?y'));
+    await withFetch(impl, () => fetchTenderCriteria(SESSION, '../x?y'));
+    expect(urls).toEqual([]);
+    const result = await withFetch(impl, () => fetchTenderCriteria(SESSION, 'TND_1'));
 
-    expect(urls[0]).toBe('http://gateway.test:3000/v1/tenders/..%2Fx%3Fy/criteria');
+    expect(urls[0]).toBe('http://gateway.test:3000/v1/tenders/TND_1/criteria');
     expect(result.kind === 'OK' && result.data.items[0]?.label).toBe('قیمت');
     expect(JSON.stringify(result)).not.toContain('TPL_SECRET');
   });

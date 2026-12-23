@@ -91,6 +91,7 @@ function person(roles: string[], uid: string | null = 'USR-OTHER', org = OWNER) 
         sub: 'kc-subject',
         org_id: org,
         org_ids: [org],
+        realm_access: { roles: roles.filter((r) => r === 'SYSTEM_ADMIN') },
         org_roles: roles.map((role) => `${org}:${role}`),
         ...(uid ? { rasta_uid: uid } : {}),
       }),

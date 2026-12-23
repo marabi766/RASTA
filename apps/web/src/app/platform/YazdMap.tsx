@@ -38,7 +38,7 @@ export function YazdMap({
         <div
           role="group"
           aria-label="نقشه مراکز شهرستان‌های یزد"
-          className="relative mx-auto min-w-[36rem] max-w-3xl text-accent-on-surface"
+          className="relative mx-auto min-w-144 max-w-3xl text-accent-on-surface"
         >
           <svg aria-hidden className="w-full" viewBox={`0 0 ${width} ${height}`}>
             <path
@@ -62,14 +62,14 @@ export function YazdMap({
               </g>
             ))}
           </svg>
-          {seats.map(([title, , , x, y]) => (
+          {seats.map(([title, , , , , slug]) => (
             <button
               type="button"
               key={title}
               aria-pressed={selected === title}
               onClick={() => choose(title)}
-              style={{ left: (100 * x) / width + '%', top: (100 * y) / height + '%' }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 rounded-lg border border-accent bg-surface-raised px-3 py-2 text-sm font-bold text-content hover:underline focus-visible:outline-2 focus-visible:outline-focus aria-pressed:bg-accent aria-pressed:text-accent-text"
+              data-seat={slug}
+              className="yazd-seat absolute -translate-x-1/2 -translate-y-1/2 rounded-lg border border-accent bg-surface-raised px-3 py-2 text-sm font-bold text-content hover:underline focus-visible:outline-2 focus-visible:outline-focus aria-pressed:bg-accent aria-pressed:text-accent-text"
             >
               {title} <span className="sr-only">تعداد دهیاری‌ها</span>{' '}
               {toPersianDigits(String(counts.get(title) ?? 0))}

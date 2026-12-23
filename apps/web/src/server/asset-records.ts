@@ -1534,7 +1534,13 @@ export function recordInspectionFormValues(form: FormData): RecordInspectionForm
 
 export const recordPolicyFormSchema = z
   .object({
-    documentId: z.string().refine(validDocumentId, formMessage(invalidPolicyDocument)).optional(),
+    documentId: z
+      .string()
+      .refine(
+        validDocumentId,
+        formMessage('سند بیمه‌نامه را از اسناد موجود همین دارایی انتخاب کنید.'),
+      )
+      .optional(),
     policyNumber: documentNumber(
       'شمارهٔ بیمه‌نامه',
       RECORD_BOUNDS.policyNumber.min,

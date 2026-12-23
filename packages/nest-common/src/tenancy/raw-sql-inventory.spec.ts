@@ -369,8 +369,18 @@ describe('economic purchase rewards', () => {
     ['purchase-snapshot.ts', 'AND e.subject_user_id = ${userId}', ''],
     [
       'reward.service.ts',
-      'AND (organization_id = ${organizationId} OR organization_id IS NULL)',
-      '',
+      'WHERE id = ${id} AND (organization_id = ${organizationId}',
+      'WHERE id = ${id} AND (TRUE',
+    ],
+    [
+      'reward.service.ts',
+      "OR (${scope === 'legacy'} AND organization_id IS NULL)",
+      'OR organization_id IS NULL',
+    ],
+    [
+      'reward.service.ts',
+      'AND organization_id IS NULL))\n            FOR UPDATE',
+      'AND organization_id IS NULL))',
     ],
   ])('rejects changing %s at %s', (name, guard, replacement) => {
     const file = reward + name;

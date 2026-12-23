@@ -1,3 +1,4 @@
+import { ownValue } from '@/lib/own-key';
 import { amountMinorSchema, currencySchema, money, plainText } from '@rasta/contracts';
 import { z } from 'zod';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -408,7 +409,7 @@ export async function saveSellerOffer(
             key === 'publish' ||
             key === 'expectedRevision' ||
             key === 'expectedVersion' ||
-            saved[key as keyof typeof saved] === value,
+            ownValue<unknown>(saved, key) === value,
         ),
     ),
   });

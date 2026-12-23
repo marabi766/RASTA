@@ -18,7 +18,7 @@ import {
   reversedStatement,
   revoked,
   stubReads,
-} from './issuance.fixtures';
+} from '@/test/reward-issuance';
 import { IssuanceRefresh } from './IssuanceRefresh';
 import RewardsPage from './page';
 
@@ -375,7 +375,9 @@ async function clickDetailRetry(session: WebSession): Promise<URL> {
   const url = new URL(link.href);
   expect(url.origin).toBe(window.location.origin);
   expect(url.pathname + url.hash).toBe('/rewards#issuance');
-  expect([...url.searchParams.keys()]).toEqual(['issuanceRef', 'ctx']);
+  expect([...url.searchParams.keys()]).toEqual(['issuance', 'issuanceRef', 'ctx']);
+  expect(url.searchParams.get('issuance')).toBe('retained');
+  expect(url.searchParams.get('issuanceRef')).toBeTruthy();
   expect(url.searchParams.get('ctx')).toBe(pageContext(session));
   expect(url.href).not.toContain(revoked.issuanceId);
   expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');

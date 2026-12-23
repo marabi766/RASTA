@@ -71,6 +71,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
+  actionKey,
   coveredActions,
   discoverServerActions,
   exportedNames,
@@ -313,13 +314,17 @@ const IN_PROGRESS = {
   correlationId: 'COR-WAIT',
 };
 
-function signedSubmission(): { session: WebSession; submissionId: string; form: FormData } {
+function signedSubmission(role = 'OPERATOR'): {
+  session: WebSession;
+  submissionId: string;
+  form: FormData;
+} {
   const subject = 'guard-user';
   const session: WebSession = {
     subject,
     username: 'guard',
     organizationId: 'ORG_GUARD',
-    accessToken: actingAccessToken('ORG_GUARD', ['OPERATOR'], { sub: subject }),
+    accessToken: actingAccessToken('ORG_GUARD', [role], { sub: subject }),
     accessTokenExpiresAt: 2000000000,
     refreshToken: 'test-refresh',
     csrfToken: 'guard-csrf',
@@ -348,11 +353,173 @@ const PURCHASE_LOOKUPS = CASES.filter(
   ({ module, exported }) =>
     module === 'apps/web/src/app/rewards/actions.ts' && exported === 'findPurchasePoints',
 );
+// These exports take the form or a lookup reference directly. They never accept
+// previous UI state. Preserve the shared retry invariant for every other action.
+const DIRECT = new Map<string, unknown>([
+  [
+    actionKey('apps/web/src/app/assets/[id]/record-actions.ts', 'preflightPolicy'),
+    { history: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey('apps/web/src/app/procurement/discovery/[id]/cancel-actions.ts', 'checkRfqCancel'),
+    { kind: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey('apps/web/src/app/procurement/discovery/[id]/close-actions.ts', 'checkRfqClose'),
+    { kind: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/[id]/evaluation-actions.ts',
+      'checkEvaluation',
+    ),
+    { status: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey('apps/web/src/app/procurement/discovery/[id]/opening-actions.ts', 'checkRfqOpening'),
+    { kind: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/aggregations/[id]/issue-actions.ts',
+      'checkRfqIssue',
+    ),
+    null,
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/aggregations/[id]/issue-actions.ts',
+      'loadRfqSuppliers',
+    ),
+    { kind: 'REFUSED' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/quotation-status-actions.ts',
+      'checkQuotationStatus',
+    ),
+    { kind: 'UNAVAILABLE' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'purchaseHistoryAction'),
+    { kind: 'forbidden' },
+  ],
+  [
+    actionKey('apps/web/src/app/assets/[id]/insurance-actions.ts', 'submitPolicyVerification'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/assets/[id]/insurance-actions.ts', 'submitPolicyVerifications'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/demands/[id]/withdraw-actions.ts',
+      'submitWithdrawalStatus',
+    ),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/[id]/selection-actions.ts',
+      'submitRfqApprovalPreview',
+    ),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/[id]/selection-actions.ts',
+      'submitRfqApprovalReceiptLookup',
+    ),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/[id]/selection-actions.ts',
+      'submitRfqApprovalRequest',
+    ),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/aggregations/[id]/cancel-actions.ts',
+      'submitAggregationCancelStatus',
+    ),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/procurement/discovery/approvals/actions.ts', 'submitDecision'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey(
+      'apps/web/src/app/procurement/discovery/approvals/actions.ts',
+      'submitDecisionReceipt',
+    ),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/procurement/discovery/approvals/actions.ts', 'submitNextMatch'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/procurement/discovery/approvals/actions.ts', 'submitReview'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'submitIssuanceLookup'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/actions.ts', 'submitPurchaseStatementRefresh'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitParticipationReview'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitParticipationRule'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitRecognitionRule'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitRewardRuleReview'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+]);
+const DIRECT_CASES = CASES.filter(({ key }) => DIRECT.has(key));
+it.each(DIRECT_CASES)(
+  '$label refuses an unauthenticated direct call without dispatch',
+  async ({ action, key, exported }) => {
+    const network = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected dispatch'));
+    try {
+      const form = new FormData();
+      const args: unknown[] = Array.from({ length: action.length }, () => form);
+      if (
+        exported === 'submitParticipationReview' ||
+        exported === 'submitRewardRuleReview' ||
+        exported === 'submitParticipationRule'
+      )
+        args[1] = null;
+      expect(await action(...args)).toEqual(DIRECT.get(key));
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      network.mockRestore();
+    }
+  },
+);
 const SHARED = CASES.filter(
   (entry) =>
     OWN_MECHANISM[entry.module] === undefined &&
     !ACKNOWLEDGEMENTS.includes(entry) &&
-    !PURCHASE_LOOKUPS.includes(entry),
+    !PURCHASE_LOOKUPS.includes(entry) &&
+    !DIRECT.has(entry.key),
 );
 const OWN_PREVIOUS = CASES.filter(({ module }) => OWN_MECHANISM[module]?.[0] === 'PREVIOUS_STATE');
 
@@ -365,7 +532,9 @@ it('covers every export and holds unclassified actions to the shared rule', () =
       exported: 'submitRewardRule',
     }),
   );
+  expect(DIRECT_CASES.map(({ key }) => key).sort()).toEqual([...DIRECT.keys()].sort());
   const classified = [
+    ...DIRECT_CASES,
     ...ACKNOWLEDGEMENTS,
     ...PURCHASE_LOOKUPS,
     ...SHARED,
@@ -480,13 +649,21 @@ describe.each(PURCHASE_LOOKUPS)('$label (form-only purchase lookup)', ({ action 
       );
       const target = pageHref(session, path, {
         history: 'purchases',
-        detail: signPayload(session, 'reward-purchase', { grantId }, linkLifetimeSeconds),
+        ...(recheck ? { limit: 1 } : {}),
+        detail: signPayload(
+          session,
+          recheck ? 'reward-purchase:' + JSON.stringify({ limit: 1 }) : 'reward-purchase',
+          { grantId },
+          linkLifetimeSeconds,
+        ),
         limit: recheck ? '1' : undefined,
       });
       await expect(action(form)).rejects.toThrow(new Error(`NEXT_REDIRECT:${target}`));
       expect(network).toHaveBeenCalledTimes(1);
       const [url, init] = network.mock.calls[0] ?? [];
-      expect(String(url)).toBe('http://gateway.test:3000/v1/rewards/me/purchase/lookup');
+      expect(String(url)).toBe(
+        'http://gateway.test:3000/v1/rewards/me/purchase/lookup?includeReservedPoints=true',
+      );
       expect(init?.method).toBe('POST');
       expect(JSON.parse(String(init?.body))).toEqual(recheck ? reference : { orderId });
       const headers = new Headers(init?.headers);
@@ -605,7 +782,7 @@ describe.each(STORE_WRITES)('$label (SERVER_STORE behaviour)', ({ action, export
   it.each(['UNCONFIRMED', 'IN_PROGRESS'])('retry of %s stays UNCONFIRMED; a held record sends nothing', async (kind) => {
     const mode = STORE_BEHAVIOURS[module]?.[exported];
     expect(mode).toBeDefined();
-    const { session, submissionId, form } = signedSubmission();
+    const { session, submissionId, form } = signedSubmission(exported==='submitDemandRequest'?'PROCUREMENT_USER':'OPERATOR');
     for (const [key, value] of new URLSearchParams(
       'title=test&operationType=test&locationDescription=test&scopeOfWork=test&estimatedCost=1000&productId=PRD_01J00000000000000000000000&quantity=1&amountMinor=1000',
     )) form.set(key, value);

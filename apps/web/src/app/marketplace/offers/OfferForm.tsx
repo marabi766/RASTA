@@ -287,7 +287,7 @@ export function OfferForm({
         {field('leadTimeDays', 'زمان تأمین (روز)', 'از صفر تا ۳۶۵')}
       </div>
       {offer && (
-        <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-sm">
+        <dl className="grid grid-cols-field-action gap-x-3 gap-y-1 text-sm">
           <dt>حداقل تعداد سفارش</dt>
           <dd>{quantityLabel(offer.minimumQuantity)}</dd>
         </dl>

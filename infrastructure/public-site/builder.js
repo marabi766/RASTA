@@ -172,7 +172,7 @@
       : '/site/' + (item.image === 'road' ? 'scene' : item.image) + '.svg';
     return i;
   };
-  const labelOf = (x) => (article ? 'مطلب' : 'فرم');
+  const labelOf = () => (article ? 'مطلب' : 'فرم');
   const endpoint = () => (article ? 'manage-articles' : 'manage-forms');
   async function index(note = '') {
     const stamp = ++version;
@@ -967,10 +967,7 @@
   function download(rows) {
     const cell = (v) => {
       let s = printable(v);
-      if (
-        /^[\s\u0000-\u001f\u200b-\u200f\ufeff]*[=+@\-＝＋＠－\t\r\n]/u.test(s) ||
-        /^0\d+$/.test(s)
-      )
+      if (/^[\s\p{Cc}\u200b-\u200f\ufeff]*[=+@\-＝＋＠－\t\r\n]/u.test(s) || /^0\d+$/.test(s))
         s = "'" + s;
       return '"' + s.replaceAll('"', '""') + '"';
     };
