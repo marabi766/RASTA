@@ -445,6 +445,7 @@ test('every audited transport is one existing file with a reason, never a direct
   // A new entry is a reviewed decision, not a drive-by: this list changes with it.
   assert.deepEqual(Object.keys(AUDITED_TRANSPORTS).sort(), [
     'apps/web/e2e/expect.ts',
+    'apps/web/src/app/my-forms/form-transport.ts',
     'apps/web/src/lib/session-refusal.ts',
     'apps/web/src/server/credential-fetch.ts',
     'apps/web/src/server/signed-url-upload.ts',
@@ -463,7 +464,10 @@ test('every audited transport is one existing file with a reason, never a direct
 test('an audited transport is exempt as that exact file only', () => {
   const raw = 'export const send = (url: string) => fetch(url);';
   assert.deepEqual(check(raw, { path: 'apps/web/src/server/credential-fetch.ts' }), []);
+  assert.deepEqual(check(raw, { path: 'apps/web/src/app/my-forms/form-transport.ts' }), []);
   for (const path of [
+    'apps/web/src/app/my-forms/form-transport-copy.ts',
+    'apps/web/src/app/other/form-transport.ts',
     'apps/web/src/server/credential-fetch-copy.ts',
     'apps/web/src/server/gateway.ts',
     'apps/web/src/server/credential-fetch.ts/inner.ts',
