@@ -11,7 +11,7 @@ import { readFromGateway, type ReadResult } from './assets';
 import { localDateFromIso } from './drivers';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
-import { pageHref } from './page-context';
+import { type PageParams, pageContext, pageHref } from './page-context';
 import { moduleEnabled } from './province';
 import { tokenPerson } from './realm-roles';
 import { open, seal, type WebSession } from './session';
@@ -680,6 +680,33 @@ export async function fetchMyIssuance(
       ...(previous && { offset: previous.offset }),
       ...(nextPage && { nextPage }),
     },
+  };
+}
+
+export type IssuanceNavigation = {
+  context: string;
+  issuance: 'retained' | 'compensated' | undefined;
+  issuancePage: string | undefined;
+};
+
+export function issuanceNavigation(
+  session: WebSession,
+  result: IssuanceRead | null,
+  params: PageParams,
+): IssuanceNavigation {
+  // Invalid page credentials yield STALE before any owner read. Even a malformed
+  // owner response needs the page position to offer a restart on page one.
+  // Only the latest statement response may supply the separate issuance reference.
+  return {
+    context: pageContext(session),
+    issuance:
+      params.issuance === 'retained' || params.issuance === 'compensated'
+        ? params.issuance
+        : undefined,
+    issuancePage:
+      result && result.kind !== 'STALE' && typeof params.issuancePage === 'string'
+        ? params.issuancePage
+        : undefined,
   };
 }
 
