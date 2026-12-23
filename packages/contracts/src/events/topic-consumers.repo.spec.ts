@@ -472,6 +472,7 @@ describe('every Kafka consumer in the repository is a declared EventConsumer', (
 
   it.each([
     ['economic-service.reward-trigger', ['rasta.fleet.v1', 'rasta.maintenance.v1']],
+    ['economic-service.purchase-reward', ['rasta.marketplace.v1']],
     [
       'asset-service.timeline',
       ['rasta.fleet.v1', 'rasta.maintenance.v1', 'rasta.marketplace.v1', 'rasta.construction.v1'],

@@ -22,7 +22,7 @@ rasta.contract.v1.retry retry 1048588
 rasta.document.v1 stream 1048588
 rasta.document.v1.retry retry 1048588
 rasta.economic.v1 stream 1048588
-rasta.economic.v1.dlq dead-letter 1050565 rasta.contract.v1,rasta.contract.v1.retry,rasta.fleet.v1,rasta.fleet.v1.retry,rasta.maintenance.v1,rasta.maintenance.v1.retry
+rasta.economic.v1.dlq dead-letter 1050565 rasta.contract.v1,rasta.contract.v1.retry,rasta.fleet.v1,rasta.fleet.v1.retry,rasta.maintenance.v1,rasta.maintenance.v1.retry,rasta.marketplace.v1,rasta.marketplace.v1.retry
 rasta.economic.v1.retry retry
 rasta.fleet.v1 stream 1048588
 rasta.fleet.v1.dlq dead-letter 1050565 rasta.asset.v1,rasta.asset.v1.retry,rasta.insurance.v1,rasta.insurance.v1.retry,rasta.maintenance.v1,rasta.maintenance.v1.retry

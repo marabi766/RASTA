@@ -87,11 +87,13 @@ export const TOPIC_CONSUMERS = Object.freeze({
       'economic-service.settlement-authority',
       'economic-service.statement-settlement',
       'economic-service.reward-trigger',
+      'economic-service.purchase-reward',
     ] as const),
     subscribes: Object.freeze([
       'rasta.maintenance.v1',
       'rasta.fleet.v1',
       'rasta.contract.v1',
+      'rasta.marketplace.v1',
     ] as const),
     deadLetterTopic: 'rasta.economic.v1.dlq',
   }),

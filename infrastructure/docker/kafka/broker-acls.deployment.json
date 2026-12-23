@@ -582,6 +582,20 @@
       "operation": "READ"
     },
     {
+      "principal": "economic-service",
+      "resourceType": "TOPIC",
+      "resourceName": "rasta.marketplace.v1.retry",
+      "patternType": "LITERAL",
+      "operation": "READ"
+    },
+    {
+      "principal": "economic-service",
+      "resourceType": "TOPIC",
+      "resourceName": "rasta.marketplace.v1",
+      "patternType": "LITERAL",
+      "operation": "READ"
+    },
+    {
       "principal": "fleet-service",
       "resourceType": "GROUP",
       "resourceName": "fleet-service.",
