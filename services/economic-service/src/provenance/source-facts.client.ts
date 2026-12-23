@@ -1,6 +1,15 @@
 import { InternalHttpClient } from '@rasta/nest-common';
 import { z } from 'zod';
-import { digitsToBigInt, isoDateTime, MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  digitsToBigInt,
+  ID_PREFIXES,
+  isoDateTime,
+  MAX_AMOUNT_MINOR,
+  organizationIdSchema,
+  prefixedIdSchema,
+  userIdSchema,
+} from '@rasta/contracts';
 import {
   RastaError,
   readBoundedJson,
@@ -47,7 +56,8 @@ const MAX_ANSWER_BYTES = 1024 * 1024;
  *   resource it was asked for** (`{ code: 'NOT_FOUND', message: 'UsageRecord not
  *   found' }`), meaning no such record in that organization. Any other `404` (a
  *   route missing during a rolling deploy, a wrong base path, a proxy) proves
- *   nothing about the record and is treated as unavailable (PR #110 review #4);
+ *   nothing about the record and is treated as unavailable (PR #110 review #4).
+ *   Only the purchase preview also treats explicit denial (401/403) as null;
  * - a thrown `UPSTREAM_UNAVAILABLE` or `UPSTREAM_TIMEOUT` for everything else:
  *   transport errors, timeouts, a `403` from a misconfigured allowlist, a `5xx`,
  *   a body that does not parse. The consumer retries those and never acts on
@@ -60,6 +70,7 @@ const MAX_ANSWER_BYTES = 1024 * 1024;
 export const MAINTENANCE_SERVICE = 'maintenance-service';
 export const FLEET_SERVICE = 'fleet-service';
 export const CONTRACT_SERVICE = 'contract-service';
+const MARKETPLACE_SERVICE = 'marketplace-service';
 
 /** Identifier characters only; anything else is not forwarded as a correlation id. */
 const SAFE_CORRELATION_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -139,6 +150,37 @@ const statementFactSchema = z.object({
 
 export type StatementFact = z.infer<typeof statementFactSchema>;
 
+// Marketplace serializes Dates with toISOString and bigint with toString.
+// Keep both spellings intact for comparison with the completion claim.
+const orderIdSchema = prefixedIdSchema(ID_PREFIXES.order);
+const purchaseInstant = z.string().check(isoDateTime({ precision: 3 }));
+const orderPurchaseFactSchema = z
+  .strictObject({
+    id: orderIdSchema,
+    buyerOrganizationId: organizationIdSchema,
+    supplierOrganizationId: organizationIdSchema,
+    placedBy: userIdSchema,
+    status: z.literal('COMPLETED'),
+    totalAmountMinor: amountMinorSchema.regex(/^[1-9]\d*$/),
+    currency: z.literal('IRR'),
+    economicSettlementId: z.string().regex(/^STL_[0-9A-HJKMNP-TV-Z]{26}$/),
+    economicTransactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+    confirmedAt: purchaseInstant,
+    receiptConfirmedAt: purchaseInstant,
+    completedAt: purchaseInstant,
+    cancelledAt: z.null(),
+    openDisputeId: z.null(),
+    returnClear: z.literal(true),
+  })
+  .refine(
+    (order) =>
+      order.buyerOrganizationId !== order.supplierOrganizationId &&
+      order.confirmedAt <= order.receiptConfirmedAt &&
+      order.receiptConfirmedAt <= order.completedAt,
+  );
+
+export type OrderPurchaseFact = z.infer<typeof orderPurchaseFactSchema>;
+
 /**
  * What the consumers depend on. An interface so a test can stand in for the
  * owning services without a network.
@@ -159,6 +201,12 @@ export interface SourceFactsClientOptions {
   readonly fleetBaseUrl: string | undefined;
   /** `CONTRACT_SERVICE_URL`. */
   readonly contractBaseUrl: string | undefined;
+  /**
+   * Disabled until deployment permits the internal marketplace read. Supply its
+   * validated base URL and inject this client as the preview's marketplace
+   * reader independently of the maintenance, fleet and contract consumer gate.
+   */
+  readonly marketplaceBaseUrl?: string | undefined;
   /** `ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS`: the whole exchange, body included. */
   readonly timeoutMs: number;
   readonly tokens: Pick<InternalTokenService, 'issue'>;
@@ -218,6 +266,29 @@ export class SourceFactsClient implements SourceFacts {
     );
   }
 
+  /** PurchasePointsReader.order: sign only for the requested buyer and verify the reply. */
+  async order(organizationId: string, orderId: string): Promise<OrderPurchaseFact | null> {
+    const context = tryGetContext();
+    if (
+      (context && context.organizationId !== organizationId) ||
+      !organizationIdSchema.safeParse(organizationId).success ||
+      !orderIdSchema.safeParse(orderId).success
+    )
+      return null;
+
+    return this.read(
+      MARKETPLACE_SERVICE,
+      this.options.marketplaceBaseUrl,
+      `/v1/internal/orders/${encodeURIComponent(orderId)}/purchase-evidence`,
+      'Order',
+      organizationId,
+      orderId,
+      orderPurchaseFactSchema.refine((order) => order.buyerOrganizationId === organizationId),
+      (fact) => fact.id,
+      'absent',
+    );
+  }
+
   private async read<T>(
     service: string,
     baseUrl: string | undefined,
@@ -227,6 +298,7 @@ export class SourceFactsClient implements SourceFacts {
     id: string,
     schema: z.ZodType<T>,
     idOf: (fact: T) => string,
+    onDenial: 'unavailable' | 'absent' = 'unavailable',
   ): Promise<T | null> {
     if (baseUrl === undefined) throw RastaError.upstreamUnavailable(service);
     const sender = await new InternalHttpClient(this.options.tokens, this.fetchImpl).authorize({
@@ -255,6 +327,9 @@ export class SourceFactsClient implements SourceFacts {
       (signal) =>
         sender.send(`${baseUrl.replace(/\/+$/, '')}${path}`, { method: 'GET', headers, signal }),
       async (response) => {
+        if (onDenial === 'absent' && (response.status === 401 || response.status === 403)) {
+          return null;
+        }
         if (response.status === 404) {
           // Absence only when the owner's own handler said so, about this kind
           // of record. Unavailable otherwise: retried, never taken as "no".
@@ -267,8 +342,8 @@ export class SourceFactsClient implements SourceFacts {
         const parsed = schema.safeParse(await readBoundedJson(response, MAX_ANSWER_BYTES));
         if (!parsed.success) throw RastaError.upstreamUnavailable(service);
 
-        // An answer about another record is not an answer. The organization is
-        // compared by the consumer, which reports it as its own mismatch.
+        // The purchase schema also checks the buyer. Other consumers compare
+        // the organization themselves to report a distinct mismatch.
         if (idOf(parsed.data) !== id) throw RastaError.upstreamUnavailable(service);
 
         return parsed.data;

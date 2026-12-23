@@ -66,7 +66,9 @@ import {
 const targetProof = z.string().regex(/^[0-9a-f]{64}$/);
 const returnReceipt = toJsonSchema(returnReceiptSchema.extend({ returnProof: targetProof }));
 const RECEIPTS: Record<string, JsonSchema> = {
-  'POST /v1/orders': toJsonSchema(orderPlacementReceiptSchema.extend({ placementProof: targetProof })),
+  'POST /v1/orders': toJsonSchema(
+    orderPlacementReceiptSchema.extend({ placementProof: targetProof }),
+  ),
   'POST /v1/orders/{id}/reviews': toJsonSchema(orderReviewReceiptSchema),
   'POST /v1/orders/{orderId}/returns': returnReceipt,
   'POST /v1/returns/{id}/decisions': returnReceipt,
@@ -191,6 +193,8 @@ const COMMON = [401, 403, 500] as const;
 const READ_ONE = [...COMMON, 404] as const;
 const WRITE = [...COMMON, 400, 404, 409, 422] as const;
 
+const PURCHASE_EVIDENCE = 'GET /v1/internal/orders/{id}/purchase-evidence';
+
 const ERRORS: Record<string, readonly number[]> = {
   'GET /v1/orders': COMMON,
   'GET /v1/orders/{id}': READ_ONE,
@@ -218,6 +222,7 @@ const ERRORS: Record<string, readonly number[]> = {
   'POST /v1/returns/{id}/dispatch-reconciliation': [...COMMON, 404, 409, 422, 503, 504],
   // The internal routes (ADR-061 § 4, Q-133 (5)): one named service, no user. The reservation is
   // 422 for a request that is not AUTHORIZED, 409 only if its row moved under a held lock.
+  [PURCHASE_EVIDENCE]: READ_ONE,
   'GET /v1/internal/returns/{id}': READ_ONE,
   'POST /v1/internal/returns/{id}/dispatch-reservation': [...COMMON, 404, 409, 422],
 };
@@ -228,9 +233,10 @@ export { INTERNAL_TOKEN_SCHEME };
  * Every `@AllowService` route (FU-075) and whether a user token is still admitted there. Which
  * token a route takes is read from the guard's own metadata (`applyOperationSecurity`,
  * @rasta/nest-common); this table states only what no decorator does — `users-refused` is
- * enforced in the service (`dispatch-source.ts`) — and must match the decorators exactly.
+ * enforced by each internal handler — and must match the decorators exactly.
  */
 export const SERVICE_ROUTES: Readonly<Record<string, ServiceRouteUsers>> = {
+  [PURCHASE_EVIDENCE]: 'users-refused',
   'GET /v1/internal/returns/{id}': 'users-refused',
   'POST /v1/internal/returns/{id}/dispatch-reservation': 'users-refused',
 };
@@ -313,6 +319,10 @@ export function enrichOpenApiDocument(
       // A route only a service may call has its own 403/404 text; its security is
       // `publishOperationSecurity`'s, from the guard's metadata (FU-075), never from the path.
       const internal = SERVICE_ROUTES[key] === 'users-refused';
+      const internalStatus: Record<number, string> =
+        key === PURCHASE_EVIDENCE
+          ? { ...INTERNAL_STATUS_TEXT, 404: 'No verified purchase for the signed buyer.' }
+          : INTERNAL_STATUS_TEXT;
 
       const body = REQUEST_BODIES[key];
       if (body) {
@@ -375,9 +385,7 @@ export function enrichOpenApiDocument(
           description:
             status === 403 && partsRoute
               ? 'Parts must be enabled for this deployment, including on replay. The role and organization must also be permitted.'
-              : ((internal ? INTERNAL_STATUS_TEXT[status] : undefined) ??
-                STATUS_TEXT[status] ??
-                'Error'),
+              : ((internal ? internalStatus[status] : undefined) ?? STATUS_TEXT[status] ?? 'Error'),
           ...(status === 409 && IDEMPOTENT_ROUTES.has(key)
             ? { headers: { 'Retry-After': RETRY_AFTER_HEADER } }
             : {}),

@@ -1,4 +1,9 @@
-import { InternalTokenService, RastaError } from '@rasta/nest-common';
+import {
+  createSystemContext,
+  InternalTokenService,
+  RastaError,
+  runWithContext,
+} from '@rasta/nest-common';
 import { SourceFactsClient } from './source-facts.client';
 
 /**
@@ -10,6 +15,7 @@ describe('SourceFactsClient', () => {
   const SECRET = 'a_unit_test_secret_that_is_at_least_32_chars';
   const ISSUER = 'rasta-internal';
   const tokens = new InternalTokenService(SECRET, ISSUER, 60);
+  const orderId = 'ORD_01ARZ3NDEKTSV4RRFFQ69G5FAV';
 
   const approval = {
     id: 'MNT_1',
@@ -79,6 +85,7 @@ describe('SourceFactsClient', () => {
         maintenanceBaseUrl: 'http://maintenance.internal:3105/',
         fleetBaseUrl: 'http://fleet.internal:3104',
         contractBaseUrl: 'http://contract.internal:3111/',
+        marketplaceBaseUrl: 'http://marketplace.internal/',
         timeoutMs,
         tokens,
         fetch: fake,
@@ -99,6 +106,9 @@ describe('SourceFactsClient', () => {
     await expect(facts.usageRecord('ORG-A', 'USG_1')).rejects.toMatchObject({
       code: 'UPSTREAM_UNAVAILABLE',
     });
+    await expect(facts.order('ORG-A', orderId)).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE',
+    });
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -107,6 +117,132 @@ describe('SourceFactsClient', () => {
       status,
       headers: { 'content-type': 'application/json' },
     });
+
+  describe('marketplace purchase evidence (ADR-061)', () => {
+    // Same JSON as the marketplace HTTP purchase-evidence spec, including the unsafe JS integer.
+    const purchase = {
+      id: orderId,
+      buyerOrganizationId: 'ORG-A',
+      supplierOrganizationId: 'ORG-B',
+      placedBy: 'USR-BUYER',
+      status: 'COMPLETED',
+      totalAmountMinor: '9007199254740993',
+      currency: 'IRR',
+      economicSettlementId: 'STL_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+      economicTransactionId: 'TXN_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+      confirmedAt: '2026-01-01T10:01:00.000Z',
+      receiptConfirmedAt: '2026-01-01T10:03:00.000Z',
+      completedAt: '2026-01-01T10:04:00.000Z',
+      cancelledAt: null,
+      openDisputeId: null,
+      returnClear: true,
+    };
+
+    it('signs the buyer for marketplace alone and preserves exact IRR and UTC values', async () => {
+      const { calls, facts } = client(() => json(purchase));
+      await expect(facts.order('ORG-A', orderId)).resolves.toStrictEqual(purchase);
+      expect(calls).toHaveLength(1);
+      const call = calls[0]!;
+      expect(call.url).toBe(
+        `http://marketplace.internal/v1/internal/orders/${orderId}/purchase-evidence`,
+      );
+      expect(call.headers).not.toHaveProperty('x-organization-id');
+      await expect(
+        tokens.verify(call.headers['x-internal-token']!, 'marketplace-service'),
+      ).resolves.toMatchObject({
+        callerService: 'economic-service',
+        purpose: 'SERVICE',
+        organizationId: 'ORG-A',
+      });
+    });
+
+    it('refuses invalid identifiers and conflicting context before contacting the owner', async () => {
+      const { calls, facts } = client(() => json(purchase));
+      await expect(facts.order('ORG-A', '../returns')).resolves.toBeNull();
+      await expect(facts.order('invalid', orderId)).resolves.toBeNull();
+      const context = createSystemContext({ correlationId: 'test', organizationId: 'ORG-B' });
+      await expect(
+        runWithContext(context, () => facts.order('ORG-A', orderId)),
+      ).resolves.toBeNull();
+      expect(calls).toHaveLength(0);
+    });
+
+    it.each([401, 403])('returns no evidence on denial (%i)', async (status) => {
+      const { facts } = client(() => json(purchase, status));
+      await expect(facts.order('ORG-A', orderId)).resolves.toBeNull();
+    });
+
+    it('rechecks clearance and discards earlier evidence on an order absence response', async () => {
+      const context = createSystemContext({ correlationId: 'test', organizationId: 'ORG-A' });
+      const completed = { ...purchase, completedAt: '2026-01-01T10:04:00.123Z' };
+      let cleared = true;
+      const { calls, facts } = client(() => {
+        if (cleared) return json(completed);
+        return json(
+          {
+            code: 'NOT_FOUND',
+            message: 'Order not found',
+            correlationId: 'test',
+            timestamp: '2026-01-01T10:05:00.000Z',
+            path: `/v1/internal/orders/${orderId}/purchase-evidence`,
+          },
+          404,
+        );
+      });
+      const read = () => runWithContext(context, () => facts.order('ORG-A', orderId));
+      await expect(read()).resolves.toStrictEqual(completed);
+      cleared = false;
+      await expect(read()).resolves.toBeNull();
+      expect(calls).toHaveLength(2);
+    });
+
+    it.each<[string, () => Response]>([
+      ['missing route', () => json({ code: 'NOT_FOUND', message: 'Cannot GET /' }, 404)],
+      ['owner failure', () => json(purchase, 503)],
+      [
+        'transport failure',
+        () => {
+          throw new Error('test outage');
+        },
+      ],
+      ['invalid JSON', () => new Response('{')],
+    ])('reports %s as unavailable', async (_label, respond) => {
+      const { facts } = client(respond);
+      await expect(facts.order('ORG-A', orderId)).rejects.toMatchObject({
+        code: 'UPSTREAM_UNAVAILABLE',
+      });
+    });
+
+    it.each([
+      { id: 'ORD_01ARZ3NDEKTSV4RRFFQ69G5FAW' },
+      { buyerOrganizationId: 'ORG-C' },
+      { supplierOrganizationId: 'ORG-A' },
+      { placedBy: null },
+      { status: 'CONFIRMED' },
+      { totalAmountMinor: 123 },
+      { totalAmountMinor: '0123' },
+      { totalAmountMinor: '9223372036854775808' },
+      { totalAmountMinor: '0' },
+      { currency: 'USD' },
+      { economicSettlementId: orderId },
+      { economicTransactionId: orderId },
+      { confirmedAt: purchase.completedAt },
+      { completedAt: purchase.confirmedAt },
+      { confirmedAt: '2026-01-01T10:01:00.000+03:30' },
+      { completedAt: '2026-01-01T10:04:00Z' },
+      { receiptConfirmedAt: '2026-02-30T10:03:00.000Z' },
+      { cancelledAt: purchase.completedAt },
+      { openDisputeId: 'dispute' },
+      { returnClear: false },
+      { returnClear: undefined },
+      { lines: [] },
+    ])('rejects malformed or mismatched evidence %#', async (patch) => {
+      const { facts } = client(() => json({ ...purchase, ...patch }));
+      await expect(facts.order('ORG-A', orderId)).rejects.toMatchObject({
+        code: 'UPSTREAM_UNAVAILABLE',
+      });
+    });
+  });
 
   it('asks the owner with a token for exactly that service and that organization', async () => {
     const { calls, facts } = client(() => json(approval));

@@ -1,5 +1,25 @@
-import { createSystemContext, runWithContext, type RequestContext } from '@rasta/nest-common';
-import type { MarketplaceEnv } from '../config/env';
+import { randomBytes } from 'node:crypto';
+import type { Server } from 'node:http';
+import { VersioningType, type INestApplication } from '@nestjs/common';
+import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import { mintTestInternalToken } from '@rasta/testing';
+import {
+  AllExceptionsFilter,
+  AUTH_OPTIONS,
+  AuthGuard,
+  EXCEPTION_FILTER_LOGGER,
+  InternalTokenService,
+  RequestContextMiddleware,
+  RolesGuard,
+  createSystemContext,
+  runWithContext,
+  type RequestContext,
+} from '@rasta/nest-common';
+import { InternalOrderController } from './internal-order.controller';
+import { ENV } from '../tokens';
+import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import { OrderRepository } from './order.repository';
@@ -208,5 +228,140 @@ describe('OrderService.purchaseEvidence', () => {
     const unavailable = new Error('unavailable');
     returns.mockRejectedValueOnce(unavailable);
     await expect(read()).rejects.toBe(unavailable);
+  });
+});
+
+describe('internal order purchase evidence over HTTP', () => {
+  const path = '/v1/internal/orders/' + orderId + '/purchase-evidence';
+  const signing = {
+    secret: randomBytes(32).toString('hex'),
+    issuer: 'rasta-internal',
+    ttlSeconds: 60,
+  };
+  const token = (buyer?: string, caller = 'economic-service') =>
+    mintTestInternalToken(signing, caller, SERVICE_NAME, 'SERVICE', buyer);
+
+  let app: INestApplication<Server>;
+  let source: ReturnType<typeof harness>;
+  let profile: { RASTA_PROVINCE_PROFILE: string };
+  const read = () => request(app.getHttpServer()).get(path);
+
+  beforeEach(async () => {
+    source = harness();
+    profile = {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts'] }),
+    };
+    const moduleRef = await Test.createTestingModule({
+      controllers: [InternalOrderController],
+      providers: [
+        { provide: OrderService, useValue: source.orders },
+        { provide: ENV, useValue: profile },
+        {
+          provide: AUTH_OPTIONS,
+          useValue: {
+            serviceName: SERVICE_NAME,
+            internalTokens: new InternalTokenService(
+              signing.secret,
+              signing.issuer,
+              signing.ttlSeconds,
+            ),
+            tokenVerifier: {
+              verifyUserToken: async () => ({
+                sub: 'buyer',
+                rastaUserId: row.placedBy,
+                organizationId,
+                organizationIds: [organizationId],
+                organizationRoles: [organizationId + ':PLATFORM_ADMIN'],
+                roles: ['PLATFORM_ADMIN'],
+              }),
+            },
+          },
+        },
+        { provide: APP_GUARD, useClass: AuthGuard },
+        { provide: APP_GUARD, useClass: RolesGuard },
+        { provide: APP_FILTER, useClass: AllExceptionsFilter },
+        {
+          provide: EXCEPTION_FILTER_LOGGER,
+          useValue: { debug: jest.fn(), warn: jest.fn(), error: jest.fn() },
+        },
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication();
+    const middleware = new RequestContextMiddleware();
+    app.use(middleware.use.bind(middleware));
+    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+    await app.init();
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+
+  it('serves exactly the verified view to the signed buyer without caching', async () => {
+    const response = await read()
+      .set('X-Internal-Token', await token(organizationId))
+      .expect(200)
+      .expect('Cache-Control', 'private, no-store');
+    expect(response.body).toStrictEqual(await source.read());
+  });
+
+  it('rejects anonymous, user, other service, tenantless and conflicting requests before storage', async () => {
+    await read().expect(401);
+    await read().set('Authorization', 'Bearer test-user').expect(403);
+    await read()
+      .set('X-Internal-Token', await token(organizationId, 'inventory-service'))
+      .expect(403);
+    await read()
+      .set('X-Internal-Token', await token())
+      .expect(403);
+    await read()
+      .set('X-Internal-Token', await token('ORG-B'))
+      .set('X-Organization-Id', organizationId)
+      .expect(403);
+    expect(source.transaction).not.toHaveBeenCalled();
+  });
+
+  it('requires parts in the deployment profile before reading', async () => {
+    profile.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
+    await read()
+      .set('X-Internal-Token', await token(organizationId))
+      .expect(403);
+    expect(source.transaction).not.toHaveBeenCalled();
+  });
+
+  it('returns the same order error for foreign, missing and disputed purchases', async () => {
+    const foreign = await read()
+      .set('X-Internal-Token', await token('ORG-B'))
+      .expect(404);
+    expect(source.findOrder).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: orderId, organizationId: 'ORG-B' },
+      }),
+    );
+    source.findOrder.mockResolvedValueOnce(null);
+    const missing = await read()
+      .set('X-Internal-Token', await token(organizationId))
+      .expect(404);
+    source.dispute.mockResolvedValueOnce({ id: 'dispute' });
+    const blocked = await read()
+      .set('X-Internal-Token', await token(organizationId))
+      .expect(404);
+    for (const response of [foreign, missing, blocked]) {
+      expect(response.body).toStrictEqual({
+        code: 'NOT_FOUND',
+        message: 'Order not found',
+        correlationId: expect.any(String),
+        timestamp: expect.any(String),
+        path,
+      });
+    }
+  });
+
+  it('does not turn a storage outage into absence or disclose its details', async () => {
+    source.findOrder.mockRejectedValueOnce(new Error('private database detail'));
+    const response = await read()
+      .set('X-Internal-Token', await token(organizationId))
+      .expect(500);
+    expect(response.text).not.toContain('private database detail');
   });
 });
