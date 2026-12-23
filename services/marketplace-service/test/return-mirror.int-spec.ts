@@ -137,7 +137,13 @@ describe('return mirror (RUN-005 PR 3)', () => {
   beforeAll(() => {
     prisma = newPrisma();
     // The window is a business fact nobody has decided (Q-132); the suite opts in.
-    wiring = wire(prisma, { MARKETPLACE_RETURN_WINDOW_DAYS: 30 });
+    wiring = wire(prisma, {
+      MARKETPLACE_RETURN_WINDOW_DAYS: 30,
+      RASTA_PROVINCE_PROFILE: JSON.stringify({
+        provinceId: 'test',
+        modules: ['parts', 'inventory', 'return-shipments'],
+      }),
+    });
     mirror = mirrorWith(STRICT);
   });
 
