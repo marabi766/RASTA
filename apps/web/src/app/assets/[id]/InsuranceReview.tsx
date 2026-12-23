@@ -215,7 +215,12 @@ function RenewalComparison({
 }
 
 type LocalState =
-  | (InsuranceReviewState & { recoveryReference?: string; reopened?: true })
+  | (InsuranceReviewState & {
+      recoveryReference?: string;
+      reopened?: true;
+      restarted?: true;
+      restartFailed?: true;
+    })
   | { kind: 'REVIEW_RETRY'; sample: keyof Labels }
   | { kind: 'STATUS_REFUSED'; confirmation: string; reason: RefusalReason }
   | { kind: 'SAVED_RECEIPT' | 'RECEIPT_RETRY'; reference: string }
@@ -253,6 +258,10 @@ function reviewMessage(state: LocalState): string | null {
         ? 'فرم معتبر نیست. صفحه را تازه کنید.'
         : SESSION_REFUSAL_MESSAGES[state.reason];
     case 'CHANGED':
+      if (state.restartFailed)
+        return 'پاسخ بررسی مبالغ تازه دریافت نشد. برای دیدن شرایط، پیشنهاد را دوباره بررسی کنید.';
+      if (state.restartToken && state.repricing)
+        return 'مبالغ پیشنهاد نمونه تغییر کرده است. در این مرحله درخواستی برای شبیه‌سازی ارسال نشد. تأیید شبیه‌سازی به بررسی دوبارهٔ شرایط تازه نیاز دارد.';
       if (state.repricing)
         return 'مبالغ پیشنهاد نمونه تغییر کرده است. در این مرحله درخواستی برای شبیه‌سازی ارسال نشد. برای بررسی دوباره، پیشنهاد را از مقایسهٔ تازه انتخاب کنید.';
       return 'اطلاعات بیمه‌نامه یا شرایط پیشنهاد تغییر کرده است. پس از مقایسهٔ دوباره، پیشنهاد را از نو انتخاب کنید.';
@@ -1592,16 +1601,21 @@ async function submitWithRecovery(
   if (form.has(BASELINE_FIELD)) {
     // A baseline only reads terms. Never carry a previous confirmation into a retry.
     const baseline = form.get(BASELINE_FIELD);
-    const sample = SAMPLES.find((id) => review.tokens[id] === baseline);
+    const restart = previous.kind === 'CHANGED';
+    const sample = restart
+      ? previous.restartToken === baseline && previous.repricing?.sample
+      : SAMPLES.find((id) => review.tokens[id] === baseline);
     if (!sample || sending || form.has(NEW_SALE_STATUS_FIELD) || form.has(RENEWAL_STATUS_FIELD))
       return { kind: 'UNAVAILABLE' };
     try {
       const result = await submit();
-      if (result.kind === 'REVIEWED' && result.sample === sample) return result;
+      if (result.kind === 'REVIEWED' && result.sample === sample)
+        return restart ? { ...result, restarted: true } : result;
       if (result.kind === 'REFUSED' || result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE')
         return result;
       return { kind: 'UNAVAILABLE' };
     } catch {
+      if (restart) return { ...previous, restartFailed: true };
       return { kind: 'REVIEW_RETRY', sample };
     }
   }
@@ -1722,6 +1736,22 @@ function OfferReview({
     ? state.sample
     : (picked ?? (state.kind === 'SIMULATED' ? state.sample : explicit ? undefined : choices[0]));
   const chooseOffer = renewal || requireSelection;
+  const restart =
+    state.kind === 'CHANGED' &&
+    state.restartToken &&
+    state.repricing &&
+    choices.includes(state.repricing.sample) &&
+    (!chooseOffer || state.repricing.sample === selected)
+      ? { token: state.restartToken, ...state.repricing }
+      : undefined;
+  const withinLimits =
+    restart &&
+    comparison.premium !== null &&
+    comparison.deductible !== null &&
+    ceilingExcess(restart.fresh.premiumMinor, comparison.premium) === 0n &&
+    ceilingExcess(restart.fresh.deductibleMinor, comparison.deductible) === 0n;
+  // The page comparison still contains the original prices after an in-place restart.
+  const restarted = state.kind === 'REVIEWED' && state.restarted;
   const showRadios = chooseOffer && (choices.length > 1 || explicit);
   const focusOffer = focus === 'first' ? choices[0] : focus;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
@@ -1805,6 +1835,7 @@ function OfferReview({
         !restored &&
         !message &&
         !simulated &&
+        !restarted &&
         quote &&
         choices.length === SAMPLES.length && (
           <CurrentOfferComparison
@@ -1824,7 +1855,7 @@ function OfferReview({
           بیمه‌نامه‌ای صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود.
         </p>
       )}
-      {chooseOffer && choices.length > 0 && !message && !restored ? (
+      {chooseOffer && choices.length > 0 && !message && !restored && !restarted ? (
         <>
           {showRadios && (
             <fieldset disabled={pending} className="flex flex-wrap gap-3">
@@ -1862,7 +1893,7 @@ function OfferReview({
       ) : null}
       <div className="grid gap-3 sm:grid-cols-2">
         {choices.map((id) =>
-          !message && !simulated && (!chooseOffer || id === selected) ? (
+          !message && !simulated && !restarted && (!chooseOffer || id === selected) ? (
             <form
               key={id}
               action={action}
@@ -1907,6 +1938,18 @@ function OfferReview({
             {state.kind === 'CHANGED' && state.repricing && (
               <RepricedOffer change={state.repricing} samples={samples} />
             )}
+            {restart &&
+              (withinLimits ? (
+                <form action={action}>
+                  <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
+                  <input type="hidden" name={BASELINE_FIELD} value={restart.token} />
+                  <Button type="submit" disabled={pending}>
+                    بررسی دوبارهٔ پیشنهاد {samples[restart.sample]} با مبالغ تازه
+                  </Button>
+                </form>
+              ) : (
+                <p>مبالغ تازه با سقف‌های انتخابی شما سازگار نیست. به مقایسهٔ تازه بازگردید.</p>
+              ))}
             {(state.kind === 'CHANGED' || state.kind === 'UNAVAILABLE') && state.comparisonHref && (
               <a className="text-sm underline underline-offset-4" href={state.comparisonHref}>
                 {renewal ? 'بازگشت به مقایسهٔ تازهٔ تمدید' : 'بازگشت به مقایسهٔ تازهٔ بیمه'}
