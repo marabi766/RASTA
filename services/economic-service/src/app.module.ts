@@ -76,6 +76,7 @@ import { SettlementController } from './settlement/settlement.controller';
 import { IdempotencyStore } from './shared/idempotency';
 import { SettlementAuthorityConsumer } from './consumers/settlement-authority.consumer';
 import { StatementSettlementConsumer } from './consumers/statement-settlement.consumer';
+import { PurchaseRewardConsumer } from './consumers/purchase-reward.consumer';
 import { RewardTriggerConsumer } from './consumers/reward-trigger.consumer';
 import { HealthController, MetricsController } from './health/health.controller';
 import { ENV, LOGGER, PAYMENT_PROVIDER, SOURCE_FACTS } from './tokens';
@@ -316,6 +317,43 @@ export function economicLogger(
     },
 
     {
+      provide: PurchaseRewardConsumer,
+      inject: [ENV, LOGGER, RewardService],
+      useFactory: (
+        env: EconomicEnv,
+        logger: Logger,
+        rewards: RewardService,
+      ): PurchaseRewardConsumer | null => {
+        const mode = env.ECONOMIC_PURCHASE_REWARD_MODE;
+        if (
+          !env.MARKETPLACE_SERVICE_URL ||
+          (mode !== 'RESERVE' && mode !== 'POINTS') ||
+          !moduleSelected(env.RASTA_PROVINCE_PROFILE, 'parts') ||
+          !moduleSelected(env.RASTA_PROVINCE_PROFILE, 'rewards')
+        )
+          return null;
+        return new PurchaseRewardConsumer(
+          (handler) =>
+            new EventConsumer(
+              {
+                ...kafkaConnection(env, env.KAFKA_CLIENT_ID + '-purchase-reward'),
+                groupId: 'economic-service.purchase-reward',
+                topics: ['rasta.marketplace.v1'],
+                deadLetterTopic: ECONOMIC_DLQ_TOPIC,
+                fromBeginning: true,
+              },
+              handler,
+              {
+                log: (m) => logger.info(m),
+                warn: (m) => logger.warn(m),
+                error: (m, trace) => logger.error({ err: trace }, m),
+              },
+            ),
+          rewards,
+        );
+      },
+    },
+    {
       provide: RewardTriggerConsumer,
       inject: [ENV, LOGGER, PrismaService, RewardService, SOURCE_FACTS],
       useFactory: (
@@ -421,6 +459,7 @@ export function economicLogger(
         SettlementAuthorityConsumer,
         StatementSettlementConsumer,
         RewardTriggerConsumer,
+        PurchaseRewardConsumer,
         LedgerBalanceAudit,
         EconomicGaugeSampler,
         KafkaEventPublisher,
@@ -434,6 +473,7 @@ export function economicLogger(
         settlements: SettlementAuthorityConsumer | null,
         statements: StatementSettlementConsumer | null,
         rewards: RewardTriggerConsumer | null,
+        purchases: PurchaseRewardConsumer | null,
         audit: LedgerBalanceAudit,
         sampler: EconomicGaugeSampler,
         publisher: KafkaEventPublisher,
@@ -443,7 +483,7 @@ export function economicLogger(
         new OutboxShutdown({
           relay,
           purge,
-          workers: [reconciler, settlements, statements, rewards, audit, sampler].filter(
+          workers: [reconciler, settlements, statements, rewards, purchases, audit, sampler].filter(
             (worker) => worker !== null,
           ),
           // Closed last, once the drain has returned, by the same deadline (D-052 phase 4b).

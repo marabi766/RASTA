@@ -1,3 +1,6 @@
+import { createServer } from 'node:http';
+import { InternalTokenService, type EventConsumer } from '@rasta/nest-common';
+import { PurchaseRewardConsumer } from '../src/consumers/purchase-reward.consumer';
 import { randomUUID } from 'node:crypto';
 import { eventEnvelopeSchema } from '@rasta/contracts';
 import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
@@ -186,16 +189,20 @@ async function insertEvidence(
   }
 }
 
+async function seedCutover(tx: Pick<Prisma.TransactionClient, '$executeRaw'>): Promise<void> {
+  await tx.$executeRaw`CREATE TEMP TABLE reward_evaluation_cutover ON COMMIT DROP AS TABLE public.reward_evaluation_cutover WITH NO DATA`;
+  await tx.$executeRaw`INSERT INTO pg_temp.reward_evaluation_cutover (singleton, cutover_at) VALUES (true, ${at})`;
+}
+
 async function seedMonthlyRule(
   tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
   { sharedEvaluations = false, publicGrants = false, points = 15, cap = 20 } = {},
 ): Promise<void> {
-  await tx.$executeRaw`CREATE TEMP TABLE reward_evaluation_cutover ON COMMIT DROP AS TABLE public.reward_evaluation_cutover WITH NO DATA`;
+  await seedCutover(tx);
   if (!sharedEvaluations)
     await tx.$executeRaw`CREATE TEMP TABLE reward_source_evaluation ON COMMIT DROP AS TABLE public.reward_source_evaluation WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule ON COMMIT DROP AS TABLE public.reward_rule WITH NO DATA`;
   await tx.$executeRaw`CREATE TEMP TABLE reward_rule_status_history ON COMMIT DROP AS TABLE public.reward_rule_status_history WITH NO DATA`;
-  await tx.$executeRaw`INSERT INTO pg_temp.reward_evaluation_cutover (singleton, cutover_at) VALUES (true, ${at})`;
   await tx.$executeRaw`
     INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type, points,
       period_cap, period_type, valid_from, status)
@@ -440,6 +447,154 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
   afterAll(async () => {
     await service.stop();
   });
+
+  it.each(['POINTS', 'RESERVE'] as const)(
+    'drives signed order evidence through the %s worker, once',
+    async (mode) => {
+      const env = testEnv(profile.modules);
+      const tokens = new InternalTokenService(
+        env.INTERNAL_TOKEN_SECRET,
+        env.INTERNAL_TOKEN_ISSUER,
+        env.INTERNAL_TOKEN_TTL_SECONDS,
+      );
+      const verified = jest.fn();
+      const owner = createServer((req, res) => {
+        const header = req.headers['x-internal-token'];
+        if (
+          req.method !== 'GET' ||
+          req.url !== '/v1/internal/orders/' + orderId + '/purchase-evidence' ||
+          typeof header !== 'string'
+        ) {
+          res.writeHead(400).end();
+          return;
+        }
+        void tokens.verify(header, 'marketplace-service').then(
+          (claim) => {
+            if (
+              claim.organizationId !== buyer ||
+              claim.callerService !== 'economic-service' ||
+              claim.purpose !== 'SERVICE'
+            ) {
+              res.writeHead(403).end();
+              return;
+            }
+            verified();
+            res
+              .writeHead(200, { 'content-type': 'application/json' })
+              .end(JSON.stringify(ownerOrder));
+          },
+          () => res.writeHead(401).end(),
+        );
+      });
+      await new Promise<void>((resolve, reject) =>
+        owner.once('error', reject).listen(0, '127.0.0.1', resolve),
+      );
+      try {
+        const address = owner.address();
+        if (!address || typeof address === 'string') throw new Error('test server not listening');
+        const caller = createSystemContext({
+          organizationId: buyer,
+          callerService: 'economic-service',
+          correlationId: event.correlationId,
+        });
+        const rollback = new Error('rollback signed purchase');
+        await expect(
+          runWithContext(caller, () =>
+            service.transaction(async (tx) => {
+              await seed(tx, {});
+              await seedCutover(tx);
+              // Prisma posts to the migrated public table and enforces the real rule FK.
+              await tx.rewardRule.create({
+                data: {
+                  id: id('RRL'),
+                  organizationId: buyer,
+                  triggerEvent: event.eventName,
+                  rewardType: 'POINTS',
+                  points: 15,
+                  periodCap: 20,
+                  periodType: 'MONTH',
+                  validFrom: at,
+                  status: 'ACTIVE',
+                  createdBy: ITEST_ACTOR,
+                  updatedBy: ITEST_ACTOR,
+                  statusHistory: { create: { status: 'ACTIVE', effectiveAt: at } },
+                },
+              });
+              const scoped = Object.create(service) as PrismaService;
+              Object.defineProperty(scoped, 'client', { value: tx });
+              scoped.transaction = async <T>(fn: (c: ExtendedPrismaClient) => Promise<T>) => fn(tx);
+              const { rewards } = wire(scoped, {
+                ...env,
+                MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:' + address.port,
+                ECONOMIC_PURCHASE_REWARD_MODE: mode,
+              });
+              const worker = new PurchaseRewardConsumer(() => ({}) as EventConsumer, rewards);
+              const parsed = { ...eventEnvelopeSchema.parse(event), payload: event.payload };
+              await expect(rewards.previewOrderRewards(parsed)).resolves.toMatchObject({
+                eligible: true,
+                eligiblePoints: 15,
+              });
+              await expect(worker.handle(parsed)).resolves.toBeUndefined();
+              expect(verified).toHaveBeenCalled();
+              await expect(worker.handle({ ...parsed, eventId: id('EVT') })).resolves.toBe(
+                'SKIPPED',
+              );
+              const where = { organizationId: buyer, userId: ITEST_ACTOR };
+              const grants = await tx.reward.findMany({
+                where: { ...where, sourceReference: orderId },
+              });
+              const balance = await tx.rewardBalance.findFirst({ where });
+              expect(balance?.totalPoints).toBe(mode === 'POINTS' ? 15 : 0);
+              const messages = await tx.outboxMessage.findMany({
+                where: {
+                  organizationId: buyer,
+                  correlationId: event.correlationId,
+                  eventName: 'REWARD_GRANTED',
+                },
+              });
+              if (mode === 'POINTS') {
+                expect(grants).toMatchObject([
+                  {
+                    ...where,
+                    points: 15,
+                    periodKey: '2026-03',
+                    monetised: false,
+                    creditAmountMinor: 0n,
+                    journalId: null,
+                  },
+                ]);
+                expect(messages).toMatchObject([{ aggregateId: grants[0]!.id }]);
+              } else {
+                expect(grants).toHaveLength(0);
+                expect(messages).toHaveLength(0);
+              }
+              throw rollback;
+            }),
+          ),
+        ).rejects.toBe(rollback);
+        // A failed commit leaves no visible decision, balance, grant or outgoing event.
+        await runWithContext(caller, () =>
+          service.transaction(async (tx) => {
+            const org = { organizationId: buyer };
+            const source = { ...org, sourceReference: orderId };
+            expect(await tx.rewardSourceEvaluation.count({ where: source })).toBe(0);
+            expect(await tx.rewardBalance.count({ where: { ...org, userId: ITEST_ACTOR } })).toBe(
+              0,
+            );
+            expect(await tx.reward.count({ where: source })).toBe(0);
+            expect(
+              await tx.outboxMessage.count({
+                where: { ...org, correlationId: event.correlationId },
+              }),
+            ).toBe(0);
+          }),
+        );
+      } finally {
+        owner.closeAllConnections();
+        await new Promise<void>((resolve) => owner.close(() => resolve()));
+      }
+    },
+  );
 
   it('preserves a credited purchase and one partial reversal across duplicate deliveries', async () => {
     const caller = createSystemContext({
@@ -744,8 +899,8 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
   });
   afterAll(async () => {
     try {
-      await service.client
-        .$executeRaw`DROP TABLE IF EXISTS ${schema}.reward_purchase_reservation_detail`;
+      await // ISOLATION-ALLOW-UNBOUNDED: both drops target only this run’s UUID-named fixture schema, without CASCADE.
+      service.client.$executeRaw`DROP TABLE IF EXISTS ${schema}.reward_purchase_reservation_detail`;
       await service.client.$executeRaw`DROP SCHEMA IF EXISTS ${schema}`;
     } finally {
       await service.stop();

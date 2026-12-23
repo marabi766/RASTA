@@ -25,6 +25,7 @@ import { AppModule } from './app.module';
 import { loadEconomicEnv, type EconomicEnv } from './config/env';
 import { LedgerService } from './ledger/ledger.service';
 import { EconomicGaugeSampler } from './observability/gauge-sampler';
+import { PurchaseRewardConsumer } from './consumers/purchase-reward.consumer';
 import { RewardTriggerConsumer } from './consumers/reward-trigger.consumer';
 import { SettlementAuthorityConsumer } from './consumers/settlement-authority.consumer';
 import { StatementSettlementConsumer } from './consumers/statement-settlement.consumer';
@@ -295,6 +296,7 @@ describe('province order access and worker lifecycle', () => {
         SettlementAuthorityConsumer,
         StatementSettlementConsumer,
         RewardTriggerConsumer,
+        PurchaseRewardConsumer,
         OutboxShutdown,
       ]);
       const factories = providers.filter((p) => tokens.has(p.provide));
@@ -390,6 +392,7 @@ describe('AppModule shutdown wiring (D-052)', () => {
       SettlementAuthorityConsumer,
       StatementSettlementConsumer,
       RewardTriggerConsumer,
+      PurchaseRewardConsumer,
       LedgerBalanceAudit,
       EconomicGaugeSampler,
       // Closed last, after the drain, by the same deadline (D-052 phase 4b):

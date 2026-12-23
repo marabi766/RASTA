@@ -5,6 +5,7 @@ import { ulid } from 'ulid';
 import { ERROR_CODES, ID_PREFIXES } from '@rasta/contracts';
 import {
   RastaError,
+  InternalTokenService,
   getContext,
   getOrganizationId,
   runUnscoped,
@@ -36,6 +37,10 @@ import { Prisma, type Reward, type RewardBalance, type RewardLevel } from '../ge
 import { reportAfterCommit } from '../prisma/commit-reporting';
 import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
+import { SourceFactsClient } from '../provenance/source-facts.client';
+import type { PurchasePointsDecision } from './purchase-points';
+import { previewPurchasePointsBreakdown } from './purchase-preview';
+import { reservePurchasePoints } from './purchase-reservation';
 import { readOwnedPurchaseReversal, type PurchaseReversal } from './purchase-reversal';
 import {
   createRewardRuleSchema,
@@ -743,6 +748,54 @@ export function assertVisibleRewardRules(
 export class RewardService {
   readonly moduleEnabled: boolean;
 
+  private readonly purchaseOwner?: SourceFactsClient;
+
+  /** Internal preview only. Never spend the result or infer the buyer from the caller. */
+  async previewOrderRewards(event: unknown) {
+    if (!this.purchaseOwner) return { eligible: false, reason: 'DISABLED' } as const;
+    return previewPurchasePointsBreakdown(
+      event,
+      {
+        marketplace: this.purchaseOwner,
+        db: this.prisma.client,
+        profile: this.env.RASTA_PROVINCE_PROFILE,
+      },
+      new Date(),
+    );
+  }
+
+  /** Only a verified order can select its buyer, rules and non-monetary amounts.
+   * Reservations and postings are committed together, never via the legacy grant worker. */
+  async processOrderRewards(event: unknown): Promise<PurchasePointsDecision> {
+    const mode = this.env.ECONOMIC_PURCHASE_REWARD_MODE;
+    if (!this.purchaseOwner || (mode !== 'RESERVE' && mode !== 'POINTS'))
+      return { eligible: false, reason: 'DISABLED' };
+    return reservePurchasePoints(
+      event,
+      {
+        db: this.prisma,
+        marketplace: this.purchaseOwner,
+        profile: this.env.RASTA_PROVINCE_PROFILE,
+        onReserved: async (tx, decision, occurredAt) => {
+          if (mode !== 'POINTS') return;
+          const { source, userId, candidates } = decision;
+          for (const candidate of candidates) {
+            const balance = await this.lockBalance(tx, source.organizationId, userId);
+            await this.recordGrant(
+              tx,
+              { ...source, userId, occurredAt },
+              candidate.ruleId,
+              candidate.periodKey,
+              balance,
+              { points: candidate.points, creditAmountMinor: 0n, monetised: false },
+            );
+          }
+        },
+      },
+      new Date(),
+    );
+  }
+
   // The legacy worker subscribes to both fleet and maintenance. Neither is
   // eligible in this fork. Enabling awards requires approved, scoped sources
   // and a replay policy for retained events, independent of module selection.
@@ -806,6 +859,24 @@ export class RewardService {
     @Inject(ENV) private readonly env: EconomicEnv,
   ) {
     this.moduleEnabled = env.RASTA_PROVINCE_PROFILE?.modules.includes('rewards') === true;
+    if (
+      this.moduleEnabled &&
+      env.RASTA_PROVINCE_PROFILE.modules.includes('parts') &&
+      env.MARKETPLACE_SERVICE_URL
+    ) {
+      this.purchaseOwner = new SourceFactsClient({
+        marketplaceBaseUrl: env.MARKETPLACE_SERVICE_URL,
+        maintenanceBaseUrl: undefined,
+        contractBaseUrl: undefined,
+        fleetBaseUrl: undefined,
+        timeoutMs: env.ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS,
+        tokens: new InternalTokenService(
+          env.INTERNAL_TOKEN_SECRET,
+          env.INTERNAL_TOKEN_ISSUER,
+          env.INTERNAL_TOKEN_TTL_SECONDS,
+        ),
+      });
+    }
   }
 
   // ==========================================================================
@@ -884,6 +955,139 @@ export class RewardService {
     return outcomes;
   }
 
+  /** Only called under the buyer balance lock, after entitlement and cap checks. */
+  private async recordGrant(
+    tx: ExtendedPrismaClient,
+    input: {
+      organizationId: string;
+      userId: string;
+      triggerEvent: string;
+      sourceReference: string;
+      occurredAt: Date;
+    },
+    ruleId: string,
+    periodKey: string,
+    balance: { totalPoints: number; levelId: string | null; lifetimeCreditMinor: bigint },
+    decision: { points: number; creditAmountMinor: bigint; monetised: boolean },
+  ): Promise<GrantOutcome> {
+    // Unreachable for a rule created since the check in `createRule`, and
+    // kept for one created before it: a verdict, so the consumer
+    // dead-letters it rather than retrying a number that will never fit.
+    if (!isStorableMinor(decision.creditAmountMinor)) {
+      throw RastaError.businessRule(
+        'This reward rule would pay more than the largest storable amount',
+        { ruleId },
+      );
+    }
+
+    // The running totals, not only this grant (Codex review of PR #121,
+    // finding 2): `total_points` is INTEGER and `lifetime_credit_minor` is
+    // BIGINT, and a sum past either failed as a numeric overflow — which
+    // the consumer took for transient and retried until the DLQ said
+    // MAX_RETRIES_EXCEEDED. A verdict instead, so it is dead-lettered as
+    // BUSINESS_RULE_VIOLATION at once. Checked under the balance lock,
+    // so the totals are still true when written.
+    if (
+      balance.totalPoints + decision.points > MAX_TOTAL_POINTS ||
+      !isStorableMinor(BigInt(balance.lifetimeCreditMinor) + decision.creditAmountMinor)
+    ) {
+      throw RastaError.businessRule(
+        'This grant would take the subject past the largest reward balance it can hold',
+        { ruleId },
+      );
+    }
+
+    const rewardId = `${ID_PREFIXES.reward}_${ulid()}`;
+    const grantedAt = new Date();
+
+    // The monetised half: credit the organization's wallet against the
+    // platform's reward expense account, exactly as docs/10 § 10.4's third
+    // example does. A reward is a real recorded cost, not a display number.
+    let journalId: string | null = null;
+    if (decision.monetised) {
+      const wallet = await this.wallets.resolveCounterpartyWallet(tx, input.organizationId, 'IRR');
+      const credited = await this.wallets.credit(tx, {
+        wallet,
+        amountMinor: decision.creditAmountMinor,
+        counterpartPurpose: 'REWARD_EXPENSE',
+        journalType: 'REWARD_GRANT',
+        description: `Reward ${rewardId} for ${input.triggerEvent}`,
+        postedBy: SERVICE_NAME,
+      });
+      journalId = credited.journalId;
+    }
+
+    await runUnscoped('a reward is granted from an event whose tenant is on the envelope', () =>
+      tx.reward.create({
+        data: {
+          id: rewardId,
+          organizationId: input.organizationId,
+          userId: input.userId,
+          ruleId,
+          triggerEvent: input.triggerEvent,
+          sourceReference: input.sourceReference,
+          points: decision.points,
+          creditAmountMinor: decision.creditAmountMinor,
+          currency: 'IRR',
+          monetised: decision.monetised,
+          journalId,
+          periodKey,
+          occurredAt: input.occurredAt,
+          grantedAt,
+        },
+      }),
+    );
+
+    const totalPoints = balance.totalPoints + decision.points;
+    const levelChange = await this.applyLevel(
+      tx,
+      input.organizationId,
+      input.userId,
+      totalPoints,
+      balance.levelId,
+      decision.creditAmountMinor,
+      grantedAt,
+    );
+
+    await this.ledger.enqueue(tx, {
+      eventName: ECONOMIC_EVENTS.REWARD_GRANTED,
+      aggregateId: rewardId,
+      organizationId: input.organizationId,
+      payload: {
+        rewardId,
+        organizationId: input.organizationId,
+        userId: input.userId,
+        ruleId,
+        triggerEvent: input.triggerEvent,
+        sourceReference: input.sourceReference,
+        points: decision.points,
+        creditAmountMinor: formatMinor(decision.creditAmountMinor),
+        currency: 'IRR',
+        monetised: decision.monetised,
+        journalId,
+        grantedAt: grantedAt.toISOString(),
+      },
+    });
+
+    reportAfterCommit(tx, () =>
+      rewardsGrantedTotal.inc({
+        service: SERVICE_NAME,
+        trigger: input.triggerEvent,
+        monetised: String(decision.monetised),
+      }),
+    );
+
+    return {
+      kind: 'GRANTED',
+      rewardId,
+      ruleId,
+      points: decision.points,
+      creditAmountMinor: decision.creditAmountMinor,
+      monetised: decision.monetised,
+      levelChangedTo: levelChange,
+    } as GrantOutcome;
+  }
+
   /**
    * One rule, one triggering fact, one transaction.
    *
@@ -953,126 +1157,7 @@ export class RewardService {
           return { kind: 'SKIPPED', reason: decision.reason, ruleId: rule.id } as GrantOutcome;
         }
 
-        // Unreachable for a rule created since the check in `createRule`, and
-        // kept for one created before it: a verdict, so the consumer
-        // dead-letters it rather than retrying a number that will never fit.
-        if (!isStorableMinor(decision.creditAmountMinor)) {
-          throw RastaError.businessRule(
-            'This reward rule would pay more than the largest storable amount',
-            { ruleId: rule.id },
-          );
-        }
-
-        // The running totals, not only this grant (Codex review of PR #121,
-        // finding 2): `total_points` is INTEGER and `lifetime_credit_minor` is
-        // BIGINT, and a sum past either failed as a numeric overflow — which
-        // the consumer took for transient and retried until the DLQ said
-        // MAX_RETRIES_EXCEEDED. A verdict instead, so it is dead-lettered as
-        // BUSINESS_RULE_VIOLATION at once. Checked under the balance lock,
-        // so the totals are still true when written.
-        if (
-          balance.totalPoints + decision.points > MAX_TOTAL_POINTS ||
-          !isStorableMinor(BigInt(balance.lifetimeCreditMinor) + decision.creditAmountMinor)
-        ) {
-          throw RastaError.businessRule(
-            'This grant would take the subject past the largest reward balance it can hold',
-            { ruleId: rule.id },
-          );
-        }
-
-        const rewardId = `${ID_PREFIXES.reward}_${ulid()}`;
-        const grantedAt = new Date();
-
-        // The monetised half: credit the organization's wallet against the
-        // platform's reward expense account, exactly as docs/10 § 10.4's third
-        // example does. A reward is a real recorded cost, not a display number.
-        let journalId: string | null = null;
-        if (decision.monetised) {
-          const wallet = await this.wallets.resolveCounterpartyWallet(
-            tx,
-            input.organizationId,
-            'IRR',
-          );
-          const credited = await this.wallets.credit(tx, {
-            wallet,
-            amountMinor: decision.creditAmountMinor,
-            counterpartPurpose: 'REWARD_EXPENSE',
-            journalType: 'REWARD_GRANT',
-            description: `Reward ${rewardId} for ${input.triggerEvent}`,
-            postedBy: SERVICE_NAME,
-          });
-          journalId = credited.journalId;
-        }
-
-        await runUnscoped('a reward is granted from an event whose tenant is on the envelope', () =>
-          tx.reward.create({
-            data: {
-              id: rewardId,
-              organizationId: input.organizationId,
-              userId: input.userId,
-              ruleId: rule.id,
-              triggerEvent: input.triggerEvent,
-              sourceReference: input.sourceReference,
-              points: decision.points,
-              creditAmountMinor: decision.creditAmountMinor,
-              currency: 'IRR',
-              monetised: decision.monetised,
-              journalId,
-              periodKey,
-              occurredAt: input.occurredAt,
-              grantedAt,
-            },
-          }),
-        );
-
-        const totalPoints = balance.totalPoints + decision.points;
-        const levelChange = await this.applyLevel(
-          tx,
-          input.organizationId,
-          input.userId,
-          totalPoints,
-          balance.levelId,
-          decision.creditAmountMinor,
-          grantedAt,
-        );
-
-        await this.ledger.enqueue(tx, {
-          eventName: ECONOMIC_EVENTS.REWARD_GRANTED,
-          aggregateId: rewardId,
-          organizationId: input.organizationId,
-          payload: {
-            rewardId,
-            organizationId: input.organizationId,
-            userId: input.userId,
-            ruleId: rule.id,
-            triggerEvent: input.triggerEvent,
-            sourceReference: input.sourceReference,
-            points: decision.points,
-            creditAmountMinor: formatMinor(decision.creditAmountMinor),
-            currency: 'IRR',
-            monetised: decision.monetised,
-            journalId,
-            grantedAt: grantedAt.toISOString(),
-          },
-        });
-
-        reportAfterCommit(tx, () =>
-          rewardsGrantedTotal.inc({
-            service: SERVICE_NAME,
-            trigger: input.triggerEvent,
-            monetised: String(decision.monetised),
-          }),
-        );
-
-        return {
-          kind: 'GRANTED',
-          rewardId,
-          ruleId: rule.id,
-          points: decision.points,
-          creditAmountMinor: decision.creditAmountMinor,
-          monetised: decision.monetised,
-          levelChangedTo: levelChange,
-        } as GrantOutcome;
+        return this.recordGrant(tx, input, rule.id, periodKey, balance, decision);
       });
     } catch (error) {
       // `(rule_id, source_reference)` is unique: a replayed event, or a second
