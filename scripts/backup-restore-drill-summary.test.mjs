@@ -391,6 +391,63 @@ test('summary CLI: exit 0 only for a passing run; stdout is the allowlisted mark
   }
 });
 
+test('summary CLI rebuilds isolated recovery steps from closed names and never counts a province drill as monthly evidence', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'drill-summary-cli-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const report = {
+    ...passingReport(REGISTRY),
+    fixture: 'synthetic provincial tenant markers',
+  };
+  const supplemental = runSummary(directory, report, '0');
+  assert.equal(supplemental.status, 1);
+  assert.match(supplemental.stdout, /FAILED/);
+  assert.doesNotMatch(supplemental.stdout, /PASSED|stopped during/);
+  const check = { phase: 'archive restore', database: 'rasta_audit', steps: SENTINELS };
+  const interrupted = runSummary(
+    directory,
+    {
+      ...report,
+      passed: false,
+      // Even an inconsistent cleanup pass cannot retire an in-flight checkpoint.
+      cleanup: { passed: true },
+      provinceCheck: check,
+    },
+    '137',
+  );
+  assert.equal(interrupted.status, 1);
+  assert.match(interrupted.stdout, /archive restore \(rasta_audit\)/);
+  assert.match(interrupted.stdout, /Never resume a partial import/);
+  assert.match(interrupted.stdout, /--cleanup-from/);
+  const mismatch = runSummary(
+    directory,
+    {
+      ...report,
+      passed: false,
+      provinceFailure: { ...check, phase: 'tenant marker check', database: SENTINELS[0] },
+    },
+    '1',
+  );
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stdout, /both tenant markers.*swapped/);
+  assert.match(mismatch.stdout, /fresh empty isolated target/);
+  assert.doesNotMatch(mismatch.stdout, /--cleanup-from/);
+  const forged = runSummary(
+    directory,
+    {
+      ...report,
+      provinceFailure: { ...check, phase: SENTINELS[1] },
+    },
+    '0',
+  );
+  assert.equal(forged.status, 1);
+  assert.match(forged.stdout, /incomplete run/);
+  assert.doesNotMatch(forged.stdout, /rasta_audit/);
+  for (const result of [supplemental, interrupted, mismatch, forged]) {
+    assert.equal(result.stderr, '');
+    assert.doesNotMatch(result.stdout, /SENTINEL|restartRecommendation|isolated-rehearsal/);
+  }
+});
+
 test('summary CLI: a bad command line is refused by position, never repeated', () => {
   const secret = 'SENTINEL_ARGUMENT_/tmp/secret';
   for (const argv of [
