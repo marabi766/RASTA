@@ -54,6 +54,7 @@ import {
   ruleForEvent,
   ruleForKey,
   rulesForProfile,
+  SETTLEMENT_COMPLETED_RULE,
   subscribedTopics,
   TEMPLATE_CATALOGUE_VERSION,
   type NotificationRule,
@@ -124,10 +125,12 @@ const RULES = [
   RETURN_RESOLVED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
+  SETTLEMENT_COMPLETED_RULE,
 ] as const;
 
 const financeEvents = [
   'INSPECTION_EXPIRING',
+  'SETTLEMENT_COMPLETED',
   'PAYMENT_COMPLETED',
   'PAYMENT_FAILED',
   'PAYMENT_REFUND_UNRECONCILED',
@@ -139,29 +142,31 @@ const financeEvents = [
 ];
 
 describe('rule catalogue', () => {
-  it.each([REWARD_GRANTED_RULE, REWARD_LEVEL_CHANGED_RULE, INSURANCE_RECORDED_RULE])(
-    'requires scoped in-app consent for $ruleKey and honours a more specific refusal',
-    (rule) => {
-      const enabled = {
-        scope: 'GLOBAL',
-        scopeKey: null,
-        channel: 'IN_APP',
-        enabled: true,
-      } as const;
-      const category = { ...enabled, scope: 'CATEGORY', scopeKey: rule.category } as const;
-      const specific = { ...enabled, scope: 'RULE', scopeKey: rule.ruleKey } as const;
-      const allowed = (rows: Parameters<typeof resolvePreference>[0]): boolean =>
-        resolvePreference(rows, rule, 'IN_APP', CHANNEL_DEFAULTS).enabled;
-      expect(allowed([])).toBe(false);
-      expect(allowed([enabled])).toBe(false);
-      expect(allowed([{ ...category, scopeKey: 'EXPIRY' }])).toBe(false);
-      expect(allowed([{ ...category, scopeKey: 'CLAIMS' }])).toBe(false);
-      expect(allowed([category])).toBe(true);
-      expect(allowed([specific])).toBe(true);
-      expect(allowed([category, { ...specific, enabled: false }])).toBe(false);
-      expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
-    },
-  );
+  it.each([
+    REWARD_GRANTED_RULE,
+    REWARD_LEVEL_CHANGED_RULE,
+    INSURANCE_RECORDED_RULE,
+    SETTLEMENT_COMPLETED_RULE,
+  ])('requires scoped in-app consent for $ruleKey and honours a more specific refusal', (rule) => {
+    const enabled = {
+      scope: 'GLOBAL',
+      scopeKey: null,
+      channel: 'IN_APP',
+      enabled: true,
+    } as const;
+    const category = { ...enabled, scope: 'CATEGORY', scopeKey: rule.category } as const;
+    const specific = { ...enabled, scope: 'RULE', scopeKey: rule.ruleKey } as const;
+    const allowed = (rows: Parameters<typeof resolvePreference>[0]): boolean =>
+      resolvePreference(rows, rule, 'IN_APP', CHANNEL_DEFAULTS).enabled;
+    expect(allowed([])).toBe(false);
+    expect(allowed([enabled])).toBe(false);
+    expect(allowed([{ ...category, scopeKey: 'EXPIRY' }])).toBe(false);
+    expect(allowed([{ ...category, scopeKey: 'CLAIMS' }])).toBe(false);
+    expect(allowed([category])).toBe(true);
+    expect(allowed([specific])).toBe(true);
+    expect(allowed([category, { ...specific, enabled: false }])).toBe(false);
+    expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
+  });
 
   it.each([
     ['RULE', 'order.created'],
@@ -405,6 +410,7 @@ describe('rule catalogue', () => {
       'RETURN_RESOLVED',
       'REWARD_GRANTED',
       'REWARD_LEVEL_CHANGED',
+      'SETTLEMENT_COMPLETED',
     ]);
     expect(RULES_BY_KEY.size).toBe(RULES.length);
     expect(ruleForEvent('BREAKDOWN_REPORTED')).toBeUndefined();
@@ -960,6 +966,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
   });
 
   it.each([
+    ['settlementCompletedPayload', SETTLEMENT_COMPLETED_RULE],
     ['paymentCompletedPayload', PAYMENT_COMPLETED_RULE],
     ['paymentFailedPayload', PAYMENT_FAILED_RULE],
     ['paymentReconciliationEscalatedPayload', PAYMENT_RECONCILIATION_ESCALATED_RULE],

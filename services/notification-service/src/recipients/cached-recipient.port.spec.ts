@@ -28,12 +28,14 @@ const query: RecipientQuery = {
 };
 
 describe('CachedRecipientPort', () => {
-  it('never shares personal lookups with the role cache', async () => {
+  it('never shares personal or role-restricted lookups with the role cache', async () => {
     const inner = counting();
     const cached = new CachedRecipientPort(inner, 60_000, () => 0);
     const group = await cached.resolve(query);
     const personal = await cached.resolve({ ...query, matchesUser: () => true });
     expect(personal).not.toBe(group);
+    const restricted = await cached.resolve({ ...query, excludedRoles: ['AUDITOR'] });
+    expect(restricted).not.toBe(group);
     expect(await cached.resolve(query)).toBe(group);
   });
 

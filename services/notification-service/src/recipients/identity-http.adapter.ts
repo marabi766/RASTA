@@ -98,6 +98,7 @@ export class IdentityHttpRecipientAdapter implements RecipientPort {
 
   async resolve(query: RecipientQuery): Promise<RecipientResolution> {
     const merged = new Map<string, RecipientCandidate>();
+    const excludedUsers = new Set<string>();
 
     // Minted once per resolution and reused across roles and pages: the same
     // target, the same organization, and a TTL far longer than the call. The
@@ -122,10 +123,25 @@ export class IdentityHttpRecipientAdapter implements RecipientPort {
           );
         }
 
+        // A denial on any fetched page overrides earlier and later grants.
+        // Check the whole page before a full list can short-circuit the scan.
+        if (query.excludedRoles?.length) {
+          for (const user of result.items) {
+            if (
+              user.status !== 'ACTIVE' ||
+              query.excludedRoles.some((excluded) => user.roles.includes(excluded))
+            ) {
+              excludedUsers.add(user.id);
+              merged.delete(user.id);
+            }
+          }
+        }
+
         for (const user of result.items) {
           // Verify both filters before a row can claim a user's address or
           // count toward the limit, even if identity ignored the query.
           if (user.status !== 'ACTIVE' || !user.roles.includes(role)) continue;
+          if (excludedUsers.has(user.id)) continue;
           if (query.matchesUser) {
             if (!query.matchesUser(user.id, user.roles)) continue;
             return { recipients: [{ userId: user.id, role, email: null }], truncated: false };

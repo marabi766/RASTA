@@ -24,7 +24,8 @@ export class CachedRecipientPort implements RecipientPort {
   ) {}
 
   async resolve(query: RecipientQuery): Promise<RecipientResolution> {
-    if (query.fresh || query.matchesUser || this.ttlMs <= 0) return this.inner.resolve(query);
+    if (query.fresh || query.matchesUser || query.excludedRoles || this.ttlMs <= 0)
+      return this.inner.resolve(query);
 
     const key = `${query.organizationId}\x00${query.roles.join(',')}\x00${query.limit}`;
     const now = this.clock();

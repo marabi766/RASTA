@@ -180,6 +180,32 @@ describe('IdentityHttpRecipientAdapter', () => {
     expect(result.recipients).toEqual([{ userId: 'USR_2', role: 'FLEET_MANAGER', email: null }]);
   });
 
+  it('honours conflicting auditor grants in either role lookup before the recipient limit', async () => {
+    const roles = ['ORGANIZATION_ADMIN', 'UNION_ADMIN'];
+    const { fetch } = fakeFetch((url, call) => {
+      const role = url.searchParams.get('role')!;
+      return jsonResponse({
+        items: [
+          user('USR_1', call === 1 ? [role, 'AUDITOR'] : [role]),
+          ...(call === 2 ? [user('USR_3', [role])] : []),
+          user('USR_2', call === 2 ? [role, 'AUDITOR'] : [role]),
+        ],
+        hasMore: false,
+      });
+    });
+    const adapter = new IdentityHttpRecipientAdapter(
+      { baseUrl: 'http://identity.test:3101', timeoutMs: 1000 },
+      tokens,
+      fetch,
+    );
+    await expect(
+      adapter.resolve({ ...query, roles, excludedRoles: ['AUDITOR'], limit: 1 }),
+    ).resolves.toEqual({
+      recipients: [{ userId: 'USR_3', role: 'UNION_ADMIN', email: 'usr_3@example.test' }],
+      truncated: false,
+    });
+  });
+
   it('merges a user holding several roles once, credited to the first role that matched', async () => {
     const { fetch } = fakeFetch(() =>
       jsonResponse({

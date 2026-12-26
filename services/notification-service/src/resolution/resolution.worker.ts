@@ -221,6 +221,7 @@ export class ResolutionWorker implements OnApplicationShutdown {
         this.recipients.resolve({
           organizationId: intent.organizationId,
           roles: rule.recipientRoles,
+          ...(rule.excludedRoles ? { excludedRoles: rule.excludedRoles } : {}),
           ...(matchesUser ? { matchesUser } : {}),
           ...(rule.requiresScopedOptIn ? { fresh: true } : {}),
           limit: this.options.maxRecipients,
@@ -240,7 +241,18 @@ export class ResolutionWorker implements OnApplicationShutdown {
       );
     }
 
-    const eligible = resolved.recipients.filter(({ role }) => rule.recipientRoles.includes(role));
+    // A conflicting row from the directory must veto every grant for that user.
+    const { excludedRoles } = rule;
+    const excludedUsers = excludedRoles
+      ? new Set(
+          resolved.recipients
+            .filter(({ role }) => excludedRoles.includes(role))
+            .map(({ userId }) => userId),
+        )
+      : undefined;
+    const eligible = resolved.recipients.filter(
+      ({ userId, role }) => rule.recipientRoles.includes(role) && !excludedUsers?.has(userId),
+    );
     // Recheck at the dispatch boundary even if the directory ignores the selector.
     const candidates = matchesUser
       ? eligible.filter(({ userId, role }) => matchesUser(userId, [role])).slice(0, 1)

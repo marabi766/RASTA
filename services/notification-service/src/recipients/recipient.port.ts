@@ -37,6 +37,8 @@ export interface RecipientResolution {
 export interface RecipientQuery {
   /** Recheck active membership for sensitive notices. */
   readonly fresh?: boolean;
+  /** Check the full tenant membership before merging roles or limiting results. */
+  readonly excludedRoles?: readonly string[];
   /** Select a single personal recipient before applying the fan-out limit. */
   readonly matchesUser?: (userId: string, roles: readonly string[]) => boolean;
   readonly organizationId: string;
