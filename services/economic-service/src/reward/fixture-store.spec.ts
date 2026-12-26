@@ -28,6 +28,7 @@ describe('isolated reward fixture storage', () => {
     });
     runWithContext({ ...system, organizationId: other }, () => {
       expect(store.read(organizationId)).toBeNull();
+      expect(store.replace(organizationId, record, 'other')).toBe(false);
       expect(store.remove(organizationId, record)).toBe(false);
       expect(store.read(other)).toBeNull();
       expect(store.create(other, record)).toBe(true);
@@ -42,6 +43,7 @@ describe('isolated reward fixture storage', () => {
     const denied = () => {
       expect(store.create(organizationId, 'row')).toBe(false);
       expect(store.read(organizationId)).toBeNull();
+      expect(store.replace(organizationId, 'row', 'other')).toBe(false);
       expect(store.remove(organizationId, 'row')).toBe(false);
     };
     denied();
@@ -66,8 +68,8 @@ describe('isolated reward fixture storage', () => {
       expect(store.create(organizationId, stale)).toBe(true);
       expect(reopened.create(organizationId, current)).toBe(false);
       expect(reopened.read(organizationId)).toBe(stale);
-      expect(reopened.remove(organizationId, stale)).toBe(true);
-      expect(reopened.create(organizationId, current)).toBe(true);
+      expect(reopened.replace(organizationId, stale, current)).toBe(true);
+      expect(store.replace(organizationId, stale, 'lost update')).toBe(false);
       expect(store.remove(organizationId, stale)).toBe(false);
       expect(store.read(organizationId)).toBe(current);
       expect(store.remove(organizationId, current)).toBe(true);
@@ -81,6 +83,9 @@ describe('isolated reward fixture storage', () => {
       expect(store.create(organizationId, '')).toBe(false);
       expect(store.create(organizationId, '\ud800')).toBe(false);
       expect(store.create(organizationId, '\ufffd')).toBe(true);
+      expect(store.replace(organizationId, '\ud800', 'other')).toBe(false);
+      expect(store.replace(organizationId, '\ufffd', '\ud800')).toBe(false);
+      expect(store.replace(organizationId, '\ufffd', exact + 'a')).toBe(false);
       expect(store.remove(organizationId, '\ud800')).toBe(false);
       expect(store.remove(organizationId, '\ufffd')).toBe(true);
       expect(store.create(organizationId, exact)).toBe(true);

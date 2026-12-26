@@ -817,10 +817,11 @@ describe('pending local reward deliveries', () => {
 
   it('keeps production and non-SYSTEM callers out of storage', async () => {
     const { batch, recovery } = retainedFixture();
-    const store = { read: jest.fn(), create: jest.fn(), remove: jest.fn() };
+    const store = { read: jest.fn(), create: jest.fn(), replace: jest.fn(), remove: jest.fn() };
     const denied = async (journal: RewardFixtureJournal) => {
       expect(journal.stage(batch, asOf)).toBe(false);
       expect(await journal.resume(scope, recovery)).toBeNull();
+      expect(await journal.run(scope, recovery, 1)).toBeNull();
     };
     await denied(new RewardFixtureJournal(store, env));
     await runWithContext(system, () =>
@@ -828,6 +829,7 @@ describe('pending local reward deliveries', () => {
     );
     expect(store.create).not.toHaveBeenCalled();
     expect(store.read).not.toHaveBeenCalled();
+    expect(store.replace).not.toHaveBeenCalled();
     expect(store.remove).not.toHaveBeenCalled();
   });
 });

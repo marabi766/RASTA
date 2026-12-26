@@ -107,6 +107,18 @@ export function openPendingFixtureStore(directory: string): PendingFixtureStore 
         );
       });
     },
+    replace(organizationId, expected, record) {
+      return access(organizationId, false, (db) => {
+        const previous = bytes(expected);
+        const next = bytes(record);
+        if (!previous || !next) return false;
+        return (
+          db
+            .prepare('UPDATE pending SET record = ? WHERE organization_id = ? AND record = ?')
+            .run(next, organizationId, previous).changes === 1
+        );
+      });
+    },
     remove(organizationId, expected) {
       return access(organizationId, false, (db) => {
         const value = bytes(expected);
