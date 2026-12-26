@@ -40,6 +40,7 @@ const INVALID_DUMPS = 'Invalid or mismatched restore dumps or manifest.';
  * @typedef {{
  *   modules: string[],
  *   services: string[],
+ *   notificationAssetSetting?: string,
  *   databaseSettings: {runtime: string[], migrator: string[]}
  * }} BundlePlan
  * @typedef {{profileDigest: string, targets: string[]}} RestoreManifest
@@ -89,9 +90,11 @@ export async function prepareBundle(source, readStems = databaseServiceStems) {
   }
 
   const settings = [...registeredDatabaseSettings(stems)].sort();
+  const notificationAssetSetting = config.provinceNotificationAssetSetting(profile);
   const plan = {
     modules: [...profile.modules].sort(),
     services,
+    ...(notificationAssetSetting ? { notificationAssetSetting } : {}),
     databaseSettings: {
       runtime: settings.filter((name) => !name.endsWith('_MIGRATOR')),
       migrator: settings.filter((name) => name.endsWith('_MIGRATOR')),

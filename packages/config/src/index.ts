@@ -135,6 +135,7 @@ export {
   parseProvinceProfile,
   provinceApiModule,
   provinceAssetOperation,
+  provinceNotificationAssetSetting,
   provinceServices,
 } from './province-profile';
 export {

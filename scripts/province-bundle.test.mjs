@@ -74,6 +74,11 @@ function appPathsFor(modules) {
   }
   if (modules.includes('rfq')) Object.assign(paths, rfqPages);
   if (modules.includes('rewards')) Object.assign(paths, rewardPages);
+  if (modules.includes('insurance')) {
+    paths['/assets/page'] = 'app/assets/page.js';
+    paths['/assets/[id]/page'] = 'app/assets/[id]/page.js';
+    paths['/assets/[id]/timeline/page'] = 'app/assets/[id]/timeline/page.js';
+  }
   return paths;
 }
 
@@ -213,6 +218,7 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
     return run(join(import.meta.dirname, 'province-bundle.mjs'), [stage, output], {
       RASTA_PROVINCE_PROFILE: profile(modules, provinceId),
       RASTA_PROVINCE_BUILD_SHA256: digest ?? undefined,
+      ASSET_SERVICE_URL: 'https://' + marker + '.invalid',
       DATABASE_URL_ASSET: url,
       DATABASE_URL_ASSET_MIGRATOR: marker,
       POSTGRES_PASSWORD_ASSET_MIGRATOR: marker,
@@ -308,6 +314,60 @@ for (const [modules, services] of [
     );
     assert.equal(pack(['insurance']).status, 1);
     assert.ok(existsSync(join(runtime, 'supplier-service/dist/main.js')));
+  });
+}
+
+for (const modules of [['insurance'], ['parts', 'procurement', 'rfq']]) {
+  test(modules.join('+') + ' scopes the notification asset origin to insurance', (t) => {
+    const app = 'notification-service';
+    const enabled = modules.includes('insurance');
+    const origin = 'https://asset.invalid/';
+    const { pack, runtime, start } = fixture(t, modules, (build) => {
+      put(
+        join(build, app, 'dist/main.js'),
+        "process.stdout.write(process.env.ASSET_SERVICE_URL === 'https://asset.invalid/' ? 'selected' : process.env.ASSET_SERVICE_URL === undefined ? 'absent' : 'unexpected');",
+      );
+    });
+    const result = pack();
+    assert.equal(result.status, 0, result.stderr);
+    for (const name of readdirSync(runtime)) {
+      const selection = readFileSync(join(runtime, name, 'selection.json'), 'utf8');
+      assert.doesNotMatch(selection, /offline-private-canary/);
+      assert.equal(
+        JSON.parse(selection).notificationAssetSetting,
+        enabled && name === app ? 'ASSET_SERVICE_URL' : undefined,
+      );
+    }
+
+    const env = {
+      RASTA_PROVINCE_PROFILE: profile(modules),
+      DATABASE_URL_NOTIFICATION: 'postgresql://rasta_notification@db.invalid/rasta_notification',
+    };
+    const absent = start(app, env);
+    assert.equal(absent.status, 0, absent.stderr);
+    assert.equal(absent.stdout, 'absent');
+    const configured = start(app, { ...env, ASSET_SERVICE_URL: origin });
+    assert.equal(configured.status, 0, configured.stderr);
+    assert.equal(configured.stdout, enabled ? 'selected' : 'absent');
+    if (enabled) {
+      for (const invalid of [
+        'https://' + marker + '@asset.invalid',
+        origin + 'v1/..',
+        origin + '?' + marker,
+        origin + '#' + marker,
+        'ftp://asset.invalid',
+      ]) {
+        const rejected = start(app, { ...env, ASSET_SERVICE_URL: invalid });
+        assert.equal(rejected.status, 1);
+        assert.equal(rejected.stdout, '');
+        assert.equal(rejected.stderr, 'Invalid province runtime configuration.\n');
+      }
+    }
+    const path = join(runtime, app, 'selection.json');
+    const changed = JSON.parse(readFileSync(path, 'utf8'));
+    changed.notificationAssetSetting = enabled ? 'IDENTITY_SERVICE_URL' : 'ASSET_SERVICE_URL';
+    put(path, JSON.stringify(changed));
+    assert.equal(start(app, { ...env, ASSET_SERVICE_URL: origin }).status, 1);
   });
 }
 

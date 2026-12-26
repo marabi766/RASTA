@@ -79,6 +79,7 @@ for (const { modules, dependencies } of [
     assert.deepEqual(JSON.parse(result.stdout), {
       modules,
       services,
+      ...(modules.includes('insurance') ? { notificationAssetSetting: 'ASSET_SERVICE_URL' } : {}),
       databaseSettings: {
         runtime: stems.map((stem) => `DATABASE_URL_${stem}`),
         migrator: stems

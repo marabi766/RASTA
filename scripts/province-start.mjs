@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 
 const WEB_PACKAGE = '@rasta/web';
 const GATEWAY_PACKAGE = '@rasta/api-gateway';
+const NOTIFICATION_PACKAGE = '@rasta/notification-service';
 const DATABASE_PREFIX = 'DATABASE_URL_';
 const TARGET_PARAMETERS = new Set([
   'user',
@@ -50,7 +51,7 @@ function databaseOwner(setting) {
 }
 
 /**
- * @typedef {{digest: string, databaseSetting: string | null}} Selection
+ * @typedef {{digest: string, databaseSetting: string | null, notificationAssetSetting?: string}} Selection
  * @param {ReadonlySet<string>} services
  * @param {string} digest
  * @param {string} packageName
@@ -90,6 +91,15 @@ export function recoveryPreflight(services, digest, readApplication) {
   });
 }
 
+/** Internal clients supply the whole path. Reject even paths a URL parser normalizes away.
+ * @param {typeof import('../packages/config/dist/index.js')} config
+ * @param {string | undefined} value
+ */
+function checkServiceOrigin(config, value) {
+  const url = config.serviceUrlSchema.parse(value);
+  if (!/^https?:\/\/[^\s/?#@\\]+\/?$/i.test(url)) throw new Error('Expected service origin.');
+}
+
 /**
  * @param {typeof import('../packages/config/dist/index.js')} config
  * @param {string} packageName
@@ -107,11 +117,14 @@ function checkRuntime(config, packageName, selection, env) {
     selection,
   );
   if (packageName === '@rasta/marketplace-service') {
-    // The internal client supplies the path. Do not let a query or fragment swallow it.
-    const supplier = config.serviceUrlSchema.parse(env.SUPPLIER_SERVICE_URL);
-    if (!/^https?:\/\/[^\s/?#@\\]+\/?$/i.test(supplier)) {
-      throw new Error('Expected supplier service origin.');
-    }
+    checkServiceOrigin(config, env.SUPPLIER_SERVICE_URL);
+  }
+  const assetSetting =
+    packageName === NOTIFICATION_PACKAGE
+      ? config.provinceNotificationAssetSetting(profile)
+      : undefined;
+  if (selection.notificationAssetSetting !== assetSetting) {
+    throw new Error('Unexpected notification asset setting.');
   }
   for (const [name, value] of Object.entries(env)) {
     if (name === own) continue;
@@ -138,6 +151,12 @@ function checkRuntime(config, packageName, selection, env) {
     ) {
       throw new Error('Expected the service runtime role and database.');
     }
+  }
+  if (packageName === NOTIFICATION_PACKAGE) {
+    // Ignore inherited endpoints outside insurance. A missing selected origin
+    // leaves recording intents pending in the notification worker.
+    if (!assetSetting) delete env.ASSET_SERVICE_URL;
+    else if (env[assetSetting] !== undefined) checkServiceOrigin(config, env[assetSetting]);
   }
 }
 

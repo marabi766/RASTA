@@ -223,7 +223,12 @@ async function assemble(args, env) {
       if (databaseSetting && !plan.databaseSettings.runtime.includes(databaseSetting))
         throw new Error();
       copyDeployment(stage, target, app, plan.modules);
-      writeFileSync(join(target, 'selection.json'), JSON.stringify({ digest, databaseSetting }));
+      const notificationAssetSetting =
+        app === 'notification-service' ? plan.notificationAssetSetting : undefined;
+      writeFileSync(
+        join(target, 'selection.json'),
+        JSON.stringify({ digest, databaseSetting, notificationAssetSetting }),
+      );
     }
     // Measure the actual relocated bytes before exposing any runtime directory.
     current = 'build digest';

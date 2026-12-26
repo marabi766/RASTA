@@ -88,6 +88,13 @@ export function provinceServices(profile: ProvinceProfile): ReadonlySet<Province
   return new Set([...SHARED_SERVICES, ...profile.modules.flatMap((m) => MODULE_SERVICES[m])]);
 }
 
+/** Asset is shared, but only insurance notifications need the direct ownership lookup. */
+export function provinceNotificationAssetSetting(
+  profile: ProvinceProfile,
+): 'ASSET_SERVICE_URL' | undefined {
+  return profile.modules.includes('insurance') ? 'ASSET_SERVICE_URL' : undefined;
+}
+
 /** Validate an explicit profile at startup and retain exactly the requested modules. */
 export function parseProvinceProfile(input: unknown): ProvinceProfile {
   if (
