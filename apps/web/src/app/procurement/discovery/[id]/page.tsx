@@ -31,7 +31,12 @@ import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
 import { formatScaledDecimal, formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import type { ReadResult } from '@/server/assets';
-import { canReadRfqApprovalStatus, fetchRfqApprovalStatus } from '@/server/rfq-approval-status';
+import {
+  APPROVAL_HISTORY,
+  type ApprovalRound,
+  canReadRfqApprovalStatus,
+  fetchRfqApprovalStatus,
+} from '@/server/rfq-approval-status';
 import { mintRfqCancelOptions, type RfqCancelOptions } from '@/server/rfq-cancel';
 import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
 import {
@@ -106,7 +111,7 @@ const openingQuery = z.strictObject({ side: z.literal('BUYER'), opening: z.liter
 type BuyerPanelHref = (
   panel:
     | { review: '1'; assess?: '1' }
-    | { approvals: '1' }
+    | { approvals: string }
     | { evaluation: '1'; ranked?: string }
     | { evaluation: ComparisonMode },
 ) => string;
@@ -166,9 +171,11 @@ export default async function RfqPage(props: {
       ...origin,
       ...panel,
     });
+  const approvalPanelHref = (approvals: string): string =>
+    buyerPanelHref({ approvals }) + '#rfq-approvals';
   const approvalHref =
     result.kind === 'OK' && side === 'BUYER' && canReadRfqApprovalStatus(session, result.data)
-      ? buyerPanelHref({ approvals: '1' }) + '#rfq-approvals'
+      ? approvalPanelHref(APPROVAL_HISTORY)
       : null;
   return (
     <AppShell
@@ -292,12 +299,24 @@ export default async function RfqPage(props: {
                 description="مراحل بررسی و نتیجهٔ هر درخواست را اینجا ببینید. تأیید درخواست به معنای صدور سفارش خرید نیست."
               >
                 {query.side === 'BUYER' &&
-                query.approvals === '1' &&
+                query.approvals !== undefined &&
                 query.review === undefined &&
                 query.assess === undefined &&
                 query.evaluation === undefined &&
                 query.ranked === undefined ? (
-                  await approvalProgress(session, result.data)
+                  <div className="space-y-3">
+                    {query.approvals !== APPROVAL_HISTORY && (
+                      <ButtonLink tone="quiet" href={approvalHref}>
+                        بازگشت به همهٔ درخواست‌های تأیید
+                      </ButtonLink>
+                    )}
+                    {await approvalProgress(
+                      session,
+                      result.data,
+                      query.approvals,
+                      approvalPanelHref,
+                    )}
+                  </div>
                 ) : (
                   <ButtonLink href={approvalHref}>
                     {result.data.status === 'AWARDED'
@@ -313,11 +332,6 @@ export default async function RfqPage(props: {
     </AppShell>
   );
 }
-
-type ApprovalRound = Extract<
-  Awaited<ReturnType<typeof fetchRfqApprovalStatus>>,
-  { kind: 'OK' }
->['data']['items'][number];
 
 const comparableTerms = [
   ['rfqVersion', 'نسخه استعلام'],
@@ -360,8 +374,15 @@ function approvalChanges(
   );
 }
 
-async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<React.JSX.Element> {
-  const result = await fetchRfqApprovalStatus(session, rfq);
+async function approvalProgress(
+  session: WebSession,
+  rfq: RfqDetail,
+  selection: string | string[],
+  approvalPanelHref: (approvals: string) => string,
+): Promise<React.JSX.Element> {
+  const result = await fetchRfqApprovalStatus(session, rfq, selection);
+  if (result.kind === 'NOT_FOUND')
+    return <Alert tone="warning">شرایط ثبت‌شده برای این رسید در دسترس نیست.</Alert>;
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
     return (
       <ProcurementReadError
@@ -375,8 +396,8 @@ async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<Re
   return (
     <div dir="rtl" className="space-y-4">
       {result.data.items.map(({ status, currentStepOrder, steps, terms, ...details }, index) => (
-        <div key={result.data.items.length - index} className="space-y-3">
-          <h3 className="font-semibold">درخواست {formatCount(result.data.items.length - index)}</h3>
+        <div key={details.requestNumber} className="space-y-3">
+          <h3 className="font-semibold">درخواست {formatCount(details.requestNumber)}</h3>
           {status === 'APPROVED' && <p className="font-medium">درخواست تأیید شد.</p>}
           {'receipt' in details && (
             <>
@@ -392,6 +413,11 @@ async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<Re
                   <ProcurementTime value={details.receipt.issuedAt} />
                 </Fact>
               </dl>
+              {selection === APPROVAL_HISTORY && details.receiptTag && (
+                <ButtonLink tone="quiet" href={approvalPanelHref(details.receiptTag)}>
+                  مشاهدهٔ شرایط ثبت‌شدهٔ این سفارش
+                </ButtonLink>
+              )}
             </>
           )}
           {status === 'REJECTED' && (
@@ -403,11 +429,7 @@ async function approvalProgress(session: WebSession, rfq: RfqDetail): Promise<Re
             <>
               <h4 className="font-semibold">شرایط ثبت‌شده هنگام درخواست</h4>
               {/* Newest first. Never skip a hidden or unrelated round to infer a resubmission. */}
-              {approvalChanges(
-                terms,
-                result.data.items[index + 1],
-                result.data.items.length - index - 1,
-              )}
+              {approvalChanges(terms, result.data.items[index + 1], details.requestNumber - 1)}
               <dl className="grid gap-3 sm:grid-cols-2">
                 <Fact label="نسخه استعلام">{formatCount(terms.rfqVersion)}</Fact>
                 <Fact label="شناسه تأمین‌کننده">
