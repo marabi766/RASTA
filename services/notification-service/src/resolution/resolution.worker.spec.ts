@@ -166,6 +166,7 @@ async function counter(name: string, labels: Record<string, string>): Promise<nu
 describe('policy recording at dispatch', () => {
   const organizationId = 'ORG-SEED-1';
   const event = insuranceRecorded(organizationId, 2);
+  const notCounting = { transferred: false, counts: false };
   const standing = {
     transferred: false,
     counts: true,
@@ -217,15 +218,7 @@ describe('policy recording at dispatch', () => {
   });
 
   it.each([
-    {
-      transferred: false,
-      counts: false,
-      assetId: standing.assetId,
-      policyId: standing.policyId,
-      reason: 'NOT_CURRENT_OWNER',
-    },
-    { ...standing, counts: false, reason: 'NOT_ACTIVE' },
-    { ...standing, counts: false, reason: 'NOT_FOLLOWING_VEHICLE' },
+    notCounting,
     { ...standing, organizationId: 'ORG-SEED-2' },
     { ...standing, assetId: 'AST-SEED-2' },
     { ...standing, policyId: 'INS_01ARZ3NDEKTSV4RRFFQ69G5FAV' },
@@ -251,31 +244,35 @@ describe('policy recording at dispatch', () => {
       reason: 'MALFORMED_RESPONSE',
     },
     {
+      read: async () => ({ ...standing, detail: 'private upstream content' }),
+      reason: 'MALFORMED_RESPONSE',
+    },
+    { read: async () => ({ counts: false }), reason: 'MALFORMED_RESPONSE' },
+    {
+      read: async () => ({ ...notCounting, transferred: true }),
+      reason: 'MALFORMED_RESPONSE',
+    },
+    {
+      read: async () => ({ ...notCounting, organizationId }),
+      reason: 'MALFORMED_RESPONSE',
+    },
+    {
       read: async () => ({
-        ...standing,
-        counts: false,
+        ...notCounting,
+        assetId: standing.assetId,
+        policyId: standing.policyId,
         reason: 'NOT_CURRENT_OWNER',
-        assetId: 'AST-SEED-2',
-        organizationId: undefined,
       }),
       reason: 'MALFORMED_RESPONSE',
     },
     {
-      read: async () => ({
-        ...standing,
-        counts: false,
-        reason: 'NOT_ACTIVE',
-        organizationId: 'ORG-SEED-2',
-      }),
-      reason: 'MALFORMED_RESPONSE',
-    },
-    {
-      read: async () => ({ ...standing, counts: false, reason: 'private upstream content' }),
+      read: async () => ({ ...notCounting, reason: 'private upstream content' }),
       reason: 'MALFORMED_RESPONSE',
     },
   ])('defers without disclosing authority failures %#', async ({ read, reason }) => {
     const { repo, logger } = await resolveRecording(read);
     expect(repo.dispatched).toEqual([]);
+    expect(repo.suppressed).toEqual([]);
     expect(repo.deferred).toMatchObject([{ errorClass: reason }]);
     expect(logger.lines.join(' ')).not.toContain('private upstream content');
   });

@@ -895,23 +895,38 @@ describe('notification dispatch transaction', () => {
     return { ...h, event, standing, claim };
   }
 
-  it('defers a refused policy read and delivers only the scoped opt-in on recovery', async () => {
+  it('retries failed policy reads and delivers only the scoped opt-in on recovery', async () => {
     const h = policyFixture();
     const { event, standing } = h;
     const respond = jest
       .fn(() => Response.json(standing))
       .mockImplementationOnce(() => new Response('private refusal', { status: 403 }))
+      .mockImplementationOnce(() =>
+        Response.json({ transferred: false, counts: false }, { status: 503 }),
+      )
       .mockImplementationOnce(() => {
         throw new Error('private outage');
       })
-      .mockImplementationOnce(() => Response.json({ counts: false, detail: 'private error' }));
+      .mockImplementationOnce(() =>
+        Response.json({ transferred: false, counts: false, detail: 'private error' }),
+      );
     const worker = await policyWorker(h.repository, { resolve: h.resolve }, h.logger, respond);
-    for (const reason of ['REFUSED', 'UNREACHABLE', 'MALFORMED_RESPONSE']) {
-      h.claim.mockResolvedValueOnce([{ ...h.intent, claimToken: ulid() }]);
+    const failures = ['REFUSED', 'REFUSED', 'UNREACHABLE', 'MALFORMED_RESPONSE'];
+    for (const reason of failures) {
+      const claimToken = ulid();
+      h.claim.mockResolvedValueOnce([{ ...h.intent, claimToken }]);
       expect(await worker.tick()).toBe(1);
       expect(h.updateMany).toHaveBeenLastCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({ lastResolutionError: reason, claimToken: null }),
+          where: expect.objectContaining({ id: h.intent.id, status: 'PENDING', claimToken }),
+          data: expect.objectContaining({
+            resolutionAttempts: { increment: 1 },
+            nextResolutionAt: expect.any(Date),
+            lastResolutionError: reason,
+            claimToken: null,
+            claimOwner: null,
+            claimExpiresAt: null,
+          }),
         }),
       );
       expect(h.findPreferences).not.toHaveBeenCalled();
@@ -927,8 +942,8 @@ describe('notification dispatch transaction', () => {
     h.claim.mockResolvedValueOnce([{ ...h.intent, claimToken: ulid() }]);
     expect(await worker.tick()).toBe(1);
     expect(worker.requests).toEqual(
-      Array(4).fill({
-        url: `https://assets.example.invalid/v1/internal/assets/${standing.assetId}/insurance-policies/${event.aggregateId}`,
+      Array(failures.length + 1).fill({
+        url: `https://assets.example.invalid/v1/internal/assets/${standing.assetId}/insurance-policies/${event.aggregateId}/notification-standing`,
         organizationId: event.tenantId,
         correlationId: event.correlationId,
       }),
@@ -962,13 +977,7 @@ describe('notification dispatch transaction', () => {
       Response.json(
         tenant === h.standing.organizationId
           ? { ...h.standing, ownershipGeneration: 4 }
-          : {
-              transferred: false,
-              counts: false,
-              reason: 'NOT_CURRENT_OWNER',
-              assetId: h.standing.assetId,
-              policyId: h.standing.policyId,
-            },
+          : { transferred: false, counts: false },
       ),
     );
     expect(await worker.tick()).toBe(2);
