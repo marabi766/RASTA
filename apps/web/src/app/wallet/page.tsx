@@ -8,6 +8,7 @@ import {
   fetchTransactions,
   fetchUnresolvedPaymentIntents,
   fetchWallet,
+  walletPaymentPostings,
   type TransactionListQuery,
 } from '@/server/wallet';
 import { readReleaseFeedback } from '@/server/release-feedback';
@@ -18,6 +19,7 @@ import {
   canReadPaymentDetail,
   fetchPaymentIntents,
   fetchPaymentSelection,
+  paymentTransactionLinks,
   paymentHistoryFilter,
   paymentId,
 } from '@/server/payment-intents';
@@ -105,18 +107,19 @@ export default async function WalletPage({
   ]);
   const parsed = paymentHistoryFilter.safeParse(params);
   const simulated = provider.kind === 'OK' && provider.data.simulated;
-  const fromReview = params.refundSelection !== undefined;
+  const fromPosting = params.paymentTransactionId !== undefined;
+  const fromReview = !fromPosting && params.refundSelection !== undefined;
   const review =
     fromReview && wallet.kind === 'OK' && simulated && parsed.success
       ? await fetchRefundPaymentTarget(session, page)
       : null;
-  const requestedId = fromReview ? review?.paymentId : params.paymentId;
+  const requestedId = fromPosting ? undefined : fromReview ? review?.paymentId : params.paymentId;
   // A stale link must not offer a fresh submission in the new organization.
   // On a payment return, keep the hold intact until disclosure is confirmed.
   const topUp =
     wallet.kind === 'OK' &&
     scope !== 'rejected' &&
-    (simulated || (!fromReview && params.paymentId === undefined))
+    (simulated || (!fromPosting && !fromReview && params.paymentId === undefined))
       ? await restoreTopUp(session, wallet.data.id)
       : undefined;
 
@@ -140,7 +143,10 @@ export default async function WalletPage({
       : undefined;
 
   const context = pageContext(session);
-  const screen = (paymentRefreshFormId?: string): JSX.Element => (
+  const screen = (
+    paymentRefreshFormId?: string,
+    paymentTransactions?: readonly string[],
+  ): JSX.Element => (
     <WalletScreen
       scopeRejected={scope === 'rejected'}
       providerRetry={providerRetry}
@@ -149,6 +155,7 @@ export default async function WalletPage({
       wallet={wallet}
       holds={holds}
       transactions={transactions}
+      paymentTransactions={paymentTransactions}
       provider={provider}
       query={{ ...query, context }}
       csrfToken={session.csrfToken}
@@ -199,7 +206,24 @@ export default async function WalletPage({
     filter === 'unresolved'
       ? await fetchUnresolvedPaymentIntents(session, wallet.data, cursor)
       : await fetchPaymentIntents(session, wallet.data, cursor, filter);
-  const selection = await fetchPaymentSelection(session, wallet.data, payments, requestedId);
+  const postings =
+    scope === 'rejected' || !paymentCursor.success
+      ? undefined
+      : walletPaymentPostings(wallet.data, transactions, payments, filter);
+  // Only accept one selector and an exact ID from the freshly scoped page.
+  const posting =
+    typeof params.paymentTransactionId === 'string' &&
+    params.paymentId === undefined &&
+    params.refundSelection === undefined
+      ? postings?.get(params.paymentTransactionId)
+      : undefined;
+  const selection = await fetchPaymentSelection(
+    session,
+    wallet.data,
+    payments,
+    posting?.paymentId ?? requestedId,
+    posting,
+  );
   // Carry only the validated query field into the next GET. Neither response
   // permits a detail read or establishes a payment outcome.
   const retryPaymentId =
@@ -215,17 +239,23 @@ export default async function WalletPage({
       : retryPaymentId;
   return shell(
     <>
-      {screen(refreshPaymentId ? PAYMENT_REFRESH_FORM_ID : undefined)}
+      {screen(
+        refreshPaymentId ? PAYMENT_REFRESH_FORM_ID : undefined,
+        paymentTransactionLinks(postings, selection, posting),
+      )}
       <PaymentHistory
         result={payments}
         offerLookup={
           topUp?.kind === 'HELD' &&
           !fromReview &&
+          !fromPosting &&
           requestedId === undefined &&
           paymentCursor.success &&
           canReadPaymentDetail(payments)
         }
         selection={selection}
+        postingUnavailable={fromPosting && !selection}
+        paymentTransactionId={posting?.transactionId}
         review={review ?? undefined}
         refreshPaymentId={refreshPaymentId}
         retryCursor={payments.kind === 'UNAVAILABLE' ? cursor : undefined}

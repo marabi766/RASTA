@@ -16,7 +16,15 @@ import { financialReader, transactionIdentity } from './financial-read';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate, utcInstant } from './instant';
-import { PAYMENT_PAGE_SIZE, paymentPage, type PaymentPage } from './payment-intents';
+import {
+  PAYMENT_PAGE_SIZE,
+  allowsPaymentPosting,
+  paymentPage,
+  paymentPosting,
+  type PaymentHistoryFilter,
+  type PaymentPage,
+  type PaymentPosting,
+} from './payment-intents';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import { IRR, MoneyInputError, moneyInputMessage, parseMoneyInput } from '@/lib/format';
 import { TOP_UP_FIELDS, type TopUpFormField, type TopUpFormValues } from '@/lib/wallet-fields';
@@ -106,6 +114,7 @@ const transactionSchema = transactionIdentity.extend({
    * are held is the wallet's holds list. Absent: `null`, shown as a dash.
    */
   grossAmountMinor: boundedMinor.nullable().prefault(null),
+  commissionAmountMinor: z.literal('0').optional().catch(undefined),
   netAmountMinor: boundedSignedMinor,
   currency: z.literal(IRR.code),
   occurredAt: renderableDate,
@@ -116,17 +125,32 @@ const transactionSchema = transactionIdentity.extend({
   failureReason: z.string().nullable().prefault(null),
 });
 
+// Bind the evidence to this response only. Party IDs, business line and fee
+// stay out of the display DTO even when a transaction has no payment link.
+const rowPostings = new WeakMap<object, PaymentPosting>();
+
 const transactionPageSchema = (organizationId: string, includeIncoming: boolean, type?: string) => {
-  // Party ids and the business line are evidence only. Keep them out of the rendered model.
-  const visibleRow = transactionSchema.transform(
-    ({ organizationId: payer, counterpartyOrganizationId: payee, businessLine, ...row }, ctx) => {
-      void businessLine;
-      const party = payer === organizationId || (includeIncoming && payee === organizationId);
-      if (party && (!type || row.transactionType === type)) return row;
+  const visibleRow = transactionSchema.transform((tx, ctx) => {
+    const {
+      organizationId: payer,
+      counterpartyOrganizationId: payee,
+      businessLine,
+      commissionAmountMinor,
+      ...row
+    } = tx;
+    void businessLine;
+    void commissionAmountMinor;
+    const party = payer === organizationId || (includeIncoming && payee === organizationId);
+    if (!party || (type && row.transactionType !== type)) {
       ctx.addIssue({ code: 'custom', message: 'Transaction outside the requested scope' });
       return z.NEVER;
-    },
-  );
+    }
+    if (row.sourceType === 'PAYMENT_INTENT') {
+      const posting = paymentPosting.safeParse(tx).data;
+      if (posting) rowPostings.set(row, posting);
+    }
+    return row;
+  });
 
   return z
     .object({
@@ -225,6 +249,32 @@ export interface TransactionListQuery {
 
 /** How many rows one page shows. The service caps it far higher; this is a screen. */
 export const TRANSACTIONS_PER_PAGE = 20;
+
+export function walletPaymentPostings(
+  wallet: Wallet,
+  transactions: ReadResult<TransactionPage>,
+  history: ReadResult<PaymentPage>,
+  filter: PaymentHistoryFilter,
+): ReadonlyMap<string, PaymentPosting> {
+  const postings = new Map<string, PaymentPosting>();
+  if (transactions.kind !== 'OK' || history.kind !== 'OK') return postings;
+  const rows = transactions.data.items;
+  if (rows.length > TRANSACTIONS_PER_PAGE) return postings;
+  for (const row of rows) {
+    const posting = rowPostings.get(row);
+    if (!posting || !allowsPaymentPosting(history.data, wallet, posting, filter)) continue;
+    // A second claim on either end makes the association ambiguous, even
+    // when the second transaction itself would not qualify as a credit.
+    const conflicting = rows.some(
+      (other) =>
+        other !== row &&
+        (other.id === row.id ||
+          (other.sourceType === 'PAYMENT_INTENT' && other.sourceReference === posting.paymentId)),
+    );
+    if (!conflicting) postings.set(row.id, posting);
+  }
+  return postings;
+}
 
 export async function fetchTransactions(
   session: WebSession,
@@ -329,6 +379,8 @@ export async function fetchUnresolvedPaymentIntents(
     }
     const rows = items.map((row) => ({
       id: row.id,
+      organizationId: row.organizationId,
+      walletId: row.walletId,
       createdAt: row.createdAt,
       amountMinor: row.amountMinor,
       transactionId: row.transactionId,

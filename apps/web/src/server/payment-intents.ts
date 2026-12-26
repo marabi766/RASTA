@@ -111,7 +111,8 @@ export interface PaymentPage {
   readonly nextCursor?: string;
 }
 
-type ListedPayment = PaymentRow & Pick<Payment, 'transactionId' | 'capturedAt' | 'refundedAt'>;
+type ListedPayment = PaymentRow &
+  Pick<Payment, 'organizationId' | 'walletId' | 'transactionId' | 'capturedAt' | 'refundedAt'>;
 // Keep posting references and the lookahead row off the display DTO. The key
 // is this exact validated response, never an ID shared across requests.
 const pageEvidence = new WeakMap<PaymentPage, readonly ListedPayment[]>();
@@ -142,7 +143,7 @@ function canRead(session: WebSession, wallet: PaymentWallet): boolean {
   );
 }
 
-function belongsTo(row: Payment, wallet: PaymentWallet): boolean {
+function belongsTo(row: ListedPayment, wallet: PaymentWallet): boolean {
   return row.organizationId === wallet.organizationId && row.walletId === wallet.id;
 }
 
@@ -152,6 +153,105 @@ function displayRow({ id, createdAt, amountMinor, progress }: PaymentRow): Payme
 
 function sameInstant(left: string, right: string): boolean {
   return !precedes(left, right) && !precedes(right, left);
+}
+
+// Both transaction reads must describe the same original, fee-free credit.
+// SETTLED alone says nothing about a provider payment or a later reversal.
+export const paymentPosting = z
+  .object({
+    id: seedIdSchema(ID_PREFIXES.transaction),
+    organizationId: seedIdSchema(ID_PREFIXES.organization),
+    counterpartyOrganizationId: z.null(),
+    transactionType: z.literal('WALLET_TOP_UP'),
+    businessLine: z.null(),
+    sourceType: z.literal('PAYMENT_INTENT'),
+    sourceReference: paymentId,
+    status: z.literal('SETTLED'),
+    currency: z.literal(IRR.code),
+    grossAmountMinor: positiveMinor,
+    netAmountMinor: positiveMinor,
+    commissionAmountMinor: z.literal('0'),
+    settledAt: utcInstant,
+    occurredAt: utcInstant,
+  })
+  .refine(
+    (tx) => tx.grossAmountMinor === tx.netAmountMinor && sameInstant(tx.settledAt, tx.occurredAt),
+  )
+  .transform((tx) => ({
+    transactionId: tx.id,
+    paymentId: tx.sourceReference,
+    organizationId: tx.organizationId,
+    amountMinor: tx.grossAmountMinor,
+    capturedAt: tx.occurredAt,
+  }));
+export type PaymentPosting = z.infer<typeof paymentPosting>;
+
+function matchesCreditTerms(
+  payment: Pick<Payment, 'amountMinor' | 'capturedAt'>,
+  posting: PaymentPosting,
+): boolean {
+  return (
+    payment.amountMinor === posting.amountMinor &&
+    payment.capturedAt !== null &&
+    sameInstant(payment.capturedAt, posting.capturedAt)
+  );
+}
+
+function matchesPosting(payment: ListedPayment, posting: PaymentPosting): boolean {
+  return (
+    payment.organizationId === posting.organizationId &&
+    payment.id === posting.paymentId &&
+    payment.transactionId === posting.transactionId &&
+    matchesCreditTerms(payment, posting)
+  );
+}
+
+// A detail read can disprove a list association from either direction. Keep
+// unrelated rows available and retry a transient failure without claiming proof.
+export function paymentTransactionLinks(
+  postings: ReadonlyMap<string, PaymentPosting> | undefined,
+  selection: PaymentSelection | undefined,
+  requested?: PaymentPosting,
+): string[] {
+  const result = selection?.result;
+  const detail = result?.kind === 'OK' ? result.data : undefined;
+  const verified = detail?.originalCredit === 'POSTED' ? detail : undefined;
+  const selectedId = selection?.id ?? requested?.paymentId;
+  const links: string[] = [];
+  for (const [id, posting] of postings ?? []) {
+    if (posting.paymentId !== selectedId) {
+      if (id !== verified?.verifiedTransactionId) links.push(id);
+    } else if (
+      result?.kind === 'UNAVAILABLE' ||
+      (verified?.verifiedTransactionId === id && matchesCreditTerms(verified, posting))
+    ) {
+      links.push(id);
+    }
+  }
+  return links;
+}
+
+export function allowsPaymentPosting(
+  history: PaymentPage,
+  wallet: PaymentWallet,
+  posting: PaymentPosting,
+  filter: PaymentHistoryFilter,
+): boolean {
+  const rows = pageEvidence.get(history);
+  if (!rows || wallet.organizationId !== posting.organizationId) return false;
+  const linked = rows.filter(
+    (row) => row.id === posting.paymentId || row.transactionId === posting.transactionId,
+  );
+  // An absent row is plausible only on a partial list. Opening the link
+  // still requires both owner reads, even when the visible row agrees.
+  if (!linked.length) return filter !== 'all' || !!history.cursor || !!history.nextCursor;
+  const [payment] = linked;
+  return (
+    linked.length === 1 &&
+    !!payment &&
+    belongsTo(payment, wallet) &&
+    matchesPosting(payment, posting)
+  );
 }
 
 // A later owner read may confirm a pending attempt or complete a reversal.
@@ -191,24 +291,11 @@ async function postingEvidence(session: WebSession, payment: Payment): Promise<P
   };
   const result = await fetchTransaction(session, transactionId);
   if (result.kind !== 'OK') return unverified;
-  const tx = result.data;
-  return tx.organizationId === payment.organizationId &&
-    tx.counterpartyOrganizationId === null &&
-    tx.transactionType === 'WALLET_TOP_UP' &&
-    tx.businessLine === null &&
-    tx.sourceType === 'PAYMENT_INTENT' &&
-    tx.sourceReference === payment.id &&
-    tx.status === 'SETTLED' &&
-    tx.currency === payment.currency &&
-    tx.grossAmountMinor === payment.amountMinor &&
-    tx.netAmountMinor === payment.amountMinor &&
-    tx.commissionAmountMinor === '0' &&
-    tx.settledAt !== null &&
-    sameInstant(tx.settledAt, capturedAt) &&
-    sameInstant(tx.occurredAt, capturedAt)
+  const posting = paymentPosting.safeParse(result.data).data;
+  return posting && matchesPosting(payment, posting)
     ? {
         originalCredit: 'POSTED',
-        verifiedTransactionId: tx.id,
+        verifiedTransactionId: posting.transactionId,
         refundJournal: refunded ? payment.refundJournal : null,
       }
     : unverified;
@@ -226,6 +313,7 @@ export async function fetchPaymentIntent(
   wallet: PaymentWallet,
   id: string,
   listed?: PaymentRow | ListedPayment,
+  posting?: PaymentPosting,
 ): Promise<ReadResult<PaymentDetail>> {
   if (!canRead(session, wallet) || !paymentId.safeParse(id).success) return { kind: 'FORBIDDEN' };
   try {
@@ -242,7 +330,8 @@ export async function fetchPaymentIntent(
       !parsed.success ||
       parsed.data.id !== id ||
       !belongsTo(parsed.data, wallet) ||
-      (listed && !agreesWithListing(listed, parsed.data))
+      (listed && !agreesWithListing(listed, parsed.data)) ||
+      (posting && !matchesPosting(parsed.data, posting))
     ) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
@@ -278,6 +367,7 @@ export async function fetchPaymentSelection(
   wallet: PaymentWallet,
   history: ReadResult<PaymentPage>,
   requestedId: unknown,
+  posting?: PaymentPosting,
 ): Promise<PaymentSelection | undefined> {
   if (!canReadPaymentDetail(history)) return undefined;
   const id = paymentId.safeParse(requestedId).data;
@@ -286,7 +376,15 @@ export async function fetchPaymentSelection(
     history.kind === 'OK'
       ? (pageEvidence.get(history.data) ?? history.data.items).find((row) => row.id === id)
       : undefined;
-  return { id, result: await fetchPaymentIntent(session, wallet, id, listed) };
+  const result = await fetchPaymentIntent(session, wallet, id, listed, posting);
+  if (
+    posting &&
+    result.kind === 'OK' &&
+    (result.data.originalCredit !== 'POSTED' ||
+      result.data.verifiedTransactionId !== posting.transactionId)
+  )
+    return undefined;
+  return { id, result };
 }
 
 export async function fetchPaymentIntents(
