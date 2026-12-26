@@ -9,7 +9,12 @@ import { constants, open, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { DATABASES_SQL, matchRestoreTargets } from './backup-restore-drill-lib.mjs';
+import {
+  DATABASES_SQL,
+  matchRestoreTargets,
+  summaryRegistry,
+} from './backup-restore-drill-lib.mjs';
+import { servicesFromLibrary } from './infra-preflight-lib.mjs';
 
 /**
  * @typedef {{profile: string, directory: string, restoreManifest: string, dumpManifest: string}} Bundle
@@ -17,7 +22,8 @@ import { DATABASES_SQL, matchRestoreTargets } from './backup-restore-drill-lib.m
  * @typedef {{service: string, database: string}} Target
  * @typedef {(command: string, argv: string[], options: {input: string | Buffer, database: string, privateOutput: true}) => Promise<string>} DrillRun
  * @typedef {(command: string, argv: string[], options: {input: string, env: NodeJS.ProcessEnv, timeout: number, privateOutput: true}) => Promise<string>} PlannerRun
- * @typedef {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>}} Drill
+ * @typedef {{phase: string, database?: string}} RestoreCheck
+ * @typedef {{project: string, run: DrillRun, runPlanner?: PlannerRun, startFresh?: () => Promise<void>, onCheck?: (check: RestoreCheck) => void}} Drill
  * @typedef {{pin: string, profileDigest: string, revision: string}} Binding
  * @typedef {{binding: Binding, requiredRestores: Target[]}} RecoveryPlan
  * @typedef {Record<string, string[][]>} Transactions
@@ -30,6 +36,65 @@ const PRIVATE_WRITE = { flag: 'wx', mode: 0o600, flush: true };
 const REWARD_FAILURE = 'Province reward journal restore drill failed.';
 const CHECK_TIMEOUT_MS = 60_000;
 const DRILL_PROJECT = /^restore-drill-[a-f0-9]{16}$/;
+
+// Only these descriptions and registry names can reach the public recovery checklist.
+// In particular, never replay instructions or diagnostics read from a private report.
+const DATABASE_NAMES = summaryRegistry(servicesFromLibrary()).databases;
+const RECOVERY_CHECKS = new Map([
+  [
+    'preflight',
+    'Verify the pinned profile, revision and archive digests against the independently trusted manifests.',
+  ],
+  [
+    'destination setup',
+    'Check the disposable PostgreSQL project and its ownership. Never drop or reuse an existing database.',
+  ],
+  [
+    'destination check',
+    'Check the target inventory against the restore plan and require every database to be empty before import.',
+  ],
+  [
+    'archive restore',
+    'Treat the import as incomplete. Check archive integrity and target capacity. Never resume a partial import.',
+  ],
+  [
+    'tenant marker check',
+    'Check both tenant markers for missing, extra or swapped rows and the correct database and revision. Never patch marker rows.',
+  ],
+  [
+    'transaction check',
+    'Compare both tenants’ transaction fingerprints with the pinned snapshot. Never edit restored transactions to force a match.',
+  ],
+  [
+    'rollback verification',
+    'Recheck the previous build pin, service database bindings and allowed and denied routes.',
+  ],
+  [
+    'cleanup',
+    'Check the final report and confirm no owned processes, volumes or containers remain.',
+  ],
+]);
+
+/** @param {RestoreCheck} check @param {boolean} [cleaned] @returns {RestoreCheck & {steps: string[]}} */
+export function provinceRestoreFailure({ phase, database }, cleaned = false) {
+  const action = RECOVERY_CHECKS.get(phase);
+  return {
+    phase: action ? phase : 'incomplete run',
+    ...(action && database && DATABASE_NAMES.has(database) ? { database } : {}),
+    steps: [
+      'Keep the isolated target offline. Preserve the source archives and trusted manifests unchanged.',
+      action ?? 'Inspect the original private report and confirm where verification stopped.',
+      ...(!cleaned
+        ? [
+            'After the run stops, verify ownership and use --cleanup-from with its original private report for the isolated target only. Stop if ownership or cleanup is uncertain.',
+          ]
+        : []),
+      'After confirmed cleanup, retry all databases on a fresh empty isolated target with a new private report.',
+      'Require a fresh final report confirming both tenants in every database, all applicable transaction fingerprints, rollback checks and cleanup before considering any rehearsal restart.',
+    ],
+  };
+}
+
 export const EMPTY_SQL = `SELECT json_build_array(current_database(), NOT EXISTS (
   SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_'
@@ -329,6 +394,8 @@ export async function restoreRewardJournalDrill() {
  * @returns {Promise<{databases: string[]} & Partial<Awaited<ReturnType<typeof import('./province-rollback-drill.mjs').rollbackProvinceDrill>>>>}
  */
 export async function restoreProvinceDrill(bundle, drill, fault) {
+  /** @type {RestoreCheck} */
+  let current = { phase: 'preflight' };
   let versioned;
   try {
     if (Buffer.byteLength(bundle.restoreManifest) > MAX_MANIFEST_BYTES) throw new Error();
@@ -336,12 +403,26 @@ export async function restoreProvinceDrill(bundle, drill, fault) {
     if (fault !== undefined && (!versioned || !['misrouted', 'exposed', '503'].includes(fault)))
       throw new Error();
   } catch {
-    throw new Error('Province restore drill failed during preflight.');
+    throw Object.assign(new Error('Province restore drill failed during preflight.'), {
+      provinceFailure: provinceRestoreFailure(current),
+    });
   }
   if (versioned) {
     const { rollbackProvinceDrill } = await import('./province-rollback-drill.mjs');
+    // Rollback replaces errors with its own closed messages. Track the check
+    // independently so even the last readback retains its recovery instructions.
+    /** @type {Drill} */
+    const observed = {
+      ...drill,
+      onCheck(check) {
+        current = check;
+        drill.onCheck?.(check);
+      },
+    };
     const report = await rollbackProvinceDrill(undefined, fault ?? 'misrouted', {
-      restore: (plan) => restoreProvinceFixtures(bundle, drill, plan),
+      restore: (plan) => restoreProvinceFixtures(bundle, observed, plan),
+    }).catch((error) => {
+      throw Object.assign(error, { provinceFailure: provinceRestoreFailure(current) });
     });
     if (!report.recovery || !report.restartRecommendation)
       throw new Error('Missing recovery evidence.');
@@ -361,10 +442,16 @@ export async function restoreProvinceDrill(bundle, drill, fault) {
  */
 export async function restoreProvinceFixtures(
   { profile, directory, restoreManifest, dumpManifest },
-  { project, run, runPlanner, startFresh },
+  { project, run, runPlanner, startFresh, onCheck },
   plan,
 ) {
-  let phase = 'preflight';
+  /** @type {RestoreCheck} */
+  let current = { phase: 'preflight' };
+  /** @param {string} phase @param {string} [database] @returns {void} */
+  function checking(phase, database) {
+    current = Object.freeze({ phase, database });
+    onCheck?.(current);
+  }
   try {
     if (
       typeof project !== 'string' ||
@@ -407,6 +494,7 @@ export async function restoreProvinceFixtures(
     if (dumps.reduce((sum, dump) => sum + dump.bytes, 0) > MAX_FIXTURE_BYTES) throw new Error();
     const archives = [];
     for (const { database } of targets) {
+      checking('preflight', database);
       const dump = dumps.find((entry) => entry.database === database);
       if (!dump) throw new Error();
       archives.push({ database, input: await pinDump(directory, dump) });
@@ -436,10 +524,11 @@ export async function restoreProvinceFixtures(
       );
 
     if (startFresh) {
-      phase = 'destination setup';
+      checking('destination setup');
       await startFresh();
       if (!isDeepStrictEqual(await query(DATABASES_SQL, 'postgres'), [])) throw new Error();
       for (const { database } of targets) {
+        checking('destination setup', database);
         // createdb takes a positional name and fails if it already exists.
         // Never drop or reuse a previous destination, even an empty one.
         await run(
@@ -458,7 +547,7 @@ export async function restoreProvinceFixtures(
         );
       }
     }
-    phase = 'destination check';
+    checking('destination check');
     const checkInventory = async () =>
       matchRestoreTargets(
         targets.map(({ service }) => service),
@@ -466,11 +555,13 @@ export async function restoreProvinceFixtures(
       );
     await checkInventory();
     for (const { database } of targets) {
+      checking('destination check', database);
       if (!isDeepStrictEqual(await query(EMPTY_SQL, database), [database, true])) throw new Error();
     }
 
     /** @param {string} database @returns {Promise<unknown>} */
     async function readMarkers(database) {
+      checking('tenant marker check', database);
       const actual = await query(MARKERS_SQL, database);
       const expected = TENANTS.map((id) => [
         id,
@@ -479,7 +570,7 @@ export async function restoreProvinceFixtures(
       if (!isDeepStrictEqual(actual, [database, expected])) throw new Error();
       const check = TRANSACTION_CHECKS.get(database);
       if (source && check) {
-        phase = 'transaction check';
+        checking('transaction check', database);
         const records = await query(check.sql, database);
         if (!isDeepStrictEqual(records, [database, source.transactions[database]]))
           throw new Error();
@@ -490,7 +581,7 @@ export async function restoreProvinceFixtures(
 
     const markers = [];
     for (const { database, input } of archives) {
-      phase = 'archive restore';
+      checking('archive restore', database);
       await run(
         'docker',
         [
@@ -510,9 +601,9 @@ export async function restoreProvinceFixtures(
         ],
         { database, input, privateOutput: true },
       );
-      phase = 'tenant marker check';
       markers.push(await readMarkers(database));
     }
+    if (plan) checking('rollback verification');
     return {
       databases: targets.map(({ database }) => database),
       dumpManifestSha256: createHash('sha256').update(dumpManifest).digest('hex'),
@@ -521,16 +612,25 @@ export async function restoreProvinceFixtures(
         .digest('hex'),
       async recheck() {
         try {
+          checking('destination check');
           await checkInventory();
           for (const { database } of targets) await readMarkers(database);
+          checking('rollback verification');
         } catch {
-          throw new Error('Province restore drill failed during tenant marker recheck.');
+          throw Object.assign(
+            new Error('Province restore drill failed during tenant marker recheck.'),
+            {
+              provinceFailure: provinceRestoreFailure(current),
+            },
+          );
         }
       },
     };
   } catch {
     // Child output, paths, marker values and manifest contents stay private.
-    throw new Error(`Province restore drill failed during ${phase}.`);
+    throw Object.assign(new Error(`Province restore drill failed during ${current.phase}.`), {
+      provinceFailure: provinceRestoreFailure(current),
+    });
   }
 }
 

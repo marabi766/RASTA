@@ -62,6 +62,30 @@ async function main() {
     ? Number(values.get('--exit-code'))
     : null;
   const report = readOrNull(values.get('--report'), MAX_REPORT_BYTES, JSON.parse);
+  if (report?.fixture === 'synthetic provincial tenant markers') {
+    // Supplemental evidence cannot satisfy the monthly gates or authorize a restart.
+    // Rebuild every step locally, including for a provisional report left by a kill.
+    const lines = [
+      '## Monthly backup/restore drill: FAILED',
+      '',
+      'The isolated provincial drill cannot establish monthly coverage or authorize a restart.',
+    ];
+    const check = report.provinceFailure ?? report.provinceCheck;
+    const cleaned =
+      !report.provinceCheck && report.cleanup?.passed === true && !report.cleanup.foreign;
+    if (check || report.passed !== true || !cleaned || report.interrupted || exitCode !== 0) {
+      const { provinceRestoreFailure } = await import('./province-restore-drill.mjs');
+      const { phase, database, steps } = provinceRestoreFailure(check ?? {}, cleaned);
+      lines.push(
+        '',
+        `Isolated restore stopped during ${phase}${database ? ` (${database})` : ''}.`,
+        '',
+        ...steps.map((step, index) => `${index + 1}. ${step}`),
+      );
+    }
+    process.stdout.write(lines.join('\n') + '\n');
+    return 1;
+  }
   const lastStage = values.has('--progress')
     ? readOrNull(values.get('--progress'), MAX_PROGRESS_BYTES, (text) =>
         lastAllowedStage(text, summaryRegistry(services)),

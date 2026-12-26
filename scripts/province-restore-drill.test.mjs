@@ -19,6 +19,7 @@ import { gzipSync } from 'node:zlib';
 import { createProcessRunner, DATABASES_SQL } from './backup-restore-drill-lib.mjs';
 import { fixtureGitEnv } from './fixture-git-env.mjs';
 import {
+  provinceRestoreFailure,
   restoreProvinceDrill,
   restoreProvinceFixtures,
   TRANSACTION_CHECKS,
@@ -820,6 +821,7 @@ test('valid archives with cross-tenant marker swaps fail closed on readback', as
   const { bundle, drill, state } = fixture(t, 'swap');
   await assert.rejects(restoreProvinceDrill(bundle, drill), {
     message: 'Province restore drill failed during tenant marker check.',
+    provinceFailure: provinceRestoreFailure({ phase: 'tenant marker check', database: first }),
   });
   assert.deepEqual(state.restores, [first]);
 });
@@ -829,6 +831,7 @@ test('failed command stops the drill and keeps diagnostics private', async (t) =
   state.failRestore = true;
   await assert.rejects(restoreProvinceDrill(bundle, drill), {
     message: 'Province restore drill failed during archive restore.',
+    provinceFailure: provinceRestoreFailure({ phase: 'archive restore', database: first }),
   });
   assert.deepEqual(state.restores, [first]);
 });
@@ -867,6 +870,12 @@ child.spawnSync = (command, args, options) => {
     const path = join('db', '${first}');
     const data = JSON.parse(fs.readFileSync(path, 'utf8'));
     data.rows.shift();
+    fs.writeFileSync(path, JSON.stringify(data));
+  }
+  if (slot === 'candidate' && fs.existsSync('swap-last')) {
+    const path = join('db', '${last}');
+    const data = JSON.parse(fs.readFileSync(path, 'utf8'));
+    [data.rows[0][1], data.rows[1][1]] = [data.rows[1][1], data.rows[0][1]];
     fs.writeFileSync(path, JSON.stringify(data));
   }
   if (slot === 'candidate' && fs.existsSync('change-quote')) {
@@ -939,6 +948,11 @@ if (args[0] === 'compose') {
     fs.writeFileSync(path, '', { flag: 'wx' });
   } else if (args[3] === 'pg_restore') {
     trace('restore ' + db);
+    if (db === 'rasta_audit' && fs.existsSync('interrupt')) {
+      fs.writeFileSync(path, input.subarray(0, 8));
+      fs.writeFileSync('in-flight.json', JSON.stringify(report), {mode: 0o600});
+      process.kill(process.pid, 'SIGTERM');
+    }
     if (db === 'rasta_audit' && fs.existsSync('fail')) {
       process.stderr.write('private synthetic failure');
       process.exit(1);
@@ -977,9 +991,14 @@ function guardedFixture(t, markers = 'clean', versioned = false, source = profil
   const { root, bundle } = fixture(t, markers, source, versioned);
   const trusted = join(root, 'trusted');
   mkdirSync(trusted, { mode: 0o700 });
-  mkdirSync(join(root, 'db'));
   writeFileSync(join(trusted, 'restore-manifest.json'), bundle.restoreManifest, { mode: 0o600 });
   writeFileSync(join(trusted, 'dump-manifest.json'), bundle.dumpManifest, { mode: 0o600 });
+  return guardedAttempt(root, trusted, bundle, versioned, source);
+}
+
+/** @param {string} root @param {string} trusted @param {ReturnType<typeof fixture>['bundle']} bundle @param {boolean} versioned */
+function guardedAttempt(root, trusted, bundle, versioned, source = profile) {
+  mkdirSync(join(root, 'db'));
   writeFileSync(join(root, 'inject.mjs'), inject);
   writeFileSync(join(root, 'transport.cjs'), transport);
   writeFileSync(
@@ -1111,14 +1130,16 @@ function verifyExposureProbes(root, damage) {
 }
 
 /** @param {import('node:test').TestContext} t @param {import('./province-rollback-drill.mjs').ProvinceFault} [fault] */
-function verifySnapshotRollback(t, fault) {
-  const { execute, bundle, root } = guardedFixture(t, 'clean', true);
+function verifySnapshotRollback(t, fault, attempt = guardedFixture(t, 'clean', true)) {
+  const { execute, bundle, root } = attempt;
   const { report, operations, status, stderr } = execute(
     undefined,
     fault === undefined ? [] : ['--province-fault', fault],
   );
   assert.equal(status, 0, stderr);
   assert.equal(report.passed, true);
+  assert.equal(report.provinceFailure, undefined);
+  assert.equal(report.provinceCheck, undefined);
   const { recovery, disabled } = report.province;
   assert.deepEqual(report.province.restartRecommendation, {
     scope: 'isolated-rehearsal',
@@ -1180,10 +1201,66 @@ function verifySnapshotRollback(t, fault) {
     [...checks, ...checks],
   );
   t.diagnostic(JSON.stringify(recovery));
+  return report;
 }
 
 test('guarded snapshot CLI verifies all transaction owners and both tenants again after route rollback', (t) => {
   verifySnapshotRollback(t);
+});
+
+test('interrupted import and final tenant mismatch require a fresh, fully verified retry from unchanged sources', (t) => {
+  const interrupted = guardedFixture(t, 'clean', true);
+  const { root, trusted, bundle } = interrupted;
+  const retry = () => guardedAttempt(mkdtempSync(join(root, 'retry-')), trusted, bundle, true);
+  const sources = [
+    join(trusted, 'restore-manifest.json'),
+    join(trusted, 'dump-manifest.json'),
+    ...databases.map((database) => join(bundle.directory, database + '.dump')),
+  ];
+  const snapshot = () => sources.map((path) => readFileSync(path));
+  const original = snapshot();
+  /** @param {typeof interrupted} attempt @param {string} damage @param {string} phase @param {string} database */
+  function failedAttempt(attempt, damage, phase, database) {
+    writeFileSync(join(attempt.root, damage), '');
+    const { report, status, stdout, operations } = attempt.execute();
+    assert.equal(status, 1);
+    assert.equal(report.passed, false);
+    assert.equal(report.cleanup.passed, true);
+    assert.equal(report.province, undefined);
+    assert.deepEqual(JSON.parse(stdout).provinceFailure, report.provinceFailure);
+    assert.equal(report.provinceFailure.phase, phase);
+    assert.equal(report.provinceFailure.database, database);
+    const steps = report.provinceFailure.steps.join('\n');
+    assert.match(steps, /Preserve the source archives and trusted manifests unchanged/);
+    assert.match(steps, /retry all databases on a fresh empty isolated target/);
+    assert.doesNotMatch(steps, /--cleanup-from/);
+    assert.deepEqual(snapshot(), original);
+    return { project: report.project, operations, steps };
+  }
+
+  const partial = failedAttempt(interrupted, 'interrupt', 'archive restore', 'rasta_audit');
+  assert.match(partial.steps, /Never resume a partial import/);
+  assert.equal(partial.operations.at(-1), 'restore rasta_audit');
+  assert.equal(readFileSync(join(root, 'db', 'rasta_audit')).length, 8);
+  const checkpoint = JSON.parse(readFileSync(join(root, 'in-flight.json'), 'utf8'));
+  assert.deepEqual(checkpoint.provinceCheck, { phase: 'archive restore', database: 'rasta_audit' });
+  assert.equal(checkpoint.passed, false);
+  assert.equal(checkpoint.province, undefined);
+  const firstReport = readFileSync(join(root, 'report.json'));
+
+  const mismatch = retry();
+  const swapped = failedAttempt(mismatch, 'swap-last', 'tenant marker check', last);
+  assert.match(swapped.steps, /both tenant markers.*swapped/);
+  assert.equal(
+    swapped.operations.filter((op) => op.startsWith('marker ')).length,
+    4 * databases.length,
+  );
+  const secondReport = readFileSync(join(mismatch.root, 'report.json'));
+  const clean = verifySnapshotRollback(t, undefined, retry());
+  assert.equal(new Set([partial.project, swapped.project, clean.project]).size, 3);
+  assert.deepEqual(snapshot(), original);
+  assert.deepEqual(readFileSync(join(root, 'report.json')), firstReport);
+  assert.deepEqual(readFileSync(join(mismatch.root, 'report.json')), secondReport);
 });
 
 for (const fault of /** @type {const} */ (['misrouted', 'exposed', '503'])) {
@@ -1372,6 +1449,10 @@ test('guarded provincial CLI never regenerates a trusted digest for changed arch
   const { report, operations, status } = execute();
   assert.equal(status, 1);
   assert.equal(report.passed, false);
+  assert.equal(report.provinceFailure.phase, 'preflight');
+  // The planner rejects the whole manifest before handing back trusted targets.
+  assert.equal(report.provinceFailure.database, undefined);
+  assert.match(report.provinceFailure.steps.join('\n'), /archive digests/);
   assert.deepEqual(operations, []);
 });
 
@@ -1396,6 +1477,8 @@ test('guarded provincial CLI rejects an unconfirmed cleanup even after all readb
   assert.equal(status, 1);
   assert.equal(report.passed, false);
   assert.deepEqual(report.cleanup.leftovers, ['volume']);
+  assert.equal(report.provinceFailure.phase, 'cleanup');
+  assert.match(report.provinceFailure.steps.join('\n'), /verify ownership and use --cleanup-from/);
   assert.deepEqual(report.province, { databases }, 'restore must finish before cleanup fails');
   assert.deepEqual(operations, ['up', ...created, ...restored]);
 });

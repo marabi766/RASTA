@@ -225,6 +225,8 @@ let cleaning = false;
 process.stderr.on('error', () => {});
 let composeReady = false;
 let pendingRestartRecommendation;
+let provinceTools;
+let provinceCheck = { phase: 'preflight' };
 // Cleanup ownership serializes first: a torn or partial rewrite still names what to remove.
 const report = {
   project: undefined,
@@ -241,6 +243,10 @@ const report = {
   cleanup: { passed: false },
 };
 
+function provinceFailure() {
+  return provinceTools?.provinceRestoreFailure(provinceCheck, report.cleanup.passed);
+}
+
 // Persist cleanup ownership before any child can allocate resources (including SIGKILL).
 // A failure keeps the previous complete report. Only `durable` writes fsync the directory:
 // the others protect against the process being killed, not against power loss.
@@ -255,6 +261,12 @@ function writeReport({ durable = false, final = false } = {}) {
   let synced;
   try {
     const snapshot = { ...report, passed: final && report.passed };
+    // The runner checkpoints after each spawn. A killed import still identifies
+    // the in-flight check even if the CLI never gets to publish a final report.
+    if (province && !snapshot.passed) {
+      if (final) snapshot.provinceFailure = provinceFailure();
+      else snapshot.provinceCheck = provinceCheck;
+    }
     // A provisional report or failed cleanup must never suggest a restart.
     if (snapshot.passed && report.cleanup.passed && pendingRestartRecommendation) {
       snapshot.province = {
@@ -717,7 +729,7 @@ function prepareCompose(YAML) {
 }
 
 async function runProvince(YAML) {
-  const { restoreProvinceDrill, MAX_MANIFEST_BYTES } = await import('./province-restore-drill.mjs');
+  const { restoreProvinceDrill, MAX_MANIFEST_BYTES } = provinceTools;
   progress('verify provincial fixtures');
   const [, , , archives, , manifests, , fault] = args;
   if ([archives, manifests].some((path) => path.split(sep).includes('..'))) throw new Error();
@@ -749,6 +761,9 @@ async function runProvince(YAML) {
     {
       project,
       run,
+      onCheck(check) {
+        provinceCheck = check;
+      },
       runPlanner: (command, argv, options) =>
         run(command, argv, {
           ...options,
@@ -768,11 +783,13 @@ async function runProvince(YAML) {
   const { restartRecommendation, ...evidence } = result;
   pendingRestartRecommendation = restartRecommendation;
   report.province = evidence;
+  provinceCheck = { phase: 'cleanup' };
   report.passed = true;
 }
 
 async function runDrill() {
   // Only a normal run needs these (a failure to load one is a failed run with a private report).
+  if (province) provinceTools = await import('./province-restore-drill.mjs');
   const { default: YAML } = await import('yaml');
   temporary = mkdtempSync(join(temporaryRoot, 'rasta-restore-drill-'));
   temporaryIdentity = identityAt(temporary);
@@ -1036,6 +1053,7 @@ console.log(
       ? undefined
       : report.databases.reduce((total, db) => total + Object.keys(db.before.tables).length, 0),
     ...(province ? { fixture: report.fixture } : {}),
+    ...(province && !report.passed ? { provinceFailure: provinceFailure() } : {}),
     restoredLedger: report.restoredLedger,
     cleanup: province ? { passed: report.cleanup.passed } : report.cleanup,
   }),
