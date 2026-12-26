@@ -175,9 +175,23 @@ function matchesPolicyTerms(receipt: InsurancePolicyCompletion, dto: CreatePolic
   );
 }
 
+function saleBindings(
+  ownershipBinding: string | undefined,
+  adapters: InsuranceQuoteComparison['newSaleAdapters'],
+): Pick<InsuranceQuoteResponse, 'saleBindings'> {
+  if (!ownershipBinding || !adapters) return {};
+  return {
+    saleBindings: {
+      sampleA: saleAdapterBinding(ownershipBinding, 'sampleA', adapters.sampleA),
+      sampleB: saleAdapterBinding(ownershipBinding, 'sampleB', adapters.sampleB),
+    },
+  };
+}
+
 @Injectable()
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
+  private readonly newSales: NewSaleIssuanceAdapter;
 
   constructor(
     private readonly repository: AssetRepository,
@@ -190,12 +204,21 @@ export class InsuranceService {
       acknowledgements: FixtureAcknowledgementStore;
       scenario?: FixtureDispatchScenario;
     }>,
-    private readonly newSaleProvider: NewSaleProvider = new FixtureNewSaleProvider(
+    newSaleProvider: NewSaleProvider = new FixtureNewSaleProvider(
       simulationFixture?.acknowledgements,
       simulationFixture?.scenario,
     ),
     readonly renewalProvider?: RenewalIssuanceProvider,
-  ) {}
+  ) {
+    // Keep overlapping requests on one adapter. Each caller still checks access.
+    this.newSales = new NewSaleIssuanceAdapter(
+      this,
+      newSaleProvider,
+      IN_FLIGHT_WAIT_MS,
+      new NewSaleAttemptStore(repository),
+      quotes?.newSaleAdapters,
+    );
+  }
 
   // =========================================================================
   // Policies
@@ -276,21 +299,14 @@ export class InsuranceService {
     selection: InsuranceSimulationBody['selection'],
     operation: 'NEW_SALE_STATUS' | 'NEW_SALE_SIMULATION' = 'NEW_SALE_SIMULATION',
   ): Promise<Simulation> {
-    const adapter = new NewSaleIssuanceAdapter(
-      this,
-      this.newSaleProvider,
-      IN_FLIGHT_WAIT_MS,
-      new NewSaleAttemptStore(this.repository),
-      this.quotes?.newSaleAdapters,
-    );
     const { userId, organizationId, requestId, correlationId } = getContext();
     let result: Simulation | undefined;
     try {
       const command = { assetId, idempotencyKey, selection };
       result =
         operation === 'NEW_SALE_STATUS'
-          ? await adapter.status(command)
-          : await adapter.issue(command);
+          ? await this.newSales.status(command)
+          : await this.newSales.issue(command);
       return result;
     } finally {
       this.logger.log({
@@ -304,6 +320,26 @@ export class InsuranceService {
         status: result?.status ?? 'FAILED',
       });
     }
+  }
+
+  // A past dispatch is bound to the reviewed offer. Only ownership and the
+  // configured adapter identity are live inputs to a status read.
+  async newSaleStatusAccess(
+    assetId: string,
+    reviewedOwnership?: string,
+  ): Promise<Pick<InsuranceQuoteResponse, 'ownershipBinding' | 'saleBindings'>> {
+    this.assertInsuranceEnabled();
+    const { organizationId, quotes } = this.comparisonAccess();
+    const { ownershipBinding } = await this.comparisonContext({
+      organizationId,
+      assetId,
+      renewalPolicyId: undefined,
+      reviewedOwnership,
+      includeOverlap: false,
+      bindOwnership: true,
+    });
+    if (!ownershipBinding) throw RastaError.notFound('Asset', assetId);
+    return { ownershipBinding, ...saleBindings(ownershipBinding, quotes.newSaleAdapters) };
   }
 
   async assertRenewalStatusAccess(
@@ -369,13 +405,7 @@ export class InsuranceService {
       ...comparison,
       ...(current.coverageOverlap && { coverageOverlap: true }),
       ...(bindOwnership && { ownershipBinding: current.ownershipBinding }),
-      ...(adapters &&
-        current.ownershipBinding && {
-          saleBindings: {
-            sampleA: saleAdapterBinding(current.ownershipBinding, 'sampleA', adapters.sampleA),
-            sampleB: saleAdapterBinding(current.ownershipBinding, 'sampleB', adapters.sampleB),
-          },
-        }),
+      ...saleBindings(current.ownershipBinding, adapters),
     };
   }
 

@@ -1,11 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import { hashRequest } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
-import { attemptStore } from '../../test/insurance-attempt-store';
+import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
+import { attemptDelegate } from '../../test/insurance-attempt-store';
 import { fixtureOffers as offers, fixtureSaleWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
+import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   InMemoryFixtureAcknowledgements,
@@ -25,7 +28,7 @@ const actor: RequestContext = {
 };
 const now = new Date('2028-02-28T23:59:59.999Z');
 const window = fixtureSaleWindow(now);
-const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
+const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA } as const;
 const command = { assetId: 'AST-A', idempotencyKey: 'sample-key', selection };
 const timeoutMs = 100;
 const originalAsset = {
@@ -48,7 +51,7 @@ function gate(): { wait: Promise<void>; release: () => void } {
   return { wait, release };
 }
 
-function delayRead(store: ReturnType<typeof attemptStore>, wait: Promise<void>): void {
+function delayRead(store: NewSaleAttemptStore, wait: Promise<void>): void {
   const read = store.read.bind(store);
   jest.spyOn(store, 'read').mockImplementationOnce(async (request) => {
     const row = await read(request);
@@ -62,8 +65,12 @@ function setup(
   acknowledgements = new InMemoryFixtureAcknowledgements(),
 ) {
   const findFirst = jest.fn().mockResolvedValue(originalAsset);
+  const provider = new FixtureNewSaleProvider(acknowledgements, scenario);
+  const repository = {
+    client: { asset: { findFirst }, idempotencyKey: attemptDelegate() },
+  } as unknown as AssetRepository;
   const insurance = createInsuranceService(
-    { client: { asset: { findFirst } } } as unknown as AssetRepository,
+    repository,
     {} as AssetService,
     {
       EXPIRY_WARNING_DAYS: 30,
@@ -71,12 +78,13 @@ function setup(
         '{"provinceId":"sample","modules":["insurance"]}',
       ),
     },
+    undefined,
+    provider,
   );
-  const provider = new FixtureNewSaleProvider(acknowledgements, scenario);
   const acknowledge = provider.simulate.bind(provider);
   const simulate = jest.spyOn(provider, 'simulate');
   const lookup = jest.spyOn(provider, 'lookup');
-  const store = attemptStore();
+  const store = new NewSaleAttemptStore(repository);
   const adapter = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
   const issue = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.issue(input));
@@ -545,6 +553,109 @@ describe('isolated new-sale simulation', () => {
     expect(redispatch).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
     expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares a delayed status lookup across service calls without quoting or redispatching', async () => {
+    const { insurance, simulate, lookup, finish } = await timedOutSale();
+    const late = await finish();
+    const quotes = jest.spyOn(insurance, 'compareQuotes');
+    const delay = gate();
+    lookup.mockImplementationOnce(async () => {
+      await delay.wait;
+      return late;
+    });
+    const status = (requestId: string, roles = actor.roles) =>
+      runWithContext({ ...actor, requestId, roles }, () =>
+        insurance.simulateNewSale(
+          command.assetId,
+          command.idempotencyKey,
+          selection,
+          'NEW_SALE_STATUS',
+        ),
+      );
+    const first = status('first');
+    const duplicate = status('duplicate');
+    await jest.advanceTimersByTimeAsync(0);
+    await expect(status('denied', ['DRIVER'])).rejects.toMatchObject({ status: 403 });
+    delay.release();
+    const receipt = { status: 'SIMULATED', reference: `SIM-${late.reference}` };
+    await expect(Promise.all([first, duplicate])).resolves.toEqual([receipt, receipt]);
+    await expect(status('replay')).resolves.toEqual(receipt);
+    expect(lookup.mock.calls).toEqual(simulate.mock.calls);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(quotes).not.toHaveBeenCalled();
+  });
+
+  it('returns only the stored receipt if another replica confirms during a delayed lookup', async () => {
+    const { insurance, store, status, lookup, simulate, acknowledgements, finish } =
+      await timedOutSale();
+    const confirmed = await finish();
+    const quotes = jest.spyOn(insurance, 'compareQuotes').mockRejectedValue(new Error('offline'));
+    const delay = gate();
+    const replica = new FixtureNewSaleProvider(acknowledgements);
+    const redispatch = jest.spyOn(replica, 'simulate');
+    const restarted = new NewSaleIssuanceAdapter(insurance, replica, timeoutMs, store);
+    lookup.mockImplementationOnce(async () => {
+      await delay.wait;
+      return { ...confirmed, reference: randomUUID() };
+    });
+    const slow = status();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(lookup.mock.calls).toEqual(simulate.mock.calls);
+    const winner = await runWithContext(actor, () => restarted.status(command));
+    delay.release();
+    expect(winner).toEqual({ status: 'SIMULATED', reference: `SIM-${confirmed.reference}` });
+    await expect(slow).resolves.toEqual(winner);
+    await expect(status()).resolves.toEqual(winner);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(redispatch).not.toHaveBeenCalled();
+    expect(quotes).not.toHaveBeenCalled();
+  });
+
+  it('uses the same lookup when the original worker records a timeout during recovery', async () => {
+    const { issue, status, store, simulate, lookup, acknowledgements } = setup(
+      'LOSE_REPLY_AFTER_ACCEPTANCE',
+    );
+    const record = jest.spyOn(acknowledgements, 'recordIfAbsent');
+    const delayed = gate();
+    const finish = store.finish.bind(store);
+    jest.spyOn(store, 'finish').mockImplementationOnce(async (...args) => {
+      await delayed.wait;
+      return finish(...args);
+    });
+    const pending = issue();
+    await jest.advanceTimersByTimeAsync(0);
+    const [accepted] = record.mock.calls[0];
+    jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
+    // Let the reader reach its polling deadline while the first claim is still open.
+    const clock = jest
+      .spyOn(performance, 'now')
+      .mockReturnValueOnce(0)
+      .mockReturnValue(IN_FLIGHT_WAIT_MS);
+    lookup.mockImplementationOnce(async (binding) => {
+      delayed.release();
+      await pending;
+      return acknowledgements.lookup(binding);
+    });
+    const recovered = await status().finally(() => clock.mockRestore());
+    await expect(pending).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(recovered).toEqual({ status: 'SIMULATED', reference: `SIM-${accepted.reference}` });
+    await expect(status()).resolves.toEqual(recovered);
+    expect(lookup.mock.calls).toEqual(simulate.mock.calls);
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds a matching receipt until the store confirms it and permits a later lookup', async () => {
+    const { status, store, finish, lookup, simulate } = await timedOutSale();
+    const confirmed = await finish();
+    jest.spyOn(store, 'finish').mockResolvedValueOnce(false);
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    const receipt = { status: 'SIMULATED', reference: `SIM-${confirmed.reference}` };
+    await expect(status()).resolves.toEqual(receipt);
+    await expect(status()).resolves.toEqual(receipt);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup.mock.calls).toEqual([simulate.mock.calls[0], simulate.mock.calls[0]]);
   });
 
   it('checks current ownership, role and original request before lookup and replay', async () => {

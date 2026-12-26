@@ -30,6 +30,7 @@ const comparison = {
   offers: fixtureOffers,
 } as const;
 const insurance = {
+  newSaleStatusAccess: async () => ({ ownershipBinding: 'a'.repeat(43) }),
   compareQuotes: async (
     _assetId: string,
     _policyId?: string,
