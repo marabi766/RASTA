@@ -77,6 +77,7 @@ describe('in-app deployment scope', () => {
       in: [
         'inspection.expiring',
         'settlement.completed',
+        'payment.authorized',
         'payment.completed',
         'payment.failed',
         'payment.refund-unreconciled',

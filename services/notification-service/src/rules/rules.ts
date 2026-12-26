@@ -1131,6 +1131,14 @@ const simulatedPaymentPayload = z.object({
   paymentIntentId: paymentIdentifier,
   simulated: z.literal(true),
 });
+const paymentAuthorizedPayload = simulatedPaymentPayload.extend({
+  paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
+  walletId: paymentIdentifier,
+  amountMinor: amountMinorSchema,
+  currency: currencySchema,
+  provider: z.string().min(1),
+  authorizedAt: z.iso.datetime(),
+});
 const paymentCompletedPayload = simulatedPaymentPayload.extend({
   paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
   transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
@@ -1428,6 +1436,39 @@ const walletTemplate = {
   actionPath: '/wallet',
 } as const;
 
+// The inbox exposes subjectId. Keep it opaque and stable across replays within a tenant.
+function paymentSubjectId({
+  organizationId,
+  paymentIntentId,
+}: z.infer<typeof simulatedPaymentPayload>): string {
+  return createHash('sha256').update([organizationId, paymentIntentId].join('|')).digest('hex');
+}
+
+export const PAYMENT_AUTHORIZED_RULE: NotificationRule<z.infer<typeof paymentAuthorizedPayload>> = {
+  ...paymentScope,
+  ruleKey: 'payment.authorized',
+  eventName: 'PAYMENT_AUTHORIZED',
+  eventVersion: 1,
+  payloadSchema: paymentAuthorizedPayload,
+  sourceIdentity: ({ paymentIntentId }) => ({
+    aggregateId: paymentIntentId,
+    streamKey: paymentIntentId,
+    requireSequence: true,
+  }),
+  subjectId: paymentSubjectId,
+  dedupeBucket: () => 'authorized',
+  severity: 'INFO',
+  requiresScopedOptIn: true,
+  excludedRoles: ['AUDITOR'],
+  template: {
+    ...walletTemplate,
+    key: 'payment.authorized.in-app',
+    title: 'مجوز پرداخت شبیه‌سازی‌شده صادر شد',
+    // Completion travels on a different partition and may already have arrived.
+    body: 'وضعیت پرداخت هنگام صدور مجوز «در انتظار تکمیل» بود. این مجوز به معنای شارژ کیف پول سازمان نیست.',
+  },
+};
+
 export const PAYMENT_COMPLETED_RULE: NotificationRule<z.infer<typeof paymentCompletedPayload>> = {
   ...paymentScope,
   ruleKey: 'payment.completed',
@@ -1439,9 +1480,7 @@ export const PAYMENT_COMPLETED_RULE: NotificationRule<z.infer<typeof paymentComp
     aggregateId: paymentIntentId,
     streamKey: transactionId,
   }),
-  // The inbox exposes subjectId. Keep it opaque and stable across replays within a tenant.
-  subjectId: ({ organizationId, paymentIntentId }) =>
-    createHash('sha256').update([organizationId, paymentIntentId].join('|')).digest('hex'),
+  subjectId: paymentSubjectId,
   dedupeBucket: () => 'completed',
   severity: 'INFO',
   template: {
@@ -1633,6 +1672,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
   [SETTLEMENT_COMPLETED_RULE.eventName, SETTLEMENT_COMPLETED_RULE as NotificationRule],
+  [PAYMENT_AUTHORIZED_RULE.eventName, PAYMENT_AUTHORIZED_RULE as NotificationRule],
   [PAYMENT_COMPLETED_RULE.eventName, PAYMENT_COMPLETED_RULE as NotificationRule],
   [PAYMENT_FAILED_RULE.eventName, PAYMENT_FAILED_RULE as NotificationRule],
   [

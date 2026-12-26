@@ -31,6 +31,7 @@ import {
   ORDER_RECEIPT_CONFIRMED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
+  PAYMENT_AUTHORIZED_RULE,
   PAYMENT_CAPTURE_UNRECONCILED_RULE,
   PAYMENT_COMPLETED_RULE,
   PAYMENT_FAILED_RULE,
@@ -107,6 +108,7 @@ const RULES = [
   ORDER_RECEIPT_CONFIRMED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
+  PAYMENT_AUTHORIZED_RULE,
   PAYMENT_COMPLETED_RULE,
   PAYMENT_FAILED_RULE,
   PAYMENT_REFUND_UNRECONCILED_RULE,
@@ -131,6 +133,7 @@ const RULES = [
 const financeEvents = [
   'INSPECTION_EXPIRING',
   'SETTLEMENT_COMPLETED',
+  'PAYMENT_AUTHORIZED',
   'PAYMENT_COMPLETED',
   'PAYMENT_FAILED',
   'PAYMENT_REFUND_UNRECONCILED',
@@ -147,6 +150,7 @@ describe('rule catalogue', () => {
     REWARD_LEVEL_CHANGED_RULE,
     INSURANCE_RECORDED_RULE,
     SETTLEMENT_COMPLETED_RULE,
+    PAYMENT_AUTHORIZED_RULE,
   ])('requires scoped in-app consent for $ruleKey and honours a more specific refusal', (rule) => {
     const enabled = {
       scope: 'GLOBAL',
@@ -392,6 +396,7 @@ describe('rule catalogue', () => {
       'ORDER_RECEIPT_CONFIRMED',
       'ORDER_SETTLEMENT_FAILED',
       'ORDER_SETTLEMENT_STARTED',
+      'PAYMENT_AUTHORIZED',
       'PAYMENT_CAPTURE_UNRECONCILED',
       'PAYMENT_COMPLETED',
       'PAYMENT_FAILED',
@@ -602,6 +607,7 @@ describe('rule catalogue', () => {
   });
 
   it.each([
+    [PAYMENT_AUTHORIZED_RULE, 'مجوز پرداخت شبیه‌سازی‌شده صادر شد'],
     [PAYMENT_COMPLETED_RULE, 'شارژ شبیه‌سازی‌شدهٔ کیف پول انجام شد'],
     [PAYMENT_FAILED_RULE, 'شارژ شبیه‌سازی‌شدهٔ کیف پول ناموفق بود'],
     [PAYMENT_CAPTURE_UNRECONCILED_RULE, 'پرداخت شبیه‌سازی‌شده نیاز به بررسی دارد'],
@@ -967,6 +973,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
 
   it.each([
     ['settlementCompletedPayload', SETTLEMENT_COMPLETED_RULE],
+    ['paymentAuthorizedPayload', PAYMENT_AUTHORIZED_RULE],
     ['paymentCompletedPayload', PAYMENT_COMPLETED_RULE],
     ['paymentFailedPayload', PAYMENT_FAILED_RULE],
     ['paymentReconciliationEscalatedPayload', PAYMENT_RECONCILIATION_ESCALATED_RULE],

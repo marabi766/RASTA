@@ -15,6 +15,7 @@ import {
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
 import { insuranceExpired } from '../../test/insurance-expired';
+import { expectPrivateAuthorization, paymentAuthorized } from '../../test/payment-authorized';
 import { returnDecisions } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
 import { returnReceived } from '../../test/return-received';
@@ -1426,7 +1427,7 @@ describe('DispatcherConsumer.handle', () => {
       uncreditedEscalated,
     } = refundEvents('ORG_A', 'PAY_1');
 
-    describe('completed simulated top-up', () => {
+    describe('simulated wallet top-up', () => {
       const payload = {
         organizationId: 'ORG_A',
         paymentIntentId: 'PAY_' + ulid(),
@@ -1457,6 +1458,84 @@ describe('DispatcherConsumer.handle', () => {
         payload.currency,
         payload.provider,
       ];
+
+      it('keeps authorization retries private and distinct from other intents, tenants and completion', async () => {
+        const { consumer, ingest, logger } = setup();
+        const authorization = paymentAuthorized('ORG_A', payload.paymentIntentId);
+        await consumer.handle(authorization, economic);
+        await consumer.handle({ ...authorization, eventId: ulid() }, retry);
+        await consumer.handle(paymentAuthorized('ORG_A'), economic);
+        await consumer.handle(paymentAuthorized('ORG_B', payload.paymentIntentId), economic);
+        await consumer.handle(event, economic);
+        const intents = ingest.mock.calls.map(([intent]) => intent);
+        expect(intents).toHaveLength(5);
+        const [first, replay, otherPayment, otherTenant, completion] = intents;
+        expect(first).toMatchObject({
+          organizationId: 'ORG_A',
+          ruleKey: 'payment.authorized',
+          sourceTopic: economic.topic,
+          sourcePartitionKey: payload.paymentIntentId,
+          sourceStreamSeq: 1n,
+          contextData: {},
+        });
+        expect(replay).toMatchObject({
+          sourceTopic: economic.topic,
+          subjectId: first!.subjectId,
+          dedupeKey: first!.dedupeKey,
+        });
+        for (const other of [otherPayment, otherTenant]) {
+          expect(other!.subjectId).not.toBe(first!.subjectId);
+          expect(other!.dedupeKey).not.toBe(first!.dedupeKey);
+        }
+        expect(completion).toMatchObject({
+          ruleKey: 'payment.completed',
+          subjectId: first!.subjectId,
+        });
+        expect(completion!.dedupeKey).not.toBe(first!.dedupeKey);
+        expectPrivateAuthorization(
+          [first!.subjectId, first!.contextData, logger.lines],
+          authorization,
+        );
+      });
+
+      it('rejects misrouted, cross-tenant or incomplete simulated authorizations before ingest', async () => {
+        const { consumer, ingest, logger } = setup();
+        const authorization = paymentAuthorized('ORG_A');
+        await expect(
+          consumer.handle({ ...authorization, tenantId: 'ORG_B' }, economic),
+        ).rejects.toMatchObject({ reason: 'TENANT_MISMATCH' });
+        await expect(consumer.handle(authorization, expiryDelivery)).rejects.toMatchObject({
+          reason: 'PAYLOAD_INVALID',
+        });
+        for (const patch of [
+          { producer: 'marketplace-service' },
+          { eventVersion: 2 },
+          { aggregateType: 'Wallet' },
+          { aggregateId: 'PAY_' + ulid() },
+          { streamKey: 'TXN_' + ulid() },
+          { streamKey: undefined },
+          { streamSeq: undefined },
+          { streamSeq: 0 },
+          ...[
+            { simulated: false },
+            { simulated: undefined },
+            { paymentIntentId: 'PAY_invalid' },
+            { authorizedAt: 'invalid' },
+            { amountMinor: 123 },
+            { currency: undefined },
+            { walletId: undefined },
+            { provider: undefined },
+          ].map((fields) => ({ payload: { ...authorization.payload, ...fields } })),
+        ]) {
+          await expect(
+            consumer.handle({ ...authorization, ...patch }, economic),
+          ).rejects.toMatchObject({
+            reason: 'PAYLOAD_INVALID',
+          });
+        }
+        expect(ingest).not.toHaveBeenCalled();
+        expectPrivateAuthorization(logger.lines, authorization);
+      });
 
       it('deduplicates privately by tenant and intent, retaining the ledger stream for ordering', async () => {
         const { consumer, ingest, logger } = setup();
