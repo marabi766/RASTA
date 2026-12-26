@@ -5,8 +5,6 @@ import {
   Header,
   Headers,
   HttpCode,
-  Inject,
-  Optional,
   Param,
   Patch,
   Post,
@@ -21,18 +19,14 @@ import {
   ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
-import { getContext, RastaError, RequirePlatformUserId, Roles, zodPipe } from '@rasta/nest-common';
+import { RastaError, RequirePlatformUserId, Roles, zodPipe } from '@rasta/nest-common';
 import { z } from 'zod';
-import type { EconomicEnv } from '../config/env';
-import { moduleSelected } from '../config/province-profile';
 import { PrismaService } from '../prisma/prisma.service';
-import { ENV } from '../tokens';
 import {
   type IssuanceHistoryEntry,
   issuanceHistoryDefaultLimit,
   issuanceHistoryMaxLimit,
   issuanceHistoryRequest,
-  IssuancePostingSimulation,
   issuanceStatementRequest,
   type PersonalIssuanceStatement,
 } from './issuance-posting-simulation';
@@ -40,7 +34,6 @@ import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
   type PersonalPurchaseHistory,
   type PersonalPurchaseStatement,
-  PurchasePostingSimulation,
   purchaseHistoryDefaultLimit,
   purchaseHistoryMaxLimit,
   purchaseHistoryRequest,
@@ -185,13 +178,6 @@ export class RewardController {
     private readonly recognition: RecognitionService,
     private readonly idempotency: IdempotencyStore,
     prisma: PrismaService,
-    @Inject(ENV) private readonly env: EconomicEnv,
-    @Optional()
-    @Inject(IssuancePostingSimulation)
-    private readonly issuance?: IssuancePostingSimulation,
-    @Optional()
-    @Inject(PurchasePostingSimulation)
-    private readonly purchaseFixture?: PurchasePostingSimulation,
   ) {
     this.replays = new RuleReplay(prisma);
   }
@@ -206,16 +192,6 @@ export class RewardController {
 
   // ---- The caller's own standing -------------------------------------------
 
-  private issuanceFixture(): IssuancePostingSimulation {
-    this.assertAccess();
-    if (
-      !moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'insurance') ||
-      !(this.issuance instanceof IssuancePostingSimulation)
-    )
-      throw RastaError.forbidden();
-    return this.issuance;
-  }
-
   @Post('me/issuance/statement')
   @HttpCode(200)
   @Roles(...issuanceReaderRoles)
@@ -224,7 +200,7 @@ export class RewardController {
   @ApiOperation({
     summary: 'The caller’s simulated points for one insurance issuance',
     description:
-      'Read only. Requires insurance, rewards and an explicitly supplied fixture. Returns decimal strings with a signed revocation offset, or a null statement for missing or unowned awards. No spendable credit.',
+      'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. Returns decimal strings with a signed revocation offset, or a null statement for missing or unowned awards. No spendable credit.',
   })
   @ApiBody({
     schema: {
@@ -261,7 +237,7 @@ export class RewardController {
     @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalIssuanceStatement | null } {
-    return { source: 'FIXTURE', statement: this.issuanceFixture().myStatement(body.issuanceId) };
+    return { source: 'FIXTURE', statement: this.rewards.myIssuanceStatement(body.issuanceId) };
   }
 
   @Get('me/issuance')
@@ -281,10 +257,11 @@ export class RewardController {
     description: 'Pass nextCursor to resume after that issuance in your active organization.',
   })
   @ApiBadRequestResponse({ description: 'Invalid query or cursor outside this history.' })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
   @ApiOperation({
     summary: 'The caller’s simulated insurance issuance points in the active organization',
     description:
-      'Local fixtures only. One row per award in posting order, with a signed compensation for revocation. Totals are decimal strings across the entire history at read time. No spendable balance or credit. Requires insurance, rewards and an explicitly supplied simulation.',
+      'Local fixtures only. One row per award in posting order, with a signed compensation for revocation. Totals are decimal strings across the entire history at read time. No spendable balance or credit. Requires insurance, rewards and an explicitly supplied or restored fixture.',
   })
   @ApiOkResponse({
     schema: {
@@ -321,14 +298,7 @@ export class RewardController {
     },
   })
   myIssuance(@Query(zodPipe(issuanceQuery)) query: z.infer<typeof issuanceQuery>): IssuanceView {
-    const fixture = this.issuanceFixture();
-    const { authType, organizationId, userId } = getContext();
-    if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
-
-    const scope = { organizationId, beneficiaryUserId: userId };
-    const page = fixture.historyPage(scope, query);
-    if (!page) throw RastaError.forbidden();
-    const { history, summary, nextCursor } = page;
+    const { history, summary, nextCursor } = this.rewards.myIssuanceHistory(query);
     return {
       source: 'FIXTURE',
       history,
@@ -445,16 +415,6 @@ export class RewardController {
     };
   }
 
-  private purchaseStatements(): PurchasePostingSimulation {
-    this.assertAccess();
-    if (
-      !moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts') ||
-      !(this.purchaseFixture instanceof PurchasePostingSimulation)
-    )
-      throw RastaError.forbidden();
-    return this.purchaseFixture;
-  }
-
   @Post('me/purchase/history')
   @HttpCode(200)
   @Roles(...purchaseStatementRoles)
@@ -463,7 +423,7 @@ export class RewardController {
   @ApiOperation({
     summary: 'The caller’s simulated purchase statements in posting order',
     description:
-      'Read only. Requires parts, rewards and an explicit fixture. Only seeded orders appear. Offsets update the signed decimal totals in place. No spendable credit. Pass nextCursor as cursor to resume after that order.',
+      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Only seeded orders appear. Offsets update the signed decimal totals in place. No spendable credit. Pass nextCursor as cursor to resume after that order.',
   })
   @ApiBody({
     schema: {
@@ -483,6 +443,7 @@ export class RewardController {
   @ApiBadRequestResponse({
     description: 'Invalid body, unexpected query or cursor outside this history.',
   })
+  @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
   @ApiOkResponse({
     schema: {
       type: 'object',
@@ -508,7 +469,7 @@ export class RewardController {
     @Body(zodPipe(purchaseHistoryRequest)) body: z.infer<typeof purchaseHistoryRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE' } & PersonalPurchaseHistory {
-    return { source: 'FIXTURE', ...this.purchaseStatements().myHistory(body) };
+    return { source: 'FIXTURE', ...this.rewards.myPurchaseHistory(body) };
   }
 
   @Post('me/purchase/statement')
@@ -519,7 +480,7 @@ export class RewardController {
   @ApiOperation({
     summary: 'The caller’s simulated purchase points for one order',
     description:
-      'Read only. Requires parts, rewards and an explicitly supplied fixture. Points are decimal strings, with signed offsets and no spendable credit. Returns null for the statement unless the caller owns a posting with seeded grants for reversal tracking.',
+      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Points are decimal strings, with signed offsets and no spendable credit. Returns null for the statement unless the caller owns a posting with seeded grants for reversal tracking.',
   })
   @ApiBody({
     schema: {
@@ -530,6 +491,7 @@ export class RewardController {
     },
   })
   @ApiBadRequestResponse({ description: 'Expected only a valid orderId in the body and no query.' })
+  @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
   @ApiOkResponse({
     schema: {
       type: 'object',
@@ -551,7 +513,7 @@ export class RewardController {
     @Body(zodPipe(purchaseStatementRequest)) body: z.infer<typeof purchaseStatementRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalPurchaseStatement | null } {
-    return { source: 'FIXTURE', statement: this.purchaseStatements().myStatement(body.orderId) };
+    return { source: 'FIXTURE', statement: this.rewards.myPurchaseStatement(body.orderId) };
   }
 
   @Post('me/purchase/lookup')

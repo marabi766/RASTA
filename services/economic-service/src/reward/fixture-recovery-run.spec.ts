@@ -4,15 +4,18 @@ import { envelopeHeaders, runWithContext } from '@rasta/nest-common';
 import {
   asOf,
   backlog,
+  fixtureEnv as env,
+  missedAwards,
   organizationId,
+  owner,
   points,
+  retainedRecord,
   rows,
   setup,
   start,
   system,
   userId,
 } from '../../test/reward-fixture-recovery.fixture';
-import { ECONOMIC_TOPIC, SERVICE_NAME } from '../config/env';
 import { maxPendingFixtureBytes, RewardFixtureJournal } from './fixture-journal';
 import { RewardFixtureRecovery } from './fixture-recovery';
 import { createPendingFixtureDirectory, openPendingFixtureStore } from './fixture-store';
@@ -39,7 +42,10 @@ function roundTrip(checkpoint: unknown): unknown {
 function expectRecovered({
   purchases,
   issuances,
-}: Pick<Awaited<ReturnType<typeof setup>>, 'purchases' | 'issuances'>): void {
+}: {
+  purchases: Pick<PurchasePostingFixtureStore, 'reversal'>;
+  issuances: Pick<IssuancePostingFixtureStore, 'reversal'>;
+}): void {
   for (const { purchase, award } of backlog) {
     const order = purchases.reversal(purchase)?.balance(purchase);
     const issuance = issuances.reversal(award)?.balance(award);
@@ -510,232 +516,6 @@ describe('bounded tenant fixture recovery', () => {
       expectRecovered(fixture);
     }));
 });
-
-const env = {
-  NODE_ENV: 'test',
-  RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['parts', 'insurance', 'rewards'] },
-} as const;
-
-const settledAt = '2026-03-31T23:59:59.000Z';
-
-function retainedRecord({ orderId, settlementId }: (typeof rows)[number]['purchase']) {
-  const journalId = orderId.replace('ORD_', 'JRN_');
-  const transactionId = orderId.replace('ORD_', 'TXN_');
-  const event = {
-    eventId: orderId.slice(4),
-    eventName: 'SETTLEMENT_COMPLETED',
-    eventVersion: 1,
-    producer: SERVICE_NAME,
-    producerVersion: '1.0.0',
-    aggregateType: 'Settlement',
-    aggregateId: settlementId,
-    tenantId: organizationId,
-    correlationId: system.correlationId,
-    occurredAt: settledAt,
-    streamKey: transactionId,
-    streamSeq: 1,
-    payload: {
-      organizationId,
-      settlementId,
-      transactionId,
-      journalId,
-      settledAt,
-      payerOrganizationId: organizationId,
-      payeeOrganizationId: 'ORG-TEST-SUPPLIER',
-      grossAmountMinor: '100',
-      commissionAmountMinor: '1',
-      netAmountMinor: '99',
-      currency: 'IRR',
-    },
-  };
-  return {
-    id: event.eventId,
-    aggregateType: event.aggregateType,
-    aggregateId: settlementId,
-    eventName: event.eventName,
-    eventVersion: event.eventVersion,
-    topic: ECONOMIC_TOPIC,
-    partitionKey: event.streamKey,
-    payload: event,
-    headers: envelopeHeaders(event),
-    organizationId,
-    correlationId: event.correlationId,
-    createdAt: new Date(settledAt),
-    streamSeq: 1,
-  };
-}
-
-const owner = {
-  ...system,
-  authType: 'USER' as const,
-  platformUserId: true,
-  roles: ['DRIVER'],
-  userId,
-};
-
-// Start with empty stores. Each source first confirms the missed award, then
-// exposes a later applied reversal or revocation to the compensation reader.
-function missedAwards(partial = new Set<string>(), sources = rows) {
-  const batch = {
-    ...start,
-    purchases: sources.map(({ purchase }) => retainedRecord(purchase)),
-    issuances: sources.map(({ award }) => ({
-      organizationId,
-      issuanceId: award.issuanceId,
-      status: 'ISSUED',
-    })),
-  };
-  const ruleId = 'RWR_00000000000000000000000001';
-  const detail = { ruleId, points, periodKey: '2026-03' };
-  const query = jest.fn();
-  const db = { $queryRaw: query, $executeRaw: jest.fn() };
-  const reversed = new Set<string>();
-  const splitOrders = new Set(partial);
-  function reversalState(orderId: string) {
-    const fullyReversed = !partial.has(orderId);
-    return {
-      status: fullyReversed ? 'REVERSED' : 'PARTIALLY_REVERSED',
-      cases: ['APPLIED'],
-      fullyReversed,
-    } as const;
-  }
-  const resolveSettlement = jest.fn(async (tenantId: string, id: string) => {
-    const order = sources.find(
-      ({ purchase }) => purchase.organizationId === tenantId && purchase.settlementId === id,
-    )?.purchase;
-    return order ? { ...order, journalId: order.orderId.replace('ORD_', 'JRN_'), settledAt } : null;
-  });
-  let purchases = new PurchasePostingSimulation(
-    async ({ orderId }) => {
-      const row = sources.find(({ purchase }) => purchase.orderId === orderId);
-      if (!row) return null;
-      const source = {
-        organizationId,
-        triggerEvent: 'ORDER_COMPLETED',
-        sourceReference: orderId,
-      } as const;
-      return {
-        settlementId: row.purchase.settlementId,
-        decision: { eligible: true, source, userId, candidates: [detail] },
-        evaluation: {
-          ...source,
-          origin: 'EVENT',
-          outcome: 'EVALUATED',
-          subjectUserId: userId,
-          ruleIds: [ruleId],
-        },
-        details: [detail],
-      };
-    },
-    (purchase) =>
-      reversed.has(purchase.orderId)
-        ? { ...purchase, ...reversalState(purchase.orderId) }
-        : { ...purchase, status: 'SETTLED', cases: [], fullyReversed: false },
-    db,
-    resolveSettlement,
-  );
-  const issued = { kind: 'NEW_SALE', issuedAt: settledAt, verified: true, simulated: false };
-  const readIssuance = jest.fn();
-  const resolveFixture: NonNullable<
-    ConstructorParameters<typeof IssuancePostingFixtureStore>[1]
-  > = () => ({
-    rule: {
-      organizationId,
-      ruleId,
-      source: 'FIXTURE',
-      status: 'ACTIVE',
-      kind: issued.kind,
-      validFrom: settledAt,
-      validTo: null,
-      points,
-      periodType: 'MONTH',
-      periodCap: points * sources.length,
-    },
-    usage: {
-      organizationId,
-      beneficiaryUserId: userId,
-      ruleId,
-      periodKey: detail.periodKey,
-      usedPoints: 0,
-    },
-  });
-  const issuanceStore = new IssuancePostingFixtureStore(
-    { profile: env.RASTA_PROVINCE_PROFILE, readIssuance },
-    resolveFixture,
-  );
-  const issuances = new IssuancePostingSimulation(issuanceStore);
-  const recovery = new RewardFixtureRecovery(purchases, issuances);
-  const confirmed = new Set<string>();
-  readIssuance.mockImplementation(async (tenantId: string, issuanceId: string) => {
-    const award = sources.find(
-      ({ award }) => award.organizationId === tenantId && award.issuanceId === issuanceId,
-    )?.award;
-    if (!award) return null;
-    if (confirmed.has(issuanceId))
-      return { ...issued, ...award, status: 'REVOKED', revokedAt: '2026-04-01T00:00:00Z' };
-    confirmed.add(issuanceId);
-    return { ...issued, ...award, status: 'ISSUED', revokedAt: null };
-  });
-  query.mockImplementation(async (sql: TemplateStringsArray, { values }: { values: unknown[] }) => {
-    if (!values.includes(organizationId)) return [];
-    for (const { purchase, reversalId } of sources) {
-      const { orderId, settlementId } = purchase;
-      if (values.includes(reversalId))
-        return [{ reversalId, orderId, settlementId, status: 'APPLIED' }];
-      if (!values.includes(orderId) || !values.includes(settlementId)) continue;
-      reversed.add(orderId);
-      // Discovery reads one applied sibling. Only the aggregate can confirm
-      // that the remaining amount of a split refund has also been applied.
-      if (!sql.join('').includes('jsonb_agg'))
-        return [{ reversalId, grossMinor: splitOrders.has(orderId) ? 40n : 100n }];
-      const grants = purchases.reversal(purchase)?.postedGrants(purchase);
-      return [
-        {
-          ...reversalState(orderId),
-          grants: grants?.map((grant) => ({ ...grant, userId })),
-          evaluation: { userId, rules: [{ ruleId, reservedPoints: points }] },
-        },
-      ];
-    }
-    return [];
-  });
-  function histories(reader = owner) {
-    return runWithContext(reader, () => ({
-      orders: purchases.myHistory({}).items,
-      awards: issuances.historyPage(
-        { organizationId: reader.organizationId, beneficiaryUserId: reader.userId },
-        {},
-      )?.history,
-    }));
-  }
-  return {
-    batch,
-    recovery,
-    get purchases() {
-      return purchases;
-    },
-    reopenPurchases(journal: RewardFixtureJournal) {
-      const store = journal.restorePurchases(tenant, db);
-      if (!store) throw new Error('Missing completed purchases');
-      purchases = new PurchasePostingSimulation(jest.fn(), jest.fn(), store);
-      return store;
-    },
-    detail,
-    issuanceStore,
-    issuances,
-    resolveSettlement,
-    resolveFixture,
-    readIssuance,
-    interruptSecondIssuance(): void {
-      const read = readIssuance.getMockImplementation();
-      if (!read) throw new Error('Missing issuance reader');
-      readIssuance.mockImplementationOnce(read).mockRejectedValueOnce(new Error('private outage'));
-    },
-    query,
-    db,
-    histories,
-  };
-}
 
 describe('retained deliveries followed by bounded compensation', () => {
   it('resumes after one page and converges on one offset per owner source across replays', () =>

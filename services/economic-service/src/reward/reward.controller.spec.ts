@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { rmSync } from 'node:fs';
 import { VersioningType } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -18,6 +19,16 @@ import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
 import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
 import { DUPLICATE_PROFILE_KEYS } from '../../test/province';
+import {
+  asOf as fixtureCutoff,
+  fixtureEnv,
+  missedAwards,
+  organizationId as fixtureOrg,
+  owner as fixtureReader,
+  rows as fixtureRows,
+  system as fixtureSystem,
+  userId as fixtureUser,
+} from '../../test/reward-fixture-recovery.fixture';
 import type { EconomicEnv } from '../config/env';
 import { Prisma, type IdempotencyKey, type RewardRule } from '../generated/prisma';
 import { LedgerService } from '../ledger/ledger.service';
@@ -31,6 +42,8 @@ import {
   legacyCreateRewardRuleSchema,
   type UpdateRewardRuleDto,
 } from './dto';
+import { RewardFixtureJournal, type PendingFixtureStore } from './fixture-journal';
+import { createPendingFixtureDirectory, openPendingFixtureStore } from './fixture-store';
 import {
   issuancePostingFixtureProvider,
   IssuancePostingSimulation,
@@ -87,7 +100,9 @@ async function start(
   Service: typeof RewardService = RewardService,
   issuance?: ReturnType<typeof issuancePostingFixtureProvider>,
   purchase?: PurchasePostingSimulation,
-  posting?: Pick<EconomicEnv, 'ECONOMIC_PURCHASE_REWARD_MODE' | 'MARKETPLACE_SERVICE_URL'>,
+  posting?:
+    | Pick<EconomicEnv, 'ECONOMIC_PURCHASE_REWARD_MODE' | 'MARKETPLACE_SERVICE_URL'>
+    | Pick<EconomicEnv, 'NODE_ENV'>,
 ) {
   // Probe the controller's fail-closed behavior even if boot validation is bypassed.
   let selection;
@@ -110,9 +125,15 @@ async function start(
     ['orgAdmin', 'ORGANIZATION_ADMIN'],
     ['unionAdmin', 'UNION_ADMIN'],
   ]);
+  const fixtureActors = new Map([
+    ['fixture-owner', { organizationId: fixtureOrg, userId: fixtureUser }],
+    ['fixture-peer', { organizationId: fixtureOrg, userId: 'USR-TEST-PEER' }],
+    ['fixture-foreign', { organizationId: tenantB, userId: fixtureUser }],
+  ]);
   const tokenVerifier = {
     verifyUserToken: async (sub: string) => {
-      const organizationId = sub === 'other' ? tenantB : tenantA;
+      const actor = fixtureActors.get(sub);
+      const organizationId = actor?.organizationId ?? (sub === 'other' ? tenantB : tenantA);
       const isAdmin = ['admin', 'other', 'second', 'auditor'].includes(sub) && !revoked.has(sub);
       const tenantRole = tenantRoles.get(sub) ?? (isAdmin ? 'OPERATOR' : 'DRIVER');
       const membership =
@@ -126,7 +147,7 @@ async function start(
         issuance || purchase || sub === 'buyer' ? 'USR-' + sub.toUpperCase() : 'USR_' + sub;
       return {
         sub,
-        rastaUserId: sub === 'no-id' ? undefined : userId,
+        rastaUserId: sub === 'no-id' ? undefined : (actor?.userId ?? userId),
         organizationId,
         ...membership,
         roles: isAdmin ? ['SYSTEM_ADMIN'] : [],
@@ -332,6 +353,290 @@ async function start(
     adminMembership,
   };
 }
+
+describe('personal statements from restored posting fixtures', () => {
+  const enabled = profile('parts', 'insurance', 'rewards');
+  const purchasePath = root + '/me/purchase/statement';
+  const purchaseHistory = root + '/me/purchase/history';
+  const issuanceHistory = root + '/me/issuance';
+  const issuancePath = issuanceHistory + '/statement';
+  const {
+    purchase: { orderId },
+    award: { issuanceId },
+  } = fixtureRows[0];
+  const scope = { organizationId: fixtureOrg };
+  const purchase = { originalPoints: '5', compensationPoints: '-5', netPoints: '0' };
+  const issuance = { originalPoints: '5', compensationPoints: '-5', remainingPoints: '0' };
+  const missing = { source: 'FIXTURE', statement: null };
+  let directory: string;
+  let harness: Awaited<ReturnType<typeof start>>;
+  const open = () => openPendingFixtureStore(directory);
+
+  beforeEach(() => {
+    directory = createPendingFixtureDirectory();
+  });
+
+  async function drain(state: 'COMPENSATED' | 'ACTIVE' = 'COMPENSATED'): Promise<void> {
+    await runWithContext(fixtureSystem, async () => {
+      const { batch, recovery, query, readIssuance } = missedAwards(new Set(), [fixtureRows[0]]);
+      if (state === 'ACTIVE') {
+        // Keep both sources at their initial, confirmed state for the whole scan.
+        query.mockResolvedValueOnce([]).mockResolvedValueOnce([
+          {
+            id: fixtureRows[0].purchase.settlementId,
+            organizationId: fixtureOrg,
+            payerOrganizationId: fixtureOrg,
+            sourceType: 'ORDER',
+            sourceReference: orderId,
+            transactionType: 'MARKETPLACE_ORDER',
+            businessLine: 'PARTS',
+            status: 'SETTLED',
+          },
+        ]);
+        readIssuance.mockResolvedValue(await readIssuance(fixtureOrg, issuanceId));
+      }
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      expect(journal.stage(batch, fixtureCutoff)).toBe(true);
+      expect(await journal.run(scope, recovery, 2)).toMatchObject({
+        scan: { stopReason: 'EXHAUSTED' },
+      });
+      expect(open().read(fixtureOrg)).toBeNull();
+    });
+  }
+
+  async function startReader(): Promise<void> {
+    harness = await start(enabled, RewardService, undefined, undefined, { NODE_ENV: 'test' });
+  }
+
+  afterEach(async () => {
+    await harness?.app.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  function restore(store: PendingFixtureStore = open()): {
+    query: jest.Mock;
+    readIssuance: jest.Mock;
+  } {
+    const query = jest.fn();
+    const readIssuance = jest.fn();
+    const owner = { profile: fixtureEnv.RASTA_PROVINCE_PROFILE, readIssuance };
+    runWithContext(fixtureSystem, () =>
+      harness.app.get(RewardService).restoreFixtureStatements(store, {
+        purchases: { $queryRaw: query },
+        issuances: { owner, asOf: fixtureCutoff },
+      }),
+    );
+    return { query, readIssuance };
+  }
+
+  it('serves signed offsets after queue drain on a fresh instance without awarding points', async () => {
+    await drain();
+    await startReader();
+    const { query, readIssuance } = restore();
+    const owner = harness.api('fixture-owner');
+    await owner
+      .post(purchasePath)
+      .send({ orderId })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { source: 'FIXTURE', statement: purchase });
+    await owner
+      .post(issuancePath)
+      .send({ issuanceId })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { source: 'FIXTURE', statement: issuance });
+    await owner
+      .post(purchaseHistory)
+      .send({})
+      .expect(200, {
+        source: 'FIXTURE',
+        items: [{ orderId, ...purchase }],
+      });
+    await owner.get(issuanceHistory).expect(200, {
+      source: 'FIXTURE',
+      history: [{ issuanceId, originalPoints: 5, compensationPoints: -5, remainingPoints: 0 }],
+      summary: issuance,
+    });
+    expect(query).not.toHaveBeenCalled();
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    const actual = await owner.get(root + '/me').expect(200);
+    expect(actual.body).toMatchObject({ balance: null, rewards: [] });
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+    expect(harness.tx.reward.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
+  });
+
+  it('keeps positive simulated points separate from the caller’s actual standing across restarts', async () => {
+    await drain('ACTIVE');
+    await startReader();
+    restore();
+    const owner = harness.api('fixture-owner');
+    const order = await owner
+      .post(purchasePath)
+      .send({ orderId })
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: { originalPoints: '5', compensationPoints: '0', netPoints: '5' },
+      });
+    const award = await owner
+      .post(issuancePath)
+      .send({ issuanceId })
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: { originalPoints: '5', compensationPoints: '0', remainingPoints: '5' },
+      });
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    const actual = await owner.get(root + '/me').expect(200);
+    expect(actual.body).toMatchObject({ balance: null, rewards: [] });
+    expect(harness.enqueue).not.toHaveBeenCalled();
+    expect(harness.tx.reward.create).not.toHaveBeenCalled();
+    await harness.app.close();
+    await startReader();
+    const next = harness.api('fixture-owner');
+    await next.post(purchasePath).send({ orderId }).expect(403);
+    await next.post(issuancePath).send({ issuanceId }).expect(403);
+    restore();
+    await next.post(purchasePath).send({ orderId }).expect(200, order.body);
+    await next.post(issuancePath).send({ issuanceId }).expect(200, award.body);
+  });
+
+  it('hides another owner’s records like absent records and never shares the tenant snapshot', async () => {
+    await drain();
+    await startReader();
+    restore();
+    const peer = harness.api('fixture-peer');
+    await peer.post(purchasePath).send({ orderId }).expect(200, missing);
+    await peer.post(issuancePath).send({ issuanceId }).expect(200, missing);
+    await peer.post(purchaseHistory).send({}).expect(200, { source: 'FIXTURE', items: [] });
+    await peer.get(issuanceHistory).expect(200, {
+      source: 'FIXTURE',
+      history: [],
+      summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
+    });
+    const owner = harness.api('fixture-owner');
+    await owner
+      .post(purchasePath)
+      .send({ orderId: fixtureRows[1].purchase.orderId })
+      .expect(200, missing);
+    await owner
+      .post(issuancePath)
+      .send({ issuanceId: fixtureRows[1].award.issuanceId })
+      .expect(200, missing);
+    const foreign = harness.api('fixture-foreign');
+    await foreign.post(purchasePath).send({ orderId }).expect(403);
+    await foreign.post(issuancePath).send({ issuanceId }).expect(403);
+    await foreign.post(purchaseHistory).send({}).expect(403);
+    await foreign.get(issuanceHistory).expect(403);
+    expect(harness.storage).not.toHaveBeenCalled();
+  });
+
+  it('invalidates stale and unavailable history independently of the other stream', async () => {
+    await drain();
+    harness = await start(
+      enabled,
+      RewardService,
+      issuancePostingFixtureProvider({ profile: enabled, readIssuance: jest.fn() }),
+      missedAwards().purchases,
+      { NODE_ENV: 'test' },
+    );
+    const owner = harness.api('fixture-owner');
+    await owner.post(purchasePath).send({ orderId }).expect(200, missing);
+    await owner.post(issuancePath).send({ issuanceId }).expect(200, missing);
+    restore();
+    await owner
+      .post(purchasePath)
+      .send({ orderId })
+      .expect(200, { source: 'FIXTURE', statement: purchase });
+    restore({ ...open(), readPurchases: () => undefined });
+    await owner.post(purchasePath).send({ orderId }).expect(403);
+    await owner.post(purchaseHistory).send({}).expect(403);
+    await owner
+      .post(issuancePath)
+      .send({ issuanceId })
+      .expect(200, { source: 'FIXTURE', statement: issuance });
+    restore({ ...open(), readIssuances: () => null });
+    await owner.post(issuancePath).send({ issuanceId }).expect(403);
+    await owner.get(issuanceHistory).expect(403);
+    await owner
+      .post(purchasePath)
+      .send({ orderId })
+      .expect(200, { source: 'FIXTURE', statement: purchase });
+    expect(harness.storage).not.toHaveBeenCalled();
+  });
+
+  it('refuses unreadable or corrupt histories on restart without disclosing their contents', async () => {
+    await drain();
+    await startReader();
+    const privateText = 'private-fixture-content';
+    restore({
+      ...open(),
+      readPurchases: () => {
+        throw new Error(privateText);
+      },
+      readIssuances: () => privateText,
+    });
+    const owner = harness.api('fixture-owner');
+    const order = await owner.post(purchasePath).send({ orderId }).expect(403);
+    const award = await owner.post(issuancePath).send({ issuanceId }).expect(403);
+    for (const response of [order, award]) {
+      expectNotDisclosed(response.body, [
+        privateText,
+        orderId,
+        issuanceId,
+        fixtureOrg,
+        fixtureUser,
+      ]);
+    }
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('allows only the tenant economic worker to restore and only users to read', async () => {
+    await drain();
+    await startReader();
+    const service = harness.app.get(RewardService);
+    const store = { ...open(), readPurchases: jest.fn(), readIssuances: jest.fn() };
+    const forbidden = expect.objectContaining({ code: 'FORBIDDEN' });
+    for (const context of [
+      fixtureReader,
+      { ...fixtureSystem, callerService: 'marketplace-service' },
+      { ...fixtureSystem, roles: [] },
+    ]) {
+      expect(() =>
+        runWithContext(context, () =>
+          service.restoreFixtureStatements(store, {
+            purchases: { $queryRaw: jest.fn() },
+            issuances: {
+              owner: { profile: enabled, readIssuance: jest.fn() },
+              asOf: fixtureCutoff,
+            },
+          }),
+        ),
+      ).toThrow(forbidden);
+    }
+    expect(store.readPurchases).not.toHaveBeenCalled();
+    expect(store.readIssuances).not.toHaveBeenCalled();
+    restore();
+    runWithContext(fixtureSystem, () => {
+      expect(() => service.myPurchaseStatement(orderId)).toThrow(forbidden);
+      expect(() => service.myPurchaseHistory({})).toThrow(forbidden);
+      expect(() => service.myIssuanceStatement(issuanceId)).toThrow(forbidden);
+      expect(() => service.myIssuanceHistory({})).toThrow(forbidden);
+    });
+  });
+
+  it('refuses restoration outside test mode before opening personal history', async () => {
+    harness = await start(enabled, RewardService, undefined, undefined, { NODE_ENV: 'production' });
+    const store = { ...open(), readPurchases: jest.fn(), readIssuances: jest.fn() };
+    expect(() => restore(store)).toThrow(expect.objectContaining({ code: 'FORBIDDEN' }));
+    expect(store.readPurchases).not.toHaveBeenCalled();
+    expect(store.readIssuances).not.toHaveBeenCalled();
+  });
+});
 
 describe('POST /v1/rewards/me/purchase/statement and history', () => {
   const path = root + '/me/purchase/statement';
