@@ -42,6 +42,8 @@ const CANDIDATE_ENABLED = [...ENABLED, REWARDS];
 const CANDIDATE_DISABLED = [WAREHOUSES, INSURANCE];
 const DISABLED = [REWARDS, ...CANDIDATE_DISABLED];
 const SCENARIOS = /** @type {const} */ (['good', 'misrouted', 'exposed', '503']);
+const OFFLINE_RECOVERY = '--offline-recovery';
+const RECOVERY_FAULT = 'misrouted';
 /** @typedef {typeof SCENARIOS[number]} Scenario */
 /** @typedef {Exclude<Scenario, 'good'>} ProvinceFault */
 const HEALTH = '/health';
@@ -223,6 +225,7 @@ function stageFixture(stage, app, slot) {
  * @typedef {{selection: string, binding: Binding, verify: () => void, preflight: () => Restores}} Bundle
  * @typedef {Binding & {databases: string[], dumpManifestSha256: string, rejected: Binding}} Recovery
  * @typedef {{scope: 'isolated-rehearsal', slot: 'previous', requiredRestores: Restores}} Recommendation
+ * @typedef {{restore: (plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>, unhealthyRestoredRoute?: boolean}} RecoveryAdapter
  */
 
 /** Resolve the checkout independently of the snapshot and the runner's cwd.
@@ -249,9 +252,14 @@ function checkoutRevision() {
   return revision;
 }
 
+/** @param {string[]} modules @returns {string} */
+function fixtureProfile(modules) {
+  return JSON.stringify({ provinceId: 'آزمایش', modules });
+}
+
 /** @param {string} root @param {string} slot @param {string[]} modules @param {string} revision @returns {Promise<Bundle>} */
 async function assemble(root, slot, modules, revision) {
-  const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
+  const profile = fixtureProfile(modules);
   const env = { RASTA_PROVINCE_PROFILE: profile };
   const selection = await prepareBundle(env);
   if ('error' in selection) throw new Error();
@@ -314,7 +322,7 @@ function routeChecks(enabled, disabled, data) {
  * digest of the pinned readbacks, never database access or raw tenant rows.
  * @param {(root: string) => void} [onSelection] Synchronous fault injection in the private fixture.
  * @param {Scenario} [scenario]
- * @param {{restore: (plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>, unhealthyRestoredRoute?: boolean}} [recovery]
+ * @param {RecoveryAdapter} [recovery]
  * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: Recovery, restartRecommendation?: Recommendation}>}
  */
 export async function rollbackProvinceDrill(onSelection, scenario = '503', recovery) {
@@ -512,17 +520,46 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
   }
 }
 
+async function rehearseRecovery() {
+  // The restore library also calls rollbackProvinceDrill. Load the offline
+  // transport only from this CLI, never when the library imports us.
+  const { offlineRecovery } = await import('./province-offline-recovery.mjs');
+  const root = mkdtempSync(join(import.meta.dirname, '.province-offline-'));
+  try {
+    const adapter = await offlineRecovery(root, fixtureProfile(PREVIOUS), checkoutRevision());
+    const report = await rollbackProvinceDrill(undefined, RECOVERY_FAULT, adapter);
+    if (!report.recovery || !report.restartRecommendation || report.restored !== 'previous')
+      throw new DrillError('Province rollback drill failed during recovery verification.');
+    return {
+      mode: 'offline-recovery',
+      scenario: RECOVERY_FAULT,
+      recheckedTenants: adapter.tenantCount,
+      ...report,
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 if (import.meta.main) {
-  for (const scenario of SCENARIOS) {
-    try {
-      const result = await rollbackProvinceDrill(undefined, scenario);
-      process.stdout.write(JSON.stringify({ scenario, ...result }) + '\n');
-    } catch (error) {
-      const message =
-        error instanceof DrillError ? error.message : 'Province rollback drill failed.';
-      process.stderr.write(`${scenario}: ${message}\n`);
-      process.exitCode = 1;
-      break;
+  const args = process.argv.slice(2);
+  let prefix = '';
+  try {
+    if (args.length === 1 && args[0] === OFFLINE_RECOVERY) {
+      const report = await rehearseRecovery();
+      process.stdout.write(JSON.stringify(report) + '\n');
+    } else if (args.length) {
+      throw new DrillError('Invalid province rollback drill arguments.');
+    } else {
+      for (const scenario of SCENARIOS) {
+        prefix = scenario + ': ';
+        const result = await rollbackProvinceDrill(undefined, scenario);
+        process.stdout.write(JSON.stringify({ scenario, ...result }) + '\n');
+      }
     }
+  } catch (error) {
+    const message = error instanceof DrillError ? error.message : 'Province rollback drill failed.';
+    process.stderr.write(prefix + message + '\n');
+    process.exitCode = 1;
   }
 }

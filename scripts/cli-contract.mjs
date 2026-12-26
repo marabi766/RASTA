@@ -614,6 +614,7 @@ export const CLI_CONTRACT = Object.freeze({
       '-z',
     ],
   },
+  'scripts/province-offline-recovery.mjs': { other: ['-restored'] },
   // Options for the planner, PostgreSQL clients and git, plus directory suffixes.
   'scripts/province-restore-drill.mjs': {
     other: [
@@ -638,6 +639,8 @@ export const CLI_CONTRACT = Object.freeze({
     ],
   },
   'scripts/province-rollback-drill.mjs': {
+    positionals: [],
+    accepts: { '--offline-recovery': 'switch' },
     other: ['--check', '--no-replace-objects', '--verify', '-stage'],
   },
   // Replaces argv with the fixed Next.js start command when launching the web bundle.
