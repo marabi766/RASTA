@@ -659,6 +659,44 @@ node scripts/province-change-plan.mjs < rasta-province-change.json
 دوباره از پنل دریافت کنید. پیش از تغییر واقعی، بسته و وابستگی‌های مقصد، پشتیبان
 و مسیر بازگشت به نسخه و نمایهٔ قبلی را جداگانه بررسی کنید.
 
+### دریافت نمایهٔ قبلی از طرح بازگشت
+
+پیش از ارتقا، `RASTA_PROVINCE_PROFILE` را روی نمایهٔ فعال بگذارید.
+`RASTA_PROVINCE_TRUSTED_MANIFESTS` باید به پوشهٔ خصوصی حاوی دو فایل اصلی
+`restore-manifest.json` و `dump-manifest.json` و `RASTA_PROVINCE_DUMPS` به
+پوشهٔ جداگانهٔ نسخه‌های پشتیبان همان نمایه اشاره کند. این دو پوشه را بدون
+تغییر نگه دارید. هر دو نمایه حاوی شناسهٔ استان هستند. در مثال‌های زیر
+`private_dir` مسیر مطلق یک پوشهٔ خصوصی خارج از مخزن است که طرح را در آن
+گذاشته‌اید. دستورها را از ریشهٔ مخزن اجرا کنید، برای هر خروجی نام تازه
+انتخاب کنید و فقط در صورت خروج با کد صفر از فایل استفاده کنید.
+
+```sh
+RASTA_PROVINCE_CHANGE_OUTPUT=forward node scripts/province-change-plan.mjs \
+  < "${private_dir:?}/rasta-province-change.json" > "$private_dir/target-profile.json"
+RASTA_PROVINCE_CHANGE_OUTPUT=reverse node scripts/province-change-plan.mjs \
+  < "${private_dir:?}/rasta-province-change.json" > "$private_dir/reverse.json"
+```
+
+پس از ارتقا، برای بررسی بازگشت، `RASTA_PROVINCE_PROFILE` را برابر محتوای
+`target-profile.json` قرار دهید. دو مسیر بالا را به فهرست‌ها و پشتیبان مستقل
+نمایهٔ ارتقایافته تغییر دهید. مسیرهای پیش از ارتقا را به‌ترتیب در
+`RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS` و `RASTA_PROVINCE_ORIGINAL_DUMPS`
+بگذارید. فهرست‌های اصلی را از روی فایل‌های در حال بررسی بازسازی نکنید.
+
+```sh
+node scripts/province-change-plan.mjs < "${private_dir:?}/reverse.json"
+RASTA_PROVINCE_CHANGE_OUTPUT=previous node scripts/province-change-plan.mjs \
+  < "${private_dir:?}/reverse.json" > "$private_dir/previous-profile.json"
+```
+
+دستور دوم مبدأ طرح بازگشت را با نمایهٔ ارتقایافته و مقصد آن را با هر دو
+فهرست اصلی می‌سنجد. برای هر نمایه، اثر انگشت، فهرست دقیق پایگاه‌ها، اندازه
+و چکیدهٔ فایل‌های پشتیبان بررسی می‌شوند. حتی اگر سرویس‌ها یکسان باشند،
+پوشهٔ فایل‌های پشتیبان دو نمایه باید جدا باشد. محتوای `previous-profile.json`
+را می‌توان به‌عنوان `RASTA_PROVINCE_PROFILE` به برنامه‌ریز بسته داد. این بررسی
+اصالت یا زمان تهیهٔ پشتیبان را تضمین نمی‌کند و هیچ سرویس یا داده‌ای را
+بازیابی نمی‌کند.
+
 ### بررسی فهرست‌های پشتیبان در پنل مدیر سامانه
 
 مدیر سامانه در بخش «پیکربندی استان» می‌تواند «بررسی پوشش پشتیبان» را باز کند
