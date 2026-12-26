@@ -94,29 +94,31 @@ function points(value: number): string {
   return `${digits(value)} امتیاز`;
 }
 
-function purchasePointsStatus(grants: boolean | undefined, trigger: boolean | undefined): string {
-  if (grants === false || trigger === false)
-    return 'در حال حاضر تکمیل سفارش خرید حتی با وجود قاعدهٔ معتبر امتیازی ایجاد نمی‌کند.';
-  if (grants === true && trigger === true)
-    return 'در حال حاضر تکمیل سفارش خرید در صورت احراز شرایط قاعدهٔ معتبر می‌تواند امتیاز ایجاد کند.';
+function purchasePointsStatus(purchasePostingAvailable: boolean | undefined): string {
+  if (purchasePostingAvailable === false)
+    return 'در حال حاضر برای تکمیل سفارش خرید حتی با وجود قاعدهٔ معتبر امتیازی ثبت نمی‌شود.';
+  if (purchasePostingAvailable === true)
+    return 'پس از تأیید تکمیل سفارش خرید، اگر شرایط قاعدهٔ معتبر برقرار باشد، امکان ثبت امتیاز غیرنقدی وجود دارد.';
   return 'امکان دریافت امتیاز از تکمیل سفارش خرید مشخص نیست.';
 }
 
 function PurchasePointsNotice({
   grantsAvailable,
+  purchasePostingAvailable,
   purchaseTriggerAvailable,
 }: {
   grantsAvailable: boolean | undefined;
+  purchasePostingAvailable: boolean | undefined;
   purchaseTriggerAvailable: boolean | undefined;
 }): React.JSX.Element {
   return (
-    <Alert title={purchasePointsStatus(grantsAvailable, purchaseTriggerAvailable)}>
+    <Alert title={purchasePointsStatus(purchasePostingAvailable)}>
       <p>
         {grantsAvailable === undefined
-          ? 'وضعیت کلی اعطای پاداش مشخص نیست.'
+          ? 'وضعیت اعطای پاداش به روش قدیمی مشخص نیست.'
           : grantsAvailable
-            ? 'اعطای پاداش در نمایهٔ استانی مجاز است.'
-            : 'اعطای پاداش در نمایهٔ استانی متوقف است.'}
+            ? 'اعطای پاداش به روش قدیمی فعال است.'
+            : 'اعطای پاداش به روش قدیمی غیرفعال است.'}
       </p>
       <p>
         {purchaseTriggerAvailable === undefined
@@ -471,6 +473,7 @@ export default async function RewardRulesPage({
           {result.kind === 'OK' && (
             <PurchasePointsNotice
               grantsAvailable={result.data.grantsAvailable}
+              purchasePostingAvailable={result.data.purchasePostingAvailable}
               purchaseTriggerAvailable={result.data.purchaseTriggerAvailable}
             />
           )}
