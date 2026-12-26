@@ -225,6 +225,7 @@ const balances = {
   availableBalanceMinor: '3000',
 };
 const refundedAt = '2026-01-02T03:04:05.000Z';
+const reversalPostedAt = '2026-01-02T03:04:02.321Z';
 const topUp = {
   ...payment,
   status: 'CAPTURED',
@@ -294,11 +295,12 @@ function retained(route: (typeof routes)[number], instrument?: string) {
   f.transaction.findFirst.mockResolvedValue({ id: 'tx' });
   const {
     journal: capture,
-    reversal,
+    reversal: reversalHeader,
     debit,
     walletDebit,
     clearingCredit,
   } = paymentJournals(row, ledgerAccountId, topUp.journalId, refund.reversalJournalId);
+  const reversal = { ...reversalHeader, postedAt: new Date(reversalPostedAt) };
   capture.reversedBy = { id: reversal.id };
   f.journal.findMany.mockResolvedValue([reversal, capture]);
   const rejected = async (code = 'INTERNAL_ERROR'): Promise<void> => {
@@ -327,7 +329,12 @@ describe('refund evidence on the owner detail', () => {
   it('rechecks the linked posting without a claim, write, reason or journal identifiers', async () => {
     const f = retained('refund');
     const detail = await f.detail();
-    expect(detail).toMatchObject({ status: 'REFUNDED', refundJournal: 'POSTED' });
+    expect(detail).toMatchObject({
+      status: 'REFUNDED',
+      refundJournal: 'POSTED',
+      refundJournalPostedAt: reversalPostedAt,
+      refundedAt,
+    });
     expect(detail).not.toHaveProperty('journalId');
     expect(detail).not.toHaveProperty('reversalJournalId');
     expect(JSON.stringify(detail)).not.toContain('sample refund');
@@ -337,7 +344,10 @@ describe('refund evidence on the owner detail', () => {
       }),
     );
     f.journal.findMany.mockResolvedValue([f.capture]);
-    await expect(f.detail()).resolves.toMatchObject({ refundJournal: 'UNVERIFIED' });
+    await expect(f.detail()).resolves.toMatchObject({
+      refundJournal: 'UNVERIFIED',
+      refundJournalPostedAt: null,
+    });
     expect(f.writeTransaction).not.toHaveBeenCalled();
     expect(f.claim).not.toHaveBeenCalled();
   });
@@ -357,7 +367,10 @@ describe('refund evidence on the owner detail', () => {
       failureReason: 'REFUNDED_NOT_REVERSED',
       refundedAt: null,
     });
-    await expect(f.detail()).resolves.toMatchObject({ refundJournal: null });
+    await expect(f.detail()).resolves.toMatchObject({
+      refundJournal: null,
+      refundJournalPostedAt: null,
+    });
     expect(f.wallet.findUnique).not.toHaveBeenCalled();
   });
 
@@ -374,6 +387,10 @@ describe('refund evidence on the owner detail', () => {
         }),
     ],
     ['missing transaction', (f) => f.transaction.findFirst.mockResolvedValue(null)],
+    ['foreign reversal', (f) => (f.reversal.organizationId = foreign.organizationId)],
+    ['posting before capture', (f) => (f.reversal.postedAt = f.row.createdAt)],
+    ['posting after refund', (f) => (f.reversal.postedAt = new Date(Date.parse(refundedAt) + 1))],
+    ['invalid posting time', (f) => (f.reversal.postedAt = new Date(NaN))],
     [
       'impossible chronology',
       (f) =>
@@ -387,7 +404,10 @@ describe('refund evidence on the owner detail', () => {
   ])('does not attest a refund with %s', async (_, change) => {
     const f = retained('refund');
     change(f);
-    await expect(f.detail()).resolves.toMatchObject({ refundJournal: 'UNVERIFIED' });
+    await expect(f.detail()).resolves.toMatchObject({
+      refundJournal: 'UNVERIFIED',
+      refundJournalPostedAt: null,
+    });
   });
 });
 

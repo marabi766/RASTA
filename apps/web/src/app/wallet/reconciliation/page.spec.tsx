@@ -629,17 +629,20 @@ describe('payment from a reconciliation case', () => {
     failureReason: null,
     refundedAt: proposedAt,
     refundJournal: 'POSTED',
+    refundJournalPostedAt: '2026-10-10T09:59:41.000Z',
   };
   const paymentPath = '/v1/payment-intents/' + payment.id;
   const creditPath = '/v1/transactions/' + payment.transactionId;
   let walletReads: typeof requests;
   let paymentResponse: () => Response;
+  let creditResponse: () => Response;
   let simulated: boolean;
 
   beforeEach(() => {
     useUnresolvedStore(memoryUnresolvedStore());
     walletReads = [];
     paymentResponse = () => Response.json(payment);
+    creditResponse = () => Response.json({}, { status: 403 });
     simulated = true;
     const queueFetch = globalThis.fetch;
     globalThis.fetch = async (input, init = {}) => {
@@ -666,7 +669,7 @@ describe('payment from a reconciliation case', () => {
         case paymentPath:
           return paymentResponse();
         case creditPath:
-          return Response.json({}, { status: 403 });
+          return creditResponse();
         default:
           return Response.json(empty);
       }
@@ -734,6 +737,52 @@ describe('payment from a reconciliation case', () => {
     expect(refreshed).toContain(payment.id);
     expect(back(refreshed)).toEqual(origin);
     expect(await render(back(refreshed), true)).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
+  });
+
+  it('keeps the review selection opaque when opening and closing a verified reversal', async () => {
+    creditResponse = () =>
+      Response.json({
+        id: payment.transactionId,
+        organizationId: payment.organizationId,
+        counterpartyOrganizationId: null,
+        transactionType: 'WALLET_TOP_UP',
+        businessLine: null,
+        status: 'SETTLED',
+        grossAmountMinor: payment.amountMinor,
+        commissionAmountMinor: '0',
+        netAmountMinor: payment.amountMinor,
+        currency: payment.currency,
+        occurredAt: payment.capturedAt,
+        sourceType: 'PAYMENT_INTENT',
+        sourceReference: payment.id,
+        disputedAt: null,
+        disputeReason: null,
+        disputeResolvedAt: null,
+        disputeResolution: null,
+        disputeId: null,
+        resolvedDisputeId: null,
+        settledAt: payment.capturedAt,
+        failureReason: null,
+        createdAt: payment.createdAt,
+        settlement: null,
+        createdBy: 'private-actor',
+      });
+    const { origin, target } = await openCase();
+    const link = follow(await wallet(target), 'مشاهدهٔ سند برگشت', '/wallet#payment-reversal');
+    expect(link).toEqual({ ...target, paymentView: 'reversal' });
+    const opened = await wallet(link);
+    expect(opened).toContain('id="payment-reversal"');
+    expect(opened).not.toContain('private-');
+    expect(back(opened)).toEqual(origin);
+    expect(refreshFields(opened)).toEqual({ ...link, paymentRefresh: 'true' });
+    expect(follow(opened, 'بستن جزئیات سند برگشت', '/wallet#payment-history')).toEqual(target);
+
+    // Queue membership must still hold when an existing link is opened again.
+    reviewResponse = empty;
+    const count = walletReads.length;
+    const stale = await wallet(link);
+    expect(stale).not.toMatch(/id="payment-reversal"|PAY-|TXN-A|بازپرداخت تکمیل شد/);
+    expect(walletReads.slice(count).map(({ url }) => url.pathname)).not.toContain(paymentPath);
   });
 
   it('only offers the payment link on a detail with confirmed simulation disclosure', async () => {

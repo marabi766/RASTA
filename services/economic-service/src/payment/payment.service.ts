@@ -1738,14 +1738,23 @@ export class PaymentService {
   async get(intentId: string): Promise<{
     intent: PaymentIntent;
     refundJournal: RefundJournalStatus;
+    refundJournalPostedAt: Date | null;
   }> {
     const intent = await this.ownIntent(intentId);
-    const refundJournal = intent.status === 'REFUNDED' ? await this.refundJournal(intent) : null;
-    return { intent, refundJournal };
+    if (intent.status !== 'REFUNDED') {
+      return { intent, refundJournal: null, refundJournalPostedAt: null };
+    }
+    const refundJournalPostedAt = await this.verifiedRefundPostedAt(intent);
+    return {
+      intent,
+      refundJournal: refundJournalPostedAt ? 'POSTED' : 'UNVERIFIED',
+      refundJournalPostedAt,
+    };
   }
 
-  // ADR-064. A provider outcome alone cannot attest to a ledger reversal.
-  private async refundJournal(intent: PaymentIntent): Promise<NonNullable<RefundJournalStatus>> {
+  // ADR-064. Only the matching reversal can supply the posting time. The
+  // payment's refundedAt is recorded separately, after the ledger operation.
+  private async verifiedRefundPostedAt(intent: PaymentIntent): Promise<Date | null> {
     if (
       !intent.capturedAt ||
       !intent.refundedAt ||
@@ -1754,17 +1763,17 @@ export class PaymentService {
       intent.capturedAt > intent.refundedAt ||
       !isMockReference(intent.id, intent.providerReference)
     )
-      return 'UNVERIFIED';
+      return null;
 
     const wallet = await this.prisma.client.wallet.findUnique({
       where: { id: intent.walletId, organizationId: intent.organizationId },
       select: { id: true, organizationId: true, currency: true, ledgerAccountId: true },
     });
-    if (!wallet) return 'UNVERIFIED';
+    if (!wallet) return null;
     const platformId = this.ledger.ownerOf('PAYMENT_CLEARING', intent.organizationId);
     try {
       assertTopUpOutcome(intent, { providerReference: intent.providerReference });
-      const { reversalJournalId } = await captureEvidence(
+      const { reversalJournalId, reversalPostedAt } = await captureEvidence(
         this.prisma.client,
         wallet,
         intent,
@@ -1772,11 +1781,16 @@ export class PaymentService {
         platformId,
         'REFUNDED',
       );
-      return reversalJournalId ? 'POSTED' : 'UNVERIFIED';
+      return reversalJournalId &&
+        reversalPostedAt &&
+        reversalPostedAt >= intent.capturedAt &&
+        reversalPostedAt <= intent.refundedAt
+        ? reversalPostedAt
+        : null;
     } catch (error) {
       // Inconsistent evidence blocks replay, but the owner may still read the intent.
       if (error instanceof RastaError && error.code === ERROR_CODES.INTERNAL_ERROR) {
-        return 'UNVERIFIED';
+        return null;
       }
       throw error;
     }

@@ -78,16 +78,22 @@ export class PaymentController {
       'historical one (docs/06 § 6.8). A CAPTURED intent whose refund has not finished says ' +
       'so in `failureReason`: `REFUND_REQUESTED`, `REFUND_UNKNOWN`, `REFUNDED_NOT_REVERSED` ' +
       'or `REFUND_DECLINED_RELEASE_PENDING` (ADR-064). For REFUNDED intents, `refundJournal` ' +
-      'is POSTED only for a verified matching reversal, otherwise UNVERIFIED. It is null for other states.',
+      'is POSTED only for a verified matching reversal, otherwise UNVERIFIED. It is null for other states. ' +
+      '`refundJournalPostedAt` is the UTC posting time of that verified reversal, otherwise null.',
   })
   async get(@Param('id') id: string): Promise<
     PaymentIntentView & {
       refundJournal: RefundJournalStatus;
+      refundJournalPostedAt: string | null;
     }
   > {
     assertNotAuditor();
-    const { intent, refundJournal } = await this.payments.get(id);
-    return { ...toPaymentIntentView(intent), refundJournal };
+    const { intent, refundJournal, refundJournalPostedAt } = await this.payments.get(id);
+    return {
+      ...toPaymentIntentView(intent),
+      refundJournal,
+      refundJournalPostedAt: refundJournalPostedAt?.toISOString() ?? null,
+    };
   }
 
   @Post(':id/refund')

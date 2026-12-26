@@ -59,6 +59,7 @@ const intent = z
     failureReason: z.string().nullable(),
     refundedAt: utcInstant.nullable(),
     refundJournal: z.enum(['POSTED', 'UNVERIFIED']).catch('UNVERIFIED'),
+    refundJournalPostedAt: utcInstant.nullish().catch(null),
     failedAt: utcInstant.nullable().optional(),
   })
   .refine(
@@ -94,12 +95,13 @@ const intent = z
 type Payment = z.infer<typeof intent>;
 type PaymentWallet = Pick<Wallet, 'id' | 'organizationId' | 'currency'>;
 export type PaymentRow = Pick<Payment, 'id' | 'createdAt' | 'amountMinor' | 'progress'>;
+type VerifiedCredit = {
+  readonly originalCredit: 'POSTED';
+  readonly verifiedTransactionId: string;
+};
 type PostingEvidence =
-  | {
-      readonly originalCredit: 'POSTED';
-      readonly verifiedTransactionId: string;
-      readonly refundJournal: Payment['refundJournal'] | null;
-    }
+  | (VerifiedCredit & { readonly refundJournal: 'POSTED'; readonly refundJournalPostedAt: string })
+  | (VerifiedCredit & { readonly refundJournal: 'UNVERIFIED' | null })
   | { readonly originalCredit: 'UNVERIFIED'; readonly refundJournal: 'UNVERIFIED' | null }
   | { readonly originalCredit: null; readonly refundJournal: null };
 export type PaymentDetail = PaymentRow &
@@ -292,13 +294,25 @@ async function postingEvidence(session: WebSession, payment: Payment): Promise<P
   const result = await fetchTransaction(session, transactionId);
   if (result.kind !== 'OK') return unverified;
   const posting = paymentPosting.safeParse(result.data).data;
-  return posting && matchesPosting(payment, posting)
-    ? {
-        originalCredit: 'POSTED',
-        verifiedTransactionId: posting.transactionId,
-        refundJournal: refunded ? payment.refundJournal : null,
-      }
-    : unverified;
+  if (!posting || !matchesPosting(payment, posting)) return unverified;
+  const credit: VerifiedCredit = {
+    originalCredit: 'POSTED',
+    verifiedTransactionId: posting.transactionId,
+  };
+  // Only the owner detail attests to the matching ledger reversal. Neither
+  // the history row nor the provider's refund time can supply its posting time.
+  const { refundJournalPostedAt, refundedAt } = payment;
+  if (
+    refunded &&
+    payment.refundJournal === 'POSTED' &&
+    refundJournalPostedAt &&
+    refundedAt &&
+    !precedes(refundJournalPostedAt, capturedAt) &&
+    !precedes(refundedAt, refundJournalPostedAt)
+  ) {
+    return { ...credit, refundJournal: 'POSTED', refundJournalPostedAt };
+  }
+  return { ...credit, refundJournal: refunded ? 'UNVERIFIED' : null };
 }
 
 function readFailure(error: unknown): ReadResult<never> {

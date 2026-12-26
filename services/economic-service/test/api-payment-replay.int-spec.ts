@@ -248,21 +248,23 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
         .expect(200);
     const { body } = await refund();
     expect(body).toMatchObject({ simulated: true, reversalJournalId: expect.any(String) });
-    const check = async (): Promise<void> => {
+    const check = async (): Promise<string> => {
       const detail = await intentOf(paymentIntentId);
       expect(detail.body).toMatchObject({
         id: paymentIntentId,
         status: 'REFUNDED',
         refundJournal: 'POSTED',
+        refundJournalPostedAt: expect.any(String),
         amountMinor: '4000',
       });
       expect(detail.text).not.toContain(journalId);
       expect(detail.text).not.toContain(body.reversalJournalId);
       expect(detail.text).not.toContain('sample refund');
+      return String(detail.body.refundJournalPostedAt);
     };
-    await check();
+    const postedAt = await check();
     expect((await refund()).body).toEqual(body);
-    await check();
+    expect(await check()).toBe(postedAt);
     await request(http)
       .get(`/v1/payment-intents/${paymentIntentId}`)
       .set('authorization', asPlatform(foreignOrg))
@@ -271,10 +273,12 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
     const reversals = await runUnscoped('verify the test tenant’s reversal after replay', () =>
       harness.prisma.client.journal.findMany({
         where: { organizationId: org, transactionId, journalType: 'REVERSAL' },
-        select: { id: true, reversesId: true },
+        select: { id: true, reversesId: true, postedAt: true },
       }),
     );
-    expect(reversals).toEqual([{ id: body.reversalJournalId, reversesId: journalId }]);
+    expect(reversals).toEqual([
+      { id: body.reversalJournalId, reversesId: journalId, postedAt: new Date(postedAt) },
+    ]);
   });
 
   it('preserves both historical snapshots after another credit on the same wallet', async () => {
