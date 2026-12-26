@@ -332,6 +332,29 @@ it('includes the opening instant and excludes the closing instant', () => {
   expect(aggregationProduct(open, open.closesAt)).toBeNull();
 });
 
+it('gates an OPEN aggregation whose window lasts two microseconds', () => {
+  const aggregation = {
+    ...open,
+    openedAt: '2026-12-01T10:00:00.000001Z',
+    closesAt: '2026-12-01T10:00:00.000003Z',
+  };
+
+  expect(aggregationProduct(aggregation, '2026-12-01T10:00:00.000000Z')).toBeNull();
+  expect(aggregationProduct(aggregation, '2026-12-01T10:00:00.000002Z')).toBe(open.productId);
+  expect(aggregationProduct(aggregation, aggregation.closesAt)).toBeNull();
+});
+
+it('honors sub-millisecond boundaries with equivalent padded fractions', () => {
+  const aggregation = {
+    ...open,
+    openedAt: '2026-12-01T10:00:00.0000010Z',
+    closesAt: '2026-12-01T10:00:00.000003Z',
+  };
+
+  expect(aggregationProduct(aggregation, '2026-12-01T10:00:00.000001Z')).toBe(open.productId);
+  expect(aggregationProduct(aggregation, '2026-12-01T10:00:00.0000030Z')).toBeNull();
+});
+
 it.each([
   ['expired before sweep', expired],
   ['closed', { ...expired, totalQuantity: 10, status: 'READY', closedAt: expired.closesAt }],
