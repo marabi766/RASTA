@@ -78,6 +78,8 @@ import { PolicyReadController } from './policy/policy-read.controller';
 import { PolicyQueries } from './policy/policy.queries';
 import { PolicyCommands } from './policy/policy.commands';
 import { PurchaseOrderPolicies } from './policy/policy.service';
+import { BuyerApprovalStatusController } from './purchase-order/approval-status.controller';
+import { approvalStatusProvider } from './purchase-order/approval-status.providers';
 import { DemandRepository } from './demand/demand.repository';
 import { DemandService } from './demand/demand.service';
 import { AggregationSettingController } from './setting/setting.controller';
@@ -128,6 +130,11 @@ const EVALUATION_ROUTES = {
   commands: [':id/evaluations', ':id/evaluate'],
 } as const;
 
+const APPROVAL_STATUS_ROUTES = {
+  reads: [':id/purchase-order-approvals'],
+  commands: [],
+} as const;
+
 function denyDisabledRfq(): never {
   throw RastaError.forbidden(MODULE_DISABLED);
 }
@@ -160,7 +167,7 @@ const disabledQuotationService = Object.freeze({
 @Controller(RFQ_ROOT)
 class DisabledRfqController {
   @RequirePlatformUserId()
-  @Get([...OPENING_ROUTES.reads, ...EVALUATION_ROUTES.reads])
+  @Get([...OPENING_ROUTES.reads, ...EVALUATION_ROUTES.reads, ...APPROVAL_STATUS_ROUTES.reads])
   denyRead(): never {
     return denyDisabledRfq();
   }
@@ -178,7 +185,7 @@ const evidenceDependencies = [InternalTokenService] as const;
 // class alone can be empty, point to the wrong operation or bypass a guard.
 function hasRfqRoutes(
   controller: Type,
-  routes: typeof OPENING_ROUTES | typeof EVALUATION_ROUTES,
+  routes: typeof OPENING_ROUTES | typeof EVALUATION_ROUTES | typeof APPROVAL_STATUS_ROUTES,
 ): boolean {
   if (
     Reflect.getMetadata(CONTROLLER_WATERMARK, controller) !== true ||
@@ -231,6 +238,7 @@ function completeRegistration(
     ),
     ENV,
     ProcurementSelection,
+    approvalStatusProvider.provide,
     SUPPLIER_STANDING,
     SupplierStandingClient,
     QuotationRepository,
@@ -261,6 +269,7 @@ function completeRegistration(
   return (
     hasRfqRoutes(registration.openingController, OPENING_ROUTES) &&
     hasRfqRoutes(registration.evaluationController, EVALUATION_ROUTES) &&
+    hasRfqRoutes(BuyerApprovalStatusController, APPROVAL_STATUS_ROUTES) &&
     (typeof evidenceToken === 'symbol' || typeof evidenceToken === 'function') &&
     !reservedTokens.has(evidenceToken) &&
     !!evidence &&
@@ -288,6 +297,7 @@ class ProcurementSelection {
     this.rfq = profile.modules.includes('rfq');
     const controllers: Type[] = [AggregationRfqController, RfqController, QuotationController];
     if (this.rfq) {
+      controllers.push(BuyerApprovalStatusController);
       const registration = reviewedRfqRegistration(env);
       if (!registration || !completeRegistration(registration, controllers)) {
         throw new Error(INCOMPLETE_RFQ);
@@ -733,6 +743,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
           },
           registration.opening,
           registration.evaluation,
+          approvalStatusProvider,
         ]
       : [
           { provide: RfqService, useValue: disabledRfqService },

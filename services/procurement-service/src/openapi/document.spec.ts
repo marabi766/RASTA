@@ -85,6 +85,7 @@ describe('the committed OpenAPI document', () => {
 
   const committedPath = join(docs, 'procurement-service.openapi.json');
   const previewPath = '/v1/rfqs/{id}/purchase-order/approval-preview';
+  const statusPath = '/v1/rfqs/{id}/purchase-order-approvals';
   const planned = JSON.parse(
     readFileSync(join(docs, 'procurement-service.planned.openapi.json'), 'utf8'),
   ) as { paths: Record<string, Record<string, { 'x-step'?: string }>> };
@@ -123,13 +124,14 @@ describe('the committed OpenAPI document', () => {
     expect(readFileSync(committedPath, 'utf8')).toBe(generated);
   });
 
-  it('publishes only implemented ADR-070 operations including the PR 12 preview, each closed', () => {
+  it('publishes only implemented ADR-070 operations including the private PR 12 reads, each closed', () => {
     const built = Object.entries(planned.paths)
       .flatMap(([path, item]) =>
         Object.entries(item)
           .filter(
             ([method, operation]) =>
               (path === previewPath && method === 'post' && operation['x-step'] === 'PR 12') ||
+              (path === statusPath && method === 'get' && operation['x-step'] === 'PR 12') ||
               (((path === '/v1/rfqs/{id}/evaluate' && method === 'post') ||
                 (path === '/v1/rfqs/{id}/evaluations' && method === 'post') ||
                 (path === '/v1/rfqs/{id}/evaluation' && method === 'get')) &&
@@ -330,16 +332,48 @@ describe('the committed OpenAPI document', () => {
     expect(schema.properties.details.items.properties.code.enum).toEqual(codes);
   });
 
-  it('limits money fields to sealed submission, opened buyer review and private approval preview', () => {
+  it('documents private approval history with redacted terms and a separate issued receipt', () => {
+    const item = buildProcurementOpenApiDocument(app).paths[statusPath]!;
+    expect(Object.keys(item)).toEqual(['get']);
+    const history = item.get!;
+    expect(history.requestBody).toBeUndefined();
+    expect(Object.keys(history.responses)).toEqual([
+      '200',
+      '400',
+      '401',
+      '403',
+      '404',
+      '500',
+      '503',
+    ]);
+    const success = history.responses['200'];
+    expect(success).toMatchObject({
+      headers: { 'Cache-Control': { schema: { enum: ['private, no-store'] } } },
+    });
+    const variants = 'content.application/json.schema.properties.items.items.anyOf';
+    const money = expect.objectContaining({ type: 'string', pattern: '^\\d{1,30}$' });
+    for (const variant of ['0.anyOf.0', '0.anyOf.1', '1']) {
+      const terms = variants + '.' + variant + '.properties.terms';
+      expect(success).toHaveProperty(terms + '.properties.amountMinor', money);
+      expect(success).toHaveProperty(terms + '.properties.unitPriceMinor', money);
+      if (variant !== '1') expect(success).toHaveProperty(terms + '.nullable', true);
+    }
+    expect(success).toHaveProperty(variants + '.1.properties.receipt.required', [
+      'purchaseOrderId',
+      'approvalRequestId',
+      'issuedAt',
+    ]);
+  });
+
+  it('limits money fields to sealed submission, opened buyer review and private approval reads', () => {
     const text = readFileSync(committedPath, 'utf8');
     // Count across the entire document, including components and error schemas.
     const named = [...text.matchAll(/"([^"]*(?:amount|price)[^"]*)"\s*:/gi)].map((m) => m[1]);
-    expect(named.sort()).toEqual([
-      'amountMinor',
-      'unitPriceMinor',
-      'unitPriceMinor',
-      'unitPriceMinor',
-    ]);
+    // The preview and each of the three approval variants include both amounts.
+    const terms = ['amountMinor', 'unitPriceMinor'];
+    expect(named.sort()).toEqual(
+      [...terms, ...terms, ...terms, ...terms, 'unitPriceMinor', 'unitPriceMinor'].sort(),
+    );
     const review = operations().find((o) => o.key === 'GET /v1/rfqs/{id}/quotations')!;
     const response = review.operation.responses['200'] as {
       content: { 'application/json': { schema: { anyOf: unknown[] } } };

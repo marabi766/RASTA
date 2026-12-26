@@ -2,11 +2,13 @@ import { HttpStatus } from '@nestjs/common';
 import { isoDateTime } from '@rasta/contracts';
 import { currentActor, getContext, RastaError } from '@rasta/nest-common';
 import { z } from 'zod';
-import { rfqEnabled } from '../config/env';
-import { assertFreshMemberships } from '../rfq/opening-memberships.client';
+import type { ProcurementAccess } from '../access/access';
+import { rfqEnabled, type ProcurementEnv } from '../config/env';
+import type { PrismaService } from '../prisma/prisma.service';
+import { assertFreshMemberships, type OpeningMemberships } from '../rfq/opening-memberships.client';
 import { openingId } from '../rfq/opening.dto';
+import type { DatabaseClock } from '../shared/clock';
 import { approvalPreviewSchema } from './approval-preview';
-import type { requestBuyerApproval } from './selection-command';
 
 // Policy thresholds can leave gaps in the original ordinals (ADR-070 §6).
 const MAX_STEPS = 20;
@@ -55,10 +57,12 @@ export const approvalStatusesSchema = z.strictObject({
 });
 export type ApprovalStatuses = z.infer<typeof approvalStatusesSchema>;
 
-export type ApprovalStatusDependencies = Pick<
-  Parameters<typeof requestBuyerApproval>[0],
-  'env' | 'access' | 'memberships' | 'clock' | 'prisma'
-> & {
+export type ApprovalStatusDependencies = {
+  readonly env: ProcurementEnv;
+  readonly access: Pick<ProcurementAccess, 'assertRfqBuyerReader' | 'assertRfqBuyerRole'>;
+  readonly prisma: Pick<PrismaService, 'client'>;
+  readonly memberships: Pick<OpeningMemberships, 'read'>;
+  readonly clock: Pick<DatabaseClock, 'now'>;
   /** Persist independently under the caller's tenant, even for an unknown RFQ. */
   auditStatusRefusal(event: {
     readonly organizationId?: string;

@@ -180,8 +180,7 @@ async function runProfile(
     .useValue(rfq.repository)
     .compile();
   expect(ref.get(ENV)).toBe(env);
-  // ADR-070 §6: neither the static nor the profile-specific controller list may
-  // expose buyer approvals until storage and audit are wired.
+  // ADR-070 §6: registering the status reader must never mount PO commands.
   expect(() => ref.get(PurchaseOrderController)).toThrow(/could not find/i);
   const app = ref.get(AppModule);
   const windowStart = jest.spyOn(ref.get(AggregationWindowSweeper), 'start');

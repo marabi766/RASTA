@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { PROVINCE_MODULE_REGISTRY, type ProvinceModule } from '@rasta/config';
+import { eventEnvelopeSchema } from '@rasta/contracts';
 import {
   AUTH_OPTIONS,
   AllowService,
@@ -49,6 +50,10 @@ import { QuotationRepository } from './quotation/quotation.repository';
 import { QuotationService } from './quotation/quotation.service';
 import { criteriaDigest, rfqViewSchema, TOTAL_WEIGHT_BP, type Criterion } from './rfq/dto';
 import { EnvKekProvider } from './rfq/key-provider';
+import {
+  BUYER_APPROVAL_STATUS_DEPENDENCIES,
+  BuyerApprovalStatusController,
+} from './purchase-order/approval-status.controller';
 import { OpeningMemberships } from './rfq/opening-memberships.client';
 import { RfqOpeningService } from './rfq/opening.service';
 import { RfqQualificationService } from './rfq/qualification.service';
@@ -331,6 +336,8 @@ async function bootProfile(
   const pendingCount = jest.fn(async () => 0);
   const purgeExpired = jest.fn();
   const databaseStop = jest.fn();
+  const readApprovals = jest.fn<Promise<unknown[]>, [TemplateStringsArray, ...unknown[]]>();
+  const transaction = jest.fn((work: (tx: object) => Promise<unknown>) => work({}));
   if (registration) {
     jest.spyOn(provincialRfq, 'reviewedRfqRegistration').mockReturnValue(registration);
   }
@@ -341,7 +348,8 @@ async function bootProfile(
     .useValue({
       assertRuntimeRole: jest.fn(),
       stop: databaseStop,
-      transaction: (work: (tx: object) => Promise<unknown>) => work({}),
+      client: { $queryRaw: readApprovals },
+      transaction,
     })
     .overrideProvider(KafkaEventPublisher)
     .useValue({ stop: jest.fn() })
@@ -397,6 +405,8 @@ async function bootProfile(
     pendingCount,
     purgeExpired,
     databaseStop,
+    readApprovals,
+    transaction,
   };
 }
 
@@ -744,6 +754,7 @@ it.each([
   { binding: 'database', token: PrismaService },
   { binding: 'RFQ repository', token: RfqRepository },
   { binding: 'authorization', token: ProcurementAccess },
+  { binding: 'approval status', token: BUYER_APPROVAL_STATUS_DEPENDENCIES },
   { binding: 'key provider', token: RFQ_KEY_PROVIDER },
   { binding: 'opening service', token: OpeningProbe },
   { binding: 'internal tokens', token: InternalTokenService },
@@ -769,7 +780,7 @@ async function assertProtectedRoutes(app: INestApplication, id: string): Promise
       .set('Idempotency-Key', key())
       .expect(403);
   }
-  for (const action of ['quotations', 'evaluation']) {
+  for (const action of ['quotations', 'evaluation', 'purchase-order-approvals']) {
     const path = `/v1/rfqs/${id}/${action}`;
     await api.get(path).expect(401);
     await api.get(path).set('Authorization', `Bearer ${unlinked}`).expect(403);
@@ -1078,6 +1089,8 @@ it.each(deployments)(
         SUPPLIER_STANDING,
         QuotationRepository,
         OpeningMemberships,
+        BuyerApprovalStatusController,
+        BUYER_APPROVAL_STATUS_DEPENDENCIES,
         RfqEvidenceClient,
         RfqOpeningService,
         RfqQualificationService,
@@ -1086,6 +1099,9 @@ it.each(deployments)(
       }
       for (const response of [
         await client({ app }, firstBuyer).rfq(rfqId).expect(403),
+        await client({ app }, firstBuyer)
+          .get('/v1/rfqs/' + rfqId + '/purchase-order-approvals')
+          .expect(403),
         await request(app.getHttpServer())
           .get(buyerList)
           .set('Authorization', 'Bearer ' + firstBuyer)
@@ -1169,6 +1185,123 @@ it.each(deployments)(
   },
 );
 
+describe('buyer approval status without purchase-order commands', () => {
+  const command = '/v1/rfqs/' + rfqId + '/purchase-order';
+  const status = command + '-approvals';
+
+  async function bootStatus() {
+    const { app, readApprovals, transaction, enqueue } = await bootProfile(mixed);
+    running = app;
+    const recordRefusal = jest
+      .fn<Promise<void>, [{ data: { payload: unknown } }]>()
+      .mockResolvedValue(undefined);
+    const allocate = jest.fn().mockResolvedValue([{ allocated: 1n }]);
+    transaction.mockImplementation((work) =>
+      work({ $queryRawUnsafe: allocate, outboxMessage: { create: recordRefusal } }),
+    );
+    return { app, readApprovals, recordRefusal, enqueue };
+  }
+
+  it('reads the scoped approval through the registered identity and storage providers', async () => {
+    const identity = liveMemberships();
+    const { app, readApprovals, recordRefusal, enqueue } = await bootStatus();
+    const buyer = client({ app }, firstBuyer);
+    const pending = {
+      status: 'PENDING',
+      currentStepOrder: 2,
+      steps: [
+        {
+          authorityOrganizationId: buyerId,
+          stepOrder: 2,
+          label: 'بررسی سفارش',
+          role: 'ORGANIZATION_ADMIN',
+        },
+      ],
+      terms: {
+        rfqId,
+        rfqVersion: 3,
+        quotationId: 'QOT_' + '1'.repeat(26),
+        revision: 1,
+        supplierOrganizationId: bidderId,
+        quantity: 2,
+        unitPriceMinor: '9007199254740993',
+        amountMinor: '18014398509481986',
+      },
+    };
+    readApprovals.mockResolvedValueOnce([pending]);
+    await buyer
+      .get(status)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { items: [pending] });
+    expect(identity.reads).toBe(1);
+    expect(readApprovals).toHaveBeenCalledWith(
+      expect.any(Array),
+      true,
+      buyerId,
+      rfqId,
+      expect.arrayContaining([buyerId, unrelatedId]),
+    );
+    await buyer.post(command, {}, key()).expect(404);
+    await buyer.post(command + '/receipt', {}, key()).expect(404);
+    expect(readApprovals).toHaveBeenCalledTimes(1);
+    expect(recordRefusal).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('conceals foreign RFQs, audits the caller only and fails closed if the audit fails', async () => {
+    const identity = liveMemberships();
+    const { app, readApprovals, recordRefusal } = await bootStatus();
+    const other = client(
+      { app },
+      actor(unrelatedId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U1' }),
+    );
+    readApprovals.mockResolvedValueOnce([]);
+    await other.get(status).expect(404);
+    expect(readApprovals).toHaveBeenCalledWith(
+      expect.any(Array),
+      true,
+      unrelatedId,
+      rfqId,
+      expect.arrayContaining([buyerId, unrelatedId]),
+    );
+    const refusal = eventEnvelopeSchema.parse(recordRefusal.mock.calls[0]?.[0].data.payload);
+    expect(refusal.payload).toMatchObject({
+      action: 'STATUS',
+      organizationId: unrelatedId,
+      actorId: 'U1',
+      refusalCode: 'NOT_FOUND',
+    });
+    expect(JSON.stringify(refusal)).not.toContain(rfqId);
+    expect(JSON.stringify(refusal)).not.toContain(buyerId);
+
+    identity.organizations.delete(buyerId);
+    const revoked = client({ app }, firstBuyer);
+    await revoked.get(status).expect(404);
+    recordRefusal.mockRejectedValueOnce(new Error('private outbox failure'));
+    const failure = await revoked.get(status).expect(500);
+    expect(failure.text).not.toContain('private outbox failure');
+    expect(readApprovals).toHaveBeenCalledTimes(1);
+    expect(recordRefusal).toHaveBeenCalledTimes(3);
+  });
+
+  it('audits missing approval storage instead of returning an empty history', async () => {
+    liveMemberships();
+    const { app, readApprovals, recordRefusal } = await bootStatus();
+    readApprovals.mockRejectedValueOnce(new Error('missing purchase_order_approval_request'));
+    const failure = await client({ app }, firstBuyer).get(status).expect(500);
+    expect(failure.body).toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(failure.text).not.toContain('purchase_order_approval_request');
+    const refusal = eventEnvelopeSchema.parse(recordRefusal.mock.calls[0]?.[0].data.payload);
+    expect(refusal.payload).toMatchObject({
+      action: 'STATUS',
+      organizationId: buyerId,
+      actorId: 'U1',
+      refusalCode: 'INTERNAL_ERROR',
+    });
+    expect(JSON.stringify(refusal)).not.toContain('purchase_order_approval_request');
+  });
+});
+
 // These HTTP contracts require the real implementation. Never substitute the routing probe.
 describe.each(enabledProfiles)('reviewed RFQ routes with $modules', ({ modules }) => {
   it('boots with the reviewed controllers and protects opening, evaluation and freeze', async () => {
@@ -1176,6 +1309,7 @@ describe.each(enabledProfiles)('reviewed RFQ routes with $modules', ({ modules }
     running = app;
     for (const token of [
       OpeningMemberships,
+      BuyerApprovalStatusController,
       RfqEvidenceClient,
       RfqOpeningService,
       RfqQualificationService,

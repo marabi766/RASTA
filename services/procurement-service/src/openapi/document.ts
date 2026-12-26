@@ -35,6 +35,11 @@ import {
   withdrawDemandSchema,
 } from '../demand/dto';
 import { approvalPreviewSchema } from '../purchase-order/approval-preview';
+import { approvalStatusesSchema } from '../purchase-order/approval-status';
+import {
+  BUYER_APPROVAL_STATUS_DEPENDENCIES,
+  BuyerApprovalStatusController,
+} from '../purchase-order/approval-status.controller';
 import { AggregationRfqController, RfqController } from '../rfq/rfq.controller';
 import { QuotationController } from '../quotation/quotation.controller';
 import { QuotationService } from '../quotation/quotation.service';
@@ -102,6 +107,7 @@ const cursorPageOf = (item: z.ZodTypeAny) =>
 /** Success responses, each with the status the handler actually answers. */
 const MATRIX_ENDPOINT = 'GET /v1/rfqs/{id}/evaluation';
 const PREVIEW_ENDPOINT = 'POST /v1/rfqs/{id}/purchase-order/approval-preview';
+const APPROVAL_STATUS_ENDPOINT = 'GET /v1/rfqs/{id}/purchase-order-approvals';
 const MATRIX_ERRORS: Record<string, string> = {
   400: 'Invalid RFQ identifier.',
   409: 'RFQ changed, lacks verified opening evidence or is outside evaluation.',
@@ -114,6 +120,18 @@ const REVIEW_ERRORS: Record<string, string> = {
   409: 'RFQ changed during review. Reload before retrying.',
   422: 'Opening evidence or quotation integrity check failed. No quotations returned.',
   503: 'A required verification service or key is unavailable. No quotations returned.',
+};
+
+const READ_ERRORS: Record<string, Record<string, string>> = {
+  [MATRIX_ENDPOINT]: MATRIX_ERRORS,
+  [REVIEW_ENDPOINT]: REVIEW_ERRORS,
+  [APPROVAL_STATUS_ENDPOINT]: {
+    400: 'Invalid RFQ identifier.',
+    403: 'RFQ disabled or platform user missing.',
+    404: 'Missing, foreign, conflicted or inaccessible RFQ.',
+    500: 'Approval storage, integrity or audit failure. No history returned.',
+    503: 'Membership verification unavailable. No history returned.',
+  },
 };
 
 export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodTypeAny }> = {
@@ -138,6 +156,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'POST /v1/rfqs/{id}/close': { status: '200', schema: rfqViewSchema },
   [MATRIX_ENDPOINT]: { status: '200', schema: evaluationMatrixSchema },
   [PREVIEW_ENDPOINT]: { status: '200', schema: approvalPreviewSchema },
+  [APPROVAL_STATUS_ENDPOINT]: { status: '200', schema: approvalStatusesSchema },
   [EVALUATE_ENDPOINT]: { status: '200', schema: rfqViewSchema },
   [QUALIFY_ENDPOINT]: { status: '201', schema: evaluationResultSchema },
   [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
@@ -185,6 +204,7 @@ const RFQ_BUYER_CHECKS: ReadonlySet<string> = new Set([
   REVIEW_ENDPOINT,
   MATRIX_ENDPOINT,
   PREVIEW_ENDPOINT,
+  APPROVAL_STATUS_ENDPOINT,
   'GET /v1/rfqs',
   'GET /v1/rfqs/{id}',
   'POST /v1/rfqs/{id}/close',
@@ -331,11 +351,13 @@ export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIO
     RfqController,
     RfqQualificationController,
     RfqOpeningController,
+    BuyerApprovalStatusController,
     QuotationController,
     AggregationSettingController,
   ],
   providers: [
     { provide: ProcurementAccess, useValue: {} },
+    { provide: BUYER_APPROVAL_STATUS_DEPENDENCIES, useValue: {} },
     { provide: ENV, useValue: {} },
     { provide: DemandService, useValue: {} },
     { provide: RfqQualificationService, useValue: {} },
@@ -419,7 +441,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         delete operation.responses['201'];
         operation.responses[response.status] = {
           description: 'Success',
-          ...(key === PREVIEW_ENDPOINT
+          ...(key === PREVIEW_ENDPOINT || key === APPROVAL_STATUS_ENDPOINT
             ? {
                 headers: {
                   'Cache-Control': { schema: { type: 'string', enum: ['private, no-store'] } },
@@ -438,12 +460,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
       for (const [status, description] of Object.entries(ERROR_DESCRIPTIONS)) {
         // A route with no `{id}` names no existing row, so it cannot answer 404.
         if (status === '404' && !path.includes('{id}')) continue;
-        const readError =
-          key === MATRIX_ENDPOINT
-            ? MATRIX_ERRORS[status]
-            : key === REVIEW_ENDPOINT
-              ? REVIEW_ERRORS[status]
-              : undefined;
+        const readError = READ_ERRORS[key]?.[status];
         if (readError) {
           operation.responses[status] = {
             description: readError,
