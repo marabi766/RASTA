@@ -534,6 +534,7 @@ function missedAwards(partial = new Set<string>()) {
   const ruleId = 'RWR_00000000000000000000000001';
   const detail = { ruleId, points, periodKey: '2026-03' };
   const query = jest.fn();
+  const db = { $queryRaw: query, $executeRaw: jest.fn() };
   const reversed = new Set<string>();
   const splitOrders = new Set(partial);
   function reversalState(orderId: string) {
@@ -576,7 +577,7 @@ function missedAwards(partial = new Set<string>()) {
       reversed.has(purchase.orderId)
         ? { ...purchase, ...reversalState(purchase.orderId) }
         : { ...purchase, status: 'SETTLED', cases: [], fullyReversed: false },
-    { $queryRaw: query },
+    db,
     resolveSettlement,
   );
   const issued = { kind: 'NEW_SALE', issuedAt: settledAt, verified: true, simulated: false };
@@ -656,6 +657,7 @@ function missedAwards(partial = new Set<string>()) {
     resolveSettlement,
     readIssuance,
     query,
+    db,
     histories,
   };
 }
@@ -742,6 +744,83 @@ describe('retained deliveries followed by bounded compensation', () => {
       }
       expect(histories({ ...owner, userId: 'USR-OTHER' })).toStrictEqual(empty);
       expect(histories({ ...owner, organizationId: 'ORG-OTHER' })).toStrictEqual(empty);
+    }));
+
+  it('finishes issuances when purchase dispatch throws after posting and retries in order', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, purchases, resolveSettlement, histories, db } = missedAwards();
+      const deliver = purchases.deliver.bind(purchases);
+      jest.spyOn(purchases, 'deliver').mockImplementationOnce(async (input) => {
+        await deliver(input);
+        throw new Error('private purchase dispatch details');
+      });
+      const save = jest.fn();
+      expect(await recovery.runRetained(batch, asOf, 2, env, save)).toStrictEqual({
+        delivery: {
+          purchases: [null],
+          issuances: rows.map(() => ({
+            status: 'SIMULATED',
+            addedPoints: points,
+            frozenPoints: points,
+          })),
+          retry: true,
+        },
+        scan: null,
+      });
+      expect(save).not.toHaveBeenCalled();
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+      expect(resolveSettlement.mock.calls).toEqual([
+        [organizationId, rows[0].purchase.settlementId],
+      ]);
+      expect(histories().orders).toMatchObject([{ netPoints: String(points) }]);
+
+      const resumed = await recovery.runRetained(batch, asOf, 2, env);
+      expect(resumed?.delivery.purchases).toEqual([{ addedPoints: 0 }, { addedPoints: points }]);
+      expect(resumed?.scan?.stopReason).toBe('EXHAUSTED');
+      const recovered = histories();
+      expect((await recovery.runRetained(batch, asOf, 2, env))?.scan?.stopReason).toBe('EXHAUSTED');
+      expect(histories()).toStrictEqual(recovered);
+      for (const { purchase } of rows) {
+        expect(purchases.reversal(purchase)?.postedGrants(purchase)).toHaveLength(1);
+      }
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+    }));
+
+  it('retains both confirmed results when the second dispatch in each source throws', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, purchases, issuances, db, histories } = missedAwards();
+      const purchase = purchases.deliver.bind(purchases);
+      const issuance = issuances.deliverPendingIssuance.bind(issuances);
+      jest
+        .spyOn(purchases, 'deliver')
+        .mockImplementationOnce(purchase)
+        .mockRejectedValueOnce(new Error('purchase unavailable'));
+      jest
+        .spyOn(issuances, 'deliverPendingIssuance')
+        .mockImplementationOnce(issuance)
+        .mockRejectedValueOnce(new Error('issuance unavailable'));
+      const posted = { status: 'SIMULATED', addedPoints: points, frozenPoints: points };
+      expect(await recovery.runRetained(batch, asOf, 2, env)).toStrictEqual({
+        delivery: {
+          purchases: [{ addedPoints: points }, null],
+          issuances: [posted, null],
+          retry: true,
+        },
+        scan: null,
+      });
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+      const resumed = await recovery.runRetained(batch, asOf, 2, env);
+      expect(resumed?.delivery.purchases).toEqual([{ addedPoints: 0 }, { addedPoints: points }]);
+      expect(resumed?.delivery.issuances[1]).toStrictEqual(posted);
+      expect(resumed?.scan?.stopReason).toBe('EXHAUSTED');
+      const recovered = histories();
+      expect(recovered.orders.map((order) => order.originalPoints)).toEqual(
+        rows.map(() => String(points)),
+      );
+      expect(recovered.awards?.map((award) => award.originalPoints)).toEqual(
+        rows.map(() => points),
+      );
+      expect(db.$executeRaw).not.toHaveBeenCalled();
     }));
 
   it('keeps both deliveries pending without a scan or points when both owners are unavailable', () =>
