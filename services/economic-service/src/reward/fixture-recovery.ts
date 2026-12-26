@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
+import { parseProvinceProfile } from '@rasta/config';
 import { insuranceIssuanceSignalSchema, organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { type EconomicEnv, moduleSelected } from '../config/env';
+import type { RewardFixtureJournal } from './fixture-journal';
+import type { LocalPendingFixtureStore } from './fixture-store';
 import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
   issuanceHistoryDefaultLimit,
@@ -127,7 +130,7 @@ const retainedStart = retainedSignals.safeExtend({
   purchaseLimit: start.shape.purchaseLimit,
   issuanceLimit: start.shape.issuanceLimit,
 });
-type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
+export type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
 export function admitted(
   batch: z.infer<typeof retainedSignals>,
   profile: FixtureEnv['RASTA_PROVINCE_PROFILE'],
@@ -246,6 +249,96 @@ export type RecoveryRun = { pages: PageItems[] } & (
   | { stopReason: 'RETRY' | 'BUDGET_EXHAUSTED'; next: Continuation }
 );
 export type RetainedRun = { delivery: ReplayResult; scan: RecoveryRun | null };
+
+// Charge every permitted key against the limit, including empty and denied rows.
+// The local caller can submit further disjoint batches in its own stable order.
+const maxScopesPerRun = 10;
+const permittedScopes = boundedSignals(
+  maxScopesPerRun,
+  tenantScope.extend({
+    env: z.object({
+      NODE_ENV: z.literal('test'),
+      RASTA_PROVINCE_PROFILE: z.unknown(),
+    }),
+  }),
+).refine(
+  (scopes) => new Set(scopes.map(({ organizationId }) => organizationId)).size === scopes.length,
+);
+
+interface LocalRecoveryOptions {
+  permitted: readonly { organizationId: string; env: FixtureEnv }[];
+  maxPagesPerScope: number;
+  /** The trusted fixture harness supplies its existing tenant context. */
+  inScope(organizationId: string, operation: () => Promise<void>): Promise<void>;
+  restore(organizationId: string, journal: RewardFixtureJournal): RewardFixtureRecovery | null;
+}
+
+function validateScopes(input: unknown): LocalRecoveryOptions['permitted'] | null {
+  try {
+    return permittedScopes.parse(input).map(({ organizationId, env }) => ({
+      organizationId,
+      env: {
+        NODE_ENV: env.NODE_ENV,
+        RASTA_PROVINCE_PROFILE: parseProvinceProfile(env.RASTA_PROVINCE_PROFILE),
+      },
+    }));
+  } catch {
+    return null;
+  }
+}
+
+type ScopeOutcome = {
+  organizationId: string;
+  provinceId: string;
+  stopReason: RecoveryRun['stopReason'] | 'FAILED';
+};
+
+/** Reopen only verified pending heads. No tenant list, authority, posting data
+ * or continuation comes from a directory scan. Each journal owns its progress. */
+export async function recoverPendingFixtures(
+  store: LocalPendingFixtureStore,
+  { permitted, maxPagesPerScope, inScope, restore }: LocalRecoveryOptions,
+): Promise<{ scopes: ScopeOutcome[]; unavailable: number } | null> {
+  if (process.env.NODE_ENV !== 'test') return null;
+  const budget = pageBudget.safeParse(maxPagesPerScope).data;
+  const allowed = validateScopes(permitted);
+  if (!budget || !allowed) return null;
+  const scopes: ScopeOutcome[] = [];
+  let unavailable = 0;
+  for (const { organizationId, env } of allowed) {
+    if (!moduleSelected(env.RASTA_PROVINCE_PROFILE, 'rewards')) continue;
+    let attempted = false;
+    let outcome: ScopeOutcome | null | undefined;
+    try {
+      await inScope(organizationId, async () => {
+        // A retrying context wrapper must not renew this scope's page budget.
+        if (attempted) return;
+        attempted = true;
+        const journal = store.pendingJournal(organizationId, env);
+        if (!journal) {
+          outcome = journal;
+          return;
+        }
+        outcome = {
+          organizationId,
+          provinceId: env.RASTA_PROVINCE_PROFILE.provinceId,
+          stopReason: 'FAILED',
+        };
+        const recovery = restore(organizationId, journal);
+        if (!recovery) return;
+        const result = await journal.run({ organizationId }, recovery, budget);
+        if (!result) return;
+        const reason = result.scan?.stopReason ?? 'RETRY';
+        outcome.stopReason = reason === 'EXHAUSTED' && result.queued ? 'BUDGET_EXHAUSTED' : reason;
+      });
+    } catch {
+      // Only a verified head can report FAILED. Keep other failures anonymous.
+    }
+    if (outcome) scopes.push(outcome);
+    else if (outcome === undefined) unavailable++;
+  }
+  return { scopes, unavailable };
+}
 
 function advance(page: Page, result: PurchaseResult | IssuanceResult): Page | null {
   // A retry can coexist with nextCursor. Replay the pinned range first.
