@@ -24,6 +24,11 @@ export const paymentHistoryFilter = z
   });
 
 export const paymentId = seedIdSchema(ID_PREFIXES.payment);
+export const paymentCaseTarget = z.strictObject({
+  paymentIntentId: paymentId,
+  createdAt: utcInstant,
+  refunded: z.boolean(),
+});
 const walletId = seedIdSchema(ID_PREFIXES.wallet);
 export const pendingRefund = z.enum([
   'REFUND_REQUESTED',
@@ -240,6 +245,7 @@ export const paymentPosting = z
     capturedAt: tx.occurredAt,
   }));
 export type PaymentPosting = z.infer<typeof paymentPosting>;
+type PaymentReference = PaymentPosting | z.infer<typeof paymentCaseTarget>;
 
 function matchesCreditTerms(
   payment: Pick<Payment, 'amountMinor' | 'capturedAt'>,
@@ -258,6 +264,18 @@ function matchesPosting(payment: ListedPayment, posting: PaymentPosting): boolea
     payment.id === posting.paymentId &&
     payment.transactionId === posting.transactionId &&
     matchesCreditTerms(payment, posting)
+  );
+}
+
+// A payment can move off the current page while its case is open. The signed
+// reference still binds the original credit, even when there is no list row.
+function matchesReference(payment: ListedPayment, reference: PaymentReference): boolean {
+  if ('transactionId' in reference) return matchesPosting(payment, reference);
+  return (
+    payment.id === reference.paymentIntentId &&
+    sameInstant(payment.createdAt, reference.createdAt) &&
+    payment.capturedAt !== null &&
+    (!reference.refunded || payment.progress === 'REFUNDED')
   );
 }
 
@@ -380,7 +398,7 @@ export async function fetchPaymentIntent(
   wallet: PaymentWallet,
   id: string,
   listed?: PaymentRow | ListedPayment,
-  posting?: PaymentPosting,
+  reference?: PaymentReference,
 ): Promise<ReadResult<PaymentDetail>> {
   if (!canRead(session, wallet) || !paymentId.safeParse(id).success) return { kind: 'FORBIDDEN' };
   try {
@@ -398,7 +416,7 @@ export async function fetchPaymentIntent(
       parsed.data.id !== id ||
       !belongsTo(parsed.data, wallet) ||
       (listed && !agreesWithListing(listed, parsed.data)) ||
-      (posting && !matchesPosting(parsed.data, posting))
+      (reference && !matchesReference(parsed.data, reference))
     ) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
@@ -434,7 +452,7 @@ export async function fetchPaymentSelection(
   wallet: PaymentWallet,
   history: ReadResult<PaymentPage>,
   requestedId: unknown,
-  posting?: PaymentPosting,
+  reference?: PaymentReference,
 ): Promise<PaymentSelection | undefined> {
   if (!canReadPaymentDetail(history)) return undefined;
   const id = paymentId.safeParse(requestedId).data;
@@ -443,12 +461,13 @@ export async function fetchPaymentSelection(
     history.kind === 'OK'
       ? (pageEvidence.get(history.data) ?? history.data.items).find((row) => row.id === id)
       : undefined;
-  const result = await fetchPaymentIntent(session, wallet, id, listed, posting);
+  const result = await fetchPaymentIntent(session, wallet, id, listed, reference);
   if (
-    posting &&
+    reference &&
+    'transactionId' in reference &&
     result.kind === 'OK' &&
     (result.data.originalCredit !== 'POSTED' ||
-      result.data.verifiedTransactionId !== posting.transactionId)
+      result.data.verifiedTransactionId !== reference.transactionId)
   )
     return undefined;
   return { id, result };

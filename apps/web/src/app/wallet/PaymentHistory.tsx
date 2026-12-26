@@ -307,7 +307,7 @@ export function PaymentHistory({
   selection?: PaymentSelection;
   paymentTransactionId?: string;
   postingUnavailable?: boolean;
-  review?: { fields: RefundPaymentFields; returnHref: string };
+  review?: { paymentId: string; fields: RefundPaymentFields; returnHref: string };
   refreshPaymentId?: string;
   navigation: PaymentHistoryNavigation;
   transactions: TransactionListQuery;
@@ -441,7 +441,12 @@ export function PaymentHistory({
         result={result}
         caseLinks={caseLinks}
         selected={selection}
-        openHref={(id) => contextHref(context, HISTORY, { ...current, paymentId: id })}
+        openHref={(id) =>
+          contextHref(context, HISTORY, {
+            ...current,
+            ...(review?.paymentId === id ? review.fields : { paymentId: id }),
+          })
+        }
       />
       {page?.cursor || navigation.previous || navigation.next ? (
         <nav className="flex flex-wrap gap-2" aria-label="صفحه‌های سوابق افزایش موجودی">

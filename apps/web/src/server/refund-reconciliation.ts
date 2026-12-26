@@ -11,6 +11,7 @@ import { utcInstant } from './instant';
 import { pageHref, type PageParamsResult } from './page-context';
 import {
   fetchPaymentIntent,
+  paymentCaseTarget,
   paymentId,
   pendingRefund,
   precedes,
@@ -49,16 +50,16 @@ const refundPaymentFields = z.object({
   refundKind: refundKind.optional(),
   refundReview: reviewFlag,
 });
-export type RefundPaymentFields = z.infer<typeof refundPaymentFields>;
 const selectionPayload = z.object({ snapshot: z.string() });
 const PAYMENT_CASE_PURPOSE = 'wallet-payment-refund-case';
 const paymentCaseQuery = z.strictObject({ refundCase: z.string() });
-const paymentCaseLink = z.object({ target: z.string() });
-const paymentCaseTarget = z.strictObject({
-  paymentIntentId: paymentId,
-  createdAt: utcInstant,
-  refunded: z.boolean(),
+const walletCaseQuery = paymentCaseQuery.extend({
+  paymentRefresh: z.literal('true').optional(),
+  paymentView: z.string().optional(),
 });
+export type RefundPaymentFields =
+  z.infer<typeof refundPaymentFields> | z.infer<typeof paymentCaseQuery>;
+const paymentCaseLink = z.object({ target: z.string() });
 const refundResolution = z.enum([
   'REFUNDED',
   'REFUND_DECLINED',
@@ -486,10 +487,21 @@ export function paymentRefundCaseLinks(
   return links;
 }
 
+type CaseSelection = {
+  caseTarget: z.infer<typeof paymentCaseTarget>;
+  fields: z.infer<typeof paymentCaseQuery>;
+};
+
 export type PaymentRefundCase =
-  | { kind: 'ESCALATED'; detail: RefundHistory; escalatedAt: string; attempts: number }
-  | { kind: 'PENDING'; paymentIntentId: string; createdAt: string }
-  | { kind: 'DONE'; paymentIntentId: string; doneAt: string }
+  | {
+      kind: 'ESCALATED';
+      selection: CaseSelection;
+      detail: RefundHistory;
+      escalatedAt: string;
+      attempts: number;
+    }
+  | { kind: 'PENDING'; selection: CaseSelection; createdAt: string }
+  | { kind: 'DONE'; selection: CaseSelection; doneAt: string }
   | { kind: 'MISSING' }
   | Exclude<RefundQueue, { kind: 'OK' }>;
 
@@ -518,6 +530,7 @@ export async function fetchPaymentRefundCase(
     if (!parsed.success) return malformed;
     const { paymentIntentId, failureReason, task, resolutions } = parsed.data;
     if (paymentIntentId !== target.paymentIntentId) return { kind: 'STALE' };
+    const selection = { caseTarget: target, fields: query.data };
     if (!task) return { kind: 'MISSING' };
     if (
       task.kind !== 'REFUND' ||
@@ -548,7 +561,7 @@ export async function fetchPaymentRefundCase(
         resolutions.some((entry) => entry.taskId === task.id && entry.status === 'PENDING_APPROVAL')
       )
         return { kind: 'STALE' };
-      return { kind: 'DONE', paymentIntentId, doneAt: task.doneAt };
+      return { kind: 'DONE', selection, doneAt: task.doneAt };
     }
     if (
       target.refunded ||
@@ -561,7 +574,7 @@ export async function fetchPaymentRefundCase(
     if (task.status === 'PENDING') {
       if (resolutions.some((entry) => entry.taskId === task.id && entry.status !== 'REJECTED'))
         return { kind: 'STALE' };
-      return { kind: 'PENDING', paymentIntentId, createdAt: task.createdAt };
+      return { kind: 'PENDING', selection, createdAt: task.createdAt };
     }
     if (!task.escalatedAt) return malformed;
     const history = validatedHistory(
@@ -573,6 +586,7 @@ export async function fetchPaymentRefundCase(
     return history.kind === 'OK'
       ? {
           kind: 'ESCALATED',
+          selection,
           detail: history.detail,
           escalatedAt: task.escalatedAt,
           attempts: task.attempts,
@@ -678,12 +692,35 @@ export async function fetchRefundQueue(
 }
 
 // The signed selection identifies a snapshot, not an entitlement to a payment.
-// Resolve it in the current tenant and queue again on every wallet read.
+// Resolve it against the current tenant's case or queue on every wallet read.
 export async function fetchRefundPaymentTarget(
   session: WebSession,
   page: PageParamsResult,
-): Promise<{ paymentId: string; fields: RefundPaymentFields; returnHref: string } | null> {
+): Promise<{
+  paymentId: string;
+  fields: RefundPaymentFields;
+  returnHref: string;
+  caseTarget?: CaseSelection['caseTarget'];
+} | null> {
   if (page.kind !== 'valid' || page.params.paymentId !== undefined) return null;
+  if (page.params.refundCase !== undefined) {
+    const parsed = walletCaseQuery.safeParse(page.params);
+    if (!parsed.success) return null;
+    const result = await fetchPaymentRefundCase(session, {
+      kind: page.kind,
+      params: { refundCase: parsed.data.refundCase },
+    });
+    if (!('selection' in result)) return null;
+    return {
+      ...result.selection,
+      paymentId: result.selection.caseTarget.paymentIntentId,
+      returnHref: pageHref(
+        session,
+        '/wallet/reconciliation#refund-detail',
+        result.selection.fields,
+      ),
+    };
+  }
   const parsed = refundPaymentFields.safeParse(page.params);
   if (!parsed.success) return null;
   const {
