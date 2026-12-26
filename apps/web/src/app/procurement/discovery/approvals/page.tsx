@@ -185,15 +185,33 @@ export default async function ApprovalsPage({
                     steps={steps}
                     csrf={session.csrfToken}
                     nextHref={result.nextHref}
+                    initialFilters={result.filters}
                   />
                 )}
                 <nav aria-label="صفحه‌های کارتابل" className="flex flex-wrap gap-3">
                   {!result.first && (
-                    <ButtonLink href={inboxHref} tone="secondary">
+                    <ButtonLink
+                      href={result.firstHref ?? inboxHref}
+                      tone="secondary"
+                      referrerPolicy="no-referrer"
+                    >
                       صفحه اول
                     </ButtonLink>
                   )}
-                  {result.nextHref && <ButtonLink href={result.nextHref}>صفحه بعد</ButtonLink>}
+                  {result.previousHref && (
+                    <ButtonLink
+                      href={result.previousHref}
+                      tone="secondary"
+                      referrerPolicy="no-referrer"
+                    >
+                      صفحه قبل
+                    </ButtonLink>
+                  )}
+                  {result.nextHref && (
+                    <ButtonLink href={result.nextHref} referrerPolicy="no-referrer">
+                      صفحه بعد
+                    </ButtonLink>
+                  )}
                 </nav>
               </>
             )}

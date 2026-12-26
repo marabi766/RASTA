@@ -80,7 +80,12 @@ function NextMatch({ csrf, nextHref, buyer, rfq }: SearchProps): React.JSX.Eleme
               <span id={'match-' + index}>
                 خریدار <Identifier>{buyerId}</Identifier> استعلام <Identifier>{rfqId}</Identifier>
               </span>
-              <ButtonLink href={refreshHref} tone="secondary" aria-describedby={'match-' + index}>
+              <ButtonLink
+                href={refreshHref}
+                tone="secondary"
+                referrerPolicy="no-referrer"
+                aria-describedby={'match-' + index}
+              >
                 مشاهدهٔ درخواست <Identifier>{approvalId}</Identifier>
               </ButtonLink>
             </li>
@@ -95,13 +100,15 @@ export function ApprovalFinder({
   steps,
   csrf,
   nextHref,
+  initialFilters,
 }: {
   steps: readonly PendingStep[];
   csrf: string;
   nextHref: string | null;
+  initialFilters?: { buyer: string; rfq: string; clearHref: string };
 }): React.JSX.Element {
-  const [buyer, setBuyer] = useState('');
-  const [rfq, setRfq] = useState('');
+  const [buyer, setBuyer] = useState(initialFilters?.buyer ?? '');
+  const [rfq, setRfq] = useState(initialFilters?.rfq ?? '');
   const buyerInput = useRef<HTMLInputElement>(null);
   const buyerQuery = searchText(buyer);
   const rfqQuery = searchText(rfq);
@@ -152,9 +159,19 @@ export function ApprovalFinder({
                 />
               )}
             </Field>
-            <Button type="button" tone="secondary" onClick={clearFilters}>
-              پاک کردن فیلترها
-            </Button>
+            {initialFilters ? (
+              <ButtonLink
+                href={initialFilters.clearHref}
+                tone="secondary"
+                referrerPolicy="no-referrer"
+              >
+                پاک کردن فیلترها
+              </ButtonLink>
+            ) : (
+              <Button type="button" tone="secondary" onClick={clearFilters}>
+                پاک کردن فیلترها
+              </Button>
+            )}
           </div>
           <p role="status" aria-atomic="true">
             {matches.length === 0
