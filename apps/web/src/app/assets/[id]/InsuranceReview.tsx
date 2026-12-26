@@ -29,8 +29,10 @@ import {
 } from '@/ui';
 import { FixtureStatus } from './InsuranceVerification';
 import {
+  refreshInsuranceComparison,
   submitInsuranceReview,
   submitRenewalRecovery,
+  type ComparisonState,
   type InsuranceReviewState,
   type RenewalRecoveryState,
 } from './insurance-actions';
@@ -219,6 +221,16 @@ function RenewalComparison({
   );
 }
 
+type PreviousTerms = Pick<
+  Extract<InsuranceReviewState, { kind: 'REVIEWED' }>,
+  'sample' | 'window' | 'offer'
+>;
+type RefreshedComparison = { previous: PreviousTerms; result: ComparisonState };
+
+function displayedTerms({ sample, window, offer }: PreviousTerms): PreviousTerms {
+  return { sample, window, offer };
+}
+
 type LocalState =
   | (InsuranceReviewState & {
       recoveryReference?: string;
@@ -226,6 +238,8 @@ type LocalState =
       reopened?: true;
       restarted?: true;
       restartFailed?: true;
+      previousTerms?: PreviousTerms;
+      failedSample?: keyof Labels;
     })
   | { kind: 'REVIEW_RETRY'; sample: keyof Labels }
   | { kind: 'STATUS_REFUSED'; confirmation: string; reason: RefusalReason }
@@ -272,7 +286,7 @@ function reviewMessage(state: LocalState): string | null {
         return 'مبالغ پیشنهاد نمونه تغییر کرده است. در این مرحله درخواستی برای شبیه‌سازی ارسال نشد. برای بررسی دوباره، پیشنهاد را از مقایسهٔ تازه انتخاب کنید.';
       return 'اطلاعات بیمه‌نامه یا شرایط پیشنهاد تغییر کرده است. پس از مقایسهٔ دوباره، پیشنهاد را از نو انتخاب کنید.';
     case 'UNAVAILABLE':
-      return state.comparisonHref
+      return state.comparisonHref || state.previousTerms || state.failedSample
         ? 'بررسی این پیشنهاد در دسترس نیست. پس از مقایسهٔ دوباره، از میان پیشنهادهای موجود انتخاب کنید.'
         : 'بررسی این پیشنهاد در دسترس نیست. صفحه را تازه کنید و دوباره تلاش کنید.';
     default:
@@ -645,6 +659,8 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
 }
 
 function ScopedReview(props: ReviewProps): ReactElement {
+  const [refreshed, setRefreshed] = useState<RefreshedComparison>();
+  const [loading, setLoading] = useState<PreviousTerms>();
   // Remount the action even when discarding a default offer with no explicit selection.
   const [selection, select] = useReducer(
     (current: Selection, change: SelectionChange): Selection => {
@@ -670,17 +686,66 @@ function ScopedReview(props: ReviewProps): ReactElement {
       returnedFromReceipt: false,
     },
   );
+  async function refreshOffers(previous: PreviousTerms): Promise<void> {
+    const { assetId, renewalPolicyId, csrfToken, recoveryKey } = props.review;
+    if (!isReference(recoveryKey) || loading) return;
+    // Remount for a status check if a request appeared since the review opened.
+    select(undefined);
+    const existing = restore(recoverySlot(recoveryKey));
+    if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
+    setLoading(previous);
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrfToken);
+    try {
+      const result = await refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
+      setRefreshed({ previous, result });
+    } catch {
+      setRefreshed({ previous, result: { kind: 'UNAVAILABLE' } });
+    } finally {
+      setLoading(undefined);
+    }
+  }
+
+  const fresh = refreshed?.result.kind === 'COMPARISON' ? refreshed.result : undefined;
+  const source = refreshed ? fresh?.current : props.source;
   // Invalidate a copied ceiling without remounting a pending review or a recovered receipt.
   const { limits } = selection;
-  const recordedPremium = (props.source ?? props.review.preview?.current)?.premiumMinor ?? null;
+  const recordedPremium =
+    (fresh?.current ?? props.source ?? props.review.preview?.current)?.premiumMinor ?? null;
   if (limits?.fromPolicy && limits.premium !== recordedPremium) {
     select({ premium: '', deductible: limits.deductible });
   }
+  if (loading)
+    return (
+      <div dir="rtl" className="flex flex-col gap-3">
+        <p role="status">در حال دریافت پیشنهادهای تازه…</p>
+        <PreviousComparison previous={loading} samples={props.samples} />
+      </div>
+    );
+  // Replace the entire set, including unavailable offers. Never reuse an old
+  // selection token or fall back to the page's original preview after a failure.
+  const review: InsuranceReviewForm = refreshed
+    ? {
+        assetId: props.review.assetId,
+        renewalPolicyId: props.review.renewalPolicyId,
+        csrfToken: props.review.csrfToken,
+        ...(props.review.recoveryKey && { recoveryKey: props.review.recoveryKey }),
+        tokens: fresh?.tokens ?? {},
+        ...(fresh?.current && { preview: { ...fresh.quote, current: fresh.current } }),
+      }
+    : props.review;
   return (
     <OfferReview
       key={selection.revision}
       recordedPremium={recordedPremium}
       {...props}
+      review={review}
+      source={source}
+      newSale={refreshed ? (fresh?.current ? undefined : fresh?.quote) : props.newSale}
+      requireSelection={!!refreshed || props.requireSelection}
+      comparisonRetryHref={refreshed ? undefined : props.comparisonRetryHref}
+      refreshed={refreshed}
+      refreshOffers={refreshOffers}
       {...selection}
       select={select}
     />
@@ -1009,6 +1074,86 @@ const DATE_CHANGE_LABEL = {
   end: 'تاریخ پایان پوشش تغییر کرده است.',
   both: 'تاریخ شروع و پایان پوشش تغییر کرده است.',
 };
+
+function PreviousComparison({
+  previous,
+  samples,
+  result,
+}: {
+  previous: PreviousTerms;
+  samples: Labels;
+  result?: ComparisonState;
+}): ReactElement {
+  const fresh = result?.kind === 'COMPARISON' ? result.quote : undefined;
+  const sameSample = fresh?.offers[previous.sample];
+  const shifted = fresh && coverageDateChange(previous.window, fresh.window);
+  const changedCoverage = fresh && previous.window.coverage !== fresh.window.coverage;
+  const label = samples[previous.sample];
+  return (
+    <section
+      aria-label="مقایسه با انتخاب قبلی"
+      className="flex flex-col gap-2 rounded-lg border border-border p-3 text-sm"
+    >
+      <h4 className="font-medium">انتخاب قبلی شما از {label}، فقط برای مقایسه</h4>
+      <p>
+        {policyCoverageLabel(previous.window.coverage)} <CoveragePeriod period={previous.window} />
+      </p>
+      {sameSample?.status === 'AVAILABLE' &&
+      !shifted &&
+      !changedCoverage &&
+      !fresh?.coverageOverlap ? (
+        <OfferAmountTable
+          caption={`مقایسهٔ انتخاب قبلی با پیشنهاد تازهٔ ${label} در همان دورهٔ پوشش`}
+          headings={['مورد', 'انتخاب قبلی', 'پیشنهاد تازه', 'تفاوت']}
+          first={previous.offer}
+          second={sameSample}
+          difference={priceDifference}
+        />
+      ) : (
+        <p>
+          حق بیمهٔ قبلی {formatMoney(previous.offer.premiumMinor)}، فرانشیز قبلی{' '}
+          {formatMoney(previous.offer.deductibleMinor)}
+        </p>
+      )}
+      {result?.kind === 'REFUSED' && <Alert tone="info">{STATUS_GUIDANCE[result.reason]}</Alert>}
+      {result?.kind === 'UNAVAILABLE' && (
+        <Alert tone="info">دریافت پیشنهادهای تازه ممکن نشد. دوباره تلاش کنید.</Alert>
+      )}
+      {fresh && (
+        <>
+          <p>
+            پوشش تازهٔ پیشنهادی {policyCoverageLabel(fresh.window.coverage)}{' '}
+            <CoveragePeriod period={fresh.window} />
+          </p>
+          {(shifted || changedCoverage) && (
+            <Alert tone="info">
+              {changedCoverage && 'نوع پوشش تغییر کرده است. '}
+              {shifted && DATE_CHANGE_LABEL[shifted]} مبالغ این دو پوشش را نمی‌توان مستقیم مقایسه
+              کرد.
+            </Alert>
+          )}
+          {fresh.coverageOverlap && (
+            <Alert tone="info">
+              دورهٔ تازه با بیمه‌نامهٔ فعال هم‌پوشانی دارد. پیش از انتخاب، دوره‌ها را بررسی کنید.
+            </Alert>
+          )}
+          {SAMPLES.map(
+            (id) =>
+              fresh.offers[id].status !== 'AVAILABLE' && (
+                <p key={id}>
+                  پیشنهاد تازهٔ {samples[id]} در دسترس نیست. می‌توانید دوباره تلاش کنید.
+                </p>
+              ),
+          )}
+          <p>
+            ملاک بررسی، پیشنهادهای تازهٔ همین بخش است. با دریافت پیشنهادها، مبلغی پرداخت نمی‌شود و
+            پوششی ایجاد نمی‌شود.
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
 
 function currentDifference(first: string, second: string): string {
   const delta = BigInt(first) - BigInt(second);
@@ -1828,8 +1973,14 @@ async function submitWithRecovery(
       const result = await submit();
       if (result.kind === 'REVIEWED' && result.sample === sample)
         return restart ? { ...result, restarted: true } : result;
-      if (result.kind === 'REFUSED' || result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE')
-        return result;
+      if (result.kind === 'REFUSED') return result;
+      if (result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE') {
+        if (previous.kind === 'REVIEWED' && previous.sample === sample)
+          return { ...result, previousTerms: displayedTerms(previous) };
+        if (restart && previous.previousTerms)
+          return { ...result, previousTerms: previous.previousTerms };
+        return { ...result, failedSample: sample };
+      }
       return { kind: 'UNAVAILABLE' };
     } catch {
       if (restart) return { ...previous, restartFailed: true };
@@ -1883,7 +2034,16 @@ async function submitWithRecovery(
     return { ...result, reopened: true, recoveryReference: reference };
   if (!sending && result.kind === 'UNAVAILABLE' && !result.comparisonHref)
     return { kind: 'RECOVERY_FAILED' };
-  if (result.kind === 'RETRY') return { ...result, recoveryReference: reference };
+  const previousTerms =
+    previous.kind === 'REVIEWED'
+      ? displayedTerms(previous)
+      : previous.kind === 'RETRY' && previous.retryConfirmation
+        ? previous.previousTerms
+        : undefined;
+  if (sending && previousTerms && (result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE'))
+    return { ...result, previousTerms };
+  if (result.kind === 'RETRY')
+    return { ...result, recoveryReference: reference, ...(previousTerms && { previousTerms }) };
   return result;
 }
 
@@ -1895,6 +2055,8 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
+  refreshed,
+  refreshOffers,
   canRecoverWithoutQuotes,
   comparisonRetryHref,
   refresh,
@@ -1913,6 +2075,8 @@ function OfferReview({
   select,
 }: ReviewProps &
   Selection & {
+    refreshed: RefreshedComparison | undefined;
+    refreshOffers: (previous: PreviousTerms) => Promise<void>;
     recordedPremium: string | null;
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
@@ -1958,6 +2122,7 @@ function OfferReview({
   const chooseOffer = renewal || requireSelection;
   const restart =
     state.kind === 'CHANGED' &&
+    !refreshed &&
     state.restartToken &&
     state.repricing &&
     choices.includes(state.repricing.sample) &&
@@ -2019,6 +2184,40 @@ function OfferReview({
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const recoveryUnavailable =
     !checking && (!slot || !('recoveryReference' in state && isReference(state.recoveryReference)));
+  const expired = state.kind === 'CHANGED' || state.kind === 'UNAVAILABLE' ? state : undefined;
+  const failed = expired?.failedSample;
+  const priorOffer = failed && quote?.offers[failed];
+  const previous = reviewed
+    ? displayedTerms(state)
+    : (expired?.previousTerms ??
+      refreshed?.previous ??
+      (failed && quote && priorOffer?.status === 'AVAILABLE'
+        ? { sample: failed, window: quote.window, offer: priorOffer }
+        : undefined));
+  const choosing = state.kind === 'IDLE' || canReopen || state.kind === 'REVIEW_RETRY';
+  const refreshControl =
+    previous &&
+    slot &&
+    !pending &&
+    !restored &&
+    !recovering &&
+    (choosing || reviewed || expired) ? (
+      <div dir="rtl" className="flex flex-col gap-2">
+        {(choosing || reviewed) && refreshed && (
+          <PreviousComparison
+            previous={refreshed.previous}
+            samples={samples}
+            result={refreshed.result}
+          />
+        )}
+        {expired && (expired.kind !== 'CHANGED' || !expired.repricing) && (
+          <PreviousComparison previous={previous} samples={samples} />
+        )}
+        <Button type="button" tone="secondary" onClick={() => refreshOffers(previous)}>
+          دریافت پیشنهادهای تازه برای مقایسه
+        </Button>
+      </div>
+    ) : null;
   const retry =
     comparisonRetryHref && !pending && state.kind === 'IDLE' ? (
       <p dir="rtl" className="text-sm text-content">
@@ -2030,6 +2229,8 @@ function OfferReview({
           دریافت دوبارهٔ پیشنهادهای بیمه
         </a>
       </p>
+    ) : choosing ? (
+      refreshControl
     ) : null;
   // Keep the lookup mounted without submission controls, including during a quote outage.
   if (
@@ -2045,10 +2246,10 @@ function OfferReview({
       retry
     );
   const termsId = (id: keyof Labels): string | undefined =>
-    renewal ? undefined : `${groupId}-${id}-terms`;
-  function saleTerms(id: keyof Labels): ReactElement | null {
-    const offer = newSale?.offers[id];
-    if (renewal || offer?.status !== 'AVAILABLE') return null;
+    renewal && !refreshed ? undefined : `${groupId}-${id}-terms`;
+  function choiceTerms(id: keyof Labels): ReactElement | null {
+    const offer = quote?.offers[id];
+    if ((renewal && !refreshed) || offer?.status !== 'AVAILABLE') return null;
     return (
       <span id={termsId(id)} className="flex flex-col gap-1 break-words text-sm text-content">
         <span>حق بیمه {formatMoney(offer.premiumMinor)}</span>
@@ -2142,7 +2343,7 @@ function OfferReview({
                   />
                   <span className="min-w-0">
                     {samples[id]}
-                    {saleTerms(id)}
+                    {choiceTerms(id)}
                   </span>
                 </label>
               ))}
@@ -2164,7 +2365,7 @@ function OfferReview({
             >
               <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
               <input type="hidden" name={BASELINE_FIELD} value={review.tokens[id]} />
-              {!showRadios && saleTerms(id)}
+              {!showRadios && choiceTerms(id)}
               <Button
                 type="submit"
                 className="w-full"
@@ -2200,6 +2401,7 @@ function OfferReview({
             {state.kind === 'CHANGED' && state.repricing && (
               <RepricedOffer change={state.repricing} samples={samples} />
             )}
+            {refreshControl}
             {restart &&
               (withinLimits ? (
                 <form action={action}>
@@ -2231,6 +2433,7 @@ function OfferReview({
             overlapCandidates={overlapCandidates}
           />
         ) : null}
+        {reviewed && refreshControl}
         {!pending && reopened && (
           <ReceiptCeilings
             renewal={renewal}
