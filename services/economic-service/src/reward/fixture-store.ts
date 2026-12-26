@@ -194,13 +194,22 @@ export function openPendingFixtureStore(directory: string): PendingFixtureStore 
     },
     savePostings(organizationId, pending, input) {
       return update(organizationId, (row) => {
-        if (!row.pending || row.pending !== pending) return null;
+        if (row.pending !== pending) return null;
         const changes = postingChanges.safeParse(input).data;
         if (!changes?.purchases && !changes?.issuances) return null;
+        // Starting a scan may only claim an idle row with saved postings.
+        // A live store ahead of disk cannot publish its changes this way.
+        if (
+          pending === null &&
+          (!changes.replacePending ||
+            (!changes.purchases?.expected && !changes.issuances?.expected))
+        )
+          return null;
         const next = { ...row, pending: changes.replacePending ?? row.pending };
         for (const key of ['purchases', 'issuances'] as const) {
           const change = changes[key];
           if (!change) continue;
+          if (pending === null && change.record !== row[key]) return null;
           if (row[key] !== change.expected || (row[key] !== null && change.record === null))
             return null;
           next[key] = change.record;
