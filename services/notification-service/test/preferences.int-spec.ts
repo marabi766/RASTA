@@ -24,6 +24,7 @@ import {
   orderFulfilled,
   orderFundsHolds,
 } from './order-fulfilled';
+import { expectPrivateAuthorization, paymentAuthorized } from './payment-authorized';
 import { returnDecisions } from './return-decisions';
 import { returnInTransit } from './return-in-transit';
 import { returnReceived } from './return-received';
@@ -315,6 +316,74 @@ describe('preferences decide who is told', () => {
     for (const email of rows.emailDeliveries)
       expect(email).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
     expect(await rowsFor(w.prisma, payee)).toMatchObject({ intents: [], inApp: [] });
+  });
+
+  it('deduplicates authorization for consenting admins within the payer organization', async () => {
+    const payer = organization();
+    const foreign = organization();
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const admin = newUserId();
+    const foreignOnly = newUserId();
+    const globalOnly = newUserId();
+    current.recipients.answers.set(payer, [
+      { userId: admin, role: 'ORGANIZATION_ADMIN' },
+      { userId: foreignOnly, role: 'ORGANIZATION_ADMIN' },
+      { userId: globalOnly, role: 'ORGANIZATION_ADMIN' },
+    ]);
+    const preference = { scope: 'RULE', scopeKey: 'payment.authorized', enabled: true } as const;
+    await storePreference({ ...preference, organizationId: payer, userId: admin });
+    await storePreference({
+      ...preference,
+      organizationId: payer,
+      userId: admin,
+      channel: 'EMAIL',
+    });
+    await storePreference({ ...preference, organizationId: foreign, userId: foreignOnly });
+    await storePreference({
+      organizationId: payer,
+      userId: globalOnly,
+      scope: 'GLOBAL',
+      scopeKey: null,
+      enabled: true,
+    });
+
+    const event = paymentAuthorized(payer);
+    const topic = SOURCE_TOPICS.economic;
+    await deliver(current, event, topic);
+    await expect(deliver(current, event, topic)).resolves.toBe('SKIPPED');
+    await current.worker.tick();
+    await expect(deliver(current, { ...event, eventId: ulid() }, topic + '.retry')).resolves.toBe(
+      'SKIPPED',
+    );
+    await current.worker.tick();
+
+    expect(current.recipients.queries).toEqual([
+      expect.objectContaining({
+        organizationId: payer,
+        roles: ['ORGANIZATION_ADMIN'],
+        fresh: true,
+      }),
+    ]);
+    const rows = await rowsFor(w.prisma, payer);
+    expect(rows.intents).toMatchObject([{ contextData: {} }]);
+    expect(rows.inApp).toMatchObject([
+      {
+        userId: admin,
+        ruleKey: 'payment.authorized',
+        title: 'مجوز پرداخت شبیه‌سازی‌شده صادر شد',
+        body: expect.stringContaining('در انتظار تکمیل'),
+        actionPath: '/wallet',
+      },
+    ]);
+    expectPrivateAuthorization(rows.inApp, event);
+    for (const row of rows.resolutions) expect(row.emailSnapshot).toBeNull();
+    expect(rows.emailDeliveries).toHaveLength(3);
+    for (const email of rows.emailDeliveries)
+      expect(email).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+    expect(await rowsFor(w.prisma, foreign)).toMatchObject({ intents: [], inApp: [] });
   });
 
   it('delivers one private simulated wallet notice to the opted-in organization admin on replay', async () => {

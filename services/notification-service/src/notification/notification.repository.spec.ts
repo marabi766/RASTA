@@ -5,6 +5,7 @@ import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { claimNotices } from '../../test/insurance-claim-opened';
 import { insuranceRecorded } from '../../test/insurance-recorded';
+import { paymentAuthorized } from '../../test/payment-authorized';
 import { policyWorker } from '../../test/policy-worker';
 import {
   disputeResolutions,
@@ -283,14 +284,14 @@ describe('notification dedupe window', () => {
     }
   });
 
-  it('stores one payer settlement intent across exact and regenerated deliveries', async () => {
+  const payerEvents = [settlementCompleted('ORG-ONE', 'ORG-TWO'), paymentAuthorized('ORG-ONE')];
+  it.each(payerEvents)('stores one $eventName intent across both replay forms', async (event) => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
-      const event = settlementCompleted('ORG-ONE', 'ORG-TWO');
       const ingest = async (envelope: EventEnvelope): Promise<string> => {
         const decision = decideIntake(envelope, economicSource, financeRules);
-        if (decision.kind !== 'INTENT') throw new Error('Expected a settlement intent');
+        if (decision.kind !== 'INTENT') throw new Error('Expected a payer intent');
         return (await repository.ingest(decision.intent, 1)).kind;
       };
       await expect(ingest({ ...event, streamKey: 'TXN_' + ulid() })).rejects.toMatchObject({
@@ -1252,6 +1253,7 @@ describe('notification dispatch transaction', () => {
   );
 
   it.each([
+    ['authorized', undefined],
     ['escalated', undefined],
     ['uncreditedEscalated', undefined],
     ['capture', undefined],
@@ -1265,12 +1267,15 @@ describe('notification dispatch transaction', () => {
     'routes the %s payment notice only to opted-in admin inboxes with zero email attempts',
     async (outcome, resolutionBody) => {
       const h = fixture();
+      const scope =
+        outcome === 'authorized'
+          ? { scope: 'RULE', scopeKey: 'payment.authorized' }
+          : { scope: 'GLOBAL', scopeKey: null };
       for (const recipient of h.recipients) {
         recipient.role = 'ORGANIZATION_ADMIN';
         h.preferences.push({
           userId: recipient.userId,
-          scope: 'GLOBAL',
-          scopeKey: null,
+          ...scope,
           channel: 'EMAIL',
           enabled: true,
         });
@@ -1286,7 +1291,13 @@ describe('notification dispatch transaction', () => {
           enabled: false,
         });
       }
-      const event = refundEvents('org-a', 'PAY_1')[outcome];
+      if (outcome === 'authorized') {
+        h.preferences.push({ userId: 'one', ...scope, channel: 'IN_APP', enabled: true });
+      }
+      const event =
+        outcome === 'authorized'
+          ? paymentAuthorized('org-a')
+          : refundEvents('org-a', 'PAY_1')[outcome];
       const decision = decideIntake(
         event,
         { topic: 'rasta.economic.v1', partition: 0 },
@@ -1303,7 +1314,7 @@ describe('notification dispatch transaction', () => {
         }),
       );
       expect(h.inbox).toHaveBeenCalledTimes(1);
-      const eligible = muteSecond ? ['one'] : ['one', 'two'];
+      const eligible = muteSecond || outcome === 'authorized' ? ['one'] : ['one', 'two'];
       expect(h.inbox).toHaveBeenCalledWith({
         data: eligible.map((userId) =>
           expect.objectContaining({
@@ -1701,6 +1712,7 @@ describe('provincial notification claims', () => {
 
   const financeKeys = [
     'settlement.completed',
+    'payment.authorized',
     'payment.completed',
     'payment.failed',
     'payment.refund-unreconciled',

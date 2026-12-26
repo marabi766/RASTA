@@ -279,10 +279,10 @@ describe('policy recording at dispatch', () => {
 });
 
 describe('ResolutionWorker', () => {
-  it('filters auditors and inactive members before limiting settlement recipients', async () => {
+  async function resolveFinanceNotice(ruleKey: string): Promise<FakeRepository> {
     const notice = intent({
       organizationId: 'ORG-ONE',
-      ruleKey: 'settlement.completed',
+      ruleKey,
       contextData: {},
     });
     const repo = fakeRepository([notice]);
@@ -310,6 +310,27 @@ describe('ResolutionWorker', () => {
     expect(resolve).toHaveBeenCalledWith(
       expect.objectContaining({ organizationId: 'ORG-ONE', fresh: true }),
     );
+    return repo;
+  }
+
+  it('only tells active non-auditor payer admins that simulated authorization awaited completion', async () => {
+    const repo = await resolveFinanceNotice('payment.authorized');
+    expect(repo.dispatched).toMatchObject([
+      {
+        recipients: [{ userId: 'org', role: 'ORGANIZATION_ADMIN', email: null }],
+        rule: { category: 'FINANCE', requiresScopedOptIn: true },
+        rendered: {
+          title: 'مجوز پرداخت شبیه‌سازی‌شده صادر شد',
+          body: 'وضعیت پرداخت هنگام صدور مجوز «در انتظار تکمیل» بود. این مجوز به معنای شارژ کیف پول سازمان نیست.',
+          actionPath: '/wallet',
+        },
+        emailTemplate: null,
+      },
+    ]);
+  });
+
+  it('filters auditors and inactive members before limiting settlement recipients', async () => {
+    const repo = await resolveFinanceNotice('settlement.completed');
     expect(repo.dispatched).toMatchObject([
       {
         recipients: [
