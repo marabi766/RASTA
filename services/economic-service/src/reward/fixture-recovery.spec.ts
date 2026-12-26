@@ -1,8 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import { rmSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { envelopeHeaders, runWithContext } from '@rasta/nest-common';
 import {
   asOf,
+  fixtureEnv as env,
   organizationId,
   points,
   rows,
@@ -11,6 +14,10 @@ import {
   system,
   userId,
 } from '../../test/reward-fixture-recovery.fixture';
+import {
+  createPendingFixtureDirectory,
+  openPendingFixtureStore,
+} from '../../test/reward-pending-store.fixture';
 import { ECONOMIC_TOPIC, SERVICE_NAME } from '../config/env';
 import { type PendingFixtureStore, RewardFixtureJournal } from './fixture-journal';
 import { RewardFixtureRecovery } from './fixture-recovery';
@@ -199,11 +206,6 @@ describe('local reward fixture recovery', () => {
     expect(await runWithContext(system, resume)).toMatchObject({ next: null });
   });
 });
-
-const env = {
-  NODE_ENV: 'test',
-  RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['parts', 'insurance', 'rewards'] },
-} as const;
 
 const settledAt = '2026-03-31T23:59:59.000Z';
 
@@ -550,28 +552,46 @@ describe('pending local reward deliveries', () => {
   const scope = { organizationId };
   let directory: string;
   beforeEach(() => {
-    directory = mkdtempSync(join(process.cwd(), '.reward-fixture-'));
+    directory = createPendingFixtureDirectory();
   });
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
-  // Single-process fixture. Each restart opens the private directory afresh.
   function openStore(): PendingFixtureStore {
-    const file = (tenant: string) => join(directory, encodeURIComponent(tenant) + '.json');
-    const read = (tenant: string) =>
-      existsSync(file(tenant)) ? readFileSync(file(tenant), 'utf8') : null;
-    return {
-      read,
-      create(tenant, record) {
-        writeFileSync(file(tenant), record, { flag: 'wx', mode: 0o600 });
-        return true;
-      },
-      remove(tenant, expected) {
-        if (read(tenant) !== expected) return false;
-        unlinkSync(file(tenant));
-        return true;
-      },
-    };
+    return openPendingFixtureStore(directory);
   }
+
+  it('recovers both signals after the staging process has exited', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, balances, resolveSettlement, readIssuance } = retainedFixture();
+      const writer = fork(
+        require.resolve('../../test/reward-pending-writer.fixture'),
+        [directory],
+        {
+          cwd: resolve(__dirname, '../..'),
+          env: { NODE_ENV: 'test' },
+          execArgv: ['-r', require.resolve('@swc-node/register')],
+          serialization: 'advanced',
+          stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+          timeout: 20_000,
+        },
+      );
+      const exited = once(writer, 'exit');
+      writer.send(batch);
+      expect(await exited).toEqual([0, null]);
+      const journal = new RewardFixtureJournal(openStore(), env);
+      expect(journal.stage(batch, asOf)).toBe(false);
+      expect(balances()).toEqual([undefined, undefined]);
+      expect(await journal.resume(scope, recovery)).toMatchObject({
+        purchases: [{ addedPoints: points }],
+        issuances: [{ addedPoints: points }],
+        retry: false,
+        acknowledged: true,
+      });
+      expect(await new RewardFixtureJournal(openStore(), env).resume(scope, recovery)).toBeNull();
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(readIssuance).toHaveBeenCalledTimes(1);
+      expect(balances()).toEqual([BigInt(points), points]);
+    }));
 
   it('reopens before dispatch and after lost acknowledgement, rechecking both owners without double credit', () =>
     runWithContext(system, async () => {
@@ -710,7 +730,8 @@ describe('pending local reward deliveries', () => {
       const store = openStore();
       const journal = new RewardFixtureJournal(store, env);
       expect(journal.stage(batch, asOf)).toBe(true);
-      const original = store.read(organizationId)!;
+      const original = store.read(organizationId);
+      if (!original) throw new Error('Missing staged delivery');
       const delayed = journal.resume(scope, recovery);
       expect(store.remove(organizationId, original)).toBe(true);
       expect(journal.stage(batch, asOf)).toBe(true);
@@ -764,7 +785,8 @@ describe('pending local reward deliveries', () => {
         expect(journal.stage({ ...batch, ...invalid }, asOf)).toBe(false);
       expect(store.read(organizationId)).toBeNull();
       expect(journal.stage(batch, asOf)).toBe(true);
-      const saved = store.read(organizationId)!;
+      const saved = store.read(organizationId);
+      if (!saved) throw new Error('Missing staged delivery');
       const resume = () => journal.resume(scope, recovery);
       expect(await runWithContext({ ...system, roles: [] }, resume)).toBeNull();
       for (const profile of [
@@ -776,14 +798,16 @@ describe('pending local reward deliveries', () => {
       }
       expect(
         await runWithContext({ ...system, organizationId: foreign }, async () => {
-          store.create(foreign, saved);
+          expect(store.create(foreign, saved)).toBe(true);
           return journal.resume({ organizationId: foreign }, recovery);
         }),
       ).toBeNull();
       expect(store.remove(organizationId, saved)).toBe(true);
       for (const corrupted of [saved.slice(0, -1), saved.replace(String(asOf.getTime()), '0')]) {
-        store.create(organizationId, corrupted);
+        expect(store.create(organizationId, corrupted)).toBe(true);
         expect(await resume()).toBeNull();
+        expect(journal.stage(batch, asOf)).toBe(false);
+        expect(openStore().read(organizationId)).toBe(corrupted);
         expect(store.remove(organizationId, corrupted)).toBe(true);
       }
       expect(resolveSettlement).not.toHaveBeenCalled();

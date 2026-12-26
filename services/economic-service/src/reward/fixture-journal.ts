@@ -13,7 +13,8 @@ import { canAccessPurchaseReservation } from './purchase-reservation.repository'
 
 /** Trusted temporary fixture storage only. One pending batch per tenant.
  * create and remove must be atomic, with remove conditional on the exact
- * original bytes. Never attach a production store or accept external input. */
+ * original bytes. The local adapter lives in test/reward-pending-store.fixture.ts.
+ * Never attach a production store or accept external input. */
 export interface PendingFixtureStore {
   read(organizationId: string): string | null;
   create(organizationId: string, record: string): boolean;
@@ -24,7 +25,7 @@ type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
 type Signals = z.infer<typeof retainedSignals>;
 type Replay = NonNullable<Awaited<ReturnType<RewardFixtureRecovery['replayRetained']>>>;
 const version = 1;
-const maxRecordBytes = 1024 * 1024;
+export const maxPendingFixtureBytes = 1024 * 1024;
 const pending = z.strictObject({
   version: z.literal(version),
   deliveryId: z.uuidv4(),
@@ -96,7 +97,7 @@ export class RewardFixtureJournal {
         batch,
       }),
     );
-    if (Buffer.byteLength(record) > maxRecordBytes) return false;
+    if (Buffer.byteLength(record) > maxPendingFixtureBytes) return false;
     try {
       return this.store.create(batch.organizationId, record);
     } catch {
@@ -113,7 +114,7 @@ export class RewardFixtureJournal {
     const { organizationId } = tenant;
     try {
       const record = this.store.read(organizationId);
-      if (!record || Buffer.byteLength(record) > maxRecordBytes) return null;
+      if (!record || Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
       const body = record.slice(record.indexOf('\n') + 1);
       if (encode(body) !== record) return null;
       const saved = pending.safeParse(JSON.parse(body)).data;
