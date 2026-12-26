@@ -18,6 +18,9 @@ import {
 } from './province-restore-drill.mjs';
 
 const MAX_ROWS_BYTES = 64 * 1024;
+const CONFIRM_TIMEOUT_MS = 60_000;
+const RECHECK = 'recheck';
+
 const READ_ROWS = {
   maxBytes: MAX_ROWS_BYTES,
   noFollow: true,
@@ -28,6 +31,48 @@ const READ_ROWS = {
 };
 const PRIVATE_FILE = /** @type {const} */ ({ flag: 'wx', mode: 0o600 });
 const FIRST_RIAL = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
+
+/**
+ * One bounded confirmation in the CLI's current disposable session. Only
+ * the allowlisted route is shown. Never echo input or pass it to the child.
+ * @param {string} route
+ * @param {boolean} guided
+ * @returns {Promise<boolean>}
+ */
+export async function confirmHealthRecheck(route, guided) {
+  process.stderr.write(
+    `STOPPED — تمرین محلی متوقف شد. مسیر ${route} در نسخهٔ قبلی پاسخ 503 داد.\n`,
+  );
+  const input = process.stdin;
+  // Unattended ordinary drills must not treat a pipeline as operator consent.
+  if (!guided && !input.isTTY) return false;
+  process.stderr.write(
+    `راه‌اندازی و اعمال مجدد تغییرات مجاز نیست. برای یک بار بررسی دوبارهٔ داده‌ها و مسیرها تا ${CONFIRM_TIMEOUT_MS / 1000} ثانیه ${RECHECK} را وارد کنید. برای پایان، Enter بزنید.\n`,
+  );
+  let cancelled = false;
+  const stop = () => {
+    cancelled = true;
+    input.destroy();
+  };
+  const timeout = setTimeout(stop, CONFIRM_TIMEOUT_MS);
+  process.once('SIGINT', stop);
+  try {
+    let reply = '';
+    const line = RECHECK + '\n';
+    const windowsLine = RECHECK + '\r\n';
+    for await (const chunk of input) {
+      if (cancelled || chunk.length > windowsLine.length) return false;
+      reply += chunk.toString('utf8');
+      if (reply === line || reply === windowsLine) return true;
+      if (!line.startsWith(reply) && !windowsLine.startsWith(reply)) return false;
+    }
+    return false;
+  } finally {
+    clearTimeout(timeout);
+    process.off('SIGINT', stop);
+  }
+}
+
 /** @param {string | Buffer} value @returns {string} */
 function digest(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -160,9 +205,14 @@ export async function offlineRecovery(root, profile, revision) {
   async function checkArchives() {
     for (const dump of dumps) await pinDump(directory, dump);
   }
+  let attempted = false;
   return {
     tenantCount: TENANTS.length,
     async restore(plan) {
+      // Even concurrent calls or a failed first attempt must never reapply
+      // an overlay to a destination that may already contain restored rows.
+      if (attempted) throw new Error('Offline restore already attempted.');
+      attempted = true;
       const restored = await restoreProvinceFixtures(bundle, drill, plan);
       await checkArchives();
       return {

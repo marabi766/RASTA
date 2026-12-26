@@ -284,8 +284,8 @@ function disposable({ bundle, drill, state }) {
   };
 }
 
-/** @param {import('node:test').TestContext} t @param {'misrouted' | 'exposed'} fault @returns {Promise<void>} */
-async function verifyPinnedRecovery(t, fault) {
+/** @param {import('node:test').TestContext} t @param {'misrouted' | 'exposed'} fault @param {boolean} [guided] @returns {Promise<void>} */
+async function verifyPinnedRecovery(t, fault, guided = false) {
   const source = fixture(t, 'clean', profile, true);
   const { state, bundle, root } = source;
   const profileDigest = JSON.parse(
@@ -293,6 +293,8 @@ async function verifyPinnedRecovery(t, fault) {
   ).profileDigest;
   /** @type {string[]} */
   const slots = [];
+  /** @type {string[]} */
+  const prompts = [];
   let pin = '';
   let candidatePin = '';
   const report = await rollbackProvinceDrill(
@@ -317,11 +319,29 @@ async function verifyPinnedRecovery(t, fault) {
       assert.deepEqual(readFileSync(join(dir, 'tenants.json')), digest);
     },
     fault,
-    disposable(source),
+    {
+      ...disposable(source),
+      unhealthyRestoredRoute: guided,
+      async confirmHealthRecheck(route) {
+        prompts.push(route);
+        assert.deepEqual(slots, ['previous', 'candidate', 'previous']);
+        assert.deepEqual(state.restores, databases);
+        return true;
+      },
+    },
   );
+  const quotation = '/v1/rfqs/R1/quotations/mine';
+  assert.deepEqual(prompts, guided ? [quotation] : []);
+  assert.deepEqual(report.healthRecheck, guided ? { route: quotation, status: 200 } : undefined);
   assert.deepEqual(slots, ['previous', 'candidate', 'previous']);
   assert.deepEqual(state.restores, databases);
-  assert.deepEqual(state.readbacks, [...databases, ...databases]);
+  // Initial restore and final verification, plus both sides of the launch check.
+  assert.deepEqual(
+    state.readbacks,
+    Array(guided ? 4 : 2)
+      .fill(databases)
+      .flat(),
+  );
   assert.notEqual(candidatePin, pin);
   assert.deepEqual(report.recovery, {
     pin,
@@ -355,6 +375,9 @@ for (const fault of /** @type {const} */ (['misrouted', 'exposed'])) {
   test(`${fault} upgrade recovers the pinned build with all restored markers and routes`, (t) =>
     verifyPinnedRecovery(t, fault));
 }
+
+test('a stopped quotation route recovers from the same disposable restore after confirmation', (t) =>
+  verifyPinnedRecovery(t, 'misrouted', true));
 
 /** @param {string} output */
 function assertNoPaymentDetails(output) {
@@ -522,7 +545,10 @@ for (const fault of [
     const phase = ['changed build', 'unhealthy RFQ route'].includes(fault)
       ? 'rollback'
       : 'recovery verification';
-    await assert.rejects(result, { message: `Province rollback drill failed during ${phase}.` });
+    await assert.rejects(result, {
+      stopped: true,
+      message: `Province rollback drill failed during ${phase}.`,
+    });
     assert.equal(selections, fault === 'changed build' ? 2 : 3);
     assert.equal(existsSync(directory), false);
     assert.deepEqual(source.state.restores, databases);

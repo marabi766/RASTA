@@ -2,6 +2,7 @@
 // After building @rasta/config: node scripts/province-rollback-drill.mjs
 // --offline-recovery rejects a misrouted candidate. --offline-rollback
 // deliberately replaces a healthy candidate using the verified local backup.
+// --offline-health-recheck also exercises a transient restored-route outage.
 // Only generated builds, in a private directory. No deployment paths, inherited
 // environment, database, or live upstreams. See docs/province-profile.md.
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -46,6 +47,7 @@ const DISABLED = [REWARDS, ...CANDIDATE_DISABLED];
 const SCENARIOS = /** @type {const} */ (['good', 'misrouted', 'exposed', '503']);
 const OFFLINE_RECOVERY = '--offline-recovery';
 const OFFLINE_ROLLBACK = '--offline-rollback';
+const OFFLINE_RECHECK = '--offline-health-recheck';
 const PLANNED_ROLLBACK = 'planned-rollback';
 const RECOVERY_FAULT = 'misrouted';
 /** @typedef {typeof SCENARIOS[number]} Scenario */
@@ -229,7 +231,10 @@ function stageFixture(stage, app, slot) {
  * @typedef {{selection: string, binding: Binding, verify: () => void, preflight: () => Restores}} Bundle
  * @typedef {Binding & {databases: string[], dumpManifestSha256: string} & ({rejected: Binding} | {replaced: Binding})} Recovery
  * @typedef {{scope: 'isolated-rehearsal', slot: 'previous', requiredRestores: Restores}} Recommendation
- * @typedef {{restore: (plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>, unhealthyRestoredRoute?: boolean}} RecoveryAdapter
+ * @typedef {object} RecoveryAdapter
+ * @property {(plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>} restore
+ * @property {boolean} [unhealthyRestoredRoute] Inject a synthetic outage on the first restored probe.
+ * @property {(route: string) => Promise<boolean>} [confirmHealthRecheck] Explicit consent for a single fresh probe.
  */
 
 /** Resolve the checkout independently of the snapshot and the runner's cwd.
@@ -310,6 +315,9 @@ async function assemble(root, slot, modules, revision) {
 }
 
 class DrillError extends Error {}
+class StoppedError extends DrillError {
+  stopped = true;
+}
 
 /** @param {string[]} enabled @param {string[]} disabled @param {Buffer} data @returns {(string | number)[][]} */
 function routeChecks(enabled, disabled, data) {
@@ -327,7 +335,7 @@ function routeChecks(enabled, disabled, data) {
  * @param {(root: string) => void} [onSelection] Synchronous fault injection in the private fixture.
  * @param {Scenario | typeof PLANNED_ROLLBACK} [action] Only planned-rollback can reverse a healthy upgrade.
  * @param {RecoveryAdapter} [recovery]
- * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: Recovery, restartRecommendation?: Recommendation}>}
+ * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: Recovery, restartRecommendation?: Recommendation, healthRecheck?: {route: string, status: number}}>}
  */
 export async function rollbackProvinceDrill(onSelection, action = '503', recovery) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-rollback-'));
@@ -429,15 +437,27 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     }
 
     const previousRoutes = routeChecks(ENABLED, DISABLED, seed);
-    function checkPrevious(unhealthyRoute = false) {
-      const observed = boot(previous, unhealthyRoute);
-      const expected = [[HEALTH, 200, 'previous'], ...previousRoutes];
-      if (observed.status !== 0 || !isDeepStrictEqual(observed.results, expected))
-        throw new Error();
+    const expectedPrevious = [[HEALTH, 200, 'previous'], ...previousRoutes];
+    /** @returns {string | undefined} */
+    function checkPrevious(firstRestore = false) {
+      const observed = boot(previous, firstRestore && recovery?.unhealthyRestoredRoute);
+      if (observed.status !== 0) throw new Error();
+      if (isDeepStrictEqual(observed.results, expectedPrevious)) return;
+      // Only a single empty 503 on an enabled route can be rechecked. Never
+      // accept a wrong marker, open gate, or route name from the child.
+      if (firstRestore && backup) {
+        const failed = ENABLED.find((path) =>
+          isDeepStrictEqual(
+            observed.results,
+            expectedPrevious.map((row) => (row[0] === path ? [path, 503, ''] : row)),
+          ),
+        );
+        if (failed) return failed;
+      }
+      throw new Error();
     }
 
-    function restartPrevious() {
-      select(previous);
+    function checkLauncher() {
       const options = runtime(previous);
       // Check the generated entry point without the fixture or inherited settings.
       // boot() revalidates the selection and backup before the fresh gateway starts.
@@ -446,7 +466,12 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
         timeout: TIMEOUT_MS,
       });
       if (check.status !== 0 || check.signal || check.error) throw new Error();
-      checkPrevious(recovery?.unhealthyRestoredRoute);
+    }
+
+    function restartPrevious() {
+      select(previous);
+      checkLauncher();
+      return checkPrevious(true);
     }
 
     phase = 'baseline';
@@ -454,6 +479,8 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     checkPrevious();
     phase = 'candidate startup';
     let accepted = false;
+    /** @type {string | undefined} */
+    let stoppedRoute;
     /** @type {ReturnType<typeof boot>} */
     let observed;
     try {
@@ -467,8 +494,10 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     } finally {
       if (!accepted && !planned) {
         phase = 'rollback';
-        restartPrevious();
-        phase = 'candidate startup';
+        stoppedRoute = restartPrevious();
+        // An unexpected candidate result must not obscure a failed rollback
+        // or authorize a recheck of an unverified scenario.
+        if (!stoppedRoute) phase = 'candidate startup';
       }
     }
 
@@ -492,7 +521,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       await backup.recheck();
       runtime(candidate);
       phase = 'rollback';
-      restartPrevious();
+      stoppedRoute = restartPrevious();
     } else {
       const expectedFailure = [[HEALTH, candidateStatus, 'candidate']];
       if (scenario === 'misrouted') {
@@ -507,6 +536,18 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
         !isDeepStrictEqual(observed.results, expectedFailure)
       )
         throw new Error();
+    }
+    if (stoppedRoute) {
+      if (!backup || (await recovery?.confirmHealthRecheck?.(stoppedRoute)) !== true)
+        throw new Error();
+      // Stay on the same selection. Nothing from before the operator pause
+      // authorizes another launch, including a previously successful --check.
+      phase = 'health recheck';
+      runtime(previous);
+      await backup.recheck();
+      checkLauncher();
+      await backup.recheck();
+      checkPrevious();
     }
     /** @type {Recovery | undefined} */
     let evidence;
@@ -524,6 +565,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     return {
       candidateStatus,
       ...(failedRoute && { failedRoute }),
+      ...(stoppedRoute && { healthRecheck: { route: stoppedRoute, status: 200 } }),
       restored: 'previous',
       ...(evidence && {
         recovery: evidence,
@@ -537,30 +579,43 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       disabled: [...DISABLED],
     };
   } catch {
-    throw new DrillError(`Province rollback drill failed during ${phase}.`);
+    const message = `Province rollback drill failed during ${phase}.`;
+    if (phase === 'rollback' || phase === 'health recheck' || phase === 'recovery verification')
+      throw new StoppedError(message);
+    throw new DrillError(message);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }
 
-/** @param {typeof OFFLINE_RECOVERY | typeof OFFLINE_ROLLBACK} mode */
+/** @param {typeof OFFLINE_RECOVERY | typeof OFFLINE_ROLLBACK | typeof OFFLINE_RECHECK} mode */
 async function rehearseRecovery(mode) {
   // The restore library also calls rollbackProvinceDrill. Load the offline
   // transport only from this CLI, never when the library imports us.
-  const { offlineRecovery } = await import('./province-offline-recovery.mjs');
+  const { offlineRecovery, confirmHealthRecheck } = await import('./province-offline-recovery.mjs');
   const root = mkdtempSync(join(import.meta.dirname, '.province-offline-'));
   try {
     const adapter = await offlineRecovery(root, fixtureProfile(PREVIOUS), checkoutRevision());
     const planned = mode === OFFLINE_ROLLBACK;
+    const guided = mode === OFFLINE_RECHECK;
     const report = await rollbackProvinceDrill(
       undefined,
       planned ? PLANNED_ROLLBACK : RECOVERY_FAULT,
-      adapter,
+      {
+        ...adapter,
+        unhealthyRestoredRoute: guided,
+        confirmHealthRecheck: (route) => confirmHealthRecheck(route, guided),
+      },
     );
-    if (!report.recovery || !report.restartRecommendation || report.restored !== 'previous')
-      throw new DrillError('Province rollback drill failed during recovery verification.');
+    if (
+      !report.recovery ||
+      !report.restartRecommendation ||
+      report.restored !== 'previous' ||
+      (guided && report.healthRecheck?.route !== MY_QUOTATIONS)
+    )
+      throw new StoppedError('Province rollback drill failed during recovery verification.');
     return {
-      mode: planned ? 'offline-rollback' : 'offline-recovery',
+      mode: mode.slice(2),
       scenario: planned ? 'good' : RECOVERY_FAULT,
       recheckedTenants: adapter.tenantCount,
       ...report,
@@ -574,7 +629,10 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
   let prefix = '';
   try {
-    if (args.length === 1 && (args[0] === OFFLINE_RECOVERY || args[0] === OFFLINE_ROLLBACK)) {
+    if (
+      args.length === 1 &&
+      (args[0] === OFFLINE_RECOVERY || args[0] === OFFLINE_ROLLBACK || args[0] === OFFLINE_RECHECK)
+    ) {
       const report = await rehearseRecovery(args[0]);
       process.stdout.write(JSON.stringify(report) + '\n');
     } else if (args.length) {
@@ -589,6 +647,10 @@ if (import.meta.main) {
   } catch (error) {
     const message = error instanceof DrillError ? error.message : 'Province rollback drill failed.';
     process.stderr.write(prefix + message + '\n');
+    if (error instanceof StoppedError)
+      process.stderr.write(
+        'STOPPED — راه‌اندازی و اعمال مجدد تغییرات ممنوع است. نسخه، پشتیبان، نشانگرهای هر دو مستأجر و مسیرها را بررسی کنید.\n',
+      );
     process.exitCode = 1;
   }
 }
