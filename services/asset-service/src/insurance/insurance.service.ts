@@ -41,6 +41,11 @@ import {
 } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import { LocalFixtureAcknowledgements } from './fixture-acknowledgements';
+import {
+  readPolicyIssuance,
+  type OfflinePolicyIssuanceSource,
+  type PolicyIssuance,
+} from './issuance-evidence';
 import { NewSaleAttemptStore, type Simulation } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
@@ -141,6 +146,7 @@ function documentLinkResult(
 
 type ListedPolicy = InsurancePolicyView & {
   verification?: PolicyVerification;
+  issuance?: PolicyIssuance;
   documentLink?: DocumentLink;
   renewalEligible: boolean;
   renewalOpensAt?: string;
@@ -209,6 +215,7 @@ export class InsuranceService {
       simulationFixture?.scenario,
     ),
     readonly renewalProvider?: RenewalIssuanceProvider,
+    private readonly issuance?: OfflinePolicyIssuanceSource,
   ) {
     // Keep overlapping requests on one adapter. Each caller still checks access.
     this.newSales = new NewSaleIssuanceAdapter(
@@ -729,12 +736,15 @@ export class InsuranceService {
         throw RastaError.notFound('Asset', assetId);
       }
     }
-    // History is broader than comparison access. Never consult fixtures for a prior owner.
+    // History is broader than comparison access. Never consult evidence for a prior owner.
     const mayVerify = status !== 'DECOMMISSIONED' && this.canCompare();
     const checks = await Promise.all(
       rows.map((row) =>
         mayVerify && row.ownershipGeneration === ownershipGeneration
-          ? verifyPolicy(this.verification, row)
+          ? Promise.all([
+              verifyPolicy(this.verification, row),
+              readPolicyIssuance(this.issuance, row),
+            ])
           : undefined,
       ),
     );
@@ -754,7 +764,7 @@ export class InsuranceService {
     const now = new Date();
     const canCompare = mayVerify && current.status !== 'DECOMMISSIONED' && this.canCompare();
     return rows.map((row, index) => {
-      const verification = checks[index];
+      const [verification, issuance] = checks[index] ?? [];
       const result =
         canCompare && verification && selected
           ? documentLinkResult(selected, row.documentId)
@@ -764,7 +774,7 @@ export class InsuranceService {
         : undefined;
       return {
         ...toPolicyView(row, now.getTime()),
-        ...(canCompare && verification ? { verification } : {}),
+        ...(canCompare && verification ? { verification, issuance } : {}),
         ...(check && result
           ? { documentLink: { checkId: check.checkId, policyId: row.id, result } }
           : {}),
@@ -1382,6 +1392,7 @@ export function createInsuranceService(
   localQuotes?: LocalInsuranceQuoteAdapters,
   // Policy evidence is a separate server-side opt-in from quotes and dispatch receipts.
   localVerification?: PolicyVerificationAdapter,
+  localIssuance?: OfflinePolicyIssuanceSource,
 ): InsuranceService {
   const profile =
     env.profile && !env.profile.modules.includes('insurance')
@@ -1396,6 +1407,14 @@ export function createInsuranceService(
     }
     verification = { lookup: lookup.bind(localVerification) };
   }
+  let issuance: OfflinePolicyIssuanceSource | undefined;
+  if (quotes && localIssuance !== undefined) {
+    const lookupPolicy = localIssuance?.lookupPolicy;
+    if (typeof lookupPolicy !== 'function') {
+      throw RastaError.validation([], 'Invalid local policy issuance source');
+    }
+    issuance = { lookupPolicy: lookupPolicy.bind(localIssuance) };
+  }
   return new InsuranceService(
     repository,
     assets,
@@ -1409,6 +1428,7 @@ export function createInsuranceService(
     },
     newSaleProvider,
     renewalProvider,
+    issuance,
   );
 }
 

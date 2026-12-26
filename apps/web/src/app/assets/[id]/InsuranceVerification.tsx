@@ -13,7 +13,7 @@ import {
 import { CSRF_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
 import { policyCoverageLabel } from '@/lib/labels';
-import type { InsurancePolicySummary } from '@/server/asset-records';
+import type { InsurancePolicySummary, PolicyIssuanceStatus } from '@/server/asset-records';
 import { Button, Identifier, IsolatedText } from '@/ui';
 import { AssetRecordsPolicyLookup } from './AssetRecordsPolicyLookup';
 import {
@@ -254,11 +254,54 @@ export function VerificationRow({
   );
 }
 
+const issuanceText: Record<PolicyIssuanceStatus, string> = {
+  ISSUED: 'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.',
+  REVOKED: 'طبق مدرک آفلاین، صدور این بیمه‌نامه لغو شده است.',
+  UNAVAILABLE: 'مدرک معتبری برای بررسی صدور در دسترس نیست.',
+};
+
+export function IssuanceStatus({
+  initial,
+  refresh,
+}: {
+  initial: PolicyIssuanceStatus;
+  refresh: Refresh;
+}): ReactNode {
+  const context = useContext(Verification);
+  const state = context?.states.get(refresh.token);
+  // A later refusal, missing row or failed read invalidates an earlier confirmation.
+  const checked = state?.kind === 'CHECKED' ? state.issuance : undefined;
+  const status = state ? (checked ?? 'UNAVAILABLE') : initial;
+  const pending = state?.kind === 'PENDING';
+  return (
+    <span dir="rtl" className="flex flex-col items-start gap-2">
+      <span role="status" className="font-medium">
+        {pending ? 'در حال بررسی مدرک صدور…' : issuanceText[status]}
+      </span>
+      <span className="text-content-muted">
+        رسید شبیه‌سازی، مدرک صدور نیست. این بررسی پرداخت یا اعتبار فعلی پوشش را تأیید نمی‌کند.
+      </span>
+      {context && state?.kind !== 'REFUSED' && (
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={pending}
+          onClick={() => void context.check([refresh])}
+        >
+          بررسی دوبارهٔ صدور و نمونه
+        </Button>
+      )}
+    </span>
+  );
+}
+
 export function FixtureStatus({
   refresh,
   initial,
+  allowRetry = true,
   label = 'بررسی دوبارهٔ نمونه',
 }: {
+  allowRetry?: boolean;
   label?: string;
   refresh: Refresh;
   initial: string;
@@ -280,7 +323,7 @@ export function FixtureStatus({
                 ? 'بررسی دوبارهٔ نمونه ممکن نشد. صفحه را تازه کنید.'
                 : 'بررسی دوبارهٔ نمونه ممکن نشد. دوباره تلاش کنید.'}
       </span>
-      {context && !resolved && state?.kind !== 'REFUSED' && (
+      {allowRetry && context && !resolved && state?.kind !== 'REFUSED' && (
         <Button
           type="button"
           tone="secondary"
