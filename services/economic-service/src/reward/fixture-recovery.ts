@@ -107,6 +107,33 @@ type ReplayResult = {
   issuances: Awaited<ReturnType<LocalIssuanceDispatcher['dispatch']>>[];
   retry: boolean;
 };
+type Delivery = ReplayResult['purchases'][number] | ReplayResult['issuances'][number];
+
+function needsRetry(delivery: Delivery): boolean {
+  return (
+    !delivery ||
+    ('status' in delivery &&
+      delivery.status === 'REFUSED' &&
+      (delivery.reason === 'UPSTREAM_UNAVAILABLE' || delivery.reason === 'RULE_UNAVAILABLE'))
+  );
+}
+
+/** Each stream stops at its first uncertain result. Keep that delivery and
+ * the untouched suffix, including duplicates, in their original order. */
+export function remainingSignals(
+  batch: z.infer<typeof stagedSignals>,
+  result: ReplayResult,
+): z.infer<typeof stagedSignals> {
+  function settled(deliveries: readonly Delivery[]): number {
+    const first = deliveries.findIndex(needsRetry);
+    return first < 0 ? deliveries.length : first;
+  }
+  return {
+    ...batch,
+    purchases: batch.purchases.slice(settled(result.purchases)),
+    issuances: batch.issuances.slice(settled(result.issuances)),
+  };
+}
 
 // A dispatcher may throw after posting. Treat its outcome as unknown so only
 // that stream pauses and replay can verify the posting without exposing errors.
@@ -171,6 +198,26 @@ function advance(page: Page, result: PurchaseResult | IssuanceResult): Page | nu
   return result.nextCursor === undefined ? null : { cursor: result.nextCursor, limit: page.limit };
 }
 
+function initialScan(
+  batch: z.infer<typeof start>,
+  cutoff: number,
+  profile: FixtureEnv['RASTA_PROVINCE_PROFILE'],
+): RecoveryRequest {
+  const streams = {
+    purchases: moduleSelected(profile, 'parts'),
+    issuances: moduleSelected(profile, 'insurance'),
+  };
+  return {
+    cutoff,
+    streams,
+    position: {
+      organizationId: batch.organizationId,
+      purchases: streams.purchases ? { limit: batch.purchaseLimit } : null,
+      issuances: streams.issuances ? { limit: batch.issuanceLimit } : null,
+    },
+  };
+}
+
 /** Local points fixtures only. Pass next back unchanged to this instance
  * or checkpoint it for an explicit restart against the same fixture data.
  * Both cursors resume the original scan. Only a fresh start sets a new cutoff.
@@ -208,7 +255,7 @@ export class RewardFixtureRecovery {
   /** Replay one caller-retained batch against these same local stores, including
    * sources with no posted history. Results follow input order. Pause each
    * stream on uncertainty so later awards cannot consume its cap first.
-   * Retry the original batch and cutoff. No payloads enter checkpoints. */
+   * Retry at the original cutoff. No payloads enter checkpoints. */
   async replayRetained(input: unknown, asOf: Date, env: FixtureEnv): Promise<ReplayResult | null> {
     const cutoff = z.date().safeParse(asOf).data?.getTime();
     const batch = retainedSignals.safeParse(input).data;
@@ -216,7 +263,7 @@ export class RewardFixtureRecovery {
     return this.#replay(batch, cutoff, env);
   }
 
-  /** Retry the entire retained input on delivery uncertainty. The journal
+  /** On uncertainty the journal retains the unresolved deliveries. It
    * must commit the initial scan position before any compensation reads.
    * A failed save stops the run at its last durable position. */
   async runRetained(
@@ -242,19 +289,8 @@ export class RewardFixtureRecovery {
     const delivery = await this.#replay(batch, cutoff, env);
     if (!delivery) return null;
     if (delivery.retry) return { delivery, scan: null };
-    const streams = {
-      purchases: moduleSelected(profile, 'parts'),
-      issuances: moduleSelected(profile, 'insurance'),
-    };
-    const position = this.#remember(
-      {
-        organizationId: batch.organizationId,
-        purchases: streams.purchases ? { limit: batch.purchaseLimit } : null,
-        issuances: streams.issuances ? { limit: batch.issuanceLimit } : null,
-      },
-      cutoff,
-      streams,
-    );
+    const { position: first, streams } = initialScan(batch, cutoff, profile);
+    const position = this.#remember(first, cutoff, streams);
     if (save && !save(position)) return null;
     const scan = await this.#run({ position, cutoff, streams }, budget, save);
     return scan && { delivery, scan };
@@ -280,7 +316,7 @@ export class RewardFixtureRecovery {
       if (!canAccessPurchaseReservation(organizationId)) return null;
       result.purchases.push(delivery);
       // Only a verified posting, replay or frozen refusal advances purchase order.
-      if (!delivery) {
+      if (needsRetry(delivery)) {
         result.retry = true;
         break;
       }
@@ -290,16 +326,33 @@ export class RewardFixtureRecovery {
       if (!canAccessPurchaseReservation(organizationId)) return null;
       result.issuances.push(delivery);
       // Preserve order within a shared period cap until both lookups are conclusive.
-      if (
-        !delivery ||
-        (delivery.status === 'REFUSED' &&
-          (delivery.reason === 'UPSTREAM_UNAVAILABLE' || delivery.reason === 'RULE_UNAVAILABLE'))
-      ) {
+      if (needsRetry(delivery)) {
         result.retry = true;
         break;
       }
     }
     return result;
+  }
+
+  /** Bind a shortened queue to both ordered histories. No page is consumed
+   * yet. A retry can append awards or confirm revocations before handoff. */
+  deliveryEvidence(
+    input: unknown,
+    cutoff: number,
+    env: FixtureEnv,
+    prior?: RecoveryCheckpoint['evidence'],
+  ): RecoveryCheckpoint['evidence'] | null {
+    const batch = retainedStart.safeParse(input).data;
+    const profile = env.RASTA_PROVINCE_PROFILE;
+    if (
+      !batch ||
+      !canAccessPurchaseReservation(batch.organizationId) ||
+      env.NODE_ENV !== 'test' ||
+      !moduleSelected(profile, 'rewards') ||
+      !admitted(batch, profile)
+    )
+      return null;
+    return this.#evidence(initialScan(batch, cutoff, profile), prior);
   }
 
   /** Bind both streams to one tenant and scan. Only counts and a digest leave the stores. */

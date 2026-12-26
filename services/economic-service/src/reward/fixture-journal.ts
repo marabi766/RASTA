@@ -5,6 +5,7 @@ import { moduleSelected } from '../config/province-profile';
 import {
   admitted,
   recoveryCheckpoint,
+  remainingSignals,
   type RecoveryRun,
   type RewardFixtureRecovery,
   type SaveProgress,
@@ -33,7 +34,7 @@ export interface PendingFixtureStore {
   readIssuances(organizationId: string): string | null | undefined;
   /** Compare the pending revision and all enabled histories in one write.
    * Omit disabled streams. A null record can only confirm an empty history.
-   * A scan restart replaces pending in that same conditional write. */
+   * Partial deliveries and scan restarts replace pending in that same write. */
   savePostings(
     organizationId: string,
     pending: string,
@@ -54,6 +55,7 @@ const pending = z.strictObject({
     .int()
     .refine((value) => Number.isFinite(new Date(value).getTime())),
   batch: storedSignals,
+  evidence: recoveryCheckpoint.shape.evidence.optional(),
 });
 // The scan record has no delivery payload. A fresh revision distinguishes
 // repeated retries at an identical cursor from an older writer's snapshot.
@@ -74,9 +76,14 @@ const completedIssuances = completedPurchases.extend({
     .extend({ awards: z.array(z.unknown()), retained: z.array(z.unknown()) })
     .refine(({ awards, retained }) => awards.length > 0 || retained.length > 0),
 });
+type PendingDelivery = {
+  batch: z.infer<typeof stagedSignals>;
+  cutoff: number;
+  evidence?: z.infer<typeof recoveryCheckpoint>['evidence'] | undefined;
+};
+type Persist = (pending: string, replacePending?: string) => boolean;
 type Saved = { record: string; provinceId: string } & (
-  | { batch: z.infer<typeof stagedSignals>; cutoff: number }
-  | { checkpoint: z.infer<typeof recoveryCheckpoint> }
+  PendingDelivery | { checkpoint: z.infer<typeof recoveryCheckpoint> }
 );
 type JournalRun =
   { delivery: Replay; scan: RecoveryRun | null } | { delivery: null; scan: RecoveryRun };
@@ -85,6 +92,16 @@ type JournalRun =
 // This checksum does not authenticate a store.
 function encode(body: string): string {
   return createHash('sha256').update(body).digest('hex') + '\n' + body;
+}
+
+function deliveryRecord(
+  provinceId: string,
+  { batch, cutoff, evidence }: PendingDelivery,
+): string | null {
+  const record = encode(
+    JSON.stringify({ version, deliveryId: randomUUID(), provinceId, cutoff, batch, evidence }),
+  );
+  return Buffer.byteLength(record) <= maxPendingFixtureBytes ? record : null;
 }
 
 function scanRecord(
@@ -168,12 +185,10 @@ export class RewardFixtureJournal {
 
   /** Refuse an empty or stale live store before dispatch. Commit both
    * histories together before advancing or clearing pending work. */
-  #preparePostings(
-    organizationId: string,
-    provinceId: string,
-    recovery: RewardFixtureRecovery,
-    minimum?: z.infer<typeof recoveryCheckpoint>['evidence'],
-  ): ((pending: string, replacePending?: string) => boolean) | null {
+  #preparePostings(saved: Saved, recovery: RewardFixtureRecovery): Persist | null {
+    const { provinceId } = saved;
+    const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
+    const minimum = 'batch' in saved ? saved.evidence : saved.checkpoint.evidence;
     const scope = { organizationId };
     const parts = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts');
     const insurance = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'insurance');
@@ -204,6 +219,13 @@ export class RewardFixtureJournal {
       return { purchase, issuance };
     };
     if (!collect()) return null;
+    if (
+      'batch' in saved &&
+      saved.evidence &&
+      recovery.deliveryEvidence(saved.batch, saved.cutoff, this.env, saved.evidence)?.digest !==
+        saved.evidence.digest
+    )
+      return null;
     const serialize = (checkpoint: unknown) =>
       encode(JSON.stringify({ version, provinceId, checkpoint }));
     return (pending, replacePending) => {
@@ -253,16 +275,8 @@ export class RewardFixtureJournal {
       !admitted(batch, profile)
     )
       return false;
-    const record = encode(
-      JSON.stringify({
-        version,
-        deliveryId: randomUUID(),
-        provinceId: profile.provinceId,
-        cutoff,
-        batch,
-      }),
-    );
-    if (Buffer.byteLength(record) > maxPendingFixtureBytes) return false;
+    const record = deliveryRecord(profile.provinceId, { batch, cutoff });
+    if (!record) return false;
     try {
       return this.store.create(batch.organizationId, record);
     } catch {
@@ -301,6 +315,28 @@ export class RewardFixtureJournal {
     return { ...saved, batch, record };
   }
 
+  /** Advance the two streams together with the postings that justify the
+   * advance. Keep the original revision if neither stream made progress. */
+  #persistDelivery(
+    saved: Saved & PendingDelivery,
+    delivery: Replay,
+    recovery: RewardFixtureRecovery,
+    persist: Persist,
+  ): boolean {
+    if (!delivery.retry) return persist(saved.record);
+    const batch = remainingSignals(saved.batch, delivery);
+    if (
+      batch.purchases.length === saved.batch.purchases.length &&
+      batch.issuances.length === saved.batch.issuances.length
+    )
+      return persist(saved.record);
+    const { cutoff, provinceId } = saved;
+    const evidence = recovery.deliveryEvidence(batch, cutoff, this.env);
+    if (!evidence) return false;
+    const record = deliveryRecord(provinceId, { batch, cutoff, evidence });
+    return !!record && persist(saved.record, record);
+  }
+
   /** Delivery-only compatibility path. Explicit scan limits require run(). */
   async resume(
     scope: unknown,
@@ -311,12 +347,14 @@ export class RewardFixtureJournal {
       if (!saved || !('batch' in saved)) return null;
       const { batch, cutoff, record } = saved;
       if (batch.purchaseLimit !== undefined || batch.issuanceLimit !== undefined) return null;
-      const persist = this.#preparePostings(batch.organizationId, saved.provinceId, recovery);
+      const persist = this.#preparePostings(saved, recovery);
       if (!persist) return null;
       const result = await recovery.replayRetained(batch, new Date(cutoff), this.env);
       if (!result || !this.#allowed(batch.organizationId)) return null;
       const acknowledged =
-        persist(record) && !result.retry && this.store.remove(batch.organizationId, record);
+        this.#persistDelivery(saved, result, recovery, persist) &&
+        !result.retry &&
+        this.store.remove(batch.organizationId, record);
       return { ...result, acknowledged };
     } catch {
       // Storage and parse errors can contain private fixture data. Leave pending.
@@ -331,12 +369,7 @@ export class RewardFixtureJournal {
       const saved = this.#load(scope);
       if (!saved || !('checkpoint' in saved)) return false;
       const { organizationId } = saved.checkpoint;
-      const persist = this.#preparePostings(
-        organizationId,
-        saved.provinceId,
-        recovery,
-        saved.checkpoint.evidence,
-      );
+      const persist = this.#preparePostings(saved, recovery);
       if (!persist) return false;
       const checkpoint = recovery.restartScan({ organizationId }, saved.checkpoint);
       if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
@@ -361,12 +394,7 @@ export class RewardFixtureJournal {
       if (!saved) return null;
       const { provinceId } = saved;
       const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
-      const persist = this.#preparePostings(
-        organizationId,
-        provinceId,
-        recovery,
-        'checkpoint' in saved ? saved.checkpoint.evidence : undefined,
-      );
+      const persist = this.#preparePostings(saved, recovery);
       if (!persist) return null;
       let expected = saved.record;
       const save: SaveProgress = (next) => {
@@ -392,7 +420,11 @@ export class RewardFixtureJournal {
           this.env,
           save,
         );
-        if (result?.delivery.retry && !persist(expected)) return null;
+        if (
+          result?.delivery.retry &&
+          !this.#persistDelivery(saved, result.delivery, recovery, persist)
+        )
+          return null;
         return result;
       }
 
