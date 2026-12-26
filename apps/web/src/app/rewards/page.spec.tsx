@@ -228,7 +228,7 @@ function expectNoRewardMoney(html: string): void {
   // Signed link bodies are readable by the browser, even when the text is base64url.
   const bodies = Array.from(
     html.matchAll(
-      /(?:[?&](?:amp;)?(?:detail|rule|evaluation|review|purchaseReturn)=|name="purchaseReturn" value=")([\w-]+)\./g,
+      /(?:[?&](?:amp;)?(?:cursor|detail|rule|evaluation|review|purchaseReturn)=|name="purchaseReturn" value=")([\w-]+)\./g,
     ),
     ([, body]) => Buffer.from(body ?? '', 'base64url').toString('utf8'),
   );
@@ -2214,6 +2214,17 @@ it('keeps the points discrepancy filter on a mixed purchase, signed detail and r
   }
 });
 
+const olderGrants = 'نمایش امتیازهای قدیمی‌تر';
+const newerGrants = 'نمایش امتیازهای جدیدتر';
+
+function grantContinuation(html: string, label = olderGrants): string {
+  const { cursor } = purchaseFilterQuery(html, label);
+  if (!cursor) throw new Error('Missing grant continuation');
+  const body = Buffer.from(cursor.split('.')[0] ?? '', 'base64url').toString('utf8');
+  expectNotDisclosed([cursor, body], ['RWD_', 'ORG-A', 'USR-A', 'private-']);
+  return cursor;
+}
+
 async function mixedPurchasePages(discrepancy: string, label: string) {
   const session = member();
   const ctx = pageContext(session);
@@ -2247,7 +2258,7 @@ async function mixedPurchasePages(discrepancy: string, label: string) {
   };
   answer({ balance, purchaseSummary, rewards: [newer], nextCursor: newer.id });
   const first = await render({ ctx, ...query });
-  const continued = { ...query, cursor: newer.id };
+  const continued = { ...query, cursor: grantContinuation(first) };
   expect(first).toContain(href(continued));
   expect(first).toContain(href(history));
   expect(first).toContain(`name="discrepancy" value="${discrepancy}"`);
@@ -2426,7 +2437,7 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
   const response = { balance, purchaseSummary, rewards: [head, sibling], nextCursor: head.id };
   answer(response);
   const first = await render({ ctx, ...query });
-  const continued = { ...query, cursor: head.id };
+  const continued = { ...query, cursor: grantContinuation(first) };
   expect(first).toContain(pageHref(session, '/rewards', continued).replaceAll('&', '&amp;'));
   answer({ balance, purchaseSummary, rewards: [other] });
   const last = await render({ ctx, ...continued });
@@ -2461,10 +2472,12 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
   const summary = { ...purchaseSummary, grossPoints: 20, byRule: [purchaseSummary.byRule[0]] };
   answer({ balance, purchaseSummary: summary, rewards: [other], nextCursor: other.id });
   const match = await render({ ctx, ...selected });
-  expect(match).toContain(href({ ...selected, cursor: other.id }));
+  const tailParams = { ...selected, cursor: grantContinuation(match) };
+  expect(match).toContain(href(tailParams));
   expect(match).toContain('۱۳ امتیاز');
   answer({ balance, purchaseSummary: summary, rewards: [sibling] });
-  const tail = await render({ ctx, ...selected, cursor: other.id });
+  const tail = await render({ ctx, ...tailParams });
+  expect(purchaseFilterQuery(tail, newerGrants)).toEqual({ ctx, ...selected });
   expect(tail).toContain('۷ امتیاز');
   expect(tail).not.toContain('نمایش امتیازهای قدیمی‌تر');
   expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
@@ -2504,7 +2517,6 @@ it('shows each tied purchase once across Tehran-filtered single-order pages', as
   const firstDetail = await render({ ctx, ...selected, detail: detailToken(match) });
   expect(firstDetail).toContain('۱۳ از ۱۳ امتیاز');
   const detail = detailToken(tail);
-  const tailParams = { ...selected, cursor: other.id };
   expect(tail).toContain(href({ ...tailParams, detail }));
   answer({
     ...owner,
@@ -2563,7 +2575,7 @@ it('keeps Tehran grant dates and totals across pages and full purchase detail, r
   const session = member();
   const ctx = pageContext(session);
   const expanded = { history: 'purchases', limit: '100', ...grantDates };
-  const continued = { ...expanded, cursor: rewardId(2) };
+  const anchor = rewardId(2);
   const link = (query: Record<string, string>): string =>
     `href="${pageHref(session, '/rewards', query).replaceAll('&', '&amp;')}#recent-grants"`;
   const rows = fullPage.map(({ id }) => ({
@@ -2579,8 +2591,9 @@ it('keeps Tehran grant dates and totals across pages and full purchase detail, r
     orderCount: 101,
     byRule: [{ ruleGrantId: rewardId(1), grossPoints: 101, grantCount: 101 }],
   };
-  answer({ balance, purchaseSummary, rewards: rows, nextCursor: continued.cursor });
+  answer({ balance, purchaseSummary, rewards: rows, nextCursor: anchor });
   const first = await render({ ctx, ...expanded });
+  const continued = { ...expanded, cursor: grantContinuation(first) };
   expect(first).toContain(link(continued));
   const start = '2026-02-28T20:30:00.000Z';
   answer({
@@ -2590,9 +2603,7 @@ it('keeps Tehran grant dates and totals across pages and full purchase detail, r
   });
   const last = await render({ ctx, ...continued });
   expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
-    expandedPurchasesUrl +
-      '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
-      continued.cursor,
+    expandedPurchasesUrl + '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' + anchor,
   );
   for (const html of [first, last]) {
     expect(html).toContain('>۱۰۱</dd>');
@@ -2679,7 +2690,6 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
   const ctx = pageContext(session);
   const filter = { history: 'purchases' };
   const expanded = { ...filter, limit: '100' };
-  const continued = { ...expanded, cursor: rewardId(2) };
   const link = (query: Record<string, string>): string =>
     `href="${pageHref(session, '/rewards', query).replaceAll('&', '&amp;')}#recent-grants"`;
   const activities = fullPage.map((row, index) => ({ ...row, id: rewardId(201 - index) }));
@@ -2724,9 +2734,10 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
     balance,
     purchaseSummary,
     rewards: [...purchases, sibling],
-    nextCursor: continued.cursor,
+    nextCursor: rewardId(2),
   });
   const first = await render({ ctx, ...expanded });
+  const continued = { ...expanded, cursor: grantContinuation(first) };
   expect(first).toContain(link(filter));
   expect(first).toContain(link(continued));
   answer({
@@ -2834,7 +2845,7 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
     expandedUrl + '&cursor=' + rewardId(202),
     purchasesUrl,
     expandedPurchasesUrl,
-    expandedPurchasesUrl + '&cursor=' + continued.cursor,
+    expandedPurchasesUrl + '&cursor=' + rewardId(2),
     rewardsUrl,
   ]);
 });
@@ -5169,17 +5180,21 @@ it.each([
   expect(html).not.toMatch(/۱٬۲۳۴|۱٬۲۰۰|امتیاز خرید|private-|USR-B|ORG-B/);
 });
 
-it('follows the scoped link past 100 tied grants and stops on the last page', async () => {
+it('returns from the last of 201 tied grants to the middle page and then the first', async () => {
   const cursor = rewardId(2);
   const session = member();
   const query = { ctx: pageContext(session), limit: '100' };
-  answer({ balance, rewards: fullPage, nextCursor: cursor });
+  const newest = fullPage.map((row, index) => ({ ...row, id: rewardId(201 - index) }));
+  answer({ balance, rewards: newest, nextCursor: rewardId(102) });
   const first = await render(query);
-  const href = pageHref(session, '/rewards', { limit: '100', cursor });
-  expect(first).toContain(`href="${href.replaceAll('&', '&amp;')}#recent-grants"`);
-  expect(first).toContain('نمایش امتیازهای قدیمی‌تر');
+  expect(first).not.toContain(newerGrants);
   expect(first.match(/ثبت کارکرد/g)).toHaveLength(100);
-  expect(first).not.toContain(rewardId(101));
+  answer({ balance, rewards: fullPage, nextCursor: cursor });
+  const middle = await render(purchaseFilterQuery(first, olderGrants));
+  expect(purchaseFilterQuery(middle, newerGrants)).toEqual(query);
+  const href = pageHref(session, '/rewards', { limit: '100', cursor: grantContinuation(middle) });
+  expect(middle).toContain(`href="${href.replaceAll('&', '&amp;')}#recent-grants"`);
+  expect(middle).not.toContain(rewardId(101));
   gateway.mockClear();
   answer({ balance, rewards: [{ ...grant, id: rewardId(1), points: 47 }] });
   const last = await render(Object.fromEntries(new URL(href, 'https://portal.test').searchParams));
@@ -5190,7 +5205,25 @@ it('follows the scoped link past 100 tied grants and stops on the last page', as
   expect(last.match(/ثبت کارکرد/g)).toHaveLength(1);
   expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
   expect(last).not.toContain('RWD_');
-  for (const html of [first, last]) {
+  const back = purchaseFilterQuery(last, newerGrants);
+  gateway.mockClear();
+  expect(await fetchMyRewards(session, 100, back.cursor, 'purchases')).toEqual({
+    kind: 'INVALID_HISTORY',
+  });
+  expect(gateway).not.toHaveBeenCalled();
+  answer({ balance, rewards: fullPage, nextCursor: cursor });
+  const restored = await render(back);
+  expect(String(gateway.mock.calls[0]?.[0])).toBe(expandedUrl + '&cursor=' + rewardId(102));
+  expect(restored.match(/ثبت کارکرد/g)).toHaveLength(100);
+  expect(restored).toContain(olderGrants);
+  expect(purchaseFilterQuery(restored, newerGrants)).toEqual(query);
+  gateway.mockClear();
+  answer({ balance, rewards: newest, nextCursor: rewardId(102) });
+  const start = await render(purchaseFilterQuery(restored, newerGrants));
+  expect(String(gateway.mock.calls[0]?.[0])).toBe(expandedUrl);
+  expect(start).not.toContain(newerGrants);
+  expect(start).toContain(olderGrants);
+  for (const html of [first, middle, last, restored, start]) {
     expect(html).toContain('>۱٬۲۳۴</dd>');
     expectNotDisclosed(html, [
       'private-',
@@ -5213,6 +5246,146 @@ it('keeps the scoped history link for a retry after a transient failure', async 
   expect(html).toContain(`href="${href.replaceAll('&', '&amp;')}#recent-grants"`);
   expect(html).toContain('تلاش دوباره');
   expect(html).not.toContain('private-error');
+});
+
+function answerGrantPage(page: number, count = 3): void {
+  const id = rewardId(count - page + 1);
+  const points = 10;
+  const grossPoints = count * points;
+  answer({
+    balance,
+    rewards: [{ ...purchaseGrant, id, points, sourceReference: 'private-order-' + page }],
+    purchaseSummary: {
+      ...singlePurchase,
+      grossPoints,
+      orderCount: count,
+      byRule: [{ ruleGrantId: rewardId(count), grossPoints, grantCount: count }],
+    },
+    ...(page < count && { nextCursor: id }),
+  });
+}
+
+it('walks three filtered pages in both directions and retries the same step after an outage', async () => {
+  const query = {
+    ctx: pageContext(member()),
+    history: 'purchases',
+    limit: '1',
+    grantedFrom: '2026-04-01',
+  };
+  answerGrantPage(1);
+  const first = await render(query);
+  expect(first).not.toContain(newerGrants);
+  answerGrantPage(2);
+  const second = await render(purchaseFilterQuery(first, olderGrants));
+  expect(purchaseFilterQuery(second, newerGrants)).toEqual(query);
+  answerGrantPage(3);
+  const third = await render(purchaseFilterQuery(second, olderGrants));
+  expect(third).not.toContain(olderGrants);
+  const back = purchaseFilterQuery(third, newerGrants);
+  expect(back).toEqual({ ...query, cursor: expect.any(String) });
+  answer({ message: 'private-error' }, 503);
+  const outage = await render(back);
+  const retry = purchaseFilterQuery(outage, 'تلاش دوباره');
+  expect(retry).toEqual(back);
+  expect(outage).not.toMatch(/private-error|RWD_/);
+  answerGrantPage(2);
+  const restored = await render(retry);
+  expect(restored).toContain(olderGrants);
+  expect(purchaseFilterQuery(restored, newerGrants)).toEqual(query);
+  answerGrantPage(1);
+  const start = await render(purchaseFilterQuery(restored, newerGrants));
+  expect(start).toContain(olderGrants);
+  expect(start).not.toContain(newerGrants);
+  const base =
+    rewardsUrl +
+    '?limit=1&triggerEvent=ORDER_COMPLETED&includeReservedPoints=true&grantedFrom=2026-04-01';
+  const middle = base + '&cursor=' + rewardId(3);
+  expect(gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.includes('?'))).toEqual(
+    [base, middle, base + '&cursor=' + rewardId(2), middle, middle, base],
+  );
+});
+
+it('rejects altered, repeated, expired or transplanted grant references before reading history', async () => {
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases', limit: '1' };
+  answerGrantPage(1);
+  const first = await render(query);
+  answerGrantPage(2);
+  const second = await render(purchaseFilterQuery(first, olderGrants));
+  answerGrantPage(3);
+  const third = await render(purchaseFilterQuery(second, olderGrants));
+  const cursor = grantContinuation(third, newerGrants);
+  gateway.mockClear();
+  const switched = {
+    ...session,
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+      sub: session.subject,
+      rasta_uid: owner.userId,
+    }),
+  };
+  for (const actor of [
+    switched,
+    member(['DRIVER'], { rasta_uid: 'USR-B' }),
+    { ...session, issuedAt: session.issuedAt + 1 },
+    { ...session, csrfToken: 'changed' },
+  ]) {
+    expect(await fetchMyRewards(actor, 1, cursor, query.history)).toEqual({
+      kind: 'INVALID_HISTORY',
+    });
+  }
+  expect(await fetchMyRewards(member(['AUDITOR']), 1, cursor, query.history)).toEqual({
+    kind: 'FORBIDDEN',
+  });
+  expect(gateway).not.toHaveBeenCalled();
+  const altered = (cursor.startsWith('a') ? 'b' : 'a') + cursor.slice(1);
+  for (const params of [
+    { cursor: altered },
+    { cursor: [cursor, cursor] },
+    { cursor, limit: '2' },
+    { cursor, grantedFrom: '2026-04-01' },
+    { cursor, history: undefined, limit: '100' },
+  ]) {
+    const invalid = await render({ ...query, ...params });
+    expect(invalid).toContain('بازگشت به امتیازهای اخیر');
+    expect(invalid).not.toContain(cursor);
+    expect(invalid).not.toContain(altered);
+  }
+  jest.spyOn(Date, 'now').mockReturnValue(Date.parse(asOf) + 3_601_000);
+  const expired = await render({ ...query, ctx: pageContext(session), cursor });
+  expect(expired).toContain('بازگشت به امتیازهای اخیر');
+  expect(expired).not.toContain(cursor);
+  expect(gateway.mock.calls.every(([url]) => String(url).startsWith(rewardsUrl + '/'))).toBe(true);
+});
+
+it('bounds backtracking at eight anchors and rejects a repeated earlier grant', async () => {
+  const session = member();
+  const count = 11;
+  let cursor: string | undefined;
+  for (let page = 1; page < count; page++) {
+    answerGrantPage(page, count);
+    const result = await fetchMyRewards(session, 1, cursor, 'purchases');
+    if (result.kind !== 'OK' || !result.data.nextCursor) throw new Error('Missing next page');
+    cursor = result.data.nextCursor;
+    expect(cursor.length).toBeLessThan(1024);
+  }
+  answerGrantPage(count - 2, count);
+  expect(await fetchMyRewards(session, 1, cursor, 'purchases')).toMatchObject({
+    kind: 'MALFORMED',
+  });
+  for (let page = count; page >= count - 8; page--) {
+    answerGrantPage(page, count);
+    const result = await fetchMyRewards(session, 1, cursor, 'purchases');
+    if (result.kind !== 'OK') throw new Error('Missing prior page');
+    expect(
+      String(gateway.mock.calls.at(-1)?.[0]).endsWith('&cursor=' + rewardId(count - page + 2)),
+    ).toBe(true);
+    if (page === count - 8) expect(result.data.previousCursor).toBeUndefined();
+    else {
+      if (!result.data.previousCursor) throw new Error('Lost prior page');
+      cursor = result.data.previousCursor;
+    }
+  }
 });
 
 it('rejects malformed filters and invalid cursors before sending a history request', async () => {

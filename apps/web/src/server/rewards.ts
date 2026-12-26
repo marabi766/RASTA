@@ -246,6 +246,8 @@ interface MyRewards {
   readonly purchaseGroups?: PurchaseGroup[];
   readonly rewards: z.infer<typeof grant>[];
   readonly nextCursor?: string;
+  // null returns to the expanded first page. An absent link has no known predecessor.
+  readonly previousCursor?: string | null;
 }
 
 // Only called for validated purchase pages. Keep the opaque source on the server
@@ -1117,6 +1119,54 @@ export function comparisonRange(
   return { compareFrom: parsed.data.grantedFrom, compareThrough: parsed.data.grantedThrough };
 }
 
+const maxGrantBackSteps = 8;
+const grantPosition = z.strictObject({
+  cursor: grantCursor,
+  previous: z.array(grantCursor.nullable()).max(maxGrantBackSteps),
+});
+type GrantPosition = z.infer<typeof grantPosition>;
+
+function readGrantPosition(
+  session: WebSession,
+  scope: string,
+  reference: string,
+): GrantPosition | null {
+  // Existing bookmarks have a single anchor and no authenticated path back.
+  const legacy = grantCursor.safeParse(reference);
+  if (legacy.success) return { cursor: legacy.data, previous: [] };
+  const link = verifyPayload(session, scope, reference, comparisonReference);
+  return link && open(link.sealed, webServerEnv().WEB_SESSION_SECRET, grantPosition);
+}
+
+function grantPageLinks(
+  session: WebSession,
+  scope: string,
+  position: GrantPosition | undefined,
+  nextCursor: string | undefined,
+): Pick<MyRewards, 'nextCursor' | 'previousCursor'> {
+  // Store only anchors, never nested tokens. Drop the oldest step at the bound.
+  const link = (cursor: string, previous: GrantPosition['previous']): string =>
+    signPayload(
+      session,
+      scope,
+      { sealed: seal({ cursor, previous }, webServerEnv().WEB_SESSION_SECRET) },
+      purchaseLinkSeconds,
+    );
+  const previous = position?.previous ?? [];
+  const back = previous.at(-1);
+  return {
+    ...(back !== undefined && {
+      previousCursor: back === null ? null : link(back, previous.slice(0, -1)),
+    }),
+    ...(nextCursor && {
+      nextCursor: link(
+        nextCursor,
+        [...previous, position?.cursor ?? null].slice(-maxGrantBackSteps),
+      ),
+    }),
+  };
+}
+
 type PurchaseRetry = { pair: string[] } | { review: string; reviewRef?: string };
 
 type HistoryRead =
@@ -1127,7 +1177,7 @@ type HistoryRead =
 export async function fetchMyRewards(
   session: WebSession,
   requestedLimit?: number,
-  cursor?: string | string[],
+  requestedCursor?: string | string[],
   history?: string | string[],
   detail?: string | string[],
   range: {
@@ -1192,12 +1242,20 @@ export async function fetchMyRewards(
   ) {
     return { kind: 'INVALID_HISTORY' };
   }
-  if (
-    cursor !== undefined &&
-    (!expanded || typeof cursor !== 'string' || !grantCursor.safeParse(cursor).success)
-  ) {
+  if (requestedCursor !== undefined && (!expanded || typeof requestedCursor !== 'string')) {
     return { kind: 'INVALID_HISTORY' };
   }
+  // The secondary comparison can be dismissed independently of the primary list.
+  const filters = { rule, discrepancy, grantedFrom, grantedThrough };
+  const pageScope =
+    'reward-grant-page:' +
+    JSON.stringify([owner.userId.value, session.issuedAt, history, requestedLimit, filters]);
+  const position =
+    requestedCursor === undefined
+      ? undefined
+      : readGrantPosition(session, pageScope, requestedCursor);
+  if (position === null) return { kind: 'INVALID_HISTORY' };
+  const cursor = position?.cursor;
   const canPageOutstanding =
     purchases && !cursor && !selected && !grantedFrom && !grantedThrough && !discrepancy;
   if (
@@ -1219,11 +1277,8 @@ export async function fetchMyRewards(
   const purpose = detailPurpose(
     { limit: requestedLimit, outstandingStatus, outstandingCursor },
     {
-      cursor,
-      rule,
-      discrepancy,
-      grantedFrom,
-      grantedThrough,
+      cursor: requestedCursor,
+      ...filters,
       ...(comparison !== 'INVALID' && comparison),
     },
   );
@@ -1549,6 +1604,7 @@ export async function fetchMyRewards(
         if (!balance && rewards.length > 0) return false;
         const ids = new Set(rewards.map(({ id }) => id));
         if (ids.size !== rewards.length || (cursor && ids.has(cursor))) return false;
+        if (position?.previous.some((anchor) => anchor !== null && ids.has(anchor))) return false;
         const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
         if (!purchaseSummary) return recentPoints <= (balance?.totalPoints ?? 0);
         if (rewards.some((row) => row.triggerEvent !== purchaseTrigger)) return false;
@@ -1847,7 +1903,9 @@ export async function fetchMyRewards(
             },
           }
         : {}),
-      ...(nextCursor ? { nextCursor } : {}),
+      ...(expanded
+        ? grantPageLinks(session, pageScope, position, nextCursor)
+        : nextCursor && { nextCursor }),
       rewards: rewards.map(({ points, grantedAt, triggerEvent }) => ({
         points,
         grantedAt,

@@ -2131,10 +2131,22 @@ export default async function RewardsPage({
                   ))}
                 </ol>
               )}
-              {expanded && result.data.nextCursor && (
-                <ButtonLink href={historyHref(true, result.data.nextCursor)} tone="quiet">
-                  نمایش امتیازهای قدیمی‌تر
-                </ButtonLink>
+              {expanded && (result.data.previousCursor !== undefined || result.data.nextCursor) && (
+                <nav aria-label="صفحه‌های سابقهٔ امتیازها" className="flex flex-wrap gap-2">
+                  {result.data.previousCursor !== undefined && (
+                    <ButtonLink
+                      href={historyHref(true, result.data.previousCursor ?? undefined)}
+                      tone="quiet"
+                    >
+                      نمایش امتیازهای جدیدتر
+                    </ButtonLink>
+                  )}
+                  {result.data.nextCursor && (
+                    <ButtonLink href={historyHref(true, result.data.nextCursor)} tone="quiet">
+                      نمایش امتیازهای قدیمی‌تر
+                    </ButtonLink>
+                  )}
+                </nav>
               )}
             </Section>
           </>
