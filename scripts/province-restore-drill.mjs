@@ -28,17 +28,17 @@ export const MAX_MANIFEST_BYTES = 64 * 1024;
 const MAX_FIXTURE_BYTES = 64 * 1024 * 1024;
 const CHECK_TIMEOUT_MS = 60_000;
 const DRILL_PROJECT = /^restore-drill-[a-f0-9]{16}$/;
-const EMPTY_SQL = `SELECT json_build_array(current_database(), NOT EXISTS (
+export const EMPTY_SQL = `SELECT json_build_array(current_database(), NOT EXISTS (
   SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_'
 ));`;
 // Read the entire synthetic fixture so unexpected tenants and duplicate rows fail the exact match.
-const MARKERS_SQL = `SELECT json_build_array(current_database(),
+export const MARKERS_SQL = `SELECT json_build_array(current_database(),
   json_agg(json_build_array(organization_id, marker) ORDER BY organization_id COLLATE "C"))
 FROM public.province_restore_marker;`;
 
-const TENANTS = ['ORG-DRILL-A', 'ORG-DRILL-B'];
-const SNAPSHOT_FORMAT = 'province-postgres-v1';
+export const TENANTS = Object.freeze(['ORG-DRILL-A', 'ORG-DRILL-B']);
+export const SNAPSHOT_FORMAT = 'province-postgres-v1';
 const MARKETPLACE = 'rasta_marketplace';
 const PROCUREMENT = 'rasta_procurement';
 const ECONOMIC = 'rasta_economic';
@@ -179,7 +179,7 @@ async function verify(profile, args, input, run) {
  * @param {Dump} dump
  * @returns {Promise<Buffer>}
  */
-async function pinDump(directory, { database, bytes, sha256 }) {
+export async function pinDump(directory, { database, bytes, sha256 }) {
   const file = await open(
     join(directory, database + '.dump'),
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,

@@ -25,6 +25,155 @@ const ENABLED = [
 ];
 const REWARDS = '/v1/rewards/me';
 const DISABLED = ['/v1/warehouses', '/v1/insurance-policies'];
+const OFFLINE = '--offline-recovery';
+const CLI = join(import.meta.dirname, 'province-rollback-drill.mjs');
+const CLI_TIMEOUT_MS = 60_000;
+
+/** @param {string[]} args @param {string[]} [preload] */
+function runCLI(args, preload = []) {
+  const result = childProcess.spawnSync(process.execPath, [...preload, CLI, ...args], {
+    env: {},
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    timeout: CLI_TIMEOUT_MS,
+  });
+  assert.ifError(result.error);
+  return result;
+}
+
+test('offline CLI binds the restored backup to the previous profile and rechecks both tenants', () => {
+  const { status, stdout, stderr } = runCLI([OFFLINE]);
+  assert.equal(stderr, '');
+  assert.equal(status, 0);
+  const result = JSON.parse(stdout);
+  assert.equal(result.mode, 'offline-recovery');
+  assert.equal(result.scenario, 'misrouted');
+  assert.equal(result.candidateStatus, 200);
+  assert.equal(result.failedRoute, REWARDS);
+  assert.equal(result.restored, 'previous');
+  assert.equal(result.recheckedTenants, 2);
+  assert.deepEqual(result.enabled, ENABLED);
+  assert.deepEqual(result.disabled, [REWARDS, ...DISABLED]);
+  const { recovery, restartRecommendation } = result;
+  const revision = childProcess
+    .execFileSync('git', ['--no-replace-objects', 'rev-parse', 'HEAD'], {
+      cwd: import.meta.dirname,
+      env: {},
+      encoding: 'utf8',
+    })
+    .trim();
+  assert.equal(recovery.revision, revision);
+  assert.equal(recovery.rejected.revision, revision);
+  assert.notEqual(recovery.pin, recovery.rejected.pin);
+  assert.notEqual(recovery.profileDigest, recovery.rejected.profileDigest);
+  assert.match(recovery.dumpManifestSha256, /^[a-f0-9]{64}$/);
+  const services = [
+    'asset',
+    'audit',
+    'document',
+    'economic',
+    'identity',
+    'marketplace',
+    'notification',
+    'organization',
+    'procurement',
+    'supplier',
+  ];
+  assert.deepEqual(
+    recovery.databases,
+    services.map((service) => 'rasta_' + service),
+  );
+  assert.deepEqual(restartRecommendation, {
+    scope: 'isolated-rehearsal',
+    slot: 'previous',
+    requiredRestores: services.map((service) => ({ service, database: 'rasta_' + service })),
+  });
+  assert.doesNotMatch(stdout, /ORG-DRILL|90071992547|quote-|amountMinor|ready|\.province-/i);
+});
+
+test('CLI forbids paths, unknown switches and extra arguments without echo or fallback', () => {
+  for (const args of [['--unknown'], [OFFLINE, 'private.dump'], [OFFLINE, OFFLINE]]) {
+    const { status, stdout, stderr } = runCLI(args);
+    assert.equal(status, 1);
+    assert.equal(stdout, '');
+    assert.equal(stderr, 'Invalid province rollback drill arguments.\n');
+  }
+});
+
+// Intercept only the CLI process. Track real gateway starts on a separate pipe
+// so every failure must leave stdout empty and stderr free of fixture values.
+for (const fault of ['archive', 'restore', 'quotation', 'tenant', 'retained backup']) {
+  test(`offline CLI withholds recovery evidence on ${fault} damage`, () => {
+    const observer = `
+      import fs from 'node:fs';
+      import child from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { basename, dirname } from 'node:path';
+      const fault = ${JSON.stringify(fault)};
+      const trace = (value) => fs.writeSync(3, value + '\\n');
+      const { writeFileSync } = fs;
+      let restored, archive;
+      fs.writeFileSync = (file, data, options) => {
+        if (file.endsWith('/rasta_procurement.dump')) {
+          archive = file;
+          trace(dirname(dirname(file)));
+          if (fault === 'archive') data[0] ^= 1;
+        }
+        if (file.endsWith('/rasta_procurement/rows.json')) {
+          restored = file;
+          trace('restore');
+          if (fault === 'restore') throw new Error('private fixture failure');
+        }
+        return writeFileSync(file, data, options);
+      };
+      const { spawnSync } = child;
+      let checked = false;
+      child.spawnSync = (command, args, options) => {
+        const result = spawnSync(command, args, options);
+        if (args[0] !== 'start.mjs') return result;
+        const slot = basename(dirname(dirname(options.cwd)));
+        trace(slot + (args[1] || ''));
+        if (checked && restored) {
+          if (fault === 'retained backup') {
+            const bytes = fs.readFileSync(archive);
+            bytes[0] ^= 1;
+            writeFileSync(archive, bytes);
+          } else {
+            const data = JSON.parse(fs.readFileSync(restored, 'utf8'));
+            if (fault === 'quotation') data.records[1][3].amountMinor = data.records[0][3].amountMinor;
+            if (fault === 'tenant') data.rows[1][1] = data.rows[0][1];
+            writeFileSync(restored, JSON.stringify(data));
+          }
+          trace('altered');
+        }
+        checked = args[1] === '--check';
+        return result;
+      };
+      syncBuiltinESMExports();
+    `;
+    const { status, stdout, stderr, output } = runCLI(
+      [OFFLINE],
+      ['--import', 'data:text/javascript,' + encodeURIComponent(observer)],
+    );
+    assert.equal(status, 1);
+    assert.equal(stdout, '');
+    const late = fault !== 'archive' && fault !== 'restore';
+    const phase = late ? 'recovery verification' : 'restore';
+    assert.equal(stderr, `Province rollback drill failed during ${phase}.\n`);
+    assert.ok(output[3]);
+    const [root, ...steps] = output[3].trim().split('\n');
+    assert.match(basename(root), /^\.province-offline-/);
+    assert.equal(existsSync(root), false);
+    assert.deepEqual(
+      steps,
+      late
+        ? ['restore', 'previous', 'candidate', 'previous--check', 'previous', 'altered']
+        : fault === 'restore'
+          ? ['restore']
+          : [],
+    );
+  });
+}
 
 /**
  * Observe the generated launcher, including attempts that fail before any probe.

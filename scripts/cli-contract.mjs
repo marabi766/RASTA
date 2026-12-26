@@ -614,6 +614,7 @@ export const CLI_CONTRACT = Object.freeze({
       '-z',
     ],
   },
+  'scripts/province-offline-recovery.mjs': { other: ['-restored'] },
   // Options for the planner, PostgreSQL clients and git, plus directory suffixes.
   'scripts/province-restore-drill.mjs': {
     other: [
@@ -638,10 +639,16 @@ export const CLI_CONTRACT = Object.freeze({
     ],
   },
   'scripts/province-rollback-drill.mjs': {
-    other: ['--no-replace-objects', '--verify', '-stage'],
+    positionals: [],
+    accepts: { '--offline-recovery': 'switch' },
+    other: ['--check', '--no-replace-objects', '--verify', '-stage'],
   },
   // Replaces argv with the fixed Next.js start command when launching the web bundle.
-  'scripts/province-start.mjs': { positionals: [], other: ['--port', '-service'] },
+  'scripts/province-start.mjs': {
+    positionals: [],
+    accepts: { '--check': 'switch' },
+    other: ['--port', '-service'],
+  },
   // The name of a DATABASE_URL_* variable, never its value, then the few flags it passes on to psql.
   'scripts/psql-prisma-url.mjs': {
     positionals: ['identifier', 'forwarded'],
@@ -786,6 +793,7 @@ export const CLI_CONTRACT = Object.freeze({
   // Kafka client ID suffix for the purchase reward consumer.
   'services/economic-service/src/app.module.ts': { other: ['-purchase-reward'] },
   'services/economic-service/test/portal-history.ts': { positionals: ['enum'] },
+  'services/economic-service/test/reward-pending-writer.fixture.ts': { positionals: ['path'] },
   'services/economic-service/src/transaction/resolved-dispute-backfill.cli.ts': {
     positionals: [],
   },
