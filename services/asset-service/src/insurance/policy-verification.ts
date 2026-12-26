@@ -95,12 +95,14 @@ type Recorded = Scope &
   }>;
 
 export async function verifyPolicy(
-  adapter: PolicyVerificationAdapter,
+  adapter: PolicyVerificationAdapter | undefined,
   row: Recorded,
 ): Promise<PolicyVerification> {
+  const unavailable = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' } as const;
+  // Keep the dossier contract and document-link checks independent of local evidence.
+  if (!adapter) return unavailable;
   const { organizationId, assetId, id, ownershipGeneration } = row;
   const scope = Object.freeze({ organizationId, assetId, id, ownershipGeneration });
-  const unavailable = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' } as const;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const expiresAt = performance.now() + FIXTURE_VERIFICATION_TIMEOUT_MS;

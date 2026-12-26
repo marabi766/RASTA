@@ -51,7 +51,6 @@ import {
 } from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import {
-  fixtureVerification,
   verifyPolicy,
   type PolicyVerification,
   type PolicyVerificationAdapter,
@@ -185,7 +184,7 @@ export class InsuranceService {
     private readonly expiryWarningDays: number,
     private readonly profile: AssetEnv['RASTA_PROVINCE_PROFILE'],
     private readonly quotes?: InsuranceQuoteComparison,
-    private readonly verification: PolicyVerificationAdapter = fixtureVerification,
+    private readonly verification?: PolicyVerificationAdapter,
     readonly simulationFixture?: Readonly<{
       acknowledgements: FixtureAcknowledgementStore;
       scenario?: FixtureDispatchScenario;
@@ -1320,18 +1319,29 @@ export function createInsuranceService(
   newSaleProvider?: NewSaleProvider,
   renewalProvider?: RenewalIssuanceProvider,
   localQuotes?: LocalInsuranceQuoteAdapters,
+  // Policy evidence is a separate server-side opt-in from quotes and dispatch receipts.
+  localVerification?: PolicyVerificationAdapter,
 ): InsuranceService {
   const profile =
     env.profile && !env.profile.modules.includes('insurance')
       ? undefined
       : env.RASTA_PROVINCE_PROFILE;
+  const quotes = FixtureInsuranceComparison.forProfile(profile, localQuotes);
+  let verification: PolicyVerificationAdapter | undefined;
+  if (quotes && localVerification !== undefined) {
+    const lookup = localVerification?.lookup;
+    if (typeof lookup !== 'function') {
+      throw RastaError.validation([], 'Invalid local policy verification adapter');
+    }
+    verification = { lookup: lookup.bind(localVerification) };
+  }
   return new InsuranceService(
     repository,
     assets,
     env.EXPIRY_WARNING_DAYS,
     profile,
-    FixtureInsuranceComparison.forProfile(profile, localQuotes),
-    fixtureVerification,
+    quotes,
+    verification,
     localFixture && {
       acknowledgements: new LocalFixtureAcknowledgements(localFixture.directory),
       scenario: localFixture.scenario,
