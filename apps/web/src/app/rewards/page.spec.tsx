@@ -3418,15 +3418,19 @@ it.each([
 
 type RefreshFields = Record<string, string> & { reversalRef: string };
 
-function refreshInputs(html: string, label: string): Record<string, string> {
+function refreshParams(html: string, label: string): URLSearchParams {
   const form = html.match(/<form\b[^>]*>.*?<\/form>/g)?.find((item) => item.includes(label));
   expect(form).toContain('method="get"');
-  return Object.fromEntries(
+  return new URLSearchParams(
     Array.from((form ?? '').matchAll(/name="([^"]+)" value="([^"]+)"/g), ([, name, value]) => [
-      name,
-      value,
+      name ?? '',
+      value ?? '',
     ]),
   );
+}
+
+function refreshInputs(html: string, label: string): Record<string, string> {
+  return Object.fromEntries(refreshParams(html, label));
 }
 
 function refreshFields(html: string): RefreshFields {
@@ -3566,6 +3570,14 @@ describe('selected purchase reversal recheck', () => {
 
 describe('current page purchase review and comparison', () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };
+  const switched = {
+    ...member(),
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+      sub: 'subject',
+      rasta_uid: owner.userId,
+    }),
+  };
   const launch = 'بررسی برگشت تسویهٔ خریدهای این صفحه';
   const purchases = Array.from({ length: 6 }, (_, index) => ({
     ...purchaseGrant,
@@ -3726,6 +3738,7 @@ describe('current page purchase review and comparison', () => {
     pair.forEach((value, position) => {
       expect(JSON.parse(Buffer.from(value.split('.')[0] ?? '', 'base64url').toString())).toEqual({
         index: 1 - position,
+        snapshot: expect.stringMatching(/^[\w-]{43}$/),
         exp: expect.any(Number),
       });
     });
@@ -3874,6 +3887,119 @@ describe('current page purchase review and comparison', () => {
     return { ...fields, reviewRef: fields.reviewRef };
   }
 
+  const retryLabel = 'تلاش دوباره';
+  const filtered = {
+    ...query,
+    limit: '100',
+    cursor: rewardId(501),
+    discrepancy: 'points',
+    grantedFrom: '2026-04-01',
+    grantedThrough: '2026-04-09',
+    compareFrom: '2026-04-01',
+    compareThrough: '2026-04-07',
+  };
+
+  it('restores both ordered purchases and filters after a history outage', async () => {
+    fixture();
+    const pair = choices(await render(filtered))
+      .slice(0, 2)
+      .reverse();
+    answer({ message: 'private-error' }, 503);
+    const failed = await render({ ...filtered, pair });
+    expectNotDisclosed(failed, ['private-', rewardId(20), 'برگشت بخشی از مبلغ']);
+    const retry = refreshParams(failed, retryLabel);
+    const submitted = { ...Object.fromEntries(retry), pair: retry.getAll('pair') };
+    expect(submitted).toEqual({ ...filtered, pair });
+
+    const reads = fixture();
+    const restored = await render(submitted);
+    expect(reads).toEqual(
+      purchases
+        .slice(0, 2)
+        .reverse()
+        .map(({ id }) => rewardsUrl + '/purchase?grantId=' + id + '&includeReservedPoints=true'),
+    );
+    expect(amounts(restored).slice(0, 2)).toEqual(['۱۰ امتیاز', '۱۷ امتیاز']);
+    const changed = fixture(owner.organizationId, 503, [...purchases].reverse());
+    expect(await render(submitted)).toContain(invalid);
+    expect(changed).toEqual([]);
+  });
+
+  it('recovers the chosen batch and its original evidence through a history outage', async () => {
+    fixture();
+    const first = purchaseFilterQuery(await render(filtered), launch);
+    answer({ message: 'private-error' }, 408);
+    const initial = refreshInputs(await render(first), retryLabel);
+    expect(initial).toEqual(first);
+    fixture();
+    const batch = await render(initial);
+    const second = purchaseFilterQuery(batch, nextBatch);
+    const fields = batchFields(await render(second));
+    const minute = 60_000;
+    jest.mocked(Date.now).mockReturnValue(Date.parse(asOf) + minute);
+    answer({ message: 'private-error' }, 429);
+    const failed = await render(fields);
+    expectNotDisclosed(failed, ['private-', 'REJECTED', 'درخواست ردشده', 'برگشت کل مبلغ']);
+    const retry = refreshInputs(failed, retryLabel);
+    expect(retry).toEqual({ ...second, reviewRef: fields.reviewRef });
+
+    const statuses = [...outcomes];
+    statuses[5] = outcomes[2];
+    const reads = fixture(owner.organizationId, 200, purchases, undefined, { statuses });
+    const restored = await render(retry);
+    expect(reads).toEqual([batchUrl]);
+    expect(restored).toContain('وضعیت تغییر کرده (۱)');
+    expect(restored).toContain('بررسی قبلی</strong> — درخواست برگشت رد شده است.');
+    expect(restored).toContain('بررسی کنونی — </strong>برگشت کل مبلغ تسویه ثبت شده است.');
+    const next = batchFields(restored);
+    expect(next.review).not.toEqual(fields.review);
+    expect(next.reviewRef).not.toEqual(fields.reviewRef);
+    expect(purchaseFilterQuery(restored, 'بررسی خریدهای قبلی')).not.toHaveProperty('reviewRef');
+    expect(openPurchase(restored, '۶')).not.toHaveProperty('reviewRef');
+    expectNotDisclosed(restored, [
+      fields.reviewRef,
+      'private-',
+      ...purchases.map(({ id }) => id),
+      'APPLIED',
+      'REJECTED',
+    ]);
+    expect(await render({ ...next, reviewRef: fields.reviewRef })).toContain(invalid);
+    expect(reads).toEqual([batchUrl]);
+    expect(await render(next)).toContain('وضعیت تغییر کرده (۰)');
+  });
+
+  it('rejects mixed, tampered, foreign and expired selections even during a history outage', async () => {
+    fixture();
+    const history = await render(query);
+    const pair = choices(history).slice(0, 2);
+    const first = purchaseFilterQuery(history, launch);
+    const batch = await render(first);
+    const fields = batchFields(batch);
+    const second = purchaseFilterQuery(batch, nextBatch);
+    const { reviewRef } = fields;
+    fixture(owner.organizationId, 503, [...purchases].reverse());
+    const otherPair = choices(await render(query));
+    answer({ message: 'private-error' }, 503);
+    const reject = async (selection: Parameters<typeof render>[0]): Promise<void> => {
+      const failed = await render(selection);
+      expect(failed).toContain(invalid);
+      expectNotDisclosed(failed, [...pair, fields.review ?? '', reviewRef, 'private-']);
+    };
+    await reject({ ...second, reviewRef });
+    await reject({ ...fields, reviewRef: reviewRef + 'x' });
+    await reject({ ...query, pair: [pair[0] ?? '', otherPair[1] ?? ''] });
+    await reject({ ...query, pair, limit: '100' });
+    jest.mocked(currentSession).mockResolvedValue(switched);
+    await reject({ ...query, ctx: pageContext(switched), pair });
+    await reject({ ...fields, ctx: pageContext(switched) });
+    jest.mocked(currentSession).mockResolvedValue(member());
+    jest.mocked(Date.now).mockReturnValue(Date.parse(asOf) + 5 * 60_000 + 1000);
+    await reject(fields);
+    jest.mocked(Date.now).mockReturnValue(Date.parse(asOf) + 60 * 60_000 + 1000);
+    await reject({ ...query, pair });
+    await reject(first);
+  });
+
   it('refreshes only this batch and distinguishes a recorded reversal, unchanged status and recovery', async () => {
     fixture();
     const first = purchaseFilterQuery(await render(query), launch);
@@ -3947,19 +4073,9 @@ describe('current page purchase review and comparison', () => {
 
   it('returns to the same filtered second batch after opening and rechecking its purchase', async () => {
     const reads = fixture();
-    const filters = {
-      ...query,
-      limit: '100',
-      cursor: rewardId(501),
-      discrepancy: 'points',
-      grantedFrom: '2026-04-01',
-      grantedThrough: '2026-04-09',
-      compareFrom: '2026-04-01',
-      compareThrough: '2026-04-07',
-    };
-    const first = purchaseFilterQuery(await render(filters), launch);
+    const first = purchaseFilterQuery(await render(filtered), launch);
     const second = purchaseFilterQuery(await render(first), nextBatch);
-    expect(second).toEqual({ ...filters, review: expect.any(String) });
+    expect(second).toEqual({ ...filtered, review: expect.any(String) });
     const batch = await render(second);
     // Exclude the prior page's purchase and the extra grant returned only in detail.
     expect(batch).toContain('۶ خرید متمایز در فهرست فعلی، ۶۵ امتیاز ناخالص');
@@ -4062,6 +4178,7 @@ describe('current page purchase review and comparison', () => {
       JSON.parse(Buffer.from(first.review?.split('.')[0] ?? '', 'base64url').toString()),
     ).toEqual({
       start: 0,
+      snapshot: expect.stringMatching(/^[\w-]{43}$/),
       exp: expect.any(Number),
     });
     const page = await render(first);
@@ -4183,14 +4300,6 @@ describe('current page purchase review and comparison', () => {
     expect(await render(first)).toContain('پیوند سابقه امتیازها معتبر نیست');
     expect(await render({ ...query, pair })).toContain('پیوند سابقه امتیازها معتبر نیست');
     expect(reordered).toEqual([]);
-    const switched = {
-      ...member(),
-      organizationId: 'ORG-B',
-      accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
-        sub: 'subject',
-        rasta_uid: owner.userId,
-      }),
-    };
     jest.mocked(currentSession).mockResolvedValue(switched);
     const foreignReads = fixture(switched.organizationId);
     const foreign = purchaseFilterQuery(

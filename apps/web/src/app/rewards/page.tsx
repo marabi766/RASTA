@@ -589,6 +589,15 @@ function matchedReservations(detail: PurchaseGroup): number | undefined {
   return total > 0 && Number.isSafeInteger(total) ? total : undefined;
 }
 
+function historyFields(fields: Record<string, string | string[] | undefined>): React.JSX.Element[] {
+  return Object.entries(fields).flatMap(([name, value]) => {
+    if (value === undefined) return [];
+    return (Array.isArray(value) ? value : [value]).map((entry, position) => (
+      <input key={name + position} type="hidden" name={name} value={entry} />
+    ));
+  });
+}
+
 function ComparePurchases({
   comparison: { options, selected },
   groups,
@@ -610,9 +619,7 @@ function ComparePurchases({
     <div id="purchase-comparison" className="mb-4 space-y-3 rounded-lg border border-border p-4">
       <form method="get" action="/rewards#purchase-comparison" className="space-y-3">
         <ContextField context={context} />
-        {Object.entries(filters).map(([name, value]) =>
-          value === undefined ? null : <input key={name} type="hidden" name={name} value={value} />,
-        )}
+        {historyFields(filters)}
         <fieldset className="min-w-0 space-y-2">
           <legend className="font-medium">مقایسهٔ دو خرید</legend>
           <p className="text-sm text-content-muted">
@@ -1322,6 +1329,7 @@ export default async function RewardsPage({
     fetchMyIssuance(session, params.issuancePage),
   ]);
   const purchaseOutage = result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status);
+  const retrySelection = purchaseOutage ? result.retrySelection : undefined;
   const historyOutage =
     issuanceRead?.kind === 'UNAVAILABLE' && isHistoryOutage(issuanceRead.status);
   // Two transient failures still allow a separately authenticated statement in this context.
@@ -2016,15 +2024,11 @@ export default async function RewardsPage({
                   context={pageContext(session)}
                   refreshFields={
                     result.data.review?.refreshRef &&
-                    Object.entries({
+                    historyFields({
                       ...historyParams(expanded, returnCursor),
                       review: result.data.review.token,
                       reviewRef: result.data.review.refreshRef,
-                    }).map(([name, value]) =>
-                      value === undefined ? null : (
-                        <input key={name} type="hidden" name={name} value={value} />
-                      ),
-                    )
+                    })
                   }
                   reviewHref={(review) =>
                     pageHref(session, '/rewards#recent-grants', {
@@ -2109,22 +2113,39 @@ export default async function RewardsPage({
                 </ButtonLink>
               </>
             )}
-            <ButtonLink
-              href={
-                expanded || purchases
-                  ? historyHref(
-                      expanded,
-                      returnCursor,
-                      detailToken,
-                      grantFilter,
-                      typeof params.reversalRef === 'string' ? params.reversalRef : undefined,
-                    )
-                  : '/rewards'
-              }
-              tone="quiet"
-            >
-              تلاش دوباره
-            </ButtonLink>
+            {retrySelection ? (
+              <form
+                method="get"
+                action={
+                  'pair' in retrySelection
+                    ? '/rewards#purchase-comparison'
+                    : '/rewards#recent-grants'
+                }
+              >
+                <ContextField context={pageContext(session)} />
+                {historyFields({ ...historyParams(expanded, returnCursor), ...retrySelection })}
+                <Button type="submit" tone="quiet">
+                  تلاش دوباره
+                </Button>
+              </form>
+            ) : (
+              <ButtonLink
+                href={
+                  expanded || purchases
+                    ? historyHref(
+                        expanded,
+                        returnCursor,
+                        detailToken,
+                        grantFilter,
+                        typeof params.reversalRef === 'string' ? params.reversalRef : undefined,
+                      )
+                    : '/rewards'
+                }
+                tone="quiet"
+              >
+                تلاش دوباره
+              </ButtonLink>
+            )}
             {orderLookup && purchaseOutage && (
               <Section headingId="order-lookup" title="جست‌وجوی امتیاز یک سفارش">
                 {personalHistory}

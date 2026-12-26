@@ -88,7 +88,10 @@ function signReversal(
 
 const maxOutstandingPurchases = 5;
 const reviewBatchSize = 5;
-const reviewLink = z.object({ start: z.int().nonnegative() });
+// A keyed digest binds a signed position to its ordered page without exposing grant IDs.
+const purchaseSnapshot = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+const reviewLink = z.object({ start: z.int().nonnegative(), snapshot: purchaseSnapshot });
+const reviewRefreshPurpose = 'reward-reversal-review:refresh:';
 const reviewEvidence = z.union([purchaseReversal, z.enum(['MISSING', 'UNAVAILABLE'])]);
 const reviewSnapshot = z.strictObject({
   evidence: z.array(reviewEvidence).min(1).max(reviewBatchSize),
@@ -108,7 +111,7 @@ function signReview(
   return signPayload(session, scope, { sealed }, reversalComparisonSeconds);
 }
 
-const comparisonChoice = z.object({ index: z.int().nonnegative() });
+const comparisonChoice = z.object({ index: z.int().nonnegative(), snapshot: purchaseSnapshot });
 const grantTrigger = z.enum([...participationTrigger.options, purchaseTrigger]);
 const grant = z.object({
   points: z.number().int().positive().max(maxGrantPoints),
@@ -1055,8 +1058,10 @@ export function comparisonRange(
   return { compareFrom: parsed.data.grantedFrom, compareThrough: parsed.data.grantedThrough };
 }
 
+type PurchaseRetry = { pair: string[] } | { review: string; reviewRef?: string };
+
 type HistoryRead =
-  | ReadResult<MyRewards>
+  | (ReadResult<MyRewards> & { retrySelection?: PurchaseRetry })
   | { kind: 'INVALID_HISTORY'; correlationId?: string }
   | { kind: 'INVALID_RANGE' };
 
@@ -1164,6 +1169,31 @@ export async function fetchMyRewards(
     },
   );
   const limit = requestedLimit ?? RECENT_GRANT_LIMIT;
+  // Authenticate the original selections even when history is down. Check the
+  // signed page against the live grants before using any position or evidence.
+  const selectionScope = JSON.stringify([owner.userId.value, purpose]);
+  const reviewScope = 'reward-reversal-review:' + selectionScope;
+  const pairScope = 'reward-purchase-pair:' + selectionScope;
+  const selection =
+    review === undefined ? undefined : verifyPayload(session, reviewScope, review, reviewLink);
+  if (review !== undefined && !selection) return { kind: 'INVALID_HISTORY' };
+  const [first, second] = Array.isArray(pair)
+    ? pair.map((token) => verifyPayload(session, pairScope, token, comparisonChoice))
+    : [];
+  if (pair !== undefined && (!first || !second || first.snapshot !== second.snapshot))
+    return { kind: 'INVALID_HISTORY' };
+  let priorEvidence: z.infer<typeof reviewSnapshot>['evidence'] | undefined;
+  if (reviewRef !== undefined) {
+    const ref = verifyPayload(
+      session,
+      reviewRefreshPurpose + review,
+      reviewRef,
+      comparisonReference,
+    );
+    const prior = ref && open(ref.sealed, webServerEnv().WEB_SESSION_SECRET, reviewSnapshot);
+    if (!prior) return { kind: 'INVALID_HISTORY' };
+    priorEvidence = prior.evidence;
+  }
   // The detail and its refresh reference must not travel between review batches.
   const detailScope =
     review === undefined
@@ -1563,6 +1593,14 @@ export async function fetchMyRewards(
     result.status === 400
   )
     return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
+  if (result.kind === 'UNAVAILABLE' && detail === undefined) {
+    if (Array.isArray(pair)) return { ...result, retrySelection: { pair } };
+    if (typeof review === 'string')
+      return {
+        ...result,
+        retrySelection: { review, ...(typeof reviewRef === 'string' && { reviewRef }) },
+      };
+  }
   if (result.kind !== 'OK') return result;
   const {
     balance,
@@ -1576,23 +1614,23 @@ export async function fetchMyRewards(
   // when the same grant IDs appear in the same order after a regrouping.
   const snapshot =
     purchaseSummary && rewards.length
-      ? createHash('sha256')
+      ? createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
           .update(
             JSON.stringify([
-              owner.userId.value,
-              purpose,
+              'rasta-web/purchase-page/v1',
+              session.csrfToken,
+              owner.organizationId.value,
+              selectionScope,
               rewards.map(({ id, sourceReference }) => [id, sourceReference]),
             ]),
           )
           .digest('base64url')
       : undefined;
-  const reviewScope = 'reward-reversal-review:' + snapshot;
-  const selection =
-    review === undefined ? { start: 0 } : verifyPayload(session, reviewScope, review, reviewLink);
-  if (!selection || (review !== undefined && !snapshot)) return { kind: 'INVALID_HISTORY' };
-  const purchaseGroups = purchaseSummary ? groupPurchases(session, detailScope, rewards) : [];
-  if (review !== undefined && selection.start >= purchaseGroups.length)
+  const requestedSnapshot = selection?.snapshot ?? first?.snapshot;
+  if (requestedSnapshot !== undefined && requestedSnapshot !== snapshot)
     return { kind: 'INVALID_HISTORY' };
+  const purchaseGroups = purchaseSummary ? groupPurchases(session, detailScope, rewards) : [];
+  if (selection && selection.start >= purchaseGroups.length) return { kind: 'INVALID_HISTORY' };
   if (detail !== undefined && requestedLink) {
     // Outstanding purchases may be outside the visible history window.
     if (
@@ -1603,16 +1641,12 @@ export async function fetchMyRewards(
     return readDetail(detail, undefined, rewards);
   }
   let purchaseComparison: PurchaseComparison | undefined;
-  if (purchaseGroups.length >= 2 && comparison !== 'INVALID') {
-    const scope = 'reward-purchase-pair:' + snapshot;
+  if (snapshot && purchaseGroups.length >= 2 && comparison !== 'INVALID') {
     const options = purchaseGroups.map((_, index) =>
-      signPayload(session, scope, { index }, purchaseLinkSeconds),
+      signPayload(session, pairScope, { index, snapshot }, purchaseLinkSeconds),
     );
     purchaseComparison = { options };
-    if (Array.isArray(pair)) {
-      const choices = pair.map((token) => verifyPayload(session, scope, token, comparisonChoice));
-      const [first, second] = choices;
-      if (!first || !second) return { kind: 'INVALID_HISTORY' };
+    if (first && second) {
       if (first.index === second.index) {
         purchaseComparison = { options, selected: 'DUPLICATE' };
       } else {
@@ -1638,22 +1672,17 @@ export async function fetchMyRewards(
     }
   } else if (pair !== undefined) return { kind: 'INVALID_HISTORY' };
   let reversalReview: ReversalReview | undefined;
-  if (purchaseGroups.length) {
+  if (snapshot && purchaseGroups.length) {
     // Bind the batch to this ordered page and its filters. Only the position is readable.
     const sign = (start: number): string =>
-      signPayload(session, reviewScope, { start }, purchaseLinkSeconds);
-    const { start } = selection;
+      signPayload(session, reviewScope, { start, snapshot }, purchaseLinkSeconds);
+    const start = selection?.start ?? 0;
     const batch = purchaseGroups.slice(start, start + reviewBatchSize);
     reversalReview = { start, size: batch.length, token: sign(start) };
     if (review !== undefined) {
-      // The scope commits to the owner, filters and ordered grant membership.
-      // Bind the offset too, so another batch cannot supply the prior statuses.
-      const refreshScope = reviewScope + ':refresh:' + start;
-      if (reviewRef !== undefined) {
-        const ref = verifyPayload(session, refreshScope, reviewRef, comparisonReference);
-        const prior = ref && open(ref.sealed, webServerEnv().WEB_SESSION_SECRET, reviewSnapshot);
-        if (!prior || prior.evidence.length !== batch.length) return { kind: 'INVALID_HISTORY' };
-        reversalReview = { ...reversalReview, priorEvidence: prior.evidence };
+      if (priorEvidence) {
+        if (priorEvidence.length !== batch.length) return { kind: 'INVALID_HISTORY' };
+        reversalReview = { ...reversalReview, priorEvidence };
       }
       const grantIds: string[] = [];
       for (const { detailToken } of batch) {
@@ -1688,7 +1717,7 @@ export async function fetchMyRewards(
         ...(start > 0 && { previous: sign(start - reviewBatchSize) }),
         ...(start + batch.length < purchaseGroups.length && { next: sign(start + batch.length) }),
         evidence,
-        refreshRef: signReview(session, refreshScope, evidence),
+        refreshRef: signReview(session, reviewRefreshPurpose + reversalReview.token, evidence),
       };
     }
   }
