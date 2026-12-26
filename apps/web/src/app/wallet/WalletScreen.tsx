@@ -80,6 +80,7 @@ export interface WalletScreenProps {
   readonly providerRetry?: {
     paymentId: string;
     paymentCursor?: string;
+    paymentTrail?: string;
     mode: PaymentHistoryFilter;
     paymentRefresh?: string;
   };
@@ -222,6 +223,7 @@ function ProviderRetry({
     unresolved: retry.mode === 'unresolved' ? 'true' : undefined,
     pendingRefund: retry.mode === 'pendingRefund' ? 'true' : undefined,
     paymentCursor: retry.paymentCursor,
+    paymentTrail: retry.paymentTrail,
     paymentId: retry.paymentId,
     paymentRefresh: retry.paymentRefresh,
   };

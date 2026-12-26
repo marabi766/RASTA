@@ -22,6 +22,7 @@ import {
   fetchPaymentSelection,
   paymentTransactionLinks,
   paymentHistoryFilter,
+  paymentHistoryNavigation,
   paymentId,
 } from '@/server/payment-intents';
 import { fetchRefundPaymentTarget, mayReadRefundQueue } from '@/server/refund-reconciliation';
@@ -141,7 +142,13 @@ export default async function WalletPage({
     paymentCursor.success
       ? {
           paymentId: selected,
-          paymentCursor: paymentCursor.data,
+          ...paymentHistoryNavigation(
+            session,
+            wallet.data,
+            parsed.data,
+            { cursor: paymentCursor.data },
+            params.paymentTrail,
+          ).current,
           mode: parsed.data,
           paymentRefresh,
         }
@@ -261,7 +268,15 @@ export default async function WalletPage({
         paymentTransactionId={posting?.transactionId}
         review={review ?? undefined}
         refreshPaymentId={refreshPaymentId}
-        retryCursor={payments.kind === 'UNAVAILABLE' ? cursor : undefined}
+        navigation={paymentHistoryNavigation(
+          session,
+          wallet.data,
+          filter,
+          payments.kind === 'OK'
+            ? payments.data
+            : { cursor: payments.kind === 'UNAVAILABLE' ? paymentCursor.data : undefined },
+          paymentCursor.success ? params.paymentTrail : undefined,
+        )}
         transactions={transactions.kind === 'OK' ? query : {}}
         context={context}
         mode={filter}

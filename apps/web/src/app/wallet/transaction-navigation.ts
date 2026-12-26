@@ -40,6 +40,7 @@ export function walletReversalHref(
     readonly unresolved?: string;
     readonly pendingRefund?: string;
     readonly paymentCursor?: string;
+    readonly paymentTrail?: string;
   },
   selection: { paymentId: string } | { paymentTransactionId: string } | RefundPaymentFields,
 ): string {
@@ -48,6 +49,7 @@ export function walletReversalHref(
     unresolved: history.unresolved,
     pendingRefund: history.pendingRefund,
     paymentCursor: history.paymentCursor,
+    paymentTrail: history.paymentTrail,
     ...selection,
     paymentView: REVERSAL_VIEW,
   });

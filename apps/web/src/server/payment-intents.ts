@@ -8,6 +8,7 @@ import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
 import { tenantCredential } from './session-organization';
+import { signPayload, verifyPayload } from './signed-payload';
 import { fetchTransaction } from './transactions';
 import type { ReadResult, Wallet } from './wallet';
 
@@ -143,6 +144,58 @@ function canRead(session: WebSession, wallet: PaymentWallet): boolean {
     walletId.safeParse(wallet.id).success &&
     wallet.currency === IRR.code
   );
+}
+
+// The gateway pages only towards older payments. Carry a bounded set of prior
+// cursors in the URL, never a payment snapshot, a selection or posting evidence.
+const MAX_RETURN_CURSORS = 16;
+const HISTORY_TTL_SECONDS = 15 * 60;
+const historyTrail = z.object({ cursors: z.array(paymentId).min(1).max(MAX_RETURN_CURSORS) });
+
+interface PaymentPosition {
+  readonly paymentCursor?: string;
+  readonly paymentTrail?: string;
+}
+
+export interface PaymentHistoryNavigation {
+  readonly current: PaymentPosition;
+  readonly previous?: PaymentPosition;
+  readonly next?: PaymentPosition;
+}
+
+export function paymentHistoryNavigation(
+  session: WebSession,
+  wallet: PaymentWallet,
+  mode: PaymentHistoryFilter,
+  { cursor, nextCursor }: Pick<PaymentPage, 'cursor' | 'nextCursor'>,
+  rawTrail: unknown,
+): PaymentHistoryNavigation {
+  if (!canRead(session, wallet) || !paymentId.optional().safeParse(cursor).success) {
+    return { current: {} };
+  }
+  const purpose = (target: string): string => `wallet-history/v1:${wallet.id}:${mode}:${target}`;
+  const token = typeof rawTrail === 'string' ? rawTrail : undefined;
+  const verified = cursor ? verifyPayload(session, purpose(cursor), token, historyTrail) : null;
+  const trail = verified?.cursors ?? [];
+  const previous = trail.at(-1);
+  const position = (target: string, cursors: string[]): PaymentPosition => ({
+    paymentCursor: target,
+    paymentTrail: cursors.length
+      ? signPayload(session, purpose(target), { cursors }, HISTORY_TTL_SECONDS)
+      : undefined,
+  });
+
+  return {
+    current: { paymentCursor: cursor, paymentTrail: verified ? token : undefined },
+    previous: previous ? position(previous, trail.slice(0, -1)) : undefined,
+    next:
+      nextCursor &&
+      paymentId.safeParse(nextCursor).success &&
+      nextCursor !== cursor &&
+      !trail.includes(nextCursor)
+        ? position(nextCursor, cursor ? [...trail, cursor].slice(-MAX_RETURN_CURSORS) : [])
+        : undefined,
+  };
 }
 
 function belongsTo(row: ListedPayment, wallet: PaymentWallet): boolean {

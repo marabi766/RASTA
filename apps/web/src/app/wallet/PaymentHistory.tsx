@@ -5,6 +5,7 @@ import { contextHref } from '@/lib/page-context';
 import type {
   PaymentDetail,
   PaymentHistoryFilter,
+  PaymentHistoryNavigation,
   PaymentPage,
   PaymentSelection,
 } from '@/server/payment-intents';
@@ -275,7 +276,7 @@ export function PaymentHistory({
   postingUnavailable,
   review,
   refreshPaymentId,
-  retryCursor,
+  navigation,
   transactions,
   context,
   mode,
@@ -290,7 +291,7 @@ export function PaymentHistory({
   postingUnavailable?: boolean;
   review?: { fields: RefundPaymentFields; returnHref: string };
   refreshPaymentId?: string;
-  retryCursor?: string;
+  navigation: PaymentHistoryNavigation;
   transactions: TransactionListQuery;
   context: string;
   mode: PaymentHistoryFilter;
@@ -307,7 +308,7 @@ export function PaymentHistory({
     unresolved: unresolved ? 'true' : undefined,
     pendingRefund: pendingRefund ? 'true' : undefined,
   };
-  const current = { ...filter, paymentCursor: page?.cursor ?? retryCursor };
+  const current = { ...filter, ...navigation.current };
   const retry = refreshPaymentId && selection?.result.kind !== 'OK';
   const refreshSelection = !refreshPaymentId
     ? undefined
@@ -423,17 +424,25 @@ export function PaymentHistory({
         selected={selection}
         openHref={(id) => contextHref(context, HISTORY, { ...current, paymentId: id })}
       />
-      {page?.cursor || page?.nextCursor ? (
+      {page?.cursor || navigation.previous || navigation.next ? (
         <nav className="flex flex-wrap gap-2" aria-label="صفحه‌های سوابق افزایش موجودی">
-          {page.cursor && (
+          {navigation.previous && (
+            <ButtonLink
+              tone="secondary"
+              href={contextHref(context, HISTORY, { ...filter, ...navigation.previous })}
+            >
+              صفحهٔ قبلی پرداخت‌ها
+            </ButtonLink>
+          )}
+          {page?.cursor && (
             <ButtonLink tone="secondary" href={contextHref(context, HISTORY, filter)}>
               جدیدترین پرداخت‌ها
             </ButtonLink>
           )}
-          {page.nextCursor && (
+          {navigation.next && (
             <ButtonLink
               tone="secondary"
-              href={contextHref(context, HISTORY, { ...filter, paymentCursor: page.nextCursor })}
+              href={contextHref(context, HISTORY, { ...filter, ...navigation.next })}
             >
               پرداخت‌های قدیمی‌تر
             </ButtonLink>
