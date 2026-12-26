@@ -153,8 +153,9 @@ const observation = {
 };
 let onPropose: ((init: RequestInit) => Response) | undefined;
 const REJECT = detailPath(0) + '/resolutions/' + pending.id + '/reject';
-const rejectionReason = 'مدرک ارائه‌شده برای تصمیم کافی نیست';
+const rejectionReason = 'مدرک ارائه‌شده\nبرای تصمیم کافی نیست';
 let onReject: ((init: RequestInit) => Response) | undefined;
+let onReceipt: (() => Response) | undefined;
 const reason = 'بررسی دوباره پس از رفع اختلال';
 let onRequeue: ((init: RequestInit) => Response) | undefined;
 
@@ -172,12 +173,15 @@ beforeEach(() => {
   onRequeue = undefined;
   onReject = undefined;
   onPropose = undefined;
+  onReceipt = undefined;
   jest.mocked(currentSession).mockImplementation(async () => actor);
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(String(input));
     requests.push({ url, init, session: actor });
     if (url.pathname === PROPOSE && onPropose) return onPropose(init);
     if (url.pathname === REJECT && onReject) return onReject(init);
+    if ([PROPOSE + '/receipt', REJECT + '/receipt'].includes(url.pathname) && onReceipt)
+      return onReceipt();
     if (url.pathname === REQUEUE && onRequeue) return onRequeue(init);
     if (url.pathname === DISCLOSURE) return Response.json(disclosure);
     if (url.pathname !== QUEUE) return Response.json(detailResponse, { status: detailStatus });
@@ -193,23 +197,34 @@ afterEach(() => {
   if (originalProfile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
   else process.env.RASTA_PROVINCE_PROFILE = originalProfile;
   for (const { url, init, session } of requests) {
+    const lookup = url.pathname.endsWith('/receipt');
+    const command = lookup ? url.pathname.slice(0, -'/receipt'.length) : url.pathname;
+    if (lookup) {
+      expect(onReceipt).toBeDefined();
+      expect([PROPOSE, REJECT]).toContain(command);
+      const original = requests.find((r) => r.url.pathname === command);
+      expect(init.body).toBe(original?.init.body);
+      expect(new Headers(init.headers).get('idempotency-key')).toBe(
+        new Headers(original?.init.headers).get('idempotency-key'),
+      );
+    }
     const write =
-      (url.pathname === PROPOSE && onPropose !== undefined) ||
+      (command === PROPOSE && onPropose !== undefined) ||
       (url.pathname === REQUEUE && onRequeue !== undefined) ||
-      (url.pathname === REJECT && onReject !== undefined);
+      (command === REJECT && onReject !== undefined);
     if (!write) expect([QUEUE, DISCLOSURE, detailPath(0), detailPath(1)]).toContain(url.pathname);
     if (url.pathname !== QUEUE) expect(url.search).toBe('');
     expect(init.method).toBe(write ? 'POST' : 'GET');
     expect(init.cache).toBe('no-store');
     if (write)
       expect(JSON.parse(String(init.body))).toEqual(
-        url.pathname === PROPOSE
+        command === PROPOSE
           ? {
               ...observation,
               expectedTaskId: items[0]!.id,
               expectedEscalatedAt: proposalEscalation,
             }
-          : url.pathname === REJECT
+          : command === REJECT
             ? { reason: rejectionReason }
             : {
                 reason,
@@ -2083,6 +2098,61 @@ function asResolver(
   };
 }
 
+function boundReceipt(
+  form: FormData,
+  operation: 'propose' | 'reject',
+  recordedAt: string,
+): Record<string, string> {
+  return {
+    operation,
+    submissionId: String(form.get('submission')),
+    paymentIntentId: pending.paymentIntentId,
+    resolutionId: pending.id,
+    recordedAt,
+  };
+}
+
+async function checkReceiptGuards(
+  form: FormData,
+  operation: 'propose' | 'reject',
+  lost: Awaited<ReturnType<typeof submitProposal>>,
+  recordedAt: string,
+): Promise<void> {
+  const submit = operation === 'propose' ? submitProposal : submitRejection;
+  const proof = boundReceipt(form, operation, recordedAt);
+  const unknown = { ...lost, checked: true };
+  const count = requests.length;
+  form.set('submission', 'x'.repeat(43));
+  expect(await submit(lost, form)).toEqual(unknown);
+  form.set('submission', proof.submissionId!);
+  form.set('confirm', operation);
+  expect(await submit(lost, form)).toEqual(unknown);
+  form.delete('confirm');
+  form.append('checkResolution', '1');
+  expect(await submit(lost, form)).toEqual(unknown);
+  form.set('checkResolution', '1');
+  expect(requests).toHaveLength(count);
+
+  // Even an exact history match is insufficient without a bound service receipt.
+  for (const response of [
+    Response.json({ ...proof, submissionId: 'x'.repeat(43) }),
+    Response.json({ ...proof, operation: operation === 'reject' ? 'propose' : 'reject' }),
+    Response.json({ ...proof, paymentIntentId: items[1]!.paymentIntentId }),
+    Response.json({ ...proof, resolutionId: 'PRR_' + '2'.repeat(26) }),
+    Response.json({ ...proof, recordedAt: escalatedAt }),
+    Response.json({ ...proof, evidenceReference: pending.evidenceReference }),
+    Response.json({ code: 'INSUFFICIENT_ROLE', message: pending.reason }, { status: 403 }),
+    new Response(null, { status: 404 }),
+    new Response(null, { status: 409 }),
+    new Response(null, { status: 504 }),
+  ]) {
+    onReceipt = jest.fn(() => response);
+    expect(await submit(lost, form)).toEqual(unknown);
+    expect(onReceipt).toHaveBeenCalledTimes(1);
+  }
+  onReceipt = jest.fn(() => Response.json(proof));
+}
+
 describe('second resolver rejection', () => {
   const resolver = 'USR-SECOND';
   const idle = { kind: 'IDLE' } as const;
@@ -2234,9 +2304,11 @@ describe('second resolver rejection', () => {
 
   it('checks a timed-out rejection by its bound reference without resubmitting or exposing evidence', async () => {
     const form = await rejectionForm();
+    form.set('reason', rejectionReason.replace('\n', '\r\n'));
     onReject = jest.fn(() => new Response(null, { status: 504 }));
     const lost = await submitRejection(idle, form);
     expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    form.set('reason', rejectionReason);
     form.delete('confirm');
     form.set('checkResolution', '1');
     const record = receipt;
@@ -2253,11 +2325,13 @@ describe('second resolver rejection', () => {
     expect(await submitRejection(lost, form)).toEqual({ ...lost, checked: true });
     expect(requests).toHaveLength(count);
     actor = asResolver(resolver);
+    await checkReceiptGuards(form, 'reject', lost, record.decidedAt);
     expect(await submitRejection(lost, form)).toEqual({
       kind: 'RESOLUTION_RECORDED',
       recordedAt: record.decidedAt,
       submissionId: form.get('submission'),
     });
+    expect(onReceipt).toHaveBeenCalledTimes(1);
     expect(onReject).toHaveBeenCalledTimes(1);
   });
 
@@ -2273,12 +2347,13 @@ describe('second resolver rejection', () => {
     form.set('reason', 'دلیل دیگر');
     expect(await submitRejection(lost, form)).toEqual(lost);
     form.set('reason', rejectionReason);
+    onReceipt = () => Response.json(boundReceipt(form, 'reject', receipt.decidedAt));
     expect(await submitRejection(lost, form)).toEqual({
       kind: 'CONFIRMED',
       submissionId: form.get('submission'),
     });
     expect(onReject).toHaveBeenCalledTimes(1);
-    expect(requests.at(-1)?.url.pathname).toBe(detailPath(0));
+    expect(requests.at(-1)?.url.pathname).toBe(REJECT + '/receipt');
   });
 
   it('retries the same key across both queues while still pending', async () => {
@@ -2362,6 +2437,7 @@ describe('simulated refund proposal', () => {
     const fresh = await proposalForm();
     expect(fresh.get('submission')).not.toBe(stale.get('submission'));
     expect(await submitProposal(idle, fresh)).toEqual({ kind: 'CONFIRMED' });
+    onReceipt = () => Response.json(boundReceipt(fresh, 'propose', receipt.proposedAt));
     expect(await submitProposal(idle, fresh)).toEqual({ kind: 'CONFIRMED' });
     expect(onPropose).toHaveBeenCalledTimes(1);
   });
@@ -2378,6 +2454,7 @@ describe('simulated refund proposal', () => {
       return Response.json(receipt);
     });
     expect(await submitProposal(idle, form)).toEqual({ kind: 'CONFIRMED' });
+    onReceipt = () => Response.json(boundReceipt(tab, 'propose', receipt.proposedAt));
     expect(await submitProposal(idle, tab)).toEqual({ kind: 'CONFIRMED' });
     tab.set('evidenceReference', 'private-other');
     expect(await submitProposal(idle, tab)).toEqual({ kind: 'CONFLICT' });
@@ -2424,11 +2501,13 @@ describe('simulated refund proposal', () => {
     expect(await submitProposal(lost, form)).toEqual({ ...lost, checked: true });
     expect(requests).toHaveLength(count);
     actor = asResolver(resolver);
+    await checkReceiptGuards(form, 'propose', lost, record.proposedAt);
     expect(await submitProposal(lost, form)).toEqual({
       kind: 'RESOLUTION_RECORDED',
       recordedAt: record.proposedAt,
       submissionId: form.get('submission'),
     });
+    expect(onReceipt).toHaveBeenCalledTimes(1);
     expect(onPropose).toHaveBeenCalledTimes(1);
   });
 
@@ -2448,6 +2527,7 @@ describe('simulated refund proposal', () => {
       expect(await submitProposal(lost, form)).toEqual(lost);
     }
     detailResponse = { ...open, resolutions: [receipt] };
+    onReceipt = () => Response.json(boundReceipt(form, 'propose', receipt.proposedAt));
     expect(await submitProposal(lost, form)).toEqual({
       kind: 'CONFIRMED',
       submissionId: form.get('submission'),

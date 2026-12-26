@@ -26,10 +26,10 @@ async function attempt(
   if (form.getAll(CSRF_FIELD).length !== 1 || !verifyCsrf(session, form).ok)
     return { kind: 'REFUSED', reason: 'CSRF' };
   const rawReason = form.get('reason');
+  // Native form submissions and the status button can encode the same
+  // textarea with different line endings. Bind both to the same reason.
   const reason = reasonSchema.safeParse(
-    operation === 'requeue' && typeof rawReason === 'string'
-      ? rawReason.replace(/\r\n?/g, '\n')
-      : rawReason,
+    typeof rawReason === 'string' ? rawReason.replace(/\r\n?/g, '\n') : rawReason,
   );
   const ticket = form.get('ticket');
   const submissionId = form.get(SUBMISSION_FIELD);

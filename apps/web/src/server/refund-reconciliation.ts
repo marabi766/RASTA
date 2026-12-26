@@ -166,7 +166,7 @@ export type RefundDetail = {
     escalatedAt: string;
     submissionId: string;
     historyDigest: string;
-    pendingDigest: string | null;
+    pending: { digest: string; resolutionId: string; recordedAt: string } | null;
   } | null;
   requeuedAt: string[];
   earlierRejections: {
@@ -411,12 +411,16 @@ async function readDetail(
             history: resolutions.filter((entry) => entry !== pending),
           }),
           historyDigest: requestDigest(session, PROPOSE_PURPOSE, { resolutions }),
-          pendingDigest: pending
-            ? requestDigest(session, PROPOSE_PURPOSE, {
-                providerOutcome: pending.providerOutcome,
-                evidenceReference: pending.evidenceReference,
-                reason: pending.reason,
-              })
+          pending: pending
+            ? {
+                resolutionId: pending.id,
+                recordedAt: pending.proposedAt,
+                digest: requestDigest(session, PROPOSE_PURPOSE, {
+                  providerOutcome: pending.providerOutcome,
+                  evidenceReference: pending.evidenceReference,
+                  reason: pending.reason,
+                }),
+              }
             : null,
         }
       : null;
@@ -782,6 +786,13 @@ export const refundObservation = z.strictObject({
   reason: z.string().trim().min(3).max(500),
 });
 
+function proposalBody(
+  body: z.infer<typeof refundObservation>,
+  target: { taskId: string; escalatedAt: string },
+): Record<string, string> {
+  return { ...body, expectedTaskId: target.taskId, expectedEscalatedAt: target.escalatedAt };
+}
+
 export async function proposeRefund(
   session: WebSession,
   ticket: FormDataEntryValue | null,
@@ -799,8 +810,8 @@ export async function proposeRefund(
   )
     return { kind: 'STALE' };
   if (checkOnly) {
-    // A status lookup must never POST on a cache miss. Only accept the next
-    // resolution after the exact history seen when this ticket was issued.
+    // History identifies the candidate. Only economic can verify that the
+    // original key, actor and request produced this exact resolution.
     const target = open(signed.target, statusKey(session, signed.submissionId), proposalLocator);
     if (!target) return { kind: 'STALE' };
     try {
@@ -835,7 +846,18 @@ export async function proposeRefund(
             Date.parse(entry.decidedAt) < Date.parse(entry.proposedAt))
       )
         return { kind: 'STALE' };
-      return { kind: 'RESOLUTION_RECORDED', recordedAt: entry.proposedAt };
+      return verifyResolutionReceipt(
+        session,
+        {
+          operation: 'propose',
+          paymentIntentId: target.paymentIntentId,
+          submissionId,
+          resolutionId: entry.id,
+          recordedAt: entry.proposedAt,
+        },
+        proposalBody(body, target),
+        checkOnly,
+      );
     } catch (error) {
       if (!(error instanceof GatewayRequestError)) throw error;
       return { kind: 'UNAVAILABLE' };
@@ -850,10 +872,22 @@ export async function proposeRefund(
   if (result.kind !== 'OK' || !result.detail?.proposalTarget) return { kind: 'STALE' };
   const { paymentIntentId, proposalTarget: target } = result.detail;
   if (target.submissionId !== submissionId) return { kind: 'STALE' };
-  if (target.pendingDigest !== null)
-    return target.pendingDigest === requestDigest(session, PROPOSE_PURPOSE, body)
-      ? { kind: 'CONFIRMED' }
-      : { kind: 'CONFLICT' };
+  if (target.pending) {
+    if (target.pending.digest !== requestDigest(session, PROPOSE_PURPOSE, body))
+      return { kind: 'CONFLICT' };
+    return verifyResolutionReceipt(
+      session,
+      {
+        operation: 'propose',
+        paymentIntentId,
+        submissionId,
+        resolutionId: target.pending.resolutionId,
+        recordedAt: target.pending.recordedAt,
+      },
+      proposalBody(body, target),
+      checkOnly,
+    );
+  }
 
   const receipt = proposal.refine(
     (entry) =>
@@ -875,7 +909,7 @@ export async function proposeRefund(
     paymentIntentId,
     'resolutions',
     submissionId,
-    { ...body, expectedTaskId: target.taskId, expectedEscalatedAt: target.escalatedAt },
+    proposalBody(body, target),
     receipt,
   );
 }
@@ -1081,9 +1115,18 @@ export async function rejectRefundProposal(
         );
         const entry = matches[0];
         if (matches.length === 1 && entry?.decidedAt && receipt.safeParse(entry).success)
-          return checkOnly
-            ? { kind: 'RESOLUTION_RECORDED', recordedAt: entry.decidedAt }
-            : { kind: 'CONFIRMED' };
+          return verifyResolutionReceipt(
+            session,
+            {
+              operation: 'reject',
+              paymentIntentId: signed.paymentIntentId,
+              submissionId,
+              resolutionId: entry.id,
+              recordedAt: entry.decidedAt,
+            },
+            { reason },
+            checkOnly,
+          );
       }
     } catch (error) {
       if (!(error instanceof GatewayRequestError)) throw error;
@@ -1099,6 +1142,43 @@ export async function rejectRefundProposal(
     { reason },
     receipt,
   );
+}
+
+// The receipt endpoints only read completed, bound commands. A miss, a lost
+// grant or any disagreement must leave the original outcome unconfirmed.
+async function verifyResolutionReceipt(
+  session: WebSession,
+  expected: {
+    operation: 'propose' | 'reject';
+    paymentIntentId: string;
+    submissionId: string;
+    resolutionId: string;
+    recordedAt: string;
+  },
+  body: Record<string, string>,
+  checkOnly: boolean,
+): Promise<ReconciliationState> {
+  const command =
+    expected.operation === 'propose'
+      ? 'resolutions'
+      : `resolutions/${encodeURIComponent(expected.resolutionId)}/reject`;
+  const answer = await writeThroughGateway(session, {
+    path: `/v1/payment-intents/${encodeURIComponent(expected.paymentIntentId)}/reconciliation/${command}/receipt`,
+    submissionId: expected.submissionId,
+    body,
+    schema: z.strictObject({
+      operation: z.literal(expected.operation),
+      submissionId: z.literal(expected.submissionId),
+      paymentIntentId: z.literal(expected.paymentIntentId),
+      resolutionId: z.literal(expected.resolutionId),
+      recordedAt: z.literal(expected.recordedAt),
+    }),
+    mapping: { paths: {} },
+  });
+  if (answer.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
+  return checkOnly
+    ? { kind: 'RESOLUTION_RECORDED', recordedAt: answer.data.recordedAt }
+    : { kind: 'CONFIRMED' };
 }
 
 async function sendCommand(
