@@ -1,9 +1,9 @@
 // Build asset-service and economic-service from the same checkout first.
 // node --test --test-concurrency=1 scripts/province-issuance-flow.test.mjs
 import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { journalStorage } from './__tests__/province-reward-journal.mjs';
 
 const asset = createRequire(new URL('../services/asset-service/package.json', import.meta.url));
 const economic = createRequire(
@@ -18,6 +18,9 @@ const { createSystemContext, getContext, runWithContext } = economic('@rasta/nes
 const { LocalIntegrationModule } = economic('./dist/local-integration.module.js');
 const { RewardFixtureJournal } = economic('./dist/reward/fixture-journal.js');
 const { RewardFixtureRecovery } = economic('./dist/reward/fixture-recovery.js');
+const { createPendingFixtureDirectory, openPendingFixtureStore } = economic(
+  './dist/reward/fixture-store.js',
+);
 const { LocalIssuanceDispatcher } = economic('./dist/reward/issuance-dispatcher.js');
 const { IssuancePostingSimulation } = economic('./dist/reward/issuance-posting-simulation.js');
 
@@ -151,6 +154,19 @@ function unusedPurchase() {
   };
 }
 
+function localJournalStore(t) {
+  // node --test leaves NODE_ENV unset. Never override an explicit environment.
+  if (process.env.NODE_ENV === undefined) {
+    process.env.NODE_ENV = env.NODE_ENV;
+    t.after(() => {
+      delete process.env.NODE_ENV;
+    });
+  }
+  const directory = createPendingFixtureDirectory();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return () => openPendingFixtureStore(directory);
+}
+
 async function rewards(t, readOwner, { restoreIssuances, options = env } = {}) {
   const reads = [];
   const resolved = [];
@@ -280,18 +296,18 @@ test('asset evidence credits only the owner once and compensates the capped gran
   assertOwnerAward(flow, -30);
 });
 
-test('a journal restart replays the pending award and preserves one compensation', async (t) => {
+test('reopening the journal replays one pending award and preserves one compensation', async (t) => {
   const scope = { organizationId };
-  const store = journalStorage(organizationId);
-  const restoreIssuances = { ...scope, store, asOf };
+  const reopen = localJournalStore(t);
   const source = insuranceSource(() => active);
   const issue = await signal(source, 'ISSUED');
   const batch = { ...scope, purchases: [], issuances: [issue] };
 
   await runWithContext(system(), async () => {
     const first = await rewards(t, source.readIssuance);
+    const initial = reopen();
     // Interrupt between saving the award and acknowledging the delivery.
-    const interrupted = new RewardFixtureJournal({ ...store, remove: () => false }, env);
+    const interrupted = new RewardFixtureJournal({ ...initial, remove: () => false }, env);
     assert.equal(interrupted.stage(batch, asOf), true);
     assert.deepEqual(await interrupted.resume(scope, first.recovery), {
       purchases: [],
@@ -299,8 +315,10 @@ test('a journal restart replays the pending award and preserves one compensation
       retry: false,
       acknowledged: false,
     });
-    const pending = store.read(organizationId);
+    const pending = initial.read(organizationId);
+    const saved = initial.readIssuances(organizationId);
     assert.ok(pending);
+    assert.ok(saved);
     assert.deepEqual(first.reads, [ownerRead()]);
     assert.deepEqual(first.resolved, [issued]);
     assertOwnerAward(first);
@@ -308,6 +326,8 @@ test('a journal restart replays the pending award and preserves one compensation
 
     let snapshot = active;
     const rebound = insuranceSource(() => snapshot);
+    const store = reopen();
+    const restoreIssuances = { ...scope, store, asOf };
     const restart = (restore = restoreIssuances, options = env) =>
       rewards(t, rebound.readIssuance, { restoreIssuances: restore, options });
     const rejected = (...args) =>
@@ -315,16 +335,16 @@ test('a journal restart replays the pending award and preserves one compensation
     for (const caller of [system(otherTenant), user(), producer(), { ...system(), roles: [] }]) {
       await runWithContext(caller, () => rejected());
     }
-    // Even a misrouted, otherwise valid checkpoint cannot cross tenants.
-    const saved = store.readIssuances(organizationId);
-    assert.ok(saved);
-    await runWithContext(system(otherTenant), () =>
-      rejected({
+    await runWithContext(system(otherTenant), async () => {
+      assert.equal(store.readIssuances(otherTenant), null);
+      await rejected({ ...restoreIssuances, organizationId: otherTenant });
+      // Even a misrouted, otherwise valid checkpoint cannot cross tenants.
+      await rejected({
         ...restoreIssuances,
         organizationId: otherTenant,
         store: { ...store, readIssuances: () => saved },
-      }),
-    );
+      });
+    });
     await rejected(null);
     await rejected({ ...restoreIssuances, asOf: new Date(NaN) });
     await rejected(restoreIssuances, {
@@ -332,7 +352,6 @@ test('a journal restart replays the pending award and preserves one compensation
       RASTA_PROVINCE_PROFILE: { ...env.RASTA_PROVINCE_PROFILE, provinceId: 'other-province' },
     });
     await rejected({ ...restoreIssuances, asOf: new Date('2026-03-30T00:00:00Z') });
-    await rejected({ ...restoreIssuances, store: journalStorage(organizationId) });
     await rejected({ ...restoreIssuances, store: { ...store, readIssuances: () => 'corrupt' } });
     assert.equal(store.read(organizationId), pending);
     assert.equal(store.readIssuances(organizationId), saved);
@@ -373,8 +392,11 @@ test('a journal restart replays the pending award and preserves one compensation
     assertOwnerAward(second, -30);
     await second.close();
 
-    await rejected({ ...restoreIssuances, asOf: new Date(issued.issuedAt) });
-    const third = await restart();
+    const restored = { ...scope, store: reopen(), asOf };
+    assert.equal(restored.store.read(organizationId), null);
+    assert.equal(restored.store.readPurchases(organizationId), null);
+    await rejected({ ...restored, asOf: new Date(issued.issuedAt) });
+    const third = await restart(restored);
     assertOwnerAward(third, -30);
     assert.deepEqual(await third.deliver(revoke), { status: 'REPLAY', addedPoints: 0 });
     snapshot = active;
@@ -384,6 +406,63 @@ test('a journal restart replays the pending award and preserves one compensation
     assertOwnerAward(third, -30);
   });
 });
+
+for (const [label, evidence] of [
+  ['unverified', { ...issued, verified: false }],
+  ['foreign tenant', { ...issued, organizationId: otherTenant }],
+]) {
+  test(`reopened delivery with ${label} evidence leaves no grant`, async (t) => {
+    const reopen = localJournalStore(t);
+    const scope = { organizationId };
+    const issue = await signal(
+      insuranceSource(() => active),
+      'ISSUED',
+    );
+    await runWithContext(system(), async () => {
+      const first = await rewards(t, () => {
+        throw new Error('Owner unavailable');
+      });
+      const journal = new RewardFixtureJournal(reopen(), env);
+      assert.equal(journal.stage({ ...scope, purchases: [], issuances: [issue] }, asOf), true);
+      assert.deepEqual(await journal.resume(scope, first.recovery), {
+        purchases: [],
+        issuances: [{ status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' }],
+        retry: true,
+        acknowledged: false,
+      });
+      assert.deepEqual(first.reads, [ownerRead()]);
+      assert.deepEqual(first.resolved, []);
+      assert.deepEqual(first.history(), []);
+      await first.close();
+
+      // Only a delivery survived the outage. Recheck its owner before any award.
+      const store = reopen();
+      assert.ok(store.read(organizationId));
+      assert.equal(store.readIssuances(organizationId), null);
+      const second = await rewards(t, () => evidence);
+      const resumed = new RewardFixtureJournal(store, env);
+      assert.deepEqual(await resumed.resume(scope, second.recovery), {
+        purchases: [],
+        issuances: [unconfirmed],
+        retry: false,
+        acknowledged: true,
+      });
+      assert.deepEqual(second.reads, [ownerRead()]);
+      assert.deepEqual(second.resolved, []);
+      for (const caller of [user(), user(otherTenant)]) {
+        assert.equal(second.statement(caller), null);
+        assert.deepEqual(second.history(caller), []);
+      }
+      await second.close();
+
+      const final = reopen();
+      assert.equal(final.read(organizationId), null);
+      for (const tenant of [organizationId, otherTenant]) {
+        runWithContext(system(tenant), () => assert.equal(final.readIssuances(tenant), null));
+      }
+    });
+  });
+}
 
 test('duplicate revocations overtake an in-flight owner read without creating a grant', async (t) => {
   const started = Promise.withResolvers();
