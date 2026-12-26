@@ -2992,12 +2992,17 @@ it('replays only the authenticated decline without placing or releasing a second
 });
 
 describe('in-process payment callback', () => {
+  const providerTimeoutMs = 100;
+
   function delivery(
     f: Omit<ReturnType<typeof retry>, 'request'>,
     kind: ClaimedTask['kind'],
     mock: MockPaymentProvider,
   ) {
-    Object.assign(f.env, { NODE_ENV: 'test' });
+    Object.assign(f.env, {
+      NODE_ENV: 'test',
+      ECONOMIC_PAYMENT_PROVIDER_TIMEOUT_MS: providerTimeoutMs,
+    });
     const worker = recoveryWorker(f, kind, mock);
     const context = createSystemContext({ correlationId: 'local-callback', organizationId });
     const notice = {
@@ -3034,6 +3039,63 @@ describe('in-process payment callback', () => {
     expect(lookup).toHaveBeenCalledTimes(1);
     expect(worker.ownership.finish).toHaveBeenCalledTimes(1);
     expect(worker.tasks.recordOutcome).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds a late status read and requires fresh, matching evidence before posting once', async () => {
+    const store = new MockPaymentProviderFixtureStore();
+    const { mock, status } = await recordedRefund(new MockPaymentProvider(0, store));
+    const f = recovery('REFUND', originalTerms);
+    const worker = delivery(f, 'REFUND', mock);
+    const slow = new MockPaymentProvider(providerTimeoutMs * 2, store);
+    const lookup = jest
+      .spyOn(mock, 'getRefundStatus')
+      .mockImplementationOnce((query) => slow.getRefundStatus(query))
+      .mockResolvedValueOnce({
+        ...worker.query,
+        ...status,
+        amountMinor: originalTerms.amountMinor + 1n,
+      });
+    const authorize = jest.spyOn(mock, 'authorize');
+    const capture = jest.spyOn(mock, 'capture');
+    const refund = jest.spyOn(mock, 'refund');
+
+    jest.useFakeTimers();
+    try {
+      const completed = jest.fn();
+      const first = worker.deliver().then(completed);
+      await jest.advanceTimersByTimeAsync(providerTimeoutMs);
+      expect(completed).toHaveBeenCalledWith('noop');
+      await first;
+      expect(lookup).toHaveBeenCalledTimes(1);
+      // The late positive answer cannot revive a finished callback.
+      await jest.advanceTimersByTimeAsync(providerTimeoutMs);
+    } finally {
+      jest.useRealTimers();
+    }
+
+    await expect(worker.deliver()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(f.intent.failureReason).toBe(REFUND_UNKNOWN);
+    expect(worker.tasks.retryLater).not.toHaveBeenCalled();
+    expect(worker.ownership.finish).not.toHaveBeenCalled();
+    expect(worker.ownership.escalate).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+
+    await expect(worker.deliver()).resolves.toBe('resolved_refunded');
+    await expect(worker.deliver()).resolves.toBe('noop');
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(worker.tasks.recordOutcome).toHaveBeenCalledTimes(1);
+    expect(worker.ownership.finish).toHaveBeenCalledTimes(1);
+    expect(f.release).toHaveBeenCalledTimes(1);
+    expect(f.ledger.reverse).toHaveBeenCalledTimes(1);
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(authorize).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+    expect(refund).not.toHaveBeenCalled();
+    expect(store.refundCount).toBe(1);
   });
 
   it('posts one balanced reversal across lease loss, redelivery and late duplicates', async () => {

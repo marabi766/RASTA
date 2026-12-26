@@ -737,6 +737,78 @@ async function prepareHeldWallet(): Promise<number> {
 const retryDisclosure = 'تلاش دوباره برای دریافت اطلاعات روش پرداخت';
 const paymentActions = /name="amountMinor"|رها کردن و ثبت درخواست تازه/;
 
+const lookupId = 'wallet-payment-lookup';
+
+it('looks up a known off-page ID from a held wallet without resubmitting the top-up', async () => {
+  const before = await prepareHeldWallet();
+  const query = {
+    ctx: pageContext(session()),
+    unresolved: 'true',
+    paymentCursor: 'PAY-OLD',
+    transactionType: 'WALLET_TOP_UP',
+  };
+  const html = await render({
+    ...query,
+    providerReference: payment.providerReference,
+    amountMinor: '123',
+    release: 'stale',
+  });
+  const form = html.match(/<form[^>]*id="wallet-payment-lookup"[^>]*>.*?<\/form>/s)?.[0] ?? '';
+  expect(form).toContain('method="get"');
+  expect(form).toContain('action="/wallet#payment-history"');
+  expect(form).toContain('شناسهٔ پرداخت رستا');
+  expect(form).not.toMatch(/providerReference|private-reference|amountMinor|release|stale/);
+  const input = form.match(/<input[^>]*name="paymentId"[^>]*>/)?.[0] ?? '';
+  expect(input).toContain('required=""');
+  expect(input).toContain('dir="ltr"');
+  expect(input).toContain('maxLength="52"');
+  const pattern = new RegExp(`^(?:${input.match(/pattern="([^"]+)"/)?.[1]})$`, 'v');
+  expect(payment.id).toMatch(pattern);
+  expect('PAY_01JBQ15YA7ACRNNTCKEPWTZCXQ').toMatch(pattern);
+  expect('PAY-A/refund').not.toMatch(pattern);
+  expect('private-reference').not.toMatch(pattern);
+  expect(detailReads()).toEqual([]);
+  const fields = historyRefreshFields(form);
+  expect(fields).toEqual(query);
+
+  detailResponse = () => Response.json(pending);
+  const waiting = await render({ ...fields, paymentId: payment.id });
+  expect(waiting).not.toContain(lookupId);
+  expect(waiting).not.toContain(creditPosted);
+  expect(creditReads()).toEqual([]);
+  detailResponse = () => Response.json(payment);
+  const posted = await render(noticeRefreshFields(waiting));
+  const repeated = await render(noticeRefreshFields(posted));
+  for (const result of [posted, repeated]) {
+    expect(result).toContain(creditPosted);
+    expect(result).toMatch(/<button[^>]*disabled[^>]*>افزایش موجودی نمایشی<\/button>/);
+  }
+  expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
+  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+  expectReadOnlyRequests(requests.slice(before));
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+});
+
+it('limits payment lookup to a held, disclosed wallet and an eligible history read', async () => {
+  const ctx = pageContext(session());
+  expect(await render({ ctx })).not.toContain(lookupId);
+  const before = await prepareHeldWallet();
+  expect(await render({ ctx: 'forged' })).not.toContain(lookupId);
+  expect(await render({ ctx, paymentId: ['PAY-A', 'PAY-B'] })).not.toContain(lookupId);
+  expect(await render({ ctx, paymentCursor: 'invalid' })).not.toContain(lookupId);
+  expect(await render({ ctx, refundSelection: 'invalid' })).not.toContain(lookupId);
+  items = [{ ...payment, organizationId: 'ORG-B' }];
+  expect(await render({ ctx })).not.toContain(lookupId);
+  historyResponse = () => Response.json({}, { status: 403 });
+  expect(await render({ ctx })).not.toContain(lookupId);
+  historyResponse = unavailable;
+  expect(await render({ ctx })).toContain(lookupId);
+  providerResponse = unavailable;
+  expect(await render({ ctx })).not.toContain(lookupId);
+  expect(detailReads()).toEqual([]);
+  expectReadOnlyRequests(requests.slice(before));
+});
+
 it('retries disclosure by scoped GET and verifies the returned payment separately from its posting', async () => {
   const before = await prepareHeldWallet();
   const selected = {
@@ -1038,6 +1110,71 @@ it.each([200, 400, 401, 403, 404])(
     expect(html).not.toMatch(/PAY-A|WLT-B|name="paymentId"/);
     expect(detailReads()).toEqual([]);
     expect(creditReads()).toEqual([]);
+  },
+);
+
+it.each([{}, { unresolved: 'true' }, { pendingRefund: 'true' }])(
+  'checks the hidden next payment before reporting a credit and permits later confirmation %j',
+  async (filter) => {
+    const before = await prepareHeldWallet();
+    const query = { ...filter, ctx: pageContext(session()), paymentId: payment.id };
+    const visible = Array.from({ length: 10 }, (_, index) => ({
+      ...refund,
+      id: `PAY-${index}`,
+      transactionId: `TXN-${index}`,
+    }));
+    const conflicts = [
+      { amountMinor: '12345' },
+      { createdAt: '2026-10-10T08:00:00.000Z' },
+      { transactionId: 'TXN-OTHER' },
+      { capturedAt: '2026-10-10T09:00:00.000001Z' },
+    ];
+    for (const patch of conflicts) {
+      items = [...visible, { ...refund, ...patch }];
+      const html = await render(query);
+      expect(html).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+      expect(html).not.toContain(creditPosted);
+      expect(html).not.toMatch(/PAY-A|TXN-|private-reference|name="paymentId"/);
+      expect(html).not.toContain(formatMoney('12345'));
+    }
+    expect(creditReads()).toEqual([]);
+    items = [...visible, refund];
+    detailResponse = () =>
+      Response.json({ ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' });
+    const confirmed = await render(query);
+    const rechecked = await render(noticeRefreshFields(confirmed));
+    for (const html of [confirmed, rechecked]) {
+      expectOriginalCreditLink(html);
+      expect(html).toContain(reversalPosted);
+      expect(html).toContain('paymentCursor=PAY-9');
+      expect(html).toMatch(/<input(?=[^>]*name="amountMinor")(?=[^>]*readonly)[^>]*>/i);
+      expect(html).toMatch(/<button[^>]*disabled[^>]*>افزایش موجودی نمایشی<\/button>/);
+    }
+    expect(detailReads()).toEqual(Array(conflicts.length + 2).fill('/v1/payment-intents/PAY-A'));
+    expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+    expectReadOnlyRequests(requests.slice(before));
+    expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+  },
+);
+
+it.each([
+  [{ ...pending, status: 'AUTHORIZED' }, pending],
+  [{ ...pending, status: 'FAILED' }, payment],
+  [{ ...awaitingReversal, capturedAt: createdAt }, payment],
+  [{ ...reconciled, capturedAt: createdAt }, payment],
+  [reconciled, { ...reconciled, refundedAt: '2026-10-10T10:00:00.001Z' }],
+  [{ ...refund, transactionId: 'TXN-OTHER' }, payment],
+])(
+  'rejects a conflicting payment transition or posting on the current page %#',
+  async (listed, detail) => {
+    items = [listed];
+    detailResponse = () => Response.json(detail);
+    const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+    expect(html).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+    expect(html).not.toContain(creditPosted);
+    expect(html).not.toMatch(/TXN-|private-reference|name="paymentId"/);
+    expect(creditReads()).toEqual([]);
+    expectReadOnlyRequests();
   },
 );
 

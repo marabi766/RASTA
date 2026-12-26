@@ -16,7 +16,7 @@ import { financialReader, transactionIdentity } from './financial-read';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate, utcInstant } from './instant';
-import type { PaymentPage } from './payment-intents';
+import { PAYMENT_PAGE_SIZE, paymentPage, type PaymentPage } from './payment-intents';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import { IRR, MoneyInputError, moneyInputMessage, parseMoneyInput } from '@/lib/format';
 import { TOP_UP_FIELDS, type TopUpFormField, type TopUpFormValues } from '@/lib/wallet-fields';
@@ -253,7 +253,6 @@ export function fetchPaymentProvider(
   return read(session, '/v1/wallets/provider', () => providerSchema);
 }
 
-const HISTORY_PAGE_SIZE = 10;
 const paymentId = seedIdSchema(ID_PREFIXES.payment);
 const unresolvedBase = providerSchema.extend({
   id: paymentId,
@@ -287,7 +286,7 @@ const unresolvedIntent = z.discriminatedUnion('status', [
     ]),
   }),
 ]);
-const unresolvedPage = z.object({ items: z.array(unresolvedIntent).max(HISTORY_PAGE_SIZE + 1) });
+const unresolvedPage = z.object({ items: z.array(unresolvedIntent).max(PAYMENT_PAGE_SIZE + 1) });
 
 export async function fetchUnresolvedPaymentIntents(
   session: WebSession,
@@ -304,7 +303,7 @@ export async function fetchUnresolvedPaymentIntents(
   ) {
     return { kind: 'FORBIDDEN' };
   }
-  const query = new URLSearchParams({ limit: String(HISTORY_PAGE_SIZE + 1), unresolved: 'true' });
+  const query = new URLSearchParams({ limit: String(PAYMENT_PAGE_SIZE + 1), unresolved: 'true' });
   if (cursor) query.set('cursor', cursor);
   try {
     const response = await callGateway<unknown>({
@@ -328,20 +327,16 @@ export async function fetchUnresolvedPaymentIntents(
       }
       seen.add(row.id);
     }
-    const visible = items.slice(0, HISTORY_PAGE_SIZE).map((row) => ({
+    const rows = items.map((row) => ({
       id: row.id,
       createdAt: row.createdAt,
       amountMinor: row.amountMinor,
+      transactionId: row.transactionId,
+      capturedAt: row.capturedAt,
+      refundedAt: row.refundedAt,
       progress: row.status === 'CAPTURED' ? row.failureReason : row.status,
     }));
-    return {
-      kind: 'OK',
-      data: {
-        items: visible,
-        cursor,
-        nextCursor: items.length > HISTORY_PAGE_SIZE ? visible.at(-1)?.id : undefined,
-      },
-    };
+    return { kind: 'OK', data: paymentPage(rows, cursor) };
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;
     // A resolved, unknown or foreign boundary has the same refusal. Restart once

@@ -21,6 +21,7 @@ import {
   Section,
   TableScroll,
 } from '@/ui';
+import { PaymentIdField } from './PaymentIdField';
 import { walletFilters } from './transaction-navigation';
 
 const HISTORY = '/wallet#payment-history';
@@ -222,8 +223,20 @@ function Rows({
   }
 }
 
+function historyFields(context: string, fields: Record<string, string | undefined>): JSX.Element {
+  return (
+    <>
+      <ContextField context={context} />
+      {Object.entries(fields).map(([name, value]) =>
+        value ? <input key={name} type="hidden" name={name} value={value} /> : null,
+      )}
+    </>
+  );
+}
+
 export function PaymentHistory({
   result,
+  offerLookup,
   selection,
   review,
   refreshPaymentId,
@@ -235,6 +248,7 @@ export function PaymentHistory({
   refreshRequested,
 }: {
   result: ReadResult<PaymentPage>;
+  offerLookup: boolean;
   selection?: PaymentSelection;
   review?: { fields: RefundPaymentFields; returnHref: string };
   refreshPaymentId?: string;
@@ -298,11 +312,7 @@ export function PaymentHistory({
             {pendingRefund ? 'نمایش همهٔ سوابق' : 'فقط بازپرداخت‌های ناتمام'}
           </ButtonLink>
           <form id={PAYMENT_REFRESH_FORM_ID} method="get" action={HISTORY}>
-            <ContextField context={context} />
-            {Object.entries({ ...current, ...refreshSelection, paymentRefresh }).map(
-              ([name, value]) =>
-                value ? <input key={name} type="hidden" name={name} value={value} /> : null,
-            )}
+            {historyFields(context, { ...current, ...refreshSelection, paymentRefresh })}
             <Button type="submit" tone="secondary">
               {retry ? 'تلاش دوباره برای دریافت وضعیت پرداخت' : 'به‌روزرسانی وضعیت'}
             </Button>
@@ -316,6 +326,21 @@ export function PaymentHistory({
       }
     >
       {restarted && <Alert>فهرست تغییر کرده است. صفحهٔ اول دوباره بارگذاری شد.</Alert>}
+      {offerLookup && (
+        <form
+          id="wallet-payment-lookup"
+          method="get"
+          action={HISTORY}
+          dir="rtl"
+          className="flex flex-col gap-3 sm:flex-row sm:items-end"
+        >
+          {historyFields(context, current)}
+          <PaymentIdField />
+          <Button type="submit" tone="secondary">
+            بررسی وضعیت پرداخت
+          </Button>
+        </form>
+      )}
       {selection && (
         <PaymentDetailView
           result={selection.result}

@@ -23,6 +23,7 @@ import { bindLocalCallback } from './local-payment-callback';
 import { isMockReference } from './mock.provider';
 import { matchesPaymentWallet, matchesSimulatedProvider, sameRefundTarget } from './payment-replay';
 import type { PaymentProvider } from './provider';
+import { TimedPaymentProvider } from './provider-timeout';
 import {
   unknownRefundStatusSchema,
   refundTermsSchema,
@@ -207,7 +208,13 @@ export class PaymentReconciler {
       if (!wallet || !matchesPaymentWallet(intent, wallet)) {
         return mismatch('WALLET_MISMATCH', intent);
       }
-      const reply = await this.ask(task, intent, intent.providerReference);
+      // The local callback gate requires the bare fixture provider. Restore
+      // the normal deadline for its one status read after binding the fixture.
+      const reader =
+        callbackReference === undefined
+          ? this.provider
+          : new TimedPaymentProvider(this.provider, this.env.ECONOMIC_PAYMENT_PROVIDER_TIMEOUT_MS);
+      const reply = await this.ask(task, intent, intent.providerReference, reader);
       if (reply === 'PROVIDER_MISMATCH') {
         return mismatch(reply, intent);
       }
@@ -285,11 +292,12 @@ export class PaymentReconciler {
     task: ClaimedTask,
     intent: PaymentIntent,
     providerReference: string,
+    reader: Pick<PaymentProvider, 'getRefundStatus'>,
   ): Promise<ProviderRefundAnswer | 'PROVIDER_MISMATCH'> {
     const expected = refundAttempt(intent, providerReference, task.kind);
     const { simulated, ...query } = expected;
     try {
-      const said = await workerOperation(() => this.provider.getRefundStatus({ ...query }));
+      const said = await workerOperation(() => reader.getRefundStatus({ ...query }));
       assertWorkerActive();
       if (
         this.provider.simulated !== simulated ||
