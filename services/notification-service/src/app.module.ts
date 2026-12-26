@@ -42,13 +42,23 @@ import { PrismaService } from './prisma/prisma.service';
 import { NotificationRepository } from './notification/notification.repository';
 import { DispatcherConsumer } from './intake/dispatcher.consumer';
 import { ResolutionWorker } from './resolution/resolution.worker';
+import { assetPolicyStandingReader } from './resolution/policy-standing';
 import { IdentityHttpRecipientAdapter } from './recipients/identity-http.adapter';
 import { CachedRecipientPort } from './recipients/cached-recipient.port';
 import { RECIPIENT_PORT, type RecipientPort } from './recipients/recipient.port';
-import { rulesForProfile, subscribedTopics, type ActiveRules } from './rules/rules';
+import {
+  INSURANCE_RECORDED_RULE,
+  rulesForProfile,
+  subscribedTopics,
+  type ActiveRules,
+} from './rules/rules';
 import { withAddressScrubbing, type ScrubbedLogger } from './logging/scrub';
 import { ACTIVE_RULES, ENV, LOGGER, MAIL_CHANNEL, SCRUBBED_LOGGER } from './tokens';
-import { notificationItemBudgetMs, SMTP_TIMEOUT_PHASES } from './config/operation-budgets';
+import {
+  notificationItemBudgetMs,
+  resolutionItemBudgetMs,
+  SMTP_TIMEOUT_PHASES,
+} from './config/operation-budgets';
 import type { MailChannel } from './channels/mail.channel.port';
 import { SmtpMailChannel } from './channels/smtp.mail.channel';
 import { MailWorker } from './channels/mail.worker';
@@ -80,8 +90,8 @@ import {
  * is closed unless it says otherwise (AGENTS.md S-02), which is why the two
  * probes carry `@Public` with a stated reason and nothing else does. No route
  * here carries `@AllowService`: a service has no inbox. `InternalTokenService`
- * therefore serves two directions — it mints the `SERVICE` token
- * identity-service verifies, and it lets `AuthGuard` recognise (and refuse) a
+ * therefore serves two directions — it mints tenant-bound `SERVICE` tokens
+ * for identity and asset reads, and lets `AuthGuard` recognise (and refuse) a
  * service token on the inbox.
  *
  * ## The outbox, and why it arrived before the email channel
@@ -354,30 +364,51 @@ import {
 
     {
       provide: ResolutionWorker,
-      inject: [ENV, SCRUBBED_LOGGER, NotificationRepository, RECIPIENT_PORT],
+      inject: [
+        ENV,
+        SCRUBBED_LOGGER,
+        NotificationRepository,
+        RECIPIENT_PORT,
+        InternalTokenService,
+        ACTIVE_RULES,
+      ],
       useFactory: (
         env: NotificationEnv,
         logger: ScrubbedLogger,
         repository: NotificationRepository,
         recipients: RecipientPort,
-      ): ResolutionWorker =>
-        new ResolutionWorker(
+        tokens: InternalTokenService,
+        rules: ActiveRules,
+      ): ResolutionWorker => {
+        const insuranceEnabled = rules.has(INSURANCE_RECORDED_RULE.eventName);
+        if (insuranceEnabled && !env.ASSET_SERVICE_URL) {
+          logger.warn('ASSET_SERVICE_URL missing. Insurance recording notifications will defer.');
+        }
+        return new ResolutionWorker(
           repository,
           recipients,
           {
             pollIntervalMs: env.NOTIFICATION_RESOLUTION_POLL_INTERVAL_MS,
             batchSize: env.NOTIFICATION_RESOLUTION_BATCH_SIZE,
             leaseSeconds: env.NOTIFICATION_RESOLUTION_LEASE_SECONDS,
-            processingBudgetMs: notificationItemBudgetMs(
-              env.NOTIFICATION_IDENTITY_REQUEST_TIMEOUT_MS,
-            ),
+            processingBudgetMs: resolutionItemBudgetMs(env),
+            ...(insuranceEnabled && env.ASSET_SERVICE_URL
+              ? {
+                  readPolicyStanding: assetPolicyStandingReader({
+                    baseUrl: env.ASSET_SERVICE_URL,
+                    timeoutMs: env.NOTIFICATION_ASSET_REQUEST_TIMEOUT_MS,
+                    tokens,
+                  }),
+                }
+              : {}),
             backoffMaxSeconds: env.NOTIFICATION_RESOLUTION_BACKOFF_MAX_SECONDS,
             maxRecipients: env.NOTIFICATION_MAX_RECIPIENTS_PER_INTENT,
             inAppTtlDays: env.NOTIFICATION_IN_APP_TTL_DAYS,
             owner: `${SERVICE_NAME}@${hostname()}#${process.pid}`,
           },
           logger,
-        ),
+        );
+      },
     },
 
     {

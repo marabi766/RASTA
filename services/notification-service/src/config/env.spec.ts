@@ -319,6 +319,22 @@ describe('strict whole-number optional-zero settings', () => {
   });
 });
 
+it('validates the asset origin and reserves both sequential reads under one lease', () => {
+  expect(() => loadNotificationEnv({ ...REQUIRED, ASSET_SERVICE_URL: 'assets:3102' })).toThrow(
+    'ASSET_SERVICE_URL',
+  );
+  const source = {
+    ...REQUIRED,
+    ASSET_SERVICE_URL: 'https://assets.example.invalid',
+    NOTIFICATION_IDENTITY_REQUEST_TIMEOUT_MS: '1000',
+    NOTIFICATION_ASSET_REQUEST_TIMEOUT_MS: '2000',
+  };
+  const seconds = notificationItemBudgetMs(3000) / 1000;
+  const lease = 'NOTIFICATION_RESOLUTION_LEASE_SECONDS';
+  expect(() => loadNotificationEnv({ ...source, [lease]: String(seconds) })).toThrow(lease);
+  expect(loadNotificationEnv({ ...source, [lease]: String(seconds + 1) })[lease]).toBe(seconds + 1);
+});
+
 // The batch controls work per tick; it never multiplies an outstanding lease.
 it.each([
   ['NOTIFICATION_RESOLUTION_LEASE_SECONDS', 'NOTIFICATION_IDENTITY_REQUEST_TIMEOUT_MS', 1],

@@ -15,6 +15,7 @@ import type { NotificationEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
 import { claimNotices } from './insurance-claim-opened';
 import { insuranceRecorded } from './insurance-recorded';
+import { policyWorker } from './policy-worker';
 import { rewardGranted, rewardLevelChanged } from './reward-granted';
 import { refundEvents } from './refund-events';
 import { returnInspected } from './return-inspected';
@@ -1114,33 +1115,23 @@ describeWithKafka('event flow over Kafka', () => {
       const stale = insuranceRecorded(organizationId, 0);
       const current = { ...insuranceRecorded(organizationId, 2, stale.aggregateId), streamSeq: 2 };
       const other = insuranceRecorded(foreign, 2, stale.aggregateId);
-      const { worker, recipients } = wire(
+      const { repository, recipients } = wire(
         silentLogger,
-        {
-          readPolicyStanding: async ({ organizationId: tenant, assetId, policyId }) => {
-            if (policyId !== current.aggregateId || assetId !== current.payload.assetId) {
-              throw new Error('Unexpected policy lookup');
-            }
-            return tenant === organizationId
-              ? {
-                  transferred: false,
-                  counts: true,
-                  organizationId,
-                  assetId,
-                  policyId,
-                  ownershipGeneration: 2,
-                }
-              : {
-                  transferred: false,
-                  counts: false,
-                  assetId,
-                  policyId,
-                  reason: 'NOT_CURRENT_OWNER',
-                };
-          },
-        },
+        {},
         rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['insurance'] })),
         w.prisma,
+      );
+      const policy = {
+        transferred: false,
+        assetId: current.payload.assetId,
+        policyId: current.aggregateId,
+      };
+      const worker = await policyWorker(repository, recipients, silentLogger, (tenant) =>
+        Response.json(
+          tenant === organizationId
+            ? { ...policy, counts: true, organizationId, ownershipGeneration: 2 }
+            : { ...policy, counts: false, reason: 'NOT_CURRENT_OWNER' },
+        ),
       );
       const manager = newUserId();
       const muted = newUserId();
@@ -1188,6 +1179,14 @@ describeWithKafka('event flow over Kafka', () => {
       await worker.tick();
       await replayAndWait(INSURANCE_TOPIC, organizationId, current);
       await worker.tick();
+      expect(worker.requests).toHaveLength(3);
+      for (const event of [stale, other, current]) {
+        expect(worker.requests).toContainEqual({
+          organizationId: event.tenantId,
+          correlationId: event.correlationId,
+          url: `https://assets.example.invalid/v1/internal/assets/${policy.assetId}/insurance-policies/${policy.policyId}`,
+        });
+      }
 
       const rows = await rowsFor(w.prisma, organizationId);
       expect(rows.intents).toHaveLength(2);

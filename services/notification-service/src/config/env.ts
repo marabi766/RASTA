@@ -12,6 +12,7 @@ import {
 } from '@rasta/config';
 import {
   notificationItemBudgetMs,
+  resolutionItemBudgetMs,
   SMTP_TIMEOUT_PHASES,
   notificationOperationBudgets,
 } from './operation-budgets';
@@ -20,6 +21,7 @@ import {
 const { fixed, seal } = fixedEnvMessages();
 
 const LEASE_BUDGET = fixed('Worker lease must exceed the complete claimed-item admission budget');
+const resolutionRequestTimeoutMs = z.coerce.number().int().min(500).max(60_000).prefault(5_000);
 
 const SMTP_CREDENTIALS_PAIRED = fixed(
   'NOTIFICATION_SMTP_USER and NOTIFICATION_SMTP_PASSWORD must be set together or not at all',
@@ -104,13 +106,11 @@ export const notificationEnvSchema = baseEnvSchema
     /** Where recipient resolution goes. Never the gateway (D-007). */
     IDENTITY_SERVICE_URL: serviceUrlSchema,
 
-    /** Per-call ceiling on the identity request. */
-    NOTIFICATION_IDENTITY_REQUEST_TIMEOUT_MS: z.coerce
-      .number()
-      .int()
-      .min(500)
-      .max(60_000)
-      .prefault(5_000),
+    NOTIFICATION_IDENTITY_REQUEST_TIMEOUT_MS: resolutionRequestTimeoutMs,
+
+    /** Direct asset-service origin. Without it policy notifications stay pending. */
+    ASSET_SERVICE_URL: serviceUrlSchema.optional(),
+    NOTIFICATION_ASSET_REQUEST_TIMEOUT_MS: resolutionRequestTimeoutMs,
 
     /**
      * Hard ceiling on recipients per intent (ADR-054 § 1). A resolution that
@@ -231,11 +231,14 @@ export const notificationEnvSchema = baseEnvSchema
     NOTIFICATION_MAIL_FROM_NAME: z.string().prefault('رستا'),
   })
   .superRefine((env, ctx) => {
-    for (const [field, requestMs] of [
-      ['NOTIFICATION_RESOLUTION_LEASE_SECONDS', env.NOTIFICATION_IDENTITY_REQUEST_TIMEOUT_MS],
-      ['NOTIFICATION_MAIL_LEASE_SECONDS', SMTP_TIMEOUT_PHASES * env.NOTIFICATION_SMTP_TIMEOUT_MS],
+    for (const [field, budgetMs] of [
+      ['NOTIFICATION_RESOLUTION_LEASE_SECONDS', resolutionItemBudgetMs(env)],
+      [
+        'NOTIFICATION_MAIL_LEASE_SECONDS',
+        notificationItemBudgetMs(SMTP_TIMEOUT_PHASES * env.NOTIFICATION_SMTP_TIMEOUT_MS),
+      ],
     ] as const) {
-      if (env[field] * 1000 <= notificationItemBudgetMs(requestMs))
+      if (env[field] * 1000 <= budgetMs)
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: LEASE_BUDGET });
     }
 

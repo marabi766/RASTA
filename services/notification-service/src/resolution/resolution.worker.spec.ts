@@ -217,7 +217,15 @@ describe('policy recording at dispatch', () => {
   });
 
   it.each([
-    { transferred: false, counts: false, reason: 'NOT_CURRENT_OWNER' },
+    {
+      transferred: false,
+      counts: false,
+      assetId: standing.assetId,
+      policyId: standing.policyId,
+      reason: 'NOT_CURRENT_OWNER',
+    },
+    { ...standing, counts: false, reason: 'NOT_ACTIVE' },
+    { ...standing, counts: false, reason: 'NOT_FOLLOWING_VEHICLE' },
     { ...standing, organizationId: 'ORG-SEED-2' },
     { ...standing, assetId: 'AST-SEED-2' },
     { ...standing, policyId: 'INS_01ARZ3NDEKTSV4RRFFQ69G5FAV' },
@@ -240,6 +248,29 @@ describe('policy recording at dispatch', () => {
     },
     {
       read: async () => ({ ...standing, ownershipGeneration: undefined }),
+      reason: 'MALFORMED_RESPONSE',
+    },
+    {
+      read: async () => ({
+        ...standing,
+        counts: false,
+        reason: 'NOT_CURRENT_OWNER',
+        assetId: 'AST-SEED-2',
+        organizationId: undefined,
+      }),
+      reason: 'MALFORMED_RESPONSE',
+    },
+    {
+      read: async () => ({
+        ...standing,
+        counts: false,
+        reason: 'NOT_ACTIVE',
+        organizationId: 'ORG-SEED-2',
+      }),
+      reason: 'MALFORMED_RESPONSE',
+    },
+    {
+      read: async () => ({ ...standing, counts: false, reason: 'private upstream content' }),
       reason: 'MALFORMED_RESPONSE',
     },
   ])('defers without disclosing authority failures %#', async ({ read, reason }) => {
