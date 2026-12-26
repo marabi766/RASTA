@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import {
   amountMinorSchema,
   organizationIdSchema,
@@ -85,6 +86,26 @@ const approval = z.union([
 ]);
 const approvals = z.strictObject({ items: z.array(approval) });
 
+// A single panel value keeps receipt links distinct from an explicit request for all rounds.
+export const APPROVAL_HISTORY = '1';
+const receiptSelection = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
+export type ApprovalRound = z.infer<typeof approval> & {
+  requestNumber: number;
+  receiptTag?: string;
+};
+
+// Only match against the freshly authorized, validated history. No receipt IDs or prices in URLs.
+function issuedTermsTag(
+  rfq: RfqDetail,
+  item: Extract<z.infer<typeof approval>, { receipt: unknown }>,
+): string {
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify(['rfq-issued-terms/v1', rfq.organizationId, rfq.id, item.receipt, item.terms]),
+    )
+    .digest('base64url');
+}
+
 export function canReadRfqApprovalStatus(session: WebSession, rfq: RfqDetail): boolean {
   return (
     rfqApprovalStatusRegistered() &&
@@ -98,8 +119,14 @@ export function canReadRfqApprovalStatus(session: WebSession, rfq: RfqDetail): b
 export async function fetchRfqApprovalStatus(
   session: WebSession,
   rfq: RfqDetail,
-): Promise<ReadResult<z.infer<typeof approvals>>> {
+  selection: unknown = APPROVAL_HISTORY,
+): Promise<ReadResult<{ items: ApprovalRound[] }>> {
   if (!canReadRfqApprovalStatus(session, rfq)) return { kind: 'FORBIDDEN' };
+  if (
+    selection !== APPROVAL_HISTORY &&
+    (rfq.status !== 'AWARDED' || !receiptSelection.safeParse(selection).success)
+  )
+    return { kind: 'NOT_FOUND' };
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -129,7 +156,15 @@ export async function fetchRfqApprovalStatus(
       })
     )
       return { kind: 'MALFORMED', correlationId: response.correlationId };
-    return { kind: 'OK', data: parsed.data };
+    const items = parsed.data.items.map((item, index): ApprovalRound => ({
+      ...item,
+      requestNumber: parsed.data.items.length - index,
+      ...('receipt' in item ? { receiptTag: issuedTermsTag(rfq, item) } : {}),
+    }));
+    if (selection === APPROVAL_HISTORY) return { kind: 'OK', data: { items } };
+    const selected = items.find((item) => item.receiptTag === selection);
+    if (!selected) return { kind: 'NOT_FOUND' };
+    return { kind: 'OK', data: { items: [selected] } };
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;
     if (error.status === 403 || error.status === 404) return { kind: 'FORBIDDEN' };

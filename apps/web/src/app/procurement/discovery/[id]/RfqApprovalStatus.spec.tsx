@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
+import { expectNotDisclosed } from '@rasta/testing';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
@@ -131,6 +132,17 @@ const receipt = {
 };
 const issued = { ...rejected, status: 'APPROVED' as const, receipt };
 const receiptTitle = 'رسید صدور سفارش خرید';
+const openTerms = 'مشاهدهٔ شرایط ثبت‌شدهٔ این سفارش';
+const backToHistory = 'بازگشت به همهٔ درخواست‌های تأیید';
+const missingReceipt = 'شرایط ثبت‌شده برای این رسید در دسترس نیست.';
+const redacted = { ...rejected, terms: null };
+const confidentialTerms = [
+  ...Object.values(receipt),
+  terms.quotationId,
+  terms.supplierOrganizationId,
+  terms.unitPriceMinor,
+  terms.amountMinor,
+];
 const comparison = 'مقایسه با درخواست ردشدهٔ';
 const empty = 'درخواست تأییدی برای این استعلام ثبت نشده است.';
 const unavailable = 'مراحل تأیید خوانده نشد. دوباره تلاش کنید.';
@@ -141,11 +153,28 @@ function query(session = buyer): Record<string, string> {
 
 function page(
   params: Record<string, string | string[] | undefined> = query(),
+  id = rfq.id,
 ): Promise<React.JSX.Element> {
   return RfqPage({
-    params: Promise.resolve({ id: rfq.id }),
+    params: Promise.resolve({ id }),
     searchParams: Promise.resolve(params),
   });
+}
+
+function linkUrl(name: string): URL {
+  const link = screen.getByRole('link', { name });
+  return new URL(link.getAttribute('href') ?? '', window.location.href);
+}
+
+async function issuedLink(): Promise<URL> {
+  reply(awarded);
+  reply({ items: [issued, redacted] });
+  const view = render(
+    await page({ ...query(), status: awarded.status, cursor: 'saved-cursor', next: '/private' }),
+  );
+  const url = linkUrl(openTerms);
+  view.unmount();
+  return url;
 }
 
 afterEach(() => {
@@ -190,12 +219,164 @@ it('opens an awarded buyer receipt with the exact frozen terms and both stored i
   expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, root, endpoint]);
 });
 
+it('reopens only the issued round across refresh and returns to the scoped history without replay', async () => {
+  const url = await issuedLink();
+  const params = Object.fromEntries(url.searchParams);
+  const history = { ...query(), status: awarded.status, cursor: 'saved-cursor' };
+  expect(url.pathname).toBe('/procurement/discovery/' + rfq.id);
+  expect(url.hash).toBe('#rfq-approvals');
+  expect(params).toEqual({ ...history, approvals: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+  expectNotDisclosed(decodeURIComponent(url.href), confidentialTerms, { input: issued });
+
+  for (const items of [
+    [issued, redacted],
+    [redacted, issued, redacted],
+  ]) {
+    reply(awarded);
+    reply({ items });
+    const view = render(await page(params));
+    expect(screen.getByRole('heading', { name: 'درخواست ۲' })).toBeInTheDocument();
+    expect(screen.getByText(receipt.purchaseOrderId)).toBeInTheDocument();
+    expect(screen.getByText(receipt.approvalRequestId)).toBeInTheDocument();
+    expect(screen.getByText(terms.quotationId)).toBeInTheDocument();
+    expect(view.container).toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+    expect(view.container).toHaveTextContent('۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال');
+    expect(screen.queryByText('درخواست رد شد.')).toBeNull();
+    expect(screen.queryByRole('link', { name: openTerms })).toBeNull();
+    expect(Object.fromEntries(linkUrl(backToHistory).searchParams)).toEqual(history);
+    view.unmount();
+  }
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+    root,
+    endpoint,
+    root,
+    endpoint,
+    root,
+    endpoint,
+  ]);
+  expect(submitRfqApprovalPreview).not.toHaveBeenCalled();
+  expect(submitRfqApprovalRequest).not.toHaveBeenCalled();
+  expect(submitRfqApprovalReceiptLookup).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['empty history', []],
+  ['no receipt', [{ ...redacted, status: 'APPROVED' }]],
+  [
+    'another order',
+    [{ ...issued, receipt: { ...receipt, purchaseOrderId: 'PO_' + '5'.repeat(26) } }],
+  ],
+  [
+    'another approval',
+    [{ ...issued, receipt: { ...receipt, approvalRequestId: 'POA_' + '6'.repeat(26) } }],
+  ],
+  [
+    'different issue time',
+    [{ ...issued, receipt: { ...receipt, issuedAt: '2026-12-16T08:30:12.346Z' } }],
+  ],
+  ['another quotation', [{ ...issued, terms: { ...terms, quotationId: 'QOT_' + '7'.repeat(26) } }]],
+  ['changed prices', [{ ...issued, terms: { ...terms, unitPriceMinor: '2', amountMinor: '6' } }]],
+  ['changed revision', [{ ...issued, terms: { ...terms, revision: terms.revision + 1 } }]],
+] as const)('never falls back to another round on receipt refresh with %s', async (_, items) => {
+  const params = Object.fromEntries((await issuedLink()).searchParams);
+  reply(awarded);
+  reply({ items: [issued, redacted] });
+  const view = render(await page(params));
+  expect(view.container).toHaveTextContent('ریال');
+  reply(awarded);
+  reply({ items });
+  view.rerender(await page(params));
+  expect(screen.getByText(missingReceipt)).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: backToHistory })).toBeInTheDocument();
+  expect(view.container).not.toHaveTextContent(/ریال|PO_|POA_|QOT_/);
+  expectNotDisclosed(view.container.innerHTML, confidentialTerms, { input: issued });
+  expect(screen.queryByText(receiptTitle)).toBeNull();
+});
+
+it('rejects a receipt copied into another buyer context even when the identifiers coincide', async () => {
+  const params = Object.fromEntries((await issuedLink()).searchParams);
+  const other = {
+    ...buyer,
+    organizationId: 'ORG-C',
+    accessToken: actingAccessToken('ORG-C', ['PROCUREMENT_USER'], { rasta_uid: 'USR-test' }),
+  };
+  jest.mocked(currentSession).mockResolvedValue(other);
+  const otherAward = { ...awarded, organizationId: other.organizationId };
+  reply(otherAward);
+  const view = render(await page(params));
+  expect(screen.queryByText(step.label)).toBeNull();
+  reply(otherAward);
+  reply({ items: [issued] });
+  view.rerender(await page({ ...params, ctx: pageContext(other) }));
+  expect(screen.getByText(missingReceipt)).toBeInTheDocument();
+  expect(view.container).not.toHaveTextContent(/ریال|PO_|POA_|QOT_/);
+  expectNotDisclosed(view.container.innerHTML, confidentialTerms, { input: issued });
+  expect(
+    read.mock.calls
+      .filter(([request]) => request.path === endpoint)
+      .map(([request]) => request.credential.organizationId),
+  ).toEqual(['ORG-A', 'ORG-C']);
+});
+
+it('does not open a receipt against a different RFQ in the same organization', async () => {
+  const params = Object.fromEntries((await issuedLink()).searchParams);
+  const id = 'RFQ_' + '2'.repeat(26);
+  reply({ ...awarded, id });
+  reply({ items: [{ ...issued, terms: { ...terms, rfqId: id } }] });
+  const view = render(await page(params, id));
+  expect(screen.getByText(missingReceipt)).toBeInTheDocument();
+  expectNotDisclosed(view.container.innerHTML, confidentialTerms, { input: issued });
+  expect(view.container).not.toHaveTextContent('ریال');
+});
+
+it('clears the receipt on a denied refresh without showing a cached price', async () => {
+  const params = Object.fromEntries((await issuedLink()).searchParams);
+  reply(awarded);
+  reply({ items: [issued] });
+  const view = render(await page(params));
+  expect(screen.getByText(receipt.purchaseOrderId)).toBeInTheDocument();
+  reply(awarded);
+  read.mockRejectedValueOnce(new GatewayRequestError(403, 'COR-test'));
+  view.rerender(await page(params));
+  expect(
+    screen.getByText('دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.'),
+  ).toBeInTheDocument();
+  expectNotDisclosed(view.container.innerHTML, confidentialTerms, { input: issued });
+  expect(view.container).not.toHaveTextContent('ریال');
+});
+
+it('avoids reading other prices for pre-award, malformed, repeated or mixed receipt links', async () => {
+  const params = Object.fromEntries((await issuedLink()).searchParams);
+  if (!params.approvals) throw new Error('Missing receipt selection');
+  reply(rfq);
+  const view = render(await page(params));
+  expect(screen.getByText(missingReceipt)).toBeInTheDocument();
+  for (const extra of [
+    { approvals: receipt.approvalRequestId },
+    { approvals: [params.approvals, '1'] },
+    { evaluation: '1' },
+    { review: '1' },
+  ]) {
+    reply(awarded);
+    view.rerender(await page({ ...params, ...extra }));
+    expect(view.container).not.toHaveTextContent(/ریال|PO_|POA_|QOT_/);
+  }
+  expect(read.mock.calls.slice(2).map(([request]) => request.path)).toEqual([
+    root,
+    root,
+    root,
+    root,
+    root,
+  ]);
+});
+
 it('shows approval alone without disclosing any proof or money on an award', async () => {
   reply(awarded);
   reply({ items: [{ ...rejected, status: 'APPROVED', terms: null }] });
   const view = render(await page());
   expect(screen.getByText('درخواست تأیید شد.')).toBeInTheDocument();
   expect(screen.queryByText(receiptTitle)).toBeNull();
+  expect(screen.queryByRole('link', { name: openTerms })).toBeNull();
   expect(view.container).not.toHaveTextContent('ریال');
 });
 
@@ -214,6 +395,7 @@ it.each([
   ],
   ['premature issuance', awarded, [{ ...issued, receipt: { ...receipt, issuedAt: rfq.issuedAt } }]],
   ['rejected round', awarded, [{ ...rejected, receipt }]],
+  ['unredacted rejected round', awarded, [issued, rejected]],
   ['duplicate proof', awarded, [issued, issued]],
 ] as const)('withholds the receipt and prices for %s', async (_reason, detail, items) => {
   reply(detail);
@@ -492,8 +674,8 @@ it('compares quantities if both snapshots are disclosed, without inferring a uni
     kind: 'OK',
     data: {
       items: [
-        { ...pending, status: 'PENDING', terms },
-        { ...rejected, terms: earlier },
+        { ...pending, status: 'PENDING', terms, requestNumber: 2 },
+        { ...rejected, terms: earlier, requestNumber: 1 },
       ],
     },
   });
