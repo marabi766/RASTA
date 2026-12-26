@@ -111,21 +111,26 @@ function lookupForm(reference = issued.issuanceId, session = member()): FormData
   return form;
 }
 
+type IssuanceResponses = { statement?: Response; prefix?: Response };
+
 async function render(
   session: WebSession,
   data: unknown,
   status = 200,
   query: Record<string, string | string[]> = { ctx: pageContext(member()) },
-  statementResponse?: Response,
+  responses: IssuanceResponses = {},
 ): Promise<string> {
   jest.mocked(currentSession).mockResolvedValue(session);
   stubReads(gateway, session, data, status);
-  if (statementResponse) {
+  if (responses.statement || responses.prefix) {
     const read = gateway.getMockImplementation();
     if (!read) throw new Error('Missing fixture reader');
-    gateway.mockImplementation(async (...args) =>
-      String(args[0]) === issuanceUrl + '/statement' ? statementResponse : read(...args),
-    );
+    gateway.mockImplementation(async (...args) => {
+      const url = String(args[0]);
+      if (responses.statement && url === issuanceUrl + '/statement') return responses.statement;
+      if (responses.prefix && url === issuancePageUrl) return responses.prefix;
+      return read(...args);
+    });
   }
   const html = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(query) }));
   expect(nonStandardSpelling(html)).toBeNull();
@@ -930,6 +935,7 @@ describe('personal issuance pages', () => {
   const last = { ...fixture, history: [revoked], summary: totals };
   const filter = { ctx: pageContext(member()), issuance: 'compensated' };
   const next = 'صفحهٔ بعدی سابقهٔ صدور';
+  const previous = 'صفحهٔ قبلی سابقهٔ صدور';
   const reset = 'صفحهٔ اول سابقهٔ صدور';
   const retry = 'تلاش دوباره برای همین صفحه';
   const detailRetry = 'دریافت دوبارهٔ جزئیات این صدور';
@@ -955,9 +961,9 @@ describe('personal issuance pages', () => {
     data: unknown,
     query: Record<string, string> = filter,
     status = 200,
-    statementResponse?: Response,
+    responses?: IssuanceResponses,
   ): Promise<string> {
-    const html = await render(member(), data, status, query, statementResponse);
+    const html = await render(member(), data, status, query, responses);
     expect(html).not.toMatch(/private-first|private-second|nextCursor|[?&]cursor=/);
     return issuanceSection(html);
   }
@@ -1148,12 +1154,9 @@ describe('personal issuance pages', () => {
       const page = follow(await show(beforeReversalPage), next);
       gateway.mockClear();
       const statement = (): Response => Response.json({ source: 'FIXTURE', statement: reversal });
-      const outage = await show(
-        reversalPage,
-        { ...page, issuanceRef },
-        historyStatus,
-        detailStatus === 503 ? Response.json({}, { status: 503 }) : statement(),
-      );
+      const outage = await show(reversalPage, { ...page, issuanceRef }, historyStatus, {
+        statement: detailStatus === 503 ? Response.json({}, { status: 503 }) : statement(),
+      });
       const again = follow(outage, label);
       expect(again).toEqual({
         ...page,
@@ -1162,7 +1165,7 @@ describe('personal issuance pages', () => {
       });
       expect(outage).not.toContain(issuanceRef);
       expect(again.issuanceRef).not.toBe(issuanceRef);
-      const recovered = await show(reversalPage, again, 200, statement());
+      const recovered = await show(reversalPage, again, 200, { statement: statement() });
       expect(recovered.split('</form>')[0]).toMatch(
         /امتیاز آزمایشی این صدور.*۱۲٬۳۴۵.*−۱۲٬۳۴۵.*>۰</,
       );
@@ -1245,6 +1248,104 @@ describe('personal issuance pages', () => {
         ({ nextCursor }) => issuancePageUrl + '&cursor=' + nextCursor,
       ),
     ]);
+  });
+
+  async function backToSecond(): Promise<Record<string, string>> {
+    const start = await show(first);
+    expect(start).not.toContain(previous);
+    const middle = await show(second, follow(start, next));
+    expect(middle).not.toContain(previous);
+    expect(middle).toContain('در این صفحه موردی با این فیلتر پیدا نشد');
+    const end = await show(last, follow(middle, next));
+    const back = follow(end, previous);
+    expect(back).toEqual({ ...filter, issuancePage: expect.any(String) });
+    gateway.mockClear();
+    return back;
+  }
+
+  it('returns from page three to fresh compensation evidence on filtered page two', async () => {
+    const back = await backToSecond();
+    // Both the prefix and the target page acquired a reversal since the first read.
+    const updated = (page: typeof first) => ({
+      ...page,
+      summary: { ...totals, compensationPoints: '-2003', remainingPoints: '48' },
+      history: page.history.map((row, i) =>
+        i === 0 ? { ...row, compensationPoints: -1, remainingPoints: 0 } : row,
+      ),
+    });
+    const middle = await show(updated(second), back, 200, {
+      prefix: Response.json(updated(first)),
+    });
+    expect(middle).toMatch(
+      /کل سابقه.*۲٬۰۵۱.*−۲٬۰۰۳.*>۴۸<.*جمع امتیازهای ۱ مورد انتخاب‌شده در این صفحه.*−۱.*>۰<.*صدور ۲۶ \(باطل‌شده\)/,
+    );
+    expect(middle).not.toMatch(/صدور ۱ |صدور ۲۷|صدور ۵۱/);
+    expect(follow(middle, reset)).toEqual(filter);
+    expect(follow(middle, 'همه')).toEqual({ ctx: filter.ctx, issuancePage: back.issuancePage });
+    const reads = gateway.mock.calls.filter(([url]) => String(url).startsWith(issuanceUrl));
+    expect(reads.map(([url]) => String(url))).toEqual([issuancePageUrl, pageUrl]);
+    for (const [, init] of reads) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+      expect(headers.get('x-organization-id')).toBe(member().organizationId);
+    }
+    const end = await show({ ...last, summary: updated(second).summary }, follow(middle, next));
+    expect(end).toContain('صدور ۵۱ (باطل‌شده)');
+  });
+
+  it('withholds awards on return if the prefix, target order or fresh totals disagree', async () => {
+    const back = await backToSecond();
+    const swapped = (page: typeof first) => ({
+      ...page,
+      history: [page.history[1], page.history[0], ...page.history.slice(2)],
+    });
+    for (const [prefix, target] of [
+      [swapped(first), second],
+      [first, swapped(second)],
+      [{ ...first, summary: { ...totals, remainingPoints: '51' } }, second],
+      [
+        first,
+        { ...second, summary: { ...totals, compensationPoints: '-2002', remainingPoints: '49' } },
+      ],
+    ] as const) {
+      const error = await show(target, back, 200, { prefix: Response.json(prefix) });
+      expect(error).toContain('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد');
+      expect(error).not.toMatch(/جمع امتیاز|فیلتر سابقه|صفحهٔ بعدی/);
+      expect(follow(error, reset)).toEqual(filter);
+    }
+  });
+
+  it('rejects expired or foreign return links before any issuance read', async () => {
+    const back = await backToSecond();
+    const page = back.issuancePage;
+    if (!page) throw new Error('Missing previous page');
+    async function expectStale(session: WebSession): Promise<void> {
+      const html = await render(session, last, 200, { ...back, ctx: pageContext(session) });
+      const section = issuanceSection(html);
+      expect(section).toContain('پیوند این صفحه معتبر نیست');
+      expect(section).not.toMatch(/جمع امتیاز|۲٬۰۰۱|صدور ۵۱|فیلتر سابقه/);
+      expect(html).not.toContain(page);
+      expect(follow(section, reset)).toEqual({ ...filter, ctx: pageContext(session) });
+    }
+    await expectStale(member('ORG-B'));
+    await expectStale({ ...member(), issuedAt: member().issuedAt + 1 });
+    const otherActor = actingAccessToken('ORG-A', ['DRIVER'], {
+      sub: 'subject',
+      rasta_uid: 'USR-OTHER',
+    });
+    expect(await fetchMyIssuance({ ...member(), accessToken: otherActor }, page)).toEqual({
+      kind: 'STALE',
+    });
+    expect(await fetchMyIssuance(member(), 'x' + page)).toEqual({ kind: 'STALE' });
+    const later = Date.now() + 61 * 60 * 1000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      await expectStale(member());
+    } finally {
+      clock.mockRestore();
+    }
+    expect(gateway.mock.calls.some(([url]) => String(url).startsWith(issuanceUrl))).toBe(false);
   });
 
   it('resets stale organization context and rejects replay even with a fresh context', async () => {
@@ -1352,6 +1453,7 @@ describe('personal issuance pages', () => {
       expect(gateway).toHaveBeenCalledTimes(2);
     }
 
+    let back: string | undefined;
     for (const index of [0, count]) {
       gateway.mockClear();
       gateway
@@ -1365,6 +1467,26 @@ describe('personal issuance pages', () => {
         issuancePageUrl + '&cursor=' + rows[99]?.issuanceId,
         issuancePageUrl + '&cursor=' + rows[count - 1]?.issuanceId,
       ]);
+      if (result?.kind === 'OK') back = result.data.previousPage;
+    }
+
+    for (const offset of [count - size, count - 2 * size]) {
+      if (!back) throw new Error('Missing previous page');
+      expect(back.length).toBeLessThanOrEqual(4096);
+      gateway.mockClear();
+      gateway
+        .mockResolvedValueOnce(response(0, offset))
+        .mockResolvedValueOnce(response(offset, offset + size));
+      const result = await fetchMyIssuance(member(), back);
+      expect(result).toMatchObject({
+        kind: 'OK',
+        data: { offset, previousPage: expect.any(String), nextPage: expect.any(String) },
+      });
+      expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+        issuanceUrl + '?limit=' + offset,
+        issuancePageUrl + '&cursor=' + rows[offset - 1]?.issuanceId,
+      ]);
+      if (result?.kind === 'OK') back = result.data.previousPage;
     }
   });
 

@@ -943,7 +943,7 @@ function IssuanceDetails({
         )}
       </>
     );
-  const { history, summary, offset = 0, nextPage } = result.data;
+  const { history, summary, offset = 0, previousPage, nextPage } = result.data;
   if (!history.length) return <p>هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است.</p>;
   const matches: { number: number; row: IssuanceHistory['history'][number] }[] = [];
   const counts = { retained: 0, compensated: 0 };
@@ -1018,6 +1018,11 @@ function IssuanceDetails({
           {offset > 0 && (
             <ButtonLink href={href(filter)} tone="secondary">
               صفحهٔ اول سابقهٔ صدور
+            </ButtonLink>
+          )}
+          {previousPage && (
+            <ButtonLink href={href(filter, previousPage)} tone="secondary">
+              صفحهٔ قبلی سابقهٔ صدور
             </ButtonLink>
           )}
           {nextPage && (
