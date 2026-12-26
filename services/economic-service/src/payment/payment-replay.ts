@@ -325,6 +325,7 @@ function paymentJournals(
       organizationId: true,
       transactionId: true,
       journalType: true,
+      postedAt: true,
       reversesId: true,
       reversalReason: true,
       reversedBy: { select: { id: true } },
@@ -399,6 +400,7 @@ function clearingAccount(
 
 interface PaymentEvidence extends RefundSource {
   reversalJournalId: string | null;
+  reversalPostedAt: Date | null;
 }
 
 // Read both headers together, without using ids or balances from the receipt.
@@ -432,7 +434,7 @@ async function journalEvidence(
   };
   if (!refunded) {
     if (original.reversedBy !== null) throw invalid();
-    return { ...source, reversalJournalId: null };
+    return { ...source, reversalJournalId: null, reversalPostedAt: null };
   }
 
   const reversal = journals.find((journal) => journal.journalType === 'REVERSAL');
@@ -449,7 +451,7 @@ async function journalEvidence(
     clearingAccount(reversal, intent, walletAccountId, platformId) !== clearingAccountId
   )
     throw invalid();
-  return { ...source, reversalJournalId: reversal.id };
+  return { ...source, reversalJournalId: reversal.id, reversalPostedAt: reversal.postedAt };
 }
 
 export async function captureEvidence(
