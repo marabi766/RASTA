@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { envelopeHeaders, runWithContext } from '@rasta/nest-common';
 import {
@@ -149,6 +150,10 @@ describe('bounded tenant fixture recovery', () => {
       const first = await recovery.runTenant({ ...start, purchaseLimit: backlog.length }, asOf, 1);
       const saved = recovery.checkpoint(first?.next);
       expect(saved?.purchases).toBeNull();
+      if (!saved) throw new Error('Missing fixture checkpoint');
+      expect(
+        recovery.restore(tenant, { ...saved, evidence: { ...saved.evidence, purchases: 0 } }),
+      ).toBeNull();
       const empty = new PurchasePostingFixtureStore({ $queryRaw: query });
       expect(new RewardFixtureRecovery(empty, original).restore(tenant, saved)).toBeNull();
 
@@ -1003,6 +1008,186 @@ describe('durable retained delivery and bounded compensation', () => {
       expect(restored?.reversal(award)?.balance(award)).toStrictEqual(issuance);
     }
   }
+
+  async function interruptedWithAppend(): Promise<Fixture> {
+    const fixture = missedAwards();
+    const { batch, recovery, purchases, query, readIssuance } = fixture;
+    const journal = new RewardFixtureJournal(open(), env);
+    expect(journal.stage({ ...batch, issuances: batch.issuances.slice(0, 1) }, asOf)).toBe(true);
+    expect(journal.restartScan(tenant, recovery)).toBe(false);
+    // Interrupt the second page after the only known issuance was compensated.
+    const reconcile = purchases.reconcileTenant.bind(purchases);
+    jest
+      .spyOn(purchases, 'reconcileTenant')
+      .mockImplementationOnce(reconcile)
+      .mockResolvedValueOnce(null);
+    expect(await journal.run(tenant, recovery, 2)).toBeNull();
+    expect(journal.restartScan(tenant, recovery)).toBe(false);
+    expect(
+      await recovery.replayRetained(
+        { ...tenant, purchases: [], issuances: batch.issuances.slice(1) },
+        asOf,
+        env,
+      ),
+    ).toMatchObject({ retry: false, issuances: [{ status: 'SIMULATED', addedPoints: points }] });
+    query.mockClear();
+    readIssuance.mockClear();
+    return fixture;
+  }
+
+  it('rewinds both streams after an award arrives on the exhausted side of an interrupted scan', () =>
+    runWithContext(system, async () => {
+      const fixture = await interruptedWithAppend();
+      const { recovery, query, readIssuance, issuanceStore } = fixture;
+      const store = open();
+      const journal = new RewardFixtureJournal(store, env);
+      const stale = store.read(organizationId);
+      expect(await journal.run(tenant, recovery, 1)).toBeNull();
+      expect(store.read(organizationId)).toBe(stale);
+      expect(journal.restartScan(tenant, recovery)).toBe(true);
+      expectPosition({ limit: 1 }, { limit: 1 });
+      expect(journal.restartScan(tenant, recovery)).toBe(false);
+      expect(query).not.toHaveBeenCalled();
+      expect(readIssuance).not.toHaveBeenCalled();
+
+      const reopened = new RewardFixtureJournal(open(), env);
+      fixture.reopenPurchases(reopened);
+      const awards = reopened.restoreIssuances(tenant, issuanceStore.owner, asOf);
+      if (!awards) throw new Error('Missing issuance history');
+      const restored = { ...fixture, issuances: new IssuancePostingSimulation(awards) };
+      expect(await restart(restored, 2)).toMatchObject({
+        delivery: null,
+        scan: {
+          stopReason: 'EXHAUSTED',
+          pages: [
+            {
+              purchases: [
+                {
+                  orderId: rows[0].purchase.orderId,
+                  status: 'ALREADY_COMPENSATED',
+                  compensatedGrants: 0,
+                },
+              ],
+              issuances: [
+                { issuanceId: rows[0].award.issuanceId, status: 'REPLAY', addedPoints: 0 },
+              ],
+            },
+            {
+              purchases: [
+                { orderId: rows[1].purchase.orderId, status: 'COMPENSATED', compensatedGrants: 1 },
+              ],
+              issuances: [
+                { issuanceId: rows[1].award.issuanceId, status: 'SIMULATED', addedPoints: -points },
+              ],
+            },
+          ],
+        },
+      });
+      expectCompensatedOnce(restored);
+    }));
+
+  it('reopens an exhausted empty purchase stream after new postings', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards();
+      const { batch, recovery } = fixture;
+      const journal = new RewardFixtureJournal(open(), env);
+      expect(journal.stage({ ...batch, purchases: [] }, asOf)).toBe(true);
+      const first = await journal.run(tenant, recovery, 1);
+      const saved = recovery.checkpoint(first?.scan?.next);
+      if (!saved) throw new Error('Missing fixture checkpoint');
+      expect(saved.purchases).toBeNull();
+      expect(saved.evidence.purchases).toBe(0);
+      expect(
+        await recovery.replayRetained(
+          { ...tenant, purchases: batch.purchases, issuances: [] },
+          asOf,
+          env,
+        ),
+      ).toMatchObject({ retry: false });
+      expect(recovery.restore(tenant, saved)).toBeNull();
+      expect(recovery.restartScan(tenant, { ...saved, cutoff: saved.cutoff + 1 })).toBeNull();
+      expect(journal.restartScan(tenant, recovery)).toBe(true);
+      expectPosition({ limit: 1 }, { limit: 1 });
+      expect((await restart(fixture, 2))?.scan?.stopReason).toBe('EXHAUSTED');
+      expectCompensatedOnce(fixture);
+    }));
+
+  it.each(['restart', 'history update'])(
+    'preserves a concurrent %s when replacing a scan',
+    (writer) =>
+      runWithContext(system, async () => {
+        const { recovery } = await interruptedWithAppend();
+        const store = open();
+        const saved = store.read(organizationId);
+        const snapshot = () => [
+          store.read(organizationId),
+          store.readPurchases(organizationId),
+          store.readIssuances(organizationId),
+        ];
+        let won = false;
+        let winner: ReturnType<typeof snapshot> | undefined;
+        const stale = new RewardFixtureJournal(
+          {
+            ...store,
+            savePostings(...args) {
+              if (writer === 'restart') {
+                won = new RewardFixtureJournal(open(), env).restartScan(tenant, recovery);
+              } else {
+                // A page writer can save the new award before moving its cursor.
+                const [id, pending, changes] = args;
+                const histories = { ...changes };
+                delete histories.replacePending;
+                won = open().savePostings(id, pending, histories);
+              }
+              winner = snapshot();
+              return store.savePostings(...args);
+            },
+          },
+          env,
+        );
+        expect(stale.restartScan(tenant, recovery)).toBe(false);
+        expect(won).toBe(true);
+        expect(snapshot()).toStrictEqual(winner);
+        if (writer === 'restart') expectPosition({ limit: 1 }, { limit: 1 });
+        else expect(store.read(organizationId)).toBe(saved);
+      }),
+  );
+
+  it('rejects a foreign history or caller before replacing an invalidated cursor', () =>
+    runWithContext(system, async () => {
+      const { recovery, query, readIssuance } = await interruptedWithAppend();
+      const store = open();
+      const saved = store.read(organizationId);
+      const history = store.readIssuances(organizationId);
+      if (!history) throw new Error('Missing issuance history');
+      const foreign = { organizationId: 'ORG-TEST-OTHER' };
+      const body = history
+        .slice(history.indexOf('\n') + 1)
+        .replace(organizationId, foreign.organizationId);
+      const record = createHash('sha256').update(body).digest('hex') + '\n' + body;
+      const savePostings = jest.fn(store.savePostings);
+      const journal = new RewardFixtureJournal({ ...store, savePostings }, env);
+      for (const evidence of [record, null, undefined]) {
+        const swapped = new RewardFixtureJournal(
+          { ...store, savePostings, readIssuances: () => evidence },
+          env,
+        );
+        expect(swapped.restartScan(tenant, recovery)).toBe(false);
+      }
+      expect(journal.restartScan(foreign, recovery)).toBe(false);
+      expect(runWithContext(owner, () => journal.restartScan(tenant, recovery))).toBe(false);
+      expect(
+        new RewardFixtureJournal(
+          { ...store, savePostings },
+          { ...env, NODE_ENV: 'production' },
+        ).restartScan(tenant, recovery),
+      ).toBe(false);
+      expect(savePostings).not.toHaveBeenCalled();
+      expect(store.read(organizationId)).toBe(saved);
+      expect(store.readIssuances(organizationId)).toBe(history);
+      expect(query).not.toHaveBeenCalled();
+      expect(readIssuance).not.toHaveBeenCalled();
+    }));
 
   it('rejects reordered or truncated stores before either stream advances, then resumes once', () =>
     runWithContext(system, async () => {
