@@ -15,6 +15,7 @@ import {
   ruleId,
   settleHeldOrder,
 } from './__tests__/province-purchase-fixtures.mjs';
+import { journalStorage } from './__tests__/province-reward-journal.mjs';
 
 const { Test } = economic('@nestjs/testing');
 const { InternalTokenService, createSystemContext, runWithContext } =
@@ -199,30 +200,6 @@ test('confirmed parts order settles once, awards only its verified buyer and com
   });
 });
 
-// Only serialized journal records survive the module restart alongside the owner fixtures.
-function journalStorage() {
-  let pending = null;
-  let purchases = null;
-  function replace(tenant, expected, next) {
-    if (tenant !== organizationId || pending !== expected) return false;
-    pending = next;
-    return true;
-  }
-  return {
-    read: (tenant) => (tenant === organizationId ? pending : null),
-    readPurchases: (tenant) => (tenant === organizationId ? purchases : undefined),
-    create: (tenant, next) => replace(tenant, null, next),
-    replace,
-    remove: (tenant, expected) => replace(tenant, expected, null),
-    savePurchases(tenant, delivery, expected, next) {
-      if (tenant !== organizationId || !pending || pending !== delivery || purchases !== expected)
-        return false;
-      purchases = next;
-      return true;
-    },
-  };
-}
-
 async function withModule(wiring, verify) {
   const ref = await Test.createTestingModule({ imports: [wiring] }).compile();
   try {
@@ -242,7 +219,7 @@ test('a journal restart retains one purchase grant and one verified compensation
   const tenant = { organizationId };
   const scope = { ...purchase, settlementId: settlement.id };
   const batch = { ...tenant, purchases: [record], issuances: [] };
-  const store = journalStorage();
+  const store = journalStorage(organizationId);
   const restore = { ...tenant, store };
   const rewardsEnv = { ...env, RASTA_PROVINCE_PROFILE: profile('parts', 'insurance', 'rewards') };
   const rewards = (restorePurchases) =>
