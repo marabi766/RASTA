@@ -141,6 +141,26 @@ export function inventoryHref(
   return withContext(query.context, text ? `/inventory?${text}` : '/inventory');
 }
 
+const RETRYABLE_CLIENT_STATUSES = new Set([408, 429]);
+const SERVER_ERROR_RANGE = { min: 500, max: 599 } as const;
+
+function isTransientWarehouseFailure(result: ReadResult<unknown>): boolean {
+  return (
+    result.kind === 'UNAVAILABLE' &&
+    (RETRYABLE_CLIENT_STATUSES.has(result.status) ||
+      (result.status >= SERVER_ERROR_RANGE.min && result.status <= SERVER_ERROR_RANGE.max))
+  );
+}
+
+function visibleSelection({
+  warehouses,
+  selection,
+}: InventoryScreenProps): InventorySelection | null {
+  // The reads run in parallel. Keep an independent selection during an outage,
+  // but never pair a rejected or malformed list with stock or commands.
+  return warehouses.kind === 'OK' || isTransientWarehouseFailure(warehouses) ? selection : null;
+}
+
 // A filtered read can succeed before the warehouse has its first balance.
 function hasOfferTarget(selection: InventorySelection | null, productId?: string): boolean {
   if (selection?.warehouse.kind !== 'OK' || selection.stock?.kind !== 'OK') return false;
@@ -169,23 +189,21 @@ function OfferManagementLink({
 // Stock read access and inventory commands grant no catalogue privileges.
 // Resolve seller access once on the server for the whole stock page.
 export function InventoryScreen(props: InventoryScreenProps): ReactElement | Promise<ReactElement> {
-  if (typeof window === 'undefined' && hasOfferTarget(props.selection, props.query.productId)) {
+  if (
+    typeof window === 'undefined' &&
+    hasOfferTarget(visibleSelection(props), props.query.productId)
+  ) {
     return currentSession().then((session) => inventoryView(props, session));
   }
   return inventoryView(props, null);
 }
 
 export function inventoryView(
-  {
-    warehouses,
-    selection,
-    query,
-    shipments = null,
-    shipmentSides = [],
-    write,
-  }: InventoryScreenProps,
+  props: InventoryScreenProps,
   session: WebSession | null,
 ): ReactElement {
+  const { warehouses, query, shipments = null, shipmentSides = [], write } = props;
+  const selection = visibleSelection(props);
   const roles = session && sessionWriteRoles(session);
   const canManageOffers = Boolean(
     session &&
@@ -229,12 +247,49 @@ export function inventoryView(
           canManageOffers={canManageOffers && query.productId === undefined}
         />
       ) : null}
-      {selection?.movements ? (
+      {selection?.warehouse.kind === 'OK' && selection.movements ? (
         <MovementsSection result={selection.movements} query={query} />
       ) : null}
       {shipments ? (
         <ShipmentsSection result={shipments} query={query} sides={shipmentSides} />
       ) : null}
+    </div>
+  );
+}
+
+function WarehouseReadError({
+  failure,
+  query: { context, warehouse, productId, warehouseCursor, shipmentSide },
+  scope,
+}: {
+  failure: Extract<ReadResult<unknown>, { kind: 'UNAVAILABLE' | 'MALFORMED' }>;
+  query: InContext<InventoryQuery>;
+  scope: 'list' | 'selected';
+}): ReactElement {
+  const selected = scope === 'selected';
+  const error = (
+    <ErrorState
+      description={selected ? 'انبار خوانده نشد.' : 'فهرست انبارها خوانده نشد.'}
+      correlationId={failure.correlationId}
+    />
+  );
+  if (!isTransientWarehouseFailure(failure)) return error;
+  if (selected && !isWarehouseId(warehouse)) return error;
+  if (productId !== undefined && !PRODUCT_ID_PATTERN.test(productId)) return error;
+
+  // Retry only this read's selection, without stale row cursors or command state.
+  const href = inventoryHref(
+    { context, productId, warehouseCursor, shipmentSide },
+    { warehouse: selected ? warehouse : undefined },
+  );
+  return (
+    <div className="flex flex-col gap-3">
+      {error}
+      <ButtonLink href={href} tone="secondary" referrerPolicy="no-referrer" className="self-center">
+        {selected
+          ? 'تلاش دوباره برای خواندن انبار انتخاب‌شده'
+          : 'تلاش دوباره برای خواندن فهرست انبارها'}
+      </ButtonLink>
     </div>
   );
 }
@@ -257,12 +312,7 @@ function WarehousesSection({
   }
 
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
-    return (
-      <ErrorState
-        description="فهرست انبارها خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
-    );
+    return <WarehouseReadError failure={result} query={query} scope="list" />;
   }
 
   const page = result.data;
@@ -348,12 +398,7 @@ function StockSection({
   }
 
   if (warehouse.kind === 'UNAVAILABLE' || warehouse.kind === 'MALFORMED') {
-    return (
-      <ErrorState
-        description="انبار خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={warehouse.correlationId}
-      />
-    );
+    return <WarehouseReadError failure={warehouse} query={query} scope="selected" />;
   }
 
   const title = <IsolatedText>{warehouse.data.name}</IsolatedText>;
