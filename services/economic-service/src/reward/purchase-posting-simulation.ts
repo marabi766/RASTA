@@ -18,6 +18,11 @@ import type { SettlementReversalStatus, TransactionStatus } from '../generated/p
 import { settlementIdSchema } from '../settlement/dto';
 import { invalidCursor } from '../shared/cursor';
 import { createRewardRuleSchema } from './dto';
+import {
+  orderedPostingEvidence,
+  type PostingEvidence,
+  type PostingRange,
+} from './fixture-posting-evidence';
 import type { PurchasePointsDecision } from './purchase-points';
 import { reservePurchasePoints } from './purchase-reservation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
@@ -414,6 +419,37 @@ export class PurchasePostingFixtureStore {
     return order?.userId === userId && order.settlementId === settlementId
       ? (order.posting?.reversal ?? null)
       : null;
+  }
+
+  postingEvidence(scope: unknown, range: PostingRange): PostingEvidence | null {
+    const target = tenant.safeParse(scope).data;
+    if (!target || !this.reversalDb || !canAccessPurchaseReservation(target.organizationId))
+      return null;
+    const { organizationId } = target;
+    const ids = this.postedIdsByTenant.get(organizationId) ?? [];
+    return orderedPostingEvidence(ids, range, (orderId, consumed) => {
+      const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+      if (!order?.posting) return null;
+      const { userId, settlementId, posting } = order;
+      const purchase = { organizationId, orderId, userId, settlementId };
+      const completion = this.completions.get(JSON.stringify([organizationId, settlementId]));
+      const grants = posting.reversal.postedGrants(purchase);
+      const offsets = consumed
+        ? posting.reversal
+            .balance(purchase)
+            ?.compensations.map(({ grantId, points }) => [grantId, points.toString()])
+        : null;
+      if (!grants || offsets === undefined) return null;
+      return [
+        userId,
+        settlementId,
+        completion?.claim,
+        completion?.orderOrigin,
+        [...order.rules.values()],
+        grants,
+        offsets,
+      ];
+    });
   }
 
   /** Detached, JSON-safe snapshot of one verified settlement fixture. */
@@ -842,6 +878,10 @@ export class PurchasePostingSimulation {
 
   postedPoints(scope: Scope, ruleId: string): number | undefined {
     return this.store.postedPoints(scope, ruleId);
+  }
+
+  postingEvidence(scope: unknown, range: PostingRange): PostingEvidence | null {
+    return this.store.postingEvidence(scope, range);
   }
 
   checkpointTenant(scope: unknown, previous?: unknown): TenantCheckpoint | null {
