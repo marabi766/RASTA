@@ -9,7 +9,7 @@ import { useUnresolvedStore } from '@/server/unresolved-request';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { actingAccessToken } from '@/test/session-token';
 import WalletPage from '../page';
-import { submitProposal, submitRejection, submitRequeue } from './actions';
+import { refreshRequeueStatus, submitProposal, submitRejection, submitRequeue } from './actions';
 import ReconciliationPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -134,6 +134,8 @@ function session(organizationId = 'ORG-A', roles = ['UNION_ADMIN']): WebSession 
 }
 
 const originalFetch = globalThis.fetch;
+const evidenceReads = new Map<string, unknown>();
+const walletPath = '/v1/wallets/me';
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 let actor: WebSession;
 let requests: { url: URL; init: RequestInit; session: WebSession }[];
@@ -163,6 +165,7 @@ beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
   actor = session();
   requests = [];
+  evidenceReads.clear();
   proposalEscalation = escalatedAt;
   response = first;
   reviewResponse = first;
@@ -184,6 +187,10 @@ beforeEach(() => {
       return onReceipt();
     if (url.pathname === REQUEUE && onRequeue) return onRequeue(init);
     if (url.pathname === DISCLOSURE) return Response.json(disclosure);
+    if (evidenceReads.has(url.pathname)) {
+      const evidence = evidenceReads.get(url.pathname);
+      return evidence instanceof Response ? evidence : Response.json(evidence);
+    }
     if (url.pathname !== QUEUE) return Response.json(detailResponse, { status: detailStatus });
     return Response.json(
       url.searchParams.get('awaitingReview') === 'true' ? reviewResponse : response,
@@ -212,8 +219,12 @@ afterEach(() => {
       (command === PROPOSE && onPropose !== undefined) ||
       (url.pathname === REQUEUE && onRequeue !== undefined) ||
       (command === REJECT && onReject !== undefined);
-    if (!write) expect([QUEUE, DISCLOSURE, detailPath(0), detailPath(1)]).toContain(url.pathname);
-    if (url.pathname !== QUEUE) expect(url.search).toBe('');
+    if (!write)
+      expect([QUEUE, DISCLOSURE, detailPath(0), detailPath(1), ...evidenceReads.keys()]).toContain(
+        url.pathname,
+      );
+    if (url.pathname === walletPath) expect(url.search).toBe('?currency=IRR');
+    else if (url.pathname !== QUEUE) expect(url.search).toBe('');
     expect(init.method).toBe(write ? 'POST' : 'GET');
     expect(init.cache).toBe('no-store');
     if (write)
@@ -627,27 +638,72 @@ describe('proposal history from a pending refund', () => {
   });
 });
 
-describe('payment from a reconciliation case', () => {
-  const payment = {
-    id: items[0]!.paymentIntentId,
-    walletId: 'WLT-A',
-    organizationId: 'ORG-A',
-    amountMinor: '9007199254740993',
+const postedPayment = {
+  id: items[0]!.paymentIntentId,
+  walletId: 'WLT-A',
+  organizationId: 'ORG-A',
+  amountMinor: '9007199254740993',
+  currency: 'IRR',
+  createdAt: escalatedAt,
+  capturedAt: escalatedAt,
+  transactionId: 'TXN-A',
+  simulated: true,
+  provider: 'mock',
+  providerReference: 'private-reference',
+  status: 'REFUNDED',
+  failureReason: null,
+  refundedAt: proposedAt,
+  refundJournal: 'POSTED',
+  refundJournalPostedAt: '2026-10-10T09:59:41.000Z',
+};
+const paymentPath = '/v1/payment-intents/' + postedPayment.id;
+const creditPath = '/v1/transactions/' + postedPayment.transactionId;
+
+function walletFor(organizationId: string | null) {
+  return {
+    id: 'WLT-A',
+    organizationId,
     currency: 'IRR',
+    status: 'ACTIVE',
+    ledgerBalanceMinor: '0',
+    pendingBalanceMinor: '0',
+    availableBalanceMinor: '0',
     createdAt: escalatedAt,
-    capturedAt: escalatedAt,
-    transactionId: 'TXN-A',
-    simulated: true,
-    provider: 'mock',
-    providerReference: 'private-reference',
-    status: 'REFUNDED',
-    failureReason: null,
-    refundedAt: proposedAt,
-    refundJournal: 'POSTED',
-    refundJournalPostedAt: '2026-10-10T09:59:41.000Z',
+    updatedAt: escalatedAt,
   };
-  const paymentPath = '/v1/payment-intents/' + payment.id;
-  const creditPath = '/v1/transactions/' + payment.transactionId;
+}
+
+function originalCredit(payment: typeof postedPayment) {
+  return {
+    id: payment.transactionId,
+    organizationId: payment.organizationId,
+    counterpartyOrganizationId: null,
+    transactionType: 'WALLET_TOP_UP',
+    businessLine: null,
+    status: 'SETTLED',
+    grossAmountMinor: payment.amountMinor,
+    commissionAmountMinor: '0',
+    netAmountMinor: payment.amountMinor,
+    currency: payment.currency,
+    occurredAt: payment.capturedAt,
+    sourceType: 'PAYMENT_INTENT',
+    sourceReference: payment.id,
+    disputedAt: null,
+    disputeReason: null,
+    disputeResolvedAt: null,
+    disputeResolution: null,
+    disputeId: null,
+    resolvedDisputeId: null,
+    settledAt: payment.capturedAt,
+    failureReason: null,
+    createdAt: payment.createdAt,
+    settlement: null,
+    createdBy: 'private-actor',
+  };
+}
+
+describe('payment from a reconciliation case', () => {
+  const payment = postedPayment;
   let walletReads: typeof requests;
   let paymentRows: unknown[];
   let paymentResponse: () => Response;
@@ -668,17 +724,7 @@ describe('payment from a reconciliation case', () => {
       walletReads.push({ url, init, session: actor });
       switch (url.pathname) {
         case '/v1/wallets/me':
-          return Response.json({
-            id: 'WLT-A',
-            organizationId: actor.organizationId,
-            currency: 'IRR',
-            status: 'ACTIVE',
-            ledgerBalanceMinor: '0',
-            pendingBalanceMinor: '0',
-            availableBalanceMinor: '0',
-            createdAt: escalatedAt,
-            updatedAt: escalatedAt,
-          });
+          return Response.json(walletFor(actor.organizationId));
         case '/v1/wallets/provider':
           return Response.json({ provider: 'mock', simulated });
         case '/v1/payment-intents':
@@ -990,33 +1036,7 @@ describe('payment from a reconciliation case', () => {
   });
 
   it('keeps the review selection opaque when opening and closing a verified reversal', async () => {
-    creditResponse = () =>
-      Response.json({
-        id: payment.transactionId,
-        organizationId: payment.organizationId,
-        counterpartyOrganizationId: null,
-        transactionType: 'WALLET_TOP_UP',
-        businessLine: null,
-        status: 'SETTLED',
-        grossAmountMinor: payment.amountMinor,
-        commissionAmountMinor: '0',
-        netAmountMinor: payment.amountMinor,
-        currency: payment.currency,
-        occurredAt: payment.capturedAt,
-        sourceType: 'PAYMENT_INTENT',
-        sourceReference: payment.id,
-        disputedAt: null,
-        disputeReason: null,
-        disputeResolvedAt: null,
-        disputeResolution: null,
-        disputeId: null,
-        resolvedDisputeId: null,
-        settledAt: payment.capturedAt,
-        failureReason: null,
-        createdAt: payment.createdAt,
-        settlement: null,
-        createdBy: 'private-actor',
-      });
+    creditResponse = () => Response.json(originalCredit(payment));
     const { origin, target } = await openCase();
     const link = follow(await wallet(target), 'مشاهدهٔ سند برگشت', '/wallet#payment-reversal');
     expect(link).toEqual({ ...target, paymentView: 'reversal' });
@@ -1730,8 +1750,12 @@ describe('admin requeue', () => {
   };
   const idle = { kind: 'IDLE' } as const;
 
-  async function offeredForm(params: Record<string, string> = {}): Promise<FormData> {
-    detailResponse = { ...detail(), resolutions: [] };
+  async function offeredForm(
+    params: Record<string, string> = {},
+    kind = receipt.kind,
+  ): Promise<FormData> {
+    const initial = detail();
+    detailResponse = { ...initial, task: { ...initial.task, kind }, resolutions: [] };
     const html = await render(selected(await render(params)), true);
     expect(html).toContain('بازگرداندن به صف بررسی');
     const form = decisionForm(html);
@@ -1765,6 +1789,240 @@ describe('admin requeue', () => {
     return { lost, form };
   }
 
+  describe('follow-up from the receipt after leaving the queue', () => {
+    const unavailable = { kind: 'UNAVAILABLE' };
+    const active = { ...recorded, task: retried, failureReason: 'REFUND_UNKNOWN' };
+    const doneAt = '2026-10-10T10:17:00.000Z';
+    const completed = {
+      ...recorded,
+      failureReason: null,
+      task: {
+        ...retried,
+        status: 'DONE',
+        resolution: 'REFUNDED',
+        resolvedBy: 'worker',
+        doneAt,
+      },
+    };
+    const capturedAt = '2026-10-10T06:00:00.000Z';
+    const payment = {
+      ...postedPayment,
+      createdAt: capturedAt,
+      capturedAt,
+      refundedAt: '2026-10-10T10:17:00.050Z',
+      refundJournalPostedAt: '2026-10-10T10:17:00.020Z',
+    };
+    const credit = originalCredit(payment);
+
+    function statusForm(ticket: string): FormData {
+      const check = new FormData();
+      check.set('csrf', actor.csrfToken);
+      check.set('statusTicket', ticket);
+      return check;
+    }
+
+    async function confirmedReceipt(kind = receipt.kind) {
+      actor = asResolver();
+      response = { ...empty, items: [{ ...items[0]!, kind }] };
+      const form = await offeredForm({}, kind);
+      onRequeue = jest.fn(() => Response.json({ ...receipt, kind }));
+      const result = await submitRequeue(idle, form);
+      if (result.kind !== 'CONFIRMED' || !result.statusTicket) throw new Error('missing receipt');
+      const ticket = result.statusTicket;
+      const payload = Buffer.from(ticket.split('.')[0]!, 'base64url').toString();
+      expect(payload).not.toMatch(/PAY-|PRT_|USR-|private-|ORG-A/);
+      expect(payload).not.toContain(reason);
+      response = empty;
+      detailResponse = active;
+      return { form, ticket, check: statusForm(ticket) };
+    }
+
+    function loadPosting(): void {
+      detailResponse = completed;
+      evidenceReads.set(walletPath, walletFor('ORG-A'));
+      evidenceReads.set(paymentPath, payment);
+      evidenceReads.set(creditPath, credit);
+    }
+
+    it('only reads the exact case on duplicate refresh, then verifies both postings before reporting reversal', async () => {
+      const { check } = await confirmedReceipt();
+      const before = requests.length;
+      const initial = { ...receipt, nextAttemptAt: '2026-10-10T10:14:59.999Z' };
+      for (const task of [initial, retried, retried]) {
+        detailResponse = { ...active, task };
+        expect(await refreshRequeueStatus(check)).toEqual({
+          kind: 'PENDING',
+          attempts: task.attempts,
+          nextAttemptAt: task.nextAttemptAt,
+        });
+      }
+      loadPosting();
+      expect(await refreshRequeueStatus(check)).toEqual({
+        kind: 'POSTED',
+        doneAt,
+        postedAt: payment.refundJournalPostedAt,
+      });
+      const readCase = [DISCLOSURE, detailPath(0)];
+      expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+        ...readCase,
+        ...readCase,
+        ...readCase,
+        ...readCase,
+        walletPath,
+        paymentPath,
+        creditPath,
+      ]);
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    });
+
+    it('binds a recovered receipt to its record and distinguishes a declined refund from a reversal', async () => {
+      const { lost, form } = await timedOutRequeue();
+      const result = await submitRequeue(lost, form);
+      if (result.kind !== 'REQUEUE_RECORDED') throw new Error('missing history');
+      const check = statusForm(result.statusTicket);
+      const closed = {
+        ...completed,
+        task: { ...completed.task, resolution: 'REFUND_DECLINED' },
+      };
+      detailResponse = { ...closed, requeues: [{ ...record, createdAt: proposedAt }] };
+      expect(await refreshRequeueStatus(check)).toEqual(unavailable);
+      detailResponse = closed;
+      expect(await refreshRequeueStatus(check)).toEqual({ kind: 'CLOSED', doneAt });
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    });
+
+    it('never reports a wallet reversal for a refund without an original credit', async () => {
+      const kind = 'UNCREDITED_REFUND';
+      const { check } = await confirmedReceipt(kind);
+      const before = requests.length;
+      const failureReason = 'CAPTURED_REFUND_UNKNOWN';
+      detailResponse = { ...active, failureReason, task: { ...retried, kind } };
+      expect(await refreshRequeueStatus(check)).toMatchObject({ kind: 'PENDING' });
+      detailResponse = {
+        ...completed,
+        failureReason,
+        task: { ...completed.task, kind, resolution: 'UNCREDITED_REFUNDED' },
+      };
+      expect(await refreshRequeueStatus(check)).toEqual({ kind: 'CLOSED', doneAt });
+      expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+        DISCLOSURE,
+        detailPath(0),
+        DISCLOSURE,
+        detailPath(0),
+      ]);
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    });
+
+    it('withholds status on unavailable, inconsistent or superseded case reads and allows a later read', async () => {
+      const { check } = await confirmedReceipt();
+      for (detailStatus of [401, 403, 404, 503])
+        expect(await refreshRequeueStatus(check)).toEqual(unavailable);
+      detailStatus = 200;
+      for (detailResponse of [
+        {},
+        { ...active, paymentIntentId: items[1]!.paymentIntentId },
+        { ...active, requeues: [] },
+        { ...active, requeues: [{ ...record, reason: 'different' }] },
+        { ...active, requeues: [{ ...record, requestedBy: 'USR-OTHER' }] },
+        { ...active, task: { ...retried, escalatedAt: proposedAt } },
+        { ...active, task: { ...receipt, nextAttemptAt: receipt.createdAt } },
+        { ...active, task: { ...retried, nextAttemptAt: proposedAt } },
+        { ...active, failureReason: null },
+        { ...completed, resolutions: [pending] },
+        { ...completed, task: { ...completed.task, doneAt: proposedAt } },
+        { ...completed, task: { ...completed.task, resolvedBy: null } },
+        { ...completed, failureReason: 'REFUND_UNKNOWN' },
+      ])
+        expect(await refreshRequeueStatus(check)).toEqual(unavailable);
+      detailResponse = active;
+      expect(await refreshRequeueStatus(check)).toMatchObject({ kind: 'PENDING' });
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    });
+
+    it('never promotes an unverified, unrelated or earlier journal or credit to a posted reversal', async () => {
+      const { check } = await confirmedReceipt();
+      const invalid = [
+        [walletPath, new Response(null, { status: 401 })],
+        [paymentPath, new Response(null, { status: 403 })],
+        [creditPath, new Response(null, { status: 503 })],
+        [walletPath, walletFor('ORG-B')],
+        [paymentPath, { ...payment, walletId: 'WLT-B' }],
+        [paymentPath, { ...payment, id: items[1]!.paymentIntentId }],
+        [paymentPath, { ...payment, refundJournal: 'UNVERIFIED' }],
+        [paymentPath, { ...payment, refundJournalPostedAt: null }],
+        [paymentPath, { ...payment, refundJournalPostedAt: proposedAt }],
+        [creditPath, { ...credit, organizationId: 'ORG-B' }],
+        [creditPath, { ...credit, sourceReference: items[1]!.paymentIntentId }],
+        [
+          creditPath,
+          { ...credit, grossAmountMinor: '9007199254740992', netAmountMinor: '9007199254740992' },
+        ],
+      ] as const;
+      for (const [path, data] of invalid) {
+        loadPosting();
+        evidenceReads.set(path, data);
+        expect(await refreshRequeueStatus(check)).toEqual(unavailable);
+      }
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses an expired receipt before reading case or payment data', async () => {
+      const { ticket, check } = await confirmedReceipt();
+      const before = requests.length;
+      const body = Buffer.from(ticket.split('.')[0]!, 'base64url').toString('utf8');
+      const { exp } = JSON.parse(body) as { exp: number };
+      const time = jest.spyOn(Date, 'now').mockReturnValue(exp * 1000 + 1);
+      try {
+        expect(await refreshRequeueStatus(check)).toEqual(unavailable);
+        expect(requests).toHaveLength(before);
+      } finally {
+        time.mockRestore();
+      }
+    });
+
+    it('rejects write fields, swapped tickets, CSRF, session, role, actor, tenant and disclosure changes', async () => {
+      const { form, ticket, check } = await confirmedReceipt();
+      const before = requests.length;
+      jest.mocked(currentSession).mockResolvedValueOnce(null);
+      expect(await refreshRequeueStatus(check)).toEqual(unavailable);
+      for (const key of [
+        'confirm',
+        'reason',
+        'csrf',
+        'ticket',
+        'statusTicket',
+        'paymentIntentId',
+      ]) {
+        const duplicate = statusForm(ticket);
+        duplicate.append(key, 'extra');
+        expect(await refreshRequeueStatus(duplicate)).toEqual(unavailable);
+      }
+      const wrongCsrf = statusForm(ticket);
+      wrongCsrf.set('csrf', 'wrong');
+      expect(await refreshRequeueStatus(wrongCsrf)).toEqual(unavailable);
+      expect(await refreshRequeueStatus(statusForm(String(form.get('ticket'))))).toEqual(
+        unavailable,
+      );
+      expect(await refreshRequeueStatus(statusForm(ticket + 'x'))).toEqual(unavailable);
+      form.set('ticket', ticket);
+      expect(await submitRequeue(idle, form)).toEqual({ kind: 'STALE' });
+      for (actor of [
+        asResolver('USR-OTHER'),
+        asResolver('USR-SECOND', 'ORG-B'),
+        asResolver('USR-SECOND', 'ORG-A', []),
+        { ...asResolver(), subject: 'USR-OTHER' },
+        { ...asResolver(), csrfToken: 'new-login' },
+      ])
+        expect(await refreshRequeueStatus(statusForm(ticket))).toEqual(unavailable);
+      expect(requests).toHaveLength(before);
+      actor = asResolver();
+      disclosure = { simulated: false };
+      expect(await refreshRequeueStatus(check)).toEqual(unavailable);
+      expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([DISCLOSURE]);
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it.each([
     receipt,
     retried,
@@ -1784,6 +2042,7 @@ describe('admin requeue', () => {
       };
       expect(await submitRequeue(lost, form)).toEqual({
         kind: 'REQUEUE_RECORDED',
+        statusTicket: expect.any(String),
         recordedAt: record.createdAt,
         submissionId: form.get('submission'),
       });
@@ -1881,6 +2140,7 @@ describe('admin requeue', () => {
     detailStatus = 200;
     expect(await submitRequeue(denied, form)).toEqual({
       kind: 'REQUEUE_RECORDED',
+      statusTicket: expect.any(String),
       recordedAt: record.createdAt,
       submissionId: form.get('submission'),
     });

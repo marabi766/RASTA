@@ -9,13 +9,20 @@ import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError, type GatewayResponse } from './gateway';
 import { utcInstant } from './instant';
 import { pageHref, type PageParamsResult } from './page-context';
-import { paymentId, pendingRefund, precedes, type PaymentRow } from './payment-intents';
+import {
+  fetchPaymentIntent,
+  paymentId,
+  pendingRefund,
+  precedes,
+  type PaymentRow,
+} from './payment-intents';
 import { tokenPerson } from './realm-roles';
 import { rolesGuardAdmits } from './roles-guard';
 import { open, seal, type WebSession } from './session';
 import { actingOrganizationId, sessionAuthority, tenantCredential } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
 import { requestDigest } from './unresolved-request';
+import { fetchWallet } from './wallet';
 import { writeThroughGateway } from './write';
 
 const PAGE_SIZE = 10;
@@ -23,6 +30,7 @@ const CURSOR_PURPOSE = 'wallet-refund-escalations';
 const LINK_TTL_SECONDS = 15 * 60;
 const SELECTION_PURPOSE = 'wallet-refund-detail';
 const REQUEUE_PURPOSE = 'wallet-refund-requeue';
+const REQUEUE_STATUS_PURPOSE = 'wallet-refund-requeue-receipt';
 export const refundKind = z.enum(['REFUND', 'UNCREDITED_REFUND']);
 const decisionTicket = z.object({
   kind: refundKind.optional(),
@@ -100,6 +108,10 @@ const requeueTarget = escalation
   .pick({ paymentIntentId: true, id: true, kind: true, escalatedAt: true })
   .extend({ createdAt: utcInstant });
 const requeueTicket = decisionTicket.extend({ target: z.string() });
+const requeueLookup = requeueTicket
+  .pick({ target: true, mode: true, submissionId: true })
+  .extend({ reasonDigest: z.string(), recordedAt: utcInstant.optional() });
+type RequeueLookup = z.infer<typeof requeueLookup>;
 
 function statusKey(session: WebSession, submissionId: string): string {
   return requestDigest(session, 'wallet-refund-requeue-status', {
@@ -785,8 +797,9 @@ export function reconciliationOffer(
 }
 
 export type ReconciliationState =
-  | { kind: 'IDLE' | 'CONFIRMED' | 'CONFLICT' | 'STALE' | 'INVALID' | 'UNAVAILABLE' }
-  | { kind: 'REQUEUE_RECORDED'; recordedAt: string }
+  | { kind: 'IDLE' | 'CONFLICT' | 'STALE' | 'INVALID' | 'UNAVAILABLE' }
+  | { kind: 'CONFIRMED'; statusTicket?: string }
+  | { kind: 'REQUEUE_RECORDED'; recordedAt: string; statusTicket: string }
   | { kind: 'RESOLUTION_RECORDED'; recordedAt: string }
   | { kind: 'REFUSED'; reason: SessionRefusal | 'ACCESS' | 'CSRF' }
   | (UnconfirmedWriteState & { checked?: boolean });
@@ -957,12 +970,18 @@ export async function proposeRefund(
 
 type RequeueTarget = Omit<z.infer<typeof requeueTarget>, 'paymentIntentId'>;
 
-function samePendingEscalation(task: ReconciliationTask, target: RequeueTarget): boolean {
+function sameEscalation(task: ReconciliationTask, target: RequeueTarget): boolean {
   return (
     task.id === target.id &&
     task.kind === target.kind &&
     task.createdAt === target.createdAt &&
     task.escalatedAt === target.escalatedAt &&
+    !precedes(target.escalatedAt, task.createdAt)
+  );
+}
+
+function pendingTask(task: ReconciliationTask): boolean {
+  return (
     task.status === 'PENDING' &&
     task.doneAt === null &&
     task.resolution === null &&
@@ -977,7 +996,7 @@ function justRequeued(task: ReconciliationTask): boolean {
 function requeueReceipt(target: RequeueTarget): z.ZodType<ReconciliationTask> {
   return reconciliation.shape.task
     .unwrap()
-    .refine((task) => samePendingEscalation(task, target) && justRequeued(task));
+    .refine((task) => sameEscalation(task, target) && pendingTask(task) && justRequeued(task));
 }
 
 // PaymentReconciler.retry updates the attempt counter and outcome together.
@@ -995,20 +1014,36 @@ function retriedByWorker(task: ReconciliationTask): boolean {
   );
 }
 
-// Detail has no idempotency key. Report only corroborated history, never
-// a receipt for the original POST or a conclusion about the refund itself.
-export async function readRequeueRecord(
+// A receipt carries the sealed locator and a keyed comparison for the reason.
+// Neither the write offer nor free text needs to travel on a status refresh.
+function receiptLookup(
   session: WebSession,
-  ticket: FormDataEntryValue | null,
-  submissionId: FormDataEntryValue | null,
+  { target, mode, submissionId }: z.infer<typeof requeueTicket>,
   reason: string,
-): Promise<string | null> {
+): RequeueLookup {
+  return {
+    target,
+    mode,
+    submissionId,
+    reasonDigest: requestDigest(session, REQUEUE_STATUS_PURPOSE, { target, reason }),
+  };
+}
+
+interface RequeueHistory {
+  paymentIntentId: string;
+  task: ReconciliationTask;
+  failureReason: string | null;
+  recordedAt: string;
+}
+
+async function readRequeueHistory(
+  session: WebSession,
+  lookup: RequeueLookup,
+): Promise<RequeueHistory | null> {
   const actorId = resolverId(session);
   if (!mayReadRefundQueue(session) || !actorId) return null;
-  const signed = verifyPayload(session, REQUEUE_PURPOSE, ticket, requeueTicket);
-  if (!signed || signed.submissionId !== submissionId) return null;
-  const target = open(signed.target, statusKey(session, signed.submissionId), requeueTarget);
-  if (!target || (await fetchDemoMode(session)) !== signed.mode) return null;
+  const target = open(lookup.target, statusKey(session, lookup.submissionId), requeueTarget);
+  if (!target || (await fetchDemoMode(session)) !== lookup.mode) return null;
 
   try {
     const response = await readReconciliation(session, target.paymentIntentId);
@@ -1018,15 +1053,15 @@ export async function readRequeueRecord(
     if (
       paymentIntentId !== target.paymentIntentId ||
       !task ||
-      !samePendingEscalation(task, target) ||
-      (!justRequeued(task) && !retriedByWorker(task)) ||
+      !sameEscalation(task, target) ||
+      (task.status !== 'DONE' &&
+        (!pendingTask(task) || (!justRequeued(task) && !retriedByWorker(task)))) ||
       new Set(resolutions.map((entry) => entry.id)).size !== resolutions.length ||
       new Set(requeues.map((entry) => entry.id)).size !== requeues.length
     )
       return null;
-    const since = Date.parse(target.escalatedAt);
     const current = requeues.filter(
-      (entry) => entry.taskId === target.id && Date.parse(entry.createdAt) >= since,
+      (entry) => entry.taskId === target.id && !precedes(entry.createdAt, target.escalatedAt),
     );
     const [entry] = current;
     if (
@@ -1034,31 +1069,146 @@ export async function readRequeueRecord(
       !entry ||
       !entry.id.startsWith(REQUEUE_PREFIX) ||
       !ULID_REGEX.test(entry.id.slice(REQUEUE_PREFIX.length)) ||
-      Date.parse(entry.createdAt) <= since ||
+      !precedes(target.escalatedAt, entry.createdAt) ||
+      (lookup.recordedAt !== undefined && entry.createdAt !== lookup.recordedAt) ||
       entry.requestedBy !== actorId ||
-      entry.reason !== reason
+      requestDigest(session, REQUEUE_STATUS_PURPOSE, {
+        target: lookup.target,
+        reason: entry.reason,
+      }) !== lookup.reasonDigest
     )
       return null;
 
     // The detail reads can straddle a new escalation. All decisions on this
     // task must have closed before it could have been put back in the queue.
-    const recordedAt = Date.parse(entry.createdAt);
     for (const decision of resolutions) {
       if (decision.paymentIntentId !== paymentIntentId) return null;
       if (decision.taskId !== target.id) continue;
       if (
         decision.status !== 'REJECTED' ||
         !decision.decidedAt ||
-        Date.parse(decision.decidedAt) < Date.parse(decision.proposedAt) ||
-        Date.parse(decision.decidedAt) > recordedAt
+        precedes(decision.decidedAt, decision.proposedAt) ||
+        precedes(entry.createdAt, decision.decidedAt)
       )
         return null;
     }
-    return entry.createdAt;
+    return {
+      paymentIntentId,
+      task,
+      failureReason: parsed.data.failureReason,
+      recordedAt: entry.createdAt,
+    };
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;
     return null;
   }
+}
+
+// Detail has no idempotency key. Report only corroborated pending history,
+// never a receipt for the original POST or a conclusion about the refund.
+export async function readRequeueRecord(
+  session: WebSession,
+  ticket: FormDataEntryValue | null,
+  submissionId: FormDataEntryValue | null,
+  reason: string,
+): Promise<Extract<ReconciliationState, { kind: 'REQUEUE_RECORDED' }> | null> {
+  const signed = verifyPayload(session, REQUEUE_PURPOSE, ticket, requeueTicket);
+  if (!signed || signed.submissionId !== submissionId) return null;
+  const lookup = receiptLookup(session, signed, reason);
+  const history = await readRequeueHistory(session, lookup);
+  if (history?.task.status !== 'PENDING') return null;
+  const { recordedAt } = history;
+  return {
+    kind: 'REQUEUE_RECORDED',
+    recordedAt,
+    statusTicket: signPayload(
+      session,
+      REQUEUE_STATUS_PURPOSE,
+      { ...lookup, recordedAt },
+      LINK_TTL_SECONDS,
+    ),
+  };
+}
+
+export type RequeueStatus =
+  | { kind: 'PENDING'; attempts: number; nextAttemptAt: string }
+  | { kind: 'POSTED'; doneAt: string; postedAt: string }
+  | { kind: 'CLOSED'; doneAt: string }
+  | { kind: 'UNAVAILABLE' };
+
+function closedWithoutReversalProof(history: RequeueHistory): boolean {
+  const { task, failureReason } = history;
+  if (task.kind === 'REFUND')
+    return (
+      failureReason === null &&
+      refundResolution.safeParse(task.resolution).success &&
+      task.resolution !== 'REFUNDED'
+    );
+  switch (task.resolution) {
+    case 'UNCREDITED_REFUNDED':
+      return failureReason === 'CAPTURED_REFUND_UNKNOWN';
+    case 'UNCREDITED_DECLINED':
+    case 'UNCREDITED_NOT_REACHED':
+      return failureReason === 'CAPTURED_NOT_CREDITED';
+    case 'NOTHING_TO_RECONCILE':
+      return failureReason === null;
+    default:
+      return false;
+  }
+}
+
+export async function fetchRequeueStatus(
+  session: WebSession,
+  ticket: FormDataEntryValue | null,
+): Promise<RequeueStatus> {
+  const unavailable = { kind: 'UNAVAILABLE' } as const;
+  const lookup = verifyPayload(session, REQUEUE_STATUS_PURPOSE, ticket, requeueLookup);
+  if (!lookup) return unavailable;
+  const history = await readRequeueHistory(session, lookup);
+  if (!history) return unavailable;
+  const { task, recordedAt, failureReason, paymentIntentId } = history;
+  if (task.status === 'PENDING') {
+    const active =
+      task.kind === 'REFUND'
+        ? pendingRefund.safeParse(failureReason).success
+        : failureReason === 'CAPTURED_REFUND_UNKNOWN';
+    // The initial schedule is set before the requeue history is inserted.
+    // A worker retry, however, can only be scheduled after that record.
+    const earliest = task.attempts === 0 ? task.escalatedAt : recordedAt;
+    if (!active || !earliest || precedes(task.nextAttemptAt, earliest)) return unavailable;
+    return { kind: 'PENDING', attempts: task.attempts, nextAttemptAt: task.nextAttemptAt };
+  }
+  if (
+    task.status !== 'DONE' ||
+    !task.doneAt ||
+    !task.resolvedBy?.trim() ||
+    precedes(task.doneAt, recordedAt)
+  )
+    return unavailable;
+  if (closedWithoutReversalProof(history)) return { kind: 'CLOSED', doneAt: task.doneAt };
+
+  // A resolved task or provider answer alone cannot prove a ledger posting.
+  // Reuse the wallet's owner-scoped payment and original-credit verification.
+  if (
+    task.kind !== 'REFUND' ||
+    task.resolution !== 'REFUNDED' ||
+    failureReason !== null ||
+    lookup.mode !== 'SIMULATED'
+  )
+    return unavailable;
+  const wallet = await fetchWallet(session);
+  if (wallet.kind !== 'OK') return unavailable;
+  const payment = await fetchPaymentIntent(session, wallet.data, paymentIntentId);
+  if (
+    payment.kind !== 'OK' ||
+    payment.data.progress !== 'REFUNDED' ||
+    payment.data.refundJournal !== 'POSTED' ||
+    !payment.data.capturedAt ||
+    precedes(task.createdAt, payment.data.capturedAt) ||
+    precedes(payment.data.refundJournalPostedAt, recordedAt)
+  )
+    return unavailable;
+  return { kind: 'POSTED', doneAt: task.doneAt, postedAt: payment.data.refundJournalPostedAt };
 }
 
 export async function requeueRefund(
@@ -1084,7 +1234,7 @@ export async function requeueRefund(
   if (requeue.baseline !== signed.baseline || requeue.submissionId !== submissionId)
     return { kind: 'STALE' };
 
-  return sendCommand(
+  const resultState = await sendCommand(
     session,
     paymentIntentId,
     'requeue',
@@ -1097,6 +1247,16 @@ export async function requeueRefund(
     },
     requeueReceipt(requeue),
   );
+  if (resultState.kind !== 'CONFIRMED') return resultState;
+  return {
+    kind: 'CONFIRMED',
+    statusTicket: signPayload(
+      session,
+      REQUEUE_STATUS_PURPOSE,
+      receiptLookup(session, signed, reason),
+      LINK_TTL_SECONDS,
+    ),
+  };
 }
 
 export async function rejectRefundProposal(
