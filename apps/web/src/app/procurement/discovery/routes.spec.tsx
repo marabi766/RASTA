@@ -189,6 +189,24 @@ const detail = (query: Query = {}) =>
 const list = (query: Query = {}) =>
   DiscoveryPage({ searchParams: Promise.resolve(query) }).then(renderToStaticMarkup);
 
+async function retryDetail(failed: string, selection: Query): Promise<string> {
+  expect(mockRefresh).not.toHaveBeenCalled();
+  // The App Router renders the current URL again on refresh.
+  let refreshed: Promise<string> | undefined;
+  mockRefresh.mockImplementationOnce(() => {
+    refreshed = detail(selection);
+  });
+  const [[error]] = jest.mocked(ErrorState).mock.calls;
+  expect(failed).toContain(error.correlationId);
+  error.onRetry!();
+  expect(mockRefresh).toHaveBeenCalledTimes(1);
+  if (!refreshed) throw new Error('Expected fresh RFQ reads');
+  const recovered = await refreshed;
+  expect(recovered).not.toContain(error.correlationId);
+  expect(recovered).not.toContain('تلاش دوباره');
+  return recovered;
+}
+
 function linkQuery(html: string, path: string): Record<string, string> {
   const href = [...html.matchAll(/href="([^"]+)"/g)]
     .map(([, value]) => value!.replaceAll('&amp;', '&'))
@@ -2726,24 +2744,11 @@ describe('provisional buyer evaluation', () => {
         expect(failed).not.toMatch(reviewContent);
         clearedQuery(failed);
         expect(gateway).toHaveBeenCalledTimes(5);
-        expect(mockRefresh).not.toHaveBeenCalled();
 
-        // The App Router renders the current URL again on refresh.
         answer(frozen);
         answer(matrix);
         answer({ ...review, items: [...items].reverse() });
-        let refreshed: Promise<string> | undefined;
-        mockRefresh.mockImplementationOnce(() => {
-          refreshed = detail(selection);
-        });
-        const [[error]] = jest.mocked(ErrorState).mock.calls;
-        expect(failed).toContain(error.correlationId);
-        error.onRetry!();
-        expect(mockRefresh).toHaveBeenCalledTimes(1);
-        if (!refreshed) throw new Error('Expected fresh RFQ reads');
-        const recovered = await refreshed;
-        expect(recovered).not.toContain(error.correlationId);
-        expect(recovered).not.toContain('تلاش دوباره');
+        const recovered = await retryDetail(failed, selection);
         expectSecondQuotation(recovered);
         clearedQuery(recovered);
         expectRankedReads(2);
@@ -3135,6 +3140,8 @@ describe('buyer quotation review', () => {
   };
   const review = { rfqId: rfq.id, count: 1, opened: true, items: [bid] };
   const query = (): Query => ({ ctx: pageContext(buyer), side: 'BUYER', review: '1' });
+  const privateBid =
+    /private-answer|private-note|ORG-B|QOT-1|9007199254740993|۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳/;
 
   describe('opened quotation comparison', () => {
     const quality = { ...rfq.criteria[0]!, weightBp: 5000 };
@@ -3943,6 +3950,92 @@ describe('buyer quotation review', () => {
     expect(html).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳');
   });
   it.each([
+    { status: 408, opened: false },
+    { status: 429, opened: true },
+    { status: 503, opened: true },
+  ])(
+    'retries only the same buyer RFQ and quotation reads after HTTP $status',
+    async ({ status, opened }) => {
+      const source = opened
+        ? openedRfq
+        : { ...rfq, status: 'CLOSED', closedAt: rfq.quotationClosingAt, version: 2 };
+      const path = '/procurement/discovery';
+      const fields = {
+        ctx: pageContext(buyer),
+        status: source.status,
+        cursor: 'RFQ-2+&assess=1#test',
+      };
+      const origin = { view: 'buyer', ...fields };
+      const selection = { ...query(), ...fields };
+      answer(source);
+      answer(review, status);
+      const failed = await detail(selection);
+      expect(failed).toMatch(
+        /id="rfq-review"[\s\S]*?<button type="button"[^>]*>تلاش دوباره<\/button>/,
+      );
+      expect(failed).not.toContain('صفحه را تازه کنید');
+      expect(failed).not.toMatch(privateBid);
+      expect(linkQuery(failed, path)).toEqual(origin);
+      expect(gateway).toHaveBeenCalledTimes(2);
+
+      answer(source);
+      answer(opened ? review : { ...review, opened: false, items: [{ receivedAt }] });
+      const recovered = await retryDetail(failed, selection);
+      expect(linkQuery(recovered, path)).toEqual(origin);
+      if (opened) {
+        expect(recovered).toContain('&lt;private-answer&gt;');
+        expect(recovered).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+      } else {
+        expect(recovered).toContain('زمان دریافت پیشنهاد');
+        expect(recovered).not.toMatch(privateBid);
+      }
+      const base = 'http://gateway.test:3000/v1/rfqs/RFQ-1';
+      const reads = [base, base + '/quotations'];
+      expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([...reads, ...reads]);
+      for (const [, init] of gateway.mock.calls) {
+        expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
+        expect(init.body).toBeUndefined();
+        const headers = new Headers(init.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+        expect(headers.get('x-organization-id')).toBe(buyer.organizationId);
+        expect(headers.has('idempotency-key')).toBe(false);
+        expect(headers.has('idempotency-replay-deadline')).toBe(false);
+      }
+    },
+  );
+  it('discards the previous buyer’s review and list context on an organization switch before retry', async () => {
+    const selection = { ...query(), status: openedRfq.status, cursor: 'old-cursor' };
+    answer(openedRfq);
+    answer(review, 503);
+    const failed = await detail(selection);
+    const other = member('ORG-D', 'PROCUREMENT_USER');
+    session.mockResolvedValueOnce(other);
+    answer({ ...openedRfq, organizationId: other.organizationId });
+    const refreshed = await retryDetail(failed, selection);
+    expect(refreshed).not.toMatch(privateBid);
+    expect(refreshed).not.toContain('old-cursor');
+    expect(linkQuery(refreshed, '/procurement/discovery')).toEqual({
+      view: 'buyer',
+      ctx: pageContext(other),
+    });
+    expect(gateway).toHaveBeenCalledTimes(3);
+    const [url, init] = gateway.mock.calls[2]!;
+    expect(String(url)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1');
+    expect(new Headers(init.headers).get('x-organization-id')).toBe(other.organizationId);
+  });
+  it.each([401, 403, 404])('withholds quotation data and retry after HTTP %i', async (status) => {
+    answer(openedRfq);
+    answer(review, status);
+    const html = await detail(query());
+    expect(html).toMatch(
+      /بررسی پیشنهادها ممکن نشد|دسترسی به پیشنهادهای این استعلام امکان‌پذیر نیست/,
+    );
+    expect(html).not.toMatch(privateBid);
+    expect(html).not.toMatch(/تلاش دوباره|صفحه را تازه کنید/);
+    expect(jest.mocked(ErrorState).mock.calls.some(([error]) => error.onRetry)).toBe(false);
+    expect(gateway).toHaveBeenCalledTimes(2);
+  });
+  it.each([
     [rfq, review],
     [rfq, { ...review, opened: false }],
     [openedRfq, { ...review, rfqId: 'RFQ-2' }],
@@ -3975,7 +4068,12 @@ describe('buyer quotation review', () => {
     answer(data);
     const html = await detail(query());
     expect(html).toContain('بررسی پیشنهادها ممکن نشد');
-    expect(html).not.toMatch(/private-answer|private-note|ORG-B|QOT-1/);
+    expect(html).not.toMatch(privateBid);
+    expect(html).not.toMatch(/تلاش دوباره|صفحه را تازه کنید/);
+    const [[error]] = jest.mocked(ErrorState).mock.calls;
+    expect(error.onRetry).toBeUndefined();
+    expect(html).toContain(error.correlationId);
+    expect(gateway).toHaveBeenCalledTimes(2);
   });
   it('does not request quotations with a different context tag', async () => {
     answer(openedRfq);

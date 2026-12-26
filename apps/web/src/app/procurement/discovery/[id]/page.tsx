@@ -1054,12 +1054,7 @@ async function buyerQuotations({
   result: Awaited<ReturnType<typeof fetchBuyerQuotations>>;
 }): Promise<React.JSX.Element> {
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
-    return (
-      <ProcurementReadError
-        description="بررسی پیشنهادها ممکن نشد. صفحه را تازه کنید."
-        correlationId={result.correlationId}
-      />
-    );
+    return <RfqReadFailure failure={result} description="بررسی پیشنهادها ممکن نشد." />;
   if (result.kind !== 'OK')
     return <Alert tone="warning">دسترسی به پیشنهادهای این استعلام امکان‌پذیر نیست.</Alert>;
   const { data } = result;
