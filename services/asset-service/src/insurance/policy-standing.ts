@@ -1,6 +1,14 @@
 import { Inject, Injectable } from '@nestjs/common';
+import {
+  assetIdSchema,
+  ID_PREFIXES,
+  organizationIdSchema,
+  prefixedIdSchema,
+} from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
+import { z } from 'zod';
 import { AssetRepository } from '../asset/asset.repository';
+import { InsuranceService } from './insurance.service';
 import {
   DEFAULT_TRANSFER_INSURANCE_POLICY,
   TRANSFER_INSURANCE_POLICY,
@@ -32,7 +40,11 @@ import {
  * the organization is the one signed into the internal token (ADR-035), never
  * a header.
  *
- * ## What it answers, to whom
+ * A separate notification-service read checks the signed tenant against
+ * both rows and returns only evidence for the event's ownership generation.
+ * It never grants access to the dispatch replica's policy window.
+ *
+ * ## What the fleet route answers, to whom
  *
  *   - a policy that is not this asset's, or an asset that does not exist: `404`,
  *     whoever asks — checked first, before the caller's tenure is looked at;
@@ -44,8 +56,9 @@ import {
  *     has not yet consumed the transfer) retries after the transfer arrives.
  */
 
-/** The only caller: the service that keeps a dispatch replica of the policies. */
+/** Only the dispatch replica may read the policy window. */
 export const POLICY_STANDING_CALLERS = ['fleet-service'] as const;
+export const POLICY_NOTIFICATION_CALLER = 'notification-service';
 
 export type PolicyNotCountingReason = 'NOT_ACTIVE' | 'NOT_FOLLOWING_VEHICLE' | 'NOT_CURRENT_OWNER';
 
@@ -75,6 +88,20 @@ export interface NotCountingPolicyView {
 
 export type PolicyStandingResponse = CountingPolicyView | NotCountingPolicyView;
 
+/** A negative answer reveals neither the current owner nor whether the pair exists. */
+export const notificationPolicyStandingSchema = z.discriminatedUnion('counts', [
+  z.strictObject({ transferred: z.literal(false), counts: z.literal(false) }),
+  z.strictObject({
+    transferred: z.literal(false),
+    counts: z.literal(true),
+    organizationId: organizationIdSchema,
+    assetId: assetIdSchema,
+    policyId: prefixedIdSchema(ID_PREFIXES.insurancePolicy),
+    ownershipGeneration: z.number().int().nonnegative(),
+  }),
+]);
+export type NotificationPolicyStanding = z.infer<typeof notificationPolicyStandingSchema>;
+
 export function assertPolicyStandingCaller(): void {
   const context = getContext();
   if (
@@ -103,9 +130,57 @@ interface StandingRow {
 export class InsurancePolicyStandingService {
   constructor(
     private readonly repository: AssetRepository,
+    private readonly insurance: InsuranceService,
     @Inject(TRANSFER_INSURANCE_POLICY)
     private readonly rule: TransferInsurancePolicy = DEFAULT_TRANSFER_INSURANCE_POLICY,
   ) {}
+
+  /** The resolver compares this live generation with INSURANCE_RECORDED, even after A → B → A. */
+  async notificationStanding(
+    assetId: string,
+    policyId: string,
+  ): Promise<NotificationPolicyStanding> {
+    const context = getContext();
+    if (context.authType !== 'SERVICE' || context.callerService !== POLICY_NOTIFICATION_CALLER) {
+      throw RastaError.forbidden('This endpoint is reserved for policy notifications');
+    }
+    const organizationId = getOrganizationId();
+    if (!organizationIdSchema.safeParse(organizationId).success) {
+      throw RastaError.forbidden('Invalid organization context');
+    }
+    this.insurance.assertInsuranceEnabled();
+
+    // One snapshot of both tenant-scoped rows. As in reprojectOne, a recorded
+    // policy may start later but must not have ended, even before the expiry sweep.
+    const [row] = await this.repository.client.$queryRaw<
+      { asset_generation: number; policy_generation: number; coverage: string }[]
+    >`
+      SELECT a.ownership_generation AS asset_generation,
+             p.ownership_generation AS policy_generation, p.coverage::text AS coverage
+        FROM asset a
+        JOIN insurance_policy p ON p.asset_id = a.id AND p.organization_id = a.organization_id
+       WHERE a.organization_id = ${organizationId} AND a.id = ${assetId} AND p.id = ${policyId}
+         AND a.deleted_at IS NULL AND p.deleted_at IS NULL
+         AND p.status = 'ACTIVE' AND p.valid_to > ${new Date()}`;
+    if (
+      !row ||
+      !countsForCurrentOwner(
+        { coverage: row.coverage, ownershipGeneration: row.policy_generation },
+        row.asset_generation,
+        this.rule,
+      )
+    ) {
+      return { transferred: false, counts: false };
+    }
+    return {
+      transferred: false,
+      counts: true,
+      organizationId,
+      assetId,
+      policyId,
+      ownershipGeneration: row.asset_generation,
+    };
+  }
 
   async standing(assetId: string, policyId: string): Promise<PolicyStandingResponse> {
     assertPolicyStandingCaller();

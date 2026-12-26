@@ -1,11 +1,14 @@
-import { Controller, Get, Injectable, Param } from '@nestjs/common';
+import { Controller, Get, Header, Injectable, Param } from '@nestjs/common';
 import { ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
+import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
+import { assetIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import {
   AllowService,
   RastaError,
   getContext,
   getOrganizationId,
+  toJsonSchema,
   zodPipe,
 } from '@rasta/nest-common';
 import { AssetRepository } from './asset.repository';
@@ -16,7 +19,10 @@ import {
 } from './asset-snapshot';
 import {
   InsurancePolicyStandingService,
+  POLICY_NOTIFICATION_CALLER,
   POLICY_STANDING_CALLERS,
+  notificationPolicyStandingSchema,
+  type NotificationPolicyStanding,
   type PolicyStandingResponse,
 } from '../insurance/policy-standing';
 
@@ -107,7 +113,7 @@ export class AssetInternalController {
   @Get(':assetId/insurance-policies/:policyId')
   @AllowService(...POLICY_STANDING_CALLERS)
   @ApiParam({ name: 'assetId', schema: { type: 'string', maxLength: 64 } })
-  @ApiParam({ name: 'policyId', schema: { type: 'string', pattern: '^INS_[0-9A-Z]{26}$' } })
+  @ApiParam({ name: 'policyId', schema: toJsonSchema(policyIdParamSchema) as SchemaObject })
   @ApiOperation({
     summary: 'Whether a policy counts for the asset’s current owner, and its window (internal)',
     description:
@@ -115,11 +121,11 @@ export class AssetInternalController {
       'refused. The organization is the one signed into the token. The current owner gets ' +
       '`counts: true` with the coverage, `validFrom`, `validUntil` and the asset’s current ' +
       '`ownershipGeneration` when the policy is active and counts under the current ' +
-      'following-coverage rule (Q-66), else `counts: false` with a reason. A previous owner gets ' +
-      'only `transferred: true` and the current owner. Any other organization, an unknown asset ' +
-      'and a policy that is not the asset’s get the same `404`.',
+      'following-coverage rule (Q-66), else `counts: false` with a reason. Other tenants, including ' +
+      'former owners, get `NOT_CURRENT_OWNER` without owner details. An unknown asset or a policy ' +
+      'that does not belong to it gets `404`.',
   })
-  @ApiResponse({ status: 200, description: 'The standing of the policy, or the current owner.' })
+  @ApiResponse({ status: 200, description: 'The standing of the policy for the signed tenant.' })
   @ApiResponse({ status: 403, description: 'Not fleet-service, or a user token.' })
   @ApiResponse({ status: 404, description: 'No such policy for this organization.' })
   insurancePolicy(
@@ -127,6 +133,42 @@ export class AssetInternalController {
     @Param('policyId', zodPipe(policyIdParamSchema)) policyId: string,
   ): Promise<PolicyStandingResponse> {
     return this.policies.standing(assetId, policyId);
+  }
+
+  @Get(':assetId/insurance-policies/:policyId/notification-standing')
+  @AllowService(POLICY_NOTIFICATION_CALLER)
+  @Header('Cache-Control', 'no-store')
+  @ApiParam({ name: 'assetId', schema: toJsonSchema(assetIdSchema) as SchemaObject })
+  @ApiParam({ name: 'policyId', schema: toJsonSchema(policyIdParamSchema) as SchemaObject })
+  @ApiOperation({
+    summary: 'Verify current ownership for an insurance recording notification (internal)',
+    description:
+      'Only notification-service may check a policy for the tenant signed into its token. ' +
+      'Compare the returned ownershipGeneration with INSURANCE_RECORDED before delivery. ' +
+      'Missing, foreign and ineligible policies give the same negative answer.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Current evidence for the signed tenant or a bare negative answer.',
+    schema: notificationPolicyStandingSchema.toJSONSchema({
+      target: 'openapi-3.0',
+      // Zod emits the two closed alternatives. The platform publishes the ID refinements.
+      override: ({ zodSchema, jsonSchema }) => {
+        if (zodSchema instanceof z.ZodString) Object.assign(jsonSchema, toJsonSchema(zodSchema));
+      },
+    }) as SchemaObject,
+  })
+  @ApiResponse({ status: 400, description: 'Malformed asset or policy identifier.' })
+  @ApiResponse({ status: 401, description: 'Missing or invalid service authentication.' })
+  @ApiResponse({
+    status: 403,
+    description: 'Unauthorized caller, missing or invalid signed tenant, or disabled insurance.',
+  })
+  notificationStanding(
+    @Param('assetId', zodPipe(assetIdSchema)) assetId: string,
+    @Param('policyId', zodPipe(policyIdParamSchema)) policyId: string,
+  ): Promise<NotificationPolicyStanding> {
+    return this.policies.notificationStanding(assetId, policyId);
   }
 
   @Get(':assetId/snapshot')

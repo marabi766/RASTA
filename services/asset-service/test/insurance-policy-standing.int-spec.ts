@@ -5,7 +5,10 @@ import { INSURANCE_EVENTS } from '../src/asset/events';
 import { AssetService } from '../src/asset/asset.service';
 import { InsuranceService } from '../src/insurance/insurance.service';
 import { INSURANCE_COVERAGES, type TransferInsurancePolicy } from '../src/insurance/ownership';
-import { InsurancePolicyStandingService } from '../src/insurance/policy-standing';
+import {
+  InsurancePolicyStandingService,
+  type NotificationPolicyStanding,
+} from '../src/insurance/policy-standing';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { asActor, newPrisma, ownerDatabaseUrl, tenants } from './helpers';
 import { clearingOwners } from './transfer-clearance.fake';
@@ -16,8 +19,8 @@ import { clearingOwners } from './transfer-clearance.fake';
  * asset's CURRENT owner under the CURRENT following rule, and the window and
  * generation it holds now. Tenant from the signed token only.
  *
- * The bodies asserted here are the wire shape fleet-service's
- * `InsurancePolicyClient` parses (its spec asserts the same shapes).
+ * The fleet client needs the window. The notification resolver may only
+ * confirm a policy for the signed tenant and compare ownership generations.
  */
 describe('insurance policy standing (internal)', () => {
   const org = tenants();
@@ -102,6 +105,18 @@ describe('insurance policy standing (internal)', () => {
   const transfer = (assetId: string, from: string, to: string) =>
     asActor(admin(from), () => assets.transfer(assetId, { toOrganizationId: to, reason: 'آزمون' }));
 
+  function forNotification(
+    organizationId: string,
+    assetId: string,
+    policyId: string,
+    authority = standing,
+  ): Promise<NotificationPolicyStanding> {
+    return asService(() => authority.notificationStanding(assetId, policyId), {
+      callerService: 'notification-service',
+      organizationId,
+    });
+  }
+
   const generationOf = async (assetId: string) =>
     (
       await owner.client.$queryRawUnsafe<{ ownership_generation: number }[]>(
@@ -120,8 +135,8 @@ describe('insurance policy standing (internal)', () => {
       provinceId: 'test',
       modules: ['insurance'],
     });
-    standing = new InsurancePolicyStandingService(repository, everything);
-    narrowed = new InsurancePolicyStandingService(repository, onlyThirdParty);
+    standing = new InsurancePolicyStandingService(repository, insurance, everything);
+    narrowed = new InsurancePolicyStandingService(repository, insurance, onlyThirdParty);
 
     for (const organizationId of [org.a, org.b, third]) {
       await repository.upsertOrganizationRef({
@@ -152,6 +167,76 @@ describe('insurance policy standing (internal)', () => {
     );
     await owner.stop();
     await prisma.stop();
+  });
+
+  it('returns only the current tenure to notifications, including after A → B → A', async () => {
+    const assetId = await machine(org.a);
+    const { id: policyId } = await record(org.a, assetId, 'COMPREHENSIVE');
+    const eligible = { transferred: false, counts: true, assetId, policyId };
+    const denied = { transferred: false, counts: false };
+
+    await expect(forNotification(org.a, assetId, policyId)).resolves.toEqual({
+      ...eligible,
+      organizationId: org.a,
+      ownershipGeneration: 0,
+    });
+    await expect(forNotification(third, assetId, policyId)).resolves.toEqual(denied);
+    await expect(forNotification(org.a, await machine(org.a), policyId)).resolves.toEqual(denied);
+    await expect(forNotification(org.a, assetId, `INS_${ulid()}`)).resolves.toEqual(denied);
+
+    await transfer(assetId, org.a, org.b);
+    await expect(forNotification(org.a, assetId, policyId)).resolves.toEqual(denied);
+    await expect(forNotification(org.b, assetId, policyId, narrowed)).resolves.toEqual(denied);
+    await expect(forNotification(org.b, assetId, policyId)).resolves.toEqual({
+      ...eligible,
+      organizationId: org.b,
+      ownershipGeneration: 1,
+    });
+
+    await transfer(assetId, org.b, org.a);
+    await expect(forNotification(org.a, assetId, policyId, narrowed)).resolves.toEqual(denied);
+    await expect(forNotification(org.a, assetId, policyId)).resolves.toEqual({
+      ...eligible,
+      organizationId: org.a,
+      ownershipGeneration: 2,
+    });
+  });
+
+  it('cannot confirm either tenant if the policy and asset disagree about ownership', async () => {
+    const assetId = await machine(org.a);
+    const policy = await record(org.a, assetId, 'THIRD_PARTY');
+    // The policy FK names only the asset id. A stale tenant stamp must fail closed.
+    await owner.client.$executeRaw`
+      UPDATE insurance_policy SET organization_id = ${org.b}
+       WHERE organization_id = ${org.a} AND id = ${policy.id}`;
+    for (const tenant of [org.a, org.b]) {
+      await expect(forNotification(tenant, assetId, policy.id)).resolves.toEqual({
+        transferred: false,
+        counts: false,
+      });
+    }
+  });
+
+  it('withholds notification evidence for ended policies before the expiry sweep and for deleted rows', async () => {
+    const assetId = await machine(org.a);
+    const ended = await record(org.a, assetId, 'THIRD_PARTY');
+    const deleted = await record(org.a, assetId, 'COMPREHENSIVE');
+    const denied = { transferred: false, counts: false };
+    await owner.client.$executeRaw`
+      UPDATE insurance_policy SET valid_to = ${new Date()}
+       WHERE organization_id = ${org.a} AND id = ${ended.id}`;
+    await owner.client.$executeRaw`
+      UPDATE insurance_policy SET deleted_at = ${new Date()}
+       WHERE organization_id = ${org.a} AND id = ${deleted.id}`;
+    await expect(forNotification(org.a, assetId, ended.id)).resolves.toEqual(denied);
+    await expect(forNotification(org.a, assetId, deleted.id)).resolves.toEqual(denied);
+
+    const otherAsset = await machine(org.a);
+    const active = await record(org.a, otherAsset, 'THIRD_PARTY');
+    await owner.client.$executeRaw`
+      UPDATE asset SET deleted_at = ${new Date()}
+       WHERE organization_id = ${org.a} AND id = ${otherAsset}`;
+    await expect(forNotification(org.a, otherAsset, active.id)).resolves.toEqual(denied);
   });
 
   it('tells the current owner a counting policy’s window and the current generation', async () => {
@@ -218,10 +303,14 @@ describe('insurance policy standing (internal)', () => {
   it('says a cancelled policy does not count', async () => {
     const assetId = await machine(org.a);
     const policy = await record(org.a, assetId, 'THIRD_PARTY');
-    await owner.client.$executeRawUnsafe(
-      `UPDATE insurance_policy SET status = 'CANCELLED'::"PolicyStatus" WHERE id = $1`,
-      policy.id,
-    );
+    await owner.client.$executeRaw`
+      UPDATE insurance_policy SET status = 'CANCELLED'
+       WHERE organization_id = ${org.a} AND id = ${policy.id}`;
+
+    await expect(forNotification(org.a, assetId, policy.id)).resolves.toEqual({
+      transferred: false,
+      counts: false,
+    });
 
     await expect(asService(() => standing.standing(assetId, policy.id))).resolves.toEqual({
       transferred: false,
@@ -345,13 +434,28 @@ describe('insurance policy standing (internal)', () => {
     await expect(
       asService(() => standing.standing(assetId, policy.id), { authType: 'USER' }),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
-    for (const callerService of ['maintenance-service', 'economic-service', undefined]) {
+    for (const callerService of [
+      'maintenance-service',
+      'economic-service',
+      'notification-service',
+      undefined,
+    ]) {
       await expect(
         asService(() => standing.standing(assetId, policy.id), { callerService }),
       ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     }
     await expect(
       asService(() => standing.standing(assetId, policy.id), { organizationId: undefined }),
+    ).rejects.toMatchObject({ code: 'SERVICE_TENANT_CONTEXT_INVALID' });
+
+    const verify = (): ReturnType<typeof standing.notificationStanding> =>
+      standing.notificationStanding(assetId, policy.id);
+    await expect(asService(verify)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      asService(verify, { authType: 'USER', callerService: 'notification-service' }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      asService(verify, { callerService: 'notification-service', organizationId: undefined }),
     ).rejects.toMatchObject({ code: 'SERVICE_TENANT_CONTEXT_INVALID' });
   });
 });
