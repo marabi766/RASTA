@@ -1,5 +1,6 @@
 import { insurancePolicyCompletionSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { z } from 'zod';
+import { policyIssuanceSchema } from './issuance-evidence';
 import { POLICY_COMPARISON_FIELDS } from './policy-verification';
 
 export const policyListQuerySchema = z
@@ -43,6 +44,7 @@ export const insurancePolicyListSchema = z.array(
   insurancePolicyCompletionSchema.extend({
     status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
     verification: verification.optional(),
+    issuance: policyIssuanceSchema.optional(),
     documentLink: documentLink.optional(),
     renewalEligible: z.boolean(),
     renewalOpensAt: z.iso.datetime().optional(),

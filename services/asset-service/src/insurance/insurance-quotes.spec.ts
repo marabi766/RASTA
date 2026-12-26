@@ -19,7 +19,9 @@ import { IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
 import { createInsuranceService, InsuranceService } from './insurance.service';
+import type { OfflinePolicyIssuanceSource } from './issuance-evidence';
 import { insuranceSimulationBodySchema } from './new-sale-issuance';
+import { insurancePolicyListSchema } from './policy-list';
 import { fixtureVerification, type PolicyVerificationAdapter } from './policy-verification';
 import {
   countsForCurrentOwner,
@@ -136,6 +138,7 @@ function service(
   transfer: TransferInsurancePolicy = { coveragesFollowingVehicle: [] },
   quotes?: InsuranceQuoteComparison,
   verification?: PolicyVerificationAdapter,
+  issuance?: OfflinePolicyIssuanceSource,
 ): InsuranceService {
   const selection = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile);
   const repository = {
@@ -157,6 +160,7 @@ function service(
     undefined,
     undefined,
     verification,
+    issuance,
   );
 }
 
@@ -686,6 +690,181 @@ describe('GET insurance-quotes', () => {
       findMany.mockReset().mockResolvedValue([sample]);
     });
     afterAll(() => lookup.mockRestore());
+
+    describe('independent policy issuance', () => {
+      const { id: policyId, ...binding } = scope;
+      const key = { ...binding, policyId };
+      const proof = {
+        organizationId: scope.organizationId,
+        issuanceId: 'private-marker-issuance',
+        beneficiaryUserId: 'USR-OTHER',
+        kind: 'RENEWAL',
+        issuedAt: '2024-01-02T00:00:00.000Z',
+        revokedAt: null,
+      };
+      const record = { ...key, ...proof };
+      const response = { ...proof, status: 'ISSUED', verified: true, simulated: false };
+      const issued = { owner: binding, record, response };
+      const revokedAt = '2024-01-03T00:00:00.000Z';
+      const revoked = {
+        owner: binding,
+        record: { ...record, revokedAt },
+        response: { ...response, status: 'REVOKED', revokedAt },
+      };
+      const lookupPolicy = jest.fn<
+        Promise<unknown>,
+        Parameters<OfflinePolicyIssuanceSource['lookupPolicy']>
+      >();
+
+      beforeEach(() => {
+        lookupPolicy.mockReset().mockResolvedValue(issued);
+        insurance = service(enabled, undefined, undefined, undefined, fixtureVerification, {
+          lookupPolicy,
+        });
+      });
+
+      async function readIssuance(status: 'ISSUED' | 'REVOKED' | 'UNAVAILABLE'): Promise<void> {
+        const result = await request(app.getHttpServer())
+          .get(url)
+          .expect(200)
+          .expect('Cache-Control', 'private, no-store');
+        const [row] = insurancePolicyListSchema.parse(result.body);
+        expect(row).toMatchObject({
+          status: 'CANCELLED',
+          renewalEligible: false,
+          premiumMinor: '9007199254740993',
+          verification: { result: 'MATCH', live: 'UNCONFIRMED' },
+        });
+        expect(row?.issuance).toStrictEqual({
+          source: 'OFFLINE',
+          status,
+          ...(status === 'UNAVAILABLE'
+            ? {}
+            : { policyId, assetId: scope.assetId, verified: true, simulated: false }),
+        });
+        expect(result.text).not.toMatch(
+          /organizationId|ownershipGeneration|beneficiary|issuanceId|issuedAt|revokedAt|private-marker|USR-OTHER/,
+        );
+      }
+
+      it('reads the explicit policy link again on revocation and on loss of evidence', async () => {
+        await readIssuance('ISSUED');
+        lookupPolicy.mockResolvedValueOnce(revoked);
+        await readIssuance('REVOKED');
+        lookupPolicy.mockRejectedValueOnce(new Error('private-marker'));
+        await readIssuance('UNAVAILABLE');
+        expect(lookupPolicy.mock.calls).toStrictEqual([[key], [key], [key]]);
+        for (const [requestKey] of lookupPolicy.mock.calls)
+          expect(Object.isFrozen(requestKey)).toBe(true);
+      });
+
+      it('never promotes a matching fixture without an issuance source', async () => {
+        insurance = service(enabled, undefined, undefined, undefined, fixtureVerification);
+        await readIssuance('UNAVAILABLE');
+        expect(lookupPolicy).not.toHaveBeenCalled();
+      });
+
+      it.each<[string, unknown]>([
+        ['missing evidence', null],
+        [
+          'a simulated receipt',
+          { status: 'SIMULATED', reference: 'SIM-00000000-0000-4000-8000-000000000001' },
+        ],
+        ['simulated issuance', { ...issued, response: { ...response, simulated: true } }],
+        ['an unverified response', { ...issued, response: { ...response, verified: false } }],
+        [
+          'another beneficiary',
+          { ...issued, response: { ...response, beneficiaryUserId: 'USR-THIRD' } },
+        ],
+        ['an unlinked record', { ...issued, record: { ...binding, ...proof } }],
+        ['a sibling policy', { ...issued, record: { ...record, policyId: 'INS-SEED-0002' } }],
+        ['a stale owner', { ...issued, owner: { ...binding, ownershipGeneration: 1 } }],
+        ['an unrelated record', { ...issued, record: { ...record, assetId: 'AST-OTHER' } }],
+        ['an outdated confirmation', { ...revoked, response }],
+        [
+          'a future revocation',
+          {
+            ...revoked,
+            record: { ...record, revokedAt: '2999-01-01T00:00:00Z' },
+            response: { ...revoked.response, revokedAt: '2999-01-01T00:00:00Z' },
+          },
+        ],
+      ])('withholds confirmation for %s', async (_, invalid) => {
+        lookupPolicy.mockResolvedValueOnce(invalid);
+        await readIssuance('UNAVAILABLE');
+      });
+
+      it.each([
+        { organizationId: 'ORG-OTHER' },
+        { assetId: 'AST-OTHER' },
+        { ownershipGeneration: 1 },
+      ])(
+        'rejects internally consistent evidence for a different ownership scope %#',
+        async (other) => {
+          lookupPolicy.mockResolvedValueOnce({
+            owner: { ...binding, ...other },
+            record: { ...record, ...other },
+            response: {
+              ...response,
+              organizationId: other.organizationId ?? binding.organizationId,
+            },
+          });
+          await readIssuance('UNAVAILABLE');
+        },
+      );
+
+      it('does not promote a sibling policy in the same dossier', async () => {
+        findMany.mockResolvedValue([sample, { ...sample, id: 'INS-SEED-0002' }]);
+        const result = await request(app.getHttpServer()).get(url).expect(200);
+        const rows = insurancePolicyListSchema.parse(result.body);
+        expect(rows.map((row) => row.issuance?.status)).toEqual(['ISSUED', 'UNAVAILABLE']);
+      });
+
+      it('bounds a stalled source without blocking policy history', async () => {
+        jest.useFakeTimers();
+        try {
+          lookupPolicy.mockReturnValueOnce(new Promise<never>(() => {}));
+          const history = runWithContext(context, () => insurance.listPolicies(scope.assetId));
+          await jest.advanceTimersByTimeAsync(1_000);
+          await expect(history).resolves.toMatchObject([
+            { id: policyId, issuance: { status: 'UNAVAILABLE' } },
+          ]);
+          expect(lookupPolicy).toHaveBeenCalledTimes(1);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it.each<Partial<RequestContext>>([{ roles: ['DRIVER'] }, { authType: 'SERVICE' }])(
+        'omits issuance and skips the source without comparison access %#',
+        async (override) => {
+          context = { ...context, ...override };
+          const result = await request(app.getHttpServer()).get(url).expect(200);
+          expect(result.body[0]).not.toHaveProperty('issuance');
+          expect(lookupPolicy).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([{ ownershipGeneration: 1 }, { status: 'DECOMMISSIONED' }])(
+        'does not look up issuance for a prior owner or retired asset %#',
+        async (change) => {
+          findFirst.mockResolvedValue({ ...owner, ...change });
+          const result = await request(app.getHttpServer()).get(url).expect(200);
+          expect(result.body[0]).not.toHaveProperty('issuance');
+          expect(lookupPolicy).not.toHaveBeenCalled();
+        },
+      );
+
+      it('withholds the entire dossier after an ownership change during lookup', async () => {
+        lookupPolicy.mockImplementationOnce(async () => {
+          findFirst.mockResolvedValue({ ...owner, ownershipGeneration: 2 });
+          return issued;
+        });
+        const result = await request(app.getHttpServer()).get(url).expect(404);
+        expect(result.text).not.toMatch(/issuance|premiumMinor|verification/);
+        expect(lookupPolicy).toHaveBeenCalledTimes(1);
+      });
+    });
 
     async function readVerification(
       result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE',
