@@ -25,6 +25,38 @@ describe('isolated reward fixture storage', () => {
   });
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
+  it('claims an idle scan only over unchanged saved postings and preserves a racing delivery', () =>
+    runWithContext(system, () => {
+      const purchases = { expected: 'grant', record: 'grant' };
+      const issuances = { expected: 'award', record: 'award' };
+      const scan = { purchases, issuances, replacePending: 'scan' };
+      expect(
+        store.savePostings(organizationId, null, { ...postings, replacePending: 'scan' }),
+      ).toBe(false);
+      expect(store.create(organizationId, 'delivery')).toBe(true);
+      expect(store.savePostings(organizationId, 'delivery', postings)).toBe(true);
+      expect(store.remove(organizationId, 'delivery')).toBe(true);
+      expect(store.savePostings(organizationId, null, { purchases, issuances })).toBe(false);
+      expect(
+        store.savePostings(organizationId, null, {
+          ...scan,
+          purchases: { ...purchases, record: 'unsaved grant' },
+        }),
+      ).toBe(false);
+      expect(
+        store.savePostings(organizationId, null, {
+          ...scan,
+          issuances: { ...issuances, expected: 'stale award' },
+        }),
+      ).toBe(false);
+      expect(store.read(organizationId)).toBeNull();
+      expect(openPendingFixtureStore(directory).create(organizationId, 'arrival')).toBe(true);
+      expect(store.savePostings(organizationId, null, scan)).toBe(false);
+      expect(store.read(organizationId)).toBe('arrival');
+      expect(store.readPurchases(organizationId)).toBe('grant');
+      expect(store.readIssuances(organizationId)).toBe('award');
+    }));
+
   it('isolates tenants even when they have identical bytes and share a handle', () => {
     const other = 'ORG-TEST-OTHER';
     const record = 'same';

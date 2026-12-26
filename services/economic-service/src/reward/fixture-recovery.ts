@@ -502,6 +502,26 @@ export class RewardFixtureRecovery {
     return this.#remember(saved, saved.cutoff, streams);
   }
 
+  /** Pin a fresh cutoff and first pages for existing awards. The journal
+   * must match the saved histories before the first compensation read. */
+  startScan(input: unknown, asOf: Date, env: FixtureEnv): RecoveryCheckpoint | null {
+    const request = start.safeParse(input).data;
+    const cutoff = z.date().safeParse(asOf).data?.getTime();
+    const profile = env.RASTA_PROVINCE_PROFILE;
+    if (
+      !request ||
+      cutoff === undefined ||
+      env.NODE_ENV !== 'test' ||
+      !moduleSelected(profile, 'rewards') ||
+      !canAccessPurchaseReservation(request.organizationId)
+    )
+      return null;
+    const { position, streams } = initialScan(request, cutoff, profile);
+    const checkpoint = this.checkpoint(this.#remember(position, cutoff, streams));
+    if (!checkpoint?.evidence.purchases && !checkpoint?.evidence.issuances) return null;
+    return checkpoint;
+  }
+
   /** Rewind both original streams after a verified append. Pin fresh evidence
    * at the original cutoff without reading owners or applying compensation. */
   restartScan(scope: unknown, checkpoint: unknown): RecoveryCheckpoint | null {

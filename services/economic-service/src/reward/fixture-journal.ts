@@ -39,10 +39,10 @@ export interface PendingFixtureStore {
   readIssuances(organizationId: string): string | null | undefined;
   /** Compare the pending revision and all enabled histories in one write.
    * Omit disabled streams. A null record can only confirm an empty history.
-   * Partial deliveries and scan restarts replace pending in that same write. */
+   * With no pending revision, only install a scan over unchanged histories. */
   savePostings(
     organizationId: string,
-    pending: string,
+    pending: string | null,
     changes: { purchases?: PostingChange; issuances?: PostingChange; replacePending?: string },
   ): boolean;
 }
@@ -104,13 +104,13 @@ type Delivery = { batch: z.infer<typeof stagedSignals>; cutoff: number };
 type PendingDelivery = Delivery & {
   evidence?: z.infer<typeof recoveryCheckpoint>['evidence'] | undefined;
 };
-type Persist = (pending: string, replacePending?: string) => boolean;
+type Persist = (pending: string | null, replacePending?: string) => boolean;
 type Head = PendingDelivery | { checkpoint: z.infer<typeof recoveryCheckpoint> };
-type Saved = {
+type ScopedHead = Head & { provinceId: string };
+type Saved = ScopedHead & {
   record: string;
-  provinceId: string;
   queued: Delivery[];
-} & Head;
+};
 type JournalRun = { queued?: number } & (
   { delivery: Replay; scan: RecoveryRun | null } | { delivery: null; scan: RecoveryRun }
 );
@@ -218,7 +218,7 @@ export class RewardFixtureJournal {
     }
   }
 
-  #histories(saved: Saved) {
+  #histories(saved: ScopedHead) {
     const { provinceId } = saved;
     const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
     const minimum = 'batch' in saved ? saved.evidence : saved.checkpoint.evidence;
@@ -247,7 +247,7 @@ export class RewardFixtureJournal {
 
   /** Refuse an empty or stale live store before dispatch. Commit both
    * histories together before advancing or clearing pending work. */
-  #preparePostings(saved: Saved, recovery: RewardFixtureRecovery): Persist | null {
+  #preparePostings(saved: ScopedHead, recovery: RewardFixtureRecovery): Persist | null {
     const histories = this.#histories(saved);
     if (!histories) return null;
     const { parts, insurance, purchases, issuances, purchaseBytes, issuanceBytes } = histories;
@@ -460,6 +460,22 @@ export class RewardFixtureJournal {
     } catch {
       // Storage and parse errors can contain private fixture data. Leave pending.
       return null;
+    }
+  }
+
+  /** After the queue drains, pin a new scan without replaying any grants.
+   * A concurrent arrival or history change wins. Use run() for page budgets. */
+  startScan(input: unknown, asOf: Date, recovery: RewardFixtureRecovery): boolean {
+    try {
+      const checkpoint = recovery.startScan(input, asOf, this.env);
+      if (!checkpoint || !this.#allowed(checkpoint.organizationId)) return false;
+      const { provinceId } = this.env.RASTA_PROVINCE_PROFILE;
+      const record = pendingRecord(provinceId, { checkpoint });
+      if (!record) return false;
+      const persist = this.#preparePostings({ provinceId, checkpoint }, recovery);
+      return !!persist && persist(null, record);
+    } catch {
+      return false;
     }
   }
 
