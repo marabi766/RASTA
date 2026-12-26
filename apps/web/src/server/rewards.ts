@@ -389,20 +389,29 @@ const issuanceHistory = z.strictObject({
   nextCursor: issuanceReference.optional(),
 });
 
+const issuanceDigest = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const issuancePosition = z.strictObject({
   cursor: issuanceReference,
   offset: positiveCount,
-  seen: z.union([z.array(issuanceReference), z.string().regex(/^[A-Za-z0-9_-]{43}$/)]),
+  seen: z.union([z.array(issuanceReference), issuanceDigest]),
   summary: issuanceSummary,
   unseenRetained: issuanceTotal,
   unseenRevoked: issuanceTotal,
 });
+// A return link fixes the ordered awards through the requested page, without
+// carrying stale reversal evidence or a growing chain of earlier credentials.
+const issuanceReturn = z.strictObject({
+  offset: positiveCount.multipleOf(issuanceLimit),
+  throughPage: issuanceDigest,
+});
 type IssuancePosition = z.infer<typeof issuancePosition>;
+type IssuancePage = IssuancePosition | z.infer<typeof issuanceReturn>;
 type IssuanceResponse = z.infer<typeof issuanceHistory>;
 export interface IssuanceHistory {
   summary: IssuanceResponse['summary'];
   history: (Omit<IssuanceResponse['history'][number], 'issuanceId'> & { recheckRef: string })[];
   offset?: number;
+  previousPage?: string;
   nextPage?: string;
 }
 
@@ -412,36 +421,54 @@ const inlineIssuanceBytes = 1500;
 const issuanceReadLimit = 100; // Economic service's maximum history page size.
 const issuancePath = '/v1/rewards/me/issuance';
 
-function issuanceProof(ids: string[]): IssuancePosition['seen'] {
-  const encoded = JSON.stringify(ids);
-  return encoded.length <= inlineIssuanceBytes
-    ? ids
-    : createHash('sha256').update(encoded).digest('base64url');
+function issuanceHash(encoded: string): string {
+  return createHash('sha256').update(encoded).digest('base64url');
 }
 
-// For longer histories, reconstruct the exact ordered prefix with scoped,
-// bounded reads. Never trust a replacement prefix with the same point totals.
+function issuanceFingerprint(seen: IssuancePosition['seen']): string {
+  return typeof seen === 'string' ? seen : issuanceHash(JSON.stringify(seen));
+}
+
+function issuanceProof(ids: string[]): IssuancePosition['seen'] {
+  const encoded = JSON.stringify(ids);
+  return encoded.length <= inlineIssuanceBytes ? ids : issuanceHash(encoded);
+}
+
+function sameIssuanceSummary(
+  left: IssuanceResponse['summary'],
+  right: IssuanceResponse['summary'],
+): boolean {
+  return (
+    left.originalPoints === right.originalPoints &&
+    left.compensationPoints === right.compensationPoints &&
+    left.remainingPoints === right.remainingPoints
+  );
+}
+
+// Forward navigation continues the original snapshot. Going back rebuilds
+// the prefix from fresh bounded reads so a later reversal can be reconciled.
 async function priorIssuances(
   session: WebSession,
-  previous: IssuancePosition,
-): Promise<ReadResult<string[]>> {
-  if (Array.isArray(previous.seen)) return { kind: 'OK', data: previous.seen };
+  page: IssuancePage,
+): Promise<ReadResult<{ ids: string[]; previous: IssuancePosition }>> {
+  const forward = 'seen' in page ? page : undefined;
+  if (forward && Array.isArray(forward.seen))
+    return { kind: 'OK', data: { ids: forward.seen, previous: forward } };
   const ids: string[] = [];
-  let retained = BigInt(previous.unseenRetained);
-  let revoked = BigInt(previous.unseenRevoked);
-  while (ids.length < previous.offset) {
-    const limit = Math.min(issuanceReadLimit, previous.offset - ids.length);
+  let summary = forward?.summary;
+  let cursor: string | undefined;
+  let retained = 0n;
+  let revoked = 0n;
+  do {
+    const limit = Math.min(issuanceReadLimit, page.offset - ids.length);
     const query = new URLSearchParams({ limit: String(limit) });
-    const cursor = ids.at(-1);
     if (cursor) query.set('cursor', cursor);
     const prefix = issuanceHistory
       .extend({ history: z.array(issuanceRow).length(limit), nextCursor: issuanceReference })
-      .refine(({ history, nextCursor, summary }) => {
+      .refine(({ history, nextCursor, summary: current }) => {
         if (
           nextCursor !== history.at(-1)?.issuanceId ||
-          summary.originalPoints !== previous.summary.originalPoints ||
-          summary.compensationPoints !== previous.summary.compensationPoints ||
-          summary.remainingPoints !== previous.summary.remainingPoints
+          (summary && !sameIssuanceSummary(current, summary))
         )
           return false;
         for (const row of history) {
@@ -450,16 +477,29 @@ async function priorIssuances(
           revoked -= BigInt(row.compensationPoints);
         }
         return (
-          ids.length < previous.offset ||
-          (issuanceProof(ids) === previous.seen &&
-            retained === BigInt(summary.remainingPoints) &&
-            revoked === -BigInt(summary.compensationPoints))
+          retained <= BigInt(current.remainingPoints) &&
+          revoked <= -BigInt(current.compensationPoints) &&
+          (!forward ||
+            ids.length < page.offset ||
+            (issuanceProof(ids) === forward.seen &&
+              retained + BigInt(forward.unseenRetained) === BigInt(current.remainingPoints) &&
+              revoked + BigInt(forward.unseenRevoked) === -BigInt(current.compensationPoints)))
         );
       });
     const result = await readFromGateway(session, issuancePath + '?' + query.toString(), prefix);
     if (result.kind !== 'OK') return result;
-  }
-  return { kind: 'OK', data: ids };
+    summary = result.data.summary;
+    cursor = result.data.nextCursor;
+  } while (ids.length < page.offset);
+  const previous = forward ?? {
+    cursor,
+    offset: page.offset,
+    seen: issuanceProof(ids),
+    summary,
+    unseenRetained: String(BigInt(summary.remainingPoints) - retained),
+    unseenRevoked: String(-BigInt(summary.compensationPoints) - revoked),
+  };
+  return { kind: 'OK', data: { ids, previous } };
 }
 
 // Reconcile both kinds of award independently. A later reversal or grant changes
@@ -471,12 +511,7 @@ function reconcileIssuance(
 ): IssuancePosition | null | false {
   const offset = (previous?.offset ?? 0) + history.length;
   if (!Number.isSafeInteger(offset) || (previous && !history.length)) return false;
-  if (
-    previous &&
-    (previous.summary.originalPoints !== summary.originalPoints ||
-      previous.summary.compensationPoints !== summary.compensationPoints)
-  )
-    return false;
+  if (previous && !sameIssuanceSummary(previous.summary, summary)) return false;
   const retained = BigInt(summary.remainingPoints);
   const revoked = -BigInt(summary.compensationPoints);
   if (retained + revoked !== BigInt(summary.originalPoints)) return false;
@@ -613,24 +648,24 @@ export async function fetchMyIssuance(
   const query = new URLSearchParams({ limit: String(issuanceLimit) });
   let previous: IssuancePosition | undefined;
   let priorIds: string[] = [];
+  let throughPage: string | undefined;
   if (page !== undefined) {
     const link = verifyPayload(session, issuancePagePurpose, page, comparisonReference);
+    const owner = { actor: z.literal(actor), issuedAt: z.literal(session.issuedAt) };
     const position =
       link &&
       open(
         link.sealed,
         secret,
-        issuancePosition.extend({
-          actor: z.literal(actor),
-          issuedAt: z.literal(session.issuedAt),
-        }),
+        z.union([issuancePosition.extend(owner), issuanceReturn.extend(owner)]),
       );
     if (!position) return { kind: 'STALE' };
     const prior = await priorIssuances(session, position);
     if (prior.kind !== 'OK') return prior;
-    priorIds = prior.data;
-    previous = position;
-    query.set('cursor', position.cursor);
+    priorIds = prior.data.ids;
+    previous = prior.data.previous;
+    if ('throughPage' in position) throughPage = position.throughPage;
+    query.set('cursor', previous.cursor);
   }
   // Keep the gateway correlation ID on any reconciliation failure. This
   // schema and its continuation are local to this one response.
@@ -639,6 +674,7 @@ export async function fetchMyIssuance(
     .refine((data) => {
       const next = reconcileIssuance(data, priorIds, previous);
       if (next === false) return false;
+      if (throughPage && (!next || issuanceFingerprint(next.seen) !== throughPage)) return false;
       continuation = next;
       return true;
     })
@@ -656,16 +692,23 @@ export async function fetchMyIssuance(
     };
   }
   const { next, summary } = result.data;
-  const nextPage =
-    next &&
+  const pageRef = (position: IssuancePage): string =>
     signPayload(
       session,
       issuancePagePurpose,
       {
-        sealed: seal({ ...next, actor, issuedAt: session.issuedAt }, secret),
+        sealed: seal({ ...position, actor, issuedAt: session.issuedAt }, secret),
       },
       issuanceRecheckSeconds,
     );
+  // On page two the existing first-page link already goes back one page.
+  const previousPage =
+    previous && previous.offset > issuanceLimit
+      ? pageRef({
+          offset: previous.offset - issuanceLimit,
+          throughPage: issuanceFingerprint(previous.seen),
+        })
+      : undefined;
   // Bind before filtering. Equal points and display positions cannot identify an issuance.
   const history = result.data.history.map(
     ({ issuanceId, originalPoints, compensationPoints, remainingPoints }) => ({
@@ -681,7 +724,8 @@ export async function fetchMyIssuance(
       summary,
       history,
       ...(previous && { offset: previous.offset }),
-      ...(nextPage && { nextPage }),
+      ...(previousPage && { previousPage }),
+      ...(next && { nextPage: pageRef(next) }),
     },
   };
 }
