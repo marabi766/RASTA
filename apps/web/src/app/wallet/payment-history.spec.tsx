@@ -210,13 +210,13 @@ it('reports refund progress without claiming a reversal from the history list al
   expectReadOnlyRequests();
 });
 
-function expectReadOnlyRequests(reads = requests): void {
+function expectReadOnlyRequests(reads = requests, actor = session()): void {
   for (const { init } of reads) {
     expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
     expect(init.body).toBeUndefined();
     const headers = new Headers(init.headers);
-    expect(headers.get('x-organization-id')).toBe('ORG-A');
-    expect(headers.get('authorization')).toBe(`Bearer ${session().accessToken}`);
+    expect(headers.get('x-organization-id')).toBe(actor.organizationId);
+    expect(headers.get('authorization')).toBe(`Bearer ${actor.accessToken}`);
     expect(headers.has('idempotency-key')).toBe(false);
   }
 }
@@ -831,6 +831,7 @@ function historyRefreshFields(html: string): Record<string, string> {
   const form =
     html.match(/<form[^>]*action="\/wallet#payment-history"[^>]*>.*?<\/form>/s)?.[0] ?? '';
   expect(form).toContain('method="get"');
+  expect(form.match(/name="ctx"/g)).toHaveLength(1);
   return Object.fromEntries(
     Array.from(form.matchAll(/name="([^"]+)" value="([^"]*)"/g), (match) => [match[1], match[2]]),
   );
@@ -977,6 +978,10 @@ const paymentActions = /name="amountMinor"|رها کردن و ثبت درخوا�
 
 const lookupId = 'wallet-payment-lookup';
 
+function paymentLookupForm(html: string): string {
+  return html.match(/<form[^>]*id="wallet-payment-lookup"[^>]*>.*?<\/form>/s)?.[0] ?? '';
+}
+
 it('looks up a known off-page ID from a held wallet without resubmitting the top-up', async () => {
   const before = await prepareHeldWallet();
   const query = {
@@ -991,7 +996,7 @@ it('looks up a known off-page ID from a held wallet without resubmitting the top
     amountMinor: '123',
     release: 'stale',
   });
-  const form = html.match(/<form[^>]*id="wallet-payment-lookup"[^>]*>.*?<\/form>/s)?.[0] ?? '';
+  const form = paymentLookupForm(html);
   expect(form).toContain('method="get"');
   expect(form).toContain('action="/wallet#payment-history"');
   expect(form).toContain('شناسهٔ پرداخت رستا');
@@ -1025,6 +1030,40 @@ it('looks up a known off-page ID from a held wallet without resubmitting the top
   expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
   expectReadOnlyRequests(requests.slice(before));
   expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+});
+
+it('binds lookup and refresh to the active organization and rejects both after a switch', async () => {
+  const before = await prepareHeldWallet();
+  const query = {
+    ctx: pageContext(session()),
+    unresolved: 'true',
+    paymentCursor: 'PAY-OLD',
+    transactionType: 'WALLET_TOP_UP',
+  };
+  const html = await render({ ...query, provinceId: 'other', organizationId: 'ORG-B' });
+  const lookup = { ...historyRefreshFields(paymentLookupForm(html)), paymentId: payment.id };
+  expect(lookup).toEqual({ ...query, paymentId: payment.id });
+  detailResponse = () => Response.json(pending);
+  const refresh = noticeRefreshFields(await render(lookup));
+  expect(refresh).toEqual({ ...lookup, paymentRefresh: 'true' });
+  expectReadOnlyRequests(requests.slice(before));
+
+  const switched = session('ORG-B');
+  jest.mocked(currentSession).mockResolvedValue(switched);
+  requests = [];
+  for (const fields of [lookup, refresh]) {
+    const stale = await render(fields);
+    expect(stale).toContain('این پیوند برای سازمان فعال معتبر نیست');
+    expect(stale).not.toContain(lookupId);
+    expect(historyRefreshFields(stale)).toEqual({
+      ctx: pageContext(switched),
+      paymentRefresh: 'true',
+    });
+  }
+  expect(historySearches()).toEqual(['?limit=11', '?limit=11']);
+  expect(detailReads()).toEqual([]);
+  expect(creditReads()).toEqual([]);
+  expectReadOnlyRequests(requests, switched);
 });
 
 it('limits payment lookup to a held, disclosed wallet and an eligible history read', async () => {

@@ -223,10 +223,9 @@ function Rows({
   }
 }
 
-function historyFields(context: string, fields: Record<string, string | undefined>): JSX.Element {
+function historyFields(fields: Record<string, string | undefined>): JSX.Element {
   return (
     <>
-      <ContextField context={context} />
       {Object.entries(fields).map(([name, value]) =>
         value ? <input key={name} type="hidden" name={name} value={value} /> : null,
       )}
@@ -320,7 +319,8 @@ export function PaymentHistory({
             {pendingRefund ? 'نمایش همهٔ سوابق' : 'فقط بازپرداخت‌های ناتمام'}
           </ButtonLink>
           <form id={PAYMENT_REFRESH_FORM_ID} method="get" action={HISTORY}>
-            {historyFields(context, { ...current, ...refreshSelection, paymentRefresh })}
+            <ContextField context={context} />
+            {historyFields({ ...current, ...refreshSelection, paymentRefresh })}
             <Button type="submit" tone="secondary">
               {retry ? 'تلاش دوباره برای دریافت وضعیت پرداخت' : 'به‌روزرسانی وضعیت'}
             </Button>
@@ -343,7 +343,8 @@ export function PaymentHistory({
           dir="rtl"
           className="flex flex-col gap-3 sm:flex-row sm:items-end"
         >
-          {historyFields(context, current)}
+          <ContextField context={context} />
+          {historyFields(current)}
           <PaymentIdField />
           <Button type="submit" tone="secondary">
             بررسی وضعیت پرداخت
