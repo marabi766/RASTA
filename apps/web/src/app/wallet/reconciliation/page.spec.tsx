@@ -2117,6 +2117,7 @@ async function checkReceiptGuards(
   operation: 'propose' | 'reject',
   lost: Awaited<ReturnType<typeof submitProposal>>,
   recordedAt: string,
+  resolver: string,
 ): Promise<void> {
   const submit = operation === 'propose' ? submitProposal : submitRejection;
   const proof = boundReceipt(form, operation, recordedAt);
@@ -2131,6 +2132,20 @@ async function checkReceiptGuards(
   form.append('checkResolution', '1');
   expect(await submit(lost, form)).toEqual(unknown);
   form.set('checkResolution', '1');
+  form.set('csrf', 'wrong');
+  expect(await submit(lost, form)).toEqual(unknown);
+  const original = actor;
+  for (actor of [
+    asResolver('USR-OTHER'),
+    asResolver(resolver, 'ORG-B'),
+    { ...original, csrfToken: 'new-login' },
+  ]) {
+    form.set('csrf', actor.csrfToken);
+    expect(await submit(lost, form)).toEqual(unknown);
+    expect(requests).toHaveLength(count);
+  }
+  actor = original;
+  form.set('csrf', actor.csrfToken);
   expect(requests).toHaveLength(count);
 
   // Even an exact history match is insufficient without a bound service receipt.
@@ -2177,7 +2192,7 @@ describe('second resolver rejection', () => {
     const form = decisionForm(html);
     expect(
       Buffer.from(String(form.get('ticket')).split('.')[0]!, 'base64url').toString(),
-    ).not.toMatch(/PRT_|PRR_|private-|USR-SECOND|NOT_REACHED/);
+    ).not.toMatch(/PAY-A-|PRT_|PRR_|private-|USR-SECOND|NOT_REACHED/);
     form.set('reason', '  ' + rejectionReason + '  ');
     form.set('confirm', 'reject');
     return form;
@@ -2325,7 +2340,7 @@ describe('second resolver rejection', () => {
     expect(await submitRejection(lost, form)).toEqual({ ...lost, checked: true });
     expect(requests).toHaveLength(count);
     actor = asResolver(resolver);
-    await checkReceiptGuards(form, 'reject', lost, record.decidedAt);
+    await checkReceiptGuards(form, 'reject', lost, record.decidedAt, resolver);
     expect(await submitRejection(lost, form)).toEqual({
       kind: 'RESOLUTION_RECORDED',
       recordedAt: record.decidedAt,
@@ -2501,13 +2516,60 @@ describe('simulated refund proposal', () => {
     expect(await submitProposal(lost, form)).toEqual({ ...lost, checked: true });
     expect(requests).toHaveLength(count);
     actor = asResolver(resolver);
-    await checkReceiptGuards(form, 'propose', lost, record.proposedAt);
+    await checkReceiptGuards(form, 'propose', lost, record.proposedAt, resolver);
     expect(await submitProposal(lost, form)).toEqual({
       kind: 'RESOLUTION_RECORDED',
       recordedAt: record.proposedAt,
       submissionId: form.get('submission'),
     });
     expect(onReceipt).toHaveBeenCalledTimes(1);
+    expect(onPropose).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers the original proposal after rejection and a later identical proposal', async () => {
+    const before = {
+      ...rejected,
+      id: 'PRR_' + '3'.repeat(26),
+      proposedAt: '2026-10-10T09:10:00.000Z',
+      decidedAt: '2026-10-10T09:30:00.000Z',
+    };
+    detailResponse = { ...open, resolutions: [before] };
+    const form = await proposalForm();
+    onPropose = jest.fn(() => new Response(null, { status: 504 }));
+    const lost = await submitProposal(idle, form);
+    expect(lost.kind).toBe('UNCONFIRMED');
+    form.delete('confirm');
+    form.set('checkResolution', '1');
+    const record = { ...rejected, proposedBy: resolver };
+    const newer = {
+      ...receipt,
+      id: 'PRR_' + '2'.repeat(26),
+      proposedAt: '2026-10-10T10:30:00.000Z',
+    };
+    const unknown = { ...lost, checked: true };
+    onReceipt = jest.fn(() => Response.json(boundReceipt(form, 'propose', record.proposedAt)));
+    for (const resolutions of [
+      [newer, record, { ...before, reason: 'different history' }],
+      [newer, receipt, before],
+      [{ ...newer, proposedAt }, record, before],
+      [{ ...newer, taskId: items[1]!.id }, record, before],
+      [{ ...newer, id: before.id }, record, before],
+    ]) {
+      detailResponse = { ...open, resolutions };
+      expect(await submitProposal(lost, form)).toEqual(unknown);
+    }
+    expect(onReceipt).not.toHaveBeenCalled();
+
+    detailResponse = { ...open, resolutions: [newer, record, before] };
+    onReceipt = () =>
+      Response.json({ ...boundReceipt(form, 'propose', newer.proposedAt), resolutionId: newer.id });
+    expect(await submitProposal(lost, form)).toEqual(unknown);
+    onReceipt = () => Response.json(boundReceipt(form, 'propose', record.proposedAt));
+    expect(await submitProposal(lost, form)).toEqual({
+      kind: 'RESOLUTION_RECORDED',
+      recordedAt: record.proposedAt,
+      submissionId: form.get('submission'),
+    });
     expect(onPropose).toHaveBeenCalledTimes(1);
   });
 
