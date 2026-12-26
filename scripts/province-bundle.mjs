@@ -22,6 +22,18 @@ import { prepareBundle } from './province-bundle-plan.mjs';
 
 const PRIVATE_FILE = /^(?:\.env.*|\.npmrc|\.netrc|\.pgpass|\.git|.*\.(?:pem|key|p12|pfx))$/i;
 const WORKSPACE_SCOPE = '@rasta/';
+const DEPENDENCY_RECOVERY =
+  'Restore the complete production node_modules including workspace packages and their relative link targets.';
+const ROUTE_RECOVERY =
+  'Rebuild web for the selected modules and restore .next/server/app-paths-manifest.json with its compiled routes.';
+const DIGEST_RECOVERY =
+  'Build digest mismatch. Restore the trusted build and set RASTA_PROVINCE_BUILD_SHA256 from the independent build record for the same revision and profile. Never derive it from staging.';
+const WEB_DIRECTORIES = new Set(['.next', '.next/static', 'public']);
+const WEB_BUILD_FILES = [
+  '.next/BUILD_ID',
+  '.next/required-server-files.json',
+  '.next/server/server-reference-manifest.json',
+];
 const REQUIRED_AUTH_PATHS = [
   '/login/page',
   '/auth/login/route',
@@ -52,6 +64,34 @@ const REQUIRED_MODULE_PATHS = {
   rfq: ['/procurement/discovery/[id]/page', '/procurement/discovery/approvals/page'],
   rewards: ['/rewards/page', '/rewards/rules/page'],
 };
+
+// Only script constants and repository-declared names may appear in recovery text.
+// Never forward filesystem errors, staged manifest values, paths or either digest.
+class IncompleteInput extends Error {
+  /** @param {string} recovery */
+  constructor(recovery) {
+    super();
+    this.recovery = recovery;
+  }
+}
+
+/** @param {string} recovery @param {() => void} verify @returns {void} */
+function checkInput(recovery, verify) {
+  try {
+    verify();
+  } catch {
+    throw new IncompleteInput(recovery);
+  }
+}
+
+/** @param {string} root @param {string} asset @returns {void} */
+function verifyWebAsset(root, asset) {
+  const recovery = `Restore web asset ${asset} from the complete web build for the selected modules.`;
+  checkInput(recovery, () => {
+    const stat = lstatSync(join(root, asset));
+    if (WEB_DIRECTORIES.has(asset) ? !stat.isDirectory() : !stat.isFile()) throw new Error();
+  });
+}
 
 /** @param {string} root @param {string} path */
 function inside(root, path) {
@@ -128,6 +168,11 @@ function copyDeployment(stage, target, app, modules) {
   const links = [];
   for (const entry of deploymentEntries(app)) {
     const root = join(source, entry);
+    if (root === dependencies) {
+      checkInput(DEPENDENCY_RECOVERY, () => {
+        if (!lstatSync(root).isDirectory()) throw new Error();
+      });
+    } else if (web) verifyWebAsset(source, entry);
     cpSync(root, join(target, entry), {
       recursive: true,
       verbatimSymlinks: true,
@@ -158,39 +203,44 @@ function copyDeployment(stage, target, app, modules) {
     });
   }
   if (web) {
-    if (!lstatSync(join(target, '.next/static')).isDirectory()) throw new Error();
-    verifyAppPaths(join(target, '.next/server'), modules);
+    verifyWebAsset(target, '.next/static');
+    for (const asset of WEB_BUILD_FILES) verifyWebAsset(target, asset);
+    checkInput(ROUTE_RECOVERY, () => verifyAppPaths(join(target, '.next/server'), modules));
   }
   // Verify pnpm's relative links after relocation, including dangling links.
-  for (const link of links) {
-    if (!inside(join(target, 'node_modules'), realpathSync(link))) throw new Error();
-  }
-  const required = web
-    ? [
-        '.next/BUILD_ID',
-        '.next/required-server-files.json',
-        '.next/server/server-reference-manifest.json',
-        'node_modules/next/dist/bin/next',
-      ]
-    : ['dist/main.js'];
-  for (const dep of Object.keys(expected.dependencies)) {
-    const dir = join('node_modules', dep);
-    const installed = manifest(join(target, dir));
-    if (installed.name !== dep) throw new Error();
-    if (web && dep === 'next') verifyVersion(installed.version, expected.dependencies.next);
-    if (dep.startsWith(WORKSPACE_SCOPE)) {
-      // Resolve workspace:* from the repository, using only the app's declared dependency name.
-      const workspace = manifest(
-        resolve(import.meta.dirname, '../packages', dep.slice(WORKSPACE_SCOPE.length)),
-      );
-      if (workspace.name !== dep) throw new Error();
-      verifyVersion(installed.version, workspace.version);
-      required.push(join(dir, 'dist/index.js'));
+  checkInput(DEPENDENCY_RECOVERY, () => {
+    for (const link of links) {
+      if (!inside(join(target, 'node_modules'), realpathSync(link))) throw new Error();
     }
+  });
+  for (const dep of Object.keys(expected.dependencies)) {
+    const workspace = dep.startsWith(WORKSPACE_SCOPE);
+    const recovery = workspace
+      ? `Rebuild workspace dependency ${dep} at the matching revision and restore its package.json and dist/index.js in production node_modules.`
+      : `Restore production dependency ${dep} in node_modules from the same trusted build.`;
+    checkInput(recovery, () => {
+      const dir = join(target, 'node_modules', dep);
+      const installed = manifest(dir);
+      if (installed.name !== dep) throw new Error();
+      if (web && dep === 'next') verifyVersion(installed.version, expected.dependencies.next);
+      if (workspace) {
+        const local = manifest(
+          resolve(import.meta.dirname, '../packages', dep.slice(WORKSPACE_SCOPE.length)),
+        );
+        if (local.name !== dep) throw new Error();
+        verifyVersion(installed.version, local.version);
+        if (!lstatSync(join(dir, 'dist/index.js')).isFile()) throw new Error();
+      }
+    });
   }
-  if (!web && app !== 'api-gateway') required.push('dist/generated/prisma/index.js');
-  for (const file of required) {
-    if (!lstatSync(join(target, file)).isFile()) throw new Error();
+  if (web) {
+    verifyWebAsset(target, 'node_modules/next/dist/bin/next');
+  } else {
+    const required = ['dist/main.js'];
+    if (app !== 'api-gateway') required.push('dist/generated/prisma/index.js');
+    for (const file of required) {
+      if (!lstatSync(join(target, file)).isFile()) throw new Error();
+    }
   }
   copyFileSync(join(import.meta.dirname, 'province-start.mjs'), join(target, 'start.mjs'));
 }
@@ -232,16 +282,17 @@ async function assemble(args, env) {
     }
     // Measure the actual relocated bytes before exposing any runtime directory.
     current = 'build digest';
-    if (deploymentDigest(partial, apps, digest) !== pin) throw new Error();
+    if (deploymentDigest(partial, apps, digest) !== pin) throw new IncompleteInput(DIGEST_RECOVERY);
     current = 'bundle';
     writeFileSync(
       join(output, 'provisioning.json'),
       JSON.stringify(plan.databaseSettings.migrator, null, 2),
     );
     renameSync(partial, join(output, 'runtime'));
-  } catch {
+  } catch (error) {
     rmSync(output, { recursive: true, force: true });
-    return `Incomplete or unsafe province deployment (${current}).`;
+    const recovery = error instanceof IncompleteInput ? ' ' + error.recovery : '';
+    return `Incomplete or unsafe province deployment (${current}).${recovery}`;
   }
   return null;
 }

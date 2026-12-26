@@ -23,6 +23,30 @@ const assetServer = 'postgresql://rasta_asset:' + marker + '@db.invalid';
 const url = assetServer + '/rasta_asset';
 const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
 const appPathsManifest = 'web/.next/server/app-paths-manifest.json';
+const webFailure = 'Incomplete or unsafe province deployment (web).';
+const routesFailure =
+  webFailure +
+  ' Rebuild web for the selected modules and restore .next/server/app-paths-manifest.json with its compiled routes.\n';
+const digestFailure =
+  'Incomplete or unsafe province deployment (build digest). Build digest mismatch. ' +
+  'Restore the trusted build and set RASTA_PROVINCE_BUILD_SHA256 from the independent build record for the same revision and profile. Never derive it from staging.\n';
+const treeFailure =
+  webFailure +
+  ' Restore the complete production node_modules including workspace packages and their relative link targets.\n';
+
+/** @param {string} asset @returns {string} */
+function webAssetFailure(asset) {
+  return `${webFailure} Restore web asset ${asset} from the complete web build for the selected modules.\n`;
+}
+
+/** @param {string} app @param {string} dependency @returns {string} */
+function dependencyFailure(app, dependency) {
+  const heading = `Incomplete or unsafe province deployment (${app}).`;
+  return dependency.startsWith('@rasta/')
+    ? `${heading} Rebuild workspace dependency ${dependency} at the matching revision and restore its package.json and dist/index.js in production node_modules.\n`
+    : `${heading} Restore production dependency ${dependency} in node_modules from the same trusted build.\n`;
+}
+
 const loginPage = 'app/login/page.js';
 const ordersPage = 'app/orders/page.js';
 const demandsPage = 'app/procurement/demands/page.js';
@@ -382,7 +406,7 @@ for (const { change, modules, provinceId } of [
     const result = pack(modules, pin, provinceId);
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (build digest).\n');
+    assert.equal(result.stderr, digestFailure);
     assert.equal(existsSync(output), false);
     const matching = pack(modules, changed, provinceId);
     assert.equal(matching.status, 0, matching.stderr);
@@ -399,9 +423,7 @@ test('only an independent, well-formed matching build pin authorizes assembly', 
     assert.equal(result.stdout, '');
     assert.equal(
       result.stderr,
-      digest === wrongPin
-        ? 'Incomplete or unsafe province deployment (build digest).\n'
-        : 'Missing or invalid province build digest.\n',
+      digest === wrongPin ? digestFailure : 'Missing or invalid province build digest.\n',
     );
     assert.equal(existsSync(output), false);
   }
@@ -431,7 +453,7 @@ for (const path of [
     const result = pack();
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (build digest).\n');
+    assert.equal(result.stderr, digestFailure);
     assert.equal(existsSync(output), false);
   });
 }
@@ -443,7 +465,7 @@ test('retargeting a workspace link to another internal copy invalidates the pin'
   symlinkSync('../.pnpm/other', link);
   const result = pack();
   assert.equal(result.status, 1);
-  assert.equal(result.stderr, 'Incomplete or unsafe province deployment (build digest).\n');
+  assert.equal(result.stderr, digestFailure);
   assert.equal(existsSync(output), false);
 });
 
@@ -644,7 +666,7 @@ for (const [app, dependency] of [
       const result = pack();
       assert.equal(result.status, 1);
       assert.equal(result.stdout, '');
-      assert.equal(result.stderr, `Incomplete or unsafe province deployment (${app}).\n`);
+      assert.equal(result.stderr, dependencyFailure(app, dependency));
       assert.equal(existsSync(output), false);
     });
   }
@@ -662,7 +684,7 @@ for (const modules of [['parts'], ['rewards'], ['procurement'], ['parts', 'procu
       const result = pack();
       assert.equal(result.status, 1);
       assert.equal(result.stdout, '');
-      assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+      assert.equal(result.stderr, routesFailure);
       assert.equal(existsSync(output), false);
     });
   }
@@ -694,7 +716,7 @@ for (const { modules, pages } of [
         const result = pack();
         assert.equal(result.status, 1);
         assert.equal(result.stdout, '');
-        assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+        assert.equal(result.stderr, routesFailure);
         assert.equal(existsSync(output), false);
       });
     }
@@ -709,7 +731,7 @@ function withDemandsTarget(target) {
   });
 }
 
-/** @type {[string, string | ((manifest: string) => void)][]} */
+/** @type {[string, string | ((manifest: string) => void), string?][]} */
 const invalidAppPaths = [
   ['missing', (path) => rmSync(path)],
   [
@@ -725,6 +747,7 @@ const invalidAppPaths = [
       symlinkSync('../static', join(dirname(path), 'linked'));
       put(path, withDemandsTarget('linked/fixture.js'));
     },
+    webFailure + '\n', // Unsafe links are rejected during copy, before route validation.
   ],
   ['malformed JSON', '{'],
   ['null', 'null'],
@@ -766,7 +789,7 @@ const invalidAppPaths = [
   ['escaping target', withDemandsTarget('../static/fixture.js')],
 ];
 
-for (const [problem, change] of invalidAppPaths) {
+for (const [problem, change, expected = routesFailure] of invalidAppPaths) {
   test(`web rejects app paths manifest with matching pin: ${problem}`, (t) => {
     const { pack, output } = fixture(t, ['parts', 'procurement'], (build) => {
       const path = join(build, appPathsManifest);
@@ -776,7 +799,7 @@ for (const [problem, change] of invalidAppPaths) {
     const result = pack();
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+    assert.equal(result.stderr, expected);
     assert.equal(existsSync(output), false);
   });
 }
@@ -785,19 +808,95 @@ test('missing module, artifact or production dependency leaves no output', (t) =
   const { pack, stage, output } = fixture(t, ['procurement']);
   assert.equal(pack(['rfq']).status, 1);
   assert.equal(existsSync(output), false);
-  for (const entry of [
-    'supplier-service',
-    'asset-service/dist/generated/prisma/index.js',
-    'web/.next/required-server-files.json',
-    'api-gateway/node_modules/@rasta/contracts/dist/index.js',
-    'api-gateway/node_modules/helmet/package.json',
+  for (const [entry, expected] of [
+    ['supplier-service', 'Incomplete or unsafe province deployment (supplier-service).\n'],
+    [
+      'asset-service/dist/generated/prisma/index.js',
+      'Incomplete or unsafe province deployment (asset-service).\n',
+    ],
+    ['web/.next', webAssetFailure('.next')],
+    ['web/public', webAssetFailure('public')],
+    ['web/next.config.mjs', webAssetFailure('next.config.mjs')],
+    ['web/.next/static', webAssetFailure('.next/static')],
+    ['web/.next/required-server-files.json', webAssetFailure('.next/required-server-files.json')],
+    [
+      'web/.next/server/server-reference-manifest.json',
+      webAssetFailure('.next/server/server-reference-manifest.json'),
+    ],
+    ['web/node_modules/next/dist/bin/next', webAssetFailure('node_modules/next/dist/bin/next')],
+    ['web/node_modules', treeFailure],
+    ['web/node_modules/.pnpm/config', treeFailure],
+    ['web/node_modules/@rasta/config', dependencyFailure('web', '@rasta/config')],
+    [
+      'api-gateway/node_modules/@rasta/contracts/dist/index.js',
+      dependencyFailure('api-gateway', '@rasta/contracts'),
+    ],
+    ['api-gateway/node_modules/helmet/package.json', dependencyFailure('api-gateway', 'helmet')],
   ]) {
     renameSync(join(stage, entry), join(stage, 'removed'));
-    assert.equal(pack(['procurement']).status, 1);
+    const result = pack(['procurement']);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, expected);
     assert.equal(existsSync(output), false);
     renameSync(join(stage, 'removed'), join(stage, entry));
   }
 });
+
+test('a pinned file cannot stand in for the public asset directory', (t) => {
+  const { pack, output } = fixture(t, ['parts'], (build) => {
+    const assets = join(build, 'web/public');
+    renameSync(assets, join(build, 'removed'));
+    put(assets, marker);
+  });
+  const result = pack();
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, webAssetFailure('public'));
+  assert.equal(existsSync(output), false);
+});
+
+for (const { modules, service, dependency } of [
+  { modules: ['parts'], service: 'api-gateway', dependency: '@rasta/contracts' },
+  { modules: ['procurement', 'rfq'], service: 'procurement-service', dependency: '@rasta/sealing' },
+]) {
+  test(`${modules.join('+')} publishes only after correcting staged inputs against the original pin`, (t) => {
+    const { pack, stage, output, runtime } = fixture(t, modules);
+    /** @type {[string, string | null, string][]} */
+    const faults = [
+      ['web/.next/BUILD_ID', null, webAssetFailure('.next/BUILD_ID')],
+      [
+        `${service}/node_modules/${dependency}/package.json`,
+        marker,
+        dependencyFailure(service, dependency),
+      ],
+      ['web/.next/static/fixture.js', marker, digestFailure],
+    ];
+    for (const [entry, replacement, expected] of faults) {
+      const path = join(stage, entry);
+      const original = readFileSync(path);
+      if (replacement === null) rmSync(path);
+      else put(path, replacement);
+      const result = pack();
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, expected);
+      assert.equal(existsSync(output), false);
+      writeFileSync(path, original);
+    }
+    const retry = pack();
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.equal(retry.stdout, '');
+    assert.equal(retry.stderr, '');
+    assert.deepEqual(readdirSync(output).sort(), ['provisioning.json', 'runtime']);
+    const selected = modules.includes('parts') ? 'marketplace' : 'procurement';
+    const services = [...shared, 'economic', 'supplier', selected];
+    assert.deepEqual(
+      readdirSync(runtime).sort(),
+      ['web', 'api-gateway', ...services.map((name) => name + '-service')].sort(),
+    );
+  });
+}
 
 test('rejects credentials in copied trees and links escaping a deployment', (t) => {
   const { pack, stage, output } = fixture(t, ['parts']);
