@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { PurchaseStatementResult } from '@/server/rewards';
 import { findPurchasePoints } from './actions';
-import { PurchaseLookup } from './PurchaseLookup';
+import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
 
 jest.mock('./actions', () => ({ findPurchasePoints: jest.fn() }));
 
@@ -65,6 +65,40 @@ it('submits ordinary lookup without requesting a statement', async () => {
   expect(ordinaryLookup).toHaveBeenCalledWith(expect.any(FormData));
   for (const [form] of ordinaryLookup.mock.calls) expectOrderForm(form);
   expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(window.location.href).not.toContain(orderId);
+});
+
+it('clears the open award and its refresh action before submitting another order', async () => {
+  const ordinaryLookup = jest.mocked(findPurchasePoints);
+  const purchaseReturn = 'signed-history';
+  render(
+    <div dir="rtl">
+      <PurchaseDetailLookup csrf={csrf} submission={submission} purchaseReturn={purchaseReturn}>
+        <form method="get">
+          <button type="submit">بررسی دوبارهٔ این خرید</button>
+        </form>
+        <p>۱٬۲۰۰ امتیاز</p>
+      </PurchaseDetailLookup>
+    </div>,
+  );
+  const input = screen.getByRole('textbox', { name: 'شناسهٔ سفارش' });
+  const refresh = screen.getByRole('button', { name: 'بررسی دوبارهٔ این خرید' });
+  const submit = screen.getByRole('button', { name: 'جست‌وجوی امتیاز خرید' });
+  expect(input.closest('form')).not.toBe(refresh.closest('form'));
+  expect(screen.getByText('۱٬۲۰۰ امتیاز')).toBeVisible();
+  fireEvent.change(input, { target: { value: orderId } });
+  expect(screen.queryByText('۱٬۲۰۰ امتیاز')).toBeNull();
+  expect(screen.getAllByRole('button')).toEqual([submit]);
+  expect(ordinaryLookup).not.toHaveBeenCalled();
+  await act(async () => {
+    fireEvent.click(submit);
+  });
+  expect(ordinaryLookup).toHaveBeenCalledTimes(1);
+  expect(ordinaryLookup).toHaveBeenCalledWith(expect.any(FormData));
+  const [[form]] = ordinaryLookup.mock.calls;
+  expectOrderForm(form);
+  expect(form.getAll('purchaseReturn')).toEqual([purchaseReturn]);
+  expect(screen.queryByText('۱٬۲۰۰ امتیاز')).toBeNull();
   expect(window.location.href).not.toContain(orderId);
 });
 

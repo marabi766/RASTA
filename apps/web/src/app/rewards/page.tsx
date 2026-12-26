@@ -36,7 +36,9 @@ import {
   purchaseDiscrepancies,
   purchaseStatementsEnabled,
   readPurchaseEvaluation,
+  readPurchaseReturn,
   rewardsEnabled,
+  signPurchaseReturn,
 } from '@/server/rewards';
 import { canReadRewardRules } from '@/server/rewards-rules';
 import type { WebSession } from '@/server/session';
@@ -59,7 +61,7 @@ import { IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh } from './IssuanceRefresh';
 import { ReviewedPurchases } from './ReviewedPurchases';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
-import { PurchaseLookup } from './PurchaseLookup';
+import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
 import { findPurchasePoints, purchaseHistoryAction } from './actions';
 
 export const dynamic = 'force-dynamic';
@@ -1288,8 +1290,14 @@ export default async function RewardsPage({
       : undefined;
   const expanded = pageLimit !== undefined;
   const detail = params.detail !== undefined;
+  const purchaseReturn =
+    typeof params.purchaseReturn === 'string' ? params.purchaseReturn : undefined;
+  const returnHref = purchaseReturn ? readPurchaseReturn(session, purchaseReturn) : undefined;
+  if (params.purchaseReturn !== undefined && (!purchases || !returnHref)) notFound();
+  if (detail && (params.lookup !== undefined || params.evaluation !== undefined)) notFound();
+  const lookupOnly = !!returnHref && !detail;
   const lookupSubmission = purchases && !detail ? mintSubmissionId(session) : undefined;
-  const statements = !!lookupSubmission && purchaseStatementsEnabled(session);
+  const statements = !!lookupSubmission && !lookupOnly && purchaseStatementsEnabled(session);
   const lookupMessage = typeof params.lookup === 'string' && lookupMessages.get(params.lookup);
   const notice =
     purchases && !detail && params.lookup === undefined
@@ -1311,28 +1319,32 @@ export default async function RewardsPage({
   const inputDates = comparisonInput === 'INVALID' ? undefined : comparisonInput;
   const requestedComparison =
     comparisonInput && (!grantedFrom || !grantedThrough) ? 'INVALID' : comparisonInput;
-  const [result, participation, recognition, issuanceRead] = await Promise.all([
-    fetchMyRewards(
-      session,
-      pageLimit,
-      params.cursor,
-      params.history,
-      params.detail,
-      range,
-      params.rule,
-      params.outstandingCursor,
-      params.discrepancy,
-      params.outstandingStatus,
-      requestedComparison,
-      params.review,
-      params.reversalRef,
-      params.pair,
-      params.reviewRef,
-    ),
-    fetchMyParticipation(session),
-    fetchMyRecognition(session),
-    fetchMyIssuance(session, params.issuancePage),
-  ]);
+  // A missed lookup must not repopulate the result with the previous purchase
+  // from page one. The owner can explicitly return to their original history.
+  const [result, participation, recognition, issuanceRead] = lookupOnly
+    ? ([{ kind: 'LOOKUP' }, null, null, null] as const)
+    : await Promise.all([
+        fetchMyRewards(
+          session,
+          pageLimit,
+          params.cursor,
+          params.history,
+          params.detail,
+          range,
+          params.rule,
+          params.outstandingCursor,
+          params.discrepancy,
+          params.outstandingStatus,
+          requestedComparison,
+          params.review,
+          params.reversalRef,
+          params.pair,
+          params.reviewRef,
+        ),
+        fetchMyParticipation(session),
+        fetchMyRecognition(session),
+        fetchMyIssuance(session, params.issuancePage),
+      ]);
   const purchaseOutage = result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status);
   const retrySelection = purchaseOutage ? result.retrySelection : undefined;
   const historyOutage =
@@ -1435,11 +1447,13 @@ export default async function RewardsPage({
     outstandingCursor: cursor ? undefined : outstandingCursor,
     review: token || detail ? review : undefined,
     detail: token,
+    purchaseReturn: token ? purchaseReturn : undefined,
     grants,
     reversalRef,
   });
   const historyHref = (...args: Parameters<typeof historyParams>): string =>
     pageHref(session, '/rewards#recent-grants', historyParams(...args));
+  const backHref = returnHref ?? historyHref(expanded, returnCursor);
   const detailToken = typeof params.detail === 'string' ? params.detail : undefined;
   const grantFilter = detailToken && isGrantFilter(params.grants) ? params.grants : undefined;
   // Only resume a verified issuance page. Vary the query on fragment links so
@@ -1515,6 +1529,7 @@ export default async function RewardsPage({
     <form action={findPurchasePoints} className="mb-4 space-y-2">
       <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={lookupSubmission} />
+      {purchaseReturn && <input type="hidden" name="purchaseReturn" value={purchaseReturn} />}
       <PurchaseLookup key={lookupSubmission} statements={statements}>
         {lookupMessage && <p role="alert">{lookupMessage}</p>}
         {notice?.evaluation === 'NO_RULE' && (
@@ -1532,6 +1547,76 @@ export default async function RewardsPage({
       </PurchaseLookup>
     </form>
   );
+
+  const rows = result.kind === 'OK' && result.data.purchaseGroups && (
+    <PurchaseHistory
+      groups={result.data.purchaseGroups}
+      review={result.data.review}
+      context={pageContext(session)}
+      refreshFields={
+        result.data.review?.refreshRef &&
+        historyFields({
+          ...historyParams(expanded, returnCursor),
+          review: result.data.review.token,
+          reviewRef: result.data.review.refreshRef,
+        })
+      }
+      reviewHref={(review) =>
+        pageHref(session, '/rewards#recent-grants', {
+          ...historyParams(expanded, returnCursor),
+          review,
+        })
+      }
+      detail={detail}
+      grantView={grantView}
+      ruleFiltered={!!rule}
+      detailHref={(token) => historyHref(expanded, returnCursor, token)}
+      ruleHref={ruleHref}
+    />
+  );
+  const detailSubmission = detail && rows ? mintSubmissionId(session) : undefined;
+  const purchaseRows =
+    detailSubmission && result.kind === 'OK' ? (
+      <PurchaseDetailLookup
+        key={detailSubmission}
+        csrf={session.csrfToken}
+        submission={detailSubmission}
+        purchaseReturn={purchaseReturn ?? signPurchaseReturn(session, backHref)}
+      >
+        {rule && (
+          <p className="mb-2 text-sm text-content-muted">
+            جمع ناخالص این خرید شامل پاداش‌های همهٔ قواعد است.
+          </p>
+        )}
+        {(grantedFrom || grantedThrough) && (
+          <p className="mb-2 text-sm text-content-muted">
+            جمع ناخالص این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
+          </p>
+        )}
+        <form className="mb-3" method="get" action="/rewards#recent-grants">
+          <ContextField context={pageContext(session)} />
+          {Object.entries(
+            historyParams(
+              expanded,
+              returnCursor,
+              detailToken,
+              grantView?.active,
+              result.data.reversalRef,
+            ),
+          ).map(([name, value]) =>
+            value === undefined ? null : (
+              <input key={name} type="hidden" name={name} value={value} />
+            ),
+          )}
+          <Button type="submit" tone="secondary" className="min-h-11">
+            بررسی دوبارهٔ این خرید
+          </Button>
+        </form>
+        {rows}
+      </PurchaseDetailLookup>
+    ) : (
+      rows
+    );
 
   return (
     <AppShell
@@ -1556,7 +1641,7 @@ export default async function RewardsPage({
           }
           description="اینجا امتیازهای خود را در سازمان فعال می‌بینید. این امتیازها موجودی کیف پول نیستند."
         />
-        {result.kind === 'OK' && (
+        {result.kind === 'OK' && participation && recognition && (
           <>
             {result.data.balance !== null && (
               <dl className="rounded-lg border border-border bg-surface-base p-5">
@@ -1616,7 +1701,19 @@ export default async function RewardsPage({
             <IssuanceDetails session={session} result={issuance} navigation={navigation} />
           </Section>
         )}
-        {result.kind === 'OK' ? (
+        {result.kind === 'LOOKUP' ? (
+          <Section
+            headingId="recent-grants"
+            title="بررسی خرید دیگر"
+            actions={
+              <ButtonLink href={backHref} tone="quiet">
+                بازگشت به سابقهٔ خریدها
+              </ButtonLink>
+            }
+          >
+            {orderLookup}
+          </Section>
+        ) : result.kind === 'OK' ? (
           <>
             <Section
               headingId="recent-grants"
@@ -1632,30 +1729,9 @@ export default async function RewardsPage({
               actions={
                 <div className="flex flex-wrap gap-2">
                   {detail ? (
-                    <>
-                      <ButtonLink href={historyHref(expanded, returnCursor)} tone="quiet">
-                        بازگشت به سابقهٔ خریدها
-                      </ButtonLink>
-                      <form method="get" action="/rewards#recent-grants">
-                        <ContextField context={pageContext(session)} />
-                        {Object.entries(
-                          historyParams(
-                            expanded,
-                            returnCursor,
-                            detailToken,
-                            grantView?.active,
-                            result.data.reversalRef,
-                          ),
-                        ).map(([name, value]) =>
-                          value === undefined ? null : (
-                            <input key={name} type="hidden" name={name} value={value} />
-                          ),
-                        )}
-                        <Button type="submit" tone="secondary" className="min-h-11">
-                          بررسی دوبارهٔ این خرید
-                        </Button>
-                      </form>
-                    </>
+                    <ButtonLink href={backHref} tone="quiet">
+                      بازگشت به سابقهٔ خریدها
+                    </ButtonLink>
                   ) : (
                     <>
                       <ButtonLink href={toggleHistoryHref} tone="quiet">
@@ -1767,23 +1843,13 @@ export default async function RewardsPage({
               )}
               {personalHistory}
               {orderLookup}
-              {rule &&
-                (detail ? (
-                  <p className="mb-2 text-sm text-content-muted">
-                    جمع ناخالص این خرید شامل پاداش‌های همهٔ قواعد است.
-                  </p>
-                ) : (
-                  <div className="mb-3 flex flex-wrap items-center gap-2">
-                    <strong>فقط پاداش‌های قاعدهٔ انتخابی</strong>
-                    <ButtonLink tone="quiet" href={ruleHref()}>
-                      نمایش همهٔ قواعد
-                    </ButtonLink>
-                  </div>
-                ))}
-              {detail && (grantedFrom || grantedThrough) && (
-                <p className="mb-2 text-sm text-content-muted">
-                  جمع ناخالص این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
-                </p>
+              {rule && !detail && (
+                <div className="mb-3 flex flex-wrap items-center gap-2">
+                  <strong>فقط پاداش‌های قاعدهٔ انتخابی</strong>
+                  <ButtonLink tone="quiet" href={ruleHref()}>
+                    نمایش همهٔ قواعد
+                  </ButtonLink>
+                </div>
               )}
               {result.data.outstandingSummary && (
                 <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
@@ -2046,30 +2112,7 @@ export default async function RewardsPage({
               {result.data.rewards.length === 0 ? (
                 <EmptyState title="در این فهرست امتیازی برای نمایش وجود ندارد" />
               ) : result.data.purchaseGroups ? (
-                <PurchaseHistory
-                  groups={result.data.purchaseGroups}
-                  review={result.data.review}
-                  context={pageContext(session)}
-                  refreshFields={
-                    result.data.review?.refreshRef &&
-                    historyFields({
-                      ...historyParams(expanded, returnCursor),
-                      review: result.data.review.token,
-                      reviewRef: result.data.review.refreshRef,
-                    })
-                  }
-                  reviewHref={(review) =>
-                    pageHref(session, '/rewards#recent-grants', {
-                      ...historyParams(expanded, returnCursor),
-                      review,
-                    })
-                  }
-                  detail={detail}
-                  grantView={grantView}
-                  ruleFiltered={!!rule}
-                  detailHref={(token) => historyHref(expanded, returnCursor, token)}
-                  ruleHref={ruleHref}
-                />
+                purchaseRows
               ) : (
                 <ol className="divide-y divide-border">
                   {result.data.rewards.map(({ points: value, grantedAt, triggerEvent }, index) => (
@@ -2118,17 +2161,20 @@ export default async function RewardsPage({
             )}
             <ButtonLink
               href={
-                detail || params.rule !== undefined ? '/rewards#recent-grants' : historyHref(false)
+                returnHref ??
+                (detail || params.rule !== undefined
+                  ? '/rewards#recent-grants'
+                  : historyHref(false))
               }
               tone="quiet"
             >
-              بازگشت به امتیازهای اخیر
+              {returnHref ? 'بازگشت به سابقهٔ خریدها' : 'بازگشت به امتیازهای اخیر'}
             </ButtonLink>
           </div>
         ) : (
           <div id="recent-grants" className="space-y-3">
             <ErrorState title="دریافت امتیازها ممکن نشد" correlationId={result.correlationId} />
-            {detail && (rule || review) && (
+            {detail && (rule || review || returnHref) && (
               <>
                 {rule && (
                   <p className="text-sm text-content-muted">
@@ -2136,7 +2182,7 @@ export default async function RewardsPage({
                     می‌شود.
                   </p>
                 )}
-                <ButtonLink href={historyHref(expanded, returnCursor)} tone="quiet">
+                <ButtonLink href={backHref} tone="quiet">
                   بازگشت به سابقهٔ خریدها
                 </ButtonLink>
               </>
