@@ -40,6 +40,7 @@ import {
   RENEWAL_STATUS_FIELD,
 } from '@/app/assets/[id]/insurance-form-fields';
 import {
+  refreshInsuranceComparison,
   submitInsuranceReview,
   submitPolicyVerification,
   submitPolicyVerifications,
@@ -1185,6 +1186,143 @@ describe('reading', () => {
         form.set(BASELINE_FIELD, token);
         return form;
       }
+
+      async function comparisonRequest(forRenewal = false) {
+        const page = await withFetch(answering(forRenewal ? renewing : both).impl, () =>
+          fetchInsuranceQuotes(manager, ASSET, forRenewal ? renewal : undefined),
+        );
+        const key = page?.review?.recoveryKey;
+        if (!key) throw new Error('Missing comparison scope');
+        const form = new FormData();
+        form.set(CSRF_FIELD, manager.csrfToken);
+        return { key, form };
+      }
+
+      it('reads fresh partial terms after expiry and signs only the remaining offer for a new review', async () => {
+        const { key, form } = await comparisonRequest();
+        const old = await selection();
+        const expiredConfirmation = await confirmationForm();
+        jest.setSystemTime(new Date('2027-01-11T12:00:00Z'));
+        const quote = { ...comparison, window: renewing.window, coverageOverlap: true };
+        const gateway = answering(quote);
+        await withFetch(gateway.impl, async () => {
+          expect(await submit(old)).toEqual({ kind: 'UNAVAILABLE' });
+          expect(await submit(expiredConfirmation)).toEqual({ kind: 'UNAVAILABLE' });
+          expect(gateway.urls).toEqual([]);
+          const result = await refreshInsuranceComparison(ASSET, null, key, form);
+          expect(result).toEqual({
+            kind: 'COMPARISON',
+            quote,
+            tokens: { sampleA: expect.any(String) },
+          });
+          if (result.kind !== 'COMPARISON' || !result.tokens.sampleA)
+            throw new Error('Missing offer');
+          expect(gateway.urls).toHaveLength(1);
+          form.set(BASELINE_FIELD, result.tokens.sampleA);
+          expect(await submit(form)).toMatchObject({
+            kind: 'REVIEWED',
+            sample: 'sampleA',
+            window: quote.window,
+            offer: quote.offers.sampleA,
+          });
+        });
+        expect(gateway.urls).toEqual(
+          Array(2).fill(
+            `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`,
+          ),
+        );
+      });
+
+      it('reloads only the scoped renewal with authenticated GETs and keeps ownership data private', async () => {
+        const { key, form } = await comparisonRequest(true);
+        const refresh = () => refreshInsuranceComparison(ASSET, renewal.id, key, form);
+        const missing = answering([]);
+        expect(await withFetch(missing.impl, refresh)).toEqual({ kind: 'UNAVAILABLE' });
+        const base = `http://gateway.test:3000/v1/assets/${ASSET}`;
+        const policies = base + '/insurance-policies';
+        expect(missing.urls).toEqual([policies]);
+        const urls: string[] = [];
+        const result = await withFetch(async (url, init) => {
+          urls.push(String(url));
+          expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+          expect(init?.body).toBeUndefined();
+          const headers = new Headers(init?.headers);
+          expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+          expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+          return answering(
+            String(url) === policies
+              ? [renewal]
+              : { ...repricedRenewal, ownershipBinding: 'A'.repeat(43) },
+          ).impl(url, init);
+        }, refresh);
+        expect(urls).toEqual([
+          policies,
+          `${base}/insurance-quotes?renewalPolicyId=${renewal.id}&bindOwnership=true`,
+        ]);
+        expect(result).toEqual({
+          kind: 'COMPARISON',
+          quote: repricedRenewal,
+          tokens: { sampleA: expect.any(String), sampleB: expect.any(String) },
+          current: {
+            coverage: renewal.coverage,
+            validFrom: renewal.validFrom,
+            validTo: renewal.validTo,
+            premiumMinor: null,
+            insuredValueMinor: null,
+          },
+        });
+      });
+
+      it('rejects mixed commands, CSRF failures and changed comparison scopes before any read', async () => {
+        const { key, form } = await comparisonRequest(true);
+        const gateway = answering(renewing);
+        const refresh = () => refreshInsuranceComparison(ASSET, renewal.id, key, form);
+        await withFetch(gateway.impl, async () => {
+          const refused = { kind: 'REFUSED', reason: 'CSRF' };
+          const unavailable = { kind: 'UNAVAILABLE' };
+          form.append(CSRF_FIELD, manager.csrfToken);
+          expect(await refresh()).toEqual(refused);
+          form.set(CSRF_FIELD, 'wrong');
+          expect(await refresh()).toEqual(refused);
+          form.set(CSRF_FIELD, manager.csrfToken);
+          for (const field of [
+            BASELINE_FIELD,
+            SUBMISSION_FIELD,
+            NEW_SALE_STATUS_FIELD,
+            RENEWAL_STATUS_FIELD,
+            'premiumMinor',
+          ]) {
+            form.set(field, 'untrusted');
+            expect(await refresh()).toEqual(unavailable);
+            form.delete(field);
+          }
+          expect(await refreshInsuranceComparison(ASSET, null, key, form)).toEqual(unavailable);
+          expect(await refreshInsuranceComparison(ASSET, otherPolicy, key, form)).toEqual(
+            unavailable,
+          );
+          expect(
+            await refreshInsuranceComparison(
+              'AST_01J00000000000000000000001',
+              renewal.id,
+              key,
+              form,
+            ),
+          ).toEqual(unavailable);
+          jest
+            .mocked(currentSession)
+            .mockResolvedValueOnce(SESSION)
+            .mockResolvedValueOnce({ ...manager, subject: 'USR_2' })
+            .mockResolvedValueOnce({
+              ...manager,
+              organizationId: 'ORG_2',
+              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+            });
+          expect(await refresh()).toEqual(unavailable);
+          expect(await refresh()).toEqual(unavailable);
+          expect(await refresh()).toEqual(unavailable);
+        });
+        expect(gateway.urls).toEqual([]);
+      });
 
       async function confirmationForm(
         sample: keyof typeof both.offers = 'sampleB',

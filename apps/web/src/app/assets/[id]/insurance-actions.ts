@@ -11,6 +11,7 @@ import {
   type PolicyIssuanceStatus,
   type VerificationTarget,
   confirmInsuranceSimulation,
+  freshInsuranceComparison,
   freshInsuranceComparisonHref,
   recoverInsuranceRenewal,
   reviewInsuranceQuote,
@@ -99,6 +100,33 @@ export async function submitRenewalRecovery(
   if (Array.from(form.keys()).some((key) => key !== CSRF_FIELD)) return { kind: 'UNAVAILABLE' };
   return (
     (await recoverInsuranceRenewal(session, assetId, renewalPolicyId)) ?? { kind: 'UNAVAILABLE' }
+  );
+}
+
+export type ComparisonState =
+  | NonNullable<Awaited<ReturnType<typeof freshInsuranceComparison>>>
+  | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' }
+  | { kind: 'UNAVAILABLE' };
+
+export async function refreshInsuranceComparison(
+  assetId: string,
+  renewalPolicyId: string | null,
+  recoveryKey: string,
+  form: FormData,
+): Promise<ComparisonState> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (
+    !(form instanceof FormData) ||
+    form.getAll(CSRF_FIELD).length !== 1 ||
+    !verifyCsrf(session, form).ok
+  )
+    return { kind: 'REFUSED', reason: 'CSRF' };
+  if (Array.from(form.keys()).some((key) => key !== CSRF_FIELD)) return { kind: 'UNAVAILABLE' };
+  return (
+    (await freshInsuranceComparison(session, assetId, renewalPolicyId, recoveryKey)) ?? {
+      kind: 'UNAVAILABLE',
+    }
   );
 }
 
