@@ -111,7 +111,9 @@ export default async function ReturnPage({
       : null;
   const refund =
     result.kind === 'OK'
-      ? await readReturnRefund(session, id, result.data, verifiedOrder, shipments)
+      ? await readReturnRefund(session, id, result.data, verifiedOrder, shipments, {
+          includeTransaction: true,
+        })
       : null;
 
   // readReturnRefund verifies the payer, settlement and return together. Mirror

@@ -31,6 +31,7 @@ import { actingAccessToken } from '@/test/session-token';
 import { OrderReturns } from '../orders/[id]/OrderReturns';
 import OrderPage from '../orders/[id]/page';
 import SettlementPage from '../settlements/[id]/page';
+import TransactionPage from '../transactions/[id]/page';
 import ReturnPage from './[id]/page';
 import ReturnsPage from './page';
 
@@ -466,8 +467,34 @@ describe('resolved return to payer settlement', () => {
     simulated: true,
     outcome: { status: 'APPLIED', grossMinor: '4450000' },
   };
+  const transaction = {
+    id: settlement.transactionId,
+    organizationId: BUYER,
+    counterpartyOrganizationId: SUPPLIER,
+    transactionType: 'MARKETPLACE_ORDER',
+    businessLine: 'PARTS',
+    status: 'PARTIALLY_REVERSED',
+    grossAmountMinor: settlement.grossAmountMinor,
+    commissionAmountMinor: settlement.commissionAmountMinor,
+    netAmountMinor: settlement.netAmountMinor,
+    currency: settlement.currency,
+    occurredAt: settlement.settledAt,
+    sourceType: 'ORDER',
+    sourceReference: ORDER_ID,
+    disputedAt: null,
+    disputeReason: 'private-reason',
+    disputeResolvedAt: null,
+    disputeResolution: null,
+    disputeId: null,
+    resolvedDisputeId: null,
+    settledAt: settlement.settledAt,
+    failureReason: null,
+    createdAt: settlement.settledAt,
+    settlement: { id: settlement.id, settledAt: settlement.settledAt },
+  };
   const credit = formatMoney(reversal.outcome.grossMinor);
   const name = 'مشاهدهٔ تسویهٔ این سفارش';
+  const transactionName = 'مشاهدهٔ تراکنش بازپرداخت';
   const retryName = 'تلاش دوباره برای خواندن درخواست بازگشت';
   const retryListName = 'تلاش دوباره برای خواندن فهرست بازگشت‌ها';
   const refreshName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
@@ -478,6 +505,9 @@ describe('resolved return to payer settlement', () => {
     `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
     `/v1/settlements/${settlement.id}/returns/${RETURN_ID}`,
   ];
+  const transactionPath = `/v1/transactions/${settlement.transactionId}`;
+  const settlementPath = `/v1/settlements/${settlement.id}`;
+  const detailReads = [...evidence, transactionPath, settlementPath];
 
   function respond(...rows: unknown[]): void {
     for (const data of rows) gateway.mockResolvedValueOnce({ data, correlationId: 'fixture' });
@@ -809,7 +839,7 @@ describe('resolved return to payer settlement', () => {
   });
 
   async function verifyRecovery(url: URL, firstReads: string[]): Promise<void> {
-    respond(request, order, shipments, reversal);
+    respond(request, order, shipments, reversal, transaction, settlement);
     await detail(payer, url);
     expect(screen.getByText(RETURN_ID)).toBeVisible();
     expect(link(allForOrder)).toEqual({
@@ -821,7 +851,8 @@ describe('resolved return to payer settlement', () => {
     expect(screen.getByText(/در تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
     expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
     expect(screen.queryByRole('button', { name: retryName })).toBeNull();
-    expectScopedReads(payer, [...firstReads, ...evidence]);
+    expect(screen.getByRole('link', { name: transactionName })).toBeVisible();
+    expectScopedReads(payer, [...firstReads, ...detailReads]);
   }
 
   it('recovers the same return and verified refund with scoped GETs after a primary 503', async () => {
@@ -859,14 +890,20 @@ describe('resolved return to payer settlement', () => {
       expect(screen.getByText(message)).toBeVisible();
       expect(screen.getByText(/درخواست بازپرداخت تازه‌ای ثبت نمی‌کند/)).toBeVisible();
       expect(screen.queryByRole('button', { name: refreshReturnName })).toBeNull();
-      expectNotDisclosed(document.body.innerHTML, [credit, reversal.outcome.grossMinor, 'ریال']);
+      expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
+      expectNotDisclosed(document.body.innerHTML, [
+        credit,
+        reversal.outcome.grossMinor,
+        'ریال',
+        transaction.id,
+      ]);
       url = submitRefresh();
     }
 
     const priorReads = [...initialReads, ...evidence, ...evidence];
     await verifyRecovery(url, priorReads);
     expect(screen.getByText(/ثبت سند برگشت در دفتر کل تأیید شد/)).toHaveTextContent(credit);
-    await verifyRecovery(url, [...priorReads, ...evidence]);
+    await verifyRecovery(url, [...priorReads, ...detailReads]);
   });
 
   it.each([CANCELLED, REJECTED])(
@@ -906,7 +943,7 @@ describe('resolved return to payer settlement', () => {
     expect(screen.queryByRole('link', { name })).toBeNull();
     expectNotDisclosed(document.body.innerHTML, [credit, reversal.outcome.grossMinor, 'ریال']);
     expect(submitRefresh().href).toBe(url.href);
-    expectScopedReads(payer, [...evidence, ...evidence, ...evidence]);
+    expectScopedReads(payer, [...evidence, ...detailReads, ...evidence]);
   });
 
   it('rejects a pending refund refresh across organizations and rechecks access within the buyer', async () => {
@@ -935,10 +972,171 @@ describe('resolved return to payer settlement', () => {
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
-  async function openLink(): Promise<URL> {
+  it.each([
+    ['PARTIALLY_REVERSED', 'برگشت‌خورده جزئی'],
+    ['REVERSED', 'برگشت‌خورده'],
+  ])('opens the verified %s order posting only under the payer context', async (status, label) => {
+    jest.mocked(callGatewayWrite).mockClear();
+    const posting = { ...transaction, status };
+    respond(request, order, shipments, reversal, posting, settlement);
+    await detail(payer);
+    expect(screen.getByText(credit)).toBeVisible();
+    expectNotDisclosed(document.body.innerHTML, [transaction.disputeReason, settlement.journalId]);
+    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: transactionName });
+    expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(anchor.href);
+    expect(url.pathname).toBe(`/transactions/${transaction.id}`);
+    expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
+
+    const followTransaction = (): Promise<React.JSX.Element> =>
+      TransactionPage({
+        params: Promise.resolve({ id: url.pathname.slice('/transactions/'.length) }),
+        searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+      });
+    respond(posting, settlement);
+    show(await followTransaction());
+    expect(screen.getByText(transaction.id)).toBeVisible();
+    expect(screen.getByText(label)).toBeVisible();
+    expect(screen.getByText(/این تراکنش در حالت نمایشی است/)).toBeVisible();
+    expect(screen.getByRole('link', { name: /مشاهدهٔ سند تسویه/ })).toHaveTextContent(
+      settlement.id,
+    );
+
+    jest.mocked(currentSession).mockResolvedValue(payee);
+    show(await followTransaction());
+    expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+    expectNotDisclosed(document.body.innerHTML, [transaction.id, settlement.id, credit]);
+    expectScopedReads(payer, [...detailReads, transactionPath, settlementPath]);
+  });
+
+  it.each(['PARTIALLY_REVERSED', 'REVERSED'])(
+    'requires a full reversal when this credit covers the entire order (%s)',
+    async (status) => {
+      jest.mocked(callGatewayWrite).mockClear();
+      const grossMinor = '300';
+      const amounts = { grossAmountMinor: grossMinor, netAmountMinor: grossMinor };
+      const price = { quantity: 3, unitPriceMinor: '100', lineTotalMinor: grossMinor };
+      const lines = order.lines
+        .filter((line) => line.id === LINE_A)
+        .map((line) => ({ ...line, ...price }));
+      const receipt = {
+        ...INSPECTED_SHIPMENT,
+        status: 'RESOLVED',
+        resolvedAt,
+        dispositions: [{ orderLineId: LINE_A, disposition: 'RESTOCK', quantity: 3 }],
+      };
+      respond(
+        request,
+        { ...order, lines, totalAmountMinor: grossMinor },
+        { items: [receipt] },
+        { ...reversal, grossAmountMinor: grossMinor, outcome: { status: 'APPLIED', grossMinor } },
+        { ...transaction, ...amounts, status },
+      );
+      const full = status === 'REVERSED';
+      if (full) respond({ ...settlement, ...amounts });
+      await detail(payer);
+      expect(screen.getByText(/ثبت سند برگشت در دفتر کل تأیید شد/)).toHaveTextContent(
+        formatMoney(grossMinor),
+      );
+      expect(screen.queryAllByRole('link', { name: transactionName })).toHaveLength(full ? 1 : 0);
+      expectScopedReads(payer, full ? detailReads : [...evidence, transactionPath]);
+    },
+  );
+
+  it('does not infer a posted credit from a closed review when the owner cannot confirm a journal', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(404, 'no-posting'));
+    await detail(payer);
+    expect(screen.getByText(/بسته شدن بازگشت کالا به معنی بازگشت وجه نیست/)).toBeVisible();
+    expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
+    expectNotDisclosed(document.body.innerHTML, [credit, 'ریال', settlement.id, transaction.id]);
+    expectScopedReads(payer, evidence);
+  });
+
+  it('keeps a rejected refund separate from the original settlement', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments, { ...reversal, outcome: { status: 'REJECTED' } });
+    await detail(payer);
+    expect(screen.getByText(/بازپرداخت این پرونده رد شده/)).toBeVisible();
+    expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
+    expectNotDisclosed(document.body.innerHTML, [credit, 'ریال', transaction.id]);
+    expectScopedReads(payer, evidence);
+  });
+
+  function expectCreditWithoutTransaction(): void {
+    expect(screen.getByText(credit)).toBeVisible();
+    expect(screen.getByRole('link', { name })).toBeVisible();
+    expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
+    expectNotDisclosed(document.body.innerHTML, [
+      transaction.id,
+      'TXN-2',
+      transaction.disputeReason,
+      settlement.journalId,
+      second.orderId,
+      STRANGER,
+    ]);
+  }
+
+  it.each([
+    ['wrong transaction', { id: 'TXN-2' }],
+    ['foreign order', { sourceReference: second.orderId }],
+    ['wrong source', { sourceType: 'INVOICE' }],
+    ['wrong type', { transactionType: 'OTHER' }],
+    ['wrong business line', { businessLine: 'SERVICES' }],
+    ['foreign payer', { organizationId: STRANGER }],
+    ['foreign payee', { counterpartyOrganizationId: STRANGER }],
+    ['wrong gross', { grossAmountMinor: '1', netAmountMinor: '1' }],
+    ['wrong currency', { currency: 'USD' }],
+    ['no reversal', { status: 'SETTLED' }],
+    ['provider refund', { status: 'REFUNDED' }],
+    ['missing posting', { settlement: null }],
+    [
+      'foreign settlement',
+      { settlement: { ...transaction.settlement, id: 'STL_' + 'C'.repeat(26) } },
+    ],
+  ] as const)('does not follow a transaction with %s', async (_, patch) => {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments, reversal, { ...transaction, ...patch });
+    await detail(payer);
+    expectCreditWithoutTransaction();
+    expectScopedReads(payer, [...evidence, transactionPath]);
+  });
+
+  it.each([
+    ['another transaction', { transactionId: 'TXN-2' }],
+    ['another party', { payeeOrganizationId: STRANGER }],
+    ['no journal', { journalId: null }],
+    ['another posting time', { settledAt: resolvedAt }],
+    [
+      'another split',
+      {
+        commissionAmountMinor: '1',
+        netAmountMinor: (BigInt(settlement.netAmountMinor) - 1n).toString(),
+      },
+    ],
+  ] as const)('hides the transaction when its settlement reports %s', async (_, patch) => {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments, reversal, transaction, { ...settlement, ...patch });
+    await detail(payer);
+    expectCreditWithoutTransaction();
+    expectScopedReads(payer, detailReads);
+  });
+
+  it.each([403, 404, 503])('withholds the transaction on a %i lookup response', async (status) => {
+    jest.mocked(callGatewayWrite).mockClear();
     respond(request, order, shipments, reversal);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(status, 'transaction-unavailable'));
+    await detail(payer);
+    expectCreditWithoutTransaction();
+    expectScopedReads(payer, [...evidence, transactionPath]);
+  });
+
+  async function openLink(): Promise<URL> {
+    respond(request, order, shipments, reversal, null);
     await detail(payer);
     expect(screen.getByText(credit)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
     const anchor = screen.getByRole<HTMLAnchorElement>('link', { name });
     expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
     const url = new URL(anchor.href);
@@ -977,14 +1175,13 @@ describe('resolved return to payer settlement', () => {
       expect(screen.getByText(credit)).toBeInTheDocument();
       expect(screen.getByText(/در این تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
     }
-    const path = `/v1/settlements/${settlement.id}`;
-    const transactionPath = `/v1/transactions/${settlement.transactionId}`;
     expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([
       ...evidence,
-      path,
+      transactionPath,
+      settlementPath,
       transactionPath,
       ...evidence,
-      path,
+      settlementPath,
       transactionPath,
       ...evidence,
     ]);
@@ -1056,6 +1253,7 @@ describe('resolved return to payer settlement', () => {
           ...evidence,
           outcome: { status: 'APPLIED', grossMinor },
         });
+        respond(null);
         await detail(payer);
         expect(screen.getByText(/در تسویهٔ نمایشی این سفارش/)).toHaveTextContent(
           formatMoney(grossMinor),
@@ -1137,6 +1335,8 @@ describe('resolved return to payer settlement', () => {
     expect(gateway).toHaveBeenCalledTimes(rows.length);
     expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
     expect(screen.queryByRole('link', { name })).toBeNull();
+    expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
+    expect(document.body.innerHTML).not.toContain(transaction.id);
     if (session === payee) {
       expect(link(allForOrder)).toEqual({
         ctx: pageContext(payee),

@@ -1,9 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
+import { contextHref } from '@/lib/page-context';
 import { isReturnStatus, RETURN_DISPOSITIONS } from '@/lib/return-fields';
 import { SETTLEMENT_READ_ROLES } from '@/lib/settlement-fields';
 import { webServerEnv } from './env';
 import { fetchReturnOrder, type ReturnOrder } from './orders';
-import { pageHref } from './page-context';
+import { pageContext, pageHref } from './page-context';
 import { moduleEnabled, provincePageEnabled } from './province';
 import {
   assessShipments,
@@ -17,14 +18,19 @@ import {
 } from './returns';
 import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
+import { readSettlementEvidence } from './settlement-evidence';
 import { fetchReturnReversal, type ReturnReversal } from './settlements';
 import { signPayload } from './signed-payload';
+import { fetchTransaction } from './transactions';
 
 type Outcome = ReturnReversal['outcome'];
 export type ReturnRefund =
   | { status: 'UNVERIFIED' }
   | Exclude<Outcome, { status: 'APPLIED' }>
-  | (Extract<Outcome, { status: 'APPLIED' }> & { readonly receivedValueMinor: string });
+  | (Extract<Outcome, { status: 'APPLIED' }> & {
+      readonly receivedValueMinor: string;
+      readonly transactionHref?: string;
+    });
 
 function canReadReturnCredit(roles: readonly string[]): boolean {
   return (
@@ -116,12 +122,50 @@ function disposedValue(
   return value;
 }
 
+// A return reverses the original order transaction. Its cumulative status can
+// include other reversals, so even a small credit can belong to a full reversal.
+async function postedTransactionHref(
+  session: WebSession,
+  record: ReturnReversal,
+): Promise<string | undefined> {
+  if (record.outcome.status !== 'APPLIED' || !provincePageEnabled('/transactions')) return;
+  const result = await fetchTransaction(session, record.transactionId);
+  if (result.kind !== 'OK') return;
+  const transaction = result.data;
+  const coversCredit =
+    transaction.status === 'REVERSED' ||
+    (transaction.status === 'PARTIALLY_REVERSED' &&
+      record.outcome.grossMinor !== record.grossAmountMinor);
+  if (
+    !coversCredit ||
+    transaction.transactionType !== 'MARKETPLACE_ORDER' ||
+    (transaction.businessLine !== null && transaction.businessLine !== 'PARTS') ||
+    transaction.sourceType !== 'ORDER' ||
+    transaction.sourceReference !== record.orderId ||
+    transaction.organizationId !== record.payerOrganizationId ||
+    transaction.counterpartyOrganizationId !== record.payeeOrganizationId ||
+    transaction.currency !== record.currency ||
+    transaction.grossAmountMinor !== record.grossAmountMinor ||
+    transaction.settlement?.id !== record.settlementId
+  )
+    return;
+
+  if ((await readSettlementEvidence(session, transaction)) !== 'VERIFIED') return;
+  return contextHref(
+    pageContext(session),
+    `/transactions/${encodeURIComponent(transaction.id)}`,
+    {},
+    { bindPath: true },
+  );
+}
+
 export async function readReturnRefund(
   session: WebSession,
   id: string,
   request: ReturnRequest,
   order: ReturnOrder | null,
   shipments: ShipmentAssessment | null,
+  options?: { readonly includeTransaction: boolean },
 ): Promise<ReturnRefund | null> {
   const caller = returnCallerOf(session);
   if (
@@ -157,10 +201,16 @@ export async function readReturnRefund(
   const { outcome } = record;
   if (outcome.status !== 'APPLIED') return { status: outcome.status };
   if (BigInt(outcome.grossMinor) > ceiling) return unavailable;
+  // Only the detail page needs a destination. Its availability cannot change
+  // the journal evidence or add transaction reads to order and list summaries.
+  const transactionHref = options?.includeTransaction
+    ? await postedTransactionHref(session, record)
+    : undefined;
   return {
     status: outcome.status,
     grossMinor: outcome.grossMinor,
     receivedValueMinor: ceiling.toString(),
+    ...(transactionHref ? { transactionHref } : {}),
   };
 }
 

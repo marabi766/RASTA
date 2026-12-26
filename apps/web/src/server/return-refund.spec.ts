@@ -277,6 +277,26 @@ it('skips detail evidence if either module is unavailable or the buyer is also t
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it.each([
+  { transactionId: 'TXN-1', enabled: false },
+  { transactionId: 'TXN-1/../other?private=1', enabled: true },
+])('keeps the credit without following a disabled or invalid target %#', async (entry) => {
+  const { transactionId, enabled } = entry;
+  jest.mocked(provincePageEnabled).mockReturnValueOnce(true).mockReturnValueOnce(enabled);
+  respond({ ...record, transactionId });
+  const refund = await readReturnRefund(
+    session(),
+    id,
+    request,
+    { ...order, economicTransactionId: transactionId },
+    assessment,
+    { includeTransaction: true },
+  );
+  expect(refund).toEqual({ ...record.outcome, receivedValueMinor: '8900000' });
+  expect(provincePageEnabled).toHaveBeenLastCalledWith('/transactions');
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it('does not infer a refund from authorization or an unverified physical resolution', async () => {
   expect(await readReturnRefund(session(), id, AUTHORIZED, order, assessment)).toBeNull();
   expect(

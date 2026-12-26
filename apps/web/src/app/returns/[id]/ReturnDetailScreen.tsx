@@ -343,6 +343,11 @@ function RefundNotice({
               مشاهدهٔ تسویهٔ این سفارش
             </ButtonLink>
           ) : null}
+          {refund.status === 'APPLIED' && refund.transactionHref ? (
+            <ButtonLink href={refund.transactionHref} tone="secondary" referrerPolicy="no-referrer">
+              مشاهدهٔ تراکنش بازپرداخت
+            </ButtonLink>
+          ) : null}
         </>
       }
     >
