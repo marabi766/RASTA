@@ -95,6 +95,7 @@ const postingChanges = z.strictObject({
   purchases: postingChange.optional(),
   issuances: postingChange.optional(),
   replacePending: z.string().optional(),
+  clearPending: z.literal(true).optional(),
 });
 type FixtureRow = z.infer<typeof fixtureRow>;
 const empty: FixtureRow = { pending: null, purchases: null, issuances: null };
@@ -227,6 +228,7 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
         if (row.pending !== pending) return null;
         const changes = postingChanges.safeParse(input).data;
         if (!changes?.purchases && !changes?.issuances) return null;
+        if (changes.clearPending && changes.replacePending !== undefined) return null;
         // Starting a scan may only claim an idle row with saved postings.
         // A live store ahead of disk cannot publish its changes this way.
         if (
@@ -235,7 +237,10 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
             (!changes.purchases?.expected && !changes.issuances?.expected))
         )
           return null;
-        const next = { ...row, pending: changes.replacePending ?? row.pending };
+        const next = {
+          ...row,
+          pending: changes.clearPending ? null : (changes.replacePending ?? row.pending),
+        };
         for (const key of ['purchases', 'issuances'] as const) {
           const change = changes[key];
           if (!change) continue;
