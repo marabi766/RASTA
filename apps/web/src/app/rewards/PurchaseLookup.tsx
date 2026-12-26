@@ -4,6 +4,7 @@ import { Label } from '@radix-ui/react-label';
 import { unstable_rethrow } from 'next/navigation';
 import { useState, type ReactNode } from 'react';
 import { useFormStatus } from 'react-dom';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
 import type { PurchaseStatementResult } from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
@@ -85,7 +86,7 @@ export function PurchaseLookup({
   children,
 }: {
   statements: boolean;
-  children: ReactNode;
+  children?: ReactNode;
 }): React.JSX.Element {
   const { pending } = useFormStatus();
   const [edited, setEdited] = useState(false);
@@ -156,6 +157,40 @@ export function PurchaseLookup({
 
       {!edited && children}
       {statements && !busy && statement && <PurchaseStatement {...statement} />}
+    </>
+  );
+}
+
+export function PurchaseDetailLookup({
+  csrf,
+  submission,
+  purchaseReturn,
+  children,
+}: {
+  csrf: string;
+  submission: string;
+  purchaseReturn: string;
+  children: ReactNode;
+}): React.JSX.Element {
+  const [edited, setEdited] = useState(false);
+  const clearDetail = (): void => setEdited(true);
+
+  // The detail includes its own refresh form, so keep it outside the lookup form.
+  return (
+    <>
+      <form
+        action={findPurchasePoints}
+        className="mb-4 space-y-2"
+        onChange={clearDetail}
+        onSubmit={clearDetail}
+      >
+        <input type="hidden" name={CSRF_FIELD} value={csrf} />
+        <input type="hidden" name={SUBMISSION_FIELD} value={submission} />
+        <input type="hidden" name="purchaseReturn" value={purchaseReturn} />
+        <p className="font-bold">بررسی خرید دیگر</p>
+        <PurchaseLookup statements={false} />
+      </form>
+      {!edited && children}
     </>
   );
 }

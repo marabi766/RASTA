@@ -15,6 +15,7 @@ import {
   lookupPurchaseStatement,
   type PurchaseStatementResult,
   PURCHASE_HISTORY,
+  readPurchaseReturn,
   recheckPurchase,
   refreshHistoryStatement,
   rewardsEnabled,
@@ -66,21 +67,28 @@ export async function findPurchasePoints(
   if (!sessionOrganization(session)) notFound();
   const path = '/rewards#recent-grants';
   const history = PURCHASE_HISTORY;
+  const returns = form instanceof FormData ? form.getAll('purchaseReturn') : [];
+  const [token] = returns;
+  const purchaseReturn =
+    returns.length === 1 && typeof token === 'string' && readPurchaseReturn(session, token)
+      ? token
+      : undefined;
   if (
     !(form instanceof FormData) ||
+    (returns.length > 0 && (!purchaseReturn || intent !== undefined || form.has('recheck'))) ||
     (intent !== undefined && (intent !== 'statement' || form.has('recheck'))) ||
     [CSRF_FIELD, SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1) ||
     form.getAll('orderId').length + form.getAll('recheck').length !== 1 ||
     !verifyCsrf(session, form).ok ||
     !isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
   ) {
-    redirect(pageHref(session, path, { history, lookup: 'stale' }));
+    redirect(pageHref(session, path, { history, purchaseReturn, lookup: 'stale' }));
   }
   if (intent === 'statement') return lookupPurchaseStatement(session, form.get('orderId'));
   const result = form.has('recheck')
     ? await recheckPurchase(session, form.get('recheck'))
     : await lookupPurchase(session, form.get('orderId'));
-  redirect(pageHref(session, path, { history, ...result }));
+  redirect(pageHref(session, path, { history, purchaseReturn, ...result }));
 }
 
 export async function purchaseHistoryAction(form: FormData): Promise<PurchaseHistoryResult> {

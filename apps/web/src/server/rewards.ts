@@ -141,6 +141,10 @@ const rulePurpose = 'reward-purchase-rule';
 const purchasePurpose = 'reward-purchase';
 const purchaseLinkSeconds = 60 * 60;
 const purchaseLink = z.object({ grantId: grantCursor });
+const purchaseReturnPurpose = 'reward-purchase-return';
+const purchaseReturnLink = z.strictObject({
+  href: z.string().startsWith('/rewards?').endsWith('#recent-grants'),
+});
 const purchaseOrderId = prefixedIdSchema(ID_PREFIXES.order);
 const evaluationPurpose = 'reward-purchase-evaluation';
 const recheckPurpose = 'reward-purchase-recheck';
@@ -170,6 +174,17 @@ const evaluationNotice = evaluationFields
 
 function purchaseToken(session: WebSession, grantId: string, purpose: string): string {
   return signPayload(session, purpose, { grantId }, purchaseLinkSeconds);
+}
+
+// Exact lookups span all purchases. Keep the validated list link separate from
+// the new detail's scope, especially when returning to a signed review batch.
+export function signPurchaseReturn(session: WebSession, href: string): string {
+  return signPayload(session, purchaseReturnPurpose, { href }, purchaseLinkSeconds);
+}
+
+export function readPurchaseReturn(session: WebSession, token: unknown): string | undefined {
+  if (!rewardOwner(session)) return undefined;
+  return verifyPayload(session, purchaseReturnPurpose, token, purchaseReturnLink)?.href;
 }
 
 function purchaseRuleToken(session: WebSession, grantId: string): string {

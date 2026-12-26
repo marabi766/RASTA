@@ -227,7 +227,9 @@ function answer(
 function expectNoRewardMoney(html: string): void {
   // Signed link bodies are readable by the browser, even when the text is base64url.
   const bodies = Array.from(
-    html.matchAll(/[?&](?:amp;)?(?:detail|rule|evaluation|review)=([\w-]+)\./g),
+    html.matchAll(
+      /(?:[?&](?:amp;)?(?:detail|rule|evaluation|review|purchaseReturn)=|name="purchaseReturn" value=")([\w-]+)\./g,
+    ),
     ([, body]) => Buffer.from(body ?? '', 'base64url').toString('utf8'),
   );
   expectNotDisclosed(
@@ -858,8 +860,34 @@ describe('Tehran purchase period comparison', () => {
   });
 });
 
+const orderId = 'ORD_' + '1'.repeat(26);
+
+async function submit(form: FormData): Promise<URL> {
+  try {
+    await findPurchasePoints(form);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('/rewards?')) {
+      return new URL(error.message, 'http://portal.test');
+    }
+    throw error;
+  }
+  throw new Error('Expected rewards redirect');
+}
+
+function renderedLookup(html: string): FormData {
+  const form = new FormData();
+  const markup =
+    html.match(/<form\b[\s\S]*?<\/form>/g)?.find((item) => item.includes('name="orderId"')) ?? '';
+  for (const [, name, value] of markup.matchAll(
+    /name="(csrf|submission|purchaseReturn)" value="([^"]+)"/g,
+  )) {
+    if (name && value) form.set(name, value);
+  }
+  form.set('orderId', orderId);
+  return form;
+}
+
 describe('exact purchase lookup', () => {
-  const orderId = 'ORD_' + '1'.repeat(26);
   const query = { ctx: pageContext(member()), history: 'purchases' };
 
   function formFor(id: string, session = member()): FormData {
@@ -868,18 +896,6 @@ describe('exact purchase lookup', () => {
     form.set(SUBMISSION_FIELD, mintSubmissionId(session));
     form.set('orderId', id);
     return form;
-  }
-
-  async function submit(form: FormData): Promise<URL> {
-    try {
-      await findPurchasePoints(form);
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith('/rewards?')) {
-        return new URL(error.message, 'http://portal.test');
-      }
-      throw error;
-    }
-    throw new Error('Expected rewards redirect');
   }
 
   const evaluationRef = 'a'.repeat(64);
@@ -1468,16 +1484,189 @@ describe('exact purchase lookup', () => {
     }
   });
 
-  function renderedLookup(html: string): FormData {
-    const form = new FormData();
-    const markup =
-      html.match(/<form\b[\s\S]*?<\/form>/g)?.find((item) => item.includes('name="orderId"')) ?? '';
-    for (const [, name, value] of markup.matchAll(/name="(csrf|submission)" value="([^"]+)"/g)) {
-      if (name && value) form.set(name, value);
-    }
-    form.set('orderId', orderId);
-    return form;
+  const filteredHistory = { ...history, ...grantDates };
+  const backToPurchases = 'بازگشت به سابقهٔ خریدها';
+  const nextGrantId = rewardId(101);
+  const nextPurchase = {
+    ...owner,
+    totalPoints: balance.totalPoints,
+    grossPoints: 47,
+    grants: [
+      { ...owner, id: nextGrantId, points: 47, grantedAt: asOf, triggerEvent: 'ORDER_COMPLETED' },
+    ],
+  };
+
+  async function fromOpenPurchase(): Promise<FormData> {
+    const first = { ...purchaseGrant, grantedAt: olderGrant.grantedAt };
+    answer({ balance, rewards: [first], purchaseSummary: singlePurchase });
+    const detail = detailToken(await render(filteredHistory));
+    answer({
+      ...owner,
+      totalPoints: balance.totalPoints,
+      grossPoints: first.points,
+      grants: [
+        {
+          ...owner,
+          id: first.id,
+          points: first.points,
+          grantedAt: first.grantedAt,
+          triggerEvent: first.triggerEvent,
+        },
+      ],
+    });
+    const html = await render({ ...filteredHistory, detail });
+    expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*۱٬۲۰۰ امتیاز/);
+    expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
+    expect(html.match(/name="orderId"/g)).toHaveLength(1);
+    expect(html).toContain('بررسی خرید دیگر');
+    expect(html).not.toContain('صورت‌حساب امتیاز آزمایشی');
+    gateway.mockClear();
+    return renderedLookup(html);
   }
+
+  async function secondSelection(): Promise<URL> {
+    const form = await fromOpenPurchase();
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: nextGrantId }));
+    const url = await submit(form);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(gateway.mock.calls[0]?.[1]).toMatchObject({
+      method: 'POST',
+      body: JSON.stringify({ orderId }),
+    });
+    expectNotDisclosed(url.href, [orderId, nextGrantId, purchaseGrant.id]);
+    expect(url.searchParams.get('purchaseReturn')).toBe(form.get('purchaseReturn'));
+    return url;
+  }
+
+  it('replaces an open purchase outside the original dates while preserving the history return', async () => {
+    const url = await secondSelection();
+    answer(nextPurchase);
+    const html = await render(Object.fromEntries(url.searchParams));
+    expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*۴۷ امتیاز/);
+    expect(html).not.toContain('۱٬۲۰۰ امتیاز');
+    expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
+    expect(renderedLookup(html).get('purchaseReturn')).toBe(url.searchParams.get('purchaseReturn'));
+    expect(refreshInputs(html, 'بررسی دوبارهٔ این خرید')).toEqual(
+      Object.fromEntries(url.searchParams),
+    );
+    expectNotDisclosed(html, [orderId, nextGrantId, purchaseGrant.id, 'private-order-reference']);
+  });
+
+  it.each([403, 404])('fails closed when the replacement detail returns %i', async (status) => {
+    const url = await secondSelection();
+    answer({}, status);
+    await expect(render(Object.fromEntries(url.searchParams))).rejects.toThrow('not found');
+  });
+
+  it.each([
+    [503, {}],
+    [200, { ...nextPurchase, userId: 'USR-B' }],
+    [
+      200,
+      {
+        ...nextPurchase,
+        grossPoints: 1200,
+        grants: [{ ...nextPurchase.grants[0], id: purchaseGrant.id, points: 1200 }],
+      },
+    ],
+  ] as const)(
+    'rejects an unavailable or mismatched replacement detail (%i, %j)',
+    async (status, data) => {
+      const url = await secondSelection();
+      answer(data, status);
+      const html = await render(Object.fromEntries(url.searchParams));
+      expect(html).toContain('دریافت امتیازها ممکن نشد');
+      expect(html).not.toContain('جمع ناخالص امتیازهای این خرید');
+      expect(html).not.toContain('۱٬۲۰۰ امتیاز');
+      expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
+      expect(purchaseFilterQuery(html, 'تلاش دوباره')).toEqual(
+        Object.fromEntries(url.searchParams),
+      );
+    },
+  );
+
+  it('retains the original history if the replacement detail is no longer valid', async () => {
+    const url = await secondSelection();
+    answer({}, 400);
+    const html = await render(Object.fromEntries(url.searchParams));
+    expect(html).not.toContain('جمع ناخالص امتیازهای این خرید');
+    expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
+  });
+
+  it.each([
+    [200, { ...owner, grantId: null }, 'برای این شناسه در سابقهٔ خریدهای شما امتیازی پیدا نشد.'],
+    [403, {}, 'جست‌وجوی امتیاز خرید انجام نشد.'],
+    [503, {}, 'جست‌وجوی امتیاز خرید انجام نشد.'],
+    [
+      200,
+      { ...owner, organizationId: 'ORG-B', grantId: nextGrantId },
+      'جست‌وجوی امتیاز خرید انجام نشد.',
+    ],
+  ] as const)(
+    'clears the open award on a second lookup returning %i (%j)',
+    async (status, data, message) => {
+      const form = await fromOpenPurchase();
+      gateway.mockResolvedValueOnce(Response.json(data, { status }));
+      const url = await submit(form);
+      expect(url.searchParams.has('detail')).toBe(false);
+      answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+      const html = await render(Object.fromEntries(url.searchParams));
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expect(html).toContain(message);
+      expect(html).not.toContain('جمع ناخالص امتیازهای این خرید');
+      expect(html).not.toContain('۱٬۲۰۰ امتیاز');
+      expect(html).not.toContain('بررسی دوبارهٔ این خرید');
+      expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
+      expect(renderedLookup(html).get('purchaseReturn')).toBe(form.get('purchaseReturn'));
+      expectNotDisclosed(url.href + html, [orderId, nextGrantId, 'ORG-B']);
+    },
+  );
+
+  it('validates the return context, form binding and owner before sending another order', async () => {
+    const original = await fromOpenPurchase();
+    const token = String(original.get('purchaseReturn'));
+    const duplicate = formFor(orderId);
+    duplicate.append('purchaseReturn', token);
+    duplicate.append('purchaseReturn', token);
+    const forged = formFor(orderId);
+    forged.set('purchaseReturn', token + 'x');
+    for (const form of [duplicate, forged]) {
+      expect(Object.fromEntries((await submit(form)).searchParams)).toEqual({
+        ...query,
+        lookup: 'stale',
+      });
+    }
+    await expect(render({ ...query, purchaseReturn: [token, token] })).rejects.toThrow('not found');
+    original.set(CSRF_FIELD, 'invalid');
+    const stale = await submit(original);
+    expect(Object.fromEntries(stale.searchParams)).toEqual({
+      ...query,
+      purchaseReturn: token,
+      lookup: 'stale',
+    });
+    expect(
+      purchaseFilterQuery(await render(Object.fromEntries(stale.searchParams)), backToPurchases),
+    ).toEqual(filteredHistory);
+
+    const otherTenant = {
+      ...member(),
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+        sub: 'subject',
+        rasta_uid: owner.userId,
+      }),
+    };
+    for (const foreign of [otherTenant, member(['DRIVER', 'AUDITOR'])]) {
+      jest.mocked(currentSession).mockResolvedValue(foreign);
+      const moved = formFor(orderId, foreign);
+      moved.set('purchaseReturn', token);
+      expect((await submit(moved)).searchParams.get('lookup')).toBe('stale');
+      await expect(
+        render({ ...query, ctx: pageContext(foreign), purchaseReturn: token }),
+      ).rejects.toThrow('not found');
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
 
   it('keeps the owner statement independent of a purchase history 503', async () => {
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
@@ -4070,6 +4259,25 @@ describe('current page purchase review and comparison', () => {
     expect(position).toBeGreaterThanOrEqual(0);
     return purchaseFilterQuery(batch.slice(position), open);
   }
+
+  it('keeps the filtered second review batch when switching to another purchase', async () => {
+    const reads = fixture();
+    const first = purchaseFilterQuery(await render(filtered), launch);
+    const second = purchaseFilterQuery(await render(first), nextBatch);
+    const page = await render(openPurchase(await render(second), '۶'));
+    const form = renderedLookup(page);
+    const grantId = firstIds[0];
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }));
+    const url = await submit(form);
+    reads.length = 0;
+    const replacement = await render(Object.fromEntries(url.searchParams));
+    expect(reads).toEqual([
+      rewardsUrl + '/purchase?grantId=' + grantId + '&includeReservedPoints=true',
+    ]);
+    const returned = purchaseFilterQuery(replacement, back);
+    expect(returned).toEqual(second);
+    expect(await render(returned)).toContain('درخواست ردشده (۱)');
+  });
 
   it('returns to the same filtered second batch after opening and rechecking its purchase', async () => {
     const reads = fixture();
