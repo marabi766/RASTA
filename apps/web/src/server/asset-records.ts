@@ -677,6 +677,17 @@ const simulationReceipt = z.union([
   }),
   z.strictObject({ status: z.literal('UNVERIFIED') }),
 ]);
+const renewalReceipt = z.union([
+  simulationReceipt.options[0].extend({
+    status: z.literal('RECOVERED'),
+    ownershipBinding: opaqueBinding,
+    selection: storedOffer.extend({
+      kind: z.literal('REVIEWED'),
+      sample: reviewSelection.shape.sample,
+    }),
+  }),
+  simulationReceipt.options[1],
+]);
 
 // Only these fields from the scoped policy list belong in the client comparison.
 function currentTerms(
@@ -1084,6 +1095,66 @@ export async function reviewInsuranceQuote(
       .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
       .encrypt(insuranceDigest('status', session, assetId, renewalPolicyId)),
   };
+}
+
+export type RenewalRecoveryResult =
+  ({ kind: 'SIMULATED' } & ReviewedTerms) | { kind: 'UNVERIFIED' } | { kind: 'UNAVAILABLE' };
+
+// No original submission key or browser-held terms are needed for this read.
+// The fresh request ID binds the receipt to this check and can never authorize issuance.
+export async function recoverInsuranceRenewal(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string,
+): Promise<RenewalRecoveryResult | undefined> {
+  const organizationId = actingOrganizationId(session);
+  if (
+    !organizationId ||
+    !canReviewInsurance(session, assetId) ||
+    !insuranceEnabled() ||
+    !policyId.safeParse(renewalPolicyId).success
+  )
+    return undefined;
+  const fresh = await freshReviewContext(session, assetId, renewalPolicyId, 'RECEIPT');
+  if (fresh?.kind !== 'OK' || !fresh.renewal) return { kind: 'UNAVAILABLE' };
+  const submissionId = randomUUID();
+  const result = await writeThroughGateway(session, {
+    path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
+    body: { operation: 'RENEWAL_RECOVERY', renewalPolicyId, receipt: 'BOUND_V1' },
+    submissionId,
+    unresolvedOn422: true,
+    schema: renewalReceipt,
+    mapping: { paths: {} },
+  });
+  if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
+  if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
+  const { sample, window, offer } = result.data.selection;
+  if (Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
+    return { kind: 'UNAVAILABLE' };
+  const expected = createHmac('sha256', session.accessToken)
+    .update(
+      JSON.stringify([
+        'rasta:insurance-renewal-recovery:v1',
+        organizationId,
+        session.subject,
+        assetId,
+        renewalPolicyId,
+        submissionId,
+        result.data.reference,
+        result.data.ownershipBinding,
+        sample,
+        window.coverage,
+        window.validFrom,
+        window.validTo,
+        offer.currency,
+        offer.premiumMinor,
+        offer.deductibleMinor,
+      ]),
+    )
+    .digest('base64url');
+  if (!timingSafeEqual(Buffer.from(expected), Buffer.from(result.data.receiptProof)))
+    return { kind: 'UNAVAILABLE' };
+  return { kind: 'SIMULATED', sample, window, offer };
 }
 
 export async function confirmInsuranceSimulation(

@@ -11,7 +11,9 @@ import {
   type VerificationTarget,
   confirmInsuranceSimulation,
   freshInsuranceComparisonHref,
+  recoverInsuranceRenewal,
   reviewInsuranceQuote,
+  type RenewalRecoveryResult,
   type InsuranceReviewResult,
   type InsuranceSimulationResult,
 } from '@/server/asset-records';
@@ -69,6 +71,28 @@ export async function submitPolicyVerifications(
       },
     })),
   };
+}
+
+export type RenewalRecoveryState =
+  RenewalRecoveryResult | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' };
+
+export async function submitRenewalRecovery(
+  assetId: string,
+  renewalPolicyId: string,
+  form: FormData,
+): Promise<RenewalRecoveryState> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (
+    !(form instanceof FormData) ||
+    form.getAll(CSRF_FIELD).length !== 1 ||
+    !verifyCsrf(session, form).ok
+  )
+    return { kind: 'REFUSED', reason: 'CSRF' };
+  if (Array.from(form.keys()).some((key) => key !== CSRF_FIELD)) return { kind: 'UNAVAILABLE' };
+  return (
+    (await recoverInsuranceRenewal(session, assetId, renewalPolicyId)) ?? { kind: 'UNAVAILABLE' }
+  );
 }
 
 export type InsuranceReviewState =
