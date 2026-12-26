@@ -819,6 +819,11 @@ export class RewardService {
     return this.moduleEnabled === true && this.grantsEnabled === true;
   }
 
+  // The purchase owner is configured only when both parts and rewards are selected.
+  get purchasePostingAvailable(): boolean {
+    return this.purchaseOwner !== undefined && this.env.ECONOMIC_PURCHASE_REWARD_MODE === 'POINTS';
+  }
+
   // Configuration support is independent of permission to grant points.
   get purchaseTriggerAvailable(): boolean {
     return (
