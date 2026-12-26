@@ -4968,6 +4968,537 @@
         }
       }
     },
+    "/v1/rfqs/{id}/purchase-order-approvals": {
+      "get": {
+        "description": "Each round includes its required steps and the original requested terms. Terms are null without quotation opening access or before evaluation. Approval does not issue a purchase order.",
+        "operationId": "listBuyerPurchaseOrderApprovals",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": ["private, no-store"]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "status": {
+                                    "const": "PENDING"
+                                  },
+                                  "currentStepOrder": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 20
+                                  },
+                                  "steps": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "stepOrder": {
+                                          "type": "number",
+                                          "minimum": 0,
+                                          "maximum": 20
+                                        },
+                                        "authorityOrganizationId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                              "description": "ORG identifier"
+                                            },
+                                            {
+                                              "type": "string",
+                                              "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                                            }
+                                          ]
+                                        },
+                                        "role": {
+                                          "type": "string",
+                                          "enum": [
+                                            "UNION_ADMIN",
+                                            "ORGANIZATION_ADMIN",
+                                            "FLEET_MANAGER",
+                                            "DRIVER",
+                                            "OPERATOR",
+                                            "PROCUREMENT_USER",
+                                            "SUPPLIER",
+                                            "WORKSHOP",
+                                            "CONTRACTOR"
+                                          ]
+                                        },
+                                        "label": {
+                                          "type": "string",
+                                          "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                        }
+                                      },
+                                      "required": [
+                                        "stepOrder",
+                                        "authorityOrganizationId",
+                                        "role",
+                                        "label"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    "minItems": 1,
+                                    "maxItems": 20,
+                                    "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  },
+                                  "terms": {
+                                    "type": "object",
+                                    "properties": {
+                                      "rfqId": {
+                                        "type": "string",
+                                        "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                                      },
+                                      "rfqVersion": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "maximum": 2147483647
+                                      },
+                                      "quotationId": {
+                                        "type": "string",
+                                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                                      },
+                                      "revision": {
+                                        "type": "integer",
+                                        "minimum": 0
+                                      },
+                                      "supplierOrganizationId": {
+                                        "anyOf": [
+                                          {
+                                            "type": "string",
+                                            "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                            "description": "ORG identifier"
+                                          },
+                                          {
+                                            "type": "string",
+                                            "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                                          }
+                                        ]
+                                      },
+                                      "quantity": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 2147483647,
+                                        "description": "The aggregation's total, frozen at issue: the quantity every quotation prices."
+                                      },
+                                      "unitPriceMinor": {
+                                        "type": "string",
+                                        "pattern": "^\\d{1,30}$",
+                                        "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                      },
+                                      "amountMinor": {
+                                        "type": "string",
+                                        "pattern": "^\\d{1,30}$",
+                                        "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                      }
+                                    },
+                                    "required": [
+                                      "rfqId",
+                                      "rfqVersion",
+                                      "quotationId",
+                                      "revision",
+                                      "supplierOrganizationId",
+                                      "quantity",
+                                      "unitPriceMinor",
+                                      "amountMinor"
+                                    ],
+                                    "additionalProperties": false,
+                                    "nullable": true
+                                  }
+                                },
+                                "required": ["status", "currentStepOrder", "steps", "terms"],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "status": {
+                                    "type": "string",
+                                    "enum": ["APPROVED", "REJECTED"]
+                                  },
+                                  "currentStepOrder": {
+                                    "const": null
+                                  },
+                                  "steps": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "stepOrder": {
+                                          "type": "number",
+                                          "minimum": 0,
+                                          "maximum": 20
+                                        },
+                                        "authorityOrganizationId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                              "description": "ORG identifier"
+                                            },
+                                            {
+                                              "type": "string",
+                                              "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                                            }
+                                          ]
+                                        },
+                                        "role": {
+                                          "type": "string",
+                                          "enum": [
+                                            "UNION_ADMIN",
+                                            "ORGANIZATION_ADMIN",
+                                            "FLEET_MANAGER",
+                                            "DRIVER",
+                                            "OPERATOR",
+                                            "PROCUREMENT_USER",
+                                            "SUPPLIER",
+                                            "WORKSHOP",
+                                            "CONTRACTOR"
+                                          ]
+                                        },
+                                        "label": {
+                                          "type": "string",
+                                          "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                        }
+                                      },
+                                      "required": [
+                                        "stepOrder",
+                                        "authorityOrganizationId",
+                                        "role",
+                                        "label"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    "minItems": 1,
+                                    "maxItems": 20,
+                                    "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  },
+                                  "terms": {
+                                    "type": "object",
+                                    "properties": {
+                                      "rfqId": {
+                                        "type": "string",
+                                        "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                                      },
+                                      "rfqVersion": {
+                                        "type": "integer",
+                                        "minimum": 0,
+                                        "maximum": 2147483647
+                                      },
+                                      "quotationId": {
+                                        "type": "string",
+                                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                                      },
+                                      "revision": {
+                                        "type": "integer",
+                                        "minimum": 0
+                                      },
+                                      "supplierOrganizationId": {
+                                        "anyOf": [
+                                          {
+                                            "type": "string",
+                                            "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                            "description": "ORG identifier"
+                                          },
+                                          {
+                                            "type": "string",
+                                            "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                                          }
+                                        ]
+                                      },
+                                      "quantity": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 2147483647,
+                                        "description": "The aggregation's total, frozen at issue: the quantity every quotation prices."
+                                      },
+                                      "unitPriceMinor": {
+                                        "type": "string",
+                                        "pattern": "^\\d{1,30}$",
+                                        "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                      },
+                                      "amountMinor": {
+                                        "type": "string",
+                                        "pattern": "^\\d{1,30}$",
+                                        "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                      }
+                                    },
+                                    "required": [
+                                      "rfqId",
+                                      "rfqVersion",
+                                      "quotationId",
+                                      "revision",
+                                      "supplierOrganizationId",
+                                      "quantity",
+                                      "unitPriceMinor",
+                                      "amountMinor"
+                                    ],
+                                    "additionalProperties": false,
+                                    "nullable": true
+                                  }
+                                },
+                                "required": ["status", "currentStepOrder", "steps", "terms"],
+                                "additionalProperties": false
+                              }
+                            ]
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "status": {
+                                "const": "APPROVED"
+                              },
+                              "currentStepOrder": {
+                                "const": null
+                              },
+                              "steps": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "stepOrder": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 20
+                                    },
+                                    "authorityOrganizationId": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string",
+                                          "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                          "description": "ORG identifier"
+                                        },
+                                        {
+                                          "type": "string",
+                                          "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                                        }
+                                      ]
+                                    },
+                                    "role": {
+                                      "type": "string",
+                                      "enum": [
+                                        "UNION_ADMIN",
+                                        "ORGANIZATION_ADMIN",
+                                        "FLEET_MANAGER",
+                                        "DRIVER",
+                                        "OPERATOR",
+                                        "PROCUREMENT_USER",
+                                        "SUPPLIER",
+                                        "WORKSHOP",
+                                        "CONTRACTOR"
+                                      ]
+                                    },
+                                    "label": {
+                                      "type": "string",
+                                      "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                    }
+                                  },
+                                  "required": [
+                                    "stepOrder",
+                                    "authorityOrganizationId",
+                                    "role",
+                                    "label"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                "minItems": 1,
+                                "maxItems": 20,
+                                "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                              },
+                              "terms": {
+                                "type": "object",
+                                "properties": {
+                                  "rfqId": {
+                                    "type": "string",
+                                    "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                                  },
+                                  "rfqVersion": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 2147483647
+                                  },
+                                  "quotationId": {
+                                    "type": "string",
+                                    "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                                  },
+                                  "revision": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                  },
+                                  "supplierOrganizationId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                        "description": "ORG identifier"
+                                      },
+                                      {
+                                        "type": "string",
+                                        "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                                      }
+                                    ]
+                                  },
+                                  "quantity": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 2147483647,
+                                    "description": "The aggregation's total, frozen at issue: the quantity every quotation prices."
+                                  },
+                                  "unitPriceMinor": {
+                                    "type": "string",
+                                    "pattern": "^\\d{1,30}$",
+                                    "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  },
+                                  "amountMinor": {
+                                    "type": "string",
+                                    "pattern": "^\\d{1,30}$",
+                                    "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  }
+                                },
+                                "required": [
+                                  "rfqId",
+                                  "rfqVersion",
+                                  "quotationId",
+                                  "revision",
+                                  "supplierOrganizationId",
+                                  "quantity",
+                                  "unitPriceMinor",
+                                  "amountMinor"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "receipt": {
+                                "type": "object",
+                                "properties": {
+                                  "purchaseOrderId": {
+                                    "type": "string",
+                                    "pattern": "^PO_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+                                  },
+                                  "approvalRequestId": {
+                                    "type": "string",
+                                    "pattern": "^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+                                  },
+                                  "issuedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "pattern": "Z$",
+                                    "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                                  }
+                                },
+                                "required": ["purchaseOrderId", "approvalRequestId", "issuedAt"],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": ["status", "currentStepOrder", "steps", "terms", "receipt"],
+                            "additionalProperties": false
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "required": ["items"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid RFQ identifier.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "RFQ disabled or platform user missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Missing, foreign, conflicted or inaccessible RFQ.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Approval storage, integrity or audit failure. No history returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Membership verification unavailable. No history returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List buyer approval rounds, newest first",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/rfqs/{id}/quotations/mine": {
       "get": {
         "description": "Returns only receipt metadata, including withdrawal status. After request guards, a caller without supplier access to another organization’s RFQ receives 404 NOT_FOUND whether invited or not. Reads and denials are audited only for the buyer or a currently invited organization. No quotation is submitted or replayed.",

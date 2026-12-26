@@ -20,9 +20,9 @@ import { WORKFLOW } from '../src/policy/policy.state-machine';
 import { recordApprovalRequest } from '../src/purchase-order/approval-request';
 import type { ApprovalStatusDependencies } from '../src/purchase-order/approval-status';
 import {
-  BUYER_APPROVAL_DEPENDENCIES,
-  PurchaseOrderController,
-} from '../src/purchase-order/purchase-order.controller';
+  BUYER_APPROVAL_STATUS_DEPENDENCIES,
+  BuyerApprovalStatusController,
+} from '../src/purchase-order/approval-status.controller';
 import { rfqViewSchema } from '../src/rfq/dto';
 import { ENV } from '../src/tokens';
 import { actor, apiAuthOptions, buyer, key, TestClock } from './api-helpers';
@@ -72,11 +72,11 @@ async function isolated(
     auditStatusRefusal: audit,
   };
   const module = await Test.createTestingModule({
-    controllers: [PurchaseOrderController],
+    controllers: [BuyerApprovalStatusController],
     providers: [
       AllExceptionsFilter,
       { provide: ENV, useValue: env },
-      { provide: BUYER_APPROVAL_DEPENDENCIES, useValue: deps },
+      { provide: BUYER_APPROVAL_STATUS_DEPENDENCIES, useValue: deps },
       { provide: AUTH_OPTIONS, useValue: apiAuthOptions(env) },
       { provide: APP_GUARD, useClass: AuthGuard },
       { provide: APP_GUARD, useClass: RolesGuard },

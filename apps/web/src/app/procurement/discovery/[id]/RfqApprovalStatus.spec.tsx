@@ -5,10 +5,9 @@ import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import * as approvalStatus from '@/server/rfq-approval-status';
-import * as capabilities from '@/server/rfq-capability';
 import { rankedQuotationTag, type RfqDetail } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
-import { rfqProfile } from '@/test/procurement/profiles';
+import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import RfqPage from './page';
 import {
@@ -24,16 +23,15 @@ jest.mock('./selection-actions', () => ({
 }));
 jest.mock('next/navigation', () => ({
   ...jest.requireActual('next/navigation'),
+  notFound: () => {
+    throw new Error('not found');
+  },
   useRouter: () => ({ refresh: jest.fn() }),
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/rfq-approval-status', () => ({
   __esModule: true,
   ...jest.requireActual<typeof approvalStatus>('@/server/rfq-approval-status'),
-}));
-jest.mock('@/server/rfq-capability', () => ({
-  __esModule: true,
-  ...jest.requireActual<typeof capabilities>('@/server/rfq-capability'),
 }));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
@@ -102,8 +100,6 @@ beforeEach(() => {
   jest.mocked(submitRfqApprovalPreview).mockReset();
   jest.mocked(submitRfqApprovalReceiptLookup).mockReset();
   jest.mocked(submitRfqApprovalRequest).mockReset();
-  // Exercise the future GET contract with the real role and tenant checks.
-  jest.spyOn(capabilities, 'rfqApprovalStatusRegistered').mockReturnValue(true);
   jest.mocked(currentSession).mockResolvedValue(buyer);
   window.history.replaceState(null, '', '/procurement/discovery/' + rfq.id);
 });
@@ -184,9 +180,21 @@ afterEach(() => {
   expect(write).not.toHaveBeenCalled();
 });
 
-it('keeps the unregistered GET out of buyer links, deep links and direct reads', async () => {
-  jest.restoreAllMocks();
-  for (const params of [{}, query()]) {
+it('blocks approval deep links and direct reads when RFQs are disabled', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+  await expect(page()).rejects.toThrow('not found');
+  for (const detail of [rfq, awarded]) {
+    expect(await approvalStatus.fetchRfqApprovalStatus(buyer, detail)).toEqual({
+      kind: 'FORBIDDEN',
+    });
+  }
+  expect(read).not.toHaveBeenCalled();
+});
+
+it('keeps approval history out of links and deep links for an unlinked buyer', async () => {
+  const unlinked = { ...buyer, accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER']) };
+  jest.mocked(currentSession).mockResolvedValue(unlinked);
+  for (const params of [{}, query(unlinked)]) {
     reply(rfq);
     const view = render(await page(params));
     expect(screen.getByText('مشخصات استعلام')).toBeInTheDocument();
@@ -195,10 +203,6 @@ it('keeps the unregistered GET out of buyer links, deep links and direct reads',
     expect(screen.queryByText('دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.')).toBeNull();
     view.unmount();
   }
-  expect(await approvalStatus.fetchRfqApprovalStatus(buyer, rfq)).toEqual({ kind: 'FORBIDDEN' });
-  expect(await approvalStatus.fetchRfqApprovalStatus(buyer, awarded)).toEqual({
-    kind: 'FORBIDDEN',
-  });
   expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, root]);
 });
 

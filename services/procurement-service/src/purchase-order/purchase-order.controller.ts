@@ -1,7 +1,6 @@
 import {
   Body,
   Controller,
-  Get,
   Header,
   Headers,
   HttpCode,
@@ -33,15 +32,9 @@ import {
   recoverApprovalReceipt,
   type ApprovalReceipt,
 } from './approval-request';
-import {
-  approvalStatusesSchema,
-  listBuyerApprovals,
-  type ApprovalStatusDependencies,
-  type ApprovalStatuses,
-} from './approval-status';
 import { requestBuyerApproval } from './selection-command';
 
-// ADR-070 §6. Keep out of the production module until storage and audit are wired.
+// ADR-070 §6. Purchase order commands stay outside the production module.
 export const BUYER_APPROVAL_DEPENDENCIES = Symbol('BUYER_APPROVAL_DEPENDENCIES');
 
 const receiptSchema = {
@@ -57,25 +50,10 @@ const receiptSchema = {
 export class PurchaseOrderController {
   constructor(
     @Inject(BUYER_APPROVAL_DEPENDENCIES)
-    private readonly dependencies: ApprovalStatusDependencies &
-      Parameters<typeof requestBuyerApproval>[0] & {
-        readonly store: Pick<IdempotencyStore, 'hash'>;
-      },
+    private readonly dependencies: Parameters<typeof requestBuyerApproval>[0] & {
+      readonly store: Pick<IdempotencyStore, 'hash'>;
+    },
   ) {}
-
-  @RequirePlatformUserId()
-  @Get(':id/purchase-order-approvals')
-  @Header('Cache-Control', 'private, no-store')
-  @ApiOperation({
-    operationId: 'listBuyerPurchaseOrderApprovals',
-    summary: 'List buyer approval rounds, newest first',
-    description:
-      'Each round includes its required steps and the original requested terms. Terms are null without quotation opening access or before evaluation. Approval does not issue a purchase order.',
-  })
-  @ApiOkResponse({ schema: toJsonSchema(approvalStatusesSchema) })
-  listApprovals(@Param('id', zodPipe(openingId)) id: string): Promise<ApprovalStatuses> {
-    return listBuyerApprovals(this.dependencies, id);
-  }
 
   @RequirePlatformUserId()
   @Post(':id/purchase-order')

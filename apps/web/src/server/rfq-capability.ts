@@ -10,10 +10,10 @@ export function rfqEnabled(): boolean {
   return provinceDiscoveryEnabled().rfq;
 }
 
-// ADR-070 §6. Enable only after procurement AppModule registers the buyer GET
-// with storage and audit wired. The RFQ profile alone cannot enable this route.
+// ADR-070 §6. AppModule mounts only the buyer status GET with the RFQ profile.
+// This capability never authorizes an approval request or an order command.
 export function rfqApprovalStatusRegistered(): boolean {
-  return false;
+  return rfqEnabled();
 }
 
 // A demand reader can see buyer RFQs without being allowed to close one.

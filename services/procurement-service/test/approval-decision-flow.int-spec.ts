@@ -50,6 +50,8 @@ import {
 import { approvalDetailSchema } from '../src/purchase-order/approver-inbox';
 import { ApproverInboxController } from '../src/purchase-order/approver-inbox.controller';
 import { approverInboxProvider } from '../src/purchase-order/approver-inbox.providers';
+import { BuyerApprovalStatusController } from '../src/purchase-order/approval-status.controller';
+import { approvalStatusProvider } from '../src/purchase-order/approval-status.providers';
 import { buyerApprovalProvider } from '../src/purchase-order/buyer-approval.providers';
 import { PurchaseOrderController } from '../src/purchase-order/purchase-order.controller';
 import { rfqViewSchema } from '../src/rfq/dto';
@@ -130,7 +132,12 @@ async function isolated(
 ): Promise<INestApplication> {
   const auth = source.get<AuthGuardOptions>(AUTH_OPTIONS);
   const module = await Test.createTestingModule({
-    controllers: [PurchaseOrderController, ApproverInboxController, ApprovalDecisionController],
+    controllers: [
+      BuyerApprovalStatusController,
+      PurchaseOrderController,
+      ApproverInboxController,
+      ApprovalDecisionController,
+    ],
     providers: [
       AllExceptionsFilter,
       ...buyerApprovalProvider.inject.map((provide) => ({
@@ -141,6 +148,7 @@ async function isolated(
         provide: AUTH_OPTIONS,
         useValue: { ...auth, tokenVerifier: signed?.verifier ?? auth.tokenVerifier },
       },
+      approvalStatusProvider,
       buyerApprovalProvider,
       approverInboxProvider,
       ...approvalDecisionProviders,

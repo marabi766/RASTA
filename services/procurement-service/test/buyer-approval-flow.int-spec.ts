@@ -19,10 +19,8 @@ import { ulid } from 'ulid';
 import { PolicyHierarchy } from '../src/policy/policy-hierarchy.client';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
 import type { ExtendedPrismaClient } from '../src/prisma/prisma.service';
-import {
-  buyerApprovalProvider,
-  createStatusRefusalAudit,
-} from '../src/purchase-order/buyer-approval.providers';
+import { createStatusRefusalAudit } from '../src/purchase-order/approval-status.providers';
+import { buyerApprovalProvider } from '../src/purchase-order/buyer-approval.providers';
 import { PurchaseOrderController } from '../src/purchase-order/purchase-order.controller';
 import { useProcurementBodyParser } from '../src/shared/body-parser';
 import { actor, buyer, client, key } from './api-helpers';
@@ -196,10 +194,9 @@ it('binds one private pending approval to the selected final revision across HTT
     await h.admin(organizationId).post(path, selection, requestKey).expect(404);
 
     app = await isolated(api.app);
-    const requester = client(
-      { app },
-      actor(organizationId, [role], { rastaUserId: 'USR_SELECTOR' }),
-    );
+    const requesterToken = actor(organizationId, [role], { rastaUserId: 'USR_SELECTOR' });
+    const requester = client({ app }, requesterToken);
+    const reader = client(api, requesterToken);
     await request(app.getHttpServer()).post(path).send(selection).expect(401);
     const forbidden = await client({ app }, buyer(organizationId))
       .post(path, selection)
@@ -213,7 +210,7 @@ it('binds one private pending approval to the selected final revision across HTT
       code: 'CONFLICT',
       details: [{ code: 'PURCHASE_ORDER_INPUT_CHANGED' }],
     });
-    await requester.get(status).expect(200, { items: [] });
+    await reader.get(status).expect(200, { items: [] });
     const accepted = await requester
       .post(path, selection, requestKey)
       .expect(202)
@@ -258,7 +255,7 @@ it('binds one private pending approval to the selected final revision across HTT
     await client({ app }, actor(organizationId, [role]))
       .post(receipt, selection, requestKey)
       .expect(404);
-    await requester
+    await reader
       .get(status)
       .expect('Cache-Control', 'private, no-store')
       .expect(200, {
@@ -267,16 +264,27 @@ it('binds one private pending approval to the selected final revision across HTT
             status: 'PENDING',
             currentStepOrder: 1,
             steps: [{ stepOrder: 1, authorityOrganizationId: organizationId, role, label }],
+            terms: {
+              rfqId: id,
+              rfqVersion: selection.expectedVersion,
+              quotationId: selection.quotationId,
+              supplierOrganizationId: original.supplierOrganizationId,
+              revision: selection.expectedRevision,
+              quantity: rfqQuantity,
+              unitPriceMinor,
+              amountMinor,
+            },
           },
         ],
       });
 
     const foreign = h.org();
-    const outsider = client({ app }, actor(foreign, [role], { rastaUserId: 'USR_FOREIGN' }));
+    const outsiderToken = actor(foreign, [role], { rastaUserId: 'USR_FOREIGN' });
+    const outsider = client({ app }, outsiderToken);
     const denied = [
       await outsider.post(path, selection, requestKey).expect(404),
       await outsider.post(receipt, selection, requestKey).expect(404),
-      await outsider.get(status).expect(404),
+      await client(api, outsiderToken).get(status).expect(404),
     ];
     const db = api.prisma.client;
     const requests = (tenant: string) => db.$queryRaw`

@@ -237,6 +237,7 @@ describe('the published OpenAPI contract (real application)', () => {
     const ISSUE = '/v1/aggregations/{id}/rfq';
     const RFQS = '/v1/rfqs';
     const RFQ = '/v1/rfqs/{id}';
+    const APPROVALS = RFQ + '/purchase-order-approvals';
     const CLOSE = '/v1/rfqs/{id}/close';
     const CANCEL_RFQ = '/v1/rfqs/{id}/cancel';
     const rfqProduct = newProductId();
@@ -303,12 +304,21 @@ describe('the published OpenAPI contract (real application)', () => {
     documentedAs('GET', RFQ, await other.rfq(rfqId));
     documentedAs('GET', RFQ, await as.rfq(missing.rfq));
 
+    const statusPath = APPROVALS.replace('{id}', rfqId);
+    const unlinked = client(api, actor(a, ['PROCUREMENT_USER'], { rastaUserId: null }));
+    documentedAs('GET', APPROVALS, await as.get(statusPath));
+    documentedAs('GET', APPROVALS, await as.get(APPROVALS.replace('{id}', 'invalid')));
+    documentedAs('GET', APPROVALS, await anonymous().get(statusPath));
+    documentedAs('GET', APPROVALS, await unlinked.get(statusPath));
+    documentedAs('GET', APPROVALS, await as.get(APPROVALS.replace('{id}', missing.rfq)));
+
     const unavailable = jest
       .spyOn(api.get(OpeningMemberships), 'read')
       .mockRejectedValue(new Error('offline'));
     try {
       documentedAs('GET', RFQS, await as.rfqs('?side=BUYER'));
       documentedAs('GET', RFQ, await as.rfq(rfqId));
+      documentedAs('GET', APPROVALS, await as.get(statusPath));
       documentedAs('POST', CLOSE, await issuer.closeRfq(rfqId));
       documentedAs('POST', CANCEL_RFQ, await issuer.cancelRfq(rfqId, 1));
     } finally {
