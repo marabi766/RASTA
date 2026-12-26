@@ -18,6 +18,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
 import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
 import { DUPLICATE_PROFILE_KEYS } from '../../test/province';
+import type { EconomicEnv } from '../config/env';
 import { Prisma, type IdempotencyKey, type RewardRule } from '../generated/prisma';
 import { LedgerService } from '../ledger/ledger.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -49,6 +50,7 @@ const tenantB = 'ORG-BETA';
 const key = 'reward-profile-key';
 const draftCapabilities = {
   grantsAvailable: false,
+  purchasePostingAvailable: false,
   purchaseTriggerAvailable: true,
   orderRuleCreationAvailable: true,
 };
@@ -85,6 +87,7 @@ async function start(
   Service: typeof RewardService = RewardService,
   issuance?: ReturnType<typeof issuancePostingFixtureProvider>,
   purchase?: PurchasePostingSimulation,
+  posting?: Pick<EconomicEnv, 'ECONOMIC_PURCHASE_REWARD_MODE' | 'MARKETPLACE_SERVICE_URL'>,
 ) {
   // Probe the controller's fail-closed behavior even if boot validation is bypassed.
   let selection;
@@ -274,6 +277,8 @@ async function start(
         useValue: {
           ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
           RASTA_PROVINCE_PROFILE: selection,
+          INTERNAL_TOKEN_SECRET: 'x'.repeat(40),
+          ...posting,
         },
       },
       { provide: LedgerService, useValue: { enqueue } },
@@ -3239,6 +3244,78 @@ describe('reward module selection', () => {
         .expect(200);
       expect(response.body.balance).toMatchObject({ ...owner, level: null });
       expect(harness.tx.rewardLevel.findFirst).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('purchase posting capability', () => {
+    const enabled = profile('parts', 'rewards');
+    const marketplace = 'https://marketplace.invalid';
+
+    function startPosting(
+      raw: string,
+      mode: EconomicEnv['ECONOMIC_PURCHASE_REWARD_MODE'],
+      url: string | undefined,
+    ): ReturnType<typeof start> {
+      return start(raw, RewardService, undefined, undefined, {
+        ECONOMIC_PURCHASE_REWARD_MODE: mode,
+        MARKETPLACE_SERVICE_URL: url,
+      });
+    }
+
+    it.each([
+      ['OFF', enabled, marketplace, false],
+      ['RESERVE', enabled, marketplace, false],
+      ['POINTS', enabled, marketplace, true],
+      [undefined, enabled, marketplace, false],
+      ['POINTS', profile('rewards'), marketplace, false],
+      ['POINTS', enabled, undefined, false],
+    ] as const)(
+      'reports the configured capability for mode %s, profile %s and owner %s',
+      async (mode, raw, url, available) => {
+        harness = await startPosting(raw, mode, url);
+        const { api, run, enqueue } = harness;
+        await api('admin')
+          .get(root + '/rules')
+          .expect(200, { items: [], ...draftCapabilities, purchasePostingAvailable: available });
+        expect(run).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+      },
+    );
+
+    it('disables posting and withholds all capabilities when rewards is excluded', async () => {
+      harness = await startPosting(profile('parts'), 'POINTS', marketplace);
+      expect(harness.app.get(RewardService).purchasePostingAvailable).toBe(false);
+      const response = await harness
+        .api('admin')
+        .get(root + '/rules')
+        .expect(403);
+      expectNoCapabilities(response.body);
+      expect(harness.storage).not.toHaveBeenCalled();
+    });
+
+    it('keeps tenant checks, legacy grants and active or monetary drafts locked in POINTS', async () => {
+      harness = await startPosting(enabled, 'POINTS', marketplace);
+      const { api, storage, replay, run, enqueue } = harness;
+      const response = await api('admin')
+        .get(root + '/rules')
+        .set('x-organization-id', tenantB)
+        .expect(403);
+      expectNoCapabilities(response.body);
+      for (const body of [
+        rule,
+        { ...orderDraft, status: 'ACTIVE' },
+        { ...orderDraft, creditPerPointMinor: '10' },
+      ]) {
+        await api('admin')
+          .post(root + '/rules')
+          .set('Idempotency-Key', key)
+          .send(body)
+          .expect(403);
+      }
+      expect(storage).not.toHaveBeenCalled();
+      expect(replay).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
     });
   });
 

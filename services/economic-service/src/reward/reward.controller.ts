@@ -965,6 +965,7 @@ export class RewardController {
       required: [
         'items',
         'grantsAvailable',
+        'purchasePostingAvailable',
         'purchaseTriggerAvailable',
         'orderRuleCreationAvailable',
       ],
@@ -972,7 +973,12 @@ export class RewardController {
         items: { type: 'array', items: { type: 'object' } },
         grantsAvailable: {
           type: 'boolean',
-          description: 'Whether the current profile permits reward grants in general.',
+          description: 'Whether the legacy reward worker can issue grants.',
+        },
+        purchasePostingAvailable: {
+          type: 'boolean',
+          description:
+            'Whether verified ORDER_COMPLETED events can post non-monetary points. An eligible order and an applicable active rule are still required.',
         },
         purchaseTriggerAvailable: {
           type: 'boolean',
@@ -992,6 +998,7 @@ export class RewardController {
   ): Promise<{
     items: ReturnType<typeof toRewardRuleView>[];
     grantsAvailable: boolean;
+    purchasePostingAvailable: boolean;
     purchaseTriggerAvailable: boolean;
     orderRuleCreationAvailable: boolean;
   }> {
@@ -1001,6 +1008,7 @@ export class RewardController {
     return {
       items: rows.map(toRewardRuleView),
       grantsAvailable: this.rewards.grantsAvailable,
+      purchasePostingAvailable: this.rewards.purchasePostingAvailable,
       purchaseTriggerAvailable: this.rewards.purchaseTriggerAvailable,
       orderRuleCreationAvailable: this.rewards.orderRuleCreationAvailable,
     };

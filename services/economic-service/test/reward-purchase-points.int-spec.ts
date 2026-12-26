@@ -528,6 +528,8 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
                 MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:' + address.port,
                 ECONOMIC_PURCHASE_REWARD_MODE: mode,
               });
+              expect(rewards.purchasePostingAvailable).toBe(mode === 'POINTS');
+              expect(rewards.grantsAvailable).toBe(false);
               const worker = new PurchaseRewardConsumer(() => ({}) as EventConsumer, rewards);
               const parsed = { ...eventEnvelopeSchema.parse(event), payload: event.payload };
               await expect(rewards.previewOrderRewards(parsed)).resolves.toMatchObject({
