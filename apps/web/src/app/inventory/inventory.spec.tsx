@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
+import { INVENTORY_READ_ONLY_NOTE } from '@/lib/inventory-commands';
 import { formatQuantity, isWarehouseId } from '@/lib/inventory-fields';
 import type {
   MovementPage,
@@ -115,7 +116,7 @@ function followReadLink(name: string, href: string, context: string): void {
   expect(submitInventoryCommand).not.toHaveBeenCalled();
 }
 
-describe('movement history recovery', () => {
+describe('warehouse and movement history recovery', () => {
   const retry = 'تلاش دوباره برای خواندن دفتر حرکت موجودی';
   const older = 'حرکت‌های قدیمی‌تر';
   const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
@@ -188,6 +189,144 @@ describe('movement history recovery', () => {
       hasMore: nextCursor !== null,
       nextCursor,
     },
+  });
+
+  describe('warehouse reads', () => {
+    const retryList = 'تلاش دوباره برای خواندن فهرست انبارها';
+    const retrySelected = 'تلاش دوباره برای خواندن انبار انتخاب‌شده';
+    const receipt = 'ثبت رسید کالا';
+    const warehouseCursor = 'WHS_PREVIOUS';
+    const listQuery = { context, productId, warehouseCursor, shipmentSide: 'origin' as const };
+    const selectedQuery = { ...listQuery, warehouse: WAREHOUSE_ID };
+    const filters = `productId=${productId}&wcursor=${warehouseCursor}&side=origin`;
+    const selectedHref = `/inventory?warehouse=${WAREHOUSE_ID}&${filters}`;
+    const ready = {
+      warehouses: warehouses([WAREHOUSE]),
+      selection: selection(OK_WAREHOUSE, stock([{ ...ITEM, productId }])),
+      query: selectedQuery,
+      write,
+    };
+
+    function expectStockHidden(): void {
+      expect(screen.queryByRole('table')).toBeNull();
+      expect(screen.queryByText(/شمار ردیف‌های موجودی|۱٬۲۳۴٬۵۳۳/)).toBeNull();
+      expect(screen.queryByRole('form', { name: receipt })).toBeNull();
+      expect(screen.queryByRole('button', { name: receipt })).toBeNull();
+      expect(submitInventoryCommand).not.toHaveBeenCalled();
+    }
+
+    it('recovers the product on the same warehouse page after two 503s without submitting a receipt', async () => {
+      const { rerender } = render(
+        <InventoryScreen
+          warehouses={UNAVAILABLE}
+          selection={null}
+          query={listQuery}
+          write={write}
+        />,
+      );
+      expectStockHidden();
+      expect(screen.getByRole('alert')).toHaveTextContent(UNAVAILABLE.correlationId);
+      followReadLink(retryList, `/inventory?${filters}`, context);
+
+      rerender(<InventoryScreen {...ready} selection={null} query={listQuery} />);
+      expect(screen.queryByRole('link', { name: retryList })).toBeNull();
+      expect(screen.getByRole('link', { name: WAREHOUSE.name })).toHaveAttribute(
+        'href',
+        withContext(context, selectedHref),
+      );
+      rerender(<InventoryScreen {...ready} selection={selection(UNAVAILABLE, null)} />);
+      expectStockHidden();
+      expect(screen.getByRole('alert')).toHaveTextContent(UNAVAILABLE.correlationId);
+      followReadLink(retrySelected, selectedHref, context);
+
+      rerender(<InventoryScreen {...ready} />);
+      expect(screen.getByRole('cell', { name: productId })).toBeInTheDocument();
+      const form = await screen.findByRole('form', { name: receipt });
+      expect(within(form).getByRole('button', { name: receipt })).toBeEnabled();
+      expect(screen.queryByRole('link', { name: retrySelected })).toBeNull();
+      expect(screen.queryByText(UNAVAILABLE.correlationId)).toBeNull();
+      expect(screen.queryByText(/رسید کالا ثبت شد/)).toBeNull();
+      expect(submitInventoryCommand).not.toHaveBeenCalled();
+    });
+
+    it('keeps the two retries distinct and drops stale row cursors and cross-organization state', async () => {
+      render(
+        <InventoryScreen
+          warehouses={UNAVAILABLE}
+          selection={selection(UNAVAILABLE, null)}
+          query={{ ...selectedQuery, cursor: 'SKI_OLD', movementCursor, shipmentCursor: 'SHP_OLD' }}
+          write={write}
+        />,
+      );
+      const list = { productId, wcursor: warehouseCursor, side: 'origin' };
+      for (const [name, expected] of [
+        [retryList, list],
+        [retrySelected, { ...list, warehouse: WAREHOUSE_ID }],
+      ] as const) {
+        const link = screen.getByRole<HTMLAnchorElement>('link', { name });
+        const params = Object.fromEntries(new URL(link.href).searchParams);
+        await expect(pageParamsWithContext(session, params)).resolves.toEqual({
+          kind: 'valid',
+          params: expected,
+        });
+        await expect(pageParamsWithContext(operator('ORG_B'), params)).resolves.toEqual({
+          kind: 'rejected',
+          params: {},
+        });
+      }
+      expectStockHidden();
+    });
+
+    it('never promotes a viewer to operator when a warehouse recovers', () => {
+      const viewer = { ...ready, write: { ...write, canOperate: false } };
+      const { rerender } = render(
+        <InventoryScreen {...viewer} selection={selection(UNAVAILABLE, null)} />,
+      );
+      followReadLink(retrySelected, selectedHref, context);
+
+      rerender(<InventoryScreen {...viewer} warehouses={UNAVAILABLE} />);
+      expect(screen.getByRole('cell', { name: productId })).toBeInTheDocument();
+      expect(screen.getByText(INVENTORY_READ_ONLY_NOTE)).toBeInTheDocument();
+      expect(screen.queryByRole('form', { name: receipt })).toBeNull();
+      expect(submitInventoryCommand).not.toHaveBeenCalled();
+    });
+
+    it('does not turn a malformed filter or warehouse into a broader retry', () => {
+      const failed = { warehouses: UNAVAILABLE, selection: selection(UNAVAILABLE, null) };
+      const { rerender } = render(
+        <InventoryScreen
+          {...failed}
+          query={{ ...selectedQuery, productId: `${productId}&ctx=other` }}
+        />,
+      );
+      expect(screen.queryByRole('link')).toBeNull();
+      rerender(<InventoryScreen {...failed} query={{ ...selectedQuery, warehouse: 'WHS_BAD' }} />);
+      expect(screen.queryByRole('link', { name: retrySelected })).toBeNull();
+      followReadLink(retryList, `/inventory?${filters}`, context);
+      expectStockHidden();
+    });
+
+    it.each([
+      { kind: 'FORBIDDEN' } as const,
+      { kind: 'NOT_FOUND' } as const,
+      MALFORMED,
+      { ...UNAVAILABLE, status: 401 },
+    ])(
+      'withdraws stock, ledger, receipt and retries on $kind from either read',
+      async (failure) => {
+        const chosen = { ...ready.selection, movements: ledger('REF_PRIVATE') };
+        const { rerender } = render(<InventoryScreen {...ready} selection={chosen} />);
+        expect(await screen.findByRole('form', { name: receipt })).toBeInTheDocument();
+        expect(screen.getByRole('cell', { name: 'REF_PRIVATE' })).toBeInTheDocument();
+
+        rerender(<InventoryScreen {...ready} selection={chosen} warehouses={failure} />);
+        expectStockHidden();
+        expect(screen.queryByRole('link', { name: retryList })).toBeNull();
+        rerender(<InventoryScreen {...ready} selection={{ ...chosen, warehouse: failure }} />);
+        expectStockHidden();
+        expect(screen.queryByRole('link', { name: retrySelected })).toBeNull();
+      },
+    );
   });
 
   it.each([UNAVAILABLE, MALFORMED])(
