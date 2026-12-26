@@ -1036,7 +1036,11 @@ describe('POST insurance-simulations', () => {
       await pending;
       await caller().send(body).expect(200, { status: 'UNVERIFIED' });
       await startWith(replacement);
+      replacement.quote.mockClear();
+      sampleB.quote.mockClear();
       await caller().send(status).expect(422);
+      expect(replacement.quote).not.toHaveBeenCalled();
+      expect(sampleB.quote).not.toHaveBeenCalled();
       const other = (await compare()).bindings.sampleA;
       await caller()
         .send({ ...status, selection: { ...accepted, adapterBinding: other } })
@@ -1046,12 +1050,15 @@ describe('POST insurance-simulations', () => {
 
       sampleA.quote.mockResolvedValue({ window, offer: second });
       await startWith(sampleA);
+      sampleA.quote.mockClear();
+      sampleB.quote.mockClear();
       await caller()
         .send({ ...status, selection: { ...accepted, offer: second } })
         .expect(409);
       expect(sampleA.lookup).not.toHaveBeenCalled();
       sampleA.lookup.mockResolvedValueOnce(await reply('wrong-attempt'));
       await caller().send(status).expect(200, { status: 'UNVERIFIED' });
+      jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
       sampleA.quote.mockRejectedValueOnce(new Error('offline'));
       const recovered = simulationResponseSchema.parse(
         (await caller().send(status).expect(200)).body,
@@ -1061,6 +1068,8 @@ describe('POST insurance-simulations', () => {
         'receiptProof',
         expectedProof(token, recovered.reference, body),
       );
+      expect(sampleA.quote).not.toHaveBeenCalled();
+      expect(sampleB.quote).not.toHaveBeenCalled();
       await caller().send(body).expect(200, recovered);
       await caller().send(status).expect(200, recovered);
       expect(sampleA.lookup.mock.calls).toEqual([

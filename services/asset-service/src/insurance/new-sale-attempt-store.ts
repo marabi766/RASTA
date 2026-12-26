@@ -31,6 +31,7 @@ const outcomeSchema = z.discriminatedUnion('status', [
 
 type Outcome = Readonly<z.infer<typeof outcomeSchema>>;
 export type Simulation = Readonly<z.infer<typeof simulationSchema>>;
+export type Receipt = Extract<Simulation, { status: 'SIMULATED' }>;
 export type AttemptKey = Readonly<
   { key: string; requestHash: string } & (
     { recheckRenewal: () => Promise<void> } | { recheckNewSale: () => Promise<void> }
@@ -128,6 +129,25 @@ export class NewSaleAttemptStore {
       skipDuplicates: true,
     });
     return count === 1 ? token : null;
+  }
+
+  // Two replicas can receive different replies for the same pending dispatch.
+  // Only disclose the receipt that won the original claim's conditional write.
+  async confirmLookup(
+    request: AttemptKey,
+    pending: Attempt,
+    receipt: Receipt,
+  ): Promise<Receipt | null> {
+    if (pending.outcome && pending.outcome.status !== unresolvedDispatch.status) return null;
+    if (await this.finish(request, pending.token, receipt)) return receipt;
+    let winner = await this.read(request);
+    // The dispatch may have timed out while lookup was in flight. Its sealed
+    // timeout is the only successor that can accept the same evidence.
+    if (!pending.outcome && winner?.outcome?.status === unresolvedDispatch.status) {
+      if (await this.finish(request, winner.token, receipt)) return receipt;
+      winner = await this.read(request);
+    }
+    return winner?.outcome?.status === 'SIMULATED' ? winner.outcome : null;
   }
 
   async finish(request: AttemptKey, token: string, outcome: Outcome): Promise<boolean> {

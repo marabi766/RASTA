@@ -12,6 +12,7 @@ import {
   unresolvedDispatch,
   type AttemptKey,
   type NewSaleAttemptStore,
+  type Receipt,
   type Simulation,
 } from './new-sale-attempt-store';
 import {
@@ -124,7 +125,6 @@ export class FixtureNewSaleProvider implements NewSaleProvider {
 }
 
 const unverified = Object.freeze({ status: 'UNVERIFIED' } as const);
-type Receipt = Extract<Simulation, { status: 'SIMULATED' }>;
 const initialPollMs = 50;
 const maxPollMs = 500;
 
@@ -252,9 +252,7 @@ export abstract class FixtureIssuanceAdapter<
     await recheckAccess(request);
     const reply = await this.request(prepared, 'lookup');
     if (!reply) return unverified;
-    if (await this.attempts.finish(request, prior.token, reply)) return reply;
-    const winner = await this.attempts.read(request);
-    return winner?.outcome?.status === 'SIMULATED' ? winner.outcome : unverified;
+    return (await this.attempts.confirmLookup(request, prior, reply)) ?? unverified;
   }
 
   private async request(
@@ -283,8 +281,10 @@ export abstract class FixtureIssuanceAdapter<
   }
 }
 
-export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter {
-  protected async prepare(input: unknown): Promise<PreparedSimulation> {
+export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
+  Pick<InsuranceService, 'compareQuotes' | 'newSaleStatusAccess'>
+> {
+  protected async prepare(input: unknown, operation: Operation): Promise<PreparedSimulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const { data } = newSaleCommand.safeParse(input);
@@ -292,37 +292,42 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter {
     const { assetId, selection } = data;
     const key = requiredIdempotencyKey(data.idempotencyKey);
 
-    // Only the server can establish the ownership history for a new sale.
-    const { ownershipBinding, ...initial } = await this.insurance.compareQuotes(
-      assetId,
-      undefined,
-      undefined,
-      false,
-      true,
-    );
+    // Reconstruct the original key from the reviewed selection and live ownership
+    // history. A status read must work without obtaining today's offers.
+    const access = (reviewedOwnership?: string) => {
+      if (operation === 'lookup') {
+        return this.insurance.newSaleStatusAccess(assetId, reviewedOwnership);
+      }
+      return reviewedOwnership === undefined
+        ? this.insurance.compareQuotes(assetId, undefined, undefined, false, true)
+        : this.insurance.compareQuotes(assetId, undefined, reviewedOwnership);
+    };
+    const { ownershipBinding, ...initial } = await access();
     if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
     }
     const provider = this.saleAdapters?.[selection.sample];
     const expected = provider && saleAdapterBinding(ownershipBinding, selection.sample, provider);
-    const checkAdapter = ({ saleBindings, ...comparison }: InsuranceQuoteResponse) => {
+    const checkAdapter = ({
+      saleBindings,
+      ...comparison
+    }: InsuranceQuoteResponse | Pick<InsuranceQuoteResponse, 'saleBindings'>) => {
       if (selection.adapterBinding !== expected || saleBindings?.[selection.sample] !== expected) {
         throw RastaError.businessRule('Insurance offer changed or unavailable');
       }
       return comparison;
     };
     const comparison = checkAdapter(initial);
-    const compare = async () =>
-      checkAdapter(await this.insurance.compareQuotes(assetId, undefined, ownershipBinding));
+    const recheck = async () => checkAdapter(await access(ownershipBinding));
 
     return {
       ...(provider && { provider }),
       // Reconciliation checks the original adapter and owner even when current prices change.
       request: newSaleAttemptKey(key, userId, assetId, selection, ownershipBinding, async () => {
-        await compare();
+        await recheck();
       }),
       beforeClaim: () => this.assertFresh(comparison, selection),
-      beforeDispatch: async () => this.assertFresh(await compare(), selection),
+      beforeDispatch: async () => this.assertFresh(await recheck(), selection),
     };
   }
 }
