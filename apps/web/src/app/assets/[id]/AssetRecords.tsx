@@ -43,6 +43,7 @@ import {
   VerificationList,
   VerificationRow,
   FixtureStatus,
+  IssuanceStatus,
 } from './InsuranceVerification';
 import { ownValue } from '@/lib/own-key';
 import { CompareBlocker, PolicyReceiptSlot, type PolicyCard } from './AssetRecordsPolicyLookup';
@@ -432,7 +433,8 @@ function policyRefresh(
   assetId: string | undefined,
 ): InsurancePolicySummary['verificationRefresh'] {
   const refresh = policy.verificationRefresh;
-  return policy.verification?.result === 'UNAVAILABLE' &&
+  return policy.verification &&
+    (policy.verification.result === 'UNAVAILABLE' || policy.issuance) &&
     refresh &&
     refresh.assetId === assetId &&
     refresh.policyId === policy.id
@@ -579,10 +581,19 @@ function PolicyList({
             {verification ? (
               <Pair term="مقایسهٔ شبیه‌سازی‌شده">
                 {refresh ? (
-                  <FixtureStatus refresh={refresh} initial={verification} />
+                  <FixtureStatus
+                    refresh={refresh}
+                    initial={verification}
+                    allowRetry={!policy.issuance}
+                  />
                 ) : (
                   verification
                 )}
+              </Pair>
+            ) : null}
+            {refresh && policy.issuance ? (
+              <Pair term="مدرک صدور بیمه‌نامه">
+                <IssuanceStatus initial={policy.issuance} refresh={refresh} />
               </Pair>
             ) : null}
             {showRenewalDetails && reason ? (
@@ -628,7 +639,7 @@ function PolicyList({
             review={{ ...recovery, renewalPolicyId: policy.id }}
             allowPending={!canPreviewRenewal(policy, now) && canRecoverRenewal(policy, now)}
             policyNumber={policy.policyNumber}
-            refresh={refresh}
+            refresh={unavailable ? refresh : undefined}
             source={renewalSource(policy)}
             renewalHref={policyRecordHref(quoteLinks, policy.historyAnchor)}
             samples={samples}
@@ -1329,7 +1340,11 @@ export function AssetRecords({
               comparisonRetryHref={validComparison ? retryHref : undefined}
               newSale={newSale}
               overlapCandidates={overlapCandidates}
-              refresh={originalPolicy && policyRefresh(originalPolicy, verificationAssetId)}
+              refresh={
+                originalPolicy?.verification?.result === 'UNAVAILABLE'
+                  ? policyRefresh(originalPolicy, verificationAssetId)
+                  : undefined
+              }
               source={renewal ? renewalSource(renewal) : undefined}
               renewalHref={policyRecordHref(quoteLinks, renewal?.historyAnchor)}
               review={review}

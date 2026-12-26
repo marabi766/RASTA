@@ -208,6 +208,16 @@ const verificationSchema = z
   .refine(({ result, mismatchedFields }) => result === 'MISMATCH' || !mismatchedFields);
 
 const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
+const policyIssuance = z.strictObject({
+  source: z.literal('OFFLINE'),
+  policyId,
+  assetId: assetIdSchema,
+  status: z.enum(['ISSUED', 'REVOKED']),
+  verified: z.literal(true),
+  simulated: z.literal(false),
+});
+export type PolicyIssuanceStatus = z.infer<typeof policyIssuance>['status'] | 'UNAVAILABLE';
+
 const policySchema = z
   .object({
     id: z.string(),
@@ -249,6 +259,7 @@ const policySchema = z
   });
 
 export type InsurancePolicySummary = z.infer<typeof policySchema> & {
+  readonly issuance?: PolicyIssuanceStatus;
   readonly verificationRefresh?: {
     assetId: string;
     policyId: string;
@@ -1307,16 +1318,39 @@ export async function confirmInsuranceSimulation(
 
 type CheckedPolicy = InsurancePolicySummary & { documentLink?: unknown };
 
+// Never pass an evidence envelope to the client. A bad or unrelated confirmation
+// is unavailable for that row, without hiding the rest of the policy history.
+function scopedPolicies(
+  organizationId: string,
+  assetId: string,
+): z.ZodType<InsurancePolicySummary[]> {
+  const scope = z.object({
+    id: z.string(),
+    organizationId: z.literal(organizationId).optional(),
+    assetId: z.literal(assetId).optional(),
+    issuance: z.unknown().optional(),
+  });
+  return policyListSchema.and(
+    z.array(
+      scope.transform(({ id, issuance }): Pick<InsurancePolicySummary, 'issuance'> => {
+        if (issuance === undefined) return {};
+        const { data } = policyIssuance.safeParse(issuance);
+        return {
+          issuance:
+            data && data.assetId === assetId && data.policyId === id ? data.status : 'UNAVAILABLE',
+        };
+      }),
+    ),
+  );
+}
+
 // The display list tolerates older responses without amounts. A comparison
 // must distinguish omitted fields from an explicitly empty amount.
 function policyCheckSchema(organizationId: string, assetId: string): z.ZodType<CheckedPolicy[]> {
-  return policyListSchema.and(
+  return scopedPolicies(organizationId, assetId).and(
     z.array(
       z.object({
         id: policyId,
-        // The list is scoped by the request. Reject contradictory scope if supplied.
-        organizationId: z.literal(organizationId).optional(),
-        assetId: z.literal(assetId).optional(),
         premiumMinor: z.string().nullable(),
         insuredValueMinor: z.string().nullable(),
         // Validate separately against the fresh challenge and the matching row.
@@ -1366,6 +1400,7 @@ export type VerificationTarget = z.infer<typeof verificationTarget>;
 type VerificationCheck = {
   policyId: string;
   verification: NonNullable<InsurancePolicySummary['verification']>;
+  issuance?: PolicyIssuanceStatus;
 };
 
 // Authenticate the whole request before the one ownership-checked list read.
@@ -1400,7 +1435,11 @@ export async function refreshPolicyVerifications(
   for (const row of list.data) {
     const snapshot = snapshots.get(row.id);
     if (snapshot && row.verification && verificationSnapshot(session, assetId, row) === snapshot)
-      checks.push({ policyId: row.id, verification: row.verification });
+      checks.push({
+        policyId: row.id,
+        verification: row.verification,
+        ...(row.issuance ? { issuance: row.issuance } : {}),
+      });
   }
   return checks;
 }
@@ -1411,28 +1450,26 @@ export async function fetchInsurancePolicies(
 ): Promise<ReadResult<InsurancePolicySummary[]> | undefined> {
   if (!insuranceEnabled()) return undefined;
   const organizationId = actingOrganizationId(session);
-  const scope = z.object({
-    assetId: z.literal(assetId).optional(),
-    organizationId: z.literal(organizationId ?? '').optional(),
-  });
   const result = await readPolicyList(
     session,
     assetId,
-    policyListSchema.and(z.array(scope.transform(() => ({})))),
+    scopedPolicies(organizationId ?? '', assetId),
   );
   if (result.kind !== 'OK') return result;
   const canReview = canReviewInsurance(session, assetId);
   const now = new Date();
   return {
     ...result,
-    data: result.data.map((row) => ({
+    data: result.data.map(({ issuance, ...row }) => ({
       ...row,
       historyAnchor: policyHistoryAnchor(session, assetId, row.id),
       ...(canReview &&
       organizationId &&
-      row.verification?.result === 'UNAVAILABLE' &&
+      row.verification &&
+      (row.verification.result === 'UNAVAILABLE' || issuance) &&
       policyId.safeParse(row.id).success
         ? {
+            ...(issuance ? { issuance } : {}),
             verificationRefresh: {
               assetId,
               policyId: row.id,

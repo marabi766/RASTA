@@ -3717,6 +3717,114 @@ describe('reading', () => {
       return form;
     }
 
+    const issued = {
+      source: 'OFFLINE',
+      assetId: ASSET,
+      policyId: row.id,
+      status: 'ISSUED',
+      verified: true,
+      simulated: false,
+    };
+
+    it('rechecks issuance even after a fixture match and returns only the new verdicts', async () => {
+      jest.mocked(currentSession).mockResolvedValue(manager);
+      const initial = await withFetch(answering([{ ...match, issuance: issued }]).impl, () =>
+        fetchInsurancePolicies(manager, ASSET),
+      );
+      if (initial?.kind !== 'OK') throw new Error('expected policy list');
+      const first = initial.data[0];
+      const token = first?.verificationRefresh?.token;
+      if (!token) throw new Error('expected issuance refresh');
+      expect(first).toMatchObject({
+        issuance: 'ISSUED',
+        premiumMinor: POLICY.premiumMinor,
+        status: POLICY.status,
+        verification: match.verification,
+      });
+      const fresh = answering([{ ...match, issuance: { ...issued, status: 'REVOKED' } }]);
+      expect(
+        await withFetch(fresh.impl, () => submitPolicyVerification(ASSET, row.id, token, csrf())),
+      ).toEqual({
+        kind: 'CHECKED',
+        issuance: 'REVOKED',
+        result: 'MATCH',
+        message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
+      });
+      expect(fresh.urls).toHaveLength(1);
+      expect(
+        await withFetch(
+          answering([{ ...match, issuance: issued, verification: undefined }]).impl,
+          () => submitPolicyVerification(ASSET, row.id, token, csrf()),
+        ),
+      ).toEqual({ kind: 'UNAVAILABLE' });
+    });
+
+    it.each([
+      null,
+      { source: 'OFFLINE', status: 'UNAVAILABLE' },
+      { ...issued, simulated: true },
+      { ...issued, verified: false },
+      { ...issued, policyId: second.id },
+      { ...issued, assetId: 'AST-OTHER' },
+      { ...issued, beneficiaryUserId: 'PRIVATE' },
+      { ...issued, organizationId: 'ORG_2' },
+      { source: 'SIMULATED', status: 'CONFIRMED', receiptId: 'PRIVATE' },
+    ])(
+      'treats unrelated or unconfirmed evidence as unavailable on display and refresh %#',
+      async (issuance) => {
+        jest.mocked(currentSession).mockResolvedValue(manager);
+        const { impl } = answering([{ ...match, issuance }]);
+        const list = await withFetch(impl, () => fetchInsurancePolicies(manager, ASSET));
+        if (list?.kind !== 'OK') throw new Error('expected policy list');
+        const first = list.data[0];
+        const token = first?.verificationRefresh?.token;
+        if (!token) throw new Error('expected issuance refresh');
+        expect(first.issuance).toBe('UNAVAILABLE');
+        expect(JSON.stringify(first)).not.toContain('PRIVATE');
+        const checked = await withFetch(impl, () =>
+          submitPolicyVerification(ASSET, row.id, token, csrf()),
+        );
+        expect(checked).toMatchObject({
+          kind: 'CHECKED',
+          issuance: 'UNAVAILABLE',
+          result: 'MATCH',
+        });
+        expect(JSON.stringify(checked)).not.toContain('PRIVATE');
+      },
+    );
+
+    it('withholds issuance and refresh controls without an authorized comparison', async () => {
+      for (const [session, policy] of [
+        [SESSION, match],
+        [manager, POLICY],
+      ] as const) {
+        const { impl } = answering([{ ...policy, id: row.id, issuance: issued }]);
+        const list = await withFetch(impl, () => fetchInsurancePolicies(session, ASSET));
+        if (list?.kind !== 'OK') throw new Error('expected policy list');
+        expect(list.data[0]).not.toHaveProperty('issuance');
+        expect(list.data[0]).not.toHaveProperty('verificationRefresh');
+      }
+    });
+
+    it('binds each batch verdict to the selected policy even when the response is reordered', async () => {
+      const targets = await batchSelection();
+      const { impl } = answering([
+        { ...second, issuance: issued },
+        { ...row, issuance: issued },
+        { ...third, issuance: { ...issued, status: 'REVOKED', policyId: third.id } },
+      ]);
+      expect(
+        await withFetch(impl, () => submitPolicyVerifications(ASSET, targets, csrf())),
+      ).toMatchObject({
+        kind: 'RESULTS',
+        checks: [
+          { policyId: second.id, state: { issuance: 'UNAVAILABLE' } },
+          { policyId: row.id, state: { issuance: 'ISSUED' } },
+          { policyId: third.id, state: { issuance: 'REVOKED' } },
+        ],
+      });
+    });
+
     it.each([{ organizationId: 'ORG_2' }, { assetId: 'AST-OTHER' }])(
       'rejects conflicting scope before exposing the list or issuing a selection %#',
       async (scope) => {

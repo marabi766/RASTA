@@ -632,6 +632,107 @@ describe('the policies', () => {
       message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
     } as const;
 
+    describe('offline issuance evidence', () => {
+      const confirmed: InsurancePolicySummary = {
+        ...row,
+        issuance: 'ISSUED',
+        verification: { source: 'FIXTURE', live: 'UNCONFIRMED', result: 'MATCH' },
+      };
+      const retry = () => screen.getByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' });
+      const issued = /صدور این بیمه‌نامه را تأیید می‌کند/;
+      const revoked = /صدور این بیمه‌نامه لغو شده است/;
+      const unavailable = /مدرک معتبری برای بررسی صدور در دسترس نیست/;
+
+      it('replaces confirmation with revocation without changing coverage, money or live verification', async () => {
+        let finish!: (value: VerificationState) => void;
+        action.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        );
+        render(<AssetRecords {...props} policies={ok([confirmed])} />);
+        const list = within(screen.getByTestId('policy-list'));
+        expect(list.getByText(issued).closest('[dir]')).toHaveAttribute('dir', 'rtl');
+        expect(list.getByText(/رسید شبیه‌سازی، مدرک صدور نیست/)).toBeVisible();
+        expect(
+          list.getByText(/این بررسی پرداخت یا اعتبار فعلی پوشش را تأیید نمی‌کند/),
+        ).toBeVisible();
+        expect(button()).toBeNull();
+        fireEvent.click(retry());
+        expect(retry()).toBeDisabled();
+        expect(list.queryByText(issued)).toBeNull();
+        expect(list.getByText(/در حال بررسی مدرک صدور/)).toBeVisible();
+        expect(action).toHaveBeenCalledWith(
+          refresh.assetId,
+          row.id,
+          refresh.token,
+          expect.any(FormData),
+        );
+        const form = action.mock.calls[0]?.[3];
+        if (!form) throw new Error('expected verification form');
+        expect(Array.from(form.entries())).toEqual([[CSRF_FIELD, refresh.csrfToken]]);
+        await act(async () => finish({ ...match, issuance: 'REVOKED' }));
+        expect(list.getByText(revoked)).toBeVisible();
+        expect(list.queryByText(issued)).toBeNull();
+        expect(list.getByText(match.message)).toBeVisible();
+        expect(list.getByText('معتبر')).toBeVisible();
+        expect(list.getByText('تأیید نشده است')).toBeVisible();
+        expect(list.getByText(/۱۲۰٬۰۰۰٬۰۰۰/)).toBeVisible();
+        expect(retry()).toBeEnabled();
+        expect(submitInsuranceReview).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        { kind: 'UNAVAILABLE' },
+        { kind: 'REFUSED', reason: 'CSRF' },
+        { ...match, issuance: 'UNAVAILABLE' },
+        match,
+      ] as const)(
+        'clears stale confirmation when fresh evidence is unavailable %#',
+        async (state) => {
+          action.mockResolvedValueOnce(state);
+          render(<AssetRecords {...props} policies={ok([confirmed])} />);
+          fireEvent.click(retry());
+          expect(await screen.findByText(unavailable)).toBeVisible();
+          expect(screen.queryByText(issued)).toBeNull();
+          expect(screen.queryByText(revoked)).toBeNull();
+          if (state.kind === 'REFUSED') {
+            expect(screen.queryByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' })).toBeNull();
+          } else {
+            expect(retry()).toBeEnabled();
+          }
+        },
+      );
+
+      it('can confirm issuance independently while the simulated comparison remains unavailable', async () => {
+        action.mockResolvedValueOnce({
+          kind: 'CHECKED',
+          result: 'UNAVAILABLE',
+          message: 'اطلاعات نمونه در دسترس نیست.',
+          issuance: 'ISSUED',
+        });
+        render(<AssetRecords {...props} policies={ok([{ ...row, issuance: 'UNAVAILABLE' }])} />);
+        expect(screen.getByText(unavailable)).toBeVisible();
+        expect(button()).toBeNull();
+        fireEvent.click(retry());
+        expect(await screen.findByText(issued)).toBeVisible();
+        expect(screen.getByText('اطلاعات نمونه در دسترس نیست.')).toBeVisible();
+        expect(screen.getByText('تأیید نشده است')).toBeVisible();
+      });
+
+      it.each([undefined, { ...refresh, assetId: 'AST-B' }, { ...refresh, policyId: second.id }])(
+        'hides evidence without a matching selection %#',
+        (verificationRefresh) => {
+          render(
+            <AssetRecords {...props} policies={ok([{ ...confirmed, verificationRefresh }])} />,
+          );
+          expect(screen.queryByText('مدرک صدور بیمه‌نامه')).toBeNull();
+          expect(screen.queryByText(issued)).toBeNull();
+          expect(screen.queryByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' })).toBeNull();
+        },
+      );
+    });
+
     it('caps the visible selection and retries only outstanding picks even below the limit', async () => {
       const targets = overflow.slice(1).map(({ verificationRefresh: { policyId, token } }) => ({
         policyId,

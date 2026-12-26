@@ -8,6 +8,7 @@ import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import {
   comparisonMessage,
   refreshPolicyVerifications,
+  type PolicyIssuanceStatus,
   type VerificationTarget,
   confirmInsuranceSimulation,
   freshInsuranceComparisonHref,
@@ -25,7 +26,12 @@ import { isUnresolvedState, keepUnconfirmed } from '@/server/unconfirmed-retry';
 export type VerificationState =
   | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' }
   | { kind: 'UNAVAILABLE' }
-  | { kind: 'CHECKED'; result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE'; message: string };
+  | {
+      kind: 'CHECKED';
+      result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE';
+      message: string;
+      issuance?: PolicyIssuanceStatus;
+    };
 
 export async function submitPolicyVerification(
   assetId: string,
@@ -62,12 +68,13 @@ export async function submitPolicyVerifications(
   if (!checks?.length) return { kind: 'UNAVAILABLE' };
   return {
     kind: 'RESULTS',
-    checks: checks.map(({ policyId, verification }) => ({
+    checks: checks.map(({ policyId, verification, issuance }) => ({
       policyId,
       state: {
         kind: 'CHECKED',
         result: verification.result,
         message: comparisonMessage(verification),
+        ...(issuance ? { issuance } : {}),
       },
     })),
   };
