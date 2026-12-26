@@ -106,8 +106,14 @@ const detail = z.strictObject({
   points: createRewardRuleSchema.shape.points,
   periodKey: z.string().regex(/^\S+$/u),
 });
+const orderOrigin = z.strictObject({
+  eventId: eventEnvelopeSchema.shape.eventId,
+  completedAt: z.string().check(isoDateTime()),
+});
+type OrderOrigin = z.infer<typeof orderOrigin>;
 const evidenceSchema = z.strictObject({
   settlementId: settlementIdSchema,
+  orderOrigin: orderOrigin.optional(),
   decision: z.strictObject({
     eligible: z.literal(true),
     source,
@@ -142,6 +148,7 @@ type ReadFixture = (
 ) => Promise<{
   settlementId: string;
   decision: PurchasePointsDecision;
+  orderOrigin?: OrderOrigin;
   evaluation: unknown;
   details: unknown;
 } | null>;
@@ -162,6 +169,7 @@ type SettlementClaim = z.infer<typeof settlementClaim>;
 const fixtureCheckpoint = z.strictObject({
   purchase: purchaseSchema,
   claim: settlementClaim,
+  orderOrigin: orderOrigin.optional(),
   details: z.array(detail).nonempty(),
   grants: z.array(purchaseFixtureGrant).nonempty(),
   offsets: z.array(z.strictObject({ grantId: purchaseFixtureGrant.shape.id, points: z.string() })),
@@ -319,7 +327,10 @@ export class PurchasePostingFixtureStore {
   // A case can precede both the buyer evaluation and the simulated grant IDs.
   private readonly reversedSettlements = new Set<string>();
   // A verified settlement cannot be rerouted to another order on redelivery.
-  private readonly completions = new Map<string, { orderId: string; claim: SettlementClaim }>();
+  private readonly completions = new Map<
+    string,
+    { orderId: string; claim: SettlementClaim; orderOrigin?: OrderOrigin }
+  >();
   private readonly postedIdsByBuyer = new Map<string, string[]>();
   private readonly postedIdsByTenant = new Map<string, string[]>();
 
@@ -418,6 +429,7 @@ export class PurchasePostingFixtureStore {
     return fixtureCheckpoint.parse({
       purchase: scope,
       claim: completion.claim,
+      ...(completion.orderOrigin && { orderOrigin: completion.orderOrigin }),
       details: [...order.rules.values()],
       grants,
       offsets: balance.compensations.map(({ grantId, points }) => ({
@@ -520,7 +532,11 @@ export class PurchasePostingFixtureStore {
       const seed = PurchaseReversalSimulation.restore(db, scope, grants, offsets);
       if (!seed) return null;
       store.retain(scope, rules, true, seed);
-      store.completions.set(JSON.stringify([organizationId, settlementId]), { orderId, claim });
+      store.completions.set(JSON.stringify([organizationId, settlementId]), {
+        orderId,
+        claim,
+        ...(row.orderOrigin && { orderOrigin: row.orderOrigin }),
+      });
     }
     return store;
   }
@@ -698,9 +714,15 @@ export class PurchasePostingFixtureStore {
             return null;
           return noRule;
         }
+        const original = this.completions.get(key);
+        if (original && !isDeepStrictEqual(original.orderOrigin, evidence.orderOrigin)) return null;
         const added = this.record(authorized, evidence, readReversal);
         if (added !== null && added > 0)
-          this.completions.set(key, { orderId, claim: { ...claim } });
+          this.completions.set(key, {
+            orderId,
+            claim: { ...claim },
+            ...(evidence.orderOrigin && { orderOrigin: { ...evidence.orderOrigin } }),
+          });
         return added;
       }
     }
@@ -913,6 +935,8 @@ export class PurchasePostingSimulation {
 
 interface PurchaseFixtureAdapters {
   reservation: Parameters<typeof reservePurchasePoints>[1];
+  /** Reopen only from a tenant-validated checkpoint for these isolated adapters. */
+  store?: PurchasePostingFixtureStore;
   /** Tenant-scoped fixture owner lookup, independent of the delivered payload. */
   resolveSettlement?(
     organizationId: string,
@@ -939,13 +963,12 @@ const provenance = {
 const frozenEvaluation = evidenceSchema.shape.evaluation.extend(provenance);
 const frozenNoRule = noRuleEvidence.shape.evaluation.extend(provenance);
 
-function reservationReader({
-  reservation,
-  readDelivery,
-  readFrozen,
-}: PurchaseFixtureAdapters): ReadFixture {
+function reservationReader(
+  { reservation, readDelivery, readFrozen }: PurchaseFixtureAdapters,
+  store: PurchasePostingFixtureStore,
+): ReadFixture {
   // A duplicate verifies the owners again but returns no candidates. Only the
-  // original decision in this app may authenticate the frozen rows on retry.
+  // original decision or its checkpoint can authenticate the frozen rows.
   const originals = new Map<
     string,
     {
@@ -977,10 +1000,22 @@ function reservationReader({
     )
       return null;
     const key = JSON.stringify([organizationId, orderId]);
+    const saved =
+      settlement && store.checkpoint({ ...scope, settlementId: settlement.settlementId });
+    // The verified settlement and scope bind every other field of the strict
+    // order payload. Compare the original completion timestamp verbatim too.
+    if (
+      saved &&
+      (!saved.orderOrigin ||
+        !isDeepStrictEqual(saved.claim, settlement) ||
+        saved.orderOrigin.completedAt !== event.payload.completedAt)
+    )
+      return null;
     const decision = await reservePurchasePoints(
       event,
       {
         ...reservation,
+        ...((saved || originals.has(key)) && { requireExisting: true }),
         marketplace: {
           async order(tenant, id) {
             const order = await reservation.marketplace.order(tenant, id);
@@ -1003,18 +1038,26 @@ function reservationReader({
       originals.set(key, { decision, userId, eventId: event.eventId, payload: event.payload });
     } else if (decision.reason !== 'ALREADY_EVALUATED') return null;
 
-    const original = originals.get(key);
+    const sourceKey = {
+      organizationId,
+      triggerEvent: 'ORDER_COMPLETED',
+      sourceReference: orderId,
+    } as const;
+    const original =
+      originals.get(key) ??
+      (saved?.orderOrigin && {
+        userId,
+        eventId: saved.orderOrigin.eventId,
+        payload: event.payload,
+        decision: { eligible: true, source: sourceKey, userId, candidates: saved.details } as const,
+      });
     if (
       !original ||
       original.userId !== userId ||
       !isDeepStrictEqual(original.payload, event.payload)
     )
       return null;
-    const frozen = await readFrozen({
-      organizationId,
-      triggerEvent: 'ORDER_COMPLETED',
-      sourceReference: orderId,
-    });
+    const frozen = await readFrozen(sourceKey);
     if (!frozen) return null;
     const schema = original.decision.eligible ? frozenEvaluation : frozenNoRule;
     const { eventId, occurredAt, ...evaluation } = schema.parse(frozen.evaluation);
@@ -1025,6 +1068,10 @@ function reservationReader({
       return null;
     return {
       settlementId: event.payload.settlementId,
+      ...(settlement &&
+        original.decision.eligible && {
+          orderOrigin: { eventId, completedAt: event.payload.completedAt },
+        }),
       decision: original.decision,
       evaluation,
       details: frozen.details,
@@ -1041,10 +1088,11 @@ export function purchasePostingFixtureProvider(
     useFactory: () => {
       const fixture = createAdapters();
       const { profile } = fixture.reservation;
+      const store = fixture.store ?? new PurchasePostingFixtureStore(fixture.reversalDb);
       return new PurchasePostingSimulation(
-        reservationReader(fixture),
+        reservationReader(fixture, store),
         fixture.readReversal,
-        new PurchasePostingFixtureStore(fixture.reversalDb),
+        store,
         moduleSelected(profile, 'parts') && moduleSelected(profile, 'rewards')
           ? fixture.resolveSettlement?.bind(fixture)
           : undefined,

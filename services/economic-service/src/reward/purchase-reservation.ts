@@ -20,6 +20,8 @@ interface ReservationDependencies {
   /** Authenticated tenant-bound owner read, including explicit return clearance. */
   marketplace: Pick<PurchasePointsReader, 'order'>;
   profile: ProvinceProfileInput;
+  /** A known posting must still have its original reservation. Never recreate it on replay. */
+  requireExisting?: boolean;
   /** Same transaction as the frozen decision. Failure rolls back every rule and its outbox. */
   onReserved?: (
     tx: ExtendedPrismaClient,
@@ -67,7 +69,7 @@ async function lockedSnapshot(
  */
 export async function reservePurchasePoints(
   event: unknown,
-  { db, marketplace, profile, onReserved }: ReservationDependencies,
+  { db, marketplace, profile, onReserved, requireExisting }: ReservationDependencies,
   asOf: Date,
 ): Promise<PurchasePointsDecision> {
   try {
@@ -100,6 +102,7 @@ export async function reservePurchasePoints(
       };
       const decision = await decidePurchasePoints(envelope.data, profile, reader, asOf);
       if (!decision.eligible && decision.reason !== 'NO_ELIGIBLE_RULE') throw new Refusal(decision);
+      if (requireExisting) throw new Refusal(unconfirmed);
       if (!subject) throw new Refusal(unavailable);
 
       const inserted = await new PurchaseReservationRepository(tx).insert(

@@ -335,6 +335,107 @@ describe('isolated purchase posting simulation', () => {
       expect(simulation.reversal(purchase)).toBeNull();
     }));
 
+  async function reopenProvider() {
+    const { route, settled } = settlementFor(first);
+    const tenant = { organizationId };
+    const initial = reservationFixture(first, 0n);
+    const periodKey = '2026-03';
+    const usage = { ...tenant, userId, ruleId, periodKey };
+    const proof = {
+      evaluation: {
+        organizationId,
+        triggerEvent,
+        sourceReference: first.orderId,
+        origin: 'EVENT',
+        outcome: 'EVALUATED',
+        subjectUserId: userId,
+        ruleIds: [ruleId],
+        eventId: initial.event.eventId,
+        occurredAt: at,
+      },
+      details: [{ ruleId, points: 15, periodKey }],
+    };
+    const readFrozen = jest.fn().mockResolvedValue(proof);
+    const reversalDb = { $queryRaw: jest.fn() };
+    const onReserved = jest.fn();
+    const provider = (input: typeof initial, store?: PurchasePostingFixtureStore) =>
+      purchasePostingFixtureProvider(() => ({
+        ...(store && { store }),
+        reservation: {
+          db: input.db,
+          marketplace: input.marketplace,
+          profile: input.profile,
+          onReserved,
+        },
+        readDelivery: async () => ({ event: input.event, asOf: at }),
+        resolveSettlement: async () => route,
+        readFrozen,
+        readReversal: clear,
+        reversalDb,
+      })).useFactory();
+    const original = await provider(initial);
+    expect(await original.deliver(settled)).toStrictEqual({ addedPoints: 15 });
+    const saved = JSON.stringify(original.checkpointTenant(tenant));
+    const restored = PurchasePostingFixtureStore.restoreTenant(
+      reversalDb,
+      tenant,
+      JSON.parse(saved),
+    );
+    if (!restored) throw new Error('Missing fixture checkpoint');
+    const retry = async (input = reservationFixture(first, 15n, true, [], true)) => {
+      const owner = jest.spyOn(input.marketplace, 'order');
+      input.event.eventId = 'test-order-redelivery';
+      const simulation = await provider(input, restored);
+      const result = await simulation.deliver({
+        ...settled,
+        eventId: 'test-settlement-redelivery',
+      });
+      expect(owner).toHaveBeenCalledWith(organizationId, first.orderId);
+      expect(input.tx.$executeRaw).toHaveBeenCalledTimes(1); // subject lock only
+      expect(onReserved).toHaveBeenCalledTimes(1); // original award only
+      expect(simulation.checkpointTenant(tenant)).toStrictEqual(JSON.parse(saved));
+      return result;
+    };
+    return { retry, readFrozen, proof, restored, usage };
+  }
+
+  it('reopens the original reservation in a fresh provider and spends only the remaining cap', () =>
+    runWithContext(principal, async () => {
+      const { retry, restored, usage } = await reopenProvider();
+      expect(await retry()).toStrictEqual({ addedPoints: 0 });
+      const used = restored.usedPoints(usage);
+      expect(used).toBe(15n);
+      if (used === null) throw new Error('Missing fixture cap');
+      const next = settlementFor(second);
+      const simulation = new PurchasePostingSimulation(
+        () => reserve(second, used),
+        clear,
+        restored,
+        async () => next.route,
+      );
+      expect(await simulation.deliver(next.settled)).toStrictEqual({ addedPoints: 5 });
+      expect(restored.usedPoints(usage)).toBe(20n);
+    }));
+
+  it('rejects missing reservations and conflicting frozen proof without reserving again', () =>
+    runWithContext(principal, async () => {
+      const { retry, readFrozen, proof } = await reopenProvider();
+      expect(await retry(reservationFixture(first, 0n))).toBeNull();
+      expect(await retry(reservationFixture(first, 20n))).toBeNull();
+      expect(readFrozen).toHaveBeenCalledTimes(1);
+      readFrozen.mockResolvedValueOnce({
+        ...proof,
+        evaluation: { ...proof.evaluation, eventId: 'test-order-redelivery' },
+      });
+      expect(await retry()).toBeNull();
+      readFrozen.mockResolvedValueOnce({
+        ...proof,
+        details: [{ ruleId, points: 15, periodKey: '2026-04' }],
+      });
+      expect(await retry()).toBeNull();
+      expect(await retry()).toStrictEqual({ addedPoints: 0 });
+    }));
+
   async function postedSettlement() {
     const { purchase, route, settled } = settlementFor(first);
     const db = { $queryRaw: jest.fn(), $executeRaw: jest.fn() };
