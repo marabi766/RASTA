@@ -1127,6 +1127,46 @@ describe('admin requeue', () => {
     expect(onRequeue).toHaveBeenCalledTimes(1);
   });
 
+  it('recovers a lost reply from scoped history after the filtered page expires and a lookup is denied', async () => {
+    actor = asResolver();
+    response = refundPage;
+    const next = paging(await render({ ctx: pageContext(actor), kind: 'REFUND' }));
+    response = refundOnly;
+    const form = await offeredForm(next);
+    onRequeue = jest.fn(() => {
+      response = empty;
+      detailResponse = recorded;
+      throw new TypeError('response lost');
+    });
+    const lost = await submitRequeue(idle, form);
+    expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+
+    // A second tab can no longer traverse the original queue boundary.
+    status = 400;
+    expect(await render(next)).toContain('دیگر معتبر نیست');
+    expect(requests.at(-1)?.url.searchParams.get('cursor')).toBe(newerPage.nextCursor);
+    const before = requests.length;
+    form.delete('confirm');
+    form.set('checkRequeue', '1');
+    detailStatus = 401;
+    const denied = await submitRequeue(lost, form);
+    expect(denied).toEqual({ ...lost, checked: true });
+
+    detailStatus = 200;
+    expect(await submitRequeue(denied, form)).toEqual({
+      kind: 'REQUEUE_RECORDED',
+      recordedAt: record.createdAt,
+      submissionId: form.get('submission'),
+    });
+    expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+      DISCLOSURE,
+      detailPath(0),
+      DISCLOSURE,
+      detailPath(0),
+    ]);
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
   it('does not disclose a denied detail or drop the held key, even across repeated checks', async () => {
     const { lost, form } = await timedOutRequeue();
     detailStatus = 403;
