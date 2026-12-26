@@ -26,6 +26,7 @@ const ENABLED = [
 const REWARDS = '/v1/rewards/me';
 const DISABLED = ['/v1/warehouses', '/v1/insurance-policies'];
 const OFFLINE = '--offline-recovery';
+const ROLLBACK = '--offline-rollback';
 const CLI = join(import.meta.dirname, 'province-rollback-drill.mjs');
 const CLI_TIMEOUT_MS = 60_000;
 
@@ -41,20 +42,25 @@ function runCLI(args, preload = []) {
   return result;
 }
 
-test('offline CLI binds the restored backup to the previous profile and rechecks both tenants', () => {
-  const { status, stdout, stderr } = runCLI([OFFLINE]);
+/** @param {string} flag @returns {void} */
+function checkOfflineReport(flag) {
+  const planned = flag === ROLLBACK;
+  const { status, stdout, stderr } = runCLI([flag]);
   assert.equal(stderr, '');
   assert.equal(status, 0);
   const result = JSON.parse(stdout);
-  assert.equal(result.mode, 'offline-recovery');
-  assert.equal(result.scenario, 'misrouted');
+  assert.equal(result.mode, planned ? 'offline-rollback' : 'offline-recovery');
+  assert.equal(result.scenario, planned ? 'good' : 'misrouted');
   assert.equal(result.candidateStatus, 200);
-  assert.equal(result.failedRoute, REWARDS);
+  if (planned) assert.equal(Object.hasOwn(result, 'failedRoute'), false);
+  else assert.equal(result.failedRoute, REWARDS);
   assert.equal(result.restored, 'previous');
   assert.equal(result.recheckedTenants, 2);
   assert.deepEqual(result.enabled, ENABLED);
   assert.deepEqual(result.disabled, [REWARDS, ...DISABLED]);
   const { recovery, restartRecommendation } = result;
+  assert.equal(Object.hasOwn(recovery, planned ? 'rejected' : 'replaced'), false);
+  const candidate = planned ? recovery.replaced : recovery.rejected;
   const revision = childProcess
     .execFileSync('git', ['--no-replace-objects', 'rev-parse', 'HEAD'], {
       cwd: import.meta.dirname,
@@ -63,9 +69,12 @@ test('offline CLI binds the restored backup to the previous profile and rechecks
     })
     .trim();
   assert.equal(recovery.revision, revision);
-  assert.equal(recovery.rejected.revision, revision);
-  assert.notEqual(recovery.pin, recovery.rejected.pin);
-  assert.notEqual(recovery.profileDigest, recovery.rejected.profileDigest);
+  assert.equal(candidate.revision, revision);
+  for (const field of ['pin', 'profileDigest']) {
+    assert.match(recovery[field], /^[a-f0-9]{64}$/);
+    assert.match(candidate[field], /^[a-f0-9]{64}$/);
+    assert.notEqual(recovery[field], candidate[field]);
+  }
   assert.match(recovery.dumpManifestSha256, /^[a-f0-9]{64}$/);
   const services = [
     'asset',
@@ -89,10 +98,25 @@ test('offline CLI binds the restored backup to the previous profile and rechecks
     requiredRestores: services.map((service) => ({ service, database: 'rasta_' + service })),
   });
   assert.doesNotMatch(stdout, /ORG-DRILL|90071992547|quote-|amountMinor|ready|\.province-/i);
+}
+
+test('offline CLI binds the restored backup to the previous profile and rechecks both tenants', () => {
+  checkOfflineReport(OFFLINE);
+});
+
+test('explicit offline rollback replaces a healthy candidate without reporting a fault', () => {
+  checkOfflineReport(ROLLBACK);
 });
 
 test('CLI forbids paths, unknown switches and extra arguments without echo or fallback', () => {
-  for (const args of [['--unknown'], [OFFLINE, 'private.dump'], [OFFLINE, OFFLINE]]) {
+  for (const args of [
+    ['--unknown'],
+    [OFFLINE, 'private.dump'],
+    [OFFLINE, OFFLINE],
+    [ROLLBACK, 'private.dump'],
+    [ROLLBACK, ROLLBACK],
+    [OFFLINE, ROLLBACK],
+  ]) {
     const { status, stdout, stderr } = runCLI(args);
     assert.equal(status, 1);
     assert.equal(stdout, '');
@@ -102,16 +126,37 @@ test('CLI forbids paths, unknown switches and extra arguments without echo or fa
 
 // Intercept only the CLI process. Track real gateway starts on a separate pipe
 // so every failure must leave stdout empty and stderr free of fixture values.
-for (const fault of ['archive', 'restore', 'quotation', 'tenant', 'retained backup']) {
-  test(`offline CLI withholds recovery evidence on ${fault} damage`, () => {
+for (const [flag, fault, phase] of [
+  [OFFLINE, 'archive', 'restore'],
+  [OFFLINE, 'restore', 'restore'],
+  [OFFLINE, 'quotation', 'recovery verification'],
+  [OFFLINE, 'tenant', 'recovery verification'],
+  [OFFLINE, 'retained backup', 'recovery verification'],
+  [ROLLBACK, 'misrouted', 'candidate startup'],
+  [ROLLBACK, '503', 'candidate startup'],
+  [ROLLBACK, 'retained backup', 'rollback preflight'],
+  [ROLLBACK, 'order', 'rollback preflight'],
+  [ROLLBACK, 'group', 'rollback preflight'],
+  [ROLLBACK, 'quotation', 'rollback preflight'],
+  [ROLLBACK, 'journal', 'rollback preflight'],
+  [ROLLBACK, 'tenant', 'rollback preflight'],
+  [ROLLBACK, 'unhealthy quotation', 'rollback'],
+  [ROLLBACK, 'quotation', 'recovery verification'],
+]) {
+  test(`${flag} withholds evidence on ${fault} damage during ${phase}`, () => {
     const observer = `
       import fs from 'node:fs';
       import child from 'node:child_process';
       import { syncBuiltinESMExports } from 'node:module';
       import { basename, dirname } from 'node:path';
       const fault = ${JSON.stringify(fault)};
+      const owner = { order: 'marketplace', journal: 'economic' }[fault] ?? 'procurement';
       const trace = (value) => fs.writeSync(3, value + '\\n');
-      const { writeFileSync } = fs;
+      const { writeFileSync, renameSync } = fs;
+      fs.renameSync = (from, to) => {
+        renameSync(from, to);
+        if (basename(to) === 'active.json') trace('select ' + JSON.parse(fs.readFileSync(to)).slot);
+      };
       let restored, archive;
       fs.writeFileSync = (file, data, options) => {
         if (file.endsWith('/rasta_procurement.dump')) {
@@ -119,7 +164,7 @@ for (const fault of ['archive', 'restore', 'quotation', 'tenant', 'retained back
           trace(dirname(dirname(file)));
           if (fault === 'archive') data[0] ^= 1;
         }
-        if (file.endsWith('/rasta_procurement/rows.json')) {
+        if (file.endsWith('/rasta_' + owner + '/rows.json')) {
           restored = file;
           trace('restore');
           if (fault === 'restore') throw new Error('private fixture failure');
@@ -129,18 +174,24 @@ for (const fault of ['archive', 'restore', 'quotation', 'tenant', 'retained back
       const { spawnSync } = child;
       let checked = false;
       child.spawnSync = (command, args, options) => {
-        const result = spawnSync(command, args, options);
-        if (args[0] !== 'start.mjs') return result;
+        if (args[0] !== 'start.mjs') return spawnSync(command, args, options);
         const slot = basename(dirname(dirname(options.cwd)));
+        if (slot === 'candidate' && ['misrouted', '503'].includes(fault)) options.env.DRILL_CANDIDATE = fault;
+        if (checked && fault === 'unhealthy quotation') options.env.DRILL_RESTORED_ROUTE = '503';
+        const result = spawnSync(command, args, options);
         trace(slot + (args[1] || ''));
-        if (checked && restored) {
+        const damage = ${phase === 'rollback preflight'} ? slot === 'candidate' : checked;
+        if (damage && restored && fault !== 'unhealthy quotation') {
           if (fault === 'retained backup') {
             const bytes = fs.readFileSync(archive);
             bytes[0] ^= 1;
             writeFileSync(archive, bytes);
           } else {
             const data = JSON.parse(fs.readFileSync(restored, 'utf8'));
+            if (fault === 'order') data.records[1][1].orderId = data.records[0][0].id;
+            if (fault === 'group') data.records[1][1].requestId = data.records[0][0].id;
             if (fault === 'quotation') data.records[1][3].amountMinor = data.records[0][3].amountMinor;
+            if (fault === 'journal') data.records[1][3].debitMinor = data.records[0][3].debitMinor;
             if (fault === 'tenant') data.rows[1][1] = data.rows[0][1];
             writeFileSync(restored, JSON.stringify(data));
           }
@@ -152,26 +203,24 @@ for (const fault of ['archive', 'restore', 'quotation', 'tenant', 'retained back
       syncBuiltinESMExports();
     `;
     const { status, stdout, stderr, output } = runCLI(
-      [OFFLINE],
+      [flag],
       ['--import', 'data:text/javascript,' + encodeURIComponent(observer)],
     );
     assert.equal(status, 1);
     assert.equal(stdout, '');
-    const late = fault !== 'archive' && fault !== 'restore';
-    const phase = late ? 'recovery verification' : 'restore';
     assert.equal(stderr, `Province rollback drill failed during ${phase}.\n`);
     assert.ok(output[3]);
     const [root, ...steps] = output[3].trim().split('\n');
     assert.match(basename(root), /^\.province-offline-/);
     assert.equal(existsSync(root), false);
-    assert.deepEqual(
-      steps,
-      late
-        ? ['restore', 'previous', 'candidate', 'previous--check', 'previous', 'altered']
-        : fault === 'restore'
-          ? ['restore']
-          : [],
-    );
+    const expected = fault === 'archive' ? [] : ['restore'];
+    if (phase !== 'restore')
+      expected.push('select previous', 'previous', 'select candidate', 'candidate');
+    if (phase === 'rollback' || phase === 'recovery verification')
+      expected.push('select previous', 'previous--check', 'previous');
+    if (phase === 'rollback preflight' || phase === 'recovery verification')
+      expected.push('altered');
+    assert.deepEqual(steps, expected);
   });
 }
 
@@ -275,6 +324,71 @@ for (const scenario of /** @type {const} */ (['good', 'misrouted', 'exposed', '5
   });
 }
 
+test('planned rollback requires a backup and cannot fall back to the unbacked seed', async () => {
+  let selections = 0;
+  await assert.rejects(
+    rollbackProvinceDrill(() => {
+      selections++;
+    }, 'planned-rollback'),
+    { message: 'Province rollback drill failed during restore.' },
+  );
+  assert.equal(selections, 0);
+});
+
+test('planned rollback rechecks data on both sides of the switch and boots the pinned original', async (t) => {
+  const runs = watchGateway(t);
+  const digest = 'b'.repeat(64);
+  const marker = createHash('sha256').update(Buffer.from(digest, 'hex')).digest('hex');
+  /** @type {ReturnType<typeof selection>[]} */
+  const slots = [];
+  /** @type {string[]} */
+  const checks = [];
+  let directory = '';
+  const report = await rollbackProvinceDrill(
+    (root) => {
+      directory = root;
+      slots.push(selection(root));
+    },
+    'planned-rollback',
+    {
+      async restore(plan) {
+        return {
+          databases: plan.requiredRestores.map(({ database }) => database),
+          dumpManifestSha256: 'a'.repeat(64),
+          markerDigest: digest,
+          async recheck() {
+            checks.push(selection(directory).slot + '/' + runs.length);
+          },
+        };
+      },
+    },
+  );
+  assert.equal(existsSync(directory), false);
+  assert.deepEqual(checks, ['candidate/2', 'previous/4']);
+  assert.deepEqual(
+    slots.map(({ slot }) => slot),
+    ['previous', 'candidate', 'previous'],
+  );
+  assert.deepEqual(slots[2], slots[0]);
+  assert.ok(report.recovery && 'replaced' in report.recovery);
+  assert.equal(report.recovery.pin, slots[0].pin);
+  assert.equal(report.recovery.replaced.pin, slots[1].pin);
+  assert.deepEqual(
+    runs.map(({ step }) => step),
+    ['previous', 'candidate', 'previous --check', 'previous'],
+  );
+  assert.deepEqual(JSON.parse(runs[1].stdout), [
+    ['/health', 200, 'candidate'],
+    ...[...ENABLED, REWARDS].map((path) => [path, 200, marker]),
+    ...DISABLED.map((path) => [path, 403, '']),
+  ]);
+  assert.deepEqual(JSON.parse(runs[3].stdout), [
+    ['/health', 200, 'previous'],
+    ...ENABLED.map((path) => [path, 200, marker]),
+    ...[REWARDS, ...DISABLED].map((path) => [path, 403, '']),
+  ]);
+});
+
 test('misrouted rollback rejects even a whitespace-only tenant change after reselection', async (t) => {
   const runs = watchGateway(t);
   let selections = 0;
@@ -367,9 +481,14 @@ const BACKUP_FIELDS = /** @type {const} */ ([
   'markerDigest',
   'databases',
   'profileDigest',
+  'pin',
+  'revision',
+  'requiredRestores',
 ]);
-for (const field of BACKUP_FIELDS) {
-  test(`a changed ${field} on reselection prevents restart`, async (t) => {
+/** @param {typeof BACKUP_FIELDS[number]} field @param {boolean} planned */
+function checkBackupChange(field, planned) {
+  const phase = planned ? 'rollback preflight' : 'rollback';
+  test(`a changed ${field} during ${phase} prevents restart`, async (t) => {
     const runs = watchGateway(t);
     let selections = 0;
     let rechecked = false;
@@ -380,7 +499,7 @@ for (const field of BACKUP_FIELDS) {
         () => {
           if (++selections === 3) tamper();
         },
-        'exposed',
+        planned ? 'planned-rollback' : 'exposed',
         {
           async restore(plan) {
             const receipt = {
@@ -389,10 +508,13 @@ for (const field of BACKUP_FIELDS) {
               markerDigest: 'b'.repeat(64),
               async recheck() {
                 rechecked = true;
+                if (planned) tamper();
               },
             };
             tamper = () => {
-              if (field === 'profileDigest') plan.binding.profileDigest = 'c'.repeat(64);
+              if (field === 'profileDigest' || field === 'pin' || field === 'revision')
+                plan.binding[field] = 'c'.repeat(plan.binding[field].length);
+              else if (field === 'requiredRestores') plan.requiredRestores.pop();
               else if (field === 'databases') receipt.databases.pop();
               else receipt[field] = 'c'.repeat(64);
             };
@@ -400,15 +522,19 @@ for (const field of BACKUP_FIELDS) {
           },
         },
       ),
-      { message: 'Province rollback drill failed during rollback.' },
+      { message: `Province rollback drill failed during ${phase}.` },
     );
-    assert.equal(selections, 3);
+    assert.equal(selections, planned ? 2 : 3);
     assert.deepEqual(
       runs.map(({ step }) => step),
       ['previous', 'candidate'],
     );
-    assert.equal(rechecked, false);
+    assert.equal(rechecked, planned);
   });
+}
+for (const field of BACKUP_FIELDS) {
+  checkBackupChange(field, false);
+  checkBackupChange(field, true);
 }
 
 test('an unexpected candidate selection error still restores the original and fails the drill', async () => {
