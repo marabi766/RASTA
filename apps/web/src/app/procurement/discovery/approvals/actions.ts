@@ -11,18 +11,13 @@ import {
   type DecisionResult,
   type ReviewResult,
 } from '@/server/rfq-approver-decision';
-import { readApproverContinuation } from '@/server/rfq-approver-inbox';
+import { approvalFilters, readApproverContinuation } from '@/server/rfq-approver-inbox';
 import { sessionAuthority } from '@/server/session-organization';
 
 const PAGE_LIMIT = 3;
-const MAX_BUYER_LENGTH = 52;
-const MAX_RFQ_LENGTH = 30;
-const fragment = z.string().regex(/^[A-Z0-9_-]*$/);
-const search = z.strictObject({
+const search = approvalFilters.extend({
   [CSRF_FIELD]: z.string(),
   href: z.string(),
-  buyer: fragment.max(MAX_BUYER_LENGTH),
-  rfq: fragment.max(MAX_RFQ_LENGTH),
 });
 
 export type MatchResult =
@@ -49,7 +44,7 @@ export async function submitNextMatch(form: FormData): Promise<MatchResult> {
   // Only the inbox reader may open a position or choose the gateway request.
   let nextHref = input.data.href;
   for (let count = 0; count < PAGE_LIMIT; count++) {
-    const page = await readApproverContinuation(session, nextHref);
+    const page = await readApproverContinuation(session, nextHref, { buyer, rfq });
     if (page.kind === 'INVALID') return page;
     if (page.kind === 'UNAVAILABLE') return { kind: 'UNAVAILABLE', nextHref };
     if (page.kind !== 'OK') return { kind: 'EXPIRED' };

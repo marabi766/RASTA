@@ -6,7 +6,7 @@ import {
   plainText,
   quotationSubmittedPayloadSchema,
 } from '@rasta/contracts';
-import { EncryptJWT, jwtDecrypt } from 'jose';
+import { EncryptJWT, jwtDecrypt, type JWTPayload } from 'jose';
 import { z } from 'zod';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import type { SessionRefusal } from '@/lib/session-refusal';
@@ -41,6 +41,14 @@ const REVIEW_RECORDED = 204;
 const approvalId = z.string().regex(/^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
 const cursor = z.strictObject({ approvalId, organizationId: organizationIdSchema });
 type Cursor = z.infer<typeof cursor>;
+const MAX_BUYER_LENGTH = 52;
+const MAX_RFQ_LENGTH = 30;
+const fragment = z.string().regex(/^[A-Z0-9_-]*$/);
+export const approvalFilters = z.strictObject({
+  buyer: fragment.max(MAX_BUYER_LENGTH),
+  rfq: fragment.max(MAX_RFQ_LENGTH),
+});
+type ApprovalFilters = z.infer<typeof approvalFilters>;
 const quotation = quotationSubmittedPayloadSchema.shape;
 const item = z.strictObject({
   approvalId,
@@ -71,6 +79,9 @@ type Inbox =
       kind: 'OK';
       items: (Approval & { refreshHref: string; review?: string })[];
       nextHref: string | null;
+      previousHref?: string;
+      firstHref?: string;
+      filters?: ApprovalFilters & { clearHref: string };
       returnHref: string | null;
       first: boolean;
     }
@@ -81,9 +92,20 @@ type Inbox =
 // ADR-070 §6. The buyer position is confidential and never chooses the acting authority.
 const HEADER = { alg: 'dir', enc: 'A256GCM' };
 const link = z.string().min(1).max(1024);
+// Keep one search window of page starts, never rows or nested continuation links.
+const MAX_PRIOR_POSITIONS = 3;
+const positionPayload = z.strictObject({
+  position: cursor.nullable(),
+  previous: z.array(cursor).max(MAX_PRIOR_POSITIONS).prefault([]),
+  filters: approvalFilters.optional(),
+  exp: z.int().positive(),
+});
+type Position = z.infer<typeof positionPayload>;
+// A selection wraps one encrypted cursor and still fits the inbox URL budget.
+const MAX_REFRESH_LENGTH = 1792;
 const query = z.union([
   z.strictObject({ cursor: link.optional() }),
-  z.strictObject({ refresh: link }),
+  z.strictObject({ refresh: z.string().min(1).max(MAX_REFRESH_LENGTH) }),
 ]);
 const selection = z.strictObject({
   approvalId,
@@ -124,26 +146,26 @@ function approverScope(session: WebSession): Scope | null {
   return { key, memberships: person.memberships };
 }
 
-async function readLink(
-  token: string,
-  key: Buffer,
-  claim: 'position' | 'selection' | 'review',
-): Promise<unknown> {
+async function readLink(token: string, key: Buffer): Promise<JWTPayload | null> {
   try {
     const { payload } = await jwtDecrypt(token, key, {
       keyManagementAlgorithms: [HEADER.alg],
       contentEncryptionAlgorithms: [HEADER.enc],
       requiredClaims: ['exp'],
     });
-    return payload[claim];
+    return payload;
   } catch {
     return null;
   }
 }
 
-async function readPosition(token: string, key: Buffer): Promise<Cursor | null> {
-  const position = cursor.safeParse(await readLink(token, key, 'position'));
+async function readPosition(token: string, key: Buffer): Promise<Position | null> {
+  const position = positionPayload.safeParse(await readLink(token, key));
   return position.success ? position.data : null;
+}
+
+async function sealPosition(key: Buffer, { exp, ...claims }: Position): Promise<string> {
+  return new EncryptJWT(claims).setProtectedHeader(HEADER).setExpirationTime(exp).encrypt(key);
 }
 
 // Approval IDs are buyer-scoped. Bind the entire schema-parsed, immutable round
@@ -207,6 +229,7 @@ export function approverInboxHref(session: WebSession): string {
 export async function readApproverContinuation(
   session: WebSession,
   href: string,
+  filters: ApprovalFilters,
 ): Promise<Inbox | { kind: 'INVALID' }> {
   if (!continuationHref.safeParse(href).success) return { kind: 'INVALID' };
   const params = new URLSearchParams(href.slice(INBOX_QUERY_PREFIX.length));
@@ -215,12 +238,13 @@ export async function readApproverContinuation(
     return { kind: 'EXPIRED' };
   const context = await pageParamsWithContext(session, Object.fromEntries(params));
   if (context.kind !== 'valid') return { kind: 'EXPIRED' };
-  return readApproverInbox(session, context);
+  return readApproverInbox(session, context, filters);
 }
 
 export async function readApproverInbox(
   session: WebSession,
   context: PageParamsResult,
+  search?: ApprovalFilters,
 ): Promise<Inbox> {
   const scope = approverScope(session);
   if (!scope) return { kind: 'FORBIDDEN' };
@@ -234,7 +258,7 @@ export async function readApproverInbox(
   try {
     if ('refresh' in params.data) {
       const selected = refreshSelection.safeParse(
-        await readLink(params.data.refresh, key, 'selection'),
+        (await readLink(params.data.refresh, key))?.['selection'],
       );
       if (!selected.success) return { kind: 'EXPIRED' };
       // The incoming position can expire before a renewed session's selection.
@@ -263,8 +287,10 @@ export async function readApproverInbox(
       };
     }
     const inboxCursor = params.data.cursor;
-    const after = inboxCursor ? await readPosition(inboxCursor, key) : null;
-    if (inboxCursor && !after) return { kind: 'EXPIRED' };
+    const incoming = inboxCursor ? await readPosition(inboxCursor, key) : null;
+    if (inboxCursor && !incoming) return { kind: 'EXPIRED' };
+    const after = incoming?.position ?? null;
+    if (search && !after) return { kind: 'EXPIRED' };
     const { data } = await callGateway<unknown>({
       correlationId,
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -287,24 +313,57 @@ export async function readApproverInbox(
       }
       previous = { approvalId, organizationId: terms.organizationId };
     }
-    let nextHref = null;
-    if (nextCursor) {
-      if (
-        !items.length ||
+    if (
+      nextCursor &&
+      (!items.length ||
         nextCursor.approvalId !== previous?.approvalId ||
-        nextCursor.organizationId !== previous.organizationId
-      )
-        return { kind: 'UNAVAILABLE', correlationId };
-      const encrypted = await new EncryptJWT({ position: nextCursor })
-        .setProtectedHeader(HEADER)
-        .setExpirationTime(session.accessTokenExpiresAt)
-        .encrypt(key);
-      nextHref = pageHref(session, INBOX_PATH, { cursor: encrypted });
-    }
-    const rows = await Promise.all(
-      items.map((entry) => withRefresh(session, key, entry, inboxCursor)),
+        nextCursor.organizationId !== previous.organizationId)
+    )
+      return { kind: 'UNAVAILABLE', correlationId };
+
+    // Only carry an explicitly submitted search. Never send its fragments to the gateway.
+    const history = incoming?.previous ?? [];
+    const filters = search ?? incoming?.filters;
+    const exp = Math.min(
+      incoming?.exp ?? session.accessTokenExpiresAt,
+      session.accessTokenExpiresAt,
     );
-    return { kind: 'OK', items: rows, nextHref, returnHref: null, first: !after };
+    async function href(
+      position: Cursor | null,
+      previous: Cursor[],
+      criteria?: ApprovalFilters,
+    ): Promise<string> {
+      const token = await sealPosition(key, { position, previous, filters: criteria, exp });
+      return pageHref(session, INBOX_PATH, { cursor: token });
+    }
+    const nextHref = nextCursor
+      ? await href(
+          nextCursor,
+          after ? [...history, after].slice(-MAX_PRIOR_POSITIONS) : [],
+          filters,
+        )
+      : null;
+    const prior = history.at(-1);
+    const previousHref = prior ? await href(prior, history.slice(0, -1), filters) : undefined;
+    const firstHref = after && filters ? await href(null, [], filters) : undefined;
+    const restored = filters && {
+      ...filters,
+      clearHref: after ? await href(after, history) : approverInboxHref(session),
+    };
+    const origin = search
+      ? await sealPosition(key, { position: after, previous: history, filters, exp })
+      : inboxCursor;
+    const rows = await Promise.all(items.map((entry) => withRefresh(session, key, entry, origin)));
+    return {
+      kind: 'OK',
+      items: rows,
+      nextHref,
+      previousHref,
+      firstHref,
+      filters: restored,
+      returnHref: null,
+      first: !after,
+    };
   } catch (error) {
     if (returnHref && error instanceof GatewayRequestError && error.status === 404)
       return { kind: 'STALE', returnHref };
@@ -332,7 +391,7 @@ export async function recordApprovalReview(
     return { kind: 'UNAVAILABLE' };
   const scope = approverScope(session);
   if (!scope) return { kind: 'UNAVAILABLE' };
-  const proof = selection.safeParse(await readLink(input.data.review, scope.key, 'review'));
+  const proof = selection.safeParse((await readLink(input.data.review, scope.key))?.['review']);
   if (!proof.success || !isBoundSubmissionId(proof.data.submissionId, session))
     return { kind: 'UNAVAILABLE' };
 

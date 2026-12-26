@@ -99,8 +99,10 @@ const items = Array.from({ length: 20 }, (_, i) => ({
 const last = items[19]!;
 const nextCursor = { approvalId: last.approvalId, organizationId: terms.organizationId };
 const previousCursor = { ...nextCursor, organizationId: 'ORG-' + 'A'.repeat(48) };
+const middleCursor = { ...nextCursor, organizationId: 'ORG-AX' };
 const path = '/v1/purchase-order-approvals';
 const secondPath = path + '?' + new URLSearchParams(previousCursor);
+const thirdPath = path + '?' + new URLSearchParams(middleCursor);
 
 async function render(params: Record<string, string | string[]>, review = false): Promise<string> {
   const markup = renderToStaticMarkup(
@@ -120,7 +122,8 @@ async function render(params: Record<string, string | string[]>, review = false)
   }
   const readOnly = content
     .replace(/<button[^>]*>تلاش دوباره<\/button>/g, '')
-    .replace(/<button type="button"[^>]*>پاک کردن فیلترها<\/button>/, '');
+    .replace(/<button type="button"[^>]*>پاک کردن فیلترها<\/button>/, '')
+    .replace(/<button type="button"[^>]*>یافتن مورد بعدی<\/button>/, '');
   expect(readOnly).not.toMatch(/<form|<button|decision/);
   return markup;
 }
@@ -178,6 +181,24 @@ async function secondPage(): Promise<Record<string, string>> {
   return cursorParams(await render({ ctx: pageContext(actor()) }));
 }
 
+async function thirdPage(): Promise<Record<string, string>> {
+  const second = await secondPage();
+  const middle = { ...last, terms: { ...terms, organizationId: middleCursor.organizationId } };
+  gateway.mockResolvedValueOnce(Response.json({ items: [middle], nextCursor: middleCursor }));
+  const html = await render(second);
+  expect(html).toContain(middleCursor.organizationId);
+  return cursorParams(html);
+}
+
+function navigationParams(html: string, label: string): Record<string, string> {
+  const links = [...html.matchAll(/<a [^>]*>([^<]+)<\/a>/g)].filter(([, text]) => text === label);
+  expect(links).toHaveLength(1);
+  const link = links[0]![0];
+  expect(link).toMatch(/referrerPolicy="no-referrer"/i);
+  expect(link).not.toContain(middleCursor.organizationId);
+  return cursorParams(link);
+}
+
 async function selectOnSecondPage(origin: Record<string, string>): Promise<Record<string, string>> {
   gateway.mockResolvedValueOnce(Response.json({ items: [last], nextCursor }));
   const queue = await render(origin);
@@ -222,7 +243,7 @@ async function selectLast(): Promise<Record<string, string>> {
   return refreshParams(html);
 }
 
-function expectOnlyReads(detailCount: number, listPath = path): void {
+function expectOnlyReads(detailCount: number, listPath = path, reviewer = actor()): void {
   expect(gateway.mock.calls.map(([url]) => String(url))).toEqual(
     [listPath, ...Array<string>(detailCount).fill(path + '/' + last.approvalId)].map(
       (p) => 'http://gateway.test:3000' + p,
@@ -233,7 +254,7 @@ function expectOnlyReads(detailCount: number, listPath = path): void {
     expect(init.body).toBeUndefined();
     const headers = new Headers(init.headers);
     expect(headers.get('x-organization-id')).toBe(authority);
-    expect(headers.get('authorization')).toBe('Bearer ' + actor().accessToken);
+    expect(headers.get('authorization')).toBe('Bearer ' + reviewer.accessToken);
     expect(headers.has('idempotency-key')).toBe(false);
   }
 }
@@ -245,7 +266,7 @@ function inboxParams(html: string, user: WebSession): Record<string, string> {
 }
 
 function returnParams(detail: string, origin?: Record<string, string>): Record<string, string> {
-  expect(detail).not.toMatch(/صفحه اول|صفحه بعد/);
+  expect(detail).not.toMatch(/صفحه اول|صفحه قبل|صفحه بعد/);
   const links = detail.match(/<a [^>]*>بازگشت به کارتابل<\/a>/g);
   expect(links).toHaveLength(1);
   const link = links![0]!;
@@ -398,6 +419,38 @@ it('expires both links with the original position even when the selection was is
       expect(html).not.toContain(origin.cursor);
       inboxParams(html, actor());
     }
+    expect(gateway).not.toHaveBeenCalled();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it('binds backward navigation to the original reviewer, login, authority and expiry', async () => {
+  const initial = actor();
+  session.mockResolvedValue(initial);
+  const third = await thirdPage();
+  const expiry = initial.accessTokenExpiresAt * 1000;
+  jest.useFakeTimers({ now: expiry - 1000 });
+  try {
+    session.mockResolvedValue(actor());
+    gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+    const previous = navigationParams(await render(third), 'صفحه قبل');
+    gateway.mockClear();
+    for (const user of [
+      actor('ORG-B'),
+      actor(authority, { rasta_uid: 'USR-OTHER' }),
+      actor(authority, { org_roles: ['ORG-A:ORGANIZATION_ADMIN'] }),
+      { ...actor(), csrfToken: 'new-session' },
+    ]) {
+      session.mockResolvedValue(user);
+      withheld(await render({ ...previous, ctx: pageContext(user) }));
+    }
+    session.mockResolvedValue(actor());
+    withheld(await render({ ...previous, cursor: 'x' + previous.cursor }));
+    jest.setSystemTime(expiry + 1000);
+    const expired = await render(previous);
+    withheld(expired);
+    expect(expired).toContain('پیوند صفحه معتبر نیست');
     expect(gateway).not.toHaveBeenCalled();
   } finally {
     jest.useRealTimers();
@@ -973,6 +1026,55 @@ describe('explicit review after detail refresh', () => {
       expect(adapter).toHaveBeenCalledTimes(1);
     });
 
+    it('reopens the preceding page with fresh authority after a third-page grant empties the queue', async () => {
+      const origin = await thirdPage();
+      gateway.mockResolvedValueOnce(Response.json({ items: [last], nextCursor: null }));
+      const params = refreshParams(await render(origin));
+      const { form, back } = await recordedForm({ params, origin });
+      gateway.mockResolvedValueOnce(Response.json(last));
+      adapter.mockResolvedValueOnce(Response.json(receipt));
+      await expect(submitDecision(form)).resolves.toEqual({
+        kind: 'CONFIRMED',
+        decision: 'APPROVED',
+      });
+
+      gateway.mockClear();
+      gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+      const returned = await render(back);
+      withheld(returned);
+      expectOnlyReads(0, thirdPath);
+      const previous = navigationParams(returned, 'صفحه قبل');
+      const renewed = actor(authority, { jti: 'renewed' });
+      session.mockResolvedValue(renewed);
+      gateway.mockClear();
+      const fresh = { ...last, terms: { ...terms, organizationId: 'ORG-AY' } };
+      gateway.mockResolvedValueOnce(Response.json({ items: [fresh], nextCursor: null }));
+      const html = await render(previous);
+      expect(html).toContain('ORG-AY');
+      expect(html).not.toContain(middleCursor.organizationId);
+      expect(html).not.toContain(terms.organizationId);
+      expect(html).toContain('صفحه اول');
+      expectOnlyReads(0, secondPath, renewed);
+
+      gateway.mockClear();
+      gateway.mockResolvedValueOnce(Response.json(fresh, { status: 403 }));
+      const revoked = await render(previous);
+      withheld(revoked);
+      expect(revoked).not.toMatch(/ORG-AX|ORG-AY|صفحه قبل|به‌روزرسانی این گام/);
+      expect(revoked).toContain('کارتابل برای سازمان یا نقش فعلی در دسترس نیست');
+      expectOnlyReads(0, secondPath, renewed);
+
+      const conflicted = actor(authority, { org_ids: [authority, terms.supplierOrganizationId] });
+      session.mockResolvedValue(conflicted);
+      gateway.mockClear();
+      gateway.mockResolvedValueOnce(Response.json({ items: [fresh], nextCursor: null }));
+      const hidden = await render(previous);
+      withheld(hidden);
+      expect(hidden).not.toContain('ORG-AY');
+      expectOnlyReads(0, secondPath, conflicted);
+      expect(adapter).toHaveBeenCalledTimes(1);
+    });
+
     it('leaves mismatched or over-disclosing receipts unresolved', async () => {
       const { form } = await recordedForm();
       for (const response of [
@@ -1098,11 +1200,115 @@ describe('explicit next match', () => {
     expect(refreshed).toContain(formatMoney(terms.amountMinor));
     gateway.mockClear();
     gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
-    withheld(await render(cursorParams(refreshed)));
+    const empty = await render(cursorParams(refreshed));
+    withheld(empty);
     expectOnlyReads(
       0,
       path + '?' + new URLSearchParams({ ...nextCursor, organizationId: 'ORG-HIDDEN' }),
     );
+  });
+
+  it('restores only submitted filters on a fresh previous page and clears them in place', async () => {
+    const form = search(inbox + new URLSearchParams(await firstPage()));
+    queuePage('ORG-HIDDEN');
+    const target = {
+      ...last,
+      terms: { ...terms, rfqId: 'RFQ_' + '7'.repeat(26), organizationId: 'ORG-TARGET' },
+    };
+    gateway.mockResolvedValueOnce(Response.json({ items: [target], nextCursor: null }));
+    const result = await submitNextMatch(form);
+    if (result.kind !== 'FOUND') throw new Error('missing match');
+    gateway.mockResolvedValueOnce(Response.json(target));
+    const selection = new URL(result.matches[0]!.refreshHref, 'http://localhost');
+    const detail = await render(Object.fromEntries(selection.searchParams));
+    gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+    const empty = await render(cursorParams(detail));
+    const previous = navigationParams(empty, 'صفحه قبل');
+    gateway.mockClear();
+    const fresh = { ...target, terms: { ...target.terms, organizationId: 'ORG-TARGET-NEW' } };
+    gateway.mockResolvedValueOnce(
+      Response.json({
+        items: [
+          { ...target, terms: { ...target.terms, organizationId: 'ORG-OTHER' } },
+          { ...last, terms: { ...terms, organizationId: 'ORG-TARGET-B' } },
+          fresh,
+        ],
+        nextCursor: { ...nextCursor, organizationId: fresh.terms.organizationId },
+      }),
+    );
+    const earlier = await render(previous);
+    expectOnlyReads(0, path + '?' + new URLSearchParams(nextCursor));
+    expect(earlier).toContain('value="G-TARGET"');
+    expect(earlier).toContain('value="RFQ_77"');
+    expect(earlier).toContain('۱ از ۳');
+    expect(earlier).toContain('ORG-TARGET-NEW');
+    expect(earlier).not.toMatch(/ORG-HIDDEN|ORG-OTHER|ORG-TARGET-B/);
+    expect(earlier).toContain('یافتن مورد بعدی');
+    const clear = navigationParams(earlier, 'پاک کردن فیلترها');
+    gateway.mockClear();
+    queuePage('ORG-OTHER');
+    const unfiltered = await render(clear);
+    expectOnlyReads(0, path + '?' + new URLSearchParams(nextCursor));
+    expect(unfiltered).toContain('ORG-OTHER');
+    expect(unfiltered.match(/type="search"[^>]*value=""/g)).toHaveLength(2);
+    expect(unfiltered).not.toContain('یافتن مورد بعدی');
+
+    const first = navigationParams(earlier, 'صفحه اول');
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(Response.json({ items: [last], nextCursor: null }));
+    const start = await render(first);
+    expectOnlyReads(0);
+    expect(start).toContain('value="G-TARGET"');
+    expect(start).toContain('value="RFQ_77"');
+    expect(start).toContain('در این صفحه گامی با این مشخصات پیدا نشد');
+    expect(start).not.toMatch(/صفحه اول|صفحه قبل|ORG-BUYER/);
+
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(Response.json(fresh, { status: 403 }));
+    const refused = await render(previous);
+    withheld(refused);
+    expect(refused).not.toMatch(/ORG-TARGET-NEW|صفحه قبل|صفحه اول/);
+    expectOnlyReads(0, path + '?' + new URLSearchParams(nextCursor));
+  });
+
+  it('keeps one search window of page starts within the link budget at maximum ID lengths', async () => {
+    const org = (letter: string): string => 'ORG-' + letter.repeat(48);
+    const buyer = org('Z');
+    const form = search(inbox + new URLSearchParams(await secondPage()));
+    form.set('buyer', buyer);
+    form.set('rfq', terms.rfqId);
+    for (const letter of ['B', 'C', 'D']) queuePage(org(letter));
+    const more = await submitNextMatch(form);
+    if (more.kind !== 'MORE') throw new Error('missing continuation');
+    form.set('href', more.nextHref);
+    queuePage(org('E'));
+    queuePage(buyer);
+    const result = await submitNextMatch(form);
+    if (result.kind !== 'FOUND') throw new Error('missing match');
+    const refresh = result.matches[0]!.refreshHref;
+    expect(refresh.length).toBeLessThanOrEqual(2048);
+    expectConfidential(refresh);
+    expect(refresh).not.toContain(buyer);
+    gateway.mockResolvedValueOnce(
+      Response.json({ ...last, terms: { ...terms, organizationId: buyer } }),
+    );
+    const detail = await render(
+      Object.fromEntries(new URL(refresh, 'http://localhost').searchParams),
+    );
+    let position = cursorParams(detail);
+    for (const letter of ['E', 'D', 'C', 'B']) {
+      gateway.mockClear();
+      gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+      const html = await render(position);
+      withheld(html);
+      expectOnlyReads(
+        0,
+        path + '?' + new URLSearchParams({ ...nextCursor, organizationId: org(letter) }),
+      );
+      expect(html).toContain('صفحه اول');
+      if (letter !== 'B') position = navigationParams(html, 'صفحه قبل');
+      else expect(html).not.toContain('صفحه قبل');
+    }
   });
 
   it('limits each click to three pages, retries the failed position and distinguishes exhaustion', async () => {
