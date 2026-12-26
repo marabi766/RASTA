@@ -277,6 +277,27 @@ describe('asset insurance', () => {
     },
   );
 
+  it('keeps the tenant-bound notification join separate from the replica lookup', () => {
+    const file = insurance + 'policy-standing.ts';
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = inventory.filter((row) => row.file === file);
+    expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
+    expect(reviewed).toHaveLength(2);
+    expect(reviewed[0]!.decision).toBe('has bound organization predicate');
+    expect(reviewed[1]!.decision).toMatch(/^platform-wide: internal asset standing response /);
+    for (const predicate of [
+      'p.asset_id = a.id',
+      'p.organization_id = a.organization_id',
+      'a.organization_id = ${organizationId}',
+      'a.id = ${assetId}',
+      'p.id = ${policyId}',
+    ]) {
+      const changed = sites(source.replace(predicate, 'TRUE'), file);
+      expect(changed).toHaveLength(2);
+      expect(unclassified(changed, reviewed)).toEqual([changed[0]]);
+    }
+  });
+
   it('does not authorize SQL execution through either expiry sweep mock reference', () => {
     const file = insurance + 'insurance.service.spec.ts';
     const source = readFileSync(join(root, file), 'utf8');
@@ -334,8 +355,10 @@ describe('economic purchase rewards', () => {
   });
 
   it.each<[string, string, number]>([
+    ['fixture-recovery-run.spec.ts', 'fixture.db.$executeRaw', 5],
+    ['fixture-recovery.spec.ts', 'db.$queryRaw', 2],
     ['purchase-points.spec.ts', 'tx.$executeRaw', 21],
-    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 50],
+    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 51],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
     ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 21],
   ])('does not extend mock reviews in %s to SQL calls', (name, reference, count) => {
