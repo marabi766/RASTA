@@ -24,6 +24,7 @@ import {
   RETURN_CANCEL_NOT_IN_PORTAL,
   RETURN_DONE_MESSAGES,
   RETURN_SHIPMENT_UNVERIFIED,
+  isReturnStatus,
   returnDispositionLabel,
   returnShipmentStatusLabel,
   returnStatusLabel,
@@ -318,17 +319,19 @@ function RefundNotice({
   const messages = {
     UNLINKED:
       'برای این بازگشت پروندهٔ بازپرداختی در تسویه ثبت نشده است. بازپرداخت به تصمیم جداگانه نیاز دارد.',
-    PENDING: 'پروندهٔ بازپرداخت در انتظار تصمیم است. هنوز اعتباری برای این پرونده ثبت نشده است.',
+    PENDING: 'پروندهٔ بازپرداخت در انتظار تصمیم است. ثبت اعتبار در کیف پول هنوز تأیید نشده است.',
     REJECTED: 'بازپرداخت این پرونده رد شده و اعتباری برای آن ثبت نشده است.',
     UNVERIFIED: 'وضعیت بازپرداخت قابل تأیید نیست. بسته شدن بازگشت کالا به معنی بازگشت وجه نیست.',
   };
+  const canRecheck =
+    refund.status === 'UNLINKED' || refund.status === 'PENDING' || refund.status === 'UNVERIFIED';
   return (
     <Alert
       tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'}
       className="mt-3"
       actions={
         <>
-          {refund.status === 'PENDING' || refund.status === 'UNVERIFIED' ? (
+          {canRecheck ? (
             <RefreshReturn
               pageHref={pageHref}
               context={context}
@@ -346,8 +349,9 @@ function RefundNotice({
       {refund.status === 'APPLIED' ? (
         <>
           <p>
-            در تسویهٔ نمایشی این سفارش، مبلغ <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> برای
-            این بازگشت به کیف پول خریدار برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
+            ثبت سند برگشت در دفتر کل تأیید شد. در تسویهٔ نمایشی این سفارش، مبلغ{' '}
+            <bdi>{formatMoney(refund.grossMinor, IRR)}</bdi> برای این بازگشت به کیف پول خریدار
+            برگشت. هیچ انتقال بانکی واقعی انجام نشده است.
           </p>
           <p className="mt-2">
             ارزش اقلام مرجوعی دریافت‌شده به قیمت خرید{' '}
@@ -356,7 +360,15 @@ function RefundNotice({
           </p>
         </>
       ) : (
-        messages[refund.status]
+        <>
+          <p>{messages[refund.status]}</p>
+          {canRecheck ? (
+            <p className="mt-2">
+              مبلغ بازپرداخت پس از تأیید سند برگشت در دفتر کل نمایش داده می‌شود. بررسی دوباره
+              درخواست بازپرداخت تازه‌ای ثبت نمی‌کند.
+            </p>
+          ) : null}
+        </>
       )}
     </Alert>
   );
@@ -410,6 +422,11 @@ export function ReturnDetailScreen({
   }
 
   const request = result.data;
+  const isOpen =
+    isReturnStatus(request.status) &&
+    request.status !== 'REJECTED' &&
+    request.status !== 'CANCELLED' &&
+    request.status !== 'RESOLVED';
   return (
     <div className="flex flex-col gap-4">
       {notice ? <Alert tone="success">{RETURN_DONE_MESSAGES[notice]}</Alert> : null}
@@ -443,6 +460,15 @@ export function ReturnDetailScreen({
           درخواست بازگشت بازپرداخت نیست: هیچ وضعیتی از آن وجهی جابه‌جا نمی‌کند و بازپرداخت از این
           صفحه ممکن نیست.
         </p>
+        {isOpen ? (
+          <div className="mt-3">
+            <RefreshReturn
+              pageHref={pageHref}
+              context={context}
+              label="بررسی دوبارهٔ وضعیت بازگشت کالا"
+            />
+          </div>
+        ) : null}
         {request.status === 'RESOLVED' && refund ? (
           <RefundNotice
             refund={refund}

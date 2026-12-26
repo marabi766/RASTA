@@ -26,6 +26,15 @@ export type ReturnRefund =
   | Exclude<Outcome, { status: 'APPLIED' }>
   | (Extract<Outcome, { status: 'APPLIED' }> & { readonly receivedValueMinor: string });
 
+function canReadReturnCredit(roles: readonly string[]): boolean {
+  return (
+    canReadReturns(roles) &&
+    rolesGuardAdmits(roles, SETTLEMENT_READ_ROLES) &&
+    moduleEnabled('parts') &&
+    provincePageEnabled('/settlements')
+  );
+}
+
 // Q-133(7) remains open. This is a ceiling for displaying existing evidence,
 // never an eligibility rule, a price proposal, or a command to move funds.
 function disposedValue(
@@ -117,8 +126,10 @@ export async function readReturnRefund(
   const caller = returnCallerOf(session);
   if (
     request.status !== 'RESOLVED' ||
+    !caller.organizationId ||
     caller.organizationId !== request.buyerOrganizationId ||
-    !rolesGuardAdmits(caller.roles, SETTLEMENT_READ_ROLES)
+    caller.organizationId === request.supplierOrganizationId ||
+    !canReadReturnCredit(caller.roles)
   )
     return null;
 
@@ -128,6 +139,8 @@ export async function readReturnRefund(
   const ceiling = disposedValue(request, order, shipments);
   if (ceiling === null || ceiling <= 0n) return unavailable;
 
+  // Only the settlement owner verifies this return's posted reversal journal
+  // before reporting APPLIED. A provider refund cannot establish that credit.
   const result = await fetchReturnReversal(session, order.economicSettlementId, id);
   if (result?.kind !== 'OK') return unavailable;
   const record = result.data;
@@ -138,13 +151,17 @@ export async function readReturnRefund(
     record.settlementId !== order.economicSettlementId ||
     record.payerOrganizationId !== order.buyerOrganizationId ||
     record.payeeOrganizationId !== order.supplierOrganizationId ||
-    record.grossAmountMinor !== order.totalAmountMinor ||
-    (record.outcome.status === 'APPLIED' && BigInt(record.outcome.grossMinor) > ceiling)
+    record.grossAmountMinor !== order.totalAmountMinor
   )
     return unavailable;
-  return record.outcome.status === 'APPLIED'
-    ? { ...record.outcome, receivedValueMinor: ceiling.toString() }
-    : record.outcome;
+  const { outcome } = record;
+  if (outcome.status !== 'APPLIED') return { status: outcome.status };
+  if (BigInt(outcome.grossMinor) > ceiling) return unavailable;
+  return {
+    status: outcome.status,
+    grossMinor: outcome.grossMinor,
+    receivedValueMinor: ceiling.toString(),
+  };
 }
 
 // Bound the extra reads on an order page. Never present a prefix as the total.
@@ -226,14 +243,7 @@ export async function readOrderReturnCredit(
   if (!requests.complete || !requests.items.some((request) => request.status === 'RESOLVED'))
     return null;
   const caller = returnCallerOf(session);
-  if (
-    !caller.organizationId ||
-    !canReadReturns(caller.roles) ||
-    !rolesGuardAdmits(caller.roles, SETTLEMENT_READ_ROLES) ||
-    !moduleEnabled('parts') ||
-    !provincePageEnabled('/settlements')
-  )
-    return null;
+  if (!caller.organizationId || !canReadReturnCredit(caller.roles)) return null;
   const resolved = resolvedReturns(requests, orderId, caller.organizationId);
   if (!resolved?.length) return null;
 
