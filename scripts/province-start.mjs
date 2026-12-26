@@ -1,5 +1,7 @@
 // @ts-check
 // Copied beside each application's production entry point.
+// Run `node start.mjs --check` there to validate the selection and runtime
+// settings without loading the application or testing service readiness.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -139,11 +141,15 @@ function checkRuntime(config, packageName, selection, env) {
   }
 }
 
-if (import.meta.main) {
+/** @param {string[]} args @returns {void} */
+function main(args) {
+  const checkOnly = args.length === 1 && args[0] === '--check';
   const require = createRequire(import.meta.url);
   process.env.NODE_ENV = 'production';
   let packageName;
   try {
+    // A mistyped or combined check flag must never start the application.
+    if (args.length && !checkOnly) throw new Error('Unexpected arguments.');
     if (process.cwd() !== import.meta.dirname) throw new Error('Unexpected working directory.');
     packageName = require('./package.json').name;
     const selection = JSON.parse(readFileSync('selection.json', 'utf8'));
@@ -153,6 +159,7 @@ if (import.meta.main) {
     process.stderr.write('Invalid province runtime configuration.\n');
     process.exit(1);
   }
+  if (checkOnly) return;
   if (packageName === WEB_PACKAGE) {
     const next = require.resolve('next/dist/bin/next');
     process.argv = [process.execPath, next, 'start', '--port', '3200'];
@@ -161,3 +168,5 @@ if (import.meta.main) {
     require('./dist/main.js');
   }
 }
+
+if (import.meta.main) main(process.argv.slice(2));
