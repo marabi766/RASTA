@@ -9,7 +9,7 @@ import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { mintSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
-import { submitPurchaseStatementRefresh } from './actions';
+import { purchaseHistoryAction, submitPurchaseStatementRefresh } from './actions';
 import RewardsPage from './page';
 import { PurchaseHistory } from './PurchaseHistory';
 
@@ -44,6 +44,7 @@ const first = { source: 'FIXTURE', items: [item], nextCursor: orderId };
 const start = 'نمایش سابقهٔ آزمایشی خرید';
 const more = 'صفحهٔ بعدی خریدها';
 const back = 'صفحهٔ قبلی خریدها';
+const refreshPage = 'به‌روزرسانی خریدهای این صفحه';
 const restart = 'نمایش از ابتدا';
 const secondOrder = {
   orderId: 'ORD_' + '2'.repeat(26),
@@ -85,7 +86,7 @@ async function showFirst(data = first): Promise<void> {
     <PurchaseHistory
       csrf={owner.csrfToken}
       submission={mintSubmissionId(owner)}
-      loadAction={readPurchaseHistory}
+      loadAction={purchaseHistoryAction}
     />,
   );
   expect(gateway).not.toHaveBeenCalled();
@@ -135,9 +136,7 @@ it('discards an expired continuation locally and restarts with a clean, empty fi
   expect(screen.queryByText(more)).toBeNull();
 });
 
-it('shows exact personal fixture points outside the balance and retries the same POST page', async () => {
-  await showFirst();
-  const call = gateway.mock.calls[0]![0];
+function expectFirstPageRequest(call: Parameters<typeof callGatewayWrite>[0]): void {
   expect(call.path).toBe('/v1/rewards/me/purchase/history');
   expect(call.method).toBe('POST');
   expect(call.idempotencyKey).toBeUndefined();
@@ -146,6 +145,11 @@ it('shows exact personal fixture points outside the balance and retries the same
     authorization: 'Bearer ' + member().accessToken,
     'x-organization-id': 'ORG-A',
   });
+}
+
+it('shows exact personal fixture points outside the balance and retries the same POST page', async () => {
+  await showFirst();
+  expectFirstPageRequest(gateway.mock.calls[0]![0]);
   expect(screen.getByText(/به موجودی پاداش شما اضافه نمی‌شوند/)).toBeInTheDocument();
   expect(screen.getByText('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۷')).toBeInTheDocument();
   expect(screen.getByText('−۴')).toBeInTheDocument();
@@ -232,22 +236,22 @@ it('drops all previous positions when starting over', async () => {
   expect(gateway.mock.calls[2]![0].body).toEqual({ limit: 5 });
 });
 
-it('refuses to go back after a tenant switch without dispatching or retaining navigation', async () => {
+it.each([back, refreshPage])('blocks %s locally after a tenant switch', async (action) => {
   await showSecond();
   session.mockResolvedValue(member('ORG-B'));
-  fireEvent.click(screen.getByText(back));
+  fireEvent.click(screen.getByRole('button', { name: action }));
   expect(await screen.findByRole('alert')).toHaveTextContent(/دسترسی/);
   expect(screen.queryByRole('button')).toBeNull();
   expect(screen.queryByRole('listitem')).toBeNull();
   expect(gateway).toHaveBeenCalledTimes(2);
 });
 
-it('clears the previous page when access is revoked without reflecting the upstream message', async () => {
+it.each([more, refreshPage])('clears rows and masks a denied %s', async (action) => {
   await showSecond();
   gateway.mockRejectedValueOnce(
     new GatewayRequestError(403, 'test', { code: 'FORBIDDEN', message: orderId }),
   );
-  fireEvent.click(screen.getByText(more));
+  fireEvent.click(screen.getByRole('button', { name: action }));
   expect(await screen.findByRole('alert')).toHaveTextContent(/دسترسی/);
   expect(screen.queryByRole('button')).toBeNull();
   expect(screen.queryByRole('listitem')).toBeNull();
@@ -322,6 +326,100 @@ const sameSuffix = {
   ],
   nextCursor: otherId,
 };
+
+it('refreshes every first-page total in one authenticated read despite identical suffixes', async () => {
+  await showFirst(sameSuffix);
+  reply({
+    source: 'FIXTURE',
+    items: [
+      { ...item, compensationPoints: '-5', netPoints: '9007199254740992' },
+      { ...sameSuffix.items[1]!, compensationPoints: '-50', netPoints: '0' },
+    ],
+  });
+  fireEvent.click(screen.getByRole('button', { name: refreshPage }));
+  expect(screen.getByRole('status')).toHaveTextContent('در حال دریافت سابقهٔ خرید');
+  expect(screen.queryByRole('listitem')).toBeNull();
+  expect(screen.queryByRole('button')).toBeNull();
+  await screen.findByText('−۵۰');
+  expect(
+    screen.getAllByRole('listitem').map((row) =>
+      within(row)
+        .getAllByRole('definition')
+        .map((value) => value.textContent),
+    ),
+  ).toEqual([
+    ['۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۷', '−۵', '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۲'],
+    ['۵۰', '−۵۰', '۰'],
+  ]);
+  expect(screen.queryByText(more)).toBeNull();
+  expect(screen.queryByText(back)).toBeNull();
+  expect(screen.queryByText(restart)).toBeNull();
+  expect(screen.getByRole('button', { name: refreshPage })).toBeEnabled();
+  expect(gateway).toHaveBeenCalledTimes(2);
+  expectFirstPageRequest(gateway.mock.calls[1]![0]);
+  for (const id of [orderId, otherId]) expect(document.body.innerHTML).not.toContain(id);
+});
+
+it('refreshes page two in place and follows its new next cursor', async () => {
+  await showSecond();
+  reply({
+    source: 'FIXTURE',
+    items: [
+      { ...secondOrder, compensationPoints: '-12', netPoints: '63' },
+      { ...item, orderId: otherId },
+    ],
+    nextCursor: otherId,
+  });
+  fireEvent.click(screen.getByRole('button', { name: refreshPage }));
+  await screen.findByText('−۱۲');
+  expect(screen.getByText('۶۳')).toBeInTheDocument();
+  expect(screen.getByText(back)).toBeEnabled();
+  expect(screen.getByText(restart)).toBeEnabled();
+
+  reply({ source: 'FIXTURE', items: [{ ...item, orderId: 'ORD_' + '3'.repeat(26) }] });
+  fireEvent.click(screen.getByText(more));
+  await screen.findByText('333333');
+  expect(gateway.mock.calls.slice(2).map(([call]) => call.body)).toEqual([
+    { limit: 5, cursor: orderId },
+    { limit: 5, cursor: otherId },
+  ]);
+});
+
+it('retries a failed page refresh at the same position and keeps the full path back', async () => {
+  await showSecond();
+  reply({ source: 'FIXTURE', items: [{ ...item, orderId: otherId }] });
+  fireEvent.click(screen.getByText(more));
+  await screen.findByText('−۴');
+
+  gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
+  fireEvent.click(screen.getByRole('button', { name: refreshPage }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/دریافت این صفحه/);
+  expect(screen.queryByRole('listitem')).toBeNull();
+  expect(screen.queryByText(refreshPage)).toBeNull();
+  expect(screen.getByText(restart)).toBeEnabled();
+
+  reply({
+    source: 'FIXTURE',
+    items: [{ ...item, orderId: otherId, compensationPoints: '-7', netPoints: '9007199254740990' }],
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره' }));
+  await screen.findByText('−۷');
+  expect(screen.getByText('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۰')).toBeInTheDocument();
+  expect(screen.queryByRole('alert')).toBeNull();
+  reply(second);
+  fireEvent.click(screen.getByText(back));
+  await screen.findByText('222222');
+  reply(first);
+  fireEvent.click(screen.getByText(back));
+  await screen.findByText('111111');
+  expect(screen.queryByText(back)).toBeNull();
+  expect(gateway.mock.calls.slice(3).map(([call]) => call.body)).toEqual([
+    { limit: 5, cursor: secondOrder.orderId },
+    { limit: 5, cursor: secondOrder.orderId },
+    { limit: 5, cursor: orderId },
+    { limit: 5 },
+  ]);
+});
 
 function expectChanges(row: HTMLElement, expected: [string, string, string]): void {
   const changes = within(within(row).getByLabelText(comparison));
@@ -420,6 +518,7 @@ it('reads just the selected order across later reversals even with identical mas
       screen.getByRole('button', { name: /به‌روزرسانی صورت‌حساب برای سفارش ردیف ۲/ }),
     );
     expect(screen.getByText(more)).toBeDisabled();
+    expect(screen.getByText(refreshPage)).toBeDisabled();
     expect(screen.queryByText('۵۰')).toBeNull();
     expect(await screen.findByText(expected)).toBeInTheDocument();
     expectChanges(rows[1]!, ['۰', difference, difference]);

@@ -207,7 +207,7 @@ export function PurchaseHistory({
 
   const page = result?.kind === 'page' ? result : null;
   const next = page?.next;
-  const retry = result?.kind === 'unavailable' ? result.trail : null;
+  const currentTrail = result?.kind === 'unavailable' ? result.trail : page?.trail;
   const error = result && result.kind !== 'loading' && result.kind !== 'page' ? result.kind : null;
   return (
     <section
@@ -270,17 +270,18 @@ export function PurchaseHistory({
                 صفحهٔ بعدی خریدها
               </Button>
             )}
-            {retry && (
+            {currentTrail && (
               <Button
                 type="button"
+                tone={page ? 'secondary' : 'primary'}
                 className="min-h-11"
                 disabled={busy}
-                onClick={() => void load(retry)}
+                onClick={() => void load(currentTrail)}
               >
-                تلاش دوباره
+                {page ? 'به‌روزرسانی خریدهای این صفحه' : 'تلاش دوباره'}
               </Button>
             )}
-            {(!retry || retry.length > 0) && (
+            {(!currentTrail || currentTrail.length > 0) && (
               <Button
                 type="button"
                 tone="secondary"
