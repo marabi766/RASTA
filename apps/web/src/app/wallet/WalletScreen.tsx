@@ -81,13 +81,13 @@ export interface WalletScreenProps {
     paymentId: string;
     paymentCursor?: string;
     mode: PaymentHistoryFilter;
-    refreshRequested: boolean;
+    paymentRefresh?: string;
   };
   readonly query: InContext<TransactionListQuery>;
   readonly csrfToken: string;
   readonly submissionId: string;
   readonly topUpState?: TopUpFormState;
-  readonly paymentRefreshFormId?: string;
+  readonly unresolvedPaymentsHref?: string;
   readonly releaseOutcome?: string;
 }
 
@@ -217,14 +217,13 @@ function ProviderRetry({
   query: InContext<TransactionListQuery>;
   retry: NonNullable<WalletScreenProps['providerRetry']>;
 }): JSX.Element {
-  // Alternate the flag so repeated GETs with the same fragment reload the page.
   const fields = {
     ...walletFilters(query),
     unresolved: retry.mode === 'unresolved' ? 'true' : undefined,
     pendingRefund: retry.mode === 'pendingRefund' ? 'true' : undefined,
     paymentCursor: retry.paymentCursor,
     paymentId: retry.paymentId,
-    paymentRefresh: retry.refreshRequested ? undefined : 'true',
+    paymentRefresh: retry.paymentRefresh,
   };
   return (
     <div id="payment-history" dir="rtl" className="space-y-2">
@@ -404,9 +403,9 @@ export function WalletScreen({
   csrfToken,
   submissionId,
   topUpState,
-  paymentRefreshFormId,
+  unresolvedPaymentsHref,
   releaseOutcome,
-}: WalletScreenProps) {
+}: WalletScreenProps): JSX.Element {
   const filtered = Boolean(query.status || query.transactionType);
   const releaseKey =
     topUpState && 'releaseToken' in topUpState ? topUpState.releaseToken : undefined;
@@ -463,6 +462,7 @@ export function WalletScreen({
                 walletId={wallet.data.id}
                 csrfToken={csrfToken}
                 releaseToken={releaseKey}
+                unresolvedPaymentsHref={unresolvedPaymentsHref}
               />
             ) : null}
             {scopeRejected ? (
@@ -483,7 +483,7 @@ export function WalletScreen({
                   csrfToken={csrfToken}
                   submissionId={submissionId}
                   initialState={topUpState}
-                  paymentRefreshFormId={paymentRefreshFormId}
+                  unresolvedPaymentsHref={unresolvedPaymentsHref}
                 />
               </>
             ) : provider.kind === 'UNAVAILABLE' && providerRetry ? (

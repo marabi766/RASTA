@@ -60,6 +60,30 @@ describe('TopUpForm', () => {
     expect(getByRole('button')).toBeDisabled();
   });
 
+  it('links an unconfirmed response to a read outside the locked form before a reload', async () => {
+    currentState = {
+      kind: 'UNCONFIRMED',
+      correlationId: 'COR_4',
+      submissionId: SUBMISSION,
+      values: { amountMinor: '1000' },
+    };
+    const href = '/wallet?unresolved=true&paymentRefresh=true&ctx=scope#payment-history';
+    const { container, getByRole } = render(
+      <TopUpForm
+        walletId="WLT_1"
+        csrfToken={CSRF}
+        submissionId={SUBMISSION}
+        unresolvedPaymentsHref={href}
+      />,
+    );
+    const link = getByRole('link', { name: /بررسی دوبارهٔ پرداخت‌های تعیین‌تکلیف‌نشده/ });
+    expect(link).toHaveAttribute('href', href);
+    expect(link.closest('form')).toBeNull();
+    expect(getByRole('button')).toBeDisabled();
+    expect(container).not.toHaveTextContent('رها کردن و ثبت درخواست تازه');
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
   it('has no card field, bank name or trust-badge wording — a simulation says so, not a payment box', () => {
     const { container } = renderForm();
     expect(container.querySelector('[name="cardNumber"]')).toBeNull();

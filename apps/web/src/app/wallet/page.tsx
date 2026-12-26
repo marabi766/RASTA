@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import type { JSX } from 'react';
+import { contextHref } from '@/lib/page-context';
 import { Alert, AppShell, ButtonLink, ErrorState, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import {
@@ -24,7 +25,7 @@ import {
   paymentId,
 } from '@/server/payment-intents';
 import { fetchRefundPaymentTarget, mayReadRefundQueue } from '@/server/refund-reconciliation';
-import { PAYMENT_REFRESH_FORM_ID, PaymentHistory } from './PaymentHistory';
+import { PaymentHistory } from './PaymentHistory';
 import { REVERSAL_VIEW } from './transaction-navigation';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
@@ -126,6 +127,9 @@ export default async function WalletPage({
 
   const selected = paymentId.safeParse(requestedId).data;
   const paymentCursor = paymentId.optional().safeParse(params.paymentCursor);
+  // An identical GET with a fragment can stay in the current document.
+  // Alternate a UI-only flag so each recheck reads the wallet again.
+  const paymentRefresh = params.paymentRefresh === 'true' ? undefined : 'true';
   const providerRetry =
     wallet.kind === 'OK' &&
     provider.kind === 'UNAVAILABLE' &&
@@ -139,19 +143,21 @@ export default async function WalletPage({
           paymentId: selected,
           paymentCursor: paymentCursor.data,
           mode: parsed.data,
-          refreshRequested: params.paymentRefresh === 'true',
+          paymentRefresh,
         }
       : undefined;
 
   const context = pageContext(session);
-  const screen = (
-    paymentRefreshFormId?: string,
-    paymentTransactions?: readonly string[],
-  ): JSX.Element => (
+  // A held request has no payment ID. Start at the first page of the scoped
+  // unresolved list, dropping every selection, filter and cursor from the return.
+  const unresolvedPaymentsHref = topUp
+    ? contextHref(context, '/wallet#payment-history', { unresolved: 'true', paymentRefresh })
+    : undefined;
+  const screen = (paymentTransactions?: readonly string[]): JSX.Element => (
     <WalletScreen
       scopeRejected={scope === 'rejected'}
       providerRetry={providerRetry}
-      paymentRefreshFormId={paymentRefreshFormId}
+      unresolvedPaymentsHref={unresolvedPaymentsHref}
       showReconciliation={mayReadRefundQueue(session)}
       wallet={wallet}
       holds={holds}
@@ -232,18 +238,14 @@ export default async function WalletPage({
     (payments.status === REQUEST_TIMEOUT || payments.status === TOO_MANY_REQUESTS)
       ? selected
       : undefined;
-  // A held submission has no payment ID. Recheck only the user's selection,
-  // never infer a match from the amount or release the hold based on a read.
+  // Only the history panel's own refresh may reopen the user's selection.
   const refreshPaymentId =
     selection?.result.kind === 'OK' || selection?.result.kind === 'UNAVAILABLE'
       ? selection.id
       : retryPaymentId;
   return shell(
     <>
-      {screen(
-        refreshPaymentId ? PAYMENT_REFRESH_FORM_ID : undefined,
-        paymentTransactionLinks(postings, selection, posting),
-      )}
+      {screen(paymentTransactionLinks(postings, selection, posting))}
       <PaymentHistory
         result={payments}
         offerLookup={
@@ -263,7 +265,7 @@ export default async function WalletPage({
         transactions={transactions.kind === 'OK' ? query : {}}
         context={context}
         mode={filter}
-        refreshRequested={params.paymentRefresh === 'true'}
+        paymentRefresh={paymentRefresh}
         showReversal={params.paymentView === REVERSAL_VIEW}
         restarted={filter !== 'all' && !!cursor && payments.kind === 'OK' && !payments.data.cursor}
       />

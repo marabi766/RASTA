@@ -1,7 +1,7 @@
 'use client';
 
 import { REQUEST_NOT_CHECKED } from '@/lib/request-not-checked';
-import { useActionState } from 'react';
+import { useActionState, type JSX } from 'react';
 
 import { Alert, Button, Field, controlClassName } from '@/ui';
 import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
@@ -10,7 +10,7 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { EMPTY_TOP_UP_FORM } from '@/lib/wallet-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 
-import { UnresolvedTopUpNotice } from './UnresolvedTopUpNotice';
+import { UnresolvedPaymentsLink, UnresolvedTopUpNotice } from './UnresolvedTopUpNotice';
 import { submitTopUp } from './actions';
 import { IDLE_TOP_UP_FORM, type TopUpFormState } from './form-state';
 
@@ -30,14 +30,14 @@ export function TopUpForm({
   csrfToken,
   submissionId,
   initialState = IDLE_TOP_UP_FORM,
-  paymentRefreshFormId,
+  unresolvedPaymentsHref,
 }: {
   walletId: string;
   csrfToken: string;
   submissionId: string;
   initialState?: TopUpFormState;
-  paymentRefreshFormId?: string;
-}) {
+  unresolvedPaymentsHref?: string;
+}): JSX.Element {
   const [state, action, pending] = useActionState(submitTopUp.bind(null, walletId), initialState);
 
   if (state.kind === 'DECLINED') {
@@ -92,8 +92,10 @@ export function TopUpForm({
           walletId={walletId}
           csrfToken={csrfToken}
           releaseToken={state.releaseToken}
-          paymentRefreshFormId={paymentRefreshFormId}
+          unresolvedPaymentsHref={unresolvedPaymentsHref}
         />
+      ) : held && unresolvedPaymentsHref ? (
+        <UnresolvedPaymentsLink href={unresolvedPaymentsHref} />
       ) : null}
       {form}
     </>

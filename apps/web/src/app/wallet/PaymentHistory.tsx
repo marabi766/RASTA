@@ -25,7 +25,6 @@ import { PaymentIdField } from './PaymentIdField';
 import { REVERSAL_VIEW, walletFilters, walletReversalHref } from './transaction-navigation';
 
 const HISTORY = '/wallet#payment-history';
-export const PAYMENT_REFRESH_FORM_ID = 'wallet-payment-refresh';
 type Progress = PaymentPage['items'][number]['progress'];
 const labels: Record<Progress, string> = {
   CREATED: 'درخواست افزایش موجودی ثبت شد',
@@ -281,7 +280,7 @@ export function PaymentHistory({
   context,
   mode,
   restarted,
-  refreshRequested,
+  paymentRefresh,
   showReversal,
 }: {
   result: ReadResult<PaymentPage>;
@@ -296,7 +295,7 @@ export function PaymentHistory({
   context: string;
   mode: PaymentHistoryFilter;
   restarted: boolean;
-  refreshRequested: boolean;
+  paymentRefresh?: string;
   showReversal: boolean;
 }): JSX.Element {
   const page = result.kind === 'OK' ? result.data : undefined;
@@ -326,9 +325,6 @@ export function PaymentHistory({
             : walletReversalHref(context, current, refreshSelection),
         }
       : undefined;
-  // An identical GET with a fragment can stay in the current document.
-  // Alternate a UI-only flag so each submit reads the wallet again.
-  const paymentRefresh = refreshRequested ? undefined : 'true';
   return (
     <Section
       headingId="payment-history"
@@ -365,7 +361,7 @@ export function PaymentHistory({
           >
             {pendingRefund ? 'نمایش همهٔ سوابق' : 'فقط بازپرداخت‌های ناتمام'}
           </ButtonLink>
-          <form id={PAYMENT_REFRESH_FORM_ID} method="get" action={HISTORY}>
+          <form method="get" action={HISTORY}>
             <ContextField context={context} />
             {historyFields({
               ...current,
@@ -387,6 +383,12 @@ export function PaymentHistory({
     >
       {restarted && <Alert>فهرست تغییر کرده است. صفحهٔ اول دوباره بارگذاری شد.</Alert>}
       {postingUnavailable && <Alert>اطلاعات پرداخت این تراکنش قابل تأیید نیست.</Alert>}
+      {unresolved && offerLookup && (
+        <Alert tone="warning">
+          این فهرست مربوط به کل کیف پول است. یکسان بودن مبلغ یا خالی بودن فهرست، نتیجهٔ درخواست
+          پیشین شما را مشخص نمی‌کند.
+        </Alert>
+      )}
       {offerLookup && (
         <form
           id="wallet-payment-lookup"
