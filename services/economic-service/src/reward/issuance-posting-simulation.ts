@@ -5,6 +5,11 @@ import { z } from 'zod';
 import { moduleSelected } from '../config/province-profile';
 import { invalidCursor } from '../shared/cursor';
 import { createRewardRuleSchema } from './dto';
+import {
+  orderedPostingEvidence,
+  type PostingEvidence,
+  type PostingRange,
+} from './fixture-posting-evidence';
 import { previewIssuancePoints } from './issuance-preview';
 import {
   canReadIssuanceHistory,
@@ -183,6 +188,24 @@ export class IssuancePostingFixtureStore {
       moduleSelected(this.owner.profile, 'insurance') &&
       moduleSelected(this.owner.profile, 'rewards')
     );
+  }
+
+  postingEvidence(input: unknown, range: PostingRange): PostingEvidence | null {
+    const scope = tenantScope.safeParse(input).data;
+    if (!scope || !this.canAccess(scope.organizationId)) return null;
+    const { organizationId } = scope;
+    const ids = this.issuanceIdsByOrganization.get(organizationId) ?? [];
+    const awards = this.awardsByOrganization.get(organizationId);
+    return orderedPostingEvidence(ids, range, (issuanceId, consumed) => {
+      const award = awards?.get(issuanceId);
+      if (!award) return null;
+      const evidence = award.reversal.checkpoint({
+        organizationId,
+        issuanceId,
+        beneficiaryUserId: award.beneficiaryUserId,
+      });
+      return evidence ? [award.grant, evidence.original, consumed ? evidence.offsets : null] : null;
+    });
   }
 
   /** Detached SYSTEM-only fixture for trusted local storage. Never an event payload. */
@@ -656,6 +679,10 @@ export class IssuancePostingSimulation {
 
   reconcile(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {
     return this.store.reconcile(input, asOf);
+  }
+
+  postingEvidence(scope: unknown, range: PostingRange): PostingEvidence | null {
+    return this.store.postingEvidence(scope, range);
   }
 
   reconcileTenant(input: unknown, asOf: Date): Promise<ReconciliationResult | null> {

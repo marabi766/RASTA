@@ -201,8 +201,8 @@ export class RewardFixtureJournal {
       const checkpoint = saved.checkpoint;
       if (
         checkpoint.organizationId !== organizationId ||
-        (checkpoint.purchases && !moduleSelected(profile, 'parts')) ||
-        (checkpoint.issuances && !moduleSelected(profile, 'insurance'))
+        (checkpoint.evidence.purchases !== null && !moduleSelected(profile, 'parts')) ||
+        (checkpoint.evidence.issuances !== null && !moduleSelected(profile, 'insurance'))
       )
         return null;
       return { ...saved, record };
@@ -261,11 +261,10 @@ export class RewardFixtureJournal {
       const save: SaveProgress = (next) => {
         if (
           !this.#allowed(organizationId) ||
-          this.env.RASTA_PROVINCE_PROFILE.provinceId !== provinceId ||
-          !persist(expected)
+          this.env.RASTA_PROVINCE_PROFILE.provinceId !== provinceId
         )
           return false;
-        if (!next) return this.store.remove(organizationId, expected);
+        if (!next) return persist(expected) && this.store.remove(organizationId, expected);
         const checkpoint = recovery.checkpoint(next);
         if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
         const record = encode(
@@ -273,6 +272,7 @@ export class RewardFixtureJournal {
         );
         if (
           Buffer.byteLength(record) > maxPendingFixtureBytes ||
+          !persist(expected) ||
           !this.store.replace(organizationId, expected, record)
         )
           return false;

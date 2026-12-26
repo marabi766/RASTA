@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { insuranceIssuanceSignalSchema, organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { type EconomicEnv, moduleSelected } from '../config/env';
@@ -21,8 +22,8 @@ import {
 } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
-type Purchases = Pick<PurchasePostingSimulation, 'reconcileTenant'>;
-type Issuances = Pick<IssuancePostingSimulation, 'reconcileTenant'>;
+type Purchases = Pick<PurchasePostingSimulation, 'reconcileTenant' | 'postingEvidence'>;
+type Issuances = Pick<IssuancePostingSimulation, 'reconcileTenant' | 'postingEvidence'>;
 type PurchaseResult = NonNullable<Awaited<ReturnType<Purchases['reconcileTenant']>>>;
 type IssuanceResult = NonNullable<Awaited<ReturnType<Issuances['reconcileTenant']>>>;
 
@@ -117,11 +118,18 @@ async function dispatchOrNull<T>(dispatch: () => Promise<T>): Promise<T | null> 
   }
 }
 
-const checkpointVersion = 1;
+const checkpointVersion = 2;
+// Null means disabled. Exhausted streams still have a history to verify.
+const postingCount = z.number().int().nonnegative().nullable();
 // Stored limits are mandatory. Applying a default could widen a pinned retry.
 export const recoveryCheckpoint = z
   .strictObject({
     version: z.literal(checkpointVersion),
+    evidence: z.strictObject({
+      purchases: postingCount,
+      issuances: postingCount,
+      digest: z.string().regex(/^[a-f0-9]{64}$/),
+    }),
     organizationId: organizationIdSchema,
     cutoff: z
       .number()
@@ -143,7 +151,8 @@ type Continuation = Readonly<{
   issuances: Page | null;
 }>;
 export type SaveProgress = (next: Continuation | null) => boolean;
-type RecoveryRequest = Readonly<{ position: Continuation; cutoff: number }>;
+type Streams = Readonly<{ purchases: boolean; issuances: boolean }>;
+type RecoveryRequest = Readonly<{ position: Continuation; cutoff: number; streams: Streams }>;
 type PageItems = {
   purchases: PurchaseResult['items'] | null;
   issuances: IssuanceResult['items'] | null;
@@ -221,16 +230,21 @@ export class RewardFixtureRecovery {
     const delivery = await this.#replay(batch, cutoff, env);
     if (!delivery) return null;
     if (delivery.retry) return { delivery, scan: null };
+    const streams = {
+      purchases: moduleSelected(profile, 'parts'),
+      issuances: moduleSelected(profile, 'insurance'),
+    };
     const position = this.#remember(
       {
         organizationId: batch.organizationId,
-        purchases: moduleSelected(profile, 'parts') ? { limit: batch.purchaseLimit } : null,
-        issuances: moduleSelected(profile, 'insurance') ? { limit: batch.issuanceLimit } : null,
+        purchases: streams.purchases ? { limit: batch.purchaseLimit } : null,
+        issuances: streams.issuances ? { limit: batch.issuanceLimit } : null,
       },
       cutoff,
+      streams,
     );
     if (save && !save(position)) return null;
-    const scan = await this.#run({ position, cutoff }, budget, save);
+    const scan = await this.#run({ position, cutoff, streams }, budget, save);
     return scan && { delivery, scan };
   }
 
@@ -276,6 +290,41 @@ export class RewardFixtureRecovery {
     return result;
   }
 
+  /** Bind both streams to one tenant and scan. Only counts and a digest leave the stores. */
+  #evidence(
+    { position: { organizationId, purchases, issuances }, cutoff, streams }: RecoveryRequest,
+    prior?: RecoveryCheckpoint['evidence'],
+  ): RecoveryCheckpoint['evidence'] | null {
+    const scope = { organizationId };
+    const orders = streams.purchases
+      ? this.purchases.postingEvidence(scope, {
+          page: purchases,
+          count: prior?.purchases ?? undefined,
+        })
+      : null;
+    const awards = streams.issuances
+      ? this.issuances.postingEvidence(scope, {
+          page: issuances,
+          count: prior?.issuances ?? undefined,
+        })
+      : null;
+    if ((streams.purchases && !orders) || (streams.issuances && !awards)) return null;
+    const digest = createHash('sha256')
+      .update(
+        JSON.stringify([
+          checkpointVersion,
+          organizationId,
+          cutoff,
+          purchases && [purchases.cursor, purchases.limit],
+          issuances && [issuances.cursor, issuances.limit],
+          orders,
+          awards,
+        ]),
+      )
+      .digest('hex');
+    return { purchases: orders?.count ?? null, issuances: awards?.count ?? null, digest };
+  }
+
   /** Detached JSON for trusted fixture storage only. Never accept event or API data. */
   checkpoint(input: unknown): RecoveryCheckpoint | null {
     if (!input || typeof input !== 'object') return null;
@@ -284,6 +333,7 @@ export class RewardFixtureRecovery {
     return (
       recoveryCheckpoint.safeParse({
         version: checkpointVersion,
+        evidence: this.#evidence(saved),
         cutoff: saved.cutoff,
         ...saved.position,
       }).data ?? null
@@ -297,16 +347,31 @@ export class RewardFixtureRecovery {
     if (!tenant || !canAccessPurchaseReservation(tenant.organizationId)) return null;
     const saved = recoveryCheckpoint.safeParse(checkpoint).data;
     if (!saved || saved.organizationId !== tenant.organizationId) return null;
-    return this.#remember(saved, saved.cutoff);
+    const streams = {
+      purchases: saved.evidence.purchases !== null,
+      issuances: saved.evidence.issuances !== null,
+    };
+    if ((saved.purchases && !streams.purchases) || (saved.issuances && !streams.issuances))
+      return null;
+    const current = this.#evidence(
+      { position: saved, cutoff: saved.cutoff, streams },
+      saved.evidence,
+    );
+    if (current?.digest !== saved.evidence.digest) return null;
+    return this.#remember(saved, saved.cutoff, streams);
   }
 
-  #remember({ organizationId, purchases, issuances }: Continuation, cutoff: number): Continuation {
+  #remember(
+    { organizationId, purchases, issuances }: Continuation,
+    cutoff: number,
+    streams: Streams,
+  ): Continuation {
     const position = Object.freeze({
       organizationId,
       purchases: purchases && Object.freeze(purchases),
       issuances: issuances && Object.freeze(issuances),
     });
-    this.#continuations.set(position, { position, cutoff });
+    this.#continuations.set(position, { position, cutoff, streams });
     return position;
   }
 
@@ -320,6 +385,7 @@ export class RewardFixtureRecovery {
     if (!initial) return null;
     return {
       cutoff,
+      streams: { purchases: true, issuances: true },
       position: {
         organizationId: initial.organizationId,
         purchases: { limit: initial.purchaseLimit },
@@ -331,7 +397,7 @@ export class RewardFixtureRecovery {
   async reconcileTenant(input: unknown, asOf: Date): Promise<Recovery | null> {
     const request = this.#request(input, asOf);
     if (!request) return null;
-    const result = await this.#reconcilePage(request.position, request.cutoff);
+    const result = await this.#reconcilePage(request);
     return result?.page ?? null;
   }
 
@@ -357,7 +423,7 @@ export class RewardFixtureRecovery {
     const pages: PageItems[] = [];
     let position = request.position;
     while (pages.length < budget) {
-      const result = await this.#reconcilePage(position, request.cutoff);
+      const result = await this.#reconcilePage({ ...request, position });
       if (!result) return null;
       const { next, ...items } = result.page;
       if (save && !save(next)) return null;
@@ -369,10 +435,11 @@ export class RewardFixtureRecovery {
     return { pages, stopReason: 'BUDGET_EXHAUSTED', next: position };
   }
 
-  async #reconcilePage(
-    request: Continuation,
-    cutoff: number,
-  ): Promise<{ page: Recovery; retry: boolean } | null> {
+  async #reconcilePage({
+    position: request,
+    cutoff,
+    streams,
+  }: RecoveryRequest): Promise<{ page: Recovery; retry: boolean } | null> {
     const { organizationId, purchases, issuances } = request;
     if (!canAccessPurchaseReservation(organizationId)) return null;
     const [orders, awards] = await Promise.all([
@@ -391,7 +458,11 @@ export class RewardFixtureRecovery {
     const nextAwards = issuances && awards && advance(issuances, awards);
     const next =
       nextOrders || nextAwards
-        ? this.#remember({ organizationId, purchases: nextOrders, issuances: nextAwards }, cutoff)
+        ? this.#remember(
+            { organizationId, purchases: nextOrders, issuances: nextAwards },
+            cutoff,
+            streams,
+          )
         : null;
     return {
       page: { purchases: orders?.items ?? null, issuances: awards?.items ?? null, next },
