@@ -48,6 +48,52 @@ function receiptToken(
   return `${nonce}:receipt-v1:${digest}`;
 }
 
+function assertReceipt(
+  receipt: string,
+  endpoint: string,
+  key: string,
+  status: number | null,
+  body: unknown,
+  recordedActor?: string,
+): void {
+  const [nonce] = receipt.split(':');
+  if (
+    !nonce ||
+    receipt !== receiptToken(nonce, getOrganizationId(), endpoint, key, status, body, recordedActor)
+  ) {
+    throw RastaError.internal('Inconsistent idempotency receipt');
+  }
+}
+
+function assertSameRequest(
+  existing: { requestHash: string; canonicalHash: string | null; actorHash: string | null },
+  { requestHash, canonicalHash, requireActor }: Fingerprints,
+  actorHash: string,
+): void {
+  // Another body, or another actor: a different request under the same key,
+  // refused alike and with nothing of the record (review of #287, finding
+  // 1). A record from before actors were bound has none; it is answered only
+  // through the replay guard, and only until it expires. Commands requiring
+  // actor attribution cannot accept those older records.
+  //
+  // The same body: the hash the previous release stored or compares, or —
+  // in either column — this one's canonical hash. A record the previous
+  // release wrote has no canonical hash: another spelling of it replays only
+  // when the stored body was itself canonical. The previous release refuses
+  // every other spelling; replaying one here is safe — what is replayed is
+  // what was executed — and its unchanged retry replays on both.
+  const sameBody =
+    existing.requestHash === requestHash ||
+    existing.requestHash === canonicalHash ||
+    existing.canonicalHash === canonicalHash;
+  if (
+    !sameBody ||
+    ((requireActor || existing.actorHash !== null) && existing.actorHash !== actorHash)
+  ) {
+    throw RastaError.idempotencyKeyReused();
+  }
+}
+
 // Only an old reservation (a bare randomUUID or null) may lack a digest.
 const LEGACY_NONCE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -187,6 +233,74 @@ export class IdempotencyStore {
     return hashRequestBody(body);
   }
 
+  private fingerprints(
+    body: unknown,
+    requireActor: boolean,
+    fingerprintVersion?: string,
+  ): Fingerprints {
+    const fingerprint = (value: unknown) =>
+      fingerprintVersion ? `${fingerprintVersion}:${this.hash(value)}` : this.hash(value);
+    // The request as it was validated and executed — the body as sent,
+    // wherever in `body` it is wrapped — hashed as the previous release
+    // hashes it. **Written** as `requestHash`, the one column that release
+    // compares, so the unchanged retry replays on whichever release it
+    // reaches during a rolling update or a rollback (Codex PR-747 r2, F3); and
+    // compared, so a key that release stored replays here (r1).
+    const requestHash = fingerprint(body);
+    // The same request in canonical form, when canonicalization changed it
+    // (`canonicalBodyPipe`): only hashed, never executed.
+    const canonical = canonicalForm(body);
+    return {
+      requireActor,
+      requestHash,
+      canonicalHash: canonical === undefined ? requestHash : fingerprint(canonical),
+    };
+  }
+
+  /**
+   * Read a completed, actor-bound success without ever reserving, expiring or
+   * executing the command. Callers must preauthorize the target before lookup.
+   * Neither a legacy response nor a matching domain record alone proves the key.
+   */
+  async readBoundReceipt<T, Evidence>(
+    endpoint: string,
+    key: string,
+    body: unknown,
+    options: {
+      mayReplay: ReplayGuard<T, Evidence>;
+      bindResponse: { recordedActor: (evidence: Evidence) => string };
+      stored: (answer: T, status: number | null, evidence: Evidence, verified?: true) => T;
+    },
+  ): Promise<T> {
+    const organizationId = getOrganizationId();
+    const existing = await this.prisma.client.idempotencyKey.findUnique({
+      where: { organizationId_endpoint_key: { organizationId, endpoint, key } },
+    });
+    if (
+      !existing ||
+      existing.expiresAt <= new Date() ||
+      existing.state !== 'COMPLETED' ||
+      existing.responseStatus === null ||
+      existing.responseStatus >= REFUSAL_STATUS_FLOOR ||
+      !existing.claimToken ||
+      LEGACY_NONCE.test(existing.claimToken)
+    ) {
+      throw RastaError.notFound('Receipt');
+    }
+    assertSameRequest(existing, this.fingerprints(body, true), this.hash(requestActor()));
+    const stored = existing.responseBody as T;
+    const evidence = await options.mayReplay(stored);
+    assertReceipt(
+      existing.claimToken,
+      endpoint,
+      key,
+      existing.responseStatus,
+      stored,
+      options.bindResponse.recordedActor(evidence),
+    );
+    return options.stored(stored, existing.responseStatus, evidence, true);
+  }
+
   /**
    * Reserves the key, or reports what to do instead.
    *
@@ -209,23 +323,7 @@ export class IdempotencyStore {
     fence?: Fence,
     requireActor = false,
   ): Promise<Claim> {
-    const fingerprint = (value: unknown) =>
-      fingerprintVersion ? `${fingerprintVersion}:${this.hash(value)}` : this.hash(value);
-    // The request as it was validated and executed — the body as sent,
-    // wherever in `body` it is wrapped — hashed as the previous release
-    // hashes it. **Written** as `requestHash`, the one column that release
-    // compares, so the unchanged retry replays on whichever release it
-    // reaches during a rolling update or a rollback (Codex PR-747 r2, F3); and
-    // compared, so a key that release stored replays here (r1).
-    const requestHash = fingerprint(body);
-    // The same request in canonical form, when canonicalization changed it
-    // (`canonicalBodyPipe`): only hashed, never executed.
-    const canonical = canonicalForm(body);
-    const fingerprints: Fingerprints = {
-      requireActor,
-      requestHash,
-      canonicalHash: canonical === undefined ? requestHash : fingerprint(canonical),
-    };
+    const fingerprints = this.fingerprints(body, requireActor, fingerprintVersion);
     const actorHash = this.hash(requestActor());
     const deadline = Date.now() + CLAIM_WAIT_MS;
     for (let attempt = 1; attempt <= CLAIM_ATTEMPTS; attempt += 1) {
@@ -287,11 +385,12 @@ export class IdempotencyStore {
   private async claimOnce(
     endpoint: string,
     key: string,
-    { requestHash, canonicalHash, requireActor }: Fingerprints,
+    fingerprints: Fingerprints,
     actorHash: string,
     deadline: number,
     fence?: Fence,
   ): Promise<Claim | typeof RETRY_CLAIM> {
+    const { requestHash, canonicalHash } = fingerprints;
     const organizationId = getOrganizationId();
     const now = new Date();
     const expiresAt = new Date(
@@ -353,29 +452,7 @@ export class IdempotencyStore {
       return RETRY_CLAIM;
     }
 
-    // Another body, or another actor: a different request under the same key,
-    // refused alike and with nothing of the record (review of #287, finding
-    // 1). A record from before actors were bound has none; it is answered only
-    // through the replay guard, and only until it expires. Commands requiring
-    // actor attribution cannot accept those older records.
-    //
-    // The same body: the hash the previous release stored or compares, or —
-    // in either column — this one's canonical hash. A record the previous
-    // release wrote has no canonical hash: another spelling of it replays only
-    // when the stored body was itself canonical. The previous release refuses
-    // every other spelling; replaying one here is safe — what is replayed is
-    // what was executed — and its unchanged retry replays on both.
-    const sameBody =
-      existing.requestHash === requestHash ||
-      existing.requestHash === canonicalHash ||
-      existing.canonicalHash === canonicalHash;
-    if (
-      !sameBody ||
-      ((requireActor || existing.actorHash !== null) && existing.actorHash !== actorHash)
-    ) {
-      throw RastaError.idempotencyKeyReused();
-    }
-
+    assertSameRequest(existing, fingerprints, actorHash);
     if (existing.state === 'IN_PROGRESS') throw inFlight(endpoint);
 
     idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
@@ -546,24 +623,10 @@ export class IdempotencyStore {
       }
       const recordedActor = attributed ? binding.recordedActor(evidence) : undefined;
       if (claim.receipt !== undefined) {
-        const [nonce] = claim.receipt.split(':');
-        if (
-          !nonce ||
-          !options.bindResponse ||
-          !options.stored ||
-          claim.receipt !==
-            receiptToken(
-              nonce,
-              getOrganizationId(),
-              endpoint,
-              key,
-              claim.status,
-              claim.body,
-              recordedActor,
-            )
-        ) {
+        if (!options.bindResponse || !options.stored) {
           throw RastaError.internal('Inconsistent idempotency receipt');
         }
+        assertReceipt(claim.receipt, endpoint, key, claim.status, claim.body, recordedActor);
         return options.stored(claim.body as T, claim.status, evidence, true);
       }
       // Legacy keys have no receipt digest. Require direct attribution.

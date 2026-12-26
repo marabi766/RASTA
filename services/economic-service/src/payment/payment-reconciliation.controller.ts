@@ -18,6 +18,8 @@ import { assertNotAuditor } from '../access/access';
 import {
   PaymentReconciliationOperator,
   reconciliationReceipt,
+  resolutionReceipt,
+  type ResolutionReceipt,
   type EscalatedReconciliationPage,
   type OperatorActor,
   type RequeueReceipt,
@@ -35,6 +37,13 @@ import {
   type OperatorDecisionDto,
   type ProposeResolutionDto,
 } from './dto';
+
+interface ResolutionRequest {
+  endpoint: string;
+  key: string;
+  body: unknown;
+  options: ReturnType<typeof reconciliationReceipt<ResolutionView>>;
+}
 
 /**
  * The operator path for an unfinished refund the reconciler escalated
@@ -174,17 +183,65 @@ export class PaymentReconciliationController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(proposeResolutionSchema)) dto: ProposeResolutionDto,
   ): Promise<ResolutionView> {
-    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
+    const { endpoint, key, body, options } = await this.proposalRequest(id, idempotencyKey, dto);
     return this.idempotency.run<ResolutionView, ResolutionView>(
-      'POST /v1/payment-intents/:id/reconciliation/resolutions',
+      endpoint,
       key,
-      targeted(id, boundTo(actor, dto)),
+      body,
       200,
       (answer) => this.operator.propose(id, dto, answer),
-      reconciliationReceipt<ResolutionView>(actor, mayReplay, (stored) =>
+      options,
+    );
+  }
+
+  @Post(':id/reconciliation/resolutions/receipt')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN')
+  @ApiOperation({
+    summary: 'Check a lost four-eyes proposal response without submitting a decision',
+    description: 'Read only. Supply the original Idempotency-Key and identical proposal body.',
+  })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Verified submissionId, operation, paymentIntentId, resolutionId and recordedAt only',
+  })
+  @ApiResponse({ status: 403, description: 'Current resolver access required' })
+  @ApiResponse({
+    status: 404,
+    description: 'No completed, verifiable receipt in this organization',
+  })
+  @ApiResponse({ status: 409, description: 'The key belongs to a different request or actor' })
+  async proposalReceipt(
+    @Param('id') id: string,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body(canonicalBodyPipe(proposeResolutionSchema)) dto: ProposeResolutionDto,
+  ): Promise<ResolutionReceipt> {
+    const { endpoint, key, body, options } = await this.proposalRequest(id, idempotencyKey, dto);
+    const view = await this.idempotency.readBoundReceipt<ResolutionView, ResolutionView>(
+      endpoint,
+      key,
+      body,
+      options,
+    );
+    return resolutionReceipt(key, 'propose', view);
+  }
+
+  private async proposalRequest(
+    id: string,
+    idempotencyKey: string | undefined,
+    dto: ProposeResolutionDto,
+  ): Promise<ResolutionRequest> {
+    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
+    return {
+      endpoint: 'POST /v1/payment-intents/:id/reconciliation/resolutions',
+      key,
+      body: targeted(id, boundTo(actor, dto)),
+      options: reconciliationReceipt<ResolutionView>(actor, mayReplay, (stored) =>
         this.operator.resolutionEvidence(id, actor, dto, stored),
       ),
-    );
+    };
   }
 
   @Post(':id/reconciliation/resolutions/:resolutionId/approve')
@@ -235,14 +292,74 @@ export class PaymentReconciliationController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(operatorDecisionSchema)) dto: OperatorDecisionDto,
   ): Promise<ResolutionView> {
-    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id, resolutionId);
+    const { endpoint, key, body, options } = await this.rejectionRequest(
+      id,
+      resolutionId,
+      idempotencyKey,
+      dto,
+    );
     return this.idempotency.run<ResolutionView, ResolutionView>(
-      'POST /v1/payment-intents/:id/reconciliation/resolutions/:resolutionId/reject',
+      endpoint,
       key,
-      targeted(`${id}/${resolutionId}`, boundTo(actor, dto)),
+      body,
       200,
       (answer) => this.operator.reject(id, resolutionId, dto.reason, answer),
-      reconciliationReceipt<ResolutionView>(actor, mayReplay, (stored) =>
+      options,
+    );
+  }
+
+  @Post(':id/reconciliation/resolutions/:resolutionId/reject/receipt')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN')
+  @ApiOperation({
+    summary: 'Check a lost four-eyes rejection response without submitting a decision',
+    description: 'Read only. Supply the original Idempotency-Key and identical rejection body.',
+  })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Verified submissionId, operation, paymentIntentId, resolutionId and recordedAt only',
+  })
+  @ApiResponse({ status: 403, description: 'Current resolver access required' })
+  @ApiResponse({
+    status: 404,
+    description: 'No completed, verifiable receipt in this organization',
+  })
+  @ApiResponse({ status: 409, description: 'The key belongs to a different request or actor' })
+  async rejectionReceipt(
+    @Param('id') id: string,
+    @Param('resolutionId') resolutionId: string,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body(canonicalBodyPipe(operatorDecisionSchema)) dto: OperatorDecisionDto,
+  ): Promise<ResolutionReceipt> {
+    const { endpoint, key, body, options } = await this.rejectionRequest(
+      id,
+      resolutionId,
+      idempotencyKey,
+      dto,
+    );
+    const view = await this.idempotency.readBoundReceipt<ResolutionView, ResolutionView>(
+      endpoint,
+      key,
+      body,
+      options,
+    );
+    return resolutionReceipt(key, 'reject', view);
+  }
+
+  private async rejectionRequest(
+    id: string,
+    resolutionId: string,
+    idempotencyKey: string | undefined,
+    dto: OperatorDecisionDto,
+  ): Promise<ResolutionRequest> {
+    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id, resolutionId);
+    return {
+      endpoint: 'POST /v1/payment-intents/:id/reconciliation/resolutions/:resolutionId/reject',
+      key,
+      body: targeted(`${id}/${resolutionId}`, boundTo(actor, dto)),
+      options: reconciliationReceipt<ResolutionView>(actor, mayReplay, (stored) =>
         this.operator.resolutionEvidence(
           id,
           actor,
@@ -250,7 +367,7 @@ export class PaymentReconciliationController {
           stored,
         ),
       ),
-    );
+    };
   }
 }
 

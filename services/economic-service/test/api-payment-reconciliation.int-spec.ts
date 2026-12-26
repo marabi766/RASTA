@@ -614,6 +614,64 @@ describe('payment reconciliation operator routes (HTTP)', () => {
     expect(replayed.body.id).toBe(first.body.id);
   });
 
+  it('checks lost proposal and rejection responses without creating either decision on a miss', async () => {
+    const intentId = await escalated();
+    const proposal = await reviewedProposal(intentId);
+    const proposals = `${base(intentId)}/resolutions`;
+    const proposeKey = id('recon-status-proposal');
+    const rejectKey = id('recon-status-rejection');
+    const decision = { reason: 'Wrong payment on this statement' };
+    const post = (path: string, token: string, key: string, body: object) =>
+      request(http)
+        .post(path)
+        .set('authorization', as(token))
+        .set('idempotency-key', key)
+        .send(body);
+
+    await post(`${proposals}/receipt`, alice, proposeKey, proposal).expect(404);
+    const { body: proposed } = await post(proposals, alice, proposeKey, proposal).expect(200);
+    const reject = `${proposals}/${proposed.id}/reject`;
+    await post(`${reject}/receipt`, bob, rejectKey, decision).expect(404);
+    const { body: rejected } = await post(reject, bob, rejectKey, decision).expect(200);
+
+    for (const [command, actor, otherActor, key, body, operation, recordedAt] of [
+      [proposals, alice, bob, proposeKey, proposal, 'propose', proposed.proposedAt],
+      [reject, bob, alice, rejectKey, decision, 'reject', rejected.decidedAt],
+    ] as const) {
+      const path = `${command}/receipt`;
+      await request(http).post(path).send(body).expect(401);
+      await request(http).post(path).set('authorization', as(actor)).send(body).expect(400);
+      await post(path, actor, key, { ...body, organizationId: other }).expect(400);
+      await post(path, actor, key, { ...body, reason: 'conflicting reason' }).expect(409);
+      await post(path, actor, id('unrelated-key'), body).expect(404);
+      for (const [token, status] of [
+        [otherActor, 409],
+        [refunder, 403],
+        [auditor(org), 403],
+        [mallory, 404],
+      ] as const) {
+        const denied = await post(path, token, key, body).expect(status);
+        for (const value of [key, proposal.evidenceReference, proposal.reason, decision.reason]) {
+          expect(JSON.stringify(denied.body)).not.toContain(value);
+        }
+      }
+      const proof = await post(path, actor, key, body).expect(200);
+      expect(proof.headers['cache-control']).toContain('no-store');
+      expect(proof.body).toStrictEqual({
+        operation,
+        submissionId: key,
+        paymentIntentId: intentId,
+        resolutionId: proposed.id,
+        recordedAt,
+      });
+    }
+    const view = await request(http)
+      .get(base(intentId))
+      .set('authorization', as(alice))
+      .expect(200);
+    expect(view.body.resolutions).toEqual([rejected]);
+  });
+
   it('refuses AUDITOR and a role below the ceiling, and answers 404 across tenants', async () => {
     const intentId = await escalated();
     const proposal = await reviewedProposal(intentId);

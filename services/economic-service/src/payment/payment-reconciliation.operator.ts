@@ -75,6 +75,33 @@ export interface ResolutionView {
   decisionReason: string | null;
 }
 
+export interface ResolutionReceipt {
+  submissionId: string;
+  operation: 'propose' | 'reject';
+  paymentIntentId: string;
+  resolutionId: string;
+  recordedAt: string;
+}
+
+/** Never return the reason, evidence, identities or a later resolver's decision. */
+export function resolutionReceipt(
+  submissionId: string,
+  operation: ResolutionReceipt['operation'],
+  view: ResolutionView,
+): ResolutionReceipt {
+  const proposing = operation === 'propose';
+  if (!view.fourEyes || view.status !== (proposing ? 'PENDING_APPROVAL' : 'REJECTED')) {
+    throw RastaError.notFound('Receipt');
+  }
+  return {
+    submissionId,
+    operation,
+    paymentIntentId: view.paymentIntentId,
+    resolutionId: view.id,
+    recordedAt: historicalTime(proposing ? view.proposedAt : view.decidedAt),
+  };
+}
+
 export interface EscalatedReconciliationPage {
   items: Array<{
     id: string;
