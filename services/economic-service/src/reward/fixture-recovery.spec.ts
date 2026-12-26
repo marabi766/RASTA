@@ -357,6 +357,70 @@ function retainedFixture() {
 }
 
 describe('retained initial reward signals', () => {
+  it('skips rule lookup for a pre-award revocation after restart and retries only a new claim', () =>
+    runWithContext(system, async () => {
+      const { issuanceStore, readIssuance, issued } = retainedFixture();
+      const scope = { organizationId };
+      const key = { ...scope, issuanceId: issued.issuanceId };
+      readIssuance.mockResolvedValueOnce({
+        ...issued,
+        status: 'REVOKED',
+        revokedAt: '2026-04-01T00:00:00Z',
+      });
+      await expect(issuanceStore.deliverRevocation(key, asOf)).resolves.toStrictEqual({
+        status: 'RETAINED',
+        addedPoints: 0,
+      });
+
+      const saved: unknown = JSON.parse(JSON.stringify(issuanceStore.checkpoint(scope)));
+      const fresh = retainedFixture();
+      const restored = IssuancePostingFixtureStore.restore(
+        fresh.issuanceStore.owner,
+        scope,
+        saved,
+        asOf,
+        fresh.resolveFixture,
+      );
+      if (!restored) throw new Error('Missing restored issuance fixture');
+      const recovery = new RewardFixtureRecovery(
+        fresh.purchases,
+        new IssuancePostingSimulation(restored),
+      );
+      const next = rows[1].award;
+      const issuances = [key, next].map(({ issuanceId }) => ({
+        organizationId,
+        issuanceId,
+        status: 'ISSUED',
+      }));
+      const replay = () =>
+        recovery.replayRetained({ ...scope, purchases: [], issuances }, asOf, env);
+      fresh.readIssuance.mockImplementation(async (_tenant: string, issuanceId: string) => ({
+        ...issued,
+        issuanceId,
+      }));
+      fresh.resolveFixture.mockImplementationOnce(() => {
+        throw new Error('private fixture detail');
+      });
+      const refused = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+      expect(await replay()).toStrictEqual({
+        purchases: [],
+        issuances: [refused, { status: 'REFUSED', reason: 'RULE_UNAVAILABLE' }],
+        retry: true,
+      });
+      expect(await replay()).toStrictEqual({
+        purchases: [],
+        issuances: [refused, { status: 'SIMULATED', addedPoints: points, frozenPoints: points }],
+        retry: false,
+      });
+      expect(fresh.readIssuance.mock.calls).toStrictEqual(
+        [key, next, key, next].map(({ issuanceId }) => [organizationId, issuanceId]),
+      );
+      const nextRecord = { ...issued, ...next };
+      expect(fresh.resolveFixture.mock.calls).toStrictEqual([[nextRecord], [nextRecord]]);
+      expect(restored.reversal(rows[0].award)).toBeNull();
+      expect(restored.reversal(next)?.balance(next)?.netPoints).toBe(points);
+    }));
+
   it('finds missing awards outside posted history and rechecks duplicates without extra credit', () =>
     runWithContext(system, async () => {
       const { recovery, replay, balances, resolveSettlement, readIssuance } = retainedFixture();

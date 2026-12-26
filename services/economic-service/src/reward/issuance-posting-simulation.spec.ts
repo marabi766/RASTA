@@ -102,6 +102,57 @@ describe('SYSTEM issuance store recovery', () => {
   const key = { ...tenant, issuanceId };
   const duplicate = { status: 'REPLAY', addedPoints: 0 };
 
+  it('isolates restored personal statements when tenants share an issuance ID', async () => {
+    const { store, simulate, readIssuance } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    readIssuance.mockResolvedValueOnce(revoked);
+    await expect(
+      runWithContext(principal(), () => store.deliverRevocation(key, asOf)),
+    ).resolves.toStrictEqual({ status: 'SIMULATED', addedPoints: -50 });
+    const foreign = { ...request, organizationId: otherTenant };
+    readIssuance.mockResolvedValueOnce({ ...issued, ...foreign });
+    await expect(
+      simulate(foreign, {
+        rule: { ...rule, organizationId: otherTenant },
+        usage: { ...usage, organizationId: otherTenant, usedPoints: 70 },
+      }),
+    ).resolves.toStrictEqual(partial);
+
+    const fresh = setup();
+    for (const [current, other, expected] of [
+      [
+        organizationId,
+        otherTenant,
+        { originalPoints: '50', compensationPoints: '-50', remainingPoints: '0' },
+      ],
+      [
+        otherTenant,
+        organizationId,
+        { originalPoints: '30', compensationPoints: '0', remainingPoints: '30' },
+      ],
+    ] as const) {
+      const restored = runWithContext(principal(current), () => {
+        const scope = { organizationId: current };
+        const saved: unknown = JSON.parse(JSON.stringify(store.checkpoint(scope)));
+        return IssuancePostingFixtureStore.restore(fresh.store.owner, scope, saved, asOf);
+      });
+      if (!restored) throw new Error('restore failed');
+      const reader = {
+        ...principal(current),
+        authType: 'USER' as const,
+        roles: ['DRIVER'],
+        platformUserId: true,
+        userId: beneficiaryUserId,
+      };
+      const read = () => restored.myStatement(issuanceId);
+      expect(runWithContext(reader, read)).toStrictEqual(expected);
+      expect(runWithContext({ ...reader, organizationId: other }, read)).toBeNull();
+      expect(runWithContext({ ...reader, userId: otherUser }, read)).toBeNull();
+      expect(() => runWithContext(principal(current), read)).toThrow();
+    }
+    expect(fresh.readIssuance).not.toHaveBeenCalled();
+  });
+
   it('reopens the original bucket and ordered history without regranting or offsetting twice', () =>
     runWithContext(principal(), async () => {
       const { simulate, readIssuance, store } = setup();

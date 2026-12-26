@@ -474,6 +474,10 @@ export class IssuancePostingFixtureStore {
     // authorize an issuance, including a replay of the compensated award.
     if (record.status !== 'ISSUED' || !this.canAccess(organizationId)) return conflict;
 
+    // A late ISSUED read cannot reopen a retained revocation. Looking up
+    // terms here could stall the rest of the batch on a resolver outage.
+    if (this.revokedBeforeAward.get(organizationId)?.has(key.issuanceId)) return conflict;
+
     // Only a new award needs terms. Recheck the owner on every delivery, but
     // never reprice a frozen award against a later rule or usage snapshot.
     const prior = this.awardsByOrganization.get(organizationId)?.get(key.issuanceId);
