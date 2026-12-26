@@ -32,11 +32,12 @@ export interface PendingFixtureStore {
   readPurchases(organizationId: string): string | null | undefined;
   readIssuances(organizationId: string): string | null | undefined;
   /** Compare the pending revision and all enabled histories in one write.
-   * Omit disabled streams. A null record can only confirm an empty history. */
+   * Omit disabled streams. A null record can only confirm an empty history.
+   * A scan restart replaces pending in that same conditional write. */
   savePostings(
     organizationId: string,
     pending: string,
-    changes: { purchases?: PostingChange; issuances?: PostingChange },
+    changes: { purchases?: PostingChange; issuances?: PostingChange; replacePending?: string },
   ): boolean;
 }
 
@@ -84,6 +85,16 @@ type JournalRun =
 // This checksum does not authenticate a store.
 function encode(body: string): string {
   return createHash('sha256').update(body).digest('hex') + '\n' + body;
+}
+
+function scanRecord(
+  provinceId: string,
+  checkpoint: z.infer<typeof recoveryCheckpoint>,
+): string | null {
+  const record = encode(
+    JSON.stringify({ version, revisionId: randomUUID(), provinceId, checkpoint }),
+  );
+  return Buffer.byteLength(record) <= maxPendingFixtureBytes ? record : null;
 }
 
 function decode(record: string): unknown {
@@ -161,7 +172,8 @@ export class RewardFixtureJournal {
     organizationId: string,
     provinceId: string,
     recovery: RewardFixtureRecovery,
-  ): ((pending: string) => boolean) | null {
+    minimum?: z.infer<typeof recoveryCheckpoint>['evidence'],
+  ): ((pending: string, replacePending?: string) => boolean) | null {
     const scope = { organizationId };
     const parts = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts');
     const insurance = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'insurance');
@@ -174,7 +186,9 @@ export class RewardFixtureJournal {
       issuanceBytes === null ? null : completedIssuances.parse(decode(issuanceBytes));
     if (
       (purchases && purchases.provinceId !== provinceId) ||
-      (issuances && issuances.provinceId !== provinceId)
+      (issuances && issuances.provinceId !== provinceId) ||
+      (purchases?.checkpoint.postings.length ?? 0) < (minimum?.purchases ?? 0) ||
+      (issuances?.checkpoint.awards.length ?? 0) < (minimum?.issuances ?? 0)
     )
       return null;
     let previousPurchases: unknown = purchases?.checkpoint;
@@ -192,7 +206,7 @@ export class RewardFixtureJournal {
     if (!collect()) return null;
     const serialize = (checkpoint: unknown) =>
       encode(JSON.stringify({ version, provinceId, checkpoint }));
-    return (pending) => {
+    return (pending, replacePending) => {
       const profile = this.env.RASTA_PROVINCE_PROFILE;
       if (
         !this.#allowed(organizationId) ||
@@ -213,6 +227,7 @@ export class RewardFixtureJournal {
         (purchaseRecord && Buffer.byteLength(purchaseRecord) > maxPendingFixtureBytes) ||
         (issuanceRecord && Buffer.byteLength(issuanceRecord) > maxPendingFixtureBytes) ||
         !this.store.savePostings(organizationId, pending, {
+          ...(replacePending !== undefined && { replacePending }),
           ...(parts && { purchases: { expected: expectedPurchases, record: purchaseRecord } }),
           ...(insurance && { issuances: { expected: expectedIssuances, record: issuanceRecord } }),
         })
@@ -309,7 +324,31 @@ export class RewardFixtureJournal {
     }
   }
 
-  /** Deliver a staged batch, then scan at most maxPages. A restart reads
+  /** Explicit local recovery only. Replace the exact interrupted scan and
+   * its histories together. The next run starts at page one without delivery. */
+  restartScan(scope: unknown, recovery: RewardFixtureRecovery): boolean {
+    try {
+      const saved = this.#load(scope);
+      if (!saved || !('checkpoint' in saved)) return false;
+      const { organizationId } = saved.checkpoint;
+      const persist = this.#preparePostings(
+        organizationId,
+        saved.provinceId,
+        recovery,
+        saved.checkpoint.evidence,
+      );
+      if (!persist) return false;
+      const checkpoint = recovery.restartScan({ organizationId }, saved.checkpoint);
+      if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
+      const record = scanRecord(saved.provinceId, checkpoint);
+      return !!record && persist(saved.record, record);
+    } catch {
+      // Keep the previous revision private and available for a later retry.
+      return false;
+    }
+  }
+
+  /** Deliver a staged batch, then scan at most maxPages. A resume reads
    * only the remaining streams at the original cutoff. Keep the last
    * committed record on errors, and clear it only after exhaustion. */
   async run(
@@ -322,7 +361,12 @@ export class RewardFixtureJournal {
       if (!saved) return null;
       const { provinceId } = saved;
       const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
-      const persist = this.#preparePostings(organizationId, provinceId, recovery);
+      const persist = this.#preparePostings(
+        organizationId,
+        provinceId,
+        recovery,
+        'checkpoint' in saved ? saved.checkpoint.evidence : undefined,
+      );
       if (!persist) return null;
       let expected = saved.record;
       const save: SaveProgress = (next) => {
@@ -334,14 +378,8 @@ export class RewardFixtureJournal {
         if (!next) return persist(expected) && this.store.remove(organizationId, expected);
         const checkpoint = recovery.checkpoint(next);
         if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
-        const record = encode(
-          JSON.stringify({ version, revisionId: randomUUID(), provinceId, checkpoint }),
-        );
-        if (
-          Buffer.byteLength(record) > maxPendingFixtureBytes ||
-          !persist(expected) ||
-          !this.store.replace(organizationId, expected, record)
-        )
+        const record = scanRecord(provinceId, checkpoint);
+        if (!record || !persist(expected) || !this.store.replace(organizationId, expected, record))
           return false;
         expected = record;
         return true;

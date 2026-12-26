@@ -119,6 +119,8 @@ async function dispatchOrNull<T>(dispatch: () => Promise<T>): Promise<T | null> 
 }
 
 const checkpointVersion = 2;
+// An exhausted stream no longer carries its original page limit.
+const reopenedPageLimit = 1;
 // Null means disabled. Exhausted streams still have a history to verify.
 const postingCount = z.number().int().nonnegative().nullable();
 // Stored limits are mandatory. Applying a default could widen a pinned retry.
@@ -303,7 +305,7 @@ export class RewardFixtureRecovery {
   /** Bind both streams to one tenant and scan. Only counts and a digest leave the stores. */
   #evidence(
     { position: { organizationId, purchases, issuances }, cutoff, streams }: RecoveryRequest,
-    prior?: RecoveryCheckpoint['evidence'],
+    prior?: Pick<RecoveryCheckpoint['evidence'], 'purchases' | 'issuances'>,
   ): RecoveryCheckpoint['evidence'] | null {
     const scope = { organizationId };
     const orders = streams.purchases
@@ -350,9 +352,11 @@ export class RewardFixtureRecovery {
     );
   }
 
-  /** Supply the expected tenant independently. Restore the backing fixture
-   * stores in their original posting order before resuming the scan. */
-  restore(scope: unknown, checkpoint: unknown): Continuation | null {
+  #verifyScan(
+    scope: unknown,
+    checkpoint: unknown,
+    mode: 'resume' | 'restart',
+  ): { saved: RecoveryCheckpoint; streams: Streams } | null {
     const tenant = tenantScope.safeParse(scope).data;
     if (!tenant || !canAccessPurchaseReservation(tenant.organizationId)) return null;
     const saved = recoveryCheckpoint.safeParse(checkpoint).data;
@@ -363,12 +367,53 @@ export class RewardFixtureRecovery {
     };
     if ((saved.purchases && !streams.purchases) || (saved.issuances && !streams.issuances))
       return null;
+    // An unfinished stream can reach appended rows. An exhausted one cannot,
+    // so only an explicit restart may verify just its original prefix.
+    const { purchases, issuances, digest } = saved.evidence;
     const current = this.#evidence(
       { position: saved, cutoff: saved.cutoff, streams },
-      saved.evidence,
+      {
+        purchases: saved.purchases || mode === 'restart' ? purchases : null,
+        issuances: saved.issuances || mode === 'restart' ? issuances : null,
+      },
     );
-    if (current?.digest !== saved.evidence.digest) return null;
+    if (
+      current?.digest !== digest ||
+      current.purchases !== purchases ||
+      current.issuances !== issuances
+    )
+      return null;
+    return { saved, streams };
+  }
+
+  /** Supply the expected tenant independently. Restore the backing fixture
+   * stores in their original posting order before resuming the scan. */
+  restore(scope: unknown, checkpoint: unknown): Continuation | null {
+    const verified = this.#verifyScan(scope, checkpoint, 'resume');
+    if (!verified) return null;
+    const { saved, streams } = verified;
     return this.#remember(saved, saved.cutoff, streams);
+  }
+
+  /** Rewind both original streams after a verified append. Pin fresh evidence
+   * at the original cutoff without reading owners or applying compensation. */
+  restartScan(scope: unknown, checkpoint: unknown): RecoveryCheckpoint | null {
+    const verified = this.#verifyScan(scope, checkpoint, 'restart');
+    if (!verified) return null;
+    const { saved, streams } = verified;
+    const position = {
+      organizationId: saved.organizationId,
+      purchases: streams.purchases ? { limit: saved.purchases?.limit ?? reopenedPageLimit } : null,
+      issuances: streams.issuances ? { limit: saved.issuances?.limit ?? reopenedPageLimit } : null,
+    };
+    const fresh = this.checkpoint(this.#remember(position, saved.cutoff, streams));
+    if (!fresh) return null;
+    const before = saved.evidence;
+    const after = fresh.evidence;
+    return (after.purchases ?? 0) > (before.purchases ?? 0) ||
+      (after.issuances ?? 0) > (before.issuances ?? 0)
+      ? fresh
+      : null;
   }
 
   #remember(

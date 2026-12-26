@@ -177,7 +177,7 @@ export function openPendingFixtureStore(directory: string): PendingFixtureStore 
       return update(organizationId, (row) => {
         if (!row.pending || row.pending !== pending || (!changes.purchases && !changes.issuances))
           return null;
-        const next = { ...row };
+        const next = { ...row, pending: changes.replacePending ?? row.pending };
         for (const key of ['purchases', 'issuances'] as const) {
           const change = changes[key];
           if (!change) continue;
