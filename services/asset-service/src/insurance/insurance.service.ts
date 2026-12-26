@@ -6,7 +6,10 @@ import { MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
 import { referenceId } from '@rasta/contracts/dist/common/text';
 import type { DocumentLink } from './policy-list';
 import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quotes';
-import { InsuranceQuoteComparison } from './insurance-quote-comparison';
+import {
+  InsuranceQuoteComparison,
+  type LocalInsuranceQuoteAdapters,
+} from './insurance-quote-comparison';
 import {
   INSURANCE_QUOTE_ROLES,
   FixtureInsuranceComparison,
@@ -1316,6 +1319,7 @@ export function createInsuranceService(
   localFixture?: Readonly<{ directory: string; scenario?: FixtureDispatchScenario }>,
   newSaleProvider?: NewSaleProvider,
   renewalProvider?: RenewalIssuanceProvider,
+  localQuotes?: LocalInsuranceQuoteAdapters,
 ): InsuranceService {
   const profile =
     env.profile && !env.profile.modules.includes('insurance')
@@ -1326,7 +1330,7 @@ export function createInsuranceService(
     assets,
     env.EXPIRY_WARNING_DAYS,
     profile,
-    FixtureInsuranceComparison.forProfile(profile),
+    FixtureInsuranceComparison.forProfile(profile, localQuotes),
     fixtureVerification,
     localFixture && {
       acknowledgements: new LocalFixtureAcknowledgements(localFixture.directory),

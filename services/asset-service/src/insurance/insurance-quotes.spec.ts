@@ -27,7 +27,10 @@ import {
   type TransferInsurancePolicy,
 } from './ownership';
 import { FixtureInsuranceComparison, type InsuranceQuoteResponse } from './insurance-quotes';
-import { InsuranceQuoteComparison } from './insurance-quote-comparison';
+import {
+  InsuranceQuoteComparison,
+  type LocalInsuranceQuoteAdapters,
+} from './insurance-quote-comparison';
 
 const now = new Date('2028-02-28T23:59:59.999Z');
 const expectedWindow: InsuranceWindow = {
@@ -150,6 +153,7 @@ function service(
 }
 
 describe('asynchronous local comparisons', () => {
+  const profile = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(enabled);
   const timeoutMs = 100;
   const replyMs = timeoutMs - 1;
   const asset = {
@@ -191,6 +195,59 @@ describe('asynchronous local comparisons', () => {
   });
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it('requires both adapters when explicitly configured and respects the profile gate', () => {
+    const sampleA = { quote: jest.fn() };
+    // @ts-expect-error A server caller without type checks can omit a required slot.
+    const incomplete: LocalInsuranceQuoteAdapters = { sampleA };
+    expect(FixtureInsuranceComparison.forProfile(undefined, incomplete)).toBeUndefined();
+    expect(() => FixtureInsuranceComparison.forProfile(profile, incomplete)).toThrow(
+      'Invalid local quote adapter',
+    );
+    expect(() =>
+      FixtureInsuranceComparison.forProfile(profile, { sampleA, sampleB: sampleA, timeoutMs: 0 }),
+    ).toThrow('Invalid quote timeout');
+    expect(sampleA.quote).not.toHaveBeenCalled();
+  });
+
+  it('keeps the bound slots and isolates a timeout without substituting a fixed offer', async () => {
+    const slow = jest.fn(() => new Promise<never>(() => undefined));
+    const fast = jest.fn(delayed);
+    const adapters = { sampleA: { quote: slow }, sampleB: { quote: fast }, timeoutMs };
+    const comparison = FixtureInsuranceComparison.forProfile(profile, adapters);
+    if (!comparison) throw new Error('Expected enabled comparison');
+    adapters.sampleB.quote = jest.fn();
+    const pending = compare(comparison);
+    await jest.advanceTimersByTimeAsync(timeoutMs);
+    await expect(pending).resolves.toEqual({
+      source: 'FIXTURE',
+      window: expectedWindow,
+      offers: { sampleA: unavailable, sampleB: offer },
+    });
+    expect(slow).toHaveBeenCalledWith(expectedWindow);
+    expect(fast).toHaveBeenCalledWith(expectedWindow);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('checks requested and returned windows on the explicitly bound path', async () => {
+    const invalid = { ...expectedWindow, validTo: expectedWindow.validFrom };
+    const malformed = jest.fn(() => ({ window: invalid, offer }));
+    const shifted = jest.fn(() => ({ window: renewalWindow, offer }));
+    const comparison = FixtureInsuranceComparison.forProfile(profile, {
+      sampleA: { quote: malformed },
+      sampleB: { quote: shifted },
+    });
+    if (!comparison) throw new Error('Expected enabled comparison');
+    await expect(comparison.compareWindow(invalid)).rejects.toThrow('Invalid quote window');
+    expect(malformed).not.toHaveBeenCalled();
+    expect(shifted).not.toHaveBeenCalled();
+    await expect(comparison.compareWindow(expectedWindow)).resolves.toEqual({
+      source: 'FIXTURE',
+      window: expectedWindow,
+      offers: { sampleA: unavailable, sampleB: unavailable },
+    });
+    expect(jest.getTimerCount()).toBe(0);
   });
 
   it.each([0, -1, 1.5, Infinity, 2 ** 31])('rejects invalid timer budget %s', (budget) => {
