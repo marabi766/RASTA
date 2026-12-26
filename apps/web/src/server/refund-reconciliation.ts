@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ID_PREFIXES, seedIdSchema, ULID_REGEX } from '@rasta/contracts';
+import { ULID_REGEX } from '@rasta/contracts';
 import { z } from 'zod';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
@@ -9,6 +9,7 @@ import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError, type GatewayResponse } from './gateway';
 import { utcInstant } from './instant';
 import { pageHref, type PageParamsResult } from './page-context';
+import { paymentId, pendingRefund, precedes, type PaymentRow } from './payment-intents';
 import { tokenPerson } from './realm-roles';
 import { rolesGuardAdmits } from './roles-guard';
 import { open, seal, type WebSession } from './session';
@@ -42,7 +43,20 @@ const refundPaymentFields = z.object({
 });
 export type RefundPaymentFields = z.infer<typeof refundPaymentFields>;
 const selectionPayload = z.object({ snapshot: z.string() });
-const paymentId = seedIdSchema(ID_PREFIXES.payment);
+const PAYMENT_CASE_PURPOSE = 'wallet-payment-refund-case';
+const paymentCaseQuery = z.strictObject({ refundCase: z.string() });
+const paymentCaseLink = z.object({ target: z.string() });
+const paymentCaseTarget = z.strictObject({
+  paymentIntentId: paymentId,
+  createdAt: utcInstant,
+  refunded: z.boolean(),
+});
+const refundResolution = z.enum([
+  'REFUNDED',
+  'REFUND_DECLINED',
+  'REFUND_NOT_REACHED',
+  'NOTHING_TO_RECONCILE',
+]);
 const PROPOSE_PURPOSE = 'wallet-refund-propose';
 const proposalTicket = decisionTicket
   .omit({ baseline: true })
@@ -223,31 +237,23 @@ function readReconciliation(
   });
 }
 
-async function readDetail(
-  session: WebSession,
-  row: Escalation,
-): Promise<{ kind: 'OK'; detail: RefundDetail } | Exclude<RefundQueue, { kind: 'OK' }>> {
-  const response = await readReconciliation(session, row.paymentIntentId);
-  const parsed = reconciliation.safeParse(response.data);
-  const malformed = { kind: 'MALFORMED', correlationId: response.correlationId } as const;
-  if (!parsed.success) return malformed;
-  const { paymentIntentId, task, resolutions, requeues } = parsed.data;
-  const since = Date.parse(row.escalatedAt);
-  if (
-    paymentIntentId !== row.paymentIntentId ||
-    task?.id !== row.id ||
-    task.kind !== row.kind ||
-    task.status !== 'ESCALATED' ||
-    !task.escalatedAt ||
-    Date.parse(task.escalatedAt) !== since ||
-    task.attempts !== row.attempts ||
-    task.lastOutcome !== row.lastOutcome ||
-    task.doneAt !== null ||
-    task.resolution !== null ||
-    task.resolvedBy !== null
-  )
-    return { kind: 'STALE' };
+type Reconciliation = z.infer<typeof reconciliation>;
+type ReconciliationTask = NonNullable<Reconciliation['task']>;
+export type RefundHistory = Pick<
+  RefundDetail,
+  'paymentIntentId' | 'proposals' | 'earlierRejections' | 'requeuedAt'
+>;
 
+function validatedHistory(
+  { paymentIntentId, resolutions, requeues }: Reconciliation,
+  task: ReconciliationTask,
+  since: number,
+  correlationId: string,
+):
+  | { kind: 'OK'; detail: RefundHistory; pending: Proposal | undefined }
+  | { kind: 'STALE' }
+  | { kind: 'MALFORMED'; correlationId: string } {
+  const malformed = { kind: 'MALFORMED', correlationId } as const;
   // Requeues span earlier escalations of this task, never other tasks on the payment.
   const requeuedAt: string[] = [];
   const requeueIds = new Set<string>();
@@ -272,7 +278,7 @@ async function readDetail(
   for (const entry of resolutions) {
     if (entry.paymentIntentId !== paymentIntentId || seen.has(entry.id)) return malformed;
     seen.add(entry.id);
-    if (entry.taskId !== row.id) continue;
+    if (entry.taskId !== task.id) continue;
     const { status, providerOutcome, proposedAt, decidedAt } = entry;
     // Approval closes the task. Never present a mixed read as an open case.
     if (status === 'APPROVED') return { kind: 'STALE' };
@@ -313,6 +319,42 @@ async function readDetail(
     proposals.push({ status, providerOutcome, proposedAt, decidedAt });
   }
   earlierRejections.sort((a, b) => Date.parse(b.decidedAt) - Date.parse(a.decidedAt));
+  return {
+    kind: 'OK',
+    detail: { paymentIntentId, proposals, earlierRejections, requeuedAt },
+    pending,
+  };
+}
+
+async function readDetail(
+  session: WebSession,
+  row: Escalation,
+): Promise<{ kind: 'OK'; detail: RefundDetail } | Exclude<RefundQueue, { kind: 'OK' }>> {
+  const response = await readReconciliation(session, row.paymentIntentId);
+  const parsed = reconciliation.safeParse(response.data);
+  const malformed = { kind: 'MALFORMED', correlationId: response.correlationId } as const;
+  if (!parsed.success) return malformed;
+  const { paymentIntentId, task, resolutions } = parsed.data;
+  const since = Date.parse(row.escalatedAt);
+  if (
+    paymentIntentId !== row.paymentIntentId ||
+    task?.id !== row.id ||
+    task.kind !== row.kind ||
+    task.status !== 'ESCALATED' ||
+    !task.escalatedAt ||
+    Date.parse(task.escalatedAt) !== since ||
+    task.attempts !== row.attempts ||
+    task.lastOutcome !== row.lastOutcome ||
+    task.doneAt !== null ||
+    task.resolution !== null ||
+    task.resolvedBy !== null
+  )
+    return { kind: 'STALE' };
+
+  const history = validatedHistory(parsed.data, task, since, response.correlationId);
+  if (history.kind !== 'OK') return history;
+  const { pending } = history;
+  const { proposals, requeuedAt } = history.detail;
   const actorId = resolverId(session);
   const rejection =
     pending && actorId && pending.proposedBy !== actorId
@@ -373,10 +415,7 @@ async function readDetail(
   return {
     kind: 'OK',
     detail: {
-      paymentIntentId,
-      proposals,
-      earlierRejections,
-      requeuedAt,
+      ...history.detail,
       requeue,
       rejection,
       proposalTarget,
@@ -387,6 +426,136 @@ async function readDetail(
 export function mayReadRefundQueue(session: WebSession): boolean {
   const authority = sessionAuthority(session);
   return !!authority?.organizationId && rolesGuardAdmits(authority.roles, PLATFORM_ROLES);
+}
+
+function paymentCaseKey(session: WebSession): string {
+  return requestDigest(session, PAYMENT_CASE_PURPOSE, {
+    organizationId: actingOrganizationId(session),
+    actorId: resolverId(session),
+  });
+}
+
+// Only the wallet's validated rows supply targets. Keep even the payment ID out
+// of the readable signed payload and use a distinct purpose from queue actions.
+export function paymentRefundCaseLinks(
+  session: WebSession,
+  rows: readonly PaymentRow[],
+): ReadonlyMap<string, string> {
+  const links = new Map<string, string>();
+  if (!mayReadRefundQueue(session)) return links;
+  const key = paymentCaseKey(session);
+  for (const row of rows) {
+    const refunded = row.progress === 'REFUNDED';
+    if (!refunded && !pendingRefund.safeParse(row.progress).success) continue;
+    const target = seal({ paymentIntentId: row.id, createdAt: row.createdAt, refunded }, key);
+    links.set(
+      row.id,
+      pageHref(session, '/wallet/reconciliation#refund-detail', {
+        refundCase: signPayload(session, PAYMENT_CASE_PURPOSE, { target }, LINK_TTL_SECONDS),
+      }),
+    );
+  }
+  return links;
+}
+
+export type PaymentRefundCase =
+  | { kind: 'ESCALATED'; detail: RefundHistory; escalatedAt: string; attempts: number }
+  | { kind: 'PENDING'; paymentIntentId: string; createdAt: string }
+  | { kind: 'DONE'; paymentIntentId: string; doneAt: string }
+  | { kind: 'MISSING' }
+  | Exclude<RefundQueue, { kind: 'OK' }>;
+
+// The owner returns the latest task for this payment, including cases outside
+// the escalation queue. This read must never produce a queue action target.
+export async function fetchPaymentRefundCase(
+  session: WebSession,
+  page: PageParamsResult,
+): Promise<PaymentRefundCase> {
+  if (!mayReadRefundQueue(session)) return { kind: 'FORBIDDEN' };
+  const query = paymentCaseQuery.safeParse(page.params);
+  if (page.kind !== 'valid' || !query.success) return { kind: 'STALE' };
+  const signed = verifyPayload(
+    session,
+    PAYMENT_CASE_PURPOSE,
+    query.data.refundCase,
+    paymentCaseLink,
+  );
+  const target = signed && open(signed.target, paymentCaseKey(session), paymentCaseTarget);
+  if (!target) return { kind: 'STALE' };
+
+  try {
+    const response = await readReconciliation(session, target.paymentIntentId);
+    const parsed = reconciliation.safeParse(response.data);
+    const malformed = { kind: 'MALFORMED', correlationId: response.correlationId } as const;
+    if (!parsed.success) return malformed;
+    const { paymentIntentId, failureReason, task, resolutions } = parsed.data;
+    if (paymentIntentId !== target.paymentIntentId) return { kind: 'STALE' };
+    if (!task) return { kind: 'MISSING' };
+    if (
+      task.kind !== 'REFUND' ||
+      (!ULID_REGEX.test(task.id.slice(TASK_PREFIX.length)) &&
+        task.id !== TASK_PREFIX + paymentIntentId) ||
+      precedes(task.createdAt, target.createdAt)
+    )
+      return { kind: 'STALE' };
+    if (task.escalatedAt && precedes(task.escalatedAt, task.createdAt)) return malformed;
+    if (
+      resolutions.some(
+        (entry) =>
+          entry.paymentIntentId !== paymentIntentId ||
+          (entry.taskId === task.id && (!entry.evidenceReference.trim() || !entry.reason.trim())),
+      )
+    )
+      return malformed;
+    if (task.status === 'DONE') {
+      if (
+        failureReason !== null ||
+        !task.doneAt ||
+        !task.resolvedBy?.trim() ||
+        !refundResolution.safeParse(task.resolution).success ||
+        (target.refunded &&
+          task.resolution !== 'REFUNDED' &&
+          task.resolution !== 'NOTHING_TO_RECONCILE') ||
+        precedes(task.doneAt, task.escalatedAt ?? task.createdAt) ||
+        resolutions.some((entry) => entry.taskId === task.id && entry.status === 'PENDING_APPROVAL')
+      )
+        return { kind: 'STALE' };
+      return { kind: 'DONE', paymentIntentId, doneAt: task.doneAt };
+    }
+    if (
+      target.refunded ||
+      !pendingRefund.safeParse(failureReason).success ||
+      task.doneAt !== null ||
+      task.resolvedBy !== null ||
+      task.resolution !== null
+    )
+      return { kind: 'STALE' };
+    if (task.status === 'PENDING') {
+      if (resolutions.some((entry) => entry.taskId === task.id && entry.status !== 'REJECTED'))
+        return { kind: 'STALE' };
+      return { kind: 'PENDING', paymentIntentId, createdAt: task.createdAt };
+    }
+    if (!task.escalatedAt) return malformed;
+    const history = validatedHistory(
+      parsed.data,
+      task,
+      Date.parse(task.escalatedAt),
+      response.correlationId,
+    );
+    return history.kind === 'OK'
+      ? {
+          kind: 'ESCALATED',
+          detail: history.detail,
+          escalatedAt: task.escalatedAt,
+          attempts: task.attempts,
+        }
+      : history;
+  } catch (error) {
+    if (!(error instanceof GatewayRequestError)) throw error;
+    if (error.status === 401 || error.status === 403) return { kind: 'FORBIDDEN' };
+    if (error.status === 404) return { kind: 'MISSING' };
+    return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
+  }
 }
 
 export async function fetchRefundQueue(
@@ -655,7 +824,6 @@ export async function proposeRefund(
 }
 
 type RequeueTarget = Omit<z.infer<typeof requeueTarget>, 'paymentIntentId'>;
-type ReconciliationTask = NonNullable<z.infer<typeof reconciliation>['task']>;
 
 function samePendingEscalation(task: ReconciliationTask, target: RequeueTarget): boolean {
   return (

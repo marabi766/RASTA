@@ -11,11 +11,14 @@ import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import {
   ALL_PROPOSALS,
+  fetchPaymentRefundCase,
   fetchRefundQueue,
   proposalOffer,
   reconciliationOffer,
   refundKind,
+  type PaymentRefundCase,
   type RefundDetail,
+  type RefundHistory,
   type RefundPaymentFields,
   type RefundQueue,
 } from '@/server/refund-reconciliation';
@@ -55,6 +58,19 @@ function LocalTime({ instant }: { instant: string }): JSX.Element {
   return <time dateTime={instant}>{formatJalaliDateTime(instant)}</time>;
 }
 
+function PaymentDisclosure({ mode }: { mode: DemoMode }): JSX.Element {
+  return (
+    <>
+      <DemoModeNotice mode={mode} />
+      {mode === 'UNKNOWN' && (
+        <p role="status" className="text-sm text-content-muted">
+          وضعیت شبیه‌سازی پرداخت مشخص نیست.
+        </p>
+      )}
+    </>
+  );
+}
+
 function ReconciliationHistory({
   action,
   detail,
@@ -62,7 +78,7 @@ function ReconciliationHistory({
   historyHref,
   paymentHref,
 }: {
-  detail: RefundDetail;
+  detail: RefundHistory;
   pendingOnly: boolean;
   action: JSX.Element | null;
   historyHref?: string;
@@ -73,7 +89,7 @@ function ReconciliationHistory({
     detail.proposals.some(({ status }) => status === 'REJECTED');
   return (
     <Section
-      headingId={DETAIL_HEADING}
+      headingId={action === null ? 'refund-case-history' : DETAIL_HEADING}
       actions={
         (historyHref || paymentHref) && (
           <div className="flex flex-wrap gap-2">
@@ -97,9 +113,11 @@ function ReconciliationHistory({
         </>
       }
       description={
-        historyHref
-          ? 'فقط پیشنهاد در انتظار تأیید قابل رسیدگی است. پیشنهادهای ردشده فقط برای مشاهده‌اند.'
-          : 'اقدام‌های این صفحه فقط برای نوبت فعلی ارجاع هستند.'
+        action === null
+          ? 'این سابقه فقط برای مشاهده است.'
+          : historyHref
+            ? 'فقط پیشنهاد در انتظار تأیید قابل رسیدگی است. پیشنهادهای ردشده فقط برای مشاهده‌اند.'
+            : 'اقدام‌های این صفحه فقط برای نوبت فعلی ارجاع هستند.'
       }
     >
       {(detail.proposals.length > 0 || detail.earlierRejections.length > 0) && (
@@ -229,12 +247,7 @@ function Queue({
     case 'OK':
       return (
         <>
-          <DemoModeNotice mode={mode} />
-          {mode === 'UNKNOWN' && (
-            <p role="status" className="text-sm text-content-muted">
-              وضعیت شبیه‌سازی پرداخت مشخص نیست.
-            </p>
-          )}
+          <PaymentDisclosure mode={mode} />
           {result.detail && (
             <ReconciliationHistory
               action={action}
@@ -321,6 +334,73 @@ function Queue({
   }
 }
 
+function PaymentCase({ result, mode }: { result: PaymentRefundCase; mode: DemoMode }): JSX.Element {
+  switch (result.kind) {
+    case 'FORBIDDEN':
+      return <NoAccessState />;
+    case 'STALE':
+      return (
+        <EmptyState
+          title="پیوند پروندهٔ بازپرداخت دیگر معتبر نیست"
+          description="از سوابق کیف پول، پرداخت را دوباره انتخاب کنید."
+        />
+      );
+    case 'MISSING':
+      return (
+        <EmptyState
+          title="پروندهٔ بازپرداخت برای این پرداخت پیدا نشد"
+          description="از نبود پرونده نمی‌توان نتیجهٔ بازپرداخت را تعیین کرد."
+        />
+      );
+    case 'MALFORMED':
+    case 'UNAVAILABLE':
+      return (
+        <ErrorState
+          title="دریافت پروندهٔ بازپرداخت ممکن نشد"
+          code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
+          correlationId={result.correlationId}
+        />
+      );
+  }
+  const paymentId =
+    result.kind === 'ESCALATED' ? result.detail.paymentIntentId : result.paymentIntentId;
+  return (
+    <div className="space-y-4" dir="rtl">
+      <PaymentDisclosure mode={mode} />
+      <Section
+        headingId={DETAIL_HEADING}
+        title={
+          <>
+            وضعیت رسیدگی به پرداخت <Identifier>{paymentId}</Identifier>
+          </>
+        }
+        description="این پرونده فقط برای مشاهده است."
+      >
+        {result.kind === 'DONE' ? (
+          <>
+            <p>
+              رسیدگی در <LocalTime instant={result.doneAt} /> بسته شد.
+            </p>
+            <p>بسته شدن پرونده به معنی تأیید تسویه نیست.</p>
+          </>
+        ) : result.kind === 'PENDING' ? (
+          <p>
+            پرونده در <LocalTime instant={result.createdAt} /> ثبت شده و در انتظار بررسی است.
+          </p>
+        ) : (
+          <p>
+            ارجاع برای بررسی در <LocalTime instant={result.escalatedAt} /> پس از{' '}
+            {toPersianDigits(String(result.attempts))} بار تلاش
+          </p>
+        )}
+      </Section>
+      {result.kind === 'ESCALATED' && (
+        <ReconciliationHistory action={null} detail={result.detail} pendingOnly={false} />
+      )}
+    </div>
+  );
+}
+
 export default async function ReconciliationPage({
   searchParams,
 }: {
@@ -328,18 +408,11 @@ export default async function ReconciliationPage({
 }): Promise<JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/wallet/reconciliation');
-  const page = await pageParamsWithContext(session, searchParams);
-  const result = await fetchRefundQueue(session, page);
-  const mode = result.kind === 'OK' ? await fetchDemoMode(session) : 'UNKNOWN';
-  const proposal = proposalOffer(session, page, result, mode);
-  const offer = reconciliationOffer(session, page, result, mode);
-  const context = pageContext(session);
-  const kind = refundKind.safeParse(page.params.kind).data;
-  const awaitingReview = page.params.awaitingReview === 'true';
-  const showHistory = page.params.history === ALL_PROPOSALS;
-  const { cursor, selection } = page.params;
-
-  return (
+  const query = await searchParams;
+  // Even an invalid wallet link must not fall through to the actionable queue.
+  const fromPayment = query.refundCase !== undefined;
+  const page = await pageParamsWithContext(session, query);
+  const shell = (children: JSX.Element): JSX.Element => (
     <AppShell
       key={actingScope(session)}
       topBar={
@@ -351,14 +424,38 @@ export default async function ReconciliationPage({
       sidebar={<PortalSidebar session={session} currentHref="/wallet" />}
     >
       <PageHeader
-        title={TITLE}
+        title={fromPayment ? 'پروندهٔ بازپرداخت' : TITLE}
         description="ارجاع برای بررسی به معنی تکمیل بازپرداخت نیست."
         actions={
-          <ButtonLink tone="secondary" href="/wallet">
+          <ButtonLink tone="secondary" href={fromPayment ? '/wallet#payment-history' : '/wallet'}>
             بازگشت به کیف پول
           </ButtonLink>
         }
       />
+      {children}
+    </AppShell>
+  );
+  if (fromPayment) {
+    const result = await fetchPaymentRefundCase(session, page);
+    const mode =
+      result.kind === 'ESCALATED' || result.kind === 'PENDING' || result.kind === 'DONE'
+        ? await fetchDemoMode(session)
+        : 'UNKNOWN';
+    return shell(<PaymentCase result={result} mode={mode} />);
+  }
+
+  const result = await fetchRefundQueue(session, page);
+  const mode = result.kind === 'OK' ? await fetchDemoMode(session) : 'UNKNOWN';
+  const proposal = proposalOffer(session, page, result, mode);
+  const offer = reconciliationOffer(session, page, result, mode);
+  const context = pageContext(session);
+  const kind = refundKind.safeParse(page.params.kind).data;
+  const awaitingReview = page.params.awaitingReview === 'true';
+  const showHistory = page.params.history === ALL_PROPOSALS;
+  const { cursor, selection } = page.params;
+
+  return shell(
+    <>
       {result.kind !== 'FORBIDDEN' && (
         <form
           method="get"
@@ -475,6 +572,6 @@ export default async function ReconciliationPage({
           )}
         </form>
       )}
-    </AppShell>
+    </>,
   );
 }

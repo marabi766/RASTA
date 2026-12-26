@@ -634,6 +634,7 @@ describe('payment from a reconciliation case', () => {
   const paymentPath = '/v1/payment-intents/' + payment.id;
   const creditPath = '/v1/transactions/' + payment.transactionId;
   let walletReads: typeof requests;
+  let paymentRows: unknown[];
   let paymentResponse: () => Response;
   let creditResponse: () => Response;
   let simulated: boolean;
@@ -641,6 +642,7 @@ describe('payment from a reconciliation case', () => {
   beforeEach(() => {
     useUnresolvedStore(memoryUnresolvedStore());
     walletReads = [];
+    paymentRows = [];
     paymentResponse = () => Response.json(payment);
     creditResponse = () => Response.json({}, { status: 403 });
     simulated = true;
@@ -665,7 +667,7 @@ describe('payment from a reconciliation case', () => {
         case '/v1/wallets/provider':
           return Response.json({ provider: 'mock', simulated });
         case '/v1/payment-intents':
-          return Response.json({ items: [] });
+          return Response.json({ items: paymentRows });
         case paymentPath:
           return paymentResponse();
         case creditPath:
@@ -705,6 +707,239 @@ describe('payment from a reconciliation case', () => {
     const shell = await WalletPage({ searchParams: Promise.resolve(params) });
     return renderToStaticMarkup(shell.props.children);
   }
+
+  describe('read-only refund case from payment history', () => {
+    const capturedAt = '2026-10-10T06:00:00.000Z';
+    const refunded = { ...payment, createdAt: capturedAt, capturedAt };
+    const refund = {
+      ...refunded,
+      status: 'CAPTURED',
+      failureReason: 'REFUND_UNKNOWN',
+      refundedAt: null,
+      refundJournal: 'UNVERIFIED',
+      refundJournalPostedAt: null,
+    };
+    const active = { ...detail(), failureReason: refund.failureReason };
+    const done = {
+      ...active,
+      failureReason: null,
+      task: {
+        ...active.task,
+        status: 'DONE',
+        resolution: 'REFUNDED',
+        resolvedBy: 'private-resolver',
+        doneAt: decidedAt,
+      },
+      resolutions: [],
+    };
+    const label = 'مشاهدهٔ پروندهٔ بازپرداخت';
+    const readOnly = 'این پرونده فقط برای مشاهده است.';
+    const stale = 'دیگر معتبر نیست';
+    const missing = 'برای این پرداخت پیدا نشد';
+    const malformed = 'دریافت پروندهٔ بازپرداخت ممکن نشد';
+
+    beforeEach(() => {
+      paymentRows = [refund];
+      response = newerPage;
+      detailResponse = active;
+    });
+
+    async function fromWallet(): Promise<Record<string, string>> {
+      return follow(await wallet({}), label, '/wallet/reconciliation#refund-detail');
+    }
+
+    it('opens only the selected off-page payment via one scoped detail read without scanning the queue', async () => {
+      paymentRows = [
+        { ...refund, id: 'PAY-OTHER', transactionId: 'TXN-OTHER', failureReason: null },
+        refund,
+      ];
+      const history = await wallet({});
+      expect(history).toContain('PAY-OTHER');
+      expect(history).not.toContain(label + ' PAY-OTHER');
+      const target = follow(
+        history,
+        label + ' ' + payment.id,
+        '/wallet/reconciliation#refund-detail',
+      );
+      expect(Object.keys(target).sort()).toEqual(['ctx', 'refundCase']);
+      const body = Buffer.from(target.refundCase!.split('.')[0]!, 'base64url').toString('utf8');
+      expect(JSON.parse(body)).toEqual({ exp: expect.any(Number), target: expect.any(String) });
+      expect(body).not.toContain(payment.id);
+      expect(requests).toEqual([]);
+      const html = await render(target);
+      expect(html).toContain(readOnly);
+      expect(html).toContain(payment.id);
+      expect(html).toContain('درخواست بازپرداخت به ارائه‌دهنده نرسیده است');
+      expect(html).toContain('پولی جابه‌جا نمی‌شود');
+      expect(html).not.toMatch(/PAY-FIRST-|PAY-OTHER|9007199254740993/);
+      expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
+    });
+
+    it.each([
+      'REFUND_REQUESTED',
+      'REFUND_UNKNOWN',
+      'REFUNDED_NOT_REVERSED',
+      'REFUND_DECLINED_RELEASE_PENDING',
+    ])('follows a %s payment while the refund is still pending', async (failureReason) => {
+      paymentRows = [{ ...refund, failureReason }];
+      detailResponse = {
+        ...active,
+        failureReason,
+        task: { ...active.task, status: 'PENDING', escalatedAt: null },
+        resolutions: [],
+      };
+      const html = await render(await fromWallet());
+      expect(html).toContain('در انتظار بررسی است');
+      expect(html).toContain(readOnly);
+      expect(html).not.toContain(failureReason);
+    });
+
+    it.each([
+      ['already refunded', refunded],
+      ['resolved after selection', refund],
+    ] as const)('reports a closed case without asserting settlement (%s)', async (_, row) => {
+      paymentRows = [row];
+      const target = await fromWallet();
+      detailResponse = done;
+      const html = await render(target);
+      expect(html).toContain('بسته شدن پرونده به معنی تأیید تسویه نیست.');
+      expect(detailTimes(html)).toContain(decidedAt);
+      expect(html).toContain(readOnly);
+      expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
+    });
+
+    it.each([
+      ['absent task', { ...active, task: null, resolutions: [] }, missing],
+      ['absent refund marker', { ...active, failureReason: null }, stale],
+      ['other payment', detail(1), stale],
+      ['other task kind', { ...active, task: detail(1).task }, stale],
+      ['other legacy task', { ...active, task: { ...active.task, id: 'PRT_PAY-OTHER' } }, stale],
+      [
+        'task predates payment',
+        { ...active, task: { ...active.task, createdAt: '2026-10-10T05:59:59.999Z' } },
+        stale,
+      ],
+      ['other payment evidence', { ...active, resolutions: detail(1).resolutions }, malformed],
+      [
+        'empty evidence',
+        { ...active, resolutions: [{ ...pending, evidenceReference: ' ' }] },
+        malformed,
+      ],
+      ['missing closure', { ...done, task: { ...done.task, doneAt: null } }, stale],
+      [
+        'unrelated resolution',
+        { ...done, task: { ...done.task, resolution: 'UNCREDITED_REFUNDED' } },
+        stale,
+      ],
+      [
+        'closure before escalation',
+        { ...done, task: { ...done.task, escalatedAt: '2026-10-10T10:15:00.000100Z' } },
+        stale,
+      ],
+      [
+        'pending task with live proposal',
+        { ...active, task: { ...active.task, status: 'PENDING' } },
+        stale,
+      ],
+      ['unsettled proposal', { ...done, resolutions: [pending] }, stale],
+    ] as const)('rejects inconsistent evidence (%s)', async (_, data, message) => {
+      detailResponse = data;
+      const html = await render(await fromWallet());
+      expect(html).toContain(message);
+      expect(html).not.toContain(readOnly);
+      expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0)]);
+    });
+
+    it('does not present a conflicting open or declined case for a refunded payment', async () => {
+      paymentRows = [refunded];
+      const target = await fromWallet();
+      expect(await render(target)).toContain(stale);
+      detailResponse = { ...done, task: { ...done.task, resolution: 'REFUND_DECLINED' } };
+      expect(await render(target)).toContain(stale);
+    });
+
+    it.each([
+      [401, 'دسترسی ندارید'],
+      [403, 'دسترسی ندارید'],
+      [404, missing],
+      [503, malformed],
+    ] as const)(
+      'handles a %i from the owner without falling back to the queue',
+      async (code, message) => {
+        detailStatus = code;
+        const html = await render(await fromWallet());
+        expect(html).toContain(message);
+        expect(html).not.toContain(payment.id);
+        expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0)]);
+      },
+    );
+
+    it('keeps a second resolver read-only when provider disclosure becomes unavailable', async () => {
+      actor = asResolver();
+      const target = await fromWallet();
+      disclosure = {};
+      const html = await render(target);
+      expect(html).toContain(readOnly);
+      expect(html).toContain('وضعیت شبیه‌سازی پرداخت مشخص نیست');
+      expect(html).not.toContain('پولی جابه‌جا نمی‌شود');
+      expect(html).not.toContain('<form');
+      expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
+      actor = asResolver('USR-OTHER');
+      expect(await render({ ...target, ctx: pageContext(actor) })).toContain(stale);
+      expect(requests).toHaveLength(2);
+    });
+
+    it('rejects expired links before requesting owner data', async () => {
+      const target = await fromWallet();
+      const body = Buffer.from(target.refundCase!.split('.')[0]!, 'base64url').toString('utf8');
+      const { exp } = JSON.parse(body) as { exp: number };
+      const afterExpiry = exp * 1000 + 1;
+      const time = jest.spyOn(Date, 'now').mockReturnValue(afterExpiry);
+      try {
+        expect(await render(target)).toContain(stale);
+        expect(requests).toEqual([]);
+      } finally {
+        time.mockRestore();
+      }
+    });
+
+    it('does not offer or follow links without existing reconciliation access', async () => {
+      const target = await fromWallet();
+      actor = session('ORG-A', ['ORGANIZATION_ADMIN']);
+      expect(await wallet({})).not.toContain(label);
+      expect(await render(target)).toContain('دسترسی ندارید');
+      expect(requests).toEqual([]);
+    });
+
+    it('binds links to the operator and the current login', async () => {
+      const target = await fromWallet();
+      for (const other of [
+        { ...actor, subject: 'USR-2' },
+        { ...actor, csrfToken: 'rotated' },
+      ]) {
+        actor = other;
+        expect(await render({ ...target, ctx: pageContext(actor) })).toContain(stale);
+      }
+      expect(requests).toEqual([]);
+    });
+
+    it('rejects foreign, forged, mixed and repeated selections before any reconciliation read', async () => {
+      const target = await fromWallet();
+      const token = target.refundCase!;
+      const invalid: Record<string, string | string[]>[] = [
+        { refundCase: token },
+        { ...target, refundCase: token + 'x' },
+        { ...target, refundCase: [token, token] },
+        { ...target, refundCase: '' },
+        { ...target, kind: 'REFUND' },
+      ];
+      for (const params of invalid) expect(await render(params)).toContain(stale);
+      actor = session('ORG-B');
+      expect(await wallet({})).not.toContain(label);
+      expect(await render({ ...target, ctx: pageContext(actor) })).toContain(stale);
+      expect(requests).toEqual([]);
+    });
+  });
 
   function back(html: string): Record<string, string> {
     return follow(html, 'بازگشت به پروندهٔ بازپرداخت', '/wallet/reconciliation#refund-detail');
