@@ -94,6 +94,8 @@ function setup() {
   return {
     issue,
     status,
+    recover: () =>
+      runWithContext(actor, () => adapter.recover(command.assetId, command.renewalPolicyId)),
     asset,
     policy,
     insurance,
@@ -115,6 +117,61 @@ describe('fixture renewal issuance', () => {
   afterEach(() => {
     jest.useRealTimers();
     jest.restoreAllMocks();
+  });
+
+  it('coalesces lost-receipt reads of the second offer and ignores unrelated attempts', async () => {
+    const { issue, recover, insurance, simulate, lookup, record, loseReply } = setup();
+    const { assetId, renewalPolicyId } = command;
+    const { ownershipBinding } = await runWithContext(actor, () =>
+      insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
+    );
+    await issue();
+    await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    const bound = {
+      assetId,
+      renewalPolicyId,
+      ownershipBinding,
+      idempotencyKey: 'second-offer',
+      selection: { ...selection, sample: 'sampleB', offer: offers.sampleB },
+    };
+    loseReply();
+    const pending = issue(bound);
+    await jest.advanceTimersByTimeAsync(timeoutMs);
+    await expect(pending).resolves.toEqual({ status: 'UNVERIFIED' });
+    const [first, second] = await Promise.all([recover(), recover()]);
+    expect(first).toEqual({
+      status: 'RECOVERED',
+      reference: expect.stringMatching(/^SIM-/),
+      selection: bound.selection,
+      ownershipBinding,
+    });
+    expect(second).toEqual(first);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledWith(simulate.mock.calls[1]![0]);
+    expect(simulate).toHaveBeenCalledTimes(2);
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('withholds the receipt when another bound attempt arrives during lookup', async () => {
+    const { issue, recover, insurance, simulate, lookup, record, loseReply, provider } = setup();
+    const { assetId, renewalPolicyId, idempotencyKey } = command;
+    const { ownershipBinding } = await runWithContext(actor, () =>
+      insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
+    );
+    const bound = { assetId, renewalPolicyId, idempotencyKey, ownershipBinding, selection };
+    loseReply();
+    const pending = issue(bound);
+    await jest.advanceTimersByTimeAsync(timeoutMs);
+    await expect(pending).resolves.toEqual({ status: 'UNVERIFIED' });
+    lookup.mockImplementationOnce(async (binding) => {
+      await issue({ ...bound, idempotencyKey: 'later-review' });
+      return FixtureNewSaleProvider.prototype.lookup.call(provider, binding);
+    });
+    await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledTimes(2);
+    expect(record).not.toHaveBeenCalled();
   });
 
   it('coalesces and durably replays one opaque simulation without writing coverage', async () => {

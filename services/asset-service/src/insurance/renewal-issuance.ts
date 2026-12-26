@@ -8,7 +8,11 @@ import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import type { InsuranceService } from './insurance.service';
 import { NewSaleAttemptStore, simulationSchema, type Simulation } from './new-sale-attempt-store';
-import { insuranceQuoteQuerySchema, ownershipBindingSchema } from './insurance-quotes';
+import {
+  fixtureOffers,
+  insuranceQuoteQuerySchema,
+  ownershipBindingSchema,
+} from './insurance-quotes';
 import {
   FixtureIssuanceAdapter,
   FixtureNewSaleProvider,
@@ -28,21 +32,84 @@ const boundRenewalSchema = renewalSchema.omit({ ownershipGeneration: true }).ext
   ownershipBinding: ownershipBindingSchema,
 });
 const renewalCommand = z.union([renewalSchema, boundRenewalSchema]);
+type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
+type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
+type Recovered = Pick<BoundReview, 'selection' | 'ownershipBinding'> & {
+  status: 'RECOVERED';
+  reference: Extract<Simulation, { status: 'SIMULATED' }>['reference'];
+};
+type Recovery = Recovered | Extract<Simulation, { status: 'UNVERIFIED' }>;
+
+function renewalHash(scope: string, userId: string, review: Review): string {
+  return hashRequest({ scope, userId, ...review });
+}
 
 // ADR-046: isolated fixture only. No issuance, policy write, event or payment.
 export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
-  Pick<InsuranceService, 'compareQuotes' | 'assertRenewalStatusAccess'>
+  Pick<InsuranceService, 'compareQuotes' | 'assertRenewalStatusAccess' | 'renewalReceiptContext'>
 > {
+  async recover(assetId: string, renewalPolicyId: string): Promise<Recovery> {
+    const { userId, authType } = getContext();
+    if (authType !== 'USER' || !userId) throw RastaError.forbidden();
+    const { window, ownershipBinding } = await this.insurance.renewalReceiptContext(
+      assetId,
+      renewalPolicyId,
+    );
+    // V1 persisted neither the browser key nor the amounts. Reconstruct only
+    // the two closed fixture selections and require the complete original hash.
+    const reviews = (['sampleA', 'sampleB'] as const).map((sample): BoundReview => ({
+      assetId,
+      renewalPolicyId,
+      ownershipBinding,
+      selection: { kind: 'REVIEWED', sample, window, offer: fixtureOffers[sample] },
+    }));
+    const match = async (): Promise<{ key: string; review: BoundReview } | undefined> => {
+      let found: { key: string; review: BoundReview } | undefined;
+      for (const { key, requestHash } of await this.attempts.renewalCandidates()) {
+        for (const review of reviews) {
+          if (renewalHash(key, userId, review) !== requestHash) continue;
+          if (found) return undefined;
+          found = { key, review };
+        }
+      }
+      return found;
+    };
+    const candidate = await match();
+    if (!candidate) return { status: 'UNVERIFIED' };
+    const { key, review } = candidate;
+    const prepared = await this.prepareReview(key, userId, review, 'lookup');
+    const result = await this.runPrepared(prepared, 'lookup');
+    if (result.status !== 'SIMULATED') return result;
+    // A second attempt or transfer may have arrived during reconciliation.
+    if ((await match())?.key !== key) return { status: 'UNVERIFIED' };
+    await prepared.recheckReceipt?.();
+    return {
+      status: 'RECOVERED',
+      reference: result.reference,
+      selection: review.selection,
+      ownershipBinding,
+    };
+  }
+
   protected async prepare(input: unknown, operation: Operation): Promise<PreparedSimulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const { data } = renewalCommand.safeParse(input);
     if (!data) throw RastaError.validation([], 'Invalid renewal selection');
     const { idempotencyKey, ...review } = data;
-    const { assetId, renewalPolicyId, selection } = review;
     const key = requiredIdempotencyKey(idempotencyKey);
     const scope = hashRequest({ organizationId, key });
-    const requestHash = hashRequest({ scope, userId, ...review });
+    return this.prepareReview(scope, userId, review, operation);
+  }
+
+  private async prepareReview(
+    scope: string,
+    userId: string,
+    review: Review,
+    operation: Operation,
+  ): Promise<PreparedSimulation> {
+    const { assetId, renewalPolicyId, selection } = review;
+    const requestHash = renewalHash(scope, userId, review);
 
     const recheck = async (purpose: 'RECEIPT' | 'RECONCILE' = 'RECONCILE'): Promise<void> => {
       // Only a bound lookup can use the exact selection hashed into the durable
@@ -107,11 +174,23 @@ export const simulationRequestSchema = z.union([
     ownershipBinding: ownershipBindingSchema,
     receipt: z.literal('BOUND_V1'),
   }),
+  z.strictObject({
+    operation: z.literal('RENEWAL_RECOVERY'),
+    renewalPolicyId: renewalSchema.shape.renewalPolicyId,
+    receipt: z.literal('BOUND_V1'),
+  }),
 ]);
 export type SimulationRequest = z.infer<typeof simulationRequestSchema>;
+const receiptProofSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 export const simulationResponseSchema = z.union([
   ...simulationSchema.options,
-  simulationSchema.options[0].extend({ receiptProof: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }),
+  simulationSchema.options[0].extend({ receiptProof: receiptProofSchema }),
+  simulationSchema.options[0].extend({
+    status: z.literal('RECOVERED'),
+    selection: renewalBody.shape.selection,
+    ownershipBinding: ownershipBindingSchema,
+    receiptProof: receiptProofSchema,
+  }),
 ]);
 export type SimulationResponse = z.infer<typeof simulationResponseSchema>;
 
@@ -158,7 +237,33 @@ export class InsuranceSimulations {
             body.selection,
             'operation' in body ? body.operation : undefined,
           );
-    if (!bound || !token || result.status !== 'SIMULATED') return result;
+    if (result.status === 'RECOVERED') {
+      if (!token || !('renewalPolicyId' in body)) throw RastaError.forbidden();
+      const { sample, window, offer } = result.selection;
+      const receiptProof = createHmac('sha256', token)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-renewal-recovery:v1',
+            getOrganizationId(),
+            getContext().userId,
+            assetId,
+            body.renewalPolicyId,
+            idempotencyKey,
+            result.reference,
+            result.ownershipBinding,
+            sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            offer.currency,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+          ]),
+        )
+        .digest('base64url');
+      return { ...result, receiptProof };
+    }
+    if (!bound || !token || result.status !== 'SIMULATED' || !('selection' in body)) return result;
 
     // Bind only a confirmed outcome. The credential and proof stay out of the
     // provider command, durable attempt and audit, including on replay.
@@ -192,21 +297,25 @@ export class InsuranceSimulations {
     assetId: string,
     idempotencyKey: string,
     body: Extract<SimulationRequest, { renewalPolicyId: string }>,
-  ): Promise<Simulation> {
-    const { operation, selection, renewalPolicyId } = body;
-    const command = {
-      assetId,
-      idempotencyKey,
-      selection,
-      renewalPolicyId,
-      ...('ownershipBinding' in body
-        ? { ownershipBinding: body.ownershipBinding }
-        : { ownershipGeneration: body.ownershipGeneration }),
-    };
+  ): Promise<Simulation | Recovered> {
+    const { operation, renewalPolicyId } = body;
     const { userId, organizationId, requestId, correlationId } = getContext();
-    let result: Simulation | undefined;
+    let result: Simulation | Recovered | undefined;
     try {
       if (!this.renewals) throw RastaError.upstreamUnavailable('asset');
+      if (operation === 'RENEWAL_RECOVERY') {
+        result = await this.renewals.recover(assetId, renewalPolicyId);
+        return result;
+      }
+      const command = {
+        assetId,
+        idempotencyKey,
+        selection: body.selection,
+        renewalPolicyId,
+        ...('ownershipBinding' in body
+          ? { ownershipBinding: body.ownershipBinding }
+          : { ownershipGeneration: body.ownershipGeneration }),
+      };
       result =
         operation === 'RENEWAL_STATUS'
           ? await this.renewals.status(command)

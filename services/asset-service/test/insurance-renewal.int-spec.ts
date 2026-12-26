@@ -206,6 +206,44 @@ describe('durable fixture renewal', () => {
     };
   }
 
+  it('finds only the actor’s bound pending renewal across replicas after browser receipt loss', async () => {
+    const { actor, org, command, replicas, attempts, lookup, simulate } = await setup();
+    const { assetId, renewalPolicyId, idempotencyKey, selection } = command;
+    const { ownershipBinding } = await asActor(actor, () =>
+      replicas[0].insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
+    );
+    const recover = (index: number) => replicas[index].adapter.recover(assetId, renewalPolicyId);
+    await expect(
+      asActor(actor, () =>
+        replicas[0].adapter.issue({
+          assetId,
+          renewalPolicyId,
+          idempotencyKey,
+          selection,
+          ownershipBinding,
+        }),
+      ),
+    ).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(
+      asActor({ ...actor, organizationId: org.b }, () => recover(1)),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(asActor({ ...actor, userId: 'USR-OTHER' }, () => recover(1))).resolves.toEqual({
+      status: 'UNVERIFIED',
+    });
+    expect(lookup).not.toHaveBeenCalled();
+    const result = await asActor(actor, () => recover(1));
+    expect(result).toEqual({
+      status: 'RECOVERED',
+      reference: expect.stringMatching(/^SIM-/),
+      selection,
+      ownershipBinding,
+    });
+    await expect(asActor(actor, () => recover(2))).resolves.toEqual(result);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    await expect(attempts()).resolves.toHaveLength(1);
+  });
+
   it('keeps the active policy and original attempt after incomplete HTTP renewal evidence', async () => {
     const { org, actor, policy, command, replicas, attempts } = await setup();
     expect(policy.status).toBe('ACTIVE');

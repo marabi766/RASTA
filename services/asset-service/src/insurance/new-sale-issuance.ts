@@ -151,7 +151,7 @@ export abstract class FixtureIssuanceAdapter<
     protected readonly insurance: TInsurance,
     private readonly provider: NewSaleProvider,
     private readonly timeoutMs: number,
-    private readonly attempts: NewSaleAttemptStore,
+    protected readonly attempts: NewSaleAttemptStore,
     protected readonly saleAdapters?: SaleAdapters,
   ) {
     if (!z.int32().positive().safeParse(timeoutMs).success) {
@@ -160,17 +160,19 @@ export abstract class FixtureIssuanceAdapter<
   }
 
   async issue(input: unknown): Promise<Simulation> {
-    return this.run(input, 'simulate');
+    return this.runPrepared(await this.prepare(input, 'simulate'), 'simulate');
   }
 
   async status(input: unknown): Promise<Simulation> {
-    return this.run(input, 'lookup');
+    return this.runPrepared(await this.prepare(input, 'lookup'), 'lookup');
   }
 
   protected abstract prepare(input: unknown, operation: Operation): Promise<PreparedSimulation>;
 
-  private async run(input: unknown, operation: Operation): Promise<Simulation> {
-    const prepared = await this.prepare(input, operation);
+  protected async runPrepared(
+    prepared: PreparedSimulation,
+    operation: Operation,
+  ): Promise<Simulation> {
     const flight = operation + prepared.request.requestHash;
     let pending = this.inFlight.get(flight);
     if (!pending) {

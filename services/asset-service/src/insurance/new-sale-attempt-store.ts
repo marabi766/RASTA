@@ -7,6 +7,9 @@ import type { NewSaleSelection } from './insurance-quotes';
 
 const renewalEndpoint = 'insurance:renewal:fixture:v1';
 const newSaleEndpoint = 'insurance:new-sale:fixture:v1';
+// V1 retained only opaque hashes. Bound the work of matching a lost receipt
+// and reject an incomplete search rather than guessing which attempt to read.
+const maxRenewalCandidates = 1024;
 // The generic asset sweeper deletes expired rows across endpoints. No lease
 // takeover or TTL recycling is safe after a provider may have seen a request.
 const retainUntil = new Date('9999-12-31T23:59:59.999Z');
@@ -85,6 +88,19 @@ function seal(request: AttemptKey, outcome: Outcome): string {
 
 export class NewSaleAttemptStore {
   constructor(private readonly prisma: Pick<PrismaService, 'client'>) {}
+
+  async renewalCandidates(): Promise<Pick<AttemptKey, 'key' | 'requestHash'>[]> {
+    try {
+      const rows = await this.prisma.client.idempotencyKey.findMany({
+        where: { organizationId: getOrganizationId(), endpoint: renewalEndpoint },
+        select: { key: true, requestHash: true },
+        take: maxRenewalCandidates + 1,
+      });
+      return rows.length <= maxRenewalCandidates ? rows : [];
+    } catch {
+      throw RastaError.internal('Insurance simulation store unavailable');
+    }
+  }
 
   async read(request: AttemptKey): Promise<Attempt | null> {
     const row = await this.prisma.client.idempotencyKey.findFirst({

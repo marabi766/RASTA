@@ -342,6 +342,27 @@ export class InsuranceService {
     return { ownershipBinding, ...saleBindings(ownershipBinding, quotes.newSaleAdapters) };
   }
 
+  // Receipt discovery has no browser binding to compare. Derive it from
+  // current ownership, including the authenticated actor and transfer history.
+  async renewalReceiptContext(
+    assetId: string,
+    renewalPolicyId: string,
+  ): Promise<{ ownershipBinding: string; window: InsuranceWindow }> {
+    this.assertInsuranceEnabled();
+    const { organizationId } = this.comparisonAccess();
+    const { ownershipBinding, window } = await this.comparisonContext({
+      organizationId,
+      assetId,
+      renewalPolicyId,
+      reviewedOwnership: undefined,
+      purpose: 'RECEIPT',
+      includeOverlap: false,
+      bindOwnership: true,
+    });
+    if (!ownershipBinding) throw RastaError.notFound('Asset', assetId);
+    return { ownershipBinding, window };
+  }
+
   async assertRenewalStatusAccess(
     assetId: string,
     renewalPolicyId: string,
