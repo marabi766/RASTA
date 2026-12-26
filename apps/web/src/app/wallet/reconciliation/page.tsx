@@ -408,10 +408,8 @@ export default async function ReconciliationPage({
 }): Promise<JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/wallet/reconciliation');
-  const query = await searchParams;
-  // Even an invalid wallet link must not fall through to the actionable queue.
-  const fromPayment = query.refundCase !== undefined;
-  const page = await pageParamsWithContext(session, query);
+  const page = await pageParamsWithContext(session, searchParams);
+  const fromPayment = page.rejectedRefundCase === true || page.params.refundCase !== undefined;
   const shell = (children: JSX.Element): JSX.Element => (
     <AppShell
       key={actingScope(session)}
