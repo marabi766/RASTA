@@ -6,6 +6,7 @@ import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { fetchPaymentIntent, fetchPaymentIntents } from '@/server/payment-intents';
 import { mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
+import { restoreTopUp } from '@/server/top-up-request';
 import { useUnresolvedStore } from '@/server/unresolved-request';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { fetchUnresolvedPaymentIntents } from '@/server/wallet';
@@ -1059,18 +1060,17 @@ async function loseTopUpResponse(): Promise<{ submissionId: string; form: FormDa
   return { submissionId, form };
 }
 
-const recheckLabel = 'بررسی دوبارهٔ پرداخت انتخاب‌شده';
+const recheckLabel = 'بررسی دوبارهٔ پرداخت‌های تعیین‌تکلیف‌نشده';
 
-function noticeRefreshFields(html: string): Record<string, string> {
-  const button = Array.from(html.matchAll(/<button([^>]*)>([^<]*)<\/button>/g)).find(
+function noticeRecheck(html: string): Record<string, string> {
+  const links = Array.from(html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]*)<\/a>/g)).filter(
     ([, , label]) => label === recheckLabel,
-  )?.[1];
-  expect(button).toContain('type="submit"');
-  const target = button?.match(/ form="([^"]+)"/)?.[1];
-  expect(target).toBeDefined();
-  const refresh = html.match(/<form[^>]*action="\/wallet#payment-history"[^>]*>/)?.[0];
-  expect(refresh).toContain(`id="${target}"`);
-  return historyRefreshFields(html);
+  );
+  expect(links).toHaveLength(1);
+  const url = new URL(links[0]?.[1]?.replaceAll('&amp;', '&') ?? '', 'https://wallet.test');
+  expect(url.origin + url.pathname + url.hash).toBe('https://wallet.test/wallet#payment-history');
+  expect(url.searchParams.size).toBe(new Set(url.searchParams.keys()).size);
+  return Object.fromEntries(url.searchParams);
 }
 
 async function prepareHeldWallet(): Promise<number> {
@@ -1086,6 +1086,124 @@ async function prepareHeldWallet(): Promise<number> {
 
 const retryDisclosure = 'تلاش دوباره برای دریافت اطلاعات روش پرداخت';
 const paymentActions = /name="amountMinor"|رها کردن و ثبت درخواست تازه/;
+
+it('rechecks the held notice against both unresolved intents without trusting a callback or a selection', async () => {
+  const before = await prepareHeldWallet();
+  const ctx = pageContext(session());
+  const original = await restoreTopUp(session(), wallet.id);
+  expect(original.kind).toBe('HELD');
+  const selected = await render({
+    ctx,
+    paymentId: payment.id,
+    pendingRefund: 'true',
+    paymentCursor: 'PAY-OLD',
+    transactionType: 'WALLET_TOP_UP',
+    callback: 'success',
+    providerReference: payment.providerReference,
+  });
+  expect(selected).toContain(creditPosted);
+  expect(historyRefreshFields(selected)).toMatchObject({ paymentId: payment.id });
+  const fields = noticeRecheck(selected);
+  expect(fields).toEqual({ ctx, unresolved: 'true', paymentRefresh: 'true' });
+
+  // Both pending payments have the same amount as the lost request and the posted selection.
+  items = [
+    { ...pending, id: 'PAY-B' },
+    { ...pending, id: 'PAY-C', status: 'AUTHORIZED' },
+  ];
+  const both = await render(fields);
+  expect(both).toContain('paymentId=PAY-B');
+  expect(both).toContain('paymentId=PAY-C');
+  expect(both).toContain('در انتظار تعیین نتیجهٔ پرداخت');
+  expect(both).toContain('یکسان بودن مبلغ');
+  const again = noticeRecheck(both);
+  expect(again).toEqual({ ctx, unresolved: 'true' });
+
+  historyResponse = unavailable;
+  const outage = await render(again);
+  expect(outage).toContain('دریافت سوابق افزایش موجودی ممکن نشد');
+  historyResponse = undefined;
+  items = [];
+  const empty = await render(noticeRecheck(outage));
+  expect(empty).toContain('درخواستی برای نمایش وجود ندارد');
+  expect(empty).toContain('فهرست خالی یا فیلترشده');
+  for (const html of [both, outage, empty]) {
+    expect(html).toContain('نتیجهٔ درخواست پیشین مشخص نیست');
+    expect(html).not.toContain(creditPosted);
+    expect(html).not.toMatch(/PAY-A|TXN-A|private-reference|PRIVATE_CODE/);
+    expect(html).toMatch(/<input(?=[^>]*name="amountMinor")(?=[^>]*readonly)[^>]*>/i);
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>افزایش موجودی نمایشی<\/button>/);
+  }
+  expect(historySearches().slice(1)).toEqual(Array(3).fill(filteredSearch));
+  expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+  expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+  expectReadOnlyRequests(requests.slice(before));
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+  expect(await restoreTopUp(session(), wallet.id)).toMatchObject({
+    kind: 'HELD',
+    submissionId: original.submissionId,
+  });
+});
+
+it('rechecks disclosure before reading unresolved intents and hides a foreign result', async () => {
+  const before = await prepareHeldWallet();
+  providerResponse = unavailable;
+  const retry = noticeRecheck(await render());
+  const down = await render(retry);
+  expect(down).toContain('افزایش موجودی اکنون در دسترس نیست');
+  expect(down).not.toContain('name="amountMinor"');
+  expect(down).not.toContain(formatMoney(payment.amountMinor));
+  expect(historySearches()).toEqual([]);
+
+  providerResponse = simulatedProvider;
+  const foreign = { ...pending, organizationId: 'ORG-B', amountMinor: '87654321' };
+  items = [foreign];
+  const rejected = await render(noticeRecheck(down));
+  expect(rejected).toContain('دریافت سوابق افزایش موجودی ممکن نشد');
+  expect(rejected).not.toMatch(/PAY-A|ORG-B|private-reference|wallet-payment-lookup/);
+  expect(rejected).not.toContain(formatMoney(foreign.amountMinor));
+  expect(historySearches()).toEqual([filteredSearch]);
+  expect(detailReads()).toEqual([]);
+  expect(creditReads()).toEqual([]);
+  expectReadOnlyRequests(requests.slice(before));
+  expect((await restoreTopUp(session(), wallet.id)).kind).toBe('HELD');
+});
+
+it('rechecks the held notice without a selection and fails closed on loss of access', async () => {
+  const before = await prepareHeldWallet();
+  const fields = noticeRecheck(await render());
+  expect(fields).toEqual({
+    ctx: pageContext(session()),
+    unresolved: 'true',
+    paymentRefresh: 'true',
+  });
+  historyResponse = () => Response.json({ items: [pending] }, { status: 403 });
+  const forbidden = await render(fields);
+  expect(forbidden).toContain('دسترسی ندارید');
+  expect(forbidden).not.toMatch(/PAY-A|private-reference|wallet-payment-lookup/);
+  expect(historySearches()).toEqual(['?limit=11', filteredSearch]);
+  expectReadOnlyRequests(requests.slice(before));
+
+  const after = requests.length;
+  jest.mocked(currentSession).mockResolvedValue(session('ORG-A', ['OPERATOR']));
+  const denied = await render(fields);
+  expect(denied).not.toContain(recheckLabel);
+  expect(denied).not.toMatch(paymentActions);
+  expect(requests).toHaveLength(after);
+
+  historyResponse = undefined;
+  const switched = session('ORG-B');
+  jest.mocked(currentSession).mockResolvedValue(switched);
+  const stale = await render(fields);
+  expect(stale).not.toContain(recheckLabel);
+  expect(stale).not.toMatch(paymentActions);
+  expect(historySearches()).toEqual(['?limit=11', filteredSearch, '?limit=11']);
+  expectReadOnlyRequests(requests.slice(after), switched);
+  expect(detailReads()).toEqual([]);
+  expect(creditReads()).toEqual([]);
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+  expect((await restoreTopUp(session(), wallet.id)).kind).toBe('HELD');
+});
 
 const lookupId = 'wallet-payment-lookup';
 
@@ -1131,8 +1249,8 @@ it('looks up a known off-page ID from a held wallet without resubmitting the top
   expect(waiting).not.toContain(creditPosted);
   expect(creditReads()).toEqual([]);
   detailResponse = () => Response.json(payment);
-  const posted = await render(noticeRefreshFields(waiting));
-  const repeated = await render(noticeRefreshFields(posted));
+  const posted = await render(historyRefreshFields(waiting));
+  const repeated = await render(historyRefreshFields(posted));
   for (const result of [posted, repeated]) {
     expect(result).toContain(creditPosted);
     expect(result).toMatch(/<button[^>]*disabled[^>]*>افزایش موجودی نمایشی<\/button>/);
@@ -1155,7 +1273,7 @@ it('binds lookup and refresh to the active organization and rejects both after a
   const lookup = { ...historyRefreshFields(paymentLookupForm(html)), paymentId: payment.id };
   expect(lookup).toEqual({ ...query, paymentId: payment.id });
   detailResponse = () => Response.json(pending);
-  const refresh = noticeRefreshFields(await render(lookup));
+  const refresh = historyRefreshFields(await render(lookup));
   expect(refresh).toEqual({ ...lookup, paymentRefresh: 'true' });
   expectReadOnlyRequests(requests.slice(before));
 
@@ -1235,7 +1353,7 @@ it('retries disclosure by scoped GET and verifies the returned payment separatel
   expect(recovered).toContain(creditUnknown);
   expect(recovered).not.toContain(creditPosted);
   transactionResponse = () => Response.json(topUp);
-  const posted = await render(noticeRefreshFields(recovered));
+  const posted = await render(historyRefreshFields(recovered));
   expect(posted).toContain(creditPosted);
   expect(posted).not.toContain(creditUnknown);
   expect(posted).not.toMatch(/private-reference|private-actor/);
@@ -1309,13 +1427,13 @@ it('rechecks a held selection through a timeout and repeated posted reads withou
   const timeout = await render(query);
   expect(timeout).toContain('نتیجهٔ پرداخت هنوز مشخص نیست');
   expect(timeout).not.toContain(creditPosted);
-  const retry = noticeRefreshFields(timeout);
+  const retry = historyRefreshFields(timeout);
   expect(retry).toEqual({ ...query, paymentRefresh: 'true' });
   expect(creditReads()).toEqual([]);
 
   detailResponse = () => Response.json(payment);
   const posted = await render(retry);
-  const again = noticeRefreshFields(posted);
+  const again = historyRefreshFields(posted);
   expect(again).toEqual(query);
   const repeated = await render(again);
   for (const html of [posted, repeated]) {
@@ -1344,9 +1462,9 @@ it('drops a foreign selection and never treats another payment’s credit as con
   expect(mismatch).not.toContain('PAY-B');
 
   detailResponse = () => Response.json({ ...payment, organizationId: 'ORG-B' });
-  const rejected = await render(noticeRefreshFields(mismatch));
+  const rejected = await render(historyRefreshFields(mismatch));
   expect(rejected).toContain('اطلاعات این پرداخت قابل تأیید نیست');
-  expect(rejected).not.toContain(recheckLabel);
+  expect(noticeRecheck(rejected)).toEqual({ ctx: query.ctx, unresolved: 'true' });
   expect(rejected).not.toContain(creditPosted);
   expect(rejected).not.toMatch(/name="paymentId"|ORG-B|private-reference/);
   expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
@@ -1530,7 +1648,7 @@ it.each([{}, { unresolved: 'true' }, { pendingRefund: 'true' }])(
     detailResponse = () =>
       Response.json({ ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' });
     const confirmed = await render(query);
-    const rechecked = await render(noticeRefreshFields(confirmed));
+    const rechecked = await render(historyRefreshFields(confirmed));
     for (const html of [confirmed, rechecked]) {
       expectOriginalCreditLink(html);
       expect(html).toContain(reversalPosted);
