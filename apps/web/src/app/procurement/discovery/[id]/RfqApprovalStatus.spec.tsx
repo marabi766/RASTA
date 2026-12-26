@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { expectNotDisclosed } from '@rasta/testing';
+import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
@@ -161,7 +162,7 @@ function page(
   });
 }
 
-function linkUrl(name: string): URL {
+function linkUrl(name: string | RegExp): URL {
   const link = screen.getByRole('link', { name });
   return new URL(link.getAttribute('href') ?? '', window.location.href);
 }
@@ -440,30 +441,65 @@ it.each([
   expect(view.container).not.toHaveTextContent('ریال');
 });
 
-function selectedBid(): string {
-  const { quotationId, supplierOrganizationId, unitPriceMinor } = terms;
+const alternate = {
+  ...terms,
+  quotationId: 'QOT_01J00000000000000000000002',
+  supplierOrganizationId: 'ORG-C',
+  unitPriceMinor: '60',
+  amountMinor: '180',
+};
+const issuer = {
+  ...buyer,
+  accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR-test' }),
+};
+const historyLink = 'مشاهده مراحل تأیید';
+const resumeBid = 'بازگشت به جزئیات پیشنهاد (مشاهده ثبت می‌شود)';
+const evaluationReads = [root, root + '/evaluation', root + '/quotations'];
+
+function frozenRanks(bids: (typeof terms)[]): void {
   reply(rfq);
   reply({
     rfqId: rfq.id,
     ready: true,
     readinessBlockedBy: null,
     ownScoring: [],
-    rows: [{ quotationId, rank: 1, tied: false, totalScaled: '10000000' }],
+    rows: bids.map(({ quotationId }, index) => ({
+      quotationId,
+      rank: index + 1,
+      tied: false,
+      totalScaled: index === 0 ? '10000000' : '5000000',
+    })),
   });
+}
+
+function frozenBids(bids: (typeof terms)[]): void {
+  frozenRanks(bids);
   reply({
     rfqId: rfq.id,
     opened: true,
-    count: 1,
-    items: [
-      {
+    count: bids.length,
+    items: bids
+      .map(({ quotationId, supplierOrganizationId, unitPriceMinor }) => ({
         quotationId,
         supplierOrganizationId,
         status: 'SUBMITTED',
         receivedAt: '2026-12-12T08:00:00.000Z',
-        content: { unitPriceMinor, answers: [{ criterionCode: 'QUALITY', answer: 'مناسب' }] },
-      },
-    ],
+        content: {
+          unitPriceMinor,
+          answers: [
+            {
+              criterionCode: 'QUALITY',
+              answer: quotationId === terms.quotationId ? 'مناسب' : 'درجه دو',
+            },
+          ],
+        },
+      }))
+      .reverse(),
   });
+}
+
+function selectedBid(): string {
+  frozenBids([terms]);
   jest.mocked(submitRfqApprovalPreview).mockResolvedValueOnce({
     kind: 'PREVIEW',
     confirmation: 'signed-review',
@@ -472,16 +508,206 @@ function selectedBid(): string {
       steps: [step],
     },
   });
-  return rankedQuotationTag(rfq, quotationId);
+  return rankedQuotationTag(rfq, terms.quotationId);
 }
+
+it.each([
+  ['compare', 'بازگشت به مقایسه مبلغ کل'],
+  ['finalists', 'بازگشت به مقایسه پاسخ‌ها و مبلغ کل'],
+])(
+  'returns from history to the audited %s comparison with only current terms',
+  async (evaluation, label) => {
+    const origin = {
+      ctx: pageContext(buyer),
+      side: 'BUYER',
+      status: rfq.status,
+      cursor: 'saved-cursor',
+    };
+    frozenBids([terms, alternate]);
+    const view = render(await page({ ...origin, evaluation, next: '/private' }));
+    expect(view.container).toHaveTextContent(formatMoney(terms.amountMinor));
+    const history = Object.fromEntries(linkUrl(historyLink).searchParams);
+    expect(history).toEqual({ ...origin, approvals: '1', resumeEvaluation: expect.any(String) });
+    const body = Buffer.from(history.resumeEvaluation.split('.')[0], 'base64url').toString();
+    expect(JSON.parse(body)).toEqual({ panel: { evaluation }, exp: expect.any(Number) });
+
+    reply(rfq);
+    reply({ items: [pending] });
+    view.rerender(await page(history));
+    expect(screen.getByText(step.label)).toBeInTheDocument();
+    expect(view.container).not.toHaveTextContent(/ریال|QOT_|مناسب|درجه دو/);
+    const back = linkUrl(label + ' (مشاهده ثبت می‌شود)');
+    expect(back.hash).toBe('#rfq-evaluation');
+    expect(Object.fromEntries(back.searchParams)).toEqual({ ...origin, evaluation });
+    frozenBids([{ ...terms, unitPriceMinor: '70' }, alternate]);
+    view.rerender(await page(Object.fromEntries(back.searchParams)));
+    expect(view.container).not.toHaveTextContent(formatMoney(terms.amountMinor));
+    expect(view.container).toHaveTextContent(formatMoney('210'));
+    expect(view.container).toHaveTextContent(formatMoney(alternate.amountMinor));
+    expect(view.container).not.toHaveTextContent(/ORG-B|ORG-C/);
+    if (evaluation === 'finalists') expect(view.container).toHaveTextContent('درجه دو');
+    else expect(view.container).not.toHaveTextContent(/مناسب|درجه دو/);
+    expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+      ...evaluationReads,
+      root,
+      endpoint,
+      ...evaluationReads,
+    ]);
+    expect(submitRfqApprovalRequest).not.toHaveBeenCalled();
+  },
+);
+
+it('resumes only the last opened finalist and rechecks the buyer role and current ranks', async () => {
+  jest.mocked(currentSession).mockResolvedValue(issuer);
+  const origin = { ctx: pageContext(issuer), side: 'BUYER', evaluation: '1' };
+  frozenBids([terms, alternate]);
+  const view = render(await page({ ...origin, evaluation: 'finalists' }));
+  const first = linkUrl(new RegExp('بررسی پیشنهاد رتبه .*' + terms.quotationId));
+  frozenBids([terms, alternate]);
+  view.rerender(await page(Object.fromEntries(first.searchParams)));
+  expect(view.container).toHaveTextContent(terms.supplierOrganizationId);
+  const change = linkUrl(new RegExp('مشاهده .* پیشنهاد ' + alternate.quotationId));
+  frozenBids([terms, alternate]);
+  view.rerender(await page(Object.fromEntries(change.searchParams)));
+  expect(view.container).toHaveTextContent('درجه دو');
+  const history = Object.fromEntries(linkUrl(historyLink).searchParams);
+  const ranked = rankedQuotationTag(rfq, alternate.quotationId);
+  const body = Buffer.from(history.resumeEvaluation.split('.')[0], 'base64url').toString();
+  expect(JSON.parse(body)).toEqual({ panel: { evaluation: '1', ranked }, exp: expect.any(Number) });
+
+  reply(rfq);
+  reply({ items: [pending] });
+  view.rerender(await page(history));
+  expect(view.container).not.toHaveTextContent(/ریال|درجه دو|مناسب|QOT_|ORG-B|ORG-C/);
+  const back = linkUrl(resumeBid);
+  expect(back.hash).toBe('#rfq-ranked-quotation');
+  const params = Object.fromEntries(back.searchParams);
+  expect(params).toEqual({ ...origin, ranked });
+  jest.mocked(currentSession).mockResolvedValue(buyer);
+  frozenBids([terms, alternate]);
+  view.rerender(await page(params));
+  const selected = view.container.querySelector('#rfq-ranked-quotation');
+  expect(selected).toHaveTextContent(alternate.quotationId);
+  expect(selected).toHaveTextContent(alternate.supplierOrganizationId);
+  expect(selected).toHaveTextContent(formatMoney(alternate.amountMinor));
+  expect(view.container).not.toHaveTextContent(/درجه دو|مناسب|ORG-B|پیش‌نمایش دلیل/);
+  expect(view.container).not.toHaveTextContent(formatMoney(terms.amountMinor));
+
+  frozenRanks([terms]);
+  view.rerender(await page(params));
+  expect(screen.getByText('جزئیات این پیشنهاد در دسترس نیست.')).toBeInTheDocument();
+  expect(view.container).not.toHaveTextContent(/ریال|ORG-B|ORG-C/);
+  expect(Object.fromEntries(linkUrl(historyLink).searchParams)).toEqual(query());
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+    ...evaluationReads,
+    ...evaluationReads,
+    ...evaluationReads,
+    root,
+    endpoint,
+    ...evaluationReads,
+    root,
+    root + '/evaluation',
+  ]);
+  expect(submitRfqApprovalPreview).not.toHaveBeenCalled();
+  expect(submitRfqApprovalRequest).not.toHaveBeenCalled();
+});
+
+const foreignRfq = { ...rfq, id: 'RFQ_01J00000000000000000000001' };
+
+it('drops a foreign finalist before reading quotations or constructing a history return', async () => {
+  const ranked = rankedQuotationTag(foreignRfq, terms.quotationId);
+  frozenRanks([terms, alternate]);
+  const view = render(
+    await page({ ctx: pageContext(buyer), side: 'BUYER', evaluation: '1', ranked }),
+  );
+  expect(screen.getByText('جزئیات این پیشنهاد در دسترس نیست.')).toBeInTheDocument();
+  const history = Object.fromEntries(linkUrl(historyLink).searchParams);
+  expect(history).toEqual(query());
+  reply(rfq);
+  reply({ items: [pending] });
+  view.rerender(await page(history));
+  expect(screen.queryByRole('link', { name: resumeBid })).toBeNull();
+  expect(view.container.innerHTML).not.toContain(ranked);
+  expect(view.container).not.toHaveTextContent(/ریال|QOT_|ORG-B|ORG-C/);
+  const back = Object.fromEntries(linkUrl('مشاهده ارزیابی').searchParams);
+  expect(back).toEqual({ ctx: pageContext(buyer), side: 'BUYER', evaluation: '1' });
+  frozenRanks([terms, alternate]);
+  view.rerender(await page(back));
+  expect(view.container).toHaveTextContent(terms.quotationId);
+  expect(view.container).toHaveTextContent(alternate.quotationId);
+  expect(view.container).not.toHaveTextContent(/ریال|ORG-B|ORG-C|مناسب|درجه دو/);
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+    root,
+    root + '/evaluation',
+    root,
+    endpoint,
+    root,
+    root + '/evaluation',
+  ]);
+  expect(submitRfqApprovalRequest).not.toHaveBeenCalled();
+});
+
+it.each(['RFQ', 'award', 'organization', 'login', 'tampered', 'duplicate'])(
+  'ignores a mismatched history return (%s) even with the current page context',
+  async (change) => {
+    frozenBids([terms, alternate]);
+    const view = render(
+      await page({
+        ctx: pageContext(buyer),
+        side: 'BUYER',
+        evaluation: '1',
+        ranked: rankedQuotationTag(rfq, alternate.quotationId),
+      }),
+    );
+    const { resumeEvaluation: token } = Object.fromEntries(linkUrl(historyLink).searchParams);
+    expect(token).toBeTruthy();
+    const session = { ...buyer };
+    const detail = change === 'award' ? { ...awarded } : { ...rfq };
+    let resumeEvaluation: string | string[] = token;
+    if (change === 'RFQ') detail.id = foreignRfq.id;
+    if (change === 'login') session.csrfToken = 'new-test-login';
+    if (change === 'organization') {
+      detail.organizationId = session.organizationId = 'ORG-X';
+      session.accessToken = actingAccessToken('ORG-X', ['PROCUREMENT_USER'], {
+        rasta_uid: 'USR-test',
+      });
+    }
+    if (change === 'tampered') resumeEvaluation = 'x' + token.slice(1);
+    if (change === 'duplicate') resumeEvaluation = [token, token];
+    jest.mocked(currentSession).mockResolvedValue(session);
+    reply(detail);
+    reply({ items: change === 'award' ? [issued] : [] });
+    view.rerender(await page({ ...query(session), resumeEvaluation }, detail.id));
+    expect(screen.queryByRole('link', { name: resumeBid })).toBeNull();
+    if (change === 'award') {
+      expect(screen.getByRole('link', { name: openTerms })).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: 'مشاهده ارزیابی' })).toBeNull();
+      expect(view.container).toHaveTextContent(issued.terms.quotationId);
+      expect(view.container).toHaveTextContent(formatMoney(issued.terms.amountMinor));
+    } else {
+      expect(screen.getByText(empty)).toBeInTheDocument();
+      expect(view.container).not.toHaveTextContent(/ریال|QOT_|ORG-B|ORG-C/);
+      expect(Object.fromEntries(linkUrl('مشاهده ارزیابی').searchParams)).toEqual({
+        side: 'BUYER',
+        ctx: pageContext(session),
+        evaluation: '1',
+      });
+    }
+    expect(view.container.innerHTML).not.toContain(token);
+    expect(view.container).not.toHaveTextContent(alternate.quotationId);
+    expect(view.container).not.toHaveTextContent(alternate.supplierOrganizationId);
+    expect(view.container).not.toHaveTextContent(formatMoney(alternate.amountMinor));
+    expect(read.mock.calls.slice(3).map(([request]) => request.path)).toEqual([
+      '/v1/rfqs/' + detail.id,
+      '/v1/rfqs/' + detail.id + '/purchase-order-approvals',
+    ]);
+    expect(submitRfqApprovalRequest).not.toHaveBeenCalled();
+  },
+);
 
 it.each(['submitted', 'recovered'])(
   'opens buyer progress from a %s receipt without replay',
   async (path) => {
-    const issuer = {
-      ...buyer,
-      accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR-test' }),
-    };
     jest.mocked(currentSession).mockResolvedValue(issuer);
     const approvalId = 'POA_01J00000000000000000000000';
     const origin = { ctx: pageContext(issuer), side: 'BUYER', status: rfq.status };
@@ -517,8 +743,13 @@ it.each(['submitted', 'recovered'])(
     const url = new URL(link.getAttribute('href') ?? '', window.location.href);
     expect(url.pathname).toBe('/procurement/discovery/' + rfq.id);
     expect(url.hash).toBe('#rfq-approvals');
-    expect(Array.from(url.searchParams)).toHaveLength(4);
-    expect(Object.fromEntries(url.searchParams)).toEqual({ ...origin, approvals: '1' });
+    expect(url.href).toBe(linkUrl(historyLink).href);
+    expect(Array.from(url.searchParams)).toHaveLength(5);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ...origin,
+      approvals: '1',
+      resumeEvaluation: expect.any(String),
+    });
     expect(read.mock.calls.map(([request]) => request.path)).toEqual([
       root,
       root + '/evaluation',
@@ -531,6 +762,14 @@ it.each(['submitted', 'recovered'])(
     expect(screen.getByText(recovered ? unavailable : step.label)).toBeInTheDocument();
     expect(view.container).not.toHaveTextContent(/تأیید شد|صادر شد|ریال/);
     expect(read.mock.calls.slice(3).map(([request]) => request.path)).toEqual([root, endpoint]);
+    frozenBids([terms]);
+    view.rerender(await page(Object.fromEntries(linkUrl(resumeBid).searchParams)));
+    expect(view.container.querySelector('#rfq-ranked-quotation')).toHaveTextContent(
+      terms.quotationId,
+    );
+    expect(view.container).not.toHaveTextContent(approvalId);
+    expect(read.mock.calls.slice(5).map(([request]) => request.path)).toEqual(evaluationReads);
+    expect(submitRfqApprovalPreview).toHaveBeenCalledTimes(1);
     expect(submitRfqApprovalRequest).toHaveBeenCalledTimes(1);
     expect(submitRfqApprovalReceiptLookup).toHaveBeenCalledTimes(recovered ? 1 : 0);
   },
