@@ -89,7 +89,7 @@ const selection = reviewed.extend({
     .pipe(windowSchema),
 });
 const renewalBody = renewalSchema.omit({ assetId: true, idempotencyKey: true }).extend({
-  selection,
+  selection: selection.omit({ adapterBinding: true }),
   operation: z.enum(['RENEWAL_SIMULATION', 'RENEWAL_STATUS']),
 });
 
@@ -178,6 +178,9 @@ export class InsuranceSimulations {
           offer.currency,
           offer.premiumMinor,
           offer.deductibleMinor,
+          ...('adapterBinding' in body.selection && body.selection.adapterBinding
+            ? [body.selection.adapterBinding]
+            : []),
           ...('ownershipBinding' in body ? [body.renewalPolicyId, body.ownershipBinding] : []),
         ]),
       )

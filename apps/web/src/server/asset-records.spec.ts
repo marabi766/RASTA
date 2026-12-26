@@ -2409,6 +2409,139 @@ describe('reading', () => {
           },
         );
 
+        const saleBindings = { sampleA: binding, sampleB: 'B'.repeat(43) };
+        const paired = { ...both, saleBindings };
+
+        it('keeps sale routing private and rejects adapter substitution even for identical terms', async () => {
+          const page = await withFetch(answering(paired).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET),
+          );
+          expect(page?.kind === 'OK' && page.data).toEqual(both);
+          const baseline = await selection(false, 'sampleB', paired);
+          const confirmation = await confirmationForm('sampleB', paired);
+          const browser = [
+            JSON.stringify(page),
+            ...[baseline.get(BASELINE_FIELD), confirmation.get(SUBMISSION_FIELD)].map((token) =>
+              Buffer.from(String(token).split('.')[0]!, 'base64url').toString(),
+            ),
+          ].join(' ');
+          expect(browser).not.toMatch(/saleBindings|adapterBinding/);
+          for (const opaque of Object.values(saleBindings)) expect(browser).not.toContain(opaque);
+
+          const methods: string[] = [];
+          for (const current of [
+            both,
+            { ...paired, saleBindings: { ...saleBindings, sampleB: 'C'.repeat(43) } },
+          ]) {
+            for (const form of [baseline, confirmation]) {
+              const result = await withFetch(
+                async (url, init) => {
+                  methods.push(String(init?.method));
+                  return answering(current).impl(url, init);
+                },
+                () => submit(form),
+              );
+              expectRecovery(result, 'CHANGED');
+            }
+          }
+          expect(methods).toEqual(['GET', 'GET', 'GET', 'GET']);
+        });
+
+        it('fails closed on malformed or ambiguous sale bindings and bindings on a renewal', async () => {
+          for (const invalid of [
+            { sampleA: binding },
+            { ...saleBindings, sampleB: binding },
+            { ...saleBindings, sampleB: 'bad' },
+          ]) {
+            const result = await withFetch(answering({ ...both, saleBindings: invalid }).impl, () =>
+              fetchInsuranceQuotes(manager, ASSET),
+            );
+            expect(result).toMatchObject({ kind: 'MALFORMED', review: { tokens: {} } });
+          }
+          const result = await withFetch(answering({ ...boundRenewal, saleBindings }).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET, renewal),
+          );
+          expect(result).toMatchObject({ kind: 'MALFORMED', review: { tokens: {} } });
+        });
+
+        it('requires explicit acceptance of recovered pricing and verifies only the selected adapter on timeout replay', async () => {
+          const form = await selection(false, 'sampleB', paired);
+          form.set('adapterBinding', saleBindings.sampleA);
+          expectRecovery(
+            await withFetch(answering({ ...comparison, saleBindings }).impl, () => submit(form)),
+            'UNAVAILABLE',
+          );
+          const current = {
+            ...repriced,
+            offers: { ...repriced.offers, sampleA: comparison.offers.sampleB },
+            saleBindings: { ...saleBindings, sampleA: 'C'.repeat(43) },
+          };
+          const requests: { key: string | null; body: unknown }[] = [];
+          const gateway: typeof fetch = async (url, init) => {
+            if (init?.method === 'GET') return answering(current).impl(url, init);
+            const headers = new Headers(init?.headers);
+            requests.push({
+              key: headers.get('Idempotency-Key'),
+              body: JSON.parse(String(init?.body)),
+            });
+            if (requests.length === 1) return answering({}, 504).impl(url, init);
+            const adapterBinding =
+              requests.length === 2 ? saleBindings.sampleA : saleBindings.sampleB;
+            return answering(
+              boundReceipt(headers, 'sampleB', { ...fresh, adapterBinding }),
+              201,
+            ).impl(url, init);
+          };
+          await withFetch(gateway, async () => {
+            const changed = await submit(form);
+            expect(changed).toMatchObject({
+              kind: 'CHANGED',
+              repricing: { sample: 'sampleB', original, fresh },
+            });
+            if (changed.kind !== 'CHANGED' || !changed.restartToken)
+              throw new Error('Missing repricing');
+            form.set(BASELINE_FIELD, changed.restartToken);
+            const reviewed = await submit(form);
+            if (
+              reviewed.kind !== 'REVIEWED' ||
+              !reviewed.confirmation ||
+              !reviewed.recoveryReference
+            )
+              throw new Error('Missing confirmation');
+            expect(requests).toHaveLength(0);
+            form.delete(BASELINE_FIELD);
+            form.set(SUBMISSION_FIELD, reviewed.confirmation);
+            expect(await submit(form)).toEqual({
+              kind: 'RETRY',
+              confirmation: reviewed.confirmation,
+            });
+            const status = new FormData();
+            status.set(CSRF_FIELD, manager.csrfToken);
+            status.set(NEW_SALE_STATUS_FIELD, reviewed.recoveryReference);
+            expect(await submit(status)).toMatchObject({ kind: 'RETRY' });
+            expect(await submit(status)).toEqual({
+              kind: 'SIMULATED',
+              sample: 'sampleB',
+              window: both.window,
+              offer: repriced.offers.sampleB,
+            });
+          });
+          const key = requests[0]?.key;
+          expect(key).toBeTruthy();
+          const body = {
+            receipt: 'BOUND_V1',
+            selection: {
+              kind: 'REVIEWED',
+              sample: 'sampleB',
+              window: both.window,
+              offer: repriced.offers.sampleB,
+              adapterBinding: saleBindings.sampleB,
+            },
+          };
+          const lookup = { key, body: { ...body, operation: 'NEW_SALE_STATUS' } };
+          expect(requests).toEqual([{ key, body }, lookup, lookup]);
+        });
+
         it('requires a matching live quote for digest-only references and rejects inconsistent overlap', async () => {
           const form = await confirmationForm();
           const key = createHmac('sha256', TEST_SESSION_SECRET)

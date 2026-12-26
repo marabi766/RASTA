@@ -1,18 +1,20 @@
 import type { AssetEnv } from '../config/env';
 import { z } from 'zod';
 import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
+import { RastaError } from '@rasta/nest-common';
 import {
   INSURANCE_FIXTURE_DAYS,
   insuranceComparisonSchema,
-  type insuranceOfferSchema,
+  insuranceOfferSchema,
+  insuranceWindowSchema,
   type InsuranceComparison,
   type InsuranceWindow,
 } from '@rasta/contracts/dist/common/insurance-quotes';
 import {
-  bindLocalQuoteAdapter,
   InsuranceQuoteComparison,
   type InsuranceProvider,
   type LocalInsuranceQuoteAdapters,
+  type LocalQuoteAdapter,
 } from './insurance-quote-comparison';
 
 export const INSURANCE_QUOTE_ROLES = [
@@ -33,8 +35,23 @@ export const insuranceQuoteQuerySchema = z
 export type InsuranceQuoteQuery = z.infer<typeof insuranceQuoteQuerySchema>;
 
 export const ownershipBindingSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+export const newSaleSelectionSchema = z.strictObject({
+  kind: z.literal('REVIEWED'),
+  sample: z.enum(['sampleA', 'sampleB']),
+  window: insuranceWindowSchema,
+  offer: insuranceOfferSchema,
+  adapterBinding: ownershipBindingSchema.optional(),
+});
+export type NewSaleSelection = z.infer<typeof newSaleSelectionSchema>;
+
 export const insuranceQuoteResponseSchema = insuranceComparisonSchema.extend({
   ownershipBinding: ownershipBindingSchema.optional(),
+  saleBindings: z
+    .strictObject({
+      sampleA: ownershipBindingSchema,
+      sampleB: ownershipBindingSchema,
+    })
+    .optional(),
   coverageOverlap: z.literal(true).optional(),
 });
 export type InsuranceQuoteResponse = z.infer<typeof insuranceQuoteResponseSchema>;
@@ -83,8 +100,8 @@ function fixture(offer: z.infer<typeof insuranceOfferSchema>): InsuranceProvider
 
 export class FixtureInsuranceComparison extends InsuranceQuoteComparison {
   constructor(
-    sampleA: InsuranceProvider = fixture(fixtureOffers.sampleA),
-    sampleB: InsuranceProvider = fixture(fixtureOffers.sampleB),
+    sampleA: LocalQuoteAdapter = fixture(fixtureOffers.sampleA),
+    sampleB: LocalQuoteAdapter = fixture(fixtureOffers.sampleB),
     timeoutMs: number = FIXTURE_QUOTE_TIMEOUT_MS,
   ) {
     super('FIXTURE', { sampleA, sampleB }, timeoutMs);
@@ -97,11 +114,12 @@ export class FixtureInsuranceComparison extends InsuranceQuoteComparison {
     if (!profile?.modules.includes('insurance')) return undefined;
     if (adapters === undefined) return new FixtureInsuranceComparison();
     // Validate both slots before constructor defaults can fill an incomplete binding.
-    return new FixtureInsuranceComparison(
-      bindLocalQuoteAdapter(adapters?.sampleA),
-      bindLocalQuoteAdapter(adapters.sampleB),
-      adapters.timeoutMs,
-    );
+    const sampleA = adapters?.sampleA;
+    const sampleB = adapters?.sampleB;
+    if (!sampleA || !sampleB) {
+      throw RastaError.validation([], 'Invalid local quote adapter');
+    }
+    return new FixtureInsuranceComparison(sampleA, sampleB, adapters.timeoutMs);
   }
 
   compare(now: Date): Promise<InsuranceComparison> {

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getOrganizationId, RastaError } from '@rasta/nest-common';
 import { hashRequest } from '../asset/idempotency';
 import type { PrismaService } from '../prisma/prisma.service';
+import type { NewSaleSelection } from './insurance-quotes';
 
 const renewalEndpoint = 'insurance:renewal:fixture:v1';
 const newSaleEndpoint = 'insurance:new-sale:fixture:v1';
@@ -36,6 +37,24 @@ export type AttemptKey = Readonly<
   )
 >;
 type Attempt = { token: string; outcome: Outcome | null };
+
+// Keep the v1 key stable even across ownership or adapter changes. Only the exact
+// accepted selection (including its adapter when paired) can use that claim.
+export function newSaleAttemptKey(
+  key: string,
+  userId: string,
+  assetId: string,
+  selection: NewSaleSelection,
+  ownershipBinding: string,
+  recheckNewSale: () => Promise<void>,
+): AttemptKey {
+  const scope = hashRequest({ organizationId: getOrganizationId(), key });
+  return {
+    key: scope,
+    requestHash: hashRequest({ scope, userId, assetId, selection, ownershipBinding }),
+    recheckNewSale,
+  };
+}
 
 export function recheckAccess(request: AttemptKey): Promise<void> {
   return 'recheckRenewal' in request ? request.recheckRenewal() : request.recheckNewSale();

@@ -219,6 +219,51 @@ describe('asynchronous local comparisons', () => {
     expect(sampleA.quote).not.toHaveBeenCalled();
   });
 
+  it('binds the same adapter instance it validated even for a dynamic configuration', () => {
+    const adapter = (adapterId: string) => ({
+      adapterId,
+      quote: jest.fn(),
+      simulate: jest.fn(),
+      lookup: jest.fn(),
+    });
+    const original = adapter('offline-a');
+    let reads = 0;
+    const comparison = FixtureInsuranceComparison.forProfile(profile, {
+      get sampleA() {
+        reads += 1;
+        return reads === 1 ? original : adapter('replacement');
+      },
+      sampleB: adapter('offline-b'),
+    });
+    expect(reads).toBe(1);
+    expect(comparison?.newSaleAdapters?.sampleA.adapterId).toBe(original.adapterId);
+  });
+
+  it('rejects duplicate, mixed and incomplete sale bindings before contacting any adapter', () => {
+    const sampleA = {
+      adapterId: 'offline-a',
+      quote: jest.fn(),
+      simulate: jest.fn(),
+      lookup: jest.fn(),
+    };
+    for (const sampleB of [sampleA, { quote: jest.fn() }]) {
+      expect(() => FixtureInsuranceComparison.forProfile(profile, { sampleA, sampleB })).toThrow(
+        'Invalid local sale adapter pair',
+      );
+    }
+    for (const sampleB of [
+      { ...sampleA, adapterId: 'offline-b', lookup: undefined },
+      { ...sampleA, adapterId: 'bad id' },
+    ]) {
+      const invalid = { sampleA, sampleB } as unknown as LocalInsuranceQuoteAdapters;
+      expect(() => FixtureInsuranceComparison.forProfile(profile, invalid)).toThrow(
+        'Invalid local sale adapter',
+      );
+    }
+    expect(sampleA.quote).not.toHaveBeenCalled();
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+  });
+
   it('keeps the bound slots and isolates a timeout without substituting a fixed offer', async () => {
     const slow = jest.fn(() => new Promise<never>(() => undefined));
     const fast = jest.fn(delayed);

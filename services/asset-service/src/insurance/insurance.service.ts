@@ -8,6 +8,7 @@ import type { DocumentLink } from './policy-list';
 import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quotes';
 import {
   InsuranceQuoteComparison,
+  saleAdapterBinding,
   type LocalInsuranceQuoteAdapters,
 } from './insurance-quote-comparison';
 import {
@@ -280,6 +281,7 @@ export class InsuranceService {
       this.newSaleProvider,
       IN_FLIGHT_WAIT_MS,
       new NewSaleAttemptStore(this.repository),
+      this.quotes?.newSaleAdapters,
     );
     const { userId, organizationId, requestId, correlationId } = getContext();
     let result: Simulation | undefined;
@@ -340,13 +342,14 @@ export class InsuranceService {
   ): Promise<InsuranceQuoteResponse> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
+    const adapters = renewalPolicyId === undefined ? quotes.newSaleAdapters : undefined;
     const request = {
       organizationId,
       assetId,
       renewalPolicyId,
       reviewedOwnership,
       includeOverlap,
-      bindOwnership,
+      bindOwnership: bindOwnership || !!adapters,
     };
     const initial = await this.comparisonContext(request);
     const comparison = await quotes.compareWindow(initial.window);
@@ -365,7 +368,14 @@ export class InsuranceService {
     return {
       ...comparison,
       ...(current.coverageOverlap && { coverageOverlap: true }),
-      ...(current.ownershipBinding && { ownershipBinding: current.ownershipBinding }),
+      ...(bindOwnership && { ownershipBinding: current.ownershipBinding }),
+      ...(adapters &&
+        current.ownershipBinding && {
+          saleBindings: {
+            sampleA: saleAdapterBinding(current.ownershipBinding, 'sampleA', adapters.sampleA),
+            sampleB: saleAdapterBinding(current.ownershipBinding, 'sampleB', adapters.sampleB),
+          },
+        }),
     };
   }
 
