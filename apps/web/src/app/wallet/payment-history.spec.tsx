@@ -97,6 +97,7 @@ function session(organizationId = 'ORG-A', roles = ['ORGANIZATION_ADMIN']): WebS
 }
 
 let items: unknown[];
+let transactionItems: unknown[];
 const simulatedProvider = (): Response => Response.json({ provider: 'mock', simulated: true });
 let providerResponse: () => Response;
 let detailResponse: () => Response;
@@ -115,6 +116,7 @@ beforeEach(() => {
   detailResponse = () => Response.json(payment);
   transactionResponse = () => Response.json(topUp);
   items = [payment];
+  transactionItems = [];
   jest.mocked(currentSession).mockResolvedValue(session());
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(String(input));
@@ -141,6 +143,8 @@ beforeEach(() => {
         return historyResponse?.(url) ?? Response.json({ items });
       case '/v1/payment-intents/PAY-A':
         return detailResponse();
+      case '/v1/transactions':
+        return Response.json({ items: transactionItems, nextCursor: null, hasMore: false });
       case '/v1/transactions/TXN-A':
         return transactionResponse();
       default:
@@ -360,6 +364,240 @@ function creditReads(): string[] {
     .filter(({ url }) => url.pathname.startsWith('/v1/transactions/'))
     .map(({ url }) => url.pathname + url.search);
 }
+
+describe('from a wallet transaction to payment evidence', () => {
+  const linkLabel = 'بررسی پرداخت و بازپرداخت';
+  const reversed = { ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' };
+  const fromTransaction = (): Record<string, string> => ({
+    ctx: pageContext(session()),
+    paymentTransactionId: topUp.id,
+  });
+  const creditRow = (html: string): string =>
+    html
+      .split('<tr')
+      .find((row) => row.includes('href="/transactions/TXN-A?'))
+      ?.split('</tr>')[0] ?? '';
+
+  beforeEach(() => {
+    jest
+      .mocked(WalletScreen)
+      .mockImplementation(
+        jest.requireActual<typeof import('./WalletScreen')>('./WalletScreen').WalletScreen,
+      );
+    transactionItems = [topUp];
+  });
+
+  it('opens only the exact credit, keeps the scoped transaction filters and rechecks on refresh', async () => {
+    const query = {
+      status: 'SETTLED',
+      transactionType: 'WALLET_TOP_UP',
+      cursor: 'TXN-Z',
+      ctx: pageContext(session()),
+    };
+    const list = await render({ ...query, returnTo: 'https://other.test', flash: 'private-flash' });
+    const hrefs = Array.from(
+      list.matchAll(/href="([^"]*paymentTransactionId=[^"]+)"/g),
+      ([, href]) => href?.replaceAll('&amp;', '&'),
+    );
+    expect(hrefs).toEqual([
+      `/wallet?status=SETTLED&transactionType=WALLET_TOP_UP&cursor=TXN-Z&paymentTransactionId=TXN-A&ctx=${query.ctx}#payment-history`,
+    ]);
+    expect(creditRow(list)).toContain(linkLabel);
+    expect(list).not.toContain(creditPosted);
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+
+    const target = new URL(hrefs[0] ?? '', 'https://wallet.test');
+    const opened = await render(Object.fromEntries(target.searchParams));
+    expect(opened).toContain(creditPosted);
+    expect(opened).not.toContain(reversalPosted);
+    expect(opened).not.toMatch(/private-reference|private-actor|private-flash|other\.test/);
+    expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+    expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+    const refresh = historyRefreshFields(opened);
+    expect(refresh).toEqual({ ...query, paymentTransactionId: topUp.id, paymentRefresh: 'true' });
+
+    items = [reversed];
+    detailResponse = () => Response.json(reversed);
+    const refreshed = await render(refresh);
+    expect(refreshed).toContain(creditPosted);
+    expect(refreshed).toContain(reversalPosted);
+    expect(creditRow(refreshed)).toContain('تسویه‌شده');
+    expect(detailReads()).toHaveLength(2);
+    expect(creditReads()).toHaveLength(2);
+    expectReadOnlyRequests();
+  });
+
+  it('requires journal proof for a reversal even when the credit settled and the provider refunded', async () => {
+    items = [{ ...reversed, refundJournal: null }];
+    detailResponse = () => Response.json(items[0]);
+    const html = await render(fromTransaction());
+    expect(creditRow(html)).toContain('تسویه‌شده');
+    expect(html).toContain(creditPosted);
+    expect(html).toContain(reportedRefund);
+    expect(html).toContain(reversalUnknown);
+    expect(html).not.toContain(reversalPosted);
+    expectReadOnlyRequests();
+  });
+
+  it.each([
+    { sourceType: null },
+    { sourceType: 'MARKETPLACE_ORDER' },
+    { transactionType: 'WITHDRAWAL' },
+    { sourceReference: null },
+    { sourceReference: 'PAY-A/other' },
+    { sourceReference: 'PAY-B' },
+    { organizationId: 'ORG-B', counterpartyOrganizationId: 'ORG-A' },
+    { counterpartyOrganizationId: 'ORG-B' },
+    { status: 'PENDING' },
+    { commissionAmountMinor: undefined },
+    { commissionAmountMinor: '1' },
+    { netAmountMinor: '9007199254740992' },
+    { settledAt: null },
+    { occurredAt: '2026-10-10T09:00:00.000001Z' },
+  ])('does not link or look up a non-matching transaction %j', async (patch) => {
+    transactionItems = [{ ...topUp, ...patch }];
+    const html = await render(fromTransaction());
+    expect(html).not.toContain(linkLabel);
+    expect(html).not.toContain(creditPosted);
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+  });
+
+  it.each([
+    { payments: [] },
+    { payments: [pending] },
+    { payments: [{ ...payment, organizationId: 'ORG-B' }] },
+    { payments: [{ ...payment, walletId: 'WLT-B' }] },
+    { payments: [{ ...payment, transactionId: 'TXN-B' }] },
+    { payments: [{ ...payment, amountMinor: '9007199254740992' }] },
+    { payments: [payment, { ...payment, id: 'PAY-B' }] },
+    {
+      payments: [
+        payment,
+        ...Array.from({ length: 9 }, (_, i) => ({ ...pending, id: `PAY-${i}` })),
+        { ...payment, id: 'PAY-EXTRA' },
+      ],
+    },
+    { transactions: [topUp, { ...topUp, id: 'TXN-B' }] },
+    { transactions: [topUp, { ...topUp, sourceReference: 'PAY-B' }] },
+  ])('rejects missing or competing claims on either list %#', async (data) => {
+    items = data.payments ?? items;
+    transactionItems = data.transactions ?? transactionItems;
+    const html = await render(fromTransaction());
+    expect(html).not.toContain(linkLabel);
+    expect(html).not.toContain(creditPosted);
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+  });
+
+  it.each([
+    { id: 'PAY-B' },
+    { organizationId: 'ORG-B' },
+    { walletId: 'WLT-B' },
+    { transactionId: 'TXN-B' },
+    { amountMinor: '9007199254740992' },
+    { capturedAt: '2026-10-10T09:00:00.000001Z' },
+  ])(
+    'rejects an inconsistent off-page payment detail before following any transaction %j',
+    async (patch) => {
+      items = [];
+      detailResponse = () => Response.json({ ...reversed, ...patch });
+      const html = await render({ ...fromTransaction(), unresolved: 'true' });
+      expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+      expect(creditReads()).toEqual([]);
+      expect(creditRow(html)).toContain('تسویه‌شده');
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toContain(creditPosted);
+      expect(html).not.toContain(reversalPosted);
+      expect(html).not.toMatch(/private-reference|TXN-B|WLT-B|ORG-B/);
+      expectReadOnlyRequests();
+    },
+  );
+
+  it('verifies a credit outside the payment page through both owner reads', async () => {
+    items = [];
+    const html = await render({ ...fromTransaction(), paymentCursor: 'PAY-Z' });
+    expect(html).toContain(creditPosted);
+    expect(creditRow(html)).toContain(linkLabel);
+    expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+    expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+    expectReadOnlyRequests();
+  });
+
+  it('hides only the contradicted link when a payment was opened directly', async () => {
+    items = [payment, { ...payment, id: 'PAY-B', transactionId: 'TXN-B' }];
+    transactionItems = [topUp, { ...topUp, id: 'TXN-B', sourceReference: 'PAY-B' }];
+    transactionResponse = () => Response.json({ ...topUp, sourceReference: 'PAY-B' });
+    const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+    expect(creditRow(html)).toContain('تسویه‌شده');
+    expect(creditRow(html)).not.toContain(linkLabel);
+    expect(html).toContain('paymentTransactionId=TXN-B');
+    expect(html).toContain(creditUnknown);
+    expect(html).not.toContain(creditPosted);
+    expectReadOnlyRequests();
+  });
+
+  it('does not expose a link or look up a payment without simulated provider disclosure', async () => {
+    providerResponse = () => Response.json({ provider: 'mock', simulated: false });
+    const html = await render(fromTransaction());
+    expect(creditRow(html)).toContain('تسویه‌شده');
+    expect(html).not.toContain(linkLabel);
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+    expectReadOnlyRequests();
+  });
+
+  it('stops a reader without the financial role before any wallet request', async () => {
+    const reader = session('ORG-A', ['OPERATOR']);
+    jest.mocked(currentSession).mockResolvedValue(reader);
+    const html = await render({ ...fromTransaction(), ctx: pageContext(reader) });
+    expect(html).not.toMatch(/PAY-A|TXN-A|WLT-A|private-reference/);
+    expect(html).not.toContain(linkLabel);
+    expect(requests).toEqual([]);
+  });
+
+  it.each([
+    { id: 'TXN-B' },
+    { organizationId: 'ORG-B' },
+    { sourceReference: 'PAY-B' },
+    { status: 'FAILED' },
+  ])(
+    'withholds the payment and its reversal if the transaction owner disagrees %j',
+    async (patch) => {
+      items = [reversed];
+      detailResponse = () => Response.json(reversed);
+      transactionResponse = () => Response.json({ ...topUp, ...patch });
+      const html = await render(fromTransaction());
+      expect(html).toContain('اطلاعات پرداخت این تراکنش قابل تأیید نیست.');
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toContain(creditPosted);
+      expect(html).not.toContain(reversalPosted);
+      expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+      expectReadOnlyRequests();
+    },
+  );
+
+  it.each([
+    { paymentTransactionId: 'TXN-B' },
+    { paymentTransactionId: ['TXN-A', 'TXN-B'] },
+    { paymentId: 'PAY-A' },
+    { refundSelection: 'untrusted' },
+  ])('does not follow a stale or ambiguous selection %j', async (patch) => {
+    const html = await render({ ...fromTransaction(), ...patch });
+    expect(html).not.toContain(creditPosted);
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+  });
+
+  it('drops the link and selected transaction on an organization switch', async () => {
+    jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
+    const html = await render(fromTransaction());
+    expect(html).not.toMatch(/PAY-A|TXN-A|WLT-A|private-reference/);
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+  });
+});
 
 function expectOriginalCreditLink(html: string, filters = ''): void {
   const query = `from=wallet${filters}&ctx=${pageContext(session())}`;

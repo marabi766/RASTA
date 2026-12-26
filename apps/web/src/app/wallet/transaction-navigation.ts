@@ -1,5 +1,7 @@
 import { transactionStatusOptions } from '@/lib/labels';
+import { contextHref, type InContext } from '@/lib/page-context';
 import { transactionIdentity } from '@/server/financial-read';
+import type { TransactionListQuery } from '@/server/wallet';
 
 // Carry only wallet list state, never a caller-provided return URL or a flash token.
 export function walletFilters(query: {
@@ -13,4 +15,15 @@ export function walletFilters(query: {
       .data,
     cursor: transactionIdentity.shape.id.safeParse(query.cursor).data,
   };
+}
+
+// Resolve the payment reference again from the scoped transaction list.
+export function walletPaymentHref(
+  query: InContext<TransactionListQuery>,
+  transactionId: string,
+): string {
+  return contextHref(query.context, '/wallet#payment-history', {
+    ...walletFilters(query),
+    paymentTransactionId: transactionId,
+  });
 }

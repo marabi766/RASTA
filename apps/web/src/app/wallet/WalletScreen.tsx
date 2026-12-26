@@ -40,7 +40,7 @@ import type { TopUpFormState } from './form-state';
 import { TopUpForm } from './TopUpForm';
 import { UnresolvedTopUpNotice } from './UnresolvedTopUpNotice';
 import { ReleaseFeedback } from '@/app/ReleaseFeedback';
-import { walletFilters } from './transaction-navigation';
+import { walletFilters, walletPaymentHref } from './transaction-navigation';
 import { contextHref, withContext, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
 
@@ -74,6 +74,7 @@ export interface WalletScreenProps {
   readonly wallet: ReadResult<Wallet>;
   readonly holds: ReadResult<HoldsPage>;
   readonly transactions: ReadResult<TransactionPage>;
+  readonly paymentTransactions?: readonly string[];
   readonly provider: ReadResult<PaymentProviderDisclosure>;
   readonly scopeRejected?: boolean;
   readonly providerRetry?: {
@@ -298,9 +299,11 @@ function TransactionFilters({ query }: { query: InContext<TransactionListQuery> 
 function TransactionRows({
   page,
   query,
+  paymentTransactions,
 }: {
   page: TransactionPage;
   query: InContext<TransactionListQuery>;
+  paymentTransactions?: readonly string[];
 }) {
   return (
     <>
@@ -337,6 +340,15 @@ function TransactionRows({
                   >
                     {transactionTypeLabel(transaction.transactionType)}
                   </Link>
+                  {paymentTransactions?.includes(transaction.id) && (
+                    <Link
+                      prefetch={false}
+                      href={walletPaymentHref(query, transaction.id)}
+                      className="mt-1 block text-xs underline"
+                    >
+                      بررسی پرداخت و بازپرداخت
+                    </Link>
+                  )}
                 </td>
                 <td className="p-3">
                   {formatMoney(transaction.netAmountMinor)}
@@ -384,6 +396,7 @@ export function WalletScreen({
   wallet,
   holds,
   transactions,
+  paymentTransactions,
   provider,
   providerRetry,
   scopeRejected,
@@ -512,7 +525,11 @@ export function WalletScreen({
         ) : null}
 
         {transactions.kind === 'OK' && transactions.data.items.length > 0 ? (
-          <TransactionRows page={transactions.data} query={query} />
+          <TransactionRows
+            page={transactions.data}
+            query={query}
+            paymentTransactions={paymentTransactions}
+          />
         ) : null}
       </Section>
     </>

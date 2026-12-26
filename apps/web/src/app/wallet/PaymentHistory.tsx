@@ -238,6 +238,8 @@ export function PaymentHistory({
   result,
   offerLookup,
   selection,
+  paymentTransactionId,
+  postingUnavailable,
   review,
   refreshPaymentId,
   retryCursor,
@@ -250,6 +252,8 @@ export function PaymentHistory({
   result: ReadResult<PaymentPage>;
   offerLookup: boolean;
   selection?: PaymentSelection;
+  paymentTransactionId?: string;
+  postingUnavailable?: boolean;
   review?: { fields: RefundPaymentFields; returnHref: string };
   refreshPaymentId?: string;
   retryCursor?: string;
@@ -271,7 +275,11 @@ export function PaymentHistory({
   const current = { ...filter, paymentCursor: page?.cursor ?? retryCursor };
   const retry = refreshPaymentId && selection?.result.kind !== 'OK';
   const refreshSelection =
-    review && refreshPaymentId ? review.fields : { paymentId: refreshPaymentId };
+    paymentTransactionId && refreshPaymentId
+      ? { paymentTransactionId }
+      : review && refreshPaymentId
+        ? review.fields
+        : { paymentId: refreshPaymentId };
   // An identical GET with a fragment can stay in the current document.
   // Alternate a UI-only flag so each submit reads the wallet again.
   const paymentRefresh = refreshRequested ? undefined : 'true';
@@ -326,6 +334,7 @@ export function PaymentHistory({
       }
     >
       {restarted && <Alert>فهرست تغییر کرده است. صفحهٔ اول دوباره بارگذاری شد.</Alert>}
+      {postingUnavailable && <Alert>اطلاعات پرداخت این تراکنش قابل تأیید نیست.</Alert>}
       {offerLookup && (
         <form
           id="wallet-payment-lookup"
