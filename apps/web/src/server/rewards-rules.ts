@@ -62,6 +62,7 @@ function rulesFor(organizationId: string) {
   return z.object({
     items: z.array(rule),
     grantsAvailable: capability,
+    purchasePostingAvailable: capability,
     purchaseTriggerAvailable: capability,
     orderRuleCreationAvailable: capability,
   });

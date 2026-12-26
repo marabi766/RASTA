@@ -123,9 +123,14 @@ const own = {
 };
 const system = { realm_access: { roles: ['SYSTEM_ADMIN'] } };
 const creationClosed = 'ثبت قاعده برای تکمیل سفارش حتی به‌صورت غیرفعال در دسترس نیست';
-const purchasePossible = 'در صورت احراز شرایط قاعدهٔ معتبر می‌تواند امتیاز ایجاد کند';
-const purchaseBlocked = 'تکمیل سفارش خرید حتی با وجود قاعدهٔ معتبر امتیازی ایجاد نمی‌کند';
+const purchasePossible =
+  'پس از تأیید تکمیل سفارش خرید، اگر شرایط قاعدهٔ معتبر برقرار باشد، امکان ثبت امتیاز غیرنقدی وجود دارد';
+const purchaseBlocked =
+  'در حال حاضر برای تکمیل سفارش خرید حتی با وجود قاعدهٔ معتبر امتیازی ثبت نمی‌شود';
 const purchaseUnknown = 'امکان دریافت امتیاز از تکمیل سفارش خرید مشخص نیست';
+const legacyEnabled = 'اعطای پاداش به روش قدیمی فعال است';
+const legacyDisabled = 'اعطای پاداش به روش قدیمی غیرفعال است';
+const legacyUnknown = 'وضعیت اعطای پاداش به روش قدیمی مشخص نیست';
 const usage = { triggerEvent: 'USAGE_RECORDED', weight: 5, maxPerWindow: null };
 const latest = {
   version: 3,
@@ -180,6 +185,7 @@ describe('completed-order reward terms', () => {
         Response.json({
           items: [platform, order],
           grantsAvailable: false,
+          purchasePostingAvailable: false,
           purchaseTriggerAvailable: false,
           orderRuleCreationAvailable: false,
           reason: 'INTERNAL_REASON',
@@ -189,7 +195,7 @@ describe('completed-order reward terms', () => {
       expect(html.match(/>معتبر<\/span>/gu)).toHaveLength(2);
       expect(html).toContain('امتیاز تعیین‌شده در قاعده');
       expect(html).toContain('۳۷ امتیاز');
-      expect(html).toContain('اعطای پاداش در نمایهٔ استانی متوقف است');
+      expect(html).toContain(legacyDisabled);
       expect(html).toContain(purchaseBlocked);
       expect(html).toContain(creationClosed);
       expect(html).toContain('با نقش فعلی فقط می‌توانید قواعد را مشاهده کنید');
@@ -256,18 +262,26 @@ describe('completed-order reward terms', () => {
 
   describe.each([false, true])('orderRuleCreationAvailable=%s', (orderRuleCreationAvailable) => {
     it.each([
-      [false, false, purchaseBlocked],
-      [false, true, purchaseBlocked],
-      [true, false, purchaseBlocked],
-      [true, true, purchasePossible],
+      ['POINTS', true, false, true, purchasePossible],
+      ['RESERVE/OFF', false, false, true, purchaseBlocked],
+      ['legacy only', false, true, true, purchaseBlocked],
+      ['no trigger support', false, false, false, purchaseBlocked],
+      ['independent trigger support', true, true, false, purchasePossible],
     ] as const)(
-      'separates grants=%s and purchase trigger=%s from permission to create',
-      async (grantsAvailable, purchaseTriggerAvailable, outcome) => {
+      '%s separates purchase posting=%s, legacy grants=%s and trigger support=%s from permission to create',
+      async (
+        _scenario,
+        purchasePostingAvailable,
+        grantsAvailable,
+        purchaseTriggerAvailable,
+        outcome,
+      ) => {
         jest.mocked(currentSession).mockResolvedValue(member(['DRIVER'], system));
         grants.mockResolvedValueOnce(
           Response.json({
             items: [order],
             grantsAvailable,
+            purchasePostingAvailable,
             purchaseTriggerAvailable,
             orderRuleCreationAvailable,
           }),
@@ -278,11 +292,8 @@ describe('completed-order reward terms', () => {
           outcome === purchasePossible ? purchaseBlocked : purchasePossible,
         );
         expect(html).not.toContain(purchaseUnknown);
-        expect(html).toContain(
-          grantsAvailable
-            ? 'اعطای پاداش در نمایهٔ استانی مجاز است'
-            : 'اعطای پاداش در نمایهٔ استانی متوقف است',
-        );
+        expect(html).toContain(grantsAvailable ? legacyEnabled : legacyDisabled);
+        expect(html).not.toContain('اعطای پاداش در نمایهٔ استانی');
         expect(html).toContain(
           purchaseTriggerAvailable
             ? 'تکمیل سفارش پشتیبانی می‌کنند'
@@ -296,22 +307,31 @@ describe('completed-order reward terms', () => {
   });
 
   it.each([
-    [undefined, undefined, purchaseUnknown],
-    [undefined, true, purchaseUnknown],
-    [true, undefined, purchaseUnknown],
-    ['true', true, purchaseUnknown],
-    [true, 'false', purchaseUnknown],
-    [1, { reason: 'PRIVATE_REASON' }, purchaseUnknown],
-    [null, false, purchaseBlocked],
-    [false, ['true'], purchaseBlocked],
+    [undefined, undefined, undefined, purchaseUnknown],
+    [undefined, false, true, purchaseUnknown],
+    [undefined, true, true, purchaseUnknown],
+    [undefined, true, false, purchaseUnknown],
+    [undefined, true, undefined, purchaseUnknown],
+    [undefined, undefined, true, purchaseUnknown],
+    ['true', true, true, purchaseUnknown],
+    ['false', false, true, purchaseUnknown],
+    [1, true, true, purchaseUnknown],
+    [null, false, false, purchaseUnknown],
+    [{ reason: 'PRIVATE_REASON' }, true, true, purchaseUnknown],
+    [true, undefined, undefined, purchasePossible],
+    [true, 'true', 'false', purchasePossible],
+    [false, null, false, purchaseBlocked],
+    [false, false, ['true'], purchaseBlocked],
+    [false, 1, { reason: 'PRIVATE_REASON' }, purchaseBlocked],
   ] as const)(
-    'keeps valid rules without inferring issuance from missing or malformed flags (#$#)',
-    async (grantsAvailable, purchaseTriggerAvailable, outcome) => {
+    'decodes missing or malformed flags independently and keeps valid rules (case %#)',
+    async (purchasePostingAvailable, grantsAvailable, purchaseTriggerAvailable, outcome) => {
       jest.mocked(currentSession).mockResolvedValue(member(['DRIVER'], system));
       grants.mockResolvedValueOnce(
         Response.json({
           items: [order],
           grantsAvailable,
+          purchasePostingAvailable,
           purchaseTriggerAvailable,
           orderRuleCreationAvailable: true,
         }),
@@ -319,12 +339,13 @@ describe('completed-order reward terms', () => {
       const html = await render();
       expect(html).toContain('۳۷ امتیاز');
       expect(html).toContain('name="points"');
-      expect(html).toContain(outcome);
-      expect(html).not.toContain(purchasePossible);
+      expect(
+        [purchasePossible, purchaseBlocked, purchaseUnknown].filter((label) =>
+          html.includes(label),
+        ),
+      ).toEqual([outcome]);
       expect(html).not.toContain('PRIVATE_REASON');
-      expect(html.includes('وضعیت کلی اعطای پاداش مشخص نیست')).toBe(
-        typeof grantsAvailable !== 'boolean',
-      );
+      expect(html.includes(legacyUnknown)).toBe(typeof grantsAvailable !== 'boolean');
       expect(html.includes('پشتیبانی از رویداد تکمیل سفارش در قواعد پاداش مشخص نیست')).toBe(
         typeof purchaseTriggerAvailable !== 'boolean',
       );
@@ -357,7 +378,12 @@ describe('completed-order reward terms', () => {
       { ...order, points: 84 },
     ];
     grants.mockResolvedValueOnce(
-      Response.json({ items, grantsAvailable: false, purchaseTriggerAvailable: true }),
+      Response.json({
+        items,
+        grantsAvailable: false,
+        purchasePostingAvailable: false,
+        purchaseTriggerAvailable: true,
+      }),
     );
     const html = await render({ ...effective(), asOf, compareAt });
     expect(html).toContain('name="compareAt"');
@@ -558,7 +584,7 @@ describe('completed-order reward terms', () => {
     expect(html).toContain('اعتبار ۲ قاعده آغاز می‌شود و اعتبار ۲ قاعده پایان می‌یابد');
     expect(html).toContain('در آن لحظه ۲ قاعدهٔ سراسری و ۱ قاعدهٔ ویژهٔ این سازمان معتبر است');
     expect(html).toContain(creationClosed);
-    expect(html).toContain('اعطای پاداش در نمایهٔ استانی متوقف است');
+    expect(html).toContain(legacyDisabled);
     expect(html).not.toContain('با نقش فعلی');
     expect(html).not.toMatch(/name="(points|submission|replay)"|۱۵ امتیاز|۱۶ امتیاز/);
     expect(gateway).toHaveBeenCalledTimes(ruleUrls.length);
@@ -615,12 +641,14 @@ describe('completed-order reward terms', () => {
       Response.json({
         items: [order, { ...own, organizationId: 'ORG-B' }],
         grantsAvailable: true,
+        purchasePostingAvailable: true,
         purchaseTriggerAvailable: true,
       }),
     );
     const html = await render({ ...effective(), asOf });
     expect(html).toContain('دریافت قواعد پاداش ممکن نشد');
     expect(html).not.toContain(purchasePossible);
+    expect(html).not.toContain(legacyEnabled);
     expect(html).toContain(
       `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;asOf=2026-06-01T13%3A30&amp;ctx=${filter().ctx}"`,
     );
@@ -1152,7 +1180,8 @@ describe('inactive order rule creation', () => {
     jest.mocked(currentSession).mockResolvedValue(admin);
     grants.mockResolvedValueOnce(availableRules());
     const html = await render();
-    expect(html).not.toMatch(/اعطای پاداش در نمایهٔ استانی|با نقش فعلی/);
+    expect(html).toContain(legacyUnknown);
+    expect(html).not.toContain('با نقش فعلی');
     expect(html).not.toContain(creationClosed);
     const markup =
       html
@@ -1537,7 +1566,8 @@ describe('inactive order rule creation', () => {
     grants.mockImplementation(async () =>
       Response.json({
         items: [],
-        grantsAvailable: true,
+        grantsAvailable: false,
+        purchasePostingAvailable: true,
         purchaseTriggerAvailable: true,
         orderRuleCreationAvailable: true,
       }),
@@ -1805,7 +1835,9 @@ describe('platform recognition configuration', () => {
     }
     expect(gateway).not.toHaveBeenCalled();
     jest.mocked(currentSession).mockResolvedValue(admin);
-    grants.mockImplementation(async () => Response.json({ items: [], grantsAvailable: false }));
+    grants.mockImplementation(async () =>
+      Response.json({ items: [], grantsAvailable: false, purchasePostingAvailable: true }),
+    );
     expect(await submitRecognitionRule(form)).toBe('UNAVAILABLE');
     expect(await render()).not.toContain('ثبت نسخه برای همهٔ سازمان‌ها');
     expect(writes()).toHaveLength(0);
@@ -2071,7 +2103,9 @@ describe('platform participation rule review and confirmation', () => {
     versions.mockResolvedValueOnce(Response.json({ items: [latest, latest] }));
     expect(await render()).not.toContain(title);
     for (const grantsAvailable of [false, undefined, 'true']) {
-      grants.mockImplementation(async () => Response.json({ items: [], grantsAvailable }));
+      grants.mockImplementation(async () =>
+        Response.json({ items: [], grantsAvailable, purchasePostingAvailable: true }),
+      );
       expect(await render()).not.toContain(title);
       expect(await submitParticipationRule(approval(), token)).toEqual({ kind: 'UNAVAILABLE' });
     }
