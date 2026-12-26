@@ -12,6 +12,10 @@ export const system = createSystemContext({
 });
 export const start = { organizationId, purchaseLimit: 1, issuanceLimit: 1 };
 export const asOf = new Date('2026-04-02T00:00:00Z');
+export const fixtureEnv = {
+  NODE_ENV: 'test',
+  RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['parts', 'insurance', 'rewards'] },
+} as const;
 const issuedAt = '2026-03-31T23:59:59Z';
 const ruleId = 'RWR_00000000000000000000000001';
 export const points = 5;
