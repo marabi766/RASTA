@@ -2,10 +2,11 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
+import { offlineRecovery } from './province-offline-recovery.mjs';
 import { rollbackProvinceDrill } from './province-rollback-drill.mjs';
 
 const PREVIOUS = ['parts', 'procurement', 'rfq'];
@@ -27,29 +28,51 @@ const REWARDS = '/v1/rewards/me';
 const DISABLED = ['/v1/warehouses', '/v1/insurance-policies'];
 const OFFLINE = '--offline-recovery';
 const ROLLBACK = '--offline-rollback';
+const GUIDED = '--offline-health-recheck';
+const STOPPED =
+  'STOPPED — راه‌اندازی و اعمال مجدد تغییرات ممنوع است. نسخه، پشتیبان، نشانگرهای هر دو مستأجر و مسیرها را بررسی کنید.\n';
+const ROUTE_FAILURE =
+  'STOPPED — تمرین محلی متوقف شد. مسیر /v1/rfqs/R1/quotations/mine در نسخهٔ قبلی پاسخ 503 داد.\n';
+const PROMPT =
+  'راه‌اندازی و اعمال مجدد تغییرات مجاز نیست. برای یک بار بررسی دوبارهٔ داده‌ها و مسیرها تا 60 ثانیه recheck را وارد کنید. برای پایان، Enter بزنید.\n';
 const CLI = join(import.meta.dirname, 'province-rollback-drill.mjs');
 const CLI_TIMEOUT_MS = 60_000;
 
-/** @param {string[]} args @param {string[]} [preload] */
-function runCLI(args, preload = []) {
+/** @returns {string} */
+function checkoutRevision() {
+  return childProcess
+    .execFileSync('git', ['--no-replace-objects', 'rev-parse', 'HEAD'], {
+      cwd: import.meta.dirname,
+      env: {},
+      encoding: 'utf8',
+    })
+    .trim();
+}
+
+/** @param {string[]} args @param {string[]} [preload] @param {string} [input] */
+function runCLI(args, preload = [], input) {
   const result = childProcess.spawnSync(process.execPath, [...preload, CLI, ...args], {
     env: {},
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    input,
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe', 'pipe'],
     timeout: CLI_TIMEOUT_MS,
   });
   assert.ifError(result.error);
   return result;
 }
 
-/** @param {string} flag @returns {void} */
-function checkOfflineReport(flag) {
+/** @param {string} flag @param {ReturnType<typeof runCLI>} [run] @returns {void} */
+function checkOfflineReport(flag, run = runCLI([flag])) {
   const planned = flag === ROLLBACK;
-  const { status, stdout, stderr } = runCLI([flag]);
-  assert.equal(stderr, '');
+  const { status, stdout, stderr } = run;
+  assert.equal(stderr, flag === GUIDED ? ROUTE_FAILURE + PROMPT : '');
   assert.equal(status, 0);
   const result = JSON.parse(stdout);
-  assert.equal(result.mode, planned ? 'offline-rollback' : 'offline-recovery');
+  assert.equal(result.mode, flag.slice(2));
+  if (flag === GUIDED)
+    assert.deepEqual(result.healthRecheck, { route: ENABLED.at(-1), status: 200 });
+  else assert.equal(Object.hasOwn(result, 'healthRecheck'), false);
   assert.equal(result.scenario, planned ? 'good' : 'misrouted');
   assert.equal(result.candidateStatus, 200);
   if (planned) assert.equal(Object.hasOwn(result, 'failedRoute'), false);
@@ -61,13 +84,7 @@ function checkOfflineReport(flag) {
   const { recovery, restartRecommendation } = result;
   assert.equal(Object.hasOwn(recovery, planned ? 'rejected' : 'replaced'), false);
   const candidate = planned ? recovery.replaced : recovery.rejected;
-  const revision = childProcess
-    .execFileSync('git', ['--no-replace-objects', 'rev-parse', 'HEAD'], {
-      cwd: import.meta.dirname,
-      env: {},
-      encoding: 'utf8',
-    })
-    .trim();
+  const revision = checkoutRevision();
   assert.equal(recovery.revision, revision);
   assert.equal(candidate.revision, revision);
   for (const field of ['pin', 'profileDigest']) {
@@ -116,6 +133,8 @@ test('CLI forbids paths, unknown switches and extra arguments without echo or fa
     [ROLLBACK, 'private.dump'],
     [ROLLBACK, ROLLBACK],
     [OFFLINE, ROLLBACK],
+    [GUIDED, 'private.dump'],
+    [GUIDED, ROLLBACK],
   ]) {
     const { status, stdout, stderr } = runCLI(args);
     assert.equal(status, 1);
@@ -126,6 +145,102 @@ test('CLI forbids paths, unknown switches and extra arguments without echo or fa
 
 // Intercept only the CLI process. Track real gateway starts on a separate pipe
 // so every failure must leave stdout empty and stderr free of fixture values.
+/** @param {string} flag @param {string} fault @param {string} phase @param {string} [input] */
+function traceCLI(flag, fault, phase, input) {
+  const observer = `
+    import fs from 'node:fs';
+    import child from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { basename, dirname } from 'node:path';
+    import { PassThrough } from 'node:stream';
+    const fault = ${JSON.stringify(fault)};
+    const phase = ${JSON.stringify(phase)};
+    if (phase === 'timeout' || phase === 'interrupt') {
+      // Keep input open until the real prompt registers its deadline and interrupt handler.
+      Object.defineProperty(process, 'stdin', { value: new PassThrough() });
+      const schedule = globalThis.setTimeout;
+      globalThis.setTimeout = (fn, delay, ...args) =>
+        delay === 60_000
+          ? schedule(phase === 'interrupt' ? () => process.emit('SIGINT') : fn, 1)
+          : schedule(fn, delay, ...args);
+    }
+    const owner = { order: 'marketplace', journal: 'economic' }[fault] ?? 'procurement';
+    const trace = (value) => fs.writeSync(3, value + '\\n');
+    const { writeFileSync, renameSync } = fs;
+    fs.renameSync = (from, to) => {
+      renameSync(from, to);
+      if (basename(to) === 'active.json') trace('select ' + JSON.parse(fs.readFileSync(to)).slot);
+    };
+    let restored, archive;
+    fs.writeFileSync = (file, data, options) => {
+      if (file.endsWith('/rasta_procurement.dump')) {
+        archive = file;
+        trace(dirname(dirname(file)));
+        if (fault === 'archive') data[0] ^= 1;
+      }
+      if (file.endsWith('/rasta_' + owner + '/rows.json')) {
+        restored = file;
+        trace('restore');
+        if (fault === 'restore') throw new Error('private fixture failure');
+      }
+      return writeFileSync(file, data, options);
+    };
+    const { spawnSync } = child;
+    let checks = 0;
+    child.spawnSync = (command, args, options) => {
+      if (args[0] !== 'start.mjs') return spawnSync(command, args, options);
+      const slot = basename(dirname(dirname(options.cwd)));
+      if (slot === 'candidate' && ['misrouted', '503'].includes(fault)) options.env.DRILL_CANDIDATE = fault;
+      const check = args[1] === '--check';
+      if (check) checks++;
+      const probe = !check && checks > 0;
+      if (probe && fault === 'unhealthy quotation') options.env.DRILL_RESTORED_ROUTE = '503';
+      const result = spawnSync(command, args, options);
+      trace(slot + (args[1] || ''));
+      if (probe && ['wrong marker', 'open gate', 'private route', 'private body'].includes(fault)) {
+        const routes = JSON.parse(result.stdout);
+        if (fault === 'wrong marker') routes[1][2] = 'private marker';
+        if (fault === 'open gate') routes.at(-1)[1] = 200;
+        if (fault === 'private route') routes.find((row) => row[1] === 503)[0] = 'private name';
+        if (fault === 'private body') routes.find((row) => row[1] === 503)[2] = 'private response';
+        result.stdout = JSON.stringify(routes);
+        return result;
+      }
+      const damage = phase === 'rollback preflight' ? slot === 'candidate'
+        : phase === 'second check' ? checks === 2 && check
+        : probe && checks === ${flag === GUIDED && phase === 'recovery verification' ? 2 : 1};
+      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'journal', 'tenant'].includes(fault)) {
+        if (fault === 'retained backup') {
+          const bytes = fs.readFileSync(archive);
+          bytes[0] ^= 1;
+          writeFileSync(archive, bytes);
+        } else {
+          const data = JSON.parse(fs.readFileSync(restored, 'utf8'));
+          if (fault === 'order') data.records[1][1].orderId = data.records[0][0].id;
+          if (fault === 'group') data.records[1][1].requestId = data.records[0][0].id;
+          if (fault === 'quotation') data.records[1][3].amountMinor = data.records[0][3].amountMinor;
+          if (fault === 'journal') data.records[1][3].debitMinor = data.records[0][3].debitMinor;
+          if (fault === 'tenant') data.rows[1][1] = data.rows[0][1];
+          writeFileSync(restored, JSON.stringify(data));
+        }
+        trace('altered');
+      }
+      return result;
+    };
+    syncBuiltinESMExports();
+  `;
+  const run = runCLI(
+    [flag],
+    ['--import', 'data:text/javascript,' + encodeURIComponent(observer)],
+    input,
+  );
+  assert.ok(run.output[3]);
+  const [root, ...steps] = run.output[3].trim().split('\n');
+  assert.match(basename(root), /^\.province-offline-/);
+  assert.equal(existsSync(root), false);
+  return { run, steps };
+}
+
 for (const [flag, fault, phase] of [
   [OFFLINE, 'archive', 'restore'],
   [OFFLINE, 'restore', 'restore'],
@@ -144,83 +259,94 @@ for (const [flag, fault, phase] of [
   [ROLLBACK, 'quotation', 'recovery verification'],
 ]) {
   test(`${flag} withholds evidence on ${fault} damage during ${phase}`, () => {
-    const observer = `
-      import fs from 'node:fs';
-      import child from 'node:child_process';
-      import { syncBuiltinESMExports } from 'node:module';
-      import { basename, dirname } from 'node:path';
-      const fault = ${JSON.stringify(fault)};
-      const owner = { order: 'marketplace', journal: 'economic' }[fault] ?? 'procurement';
-      const trace = (value) => fs.writeSync(3, value + '\\n');
-      const { writeFileSync, renameSync } = fs;
-      fs.renameSync = (from, to) => {
-        renameSync(from, to);
-        if (basename(to) === 'active.json') trace('select ' + JSON.parse(fs.readFileSync(to)).slot);
-      };
-      let restored, archive;
-      fs.writeFileSync = (file, data, options) => {
-        if (file.endsWith('/rasta_procurement.dump')) {
-          archive = file;
-          trace(dirname(dirname(file)));
-          if (fault === 'archive') data[0] ^= 1;
-        }
-        if (file.endsWith('/rasta_' + owner + '/rows.json')) {
-          restored = file;
-          trace('restore');
-          if (fault === 'restore') throw new Error('private fixture failure');
-        }
-        return writeFileSync(file, data, options);
-      };
-      const { spawnSync } = child;
-      let checked = false;
-      child.spawnSync = (command, args, options) => {
-        if (args[0] !== 'start.mjs') return spawnSync(command, args, options);
-        const slot = basename(dirname(dirname(options.cwd)));
-        if (slot === 'candidate' && ['misrouted', '503'].includes(fault)) options.env.DRILL_CANDIDATE = fault;
-        if (checked && fault === 'unhealthy quotation') options.env.DRILL_RESTORED_ROUTE = '503';
-        const result = spawnSync(command, args, options);
-        trace(slot + (args[1] || ''));
-        const damage = ${phase === 'rollback preflight'} ? slot === 'candidate' : checked;
-        if (damage && restored && fault !== 'unhealthy quotation') {
-          if (fault === 'retained backup') {
-            const bytes = fs.readFileSync(archive);
-            bytes[0] ^= 1;
-            writeFileSync(archive, bytes);
-          } else {
-            const data = JSON.parse(fs.readFileSync(restored, 'utf8'));
-            if (fault === 'order') data.records[1][1].orderId = data.records[0][0].id;
-            if (fault === 'group') data.records[1][1].requestId = data.records[0][0].id;
-            if (fault === 'quotation') data.records[1][3].amountMinor = data.records[0][3].amountMinor;
-            if (fault === 'journal') data.records[1][3].debitMinor = data.records[0][3].debitMinor;
-            if (fault === 'tenant') data.rows[1][1] = data.rows[0][1];
-            writeFileSync(restored, JSON.stringify(data));
-          }
-          trace('altered');
-        }
-        checked = args[1] === '--check';
-        return result;
-      };
-      syncBuiltinESMExports();
-    `;
-    const { status, stdout, stderr, output } = runCLI(
-      [flag],
-      ['--import', 'data:text/javascript,' + encodeURIComponent(observer)],
-    );
+    const {
+      run: { status, stdout, stderr },
+      steps,
+    } = traceCLI(flag, fault, phase, 'recheck\n');
     assert.equal(status, 1);
     assert.equal(stdout, '');
-    assert.equal(stderr, `Province rollback drill failed during ${phase}.\n`);
-    assert.ok(output[3]);
-    const [root, ...steps] = output[3].trim().split('\n');
-    assert.match(basename(root), /^\.province-offline-/);
-    assert.equal(existsSync(root), false);
+    const stopped = phase === 'rollback' || phase === 'recovery verification';
+    const route = fault === 'unhealthy quotation' ? ROUTE_FAILURE : '';
+    assert.equal(
+      stderr,
+      route + `Province rollback drill failed during ${phase}.\n` + (stopped ? STOPPED : ''),
+    );
     const expected = fault === 'archive' ? [] : ['restore'];
     if (phase !== 'restore')
       expected.push('select previous', 'previous', 'select candidate', 'candidate');
-    if (phase === 'rollback' || phase === 'recovery verification')
-      expected.push('select previous', 'previous--check', 'previous');
+    if (stopped) expected.push('select previous', 'previous--check', 'previous');
     if (phase === 'rollback preflight' || phase === 'recovery verification')
       expected.push('altered');
     assert.deepEqual(steps, expected);
+  });
+}
+
+const STOPPED_STEPS = [
+  'restore',
+  'select previous',
+  'previous',
+  'select candidate',
+  'candidate',
+  'select previous',
+  'previous--check',
+  'previous',
+];
+
+test('guided recovery verifies the same restored selection without applying it again', () => {
+  const { run, steps } = traceCLI(GUIDED, '', '', 'recheck\r\n');
+  checkOfflineReport(GUIDED, run);
+  assert.deepEqual(steps, [...STOPPED_STEPS, 'previous--check', 'previous']);
+});
+
+for (const [reason, input] of /** @type {const} */ ([
+  ['timeout', undefined],
+  ['interrupt', undefined],
+  ['end of input', undefined],
+  ['cancel', '\n'],
+  ['incomplete input', 'recheck'],
+  ['unknown input', 'private-value\n'],
+  ['extra input', 'recheck\nrecheck\n'],
+])) {
+  test(`guided recovery stops on ${reason} without a second launch`, () => {
+    const { run, steps } = traceCLI(GUIDED, '', reason, input);
+    assert.equal(run.status, 1);
+    assert.equal(run.stdout, '');
+    assert.equal(
+      run.stderr,
+      ROUTE_FAILURE + PROMPT + 'Province rollback drill failed during rollback.\n' + STOPPED,
+    );
+    assert.deepEqual(steps, STOPPED_STEPS);
+  });
+}
+
+for (const fault of ['wrong marker', 'open gate', 'private route', 'private body', '503']) {
+  test(`guided recovery offers no retry or child output on ${fault}`, () => {
+    const { run, steps } = traceCLI(GUIDED, fault, '', 'recheck\n');
+    assert.equal(run.status, 1);
+    assert.equal(run.stdout, '');
+    assert.equal(run.stderr, 'Province rollback drill failed during rollback.\n' + STOPPED);
+    assert.deepEqual(steps, STOPPED_STEPS);
+  });
+}
+
+for (const [fault, when, ...extra] of [
+  ['tenant', 'pause', 'altered'],
+  ['retained backup', 'pause', 'altered'],
+  ['quotation', 'pause', 'altered'],
+  ['tenant', 'second check', 'previous--check', 'altered'],
+  ['unhealthy quotation', 'probe', 'previous--check', 'previous'],
+  ['quotation', 'recovery verification', 'previous--check', 'previous', 'altered'],
+]) {
+  test(`guided recovery stops on ${fault} during ${when} without reapplying the backup`, () => {
+    const { run, steps } = traceCLI(GUIDED, fault, when, 'recheck\n');
+    const phase = when === 'recovery verification' ? when : 'health recheck';
+    assert.equal(run.status, 1);
+    assert.equal(run.stdout, '');
+    assert.equal(
+      run.stderr,
+      ROUTE_FAILURE + PROMPT + `Province rollback drill failed during ${phase}.\n` + STOPPED,
+    );
+    assert.deepEqual(steps, [...STOPPED_STEPS, ...extra]);
   });
 }
 
@@ -535,6 +661,68 @@ function checkBackupChange(field, planned) {
 for (const field of BACKUP_FIELDS) {
   checkBackupChange(field, false);
   checkBackupChange(field, true);
+}
+
+for (const field of /** @type {const} */ ([
+  'markerDigest',
+  'dumpManifestSha256',
+  'tenant file',
+  'runtime',
+  'selection',
+])) {
+  test(`a changed ${field} while stopped prevents a second launch or restore`, async (t) => {
+    const root = mkdtempSync(join(import.meta.dirname, '.province-offline-test-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const profile = JSON.stringify({ provinceId: 'آزمایش', modules: PREVIOUS });
+    const adapter = await offlineRecovery(root, profile, checkoutRevision());
+    const runs = watchGateway(t);
+    let selectedRoot = '';
+    let selections = 0;
+    let changed = false;
+    /** @type {() => Promise<void>} */
+    let tamper;
+    await assert.rejects(
+      rollbackProvinceDrill(
+        (directory) => {
+          selectedRoot = directory;
+          selections++;
+        },
+        'planned-rollback',
+        {
+          unhealthyRestoredRoute: true,
+          async restore(plan) {
+            const first = adapter.restore(plan);
+            const repeated = { message: 'Offline restore already attempted.' };
+            await assert.rejects(adapter.restore(plan), repeated);
+            const receipt = await first;
+            tamper = async () => {
+              await assert.rejects(adapter.restore(plan), repeated);
+              if (field === 'tenant file')
+                writeFileSync(join(selectedRoot, 'tenants.json'), Buffer.alloc(32));
+              else if (field === 'runtime') writeFileSync(join(selectedRoot, ENTRY), 'changed');
+              else if (field === 'selection')
+                writeFileSync(join(selectedRoot, 'active.json'), '{}');
+              else receipt[field] = 'c'.repeat(64);
+              changed = true;
+            };
+            return receipt;
+          },
+          async confirmHealthRecheck(route) {
+            assert.equal(route, ENABLED.at(-1));
+            await tamper();
+            return true;
+          },
+        },
+      ),
+      { stopped: true, message: 'Province rollback drill failed during health recheck.' },
+    );
+    assert.equal(changed, true);
+    assert.equal(selections, 3);
+    assert.deepEqual(
+      runs.map(({ step }) => step),
+      ['previous', 'candidate', 'previous --check', 'previous'],
+    );
+  });
 }
 
 test('an unexpected candidate selection error still restores the original and fails the drill', async () => {
