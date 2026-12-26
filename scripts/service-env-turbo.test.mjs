@@ -220,6 +220,18 @@ test('every task that starts asset-service allows its claim-document settings', 
   }
 });
 
+test('notification-service receives the policy ownership settings', () => {
+  const service = services().find((svc) => svc.service === 'notification-service');
+  const settings = ownSettings(service);
+  for (const name of ['ASSET_SERVICE_URL', 'NOTIFICATION_ASSET_REQUEST_TIMEOUT_MS']) {
+    assert.ok(settings.includes(name), `notification-service does not read ${name}`);
+    for (const task of ['dev', 'test', 'test:integration']) {
+      assert.ok(service.manifest.scripts[task]);
+      assert.ok(allows(taskPatterns(task), name), `turbo withholds ${name} from ${task}`);
+    }
+  }
+});
+
 test('the root commands resolve the claim-document settings for asset-service (turbo dry run)', () => {
   // Values the service refuses at boot, as in the finding: only turbo's
   // resolution is under test, and a dry run starts nothing.
