@@ -16,7 +16,7 @@ import {
   settleHeldOrder,
   supplier,
 } from './__tests__/province-purchase-fixtures.mjs';
-import { journalStorage } from './__tests__/province-reward-journal.mjs';
+import { interruptedJournal, localJournalStore } from './__tests__/province-reward-journal.mjs';
 import { purchaseFunding } from './__tests__/province-purchase-payment.mjs';
 
 const { Test } = economic('@nestjs/testing');
@@ -583,8 +583,9 @@ test('a journal restart retains one purchase grant and one verified compensation
   const tenant = { organizationId };
   const scope = { ...purchase, settlementId: settlement.id };
   const batch = { ...tenant, purchases: [record], issuances: [] };
-  const store = journalStorage(organizationId);
-  const restore = { ...tenant, store };
+  const reopen = localJournalStore(t);
+  const store = reopen();
+  const restore = { ...tenant, store: reopen() };
   const rewardsEnv = { ...env, RASTA_PROVINCE_PROFILE: profile('parts', 'insurance', 'rewards') };
   const rewards = (restorePurchases) =>
     LocalIntegrationModule.register(rewardsEnv, {
@@ -622,7 +623,7 @@ test('a journal restart retains one purchase grant and one verified compensation
     await rejected(standalone(env));
     const grants = await withModule(rewards(), async (ref) => {
       // Interrupt after persisting the credit, before acknowledging the delivery.
-      const journal = new RewardFixtureJournal({ ...store, remove: () => false }, rewardsEnv);
+      const journal = interruptedJournal(store, rewardsEnv);
       assert.equal(journal.stage(batch, new Date()), true);
       assert.deepEqual(await journal.resume(tenant, ref.get(RewardFixtureRecovery)), {
         purchases: [{ addedPoints: 5 }],
@@ -636,6 +637,10 @@ test('a journal restart retains one purchase grant and one verified compensation
     });
     assert.equal(grants.length, 1);
     assert.equal(fixture.commits.length, 1);
+
+    const pending = store.read(organizationId);
+    assert.ok(pending);
+    assert.ok(store.readPurchases(organizationId));
 
     const other = {
       ...env,
@@ -674,8 +679,9 @@ test('a journal restart retains one purchase grant and one verified compensation
       assert.deepEqual(await dispatcher.dispatch(applied), { compensatedGrants: 1 });
       assert.deepEqual(await dispatcher.dispatch(applied), { compensatedGrants: 0 });
       assertCompensated(simulation.statement(scope), grants[0]);
-      // Persist the offset while acknowledging a duplicate settlement delivery.
-      assert.equal(journal.stage(batch, new Date()), true);
+      // A new copy is filtered. Redeliver the original serialized legacy message.
+      assert.equal(journal.stage(batch, new Date()), false);
+      assert.equal(store.create(organizationId, pending), true);
       assert.deepEqual(await journal.resume(tenant, recovery), replay);
     });
 

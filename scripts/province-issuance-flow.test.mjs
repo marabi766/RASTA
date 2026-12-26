@@ -1,9 +1,9 @@
 // Build asset-service and economic-service from the same checkout first.
 // node --test --test-concurrency=1 scripts/province-issuance-flow.test.mjs
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { interruptedJournal, localJournalStore } from './__tests__/province-reward-journal.mjs';
 
 const asset = createRequire(new URL('../services/asset-service/package.json', import.meta.url));
 const economic = createRequire(
@@ -18,9 +18,6 @@ const { createSystemContext, getContext, runWithContext } = economic('@rasta/nes
 const { LocalIntegrationModule } = economic('./dist/local-integration.module.js');
 const { RewardFixtureJournal } = economic('./dist/reward/fixture-journal.js');
 const { RewardFixtureRecovery } = economic('./dist/reward/fixture-recovery.js');
-const { createPendingFixtureDirectory, openPendingFixtureStore } = economic(
-  './dist/reward/fixture-store.js',
-);
 const { LocalIssuanceDispatcher } = economic('./dist/reward/issuance-dispatcher.js');
 const { IssuancePostingSimulation } = economic('./dist/reward/issuance-posting-simulation.js');
 
@@ -152,19 +149,6 @@ function unusedPurchase() {
     reservation: { db: {}, marketplace: {} },
     reversalDb: {},
   };
-}
-
-function localJournalStore(t) {
-  // node --test leaves NODE_ENV unset. Never override an explicit environment.
-  if (process.env.NODE_ENV === undefined) {
-    process.env.NODE_ENV = env.NODE_ENV;
-    t.after(() => {
-      delete process.env.NODE_ENV;
-    });
-  }
-  const directory = createPendingFixtureDirectory();
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  return () => openPendingFixtureStore(directory);
 }
 
 async function rewards(t, readOwner, { restoreIssuances, options = env } = {}) {
@@ -307,7 +291,7 @@ test('reopening the journal replays one pending award and preserves one compensa
     const first = await rewards(t, source.readIssuance);
     const initial = reopen();
     // Interrupt between saving the award and acknowledging the delivery.
-    const interrupted = new RewardFixtureJournal({ ...initial, remove: () => false }, env);
+    const interrupted = interruptedJournal(initial, env);
     assert.equal(interrupted.stage(batch, asOf), true);
     assert.deepEqual(await interrupted.resume(scope, first.recovery), {
       purchases: [],
@@ -380,7 +364,9 @@ test('reopening the journal replays one pending award and preserves one compensa
     snapshot = cancelled;
     assert.deepEqual(await second.deliver(revoke), { status: 'SIMULATED', addedPoints: -30 });
     assert.deepEqual(await second.deliver(revoke), { status: 'REPLAY', addedPoints: 0 });
-    assert.equal(journal.stage(batch, asOf), true);
+    // A new copy is filtered. Redeliver the original serialized legacy message.
+    assert.equal(journal.stage(batch, asOf), false);
+    assert.equal(store.create(organizationId, pending), true);
     assert.deepEqual(await journal.resume(scope, second.recovery), {
       purchases: [],
       issuances: [unconfirmed],
