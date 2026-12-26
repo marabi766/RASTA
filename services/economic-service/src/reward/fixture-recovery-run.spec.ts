@@ -1446,6 +1446,135 @@ describe('durable retained delivery and bounded compensation', () => {
       expectCompensatedOnce(fixture);
     }));
 
+  it('stages only fresh signals after a compensated delivery drains and both stores restart', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards();
+      const { batch, recovery, issuanceStore, resolveSettlement, readIssuance, db } = fixture;
+      const store = open();
+      const journal = new RewardFixtureJournal(store, env);
+      const first = delivery(batch, 0);
+      expect(journal.stage(first, asOf)).toBe(true);
+      expect(await journal.run(tenant, recovery, 1)).toMatchObject({
+        delivery: { retry: false },
+        scan: {
+          stopReason: 'EXHAUSTED',
+          pages: [{ purchases: [{ compensatedGrants: 1 }], issuances: [{ addedPoints: -points }] }],
+        },
+      });
+      expect(store.read(organizationId)).toBeNull();
+      const orders = store.readPurchases(organizationId);
+      const issued = store.readIssuances(organizationId);
+      const reopened = new RewardFixtureJournal(open(), env);
+      const purchases = fixture.reopenPurchases(reopened);
+      const awards = reopened.restoreIssuances(
+        tenant,
+        issuanceStore.owner,
+        asOf,
+        fixture.resolveFixture,
+      );
+      if (!awards) throw new Error('Missing issuance history');
+      const originalOrder = purchases.checkpoint(rows[0].purchase);
+      const originalAward = awards.checkpoint(tenant)?.awards[0];
+      expect(originalOrder?.offsets).toHaveLength(1);
+      expect(originalAward?.evidence.offsets).toHaveLength(1);
+
+      const later = new Date('2026-04-03T00:00:00Z');
+      expect(reopened.stage(first, later)).toBe(false);
+      expect(store.read(organizationId)).toBeNull();
+      expect(reopened.stage(batch, later)).toBe(true);
+      const pending = store.read(organizationId);
+      if (!pending) throw new Error('Missing fresh delivery');
+      expect(JSON.parse(pending.slice(pending.indexOf('\n') + 1))).toMatchObject({
+        batch: roundTrip(delivery(batch, 1)),
+        cutoff: later.getTime(),
+      });
+      expect(store.readPurchases(organizationId)).toBe(orders);
+      expect(store.readIssuances(organizationId)).toBe(issued);
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(readIssuance).toHaveBeenCalledTimes(2);
+
+      const restored = { ...fixture, issuances: new IssuancePostingSimulation(awards) };
+      expect(await restart(restored, 2)).toMatchObject({
+        delivery: {
+          purchases: [{ addedPoints: points }],
+          issuances: [{ status: 'SIMULATED', addedPoints: points }],
+          retry: false,
+        },
+        scan: {
+          stopReason: 'EXHAUSTED',
+          pages: [
+            {
+              purchases: [{ status: 'ALREADY_COMPENSATED', compensatedGrants: 0 }],
+              issuances: [{ status: 'REPLAY', addedPoints: 0 }],
+            },
+            { purchases: [{ compensatedGrants: 1 }], issuances: [{ addedPoints: -points }] },
+          ],
+        },
+      });
+      expect(resolveSettlement.mock.calls).toEqual(
+        rows.map(({ purchase }) => [organizationId, purchase.settlementId]),
+      );
+      expectCompensatedOnce(restored);
+      expect(reopened.restorePurchases(tenant, db)?.checkpoint(rows[0].purchase)).toStrictEqual(
+        originalOrder,
+      );
+      expect(
+        reopened.restoreIssuances(tenant, issuanceStore.owner, later)?.checkpoint(tenant)
+          ?.awards[0],
+      ).toStrictEqual(originalAward);
+    }));
+
+  it('refuses to stage against a stale idle posting snapshot', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards();
+      await drainAwards(fixture, 1);
+      const store = open();
+      const orders = store.readPurchases(organizationId);
+      const issued = store.readIssuances(organizationId);
+      for (const stale of [
+        { readPurchases: () => null },
+        { readIssuances: () => null },
+        { readPurchases: () => null, readIssuances: () => null },
+      ]) {
+        const journal = new RewardFixtureJournal({ ...store, ...stale }, env);
+        expect(journal.stage(fixture.batch, asOf)).toBe(false);
+        expect(store.read(organizationId)).toBeNull();
+        expect(store.readPurchases(organizationId)).toBe(orders);
+        expect(store.readIssuances(organizationId)).toBe(issued);
+      }
+    }));
+
+  it.each(['parts', 'insurance'] as const)(
+    'compares only the enabled %s history when staging an idle delivery',
+    (enabled) =>
+      runWithContext(system, async () => {
+        const { batch, recovery } = missedAwards();
+        const first = delivery(batch, 0);
+        const parts = { ...first, issuances: [] };
+        const insurance = { ...first, purchases: [] };
+        const active = enabled === 'parts' ? parts : insurance;
+        const store = open();
+        const journal = new RewardFixtureJournal(store, env);
+        expect(journal.stage(enabled === 'parts' ? insurance : parts, asOf)).toBe(true);
+        expect((await journal.run(tenant, recovery, 1))?.scan?.stopReason).toBe('EXHAUSTED');
+
+        const disabled = enabled === 'parts' ? 'readIssuances' : 'readPurchases';
+        const history = store[disabled](organizationId);
+        expect(history).toEqual(expect.any(String));
+        const read = jest.fn(store[disabled]);
+        const selected = new RewardFixtureJournal(
+          { ...store, [disabled]: read },
+          {
+            ...env,
+            RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: [enabled, 'rewards'] },
+          },
+        );
+        expect(selected.stage(active, asOf)).toBe(true);
+        expect(read).not.toHaveBeenCalled();
+        expect(store[disabled](organizationId)).toBe(history);
+      }),
+  );
+
   it('drains purchase-only, issuance-only and mixed arrivals in FIFO order at their own cutoffs', () =>
     runWithContext(system, async () => {
       const fixture = missedAwards();

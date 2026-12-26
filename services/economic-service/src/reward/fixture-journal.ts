@@ -33,7 +33,12 @@ type PostingChange = { expected: string | null; record: string | null };
  * Never attach a production store or accept external input. */
 export interface PendingFixtureStore {
   read(organizationId: string): string | null;
-  create(organizationId: string, record: string): boolean;
+  /** A first delivery must still have no postings in the enabled streams. */
+  create(
+    organizationId: string,
+    record: string,
+    expectEmpty?: { purchases: boolean; issuances: boolean },
+  ): boolean;
   replace(organizationId: string, expected: string, record: string): boolean;
   remove(organizationId: string, expected: string): boolean;
   /** null means no history. An unreadable store returns undefined. */
@@ -41,7 +46,7 @@ export interface PendingFixtureStore {
   readIssuances(organizationId: string): string | null | undefined;
   /** Compare the pending revision and all enabled histories in one write.
    * Omit disabled streams. A null record can only confirm an empty history.
-   * With no pending revision, only install a scan over unchanged histories. */
+   * With no pending revision, only install work over unchanged histories. */
   savePostings(
     organizationId: string,
     pending: string | null,
@@ -327,17 +332,22 @@ export class RewardFixtureJournal {
     const { organizationId } = batch;
     try {
       const current = this.store.read(organizationId);
-      if (current === null) {
-        const record = pendingRecord(profile.provinceId, { batch, cutoff });
-        return !!record && this.store.create(organizationId, record);
-      }
-      const saved = this.#parse(organizationId, current);
-      if (!saved) return false;
-      const histories = this.#histories(saved);
+      const saved = current === null ? undefined : this.#parse(organizationId, current);
+      if (saved === null) return false;
+      const { provinceId } = profile;
+      const histories = this.#histories(saved ?? { provinceId, batch, cutoff });
       if (!histories) return false;
       const { parts, insurance, purchases, issuances, purchaseBytes, issuanceBytes } = histories;
-      const outstanding = saved.queued.map((delivery) => delivery.batch);
-      if ('batch' in saved) outstanding.unshift(saved.batch);
+      if (!saved && !purchases && !issuances) {
+        // Preserve the initial delivery exactly, including pinned retries.
+        const record = pendingRecord(provinceId, { batch, cutoff });
+        return (
+          !!record &&
+          this.store.create(organizationId, record, { purchases: parts, issuances: insurance })
+        );
+      }
+      const outstanding = saved?.queued.map((delivery) => delivery.batch) ?? [];
+      if (saved && 'batch' in saved) outstanding.unshift(saved.batch);
       const fresh = distinctSignals(batch, outstanding, {
         purchases:
           purchases?.checkpoint.postings.map(({ purchase }) => purchase.settlementId) ?? [],
@@ -349,14 +359,17 @@ export class RewardFixtureJournal {
           : [],
       });
       if (!fresh) return false;
-      const record = pendingRecord(saved.provinceId, saved, [
-        ...saved.queued,
-        { batch: fresh, cutoff },
-      ]);
-      if (!record || Buffer.byteLength(record) + checkpointReserveBytes > maxPendingFixtureBytes)
+      const delivery = { batch: fresh, cutoff };
+      const record = saved
+        ? pendingRecord(provinceId, saved, [...saved.queued, delivery])
+        : pendingRecord(provinceId, delivery);
+      if (
+        !record ||
+        (saved && Buffer.byteLength(record) + checkpointReserveBytes > maxPendingFixtureBytes)
+      )
         return false;
-      // Progress can also change the histories without moving the pending
-      // cursor. Compare all three snapshots before accepting the filtered tail.
+      // Compare both histories even if another delivery has already drained
+      // and the pending slot is idle again.
       return this.store.savePostings(organizationId, current, {
         replacePending: record,
         ...(parts && { purchases: { expected: purchaseBytes, record: purchaseBytes } }),

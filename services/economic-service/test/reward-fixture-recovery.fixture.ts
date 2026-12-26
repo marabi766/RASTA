@@ -255,7 +255,8 @@ export function missedAwards(partial = new Set<string>(), sources = rows): Misse
     )?.purchase;
     return order ? { ...order, journalId: order.orderId.replace('ORD_', 'JRN_'), settledAt } : null;
   });
-  let purchases = new PurchasePostingSimulation(
+  type PurchaseInputs = ConstructorParameters<typeof PurchasePostingSimulation>;
+  const purchaseReaders: [PurchaseInputs[0], PurchaseInputs[1]] = [
     async ({ orderId }) => {
       const row = sources.find(({ purchase }) => purchase.orderId === orderId);
       if (!row) return null;
@@ -281,9 +282,8 @@ export function missedAwards(partial = new Set<string>(), sources = rows): Misse
       reversed.has(purchase.orderId)
         ? { ...purchase, ...reversalState(purchase.orderId) }
         : { ...purchase, status: 'SETTLED', cases: [], fullyReversed: false },
-    db,
-    resolveSettlement,
-  );
+  ];
+  let purchases = new PurchasePostingSimulation(...purchaseReaders, db, resolveSettlement);
   const issued = { kind: 'NEW_SALE', issuedAt: settledAt, verified: true, simulated: false };
   const readIssuance = jest.fn();
   const resolveFixture: NonNullable<
@@ -367,7 +367,7 @@ export function missedAwards(partial = new Set<string>(), sources = rows): Misse
     reopenPurchases(journal: RewardFixtureJournal) {
       const store = journal.restorePurchases({ organizationId }, db);
       if (!store) throw new Error('Missing completed purchases');
-      purchases = new PurchasePostingSimulation(jest.fn(), jest.fn(), store);
+      purchases = new PurchasePostingSimulation(...purchaseReaders, store, resolveSettlement);
       return store;
     },
     detail,

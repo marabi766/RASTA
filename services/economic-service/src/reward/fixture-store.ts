@@ -204,10 +204,13 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
     readIssuances(organizationId) {
       return access(organizationId, undefined, (db) => load(db, organizationId).row.issuances);
     },
-    create(organizationId, pending) {
-      return update(organizationId, (row) =>
-        row.pending === null && pending ? { ...row, pending } : null,
-      );
+    create(organizationId, pending, expectEmpty) {
+      return update(organizationId, (row) => {
+        if (row.pending !== null || !pending) return null;
+        if (expectEmpty?.purchases && row.purchases !== null) return null;
+        if (expectEmpty?.issuances && row.issuances !== null) return null;
+        return { ...row, pending };
+      });
     },
     replace(organizationId, expected, pending) {
       return update(organizationId, (row) =>
