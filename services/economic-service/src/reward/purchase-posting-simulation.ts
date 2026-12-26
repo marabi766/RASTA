@@ -167,6 +167,27 @@ const fixtureCheckpoint = z.strictObject({
   offsets: z.array(z.strictObject({ grantId: purchaseFixtureGrant.shape.id, points: z.string() })),
 });
 type FixtureCheckpoint = z.infer<typeof fixtureCheckpoint>;
+const tenant = buyerSchema.pick({ organizationId: true });
+const purchaseUsage = buyerSchema.extend({ ruleId, periodKey: detail.shape.periodKey });
+const tenantCheckpoint = tenant.extend({ postings: z.array(fixtureCheckpoint) });
+type TenantCheckpoint = z.infer<typeof tenantCheckpoint>;
+
+// These IDs have distinct domain prefixes. Buyers and rules may recur.
+function uniquePosting(row: FixtureCheckpoint, seen: Set<string>): boolean {
+  const { purchase, claim, grants } = row;
+  for (const id of [
+    purchase.orderId,
+    purchase.settlementId,
+    claim.transactionId,
+    claim.journalId,
+    ...grants.map((grant) => grant.id),
+  ]) {
+    if (seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
+}
+
 const scopedCheckpoint = z.strictObject({ scope: purchaseSchema, checkpoint: z.unknown() });
 const checkpointBatch = z.array(scopedCheckpoint).nonempty();
 const settlementRoute = purchaseSchema.extend(
@@ -326,6 +347,22 @@ export class PurchasePostingFixtureStore {
     return order?.posted && order.userId === userId ? order.rules.get(ruleId)?.points : undefined;
   }
 
+  /** Match purchase reservation usage. A reversal offsets the balance but
+   * never releases the original award's buyer/rule/period cap. */
+  usedPoints(input: unknown): bigint | null {
+    const scope = purchaseUsage.safeParse(input).data;
+    if (!scope || !canAccessPurchaseReservation(scope.organizationId)) return null;
+    const { organizationId, userId, ruleId, periodKey } = scope;
+    let used = 0n;
+    for (const orderId of this.postedIdsByBuyer.get(buyerKey(organizationId, userId)) ?? []) {
+      const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+      if (!order?.posted || order.userId !== userId) return null;
+      const award = order.rules.get(ruleId);
+      if (award?.periodKey === periodKey) used += BigInt(award.points);
+    }
+    return used;
+  }
+
   myStatement(orderId: string): PersonalPurchaseStatement | null {
     const { organizationId, userId } = personalBuyer();
     if (!scopeSchema.shape.orderId.safeParse(orderId).success) throw RastaError.forbidden();
@@ -390,6 +427,58 @@ export class PurchasePostingFixtureStore {
     });
   }
 
+  /** Preserve posting order, including fully offset purchases. Never
+   * acknowledge a grant without its verified settlement and original IDs. */
+  checkpointTenant(scope: unknown, previous?: unknown): TenantCheckpoint | null {
+    const target = tenant.safeParse(scope).data;
+    if (!target || !this.reversalDb || !canAccessPurchaseReservation(target.organizationId))
+      return null;
+    const { organizationId } = target;
+    const postings: FixtureCheckpoint[] = [];
+    const seen = new Set<string>();
+    for (const orderId of this.postedIdsByTenant.get(organizationId) ?? []) {
+      const order = this.orders.get(JSON.stringify([organizationId, orderId]));
+      if (!order) return null;
+      const { userId, settlementId } = order;
+      const row = this.checkpoint({ organizationId, userId, orderId, settlementId });
+      if (!row || !uniquePosting(row, seen)) return null;
+      postings.push(row);
+    }
+    // A failed save can leave this instance ahead. Permit new postings and
+    // newly verified offsets, never a missing or rewritten durable award.
+    if (previous !== undefined) {
+      const saved = tenantCheckpoint.safeParse(previous).data;
+      if (!saved || saved.organizationId !== organizationId) return null;
+      for (const [index, original] of saved.postings.entries()) {
+        const current = postings[index];
+        if (!current) return null;
+        const offsets = original.offsets.length ? original.offsets : current.offsets;
+        if (!isDeepStrictEqual({ ...original, offsets }, current)) return null;
+      }
+    }
+    return { organizationId, postings };
+  }
+
+  static restoreTenant(
+    db: ReversalReader,
+    scope: unknown,
+    input: unknown,
+  ): PurchasePostingFixtureStore | null {
+    const target = tenant.safeParse(scope).data;
+    if (!target || !canAccessPurchaseReservation(target.organizationId)) return null;
+    const saved = tenantCheckpoint.safeParse(input).data;
+    if (
+      !saved ||
+      saved.organizationId !== target.organizationId ||
+      saved.postings.some(({ purchase }) => purchase.organizationId !== target.organizationId)
+    )
+      return null;
+    return this.restoreMany(
+      db,
+      saved.postings.map((checkpoint) => ({ scope: checkpoint.purchase, checkpoint })),
+    );
+  }
+
   /** Restart an isolated fixture from trusted storage, never from event data.
    * Require an independently supplied scope and preserve the original claim. */
   static restore(
@@ -427,18 +516,7 @@ export class PurchasePostingFixtureStore {
       )
         return null;
 
-      // These IDs have distinct domain prefixes. Buyers and rules may recur.
-      const ids = [
-        orderId,
-        settlementId,
-        claim.transactionId,
-        claim.journalId,
-        ...grants.map((g) => g.id),
-      ];
-      for (const id of ids) {
-        if (seen.has(id)) return null;
-        seen.add(id);
-      }
+      if (!uniquePosting(row, seen)) return null;
       const seed = PurchaseReversalSimulation.restore(db, scope, grants, offsets);
       if (!seed) return null;
       store.retain(scope, rules, true, seed);
@@ -742,6 +820,10 @@ export class PurchasePostingSimulation {
 
   postedPoints(scope: Scope, ruleId: string): number | undefined {
     return this.store.postedPoints(scope, ruleId);
+  }
+
+  checkpointTenant(scope: unknown, previous?: unknown): TenantCheckpoint | null {
+    return this.store.checkpointTenant(scope, previous);
   }
 
   myStatement(orderId: string): PersonalPurchaseStatement | null {

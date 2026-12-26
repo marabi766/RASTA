@@ -27,7 +27,11 @@ import {
   IssuancePostingSimulation,
   issuanceHistoryMaxLimit,
 } from './issuance-posting-simulation';
-import { PurchasePostingSimulation, purchaseHistoryMaxLimit } from './purchase-posting-simulation';
+import {
+  PurchasePostingFixtureStore,
+  PurchasePostingSimulation,
+  purchaseHistoryMaxLimit,
+} from './purchase-posting-simulation';
 
 describe('local reward fixture recovery', () => {
   it('pins both unavailable pages, then offsets each posting once under concurrent retries', () =>
@@ -336,6 +340,7 @@ function retainedFixture() {
     recovery,
     replay,
     batch,
+    detail,
     db,
     balances,
     purchases,
@@ -593,9 +598,8 @@ describe('pending local reward deliveries', () => {
 
   it('reopens before dispatch and after lost acknowledgement, rechecking both owners without double credit', () =>
     runWithContext(system, async () => {
-      const { batch, balances, purchases, issuances, resolveSettlement, readIssuance } =
-        retainedFixture();
-      const restart = () => new RewardFixtureRecovery(purchases, issuances);
+      const fixture = retainedFixture();
+      const { batch, purchases, issuances, resolveSettlement, readIssuance, db, detail } = fixture;
       const journal = new RewardFixtureJournal(openStore(), env);
       expect(journal.stage(batch, asOf)).toBe(true);
       batch.purchases[0].createdAt.setTime(0);
@@ -604,12 +608,24 @@ describe('pending local reward deliveries', () => {
       expect(readIssuance).not.toHaveBeenCalled();
 
       const interrupted = new RewardFixtureJournal({ ...openStore(), remove: () => false }, env);
-      expect(await interrupted.resume(scope, restart())).toMatchObject({
+      expect(await interrupted.resume(scope, fixture.recovery)).toMatchObject({
         purchases: [{ addedPoints: points }],
         issuances: [{ addedPoints: points }],
         acknowledged: false,
       });
+      const snapshot = purchases.checkpointTenant(scope);
+      expect(snapshot?.postings).toMatchObject([{ details: [detail] }]);
       const resumed = new RewardFixtureJournal(openStore(), env);
+      const store = resumed.restorePurchases(scope, db);
+      if (!store) throw new Error('Missing completed purchases');
+      expect(store.checkpointTenant(scope)).toStrictEqual(snapshot);
+      const restored = new PurchasePostingSimulation(
+        fixture.readFixture,
+        fixture.readReversal,
+        store,
+        resolveSettlement,
+      );
+      const restart = () => new RewardFixtureRecovery(restored, issuances);
       const results = await Promise.all([
         resumed.resume(scope, restart()),
         resumed.resume(scope, restart()),
@@ -624,7 +640,82 @@ describe('pending local reward deliveries', () => {
       expect(await resumed.resume(scope, restart())).toBeNull();
       expect(resolveSettlement).toHaveBeenCalledTimes(3);
       expect(readIssuance).toHaveBeenCalledTimes(3);
-      expect(balances()).toEqual([BigInt(points), points]);
+      const reopened = new RewardFixtureJournal(openStore(), env).restorePurchases(scope, db);
+      expect(reopened?.checkpointTenant(scope)).toStrictEqual(snapshot);
+      expect(openStore().read(organizationId)).toBeNull();
+      const usage = { ...scope, userId, ruleId: detail.ruleId, periodKey: detail.periodKey };
+      expect(reopened?.usedPoints(usage)).toBe(BigInt(points));
+      expect(reopened?.usedPoints({ ...usage, periodKey: '2026-04' })).toBe(0n);
+      expect(reopened?.usedPoints({ ...usage, userId: 'USR-OTHER' })).toBe(0n);
+      expect(fixture.balances()).toEqual([BigInt(points), points]);
+    }));
+
+  it('keeps the original delivery until the completed purchase is durable', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, db } = retainedFixture();
+      batch.issuances.length = 0;
+      const store = openStore();
+      const remove = jest.fn(store.remove);
+      const journal = new RewardFixtureJournal(
+        { ...store, remove, savePurchases: () => false },
+        env,
+      );
+      expect(journal.stage(batch, asOf)).toBe(true);
+      const pending = store.read(organizationId);
+      expect(await journal.resume(scope, recovery)).toMatchObject({
+        purchases: [{ addedPoints: points }],
+        acknowledged: false,
+      });
+      expect(remove).not.toHaveBeenCalled();
+      expect(store.read(organizationId)).toBe(pending);
+      expect(store.readPurchases(organizationId)).toBeNull();
+      const retry = new RewardFixtureJournal(openStore(), env);
+      expect(await retry.resume(scope, recovery)).toMatchObject({
+        purchases: [{ addedPoints: 0 }],
+        acknowledged: true,
+      });
+      expect(retry.restorePurchases(scope, db)?.checkpoint(rows[0].purchase)).toMatchObject({
+        purchase: rows[0].purchase,
+      });
+      expect(retry.stage(batch, asOf)).toBe(true);
+      const empty = retainedFixture();
+      expect(await retry.resume(scope, empty.recovery)).toBeNull();
+      expect(empty.resolveSettlement).not.toHaveBeenCalled();
+      expect(store.read(organizationId)).not.toBeNull();
+    }));
+
+  it('refuses corrupt, foreign and cross-profile purchase state before replay', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, purchases, db, resolveSettlement } = retainedFixture();
+      const store = openStore();
+      const journal = new RewardFixtureJournal(store, env);
+      expect(journal.stage(batch, asOf)).toBe(true);
+      expect((await journal.resume(scope, recovery))?.acknowledged).toBe(true);
+      const saved = store.readPurchases(organizationId);
+      if (!saved) throw new Error('Missing purchase fixture');
+      const snapshot = purchases.checkpointTenant(scope);
+      const foreign = { organizationId: 'ORG-TEST-OTHER' };
+      expect(journal.restorePurchases(foreign, db)).toBeNull();
+      const other = new RewardFixtureJournal(store, {
+        ...env,
+        RASTA_PROVINCE_PROFILE: { ...env.RASTA_PROVINCE_PROFILE, provinceId: 'other' },
+      });
+      expect(other.restorePurchases(scope, db)).toBeNull();
+      runWithContext({ ...system, ...foreign }, () => {
+        expect(store.readPurchases(organizationId)).toBeUndefined();
+        expect(journal.restorePurchases(scope, db)).toBeNull();
+        const swapped = new RewardFixtureJournal({ ...store, readPurchases: () => saved }, env);
+        expect(swapped.restorePurchases(foreign, db)).toBeNull();
+        expect(
+          PurchasePostingFixtureStore.restoreTenant(db, foreign, { ...snapshot, ...foreign }),
+        ).toBeNull();
+      });
+      expect(journal.stage(batch, asOf)).toBe(true);
+      const corrupt = new RewardFixtureJournal({ ...store, readPurchases: () => saved + ' ' }, env);
+      expect(corrupt.restorePurchases(scope, db)).toBeNull();
+      expect(await corrupt.resume(scope, recovery)).toBeNull();
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(store.readPurchases(organizationId)).toBe(saved);
     }));
 
   it('keeps purchases when issuance dispatch throws and retries the first claim on the cap', () =>
@@ -871,7 +962,14 @@ describe('pending local reward deliveries', () => {
 
   it('keeps production and non-SYSTEM callers out of storage', async () => {
     const { batch, recovery } = retainedFixture();
-    const store = { read: jest.fn(), create: jest.fn(), replace: jest.fn(), remove: jest.fn() };
+    const store = {
+      read: jest.fn(),
+      create: jest.fn(),
+      replace: jest.fn(),
+      remove: jest.fn(),
+      readPurchases: jest.fn(),
+      savePurchases: jest.fn(),
+    };
     const denied = async (journal: RewardFixtureJournal) => {
       expect(journal.stage(batch, asOf)).toBe(false);
       expect(await journal.resume(scope, recovery)).toBeNull();
@@ -883,6 +981,8 @@ describe('pending local reward deliveries', () => {
     );
     expect(store.create).not.toHaveBeenCalled();
     expect(store.read).not.toHaveBeenCalled();
+    expect(store.readPurchases).not.toHaveBeenCalled();
+    expect(store.savePurchases).not.toHaveBeenCalled();
     expect(store.replace).not.toHaveBeenCalled();
     expect(store.remove).not.toHaveBeenCalled();
   });

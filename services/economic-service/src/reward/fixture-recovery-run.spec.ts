@@ -551,7 +551,7 @@ function missedAwards(partial = new Set<string>()) {
     )?.purchase;
     return order ? { ...order, journalId: order.orderId.replace('ORD_', 'JRN_'), settledAt } : null;
   });
-  const purchases = new PurchasePostingSimulation(
+  let purchases = new PurchasePostingSimulation(
     async ({ orderId }) => {
       const row = rows.find(({ purchase }) => purchase.orderId === orderId);
       if (!row) return null;
@@ -652,7 +652,16 @@ function missedAwards(partial = new Set<string>()) {
   return {
     batch,
     recovery,
-    purchases,
+    get purchases() {
+      return purchases;
+    },
+    reopenPurchases(journal: RewardFixtureJournal) {
+      const store = journal.restorePurchases(tenant, db);
+      if (!store) throw new Error('Missing completed purchases');
+      purchases = new PurchasePostingSimulation(jest.fn(), jest.fn(), store);
+      return store;
+    },
+    detail,
     issuances,
     resolveSettlement,
     readIssuance,
@@ -945,8 +954,17 @@ describe('durable retained delivery and bounded compensation', () => {
       expect(journal.stage(batch, asOf)).toBe(false);
       expect(await journal.resume(tenant, recovery)).toBeNull();
       const interrupted = new RewardFixtureJournal({ ...open(), remove: () => false }, env);
-      expect(await interrupted.run(tenant, recovery, 1)).toBeNull();
+      const original = fixture.purchases.checkpointTenant(tenant);
+      const first = fixture.reopenPurchases(interrupted);
+      expect(first.checkpointTenant(tenant)).toStrictEqual(original);
+      expect(fixture.histories().orders.map((order) => order.netPoints)).toEqual([
+        '0',
+        String(points),
+      ]);
+      const resumed = new RewardFixtureRecovery(fixture.purchases, fixture.issuances);
+      expect(await interrupted.run(tenant, resumed, 1)).toBeNull();
       expect(store.read(organizationId)).toBe(saved);
+      fixture.reopenPurchases(new RewardFixtureJournal(open(), env));
       expect(await restart(fixture, 1)).toMatchObject({
         delivery: null,
         scan: {
@@ -968,6 +986,21 @@ describe('durable retained delivery and bounded compensation', () => {
         },
       });
       expect(await restart(fixture, 1)).toBeNull();
+      const completed = fixture.reopenPurchases(new RewardFixtureJournal(open(), env));
+      const { ruleId, periodKey } = fixture.detail;
+      const usage = { ...tenant, userId, ruleId, periodKey };
+      expect(completed.usedPoints(usage)).toBe(BigInt(points * rows.length));
+      expect(completed.usedPoints({ ...usage, organizationId: 'ORG-TEST-OTHER' })).toBeNull();
+      expect(fixture.histories().orders).toStrictEqual(
+        rows.map(({ purchase }) => ({
+          orderId: purchase.orderId,
+          originalPoints: String(points),
+          compensationPoints: String(-points),
+          netPoints: '0',
+        })),
+      );
+      expect(fixture.histories({ ...owner, userId: 'USR-OTHER' }).orders).toEqual([]);
+      expect(fixture.histories({ ...owner, organizationId: 'ORG-TEST-OTHER' }).orders).toEqual([]);
       expectCompensatedOnce(fixture);
     }));
 
