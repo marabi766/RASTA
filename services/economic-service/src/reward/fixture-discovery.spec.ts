@@ -314,7 +314,59 @@ describe('bounded local reward recovery after restart', () => {
     expect(restore).not.toHaveBeenCalled();
   });
 
-  it('omits unlisted, cross-tenant, unprivileged, wrong-province and disabled scopes', async () => {
+  it('keeps an incompatible checkpoint anonymous, completes its neighbor and retries after profile correction', async () => {
+    const fixture = await deliver();
+    runWithContext(system, () => {
+      const journal = new RewardFixtureJournal(open(), env);
+      expect(journal.startScan(start, asOf, fixture.recovery)).toBe(true);
+    });
+    const before = saved();
+    expect(before.pending).toEqual(expect.any(String));
+    stageIssuance(other);
+
+    // The pinned scan needs both streams. Even a fresh parts scan must not replace it.
+    const profile = { ...env.RASTA_PROVINCE_PROFILE, modules: ['parts', 'rewards'] as const };
+    const incompatible = { organizationId, env: { ...env, RASTA_PROVINCE_PROFILE: profile } };
+    const restore = jest.fn((id: string, journal: RewardFixtureJournal) =>
+      id === other ? secondRecovery() : reopen(fixture, journal),
+    );
+    const options = { inScope, maxPagesPerScope: rows.length, restore };
+    expect(
+      await recoverPendingFixtures(open(), {
+        ...options,
+        permitted: [incompatible, permitted[1]],
+        scan,
+      }),
+    ).toStrictEqual({
+      scopes: [{ organizationId: other, provinceId: province.provinceId, stopReason: 'EXHAUSTED' }],
+      unavailable: 1,
+    });
+    expect(restore.mock.calls.map(([id]) => id)).toEqual([other]);
+    expect(saved()).toEqual(before);
+    expect(fixture.query).not.toHaveBeenCalled();
+    expect(fixture.readIssuance).not.toHaveBeenCalled();
+    runWithContext({ ...system, organizationId: other }, () => {
+      expect(open().read(other)).toBeNull();
+      expect(open().readIssuances(other)).toEqual(expect.any(String));
+    });
+
+    // Reopen with the original profile and no fresh scan. Only the saved head can run.
+    expect(await recoverPendingFixtures(open(), { ...options, permitted })).toStrictEqual({
+      scopes: [{ ...firstScope, stopReason: 'EXHAUSTED' }],
+      unavailable: 0,
+    });
+    expect(saved().pending).toBeNull();
+    expect(fixture.readIssuance.mock.calls).toEqual(
+      rows.map(({ award }) => [organizationId, award.issuanceId]),
+    );
+    expect(await recoverPendingFixtures(open(), { ...options, permitted })).toStrictEqual({
+      scopes: [],
+      unavailable: 0,
+    });
+    expect(restore.mock.calls.map(([id]) => id)).toEqual([other, organizationId]);
+  });
+
+  it('counts profile mismatches only for authorized, rewards-enabled lookups', async () => {
     const omitted = 'ORG-TEST-OMITTED';
     const ids = [organizationId, other, omitted];
     ids.forEach(stageIssuance);
@@ -326,28 +378,36 @@ describe('bounded local reward recovery after restart', () => {
     const restore = jest.fn();
     const options = { maxPagesPerScope: 1, restore, permitted };
     const empty = { scopes: [], unavailable: 0 };
+    const unavailable = { scopes: [], unavailable: 1 };
     // The first key belongs to a different province. The second lacks its own context.
     expect(
       await recoverPendingFixtures(store, {
         ...options,
         inScope: (_, operation) => runWithContext(system, operation),
       }),
-    ).toEqual(empty);
+    ).toStrictEqual(unavailable);
     expect(discover.mock.calls.map(([id]) => id)).toEqual([organizationId, other]);
     for (const context of [
       owner,
+      { ...system, organizationId: other },
       { ...system, roles: [] },
       { ...system, callerService: 'other' },
     ]) {
-      expect(
-        await recoverPendingFixtures(store, {
-          ...options,
-          permitted: [{ organizationId, env: local }],
-          inScope: (_, operation) => runWithContext(context, operation),
-        }),
-      ).toEqual(empty);
+      // Neither a matching nor a mismatched profile may reveal work to a denied caller.
+      for (const scope of [permitted[0], { organizationId, env: local }]) {
+        expect(
+          await recoverPendingFixtures(store, {
+            ...options,
+            permitted: [scope],
+            inScope: (_, operation) => runWithContext(context, operation),
+          }),
+        ).toStrictEqual(empty);
+      }
     }
-    for (const modules of [['insurance'], ['rewards']] as const) {
+    for (const { modules, expected } of [
+      { modules: ['insurance'], expected: empty },
+      { modules: ['rewards'], expected: unavailable },
+    ] as const) {
       expect(
         await recoverPendingFixtures(store, {
           ...options,
@@ -356,7 +416,7 @@ describe('bounded local reward recovery after restart', () => {
             { organizationId, env: { ...env, RASTA_PROVINCE_PROFILE: { ...province, modules } } },
           ],
         }),
-      ).toEqual(empty);
+      ).toStrictEqual(expected);
     }
     expect(restore).not.toHaveBeenCalled();
     expect(snapshots()).toEqual(pending);
@@ -447,7 +507,10 @@ describe('bounded local reward recovery after restart', () => {
     expect(saved()).toEqual(before);
     const pending = 'unreadable';
     expect(runWithContext(system, () => open().create(organizationId, pending))).toBe(true);
-    expect(await recoverPendingFixtures(open(), options)).toEqual(empty);
+    expect(await recoverPendingFixtures(open(), options)).toStrictEqual({
+      scopes: [],
+      unavailable: 1,
+    });
     expect(saved()).toEqual({ ...before, pending });
     expect(
       runWithContext(system, () =>
