@@ -600,6 +600,159 @@ for (const fault of [
   });
 }
 
+// Observe the real store and interrupt only the disposable copy, after removal.
+// The operator command accepts neither a path nor a fault injection option.
+const journalProbe = `
+import { existsSync } from 'node:fs';
+import files from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
+const api = createRequire(process.argv[1])('../services/economic-service/dist/reward/fixture-store.js');
+const { openPendingFixtureStore, pendingFixtureFile } = api;
+const fault = process.env.JOURNAL_TEST_FAULT;
+let directory;
+let removed = false;
+let reopened = false;
+let injected = false;
+api.openPendingFixtureStore = (dir) => {
+  const store = openPendingFixtureStore(dir);
+  if (!directory) {
+    directory = dir;
+    return store;
+  }
+  if (!removed || directory !== dir || !existsSync(join(dir, pendingFixtureFile))) throw Error();
+  reopened = true;
+  const faults = {
+    'lost purchase': { readPurchases: () => undefined },
+    'wrong issuance': { readIssuances: () => 'private award' },
+    'lost pending': { read: () => null },
+    'reappearing delivery': {
+      read: id => store.read(id) ?? (store.readPurchases(id) ? 'old delivery' : null),
+    },
+    'tenant leak': { readPurchases: id => store.readPurchases(id) ?? 'private grant' },
+    'foreign claim': { create: () => true },
+    'foreign acknowledgement': { remove: () => true },
+  };
+  if (!Object.hasOwn(faults, fault)) return store;
+  injected = true;
+  return { ...store, ...faults[fault] };
+};
+const unlink = files.unlink;
+files.unlink = async (path) => {
+  if (path !== join(directory, pendingFixtureFile)) throw Error();
+  const archive = path + '.backup';
+  const bytes = await files.readFile(archive);
+  if (!bytes.equals(await files.readFile(path)) || ((await files.stat(archive)).mode & 0o077))
+    throw Error();
+  await unlink(path);
+  removed = !existsSync(path);
+  if (fault === 'bit flip') {
+    bytes[bytes.length - 1] ^= 1;
+    await files.writeFile(archive, bytes);
+  } else if (fault === 'truncated') {
+    await files.truncate(archive, bytes.length - 1);
+  } else if (fault === 'missing') {
+    await unlink(archive);
+  } else if (fault === 'hard link') {
+    await files.link(archive, archive + '.alias');
+  } else if (fault === 'symlink') {
+    await files.rename(archive, archive + '.original');
+    await files.symlink(archive + '.original', archive);
+  } else if (fault === 'storage error') {
+    injected = true;
+    throw Error('private storage detail ' + path + ' ' + bytes.subarray(0, 16).toString('hex'));
+  } else return;
+  injected = true;
+};
+syncBuiltinESMExports();
+process.on('exit', () => {
+  if (!removed || existsSync(directory)) process.exitCode = 2;
+  if (injected !== Boolean(fault)) process.exitCode = 3;
+  if (reopened !== (process.env.EXPECT_REOPEN === '1')) process.exitCode = 4;
+});
+`;
+
+/** @param {NodeJS.ProcessEnv} env @param {boolean} [probe] */
+function runJournal(env, probe = false) {
+  const cli = fileURLToPath(new URL('./province-restore-drill.mjs', import.meta.url));
+  const args = probe
+    ? ['--import', 'data:text/javascript,' + encodeURIComponent(journalProbe)]
+    : [];
+  const result = spawnSync(process.execPath, [...args, cli], {
+    encoding: 'utf8',
+    env,
+    timeout: 60_000,
+  });
+  assert.ifError(result.error);
+  // Node 22 may emit its own SQLite warning when the fixture store loads.
+  const stderr = result.stderr.replace(
+    /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\n/m,
+    '',
+  );
+  return { status: result.status, stdout: result.stdout, stderr };
+}
+
+const journalEnv = { NODE_ENV: 'test', RASTA_PROVINCE_REWARD_JOURNAL_DRILL: '1' };
+const journalFailure = {
+  status: 1,
+  stdout: '',
+  stderr: 'Province reward journal restore drill failed.\n',
+};
+
+test('reward journal requires exact opt-in and test mode', () => {
+  for (const env of [
+    { NODE_ENV: 'test' },
+    { ...journalEnv, RASTA_PROVINCE_REWARD_JOURNAL_DRILL: 'true' },
+  ]) {
+    assert.deepEqual(runJournal(env), {
+      status: 1,
+      stdout: '',
+      stderr: 'An isolated backup drill runner is required.\n',
+    });
+  }
+  assert.deepEqual(runJournal({ ...journalEnv, NODE_ENV: 'development' }), journalFailure);
+});
+
+test('reward journal restores both tenants from a private backup and reports counts only', () => {
+  const rewardJournal = {
+    tenants: 2,
+    pendingDeliveries: 1,
+    purchasePostings: 2,
+    issuancePostings: 2,
+  };
+  assert.deepEqual(runJournal({ ...journalEnv, EXPECT_REOPEN: '1' }, true), {
+    status: 0,
+    stdout: JSON.stringify({ rewardJournal }) + '\n',
+    stderr: '',
+  });
+});
+
+for (const fault of ['bit flip', 'truncated', 'missing', 'hard link', 'symlink', 'storage error']) {
+  test(`reward journal rejects ${fault} before reopening and cleans up privately`, () => {
+    assert.deepEqual(
+      runJournal({ ...journalEnv, JOURNAL_TEST_FAULT: fault }, true),
+      journalFailure,
+    );
+  });
+}
+
+for (const fault of [
+  'lost pending',
+  'reappearing delivery',
+  'lost purchase',
+  'wrong issuance',
+  'tenant leak',
+  'foreign claim',
+  'foreign acknowledgement',
+]) {
+  test(`reward journal rejects ${fault} on reopened store without reporting success`, () => {
+    assert.deepEqual(
+      runJournal({ ...journalEnv, JOURNAL_TEST_FAULT: fault, EXPECT_REOPEN: '1' }, true),
+      journalFailure,
+    );
+  });
+}
+
 test('round-trips both tenants for the selected owners using pinned binary stdin', async (t) => {
   const { bundle, drill, state } = fixture(t);
   state.replaceAfterCheck = true;
