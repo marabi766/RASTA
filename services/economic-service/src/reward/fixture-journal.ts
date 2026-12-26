@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { insuranceIssuanceSignalSchema } from '@rasta/contracts';
 import { z } from 'zod';
-import type { EconomicEnv } from '../config/env';
 import { moduleSelected } from '../config/province-profile';
 import { settlementIdSchema } from '../settlement/dto';
 import {
   admitted,
   distinctSignals,
+  type FixtureEnv,
   pageBudget,
   queuedDeliveries,
   recoveryCheckpoint,
@@ -49,7 +49,6 @@ export interface PendingFixtureStore {
   ): boolean;
 }
 
-type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
 type Replay = RetainedRun['delivery'];
 const version = 1;
 export const maxPendingFixtureBytes = 1024 * 1024;
@@ -374,6 +373,16 @@ export class RewardFixtureJournal {
     const { organizationId } = tenant;
     const record = this.store.read(organizationId);
     return record ? this.#parse(organizationId, record) : null;
+  }
+
+  /** Check a scoped storage snapshot without claiming, advancing or exposing its head.
+   * run() still reads the current revision and verifies posting histories itself. */
+  acceptsPending(organizationId: string, record: string): boolean {
+    try {
+      return this.#allowed(organizationId) && this.#parse(organizationId, record) !== null;
+    } catch {
+      return false;
+    }
   }
 
   #parse(organizationId: string, record: string): Saved | null {

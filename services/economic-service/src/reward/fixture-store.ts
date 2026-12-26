@@ -5,7 +5,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { isUint8Array } from 'node:util/types';
 import { organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
-import { maxPendingFixtureBytes, type PendingFixtureStore } from './fixture-journal';
+import { moduleSelected } from '../config/province-profile';
+import {
+  maxPendingFixtureBytes,
+  type PendingFixtureStore,
+  RewardFixtureJournal,
+} from './fixture-journal';
+import type { FixtureEnv } from './fixture-recovery';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
 // Keep the same private fixture location across source and compiled test runs.
@@ -120,10 +126,16 @@ function load(
   return { raw, row };
 }
 
+export interface LocalPendingFixtureStore extends PendingFixtureStore {
+  /** One authorized key lookup. null omits idle or inadmissible scopes,
+   * undefined signals unavailable storage. Never enumerate other tenants. */
+  pendingJournal(organizationId: string, env: FixtureEnv): RewardFixtureJournal | null | undefined;
+}
+
 /** Pass explicitly to RewardFixtureJournal for local tests. Each mutation
  * compares the whole tenant row and commits in one SQLite statement. No lock
  * spans owner reads or replay. Opening a handle never creates a database. */
-export function openPendingFixtureStore(directory: string): PendingFixtureStore {
+export function openPendingFixtureStore(directory: string): LocalPendingFixtureStore {
   function access<T>(organizationId: string, denied: T, operation: (db: DatabaseSync) => T): T {
     if (
       !organizationIdSchema.safeParse(organizationId).success ||
@@ -167,7 +179,22 @@ export function openPendingFixtureStore(directory: string): PendingFixtureStore 
     });
   }
 
-  return {
+  const store: LocalPendingFixtureStore = {
+    pendingJournal(organizationId, env) {
+      if (
+        process.env.NODE_ENV !== 'test' ||
+        env.NODE_ENV !== 'test' ||
+        !canAccessPurchaseReservation(organizationId) ||
+        !moduleSelected(env.RASTA_PROVINCE_PROFILE, 'rewards')
+      )
+        return null;
+      return access(organizationId, undefined, (db) => {
+        const { pending } = load(db, organizationId).row;
+        if (!pending) return null;
+        const journal = new RewardFixtureJournal(store, env);
+        return journal.acceptsPending(organizationId, pending) ? journal : null;
+      });
+    },
     read(organizationId) {
       return access(organizationId, null, (db) => load(db, organizationId).row.pending);
     },
@@ -218,4 +245,5 @@ export function openPendingFixtureStore(directory: string): PendingFixtureStore 
       });
     },
   };
+  return store;
 }
