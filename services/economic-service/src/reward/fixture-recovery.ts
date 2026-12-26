@@ -77,6 +77,52 @@ export const storedSignals = retained.extend({
   ),
 });
 
+type Batch = z.infer<typeof stagedSignals>;
+
+/** Count actual signals, including duplicates already pinned for a retry. */
+export function withinSignalLimits(batches: readonly Batch[]): boolean {
+  return (
+    batches.reduce((count, batch) => count + batch.purchases.length, 0) <=
+      purchaseHistoryMaxLimit &&
+    batches.reduce((count, batch) => count + batch.issuances.length, 0) <= issuanceHistoryMaxLimit
+  );
+}
+
+/** Filter only the new arrival. Never rewrite a previously admitted stream,
+ * including an uncertain dispatch that may already have posted. */
+export function distinctSignals(
+  incoming: Batch,
+  pending: readonly Batch[],
+  completed: { purchases: string[]; issuances: string[] },
+): Batch | null {
+  const settlements = new Set(completed.purchases);
+  const issuances = new Set(completed.issuances);
+  const events = new Map<string, string>();
+  for (const batch of pending) {
+    for (const { id, aggregateId } of batch.purchases) {
+      events.set(id, aggregateId);
+      settlements.add(aggregateId);
+    }
+    for (const { issuanceId } of batch.issuances) issuances.add(issuanceId);
+  }
+  const fresh: Batch = { ...incoming, purchases: [], issuances: [] };
+  for (const purchase of incoming.purchases) {
+    const { id, aggregateId } = purchase;
+    if (events.has(id) && events.get(id) !== aggregateId) return null;
+    events.set(id, aggregateId);
+    if (settlements.has(aggregateId)) continue;
+    settlements.add(aggregateId);
+    fresh.purchases.push(purchase);
+  }
+  for (const issuance of incoming.issuances) {
+    if (issuances.has(issuance.issuanceId)) continue;
+    issuances.add(issuance.issuanceId);
+    fresh.issuances.push(issuance);
+  }
+  if (!fresh.purchases.length && !fresh.issuances.length) return null;
+  return withinSignalLimits([...pending, fresh]) ? fresh : null;
+}
+
 const retainedStart = retainedSignals.safeExtend({
   purchaseLimit: start.shape.purchaseLimit,
   issuanceLimit: start.shape.issuanceLimit,
@@ -173,6 +219,14 @@ export const recoveryCheckpoint = z
   })
   .refine(({ purchases, issuances }) => purchases !== null || issuances !== null);
 type RecoveryCheckpoint = z.infer<typeof recoveryCheckpoint>;
+export const storedDelivery = z.strictObject({
+  cutoff: recoveryCheckpoint.shape.cutoff,
+  batch: storedSignals,
+});
+export const queuedDeliveries = boundedSignals(
+  purchaseHistoryMaxLimit + issuanceHistoryMaxLimit,
+  storedDelivery,
+).refine((deliveries) => deliveries.length > 0);
 type Page = Readonly<{ cursor?: string; limit: number }>;
 type Continuation = Readonly<{
   organizationId: string;
