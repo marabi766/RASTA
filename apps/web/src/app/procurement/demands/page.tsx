@@ -38,6 +38,7 @@ import { DemandForm } from './DemandForm';
 import { DemandsScreen, demandsHref } from './DemandsScreen';
 import { UnresolvedDemandNotice } from './UnresolvedDemandNotice';
 import { aggregationProduct } from './aggregation-product';
+import { contributionHref, contributionOrigin, signContribution } from './contribution-origin';
 
 /**
  * The `/procurement/demands` route — نیازهای تدارکات (EXP-004, COM-007): this
@@ -59,22 +60,24 @@ function one(value: string | string[] | undefined): string | undefined {
 async function newDemand(
   session: WebSession,
   list: InContext<DemandListQuery>,
-  { q: raw, fromAggregation }: PageParams,
+  params: PageParams,
   recoveryHref: string,
 ): Promise<React.JSX.Element> {
   const formProps = { csrfToken: session.csrfToken, recoveryHref };
   // Resolve the product from an owned window, never from URL product or quantity fields.
-  if (fromAggregation !== undefined) {
-    const sourceId = typeof fromAggregation === 'string' ? fromAggregation : undefined;
-    const source = sourceId ? await fetchAggregation(session, sourceId) : null;
-    const window = source?.kind === 'OK' && aggregationProduct(source.data) ? source.data : null;
+  if (params.fromAggregation !== undefined) {
+    const origin = contributionOrigin.safeParse(params).data;
+    const source = origin ? await fetchAggregation(session, origin.fromAggregation) : null;
+    const window = source?.kind === 'OK' ? source.data : null;
+    const submission = window && aggregationProduct(window) ? mintDemandSubmission(session) : null;
     return (
       <>
-        {window ? (
+        {origin && window && submission ? (
           <DemandForm
-            key={`${window.id}:${window.productId}`}
+            key={`${contributionHref(list.context, origin)}:${window.productId}`}
             {...formProps}
-            submission={mintDemandSubmission(session)}
+            submission={submission}
+            contribution={signContribution(session, submission.id, origin)}
             aggregation={{
               productId: window.productId,
               totalQuantity: window.totalQuantity,
@@ -85,7 +88,12 @@ async function newDemand(
         ) : (
           <Alert tone="warning">باز بودن پنجرهٔ تجمیع برای این کالا تأیید نشد.</Alert>
         )}
-        <div>
+        <div className="flex flex-wrap gap-2">
+          {origin && window && (
+            <ButtonLink href={contributionHref(list.context, origin)} tone="secondary">
+              بازگشت به خرید تجمیعی
+            </ButtonLink>
+          )}
           <ButtonLink href={demandsHref(list)} tone="secondary">
             انتخاب کالای دیگر
           </ButtonLink>
@@ -98,7 +106,7 @@ async function newDemand(
     return <DemandForm {...formProps} submission={mintDemandSubmission(session)} />;
   }
 
-  const query = catalogueQuery.safeParse(raw);
+  const query = catalogueQuery.safeParse(params.q);
   const result = query.success ? await searchCatalogueChoices(session, query.data) : null;
   const products =
     result?.kind === 'OK' ? result.data.items.filter(({ id }) => PRODUCT_ID_PATTERN.test(id)) : [];
@@ -129,7 +137,7 @@ async function newDemand(
         </Field>
         <Button type="submit">جست‌وجو در بازار</Button>
       </form>
-      {raw !== undefined && !query.success && (
+      {params.q !== undefined && !query.success && (
         <Alert tone="warning">
           نام یا کد کالا را تا {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه وارد کنید.
         </Alert>

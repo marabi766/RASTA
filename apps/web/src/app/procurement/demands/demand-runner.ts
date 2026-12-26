@@ -10,12 +10,15 @@ import {
   demandBodyDigest,
   demandStampTerms,
 } from '@/server/demand-replay';
+import { fetchAggregation } from '@/server/demands';
 import { flashHref } from '@/server/flash';
 import { discoveryViews } from '@/server/rfq-capability';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { reserveUnresolved, settleUnresolved } from '@/server/unresolved-request';
 import { MAX_CLOCK_SKEW_MS } from '@/server/unresolved-request-policy';
 
+import { aggregationProduct } from './aggregation-product';
+import { readContribution } from './contribution-origin';
 import type { DemandFormState } from './demand-form-state';
 
 /**
@@ -51,7 +54,10 @@ import type { DemandFormState } from './demand-form-state';
  * / `NEVER_SENT` puts it back to unresolved) and the person is told the same —
  * `UNCONFIRMED`, check the list — never "nothing changed".
  */
-export async function runSubmitDemand(form: FormData): Promise<DemandFormState> {
+export async function runSubmitDemand(
+  form: FormData,
+  contribution?: FormDataEntryValue | null,
+): Promise<DemandFormState> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (!verifyCsrf(session, form).ok) return { kind: 'REFUSED', reason: 'CSRF' };
@@ -79,12 +85,18 @@ export async function runSubmitDemand(form: FormData): Promise<DemandFormState> 
   }
   if (terms.expired) return { kind: 'EXPIRED', values };
 
+  const origin =
+    typeof contribution === 'string' ? readContribution(session, submissionId, contribution) : null;
+  if (contribution !== undefined && !origin) return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  const binding = typeof contribution === 'string' ? { contribution } : {};
+
   const parsed = parseDemandForm(values);
   if (!parsed.ok) {
     return {
       kind: 'INVALID',
       submissionId,
       replay,
+      ...binding,
       values,
       fieldErrors: parsed.fieldErrors,
       message: null,
@@ -120,6 +132,16 @@ export async function runSubmitDemand(form: FormData): Promise<DemandFormState> 
   const refused = (state: DemandFormState, correlationId: string): DemandFormState =>
     reserved.retry ? { kind: 'UNCONFIRMED', correlationId } : state;
 
+  // A window can close while the form is open. An unresolved retry, however,
+  // must still be able to retrieve the first result under its original key.
+  if (origin && !reserved.retry) {
+    const source = await fetchAggregation(session, origin.fromAggregation).catch(() => null);
+    if (source?.kind !== 'OK' || aggregationProduct(source.data) !== parsed.body.productId) {
+      await settleUnresolved(attempt, 'NEVER_SENT');
+      return { kind: 'WINDOW_UNAVAILABLE', values };
+    }
+  }
+
   // Again right before the dispatch: the process may have paused since the
   // reservation. A second guard: procurement-service refuses the same deadline on
   // its own clock (FU-156). A refusal here proves only that THIS attempt did
@@ -149,6 +171,7 @@ export async function runSubmitDemand(form: FormData): Promise<DemandFormState> 
         `/procurement/demands/${encodeURIComponent(result.data.id)}`,
         result.data.id,
         'submitted',
+        origin ?? undefined,
       ),
     );
   }
@@ -161,6 +184,7 @@ export async function runSubmitDemand(form: FormData): Promise<DemandFormState> 
           kind: 'INVALID',
           submissionId,
           replay,
+          ...binding,
           values,
           fieldErrors: result.fieldErrors,
           message: result.message,
@@ -214,6 +238,7 @@ export async function runSubmitDemand(form: FormData): Promise<DemandFormState> 
         kind: 'IN_PROGRESS',
         submissionId,
         replay,
+        ...binding,
         values,
         retryAfterSeconds: result.retryAfterSeconds,
         correlationId: result.correlationId,

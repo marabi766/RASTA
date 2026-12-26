@@ -21,6 +21,7 @@ export type DemandFormState =
       readonly kind: 'INVALID';
       readonly submissionId: string;
       readonly replay: string;
+      readonly contribution?: string;
       readonly values: DemandFormValues;
       readonly fieldErrors: Partial<Record<DemandField, string>>;
       /** A problem the service did not attach to a field. */
@@ -33,7 +34,11 @@ export type DemandFormState =
   | { readonly kind: 'FAILED'; readonly status: number; readonly correlationId: string }
   | UnconfirmedWriteState
   /** The same submission is still being processed: kept as typed, same key, for a retry. */
-  | (InProgressWriteState<DemandFormValues> & { readonly replay: string })
+  | (InProgressWriteState<DemandFormValues> & {
+      readonly replay: string;
+      readonly contribution?: string;
+    })
+  | { readonly kind: 'WINDOW_UNAVAILABLE'; readonly values: DemandFormValues }
   /**
    * Past the time the service keeps the key (`server/demand-replay.ts`): nothing
    * was sent; an earlier press may have registered the demand, so the list first.
@@ -55,6 +60,7 @@ export type DemandFormState =
   | { readonly kind: 'CAPACITY'; readonly values: DemandFormValues };
 
 export const IDLE_DEMAND_FORM: DemandFormState = { kind: 'IDLE' };
+export const CONTRIBUTION_FIELD = 'contribution';
 
 /** The checkbox that lets go of an unresolved submission: the full list was checked, a duplicate is accepted. */
 export const CONFIRM_DUPLICATE_FIELD = 'confirmDuplicate';

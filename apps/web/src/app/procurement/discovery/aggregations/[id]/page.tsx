@@ -100,6 +100,10 @@ export default async function AggregationPage({
           <ButtonLink
             href={contextHref(context, '/procurement/demands#demand-create', {
               fromAggregation: result.data.id,
+              fromStatus: status,
+              fromListCursor: listCursor,
+              fromContributions: parsed.data.contributions,
+              fromCursor: cursor,
             })}
           >
             ثبت نیاز برای همین کالا

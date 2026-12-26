@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { redirect } from 'next/navigation';
 
 import { MAX_QUANTITY } from '@/lib/demand-commands';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -8,13 +9,17 @@ import { callGateway } from '@/server/gateway';
 import type { WebSession } from '@/server/session';
 import { useUnresolvedStore } from '@/server/unresolved-request';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
-import type { AggregationRecord } from '@/server/demands';
+import { fetchDemands, type AggregationRecord, type DemandRecord } from '@/server/demands';
+import type { PageParams } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
 import { procurementProfile } from '@/test/procurement/profiles';
 import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 import AggregationPage from '../discovery/aggregations/[id]/page';
+import DemandPage from './[id]/page';
 import { aggregationProduct } from './aggregation-product';
+import { submitContributionRequest } from './demand-actions';
+import { CONTRIBUTION_FIELD, IDLE_DEMAND_FORM } from './demand-form-state';
 import DemandsPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -32,7 +37,15 @@ jest.mock('@/server/demand-commands', () => ({
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
-jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
+jest.mock('next/navigation', () => ({
+  useRouter: () => ({ refresh: jest.fn() }),
+  redirect: jest.fn(() => {
+    throw new Error('redirect');
+  }),
+  notFound: () => {
+    throw new Error('not found');
+  },
+}));
 
 Object.assign(process.env, {
   RASTA_PROVINCE_PROFILE: procurementProfile,
@@ -91,10 +104,38 @@ const expired = {
   closesAt: open.openedAt,
 };
 const actionName = 'ثبت نیاز برای همین کالا';
+const backName = 'بازگشت به خرید تجمیعی';
 const source = { fromAggregation: open.id };
+const contribution: DemandRecord = {
+  id: 'DMD_01J00000000000000000000001',
+  organizationId: open.organizationId,
+  productId: open.productId,
+  aggregationId: open.id,
+  status: 'SUBMITTED',
+  quantity: 12,
+  note: 'یادداشت داخلی',
+  submittedAt: new Date(now).toISOString(),
+  withdrawnAt: null,
+  withdrawReason: null,
+  version: 1,
+};
 
-function detail(): Promise<React.JSX.Element> {
-  return AggregationPage({ params: Promise.resolve({ id: open.id }) });
+function detail(params?: PageParams): Promise<React.JSX.Element> {
+  return AggregationPage({
+    params: Promise.resolve({ id: open.id }),
+    searchParams: Promise.resolve(params ?? {}),
+  });
+}
+
+function saved(params: PageParams): Promise<React.JSX.Element> {
+  return DemandPage({
+    params: Promise.resolve({ id: contribution.id }),
+    searchParams: Promise.resolve(params),
+  });
+}
+
+function linkUrl(name: string): URL {
+  return new URL(screen.getByRole('link', { name }).getAttribute('href')!, 'http://localhost');
 }
 
 function page(params = boundQuery(session, source)): Promise<React.JSX.Element> {
@@ -169,12 +210,224 @@ it('follows the scoped link without parts, sends only product and entered quanti
   expect(screen.queryByRole('region', previewName)).toBeNull();
 
   view.rerender(await page(boundQuery(session, { fromAggregation: 'AGG-2' })));
-  expect(callGateway).toHaveBeenCalledTimes(2);
+  expect(callGateway).toHaveBeenCalledTimes(3);
   const held = new FormData(form());
   expect(held.get('productId')).toBe('');
   for (const field of [SUBMISSION_FIELD, REPLAY_FIELD]) {
     expect(held.get(field)).toBe(data.get(field));
   }
+});
+
+it.each([undefined, 'members+/=&page'])(
+  'returns from a confirmed demand to the same contributor page (%s)',
+  async (cursor) => {
+    const original = boundQuery(session, {
+      status: 'OPEN',
+      listCursor: 'groups+/=&page',
+      contributions: '1',
+      cursor,
+    });
+    const view = render(await detail(original));
+    const entry = linkUrl(actionName);
+    view.rerender(await page(Object.fromEntries(entry.searchParams)));
+    expect(fetchDemands).toHaveBeenLastCalledWith(session, {
+      status: undefined,
+      cursor: undefined,
+    });
+    const back = linkUrl(backName);
+    expect(back.pathname).toBe('/procurement/discovery/aggregations/AGG-1');
+    expect(back.hash).toBe('#contributions');
+    expect(Object.fromEntries(back.searchParams)).toEqual(original);
+
+    editQuantity('۱۲');
+    const data = new FormData(form());
+    data.set('note', contribution.note!);
+    jest.mocked(submitDemand).mockResolvedValueOnce({
+      kind: 'CREATED',
+      data: { id: contribution.id },
+      correlationId: 'submitted',
+    });
+    await expect(submitContributionRequest(IDLE_DEMAND_FORM, data)).rejects.toThrow('redirect');
+    expect(submitDemand).toHaveBeenCalledWith(
+      session,
+      { productId: open.productId, quantity: 12, note: contribution.note },
+      data.get(SUBMISSION_FIELD),
+      expect.any(Number),
+    );
+    const receipt = new URL(jest.mocked(redirect).mock.calls[0]![0], 'http://localhost');
+    expect(receipt.pathname).toBe(`/procurement/demands/${contribution.id}`);
+    for (const field of [
+      'productId',
+      'quantity',
+      'note',
+      CSRF_FIELD,
+      SUBMISSION_FIELD,
+      REPLAY_FIELD,
+      CONTRIBUTION_FIELD,
+    ]) {
+      expect(receipt.searchParams.has(field)).toBe(false);
+    }
+    jest
+      .mocked(callGateway)
+      .mockResolvedValueOnce({ data: contribution, correlationId: 'receipt' });
+    view.rerender(await saved(Object.fromEntries(receipt.searchParams)));
+    expect(screen.getByText(/درخواست نیاز ثبت شد/)).toBeTruthy();
+    const returned = linkUrl(backName);
+    expect(returned.href).toBe(back.href);
+    view.rerender(await detail(Object.fromEntries(returned.searchParams)));
+    expect(fetchDemands).toHaveBeenLastCalledWith(session, {
+      aggregation: open,
+      ...(cursor ? { cursor } : {}),
+    });
+    expect(submitDemand).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each([
+  ['expired window', expired],
+  ['different product', { ...open, productId: 'PRD_01J00000000000000000000002' }],
+  ['different organization', { ...open, organizationId: 'ORG-B' }],
+] as const)('blocks a %s at dispatch and leaves no unresolved write', async (_label, row) => {
+  const view = render(await page());
+  editQuantity('۱۲');
+  jest.mocked(callGateway).mockResolvedValueOnce({ data: row, correlationId: 'recheck' });
+  await act(async () => {
+    fireEvent.submit(form());
+  });
+  expect(screen.getByText(/باز بودن پنجرهٔ تجمیع برای این کالا تأیید نشد/)).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'ثبت نیاز' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.queryByRole('region', previewName)).toBeNull();
+  expect(Object.fromEntries(linkUrl(backName).searchParams)).toEqual(boundQuery(session));
+  expect(submitDemand).not.toHaveBeenCalled();
+  expect(redirect).not.toHaveBeenCalled();
+  view.unmount();
+  render(await page());
+  expect(new FormData(form()).get('productId')).toBe(open.productId);
+});
+
+it('rejects missing, modified, repeated and transplanted contribution tokens before lookup', async () => {
+  const first = render(await page());
+  const previous = new FormData(form()).get(CONTRIBUTION_FIELD)!;
+  first.unmount();
+  render(await page());
+  editQuantity('۱۲');
+  const data = new FormData(form());
+  const token = data.get(CONTRIBUTION_FIELD)!;
+  jest.mocked(callGateway).mockClear();
+  for (const fields of [[], [`${token}x`], [token, token], [previous]]) {
+    data.delete(CONTRIBUTION_FIELD);
+    for (const field of fields) data.append(CONTRIBUTION_FIELD, field);
+    await expect(submitContributionRequest(IDLE_DEMAND_FORM, data)).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'SUBMISSION',
+    });
+  }
+  expect(callGateway).not.toHaveBeenCalled();
+  expect(submitDemand).not.toHaveBeenCalled();
+});
+
+it('keeps the original key and return page for an in-progress retry after closure', async () => {
+  jest.useFakeTimers({ now });
+  try {
+    const deadline = now + 10_000;
+    const closesAt = new Date(deadline).toISOString();
+    const openedAt = new Date(deadline - open.setting.windowHours * hour).toISOString();
+    jest.mocked(callGateway).mockResolvedValue({
+      data: { ...open, openedAt, closesAt },
+      correlationId: 'almost-closed',
+    });
+    render(
+      await page(boundQuery(session, { ...source, fromContributions: '1', fromCursor: 'p2' })),
+    );
+    editQuantity('۱۲');
+    const original = new FormData(form());
+    await act(async () => {
+      fireEvent.submit(form());
+    });
+    act(() => {
+      jest.advanceTimersByTime(30_000);
+    });
+    expect(screen.getByRole('button', { name: 'ثبت نیاز' }).hasAttribute('disabled')).toBe(false);
+    const retry = new FormData(form());
+    for (const field of [SUBMISSION_FIELD, REPLAY_FIELD, CONTRIBUTION_FIELD]) {
+      expect(retry.get(field)).toBe(original.get(field));
+    }
+    jest
+      .mocked(callGateway)
+      .mockClear()
+      .mockResolvedValue({ data: expired, correlationId: 'closed' });
+    jest.mocked(submitDemand).mockResolvedValueOnce({
+      kind: 'CREATED',
+      data: { id: contribution.id },
+      correlationId: 'confirmed',
+    });
+    await expect(submitContributionRequest(IDLE_DEMAND_FORM, retry)).rejects.toThrow('redirect');
+    expect(callGateway).not.toHaveBeenCalled();
+    expect(jest.mocked(submitDemand).mock.calls[1]).toEqual(
+      jest.mocked(submitDemand).mock.calls[0],
+    );
+    const receipt = new URL(jest.mocked(redirect).mock.calls[0]![0], 'http://localhost');
+    expect(receipt.searchParams.get('fromCursor')).toBe('p2');
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+it('distinguishes the assigned window from the verified return destination', async () => {
+  const assigned = { ...open, id: 'AGG-2' };
+  const savedDemand = { ...contribution, aggregationId: assigned.id };
+  const params = boundQuery(session, source);
+  const readReceipt = (origin: AggregationRecord): Promise<React.JSX.Element> => {
+    jest
+      .mocked(callGateway)
+      .mockResolvedValueOnce({ data: savedDemand, correlationId: 'receipt' })
+      .mockResolvedValueOnce({ data: assigned, correlationId: 'assigned' })
+      .mockResolvedValueOnce({ data: origin, correlationId: 'original' });
+    return saved(params);
+  };
+  const view = render(await readReceipt(expired));
+  expect(linkUrl(backName).pathname).toBe(`/procurement/discovery/aggregations/${open.id}`);
+  expect(screen.getByText(assigned.id)).toBeTruthy();
+  expect(screen.getByText(/پنجرهٔ دیگری/)).toBeTruthy();
+  expect(screen.queryByText(/درخواست نیاز ثبت شد/)).toBeNull();
+  view.rerender(await readReceipt({ ...open, organizationId: 'ORG-B' }));
+  expect(screen.queryByRole('link', { name: backName })).toBeNull();
+  expect(screen.queryByText(/پنجرهٔ دیگری/)).toBeNull();
+});
+
+it('drops the previous organization’s form, rows, links and cursors before any lookup by id', async () => {
+  const original = boundQuery(session, { contributions: '1', cursor: 'prior-page' });
+  jest.mocked(fetchDemands).mockResolvedValueOnce({
+    kind: 'OK',
+    data: { items: [contribution], nextCursor: null },
+  });
+  const view = render(await detail(original));
+  expect(view.container.textContent).toContain(contribution.id);
+  const entry = Object.fromEntries(linkUrl(actionName).searchParams);
+  view.rerender(await page(entry));
+  editQuantity('۱۲');
+  const stale = new FormData(form());
+  const other = buyer('ORG-B');
+  jest.mocked(currentSession).mockResolvedValue(other);
+  jest.mocked(callGateway).mockClear();
+  jest.mocked(fetchDemands).mockClear();
+  await expect(submitContributionRequest(IDLE_DEMAND_FORM, stale)).resolves.toMatchObject({
+    kind: 'REFUSED',
+  });
+  view.rerender(await page(entry));
+  expect(new FormData(form()).get('productId')).toBe('');
+  expect(new FormData(form()).get('quantity')).toBe('');
+  expect(screen.queryByRole('link', { name: backName })).toBeNull();
+  expect(view.container.innerHTML).not.toContain('prior-page');
+  expect(view.container.innerHTML).not.toContain(open.productId);
+  view.rerender(await saved(entry));
+  expect(view.container.innerHTML).not.toContain(contribution.id);
+  expect(screen.queryByRole('link', { name: backName })).toBeNull();
+  await expect(detail(original)).rejects.toThrow('not found');
+  expect(fetchDemands).toHaveBeenCalledTimes(1);
+  expect(fetchDemands).toHaveBeenCalledWith(other, { status: undefined, cursor: undefined });
+  expect(callGateway).not.toHaveBeenCalled();
+  expect(submitDemand).not.toHaveBeenCalled();
 });
 
 it('projects below, at and above the authorized threshold without sending a command', async () => {
@@ -318,6 +571,7 @@ it('retires the estimate at the closing instant even if the buyer stops typing',
     expect(screen.queryByRole('region', previewName)).toBeNull();
     expect(screen.queryByRole('button', fillName)).toBeNull();
     expect(screen.getByText(/مهلت این پنجره گذشته است/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'ثبت نیاز' }).hasAttribute('disabled')).toBe(true);
     editQuantity('2');
     expect(screen.queryByRole('region', previewName)).toBeNull();
     expect(callGateway).toHaveBeenCalledTimes(1);
@@ -386,8 +640,13 @@ it.each(['missing', 'foreign'])('discards %s organization context before lookup'
   expect(screen.queryByRole('region', previewName)).toBeNull();
 });
 
-it('does not resolve ambiguous window references', async () => {
-  render(await page(boundQuery(session, { fromAggregation: [open.id, 'AGG-2'] })));
+it.each([
+  { fromAggregation: [open.id, 'AGG-2'] },
+  { ...source, fromCursor: 'orphan' },
+  { ...source, fromContributions: '1', fromCursor: ['a', 'b'] },
+  { ...source, fromListCursor: ' ' },
+])('rejects ambiguous or malformed window references %j', async (params) => {
+  render(await page(boundQuery(session, params)));
   expect(callGateway).not.toHaveBeenCalled();
   expect(screen.queryByRole('button', { name: 'ثبت نیاز' })).toBeNull();
 });
