@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { ERROR_CODES, ID_PREFIXES } from '@rasta/contracts';
 import {
@@ -33,15 +33,29 @@ import type { IdempotentAnswer } from '../shared/idempotency';
 import { rewardsGrantedTotal, rewardsSkippedTotal } from '../observability/metrics';
 import { ENV } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
+import { moduleSelected } from '../config/province-profile';
 import { Prisma, type Reward, type RewardBalance, type RewardLevel } from '../generated/prisma';
 import { reportAfterCommit } from '../prisma/commit-reporting';
 import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
 import { SourceFactsClient } from '../provenance/source-facts.client';
+import { type PendingFixtureStore, RewardFixtureJournal } from './fixture-journal';
+import {
+  type IssuancePostingFixtureStore,
+  IssuancePostingSimulation,
+  type PersonalIssuanceStatement,
+} from './issuance-posting-simulation';
+import {
+  type PersonalPurchaseHistory,
+  type PersonalPurchaseStatement,
+  PurchasePostingSimulation,
+} from './purchase-posting-simulation';
 import type { PurchasePointsDecision } from './purchase-points';
 import { previewPurchasePointsBreakdown } from './purchase-preview';
 import { reservePurchasePoints } from './purchase-reservation';
+import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import { readOwnedPurchaseReversal, type PurchaseReversal } from './purchase-reversal';
+import type { ReversalReader } from './purchase-reversal-simulation';
 import {
   createRewardRuleSchema,
   PURCHASE_TRIGGER,
@@ -729,6 +743,11 @@ export function assertVisibleRewardRules(
   }
 }
 
+type StatementFixtures = {
+  readonly parts: Pick<PurchasePostingSimulation, 'myStatement' | 'myHistory'> | null;
+  readonly insurance: Pick<IssuancePostingSimulation, 'myStatement' | 'historyPage'> | null;
+};
+
 /**
  * Rewards (docs/10 § 10.8, ADR-033).
  *
@@ -761,6 +780,10 @@ export class RewardService {
   readonly moduleEnabled: boolean;
 
   private readonly purchaseOwner?: SourceFactsClient;
+  private readonly restoredStatements = new Map<
+    string,
+    StatementFixtures & { provinceId: string }
+  >();
 
   /** Internal preview only. Never spend the result or infer the buyer from the caller. */
   async previewOrderRewards(event: unknown) {
@@ -893,6 +916,12 @@ export class RewardService {
     private readonly ledger: LedgerService,
     private readonly wallets: WalletService,
     @Inject(ENV) private readonly env: EconomicEnv,
+    @Optional()
+    @Inject(IssuancePostingSimulation)
+    private readonly issuance?: IssuancePostingSimulation,
+    @Optional()
+    @Inject(PurchasePostingSimulation)
+    private readonly purchaseFixture?: PurchasePostingSimulation,
   ) {
     this.moduleEnabled = env.RASTA_PROVINCE_PROFILE?.modules.includes('rewards') === true;
     if (
@@ -913,6 +942,90 @@ export class RewardService {
         ),
       });
     }
+  }
+
+  /** Local fixture runner only. Refresh the worker's own tenant after recovery
+   * and before serving users. Missing or invalid streams replace stale evidence. */
+  restoreFixtureStatements(
+    store: PendingFixtureStore,
+    readers: {
+      purchases?: ReversalReader;
+      issuances?: { owner: IssuancePostingFixtureStore['owner']; asOf: Date };
+    },
+  ): void {
+    const { organizationId } = getContext();
+    const profile = this.env.RASTA_PROVINCE_PROFILE;
+    if (
+      this.env.NODE_ENV !== 'test' ||
+      !this.moduleEnabled ||
+      !moduleSelected(profile, 'rewards') ||
+      !organizationId ||
+      !canAccessPurchaseReservation(organizationId)
+    )
+      throw RastaError.forbidden();
+
+    const journal = new RewardFixtureJournal(store, this.env);
+    const scope = { organizationId };
+    this.restoredStatements.set(organizationId, {
+      provinceId: profile.provinceId,
+      parts: readers.purchases ? journal.restorePurchases(scope, readers.purchases) : null,
+      insurance: readers.issuances
+        ? journal.restoreIssuances(scope, readers.issuances.owner, readers.issuances.asOf)
+        : null,
+    });
+  }
+
+  private personalFixture<K extends keyof StatementFixtures>(
+    module: K,
+  ): NonNullable<StatementFixtures[K]> {
+    assertNotAuditor();
+    const { authType, organizationId, userId, platformUserId } = getContext();
+    const profile = this.env.RASTA_PROVINCE_PROFILE;
+    if (
+      authType !== 'USER' ||
+      platformUserId !== true ||
+      !organizationId ||
+      !userId ||
+      !this.moduleEnabled ||
+      !moduleSelected(profile, 'rewards') ||
+      !moduleSelected(profile, module)
+    )
+      throw RastaError.forbidden();
+
+    const restored = this.restoredStatements.get(organizationId);
+    if (restored && (this.env.NODE_ENV !== 'test' || restored.provinceId !== profile.provinceId))
+      throw RastaError.forbidden();
+    // Once restored, an unavailable stream cannot fall back to another simulation.
+    const fixtures: StatementFixtures = restored ?? {
+      parts:
+        this.purchaseFixture instanceof PurchasePostingSimulation ? this.purchaseFixture : null,
+      insurance: this.issuance instanceof IssuancePostingSimulation ? this.issuance : null,
+    };
+    const fixture = fixtures[module];
+    if (!fixture) throw RastaError.forbidden();
+    return fixture;
+  }
+
+  myPurchaseStatement(orderId: string): PersonalPurchaseStatement | null {
+    return this.personalFixture('parts').myStatement(orderId);
+  }
+
+  myPurchaseHistory(request: unknown): PersonalPurchaseHistory {
+    return this.personalFixture('parts').myHistory(request);
+  }
+
+  myIssuanceStatement(issuanceId: string): PersonalIssuanceStatement | null {
+    return this.personalFixture('insurance').myStatement(issuanceId);
+  }
+
+  myIssuanceHistory(
+    request: unknown,
+  ): NonNullable<ReturnType<IssuancePostingSimulation['historyPage']>> {
+    const issuances = this.personalFixture('insurance');
+    const { organizationId, userId } = getContext();
+    const page = issuances.historyPage({ organizationId, beneficiaryUserId: userId }, request);
+    if (!page) throw RastaError.forbidden();
+    return page;
   }
 
   // ==========================================================================
