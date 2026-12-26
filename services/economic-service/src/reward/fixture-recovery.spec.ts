@@ -1,8 +1,6 @@
-import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { rmSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { envelopeHeaders, runWithContext } from '@rasta/nest-common';
 import {
   asOf,
@@ -15,13 +13,11 @@ import {
   system,
   userId,
 } from '../../test/reward-fixture-recovery.fixture';
-import {
-  createPendingFixtureDirectory,
-  openPendingFixtureStore,
-} from '../../test/reward-pending-store.fixture';
+import { startPendingWriter } from '../../test/reward-pending-writer.fixture';
 import { ECONOMIC_TOPIC, SERVICE_NAME } from '../config/env';
 import { type PendingFixtureStore, RewardFixtureJournal } from './fixture-journal';
 import { RewardFixtureRecovery } from './fixture-recovery';
+import { createPendingFixtureDirectory, openPendingFixtureStore } from './fixture-store';
 import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
   IssuancePostingFixtureStore,
@@ -631,21 +627,8 @@ describe('pending local reward deliveries', () => {
   it('recovers both signals after the staging process has exited', () =>
     runWithContext(system, async () => {
       const { batch, recovery, balances, resolveSettlement, readIssuance } = retainedFixture();
-      const writer = fork(
-        require.resolve('../../test/reward-pending-writer.fixture'),
-        [directory],
-        {
-          cwd: resolve(__dirname, '../..'),
-          env: { NODE_ENV: 'test' },
-          execArgv: ['-r', require.resolve('@swc-node/register')],
-          serialization: 'advanced',
-          stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-          timeout: 20_000,
-        },
-      );
-      const exited = once(writer, 'exit');
-      writer.send(batch);
-      expect(await exited).toEqual([0, null]);
+      const writer = startPendingWriter(directory, { kind: 'stage', batch });
+      expect(await once(writer, 'exit')).toEqual([0, null]);
       const journal = new RewardFixtureJournal(openStore(), env);
       expect(journal.stage(batch, asOf)).toBe(false);
       expect(balances()).toEqual([undefined, undefined]);

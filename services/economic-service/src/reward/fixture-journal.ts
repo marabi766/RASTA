@@ -22,7 +22,7 @@ type PostingChange = { expected: string | null; record: string | null };
 
 /** Trusted temporary fixture storage only. One pending record per tenant.
  * Writes must be atomic. Replace and remove compare the exact original
- * bytes. The local adapter lives in test/reward-pending-store.fixture.ts.
+ * bytes. Opt in locally with openPendingFixtureStore from ./fixture-store.
  * Never attach a production store or accept external input. */
 export interface PendingFixtureStore {
   read(organizationId: string): string | null;
