@@ -1,12 +1,14 @@
 'use client';
 
+import { useSearchParams } from 'next/navigation';
 import { useActionState, useId } from 'react';
 
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { EvaluationFields } from '@/server/rfq-evaluation';
-import { Alert, Button } from '@/ui';
+import { Alert, Button, ButtonLink } from '@/ui';
 
 import { checkFinalization, submitFinalization } from './evaluation-actions';
 
@@ -16,6 +18,7 @@ export function RfqFinalizeForm({
 }: Pick<EvaluationFields, 'csrfToken' | 'baseline'>): React.JSX.Element {
   const confirmationId = useId();
   const [state, action, pending] = useActionState(submitFinalization, null);
+  if (state?.kind === 'RELOAD') return <FinalizationRefresh />;
   if (state?.kind === 'UNCONFIRMED') {
     return (
       <FinalizationStatus
@@ -38,6 +41,7 @@ export function RfqFinalizeForm({
           id={confirmationId}
           aria-label="تأیید نهایی شدن ارزیابی"
           type="checkbox"
+          autoComplete="off"
           name="confirm"
           value="freeze"
           required
@@ -48,15 +52,28 @@ export function RfqFinalizeForm({
       {state?.kind === 'REFUSED' && (
         <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>
       )}
-      {state?.kind === 'RELOAD' && (
-        <Alert tone="warning">برای بررسی وضعیت ارزیابی، صفحه را تازه کنید.</Alert>
-      )}
       <div>
         <Button type="submit" disabled={pending || state !== null}>
           {pending ? 'در حال ارسال…' : 'نهایی کردن ارزیابی'}
         </Button>
       </div>
     </form>
+  );
+}
+
+function FinalizationRefresh(): React.JSX.Element {
+  // A native GET without a fragment drops the old action state. Reopen only
+  // the ranking, never a saved request for quotation details or prices.
+  const tags = useSearchParams().getAll(CONTEXT_PARAM);
+  const context = tags.length === 1 ? tags[0] : undefined;
+  const href = context ? contextHref(context, '', { side: 'BUYER', evaluation: '1' }) : '?';
+  return (
+    <div dir="rtl" className="flex flex-col items-start gap-4">
+      <Alert tone="warning">
+        نهایی شدن ارزیابی تأیید نشد. پیش از هر اقدام، وضعیت و رتبه‌ها را دوباره بررسی کنید.
+      </Alert>
+      <ButtonLink href={href}>تازه‌سازی وضعیت ارزیابی</ButtonLink>
+    </div>
   );
 }
 
