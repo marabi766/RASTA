@@ -1040,6 +1040,42 @@ async function freshReviewContext(
   return { kind: 'OK', renewal };
 }
 
+export async function freshInsuranceComparison(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+  recoveryKey: string,
+): Promise<
+  | {
+      kind: 'COMPARISON';
+      quote: z.infer<typeof publicQuoteSchema>;
+      tokens: InsuranceReviewForm['tokens'];
+      current?: ReturnType<typeof currentTerms>;
+    }
+  | undefined
+> {
+  // An expired selection cannot authorize a read. Bind the open form to its
+  // original scope, then check current access and renewal eligibility again.
+  if (
+    !insuranceEnabled() ||
+    !canReviewInsurance(session, assetId) ||
+    !actingOrganizationId(session) ||
+    (renewalPolicyId !== null && !policyId.safeParse(renewalPolicyId).success) ||
+    recoveryKey !== insuranceRecoveryKey(session, assetId, renewalPolicyId)
+  )
+    return undefined;
+  const context = await freshReviewContext(session, assetId, renewalPolicyId);
+  if (context?.kind !== 'OK') return undefined;
+  const result = await fetchInsuranceQuotes(session, assetId, context.renewal);
+  if (result?.kind !== 'OK' || !result.review) return undefined;
+  return {
+    kind: 'COMPARISON',
+    quote: result.data,
+    tokens: result.review.tokens,
+    ...(context.renewal && { current: currentTerms(context.renewal) }),
+  };
+}
+
 export async function reviewInsuranceQuote(
   session: WebSession,
   assetId: string,
