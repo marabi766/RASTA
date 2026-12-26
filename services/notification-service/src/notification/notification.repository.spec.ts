@@ -24,10 +24,7 @@ import { returnInspected } from '../../test/return-inspected';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
 import { rewardLevelChanged } from '../../test/reward-granted';
-import {
-  expectPrivateSettlementNotice,
-  settlementCompleted,
-} from '../../test/settlement-completed';
+import { expectPrivateSettlementNotice, settlementNotices } from '../../test/settlement-completed';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer } from '../intake/dispatcher.consumer';
 import { decideIntake, type IntentInput } from '../intake/intake';
@@ -284,7 +281,10 @@ describe('notification dedupe window', () => {
     }
   });
 
-  const payerEvents = [settlementCompleted('ORG-ONE', 'ORG-TWO'), paymentAuthorized('ORG-ONE')];
+  const payerEvents = [
+    ...settlementNotices.map(({ createEvent }) => createEvent('ORG-ONE', 'ORG-TWO')),
+    paymentAuthorized('ORG-ONE'),
+  ];
   it.each(payerEvents)('stores one $eventName intent across both replay forms', async (event) => {
     const db = new DatabaseSync(':memory:');
     try {
@@ -1022,15 +1022,20 @@ describe('notification dispatch transaction', () => {
     expect(h.writes).toEqual({});
   });
 
-  it('persists one private payer inbox row when a settlement claim is dispatched twice', async () => {
+  it.each(settlementNotices)('dispatches $ruleKey once to the payer', async (notice) => {
     const h = fixture();
-    const event = settlementCompleted('ORG-ONE', 'ORG-TWO');
+    const event = notice.createEvent('ORG-ONE', 'ORG-TWO');
     const decision = decideIntake(event, economicSource, financeRules);
     if (decision.kind !== 'INTENT') throw new Error('Expected a settlement intent');
     Object.assign(h.intent, decision.intent);
     h.recipients[0].role = 'ORGANIZATION_ADMIN';
     h.recipients[1].role = 'SYSTEM_ADMIN';
-    for (const userId of ['one', 'three']) {
+    h.recipients.push(
+      { userId: 'mixed', role: 'ORGANIZATION_ADMIN', email: null },
+      { userId: 'mixed', role: 'AUDITOR', email: null },
+      { userId: 'muted', role: 'UNION_ADMIN', email: null },
+    );
+    for (const userId of ['one', 'three', 'mixed', 'muted']) {
       h.preferences.push({
         userId,
         scope: 'CATEGORY',
@@ -1039,6 +1044,17 @@ describe('notification dispatch transaction', () => {
         enabled: true,
       });
     }
+    h.preferences.push(
+      { userId: 'two', scope: 'GLOBAL', scopeKey: null, channel: 'IN_APP', enabled: true },
+      { userId: 'one', scope: 'CATEGORY', scopeKey: 'FINANCE', channel: 'EMAIL', enabled: true },
+      {
+        userId: 'muted',
+        scope: 'RULE',
+        scopeKey: notice.ruleKey,
+        channel: 'IN_APP',
+        enabled: false,
+      },
+    );
     const db = new DatabaseSync(':memory:');
     try {
       // No unique constraint on the inbox. The claim must fence the second dispatch.
@@ -1078,6 +1094,14 @@ describe('notification dispatch transaction', () => {
       });
       await h.run();
       await h.run();
+      expect(h.resolve).toHaveBeenCalledWith(
+        expect.objectContaining({
+          organizationId: 'ORG-ONE',
+          fresh: true,
+          roles: ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'],
+          excludedRoles: ['AUDITOR'],
+        }),
+      );
       expect(h.updateMany).toHaveBeenCalledTimes(2);
       expect(h.commit).toHaveBeenCalledTimes(1);
       expect(h.inbox).toHaveBeenCalledTimes(1);
@@ -1089,11 +1113,25 @@ describe('notification dispatch transaction', () => {
         {
           organizationId: 'ORG-ONE',
           userId: 'one',
-          ruleKey: 'settlement.completed',
+          ruleKey: notice.ruleKey,
+          title: notice.title,
+          body: notice.body,
           actionPath: null,
         },
       ]);
       expectPrivateSettlementNotice(rows, event);
+      expect(h.deliveries).toHaveBeenCalledWith({
+        data: expect.arrayContaining(
+          ['one', 'two', 'muted'].map((userId) =>
+            expect.objectContaining({
+              userId,
+              channel: 'EMAIL',
+              status: 'SUPPRESSED',
+              attemptCount: 0,
+            }),
+          ),
+        ),
+      });
     } finally {
       db.close();
     }
@@ -1712,6 +1750,7 @@ describe('provincial notification claims', () => {
 
   const financeKeys = [
     'settlement.completed',
+    'settlement.refused',
     'payment.authorized',
     'payment.completed',
     'payment.failed',

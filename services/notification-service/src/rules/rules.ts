@@ -3,6 +3,7 @@ import { loadProvinceProfile, provinceServices, type ProvinceProfile } from '@ra
 import {
   amountMinorSchema,
   assetIdSchema,
+  businessLineSchema,
   currencySchema,
   ID_PREFIXES,
   keptTextWithin,
@@ -1083,7 +1084,7 @@ export const ORDER_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayl
   },
 };
 
-// Distinct attempts can share a timestamp. Prefer the order stream position when available.
+// Distinct attempts can share a timestamp. Prefer the source stream position when available.
 function settlementAttemptBucket(timestamp: string, streamSeq?: number): string {
   return streamSeq === undefined ? timestamp : `attempt:${streamSeq}`;
 }
@@ -1352,14 +1353,44 @@ export const REWARD_LEVEL_CHANGED_RULE: NotificationRule<
   },
 };
 
-const settlementAmount = amountMinorSchema.transform((amount) => BigInt(amount));
-const settlementCompletedPayload = z
+const settlementParties = z
   .object({
-    settlementId: settlementIdSchema,
     transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
     organizationId: organizationIdSchema,
     payerOrganizationId: organizationIdSchema,
     payeeOrganizationId: organizationIdSchema,
+  })
+  .refine(
+    ({ organizationId, payerOrganizationId, payeeOrganizationId }) =>
+      organizationId === payerOrganizationId && payerOrganizationId !== payeeOrganizationId,
+    { path: ['payerOrganizationId'] },
+  );
+
+const settlementScope = {
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.economic,
+  subjectProducer: 'economic-service',
+  organizationId: ({ payerOrganizationId }: z.infer<typeof settlementParties>): string =>
+    payerOrganizationId,
+  contextAllowlist: [],
+  classification: 'ROUTINE',
+  category: 'FINANCE',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  // Mirror economic-service settlement access, including its mixed-role auditor veto.
+  recipientRoles: ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'],
+  excludedRoles: ['AUDITOR'],
+} as const;
+
+// The inbox subject is public to its reader. Keep financial references out of it.
+function settlementSubjectId(payerOrganizationId: string, reference: string): string {
+  return createHash('sha256').update([payerOrganizationId, reference].join('|')).digest('hex');
+}
+
+const settlementAmount = amountMinorSchema.transform((amount) => BigInt(amount));
+const settlementCompletedPayload = settlementParties
+  .safeExtend({
+    settlementId: settlementIdSchema,
     journalId: prefixedIdSchema(ID_PREFIXES.journal),
     grossAmountMinor: settlementAmount,
     commissionAmountMinor: settlementAmount,
@@ -1367,11 +1398,6 @@ const settlementCompletedPayload = z
     currency: currencySchema,
     settledAt: z.iso.datetime(),
   })
-  .refine(
-    ({ organizationId, payerOrganizationId, payeeOrganizationId }) =>
-      organizationId === payerOrganizationId && payerOrganizationId !== payeeOrganizationId,
-    { path: ['payerOrganizationId'] },
-  )
   .refine(
     ({ grossAmountMinor, netAmountMinor, commissionAmountMinor }) =>
       grossAmountMinor > 0n && grossAmountMinor === netAmountMinor + commissionAmountMinor,
@@ -1381,38 +1407,68 @@ const settlementCompletedPayload = z
 export const SETTLEMENT_COMPLETED_RULE: NotificationRule<
   z.infer<typeof settlementCompletedPayload>
 > = {
+  ...settlementScope,
   ruleKey: 'settlement.completed',
   eventName: 'SETTLEMENT_COMPLETED',
-  eventVersion: 1,
-  topic: SOURCE_TOPICS.economic,
-  subjectProducer: 'economic-service',
   subjectType: 'Settlement',
   payloadSchema: settlementCompletedPayload,
-  organizationId: ({ payerOrganizationId }) => payerOrganizationId,
   sourceIdentity: ({ settlementId, transactionId }) => ({
     aggregateId: settlementId,
     streamKey: transactionId,
     requireSequence: true,
   }),
-  // The inbox subject is public to its reader. Keep ledger references out of it.
   subjectId: ({ payerOrganizationId, settlementId }) =>
-    createHash('sha256').update([payerOrganizationId, settlementId].join('|')).digest('hex'),
+    settlementSubjectId(payerOrganizationId, settlementId),
   dedupeBucket: () => 'completed',
-  contextAllowlist: [],
   severity: 'INFO',
-  classification: 'ROUTINE',
-  category: 'FINANCE',
-  requiresScopedOptIn: true,
-  mandatoryChannels: [],
-  // Mirror economic-service settlement access, including its mixed-role auditor veto.
-  recipientRoles: ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'],
-  excludedRoles: ['AUDITOR'],
   template: {
     version: TEMPLATE_CATALOGUE_VERSION,
     key: 'settlement.completed.in-app',
     requiredVariables: [],
     title: 'تسویه در دفتر کل رستا ثبت شد',
     body: 'این اعلان وضعیت درگاه پرداخت یا واریز بانکی را تأیید نمی‌کند.',
+  },
+};
+
+// Economic emits one refusal per attempted settlement, without a settlement or journal.
+const settlementRefusedPayload = settlementParties
+  .safeExtend({
+    transactionType: z.enum([
+      'MARKETPLACE_ORDER',
+      'MAINTENANCE_SERVICE',
+      'LOGISTICS',
+      'CONSTRUCTION_STATEMENT',
+      'PROCUREMENT_ORDER',
+    ]),
+    businessLine: businessLineSchema,
+    reason: z.literal('NO_ACTIVE_RULE'),
+    // The actor can be a service. It never determines the audience or enters the template.
+    refusedBy: referenceId().min(1),
+    refusedAt: z.iso.datetime(),
+  })
+  .strict();
+
+export const SETTLEMENT_REFUSED_RULE: NotificationRule<z.infer<typeof settlementRefusedPayload>> = {
+  ...settlementScope,
+  ruleKey: 'settlement.refused',
+  eventName: 'SETTLEMENT_REFUSED',
+  subjectType: 'Transaction',
+  payloadSchema: settlementRefusedPayload,
+  sourceIdentity: ({ transactionId }) => ({
+    aggregateId: transactionId,
+    streamKey: transactionId,
+    requireSequence: true,
+  }),
+  subjectId: ({ payerOrganizationId, transactionId }) =>
+    settlementSubjectId(payerOrganizationId, transactionId),
+  dedupeBucket: ({ refusedAt }, streamSeq) => settlementAttemptBucket(refusedAt, streamSeq),
+  severity: 'WARNING',
+  template: {
+    version: TEMPLATE_CATALOGUE_VERSION,
+    key: 'settlement.refused.in-app',
+    requiredVariables: [],
+    title: 'درخواست تسویه رد شد',
+    body: 'هنگام درخواست تسویه، قاعدهٔ فعالی برای محاسبهٔ کارمزد وجود نداشت.',
   },
 };
 
@@ -1672,6 +1728,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
   [SETTLEMENT_COMPLETED_RULE.eventName, SETTLEMENT_COMPLETED_RULE as NotificationRule],
+  [SETTLEMENT_REFUSED_RULE.eventName, SETTLEMENT_REFUSED_RULE as NotificationRule],
   [PAYMENT_AUTHORIZED_RULE.eventName, PAYMENT_AUTHORIZED_RULE as NotificationRule],
   [PAYMENT_COMPLETED_RULE.eventName, PAYMENT_COMPLETED_RULE as NotificationRule],
   [PAYMENT_FAILED_RULE.eventName, PAYMENT_FAILED_RULE as NotificationRule],

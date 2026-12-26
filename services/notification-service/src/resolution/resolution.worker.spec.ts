@@ -3,6 +3,7 @@ import { registry } from '@rasta/observability';
 import { InternalTokenService, tryGetContext } from '@rasta/nest-common';
 import type { NotificationIntent } from '../generated/prisma';
 import { insuranceRecorded } from '../../test/insurance-recorded';
+import { settlementNotices } from '../../test/settlement-completed';
 import { decideIntake } from '../intake/intake';
 import type { ReadPolicyStanding } from './policy-standing';
 import {
@@ -329,41 +330,47 @@ describe('ResolutionWorker', () => {
     ]);
   });
 
-  it('filters auditors and inactive members before limiting settlement recipients', async () => {
-    const repo = await resolveFinanceNotice('settlement.completed');
-    expect(repo.dispatched).toMatchObject([
-      {
-        recipients: [
-          { userId: 'org', role: 'ORGANIZATION_ADMIN', email: null },
-          { userId: 'union', role: 'UNION_ADMIN', email: null },
-          { userId: 'system', role: 'SYSTEM_ADMIN', email: null },
-        ],
-        rule: { category: 'FINANCE', requiresScopedOptIn: true },
-        rendered: {
-          title: 'تسویه در دفتر کل رستا ثبت شد',
-          body: 'این اعلان وضعیت درگاه پرداخت یا واریز بانکی را تأیید نمی‌کند.',
-          actionPath: null,
+  it.each(settlementNotices)(
+    'filters auditors and inactive members before limiting $ruleKey recipients',
+    async ({ ruleKey, title, body }) => {
+      const repo = await resolveFinanceNotice(ruleKey);
+      expect(repo.dispatched).toMatchObject([
+        {
+          recipients: [
+            { userId: 'org', role: 'ORGANIZATION_ADMIN', email: null },
+            { userId: 'union', role: 'UNION_ADMIN', email: null },
+            { userId: 'system', role: 'SYSTEM_ADMIN', email: null },
+          ],
+          rule: { category: 'FINANCE', requiresScopedOptIn: true },
+          rendered: {
+            title,
+            body,
+            actionPath: null,
+          },
+          emailTemplate: null,
         },
-        emailTemplate: null,
-      },
-    ]);
-  });
+      ]);
+    },
+  );
 
-  it('suppresses settlement for unauthorized and conflicting directory rows', async () => {
-    const notice = intent({ ruleKey: 'settlement.completed', contextData: {} });
-    const repo = fakeRepository([notice]);
-    const directory = port(async () => ({
-      recipients: [
-        { userId: 'USR-OTHER', role: 'PROCUREMENT_USER', email: null },
-        { userId: 'USR-MIXED', role: 'SYSTEM_ADMIN', email: null },
-        { userId: 'USR-MIXED', role: 'AUDITOR', email: null },
-      ],
-      truncated: false,
-    }));
-    await new ResolutionWorker(repo.repository, directory, options, silent()).tick();
-    expect(repo.dispatched).toHaveLength(0);
-    expect(repo.suppressed).toEqual([{ id: notice.id, reason: 'NO_ELIGIBLE_RECIPIENT' }]);
-  });
+  it.each(settlementNotices)(
+    'suppresses $ruleKey for unauthorized and conflicting directory rows',
+    async ({ ruleKey }) => {
+      const notice = intent({ ruleKey, contextData: {} });
+      const repo = fakeRepository([notice]);
+      const directory = port(async () => ({
+        recipients: [
+          { userId: 'USR-OTHER', role: 'PROCUREMENT_USER', email: null },
+          { userId: 'USR-MIXED', role: 'SYSTEM_ADMIN', email: null },
+          { userId: 'USR-MIXED', role: 'AUDITOR', email: null },
+        ],
+        truncated: false,
+      }));
+      await new ResolutionWorker(repo.repository, directory, options, silent()).tick();
+      expect(repo.dispatched).toHaveLength(0);
+      expect(repo.suppressed).toEqual([{ id: notice.id, reason: 'NO_ELIGIBLE_RECIPIENT' }]);
+    },
+  );
 
   it.each([
     { rule: REWARD_GRANTED_RULE, title: 'پاداش تازه‌ای برای شما ثبت شد' },

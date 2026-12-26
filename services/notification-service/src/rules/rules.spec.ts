@@ -56,6 +56,7 @@ import {
   ruleForKey,
   rulesForProfile,
   SETTLEMENT_COMPLETED_RULE,
+  SETTLEMENT_REFUSED_RULE,
   subscribedTopics,
   TEMPLATE_CATALOGUE_VERSION,
   type NotificationRule,
@@ -128,11 +129,13 @@ const RULES = [
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
   SETTLEMENT_COMPLETED_RULE,
+  SETTLEMENT_REFUSED_RULE,
 ] as const;
 
 const financeEvents = [
   'INSPECTION_EXPIRING',
   'SETTLEMENT_COMPLETED',
+  'SETTLEMENT_REFUSED',
   'PAYMENT_AUTHORIZED',
   'PAYMENT_COMPLETED',
   'PAYMENT_FAILED',
@@ -150,6 +153,7 @@ describe('rule catalogue', () => {
     REWARD_LEVEL_CHANGED_RULE,
     INSURANCE_RECORDED_RULE,
     SETTLEMENT_COMPLETED_RULE,
+    SETTLEMENT_REFUSED_RULE,
     PAYMENT_AUTHORIZED_RULE,
   ])('requires scoped in-app consent for $ruleKey and honours a more specific refusal', (rule) => {
     const enabled = {
@@ -416,6 +420,7 @@ describe('rule catalogue', () => {
       'REWARD_GRANTED',
       'REWARD_LEVEL_CHANGED',
       'SETTLEMENT_COMPLETED',
+      'SETTLEMENT_REFUSED',
     ]);
     expect(RULES_BY_KEY.size).toBe(RULES.length);
     expect(ruleForEvent('BREAKDOWN_REPORTED')).toBeUndefined();
@@ -912,16 +917,20 @@ describe('the producers still declare the fields the catalogue reads', () => {
 
   function fieldsOf(source: string, schemaName: string): string[] {
     const block = source.match(
-      // Stop at the outer object, past any nested line-item schemas.
-      new RegExp(`export const ${schemaName} = z\\.object\\(\\{([\\s\\S]*?)^\\}\\)`, 'm'),
+      // Chained schemas can put .object on its own indented line.
+      new RegExp(
+        `export const ${schemaName} = z\\n?( *)\\.object\\(\\{([\\s\\S]*?)^\\1\\}\\)`,
+        'm',
+      ),
     );
     if (!block) throw new Error(`${schemaName} not found in producer source`);
-    const fields = (block[1] as string).replace('...orderParties,', () => {
+    const fields = (block[2] as string).replace('...orderParties,', () => {
       const parties = source.match(/const orderParties = \{([\s\S]*?)\};/);
       if (!parties) throw new Error('orderParties not found in producer source');
       return parties[1] as string;
     });
-    return [...fields.matchAll(/^ {2}(\w+)[:,]/gm)].map((match) => match[1] as string);
+    const field = new RegExp(`^${block[1]}  (\\w+)[:,]`, 'gm');
+    return [...fields.matchAll(field)].map((match) => match[1] as string);
   }
 
   it('INSURANCE_EXPIRING', () => {
@@ -969,6 +978,12 @@ describe('the producers still declare the fields the catalogue reads', () => {
   it('INSPECTION_EXPIRING', () => {
     const upstream = fieldsOf(assetEvents, 'inspectionExpiringPayload');
     for (const key of declaredKeys(INSPECTION_EXPIRING_RULE)) expect(upstream).toContain(key);
+  });
+
+  it('matches the closed settlement refusal payload', () => {
+    const source = producerSource('economic-service/src/events/events.ts');
+    const fields = fieldsOf(source, 'settlementRefusedPayload');
+    expect(declaredKeys(SETTLEMENT_REFUSED_RULE).sort()).toEqual(fields.sort());
   });
 
   it.each([
