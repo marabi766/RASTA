@@ -175,6 +175,15 @@ export class RewardFixtureRecovery {
     private readonly issuances: Issuances,
   ) {}
 
+  purchaseCheckpoint(
+    scope: unknown,
+    previous?: unknown,
+  ): ReturnType<PurchasePostingSimulation['checkpointTenant']> {
+    return this.purchases instanceof PurchasePostingSimulation
+      ? this.purchases.checkpointTenant(scope, previous)
+      : null;
+  }
+
   /** Replay one caller-retained batch against these same local stores, including
    * sources with no posted history. Results follow input order. Pause each
    * stream on uncertainty so later awards cannot consume its cap first.

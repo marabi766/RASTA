@@ -28,6 +28,8 @@ describe('isolated reward fixture storage', () => {
     });
     runWithContext({ ...system, organizationId: other }, () => {
       expect(store.read(organizationId)).toBeNull();
+      expect(store.readPurchases(organizationId)).toBeUndefined();
+      expect(store.savePurchases(organizationId, record, null, 'other')).toBe(false);
       expect(store.replace(organizationId, record, 'other')).toBe(false);
       expect(store.remove(organizationId, record)).toBe(false);
       expect(store.read(other)).toBeNull();
@@ -43,6 +45,8 @@ describe('isolated reward fixture storage', () => {
     const denied = () => {
       expect(store.create(organizationId, 'row')).toBe(false);
       expect(store.read(organizationId)).toBeNull();
+      expect(store.readPurchases(organizationId)).toBeUndefined();
+      expect(store.savePurchases(organizationId, 'row', null, 'other')).toBe(false);
       expect(store.replace(organizationId, 'row', 'other')).toBe(false);
       expect(store.remove(organizationId, 'row')).toBe(false);
     };
@@ -74,6 +78,24 @@ describe('isolated reward fixture storage', () => {
       expect(store.read(organizationId)).toBe(current);
       expect(store.remove(organizationId, current)).toBe(true);
       expect(reopened.remove(organizationId, current)).toBe(false);
+    }));
+
+  it('requires both the current delivery and purchase version before saving a replacement', () =>
+    runWithContext(system, () => {
+      const reopened = openPendingFixtureStore(directory);
+      expect(store.create(organizationId, 'first')).toBe(true);
+      expect(reopened.savePurchases(organizationId, 'first', null, 'grant')).toBe(true);
+      expect(store.savePurchases(organizationId, 'first', null, 'stale')).toBe(false);
+      expect(store.replace(organizationId, 'first', 'page')).toBe(true);
+      expect(reopened.savePurchases(organizationId, 'first', 'grant', 'late')).toBe(false);
+      expect(reopened.readPurchases(organizationId)).toBe('grant');
+      expect(store.savePurchases(organizationId, 'page', 'grant', 'offset')).toBe(true);
+      expect(reopened.remove(organizationId, 'page')).toBe(true);
+      expect(store.read(organizationId)).toBeNull();
+      expect(store.create(organizationId, 'second')).toBe(true);
+      expect(reopened.readPurchases(organizationId)).toBe('offset');
+      expect(reopened.savePurchases(organizationId, 'second', 'grant', 'stale')).toBe(false);
+      expect(store.readPurchases(organizationId)).toBe('offset');
     }));
 
   it('bounds UTF-8 bytes and rejects lossy encodings before comparison', () =>

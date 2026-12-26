@@ -12,7 +12,9 @@ import {
   storedSignals,
   tenantScope,
 } from './fixture-recovery';
+import { PurchasePostingFixtureStore } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
+import type { ReversalReader } from './purchase-reversal-simulation';
 
 /** Trusted temporary fixture storage only. One pending record per tenant.
  * Writes must be atomic. Replace and remove compare the exact original
@@ -23,6 +25,15 @@ export interface PendingFixtureStore {
   create(organizationId: string, record: string): boolean;
   replace(organizationId: string, expected: string, record: string): boolean;
   remove(organizationId: string, expected: string): boolean;
+  /** null means no completed purchases. An unreadable store returns undefined. */
+  readPurchases(organizationId: string): string | null | undefined;
+  /** Compare both the pending revision and the last durable purchases. */
+  savePurchases(
+    organizationId: string,
+    pending: string,
+    expected: string | null,
+    record: string,
+  ): boolean;
 }
 
 type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
@@ -48,6 +59,11 @@ const scanning = z.strictObject({
   checkpoint: recoveryCheckpoint,
 });
 const savedRecord = z.union([pending, scanning]);
+const completedPurchases = z.strictObject({
+  version: z.literal(version),
+  provinceId: z.string().min(1),
+  checkpoint: tenantScope.extend({ postings: z.array(z.unknown()).nonempty() }),
+});
 type Saved = { record: string; provinceId: string } & (
   | { batch: z.infer<typeof stagedSignals>; cutoff: number }
   | { checkpoint: z.infer<typeof recoveryCheckpoint> }
@@ -59,6 +75,12 @@ type JournalRun =
 // This checksum does not authenticate a store.
 function encode(body: string): string {
   return createHash('sha256').update(body).digest('hex') + '\n' + body;
+}
+
+function decode(record: string): unknown {
+  if (!record || Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
+  const body = record.slice(record.indexOf('\n') + 1);
+  return encode(body) === record ? JSON.parse(body) : null;
 }
 
 /** Local, explicitly injected test harness. Restore the matching posting
@@ -75,6 +97,66 @@ export class RewardFixtureJournal {
       moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'rewards') &&
       canAccessPurchaseReservation(organizationId)
     );
+  }
+
+  /** Restore only this tenant's verified purchases, even after the delivery
+   * has been cleared. The caller supplies a fresh read-only reversal source. */
+  restorePurchases(scope: unknown, db: ReversalReader): PurchasePostingFixtureStore | null {
+    try {
+      const tenant = tenantScope.safeParse(scope).data;
+      const profile = this.env.RASTA_PROVINCE_PROFILE;
+      if (!tenant || !this.#allowed(tenant.organizationId) || !moduleSelected(profile, 'parts'))
+        return null;
+      const record = this.store.readPurchases(tenant.organizationId);
+      if (!record) return null;
+      const saved = completedPurchases.safeParse(decode(record)).data;
+      if (!saved || saved.provinceId !== profile.provinceId) return null;
+      return PurchasePostingFixtureStore.restoreTenant(db, tenant, saved.checkpoint);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Refuse an empty or stale live store before dispatch. Commit every
+   * verified posting and offset before advancing or clearing pending work. */
+  #preparePurchases(
+    organizationId: string,
+    provinceId: string,
+    recovery: RewardFixtureRecovery,
+  ): ((pending: string) => boolean) | null {
+    if (!moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts')) return () => true;
+    const scope = { organizationId };
+    const savedRecord = this.store.readPurchases(organizationId);
+    if (savedRecord === undefined) return null;
+    let expected = savedRecord;
+    let previous: unknown;
+    if (expected !== null) {
+      const saved = completedPurchases.safeParse(decode(expected)).data;
+      if (!saved || saved.provinceId !== provinceId) return null;
+      previous = saved.checkpoint;
+    }
+    if (!recovery.purchaseCheckpoint(scope, previous)) return null;
+    return (pending) => {
+      const profile = this.env.RASTA_PROVINCE_PROFILE;
+      if (
+        !this.#allowed(organizationId) ||
+        profile.provinceId !== provinceId ||
+        !moduleSelected(profile, 'parts')
+      )
+        return false;
+      const checkpoint = recovery.purchaseCheckpoint(scope, previous);
+      if (!checkpoint) return false;
+      if (!checkpoint.postings.length) return expected === null;
+      const record = encode(JSON.stringify({ version, provinceId, checkpoint }));
+      if (
+        Buffer.byteLength(record) > maxPendingFixtureBytes ||
+        !this.store.savePurchases(organizationId, pending, expected, record)
+      )
+        return false;
+      previous = checkpoint;
+      expected = record;
+      return true;
+    };
   }
 
   /** No owner reads or awards until the caller resumes a saved batch. */
@@ -111,10 +193,8 @@ export class RewardFixtureJournal {
     if (!tenant || !this.#allowed(tenant.organizationId)) return null;
     const { organizationId } = tenant;
     const record = this.store.read(organizationId);
-    if (!record || Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
-    const body = record.slice(record.indexOf('\n') + 1);
-    if (encode(body) !== record) return null;
-    const saved = savedRecord.safeParse(JSON.parse(body)).data;
+    if (!record) return null;
+    const saved = savedRecord.safeParse(decode(record)).data;
     const profile = this.env.RASTA_PROVINCE_PROFILE;
     if (!saved || saved.provinceId !== profile.provinceId) return null;
     if ('checkpoint' in saved) {
@@ -149,9 +229,12 @@ export class RewardFixtureJournal {
       if (!saved || !('batch' in saved)) return null;
       const { batch, cutoff, record } = saved;
       if (batch.purchaseLimit !== undefined || batch.issuanceLimit !== undefined) return null;
+      const persist = this.#preparePurchases(batch.organizationId, saved.provinceId, recovery);
+      if (!persist) return null;
       const result = await recovery.replayRetained(batch, new Date(cutoff), this.env);
       if (!result || !this.#allowed(batch.organizationId)) return null;
-      const acknowledged = !result.retry && this.store.remove(batch.organizationId, record);
+      const acknowledged =
+        persist(record) && !result.retry && this.store.remove(batch.organizationId, record);
       return { ...result, acknowledged };
     } catch {
       // Storage and parse errors can contain private fixture data. Leave pending.
@@ -172,11 +255,14 @@ export class RewardFixtureJournal {
       if (!saved) return null;
       const { provinceId } = saved;
       const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
+      const persist = this.#preparePurchases(organizationId, provinceId, recovery);
+      if (!persist) return null;
       let expected = saved.record;
       const save: SaveProgress = (next) => {
         if (
           !this.#allowed(organizationId) ||
-          this.env.RASTA_PROVINCE_PROFILE.provinceId !== provinceId
+          this.env.RASTA_PROVINCE_PROFILE.provinceId !== provinceId ||
+          !persist(expected)
         )
           return false;
         if (!next) return this.store.remove(organizationId, expected);
@@ -193,14 +279,17 @@ export class RewardFixtureJournal {
         expected = record;
         return true;
       };
-      if ('batch' in saved)
-        return await recovery.runRetained(
+      if ('batch' in saved) {
+        const result = await recovery.runRetained(
           saved.batch,
           new Date(saved.cutoff),
           maxPages,
           this.env,
           save,
         );
+        if (result?.delivery.retry && !persist(expected)) return null;
+        return result;
+      }
 
       const next = recovery.restore({ organizationId }, saved.checkpoint);
       if (!next) return null;
