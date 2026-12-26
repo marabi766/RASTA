@@ -4,11 +4,26 @@ import {
   parseProvinceProfile,
   loadProvinceProfile,
   provinceApiModule,
+  provinceNotificationAssetSetting,
+  provinceServices,
   type ProvinceModule,
   type ProvinceProfile,
 } from './index';
 
 const provinceId = 'sample-north';
+
+describe('provinceNotificationAssetSetting', () => {
+  it.each([
+    { modules: ['insurance'], setting: 'ASSET_SERVICE_URL' },
+    { modules: ['parts', 'procurement', 'rfq', 'insurance'], setting: 'ASSET_SERVICE_URL' },
+    { modules: ['parts', 'procurement', 'rfq'], setting: undefined },
+  ])('selects the ownership check for $modules', ({ modules, setting }) => {
+    const profile = parseProvinceProfile({ provinceId, modules });
+    expect(provinceServices(profile).has('asset')).toBe(true);
+    expect(provinceServices(profile).has('notification')).toBe(true);
+    expect(provinceNotificationAssetSetting(profile)).toBe(setting);
+  });
+});
 
 describe('parseProvinceProfile', () => {
   it('isolates direct orders from a second profile with grouped demands and RFQ', () => {

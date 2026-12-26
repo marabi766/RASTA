@@ -99,7 +99,6 @@
     "MAINTENANCE_SERVICE_URL": ["dev", "test", "test:integration"]
   },
   "fleet-service": {
-    "ASSET_SERVICE_URL": ["dev", "test", "test:integration"],
     "FLEET_ASSET_SYNC_TRANSACTION_MAX_WAIT_MS": ["dev", "test", "test:integration"],
     "FLEET_DISPATCH_BLOCKING_COVERAGES": ["dev", "test", "test:integration"],
     "FLEET_DISPATCH_REQUIRED_COVERAGES": ["dev", "test", "test:integration"],
@@ -190,7 +189,6 @@
     "INVENTORY_RESERVATION_SWEEP_INTERVAL_SECONDS": ["dev", "test", "test:integration"]
   },
   "maintenance-service": {
-    "ASSET_SERVICE_URL": ["dev", "test", "test:integration"],
     "MAINTENANCE_DEFAULT_LEAD_DAYS": ["dev", "test", "test:integration"],
     "MAINTENANCE_DUE_SCAN_BATCH_SIZE": ["dev", "test", "test:integration"],
     "MAINTENANCE_DUE_SCAN_ENABLED": ["dev", "test", "test:integration"],

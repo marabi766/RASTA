@@ -33,6 +33,9 @@ const insuranceRoot = 'RASTA_PROVINCE_INSURANCE_SMOKE_ROOT';
 const preload = readFileSync(
   join(import.meta.dirname, '__tests__/province-smoke-preload.mjs'),
 ).toString('base64');
+const policyProbe = readFileSync(
+  join(import.meta.dirname, '__tests__/province-notification-smoke.mjs'),
+).toString('base64');
 // Assert the expected runtime independently of the deployment planner.
 const sharedServices = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
 const partsServices = [...sharedServices, 'economic', 'marketplace', 'supplier'];
@@ -142,7 +145,10 @@ function settings(app, port, dbPort, profile) {
       ORGANIZATION_SERVICE_URL: url,
       SUPPLIER_SERVICE_URL: url,
     },
-    notification: { IDENTITY_SERVICE_URL: url },
+    notification: {
+      IDENTITY_SERVICE_URL: url,
+      ...(JSON.parse(profile).modules.includes('insurance') ? { [assetService]: url } : {}),
+    },
     procurement: { SUPPLIER_SERVICE_URL: url },
   };
   return {
@@ -167,11 +173,13 @@ function sandboxFlags(cwd) {
   ];
 }
 
-function assertInvocation(cwd, env, args, expectedStatus) {
-  const result = spawnSync(process.execPath, [...sandboxFlags(cwd), 'start.mjs', ...args], {
+function assertInvocation(cwd, env, args, expectedStatus, policyCase) {
+  const flags = sandboxFlags(cwd);
+  if (policyCase) flags.push('--import', 'data:text/javascript;base64,' + policyProbe);
+  const result = spawnSync(process.execPath, [...flags, 'start.mjs', ...args], {
     cwd,
     // Suppress the preload's deliberate Prisma probe and allow no connections.
-    env: { ...env, SMOKE_DATABASE: '', SMOKE_PORTS: '' },
+    env: { ...env, SMOKE_DATABASE: '', SMOKE_PORTS: '', SMOKE_POLICY_CASE: policyCase },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     timeout: launchTimeout,
@@ -182,7 +190,8 @@ function assertInvocation(cwd, env, args, expectedStatus) {
   assert.equal(result.status, expectedStatus);
   // Never include captured settings in test diagnostics, even on regression.
   const error = expectedStatus === 1 ? 'Invalid province runtime configuration.\n' : '';
-  assert.ok(result.stdout === '' && result.stderr === error, 'Unexpected launcher output');
+  const output = policyCase ? 'policy checked\n' : '';
+  assert.ok(result.stdout === output && result.stderr === error, 'Unexpected launcher output');
   // The preload reports each listener, connection violation and Prisma attempt.
   const events = result.output[3].trim().split('\n');
   assert.equal(events.length, 1, 'Expected only the exit report');
@@ -506,7 +515,7 @@ async function boot(t, app, port, db, { runtime, profile, modules, services }) {
   t.diagnostic('Database unavailable as designed. Service readiness untested.');
 }
 
-async function smoke(t, rootVariable, modules, services) {
+function trustedRuntime(rootVariable) {
   const root = process.env[rootVariable];
   assert.ok(root?.trim(), `Set ${rootVariable} to a trusted bundle`);
   const runtime = realpathSync(join(root, 'runtime'));
@@ -516,6 +525,46 @@ async function smoke(t, rootVariable, modules, services) {
         runtime.startsWith(join(workspace, 'build') + sep)),
     'Use a bundle outside the workspace',
   );
+  return runtime;
+}
+
+for (const scenario of [
+  'current',
+  'foreign',
+  'stale',
+  'missing',
+  'unavailable',
+  'directory-unavailable',
+  'disabled',
+]) {
+  const enabled = scenario !== 'disabled';
+  test(
+    'recorded policy ownership in packaged notification-service / ' + scenario,
+    {
+      skip:
+        enabled &&
+        process.env[insuranceRoot] === undefined &&
+        `Set ${insuranceRoot} for insurance coverage`,
+    },
+    () => {
+      const app = 'notification-service';
+      const cwd = join(trustedRuntime(enabled ? insuranceRoot : fullRoot), app);
+      assert.equal(realpathSync(cwd), cwd);
+      checkDependencies(app, cwd);
+      const modules = enabled ? ['insurance'] : ['parts', 'procurement', 'rfq'];
+      const profile = JSON.stringify({ provinceId: 'sample', modules });
+      const env = settings(app, 3200, 5432, profile);
+      assert.equal(Object.hasOwn(env, assetService), enabled);
+      // Use a distinct origin from identity, including a stale inherited URL when disabled.
+      if (scenario === 'missing') delete env[assetService];
+      else env[assetService] = 'https://assets.example.invalid/';
+      assertInvocation(cwd, env, ['--check'], 0, scenario);
+    },
+  );
+}
+
+async function smoke(t, rootVariable, modules, services) {
+  const runtime = trustedRuntime(rootVariable);
   const profile = JSON.stringify({ provinceId: 'sample', modules });
   const apps = ['web', 'api-gateway', ...services.map((name) => name + '-service')];
   assert.deepEqual(readdirSync(runtime).sort(), [...apps].sort());
