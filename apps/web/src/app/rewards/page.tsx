@@ -1437,6 +1437,29 @@ export default async function RewardsPage({
     pageHref(session, '/rewards#recent-grants', historyParams(...args));
   const detailToken = typeof params.detail === 'string' ? params.detail : undefined;
   const grantFilter = detailToken && isGrantFilter(params.grants) ? params.grants : undefined;
+  // Only resume a verified issuance page. Vary the query on fragment links so
+  // another 503 can be retried without just scrolling back to the error.
+  const retryIssuance =
+    purchaseOutage && issuance?.kind === 'OK' && (navigation.issuance || navigation.issuancePage)
+      ? {
+          issuance: navigation.issuance,
+          issuancePage: navigation.issuancePage,
+          issuanceRetry: expanded || purchases ? refresh?.readId : undefined,
+        }
+      : {};
+  const retryHistoryHref = (): string => {
+    if (!expanded && !purchases) return pageHref(session, '/rewards', retryIssuance);
+    return pageHref(session, '/rewards#recent-grants', {
+      ...historyParams(
+        expanded,
+        returnCursor,
+        detailToken,
+        grantFilter,
+        typeof params.reversalRef === 'string' ? params.reversalRef : undefined,
+      ),
+      ...retryIssuance,
+    });
+  };
   // A verified purchase detail contains one group. Never narrow the history response.
   const detailGrants = result.kind === 'OK' && result.data.purchaseGroups?.[0]?.grants;
   const grantView =
@@ -2123,26 +2146,17 @@ export default async function RewardsPage({
                 }
               >
                 <ContextField context={pageContext(session)} />
-                {historyFields({ ...historyParams(expanded, returnCursor), ...retrySelection })}
+                {historyFields({
+                  ...historyParams(expanded, returnCursor),
+                  ...retrySelection,
+                  ...retryIssuance,
+                })}
                 <Button type="submit" tone="quiet">
                   تلاش دوباره
                 </Button>
               </form>
             ) : (
-              <ButtonLink
-                href={
-                  expanded || purchases
-                    ? historyHref(
-                        expanded,
-                        returnCursor,
-                        detailToken,
-                        grantFilter,
-                        typeof params.reversalRef === 'string' ? params.reversalRef : undefined,
-                      )
-                    : '/rewards'
-                }
-                tone="quiet"
-              >
+              <ButtonLink href={retryHistoryHref()} tone="quiet">
                 تلاش دوباره
               </ButtonLink>
             )}
