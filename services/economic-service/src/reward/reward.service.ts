@@ -976,7 +976,7 @@ export class RewardService {
   }
 
   private personalFixture<K extends keyof StatementFixtures>(
-    module: K,
+    sourceModule: K,
   ): NonNullable<StatementFixtures[K]> {
     assertNotAuditor();
     const { authType, organizationId, userId, platformUserId } = getContext();
@@ -988,7 +988,7 @@ export class RewardService {
       !userId ||
       !this.moduleEnabled ||
       !moduleSelected(profile, 'rewards') ||
-      !moduleSelected(profile, module)
+      !moduleSelected(profile, sourceModule)
     )
       throw RastaError.forbidden();
 
@@ -1001,7 +1001,7 @@ export class RewardService {
         this.purchaseFixture instanceof PurchasePostingSimulation ? this.purchaseFixture : null,
       insurance: this.issuance instanceof IssuancePostingSimulation ? this.issuance : null,
     };
-    const fixture = fixtures[module];
+    const fixture = fixtures[sourceModule];
     if (!fixture) throw RastaError.forbidden();
     return fixture;
   }
