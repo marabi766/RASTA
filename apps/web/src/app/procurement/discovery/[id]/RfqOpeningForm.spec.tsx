@@ -14,6 +14,23 @@ beforeEach(() => {
   check.mockReset();
 });
 
+it('explains audited evaluation before confirmation and offers no access on refusal', async () => {
+  submit.mockResolvedValueOnce({ kind: 'RELOAD' });
+  render(<RfqOpeningForm {...fields} />);
+  const step = screen.getByRole('combobox');
+  fireEvent.change(step, { target: { value: fields.propose } });
+  expect(screen.queryByText(/اطلاعات ارزیابی ثبت می‌شود/)).toBeNull();
+  fireEvent.change(step, { target: { value: fields.confirm } });
+  expect(screen.getByText(/اطلاعات ارزیابی ثبت می‌شود/)).toBeInTheDocument();
+  expect(screen.queryByRole('link')).toBeNull();
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'temporary-code' } });
+  fireEvent.click(screen.getByRole('button', { name: 'تأیید بازگشایی و ورود به ارزیابی' }));
+  await screen.findByText(/بازگشایی تأیید نشد/);
+  expect(screen.queryByRole('link')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(check).not.toHaveBeenCalled();
+});
+
 it('rechecks a lost confirmation without resending the handoff and offers an explicit evaluation link', async () => {
   const evaluationHref = '/procurement/discovery/RFQ-1?side=BUYER&review=1&assess=1#rfq-review';
   submit.mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: 'COR-ORIGINAL' });
@@ -38,6 +55,7 @@ it('rechecks a lost confirmation without resending the handoff and offers an exp
   const link = await screen.findByRole('link', { name: /ادامهٔ ارزیابی/ });
   expect(link).toHaveAttribute('href', evaluationHref);
   expect(link.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+  expect(screen.getByText(/اطلاعات ارزیابی ثبت می‌شود/)).toBeInTheDocument();
   expect(screen.queryByRole('button')).toBeNull();
   expect(screen.queryByRole('textbox')).toBeNull();
   expect(submit).toHaveBeenCalledTimes(1);

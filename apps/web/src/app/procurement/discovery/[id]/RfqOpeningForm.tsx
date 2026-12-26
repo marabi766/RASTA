@@ -8,6 +8,8 @@ import type { OpeningFields } from '@/server/rfq-opening';
 import { Alert, Button, ButtonLink, Field, controlClassName } from '@/ui';
 import { checkRfqOpening, submitOpening, type OpeningCheck } from './opening-actions';
 
+const ACCESS_NOTICE = 'مشاهدهٔ پیشنهادها و دسترسی به اطلاعات ارزیابی ثبت می‌شود.';
+
 async function recheck(_previous: OpeningCheck | null, form: FormData): Promise<OpeningCheck> {
   try {
     return await checkRfqOpening(form);
@@ -60,7 +62,7 @@ export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): 
     return (
       <div dir="rtl" className="flex flex-col gap-3" role="status">
         <p>طبق آخرین بررسی، پیشنهادها باز شده‌اند. کد پیگیری درخواست شما: {state.correlationId}</p>
-        <p>مشاهدهٔ پیشنهادها و دسترسی به اطلاعات ارزیابی ثبت می‌شود.</p>
+        <p>{ACCESS_NOTICE}</p>
         <div>
           <ButtonLink href={status.evaluationHref}>مشاهدهٔ پیشنهادها و ادامهٔ ارزیابی</ButtonLink>
         </div>
@@ -116,7 +118,10 @@ export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): 
               />
             )}
           </Field>
-          <p>با تأیید شما، محتوای پیشنهادها برای کاربران مجاز قابل مشاهده می‌شود.</p>
+          <p>
+            پس از بازگشایی موفق، مستقیم به بخش ارزیابی می‌روید. فقط کاربران مجاز می‌توانند محتوای
+            پیشنهادها را ببینند. {ACCESS_NOTICE}
+          </p>
         </>
       )}
       {retry && (
@@ -136,7 +141,7 @@ export function RfqOpeningForm({ csrfToken, propose, confirm }: OpeningFields): 
             : retry
               ? 'تلاش دوباره با همان درخواست'
               : choice === confirm
-                ? 'تأیید و بازگشایی پیشنهادها'
+                ? 'تأیید بازگشایی و ورود به ارزیابی'
                 : 'درخواست بازگشایی'}
         </Button>
       </div>
