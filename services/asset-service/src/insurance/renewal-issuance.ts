@@ -124,9 +124,7 @@ export class InsuranceSimulations {
   private readonly renewals?: RenewalIssuanceAdapter;
 
   constructor(
-    private readonly insurance: InsuranceService & {
-      readonly renewalProvider?: RenewalIssuanceProvider;
-    },
+    private readonly insurance: InsuranceService,
     repository?: AssetRepository,
     // The offline default needs shared evidence to recover across instances.
     renewalAcknowledgements = insurance.simulationFixture?.acknowledgements,
