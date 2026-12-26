@@ -11,7 +11,7 @@ import { tenantCredential } from './session-organization';
 import { fetchTransaction } from './transactions';
 import type { ReadResult, Wallet } from './wallet';
 
-const PAGE_SIZE = 10;
+export const PAYMENT_PAGE_SIZE = 10;
 const filterFlag = z.enum(['true', 'false']).optional();
 export type PaymentHistoryFilter = 'all' | 'unresolved' | 'pendingRefund';
 export const paymentHistoryFilter = z
@@ -111,6 +111,22 @@ export interface PaymentPage {
   readonly nextCursor?: string;
 }
 
+type ListedPayment = PaymentRow & Pick<Payment, 'transactionId' | 'capturedAt' | 'refundedAt'>;
+// Keep posting references and the lookahead row off the display DTO. The key
+// is this exact validated response, never an ID shared across requests.
+const pageEvidence = new WeakMap<PaymentPage, readonly ListedPayment[]>();
+
+export function paymentPage(rows: readonly ListedPayment[], cursor?: string): PaymentPage {
+  const items = rows.slice(0, PAYMENT_PAGE_SIZE).map(displayRow);
+  const page = {
+    items,
+    cursor,
+    nextCursor: rows.length > PAYMENT_PAGE_SIZE ? items.at(-1)?.id : undefined,
+  };
+  pageEvidence.set(page, rows);
+  return page;
+}
+
 export interface PaymentSelection {
   readonly id: string;
   readonly result: ReadResult<PaymentDetail>;
@@ -130,12 +146,37 @@ function belongsTo(row: Payment, wallet: PaymentWallet): boolean {
   return row.organizationId === wallet.organizationId && row.walletId === wallet.id;
 }
 
-function displayRow({ id, createdAt, amountMinor, progress }: Payment): PaymentRow {
+function displayRow({ id, createdAt, amountMinor, progress }: PaymentRow): PaymentRow {
   return { id, createdAt, amountMinor, progress };
 }
 
 function sameInstant(left: string, right: string): boolean {
   return !precedes(left, right) && !precedes(right, left);
+}
+
+// A later owner read may confirm a pending attempt or complete a reversal.
+// It cannot replace a credit, undo a final outcome or change the original terms.
+function agreesWithListing(listed: PaymentRow | ListedPayment, detail: Payment): boolean {
+  if (
+    listed.id !== detail.id ||
+    listed.amountMinor !== detail.amountMinor ||
+    !sameInstant(listed.createdAt, detail.createdAt) ||
+    (listed.progress === 'FAILED' && detail.progress !== 'FAILED') ||
+    (listed.progress === 'REFUNDED' && detail.progress !== 'REFUNDED') ||
+    (listed.progress === 'REFUNDED_NOT_REVERSED' &&
+      detail.progress !== 'REFUNDED_NOT_REVERSED' &&
+      detail.progress !== 'REFUNDED') ||
+    (listed.progress === 'AUTHORIZED' && detail.progress === 'CREATED')
+  )
+    return false;
+  if (!('transactionId' in listed)) return true;
+  return (
+    (listed.transactionId === null || listed.transactionId === detail.transactionId) &&
+    (listed.capturedAt === null ||
+      (detail.capturedAt !== null && sameInstant(listed.capturedAt, detail.capturedAt))) &&
+    (listed.refundedAt === null ||
+      (detail.refundedAt !== null && sameInstant(listed.refundedAt, detail.refundedAt)))
+  );
 }
 
 // ADR-064: a refund reverses the journal. The original top-up remains SETTLED.
@@ -184,7 +225,7 @@ export async function fetchPaymentIntent(
   session: WebSession,
   wallet: PaymentWallet,
   id: string,
-  listed?: PaymentRow,
+  listed?: PaymentRow | ListedPayment,
 ): Promise<ReadResult<PaymentDetail>> {
   if (!canRead(session, wallet) || !paymentId.safeParse(id).success) return { kind: 'FORBIDDEN' };
   try {
@@ -201,10 +242,7 @@ export async function fetchPaymentIntent(
       !parsed.success ||
       parsed.data.id !== id ||
       !belongsTo(parsed.data, wallet) ||
-      (listed &&
-        (listed.id !== id ||
-          listed.amountMinor !== parsed.data.amountMinor ||
-          listed.createdAt !== parsed.data.createdAt))
+      (listed && !agreesWithListing(listed, parsed.data))
     ) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
@@ -242,7 +280,9 @@ export async function fetchPaymentSelection(
   const id = paymentId.safeParse(requestedId).data;
   if (!id) return undefined;
   const listed =
-    history.kind === 'OK' ? history.data.items.find((row) => row.id === id) : undefined;
+    history.kind === 'OK'
+      ? (pageEvidence.get(history.data) ?? history.data.items).find((row) => row.id === id)
+      : undefined;
   return { id, result: await fetchPaymentIntent(session, wallet, id, listed) };
 }
 
@@ -257,7 +297,7 @@ export async function fetchPaymentIntents(
 
   // The list has no hasMore field. Validate the extra row too, then advance
   // from the last visible one so the next page never skips a payment.
-  const limit = PAGE_SIZE + 1;
+  const limit = PAYMENT_PAGE_SIZE + 1;
   const query = new URLSearchParams({ limit: String(limit) });
   if (filter === 'pendingRefund') query.set('pendingRefund', 'true');
   if (cursor) query.set('cursor', cursor);
@@ -282,15 +322,7 @@ export async function fetchPaymentIntents(
       }
       seen.add(row.id);
     }
-    const visible = items.slice(0, PAGE_SIZE).map(displayRow);
-    return {
-      kind: 'OK',
-      data: {
-        items: visible,
-        cursor,
-        nextCursor: items.length > PAGE_SIZE ? visible.at(-1)?.id : undefined,
-      },
-    };
+    return { kind: 'OK', data: paymentPage(items, cursor) };
   } catch (error) {
     // A reversal can remove the boundary while the user is paging.
     if (

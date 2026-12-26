@@ -1041,6 +1041,71 @@ it.each([200, 400, 401, 403, 404])(
   },
 );
 
+it.each([{}, { unresolved: 'true' }, { pendingRefund: 'true' }])(
+  'checks the hidden next payment before reporting a credit and permits later confirmation %j',
+  async (filter) => {
+    const before = await prepareHeldWallet();
+    const query = { ...filter, ctx: pageContext(session()), paymentId: payment.id };
+    const visible = Array.from({ length: 10 }, (_, index) => ({
+      ...refund,
+      id: `PAY-${index}`,
+      transactionId: `TXN-${index}`,
+    }));
+    const conflicts = [
+      { amountMinor: '12345' },
+      { createdAt: '2026-10-10T08:00:00.000Z' },
+      { transactionId: 'TXN-OTHER' },
+      { capturedAt: '2026-10-10T09:00:00.000001Z' },
+    ];
+    for (const patch of conflicts) {
+      items = [...visible, { ...refund, ...patch }];
+      const html = await render(query);
+      expect(html).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+      expect(html).not.toContain(creditPosted);
+      expect(html).not.toMatch(/PAY-A|TXN-|private-reference|name="paymentId"/);
+      expect(html).not.toContain(formatMoney('12345'));
+    }
+    expect(creditReads()).toEqual([]);
+    items = [...visible, refund];
+    detailResponse = () =>
+      Response.json({ ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' });
+    const confirmed = await render(query);
+    const rechecked = await render(noticeRefreshFields(confirmed));
+    for (const html of [confirmed, rechecked]) {
+      expectOriginalCreditLink(html);
+      expect(html).toContain(reversalPosted);
+      expect(html).toContain('paymentCursor=PAY-9');
+      expect(html).toMatch(/<input(?=[^>]*name="amountMinor")(?=[^>]*readonly)[^>]*>/i);
+      expect(html).toMatch(/<button[^>]*disabled[^>]*>افزایش موجودی نمایشی<\/button>/);
+    }
+    expect(detailReads()).toEqual(Array(conflicts.length + 2).fill('/v1/payment-intents/PAY-A'));
+    expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+    expectReadOnlyRequests(requests.slice(before));
+    expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+  },
+);
+
+it.each([
+  [{ ...pending, status: 'AUTHORIZED' }, pending],
+  [{ ...pending, status: 'FAILED' }, payment],
+  [{ ...awaitingReversal, capturedAt: createdAt }, payment],
+  [{ ...reconciled, capturedAt: createdAt }, payment],
+  [reconciled, { ...reconciled, refundedAt: '2026-10-10T10:00:00.001Z' }],
+  [{ ...refund, transactionId: 'TXN-OTHER' }, payment],
+])(
+  'rejects a conflicting payment transition or posting on the current page %#',
+  async (listed, detail) => {
+    items = [listed];
+    detailResponse = () => Response.json(detail);
+    const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+    expect(html).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+    expect(html).not.toContain(creditPosted);
+    expect(html).not.toMatch(/TXN-|private-reference|name="paymentId"/);
+    expect(creditReads()).toEqual([]);
+    expectReadOnlyRequests();
+  },
+);
+
 it.each([
   { id: 'PAY-B' },
   { organizationId: 'ORG-B' },
