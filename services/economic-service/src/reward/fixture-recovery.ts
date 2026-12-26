@@ -107,6 +107,16 @@ type ReplayResult = {
   retry: boolean;
 };
 
+// A dispatcher may throw after posting. Treat its outcome as unknown so only
+// that stream pauses and replay can verify the posting without exposing errors.
+async function dispatchOrNull<T>(dispatch: () => Promise<T>): Promise<T | null> {
+  try {
+    return await dispatch();
+  } catch {
+    return null;
+  }
+}
+
 const checkpointVersion = 1;
 // Stored limits are mandatory. Applying a default could widen a pinned retry.
 export const recoveryCheckpoint = z
@@ -231,7 +241,7 @@ export class RewardFixtureRecovery {
     const issuances = new LocalIssuanceDispatcher(this.issuances, env);
     const result: ReplayResult = { purchases: [], issuances: [], retry: false };
     for (const record of batch.purchases) {
-      const delivery = await purchases.dispatchCompletion(record);
+      const delivery = await dispatchOrNull(() => purchases.dispatchCompletion(record));
       if (!canAccessPurchaseReservation(organizationId)) return null;
       result.purchases.push(delivery);
       // Only a verified posting, replay or frozen refusal advances purchase order.
@@ -241,7 +251,7 @@ export class RewardFixtureRecovery {
       }
     }
     for (const signal of batch.issuances) {
-      const delivery = await issuances.dispatch(signal, new Date(cutoff));
+      const delivery = await dispatchOrNull(() => issuances.dispatch(signal, new Date(cutoff)));
       if (!canAccessPurchaseReservation(organizationId)) return null;
       result.issuances.push(delivery);
       // Preserve order within a shared period cap until both lookups are conclusive.

@@ -21,6 +21,7 @@ import {
 import { ECONOMIC_TOPIC, SERVICE_NAME } from '../config/env';
 import { type PendingFixtureStore, RewardFixtureJournal } from './fixture-journal';
 import { RewardFixtureRecovery } from './fixture-recovery';
+import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
   IssuancePostingFixtureStore,
   IssuancePostingSimulation,
@@ -287,12 +288,8 @@ function retainedFixture() {
     },
     details: [detail],
   });
-  const purchases = new PurchasePostingSimulation(
-    readFixture,
-    readReversal,
-    { $queryRaw: jest.fn() },
-    resolveSettlement,
-  );
+  const db = { $queryRaw: jest.fn(), $executeRaw: jest.fn() };
+  const purchases = new PurchasePostingSimulation(readFixture, readReversal, db, resolveSettlement);
   const issued = {
     ...award,
     kind: 'NEW_SALE',
@@ -339,6 +336,7 @@ function retainedFixture() {
     recovery,
     replay,
     batch,
+    db,
     balances,
     purchases,
     issuances,
@@ -627,6 +625,62 @@ describe('pending local reward deliveries', () => {
       expect(resolveSettlement).toHaveBeenCalledTimes(3);
       expect(readIssuance).toHaveBeenCalledTimes(3);
       expect(balances()).toEqual([BigInt(points), points]);
+    }));
+
+  it('keeps purchases when issuance dispatch throws and retries the first claim on the cap', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, replay, db, balances, readIssuance, issued, issuances } =
+        retainedFixture();
+      const [first, second] = rows.map(({ award }) => award);
+      batch.issuances.push({ ...batch.issuances[0], issuanceId: second.issuanceId });
+      readIssuance.mockImplementation(async (_tenant: string, issuanceId: string) => ({
+        ...issued,
+        issuanceId,
+      }));
+      const store = openStore();
+      const journal = new RewardFixtureJournal(store, env);
+      expect(journal.stage(batch, asOf)).toBe(true);
+      const pending = store.read(organizationId);
+      const dispatch = jest
+        .spyOn(LocalIssuanceDispatcher.prototype, 'dispatch')
+        .mockImplementationOnce(() => {
+          throw new Error('private issuance dispatch details');
+        });
+      try {
+        expect(await journal.resume(scope, recovery)).toStrictEqual({
+          purchases: [{ addedPoints: points }],
+          issuances: [null],
+          retry: true,
+          acknowledged: false,
+        });
+      } finally {
+        dispatch.mockRestore();
+      }
+      expect(store.read(organizationId)).toBe(pending);
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(balances()).toEqual([BigInt(points), undefined]);
+
+      const capped = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' };
+      const restarted = new RewardFixtureJournal(openStore(), env);
+      expect(await restarted.resume(scope, recovery)).toStrictEqual({
+        purchases: [{ addedPoints: 0 }],
+        issuances: [{ status: 'SIMULATED', addedPoints: points, frozenPoints: points }, capped],
+        retry: false,
+        acknowledged: true,
+      });
+      expect(readIssuance.mock.calls).toEqual(
+        [first, second].map(({ issuanceId }) => [organizationId, issuanceId]),
+      );
+      expect(store.read(organizationId)).toBeNull();
+      expect(await replay()).toStrictEqual({
+        purchases: [{ addedPoints: 0 }],
+        issuances: [{ status: 'REPLAY', addedPoints: 0, frozenPoints: points }, capped],
+        retry: false,
+      });
+      expect(balances()).toEqual([BigInt(points), points]);
+      expect(issuances.reversal(second)).toBeNull();
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+      expect(db.$executeRaw).not.toHaveBeenCalled();
     }));
 
   it('keeps a failed rule lookup pending, then restores the tenant and awards only once within the cap', () =>
