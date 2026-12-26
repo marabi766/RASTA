@@ -55,11 +55,16 @@ export function sellerForm(
   filters?: SellerOfferFilters,
 ): ReactElement {
   const form = mintSellerForm(session, offer, filters);
+  // A fragment could scroll within an already filtered page without fetching fresh terms.
+  const reloadHref = offer
+    ? pageHref(session, '/marketplace/offers', { productId: offer.productId })
+    : undefined;
   return (
     <OfferForm
       key={form.submissionId}
       csrfToken={session.csrfToken}
       offer={offer}
+      reloadHref={reloadHref}
       products={products}
       {...form}
     />

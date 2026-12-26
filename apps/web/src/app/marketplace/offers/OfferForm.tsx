@@ -8,7 +8,7 @@ import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { CatalogueChoice } from '@/server/marketplace';
 import type { SellerOffer } from '@/server/seller-offers';
-import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+import { Alert, Button, ButtonLink, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { submitSellerOffer, type OfferState } from './actions';
 
 // Mirror seller-offers' declaration fields. Restored stock can exceed this limit.
@@ -61,7 +61,7 @@ function orderGuidance(
   return `با این شرایط، تعداد مجاز در هر سفارش ${range} عدد است.`;
 }
 
-function feedback(state: OfferState): string | null {
+function feedback(state: OfferState, canReload: boolean): string | null {
   switch (state.kind) {
     case 'IDLE':
       return null;
@@ -72,6 +72,9 @@ function feedback(state: OfferState): string | null {
     case 'FORBIDDEN':
       return 'این پیشنهاد در دسترس نیست یا اجازهٔ تغییر آن را ندارید.';
     case 'STALE':
+      if (canReload) {
+        return 'پیشنهاد تغییر کرده یا فرم دیگر معتبر نیست. تغییرات شما به فرم تازه منتقل نمی‌شود. پیش از ویرایش دوباره، وضعیت، موجودی، قیمت و زمان تأمین را بررسی کنید.';
+      }
       return 'پیشنهاد تغییر کرده یا فرم دیگر معتبر نیست. صفحه را تازه کنید و پیش از ثبت دوباره، موجودی، قیمت و زمان تأمین را بررسی کنید.';
     case 'REFUSED':
       return state.reason === 'CSRF'
@@ -89,6 +92,7 @@ interface Props {
   submissionId: string;
   stamp: string;
   offer: SellerOffer | null;
+  reloadHref?: string;
   products?: readonly CatalogueChoice[];
 }
 
@@ -97,6 +101,7 @@ export function OfferForm({
   submissionId,
   stamp,
   offer,
+  reloadHref,
   products = [],
 }: Props): ReactElement {
   const [state, action, pending] = useActionState(submitSellerOffer, { kind: 'IDLE' });
@@ -149,7 +154,8 @@ export function OfferForm({
   const retryPublish = retry && typeof state.publish === 'boolean' ? state.publish : undefined;
   const stale = offer !== null && state.kind === 'STALE';
   const locked = pending || retry || stale;
-  const message = feedback(state);
+  const reviewHref = stale ? reloadHref : undefined;
+  const message = feedback(state, Boolean(reviewHref));
   function field(name: keyof typeof values, label: string, hint?: string): ReactElement {
     return (
       <Field label={label} hint={hint} required>
@@ -330,7 +336,17 @@ export function OfferForm({
         </>
       )}
       {message && (
-        <Alert tone="warning" title={retry ? 'در انتظار تأیید' : 'بررسی پیشنهاد'}>
+        <Alert
+          tone="warning"
+          title={retry ? 'در انتظار تأیید' : 'بررسی پیشنهاد'}
+          actions={
+            reviewHref && (
+              <ButtonLink href={reviewHref} tone="secondary">
+                دریافت دوبارهٔ پیشنهادهای این کالا یا خدمت
+              </ButtonLink>
+            )
+          }
+        >
           {message}
         </Alert>
       )}
