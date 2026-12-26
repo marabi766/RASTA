@@ -349,6 +349,7 @@ const reconciled = {
   status: 'REFUNDED',
   failureReason: null,
   refundedAt: '2026-10-10T10:00:00.000Z',
+  refundJournalPostedAt: '2026-10-10T09:57:54.321Z',
 };
 const filteredSearch = '?limit=11&unresolved=true';
 const refundSearch = '?limit=11&pendingRefund=true';
@@ -363,6 +364,17 @@ function creditReads(): string[] {
   return requests
     .filter(({ url }) => url.pathname.startsWith('/v1/transactions/'))
     .map(({ url }) => url.pathname + url.search);
+}
+
+function reversalTarget(html: string): Record<string, string> {
+  const links = Array.from(html.matchAll(/href="([^"]+#payment-reversal)"/g), ([, href]) =>
+    href?.replaceAll('&amp;', '&'),
+  );
+  expect(links).toHaveLength(1);
+  expect(html).toContain('مشاهدهٔ سند برگشت');
+  const url = new URL(links[0] ?? '', 'https://wallet.test');
+  expect(url.pathname + url.hash).toBe('/wallet#payment-reversal');
+  return Object.fromEntries(url.searchParams);
 }
 
 describe('from a wallet transaction to payment evidence', () => {
@@ -425,6 +437,20 @@ describe('from a wallet transaction to payment evidence', () => {
     expect(creditRow(refreshed)).toContain('تسویه‌شده');
     expect(detailReads()).toHaveLength(2);
     expect(creditReads()).toHaveLength(2);
+    expectReadOnlyRequests();
+  });
+
+  it('rechecks the scoped transaction selection before opening its reversal', async () => {
+    items = [reversed];
+    detailResponse = () => Response.json(reversed);
+    const target = reversalTarget(await render(fromTransaction()));
+    expect(target).toEqual({ ...fromTransaction(), paymentView: 'reversal' });
+    transactionItems = [];
+    const stale = await render(target);
+    expect(stale).not.toContain('id="payment-reversal"');
+    expect(stale).not.toContain(reversalPosted);
+    expect(detailReads()).toHaveLength(1);
+    expect(creditReads()).toHaveLength(1);
     expectReadOnlyRequests();
   });
 
@@ -705,17 +731,96 @@ it.each([undefined, null, 'UNVERIFIED', 'JRN-PRIVATE', { status: 'POSTED' }])(
   },
 );
 
+it.each([
+  undefined,
+  null,
+  'INVALID-PRIVATE',
+  '2026-10-10T08:59:59.999Z',
+  '2026-10-10T10:00:00.0001Z',
+])(
+  'keeps the credit but withholds a reversal with an unverified posting time %p',
+  async (refundJournalPostedAt) => {
+    const posted = { ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' };
+    items = [posted];
+    detailResponse = () => Response.json({ ...posted, refundJournalPostedAt });
+    const html = await render({
+      ctx: pageContext(session()),
+      paymentId: payment.id,
+      paymentView: 'reversal',
+    });
+    expectOriginalCreditLink(html);
+    expect(html).toContain(reversalUnknown);
+    expect(html).not.toMatch(
+      /مشاهدهٔ سند برگشت|id="payment-reversal"|بازپرداخت تکمیل شد|INVALID-PRIVATE/,
+    );
+    expectReadOnlyRequests();
+  },
+);
+
 it('withholds the link and reversal when the original credit belongs to another tenant', async () => {
   items = [];
   detailResponse = () =>
     Response.json({ ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' });
   transactionResponse = () => Response.json({ ...topUp, organizationId: 'ORG-B' });
-  const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+  const html = await render({
+    ctx: pageContext(session()),
+    paymentId: payment.id,
+    paymentView: 'reversal',
+  });
+  expect(html).not.toMatch(/مشاهدهٔ سند برگشت|id="payment-reversal"/);
   expect(html).toContain(creditUnknown);
   expect(html).not.toContain(creditPosted);
   expect(html).toContain(reversalUnknown);
   expect(html).not.toContain(reversalPosted);
   expect(html).not.toMatch(/\/transactions\/|ORG-B|TXN-A|بازپرداخت تکمیل شد/);
+  expectReadOnlyRequests();
+});
+
+it('revalidates one posting on open and refresh without exposing private journal fields', async () => {
+  const query = {
+    ctx: pageContext(session()),
+    status: 'SETTLED',
+    transactionType: 'WALLET_TOP_UP',
+    cursor: 'TXN-Z',
+    paymentId: payment.id,
+  };
+  const posted = {
+    ...reconciled,
+    capturedAt: createdAt,
+    refundJournal: 'POSTED',
+    reversalJournalId: 'JRN-PRIVATE',
+    reversalReason: 'private-reason',
+  };
+  items = [posted];
+  detailResponse = () => Response.json(posted);
+  const html = await render({ ...query, returnTo: 'https://other.test', flash: 'private-flash' });
+  const target = reversalTarget(html);
+  expect(target).toEqual({ ...query, paymentView: 'reversal' });
+  expect(html).not.toContain('id="payment-reversal"');
+  const opened = await render(target);
+  const refresh = historyRefreshFields(opened);
+  expect(refresh).toEqual({ ...target, paymentRefresh: 'true' });
+  const replay = await render(refresh);
+  for (const current of [opened, replay]) {
+    expectOriginalCreditLink(current, '&status=SETTLED&transactionType=WALLET_TOP_UP&cursor=TXN-Z');
+    expect(current.match(/id="payment-reversal"/g)).toHaveLength(1);
+    const receipt = current.split('id="payment-reversal"')[1]?.split('</section>')[0] ?? '';
+    expect(receipt).toContain(formatJalaliDateTime(reconciled.refundJournalPostedAt));
+    expect(receipt).not.toContain(formatJalaliDateTime(reconciled.refundedAt));
+    expect(receipt).toContain(formatMoney(payment.amountMinor));
+    expect(current).toContain('بستن جزئیات سند برگشت');
+    expect(current).not.toMatch(/private-|other\.test|JRN-PRIVATE/);
+  }
+  detailResponse = () => Response.json({ ...posted, refundJournal: null });
+  const stale = await render({
+    ...target,
+    refundJournal: 'POSTED',
+    refundJournalPostedAt: posted.refundJournalPostedAt,
+  });
+  expect(stale).toContain(reversalUnknown);
+  expect(stale).not.toMatch(/مشاهدهٔ سند برگشت|id="payment-reversal"|بازپرداخت تکمیل شد/);
+  expect(detailReads()).toHaveLength(4);
+  expect(creditReads()).toHaveLength(4);
   expectReadOnlyRequests();
 });
 
@@ -747,11 +852,17 @@ it('reopens the same payment after fixture reconciliation removes it from pendin
   };
   const capture = `زمان تأیید پرداخت ${formatJalaliDateTime(awaitingReversal.capturedAt)}`;
   items = [awaitingReversal];
-  detailResponse = () => Response.json({ ...awaitingReversal, refundJournal: 'POSTED' });
+  detailResponse = () =>
+    Response.json({
+      ...awaitingReversal,
+      refundJournal: 'POSTED',
+      refundJournalPostedAt: reconciled.refundJournalPostedAt,
+    });
   const capturedUtc = '2026-10-10T09:30:00.000Z';
   transactionResponse = () =>
     Response.json({ ...topUp, occurredAt: capturedUtc, settledAt: capturedUtc });
-  const before = await render(query);
+  const before = await render({ ...query, paymentView: 'reversal' });
+  expect(before).not.toMatch(/مشاهدهٔ سند برگشت|id="payment-reversal"/);
   expect(before).not.toContain(reversalPosted);
   expect(before).not.toContain(reversalUnknown);
   expect(before).toContain('در انتظار ثبت سند برگشت در دفتر کل');

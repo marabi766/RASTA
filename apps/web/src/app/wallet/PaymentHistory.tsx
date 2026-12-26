@@ -22,7 +22,7 @@ import {
   TableScroll,
 } from '@/ui';
 import { PaymentIdField } from './PaymentIdField';
-import { walletFilters } from './transaction-navigation';
+import { REVERSAL_VIEW, walletFilters, walletReversalHref } from './transaction-navigation';
 
 const HISTORY = '/wallet#payment-history';
 export const PAYMENT_REFRESH_FORM_ID = 'wallet-payment-refresh';
@@ -79,9 +79,11 @@ function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
 function PaymentDetailView({
   result,
   transactionHref,
+  reversal,
 }: {
   result: ReadResult<PaymentDetail>;
   transactionHref: (id: string) => string;
+  reversal?: { open: boolean; href: string };
 }): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
@@ -132,15 +134,48 @@ function PaymentDetailView({
           {row.originalCredit === 'POSTED' && (
             <>
               <p>افزایش موجودی کیف پول بابت این پرداخت ثبت شد.</p>
-              <ButtonLink tone="secondary" href={transactionHref(row.verifiedTransactionId)}>
-                مشاهدهٔ تراکنش اصلی افزایش موجودی
-              </ButtonLink>
+              {row.refundJournal === 'POSTED' && <p>سند برگشت این پرداخت در دفتر کل ثبت شد.</p>}
+              <div className="flex flex-wrap gap-2">
+                <ButtonLink tone="secondary" href={transactionHref(row.verifiedTransactionId)}>
+                  مشاهدهٔ تراکنش اصلی افزایش موجودی
+                </ButtonLink>
+                {row.refundJournal === 'POSTED' && reversal && (
+                  <ButtonLink tone="secondary" href={reversal.href}>
+                    {reversal.open ? 'بستن جزئیات سند برگشت' : 'مشاهدهٔ سند برگشت'}
+                  </ButtonLink>
+                )}
+              </div>
             </>
           )}
           {row.originalCredit === 'UNVERIFIED' && (
             <Alert>ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.</Alert>
           )}
-          {row.refundJournal === 'POSTED' && <p>سند برگشت این پرداخت در دفتر کل ثبت شد.</p>}
+          {row.refundJournal === 'POSTED' && reversal?.open && (
+            <section
+              id="payment-reversal"
+              aria-labelledby="payment-reversal-title"
+              tabIndex={-1}
+              className="space-y-2 rounded-lg border border-border p-3"
+            >
+              <h4 id="payment-reversal-title" className="font-semibold">
+                سند برگشت افزایش موجودی
+              </h4>
+              <dl className="grid gap-2 sm:grid-cols-2">
+                <div>
+                  <dt className="text-sm text-content-muted">زمان ثبت سند برگشت</dt>
+                  <dd>{formatJalaliDateTime(row.refundJournalPostedAt)}</dd>
+                </div>
+                <div>
+                  <dt className="text-sm text-content-muted">مبلغ کسرشده از کیف پول</dt>
+                  <dd>{formatMoney(row.amountMinor)}</dd>
+                </div>
+              </dl>
+              <p>
+                این سند افزایش موجودی همین پرداخت را برگردانده است. تراکنش اصلی همچنان تسویه‌شده
+                است.
+              </p>
+            </section>
+          )}
           {row.refundJournal === 'UNVERIFIED' && (
             <Alert tone="warning">ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.</Alert>
           )}
@@ -247,6 +282,7 @@ export function PaymentHistory({
   mode,
   restarted,
   refreshRequested,
+  showReversal,
 }: {
   result: ReadResult<PaymentPage>;
   offerLookup: boolean;
@@ -261,6 +297,7 @@ export function PaymentHistory({
   mode: PaymentHistoryFilter;
   restarted: boolean;
   refreshRequested: boolean;
+  showReversal: boolean;
 }): JSX.Element {
   const page = result.kind === 'OK' ? result.data : undefined;
   const filters = walletFilters(transactions);
@@ -273,12 +310,22 @@ export function PaymentHistory({
   };
   const current = { ...filter, paymentCursor: page?.cursor ?? retryCursor };
   const retry = refreshPaymentId && selection?.result.kind !== 'OK';
-  const refreshSelection =
-    paymentTransactionId && refreshPaymentId
+  const refreshSelection = !refreshPaymentId
+    ? undefined
+    : paymentTransactionId
       ? { paymentTransactionId }
-      : review && refreshPaymentId
-        ? review.fields
-        : { paymentId: refreshPaymentId };
+      : (review?.fields ?? { paymentId: refreshPaymentId });
+  const reversal =
+    refreshSelection &&
+    selection?.result.kind === 'OK' &&
+    selection.result.data.refundJournal === 'POSTED'
+      ? {
+          open: showReversal,
+          href: showReversal
+            ? contextHref(context, HISTORY, { ...current, ...refreshSelection })
+            : walletReversalHref(context, current, refreshSelection),
+        }
+      : undefined;
   // An identical GET with a fragment can stay in the current document.
   // Alternate a UI-only flag so each submit reads the wallet again.
   const paymentRefresh = refreshRequested ? undefined : 'true';
@@ -320,7 +367,12 @@ export function PaymentHistory({
           </ButtonLink>
           <form id={PAYMENT_REFRESH_FORM_ID} method="get" action={HISTORY}>
             <ContextField context={context} />
-            {historyFields({ ...current, ...refreshSelection, paymentRefresh })}
+            {historyFields({
+              ...current,
+              ...refreshSelection,
+              paymentView: reversal?.open ? REVERSAL_VIEW : undefined,
+              paymentRefresh,
+            })}
             <Button type="submit" tone="secondary">
               {retry ? 'تلاش دوباره برای دریافت وضعیت پرداخت' : 'به‌روزرسانی وضعیت'}
             </Button>
@@ -354,6 +406,7 @@ export function PaymentHistory({
       {selection && (
         <PaymentDetailView
           result={selection.result}
+          reversal={reversal}
           transactionHref={(id) =>
             contextHref(context, `/transactions/${encodeURIComponent(id)}`, {
               from: 'wallet',

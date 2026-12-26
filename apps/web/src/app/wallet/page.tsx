@@ -25,6 +25,7 @@ import {
 } from '@/server/payment-intents';
 import { fetchRefundPaymentTarget, mayReadRefundQueue } from '@/server/refund-reconciliation';
 import { PAYMENT_REFRESH_FORM_ID, PaymentHistory } from './PaymentHistory';
+import { REVERSAL_VIEW } from './transaction-navigation';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
@@ -263,6 +264,7 @@ export default async function WalletPage({
         context={context}
         mode={filter}
         refreshRequested={params.paymentRefresh === 'true'}
+        showReversal={params.paymentView === REVERSAL_VIEW}
         restarted={filter !== 'all' && !!cursor && payments.kind === 'OK' && !payments.data.cursor}
       />
     </>,
