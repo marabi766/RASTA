@@ -320,10 +320,12 @@ export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): bo
 const publicQuoteSchema = insuranceComparisonSchema.extend({
   coverageOverlap: z.literal(true).optional(),
 });
+const opaqueBinding = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const quoteResponseSchema = publicQuoteSchema.extend({
-  ownershipBinding: z
-    .string()
-    .regex(/^[A-Za-z0-9_-]{43}$/)
+  ownershipBinding: opaqueBinding.optional(),
+  saleBindings: z
+    .strictObject({ sampleA: opaqueBinding, sampleB: opaqueBinding })
+    .refine(({ sampleA, sampleB }) => sampleA !== sampleB)
     .optional(),
 });
 type InsuranceQuoteResponse = z.infer<typeof quoteResponseSchema>;
@@ -382,15 +384,17 @@ export function insuranceComparisonSchemaFor(
   clock: () => Date,
   renewal?: InsurancePolicySummary,
 ): typeof quoteResponseSchema {
-  return quoteResponseSchema.refine(({ window, coverageOverlap, ownershipBinding }) => {
-    if (!renewal && ownershipBinding) return false;
-    const now = clock();
-    if (renewal && (coverageOverlap || !canPreviewRenewal(renewal, now))) return false;
-    const expected = renewal
-      ? renewalStart(renewal.validTo)
-      : new Date(now).setUTCHours(24, 0, 0, 0);
-    return Date.parse(window.validFrom) === expected;
-  });
+  return quoteResponseSchema.refine(
+    ({ window, coverageOverlap, ownershipBinding, saleBindings }) => {
+      if (renewal ? saleBindings : ownershipBinding) return false;
+      const now = clock();
+      if (renewal && (coverageOverlap || !canPreviewRenewal(renewal, now))) return false;
+      const expected = renewal
+        ? renewalStart(renewal.validTo)
+        : new Date(now).setUTCHours(24, 0, 0, 0);
+      return Date.parse(window.validFrom) === expected;
+    },
+  );
 }
 
 function insuranceEnabled(): boolean {
@@ -654,6 +658,7 @@ const storedOffer = z.strictObject({
 });
 const newSaleTerms = storedOffer.extend({
   coverageOverlap: publicQuoteSchema.shape.coverageOverlap,
+  adapterBinding: opaqueBinding.optional(),
 });
 const renewalTerms = storedOffer.extend({
   ownershipBinding: quoteResponseSchema.shape.ownershipBinding.unwrap(),
@@ -808,6 +813,15 @@ export function insuranceComparisonTarget(
   };
 }
 
+// Only the selected binding belongs in the digest and encrypted status reference.
+function selectedAdapter(
+  data: InsuranceQuoteResponse | RestoredTerms,
+  sample: Sample,
+): string | undefined {
+  if ('offers' in data) return data.saleBindings?.[sample];
+  return 'adapterBinding' in data ? data.adapterBinding : undefined;
+}
+
 // Bind the disclosed gap or overlap even if dates and prices stay the same.
 // The current policy must still match, including for a restored receipt.
 function termsDigest(
@@ -818,6 +832,7 @@ function termsDigest(
 ): string {
   const offer = 'offers' in data ? data.offers[sample] : data.offer;
   const ownershipBinding = 'ownershipBinding' in data ? data.ownershipBinding : undefined;
+  const adapterBinding = selectedAdapter(data, sample);
   return createHash('sha256')
     .update(
       JSON.stringify([
@@ -826,6 +841,7 @@ function termsDigest(
         // Keep the two empty date slots for existing new-policy selections.
         ...(renewal ? [currentTerms(renewal), ownershipBinding] : [null, null]),
         ...('coverageOverlap' in data && data.coverageOverlap ? [data.coverageOverlap] : []),
+        ...(adapterBinding ? [adapterBinding] : []),
       ]),
     )
     .digest('base64url');
@@ -1029,7 +1045,14 @@ export async function reviewInsuranceQuote(
       ...command,
       ...(renewal
         ? { renewalTerms: { window, offer, ownershipBinding } }
-        : { newSaleTerms: { window, offer, coverageOverlap } }),
+        : {
+            newSaleTerms: {
+              window,
+              offer,
+              coverageOverlap,
+              adapterBinding: selectedAdapter(result.data, sample),
+            },
+          }),
     })
       .setProtectedHeader(RECOVERY_HEADER)
       .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
@@ -1123,10 +1146,11 @@ export async function confirmInsuranceSimulation(
   }
 
   const reviewed = { sample, window: data.window, offer };
+  const adapterBinding = selectedAdapter(data, sample);
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
-      selection: { kind: 'REVIEWED', ...reviewed },
+      selection: { kind: 'REVIEWED', ...reviewed, ...(adapterBinding && { adapterBinding }) },
       receipt: 'BOUND_V1',
       ...(operation === 'NEW_SALE_STATUS' && { operation }),
       ...(renewal && {
@@ -1160,6 +1184,7 @@ export async function confirmInsuranceSimulation(
             offer.currency,
             offer.premiumMinor,
             offer.deductibleMinor,
+            ...(adapterBinding ? [adapterBinding] : []),
             ...(renewal ? [renewal.id, ownershipBinding] : []),
           ]),
         )
