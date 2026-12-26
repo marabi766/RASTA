@@ -11,13 +11,14 @@ import {
 import { matchesCompletion } from './purchase-dispatcher';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
-/** Trusted temporary fixture storage only. One pending batch per tenant.
- * create and remove must be atomic, with remove conditional on the exact
- * original bytes. The local adapter lives in test/reward-pending-store.fixture.ts.
+/** Trusted temporary fixture storage only. One pending record per tenant.
+ * Writes must be atomic. Replace and remove compare the exact original
+ * bytes. The local adapter lives in test/reward-pending-store.fixture.ts.
  * Never attach a production store or accept external input. */
 export interface PendingFixtureStore {
   read(organizationId: string): string | null;
   create(organizationId: string, record: string): boolean;
+  replace(organizationId: string, expected: string, record: string): boolean;
   remove(organizationId: string, expected: string): boolean;
 }
 
