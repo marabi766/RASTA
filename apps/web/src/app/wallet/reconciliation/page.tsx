@@ -10,6 +10,7 @@ import { currentSession } from '@/server/current-session';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import {
+  ALL_PROPOSALS,
   fetchRefundQueue,
   proposalOffer,
   reconciliationOffer,
@@ -57,33 +58,47 @@ function LocalTime({ instant }: { instant: string }): JSX.Element {
 function ReconciliationHistory({
   action,
   detail,
-  awaitingReview,
+  pendingOnly,
+  historyHref,
   paymentHref,
 }: {
   detail: RefundDetail;
-  awaitingReview: boolean;
+  pendingOnly: boolean;
   action: JSX.Element | null;
+  historyHref?: string;
   paymentHref?: string;
 }): JSX.Element {
+  const hasPriorProposals =
+    detail.earlierRejections.length > 0 ||
+    detail.proposals.some(({ status }) => status === 'REJECTED');
   return (
     <Section
       headingId={DETAIL_HEADING}
       actions={
-        paymentHref && (
-          <ButtonLink tone="secondary" href={paymentHref}>
-            مشاهدهٔ پرداخت در کیف پول
-          </ButtonLink>
+        (historyHref || paymentHref) && (
+          <div className="flex flex-wrap gap-2">
+            {historyHref && (
+              <ButtonLink tone="secondary" href={historyHref}>
+                {pendingOnly ? 'مشاهدهٔ همهٔ پیشنهادها' : 'بازگشت به پیشنهاد در انتظار تأیید'}
+              </ButtonLink>
+            )}
+            {paymentHref && (
+              <ButtonLink tone="secondary" href={paymentHref}>
+                مشاهدهٔ پرداخت در کیف پول
+              </ButtonLink>
+            )}
+          </div>
         )
       }
       title={
         <>
-          {awaitingReview ? 'پیشنهاد در انتظار تأیید برای پرداخت' : 'سابقهٔ پیشنهادها برای پرداخت'}{' '}
+          {pendingOnly ? 'پیشنهاد در انتظار تأیید برای پرداخت' : 'سابقهٔ پیشنهادها برای پرداخت'}{' '}
           <Identifier>{detail.paymentIntentId}</Identifier>
         </>
       }
       description={
-        awaitingReview
-          ? 'برای دیدن سابقهٔ پیشنهادها، همهٔ بازپرداخت‌ها را انتخاب کنید و جزئیات پرداخت را باز کنید.'
+        historyHref
+          ? 'فقط پیشنهاد در انتظار تأیید قابل رسیدگی است. پیشنهادهای ردشده فقط برای مشاهده‌اند.'
           : 'اقدام‌های این صفحه فقط برای نوبت فعلی ارجاع هستند.'
       }
     >
@@ -92,7 +107,10 @@ function ReconciliationHistory({
           نتیجهٔ گزارش‌شده بر پایهٔ شواهد هر پیشنهاد است و به معنی تأیید تسویه نیست.
         </p>
       )}
-      {!awaitingReview && <h3 className="font-semibold">پیشنهادهای نوبت فعلی</h3>}
+      {historyHref && !pendingOnly && !hasPriorProposals && (
+        <p className="text-sm text-content-muted">برای این مورد پیشنهاد قبلی ثبت نشده است.</p>
+      )}
+      {!pendingOnly && <h3 className="font-semibold">پیشنهادهای نوبت فعلی</h3>}
       {detail.proposals.length === 0 ? (
         <p>برای این نوبت ارجاع پیشنهادی ثبت نشده است.</p>
       ) : (
@@ -167,6 +185,7 @@ function Queue({
   selection,
   kind,
   awaitingReview,
+  showHistory,
 }: {
   result: RefundQueue;
   mode: DemoMode;
@@ -175,8 +194,10 @@ function Queue({
   selection: string | undefined;
   kind: keyof typeof KIND_LABELS | undefined;
   awaitingReview: boolean;
+  showHistory: boolean;
   action: JSX.Element | null;
 }): JSX.Element {
+  const queueParams = { awaitingReview: awaitingReview ? 'true' : undefined, kind, cursor };
   switch (result.kind) {
     case 'FORBIDDEN':
       return <NoAccessState />;
@@ -190,11 +211,20 @@ function Queue({
     case 'UNAVAILABLE':
     case 'MALFORMED':
       return (
-        <ErrorState
-          title="دریافت صف بازپرداخت‌ها ممکن نشد"
-          correlationId={result.correlationId}
-          code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
-        />
+        <>
+          <ErrorState
+            title={
+              showHistory ? 'دریافت سابقهٔ پیشنهادها ممکن نشد' : 'دریافت صف بازپرداخت‌ها ممکن نشد'
+            }
+            correlationId={result.correlationId}
+            code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
+          />
+          {showHistory && (
+            <ButtonLink tone="secondary" href={contextHref(context, PATH, queueParams)}>
+              بازگشت به صف در انتظار تأیید
+            </ButtonLink>
+          )}
+        </>
       );
     case 'OK':
       return (
@@ -209,7 +239,16 @@ function Queue({
             <ReconciliationHistory
               action={action}
               detail={result.detail}
-              awaitingReview={awaitingReview}
+              pendingOnly={awaitingReview && !showHistory}
+              historyHref={
+                awaitingReview && selection
+                  ? contextHref(context, `${PATH}#${DETAIL_HEADING}`, {
+                      ...queueParams,
+                      selection,
+                      history: showHistory ? undefined : ALL_PROPOSALS,
+                    })
+                  : undefined
+              }
               paymentHref={
                 mode === 'SIMULATED' && selection
                   ? contextHref(context, '/wallet#payment-history', {
@@ -263,9 +302,7 @@ function Queue({
                         <ButtonLink
                           tone="secondary"
                           href={contextHref(context, `${PATH}#${DETAIL_HEADING}`, {
-                            awaitingReview: awaitingReview ? 'true' : undefined,
-                            kind,
-                            cursor,
+                            ...queueParams,
                             selection: row.selection,
                           })}
                           aria-label={`مشاهدهٔ جزئیات بازپرداخت ${row.paymentIntentId}`}
@@ -299,6 +336,7 @@ export default async function ReconciliationPage({
   const context = pageContext(session);
   const kind = refundKind.safeParse(page.params.kind).data;
   const awaitingReview = page.params.awaitingReview === 'true';
+  const showHistory = page.params.history === ALL_PROPOSALS;
   const { cursor, selection } = page.params;
 
   return (
@@ -398,6 +436,7 @@ export default async function ReconciliationPage({
         mode={mode}
         context={context}
         awaitingReview={awaitingReview}
+        showHistory={showHistory}
         cursor={typeof cursor === 'string' ? cursor : undefined}
         selection={typeof selection === 'string' ? selection : undefined}
       />
@@ -413,7 +452,12 @@ export default async function ReconciliationPage({
           {typeof selection === 'string' && (
             <input type="hidden" name="selection" value={selection} />
           )}
-          <Button type="submit">تلاش دوباره برای دریافت صف</Button>
+          {showHistory && <input type="hidden" name="history" value={ALL_PROPOSALS} />}
+          <Button type="submit">
+            {showHistory
+              ? 'تلاش دوباره برای دریافت سابقهٔ پیشنهادها'
+              : 'تلاش دوباره برای دریافت صف'}
+          </Button>
         </form>
       )}
       {result.kind !== 'FORBIDDEN' && (

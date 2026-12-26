@@ -32,6 +32,8 @@ const decisionTicket = z.object({
   submissionId: z.string(),
 });
 const reviewFlag = z.enum(['true', 'false']).optional();
+export const ALL_PROPOSALS = 'all';
+const historyView = z.literal(ALL_PROPOSALS).optional();
 const refundPaymentFields = z.object({
   refundSelection: z.string(),
   refundCursor: z.string().optional(),
@@ -396,7 +398,8 @@ export async function fetchRefundQueue(
 
   const flag = reviewFlag.safeParse(page.params.awaitingReview);
   const filter = refundKind.optional().safeParse(page.params.kind);
-  if (!flag.success || !filter.success) return { kind: 'STALE' };
+  const history = historyView.safeParse(page.params.history);
+  if (!flag.success || !filter.success || !history.success) return { kind: 'STALE' };
   const kind = filter.data;
   const awaitingReview = flag.data === 'true';
   // Keep existing full-queue links valid. A task may belong to both queues.
@@ -415,6 +418,8 @@ export async function fetchRefundQueue(
   const purpose = `${SELECTION_PURPOSE}${scope}:${query.get('cursor') ?? ''}`;
   const selection = verifyPayload(session, purpose, page.params.selection, selectionPayload);
   if (page.params.selection !== undefined && !selection) return { kind: 'STALE' };
+  // History changes the projection of one verified pending case, never the queue scope.
+  if (history.data && (!awaitingReview || !selection)) return { kind: 'STALE' };
 
   try {
     // The operator scopes both cursor lookup and rows to the acting tenant.
@@ -448,7 +453,7 @@ export async function fetchRefundQueue(
       if (awaitingReview) {
         const proposals = detail.proposals.filter((entry) => entry.status === 'PENDING_APPROVAL');
         if (!proposals.length) return { kind: 'STALE' };
-        detail = { ...detail, proposals, earlierRejections: [] };
+        if (!history.data) detail = { ...detail, proposals, earlierRejections: [] };
       }
     }
     return {

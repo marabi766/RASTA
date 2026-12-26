@@ -108,6 +108,15 @@ const earlier = {
   providerOutcome: 'REFUNDED',
 };
 const earlierHeading = 'پیشنهادهای ردشده در ارجاع‌های قبلی';
+const pendingWithHistory = {
+  ...detail(),
+  requeues: [requeue],
+  resolutions: [
+    { ...pending, id: 'PRR_' + '2'.repeat(26), proposedAt: '2026-10-10T10:30:00.000Z' },
+    { ...rejected, providerOutcome: 'DECLINED' },
+    earlier,
+  ],
+};
 
 function session(organizationId = 'ORG-A', roles = ['UNION_ADMIN']): WebSession {
   return {
@@ -336,15 +345,7 @@ it('uses API membership for mixed queues and drops a rejected review on refresh'
   expect(requests.at(-2)?.url.search).toBe('?limit=10&awaitingReview=true');
   const params = selected(filtered);
   expect(params.awaitingReview).toBe('true');
-  detailResponse = {
-    ...detail(),
-    requeues: [requeue],
-    resolutions: [
-      { ...pending, id: 'PRR_' + '2'.repeat(26), proposedAt: '2026-10-10T10:30:00.000Z' },
-      { ...rejected, providerOutcome: 'DECLINED' },
-      earlier,
-    ],
-  };
+  detailResponse = pendingWithHistory;
   const open = await render(params);
   expect(open).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
   expect(open).toContain('طبق ادعای پیشنهاددهنده، درخواست بازپرداخت به ارائه‌دهنده نرسیده است');
@@ -402,6 +403,214 @@ const refundPage = {
   items: newerPage.items.map((item) => ({ ...item, kind: 'REFUND' })),
 };
 const refundOnly = { ...empty, items: [items[0]] };
+
+function follow(html: string, label: string, target: string): Record<string, string> {
+  const link = html.match(/<a\b[^>]*>.*?<\/a>/gs)?.find((anchor) => anchor.includes(label));
+  const href = link?.match(/href="([^"]+)"/)?.[1];
+  if (!href) throw new Error('Missing link: ' + label);
+  expect(href).not.toMatch(/PAY-|PRT_|PRR_|PRQ_|private-|ticket|paymentId/);
+  const url = new URL(href.replaceAll('&amp;', '&'), 'http://portal.test');
+  expect(url.pathname + url.hash).toBe(target);
+  return Object.fromEntries(url.searchParams);
+}
+
+async function offPageReview(): Promise<Record<string, string>> {
+  reviewResponse = refundPage;
+  const next = paging(
+    await render({ ctx: pageContext(actor), awaitingReview: 'true', kind: 'REFUND' }),
+  );
+  reviewResponse = refundOnly;
+  return selected(await render(next));
+}
+
+describe('proposal history from a pending refund', () => {
+  const path = '/wallet/reconciliation#refund-detail';
+  const openLabel = 'مشاهدهٔ همهٔ پیشنهادها';
+  const backLabel = 'بازگشت به پیشنهاد در انتظار تأیید';
+  const retryLabel = 'تلاش دوباره برای دریافت سابقهٔ پیشنهادها';
+  const noPriorProposals = 'برای این مورد پیشنهاد قبلی ثبت نشده است.';
+
+  beforeEach(() => {
+    actor = asResolver();
+    response = refundPage; // The selected payment is absent from the first unfiltered page.
+    detailResponse = pendingWithHistory;
+  });
+
+  async function historyLink(): Promise<Record<string, string>> {
+    return follow(await render(await offPageReview(), true), openLabel, path);
+  }
+
+  it('opens both rounds on the same filtered page and returns to the same pending decision', async () => {
+    const origin = await offPageReview();
+    const current = await render(origin, true);
+    const submission = decisionForm(current).get('submission');
+    const target = follow(current, openLabel, path);
+    expect(target).toEqual({ ...origin, history: 'all' });
+    const count = requests.length;
+    const history = await render(target, true);
+    expect(requests.slice(count).map(({ url }) => url.pathname + url.search)).toEqual([
+      QUEUE + '?limit=10&awaitingReview=true&kind=REFUND&cursor=' + refundPage.nextCursor,
+      detailPath(0),
+      DISCLOSURE,
+    ]);
+    expect(history).toContain('سابقهٔ پیشنهادها برای پرداخت');
+    expect(history).toContain('PAY-A-0');
+    expect(history).toContain('به معنی تأیید تسویه نیست');
+    expect(history).toContain('ارائه‌دهنده درخواست بازپرداخت را رد کرده است');
+    expect(history).toContain(earlierHeading);
+    expect(history).not.toContain(noPriorProposals);
+    expect(detailTimes(history)).toEqual([
+      pendingWithHistory.resolutions[0]!.proposedAt,
+      proposedAt,
+      decidedAt,
+      earlier.decidedAt,
+      requeue.createdAt,
+    ]);
+    expect(history).toContain('دلیل رد پیشنهاد');
+    expect(history).not.toMatch(/بازگرداندن به صف بررسی|value="approve"|PAY-FIRST|USR-SECOND/);
+    expect(decisionForm(history).getAll('submission')).toEqual([submission]);
+    const back = follow(history, backLabel, path);
+    expect(back).toEqual(origin);
+    const restored = await render(back, true);
+    expect(restored).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
+    expect(restored).not.toContain('پیشنهاد رد شده');
+    expect(restored).not.toContain(earlierHeading);
+    expect(detailTimes(restored)).toEqual([
+      pendingWithHistory.resolutions[0]!.proposedAt,
+      requeue.createdAt,
+    ]);
+    expect(decisionForm(restored).getAll('submission')).toEqual([submission]);
+    expect(follow(restored, openLabel, path)).toEqual(target);
+  });
+
+  it('distinguishes a first proposal from a failed history read without allowing self-review', async () => {
+    actor = asResolver(pending.proposedBy);
+    detailResponse = detail();
+    const origin = await offPageReview();
+    const current = await render(origin);
+    expect(current).not.toContain(noPriorProposals);
+    const history = await render(follow(current, openLabel, path));
+    expect(history).toContain(noPriorProposals);
+    expect(detailTimes(history)).toEqual([proposedAt]);
+    expect(history).not.toMatch(/دلیل رد پیشنهاد|بازگرداندن به صف بررسی|تلاش دوباره/);
+    expect(follow(history, backLabel, path)).toEqual(origin);
+  });
+
+  it('can retry unavailable history or return to the same queue without the failing detail read', async () => {
+    const target = await historyLink();
+    detailStatus = 503;
+    const failed = await render({
+      ...target,
+      paymentIntentId: 'private-id',
+      ticket: 'private-ticket',
+    });
+    expect(failed).toContain('دریافت سابقهٔ پیشنهادها ممکن نشد');
+    expect(failed).not.toMatch(/PAY-|طبق ادعای پیشنهاددهنده|حالت نمایشی/);
+    const retry = getFormFields(failed, retryLabel);
+    expect(retry).toEqual(target);
+    const back = follow(failed, 'بازگشت به صف در انتظار تأیید', '/wallet/reconciliation');
+    expect(back).toEqual({
+      ctx: target.ctx,
+      cursor: target.cursor,
+      kind: 'REFUND',
+      awaitingReview: 'true',
+    });
+    const count = requests.length;
+    expect(await render(back)).toContain('PAY-A-0');
+    expect(requests.slice(count).map(({ url }) => url.pathname)).toEqual([QUEUE, DISCLOSURE]);
+    detailStatus = 200;
+    expect(await render(retry, true)).toContain(earlierHeading);
+  });
+
+  it.each([401, 403])(
+    'withholds history, actions and retry after detail access returns %i',
+    async (code) => {
+      const target = await historyLink();
+      detailStatus = code;
+      const denied = await render(target);
+      expect(denied).toContain('دسترسی ندارید');
+      expect(denied).not.toMatch(
+        /PAY-|طبق ادعای پیشنهاددهنده|تلاش دوباره|selection=|name="selection"/,
+      );
+      expect(denied).not.toContain(backLabel);
+      expect(requests.at(-1)?.url.pathname).toBe(detailPath(0));
+    },
+  );
+
+  it('rechecks the pending case before acting on an open history after access is revoked', async () => {
+    const form = decisionForm(await render(await historyLink(), true));
+    form.set('reason', rejectionReason);
+    form.set('confirm', 'reject');
+    const count = requests.length;
+    detailStatus = 403;
+    expect(await submitRejection({ kind: 'IDLE' }, form)).toEqual({
+      kind: 'REFUSED',
+      reason: 'ACCESS',
+    });
+    expect(requests.slice(count).map(({ url }) => url.pathname + url.search)).toEqual([
+      DISCLOSURE,
+      QUEUE + '?limit=10&awaitingReview=true&kind=REFUND&cursor=' + refundPage.nextCursor,
+      detailPath(0),
+    ]);
+  });
+
+  it('keeps history read-only when the payment disclosure becomes unavailable', async () => {
+    const target = await historyLink();
+    disclosure = {};
+    const history = await render(target);
+    expect(history).toContain(earlierHeading);
+    expect(history).toContain('وضعیت شبیه‌سازی پرداخت مشخص نیست');
+    expect(history).not.toMatch(/مشاهدهٔ پرداخت در کیف پول|دلیل رد پیشنهاد|حالت نمایشی/);
+    expect(follow(history, backLabel, path)).not.toHaveProperty('history');
+  });
+
+  it('withholds the whole case if an earlier decision belongs to another payment', async () => {
+    const target = await historyLink();
+    detailResponse = {
+      ...pendingWithHistory,
+      resolutions: [pending, { ...earlier, paymentIntentId: 'PAY-B' }],
+    };
+    const history = await render(target);
+    expect(history).toContain('CONTRACT_MISMATCH');
+    expect(history).not.toMatch(/PAY-|طبق ادعای پیشنهاددهنده|مشاهدهٔ پرداخت در کیف پول/);
+    expect(
+      follow(history, 'بازگشت به صف در انتظار تأیید', '/wallet/reconciliation'),
+    ).not.toHaveProperty('selection');
+  });
+
+  it('rejects invalid history links, cross-tenant reuse and role loss before reading', async () => {
+    const target = await historyLink();
+    const count = requests.length;
+    const invalidLinks: Record<string, string | string[]>[] = [
+      { ctx: pageContext(actor), awaitingReview: 'true', history: 'all' },
+      { ...target, history: ['all', 'all'] },
+      { ...target, history: 'other' },
+      { ...target, awaitingReview: 'false' },
+      { ...target, cursor: 'other' },
+      { ...target, kind: 'UNCREDITED_REFUND' },
+    ];
+    for (const params of invalidLinks) {
+      expect(await render(params)).toContain('دیگر معتبر نیست');
+    }
+    actor = asResolver('USR-SECOND', 'ORG-B');
+    expect(await render({ ...target, ctx: pageContext(actor) })).toContain('دیگر معتبر نیست');
+    actor = session('ORG-A', ['OPERATOR']);
+    expect(await render(target)).toContain('دسترسی ندارید');
+    expect(requests).toHaveLength(count);
+  });
+
+  it('requires both fresh queue membership and a still-pending decision', async () => {
+    const target = await historyLink();
+    detailResponse = { ...detail(), resolutions: [rejected, earlier], requeues: [requeue] };
+    const stale = await render(target);
+    expect(stale).toContain('دیگر معتبر نیست');
+    expect(stale).not.toMatch(/PAY-|طبق ادعای پیشنهاددهنده/);
+    reviewResponse = empty;
+    const count = requests.length;
+    expect(await render(target)).toContain('دیگر معتبر نیست');
+    expect(requests.slice(count).map(({ url }) => url.pathname)).toEqual([QUEUE]);
+  });
+});
 
 describe('payment from a reconciliation case', () => {
   const payment = {
@@ -476,26 +685,11 @@ describe('payment from a reconciliation case', () => {
     }
   });
 
-  function follow(html: string, label: string, target: string): Record<string, string> {
-    const link = html.match(/<a\b[^>]*>.*?<\/a>/gs)?.find((anchor) => anchor.includes(label));
-    const href = link?.match(/href="([^"]+)"/)?.[1];
-    if (!href) throw new Error('Missing link: ' + label);
-    expect(href).not.toMatch(/PAY-|PRT_|private-|ticket|paymentId/);
-    const url = new URL(href.replaceAll('&amp;', '&'), 'http://portal.test');
-    expect(url.pathname + url.hash).toBe(target);
-    return Object.fromEntries(url.searchParams);
-  }
-
   async function openCase(): Promise<{
     origin: Record<string, string>;
     target: Record<string, string>;
   }> {
-    reviewResponse = refundPage;
-    const next = paging(
-      await render({ ctx: pageContext(actor), awaitingReview: 'true', kind: 'REFUND' }),
-    );
-    reviewResponse = refundOnly;
-    const origin = selected(await render(next));
+    const origin = await offPageReview();
     const target = follow(
       await render(origin, true),
       'مشاهدهٔ پرداخت در کیف پول',
