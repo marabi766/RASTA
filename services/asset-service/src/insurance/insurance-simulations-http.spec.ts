@@ -776,6 +776,8 @@ describe('POST insurance-simulations', () => {
       findFirst.mockResolvedValueOnce(asset).mockResolvedValueOnce(returned);
       await submit().send(status).expect(404);
       await submit().send(status).expect(200, saved);
+      await restart(service(enabled));
+      await submit().send(status).expect(200, saved);
       expect(attempts.createMany).toHaveBeenCalledTimes(1);
       expect(attempts.updateMany).toHaveBeenCalledTimes(1);
       expect(lookup).not.toHaveBeenCalled();
@@ -789,8 +791,33 @@ describe('POST insurance-simulations', () => {
       jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
       const status = { ...body, operation: 'RENEWAL_STATUS' };
       await submit().send(status).expect(422);
+      await submit().send(status).expect(422);
       expect(attempts.updateMany).toHaveBeenCalledTimes(1);
       expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+    });
+
+    it('never completes a bound attempt when eligibility expires during lookup', async () => {
+      const body = await review();
+      const status = { ...body, operation: 'RENEWAL_STATUS' };
+      simulate.mockImplementationOnce(async function (
+        this: FixtureNewSaleProvider,
+        binding: string,
+      ) {
+        await recordReply.call(this, binding);
+        throw new Error('lost fixture reply');
+      });
+      await submit().send(body).expect(200, { status: 'UNVERIFIED' });
+      lookup.mockImplementationOnce(async function (this: FixtureNewSaleProvider, binding: string) {
+        const reply = await readReply.call(this, binding);
+        jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
+        return reply;
+      });
+      await submit().send(status).expect(422);
+      await submit().send(status).expect(422);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledTimes(1);
       expect(simulate).toHaveBeenCalledTimes(1);
     });
 

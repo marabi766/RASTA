@@ -700,9 +700,12 @@ export interface InsuranceReviewForm {
   };
 }
 
-export type InsuranceQuoteRead = ReadResult<z.infer<typeof publicQuoteSchema>> & {
-  readonly review?: InsuranceReviewForm;
-};
+export type InsuranceQuoteRead =
+  | (ReadResult<z.infer<typeof publicQuoteSchema>> & { readonly review?: InsuranceReviewForm })
+  | {
+      readonly kind: 'RECEIPT_ONLY';
+      readonly review: InsuranceReviewForm & { recoveryKey: string; renewalPolicyId: string };
+    };
 
 function uniquePolicy(
   policies: ReadResult<InsurancePolicySummary[]> | undefined,
@@ -876,6 +879,29 @@ export async function fetchInsuranceQuotes(
   assetId: string,
   renewal?: InsurancePolicySummary,
 ): Promise<InsuranceQuoteRead | undefined> {
+  // Reloading the original renewal URL may outlive the offer. Only a scoped
+  // policy from the current list can reopen the tab's existing status slot.
+  const now = new Date();
+  if (renewal && !canPreviewRenewal(renewal, now)) {
+    if (!insuranceEnabled()) return undefined;
+    if (
+      !canRecoverRenewal(renewal, now) ||
+      !canReviewInsurance(session, assetId) ||
+      !renewal.renewalRecoveryKey ||
+      renewal.renewalRecoveryKey !== insuranceRecoveryKey(session, assetId, renewal.id)
+    )
+      return { kind: 'NOT_FOUND' };
+    return {
+      kind: 'RECEIPT_ONLY',
+      review: {
+        recoveryKey: renewal.renewalRecoveryKey,
+        assetId,
+        renewalPolicyId: renewal.id,
+        csrfToken: session.csrfToken,
+        tokens: {},
+      },
+    };
+  }
   const result = await readInsuranceQuotes(session, assetId, renewal);
   if (
     !result ||
@@ -1160,6 +1186,8 @@ export async function confirmInsuranceSimulation(
       }),
     },
     submissionId,
+    // Eligibility can expire before lookup. A refused check cannot settle the original attempt.
+    unresolvedOn422: operation === 'RENEWAL_STATUS' && !!restored,
     schema: simulationReceipt,
     mapping: { paths: {} },
   });

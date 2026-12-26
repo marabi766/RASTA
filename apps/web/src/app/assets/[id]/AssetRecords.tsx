@@ -1065,7 +1065,7 @@ export function AssetRecords({
   const rejectedRenewalId =
     quotes?.kind === 'UNAVAILABLE' && quotes.status === 422 ? renewal?.id : undefined;
   const showComparison = quotes
-    ? quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND'
+    ? quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND' && quotes.kind !== 'RECEIPT_ONLY'
     : renewal === null && !!quoteLinks;
   const validComparison =
     renewal !== null &&
@@ -1090,7 +1090,8 @@ export function AssetRecords({
     renewal === undefined && review?.recoveryKey && (validComparison || recoveryOnly)
       ? { assetId: review.assetId, csrfToken: review.csrfToken }
       : undefined;
-  const canCompareHistory = !!quoteLinks && (!quotes?.review || !!review);
+  const canCompareHistory =
+    !!quoteLinks && quotes?.kind !== 'RECEIPT_ONLY' && (!quotes?.review || !!review);
   const verificationAssetId =
     canCompareHistory && quotes?.kind !== 'FORBIDDEN' && quotes?.kind !== 'NOT_FOUND'
       ? quoteLinks?.assetId
@@ -1098,6 +1099,14 @@ export function AssetRecords({
   const originalPolicy =
     renewal && policies?.kind === 'OK' && hasUniquePolicyReferences(policies.data)
       ? policies.data.find((policy) => policy.id === renewal.id)
+      : undefined;
+  const receiptPolicy =
+    quotes?.kind === 'RECEIPT_ONLY' &&
+    review?.recoveryKey &&
+    originalPolicy?.renewalRecoveryKey === review.recoveryKey &&
+    !canPreviewRenewal(originalPolicy, now) &&
+    canRecoverRenewal(originalPolicy, now)
+      ? originalPolicy
       : undefined;
   const retryableComparison = validComparison
     ? !!review && Object.values(quotes.data.offers).some((offer) => offer.status === 'UNAVAILABLE')
@@ -1210,7 +1219,27 @@ export function AssetRecords({
         </Section>
       )}
 
-      {policies && showComparison ? (
+      {receiptPolicy && review?.recoveryKey && quoteLinks ? (
+        <Section
+          headingId="insurance-quotes"
+          title="پیگیری شبیه‌سازی تمدید"
+          description="این بیمه‌نامه اکنون شرایط تمدید را ندارد. فقط وضعیت درخواست قبلی بررسی می‌شود. هیچ پرداخت، صدور یا تمدید واقعی انجام نمی‌شود."
+        >
+          <p>
+            بیمه‌نامهٔ <Identifier>{receiptPolicy.policyNumber}</Identifier>
+          </p>
+          <HistoryReceipt
+            review={review}
+            recoveryKey={review.recoveryKey}
+            allowPending
+            policyNumber={receiptPolicy.policyNumber}
+            source={renewalSource(receiptPolicy)}
+            renewalHref={policyRecordHref(quoteLinks, receiptPolicy.historyAnchor)}
+            samples={samples}
+            emptyMessage="برای پیگیری، این صفحه را در همان زبانه‌ای باز کنید که درخواست را فرستادید."
+          />
+        </Section>
+      ) : policies && showComparison ? (
         <Section
           headingId="insurance-quotes"
           title={renewal === undefined ? 'مقایسهٔ آزمایشی بیمه' : 'مقایسهٔ آزمایشی تمدید'}
