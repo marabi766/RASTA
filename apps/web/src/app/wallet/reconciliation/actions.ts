@@ -38,6 +38,17 @@ async function attempt(
     ['reason', 'ticket', SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1)
   )
     return { kind: 'INVALID' };
+  const checking = form.has('checkResolution');
+  if (
+    checking &&
+    (!retry ||
+      operation === 'requeue' ||
+      form.has('checkRequeue') ||
+      form.has('confirm') ||
+      form.get('checkResolution') !== '1' ||
+      form.getAll('checkResolution').length !== 1)
+  )
+    return { kind: 'INVALID' };
   if (form.has('checkRequeue')) {
     if (
       operation !== 'requeue' ||
@@ -50,7 +61,7 @@ async function attempt(
     const recordedAt = await readRequeueRecord(session, ticket, submissionId, reason.data);
     return recordedAt ? { kind: 'REQUEUE_RECORDED', recordedAt } : { kind: 'UNAVAILABLE' };
   }
-  if (form.get('confirm') !== operation || form.getAll('confirm').length !== 1)
+  if (!checking && (form.get('confirm') !== operation || form.getAll('confirm').length !== 1))
     return { kind: 'INVALID' };
   if (operation === 'propose') {
     if (['providerOutcome', 'evidenceReference'].some((field) => form.getAll(field).length !== 1))
@@ -61,10 +72,10 @@ async function attempt(
       reason: reason.data,
     });
     if (!observation.success) return { kind: 'INVALID' };
-    return proposeRefund(session, ticket, submissionId, observation.data);
+    return proposeRefund(session, ticket, submissionId, observation.data, checking);
   }
   return operation === 'reject'
-    ? rejectRefundProposal(session, ticket, submissionId, reason.data, retry)
+    ? rejectRefundProposal(session, ticket, submissionId, reason.data, retry, checking)
     : requeueRefund(session, ticket, submissionId, reason.data);
 }
 
@@ -80,12 +91,14 @@ async function submit(
     form,
     () => attempt(form, operation, previous.kind === 'UNCONFIRMED'),
     (correlationId, state) =>
-      state.kind === 'CONFIRMED' || state.kind === 'REQUEUE_RECORDED'
+      state.kind === 'CONFIRMED' ||
+      state.kind === 'REQUEUE_RECORDED' ||
+      state.kind === 'RESOLUTION_RECORDED'
         ? state
         : {
             kind: 'UNCONFIRMED',
             correlationId,
-            ...(form.has('checkRequeue') && { checked: true }),
+            ...((form.has('checkRequeue') || form.has('checkResolution')) && { checked: true }),
           },
   );
 }

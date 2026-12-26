@@ -2232,6 +2232,35 @@ describe('second resolver rejection', () => {
     }
   });
 
+  it('checks a timed-out rejection by its bound reference without resubmitting or exposing evidence', async () => {
+    const form = await rejectionForm();
+    onReject = jest.fn(() => new Response(null, { status: 504 }));
+    const lost = await submitRejection(idle, form);
+    expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    form.delete('confirm');
+    form.set('checkResolution', '1');
+    const record = receipt;
+    for (const resolutions of [
+      [{ ...record, evidenceReference: 'private-other' }],
+      [record, record],
+    ]) {
+      detailResponse = { ...detail(), resolutions };
+      expect(await submitRejection(lost, form)).toEqual({ ...lost, checked: true });
+    }
+    detailResponse = { ...detail(), resolutions: [record] };
+    const count = requests.length;
+    actor = asResolver(resolver, 'ORG-A', ['OPERATOR']);
+    expect(await submitRejection(lost, form)).toEqual({ ...lost, checked: true });
+    expect(requests).toHaveLength(count);
+    actor = asResolver(resolver);
+    expect(await submitRejection(lost, form)).toEqual({
+      kind: 'RESOLUTION_RECORDED',
+      recordedAt: record.decidedAt,
+      submissionId: form.get('submission'),
+    });
+    expect(onReject).toHaveBeenCalledTimes(1);
+  });
+
   it('reconciles one recorded rejection after a lost reply removed the pending item', async () => {
     const form = await rejectionForm();
     onReject = jest.fn(() => {
@@ -2372,6 +2401,35 @@ describe('simulated refund proposal', () => {
       submissionId: form.get('submission'),
     });
     expect(keys).toEqual([form.get('submission'), form.get('submission')]);
+  });
+
+  it('checks a timed-out proposal by its bound reference without resubmitting or exposing evidence', async () => {
+    const form = await proposalForm();
+    onPropose = jest.fn(() => new Response(null, { status: 504 }));
+    const lost = await submitProposal(idle, form);
+    expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    form.delete('confirm');
+    form.set('checkResolution', '1');
+    const record = { ...rejected, proposedBy: resolver };
+    for (const resolutions of [
+      [{ ...record, evidenceReference: 'private-other' }],
+      [record, record],
+    ]) {
+      detailResponse = { ...open, resolutions };
+      expect(await submitProposal(lost, form)).toEqual({ ...lost, checked: true });
+    }
+    detailResponse = { ...open, resolutions: [record] };
+    const count = requests.length;
+    actor = asResolver(resolver, 'ORG-A', ['OPERATOR']);
+    expect(await submitProposal(lost, form)).toEqual({ ...lost, checked: true });
+    expect(requests).toHaveLength(count);
+    actor = asResolver(resolver);
+    expect(await submitProposal(lost, form)).toEqual({
+      kind: 'RESOLUTION_RECORDED',
+      recordedAt: record.proposedAt,
+      submissionId: form.get('submission'),
+    });
+    expect(onPropose).toHaveBeenCalledTimes(1);
   });
 
   it('reconciles a lost reply only with the same pending observation from this resolver', async () => {
