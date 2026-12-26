@@ -334,7 +334,27 @@ function Queue({
   }
 }
 
-function PaymentCase({ result, mode }: { result: PaymentRefundCase; mode: DemoMode }): JSX.Element {
+function PaymentCase({
+  result,
+  mode,
+  context,
+}: {
+  result: PaymentRefundCase;
+  mode: DemoMode;
+  context: string;
+}): JSX.Element {
+  function statusForm(refundCase: string, label: string): JSX.Element {
+    return (
+      <form method="get" action={PATH} dir="rtl" className="flex justify-center">
+        <ContextField context={context} />
+        <input type="hidden" name="refundCase" value={refundCase} />
+        <Button type="submit" tone="secondary">
+          {label}
+        </Button>
+      </form>
+    );
+  }
+
   switch (result.kind) {
     case 'FORBIDDEN':
       return <NoAccessState />;
@@ -355,11 +375,16 @@ function PaymentCase({ result, mode }: { result: PaymentRefundCase; mode: DemoMo
     case 'MALFORMED':
     case 'UNAVAILABLE':
       return (
-        <ErrorState
-          title="دریافت پروندهٔ بازپرداخت ممکن نشد"
-          code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
-          correlationId={result.correlationId}
-        />
+        <div className="space-y-4" dir="rtl">
+          <ErrorState
+            title="دریافت پروندهٔ بازپرداخت ممکن نشد"
+            code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
+            correlationId={result.correlationId}
+          />
+          {result.kind === 'UNAVAILABLE' &&
+            RETRYABLE_READ_STATUSES.has(result.status) &&
+            statusForm(result.retryCase, 'تلاش دوباره برای دریافت وضعیت پرونده')}
+        </div>
       );
   }
   const { paymentIntentId } = result.selection.caseTarget;
@@ -374,6 +399,11 @@ function PaymentCase({ result, mode }: { result: PaymentRefundCase; mode: DemoMo
           </>
         }
         description="این پرونده فقط برای مشاهده است."
+        actions={
+          result.kind !== 'DONE' &&
+          mode === 'SIMULATED' &&
+          statusForm(result.selection.fields.refundCase, 'به‌روزرسانی وضعیت پرونده')
+        }
       >
         {result.kind === 'DONE' ? (
           <>
@@ -437,13 +467,14 @@ export default async function ReconciliationPage({
   );
   if (fromPayment) {
     const result = await fetchPaymentRefundCase(session, page);
+    const context = pageContext(session);
     const selection = 'selection' in result ? result.selection : undefined;
     const mode = selection ? await fetchDemoMode(session) : 'UNKNOWN';
     const walletHref =
       selection && mode === 'SIMULATED'
-        ? contextHref(pageContext(session), '/wallet#payment-history', selection.fields)
+        ? contextHref(context, '/wallet#payment-history', selection.fields)
         : undefined;
-    return shell(<PaymentCase result={result} mode={mode} />, walletHref);
+    return shell(<PaymentCase result={result} mode={mode} context={context} />, walletHref);
   }
 
   const result = await fetchRefundQueue(session, page);
