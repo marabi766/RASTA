@@ -1130,7 +1130,7 @@ describeWithKafka('event flow over Kafka', () => {
         Response.json(
           tenant === organizationId
             ? { ...policy, counts: true, organizationId, ownershipGeneration: 2 }
-            : { ...policy, counts: false, reason: 'NOT_CURRENT_OWNER' },
+            : { transferred: false, counts: false },
         ),
       );
       const manager = newUserId();
@@ -1184,7 +1184,7 @@ describeWithKafka('event flow over Kafka', () => {
         expect(worker.requests).toContainEqual({
           organizationId: event.tenantId,
           correlationId: event.correlationId,
-          url: `https://assets.example.invalid/v1/internal/assets/${policy.assetId}/insurance-policies/${policy.policyId}`,
+          url: `https://assets.example.invalid/v1/internal/assets/${policy.assetId}/insurance-policies/${policy.policyId}/notification-standing`,
         });
       }
 

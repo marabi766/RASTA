@@ -23,7 +23,7 @@ export function assetPolicyStandingReader(
   return async ({ organizationId, assetId, policyId }) => {
     const { status, body } = await internalGet(
       { ...options, from: SERVICE_NAME, to: ASSET_SERVICE },
-      `/v1/internal/assets/${encodeURIComponent(assetId)}/insurance-policies/${encodeURIComponent(policyId)}`,
+      `/v1/internal/assets/${encodeURIComponent(assetId)}/insurance-policies/${encodeURIComponent(policyId)}/notification-standing`,
       organizationId,
     ).catch((error: unknown) => {
       const timeout = error instanceof RastaError && error.code === ERROR_CODES.UPSTREAM_TIMEOUT;
@@ -40,21 +40,17 @@ export function assetPolicyStandingReader(
 }
 
 const policyIdSchema = prefixedIdSchema(ID_PREFIXES.insurancePolicy);
-const countingPolicy = policyRecordingContext.extend({
-  transferred: z.literal(false),
-  counts: z.literal(true),
-  organizationId: organizationIdSchema,
-  policyId: policyIdSchema,
-});
-
-// NOT_CURRENT_OWNER deliberately reveals no current organization.
-const notCounting = policyRecordingContext.pick({ assetId: true }).extend({
-  transferred: z.literal(false),
-  counts: z.literal(false),
-  policyId: policyIdSchema,
-  reason: z.enum(['NOT_CURRENT_OWNER', 'NOT_ACTIVE', 'NOT_FOLLOWING_VEHICLE']),
-  organizationId: organizationIdSchema.optional(),
-});
+// A negative notification standing reveals neither ownership nor whether the pair exists.
+const notificationPolicyStandingSchema = z.discriminatedUnion('counts', [
+  z.strictObject({ transferred: z.literal(false), counts: z.literal(false) }),
+  z.strictObject({
+    ...policyRecordingContext.shape,
+    transferred: z.literal(false),
+    counts: z.literal(true),
+    organizationId: organizationIdSchema,
+    policyId: policyIdSchema,
+  }),
+]);
 
 export async function isCurrentPolicyOwner(
   intent: NotificationIntent,
@@ -71,24 +67,14 @@ export async function isCurrentPolicyOwner(
     policyId: intent.subjectId,
     correlationId: intent.correlationId,
   });
-  const negative = notCounting.safeParse(response);
-  if (
-    negative.success &&
-    negative.data.assetId === assetId &&
-    negative.data.policyId === intent.subjectId &&
-    (negative.data.reason === 'NOT_CURRENT_OWNER'
-      ? negative.data.organizationId === undefined
-      : negative.data.organizationId === intent.organizationId)
-  ) {
-    return false;
-  }
-  const result = countingPolicy.safeParse(response);
+  const result = notificationPolicyStandingSchema.safeParse(response);
   if (!result.success) {
     throw new RecipientResolutionError('MALFORMED_RESPONSE', 'Invalid policy standing');
   }
   const standing = result.data;
   // The tenant can be the same again after A → B → A.
   return (
+    standing.counts &&
     standing.organizationId === intent.organizationId &&
     standing.assetId === assetId &&
     standing.policyId === intent.subjectId &&
