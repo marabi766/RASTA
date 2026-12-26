@@ -187,10 +187,12 @@ function PaymentDetailView({
 
 function Rows({
   result,
+  caseLinks,
   selected,
   openHref,
 }: {
   result: ReadResult<PaymentPage>;
+  caseLinks?: ReadonlyMap<string, string>;
   selected?: PaymentSelection;
   openHref: (id: string) => string;
 }): JSX.Element {
@@ -226,31 +228,45 @@ function Rows({
               </tr>
             </thead>
             <tbody>
-              {result.data.items.map((row) => (
-                <tr key={row.id} className="border-t border-border">
-                  <td className="p-3">
-                    <Identifier>{row.id}</Identifier>
-                  </td>
-                  <td className="p-3">{formatJalaliDateTime(row.createdAt)}</td>
-                  <td className="p-3">{formatMoney(row.amountMinor)}</td>
-                  <td className="p-3">
-                    {progressLabel(
-                      row.progress,
-                      detail?.id === row.id ? detail.refundJournal : undefined,
-                    )}
-                  </td>
-                  <td className="p-3">
-                    <ButtonLink
-                      tone="secondary"
-                      href={openHref(row.id)}
-                      aria-current={selected?.id === row.id ? 'true' : undefined}
-                      aria-label={`مشاهدهٔ پرداخت ${row.id}`}
-                    >
-                      مشاهدهٔ پرداخت
-                    </ButtonLink>
-                  </td>
-                </tr>
-              ))}
+              {result.data.items.map((row) => {
+                const caseHref = caseLinks?.get(row.id);
+                return (
+                  <tr key={row.id} className="border-t border-border">
+                    <td className="p-3">
+                      <Identifier>{row.id}</Identifier>
+                    </td>
+                    <td className="p-3">{formatJalaliDateTime(row.createdAt)}</td>
+                    <td className="p-3">{formatMoney(row.amountMinor)}</td>
+                    <td className="p-3">
+                      {progressLabel(
+                        row.progress,
+                        detail?.id === row.id ? detail.refundJournal : undefined,
+                      )}
+                    </td>
+                    <td className="p-3">
+                      <div className="flex flex-wrap gap-2">
+                        <ButtonLink
+                          tone="secondary"
+                          href={openHref(row.id)}
+                          aria-current={selected?.id === row.id ? 'true' : undefined}
+                          aria-label={`مشاهدهٔ پرداخت ${row.id}`}
+                        >
+                          مشاهدهٔ پرداخت
+                        </ButtonLink>
+                        {caseHref && (
+                          <ButtonLink
+                            tone="secondary"
+                            href={caseHref}
+                            aria-label={`مشاهدهٔ پروندهٔ بازپرداخت ${row.id}`}
+                          >
+                            مشاهدهٔ پروندهٔ بازپرداخت
+                          </ButtonLink>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </TableScroll>
@@ -270,6 +286,7 @@ function historyFields(fields: Record<string, string | undefined>): JSX.Element 
 
 export function PaymentHistory({
   result,
+  caseLinks,
   offerLookup,
   selection,
   paymentTransactionId,
@@ -285,6 +302,7 @@ export function PaymentHistory({
   showReversal,
 }: {
   result: ReadResult<PaymentPage>;
+  caseLinks?: ReadonlyMap<string, string>;
   offerLookup: boolean;
   selection?: PaymentSelection;
   paymentTransactionId?: string;
@@ -421,6 +439,7 @@ export function PaymentHistory({
       {page && page.items.length > 0 && <RefundSummary items={page.items} />}
       <Rows
         result={result}
+        caseLinks={caseLinks}
         selected={selection}
         openHref={(id) => contextHref(context, HISTORY, { ...current, paymentId: id })}
       />

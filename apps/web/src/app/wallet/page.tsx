@@ -25,7 +25,11 @@ import {
   paymentHistoryNavigation,
   paymentId,
 } from '@/server/payment-intents';
-import { fetchRefundPaymentTarget, mayReadRefundQueue } from '@/server/refund-reconciliation';
+import {
+  fetchRefundPaymentTarget,
+  mayReadRefundQueue,
+  paymentRefundCaseLinks,
+} from '@/server/refund-reconciliation';
 import { PaymentHistory } from './PaymentHistory';
 import { REVERSAL_VIEW } from './transaction-navigation';
 import { WalletScreen } from './WalletScreen';
@@ -255,6 +259,11 @@ export default async function WalletPage({
       {screen(paymentTransactionLinks(postings, selection, posting))}
       <PaymentHistory
         result={payments}
+        caseLinks={
+          scope !== 'rejected' && paymentCursor.success && payments.kind === 'OK'
+            ? paymentRefundCaseLinks(session, payments.data.items)
+            : undefined
+        }
         offerLookup={
           topUp?.kind === 'HELD' &&
           !fromReview &&

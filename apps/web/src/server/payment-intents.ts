@@ -25,14 +25,14 @@ export const paymentHistoryFilter = z
 
 export const paymentId = seedIdSchema(ID_PREFIXES.payment);
 const walletId = seedIdSchema(ID_PREFIXES.wallet);
-const pendingRefund = z.enum([
+export const pendingRefund = z.enum([
   'REFUND_REQUESTED',
   'REFUND_UNKNOWN',
   'REFUNDED_NOT_REVERSED',
   'REFUND_DECLINED_RELEASE_PENDING',
 ]);
 
-function precedes(left: string, right: string): boolean {
+export function precedes(left: string, right: string): boolean {
   const delta = Date.parse(left) - Date.parse(right);
   if (delta !== 0 || left === right) return delta < 0;
   // utcInstant allows more fractional digits than Date.parse preserves.
