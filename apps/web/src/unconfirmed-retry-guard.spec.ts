@@ -21,6 +21,8 @@
 
 import { z } from 'zod';
 
+import { signContribution } from '@/app/procurement/demands/contribution-origin';
+import { CONTRIBUTION_FIELD } from '@/app/procurement/demands/demand-form-state';
 import type { UnresolvedAttempt, UnresolvedRequest } from '@/server/unresolved-request';
 import type { SupplierBaseline } from '@/server/supplier-commands';
 import { mintCreateStamp } from '@/server/project-create-replay';
@@ -199,7 +201,7 @@ const SERVER_STORE: Readonly<
     tests: 'app/projects/[id]/need-actions.spec.ts',
   },
   'apps/web/src/app/procurement/demands/demand-actions.ts': {
-    writes: ['submitDemandRequest'],
+    writes: ['submitDemandRequest', 'submitContributionRequest'],
     exemptions: {
       releaseUnresolvedDemand: 'Explicit reconciliation; compare-and-delete, no domain write.',
     },
@@ -405,6 +407,10 @@ const DIRECT = new Map<string, unknown>([
     { kind: 'forbidden' },
   ],
   [
+    actionKey('apps/web/src/app/assets/[id]/insurance-actions.ts', 'submitRenewalRecovery'),
+    { kind: 'REFUSED', reason: 'NO_SESSION' },
+  ],
+  [
     actionKey('apps/web/src/app/assets/[id]/insurance-actions.ts', 'submitPolicyVerification'),
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
@@ -514,6 +520,28 @@ it.each(DIRECT_CASES)(
     }
   },
 );
+it('refuses a write retry key on the direct renewal receipt lookup without dispatch', async () => {
+  const { submitRenewalRecovery } = await import('@/app/assets/[id]/insurance-actions');
+  const network = jest
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValue(new Error('unexpected dispatch'));
+  try {
+    const { form } = signedSubmission();
+    await expect(submitRenewalRecovery('AST_1', 'POL_1', form)).resolves.toEqual({
+      kind: 'UNAVAILABLE',
+    });
+    form.delete('csrf');
+    await expect(submitRenewalRecovery('AST_1', 'POL_1', form)).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'CSRF',
+    });
+    expect(network).not.toHaveBeenCalled();
+  } finally {
+    storeSession = null;
+    network.mockRestore();
+  }
+});
+
 const SHARED = CASES.filter(
   (entry) =>
     OWN_MECHANISM[entry.module] === undefined &&
@@ -749,7 +777,9 @@ type StoreMode = 'REPLAY' | 'RECONCILE' | 'PREVIOUS';
 const STORE_BEHAVIOURS: Readonly<Record<string, Readonly<Record<string, StoreMode>>>> = {
   'apps/web/src/app/projects/actions.ts': { submitCreateProject: 'REPLAY' },
   'apps/web/src/app/projects/[id]/need-add-actions.ts': { submitAddNeed: 'REPLAY' },
-  'apps/web/src/app/procurement/demands/demand-actions.ts': { submitDemandRequest: 'REPLAY' },
+  'apps/web/src/app/procurement/demands/demand-actions.ts': {
+    submitDemandRequest: 'REPLAY', submitContributionRequest: 'REPLAY',
+  },
   'apps/web/src/app/wallet/actions.ts': { submitTopUp: 'PREVIOUS' },
   'apps/web/src/app/assets/actions.ts': { submitRegisterAsset: 'PREVIOUS' },
   'apps/web/src/app/drivers/actions.ts': { submitCreateDriver: 'PREVIOUS' },
@@ -782,7 +812,12 @@ describe.each(STORE_WRITES)('$label (SERVER_STORE behaviour)', ({ action, export
   it.each(['UNCONFIRMED', 'IN_PROGRESS'])('retry of %s stays UNCONFIRMED; a held record sends nothing', async (kind) => {
     const mode = STORE_BEHAVIOURS[module]?.[exported];
     expect(mode).toBeDefined();
-    const { session, submissionId, form } = signedSubmission(exported==='submitDemandRequest'?'PROCUREMENT_USER':'OPERATOR');
+    const isContribution = exported === 'submitContributionRequest';
+    const isDemand = exported === 'submitDemandRequest' || isContribution;
+    const { session, submissionId, form } = signedSubmission(isDemand ? 'PROCUREMENT_USER' : 'OPERATOR');
+    if (isContribution) {
+      form.set(CONTRIBUTION_FIELD, signContribution(session, submissionId, { fromAggregation: 'AGG_RETRY' }));
+    }
     for (const [key, value] of new URLSearchParams(
       'title=test&operationType=test&locationDescription=test&scopeOfWork=test&estimatedCost=1000&productId=PRD_01J00000000000000000000000&quantity=1&amountMinor=1000',
     )) form.set(key, value);
@@ -823,6 +858,11 @@ describe.each(STORE_WRITES)('$label (SERVER_STORE behaviour)', ({ action, export
     expect(await action(...ids, previous, form)).toMatchObject({
       kind: 'UNCONFIRMED', ...(mode === 'PREVIOUS' ? { correlationId: 'COR-FIRST' } : {}),
     });
+    if (isContribution) {
+      expect(demandSend).toHaveBeenCalledTimes(1);
+      expect(demandSend.mock.calls[0]?.[2]).toBe(submissionId);
+      expect(network).not.toHaveBeenCalled();
+    }
     storeSession = session;
     projectSend.mockClear(); demandSend.mockClear(); needSend.mockClear(); network.mockClear();
     reserve.mockResolvedValue({ kind: 'HELD', reason: 'OTHER_REQUEST', request: record });

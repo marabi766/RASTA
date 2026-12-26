@@ -65,6 +65,20 @@ describe('the boundary', () => {
     });
   });
 
+  it('rejects unbound refund links without handing over a case, filter or target', async () => {
+    for (const fields of [
+      {},
+      { [CONTEXT_PARAM]: pageContext(inB) },
+      { [CONTEXT_PARAM]: ['invalid'] },
+    ]) {
+      const result = await pageParamsWithContext(
+        inA,
+        Promise.resolve({ ...fields, refundCase: 'opaque', kind: 'REFUND', paymentId: 'OTHER' }),
+      );
+      expect(result).toEqual({ kind: 'rejected', params: {}, rejectedRefundCase: true });
+    }
+  });
+
   it('distinguishes a bare path from a valid tag alone even with identical empty params', async () => {
     expect(await pageParamsWithContext(inA, {})).toEqual({ kind: 'bare', params: {} });
     expect(await pageParamsWithContext(inA, { [CONTEXT_PARAM]: pageContext(inA) })).toEqual({

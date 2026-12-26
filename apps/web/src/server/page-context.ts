@@ -40,6 +40,8 @@ export type PageParams = Readonly<Params>;
 export type PageParamsResult = Readonly<{
   kind: 'bare' | 'valid' | 'rejected';
   params: PageParams;
+  /** Only a refusal hint; never forward an unbound payment selection. */
+  rejectedRefundCase?: true;
 }>;
 
 /** The `release` token of each handed-over query, reachable by `releaseTokenOf` and nothing else. */
@@ -110,7 +112,14 @@ export async function pageParamsWithContext(
   session: WebSession,
   searchParams: Promise<Params> | Params,
 ): Promise<PageParamsResult> {
-  return validateQuery(session, await searchParams);
+  const query = await searchParams;
+  const result = validateQuery(session, query);
+  // A wallet deep link must not silently open the actionable queue when its
+  // context was lost. Preserve only the refusal, never the untrusted fields.
+  if (result.kind !== 'valid' && query.refundCase !== undefined) {
+    return { kind: 'rejected', params: {}, rejectedRefundCase: true };
+  }
+  return result;
 }
 
 /** `pageParams` for a query already awaited. */
