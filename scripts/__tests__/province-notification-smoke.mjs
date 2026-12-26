@@ -27,10 +27,9 @@ process.once('beforeExit', async () => {
   assert.equal(Boolean(selected), scenario !== 'missing');
   assert.equal(env.ASSET_SERVICE_URL, disabled ? undefined : selected);
 
-  const organizationId = 'ORG-SEED-1';
-  const assetId = 'AST-SEED-1';
-  const policyId = 'INS_' + ulid();
-  const ownershipGeneration = 2;
+  const { organizationId, assetId, policyId, ownershipGeneration } = JSON.parse(
+    process.env.SMOKE_POLICY_EVENT,
+  );
   const correlationId = 'COR_' + ulid();
   const event = {
     eventId: ulid(),
@@ -92,31 +91,12 @@ process.once('beforeExit', async () => {
       return { recipients: [recipient], truncated: false };
     },
   };
-  const requests = [];
+  let requests = 0;
+  let verified = 0;
   globalThis.fetch = async (input, init) => {
-    requests.push({ url: String(input), init });
-    if (scenario === 'unavailable') return Response.json({}, { status: 503 });
-    return Response.json({
-      assetId,
-      policyId,
-      organizationId: scenario === 'foreign' ? 'ORG-SEED-2' : organizationId,
-      ownershipGeneration: scenario === 'stale' ? ownershipGeneration + 1 : ownershipGeneration,
-      counts: true,
-      transferred: false,
-    });
-  };
-  const logger = { info() {}, warn() {}, error() {} };
-  const worker = factory(ResolutionWorker)(env, logger, repository, directory, tokens, rules);
-  const started = Date.now();
-  assert.equal(await worker.tick(), disabled ? 0 : 1);
-  const skipLookup = disabled || scenario === 'missing' || scenario === 'directory-unavailable';
-  assert.equal(requests.length, skipLookup ? 0 : 1);
-  if (requests.length) {
-    const [{ url, init }] = requests;
-    assert.equal(
-      url,
-      new URL(`/v1/internal/assets/${assetId}/insurance-policies/${policyId}`, selected).href,
-    );
+    requests++;
+    const path = `/v1/internal/assets/${assetId}/insurance-policies/${policyId}/notification-standing`;
+    assert.equal(String(input), new URL(path, selected).href);
     assert.equal(init.method, 'GET');
     assert.equal(init.redirect, 'manual');
     const headers = new Headers(init.headers);
@@ -126,7 +106,23 @@ process.once('beforeExit', async () => {
     assert.equal(claims.callerService, 'notification-service');
     assert.equal(claims.purpose, 'SERVICE');
     assert.equal(claims.organizationId, organizationId);
-  }
+    verified++;
+    if (scenario === 'refused') return Response.json({}, { status: 403 });
+    if (scenario === 'unavailable') return Response.json({}, { status: 503 });
+    const standing = JSON.parse(process.env.SMOKE_POLICY_STANDING);
+    // Corrupt a real response only for the two adversarial contract cases.
+    if (scenario === 'foreign') standing.organizationId = 'ORG-SEED-2';
+    if (scenario === 'detailed-negative') standing.reason = 'NOT_CURRENT_OWNER';
+    return Response.json(standing);
+  };
+  const logger = { info() {}, warn() {}, error() {} };
+  const worker = factory(ResolutionWorker)(env, logger, repository, directory, tokens, rules);
+  const started = Date.now();
+  assert.equal(await worker.tick(), disabled ? 0 : 1);
+  const skipLookup = disabled || scenario === 'missing' || scenario === 'directory-unavailable';
+  assert.equal(requests, skipLookup ? 0 : 1);
+  // The worker catches fetch errors. A failed request assertion must still fail the test.
+  assert.equal(verified, requests);
   assert.equal(queries.length, disabled ? 0 : 1);
   assert.equal(actions.length, disabled ? 0 : 1);
   if (!disabled) {
@@ -143,17 +139,20 @@ process.once('beforeExit', async () => {
       assert.equal(action.rendered.title, 'ثبت بیمه‌نامه در رستا');
       assert.match(action.rendered.body, /به معنای تأیید صدور بیمه‌نامه از سوی بیمه‌گر نیست/);
       assert.equal(action.rendered.actionPath, '/assets/' + assetId);
-    } else if (
-      scenario === 'missing' ||
-      scenario === 'unavailable' ||
-      scenario === 'directory-unavailable'
-    ) {
-      assert.equal(action.kind, 'defer');
-      assert.equal(action.reason, scenario === 'unavailable' ? 'REFUSED' : 'UNREACHABLE');
-      assert.ok(action.retryAt.getTime() > started);
-    } else {
+    } else if (['transferred', 'foreign', 'stale'].includes(scenario)) {
       assert.equal(action.kind, 'suppress');
       assert.equal(action.reason, 'NO_ELIGIBLE_RECIPIENT');
+    } else {
+      const reasons = {
+        missing: 'UNREACHABLE',
+        'directory-unavailable': 'UNREACHABLE',
+        refused: 'REFUSED',
+        unavailable: 'REFUSED',
+        'detailed-negative': 'MALFORMED_RESPONSE',
+      };
+      assert.equal(action.kind, 'defer');
+      assert.equal(action.reason, reasons[scenario]);
+      assert.ok(action.retryAt.getTime() > started);
     }
   }
   process.stdout.write('policy checked\n');

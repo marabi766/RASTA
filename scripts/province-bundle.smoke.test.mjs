@@ -36,6 +36,9 @@ const preload = readFileSync(
 const policyProbe = readFileSync(
   join(import.meta.dirname, '__tests__/province-notification-smoke.mjs'),
 ).toString('base64');
+const standingProbe = readFileSync(
+  join(import.meta.dirname, '__tests__/province-asset-standing.mjs'),
+).toString('base64');
 // Assert the expected runtime independently of the deployment planner.
 const sharedServices = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
 const partsServices = [...sharedServices, 'economic', 'marketplace', 'supplier'];
@@ -173,13 +176,11 @@ function sandboxFlags(cwd) {
   ];
 }
 
-function assertInvocation(cwd, env, args, expectedStatus, policyCase) {
-  const flags = sandboxFlags(cwd);
-  if (policyCase) flags.push('--import', 'data:text/javascript;base64,' + policyProbe);
-  const result = spawnSync(process.execPath, [...flags, 'start.mjs', ...args], {
+function runIsolated(cwd, env, args, expectedStatus) {
+  const result = spawnSync(process.execPath, [...sandboxFlags(cwd), ...args], {
     cwd,
     // Suppress the preload's deliberate Prisma probe and allow no connections.
-    env: { ...env, SMOKE_DATABASE: '', SMOKE_PORTS: '', SMOKE_POLICY_CASE: policyCase },
+    env: { ...env, SMOKE_DATABASE: '', SMOKE_PORTS: '' },
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     timeout: launchTimeout,
@@ -190,12 +191,23 @@ function assertInvocation(cwd, env, args, expectedStatus, policyCase) {
   assert.equal(result.status, expectedStatus);
   // Never include captured settings in test diagnostics, even on regression.
   const error = expectedStatus === 1 ? 'Invalid province runtime configuration.\n' : '';
-  const output = policyCase ? 'policy checked\n' : '';
-  assert.ok(result.stdout === output && result.stderr === error, 'Unexpected launcher output');
+  assert.ok(result.stderr === error, 'Unexpected launcher error');
   // The preload reports each listener, connection violation and Prisma attempt.
   const events = result.output[3].trim().split('\n');
   assert.equal(events.length, 1, 'Expected only the exit report');
   assert.ok(JSON.parse(events[0]).code === expectedStatus, 'Missing exit report');
+  return result.stdout;
+}
+
+function assertInvocation(cwd, env, args, expectedStatus, policyCase) {
+  const flags = policyCase ? ['--import', 'data:text/javascript;base64,' + policyProbe] : [];
+  const output = runIsolated(
+    cwd,
+    { ...env, SMOKE_POLICY_CASE: policyCase },
+    [...flags, 'start.mjs', ...args],
+    expectedStatus,
+  );
+  assert.ok(output === (policyCase ? 'policy checked\n' : ''), 'Unexpected launcher output');
 }
 
 test('packaged launcher --check validates settings without starting an application', async (t) => {
@@ -528,11 +540,38 @@ function trustedRuntime(rootVariable) {
   return runtime;
 }
 
+// The two deployments share only a synthetic event and a checked wire response.
+const recordedPolicy = JSON.stringify({
+  organizationId: 'ORG-SEED-1',
+  assetId: 'AST-SEED-1',
+  policyId: 'INS_' + '0'.repeat(26),
+  ownershipGeneration: 2,
+});
+
+function policyStanding(runtime, profile, scenario) {
+  const cwd = join(runtime, 'asset-service');
+  assert.equal(realpathSync(cwd), cwd);
+  checkDependencies('asset-service', cwd);
+  return runIsolated(
+    cwd,
+    {
+      RASTA_PROVINCE_PROFILE: profile,
+      SMOKE_POLICY_EVENT: recordedPolicy,
+      SMOKE_POLICY_CASE: scenario,
+    },
+    ['--import', 'data:text/javascript;base64,' + standingProbe, '--eval', ''],
+    0,
+  );
+}
+
 for (const scenario of [
   'current',
+  'transferred',
   'foreign',
   'stale',
+  'detailed-negative',
   'missing',
+  'refused',
   'unavailable',
   'directory-unavailable',
   'disabled',
@@ -548,12 +587,17 @@ for (const scenario of [
     },
     () => {
       const app = 'notification-service';
-      const cwd = join(trustedRuntime(enabled ? insuranceRoot : fullRoot), app);
+      const runtime = trustedRuntime(enabled ? insuranceRoot : fullRoot);
+      const cwd = join(runtime, app);
       assert.equal(realpathSync(cwd), cwd);
       checkDependencies(app, cwd);
       const modules = enabled ? ['insurance'] : ['parts', 'procurement', 'rfq'];
       const profile = JSON.stringify({ provinceId: 'sample', modules });
       const env = settings(app, 3200, 5432, profile);
+      env.SMOKE_POLICY_EVENT = recordedPolicy;
+      if (['current', 'transferred', 'foreign', 'stale', 'detailed-negative'].includes(scenario)) {
+        env.SMOKE_POLICY_STANDING = policyStanding(runtime, profile, scenario);
+      }
       assert.equal(Object.hasOwn(env, assetService), enabled);
       // Use a distinct origin from identity, including a stale inherited URL when disabled.
       if (scenario === 'missing') delete env[assetService];
