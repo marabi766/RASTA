@@ -39,6 +39,53 @@ export function settlementCompleted(
   };
 }
 
+export function settlementRefused(
+  payerOrganizationId: string,
+  payeeOrganizationId: string,
+): EventEnvelope<Record<string, string>> {
+  const transactionId = 'TXN_' + ulid();
+  return {
+    eventId: ulid(),
+    eventName: 'SETTLEMENT_REFUSED',
+    eventVersion: 1,
+    occurredAt: '2026-09-17T06:00:01.000Z',
+    producer: 'economic-service',
+    producerVersion: '0.1.0',
+    tenantId: payerOrganizationId,
+    correlationId: 'COR_' + ulid(),
+    aggregateType: 'Transaction',
+    aggregateId: transactionId,
+    streamKey: transactionId,
+    streamSeq: 2,
+    payload: {
+      transactionId,
+      organizationId: payerOrganizationId,
+      payerOrganizationId,
+      payeeOrganizationId,
+      transactionType: 'MARKETPLACE_ORDER',
+      businessLine: 'PARTS',
+      reason: 'NO_ACTIVE_RULE',
+      refusedBy: 'USR_' + ulid(),
+      refusedAt: '2026-09-17T06:00:00.000Z',
+    },
+  };
+}
+
+export const settlementNotices = [
+  {
+    createEvent: settlementCompleted,
+    ruleKey: 'settlement.completed',
+    title: 'تسویه در دفتر کل رستا ثبت شد',
+    body: 'این اعلان وضعیت درگاه پرداخت یا واریز بانکی را تأیید نمی‌کند.',
+  },
+  {
+    createEvent: settlementRefused,
+    ruleKey: 'settlement.refused',
+    title: 'درخواست تسویه رد شد',
+    body: 'هنگام درخواست تسویه، قاعدهٔ فعالی برای محاسبهٔ کارمزد وجود نداشت.',
+  },
+] as const;
+
 export function expectPrivateSettlementNotice(
   inbox: unknown,
   event: EventEnvelope<Record<string, string>>,

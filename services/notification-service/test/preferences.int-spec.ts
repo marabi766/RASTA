@@ -29,7 +29,7 @@ import { returnDecisions } from './return-decisions';
 import { returnInTransit } from './return-in-transit';
 import { returnReceived } from './return-received';
 import { returnResolved } from './return-resolved';
-import { expectPrivateSettlementNotice, settlementCompleted } from './settlement-completed';
+import { expectPrivateSettlementNotice, settlementNotices } from './settlement-completed';
 
 /**
  * `NTF-003` — a preference actually suppresses a delivery.
@@ -231,7 +231,7 @@ describe('preferences decide who is told', () => {
     }
   });
 
-  it('persists one settlement only for a consenting payer admin across duplicate deliveries', async () => {
+  it.each(settlementNotices)('limits $ruleKey to consenting payer admins', async (notice) => {
     const organizationId = 'ORG_' + ulid();
     const payee = 'ORG_' + ulid();
     organizations.push(organizationId, payee);
@@ -273,11 +273,11 @@ describe('preferences decide who is told', () => {
       organizationId,
       userId: muted,
       scope: 'RULE',
-      scopeKey: 'settlement.completed',
+      scopeKey: notice.ruleKey,
       enabled: false,
     });
 
-    const event = settlementCompleted(organizationId, payee);
+    const event = notice.createEvent(organizationId, payee);
     const topic = SOURCE_TOPICS.economic;
     await expect(
       deliver(current, { ...event, streamKey: 'TXN_' + ulid() }, topic),
@@ -303,9 +303,9 @@ describe('preferences decide who is told', () => {
     expect(rows.inApp).toMatchObject([
       {
         userId: admin,
-        ruleKey: 'settlement.completed',
-        title: 'تسویه در دفتر کل رستا ثبت شد',
-        body: 'این اعلان وضعیت درگاه پرداخت یا واریز بانکی را تأیید نمی‌کند.',
+        ruleKey: notice.ruleKey,
+        title: notice.title,
+        body: notice.body,
         actionPath: null,
       },
     ]);

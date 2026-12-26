@@ -3,7 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { rewardGranted, rewardLevelChanged } from '../../test/reward-granted';
 import { insuranceRecorded } from '../../test/insurance-recorded';
-import { settlementCompleted } from '../../test/settlement-completed';
+import { settlementCompleted, settlementRefused } from '../../test/settlement-completed';
 import { rulesForProfile } from '../rules/rules';
 import { decideIntake, ID_PREFIX, newId, PoisonEventError, POISON_REASONS } from './intake';
 
@@ -144,6 +144,115 @@ describe('recorded settlement intake', () => {
     { payload: { ...event.payload, netAmountMinor: 'malformed' } },
     { payload: { ...event.payload, commissionAmountMinor: 12345678 } },
   ])('refuses conflicting scope or invalid ledger facts %#', (overrides) => {
+    expect(() => decideIntake({ ...event, ...overrides }, source, rules)).toThrow(PoisonEventError);
+  });
+});
+
+describe('refused settlement intake', () => {
+  const rules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['procurement', 'rfq'] }),
+  );
+  const event = settlementRefused('ORG-ONE', 'ORG-TWO');
+  const source = { topic: 'rasta.economic.v1', partition: 0 };
+
+  it('deduplicates retries but keeps separate attempts at the same instant', () => {
+    const first = decideIntake(event, source, rules);
+    const replay = decideIntake(
+      { ...event, eventId: ulid() },
+      { ...source, topic: source.topic + '.retry' },
+      rules,
+    );
+    const next = decideIntake({ ...event, eventId: ulid(), streamSeq: 3 }, source, rules);
+    if (first.kind !== 'INTENT' || replay.kind !== 'INTENT' || next.kind !== 'INTENT')
+      throw new Error('expected refusal intents');
+    expect(first.intent).toMatchObject({
+      organizationId: 'ORG-ONE',
+      ruleKey: 'settlement.refused',
+      sourceTopic: source.topic,
+      sourcePartitionKey: event.aggregateId,
+      sourceStreamSeq: 2n,
+      subjectType: 'Transaction',
+      subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+      dedupeKey: replay.intent.dedupeKey,
+      severity: 'WARNING',
+      classification: 'ROUTINE',
+    });
+    expect(first.intent.contextData).toEqual({});
+    expect(next.intent.subjectId).toBe(first.intent.subjectId);
+    expect(next.intent.dedupeKey).not.toBe(first.intent.dedupeKey);
+    expect(() => decideIntake(event, delivery, rules)).toThrow(PoisonEventError);
+  });
+
+  it('accepts a service actor without exposing it or routing to it', () => {
+    const payload = {
+      ...event.payload,
+      transactionType: 'PROCUREMENT_ORDER',
+      businessLine: 'PROCUREMENT',
+      refusedBy: 'economic-service',
+    };
+    const decision = decideIntake({ ...event, payload }, source, rules);
+    if (decision.kind !== 'INTENT') throw new Error('expected a refusal intent');
+    expect(decision.intent.organizationId).toBe(event.tenantId);
+    expect(decision.intent.contextData).toEqual({});
+  });
+
+  it('does not link inbox subjects across payers for the same transaction key', () => {
+    const tenantId = 'ORG-OTHER';
+    const first = decideIntake(event, source, rules);
+    const other = decideIntake(
+      {
+        ...event,
+        eventId: ulid(),
+        tenantId,
+        payload: { ...event.payload, organizationId: tenantId, payerOrganizationId: tenantId },
+      },
+      source,
+      rules,
+    );
+    if (first.kind !== 'INTENT' || other.kind !== 'INTENT') throw new Error('expected two intents');
+    expect(other.intent.subjectId).not.toBe(first.intent.subjectId);
+    expect(other.intent.dedupeKey).not.toBe(first.intent.dedupeKey);
+  });
+
+  it('reports the rejected field without disclosing the actor or transaction', () => {
+    const payload = { ...event.payload, refusedBy: 'private-actor\u202e' };
+    expect(() => decideIntake({ ...event, payload }, source, rules)).toThrow(
+      new PoisonEventError(
+        POISON_REASONS.PAYLOAD_INVALID,
+        `SETTLEMENT_REFUSED ${event.eventId} payload rejected at refusedBy`,
+      ),
+    );
+  });
+
+  it.each([
+    { tenantId: 'ORG-TWO' },
+    { producer: 'marketplace-service' },
+    { eventVersion: 2 },
+    { aggregateType: 'Settlement' },
+    { aggregateId: 'TXN_' + ulid() },
+    { streamKey: 'TXN_' + ulid() },
+    { streamKey: undefined },
+    { streamSeq: undefined },
+    { streamSeq: 0 },
+    { streamSeq: Number.MAX_SAFE_INTEGER + 1 },
+    { payload: { ...event.payload, organizationId: 'ORG-OTHER' } },
+    { payload: { ...event.payload, payerOrganizationId: 'ORG-OTHER' } },
+    { payload: { ...event.payload, payeeOrganizationId: 'ORG-ONE' } },
+    { payload: { ...event.payload, payeeOrganizationId: 'invalid' } },
+    { payload: { ...event.payload, transactionId: 'TXN_' + ulid() } },
+    {
+      aggregateId: 'invalid',
+      streamKey: 'invalid',
+      payload: { ...event.payload, transactionId: 'invalid' },
+    },
+    { payload: { ...event.payload, reason: 'SETTLED' } },
+    { payload: { ...event.payload, transactionType: 'TOP_UP' } },
+    { payload: { ...event.payload, businessLine: 'invalid' } },
+    { payload: { ...event.payload, refusedAt: 'invalid' } },
+    { payload: { ...event.payload, refusedBy: ' ' } },
+    { payload: { ...event.payload, journalId: 'JRN_' + ulid() } },
+    { payload: { ...event.payload, grossAmountMinor: '9007199254740993' } },
+  ])('rejects mismatched scope, source or refusal facts %#', (overrides) => {
     expect(() => decideIntake({ ...event, ...overrides }, source, rules)).toThrow(PoisonEventError);
   });
 });
