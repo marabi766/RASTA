@@ -38,6 +38,16 @@ export function notificationItemBudgetMs(requestMs: number): number {
   );
 }
 
+/** A policy notice resolves recipients and checks standing under one lease. */
+export function resolutionItemBudgetMs(env: {
+  ASSET_SERVICE_URL?: string | undefined;
+  NOTIFICATION_IDENTITY_REQUEST_TIMEOUT_MS: number;
+  NOTIFICATION_ASSET_REQUEST_TIMEOUT_MS: number;
+}): number {
+  const standingMs = env.ASSET_SERVICE_URL ? env.NOTIFICATION_ASSET_REQUEST_TIMEOUT_MS : 0;
+  return notificationItemBudgetMs(standingMs + env.NOTIFICATION_IDENTITY_REQUEST_TIMEOUT_MS);
+}
+
 export function notificationOperationBudgets(env: NotificationEnv): readonly OperationBudget[] {
   return [
     // In-app reads and dismissals, and the preference writes.

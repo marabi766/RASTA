@@ -5,6 +5,7 @@ import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { claimNotices } from '../../test/insurance-claim-opened';
 import { insuranceRecorded } from '../../test/insurance-recorded';
+import { policyWorker } from '../../test/policy-worker';
 import {
   disputeResolutions,
   orderCancelled,
@@ -27,7 +28,6 @@ import { DispatcherConsumer } from '../intake/dispatcher.consumer';
 import { decideIntake, type IntentInput } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import type { PrismaService } from '../prisma/prisma.service';
-import type { ReadPolicyStanding } from '../resolution/policy-standing';
 import { ResolutionWorker } from '../resolution/resolution.worker';
 import { INSPECTION_EXPIRING_RULE, rulesForProfile } from '../rules/rules';
 import { LeaseLostError, NotificationRepository } from './notification.repository';
@@ -698,7 +698,6 @@ describe('notification dispatch transaction', () => {
   function fixture(
     options: {
       shortWrite?: Batch;
-      readPolicyStanding?: ReadPolicyStanding;
       suppressAll?: boolean;
       module?: 'insurance' | 'parts' | 'rewards';
     } = {},
@@ -791,7 +790,6 @@ describe('notification dispatch transaction', () => {
       repository,
       { resolve },
       {
-        ...(options.readPolicyStanding ? { readPolicyStanding: options.readPolicyStanding } : {}),
         owner: 'resolution',
         batchSize: 1,
         leaseSeconds: 60,
@@ -815,6 +813,7 @@ describe('notification dispatch transaction', () => {
         emailTemplate: null,
       });
     return {
+      repository,
       run: () => worker.processIntent(intent),
       defer: () => repository.deferResolution(intent, 'RETRY', now),
       suppress: () => repository.suppress(intent, 'NO_ELIGIBLE_RECIPIENT'),
@@ -834,21 +833,19 @@ describe('notification dispatch transaction', () => {
     };
   }
 
-  it('writes only the scoped policy opt-in to the inbox batch', async () => {
+  function policyFixture() {
     const event = insuranceRecorded('ORG_' + ulid(), 2);
     const decision = decideIntake(event, inspectionDelivery);
     if (decision.kind !== 'INTENT') throw new Error('Expected a policy recording intent');
-    const h = fixture({
-      module: 'insurance',
-      readPolicyStanding: async ({ organizationId, assetId, policyId }) => ({
-        transferred: false,
-        counts: true,
-        organizationId,
-        assetId,
-        policyId,
-        ownershipGeneration: 2,
-      }),
-    });
+    const h = fixture({ module: 'insurance' });
+    const standing = {
+      transferred: false,
+      counts: true,
+      organizationId: event.tenantId,
+      assetId: event.payload.assetId,
+      policyId: event.aggregateId,
+      ownershipGeneration: 2,
+    };
     Object.assign(h.intent, decision.intent);
     h.preferences.length = 0;
     for (const userId of ['one', 'two'])
@@ -859,7 +856,49 @@ describe('notification dispatch transaction', () => {
         channel: 'IN_APP',
         enabled: userId === 'one',
       });
-    await h.run();
+    const claim = jest.spyOn(h.repository, 'claimPending').mockResolvedValue([]);
+    return { ...h, event, standing, claim };
+  }
+
+  it('defers a refused policy read and delivers only the scoped opt-in on recovery', async () => {
+    const h = policyFixture();
+    const { event, standing } = h;
+    const respond = jest
+      .fn(() => Response.json(standing))
+      .mockImplementationOnce(() => new Response('private refusal', { status: 403 }))
+      .mockImplementationOnce(() => {
+        throw new Error('private outage');
+      })
+      .mockImplementationOnce(() => Response.json({ counts: false, detail: 'private error' }));
+    const worker = await policyWorker(h.repository, { resolve: h.resolve }, h.logger, respond);
+    for (const reason of ['REFUSED', 'UNREACHABLE', 'MALFORMED_RESPONSE']) {
+      h.claim.mockResolvedValueOnce([{ ...h.intent, claimToken: ulid() }]);
+      expect(await worker.tick()).toBe(1);
+      expect(h.updateMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ lastResolutionError: reason, claimToken: null }),
+        }),
+      );
+      expect(h.findPreferences).not.toHaveBeenCalled();
+      expect(h.writes).toEqual({});
+    }
+    expect(
+      JSON.stringify([
+        ...h.logger.warn.mock.calls,
+        ...h.logger.error.mock.calls,
+        ...h.updateMany.mock.calls,
+      ]),
+    ).not.toContain('private');
+    h.claim.mockResolvedValueOnce([{ ...h.intent, claimToken: ulid() }]);
+    expect(await worker.tick()).toBe(1);
+    expect(worker.requests).toEqual(
+      Array(4).fill({
+        url: `https://assets.example.invalid/v1/internal/assets/${standing.assetId}/insurance-policies/${event.aggregateId}`,
+        organizationId: event.tenantId,
+        correlationId: event.correlationId,
+      }),
+    );
+    expect(h.inbox).toHaveBeenCalledTimes(1);
     expect(h.inbox).toHaveBeenCalledWith({
       data: [
         expect.objectContaining({
@@ -872,6 +911,70 @@ describe('notification dispatch transaction', () => {
       ],
     });
     expect(h.writes.deliveryAttempt).toBe(1);
+  });
+
+  it('isolates two tenant reads and suppresses stale and foreign claims before preferences', async () => {
+    const h = policyFixture();
+    const foreign = {
+      ...h.intent,
+      id: ulid(),
+      claimToken: ulid(),
+      organizationId: 'ORG_' + ulid(),
+      correlationId: 'COR_' + ulid(),
+    };
+    h.claim.mockResolvedValueOnce([h.intent]).mockResolvedValueOnce([foreign]);
+    const worker = await policyWorker(h.repository, { resolve: h.resolve }, h.logger, (tenant) =>
+      Response.json(
+        tenant === h.standing.organizationId
+          ? { ...h.standing, ownershipGeneration: 4 }
+          : {
+              transferred: false,
+              counts: false,
+              reason: 'NOT_CURRENT_OWNER',
+              assetId: h.standing.assetId,
+              policyId: h.standing.policyId,
+            },
+      ),
+    );
+    expect(await worker.tick()).toBe(2);
+    expect(worker.requests).toHaveLength(2);
+    for (const { id, claimToken, organizationId, correlationId } of [h.intent, foreign]) {
+      expect(worker.requests).toContainEqual(
+        expect.objectContaining({ organizationId, correlationId }),
+      );
+      expect(h.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ id, claimToken, status: 'PENDING' }),
+          data: expect.objectContaining({
+            status: 'SUPPRESSED',
+            terminalReason: 'NO_ELIGIBLE_RECIPIENT',
+          }),
+        }),
+      );
+    }
+    expect(h.findPreferences).not.toHaveBeenCalled();
+    expect(h.writes).toEqual({});
+  });
+
+  it('warns and defers without an asset origin', async () => {
+    const h = policyFixture();
+    h.claim.mockResolvedValueOnce([h.intent]);
+    const worker = await policyWorker(
+      h.repository,
+      { resolve: h.resolve },
+      h.logger,
+      () => Response.json(h.standing),
+      false,
+    );
+    expect(h.logger.warn).toHaveBeenCalledWith(expect.stringContaining('ASSET_SERVICE_URL'));
+    await worker.tick();
+    expect(worker.requests).toEqual([]);
+    expect(h.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ lastResolutionError: 'UNREACHABLE' }),
+      }),
+    );
+    expect(h.writes).toEqual({});
   });
 
   it.each([true, false])(
