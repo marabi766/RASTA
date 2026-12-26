@@ -1762,7 +1762,19 @@ async function olderPage(
 
 it('returns from an older uncertain payment to the preceding live page without another top-up', async () => {
   const before = await prepareHeldWallet();
-  const held = await restoreTopUp(session(), wallet.id);
+  // Each read mints a release token with a second-based expiry. Compare the
+  // complete snapshots at the same instant without freezing page navigation.
+  const readAt = Date.now();
+  async function readHeldSnapshot() {
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(readAt);
+    try {
+      return await restoreTopUp(session(), wallet.id);
+    } finally {
+      clock.mockRestore();
+    }
+  }
+  const held = await readHeldSnapshot();
+  expect(held.kind).toBe('HELD');
   const query = {
     ctx: pageContext(session()),
     unresolved: 'true',
@@ -1817,7 +1829,7 @@ it('returns from an older uncertain payment to the preceding live page without a
   ]);
   expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
   expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
-  expect(await restoreTopUp(session(), wallet.id)).toEqual(held);
+  expect(await readHeldSnapshot()).toEqual(held);
   expectReadOnlyRequests(requests.slice(before));
   expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
 });
