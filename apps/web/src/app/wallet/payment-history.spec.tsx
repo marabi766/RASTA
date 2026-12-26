@@ -4,7 +4,11 @@ import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import { CSRF_FIELD } from '@/server/csrf';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
-import { fetchPaymentIntent, fetchPaymentIntents } from '@/server/payment-intents';
+import {
+  fetchPaymentIntent,
+  fetchPaymentIntents,
+  paymentHistoryNavigation,
+} from '@/server/payment-intents';
 import { mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { restoreTopUp } from '@/server/top-up-request';
 import { useUnresolvedStore } from '@/server/unresolved-request';
@@ -1063,8 +1067,12 @@ async function loseTopUpResponse(): Promise<{ submissionId: string; form: FormDa
 const recheckLabel = 'بررسی دوبارهٔ پرداخت‌های تعیین‌تکلیف‌نشده';
 
 function noticeRecheck(html: string): Record<string, string> {
+  return historyTarget(html, recheckLabel);
+}
+
+function historyTarget(html: string, text: string): Record<string, string> {
   const links = Array.from(html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]*)<\/a>/g)).filter(
-    ([, , label]) => label === recheckLabel,
+    ([, , label]) => label === text,
   );
   expect(links).toHaveLength(1);
   const url = new URL(links[0]?.[1]?.replaceAll('&amp;', '&') ?? '', 'https://wallet.test');
@@ -1741,6 +1749,200 @@ function historySearches(): string[] {
     .map(({ url }) => url.search);
 }
 
+const olderPayments = 'پرداخت‌های قدیمی‌تر';
+const previousPayments = 'صفحهٔ قبلی پرداخت‌ها';
+
+async function olderPage(
+  query: Record<string, string>,
+  prefix: string,
+): Promise<Record<string, string>> {
+  items = Array.from({ length: 11 }, (_, i) => ({ ...refund, id: `PAY-${prefix}-${i}` }));
+  return historyTarget(await render(query), olderPayments);
+}
+
+it('returns from an older uncertain payment to the preceding live page without another top-up', async () => {
+  const before = await prepareHeldWallet();
+  const held = await restoreTopUp(session(), wallet.id);
+  const query = {
+    ctx: pageContext(session()),
+    unresolved: 'true',
+    status: 'SETTLED',
+    transactionType: 'WALLET_TOP_UP',
+    cursor: 'TXN-OTHER',
+  };
+  const rows = Array.from({ length: 20 }, (_, i) => ({ ...pending, id: `PAY-${i}` }));
+  const uncertain = { ...pending, status: 'AUTHORIZED', failureReason: 'CAPTURED_NOT_CREDITED' };
+  items = rows.slice(0, 11);
+  const second = historyTarget(await render(query), olderPayments);
+  expect(second).toEqual({ ...query, paymentCursor: 'PAY-9' });
+  items = [...rows.slice(10), uncertain];
+  const third = historyTarget(await render(second), olderPayments);
+  items = [uncertain];
+  const selected = historyTarget(await render(third), 'مشاهدهٔ پرداخت');
+  expect(selected).toEqual({ ...third, paymentId: payment.id });
+  detailResponse = () => Response.json(uncertain);
+  const opened = await render(selected);
+  expect(opened).toContain('در انتظار تعیین نتیجهٔ پرداخت');
+  expect(opened).not.toContain(creditPosted);
+  expect(creditReads()).toEqual([]);
+
+  // The intent leaves the unresolved list before its posting can be verified.
+  items = [];
+  detailResponse = () => Response.json(payment);
+  transactionResponse = unavailable;
+  const captured = await render(historyRefreshFields(opened));
+  expect(captured).toContain('پرداخت تأیید شد');
+  expect(captured).toContain(creditUnknown);
+  expect(captured).not.toContain(creditPosted);
+  transactionResponse = () => Response.json(topUp);
+  const posted = await render(historyRefreshFields(captured));
+  expect(posted).toContain(creditPosted);
+  expect(posted).toContain(formatMoney(payment.amountMinor));
+  expect(posted).not.toMatch(/PRIVATE_CODE|private-reference|CAPTURED_NOT_CREDITED/);
+  expect(historyTarget(posted, 'بازگشت به فهرست پرداخت‌ها')).toEqual(third);
+  const previous = historyTarget(posted, previousPayments);
+  expect(previous).toEqual(second);
+
+  items = [{ ...refund, id: 'PAY-10' }];
+  const returned = await render(previous);
+  expect(returned).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
+  expect(returned).not.toContain(creditPosted);
+  expect(returned).not.toMatch(/PAY-A|PAY-19|paymentTrail|پرداخت تأیید شد/);
+  expect(historyTarget(returned, 'جدیدترین پرداخت‌ها')).toEqual(query);
+  expect(historySearches()).toEqual([
+    filteredSearch,
+    `${filteredSearch}&cursor=PAY-9`,
+    ...Array(4).fill(`${filteredSearch}&cursor=PAY-19`),
+    `${filteredSearch}&cursor=PAY-9`,
+  ]);
+  expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
+  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+  expect(await restoreTopUp(session(), wallet.id)).toEqual(held);
+  expectReadOnlyRequests(requests.slice(before));
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+});
+
+it('steps back one live refund page at a time and clears the path on filter changes', async () => {
+  const ctx = pageContext(session());
+  const first = { ctx, pendingRefund: 'true' };
+  const second = await olderPage(first, 'ONE');
+  const third = await olderPage(second, 'TWO');
+  const fourth = await olderPage(third, 'THREE');
+  items = [];
+  const empty = await render(fourth);
+  expect(historyTarget(empty, 'جدیدترین پرداخت‌ها')).toEqual(first);
+  expect(historyTarget(empty, 'نمایش همهٔ سوابق')).toEqual({});
+  expect(historyTarget(empty, 'فقط موارد تعیین‌تکلیف‌نشده')).toEqual({ ctx, unresolved: 'true' });
+  const back = historyTarget(empty, previousPayments);
+  expect(back.paymentCursor).toBe(third.paymentCursor);
+  items = [refund];
+  const returned = await render(back);
+  expectRefundCounts(returned, '۱', '۰', '۰');
+  expect(historyTarget(returned, previousPayments)).toEqual(second);
+  expect(historySearches()).toEqual([
+    refundSearch,
+    ...['ONE', 'TWO', 'THREE', 'TWO'].map((prefix) => `${refundSearch}&cursor=PAY-${prefix}-9`),
+  ]);
+  expect(detailReads()).toEqual([]);
+  expectReadOnlyRequests();
+});
+
+it('keeps the previous page through provider retry and reversal inspection', async () => {
+  const before = await prepareHeldWallet();
+  const second = { ctx: pageContext(session()), paymentCursor: 'PAY-OLD' };
+  const third = await olderPage(second, 'TWO');
+  const posted = { ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' };
+  items = [posted];
+  detailResponse = () => Response.json(posted);
+  const selected = historyTarget(await render(third), 'مشاهدهٔ پرداخت');
+  providerResponse = unavailable;
+  const retry = historyRefreshFields(await render(selected));
+  expect(retry).toEqual({ ...selected, paymentRefresh: 'true' });
+  expect(detailReads()).toEqual([]);
+  providerResponse = simulatedProvider;
+  const reversal = reversalTarget(await render(retry));
+  expect(reversal).toEqual({ ...selected, paymentView: 'reversal' });
+  const receipt = await render(reversal);
+  expect(receipt).toContain(reversalPosted);
+  expect(historyTarget(receipt, previousPayments)).toEqual(second);
+  expectReadOnlyRequests(requests.slice(before));
+});
+
+it('drops altered, ambiguous, off-page and cross-organization return paths', async () => {
+  const second = { ctx: pageContext(session()), unresolved: 'true', paymentCursor: 'PAY-OLD' };
+  const third = await olderPage(second, 'TWO');
+  const token = third.paymentTrail ?? '';
+  expect(token).toBeTruthy();
+  items = [refund];
+  for (const change of [
+    { paymentTrail: `x${token}` },
+    { paymentTrail: [token, token] },
+    { paymentCursor: 'PAY-DIFFERENT' },
+    { unresolved: 'false' },
+  ]) {
+    const html = await render({ ...third, ...change });
+    expect(html).not.toContain(previousPayments);
+    expect(html).not.toMatch(/paymentTrail|PAY-OLD/);
+  }
+  expectReadOnlyRequests();
+  const switchAt = requests.length;
+  const other = session('ORG-B');
+  jest.mocked(currentSession).mockResolvedValue(other);
+  items = [{ ...refund, id: 'PAY-B', organizationId: 'ORG-B', walletId: 'WLT-B' }];
+  const switched = await render({ ...third, paymentId: payment.id });
+  expect(historySearches().at(-1)).toBe('?limit=11');
+  expect(switched).toContain('PAY-B');
+  expect(switched).not.toMatch(/paymentTrail|paymentCursor|PAY-A|PAY-OLD|PAY-TWO/);
+  const replay = await render({ ...third, ctx: pageContext(other) });
+  expect(replay).not.toContain(previousPayments);
+  expect(replay).not.toMatch(/paymentTrail|PAY-OLD/);
+  expect(detailReads()).toEqual([]);
+  expectReadOnlyRequests(requests.slice(switchAt), other);
+});
+
+it('retains the nearest 16 boundaries on long walks and avoids a cursor loop', () => {
+  const actor = session();
+  const walk = (cursor: string, token?: string, nextCursor?: string) =>
+    paymentHistoryNavigation(actor, wallet, 'all', { cursor, nextCursor }, token);
+  let token: string | undefined;
+  for (let i = 0; i < 20; i++) {
+    token = walk(`PAY-${i}`, token, `PAY-${i + 1}`).next?.paymentTrail;
+  }
+  expect(walk('PAY-20', token, 'PAY-18').next).toBeUndefined();
+  for (let i = 20; i > 4; i--) {
+    const previous = walk(`PAY-${i}`, token).previous;
+    expect(previous?.paymentCursor).toBe(`PAY-${i - 1}`);
+    token = previous?.paymentTrail;
+  }
+  expect(token).toBeUndefined();
+});
+
+it('rejects return links after expiry, wallet changes, role loss or a new login', () => {
+  const actor = session();
+  const page = { cursor: 'PAY-OLD', nextCursor: 'PAY-OLDER' };
+  const next = paymentHistoryNavigation(actor, wallet, 'all', page, undefined).next;
+  const current = { cursor: next?.paymentCursor };
+  const token = next?.paymentTrail;
+  expect(paymentHistoryNavigation(actor, wallet, 'all', current, token).previous).toEqual({
+    paymentCursor: page.cursor,
+  });
+  for (const [reader, account] of [
+    [actor, { ...wallet, id: 'WLT-OTHER' }],
+    [{ ...actor, csrfToken: 'another-login' }, wallet],
+    [session('ORG-A', []), wallet],
+  ] as const) {
+    const invalid = paymentHistoryNavigation(reader, account, 'all', current, token);
+    expect(invalid.previous).toBeUndefined();
+    expect(invalid.current.paymentTrail).toBeUndefined();
+  }
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60_000);
+  try {
+    expect(paymentHistoryNavigation(actor, wallet, 'all', current, token).previous).toBeUndefined();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it('shows zero counts for completed refunds and ordinary payments, and no summary on an empty page', async () => {
   items = [
     payment,
@@ -1891,16 +2093,22 @@ it.each([
   ['unresolved', filteredSearch],
   ['pendingRefund', refundSearch],
 ])('restarts once within %s when the cursor leaves the list', async (filter, search) => {
+  const third = await olderPage(
+    { ctx: pageContext(session()), [filter]: 'true', paymentCursor: 'PAY-OLD' },
+    'TWO',
+  );
   historyResponse = ({ searchParams }) =>
     searchParams.has('cursor')
       ? Response.json(invalidCursor, { status: 400 })
       : Response.json({ items: [refund] });
-  const html = await render({
-    ctx: pageContext(session()),
-    [filter]: 'true',
-    paymentCursor: 'PAY-OLD',
-  });
-  expect(historySearches()).toEqual([`${search}&cursor=PAY-OLD`, search]);
+  const html = await render(third);
+  expect(historySearches()).toEqual([
+    `${search}&cursor=PAY-OLD`,
+    `${search}&cursor=PAY-TWO-9`,
+    search,
+  ]);
+  expect(html).not.toContain(previousPayments);
+  expect(html).not.toContain('paymentTrail');
   expect(html).toContain('صفحهٔ اول دوباره بارگذاری شد');
   expectRefundCounts(html, '۱', '۰', '۰');
   expect(html).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
