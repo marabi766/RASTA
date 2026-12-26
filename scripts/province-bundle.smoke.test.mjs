@@ -1,16 +1,27 @@
 // Explicit, offline test of a trusted production bundle (see docs/province-profile.md).
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer as httpServer } from 'node:http';
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { readFileSync, readdirSync, realpathSync } from 'node:fs';
+import {
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { join, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { credentialFetch } from './credential-fetch.mjs';
+import { profileDigest } from './province-start.mjs';
 
 const workspace = realpathSync(join(import.meta.dirname, '..'));
 const fullRoot = 'RASTA_PROVINCE_SMOKE_ROOT';
@@ -70,6 +81,7 @@ const pagePaths = {
 };
 const host = '127.0.0.1';
 const secret = () => randomBytes(32).toString('hex');
+const launchTimeout = 30000;
 
 function settings(app, port, dbPort, profile) {
   const address = host + ':' + port;
@@ -144,6 +156,107 @@ function settings(app, port, dbPort, profile) {
     ...extra[name],
   };
 }
+
+function sandboxFlags(cwd) {
+  return [
+    '--permission',
+    '--allow-fs-read=' + cwd,
+    '--no-global-search-paths',
+    '--import',
+    'data:text/javascript;base64,' + preload,
+  ];
+}
+
+function assertInvocation(cwd, env, args, expectedStatus) {
+  const result = spawnSync(process.execPath, [...sandboxFlags(cwd), 'start.mjs', ...args], {
+    cwd,
+    // Suppress the preload's deliberate Prisma probe and allow no connections.
+    env: { ...env, SMOKE_DATABASE: '', SMOKE_PORTS: '' },
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    timeout: launchTimeout,
+    killSignal: 'SIGKILL',
+  });
+  assert.ok(!result.error, 'Launcher failed to run or timed out');
+  assert.equal(result.signal, null);
+  assert.equal(result.status, expectedStatus);
+  // Never include captured settings in test diagnostics, even on regression.
+  const error = expectedStatus === 1 ? 'Invalid province runtime configuration.\n' : '';
+  assert.ok(result.stdout === '' && result.stderr === error, 'Unexpected launcher output');
+  // The preload reports each listener, connection violation and Prisma attempt.
+  const events = result.output[3].trim().split('\n');
+  assert.equal(events.length, 1, 'Expected only the exit report');
+  assert.ok(JSON.parse(events[0]).code === expectedStatus, 'Missing exit report');
+}
+
+test('packaged launcher --check validates settings without starting an application', async (t) => {
+  const cwd = mkdtempSync(join(import.meta.dirname, '.province-check-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  copyFileSync(join(import.meta.dirname, 'province-start.mjs'), join(cwd, 'start.mjs'));
+  // Keep the real configuration parser and its dependencies inside the sandbox.
+  for (const name of ['config', 'contracts']) {
+    cpSync(join(workspace, 'packages', name, 'dist'), join(cwd, 'node_modules/@rasta', name), {
+      recursive: true,
+    });
+  }
+  cpSync(
+    realpathSync(join(workspace, 'packages/config/node_modules/zod')),
+    join(cwd, 'node_modules/zod'),
+    {
+      recursive: true,
+    },
+  );
+
+  // A normal start must reach the sentinel. No real service or database is involved.
+  const started = 42;
+  const sentinel = `process.exit(${started});`;
+  mkdirSync(join(cwd, 'dist'));
+  writeFileSync(join(cwd, 'dist/main.js'), sentinel);
+  mkdirSync(join(cwd, 'node_modules/next/dist/bin'), { recursive: true });
+  writeFileSync(join(cwd, 'node_modules/next/dist/bin/next'), sentinel);
+  const profile = { provinceId: 'sample', modules: ['parts', 'procurement', 'rfq'] };
+  const digest = profileDigest(profile);
+  const selection = join(cwd, 'selection.json');
+  for (const app of ['web', 'api-gateway', 'marketplace-service']) {
+    const env = settings(app, 3200, 5432, JSON.stringify(profile));
+    const databaseSetting = env.SMOKE_DATABASE ?? null;
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: '@rasta/' + app }));
+    writeFileSync(selection, JSON.stringify({ digest, databaseSetting }));
+    await t.test(app, () => {
+      assertInvocation(cwd, env, [], started);
+      assertInvocation(cwd, env, ['--check'], 0);
+    });
+    if (app !== 'marketplace-service') continue;
+
+    const wrongRole = new URL(env.DATABASE_URL_MARKETPLACE);
+    wrongRole.username = 'rasta_supplier';
+    for (const [reason, override] of [
+      [
+        'different profile with the same services',
+        {
+          RASTA_PROVINCE_PROFILE: JSON.stringify({ ...profile, modules: ['parts', 'procurement'] }),
+        },
+      ],
+      ['wrong database role', { DATABASE_URL_MARKETPLACE: wrongRole.href }],
+      ['supplier URL with a path', { SUPPLIER_SERVICE_URL: 'https://supplier.invalid/private' }],
+    ]) {
+      await t.test('rejects ' + reason, () =>
+        assertInvocation(cwd, { ...env, ...override }, ['--check'], 1),
+      );
+    }
+    await t.test('rejects unexpected arguments without starting', () => {
+      assertInvocation(cwd, env, ['--chek'], 1);
+      assertInvocation(cwd, env, ['--check', 'extra'], 1);
+    });
+    await t.test('rejects a foreign database selection', () => {
+      writeFileSync(
+        selection,
+        JSON.stringify({ digest, databaseSetting: 'DATABASE_URL_SUPPLIER' }),
+      );
+      assertInvocation(cwd, env, ['--check'], 1);
+    });
+  }
+});
 
 function checkDependencies(app, cwd) {
   const manifest = join(workspace, app === 'web' ? 'apps' : 'services', app, 'package.json');
@@ -327,26 +440,15 @@ async function boot(t, app, port, db, { runtime, profile, modules, services }) {
     process.platform === 'linux' && arch,
     'Expected a Debian Linux x64 or arm64 build host',
   );
+  assertInvocation(cwd, env, ['--check'], 0);
   const started = performance.now();
-  const child = spawn(
-    process.execPath,
-    [
-      '--permission',
-      '--allow-fs-read=' + cwd,
-      ...prismaFlags,
-      '--no-global-search-paths',
-      '--import',
-      'data:text/javascript;base64,' + preload,
-      'start.mjs',
-    ],
-    {
-      cwd,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
-      timeout: 30000,
-      killSignal: 'SIGKILL',
-    },
-  );
+  const child = spawn(process.execPath, [...sandboxFlags(cwd), ...prismaFlags, 'start.mjs'], {
+    cwd,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    timeout: launchTimeout,
+    killSignal: 'SIGKILL',
+  });
   const closed = once(child, 'close');
   // Never echo child output, which can include URLs or credentials.
   let output = '';
