@@ -15,10 +15,12 @@ import { submissionBinding } from '@/server/submission';
 import {
   AUTHORIZED,
   BUYER,
+  CANCELLED,
   COMPLETED_ORDER,
   INSPECTED_SHIPMENT,
   LINE_A,
   ORDER_ID,
+  REJECTED,
   REQUESTED,
   RETURN_ID,
   STRANGER,
@@ -469,6 +471,7 @@ describe('resolved return to payer settlement', () => {
   const retryName = 'تلاش دوباره برای خواندن درخواست بازگشت';
   const retryListName = 'تلاش دوباره برای خواندن فهرست بازگشت‌ها';
   const refreshName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
+  const refreshReturnName = 'بررسی دوبارهٔ وضعیت بازگشت کالا';
   const evidence = [
     `/v1/returns/${RETURN_ID}`,
     `/v1/orders/${ORDER_ID}`,
@@ -835,6 +838,75 @@ describe('resolved return to payer settlement', () => {
     expect(document.body.textContent).not.toContain('ریال');
 
     await verifyRecovery(submitRefresh(), evidence);
+  });
+
+  it('rechecks an open return through unlinked and pending evidence to one posted credit on replay', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(AUTHORIZED, order, { items: [] });
+    await detail(payer);
+    expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    const initialReads = evidence.slice(0, 3);
+    expectScopedReads(payer, initialReads);
+    let url = submitRefresh(refreshReturnName);
+
+    for (const [status, message] of [
+      ['UNLINKED', /پروندهٔ بازپرداختی در تسویه ثبت نشده/],
+      ['PENDING', /در انتظار تصمیم/],
+    ] as const) {
+      respond(request, order, shipments, { ...reversal, outcome: { status } });
+      await detail(payer, url);
+      expect(screen.getByText(message)).toBeVisible();
+      expect(screen.getByText(/درخواست بازپرداخت تازه‌ای ثبت نمی‌کند/)).toBeVisible();
+      expect(screen.queryByRole('button', { name: refreshReturnName })).toBeNull();
+      expectNotDisclosed(document.body.innerHTML, [credit, reversal.outcome.grossMinor, 'ریال']);
+      url = submitRefresh();
+    }
+
+    const priorReads = [...initialReads, ...evidence, ...evidence];
+    await verifyRecovery(url, priorReads);
+    expect(screen.getByText(/ثبت سند برگشت در دفتر کل تأیید شد/)).toHaveTextContent(credit);
+    await verifyRecovery(url, [...priorReads, ...evidence]);
+  });
+
+  it.each([CANCELLED, REJECTED])(
+    'stops at a $status return without reading refunds',
+    async (row) => {
+      jest.mocked(callGatewayWrite).mockClear();
+      respond(row, order, { items: [] });
+      await detail(payer);
+      expect(screen.getByText(RETURN_ID)).toBeVisible();
+      expect(screen.queryByRole('button', { name: refreshReturnName })).toBeNull();
+      expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
+      expectScopedReads(payer, evidence.slice(0, 3));
+    },
+  );
+
+  it('withholds provider-only refunds and drops a previous credit when evidence becomes unavailable', async () => {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments, {
+      ...reversal,
+      outcome: {
+        status: 'REFUNDED',
+        refundJournal: 'UNVERIFIED',
+        grossMinor: reversal.outcome.grossMinor,
+      },
+    });
+    await detail(payer);
+    expect(screen.getByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toBeVisible();
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    expectNotDisclosed(document.body.innerHTML, [credit, reversal.outcome.grossMinor, 'ریال']);
+    const url = submitRefresh();
+    await verifyRecovery(url, evidence);
+
+    respond(request, order, shipments);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test-unavailable'));
+    await detail(payer, url);
+    expect(screen.getByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toBeVisible();
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    expectNotDisclosed(document.body.innerHTML, [credit, reversal.outcome.grossMinor, 'ریال']);
+    expect(submitRefresh().href).toBe(url.href);
+    expectScopedReads(payer, [...evidence, ...evidence, ...evidence]);
   });
 
   it('rejects a pending refund refresh across organizations and rechecks access within the buyer', async () => {

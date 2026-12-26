@@ -11,7 +11,17 @@ import {
 } from '@/test/return-fixtures';
 import type { WebSession } from './session';
 import { fetchReturnOrder } from './orders';
+import { moduleEnabled, provincePageEnabled } from './province';
 import { readOrderReturnCredit, readReturnRefund } from './return-refund';
+
+jest.mock('./province', () => {
+  const actual = jest.requireActual<typeof import('./province')>('./province');
+  return {
+    ...actual,
+    moduleEnabled: jest.fn(actual.moduleEnabled),
+    provincePageEnabled: jest.fn(actual.provincePageEnabled),
+  };
+});
 
 jest.mock('./env', () => ({
   webServerEnv: () => ({
@@ -193,6 +203,30 @@ it('reads only a linked partial credit for one received and disposed unit out of
   );
 });
 
+it('rechecks only the same return with uncached GETs before and after the journal is posted', async () => {
+  const actor = session();
+  const posted = { ...record.outcome, receivedValueMinor: '8900000' };
+  for (const [outcome, expected] of [
+    [{ status: 'PENDING' }, { status: 'PENDING' }],
+    [{ status: 'REFUNDED', refundJournal: 'UNVERIFIED' }, unavailable],
+    [{ ...record.outcome, refundJournal: 'UNVERIFIED' }, unavailable],
+    [record.outcome, posted],
+    [record.outcome, posted],
+  ] as const) {
+    respond({ ...record, outcome });
+    expect(await readReturnRefund(actor, id, request, order, assessment)).toEqual(expected);
+  }
+  expect(fetch).toHaveBeenCalledTimes(5);
+  for (const [url, init] of jest.mocked(fetch).mock.calls) {
+    expect(String(url)).toBe(
+      `http://gateway.test:3000/v1/settlements/${order.economicSettlementId}/returns/${id}`,
+    );
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+    expect(init?.body).toBeUndefined();
+    expect(new Headers(init?.headers).get('idempotency-key')).toBeNull();
+  }
+});
+
 it.each(['UNLINKED', 'PENDING', 'REJECTED'])(
   'preserves %s without implying a credit',
   async (status) => {
@@ -231,6 +265,18 @@ it.each([
   expect(await readReturnRefund(actor, id, request, order, assessment)).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
 });
+it('skips detail evidence if either module is unavailable or the buyer is also the supplier', async () => {
+  jest.mocked(moduleEnabled).mockReturnValueOnce(false);
+  expect(await readReturnRefund(session(), id, request, order, assessment)).toBeNull();
+  expect(moduleEnabled).toHaveBeenCalledWith('parts');
+  jest.mocked(provincePageEnabled).mockReturnValueOnce(false);
+  expect(await readReturnRefund(session(), id, request, order, assessment)).toBeNull();
+  expect(provincePageEnabled).toHaveBeenCalledWith('/settlements');
+  const sameParty = { ...request, supplierOrganizationId: BUYER };
+  expect(await readReturnRefund(session(), id, sameParty, order, assessment)).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it('does not infer a refund from authorization or an unverified physical resolution', async () => {
   expect(await readReturnRefund(session(), id, AUTHORIZED, order, assessment)).toBeNull();
   expect(
