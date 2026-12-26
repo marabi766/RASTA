@@ -624,6 +624,15 @@ describe('pending local reward deliveries', () => {
     return openPendingFixtureStore(directory);
   }
 
+  function nextBatch(): ReturnType<typeof retainedFixture>['batch'] {
+    const { purchase, award } = rows[1];
+    return {
+      organizationId,
+      purchases: [retainedRecord(purchase)],
+      issuances: [{ organizationId, issuanceId: award.issuanceId, status: 'ISSUED' }],
+    };
+  }
+
   it('recovers both signals after the staging process has exited', () =>
     runWithContext(system, async () => {
       const { batch, recovery, balances, resolveSettlement, readIssuance } = retainedFixture();
@@ -740,7 +749,7 @@ describe('pending local reward deliveries', () => {
       expect(retry.restorePurchases(scope, db)?.checkpoint(rows[0].purchase)).toMatchObject({
         purchase: rows[0].purchase,
       });
-      expect(retry.stage(batch, asOf)).toBe(true);
+      expect(retry.stage(nextBatch(), asOf)).toBe(true);
       const empty = retainedFixture();
       expect(await retry.resume(scope, empty.recovery)).toBeNull();
       expect(empty.resolveSettlement).not.toHaveBeenCalled();
@@ -768,47 +777,41 @@ describe('pending local reward deliveries', () => {
       expect(openStore().readPurchases(organizationId)).toBeNull();
 
       batch.issuances.push({ ...batch.issuances[0], issuanceId: second.issuanceId });
-      for (const [status, addedPoints] of [
-        ['SIMULATED', points],
-        ['REPLAY', 0],
-      ] as const) {
-        const fresh = retainedFixture();
-        const reopened = new RewardFixtureJournal(openStore(), env);
-        expect(reopened.stage(batch, asOf)).toBe(true);
-        expect(await reopened.resume(scope, fresh.recovery)).toBeNull();
-        expect(fresh.readIssuance).not.toHaveBeenCalled();
-        const restored = reopened.restoreIssuances(
-          scope,
-          fresh.issuanceStore.owner,
-          asOf,
-          fresh.resolveFixture,
-        );
-        if (!restored) throw new Error('Missing issuance checkpoint');
-        const retry = new RewardFixtureRecovery(
-          fresh.purchases,
-          new IssuancePostingSimulation(restored),
-        );
-        fresh.readIssuance.mockImplementation(async (_tenant: string, issuanceId: string) => ({
-          ...issued,
-          issuanceId,
-        }));
-        expect(await reopened.resume(scope, retry)).toStrictEqual({
-          purchases: [],
-          issuances: [
-            { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' },
-            { status, addedPoints, frozenPoints: points },
-          ],
-          retry: false,
-          acknowledged: true,
-        });
-        expect(fresh.readIssuance.mock.calls).toEqual(
-          [first, second].map(({ issuanceId }) => [organizationId, issuanceId]),
-        );
-        expect(fresh.resolveFixture).toHaveBeenCalledTimes(status === 'SIMULATED' ? 1 : 0);
-        expect(restored.reversal(first)).toBeNull();
-        expect(restored.reversal(second)?.balance(second)?.netPoints).toBe(points);
-        expect(openStore().read(organizationId)).toBeNull();
-      }
+      const fresh = retainedFixture();
+      const reopened = new RewardFixtureJournal(openStore(), env);
+      expect(reopened.stage(batch, asOf)).toBe(true);
+      expect(await reopened.resume(scope, fresh.recovery)).toBeNull();
+      expect(fresh.readIssuance).not.toHaveBeenCalled();
+      const restored = reopened.restoreIssuances(
+        scope,
+        fresh.issuanceStore.owner,
+        asOf,
+        fresh.resolveFixture,
+      );
+      if (!restored) throw new Error('Missing issuance checkpoint');
+      const retained = restored.checkpoint(scope)?.retained;
+      expect(retained).toHaveLength(1);
+      const retry = new RewardFixtureRecovery(
+        fresh.purchases,
+        new IssuancePostingSimulation(restored),
+      );
+      fresh.readIssuance.mockResolvedValue({ ...issued, issuanceId: second.issuanceId });
+      expect(await reopened.resume(scope, retry)).toStrictEqual({
+        purchases: [],
+        issuances: [{ status: 'SIMULATED', addedPoints: points, frozenPoints: points }],
+        retry: false,
+        acknowledged: true,
+      });
+      expect(fresh.readIssuance.mock.calls).toEqual([[organizationId, second.issuanceId]]);
+      expect(fresh.resolveFixture).toHaveBeenCalledTimes(1);
+      expect(restored.reversal(first)).toBeNull();
+      expect(restored.reversal(second)?.balance(second)?.netPoints).toBe(points);
+      const idle = new RewardFixtureJournal(openStore(), env);
+      expect(idle.stage(batch, asOf)).toBe(false);
+      expect(openStore().read(organizationId)).toBeNull();
+      expect(
+        idle.restoreIssuances(scope, fresh.issuanceStore.owner, asOf)?.checkpoint(scope)?.retained,
+      ).toStrictEqual(retained);
     }));
 
   it('leaves pending, live and durable state untouched on invalid or foreign issuance history', () =>
@@ -835,7 +838,10 @@ describe('pending local reward deliveries', () => {
         expect(store.readIssuances(organizationId)).toBeUndefined();
         expect(swapped.restoreIssuances(foreign, owner, asOf)).toBeNull();
       });
-      expect(journal.stage(batch, asOf)).toBe(true);
+      const other = new RewardFixtureJournal(store, { ...env, RASTA_PROVINCE_PROFILE: profile });
+      expect(other.stage(nextBatch(), asOf)).toBe(false);
+      expect(store.read(organizationId)).toBeNull();
+      expect(journal.stage(nextBatch(), asOf)).toBe(true);
       const pending = store.read(organizationId);
       const encode = (
         checkpoint: unknown,
@@ -896,8 +902,11 @@ describe('pending local reward deliveries', () => {
           PurchasePostingFixtureStore.restoreTenant(db, foreign, { ...snapshot, ...foreign }),
         ).toBeNull();
       });
-      expect(journal.stage(batch, asOf)).toBe(true);
       const corrupt = new RewardFixtureJournal({ ...store, readPurchases: () => saved + ' ' }, env);
+      expect(other.stage(nextBatch(), asOf)).toBe(false);
+      expect(corrupt.stage(nextBatch(), asOf)).toBe(false);
+      expect(store.read(organizationId)).toBeNull();
+      expect(journal.stage(nextBatch(), asOf)).toBe(true);
       expect(corrupt.restorePurchases(scope, db)).toBeNull();
       expect(await corrupt.resume(scope, recovery)).toBeNull();
       expect(resolveSettlement).toHaveBeenCalledTimes(1);
