@@ -46,6 +46,7 @@ const SCENARIOS = /** @type {const} */ (['good', 'misrouted', 'exposed', '503'])
 /** @typedef {Exclude<Scenario, 'good'>} ProvinceFault */
 const HEALTH = '/health';
 const FIXTURE = 'tenants.json';
+const SHA256 = /^[a-f0-9]{64}$/;
 const SEED = Buffer.from(
   JSON.stringify(
     ['ORG-DRILL-A', 'ORG-DRILL-B'].map((organizationId) => ({
@@ -82,6 +83,12 @@ const WEB_ROUTES = [
 /** @param {Buffer} bytes @returns {string} */
 function checksum(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** @param {string} file @param {Buffer} expected @returns {boolean} */
+function matchesFile(file, expected) {
+  const stat = lstatSync(file);
+  return stat.isFile() && stat.size === expected.length && readFileSync(file).equals(expected);
 }
 
 /**
@@ -283,9 +290,7 @@ async function assemble(root, slot, modules, revision) {
     verify() {
       if (
         deploymentDigest(runtime, apps, selection.digest) !== pin ||
-        metadata.some(
-          ({ file, bytes }) => !lstatSync(file).isFile() || !bytes.equals(readFileSync(file)),
-        )
+        metadata.some(({ file, bytes }) => !matchesFile(file, bytes))
       )
         throw new Error();
     },
@@ -323,23 +328,43 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
     const candidate = await assemble(root, 'candidate', [...PREVIOUS, 'rewards'], revision);
 
     phase = 'restore';
-    let restored;
-    let requiredRestores;
-    if (recovery !== undefined) {
-      if (scenario === 'good' || !SCENARIOS.includes(scenario)) throw new Error();
-      previous.verify();
-      requiredRestores = previous.preflight();
-      restored = await recovery.restore({ binding: previous.binding, requiredRestores });
+    if (recovery !== undefined && (scenario === 'good' || !SCENARIOS.includes(scenario)))
+      throw new Error();
+    previous.verify();
+    const requiredRestores = previous.preflight();
+    const plan = { binding: previous.binding, requiredRestores };
+    // The restore adapter checks the source manifests and both tenants. Keep the
+    // original runtime plan and its verified readback independent of mutable inputs.
+    const request = structuredClone(plan);
+    const restored = await recovery?.restore(request);
+    if (
+      recovery !== undefined &&
+      (!restored ||
+        typeof restored.recheck !== 'function' ||
+        typeof restored.dumpManifestSha256 !== 'string' ||
+        !SHA256.test(restored.dumpManifestSha256) ||
+        typeof restored.markerDigest !== 'string' ||
+        !SHA256.test(restored.markerDigest))
+    )
+      throw new Error();
+    const backup = restored && {
+      databases: requiredRestores.map(({ database }) => database),
+      dumpManifestSha256: restored.dumpManifestSha256,
+      markerDigest: restored.markerDigest,
+      recheck: restored.recheck,
+    };
+    const seed = backup ? Buffer.from(backup.markerDigest, 'hex') : SEED;
+    writeFileSync(data, seed, { flag: 'wx' });
+    verifyBackup();
+
+    function verifyBackup() {
       if (
-        !isDeepStrictEqual(
-          restored.databases,
-          requiredRestores.map(({ database }) => database),
-        )
+        !isDeepStrictEqual(request, plan) ||
+        !isDeepStrictEqual(restored, backup) ||
+        !matchesFile(data, seed)
       )
         throw new Error();
     }
-    const seed = restored ? Buffer.from(restored.markerDigest, 'hex') : SEED;
-    writeFileSync(data, seed, { flag: 'wx' });
 
     /** @param {Bundle} bundle */
     function select(bundle) {
@@ -350,16 +375,26 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
       onSelection?.(root);
     }
 
+    /** @param {Bundle} expected @returns {{cwd: string, env: {RASTA_PROVINCE_PROFILE: string}}} */
+    function runtime(expected) {
+      verifyBackup();
+      if (!matchesFile(active, Buffer.from(expected.selection)) || checkoutRevision() !== revision)
+        throw new Error();
+      expected.verify();
+      const { slot, profile } = JSON.parse(expected.selection);
+      return {
+        cwd: join(root, slot, 'runtime', GATEWAY),
+        env: { RASTA_PROVINCE_PROFILE: profile },
+      };
+    }
+
     /** @param {Bundle} expected @param {boolean} [unhealthyRoute] @returns {{status: number | null, results: unknown}} */
     function boot(expected, unhealthyRoute = false) {
-      const raw = readFileSync(active, 'utf8');
-      if (raw !== expected.selection) throw new Error();
-      expected.verify();
-      const { slot, profile } = JSON.parse(raw);
+      const { cwd, env } = runtime(expected);
       const child = spawnSync(process.execPath, ['start.mjs'], {
-        cwd: join(root, slot, 'runtime', GATEWAY),
+        cwd,
         env: {
-          RASTA_PROVINCE_PROFILE: profile,
+          ...env,
           DRILL_DATA: data,
           DRILL_CANDIDATE: scenario,
           ...(unhealthyRoute ? { DRILL_RESTORED_ROUTE: '503' } : {}),
@@ -367,7 +402,8 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
         encoding: 'utf8',
         timeout: TIMEOUT_MS,
       });
-      if (child.error || child.signal || !readFileSync(data).equals(seed)) throw new Error();
+      if (child.error || child.signal) throw new Error();
+      verifyBackup();
       return { status: child.status, results: JSON.parse(child.stdout) };
     }
 
@@ -377,6 +413,20 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
       const expected = [[HEALTH, 200, 'previous'], ...previousRoutes];
       if (observed.status !== 0 || !isDeepStrictEqual(observed.results, expected))
         throw new Error();
+    }
+
+    function restartPrevious() {
+      select(previous);
+      const options = runtime(previous);
+      if (!isDeepStrictEqual(previous.preflight(), requiredRestores)) throw new Error();
+      // Check the generated entry point without the fixture or inherited settings.
+      // boot() revalidates the selection and backup before the fresh gateway starts.
+      const check = spawnSync(process.execPath, ['start.mjs', '--check'], {
+        ...options,
+        timeout: TIMEOUT_MS,
+      });
+      if (check.status !== 0 || check.signal || check.error) throw new Error();
+      checkPrevious(recovery?.unhealthyRestoredRoute);
     }
 
     phase = 'baseline';
@@ -397,8 +447,7 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
     } finally {
       if (!accepted) {
         phase = 'rollback';
-        select(previous);
-        checkPrevious(recovery?.unhealthyRestoredRoute);
+        restartPrevious();
         phase = 'candidate startup';
       }
     }
@@ -430,33 +479,29 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
       throw new Error();
     /** @type {Recovery | undefined} */
     let evidence;
-    if (restored) {
+    if (backup) {
       phase = 'recovery verification';
-      await restored.recheck();
-      previous.verify();
-      if (checkoutRevision() !== revision) throw new Error();
-      if (readFileSync(active, 'utf8') !== previous.selection || !readFileSync(data).equals(seed))
-        throw new Error();
+      await backup.recheck();
+      runtime(previous);
       evidence = {
         ...previous.binding,
         rejected: candidate.binding,
-        databases: restored.databases,
-        dumpManifestSha256: restored.dumpManifestSha256,
+        databases: backup.databases,
+        dumpManifestSha256: backup.dumpManifestSha256,
       };
     }
     return {
       candidateStatus,
       ...(failedRoute && { failedRoute }),
       restored: 'previous',
-      ...(evidence &&
-        requiredRestores && {
-          recovery: evidence,
-          restartRecommendation: {
-            scope: 'isolated-rehearsal',
-            slot: 'previous',
-            requiredRestores,
-          },
-        }),
+      ...(evidence && {
+        recovery: evidence,
+        restartRecommendation: {
+          scope: 'isolated-rehearsal',
+          slot: 'previous',
+          requiredRestores,
+        },
+      }),
       enabled: [...ENABLED],
       disabled: [...DISABLED],
     };
