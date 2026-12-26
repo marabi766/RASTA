@@ -4356,6 +4356,85 @@ describe('fixture comparison', () => {
       quotes: { ...outage, review },
     };
     const followUp = /پیگیری وضعیت شبیه‌سازی تمدید/;
+    const expiredLink = {
+      ...expiredHome,
+      renewal: expired,
+      quotes: {
+        kind: 'RECEIPT_ONLY',
+        review: { ...review, recoveryKey: first.renewalRecoveryKey, renewalPolicyId: first.id },
+      },
+    } as const;
+
+    it('rechecks only the same reference on the original expired link across reloads', async () => {
+      const reference = 'private-pending-renewal';
+      sessionStorage.removeItem(saved);
+      sessionStorage.setItem(slot, reference);
+      action
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockResolvedValueOnce(verified)
+        .mockResolvedValueOnce(verified);
+
+      for (const [index, label] of [followUp, followUp, receipt].entries()) {
+        const page = render(<AssetRecords {...expiredLink} />);
+        expect(action).toHaveBeenCalledTimes(index);
+        expect(page.container.innerHTML).not.toContain(reference);
+        expect(screen.queryByRole('button', { name: /تأیید شبیه‌سازی/ })).toBeNull();
+        expect(screen.queryByText(/حق بیمهٔ نمونه|رسید شبیه‌سازی بیمه‌گر/)).toBeNull();
+        const button = screen.getByRole('button', { name: label });
+        fireEvent.click(button);
+        if (index === 0) {
+          await waitFor(() => expect(button).toBeEnabled());
+          expect(sessionStorage.getItem(slot)).toBe(reference);
+          expect(sessionStorage.getItem(saved)).toBeNull();
+          expect(screen.queryByText(/حق بیمهٔ نمونه|رسید شبیه‌سازی بیمه‌گر/)).toBeNull();
+        } else {
+          expect(await screen.findByText('رسید شبیه‌سازی بیمه‌گر نمونهٔ ب')).toBeVisible();
+          expect(
+            screen.getByText(
+              /هیچ پرداختی انجام نشد.*بیمه‌نامه‌ای صادر نشد.*بیمه‌نامهٔ فعلی تمدید نشد/,
+            ),
+          ).toBeVisible();
+          expect(sessionStorage.getItem(slot)).toBeNull();
+          expect(sessionStorage.getItem(saved)).toBe(JSON.stringify([reference]));
+        }
+        expect(page.container.innerHTML).not.toContain(reference);
+        page.unmount();
+      }
+      expect(
+        action.mock.calls.map(([asset, id, previous, form]) => [
+          asset,
+          id,
+          previous,
+          ...form.entries(),
+        ]),
+      ).toEqual(
+        Array(3).fill([
+          review.assetId,
+          first.id,
+          { kind: 'IDLE' },
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, reference],
+        ]),
+      );
+    });
+
+    it('withholds the expired link after ownership changes and never starts a new request', () => {
+      sessionStorage.removeItem(saved);
+      const page = render(<AssetRecords {...expiredLink} />);
+      expect(screen.getByText(/این صفحه را در همان زبانه‌ای باز کنید/)).toBeVisible();
+      expect(screen.queryByRole('button', { name: followUp })).toBeNull();
+      sessionStorage.setItem(slot, 'private-pending-renewal');
+      act(() => {
+        window.dispatchEvent(new Event('pageshow'));
+      });
+      expect(screen.getByRole('button', { name: followUp })).toBeVisible();
+      const transferred = { ...first, status: 'EXPIRED' as const, renewalEligible: false };
+      page.rerender(<AssetRecords {...expiredLink} policies={ok([transferred])} />);
+      expect(screen.queryByRole('button', { name: followUp })).toBeNull();
+      expect(screen.queryByText('پیگیری شبیه‌سازی تمدید')).toBeNull();
+      expect(screen.queryByRole('button', { name: /تأیید شبیه‌سازی/ })).toBeNull();
+      expect(action).not.toHaveBeenCalled();
+    });
 
     it('recovers a lost reply after expiry with one status check and no second submission', async () => {
       const reference = 'pending-expired';

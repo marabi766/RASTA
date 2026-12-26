@@ -1823,6 +1823,55 @@ describe('reading', () => {
           },
         );
 
+        it('reopens an expired renewal link only for its receipt scope without fetching offers', async () => {
+          jest.setSystemTime(new Date(renewal.validTo));
+          const gateway = answering([
+            {
+              ...renewal,
+              status: 'EXPIRED',
+              renewalEligible: false,
+              renewalUnavailableReason: 'EXPIRED',
+            },
+          ]);
+          await withFetch(gateway.impl, async () => {
+            const policies = await fetchInsurancePolicies(manager, ASSET);
+            if (policies?.kind !== 'OK' || !policies.data[0]?.renewalRecoveryKey)
+              throw new Error('Missing receipt scope');
+            const policy = policies.data[0];
+            for (let refresh = 0; refresh < 2; refresh++) {
+              expect(await fetchInsuranceQuotes(manager, ASSET, policy)).toEqual({
+                kind: 'RECEIPT_ONLY',
+                review: {
+                  assetId: ASSET,
+                  csrfToken: manager.csrfToken,
+                  recoveryKey: policy.renewalRecoveryKey,
+                  renewalPolicyId: renewal.id,
+                  tokens: {},
+                },
+              });
+            }
+            const otherOrganization = {
+              ...manager,
+              organizationId: 'ORG_2',
+              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+            };
+            for (const session of [SESSION, otherOrganization]) {
+              expect(await fetchInsuranceQuotes(session, ASSET, policy)).toEqual({
+                kind: 'NOT_FOUND',
+              });
+            }
+            for (const changed of [
+              { ...policy, renewalUnavailableReason: undefined },
+              { ...policy, renewalRecoveryKey: 'foreign-scope' },
+            ]) {
+              expect(await fetchInsuranceQuotes(manager, ASSET, changed)).toEqual({
+                kind: 'NOT_FOUND',
+              });
+            }
+          });
+          expect(gateway.urls).toEqual([endpoint + '/insurance-policies']);
+        });
+
         it('reopens only the saved renewal after expiry with the original scope and key', async () => {
           const expiry = Date.parse(renewal.validTo);
           jest.setSystemTime(expiry - 1);
@@ -2049,6 +2098,54 @@ describe('reading', () => {
 
         it('rejects transferred or mismatched ownership before recovering a lost renewal after expiry by status only', () =>
           checkLostRenewal(true));
+
+        it('keeps an expired renewal pending when lookup is refused before completion', async () => {
+          const expiry = Date.parse(renewal.validTo);
+          jest.setSystemTime(expiry - 1);
+          const form = await renewalConfirmation();
+          form.delete(SUBMISSION_FIELD);
+          form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);
+          jest.setSystemTime(expiry);
+          const policies = answering([
+            {
+              ...renewal,
+              status: 'EXPIRED',
+              renewalEligible: false,
+              renewalUnavailableReason: 'EXPIRED',
+            },
+          ]);
+          const refused = answering(
+            { code: 'BUSINESS_RULE_VIOLATION', message: 'Renewal unavailable' },
+            422,
+          );
+          const keys: (string | null)[] = [];
+          await withFetch(
+            async (url, init) => {
+              if (String(url) === endpoint + '/insurance-policies') return policies.impl(url, init);
+              expect(String(url)).toBe(endpoint + '/insurance-simulations');
+              expect(init?.method).toBe('POST');
+              expect(JSON.parse(String(init?.body))).toMatchObject({
+                operation: 'RENEWAL_STATUS',
+                renewalPolicyId: renewal.id,
+                ownershipBinding: binding,
+                receipt: 'BOUND_V1',
+              });
+              keys.push(new Headers(init?.headers).get('Idempotency-Key'));
+              return refused.impl(url, init);
+            },
+            async () => {
+              for (let check = 0; check < 2; check++) {
+                expect(await submit(form, ASSET, renewal.id)).toEqual({
+                  kind: 'RETRY',
+                  confirmation: form.recoveryReference,
+                });
+              }
+            },
+          );
+          expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
+          expect(keys).toEqual([keys[0], keys[0]]);
+          expect(policies.urls).toHaveLength(2);
+        });
 
         it.each(['policies', 'quotes'])(
           'keeps renewal status lookup-only across %s outages',

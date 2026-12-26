@@ -1465,6 +1465,7 @@ function EarlierReceiptList({
 
 type HistoryProps = {
   allowPending: boolean;
+  emptyMessage?: string;
   refresh?: InsurancePolicySummary['verificationRefresh'];
   review: ReceiptScope;
   recoveryKey: string;
@@ -1486,7 +1487,7 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
     () => pendingSnapshot(pendingSlot),
     () => null,
   );
-  if (!references && !pendingReference) return null;
+  if (!references && !pendingReference && !props.emptyMessage) return null;
   return (
     <ReceiptHistory
       key={JSON.stringify([props.recoveryKey, assetId, renewalPolicyId])}
@@ -1500,6 +1501,7 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
 function ReceiptHistory({
   review,
   refresh,
+  emptyMessage,
   recoveryKey,
   policyNumber,
   renewalHref,
@@ -1605,7 +1607,8 @@ function ReceiptHistory({
       </div>
     );
   }
-  if (!references.length && !unavailable) return null;
+  if (!references.length && !unavailable)
+    return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {unavailable && <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>}

@@ -1962,7 +1962,10 @@ it.each([
         }
       : undefined;
     const comparison = () => within(screen.getByRole('region', { name: /مقایسهٔ آزمایشی/ }));
-    const reload = (quotes: InsuranceQuoteRead, key = recoveryKey) => (
+    const reload = (
+      quotes: Exclude<InsuranceQuoteRead, { kind: 'RECEIPT_ONLY' }>,
+      key = recoveryKey,
+    ) => (
       <AssetRecords
         now={new Date('2027-01-10T08:00:00Z')}
         inspections={{ kind: 'OK', data: [] }}
