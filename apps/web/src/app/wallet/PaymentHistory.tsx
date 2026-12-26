@@ -8,6 +8,7 @@ import type {
   PaymentPage,
   PaymentSelection,
 } from '@/server/payment-intents';
+import type { RefundPaymentFields } from '@/server/refund-reconciliation';
 import type { ReadResult, TransactionListQuery } from '@/server/wallet';
 import {
   Alert,
@@ -224,6 +225,7 @@ function Rows({
 export function PaymentHistory({
   result,
   selection,
+  review,
   refreshPaymentId,
   retryCursor,
   transactions,
@@ -234,6 +236,7 @@ export function PaymentHistory({
 }: {
   result: ReadResult<PaymentPage>;
   selection?: PaymentSelection;
+  review?: { fields: RefundPaymentFields; returnHref: string };
   refreshPaymentId?: string;
   retryCursor?: string;
   transactions: TransactionListQuery;
@@ -253,6 +256,8 @@ export function PaymentHistory({
   };
   const current = { ...filter, paymentCursor: page?.cursor ?? retryCursor };
   const retry = refreshPaymentId && selection?.result.kind !== 'OK';
+  const refreshSelection =
+    review && refreshPaymentId ? review.fields : { paymentId: refreshPaymentId };
   // An identical GET with a fragment can stay in the current document.
   // Alternate a UI-only flag so each submit reads the wallet again.
   const paymentRefresh = refreshRequested ? undefined : 'true';
@@ -269,6 +274,11 @@ export function PaymentHistory({
       description="همهٔ پرداخت‌ها و بازپرداخت‌های این فهرست شبیه‌سازی شده‌اند و پول واقعی جابه‌جا نمی‌شود."
       actions={
         <div className="flex flex-wrap gap-2">
+          {review && (
+            <ButtonLink tone="secondary" href={review.returnHref}>
+              بازگشت به پروندهٔ بازپرداخت
+            </ButtonLink>
+          )}
           <ButtonLink
             tone="secondary"
             href={contextHref(context, HISTORY, {
@@ -289,7 +299,7 @@ export function PaymentHistory({
           </ButtonLink>
           <form id={PAYMENT_REFRESH_FORM_ID} method="get" action={HISTORY}>
             <ContextField context={context} />
-            {Object.entries({ ...current, paymentId: refreshPaymentId, paymentRefresh }).map(
+            {Object.entries({ ...current, ...refreshSelection, paymentRefresh }).map(
               ([name, value]) =>
                 value ? <input key={name} type="hidden" name={name} value={value} /> : null,
             )}
