@@ -329,20 +329,51 @@ it('does not open a receipt against a different RFQ in the same organization', a
   expect(view.container).not.toHaveTextContent('ریال');
 });
 
+const frozenPrices = ['۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳', '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹'];
+
+function expectReceiptWithheld(container: HTMLElement): void {
+  expectNotDisclosed(container.innerHTML, confidentialTerms, { input: issued });
+  for (const price of frozenPrices) expect(container.innerHTML).not.toContain(price);
+  expect(container).not.toHaveTextContent('ریال');
+  expect(screen.queryByText(receiptTitle)).toBeNull();
+  expect(screen.queryByRole('link', { name: openTerms })).toBeNull();
+  expect(container.querySelector('a[download], a[href*="/download"]')).toBeNull();
+  expect(screen.queryByRole('link', { name: /دانلود|بارگیری|دریافت رسید/ })).toBeNull();
+  expect(container.querySelector('[name="decision"]')).toBeNull();
+  expect(screen.queryByRole('button', { name: /تصمیم|تأیید این گام|رد این گام/ })).toBeNull();
+}
+
 it('clears the receipt on a denied refresh without showing a cached price', async () => {
   const params = Object.fromEntries((await issuedLink()).searchParams);
   reply(awarded);
   reply({ items: [issued] });
   const view = render(await page(params));
   expect(screen.getByText(receipt.purchaseOrderId)).toBeInTheDocument();
+  for (const price of frozenPrices) expect(view.container).toHaveTextContent(price);
   reply(awarded);
   read.mockRejectedValueOnce(new GatewayRequestError(403, 'COR-test'));
   view.rerender(await page(params));
   expect(
     screen.getByText('دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.'),
   ).toBeInTheDocument();
-  expectNotDisclosed(view.container.innerHTML, confidentialTerms, { input: issued });
-  expect(view.container).not.toHaveTextContent('ریال');
+  expectReceiptWithheld(view.container);
+});
+
+it('withholds a saved issued receipt when the same buyer loses approval access', async () => {
+  const params = Object.fromEntries((await issuedLink()).searchParams);
+  jest.mocked(currentSession).mockResolvedValue({
+    ...buyer,
+    accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER', 'UNION_ADMIN'], {
+      rasta_uid: 'USR-test',
+    }),
+  });
+  reply(awarded);
+  const view = render(await page(params));
+  expect(screen.getByText('مشخصات استعلام')).toBeInTheDocument();
+  expect(screen.queryByText('پیگیری تأیید سفارش خرید')).toBeNull();
+  expect(screen.queryByRole('link', { name: backToHistory })).toBeNull();
+  expectReceiptWithheld(view.container);
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, endpoint, root]);
 });
 
 it('avoids reading other prices for pre-award, malformed, repeated or mixed receipt links', async () => {
