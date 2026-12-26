@@ -3,12 +3,15 @@ import { z } from 'zod';
 import type { EconomicEnv } from '../config/env';
 import { moduleSelected } from '../config/province-profile';
 import {
+  admitted,
+  recoveryCheckpoint,
+  type RecoveryRun,
   type RewardFixtureRecovery,
-  retainedSignals,
+  type SaveProgress,
+  stagedSignals,
   storedSignals,
   tenantScope,
 } from './fixture-recovery';
-import { matchesCompletion } from './purchase-dispatcher';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
 /** Trusted temporary fixture storage only. One pending record per tenant.
@@ -23,7 +26,6 @@ export interface PendingFixtureStore {
 }
 
 type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
-type Signals = z.infer<typeof retainedSignals>;
 type Replay = NonNullable<Awaited<ReturnType<RewardFixtureRecovery['replayRetained']>>>;
 const version = 1;
 export const maxPendingFixtureBytes = 1024 * 1024;
@@ -37,28 +39,26 @@ const pending = z.strictObject({
     .refine((value) => Number.isFinite(new Date(value).getTime())),
   batch: storedSignals,
 });
+// The scan record has no delivery payload. A fresh revision distinguishes
+// repeated retries at an identical cursor from an older writer's snapshot.
+const scanning = z.strictObject({
+  version: z.literal(version),
+  revisionId: z.uuidv4(),
+  provinceId: z.string().min(1),
+  checkpoint: recoveryCheckpoint,
+});
+const savedRecord = z.union([pending, scanning]);
+type Saved = { record: string; provinceId: string } & (
+  | { batch: z.infer<typeof stagedSignals>; cutoff: number }
+  | { checkpoint: z.infer<typeof recoveryCheckpoint> }
+);
+type JournalRun =
+  { delivery: Replay; scan: RecoveryRun | null } | { delivery: null; scan: RecoveryRun };
 
 // Detect accidental corruption, including well-formed changes to the cutoff.
 // This checksum does not authenticate a store.
 function encode(body: string): string {
   return createHash('sha256').update(body).digest('hex') + '\n' + body;
-}
-
-function admitted(batch: Signals, profile: FixtureEnv['RASTA_PROVINCE_PROFILE']): boolean {
-  return (
-    (batch.purchases.length > 0 || batch.issuances.length > 0) &&
-    (!batch.purchases.length || moduleSelected(profile, 'parts')) &&
-    (!batch.issuances.length || moduleSelected(profile, 'insurance')) &&
-    batch.purchases.every((record) => {
-      const claim = record.payload.payload;
-      return (
-        matchesCompletion(record) &&
-        record.aggregateId === claim.settlementId &&
-        BigInt(claim.grossAmountMinor) ===
-          BigInt(claim.commissionAmountMinor) + BigInt(claim.netAmountMinor)
-      );
-    })
-  );
 }
 
 /** Local, explicitly injected test harness. Restore the matching posting
@@ -80,7 +80,7 @@ export class RewardFixtureJournal {
   /** No owner reads or awards until the caller resumes a saved batch. */
   stage(input: unknown, asOf: Date): boolean {
     const cutoff = z.date().safeParse(asOf).data?.getTime();
-    const batch = retainedSignals.safeParse(input).data;
+    const batch = stagedSignals.safeParse(input).data;
     const profile = this.env.RASTA_PROVINCE_PROFILE;
     if (
       cutoff === undefined ||
@@ -106,41 +106,113 @@ export class RewardFixtureJournal {
     }
   }
 
+  #load(scope: unknown): Saved | null {
+    const tenant = tenantScope.safeParse(scope).data;
+    if (!tenant || !this.#allowed(tenant.organizationId)) return null;
+    const { organizationId } = tenant;
+    const record = this.store.read(organizationId);
+    if (!record || Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
+    const body = record.slice(record.indexOf('\n') + 1);
+    if (encode(body) !== record) return null;
+    const saved = savedRecord.safeParse(JSON.parse(body)).data;
+    const profile = this.env.RASTA_PROVINCE_PROFILE;
+    if (!saved || saved.provinceId !== profile.provinceId) return null;
+    if ('checkpoint' in saved) {
+      const checkpoint = saved.checkpoint;
+      if (
+        checkpoint.organizationId !== organizationId ||
+        (checkpoint.purchases && !moduleSelected(profile, 'parts')) ||
+        (checkpoint.issuances && !moduleSelected(profile, 'insurance'))
+      )
+        return null;
+      return { ...saved, record };
+    }
+    if (saved.batch.organizationId !== organizationId) return null;
+    const batch = stagedSignals.safeParse({
+      ...saved.batch,
+      purchases: saved.batch.purchases.map((purchase) => ({
+        ...purchase,
+        createdAt: new Date(purchase.createdAt),
+      })),
+    }).data;
+    if (!batch || !admitted(batch, profile)) return null;
+    return { ...saved, batch, record };
+  }
+
+  /** Delivery-only compatibility path. Explicit scan limits require run(). */
   async resume(
     scope: unknown,
     recovery: RewardFixtureRecovery,
   ): Promise<(Replay & { acknowledged: boolean }) | null> {
-    const tenant = tenantScope.safeParse(scope).data;
-    if (!tenant || !this.#allowed(tenant.organizationId)) return null;
-    const { organizationId } = tenant;
     try {
-      const record = this.store.read(organizationId);
-      if (!record || Buffer.byteLength(record) > maxPendingFixtureBytes) return null;
-      const body = record.slice(record.indexOf('\n') + 1);
-      if (encode(body) !== record) return null;
-      const saved = pending.safeParse(JSON.parse(body)).data;
-      const profile = this.env.RASTA_PROVINCE_PROFILE;
-      if (
-        !saved ||
-        saved.provinceId !== profile.provinceId ||
-        saved.batch.organizationId !== organizationId
-      )
-        return null;
-
-      const batch = retainedSignals.safeParse({
-        ...saved.batch,
-        purchases: saved.batch.purchases.map((record) => ({
-          ...record,
-          createdAt: new Date(record.createdAt),
-        })),
-      }).data;
-      if (!batch || !admitted(batch, profile)) return null;
-      const result = await recovery.replayRetained(batch, new Date(saved.cutoff), this.env);
-      if (!result || !this.#allowed(organizationId)) return null;
-      const acknowledged = !result.retry && this.store.remove(organizationId, record);
+      const saved = this.#load(scope);
+      if (!saved || !('batch' in saved)) return null;
+      const { batch, cutoff, record } = saved;
+      if (batch.purchaseLimit !== undefined || batch.issuanceLimit !== undefined) return null;
+      const result = await recovery.replayRetained(batch, new Date(cutoff), this.env);
+      if (!result || !this.#allowed(batch.organizationId)) return null;
+      const acknowledged = !result.retry && this.store.remove(batch.organizationId, record);
       return { ...result, acknowledged };
     } catch {
       // Storage and parse errors can contain private fixture data. Leave pending.
+      return null;
+    }
+  }
+
+  /** Deliver a staged batch, then scan at most maxPages. A restart reads
+   * only the remaining streams at the original cutoff. Keep the last
+   * committed record on errors, and clear it only after exhaustion. */
+  async run(
+    scope: unknown,
+    recovery: RewardFixtureRecovery,
+    maxPages: number,
+  ): Promise<JournalRun | null> {
+    try {
+      const saved = this.#load(scope);
+      if (!saved) return null;
+      const { provinceId } = saved;
+      const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
+      let expected = saved.record;
+      const save: SaveProgress = (next) => {
+        if (
+          !this.#allowed(organizationId) ||
+          this.env.RASTA_PROVINCE_PROFILE.provinceId !== provinceId
+        )
+          return false;
+        if (!next) return this.store.remove(organizationId, expected);
+        const checkpoint = recovery.checkpoint(next);
+        if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
+        const record = encode(
+          JSON.stringify({ version, revisionId: randomUUID(), provinceId, checkpoint }),
+        );
+        if (
+          Buffer.byteLength(record) > maxPendingFixtureBytes ||
+          !this.store.replace(organizationId, expected, record)
+        )
+          return false;
+        expected = record;
+        return true;
+      };
+      if ('batch' in saved)
+        return await recovery.runRetained(
+          saved.batch,
+          new Date(saved.cutoff),
+          maxPages,
+          this.env,
+          save,
+        );
+
+      const next = recovery.restore({ organizationId }, saved.checkpoint);
+      if (!next) return null;
+      const scan = await recovery.runTenant(
+        next,
+        new Date(saved.checkpoint.cutoff),
+        maxPages,
+        save,
+      );
+      return scan && { delivery: null, scan };
+    } catch {
+      // Retain the last durable position without exposing storage or owner details.
       return null;
     }
   }

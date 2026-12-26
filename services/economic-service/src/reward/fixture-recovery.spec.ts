@@ -821,6 +821,7 @@ describe('pending local reward deliveries', () => {
     const denied = async (journal: RewardFixtureJournal) => {
       expect(journal.stage(batch, asOf)).toBe(false);
       expect(await journal.resume(scope, recovery)).toBeNull();
+      expect(await journal.run(scope, recovery, 1)).toBeNull();
     };
     await denied(new RewardFixtureJournal(store, env));
     await runWithContext(system, () =>

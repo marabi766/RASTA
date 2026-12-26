@@ -60,8 +60,14 @@ export const retainedSignals = retained.refine(
         event.payload.payerOrganizationId === organizationId,
     ) && issuances.every((signal) => signal.organizationId === organizationId),
 );
+const scanLimits = {
+  purchaseLimit: start.shape.purchaseLimit.unwrap().optional(),
+  issuanceLimit: start.shape.issuanceLimit.unwrap().optional(),
+};
+export const stagedSignals = retainedSignals.safeExtend(scanLimits);
 // Only the trusted journal wire format converts JSON strings into dates.
 export const storedSignals = retained.extend({
+  ...scanLimits,
   purchases: boundedSignals(
     purchaseHistoryMaxLimit,
     completionRecord.extend({
@@ -75,6 +81,26 @@ const retainedStart = retainedSignals.safeExtend({
   issuanceLimit: start.shape.issuanceLimit,
 });
 type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
+export function admitted(
+  batch: z.infer<typeof retainedSignals>,
+  profile: FixtureEnv['RASTA_PROVINCE_PROFILE'],
+): boolean {
+  return (
+    (batch.purchases.length > 0 || batch.issuances.length > 0) &&
+    (!batch.purchases.length || moduleSelected(profile, 'parts')) &&
+    (!batch.issuances.length || moduleSelected(profile, 'insurance')) &&
+    batch.purchases.every((record) => {
+      const claim = record.payload.payload;
+      return (
+        matchesCompletion(record) &&
+        record.aggregateId === claim.settlementId &&
+        BigInt(claim.grossAmountMinor) ===
+          BigInt(claim.commissionAmountMinor) + BigInt(claim.netAmountMinor)
+      );
+    })
+  );
+}
+
 type ReplayResult = {
   purchases: PurchaseCompletionResult[];
   issuances: Awaited<ReturnType<LocalIssuanceDispatcher['dispatch']>>[];
@@ -83,7 +109,7 @@ type ReplayResult = {
 
 const checkpointVersion = 1;
 // Stored limits are mandatory. Applying a default could widen a pinned retry.
-const recoveryCheckpoint = z
+export const recoveryCheckpoint = z
   .strictObject({
     version: z.literal(checkpointVersion),
     organizationId: organizationIdSchema,
@@ -106,13 +132,14 @@ type Continuation = Readonly<{
   purchases: Page | null;
   issuances: Page | null;
 }>;
+export type SaveProgress = (next: Continuation | null) => boolean;
 type RecoveryRequest = Readonly<{ position: Continuation; cutoff: number }>;
 type PageItems = {
   purchases: PurchaseResult['items'] | null;
   issuances: IssuanceResult['items'] | null;
 };
 type Recovery = PageItems & { next: Continuation | null };
-type RecoveryRun = { pages: PageItems[] } & (
+export type RecoveryRun = { pages: PageItems[] } & (
   | { stopReason: 'EXHAUSTED'; next: null }
   | { stopReason: 'RETRY' | 'BUDGET_EXHAUSTED'; next: Continuation }
 );
@@ -149,13 +176,15 @@ export class RewardFixtureRecovery {
     return this.#replay(batch, cutoff, env);
   }
 
-  /** Retry the entire retained input on delivery uncertainty. Once delivered,
-   * resume only the scan via runTenant(scan.next) or its saved checkpoint. */
+  /** Retry the entire retained input on delivery uncertainty. The journal
+   * must commit the initial scan position before any compensation reads.
+   * A failed save stops the run at its last durable position. */
   async runRetained(
     input: unknown,
     asOf: Date,
     maxPages: number,
     env: FixtureEnv,
+    save?: SaveProgress,
   ): Promise<{ delivery: ReplayResult; scan: RecoveryRun | null } | null> {
     const cutoff = z.date().safeParse(asOf).data?.getTime();
     const budget = pageBudget.safeParse(maxPages).data;
@@ -168,34 +197,21 @@ export class RewardFixtureRecovery {
     )
       return null;
     const batch = retainedStart.safeParse(input).data;
-    const parts = moduleSelected(profile, 'parts');
-    const insurance = moduleSelected(profile, 'insurance');
-    if (
-      !batch ||
-      (!batch.purchases.length && !batch.issuances.length) ||
-      (!parts && batch.purchases.length) ||
-      (!insurance && batch.issuances.length) ||
-      !batch.purchases.every((record) => {
-        const claim = record.payload.payload;
-        return (
-          matchesCompletion(record) &&
-          record.aggregateId === claim.settlementId &&
-          BigInt(claim.grossAmountMinor) ===
-            BigInt(claim.commissionAmountMinor) + BigInt(claim.netAmountMinor)
-        );
-      })
-    )
-      return null;
+    if (!batch || !admitted(batch, profile)) return null;
 
     const delivery = await this.#replay(batch, cutoff, env);
     if (!delivery) return null;
     if (delivery.retry) return { delivery, scan: null };
-    const position = {
-      organizationId: batch.organizationId,
-      purchases: parts ? { limit: batch.purchaseLimit } : null,
-      issuances: insurance ? { limit: batch.issuanceLimit } : null,
-    };
-    const scan = await this.#run({ position, cutoff }, budget);
+    const position = this.#remember(
+      {
+        organizationId: batch.organizationId,
+        purchases: moduleSelected(profile, 'parts') ? { limit: batch.purchaseLimit } : null,
+        issuances: moduleSelected(profile, 'insurance') ? { limit: batch.issuanceLimit } : null,
+      },
+      cutoff,
+    );
+    if (save && !save(position)) return null;
+    const scan = await this.#run({ position, cutoff }, budget, save);
     return scan && { delivery, scan };
   }
 
@@ -302,20 +318,30 @@ export class RewardFixtureRecovery {
 
   /** One budget unit covers one page of each unfinished stream. A retry
    * ends the run immediately, even when it also consumes the last unit. */
-  async runTenant(input: unknown, asOf: Date, maxPages: number): Promise<RecoveryRun | null> {
+  async runTenant(
+    input: unknown,
+    asOf: Date,
+    maxPages: number,
+    save?: SaveProgress,
+  ): Promise<RecoveryRun | null> {
     const budget = pageBudget.safeParse(maxPages).data;
     const request = this.#request(input, asOf);
     if (!budget || !request) return null;
-    return this.#run(request, budget);
+    return this.#run(request, budget, save);
   }
 
-  async #run(request: RecoveryRequest, budget: number): Promise<RecoveryRun | null> {
+  async #run(
+    request: RecoveryRequest,
+    budget: number,
+    save?: SaveProgress,
+  ): Promise<RecoveryRun | null> {
     const pages: PageItems[] = [];
     let position = request.position;
     while (pages.length < budget) {
       const result = await this.#reconcilePage(position, request.cutoff);
       if (!result) return null;
       const { next, ...items } = result.page;
+      if (save && !save(next)) return null;
       pages.push(items);
       if (!next) return { pages, stopReason: 'EXHAUSTED', next: null };
       if (result.retry) return { pages, stopReason: 'RETRY', next };
