@@ -1,6 +1,7 @@
 // Isolated storage for the two service builds. Only the HTTP response and outbox
 // envelopes cross the owner boundary. There is no application bootstrap here.
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 
 const market = createRequire(
@@ -35,7 +36,11 @@ const { readReturnReversal } = economic('./dist/settlement/return-reversal.js');
 const { LedgerService } = economic('./dist/ledger/ledger.service.js');
 const { withCommitReporting } = economic('./dist/prisma/commit-reporting.js');
 const { loadProvinceProfile } = economic('@rasta/config');
+const { InternalTokenService } = economic('@rasta/nest-common');
+const { SourceFactsClient } = economic('./dist/provenance/source-facts.client.js');
 
+export const signer = () =>
+  new InternalTokenService(randomBytes(32).toString('hex'), 'test-issuer', 60);
 export const purchase = {
   organizationId: 'ORG-ALPHA',
   userId: 'USR-BUYER',
@@ -114,7 +119,11 @@ function scopedOrder(row, where) {
     : null;
 }
 
-export async function marketplace(t, tokens, { pending = false } = {}) {
+export async function marketplace(
+  t,
+  tokens,
+  { pending = false, province = env.RASTA_PROVINCE_PROFILE } = {},
+) {
   const row = purchaseOrder(pending);
   const records = [];
   const history = [];
@@ -163,7 +172,7 @@ export async function marketplace(t, tokens, { pending = false } = {}) {
   };
   const options = {
     ...env,
-    RASTA_PROVINCE_PROFILE: JSON.stringify(env.RASTA_PROVINCE_PROFILE),
+    RASTA_PROVINCE_PROFILE: JSON.stringify(province),
     MARKETPLACE_RECEIPT_WINDOW_DAYS: 7,
   };
   const orders = new OrderService(
@@ -228,6 +237,7 @@ export async function marketplace(t, tokens, { pending = false } = {}) {
   });
   const completion = { key: 'test-complete', scheduledAt: new Date() };
   return {
+    province,
     owner,
     reads,
     responses,
@@ -293,12 +303,27 @@ export async function marketplace(t, tokens, { pending = false } = {}) {
   };
 }
 
+export async function settleConfirmedOrder(shop, funding) {
+  assert.equal(await shop.confirm(), 'SETTLING');
+  const { result, records, settlement, readRefund } = await settleHeldOrder(
+    shop.records.at(-1).payload,
+    funding,
+    shop.province,
+  );
+  const matching = records.filter((row) => row.eventName === 'SETTLEMENT_COMPLETED');
+  assert.equal(matching.length, 1);
+  const [record] = matching;
+  assert.equal(record.payload.payload.grossAmountMinor, amount.toString());
+  return { result, record, settlement, readRefund };
+}
+
 // The obligation is explicitly classified as PARTS in this fixture. Creation
 // through the marketplace client is a separate boundary. When funding is
 // supplied, settlement must release the escrow created by WalletService.
-export async function settleHeldOrder(started, funding) {
+export async function settleHeldOrder(started, funding, province = env.RASTA_PROVINCE_PROFILE) {
   const options = {
     ...env,
+    RASTA_PROVINCE_PROFILE: province,
     ECONOMIC_PLATFORM_ORGANIZATION_ID: 'ORG-PLATFORM',
     ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: true,
   };
@@ -518,7 +543,7 @@ export async function settleHeldOrder(started, funding) {
         transactionType,
         status,
       },
-      readRefund: (journal) => readRefund(settlements[0], transaction, journal),
+      readRefund: (journal) => readRefund(settlements[0], transaction, journal, province),
     };
   });
 }
@@ -527,7 +552,7 @@ export const reversalId = 'SRV_00000000000000000000000001';
 
 // ADR-048. The approved case and reversing journal are synthetic persisted
 // inputs. Exercise the economic owner's snapshot reader, never a refund command.
-async function readRefund(settlement, transaction, withJournal) {
+async function readRefund(settlement, transaction, withJournal, province) {
   const transactionId = transaction.id;
   const returnRequestId = 'RET_00000000000000000000000001';
   const journalId = 'JRN_00000000000000000000000002';
@@ -586,7 +611,7 @@ async function readRefund(settlement, transaction, withJournal) {
   const refund = await readReturnReversal(
     { $transaction: (work) => work(tx) },
     { simulated: true },
-    env.RASTA_PROVINCE_PROFILE,
+    province,
     organizationId,
     settlement.id,
     returnRequestId,
@@ -841,5 +866,47 @@ export function reservations(settlement) {
           : null,
       reversalDb,
     }),
+  };
+}
+
+export function assertCompensated(statement, grant) {
+  assert.equal(statement.awardedPoints, 5n);
+  assert.equal(statement.compensationPoints, -5n);
+  assert.equal(statement.netPoints, 0n);
+  assert.equal(statement.lines.length, 1);
+  assert.equal(statement.lines[0].grantId, grant.id);
+  assert.equal(statement.lines[0].ruleId, ruleId);
+}
+
+export async function completedPurchase(t, province) {
+  const tokens = signer();
+  const shop = await marketplace(t, tokens, { province });
+  const { result, record, settlement, readRefund } = await settleConfirmedOrder(shop);
+  const fixture = reservations(settlement);
+  assert.equal(await shop.complete(result), 'COMPLETED');
+  fixture.receiveCompletion(shop.records.at(-1).payload);
+  return {
+    tokens,
+    shop,
+    fixture,
+    record,
+    readRefund,
+    scope: { ...purchase, settlementId: settlement.id },
+    createPurchase(restorePurchases) {
+      const readers = fixture.createPurchase();
+      return {
+        ...readers,
+        restorePurchases,
+        reservation: {
+          ...readers.reservation,
+          marketplace: new SourceFactsClient({
+            marketplaceBaseUrl: 'http://marketplace.invalid',
+            timeoutMs: env.ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS,
+            tokens,
+            fetch: shop.fetch,
+          }),
+        },
+      };
+    },
   };
 }

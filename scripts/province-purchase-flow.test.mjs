@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import {
   amount,
+  assertCompensated,
   economic,
   env,
   marketplace,
@@ -13,17 +14,20 @@ import {
   reservations,
   reversalId,
   ruleId,
-  settleHeldOrder,
+  settleConfirmedOrder,
+  signer,
   supplier,
 } from './__tests__/province-purchase-fixtures.mjs';
-import { interruptedJournal, localJournalStore } from './__tests__/province-reward-journal.mjs';
+import {
+  interruptedJournal,
+  provinceRewardScenario,
+} from './__tests__/province-reward-journal.mjs';
 import { purchaseFunding } from './__tests__/province-purchase-payment.mjs';
 
 const { Test } = economic('@nestjs/testing');
 const { InternalTokenService, createSystemContext, runWithContext } =
   economic('@rasta/nest-common');
 const { LocalIntegrationModule } = economic('./dist/local-integration.module.js');
-const { SourceFactsClient } = economic('./dist/provenance/source-facts.client.js');
 const { RewardFixtureJournal } = economic('./dist/reward/fixture-journal.js');
 const { RewardFixtureRecovery } = economic('./dist/reward/fixture-recovery.js');
 const { LocalPurchaseDispatcher } = economic('./dist/reward/purchase-dispatcher.js');
@@ -33,7 +37,6 @@ const { PurchasePostingFixtureStore, PurchasePostingSimulation } = economic(
 const { PurchaseRewardConsumer } = economic('./dist/consumers/purchase-reward.consumer.js');
 const { RewardService } = economic('./dist/reward/reward.service.js');
 const { organizationId, orderId, userId } = purchase;
-const signer = () => new InternalTokenService(randomBytes(32).toString('hex'), 'test-issuer', 60);
 const system = (tenant) =>
   createSystemContext({
     organizationId: tenant,
@@ -55,15 +58,6 @@ function reversalApplied(record) {
     actor: { type: 'SYSTEM', id: 'economic-service' },
     payload: { reversalId, status: 'APPLIED' },
   };
-}
-
-function assertCompensated(statement, grant) {
-  assert.equal(statement.awardedPoints, 5n);
-  assert.equal(statement.compensationPoints, -5n);
-  assert.equal(statement.netPoints, 0n);
-  assert.equal(statement.lines.length, 1);
-  assert.equal(statement.lines[0].grantId, grant.id);
-  assert.equal(statement.lines[0].ruleId, ruleId);
 }
 
 test('isolated purchase wiring requires test, parts, rewards, a signer and explicit transport', () => {
@@ -89,19 +83,6 @@ test('isolated purchase wiring requires test, parts, rewards, a signer and expli
     );
   }
 });
-
-async function settleConfirmedOrder(shop, funding) {
-  assert.equal(await shop.confirm(), 'SETTLING');
-  const { result, records, settlement, readRefund } = await settleHeldOrder(
-    shop.records.at(-1).payload,
-    funding,
-  );
-  const matching = records.filter((row) => row.eventName === 'SETTLEMENT_COMPLETED');
-  assert.equal(matching.length, 1);
-  const [record] = matching;
-  assert.equal(record.payload.payload.grossAmountMinor, amount.toString());
-  return { result, record, settlement, readRefund };
-}
 
 const buyer = {
   authType: 'USER',
@@ -574,37 +555,16 @@ async function withModule(wiring, verify) {
 }
 
 test('a journal restart retains one purchase grant and one verified compensation across replays', async (t) => {
-  const tokens = signer();
-  const shop = await marketplace(t, tokens);
-  const { result, record, settlement, readRefund } = await settleConfirmedOrder(shop);
-  const fixture = reservations(settlement);
-  assert.equal(await shop.complete(result), 'COMPLETED');
-  fixture.receiveCompletion(shop.records.at(-1).payload);
-  const tenant = { organizationId };
-  const scope = { ...purchase, settlementId: settlement.id };
-  const batch = { ...tenant, purchases: [record], issuances: [] };
-  const reopen = localJournalStore(t);
+  const rewardsEnv = { ...env, RASTA_PROVINCE_PROFILE: profile('parts', 'insurance', 'rewards') };
+  const scenario = await provinceRewardScenario(t, rewardsEnv);
+  const { tokens, shop, fixture, record, readRefund, scope, tenant, reopen, createPurchase } =
+    scenario;
+  const batch = scenario.batch([]);
   const store = reopen();
   const restore = { ...tenant, store: reopen() };
-  const rewardsEnv = { ...env, RASTA_PROVINCE_PROFILE: profile('parts', 'insurance', 'rewards') };
   const rewards = (restorePurchases) =>
     LocalIntegrationModule.register(rewardsEnv, {
-      createPurchase() {
-        const readers = fixture.createPurchase();
-        return {
-          ...readers,
-          restorePurchases,
-          reservation: {
-            ...readers.reservation,
-            marketplace: new SourceFactsClient({
-              marketplaceBaseUrl: 'http://marketplace.invalid',
-              timeoutMs: env.ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS,
-              tokens,
-              fetch: shop.fetch,
-            }),
-          },
-        };
-      },
+      createPurchase: () => createPurchase(restorePurchases),
       readIssuance: () => assert.fail(),
       resolveFixture: () => assert.fail(),
     });
@@ -622,8 +582,15 @@ test('a journal restart retains one purchase grant and one verified compensation
   await runWithContext(system(organizationId), async () => {
     await rejected(standalone(env));
     const grants = await withModule(rewards(), async (ref) => {
-      // Interrupt after persisting the credit, before acknowledging the delivery.
       const journal = interruptedJournal(store, rewardsEnv);
+      const foreignPayer = structuredClone(record);
+      foreignPayer.payload.payload.payerOrganizationId = 'ORG-BETA';
+      for (const foreign of [{ ...record, organizationId: 'ORG-BETA' }, foreignPayer]) {
+        assert.equal(journal.stage({ ...batch, purchases: [foreign] }, new Date()), false);
+      }
+      assert.equal(store.read(organizationId), null);
+      assert.equal(shop.owner.attempts, 0);
+      // Interrupt after persisting the credit, before acknowledging the delivery.
       assert.equal(journal.stage(batch, new Date()), true);
       assert.deepEqual(await journal.resume(tenant, ref.get(RewardFixtureRecovery)), {
         purchases: [{ addedPoints: 5 }],
@@ -641,6 +608,7 @@ test('a journal restart retains one purchase grant and one verified compensation
     const pending = store.read(organizationId);
     assert.ok(pending);
     assert.ok(store.readPurchases(organizationId));
+    assert.equal(store.readIssuances(organizationId), null);
 
     const other = {
       ...env,

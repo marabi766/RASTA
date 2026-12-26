@@ -1,9 +1,6 @@
 import { rmSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { completedPurchase, economic } from './province-purchase-fixtures.mjs';
 
-const economic = createRequire(
-  new URL('../../services/economic-service/package.json', import.meta.url),
-);
 const { RewardFixtureJournal } = economic('./dist/reward/fixture-journal.js');
 const { createPendingFixtureDirectory, openPendingFixtureStore } = economic(
   './dist/reward/fixture-store.js',
@@ -36,4 +33,16 @@ export function interruptedJournal(store, options) {
     },
     options,
   );
+}
+
+export async function provinceRewardScenario(t, options) {
+  const order = await completedPurchase(t, options.RASTA_PROVINCE_PROFILE);
+  const tenant = { organizationId: order.scope.organizationId };
+  const reopen = localJournalStore(t);
+  return {
+    ...order,
+    tenant,
+    reopen,
+    batch: (issuances) => ({ ...tenant, purchases: [order.record], issuances }),
+  };
 }
