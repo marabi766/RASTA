@@ -58,7 +58,9 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
 import { RfqCancelForm } from './RfqCancelForm';
-import type { WebSession } from '@/server/session';
+import { webServerEnv } from '@/server/env';
+import { sessionSecondsLeft, type WebSession } from '@/server/session';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { RfqFinalizeForm } from './RfqFinalizeForm';
 import { mintFinalization, prepareEvaluations } from '@/server/rfq-evaluation';
 import { RfqEvaluationForm } from './RfqEvaluationForm';
@@ -103,6 +105,17 @@ function RfqReadFailure({
 }
 
 type ComparisonMode = typeof COMPARE_PRICES | typeof COMPARE_ANSWERS;
+const evaluationReturn = z.object({
+  panel: z.union([
+    z.strictObject({ evaluation: z.enum([COMPARE_PRICES, COMPARE_ANSWERS]) }),
+    z.strictObject({ evaluation: z.literal('1'), ranked: z.string().min(1) }),
+  ]),
+});
+type EvaluationReturn = z.infer<typeof evaluationReturn>['panel'];
+function approvalReturnScope(rfq: RfqDetail): string {
+  return `rfq-approval-return/v1/${rfq.id}/${rfq.version}`;
+}
+
 const listStateSchema = z.object({
   status: z.enum(RFQ_STATES).optional(),
   cursor: discoveryCursorSchema.optional(),
@@ -111,7 +124,7 @@ const openingQuery = z.strictObject({ side: z.literal('BUYER'), opening: z.liter
 type BuyerPanelHref = (
   panel:
     | { review: '1'; assess?: '1' }
-    | { approvals: string }
+    | { approvals: string; resumeEvaluation?: string }
     | { evaluation: '1'; ranked?: string }
     | { evaluation: ComparisonMode },
 ) => string;
@@ -171,12 +184,55 @@ export default async function RfqPage(props: {
       ...origin,
       ...panel,
     });
-  const approvalPanelHref = (approvals: string): string =>
-    buyerPanelHref({ approvals }) + '#rfq-approvals';
-  const approvalHref =
-    result.kind === 'OK' && side === 'BUYER' && canReadRfqApprovalStatus(session, result.data)
-      ? approvalPanelHref(APPROVAL_HISTORY)
-      : null;
+  const approvalPanelHref = (approvals: string, resumeEvaluation?: string): string =>
+    buyerPanelHref({ approvals, resumeEvaluation }) + '#rfq-approvals';
+  const canViewApprovals =
+    result.kind === 'OK' && side === 'BUYER' && canReadRfqApprovalStatus(session, result.data);
+  const canEvaluate =
+    result.kind === 'OK' && side === 'BUYER' && canReadEvaluation(session, result.data);
+  const evaluation =
+    canEvaluate &&
+    query.side === 'BUYER' &&
+    query.approvals === undefined &&
+    (query.evaluation === '1' ||
+      ((query.evaluation === COMPARE_PRICES || query.evaluation === COMPARE_ANSWERS) &&
+        query.ranked === undefined &&
+        result.data.status === 'EVALUATED')) &&
+    query.review === undefined &&
+    query.assess === undefined
+      ? await evaluationView({
+          buyerPanelHref,
+          approvalPanelHref: canViewApprovals ? approvalPanelHref : null,
+          session,
+          rfq: result.data,
+          selection: query.ranked,
+          compare: query.evaluation === '1' ? undefined : query.evaluation,
+        })
+      : undefined;
+  const approvalHref = canViewApprovals
+    ? (evaluation?.approvalHref ?? approvalPanelHref(APPROVAL_HISTORY))
+    : null;
+  const approvalSelection =
+    query.side === 'BUYER' &&
+    query.review === undefined &&
+    query.assess === undefined &&
+    query.evaluation === undefined &&
+    query.ranked === undefined
+      ? query.approvals
+      : undefined;
+  // History never opens bids. Following this link repeats the authorized, audited reads.
+  const resume =
+    approvalSelection === APPROVAL_HISTORY &&
+    canViewApprovals &&
+    canEvaluate &&
+    result.data.status === 'EVALUATED'
+      ? verifyPayload(
+          session,
+          approvalReturnScope(result.data),
+          query.resumeEvaluation,
+          evaluationReturn,
+        )?.panel
+      : undefined;
   return (
     <AppShell
       key={actingScope(session)}
@@ -257,29 +313,13 @@ export default async function RfqPage(props: {
                 )}
               </Section>
             )}
-            {side === 'BUYER' && canReadEvaluation(session, result.data) && (
+            {canEvaluate && (
               <Section
                 headingId="rfq-evaluation"
                 title="ارزیابی پیشنهادها"
                 description="هر بار مشاهده برای ارزیاب مجاز ثبت می‌شود. رتبه‌ها به معنی انتخاب برنده یا صدور سفارش خرید نیستند."
               >
-                {query.side === 'BUYER' &&
-                query.approvals === undefined &&
-                (query.evaluation === '1' ||
-                  ((query.evaluation === COMPARE_PRICES || query.evaluation === COMPARE_ANSWERS) &&
-                    query.ranked === undefined &&
-                    result.data.status === 'EVALUATED')) &&
-                query.review === undefined &&
-                query.assess === undefined ? (
-                  await evaluationView({
-                    buyerPanelHref,
-                    approvalHref,
-                    session,
-                    rfq: result.data,
-                    selection: query.ranked,
-                    compare: query.evaluation === '1' ? undefined : query.evaluation,
-                  })
-                ) : (
+                {evaluation?.view ?? (
                   <ButtonLink
                     href={
                       buyerPanelHref({
@@ -298,14 +338,25 @@ export default async function RfqPage(props: {
                 title="پیگیری تأیید سفارش خرید"
                 description="مراحل بررسی و نتیجهٔ هر درخواست را اینجا ببینید. تأیید درخواست به معنای صدور سفارش خرید نیست."
               >
-                {query.side === 'BUYER' &&
-                query.approvals !== undefined &&
-                query.review === undefined &&
-                query.assess === undefined &&
-                query.evaluation === undefined &&
-                query.ranked === undefined ? (
+                {approvalSelection !== undefined ? (
                   <div className="space-y-3">
-                    {query.approvals !== APPROVAL_HISTORY && (
+                    {resume && (
+                      <ButtonLink
+                        tone="quiet"
+                        href={
+                          buyerPanelHref(resume) +
+                          (resume.evaluation === '1' ? '#rfq-ranked-quotation' : '#rfq-evaluation')
+                        }
+                      >
+                        {resume.evaluation === '1'
+                          ? 'بازگشت به جزئیات پیشنهاد'
+                          : resume.evaluation === COMPARE_ANSWERS
+                            ? 'بازگشت به مقایسه پاسخ‌ها و مبلغ کل'
+                            : 'بازگشت به مقایسه مبلغ کل'}{' '}
+                        (مشاهده ثبت می‌شود)
+                      </ButtonLink>
+                    )}
+                    {approvalSelection !== APPROVAL_HISTORY && (
                       <ButtonLink tone="quiet" href={approvalHref}>
                         بازگشت به همهٔ درخواست‌های تأیید
                       </ButtonLink>
@@ -313,7 +364,7 @@ export default async function RfqPage(props: {
                     {await approvalProgress(
                       session,
                       result.data,
-                      query.approvals,
+                      approvalSelection,
                       approvalPanelHref,
                     )}
                   </div>
@@ -634,24 +685,24 @@ function SelectedAnswers({
 
 async function evaluationView({
   buyerPanelHref,
-  approvalHref,
+  approvalPanelHref,
   session,
   rfq,
   selection,
   compare,
 }: {
   buyerPanelHref: BuyerPanelHref;
-  approvalHref: string | null;
+  approvalPanelHref: ((approvals: string, resumeEvaluation?: string) => string) | null;
   session: WebSession;
   rfq: RfqDetail;
   selection: unknown;
   compare: ComparisonMode | undefined;
-}): Promise<React.JSX.Element> {
+}): Promise<{ view: React.JSX.Element; approvalHref?: string }> {
   const result = await fetchBuyerEvaluation(session, rfq);
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
-    return <RfqReadFailure description="مشاهده ارزیابی ممکن نشد." failure={result} />;
+    return { view: <RfqReadFailure description="مشاهده ارزیابی ممکن نشد." failure={result} /> };
   if (result.kind !== 'OK')
-    return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
+    return { view: <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert> };
   const { readinessBlockedBy, rows } = result.data;
   const frozen = rfq.status === 'EVALUATED';
   const quotation =
@@ -662,6 +713,24 @@ async function evaluationView({
   const comparison =
     comparable && compare ? await compareRankedPrices(session, rfq, rows) : undefined;
   const bid = quotation?.kind === 'OK' ? quotation.data : undefined;
+  // Sign only the mode or the opaque tag of a row we actually opened. Never copy query values.
+  const panel: EvaluationReturn | undefined = bid
+    ? { evaluation: '1', ranked: rankedQuotationTag(rfq, bid.quotationId) }
+    : comparison?.kind === 'OK' && compare
+      ? { evaluation: compare }
+      : undefined;
+  const approvalHref =
+    approvalPanelHref && panel
+      ? approvalPanelHref(
+          APPROVAL_HISTORY,
+          signPayload(
+            session,
+            approvalReturnScope(rfq),
+            { panel },
+            sessionSecondsLeft(session, webServerEnv().WEB_SESSION_MAX_AGE_SECONDS),
+          ),
+        )
+      : undefined;
   const canDraft = frozen && canIssueRfq(session);
   const details = canDraft
     ? 'تأمین‌کننده، قیمت واحد، مبلغ کل و پاسخ‌ها'
@@ -675,7 +744,7 @@ async function evaluationView({
     );
   }
   const fields = mintFinalization(session, rfq, result.data);
-  return (
+  const view = (
     <div className="flex flex-col gap-3">
       {readinessBlockedBy ? (
         <Alert tone="warning">{evaluationBlockers[readinessBlockedBy]}</Alert>
@@ -815,7 +884,7 @@ async function evaluationView({
                     <div className="my-3 grid gap-4 lg:grid-cols-2" dir="rtl">
                       <SelectedAnswers criteria={rfq.criteria} answers={bid.answers} />
                       <RfqSelectionDraft
-                        approvalHref={approvalHref}
+                        approvalHref={approvalHref ?? null}
                         context={pageContext(session)}
                         quotationTag={rankedQuotationTag(rfq, row.quotationId)}
                         version={rfq.version}
@@ -853,6 +922,7 @@ async function evaluationView({
       {fields && <RfqFinalizeForm {...fields} />}
     </div>
   );
+  return { view, approvalHref };
 }
 
 const PERCENT_SCALE = 2;
