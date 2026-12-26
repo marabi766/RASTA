@@ -42,12 +42,12 @@ export const purchase = {
   orderId: 'ORD_01ARZ3NDEKTSV4RRFFQ69G5FAV',
 };
 const { organizationId, userId, orderId } = purchase;
-const supplier = 'ORG-SUPPLIER';
-const transactionId = 'TXN_00000000000000000000000001';
+export const supplier = 'ORG-SUPPLIER';
+const fixtureTransactionId = 'TXN_00000000000000000000000001';
 const correlationId = 'test-purchase-flow';
 export const amount = 9_007_199_254_740_993n;
 const currency = 'IRR';
-const logger = { debug() {}, info() {}, warn() {}, error() {} };
+export const logger = { debug() {}, info() {}, warn() {}, error() {} };
 export const profile = (...modules) =>
   loadProvinceProfile({
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'purchase-test', modules }),
@@ -59,19 +59,19 @@ export const env = {
   ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: 5000,
 };
 
-function outbox(records) {
+export function outbox(records) {
   return {
     $queryRawUnsafe: async () => [{ allocated: BigInt(records.length + 1) }],
     outboxMessage: { create: async ({ data }) => records.push(data) },
   };
 }
 
-function heldOrder() {
+function purchaseOrder(pending) {
   return {
     id: orderId,
     organizationId,
     supplierOrganizationId: supplier,
-    status: 'FUNDS_HELD',
+    status: pending ? 'PENDING' : 'FUNDS_HELD',
     linesSealed: true,
     lines: [
       {
@@ -88,7 +88,7 @@ function heldOrder() {
     ],
     totalAmountMinor: amount,
     currency,
-    economicTransactionId: transactionId,
+    economicTransactionId: pending ? null : fixtureTransactionId,
     economicSettlementId: null,
     placedBy: userId,
     createdBy: userId,
@@ -114,8 +114,8 @@ function scopedOrder(row, where) {
     : null;
 }
 
-export async function marketplace(t, tokens) {
-  const row = heldOrder();
+export async function marketplace(t, tokens, { pending = false } = {}) {
+  const row = purchaseOrder(pending);
   const records = [];
   const history = [];
   const steps = new Map();
@@ -252,6 +252,13 @@ export async function marketplace(t, tokens) {
         headers: { 'content-type': response.headers['content-type'] },
       });
     },
+    recordHold: (hold) =>
+      runWithContext(system, () =>
+        orders.markFundsHeld(orderId, hold.reference, {
+          key: 'test-hold',
+          scheduledAt: new Date(),
+        }),
+      ),
     async confirm() {
       await asSupplier(() => orders.confirm(orderId));
       await asSupplier(() =>
@@ -286,29 +293,33 @@ export async function marketplace(t, tokens) {
   };
 }
 
-// A synthetic, already-held obligation. Exercise the real economic state
-// machine and journal writer without initiating a payment or running a relay.
-export async function settleHeldOrder(started) {
+// The obligation is explicitly classified as PARTS in this fixture. Creation
+// through the marketplace client is a separate boundary. When funding is
+// supplied, settlement must release the escrow created by WalletService.
+export async function settleHeldOrder(started, funding) {
   const options = {
     ...env,
     ECONOMIC_PLATFORM_ORGANIZATION_ID: 'ORG-PLATFORM',
     ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: true,
   };
-  const transaction = {
-    id: transactionId,
-    organizationId,
-    counterpartyOrganizationId: supplier,
-    sourceType: 'ORDER',
-    sourceReference: orderId,
-    transactionType: 'MARKETPLACE_ORDER',
-    businessLine: 'PARTS',
-    grossAmountMinor: amount,
-    currency,
-    status: 'HELD',
-    settlementBarred: false,
-    fundsHeld: true,
-    settlementAuthorisedAt: null,
-  };
+  const transaction = funding
+    ? funding.obligation
+    : {
+        id: fixtureTransactionId,
+        organizationId,
+        counterpartyOrganizationId: supplier,
+        sourceType: 'ORDER',
+        sourceReference: orderId,
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        grossAmountMinor: amount,
+        currency,
+        status: 'HELD',
+        settlementBarred: false,
+        fundsHeld: true,
+        settlementAuthorisedAt: null,
+      };
+  const transactionId = transaction.id;
   // Match the saga's actual settlement request to the independently held obligation.
   const { startedAt, ...parties } = started.payload;
   assert.equal(started.eventName, 'ORDER_SETTLEMENT_STARTED');
@@ -322,9 +333,9 @@ export async function settleHeldOrder(started) {
     totalAmountMinor: transaction.grossAmountMinor.toString(),
     currency: transaction.currency,
   });
-  const payer = { id: 'WAL-PAYER', organizationId, currency, status: 'ACTIVE' };
+  const payer = funding?.payer ?? { id: 'WAL-PAYER', organizationId, currency, status: 'ACTIVE' };
   const payee = { id: 'WAL-PAYEE', organizationId: supplier, currency, status: 'ACTIVE' };
-  const hold = {
+  const hold = funding?.hold ?? {
     id: 'HOLD-PAYER',
     walletId: payer.id,
     organizationId,
@@ -332,9 +343,19 @@ export async function settleHeldOrder(started) {
     currency,
     reference: transactionId,
   };
+  if (funding) {
+    assert.equal(funding.hold, hold);
+    assert.equal(hold.walletId, payer.id);
+    assert.equal(hold.reference, transaction.id);
+    assert.equal(hold.organizationId, transaction.organizationId);
+    assert.equal(hold.amountMinor, transaction.grossAmountMinor);
+    assert.equal(payer.pendingBalanceMinor, hold.amountMinor);
+  }
   const records = [];
-  const journals = [];
-  const entries = [];
+  const allJournals = funding?.journals ?? [];
+  const allEntries = funding?.entries ?? [];
+  const startJournals = allJournals.length;
+  const startEntries = allEntries.length;
   const settlements = [];
   const releases = [];
   const charges = [];
@@ -372,16 +393,18 @@ export async function settleHeldOrder(started) {
       return 1;
     },
   };
-  const ledger = new LedgerService(
-    {
-      ensureAccount: async (_, data) => data,
-      createJournal: async (_, data) => journals.push(data),
-      createEntries: async (_, data) => entries.push(...data),
-    },
-    prisma,
-    options,
-    logger,
-  );
+  const ledger =
+    funding?.ledger ??
+    new LedgerService(
+      {
+        ensureAccount: async (_, data) => data,
+        createJournal: async (_, data) => allJournals.push(data),
+        createEntries: async (_, data) => allEntries.push(...data),
+      },
+      prisma,
+      options,
+      logger,
+    );
   const wallets = {
     resolveCounterpartyWallet: async (_, tenant, unit) => {
       assert.deepEqual([tenant, unit], [payee.organizationId, currency]);
@@ -404,7 +427,9 @@ export async function settleHeldOrder(started) {
       });
       return hold;
     },
-    recomputeFromLedger: async (_, wallet) => assert.ok([payer, payee].includes(wallet)),
+    recomputeFromLedger:
+      funding?.recomputeFromLedger ??
+      (async (_, wallet) => assert.ok([payer, payee].includes(wallet))),
   };
   const commissions = {
     chargeFor: async () => ({ matched: true, amountMinor: 1n, outcome: 'MATCHED' }),
@@ -452,6 +477,8 @@ export async function settleHeldOrder(started) {
       code: 'INVALID_STATE_TRANSITION',
     });
     assert.equal(transaction.status, 'SETTLED');
+    const journals = allJournals.slice(startJournals);
+    const entries = allEntries.slice(startEntries);
     assert.equal(settlements.length, 1);
     assert.equal(journals.length, 1);
     assert.equal(charges.length, 1);
@@ -459,6 +486,12 @@ export async function settleHeldOrder(started) {
     assert.equal(releases[0].settlementJournalId, journals[0].id);
     assert.equal(result.journalId, journals[0].id);
     assert.equal(result.settlementId, settlements[0].id);
+    if (funding) {
+      assert.equal(entries[0].accountId, funding.escrowAccountId);
+      assert.equal(payer.pendingBalanceMinor, 0n);
+      assert.equal(payer.availableBalanceMinor, 0n);
+      assert.equal(payee.availableBalanceMinor, amount - 1n);
+    }
     assert.deepEqual(
       entries.map(({ journalId, organizationId, direction, amountMinor, currency }) => [
         journalId,
@@ -495,6 +528,7 @@ export const reversalId = 'SRV_00000000000000000000000001';
 // ADR-048. The approved case and reversing journal are synthetic persisted
 // inputs. Exercise the economic owner's snapshot reader, never a refund command.
 async function readRefund(settlement, transaction, withJournal) {
+  const transactionId = transaction.id;
   const returnRequestId = 'RET_00000000000000000000000001';
   const journalId = 'JRN_00000000000000000000000002';
   const amounts = {
@@ -598,14 +632,22 @@ export function reservations(settlement) {
     reservations: 0n,
   };
   const commits = [];
+  const cases = [];
+  const grants = [];
+  const rewardRecords = [];
+  const rewardBalance = { totalPoints: 0, levelId: null, lifetimeCreditMinor: 0n };
   const db = {
     async transaction(work) {
       assert.equal(getContext().organizationId, organizationId);
       // Only the shared configuration lock has no tenant parameter.
       const reads = [
         [[], []],
-        [[organizationId, orderId], [{ id: transactionId }]],
-        [[organizationId, orderId], [settlement]],
+        [[organizationId, orderId], [{ id: settlement.transactionId }]],
+        // The settlement reader excludes purchases with a non-rejected reversal.
+        [
+          [organizationId, orderId],
+          cases.some(({ status }) => status !== 'REJECTED') ? [] : [settlement],
+        ],
         [[organizationId, userId], [{ user_id: userId }]],
         [
           [organizationId, orderId, userId],
@@ -613,8 +655,37 @@ export function reservations(settlement) {
         ],
       ];
       const writes = [];
-      const result = await work({
-        $queryRaw: async (_, ...values) => {
+      const stagedGrants = [];
+      const stagedRecords = [];
+      const stagedBalance = { ...rewardBalance };
+      const tx = {
+        ...outbox(stagedRecords),
+        reward: {
+          create: async ({ data }) => {
+            assert.deepEqual([data.organizationId, data.userId], [organizationId, userId]);
+            stagedGrants.push(data);
+            return data;
+          },
+        },
+        rewardLevel: {
+          findMany: async ({ where }) => {
+            assert.deepEqual(where.OR, [{ organizationId: null }, { organizationId }]);
+            return [];
+          },
+        },
+        rewardBalance: {
+          update: async ({ where, data }) => {
+            assert.deepEqual(where.organizationId_userId, { organizationId, userId });
+            stagedBalance.totalPoints = data.totalPoints;
+            stagedBalance.lifetimeCreditMinor += data.lifetimeCreditMinor.increment;
+            return stagedBalance;
+          },
+        },
+        $queryRaw: async (segments, ...values) => {
+          if (segments.join('').includes('"totalPoints"')) {
+            assert.deepEqual(values, [organizationId, userId]);
+            return [{ ...stagedBalance }];
+          }
           const [scope, result] = reads.shift();
           for (const id of scope) assert.ok(values.includes(id));
           return result;
@@ -623,7 +694,9 @@ export function reservations(settlement) {
           writes.push([segments.join(''), ...params]);
           return 1;
         },
-      });
+      };
+      const client = withCommitReporting({ $transaction: (work) => work(tx) });
+      const result = await client.$transaction(work);
       assert.equal(reads.length, 0);
       assert.equal(writes.length, 3);
       const [balance, evaluation, details] = writes;
@@ -651,6 +724,9 @@ export function reservations(settlement) {
         [detailTenant, trigger, reference, ids],
         [tenant, triggerEvent, sourceReference, ruleIds],
       );
+      grants.push(...stagedGrants);
+      rewardRecords.push(...stagedRecords);
+      Object.assign(rewardBalance, stagedBalance);
       commits.push({
         evaluation: {
           organizationId: tenant,
@@ -672,7 +748,6 @@ export function reservations(settlement) {
       return result;
     },
   };
-  const cases = [];
   const lookups = [];
   const reversalDb = {
     async $queryRaw(sql, { values }) {
@@ -715,6 +790,9 @@ export function reservations(settlement) {
   return {
     commits,
     lookups,
+    grants,
+    rewardBalance,
+    rewardRecords,
     receiveCompletion(completion) {
       assert.equal(completion.eventName, 'ORDER_COMPLETED');
       assert.equal(completion.payload.settlementId, settlementId);

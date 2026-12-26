@@ -14,8 +14,10 @@ import {
   reversalId,
   ruleId,
   settleHeldOrder,
+  supplier,
 } from './__tests__/province-purchase-fixtures.mjs';
 import { journalStorage } from './__tests__/province-reward-journal.mjs';
+import { purchaseFunding } from './__tests__/province-purchase-payment.mjs';
 
 const { Test } = economic('@nestjs/testing');
 const { InternalTokenService, createSystemContext, runWithContext } =
@@ -25,7 +27,11 @@ const { SourceFactsClient } = economic('./dist/provenance/source-facts.client.js
 const { RewardFixtureJournal } = economic('./dist/reward/fixture-journal.js');
 const { RewardFixtureRecovery } = economic('./dist/reward/fixture-recovery.js');
 const { LocalPurchaseDispatcher } = economic('./dist/reward/purchase-dispatcher.js');
-const { PurchasePostingSimulation } = economic('./dist/reward/purchase-posting-simulation.js');
+const { PurchasePostingFixtureStore, PurchasePostingSimulation } = economic(
+  './dist/reward/purchase-posting-simulation.js',
+);
+const { PurchaseRewardConsumer } = economic('./dist/consumers/purchase-reward.consumer.js');
+const { RewardService } = economic('./dist/reward/reward.service.js');
 const { organizationId, orderId, userId } = purchase;
 const signer = () => new InternalTokenService(randomBytes(32).toString('hex'), 'test-issuer', 60);
 const system = (tenant) =>
@@ -84,10 +90,11 @@ test('isolated purchase wiring requires test, parts, rewards, a signer and expli
   }
 });
 
-async function settleConfirmedOrder(shop) {
+async function settleConfirmedOrder(shop, funding) {
   assert.equal(await shop.confirm(), 'SETTLING');
   const { result, records, settlement, readRefund } = await settleHeldOrder(
     shop.records.at(-1).payload,
+    funding,
   );
   const matching = records.filter((row) => row.eventName === 'SETTLEMENT_COMPLETED');
   assert.equal(matching.length, 1);
@@ -95,6 +102,363 @@ async function settleConfirmedOrder(shop) {
   assert.equal(record.payload.payload.grossAmountMinor, amount.toString());
   return { result, record, settlement, readRefund };
 }
+
+const buyer = {
+  authType: 'USER',
+  organizationId,
+  userId,
+  platformUserId: true,
+  roles: ['ORGANIZATION_ADMIN'],
+  issuer: 'https://test.invalid',
+  subject: 'test-buyer',
+  correlationId: 'test-purchase-flow',
+};
+
+function assertOwnerStatements(service, expected) {
+  runWithContext(buyer, () => {
+    assert.deepEqual(service.myPurchaseStatement(orderId), expected);
+    assert.deepEqual(service.myPurchaseHistory({}), { items: [{ orderId, ...expected }] });
+  });
+  for (const other of [{ organizationId: 'ORG-BETA' }, { userId: 'USR-OTHER' }]) {
+    runWithContext({ ...buyer, ...other }, () => {
+      assert.equal(service.myPurchaseStatement(orderId), null);
+      assert.deepEqual(service.myPurchaseHistory({}), { items: [] });
+    });
+  }
+  runWithContext({ ...buyer, roles: ['PROCUREMENT_USER'] }, () => {
+    assert.throws(() => service.myPurchaseStatement(orderId), { code: 'INSUFFICIENT_ROLE' });
+    assert.throws(() => service.myPurchaseHistory({}), { code: 'INSUFFICIENT_ROLE' });
+  });
+}
+
+const unresolved = (error) =>
+  error.code === 'BUSINESS_RULE_VIOLATION' && error.details[0].code === 'TOP_UP_UNRESOLVED';
+
+async function purchaseFlow(t) {
+  const secret = randomBytes(32).toString('hex');
+  const tokens = new InternalTokenService(secret, 'test-issuer', 60);
+  const shop = await marketplace(t, tokens, { pending: true });
+  t.mock.method(globalThis, 'fetch', shop.fetch);
+  const funding = purchaseFunding();
+  const options = {
+    ...env,
+    INTERNAL_TOKEN_SECRET: secret,
+    INTERNAL_TOKEN_ISSUER: 'test-issuer',
+    INTERNAL_TOKEN_TTL_SECONDS: 60,
+    MARKETPLACE_SERVICE_URL: 'http://marketplace.invalid',
+    ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+  };
+  let fixture;
+  const db = {
+    transaction: (work) => {
+      // The untrusted premature claim can read its owner. No settlement exists yet.
+      return fixture
+        ? fixture.createPurchase().reservation.db.transaction(work)
+        : work(Object.freeze({}));
+    },
+  };
+  const rewards = (simulation) =>
+    new RewardService(db, funding.ledger, funding.wallets, options, undefined, simulation);
+  const consumer = new PurchaseRewardConsumer(() => ({}), rewards());
+  return {
+    shop,
+    funding,
+    rewards,
+    consumer,
+    useSettlement(settlement) {
+      fixture = reservations(settlement);
+      return fixture;
+    },
+  };
+}
+
+async function assertUnfunded({ funding, consumer, shop }, reason) {
+  await runWithContext(buyer, async () => {
+    const intent = await funding.intent();
+    assert.equal(intent.status, 'AUTHORIZED');
+    assert.equal(intent.failureReason, reason);
+    await assert.rejects(funding.topUp, unresolved);
+    await assert.rejects(funding.placeHold, { code: 'INSUFFICIENT_BALANCE' });
+    assert.equal(funding.payer.ledgerBalanceMinor, 0n);
+    assert.equal(funding.payer.availableBalanceMinor, 0n);
+    assert.equal(funding.journals.length, 0);
+    assert.equal(funding.entries.length, 0);
+    assert.equal(funding.hold, undefined);
+    assert.equal(funding.obligation, undefined);
+  });
+  assert.deepEqual(
+    funding.records.map(({ eventName }) => eventName),
+    reason === null
+      ? ['PAYMENT_AUTHORIZED']
+      : ['PAYMENT_AUTHORIZED', 'PAYMENT_CAPTURE_UNRECONCILED'],
+  );
+  for (const { payload } of funding.records) {
+    assert.equal(payload.tenantId, organizationId);
+    assert.equal(await consumer.handle(payload), 'SKIPPED');
+  }
+  assert.equal(shop.records.length, 0);
+  const premature = {
+    ...funding.records[0].payload,
+    eventName: 'ORDER_COMPLETED',
+    producer: 'marketplace-service',
+    aggregateType: 'Order',
+    aggregateId: orderId,
+    payload: {
+      orderId,
+      buyerOrganizationId: organizationId,
+      supplierOrganizationId: supplier,
+      totalAmountMinor: amount.toString(),
+      commissionAmountMinor: '1',
+      netAmountMinor: (amount - 1n).toString(),
+      currency: 'IRR',
+      settlementId: 'STL_00000000000000000000000001',
+      completedAt: new Date().toISOString(),
+    },
+  };
+  await assert.rejects(consumer.handle(premature), { message: 'Unverified purchase' });
+  assert.equal(shop.responses.length, 1);
+  // Pending orders are never disclosed by the completed purchase endpoint.
+  assert.equal(shop.responses[0].status, 404);
+}
+
+test('a lost capture reply cannot fund a hold or start a purchase reward', async (t) => {
+  const flow = await purchaseFlow(t);
+  const { funding } = flow;
+  const capture = funding.provider.capture.bind(funding.provider);
+  const lost = t.mock.method(funding.provider, 'capture', async (request) => {
+    const reply = await capture(request);
+    assert.equal(reply.outcome, 'CAPTURED');
+    throw new Error('test capture reply lost');
+  });
+  await assert.rejects(() => runWithContext(buyer, funding.topUp), {
+    message: 'test capture reply lost',
+  });
+  await assertUnfunded(flow, null);
+  assert.equal(lost.mock.callCount(), 1);
+});
+
+async function reconcileAndHold(flow) {
+  const { funding, shop, consumer } = flow;
+  await assert.rejects(() => runWithContext(buyer, funding.topUp), unresolved);
+  await assertUnfunded(flow, 'CAPTURED_REFUND_UNKNOWN');
+  assert.equal(await runWithContext(system('ORG-BETA'), funding.reconcile), 'lost_lease');
+  assert.equal(
+    await runWithContext(system(organizationId), funding.reconcile),
+    'resolved_uncredited',
+  );
+  assert.equal(await runWithContext(system(organizationId), funding.reconcile), 'lost_lease');
+  assert.deepEqual(funding.outcomes, ['DECLINED']);
+  assert.deepEqual(funding.resolutions, ['UNCREDITED_DECLINED']);
+  await runWithContext(buyer, async () => {
+    assert.equal((await funding.intent()).failureReason, 'CAPTURED_NOT_CREDITED');
+    assert.equal(funding.payer.availableBalanceMinor, 0n);
+    const paid = await funding.topUp();
+    assert.equal(paid.status, 'CAPTURED');
+    assert.equal(paid.simulated, true);
+    assert.equal(paid.amountMinor, amount);
+    assert.deepEqual(await funding.topUp(), paid);
+    assert.equal(funding.payer.availableBalanceMinor, amount);
+    const held = await funding.placeHold();
+    assert.equal(held.id, funding.hold.reference);
+    assert.equal(held.status, 'HELD');
+    assert.equal(held.heldProven, true);
+    assert.equal(funding.payer.availableBalanceMinor, 0n);
+    assert.equal(funding.payer.pendingBalanceMinor, amount);
+  });
+  const event = (name) => {
+    const records = funding.records.filter(({ eventName }) => eventName === name);
+    assert.equal(records.length, 1, name);
+    const { payload } = records[0];
+    assert.equal(payload.tenantId, organizationId);
+    return payload;
+  };
+  const completed = event('PAYMENT_COMPLETED');
+  assert.equal(completed.aggregateId, event('PAYMENT_AUTHORIZED').aggregateId);
+  assert.equal(await consumer.handle(completed), 'SKIPPED');
+  const held = event('FUNDS_HELD');
+  assert.equal(held.aggregateId, funding.hold.id);
+  assert.equal(held.payload.transactionId, funding.obligation.id);
+  const created = event('TRANSACTION_STATUS_CHANGED');
+  assert.equal(created.aggregateId, funding.obligation.id);
+  assert.equal(created.payload.toStatus, 'HELD');
+  assert.equal(await shop.recordHold(funding.hold), 'FUNDS_HELD');
+  assert.equal(shop.records.at(-1).eventName, 'ORDER_FUNDS_HELD');
+}
+
+async function grantOnce(
+  { shop, funding, consumer, useSettlement },
+  { record, result, settlement },
+) {
+  assert.deepEqual(
+    funding.journals.map(({ journalType }) => journalType),
+    ['WALLET_TOP_UP', 'FUNDS_HELD', 'SETTLEMENT'],
+  );
+  for (const { id } of funding.journals) {
+    const lines = funding.entries.filter(({ journalId }) => journalId === id);
+    assert.ok(lines.length >= 2);
+    assert.equal(
+      lines.reduce(
+        (sum, line) => sum + (line.direction === 'DEBIT' ? line.amountMinor : -line.amountMinor),
+        0n,
+      ),
+      0n,
+    );
+  }
+  const fixture = useSettlement(settlement);
+  assert.equal(await consumer.handle(record.payload), 'SKIPPED');
+  assert.equal(await shop.complete(result), 'COMPLETED');
+  const completion = shop.records.at(-1).payload;
+  fixture.receiveCompletion(completion);
+  shop.owner.foreignOnly = true;
+  await assert.rejects(consumer.handle(completion), { message: 'Unverified purchase' });
+  assert.equal(shop.responses.at(-1).status, 404);
+  assert.equal(fixture.commits.length, 0);
+  assert.equal(fixture.grants.length, 0);
+  assert.equal(fixture.rewardRecords.length, 0);
+  shop.owner.foreignOnly = false;
+  assert.equal(await consumer.handle(completion), undefined);
+  assert.equal(shop.responses.at(-1).status, 200);
+  assert.equal(await consumer.handle(completion), 'SKIPPED');
+  assert.equal(await consumer.handle({ ...completion, eventId: 'test-redelivery' }), 'SKIPPED');
+  assert.equal(fixture.commits.length, 1);
+  const { evaluation } = fixture.commits[0];
+  assert.equal(evaluation.eventId, completion.eventId);
+  assert.equal(evaluation.occurredAt.toISOString(), completion.payload.completedAt);
+  assert.equal(fixture.grants.length, 1);
+  assert.equal(fixture.rewardBalance.totalPoints, 5);
+  assert.equal(fixture.rewardBalance.lifetimeCreditMinor, 0n);
+  assert.deepEqual(
+    fixture.rewardRecords.map(({ eventName }) => eventName),
+    ['REWARD_GRANTED'],
+  );
+  const [grant] = fixture.grants;
+  const award = fixture.rewardRecords[0].payload;
+  assert.equal(award.tenantId, organizationId);
+  assert.equal(award.aggregateId, grant.id);
+  assert.deepEqual(
+    [
+      award.payload.rewardId,
+      award.payload.userId,
+      award.payload.points,
+      award.payload.creditAmountMinor,
+      award.payload.journalId,
+    ],
+    [grant.id, userId, grant.points, '0', null],
+  );
+  assert.deepEqual(
+    [
+      grant.triggerEvent,
+      grant.sourceReference,
+      grant.ruleId,
+      grant.points,
+      grant.creditAmountMinor,
+      grant.monetised,
+    ],
+    ['ORDER_COMPLETED', orderId, ruleId, 5, 0n, false],
+  );
+  return { fixture, grant };
+}
+
+async function compensateOnce({ rewards }, { record, settlement, readRefund }, { fixture, grant }) {
+  const tenant = { organizationId };
+  const scope = { ...purchase, settlementId: settlement.id };
+  const { evaluation, details } = fixture.commits[0];
+  const grants = [{ id: grant.id, ruleId: grant.ruleId, points: grant.points }];
+  const applied = reversalApplied(record);
+  // Compensation is fixture-only. Carry the consumer's actual grant, origin
+  // and frozen reservation into its tenant checkpoint without granting again.
+  const original = {
+    organizationId,
+    postings: [
+      {
+        purchase: scope,
+        claim: record.payload.payload,
+        orderOrigin: {
+          eventId: evaluation.eventId,
+          completedAt: evaluation.occurredAt.toISOString(),
+        },
+        details,
+        grants,
+        offsets: [],
+      },
+    ],
+  };
+  const restart = (checkpoint) => {
+    const readers = fixture.createPurchase();
+    const store = PurchasePostingFixtureStore.restoreTenant(readers.reversalDb, tenant, checkpoint);
+    assert.ok(store);
+    const simulation = new PurchasePostingSimulation(
+      () => assert.fail('refund must not re-evaluate the order'),
+      readers.readReversal,
+      store,
+      readers.resolveSettlement,
+    );
+    assert.deepEqual(simulation.checkpointTenant(tenant), checkpoint);
+    return { simulation, dispatcher: new LocalPurchaseDispatcher(simulation, env) };
+  };
+  await runWithContext(system(organizationId), async () => {
+    const first = restart(original);
+    await assert.rejects(() => readRefund(false), { code: 'NOT_FOUND' });
+    assert.equal(await first.dispatcher.dispatch(applied), null);
+    assertOwnerStatements(rewards(first.simulation), {
+      originalPoints: '5',
+      compensationPoints: '0',
+      netPoints: '5',
+    });
+    fixture.recordRefund(await readRefund(true), grants);
+    assert.equal(await first.dispatcher.dispatch({ ...applied, tenantId: 'ORG-BETA' }), null);
+    assert.equal(
+      await runWithContext(system('ORG-BETA'), () => first.dispatcher.dispatch(applied)),
+      null,
+    );
+    assert.deepEqual(await first.dispatcher.dispatch(applied), { compensatedGrants: 1 });
+    assertCompensated(first.simulation.statement(scope), grant);
+    const expected = { originalPoints: '5', compensationPoints: '-5', netPoints: '0' };
+    assertOwnerStatements(rewards(first.simulation), expected);
+    const checkpoint = JSON.parse(
+      JSON.stringify(first.simulation.checkpointTenant(tenant, original)),
+    );
+    assert.deepEqual(checkpoint.postings[0].offsets, [{ grantId: grant.id, points: '-5' }]);
+    runWithContext(system('ORG-BETA'), () => {
+      const { reversalDb } = fixture.createPurchase();
+      assert.equal(PurchasePostingFixtureStore.restoreTenant(reversalDb, tenant, checkpoint), null);
+      assert.equal(
+        PurchasePostingFixtureStore.restoreTenant(
+          reversalDb,
+          { organizationId: 'ORG-BETA' },
+          checkpoint,
+        ),
+        null,
+      );
+    });
+    const restored = restart(checkpoint);
+    for (const delivery of [applied, { ...applied, eventId: 'test-replayed-refund' }]) {
+      assert.deepEqual(await restored.dispatcher.dispatch(delivery), { compensatedGrants: 0 });
+    }
+    // A delayed completion still has valid marketplace evidence, but its
+    // reversed settlement can no longer support a purchase reward.
+    const restoredRewards = rewards(restored.simulation);
+    const consumer = new PurchaseRewardConsumer(() => ({}), restoredRewards);
+    const { event } = await fixture.createPurchase().readDelivery(scope);
+    assert.equal(event.eventId, evaluation.eventId);
+    await assert.rejects(consumer.handle(event), { message: 'Unverified purchase' });
+    assert.deepEqual(restored.simulation.checkpointTenant(tenant, checkpoint), checkpoint);
+    assertCompensated(restored.simulation.statement(scope), grant);
+    assertOwnerStatements(restoredRewards, expected);
+  });
+}
+
+test('reconciliation gates one purchase grant and duplicate refunds compensate once after a fixture restart', async (t) => {
+  const flow = await purchaseFlow(t);
+  await reconcileAndHold(flow);
+  const settled = await settleConfirmedOrder(flow.shop, flow.funding);
+  const posted = await grantOnce(flow, settled);
+  await compensateOnce(flow, settled, posted);
+  assert.deepEqual(posted.fixture.grants, [posted.grant]);
+  assert.equal(posted.fixture.commits.length, 1);
+  assert.equal(posted.fixture.rewardRecords.length, 1);
+  assert.equal(flow.funding.journals.length, 3);
+});
 
 test('confirmed parts order settles once, awards only its verified buyer and compensates once', async (t) => {
   const tokens = signer();
