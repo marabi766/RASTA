@@ -16,6 +16,10 @@ function message(state: ReconciliationState, operation: Operation): string {
   switch (state.kind) {
     case 'IDLE':
       return '';
+    case 'RESOLUTION_RECORDED':
+      return proposing
+        ? 'پیشنهاد شما ثبت شده است. این به معنی تکمیل بازپرداخت نیست. برای دیدن وضعیت کنونی صف را تازه کنید.'
+        : 'رد پیشنهاد از سوی شما ثبت شده است. این به معنی تکمیل بازپرداخت نیست.';
     case 'REQUEUE_RECORDED':
       return 'در سابقهٔ این پرونده، بازگرداندن به صف از سوی شما با همین دلیل ثبت شده است. این به معنی تکمیل بازپرداخت نیست.';
     case 'CONFIRMED':
@@ -37,6 +41,8 @@ function message(state: ReconciliationState, operation: Operation): string {
     case 'UNAVAILABLE':
       return 'بررسی درخواست ممکن نشد. کمی بعد صف را تازه کنید.';
     case 'UNCONFIRMED':
+      if (state.checked && operation !== 'requeue')
+        return 'ثبت این درخواست قابل تأیید نبود. نتیجه همچنان نامشخص است. می‌توانید دوباره وضعیت را بررسی کنید.';
       if (state.checked)
         return 'بررسی سابقه، بازگرداندن به صف را تأیید نکرد. نتیجه همچنان نامشخص است. می‌توانید دوباره وضعیت را بررسی کنید.';
       if (operation === 'requeue')
@@ -85,7 +91,7 @@ export function ReconciliationForm({
       } catch {
         // The browser may also lose the server action's answer after dispatch.
         return previous.kind === 'UNCONFIRMED'
-          ? { ...previous, checked: form.has('checkRequeue') }
+          ? { ...previous, checked: form.has('checkRequeue') || form.has('checkResolution') }
           : { kind: 'UNCONFIRMED', correlationId: '-', submissionId };
       }
     },
@@ -95,7 +101,11 @@ export function ReconciliationForm({
   const canSend = state.kind === 'IDLE' || state.kind === 'INVALID' || retry;
   function checkStatus(): void {
     const form = new FormData();
-    form.set('checkRequeue', '1');
+    form.set(operation === 'requeue' ? 'checkRequeue' : 'checkResolution', '1');
+    if (proposing) {
+      form.set('providerOutcome', outcome);
+      form.set('evidenceReference', evidence);
+    }
     form.set(CSRF_FIELD, csrfToken);
     form.set(SUBMISSION_FIELD, submissionId);
     form.set('ticket', ticket);
@@ -107,11 +117,15 @@ export function ReconciliationForm({
       {state.kind !== 'IDLE' && (
         <p
           role={
-            state.kind === 'CONFIRMED' || state.kind === 'REQUEUE_RECORDED' ? 'status' : 'alert'
+            state.kind === 'CONFIRMED' ||
+            state.kind === 'REQUEUE_RECORDED' ||
+            state.kind === 'RESOLUTION_RECORDED'
+              ? 'status'
+              : 'alert'
           }
         >
           {message(state, operation)}
-          {state.kind === 'REQUEUE_RECORDED' && (
+          {(state.kind === 'REQUEUE_RECORDED' || state.kind === 'RESOLUTION_RECORDED') && (
             <>
               {' '}
               زمان ثبت{' '}
@@ -120,7 +134,7 @@ export function ReconciliationForm({
           )}
         </p>
       )}
-      {retry && operation === 'requeue' && (
+      {retry && (
         <Button type="button" disabled={busy} onClick={checkStatus}>
           بررسی وضعیت بدون ارسال دوباره
         </Button>

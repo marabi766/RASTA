@@ -1,7 +1,7 @@
 /** @jest-environment jsdom */
 import { fireEvent, render, screen } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { submitRequeue } from './actions';
+import { submitProposal, submitRejection, submitRequeue } from './actions';
 import { ReconciliationForm } from './RequeueForm';
 
 jest.mock('./actions', () => ({
@@ -9,6 +9,79 @@ jest.mock('./actions', () => ({
   submitProposal: jest.fn(),
   submitRejection: jest.fn(),
 }));
+
+it.each([
+  ['propose', 'ثبت پیشنهاد بازپرداخت', 'پیشنهاد شما ثبت شده است.'],
+  ['reject', 'رد پیشنهاد', 'رد پیشنهاد از سوی شما ثبت شده است.'],
+] as const)(
+  'checks a lost %s response with the original fields and no decision flag',
+  async (operation, label, message) => {
+    const submit = jest.mocked(operation === 'propose' ? submitProposal : submitRejection);
+    const submissionId = 'original-submission';
+    const recordedAt = '2026-02-01T10:01:00.000Z';
+    const reason = 'دلیل خصوصی\nبرای بررسی';
+    const check = { name: 'بررسی وضعیت بدون ارسال دوباره' };
+    const evidenceReference = 'private-evidence';
+    const providerOutcome = 'NOT_REACHED';
+    submit
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({
+        kind: 'UNCONFIRMED',
+        correlationId: '-',
+        submissionId,
+        checked: true,
+      })
+      .mockResolvedValueOnce({ kind: 'RESOLUTION_RECORDED', recordedAt });
+    const { container } = render(
+      <ReconciliationForm
+        operation={operation}
+        csrfToken="form-token"
+        ticket="original-ticket"
+        submissionId={submissionId}
+      />,
+    );
+    expect(screen.queryByRole('button', check)).toBeNull();
+    if (operation === 'propose') {
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: providerOutcome } });
+      fireEvent.change(screen.getByRole('textbox', { name: /شناسهٔ مدرک/ }), {
+        target: { value: evidenceReference },
+      });
+    }
+    fireEvent.change(screen.getByRole('textbox', { name: /دلیل/ }), { target: { value: reason } });
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: label }));
+    fireEvent.click(await screen.findByRole('button', check));
+    await screen.findByText(/نتیجه همچنان نامشخص است/);
+    expect(screen.queryByRole('status')).toBeNull();
+    for (const field of screen.getAllByRole('textbox'))
+      expect(field.hasAttribute('readonly')).toBe(true);
+    if (operation === 'propose')
+      expect(screen.getByRole('combobox').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('button', check));
+    const result = await screen.findByRole('status');
+    expect(result.closest('[dir="rtl"]')).not.toBeNull();
+    expect(result.querySelector('time')?.dateTime).toBe(recordedAt);
+    expect(result.textContent).toContain(message);
+    expect(result.textContent).toContain('این به معنی تکمیل بازپرداخت نیست');
+    expect(container.innerHTML).not.toContain(evidenceReference);
+    expect(container.innerHTML).not.toContain(reason);
+    expect(screen.queryByRole('form')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(submit.mock.calls[0]?.[1].get('confirm')).toBe(operation);
+    for (const [previous, form] of submit.mock.calls.slice(1)) {
+      expect(previous).toMatchObject({ kind: 'UNCONFIRMED', submissionId });
+      expect(Object.fromEntries(form)).toEqual({
+        checkResolution: '1',
+        [CSRF_FIELD]: 'form-token',
+        [SUBMISSION_FIELD]: submissionId,
+        ticket: 'original-ticket',
+        reason,
+        ...(operation === 'propose' && { providerOutcome, evidenceReference }),
+      });
+    }
+  },
+);
 
 it('checks a lost requeue response without resubmitting the command, even after an inconclusive check', async () => {
   const submissionId = 'original-submission';

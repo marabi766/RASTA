@@ -2,7 +2,7 @@ import { RastaError, createSystemContext, runWithContext } from '@rasta/nest-com
 import type { EconomicEnv } from '../config/env';
 import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
-import { IdempotencyStore } from '../shared/idempotency';
+import { hashRequestBody, IdempotencyStore } from '../shared/idempotency';
 import type { WalletRepository } from '../wallet/wallet.repository';
 import { type ProposeResolutionDto, proposeResolutionSchema, requeueSchema } from './dto';
 import { PaymentReconciliationController } from './payment-reconciliation.controller';
@@ -68,7 +68,10 @@ function fixture(
     },
     paymentReconciliationTask: { findFirstOrThrow: jest.fn() },
     paymentReconciliationRequeue: { create: jest.fn(), findFirst: jest.fn() },
-    idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    idempotencyKey: {
+      findUnique: jest.fn(),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
   };
   const transaction = jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client));
   const prisma = { client, transaction } as unknown as PrismaService;
@@ -106,12 +109,8 @@ function fixture(
   else claim.mockResolvedValue({ kind: 'REPLAY', status: 200, body: { id: 'sample-stored' } });
 
   const controller = new PaymentReconciliationController(operator, store);
-  const request = (
-    role: 'SYSTEM_ADMIN' | 'UNION_ADMIN' = 'SYSTEM_ADMIN',
-    requestKey = key,
-    userId = 'user-sample',
-    proposal: ProposeResolutionDto = reviewedProposal,
-  ): Promise<unknown> =>
+  type Role = 'SYSTEM_ADMIN' | 'UNION_ADMIN';
+  const asResolver = <T>(role: Role, userId: string, work: () => Promise<T>): Promise<T> =>
     runWithContext(
       createSystemContext({
         correlationId: 'sample-reconciliation',
@@ -124,16 +123,38 @@ function fixture(
         organizationId,
         organizationIds: [organizationId],
       }),
-      async () => {
-        if (route === 'requeue') return controller.requeue(id, requestKey, reviewed);
-        if (route === 'propose') {
-          return controller.propose(id, requestKey, proposal);
-        }
-        return controller[route](id, resolutionId, requestKey, { reason });
-      },
+      work,
+    );
+  const request = (
+    role: Role = 'SYSTEM_ADMIN',
+    requestKey = key,
+    userId = 'user-sample',
+    proposal: ProposeResolutionDto = reviewedProposal,
+  ): Promise<unknown> =>
+    asResolver(role, userId, async () => {
+      if (route === 'requeue') return controller.requeue(id, requestKey, reviewed);
+      if (route === 'propose') {
+        return controller.propose(id, requestKey, proposal);
+      }
+      return controller[route](id, resolutionId, requestKey, { reason });
+    });
+  const receipt = ({
+    role = 'SYSTEM_ADMIN',
+    requestKey = key,
+    submittedReason = reason,
+    userId = 'user-sample',
+  }: { role?: Role; requestKey?: string; submittedReason?: string; userId?: string } = {}) =>
+    asResolver(role, userId, () =>
+      route === 'propose'
+        ? controller.proposalReceipt(id, requestKey, {
+            ...reviewedProposal,
+            reason: submittedReason,
+          })
+        : controller.rejectionReceipt(id, resolutionId, requestKey, { reason: submittedReason }),
     );
 
   function expectNoStoreAccess(): void {
+    expect(client.idempotencyKey.findUnique).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
     expect(claim).not.toHaveBeenCalled();
     expect(release).not.toHaveBeenCalled();
@@ -148,6 +169,7 @@ function fixture(
     enqueue,
     env,
     request,
+    receipt,
     readIntent,
     readResolution,
     lockIntent,
@@ -451,6 +473,128 @@ async function committed(route: (typeof routes)[number], fourEyes = true) {
   claim.mockResolvedValue(replay);
   return { ...test, original, replay };
 }
+
+async function lostResponse(route: 'propose' | 'reject', fourEyes = true) {
+  const test = await committed(route, fourEyes);
+  const { claim, replay, client } = test;
+  const [endpoint, , body] = claim.mock.calls[0]!;
+  const row = {
+    state: 'COMPLETED',
+    expiresAt: new Date('2099-01-01T00:00:00Z'),
+    requestHash: hashRequestBody(body),
+    canonicalHash: null,
+    actorHash: hashRequestBody({
+      authType: 'USER',
+      issuer: 'https://issuer.test',
+      subject: 'sample-subject',
+    }),
+    responseStatus: replay.status,
+    responseBody: replay.body,
+    claimToken: replay.receipt,
+  };
+  client.idempotencyKey.findUnique.mockResolvedValue(row);
+  function expectNoRepeat(): void {
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(test.transaction).toHaveBeenCalledTimes(1);
+    expect(client.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(test.release).not.toHaveBeenCalled();
+    expect(test.apply).not.toHaveBeenCalled();
+    expect(test.enqueue).toHaveBeenCalledTimes(1);
+  }
+  return { ...test, row, endpoint, expectNoRepeat };
+}
+
+describe.each(['propose', 'reject'] as const)('%s read-only receipt lookup', (route) => {
+  it('recovers only the original receipt under the tenant, endpoint and key', async () => {
+    const f = await lostResponse(route);
+    if (route === 'propose') {
+      Object.assign(f.record, {
+        status: 'REJECTED',
+        decidedAt: new Date(),
+        decidedBy: 'later-reviewer',
+        decisionReason: 'private later decision',
+      });
+    }
+    const proof = {
+      operation: route,
+      submissionId: key,
+      paymentIntentId: id,
+      resolutionId: f.row.responseBody.id,
+      recordedAt:
+        route === 'propose' ? f.row.responseBody.proposedAt : f.row.responseBody.decidedAt,
+    };
+    await expect(f.receipt()).resolves.toStrictEqual(proof);
+    await expect(f.receipt()).resolves.toStrictEqual(proof);
+    expect(f.client.idempotencyKey.findUnique).toHaveBeenCalledWith({
+      where: { organizationId_endpoint_key: { organizationId, endpoint: f.endpoint, key } },
+    });
+    expect(f.readResolution).toHaveBeenCalledWith({
+      where: {
+        ...resolution,
+        id: proof.resolutionId,
+        task: { organizationId, paymentIntentId: id },
+      },
+    });
+    f.expectNoRepeat();
+  });
+
+  it('rechecks current resolver access and tenant ownership before touching a key', async () => {
+    const denied = fixture(route, 'fresh');
+    await expect(denied.receipt({ role: 'UNION_ADMIN' })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(denied.readIntent).not.toHaveBeenCalled();
+    denied.expectNoStoreAccess();
+    const foreign = fixture(route, 'fresh', { ...intent, organizationId: 'org-other' });
+    await expect(foreign.receipt()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    foreign.expectNoStoreAccess();
+  });
+
+  it('never reserves a missing, expired, refused, pending or legacy key', async () => {
+    const f = await lostResponse(route);
+    for (const row of [
+      null,
+      { ...f.row, expiresAt: new Date(0) },
+      { ...f.row, responseStatus: 409 },
+      { ...f.row, state: 'IN_PROGRESS' },
+      { ...f.row, claimToken: null },
+      { ...f.row, claimToken: '00000000-0000-4000-8000-000000000000' },
+    ]) {
+      f.client.idempotencyKey.findUnique.mockResolvedValueOnce(row);
+      await expect(f.receipt()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    }
+    f.expectNoRepeat();
+  });
+
+  it('refuses another body, a copied receipt, a different principal or changed evidence', async () => {
+    const f = await lostResponse(route);
+    const conflict = { code: 'IDEMPOTENCY_KEY_REUSED' };
+    const invalid = { code: 'INTERNAL_ERROR' };
+    await expect(f.receipt({ submittedReason: 'another decision' })).rejects.toMatchObject(
+      conflict,
+    );
+    await expect(f.receipt({ requestKey: 'copied-to-another-key' })).rejects.toMatchObject(invalid);
+    for (const actorHash of [null, hashRequestBody({ subject: 'another' })]) {
+      f.client.idempotencyKey.findUnique.mockResolvedValueOnce({ ...f.row, actorHash });
+      await expect(f.receipt()).rejects.toMatchObject(conflict);
+    }
+    f.record[route === 'propose' ? 'proposedBySubject' : 'decidedBySubject'] = 'another';
+    await expect(f.receipt()).rejects.toMatchObject(invalid);
+    f.expectNoRepeat();
+  });
+});
+
+it('cannot recover a rejection for a resolution under another intent', async () => {
+  const f = fixture('reject', 'fresh', intent, { ...resolution, paymentIntentId: 'another' });
+  await expect(f.receipt()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  f.expectNoStoreAccess();
+});
+
+it('does not present a single-actor approval as a pending proposal receipt', async () => {
+  const f = await lostResponse('propose', false);
+  await expect(f.receipt()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  expect(f.claim).toHaveBeenCalledTimes(1);
+});
 
 describe.each(routes)('%s reconciliation receipts', (route) => {
   it('returns the original public snapshot once the task or proposal has advanced', async () => {

@@ -60,12 +60,13 @@ const refundResolution = z.enum([
 const PROPOSE_PURPOSE = 'wallet-refund-propose';
 const proposalTicket = decisionTicket
   .omit({ baseline: true })
-  .extend({ mode: z.literal('SIMULATED') });
+  .extend({ mode: z.literal('SIMULATED'), target: z.string() });
 const REJECT_PURPOSE = 'wallet-refund-reject';
+const rejectionLocator = z.strictObject({ paymentIntentId: paymentId });
 const rejectionTicket = decisionTicket.extend({
   mode: z.literal('SIMULATED'),
   awaitingReview: z.boolean(),
-  paymentIntentId: paymentId,
+  target: z.string(),
 });
 const TASK_PREFIX = 'PRT_';
 const REQUEUE_PREFIX = 'PRQ_';
@@ -87,6 +88,13 @@ const escalation = z.strictObject({
   attempts: z.number().int().nonnegative(),
   lastOutcome: z.string().nullable(),
   escalatedAt: utcInstant,
+});
+const proposalLocator = z.strictObject({
+  paymentIntentId: paymentId,
+  taskId,
+  escalatedAt: utcInstant,
+  historyDigest: z.string(),
+  historySize: z.number().int().nonnegative().optional(),
 });
 const requeueTarget = escalation
   .pick({ paymentIntentId: true, id: true, kind: true, escalatedAt: true })
@@ -159,7 +167,9 @@ export type RefundDetail = {
     taskId: string;
     escalatedAt: string;
     submissionId: string;
-    pendingDigest: string | null;
+    historyDigest: string;
+    historySize: number;
+    pending: { digest: string; resolutionId: string; recordedAt: string } | null;
   } | null;
   requeuedAt: string[];
   earlierRejections: {
@@ -403,12 +413,18 @@ async function readDetail(
             requeuedAt,
             history: resolutions.filter((entry) => entry !== pending),
           }),
-          pendingDigest: pending
-            ? requestDigest(session, PROPOSE_PURPOSE, {
-                providerOutcome: pending.providerOutcome,
-                evidenceReference: pending.evidenceReference,
-                reason: pending.reason,
-              })
+          historyDigest: requestDigest(session, PROPOSE_PURPOSE, { resolutions }),
+          historySize: resolutions.length,
+          pending: pending
+            ? {
+                resolutionId: pending.id,
+                recordedAt: pending.proposedAt,
+                digest: requestDigest(session, PROPOSE_PURPOSE, {
+                  providerOutcome: pending.providerOutcome,
+                  evidenceReference: pending.evidenceReference,
+                  reason: pending.reason,
+                }),
+              }
             : null,
         }
       : null;
@@ -690,14 +706,25 @@ export function proposalOffer(
     !result.detail.requeue
   )
     return null;
-  const { submissionId } = result.detail.proposalTarget;
+  const { submissionId, taskId, escalatedAt, historyDigest, historySize } =
+    result.detail.proposalTarget;
+  const target = seal(
+    {
+      paymentIntentId: result.detail.paymentIntentId,
+      taskId,
+      escalatedAt,
+      historyDigest,
+      historySize,
+    },
+    statusKey(session, submissionId),
+  );
   return {
     operation: 'propose',
     submissionId,
     ticket: signPayload(
       session,
       PROPOSE_PURPOSE,
-      { selection, kind, cursor: cursor ?? null, mode, submissionId },
+      { selection, kind, cursor: cursor ?? null, mode, submissionId, target },
       LINK_TTL_SECONDS,
     ),
   };
@@ -725,7 +752,10 @@ export function reconciliationOffer(
           kind,
           cursor: cursor ?? null,
           awaitingReview: awaitingReview === 'true',
-          paymentIntentId: result.detail.paymentIntentId,
+          target: seal(
+            { paymentIntentId: result.detail.paymentIntentId },
+            statusKey(session, submissionId),
+          ),
           mode,
           baseline,
           submissionId,
@@ -757,6 +787,7 @@ export function reconciliationOffer(
 export type ReconciliationState =
   | { kind: 'IDLE' | 'CONFIRMED' | 'CONFLICT' | 'STALE' | 'INVALID' | 'UNAVAILABLE' }
   | { kind: 'REQUEUE_RECORDED'; recordedAt: string }
+  | { kind: 'RESOLUTION_RECORDED'; recordedAt: string }
   | { kind: 'REFUSED'; reason: SessionRefusal | 'ACCESS' | 'CSRF' }
   | (UnconfirmedWriteState & { checked?: boolean });
 
@@ -769,21 +800,110 @@ export const refundObservation = z.strictObject({
   reason: z.string().trim().min(3).max(500),
 });
 
+function proposalBody(
+  body: z.infer<typeof refundObservation>,
+  target: { taskId: string; escalatedAt: string },
+): Record<string, string> {
+  return { ...body, expectedTaskId: target.taskId, expectedEscalatedAt: target.escalatedAt };
+}
+
+function proposalAfterSnapshot(
+  session: WebSession,
+  target: z.infer<typeof proposalLocator>,
+  entries: Proposal[],
+): Proposal | undefined {
+  // Economic returns newest first. Only the first addition to the signed
+  // history can be ours. Older tickets can still verify the newest entry.
+  const index = target.historySize === undefined ? 0 : entries.length - target.historySize - 1;
+  const candidate = entries[index];
+  if (!candidate || new Set(entries.map(({ id }) => id)).size !== entries.length) return;
+  const resolutions = entries.slice(index + 1);
+  if (requestDigest(session, PROPOSE_PURPOSE, { resolutions }) !== target.historyDigest) return;
+
+  // Another review can start only after a second resolver rejected its predecessor.
+  let earliest = Date.parse(target.escalatedAt);
+  for (let i = index; i >= 0; i--) {
+    const entry = entries[i];
+    if (
+      !entry ||
+      entry.paymentIntentId !== target.paymentIntentId ||
+      entry.taskId !== target.taskId ||
+      !entry.fourEyes ||
+      !entry.proposedBy.trim() ||
+      Date.parse(entry.proposedAt) < earliest ||
+      (i > 0 && entry.status !== 'REJECTED')
+    )
+      return;
+    if (entry.status === 'PENDING_APPROVAL') {
+      if (entry.decidedBy !== null || entry.decidedAt !== null || entry.decisionReason !== null)
+        return;
+    } else {
+      if (
+        !entry.decidedBy?.trim() ||
+        entry.decidedBy.trim() === entry.proposedBy.trim() ||
+        !entry.decidedAt ||
+        !entry.decisionReason?.trim() ||
+        Date.parse(entry.decidedAt) < Date.parse(entry.proposedAt)
+      )
+        return;
+      earliest = Date.parse(entry.decidedAt);
+    }
+  }
+  return candidate;
+}
+
 export async function proposeRefund(
   session: WebSession,
   ticket: FormDataEntryValue | null,
   submissionId: FormDataEntryValue | null,
   body: z.infer<typeof refundObservation>,
+  checkOnly = false,
 ): Promise<ReconciliationState> {
   const actorId = resolverId(session);
   if (!mayReadRefundQueue(session) || !actorId) return { kind: 'REFUSED', reason: 'ACCESS' };
   const signed = verifyPayload(session, PROPOSE_PURPOSE, ticket, proposalTicket);
-  if (
-    !signed ||
-    signed.submissionId !== submissionId ||
-    (await fetchDemoMode(session)) !== signed.mode
-  )
-    return { kind: 'STALE' };
+  if (!signed || signed.submissionId !== submissionId) return { kind: 'STALE' };
+  const locator = open(signed.target, statusKey(session, signed.submissionId), proposalLocator);
+  if (!locator || (await fetchDemoMode(session)) !== signed.mode) return { kind: 'STALE' };
+  if (checkOnly) {
+    // History identifies the candidate. Only economic can verify that the
+    // original key, actor and request produced this exact resolution.
+    try {
+      const response = await readReconciliation(session, locator.paymentIntentId);
+      const history = reconciliation.safeParse(response.data);
+      if (
+        !history.success ||
+        history.data.paymentIntentId !== locator.paymentIntentId ||
+        history.data.task?.id !== locator.taskId ||
+        history.data.task.escalatedAt !== locator.escalatedAt
+      )
+        return { kind: 'STALE' };
+      const entry = proposalAfterSnapshot(session, locator, history.data.resolutions);
+      if (
+        !entry ||
+        entry.proposedBy !== actorId ||
+        entry.providerOutcome !== body.providerOutcome ||
+        entry.reason !== body.reason ||
+        entry.evidenceReference !== body.evidenceReference
+      )
+        return { kind: 'STALE' };
+      return verifyResolutionReceipt(
+        session,
+        {
+          operation: 'propose',
+          paymentIntentId: locator.paymentIntentId,
+          submissionId,
+          resolutionId: entry.id,
+          recordedAt: entry.proposedAt,
+        },
+        proposalBody(body, locator),
+        checkOnly,
+      );
+    } catch (error) {
+      if (!(error instanceof GatewayRequestError)) throw error;
+      return { kind: 'UNAVAILABLE' };
+    }
+  }
   const result = await fetchRefundQueue(session, {
     kind: 'valid',
     params: { selection: signed.selection, kind: signed.kind, cursor: signed.cursor ?? undefined },
@@ -793,10 +913,22 @@ export async function proposeRefund(
   if (result.kind !== 'OK' || !result.detail?.proposalTarget) return { kind: 'STALE' };
   const { paymentIntentId, proposalTarget: target } = result.detail;
   if (target.submissionId !== submissionId) return { kind: 'STALE' };
-  if (target.pendingDigest !== null)
-    return target.pendingDigest === requestDigest(session, PROPOSE_PURPOSE, body)
-      ? { kind: 'CONFIRMED' }
-      : { kind: 'CONFLICT' };
+  if (target.pending) {
+    if (target.pending.digest !== requestDigest(session, PROPOSE_PURPOSE, body))
+      return { kind: 'CONFLICT' };
+    return verifyResolutionReceipt(
+      session,
+      {
+        operation: 'propose',
+        paymentIntentId,
+        submissionId,
+        resolutionId: target.pending.resolutionId,
+        recordedAt: target.pending.recordedAt,
+      },
+      proposalBody(body, target),
+      checkOnly,
+    );
+  }
 
   const receipt = proposal.refine(
     (entry) =>
@@ -818,7 +950,7 @@ export async function proposeRefund(
     paymentIntentId,
     'resolutions',
     submissionId,
-    { ...body, expectedTaskId: target.taskId, expectedEscalatedAt: target.escalatedAt },
+    proposalBody(body, target),
     receipt,
   );
 }
@@ -973,28 +1105,29 @@ export async function rejectRefundProposal(
   submissionId: FormDataEntryValue | null,
   reason: string,
   retry: boolean,
+  checkOnly = false,
 ): Promise<ReconciliationState> {
   const actorId = resolverId(session);
   if (!mayReadRefundQueue(session) || !actorId) return { kind: 'REFUSED', reason: 'ACCESS' };
   const signed = verifyPayload(session, REJECT_PURPOSE, ticket, rejectionTicket);
-  if (
-    !signed ||
-    signed.submissionId !== submissionId ||
-    (await fetchDemoMode(session)) !== signed.mode
-  )
-    return { kind: 'STALE' };
+  if (!signed || signed.submissionId !== submissionId) return { kind: 'STALE' };
+  const locator = open(signed.target, statusKey(session, signed.submissionId), rejectionLocator);
+  if (!locator || (await fetchDemoMode(session)) !== signed.mode) return { kind: 'STALE' };
 
-  const result = await fetchRefundQueue(session, {
-    kind: 'valid',
-    params: {
-      selection: signed.selection,
-      kind: signed.kind,
-      cursor: signed.cursor ?? undefined,
-      awaitingReview: signed.awaitingReview ? 'true' : undefined,
-    },
-  });
-  if (result.kind === 'FORBIDDEN') return { kind: 'REFUSED', reason: 'ACCESS' };
-  if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') return { kind: 'UNAVAILABLE' };
+  const result = checkOnly
+    ? null
+    : await fetchRefundQueue(session, {
+        kind: 'valid',
+        params: {
+          selection: signed.selection,
+          kind: signed.kind,
+          cursor: signed.cursor ?? undefined,
+          awaitingReview: signed.awaitingReview ? 'true' : undefined,
+        },
+      });
+  if (result?.kind === 'FORBIDDEN') return { kind: 'REFUSED', reason: 'ACCESS' };
+  if (result?.kind === 'UNAVAILABLE' || result?.kind === 'MALFORMED')
+    return { kind: 'UNAVAILABLE' };
 
   const receipt = proposal.refine(
     (entry) =>
@@ -1006,20 +1139,32 @@ export async function rejectRefundProposal(
       rejectionKey(session, entry, actorId) === submissionId &&
       proposalBaseline(session, entry) === signed.baseline,
   );
-  const target = result.kind === 'OK' ? result.detail?.rejection : null;
+  const target = result?.kind === 'OK' ? result.detail?.rejection : null;
   if (!target || target.baseline !== signed.baseline || target.submissionId !== submissionId) {
     if (!retry) return { kind: 'STALE' };
     // A committed rejection disappears from awaitingReview. A retry may
     // reconcile against economic's history, never write to a stale target.
     try {
-      const response = await readReconciliation(session, signed.paymentIntentId);
+      const response = await readReconciliation(session, locator.paymentIntentId);
       const history = reconciliation.safeParse(response.data);
-      if (history.success && history.data.paymentIntentId === signed.paymentIntentId) {
+      if (history.success && history.data.paymentIntentId === locator.paymentIntentId) {
         const matches = history.data.resolutions.filter(
           (entry) => rejectionKey(session, entry, actorId) === submissionId,
         );
-        if (matches.length === 1 && receipt.safeParse(matches[0]).success)
-          return { kind: 'CONFIRMED' };
+        const entry = matches[0];
+        if (matches.length === 1 && entry?.decidedAt && receipt.safeParse(entry).success)
+          return verifyResolutionReceipt(
+            session,
+            {
+              operation: 'reject',
+              paymentIntentId: locator.paymentIntentId,
+              submissionId,
+              resolutionId: entry.id,
+              recordedAt: entry.decidedAt,
+            },
+            { reason },
+            checkOnly,
+          );
       }
     } catch (error) {
       if (!(error instanceof GatewayRequestError)) throw error;
@@ -1029,12 +1174,49 @@ export async function rejectRefundProposal(
   }
   return sendCommand(
     session,
-    signed.paymentIntentId,
+    locator.paymentIntentId,
     `resolutions/${encodeURIComponent(target.resolutionId)}/reject`,
     submissionId,
     { reason },
     receipt,
   );
+}
+
+// The receipt endpoints only read completed, bound commands. A miss, a lost
+// grant or any disagreement must leave the original outcome unconfirmed.
+async function verifyResolutionReceipt(
+  session: WebSession,
+  expected: {
+    operation: 'propose' | 'reject';
+    paymentIntentId: string;
+    submissionId: string;
+    resolutionId: string;
+    recordedAt: string;
+  },
+  body: Record<string, string>,
+  checkOnly: boolean,
+): Promise<ReconciliationState> {
+  const command =
+    expected.operation === 'propose'
+      ? 'resolutions'
+      : `resolutions/${encodeURIComponent(expected.resolutionId)}/reject`;
+  const answer = await writeThroughGateway(session, {
+    path: `/v1/payment-intents/${encodeURIComponent(expected.paymentIntentId)}/reconciliation/${command}/receipt`,
+    submissionId: expected.submissionId,
+    body,
+    schema: z.strictObject({
+      operation: z.literal(expected.operation),
+      submissionId: z.literal(expected.submissionId),
+      paymentIntentId: z.literal(expected.paymentIntentId),
+      resolutionId: z.literal(expected.resolutionId),
+      recordedAt: z.literal(expected.recordedAt),
+    }),
+    mapping: { paths: {} },
+  });
+  if (answer.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
+  return checkOnly
+    ? { kind: 'RESOLUTION_RECORDED', recordedAt: answer.data.recordedAt }
+    : { kind: 'CONFIRMED' };
 }
 
 async function sendCommand(
