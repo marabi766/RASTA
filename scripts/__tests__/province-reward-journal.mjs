@@ -1,38 +1,48 @@
-// Only serialized records survive a module restart. Match PendingFixtureStore's
-// compare-and-swap contract for both enabled streams, even in a single-flow test.
-export function journalStorage(organizationId) {
-  let row = { pending: null, purchases: null, issuances: null };
-  function replace(tenant, expected, next) {
-    if (tenant !== organizationId || row.pending !== expected) return false;
-    row.pending = next;
-    return true;
+import { rmSync } from 'node:fs';
+import { completedPurchase, economic } from './province-purchase-fixtures.mjs';
+
+const { RewardFixtureJournal } = economic('./dist/reward/fixture-journal.js');
+const { createPendingFixtureDirectory, openPendingFixtureStore } = economic(
+  './dist/reward/fixture-store.js',
+);
+
+export function localJournalStore(t) {
+  // node --test leaves NODE_ENV unset. Never override an explicit environment.
+  if (process.env.NODE_ENV === undefined) {
+    process.env.NODE_ENV = 'test';
+    t.after(() => {
+      delete process.env.NODE_ENV;
+    });
   }
-  return {
-    read: (tenant) => (tenant === organizationId ? row.pending : null),
-    readPurchases: (tenant) => (tenant === organizationId ? row.purchases : undefined),
-    readIssuances: (tenant) => (tenant === organizationId ? row.issuances : undefined),
-    create: (tenant, next) => Boolean(next) && replace(tenant, null, next),
-    replace: (tenant, expected, next) =>
-      Boolean(expected && next) && replace(tenant, expected, next),
-    remove: (tenant, expected) => Boolean(expected) && replace(tenant, expected, null),
-    savePostings(tenant, pending, changes) {
-      if (
-        tenant !== organizationId ||
-        !pending ||
-        row.pending !== pending ||
-        (!changes.purchases && !changes.issuances)
-      )
+  const directory = createPendingFixtureDirectory();
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return () => openPendingFixtureStore(directory);
+}
+
+// Older writers could stop after saving the histories but before clearing pending.
+// Keep the real store and its compare-and-swap checks for both steps.
+export function interruptedJournal(store, options) {
+  return new RewardFixtureJournal(
+    {
+      ...store,
+      savePostings(id, pending, { clearPending, ...changes }) {
+        if (!clearPending) return store.savePostings(id, pending, changes);
+        store.savePostings(id, pending, changes);
         return false;
-      const next = { ...row, pending: changes.replacePending ?? pending };
-      for (const stream of ['purchases', 'issuances']) {
-        const change = changes[stream];
-        if (!change) continue;
-        if (row[stream] !== change.expected || (row[stream] !== null && change.record === null))
-          return false;
-        next[stream] = change.record;
-      }
-      row = next;
-      return true;
+      },
     },
+    options,
+  );
+}
+
+export async function provinceRewardScenario(t, options) {
+  const order = await completedPurchase(t, options.RASTA_PROVINCE_PROFILE);
+  const tenant = { organizationId: order.scope.organizationId };
+  const reopen = localJournalStore(t);
+  return {
+    ...order,
+    tenant,
+    reopen,
+    batch: (issuances) => ({ ...tenant, purchases: [order.record], issuances }),
   };
 }
