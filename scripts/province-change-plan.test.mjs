@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   checkProvinceChange,
   createForwardProfile,
+  createPreviousProfile,
   createReverseSelection,
 } from './province-change-plan.mjs';
 import { profileDigest } from './province-start.mjs';
@@ -72,6 +73,7 @@ const retained = [
 const retiring = 'rasta_inventory';
 const required = 'rasta_procurement';
 const invalidBackup = { error: 'Invalid or mismatched current province backup.' };
+const invalidOriginalBackup = { error: 'Invalid or mismatched original province backup.' };
 const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.url));
 
 /**
@@ -296,6 +298,118 @@ test('reverse export requires a valid change and a complete verified backup, eve
   assert.equal(JSON.parse(result.selection).source, profileDigest({ ...base, modules }));
   writeFileSync(join(directory, retiring + '.dump'), 'synthetic-private-' + retiring.toUpperCase());
   offline([script], moduleOnly, exportEnv, 1);
+});
+
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {string[]} [modules]
+ * @param {string} [database]
+ */
+function previousFixture(t, modules = upgraded.modules, database = required) {
+  const original = fixture(t);
+  const proposal = JSON.stringify({ ...example, modules });
+  const current = offline([script], proposal, { ...original.env, ...forwardMode });
+  const reverse = offline([script], proposal, { ...original.env, ...exportMode });
+  const next = fixture(t, JSON.parse(current), database);
+  const env = {
+    ...next.env,
+    RASTA_PROVINCE_PROFILE: current,
+    RASTA_PROVINCE_CHANGE_OUTPUT: 'previous',
+    RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: original.trusted,
+    RASTA_PROVINCE_ORIGINAL_DUMPS: original.directory,
+  };
+  return { env, original, next, reverse };
+}
+
+test('upgrade then previous export restores the exact province, modules and service plan', async (t) => {
+  const { env, original, reverse } = previousFixture(t);
+  const profile = offline([script], reverse, env);
+  assert.equal(profile, JSON.stringify({ ...base, modules: ['inventory', 'parts'] }) + '\n');
+  const prior = { RASTA_PROVINCE_PROFILE: profile };
+  const bundle = await prepareBundle(prior);
+  assert.ok(!('error' in bundle));
+  assert.equal(bundle.digest, example.source);
+  assert.deepEqual(bundle.plan, await provinceBundlePlan(config));
+  assert.deepEqual(
+    bundle.plan.services,
+    [...retained, retiring].map((database) => database.slice('rasta_'.length)).sort(),
+  );
+  const targets = offline([planner, '--check-restore-manifest'], original.restore, prior);
+  assert.equal(
+    offline([planner, '--check-dump-manifest', original.directory], original.dumps, prior),
+    targets,
+  );
+});
+
+test('previous export requires a valid reverse proposal and both independent backups', async (t) => {
+  const { env, next, reverse } = previousFixture(t);
+  offline([script], upgrade, env, 1, staleProposal);
+  offline([script], reverse, { ...env, ...config }, 1, staleProposal);
+  const edited = { ...JSON.parse(reverse), provinceId: 'another-province' };
+  offline([script], JSON.stringify(edited), env, 1, invalidProposal);
+  for (const missing of [
+    { RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: undefined },
+    { RASTA_PROVINCE_ORIGINAL_DUMPS: undefined },
+    {
+      RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: undefined,
+      RASTA_PROVINCE_ORIGINAL_DUMPS: undefined,
+    },
+  ]) {
+    assert.deepEqual(
+      await createPreviousProfile(reverse, { ...env, ...missing }),
+      invalidOriginalBackup,
+    );
+  }
+  offline(
+    [script],
+    reverse,
+    {
+      ...env,
+      RASTA_PROVINCE_TRUSTED_MANIFESTS: undefined,
+      RASTA_PROVINCE_DUMPS: undefined,
+    },
+    1,
+  );
+  writeFileSync(
+    join(next.directory, required + '.dump'),
+    'synthetic-private-' + required.toUpperCase(),
+  );
+  offline([script], reverse, env, 1);
+});
+
+test('previous export rejects substituted original targets, manifest digests and dump bytes', async (t) => {
+  const { env, original, reverse } = previousFixture(t);
+  const { restore, dumps, install, directory } = original;
+  const foreign = profileDigest({ ...base, provinceId: 'another-province' });
+  const wrongRestore = restore.replace(example.source, foreign);
+  const wrongDumps = dumps.replace(example.source, foreign);
+  for (const pair of [
+    [restore.replace(retiring, required), dumps],
+    [restore, dumps.replace(retiring, required)],
+    [wrongRestore, dumps],
+    [restore, wrongDumps],
+    [wrongRestore, wrongDumps],
+  ]) {
+    install(...pair);
+    assert.deepEqual(await createPreviousProfile(reverse, env), invalidOriginalBackup);
+  }
+  install();
+  writeFileSync(join(directory, retiring + '.dump'), 'synthetic-private-' + retiring.toUpperCase());
+  offline([script], reverse, env, 1, invalidOriginalBackup.error);
+});
+
+test('matching services cannot disguise a different reverse destination or reused current dumps', async (t) => {
+  const { env, reverse, next } = previousFixture(t, ['insurance', 'inventory', 'parts'], retiring);
+  assert.deepEqual(await createPreviousProfile(reverse, env), {
+    profile: JSON.stringify({ ...base, modules: ['inventory', 'parts'] }),
+  });
+  const reused = { ...env, RASTA_PROVINCE_ORIGINAL_DUMPS: next.directory + '/.' };
+  offline([script], reverse, reused, 1, invalidOriginalBackup.error);
+  const edited = JSON.stringify({
+    ...JSON.parse(reverse),
+    modules: ['inventory', 'parts', 'rewards'],
+  });
+  offline([script], edited, env, 1, invalidOriginalBackup.error);
 });
 
 test('both trusted manifests must match the current province and selection even with identical owners', async (t) => {

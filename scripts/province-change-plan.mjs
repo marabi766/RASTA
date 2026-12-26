@@ -6,8 +6,8 @@
 // separate immutable dump directory. Never take these paths from the proposal.
 // Verification covers selection and bytes only, not provenance, age or a restore.
 //
-// Both exports require the current backup paths above. Use private storage
-// and keep stdout only on exit 0. The forward profile includes the province ID.
+// All exports require the current backup paths above. Use private storage
+// and keep stdout only on exit 0. Exported profiles include the province ID.
 // RASTA_PROVINCE_CHANGE_OUTPUT=forward node scripts/province-change-plan.mjs < change.json > target-profile.json
 // Set RASTA_PROVINCE_PROFILE to the file contents for the bundle planner.
 //
@@ -15,7 +15,10 @@
 // RASTA_PROVINCE_CHANGE_OUTPUT=reverse node scripts/province-change-plan.mjs < change.json > reverse.json
 // Before considering rollback, review reverse.json with the normal command
 // against the upgraded profile and its own backup.
-// The file binds a module selection only. It cannot restore services or data.
+// To export the previous profile, also set RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS
+// and RASTA_PROVINCE_ORIGINAL_DUMPS to the pre-upgrade backup paths.
+// RASTA_PROVINCE_CHANGE_OUTPUT=previous node scripts/province-change-plan.mjs < reverse.json > previous-profile.json
+// This only exports configuration. It cannot restore services or data.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
@@ -27,6 +30,7 @@ import { matchRestoreTargets } from './restore-targets.mjs';
 const FORMAT = 'province-change-v1';
 const FORWARD_OUTPUT = 'forward';
 const REVERSE_OUTPUT = 'reverse';
+const PREVIOUS_OUTPUT = 'previous';
 const LIMIT = 4096;
 const MANIFEST_LIMIT = 64 * 1024;
 const DUMP_FIELDS = ['database', 'bytes', 'sha256'];
@@ -34,6 +38,7 @@ const GROUP_OR_OTHER_WRITE = 0o022n;
 const invalid = 'Invalid province change proposal.';
 const stale = 'The proposal does not match this deployment selection.';
 const invalidBackup = 'Invalid or mismatched current province backup.';
+const invalidOriginalBackup = 'Invalid or mismatched original province backup.';
 
 /**
  * Read a bounded manifest or stream exactly the declared dump bytes. Reject
@@ -90,14 +95,16 @@ async function checkFile(path, dump) {
 }
 
 /**
- * @param {NodeJS.ProcessEnv} source
- * @param {string} digest
- * @param {string[]} services
+ * @param {string | undefined} trusted
+ * @param {string | undefined} directory
+ * @param {{digest: string, plan: {services: string[]}}} bundle
  * @returns {Promise<'unchecked' | 'verified'>}
  */
-async function checkBackup(source, digest, services) {
-  const trusted = source.RASTA_PROVINCE_TRUSTED_MANIFESTS;
-  const directory = source.RASTA_PROVINCE_DUMPS;
+async function checkBackup(trusted, directory, bundle) {
+  const {
+    digest,
+    plan: { services },
+  } = bundle;
   if (trusted === undefined && directory === undefined) return 'unchecked';
   if (
     !trusted?.trim() ||
@@ -143,8 +150,7 @@ async function checkBackup(source, digest, services) {
     if (!DUMP_FIELDS.every((key) => Object.hasOwn(dump, key))) throw new Error(invalidBackup);
     dumps.set(dump.database, dump);
   }
-  // Only names derived from the current plan can become paths. This includes
-  // retiring databases and excludes those still to be provisioned.
+  // Only names derived from this backup's own bundle can become paths.
   for (const { database } of targets) {
     const dump = dumps.get(database);
     if (!dump) throw new Error(invalidBackup);
@@ -196,9 +202,11 @@ async function validateChange(raw, source) {
   };
   const after = await prepareBundle(targetProfile);
   if ('error' in after || after.digest === before.digest) return { error: invalid };
-  const rollbackBackup = await checkBackup(source, before.digest, before.plan.services).catch(
-    () => null,
-  );
+  const rollbackBackup = await checkBackup(
+    source.RASTA_PROVINCE_TRUSTED_MANIFESTS,
+    source.RASTA_PROVINCE_DUMPS,
+    before,
+  ).catch(() => null);
   if (!rollbackBackup) return { error: invalidBackup };
   return { before, after, targetProfile, rollbackBackup };
 }
@@ -249,6 +257,29 @@ export async function createReverseSelection(raw, source) {
 }
 
 /**
+ * Bind the reverse proposal to the upgraded deployment and its destination
+ * to the operator's original backup, even when both service lists coincide.
+ * @param {string} raw
+ * @param {NodeJS.ProcessEnv} source
+ * @returns {Promise<{profile: string} | {error: string}>}
+ */
+export async function createPreviousProfile(raw, source) {
+  const change = await validateExport(raw, source);
+  if ('error' in change) return change;
+  const currentDumps = source.RASTA_PROVINCE_DUMPS;
+  const originalDumps = source.RASTA_PROVINCE_ORIGINAL_DUMPS;
+  if (currentDumps && originalDumps && resolve(currentDumps) === resolve(originalDumps))
+    return { error: invalidOriginalBackup };
+  const originalBackup = await checkBackup(
+    source.RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS,
+    originalDumps,
+    change.after,
+  ).catch(() => null);
+  if (originalBackup !== 'verified') return { error: invalidOriginalBackup };
+  return { profile: change.targetProfile.RASTA_PROVINCE_PROFILE };
+}
+
+/**
  * @param {string} raw
  * @param {NodeJS.ProcessEnv} source
  */
@@ -279,7 +310,7 @@ export async function checkProvinceChange(raw, source) {
 async function cli() {
   if (process.argv.length !== 2 || process.stdin.isTTY) return { error: invalid };
   const output = process.env.RASTA_PROVINCE_CHANGE_OUTPUT;
-  if (output !== undefined && output !== FORWARD_OUTPUT && output !== REVERSE_OUTPUT)
+  if (output !== undefined && ![FORWARD_OUTPUT, REVERSE_OUTPUT, PREVIOUS_OUTPUT].includes(output))
     return { error: invalid };
   const input = Buffer.alloc(LIMIT);
   let bytes = 0;
@@ -290,9 +321,9 @@ async function cli() {
   }
   const raw = input.toString('utf8', 0, bytes);
   if (output === FORWARD_OUTPUT) return createForwardProfile(raw, process.env);
-  return output === REVERSE_OUTPUT
-    ? createReverseSelection(raw, process.env)
-    : checkProvinceChange(raw, process.env);
+  if (output === REVERSE_OUTPUT) return createReverseSelection(raw, process.env);
+  if (output === PREVIOUS_OUTPUT) return createPreviousProfile(raw, process.env);
+  return checkProvinceChange(raw, process.env);
 }
 if (import.meta.main) {
   const result = await cli().catch(() => ({ error: invalid }));
