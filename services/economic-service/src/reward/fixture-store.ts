@@ -128,8 +128,8 @@ function load(
 }
 
 export interface LocalPendingFixtureStore extends PendingFixtureStore {
-  /** One authorized key lookup. null omits idle or inadmissible scopes,
-   * undefined signals unavailable storage. Never enumerate other tenants. */
+  /** Look up one key only. Return null for denied or idle scopes and
+   * undefined for unreadable storage or an incompatible pending journal. */
   recoveryCandidate(
     organizationId: string,
     env: FixtureEnv,
@@ -196,11 +196,11 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
       return access(organizationId, undefined, (db) => {
         const { row } = load(db, organizationId);
         const journal = new RewardFixtureJournal(store, env);
-        // Never replace a pending revision, even if it cannot be admitted.
+        // A rejected revision still occupies the slot and must survive for retry.
         if (row.pending !== null)
           return journal.acceptsPending(organizationId, row.pending)
             ? { journal, kind: 'pending' }
-            : null;
+            : undefined;
         return includePostings && journal.acceptsPostings(organizationId, row)
           ? { journal, kind: 'postings' }
           : null;

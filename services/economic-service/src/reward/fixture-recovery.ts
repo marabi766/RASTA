@@ -297,8 +297,8 @@ type ScopeOutcome = {
   stopReason: RecoveryRun['stopReason'] | 'FAILED';
 };
 
-/** Look up permitted keys only. Within each scope a saved head takes
- * precedence over a fresh scan, preserving its cutoff and progress. */
+/** Look up permitted keys only. A saved head takes precedence over a fresh
+ * scan. An incompatible head contributes only to the anonymous unavailable count. */
 export async function recoverPendingFixtures(
   store: LocalPendingFixtureStore,
   { permitted, maxPagesPerScope, scan, inScope, restore }: LocalRecoveryOptions,
@@ -322,7 +322,7 @@ export async function recoverPendingFixtures(
         if (attempted) return;
         attempted = true;
         const candidate = store.recoveryCandidate(organizationId, env, cutoff !== undefined);
-        if (!candidate) {
+        if (candidate === null || candidate === undefined) {
           outcome = candidate;
           return;
         }
@@ -351,8 +351,8 @@ export async function recoverPendingFixtures(
     } catch {
       // Only a verified candidate can report FAILED. Keep other failures anonymous.
     }
-    if (outcome) scopes.push(outcome);
-    else if (outcome === undefined) unavailable++;
+    if (outcome === undefined) unavailable++;
+    else if (outcome !== null) scopes.push(outcome);
   }
   return { scopes, unavailable };
 }
