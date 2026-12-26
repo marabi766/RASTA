@@ -15,6 +15,7 @@ import { restoreTopUp } from '@/server/top-up-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import {
+  canReadPaymentDetail,
   fetchPaymentIntents,
   fetchPaymentSelection,
   paymentHistoryFilter,
@@ -217,6 +218,13 @@ export default async function WalletPage({
       {screen(refreshPaymentId ? PAYMENT_REFRESH_FORM_ID : undefined)}
       <PaymentHistory
         result={payments}
+        offerLookup={
+          topUp?.kind === 'HELD' &&
+          !fromReview &&
+          requestedId === undefined &&
+          paymentCursor.success &&
+          canReadPaymentDetail(payments)
+        }
         selection={selection}
         review={review ?? undefined}
         refreshPaymentId={refreshPaymentId}

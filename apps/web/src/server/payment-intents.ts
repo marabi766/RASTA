@@ -264,19 +264,22 @@ export async function fetchPaymentIntent(
 
 const SERVER_ERROR_STATUS = 500;
 
+export function canReadPaymentDetail(history: ReadResult<PaymentPage>): boolean {
+  // A filtered row may disappear on settlement, or the list may be down.
+  // Keep the independent owner read closed on rejected or inconsistent lists.
+  return (
+    history.kind === 'OK' ||
+    (history.kind === 'UNAVAILABLE' && history.status >= SERVER_ERROR_STATUS)
+  );
+}
+
 export async function fetchPaymentSelection(
   session: WebSession,
   wallet: PaymentWallet,
   history: ReadResult<PaymentPage>,
   requestedId: unknown,
 ): Promise<PaymentSelection | undefined> {
-  // A filtered row may disappear on settlement, or the list may be down.
-  // Keep the independent owner read closed on rejected or inconsistent lists.
-  if (
-    history.kind !== 'OK' &&
-    !(history.kind === 'UNAVAILABLE' && history.status >= SERVER_ERROR_STATUS)
-  )
-    return undefined;
+  if (!canReadPaymentDetail(history)) return undefined;
   const id = paymentId.safeParse(requestedId).data;
   if (!id) return undefined;
   const listed =
