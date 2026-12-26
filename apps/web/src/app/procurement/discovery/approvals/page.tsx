@@ -95,6 +95,7 @@ export default async function ApprovalsPage({
               <ButtonLink
                 href={refreshHref}
                 tone="secondary"
+                referrerPolicy="no-referrer"
                 className="mt-4"
                 aria-describedby={'approval-' + index}
               >
@@ -143,7 +144,14 @@ export default async function ApprovalsPage({
                 ? 'گام انتخاب‌شده دیگر در دسترس نیست'
                 : 'پیوند صفحه معتبر نیست'
             }
-            action={<ButtonLink href={inboxHref}>بازگشت به کارتابل</ButtonLink>}
+            action={
+              <ButtonLink
+                href={result.kind === 'STALE' ? result.returnHref : inboxHref}
+                referrerPolicy="no-referrer"
+              >
+                بازگشت به کارتابل
+              </ButtonLink>
+            }
           />
         )}
         {result.kind === 'OK' && (
@@ -157,11 +165,11 @@ export default async function ApprovalsPage({
                 }
               />
             )}
-            {context.params.refresh !== undefined ? (
+            {result.returnHref ? (
               <>
                 {steps.map(({ card }) => card)}
                 <ButtonLink
-                  href={inboxHref}
+                  href={result.returnHref}
                   tone="secondary"
                   referrerPolicy="no-referrer"
                   className="self-start"

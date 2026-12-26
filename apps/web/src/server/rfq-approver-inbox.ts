@@ -71,10 +71,12 @@ type Inbox =
       kind: 'OK';
       items: (Approval & { refreshHref: string; review?: string })[];
       nextHref: string | null;
+      returnHref: string | null;
       first: boolean;
     }
+  | { kind: 'STALE'; returnHref: string }
   | { kind: 'UNAVAILABLE'; correlationId: string }
-  | { kind: 'FORBIDDEN' | 'EXPIRED' | 'STALE' };
+  | { kind: 'FORBIDDEN' | 'EXPIRED' };
 
 // ADR-070 §6. The buyer position is confidential and never chooses the acting authority.
 const HEADER = { alg: 'dir', enc: 'A256GCM' };
@@ -88,6 +90,7 @@ const selection = z.strictObject({
   fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   submissionId: z.string(),
 });
+const refreshSelection = selection.extend({ inboxCursor: link.optional() });
 const confirmation = z.strictObject({
   [CSRF_FIELD]: z.string(),
   review: link,
@@ -138,6 +141,11 @@ async function readLink(
   }
 }
 
+async function readPosition(token: string, key: Buffer): Promise<Cursor | null> {
+  const position = cursor.safeParse(await readLink(token, key, 'position'));
+  return position.success ? position.data : null;
+}
+
 // Approval IDs are buyer-scoped. Bind the entire schema-parsed, immutable round
 // (including buyer and step) without carrying a copy of the terms in the link.
 function fingerprint(approval: Approval): string {
@@ -155,6 +163,7 @@ async function withRefresh(
   session: WebSession,
   key: Buffer,
   approval: Approval,
+  inboxCursor: string | undefined,
 ): Promise<Approval & { refreshHref: string }> {
   // Reloading the same selection after a lost reply must preserve its key.
   // Only the distinct review claim issued after a fresh detail read can write.
@@ -163,6 +172,7 @@ async function withRefresh(
       approvalId: approval.approvalId,
       fingerprint: fingerprint(approval),
       submissionId: mintSubmissionId(session),
+      inboxCursor,
     },
   })
     .setProtectedHeader(HEADER)
@@ -219,17 +229,27 @@ export async function readApproverInbox(
   if (context.kind === 'rejected' || !params.success) return { kind: 'EXPIRED' };
   const { key, memberships } = scope;
   const correlationId = randomUUID();
+  let returnHref: string | null = null;
 
   try {
     if ('refresh' in params.data) {
-      const selected = selection.safeParse(await readLink(params.data.refresh, key, 'selection'));
+      const selected = refreshSelection.safeParse(
+        await readLink(params.data.refresh, key, 'selection'),
+      );
       if (!selected.success) return { kind: 'EXPIRED' };
-      const detail = await readDetail(session, selected.data, memberships, correlationId);
+      // The incoming position can expire before a renewed session's selection.
+      // Keep navigation out of the review and decision proofs.
+      const { inboxCursor, ...step } = selected.data;
+      if (inboxCursor && !(await readPosition(inboxCursor, key))) return { kind: 'EXPIRED' };
+      returnHref = inboxCursor
+        ? pageHref(session, INBOX_PATH, { cursor: inboxCursor })
+        : approverInboxHref(session);
+      const detail = await readDetail(session, step, memberships, correlationId);
       if (detail === 'UNAVAILABLE') return { kind: 'UNAVAILABLE', correlationId };
-      if (detail === 'STALE') return { kind: 'STALE' };
+      if (detail === 'STALE') return { kind: 'STALE', returnHref };
       const refreshHref = pageHref(session, INBOX_PATH, { refresh: params.data.refresh });
       const review = observationTransport()
-        ? await new EncryptJWT({ review: selected.data })
+        ? await new EncryptJWT({ review: step })
             .setProtectedHeader(HEADER)
             .setExpirationTime(session.accessTokenExpiresAt)
             .encrypt(key)
@@ -238,15 +258,13 @@ export async function readApproverInbox(
         kind: 'OK',
         items: [{ ...detail, refreshHref, ...(review && { review }) }],
         nextHref: null,
+        returnHref,
         first: false,
       };
     }
-    let after: Cursor | null = null;
-    if (params.data.cursor) {
-      const position = cursor.safeParse(await readLink(params.data.cursor, key, 'position'));
-      if (!position.success) return { kind: 'EXPIRED' };
-      after = position.data;
-    }
+    const inboxCursor = params.data.cursor;
+    const after = inboxCursor ? await readPosition(inboxCursor, key) : null;
+    if (inboxCursor && !after) return { kind: 'EXPIRED' };
     const { data } = await callGateway<unknown>({
       correlationId,
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -283,11 +301,13 @@ export async function readApproverInbox(
         .encrypt(key);
       nextHref = pageHref(session, INBOX_PATH, { cursor: encrypted });
     }
-    const rows = await Promise.all(items.map((entry) => withRefresh(session, key, entry)));
-    return { kind: 'OK', items: rows, nextHref, first: !after };
+    const rows = await Promise.all(
+      items.map((entry) => withRefresh(session, key, entry, inboxCursor)),
+    );
+    return { kind: 'OK', items: rows, nextHref, returnHref: null, first: !after };
   } catch (error) {
-    if ('refresh' in params.data && error instanceof GatewayRequestError && error.status === 404)
-      return { kind: 'STALE' };
+    if (returnHref && error instanceof GatewayRequestError && error.status === 404)
+      return { kind: 'STALE', returnHref };
     if (error instanceof GatewayRequestError && [401, 403, 404].includes(error.status))
       return { kind: 'FORBIDDEN' };
     return { kind: 'UNAVAILABLE', correlationId };
