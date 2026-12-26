@@ -653,7 +653,39 @@ describe('pending local reward deliveries', () => {
       expect(balances()).toEqual([BigInt(points), points]);
     }));
 
-  it('reopens before dispatch and after lost acknowledgement, rechecking both owners without double credit', () =>
+  it('retains both histories without another delivery when the commit reply is lost', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, purchases, issuanceStore, db, resolveSettlement, readIssuance } =
+        retainedFixture();
+      const store = openStore();
+      const interrupted = new RewardFixtureJournal(
+        {
+          ...store,
+          savePostings(...args) {
+            if (!store.savePostings(...args)) return false;
+            throw new Error('Lost acknowledgement');
+          },
+        },
+        env,
+      );
+      expect(interrupted.stage(batch, asOf)).toBe(true);
+      expect(await interrupted.resume(scope, recovery)).toBeNull();
+      const reopened = openStore();
+      const journal = new RewardFixtureJournal(reopened, env);
+      expect(reopened.read(organizationId)).toBeNull();
+      expect(journal.restorePurchases(scope, db)?.checkpointTenant(scope)).toStrictEqual(
+        purchases.checkpointTenant(scope),
+      );
+      expect(
+        journal.restoreIssuances(scope, issuanceStore.owner, asOf)?.checkpoint(scope),
+      ).toStrictEqual(issuanceStore.checkpoint(scope));
+      expect(journal.stage(batch, asOf)).toBe(false);
+      expect(await journal.resume(scope, recovery)).toBeNull();
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(readIssuance).toHaveBeenCalledTimes(1);
+    }));
+
+  it('replays a legacy pending delivery with saved histories, rechecking both owners without double credit', () =>
     runWithContext(system, async () => {
       const fixture = retainedFixture();
       const { batch, purchases, issuanceStore, resolveSettlement, readIssuance, db, detail } =
@@ -665,7 +697,18 @@ describe('pending local reward deliveries', () => {
       expect(resolveSettlement).not.toHaveBeenCalled();
       expect(readIssuance).not.toHaveBeenCalled();
 
-      const interrupted = new RewardFixtureJournal({ ...openStore(), remove: () => false }, env);
+      // Older writers could stop between saving both histories and removing pending.
+      const legacy = openStore();
+      const interrupted = new RewardFixtureJournal(
+        {
+          ...legacy,
+          savePostings(id, pending, { clearPending, ...histories }) {
+            if (clearPending) legacy.savePostings(id, pending, histories);
+            return false;
+          },
+        },
+        env,
+      );
       expect(await interrupted.resume(scope, fixture.recovery)).toMatchObject({
         purchases: [{ addedPoints: points }],
         issuances: [{ addedPoints: points }],
@@ -721,11 +764,8 @@ describe('pending local reward deliveries', () => {
     runWithContext(system, async () => {
       const { batch, recovery, db, issuanceStore } = retainedFixture();
       const store = openStore();
-      const remove = jest.fn(store.remove);
-      const journal = new RewardFixtureJournal(
-        { ...store, remove, savePostings: () => false },
-        env,
-      );
+      const savePostings = jest.fn(store.savePostings).mockReturnValue(false);
+      const journal = new RewardFixtureJournal({ ...store, savePostings }, env);
       expect(journal.stage(batch, asOf)).toBe(true);
       const pending = store.read(organizationId);
       expect(await journal.resume(scope, recovery)).toMatchObject({
@@ -733,7 +773,12 @@ describe('pending local reward deliveries', () => {
         issuances: [{ addedPoints: points }],
         acknowledged: false,
       });
-      expect(remove).not.toHaveBeenCalled();
+      expect(savePostings).toHaveBeenCalledTimes(1);
+      expect(savePostings).toHaveBeenCalledWith(
+        organizationId,
+        pending,
+        expect.objectContaining({ clearPending: true }),
+      );
       expect(store.read(organizationId)).toBe(pending);
       expect(store.readPurchases(organizationId)).toBeNull();
       expect(store.readIssuances(organizationId)).toBeNull();
@@ -1030,7 +1075,10 @@ describe('pending local reward deliveries', () => {
       if (!restored) throw new Error('Missing restored issuance fixture');
       const resume = new RewardFixtureRecovery(purchases, new IssuancePostingSimulation(restored));
       const capped = { status: 'REFUSED', reason: 'NO_ELIGIBLE_RULE' };
-      const interrupted = new RewardFixtureJournal({ ...openStore(), remove: () => false }, env);
+      const interrupted = new RewardFixtureJournal(
+        { ...openStore(), savePostings: () => false },
+        env,
+      );
       expect(await interrupted.resume(scope, resume)).toMatchObject({
         purchases: [],
         issuances: [{ status: 'SIMULATED', addedPoints: points, frozenPoints: points }, capped],

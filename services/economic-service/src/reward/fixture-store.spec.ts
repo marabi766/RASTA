@@ -37,6 +37,9 @@ describe('isolated reward fixture storage', () => {
       expect(store.savePostings(organizationId, 'delivery', postings)).toBe(true);
       expect(store.remove(organizationId, 'delivery')).toBe(true);
       expect(store.savePostings(organizationId, null, { purchases, issuances })).toBe(false);
+      expect(store.savePostings(organizationId, null, { purchases, clearPending: true })).toBe(
+        false,
+      );
       expect(
         store.savePostings(organizationId, null, {
           ...scan,
@@ -73,6 +76,7 @@ describe('isolated reward fixture storage', () => {
         store.savePostings(organizationId, record, {
           purchases: { expected: 'grant', record: 'other grant' },
           issuances: { expected: 'award', record: 'other award' },
+          clearPending: true,
         }),
       ).toBe(false);
       expect(store.replace(organizationId, record, 'other')).toBe(false);
@@ -85,9 +89,10 @@ describe('isolated reward fixture storage', () => {
         store.savePostings(other, record, {
           purchases: { expected: null, record: 'other grant' },
           issuances: { expected: null, record: 'other award' },
+          clearPending: true,
         }),
       ).toBe(true);
-      expect(store.remove(other, record)).toBe(true);
+      expect(store.read(other)).toBeNull();
       expect(store.readPurchases(other)).toBe('other grant');
       expect(store.readIssuances(other)).toBe('other award');
     });
@@ -139,7 +144,7 @@ describe('isolated reward fixture storage', () => {
       expect(reopened.remove(organizationId, current)).toBe(false);
     }));
 
-  it('reopens the last complete revision in a fresh process after interrupting a writer', () =>
+  it.each(['advance', 'clear'])('rolls back an interrupted pending %s on reopen', (action) =>
     runWithContext(system, async () => {
       expect(store.create(organizationId, 'first')).toBe(true);
       expect(
@@ -151,7 +156,7 @@ describe('isolated reward fixture storage', () => {
         changes: {
           purchases: { expected: 'grant', record: 'offset' },
           issuances: { expected: 'award', record: 'revocation' },
-          replacePending: 'third',
+          ...(action === 'clear' ? { clearPending: true as const } : { replacePending: 'third' }),
         },
       } as const;
 
@@ -184,16 +189,20 @@ describe('isolated reward fixture storage', () => {
         reader.close();
       }
 
-      // The retry can succeed only if all three previous values survived.
+      const reopened = openPendingFixtureStore(directory);
+      expect(reopened.read(organizationId)).toBe('second');
+      expect(reopened.readPurchases(organizationId)).toBe('grant');
+      expect(reopened.readIssuances(organizationId)).toBe('award');
       const retry = startPendingWriter(directory, write);
       expect(await once(retry, 'exit')).toEqual([0, null]);
       expect(store.replace(organizationId, 'second', 'stale')).toBe(false);
       expect(store.remove(organizationId, 'second')).toBe(false);
       expect(store.savePostings(organizationId, 'second', write.changes)).toBe(false);
-      expect(store.read(organizationId)).toBe('third');
+      expect(store.read(organizationId)).toBe(action === 'clear' ? null : 'third');
       expect(store.readPurchases(organizationId)).toBe('offset');
       expect(store.readIssuances(organizationId)).toBe('revocation');
-    }));
+    }),
+  );
 
   it('compares the delivery and both histories atomically, preserving disabled streams', () =>
     runWithContext(system, () => {
@@ -202,14 +211,22 @@ describe('isolated reward fixture storage', () => {
       const issuances = { expected: 'award', record: 'revocation' };
       expect(store.create(organizationId, 'first')).toBe(true);
       expect(reopened.savePostings(organizationId, 'first', postings)).toBe(true);
-      expect(store.savePostings(organizationId, 'first', { ...postings, purchases })).toBe(false);
-      expect(store.savePostings(organizationId, 'first', { ...postings, issuances })).toBe(false);
+      const finish = { ...postings, clearPending: true } as const;
+      expect(store.savePostings(organizationId, 'first', { ...finish, purchases })).toBe(false);
+      expect(store.savePostings(organizationId, 'first', { ...finish, issuances })).toBe(false);
       expect(store.replace(organizationId, 'first', 'page')).toBe(true);
-      expect(reopened.savePostings(organizationId, 'first', { purchases, issuances })).toBe(false);
+      expect(
+        reopened.savePostings(organizationId, 'first', {
+          purchases,
+          issuances,
+          clearPending: true,
+        }),
+      ).toBe(false);
       expect(reopened.readPurchases(organizationId)).toBe('grant');
       expect(reopened.readIssuances(organizationId)).toBe('award');
-      expect(store.savePostings(organizationId, 'page', { purchases })).toBe(true);
-      expect(reopened.remove(organizationId, 'page')).toBe(true);
+      expect(store.savePostings(organizationId, 'page', { purchases, clearPending: true })).toBe(
+        true,
+      );
       expect(store.read(organizationId)).toBeNull();
       expect(store.create(organizationId, 'second')).toBe(true);
       expect(reopened.readPurchases(organizationId)).toBe('offset');
@@ -225,12 +242,15 @@ describe('isolated reward fixture storage', () => {
       expect(store.readPurchases(organizationId)).toBe('offset');
     }));
 
-  it('rejects a malformed stream or replacement without saving its valid peers', () =>
+  it('rejects malformed or conflicting changes without saving their valid peers', () =>
     runWithContext(system, () => {
       expect(store.create(organizationId, 'first')).toBe(true);
+      expect(store.savePostings(organizationId, 'first', { clearPending: true })).toBe(false);
       for (const invalid of [
         { ...postings, issuances: null, replacePending: 'second' },
         { ...postings, replacePending: null },
+        { ...postings, replacePending: 'second', clearPending: true },
+        { ...postings, clearPending: false },
       ]) {
         // @ts-expect-error A malformed runtime request must fail as a unit.
         expect(store.savePostings(organizationId, 'first', invalid)).toBe(false);

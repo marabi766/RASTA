@@ -26,6 +26,9 @@ import { canAccessPurchaseReservation } from './purchase-reservation.repository'
 import type { ReversalReader } from './purchase-reversal-simulation';
 
 type PostingChange = { expected: string | null; record: string | null };
+type PendingChange =
+  | { replacePending?: string; clearPending?: never }
+  | { clearPending: true; replacePending?: never };
 
 /** Trusted temporary fixture storage only. One pending record per tenant.
  * Writes must be atomic. Replace and remove compare the exact original
@@ -46,11 +49,12 @@ export interface PendingFixtureStore {
   readIssuances(organizationId: string): string | null | undefined;
   /** Compare the pending revision and all enabled histories in one write.
    * Omit disabled streams. A null record can only confirm an empty history.
-   * With no pending revision, only install work over unchanged histories. */
+   * Keep the pending revision unless replacing it or acknowledging it with
+   * clearPending. With no pending revision, only install work over unchanged histories. */
   savePostings(
     organizationId: string,
     pending: string | null,
-    changes: { purchases?: PostingChange; issuances?: PostingChange; replacePending?: string },
+    changes: { purchases?: PostingChange; issuances?: PostingChange } & PendingChange,
   ): boolean;
 }
 
@@ -110,7 +114,7 @@ type Delivery = { batch: z.infer<typeof stagedSignals>; cutoff: number };
 type PendingDelivery = Delivery & {
   evidence?: z.infer<typeof recoveryCheckpoint>['evidence'] | undefined;
 };
-type Persist = (pending: string | null, replacePending?: string) => boolean;
+type Persist = (pending: string | null, change?: PendingChange) => boolean;
 type Head = PendingDelivery | { checkpoint: z.infer<typeof recoveryCheckpoint> };
 type ScopedHead = Head & { provinceId: string };
 type Saved = ScopedHead & {
@@ -252,7 +256,7 @@ export class RewardFixtureJournal {
   }
 
   /** Refuse an empty or stale live store before dispatch. Commit both
-   * histories together before advancing or clearing pending work. */
+   * histories together with any change to pending work. */
   #preparePostings(saved: ScopedHead, recovery: RewardFixtureRecovery): Persist | null {
     const histories = this.#histories(saved);
     if (!histories) return null;
@@ -282,7 +286,7 @@ export class RewardFixtureJournal {
       return null;
     const serialize = (checkpoint: unknown) =>
       encode(JSON.stringify({ version, provinceId, checkpoint }));
-    return (pending, replacePending) => {
+    return (pending, change) => {
       const profile = this.env.RASTA_PROVINCE_PROFILE;
       if (
         !this.#allowed(organizationId) ||
@@ -303,7 +307,7 @@ export class RewardFixtureJournal {
         (purchaseRecord && Buffer.byteLength(purchaseRecord) > maxPendingFixtureBytes) ||
         (issuanceRecord && Buffer.byteLength(issuanceRecord) > maxPendingFixtureBytes) ||
         !this.store.savePostings(organizationId, pending, {
-          ...(replacePending !== undefined && { replacePending }),
+          ...change,
           ...(parts && { purchases: { expected: expectedPurchases, record: purchaseRecord } }),
           ...(insurance && { issuances: { expected: expectedIssuances, record: issuanceRecord } }),
         })
@@ -439,27 +443,23 @@ export class RewardFixtureJournal {
     const evidence = recovery.deliveryEvidence(batch, cutoff, this.env);
     if (!evidence) return false;
     const record = pendingRecord(provinceId, { batch, cutoff, evidence }, saved.queued);
-    return !!record && persist(saved.record, record);
+    return !!record && persist(saved.record, { replacePending: record });
   }
 
-  /** Promote with the histories established by the predecessor. Only this
-   * exact committed revision may continue within the current run. */
+  /** Clear or promote the head in the same write as its final histories.
+   * Only the exact committed successor may continue within the current run. */
   #finish(
     saved: Saved,
     expected: string,
     recovery: RewardFixtureRecovery,
     persist: Persist,
   ): { promoted: string | null } | null {
-    const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
     const [next, ...remaining] = saved.queued;
-    if (!next)
-      return persist(expected) && this.store.remove(organizationId, expected)
-        ? { promoted: null }
-        : null;
+    if (!next) return persist(expected, { clearPending: true }) ? { promoted: null } : null;
     const evidence = recovery.deliveryEvidence(next.batch, next.cutoff, this.env);
     if (!evidence) return null;
     const record = pendingRecord(saved.provinceId, { ...next, evidence }, remaining);
-    return record && persist(expected, record) ? { promoted: record } : null;
+    return record && persist(expected, { replacePending: record }) ? { promoted: record } : null;
   }
 
   /** Delivery-only compatibility path. Explicit scan limits require run(). */
@@ -485,7 +485,7 @@ export class RewardFixtureJournal {
         ...(savedProgress && saved.queued.length && { queued: saved.queued.length }),
       };
     } catch {
-      // Storage and parse errors can contain private fixture data. Leave pending.
+      // A lost reply can follow a commit. Never infer success or expose private data.
       return null;
     }
   }
@@ -500,7 +500,7 @@ export class RewardFixtureJournal {
       const record = pendingRecord(provinceId, { checkpoint });
       if (!record) return false;
       const persist = this.#preparePostings({ provinceId, checkpoint }, recovery);
-      return !!persist && persist(null, record);
+      return !!persist && persist(null, { replacePending: record });
     } catch {
       return false;
     }
@@ -518,7 +518,7 @@ export class RewardFixtureJournal {
       const checkpoint = recovery.restartScan({ organizationId }, saved.checkpoint);
       if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
       const record = pendingRecord(saved.provinceId, { checkpoint }, saved.queued);
-      return !!record && persist(saved.record, record);
+      return !!record && persist(saved.record, { replacePending: record });
     } catch {
       // Keep the previous revision private and available for a later retry.
       return false;
@@ -551,11 +551,7 @@ export class RewardFixtureJournal {
       const checkpoint = recovery.checkpoint(next);
       if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
       const record = pendingRecord(provinceId, { checkpoint }, queued);
-      if (!record) return false;
-      const advanced = queued.length
-        ? persist(expected, record)
-        : persist(expected) && this.store.replace(organizationId, expected, record);
-      if (!advanced) return false;
+      if (!record || !persist(expected, { replacePending: record })) return false;
       expected = record;
       return true;
     };
