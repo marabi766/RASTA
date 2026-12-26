@@ -3998,6 +3998,13 @@ describe('confidential buyer opening', () => {
     csrfToken: 'second-token',
     accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], { sub: 'second' }),
   };
+  const evaluator = {
+    ...second,
+    accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], {
+      sub: 'second',
+      rasta_uid: 'USR_TWO',
+    }),
+  };
   const proposal = {
     rfqId: rfq.id,
     version: closed.version,
@@ -4009,6 +4016,13 @@ describe('confidential buyer opening', () => {
     digest: `hmac-v1:key:${'c'.repeat(64)}:${'d'.repeat(64)}`,
   };
   const opened = { rfqId: rfq.id, status: 'EVALUATING', version: 3 };
+  const evaluating = { ...closed, status: 'EVALUATING', version: 3 };
+
+  function expectedEvaluationHref(actor: WebSession): string {
+    const query = { side: 'BUYER', review: '1', assess: '1' };
+    return pageHref(actor, '/procurement/discovery/RFQ-1', query) + '#rfq-review';
+  }
+
   async function forms(
     actor = buyer,
     closedAt = closed.closedAt,
@@ -4069,14 +4083,28 @@ describe('confidential buyer opening', () => {
     expect(await detail(query)).not.toContain('مرحله بازگشایی');
   });
 
+  it('redirects a confirmed opening to buyer evaluation and respects a fresh quotation denial', async () => {
+    const code = await proposeCode();
+    const { confirm } = await forms(evaluator);
+    confirm.set('handoff', code);
+    answer(opened);
+    const href = expectedEvaluationHref(evaluator);
+    await expect(submitOpening(null, confirm)).rejects.toEqual(new Error(href));
+    post(5, { expectedVersion: 2, proposal }, evaluator);
+    expect(gateway).toHaveBeenCalledTimes(6);
+
+    answer(evaluating);
+    answer({ code: 'FORBIDDEN', message: 'private-denial', correlationId: 'COR-1' }, 403);
+    const url = new URL(href, 'http://localhost:3200');
+    const html = await detail(Object.fromEntries(url.searchParams));
+    expect(html).toContain('دسترسی به پیشنهادهای این استعلام امکان‌پذیر نیست');
+    expect(html).not.toMatch(
+      /sealed-marker|private-answer|private-denial|قیمت واحد|name="decision"/,
+    );
+    expect(gateway).toHaveBeenCalledTimes(8);
+  });
+
   it('recovers a lost confirmation by detail GET alone and reads bids only on explicit evaluation', async () => {
-    const evaluator = {
-      ...second,
-      accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], {
-        sub: 'second',
-        rasta_uid: 'USR_TWO',
-      }),
-    };
     const code = await proposeCode();
     const { confirm } = await forms(evaluator);
     confirm.set('handoff', code);
@@ -4086,10 +4114,10 @@ describe('confidential buyer opening', () => {
     confirm.delete('handoff');
     answer(closed);
     expect(await checkRfqOpening(confirm)).toEqual({ kind: 'CLOSED' });
-    const evaluating = { ...closed, status: 'EVALUATING', version: 3 };
     answer(evaluating);
     const status = await checkRfqOpening(confirm);
     if (status.kind !== 'OPENED') throw new Error('Missing evaluation link');
+    expect(status.evaluationHref).toBe(expectedEvaluationHref(evaluator));
     const url = new URL(status.evaluationHref, 'http://localhost:3200');
     const query = Object.fromEntries(url.searchParams);
     expect(url.pathname + url.hash).toBe('/procurement/discovery/RFQ-1#rfq-review');
@@ -4242,7 +4270,7 @@ describe('confidential buyer opening', () => {
     expect(post(6, { expectedVersion: 2, proposal })).toBe(key);
     answer(opened);
     await expect(submitOpening(unknown, confirm)).rejects.toEqual(
-      new Error(pageHref(second, '/procurement/discovery/RFQ-1', { side: 'BUYER' })),
+      new Error(expectedEvaluationHref(second)),
     );
     expect(post(7, { expectedVersion: 2, proposal })).toBe(key);
   });
@@ -4334,6 +4362,7 @@ describe('confidential buyer opening', () => {
       answer({ code, message: 'private-denial', correlationId: 'COR-3' }, status);
       expect(await submitOpening(null, confirm)).toEqual({ kind: 'RELOAD' });
       post(5, { expectedVersion: 2, proposal });
+      expect(gateway).toHaveBeenCalledTimes(6);
     },
   );
 
