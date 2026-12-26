@@ -98,7 +98,9 @@ const items = Array.from({ length: 20 }, (_, i) => ({
 }));
 const last = items[19]!;
 const nextCursor = { approvalId: last.approvalId, organizationId: terms.organizationId };
+const previousCursor = { ...nextCursor, organizationId: 'ORG-' + 'A'.repeat(48) };
 const path = '/v1/purchase-order-approvals';
+const secondPath = path + '?' + new URLSearchParams(previousCursor);
 
 async function render(params: Record<string, string | string[]>, review = false): Promise<string> {
   const markup = renderToStaticMarkup(
@@ -140,13 +142,51 @@ async function firstPage(): Promise<Record<string, string>> {
     formatMoney(terms.amountMinor),
   ])
     expect(html).toContain(value);
+  return cursorParams(html);
+}
+
+function expectConfidential(value: unknown): asserts value is string {
+  expect(typeof value).toBe('string');
+  // Short ID prefixes can also occur by chance in encrypted, base64url-encoded links.
+  for (const field of [
+    last.approvalId,
+    previousCursor.organizationId,
+    terms.organizationId,
+    terms.supplierOrganizationId,
+    terms.rfqId,
+    terms.quotationId,
+    terms.unitPriceMinor,
+    terms.amountMinor,
+    terms.matrixDigest,
+    terms.justification,
+  ])
+    expect(value).not.toContain(field);
+}
+
+function cursorParams(html: string): Record<string, string> {
   const href = html.match(/href="([^"]+\?cursor=[^"]+)"/)?.[1];
-  expect(href).toBeDefined();
-  expect(href).not.toMatch(/ORG-|POA_|RFQ_|QOT_|27021597764222979/);
-  const url = new URL(href!.replaceAll('&amp;', '&'), 'http://localhost');
+  expectConfidential(href);
+  const url = new URL(href.replaceAll('&amp;', '&'), 'http://localhost');
   expect(url.pathname).toBe('/procurement/discovery/approvals');
+  expect([...url.searchParams.keys()]).toEqual(['cursor', 'ctx']);
   return Object.fromEntries(url.searchParams);
 }
+
+async function secondPage(): Promise<Record<string, string>> {
+  const previous = { ...last, terms: { ...terms, organizationId: previousCursor.organizationId } };
+  gateway.mockResolvedValueOnce(Response.json({ items: [previous], nextCursor: previousCursor }));
+  return cursorParams(await render({ ctx: pageContext(actor()) }));
+}
+
+async function selectOnSecondPage(origin: Record<string, string>): Promise<Record<string, string>> {
+  gateway.mockResolvedValueOnce(Response.json({ items: [last], nextCursor }));
+  const queue = await render(origin);
+  expect(cursorParams(queue).cursor).not.toBe(origin.cursor);
+  const params = refreshParams(queue);
+  expect(params.refresh).not.toContain(origin.cursor);
+  return params;
+}
+
 function withheld(html: string): void {
   expect(html).not.toContain('role="search"');
   for (const value of [
@@ -165,11 +205,13 @@ function withheld(html: string): void {
 }
 
 function refreshParams(html: string): Record<string, string> {
-  const href = [...html.matchAll(/href="([^"]+\?refresh=[^"]+)"/g)].at(-1)?.[1];
-  expect(href).toBeDefined();
-  expect(href).not.toMatch(/ORG-|POA_|RFQ_|QOT_|27021597764222979/);
-  const url = new URL(href!.replaceAll('&amp;', '&'), 'http://localhost');
+  const link = [...html.matchAll(/<a [^>]*href="([^"]+\?refresh=[^"]+)"[^>]*>/g)].at(-1);
+  expect(link?.[0]).toMatch(/referrerPolicy="no-referrer"/i);
+  const href = link?.[1];
+  expectConfidential(href);
+  const url = new URL(href.replaceAll('&amp;', '&'), 'http://localhost');
   expect(url.pathname).toBe('/procurement/discovery/approvals');
+  expect([...url.searchParams.keys()]).toEqual(['refresh', 'ctx']);
   return Object.fromEntries(url.searchParams);
 }
 
@@ -180,9 +222,9 @@ async function selectLast(): Promise<Record<string, string>> {
   return refreshParams(html);
 }
 
-function expectOnlyReads(detailCount: number): void {
+function expectOnlyReads(detailCount: number, listPath = path): void {
   expect(gateway.mock.calls.map(([url]) => String(url))).toEqual(
-    [path, ...Array<string>(detailCount).fill(path + '/' + last.approvalId)].map(
+    [listPath, ...Array<string>(detailCount).fill(path + '/' + last.approvalId)].map(
       (p) => 'http://gateway.test:3000' + p,
     ),
   );
@@ -202,14 +244,17 @@ function inboxParams(html: string, user: WebSession): Record<string, string> {
   return Object.fromEntries(new URL(href!, 'http://localhost').searchParams);
 }
 
-function returnParams(detail: string): Record<string, string> {
+function returnParams(detail: string, origin?: Record<string, string>): Record<string, string> {
   expect(detail).not.toMatch(/صفحه اول|صفحه بعد/);
   const links = detail.match(/<a [^>]*>بازگشت به کارتابل<\/a>/g);
   expect(links).toHaveLength(1);
   const link = links![0]!;
   expect(link).toMatch(/referrerPolicy="no-referrer"/i);
   expect(detail.indexOf(link)).toBeGreaterThan(detail.lastIndexOf('</form>'));
-  return inboxParams(link, actor());
+  if (!origin) return inboxParams(link, actor());
+  const back = cursorParams(link);
+  expect(back).toEqual(origin);
+  return back;
 }
 
 it('returns from a single-page selection to a fresh scoped queue and rechecks access', async () => {
@@ -291,6 +336,72 @@ it('refreshes only the selected step and removes its terms when the step advance
   expect(advanced).not.toContain('به‌روزرسانی این گام');
   inboxParams(advanced, actor());
   expectOnlyReads(2);
+});
+
+it('keeps the incoming position when the selected step advances or disappears', async () => {
+  const origin = await secondPage();
+  gateway.mockClear();
+  const params = await selectOnSecondPage(origin);
+  gateway
+    .mockResolvedValueOnce(Response.json({ ...last, currentStepOrder: 4 }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }));
+  for (const html of [await render(params), await render(params)]) {
+    withheld(html);
+    expect(html).toContain('گام انتخاب‌شده دیگر در دسترس نیست');
+    returnParams(html, origin);
+  }
+  expectOnlyReads(2, secondPath);
+});
+
+it('refuses foreign or rebound second-page selections and returns before reading any terms', async () => {
+  const origin = await secondPage();
+  const params = await selectOnSecondPage(origin);
+  gateway.mockResolvedValueOnce(Response.json(last));
+  const back = returnParams(await render(params), origin);
+  gateway.mockClear();
+  for (const user of [
+    actor('ORG-B'),
+    actor(authority, { rasta_uid: 'USR-OTHER' }),
+    actor(authority, { org_roles: ['ORG-A:ORGANIZATION_ADMIN'] }),
+    { ...actor(), subject: 'other' },
+    { ...actor(), csrfToken: 'new-session' },
+  ]) {
+    session.mockResolvedValue(user);
+    for (const link of [params, back]) {
+      const html = await render({ ...link, ctx: pageContext(user) });
+      withheld(html);
+      expect(html).toContain('پیوند صفحه معتبر نیست');
+      expect(html).not.toContain(origin.cursor);
+      inboxParams(html, user);
+    }
+  }
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('expires both links with the original position even when the selection was issued later', async () => {
+  const initial = actor();
+  session.mockResolvedValue(initial);
+  const origin = await secondPage();
+  const expiry = initial.accessTokenExpiresAt * 1000;
+  jest.useFakeTimers({ now: expiry - 1000 });
+  try {
+    session.mockResolvedValue(actor());
+    const params = await selectOnSecondPage(origin);
+    gateway.mockResolvedValueOnce(Response.json(last));
+    const back = returnParams(await render(params), origin);
+    gateway.mockClear();
+    jest.setSystemTime(expiry + 1000);
+    for (const link of [params, back]) {
+      const html = await render(link);
+      withheld(html);
+      expect(html).toContain('پیوند صفحه معتبر نیست');
+      expect(html).not.toContain(origin.cursor);
+      inboxParams(html, actor());
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 it.each([401, 403, 404, 503])(
@@ -498,7 +609,7 @@ describe('explicit review after detail refresh', () => {
       form.append(name!, value!);
     expect([...form.keys()].sort()).toEqual(['confirmed', 'csrf', 'review']);
     expect(form.get('csrf')).toBe(actor().csrfToken);
-    expect(form.get('review')).not.toMatch(/ORG-|POA_|RFQ_|QOT_|27021597764222979/);
+    expectConfidential(form.get('review'));
     expect(content).not.toContain('بررسی این گام ثبت شد');
     return form;
   }
@@ -667,25 +778,29 @@ describe('explicit review after detail refresh', () => {
       jest.mocked(decisionTransport).mockReturnValue(adapter);
     });
 
-    async function recordedForm(): Promise<{
+    async function recordedForm(selected?: {
+      params: Record<string, string>;
+      origin: Record<string, string>;
+    }): Promise<{
       form: FormData;
       key: string;
       review: FormData;
       back: Record<string, string>;
     }> {
-      const params = await selectLast();
+      const params = selected?.params ?? (await selectLast());
       gateway.mockResolvedValueOnce(Response.json(last));
       const detail = await render(params, true);
       const review = reviewForm(detail);
-      const back = returnParams(detail);
+      const back = returnParams(detail, selected?.origin);
       gateway
         .mockResolvedValueOnce(Response.json(last))
         .mockResolvedValueOnce(new Response(null, { status: 204 }))
         .mockResolvedValueOnce(Response.json(last));
       const result = await submitReview(review);
       if (!('proof' in result)) throw new Error('Missing decision proof');
-      expect(result.proof).not.toMatch(/ORG-|POA_|RFQ_|QOT_|27021597764222979/);
+      expectConfidential(result.proof);
       const key = postKey(-2);
+      expect(gateway.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
       gateway.mockClear();
       const form = new FormData();
       form.set('csrf', actor().csrfToken);
@@ -829,6 +944,35 @@ describe('explicit review after detail refresh', () => {
       await expectReturnAfterDecision(back);
     });
 
+    it('returns to page two after refresh, review and grant with a single read and no replay', async () => {
+      const origin = await secondPage();
+      gateway.mockClear();
+      const params = await selectOnSecondPage(origin);
+      gateway.mockResolvedValueOnce(Response.json(last));
+      const detail = await render(params, true);
+      const refreshed = refreshParams(detail);
+      expect(refreshed).toEqual(params);
+      returnParams(detail, origin);
+      expectOnlyReads(1, secondPath);
+
+      const { form, key, back } = await recordedForm({ params: refreshed, origin });
+      gateway.mockResolvedValueOnce(Response.json(last));
+      adapter.mockResolvedValueOnce(Response.json(receipt));
+      await expect(submitDecision(form)).resolves.toEqual({
+        kind: 'CONFIRMED',
+        decision: 'APPROVED',
+      });
+      expect(new Headers(adapter.mock.calls[0]![1].headers).get('idempotency-key')).toBe(key);
+      gateway.mockClear();
+      gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+      const queue = await render(back);
+      withheld(queue);
+      expect(queue).toContain('درخواست دیگری برای نمایش نیست');
+      expect(queue).toContain('صفحه اول');
+      expectOnlyReads(0, secondPath);
+      expect(adapter).toHaveBeenCalledTimes(1);
+    });
+
     it('leaves mismatched or over-disclosing receipts unresolved', async () => {
       const { form } = await recordedForm();
       for (const response of [
@@ -931,9 +1075,18 @@ describe('explicit next match', () => {
     });
     if (result.kind !== 'FOUND') throw new Error('missing match');
     const refresh = result.matches[0]!.refreshHref;
-    expect(
-      [refresh, result.nextHref, ...gateway.mock.calls.map(([url]) => String(url))].join(' '),
-    ).not.toMatch(/G-TARGET|RFQ_|QOT_|ORG-SUPPLIER/);
+    expectConfidential(refresh);
+    expect(refresh).not.toContain('ORG-HIDDEN');
+    expectConfidential(result.nextHref);
+    const urls = [refresh, result.nextHref, ...gateway.mock.calls.map(([url]) => String(url))];
+    for (const field of [
+      'G-TARGET',
+      rfqId,
+      terms.rfqId,
+      terms.quotationId,
+      terms.supplierOrganizationId,
+    ])
+      expect(urls.join(' ')).not.toContain(field);
     expect(gateway).toHaveBeenCalledTimes(3);
     for (const [, init] of gateway.mock.calls) {
       expect(init.method).toBe('GET');
@@ -941,7 +1094,15 @@ describe('explicit next match', () => {
     }
     gateway.mockResolvedValueOnce(Response.json(target));
     const detail = Object.fromEntries(new URL(refresh, 'http://localhost').searchParams);
-    expect(await render(detail)).toContain(formatMoney(terms.amountMinor));
+    const refreshed = await render(detail);
+    expect(refreshed).toContain(formatMoney(terms.amountMinor));
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+    withheld(await render(cursorParams(refreshed)));
+    expectOnlyReads(
+      0,
+      path + '?' + new URLSearchParams({ ...nextCursor, organizationId: 'ORG-HIDDEN' }),
+    );
   });
 
   it('limits each click to three pages, retries the failed position and distinguishes exhaustion', async () => {

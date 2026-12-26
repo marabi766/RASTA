@@ -58,6 +58,7 @@ async function page(href: string): Promise<React.JSX.Element> {
     first: href === first,
     items: href === first ? rows : [rows[2]!],
     nextHref: href === first ? next : null,
+    returnHref: null,
   });
   return ApprovalsPage({ searchParams: Promise.resolve(Object.fromEntries(params)) });
 }
