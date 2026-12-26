@@ -8,7 +8,12 @@ import {
   type InsuranceComparison,
   type InsuranceWindow,
 } from '@rasta/contracts/dist/common/insurance-quotes';
-import { InsuranceQuoteComparison, type InsuranceProvider } from './insurance-quote-comparison';
+import {
+  bindLocalQuoteAdapter,
+  InsuranceQuoteComparison,
+  type InsuranceProvider,
+  type LocalInsuranceQuoteAdapters,
+} from './insurance-quote-comparison';
 
 export const INSURANCE_QUOTE_ROLES = [
   'ORGANIZATION_ADMIN',
@@ -87,8 +92,16 @@ export class FixtureInsuranceComparison extends InsuranceQuoteComparison {
 
   static forProfile(
     profile: AssetEnv['RASTA_PROVINCE_PROFILE'],
+    adapters?: LocalInsuranceQuoteAdapters,
   ): FixtureInsuranceComparison | undefined {
-    return profile?.modules.includes('insurance') ? new FixtureInsuranceComparison() : undefined;
+    if (!profile?.modules.includes('insurance')) return undefined;
+    if (adapters === undefined) return new FixtureInsuranceComparison();
+    // Validate both slots before constructor defaults can fill an incomplete binding.
+    return new FixtureInsuranceComparison(
+      bindLocalQuoteAdapter(adapters?.sampleA),
+      bindLocalQuoteAdapter(adapters.sampleB),
+      adapters.timeoutMs,
+    );
   }
 
   compare(now: Date): Promise<InsuranceComparison> {

@@ -17,6 +17,7 @@ import { hashRequest, IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
 import { LocalFixtureAcknowledgements } from './fixture-acknowledgements';
+import type { LocalInsuranceQuoteAdapters } from './insurance-quote-comparison';
 import {
   fixtureOffers as offers,
   fixtureSaleWindow,
@@ -97,7 +98,11 @@ describe('POST insurance-simulations', () => {
   function service(
     profile: typeof enabled,
     fixture?: Parameters<typeof createInsuranceService>[3],
-    providers: { newSale?: NewSaleProvider; renewal?: RenewalIssuanceProvider } = {},
+    providers: {
+      newSale?: NewSaleProvider;
+      renewal?: RenewalIssuanceProvider;
+      quotes?: LocalInsuranceQuoteAdapters;
+    } = {},
   ): InsuranceService {
     return createInsuranceService(
       repository,
@@ -114,6 +119,7 @@ describe('POST insurance-simulations', () => {
       fixture,
       providers.newSale,
       providers.renewal,
+      providers.quotes,
     );
   }
 
@@ -813,6 +819,60 @@ describe('POST insurance-simulations', () => {
       await submit().send(body).expect(404);
       expect(simulate).not.toHaveBeenCalled();
     });
+  });
+
+  it('rechecks the selected local price and binds the reviewed offer to the simulation receipt', async () => {
+    const first = { ...offers.sampleA, premiumMinor: '9007199254740992' };
+    const second = { ...offers.sampleB, premiumMinor: '9007199254740993' };
+    const sampleA = { quote: jest.fn(() => ({ window, offer: first })) };
+    const sampleB = { quote: jest.fn(async () => ({ window, offer: second })) };
+    await restart(service(enabled, undefined, { quotes: { sampleA, sampleB } }));
+    const getQuotes = () =>
+      request(app.getHttpServer()).get(`/v1/assets/${assetId}/insurance-quotes`);
+    await getQuotes().set('test-role', 'DRIVER').expect(403);
+    await getQuotes().set('test-org', 'org-b').expect(404);
+    expect(sampleA.quote).not.toHaveBeenCalled();
+    expect(sampleB.quote).not.toHaveBeenCalled();
+
+    const response = await getQuotes().expect(200).expect('Cache-Control', 'private, no-store');
+    const comparison = insuranceComparisonSchema.parse(response.body);
+    expect(comparison).toEqual({
+      source: 'FIXTURE',
+      window,
+      offers: { sampleA: first, sampleB: second },
+    });
+    expect(sampleA.quote).toHaveBeenCalledWith(window);
+    expect(sampleB.quote).toHaveBeenCalledWith(window);
+    const offer = comparison.offers.sampleB;
+    if (offer.status !== 'AVAILABLE') throw new Error('Expected available sample B');
+    const reviewed = { ...selection, sample: 'sampleB', window: comparison.window, offer } as const;
+    const token = 'sample-credential';
+    const submit = () =>
+      post()
+        .set('Authorization', `Bearer ${token}`)
+        .send({ selection: reviewed, receipt: 'BOUND_V1' });
+    await post().send({ selection }).expect(422);
+    sampleB.quote.mockResolvedValueOnce({
+      window,
+      offer: { ...second, premiumMinor: first.premiumMinor },
+    });
+    const stale = await submit().expect(422);
+    expect(stale.text).not.toContain(second.premiumMinor);
+    expect(attempts.createMany).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+
+    const result = simulationResponseSchema.parse((await submit().expect(200)).body);
+    if (result.status !== 'SIMULATED') throw new Error('Missing fixture result');
+    expect(result).toHaveProperty(
+      'receiptProof',
+      expectedProof(token, result.reference, { selection: reviewed }),
+    );
+    await submit().expect(200, result);
+    await post()
+      .send({ selection: { ...selection, offer: first } })
+      .expect(409);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledTimes(1);
   });
 
   it('replays one receipt across concurrent requests and a restart without policy or payment effects', async () => {

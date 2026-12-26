@@ -50,6 +50,18 @@ async function readOffer(
 
 type Providers = Readonly<Record<keyof InsuranceComparison['offers'], InsuranceProvider>>;
 
+/** Server-side only. Each slot must have its own explicit binding. */
+export type LocalInsuranceQuoteAdapters = Providers & { readonly timeoutMs?: number };
+
+// Keep the method and receiver stable across comparison and review, never the price.
+export function bindLocalQuoteAdapter(adapter: InsuranceProvider): InsuranceProvider {
+  const quote = adapter?.quote;
+  if (typeof quote !== 'function') {
+    throw RastaError.validation([], 'Invalid local quote adapter');
+  }
+  return { quote: quote.bind(adapter) };
+}
+
 export class InsuranceQuoteComparison {
   constructor(
     private readonly source: InsuranceComparison['source'],
