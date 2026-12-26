@@ -28,7 +28,12 @@ import {
   controlClassName,
 } from '@/ui';
 import { FixtureStatus } from './InsuranceVerification';
-import { submitInsuranceReview, type InsuranceReviewState } from './insurance-actions';
+import {
+  submitInsuranceReview,
+  submitRenewalRecovery,
+  type InsuranceReviewState,
+  type RenewalRecoveryState,
+} from './insurance-actions';
 
 type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
 type Preview = NonNullable<InsuranceReviewForm['preview']>;
@@ -285,6 +290,7 @@ type ActivePolicy = {
 };
 
 type ReviewProps = {
+  canRecoverWithoutQuotes?: boolean;
   comparisonRetryHref?: string | undefined;
   refresh?: InsurancePolicySummary['verificationRefresh'];
   review: InsuranceReviewForm;
@@ -629,7 +635,12 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
   );
   if (props.review.recoveryKey && !hydrated) return <p dir="rtl">در حال بررسی درخواست قبلی…</p>;
   const { recoveryKey, assetId, renewalPolicyId } = props.review;
-  const scope = JSON.stringify([recoveryKey, assetId, renewalPolicyId]);
+  const scope = JSON.stringify([
+    recoveryKey,
+    assetId,
+    renewalPolicyId,
+    props.canRecoverWithoutQuotes,
+  ]);
   return <ScopedReview key={scope} {...props} />;
 }
 
@@ -1463,6 +1474,79 @@ function EarlierReceiptList({
   );
 }
 
+function LostRenewalReceipt({
+  review,
+  samples,
+  policyLabel = '',
+  onStart,
+  onReturn,
+}: {
+  review: ReceiptScope;
+  samples: Labels;
+  policyLabel?: string;
+  onStart?: () => void;
+  onReturn?: () => void;
+}): ReactElement {
+  const [result, check, pending] = useActionState(async (): Promise<RenewalRecoveryState> => {
+    if (!review.renewalPolicyId) return { kind: 'UNAVAILABLE' };
+    const form = new FormData();
+    form.set(CSRF_FIELD, review.csrfToken);
+    try {
+      return await submitRenewalRecovery(review.assetId, review.renewalPolicyId, form);
+    } catch {
+      return { kind: 'UNAVAILABLE' };
+    }
+  }, null);
+  const label = 'پیگیری تمدید بدون رسید';
+  return (
+    <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
+      <p className="text-sm text-content-muted">
+        اگر به رسید دسترسی ندارید، می‌توانید با همین بیمه‌نامه وضعیت درخواست قبلی خود را بررسی کنید.
+        درخواست تازه‌ای برای شبیه‌سازی، صدور یا پرداخت ارسال نمی‌شود.
+      </p>
+      <Button
+        type="button"
+        tone="secondary"
+        disabled={pending}
+        aria-label={label + policyLabel}
+        aria-busy={pending}
+        onClick={() => {
+          onStart?.();
+          startTransition(() => check());
+        }}
+      >
+        {pending ? 'در حال بررسی وضعیت…' : label}
+      </Button>
+      {!pending && result?.kind === 'SIMULATED' ? (
+        <OfferTerms
+          state={result}
+          eligibleSamples={SAMPLES}
+          samples={samples}
+          review={review}
+          refresh={undefined}
+          renewalHref={undefined}
+          source={undefined}
+          quote={undefined}
+          overlapCandidates={undefined}
+        />
+      ) : !pending && result ? (
+        <Alert tone="info">
+          {result.kind === 'REFUSED'
+            ? reviewMessage(result)
+            : result.kind === 'UNVERIFIED'
+              ? 'درخواست یکتایی برای این بیمه‌نامه تأیید نشد. نتیجهٔ تمدید آزمایشی مشخص نیست.'
+              : 'پیگیری فعلاً ممکن نیست. نتیجهٔ تمدید آزمایشی مشخص نیست.'}
+        </Alert>
+      ) : null}
+      {onReturn && result && !pending && (
+        <Button type="button" tone="secondary" onClick={onReturn}>
+          بازگشت به بررسی بیمه
+        </Button>
+      )}
+    </div>
+  );
+}
+
 type HistoryProps = {
   allowPending: boolean;
   emptyMessage?: string;
@@ -1487,7 +1571,13 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
     () => pendingSnapshot(pendingSlot),
     () => null,
   );
-  if (!references && !pendingReference && !props.emptyMessage) return null;
+  if (
+    !references &&
+    !pendingReference &&
+    !props.emptyMessage &&
+    !(props.allowPending && renewalPolicyId)
+  )
+    return null;
   return (
     <ReceiptHistory
       key={JSON.stringify([props.recoveryKey, assetId, renewalPolicyId])}
@@ -1500,6 +1590,7 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
 
 function ReceiptHistory({
   review,
+  allowPending,
   refresh,
   emptyMessage,
   recoveryKey,
@@ -1607,8 +1698,16 @@ function ReceiptHistory({
       </div>
     );
   }
-  if (!references.length && !unavailable)
+  if (!references.length && !unavailable) {
+    if (renewal && allowPending)
+      return (
+        <div dir="rtl" className="flex flex-col gap-2">
+          {emptyMessage && <Alert tone="info">{emptyMessage}</Alert>}
+          <LostRenewalReceipt review={review} samples={samples} policyLabel={policyLabel} />
+        </div>
+      );
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
+  }
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {unavailable && <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>}
@@ -1796,6 +1895,7 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
+  canRecoverWithoutQuotes,
   comparisonRetryHref,
   refresh,
   renewalHref,
@@ -1805,6 +1905,7 @@ function OfferReview({
   samples,
   requireSelection,
   picked,
+  revision,
   limits,
   focus,
   returnedFromReceipt,
@@ -1818,6 +1919,7 @@ function OfferReview({
   const slot = isReference(review.recoveryKey) ? recoverySlot(review.recoveryKey) : undefined;
   const saved = useSavedReferences(slot) ?? [];
   const [initial] = useState(() => restore(slot));
+  const [recovering, setRecovering] = useState(false);
   const isActive = useReceiptScopeActive();
   const [state, action, pending] = useActionState(
     submitWithRecovery.bind(null, review, slot, isActive),
@@ -1896,6 +1998,23 @@ function OfferReview({
       </Button>
     ) : null;
   }
+  const findReceipt =
+    renewal &&
+    slot &&
+    !pending &&
+    (recovering ||
+      (state.kind === 'IDLE' && revision === 0 && (preview || canRecoverWithoutQuotes)) ||
+      state.kind === 'STORAGE_FAILED' ||
+      state.kind === 'RECOVERY_FAILED' ||
+      state.kind === 'RECEIPT_UNAVAILABLE') ? (
+      <LostRenewalReceipt
+        key="renewal-recovery"
+        review={review}
+        samples={samples}
+        onStart={() => setRecovering(true)}
+        {...(choices.length > 0 && { onReturn: () => select('LEAVE_RECEIPT') })}
+      />
+    ) : null;
   const statusField = renewal ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD;
   const confirmation = (reviewed || checking || state.kind === 'RETRY') && state.confirmation;
   const recoveryUnavailable =
@@ -1912,8 +2031,19 @@ function OfferReview({
         </a>
       </p>
     ) : null;
-  if (!comparison.active && !choices.length && !restored && initial.kind !== 'SAVED_RECEIPT')
-    return retry;
+  // Keep the lookup mounted without submission controls, including during a quote outage.
+  if (
+    recovering ||
+    (!comparison.active && !choices.length && !restored && initial.kind !== 'SAVED_RECEIPT')
+  )
+    return findReceipt ? (
+      <div dir="rtl" className="flex flex-col gap-3">
+        {findReceipt}
+        {!choices.length && retry}
+      </div>
+    ) : (
+      retry
+    );
   const termsId = (id: keyof Labels): string | undefined =>
     renewal ? undefined : `${groupId}-${id}-terms`;
   function saleTerms(id: keyof Labels): ReactElement | null {
@@ -1928,6 +2058,7 @@ function OfferReview({
   }
   return (
     <div dir="rtl" className="flex flex-col gap-3">
+      {findReceipt}
       {retry}
       <h3 className="font-medium text-content">
         {review.renewalPolicyId === null
