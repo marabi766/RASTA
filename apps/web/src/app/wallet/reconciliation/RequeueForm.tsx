@@ -1,12 +1,12 @@
 'use client';
 
 import { startTransition, useActionState, useId, useState, type JSX } from 'react';
-import { formatJalaliDateTime } from '@/lib/format';
+import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { ReconciliationState } from '@/server/refund-reconciliation';
+import type { ReconciliationState, RequeueStatus } from '@/server/refund-reconciliation';
 import { Button, controlClassName, Field } from '@/ui';
-import { submitProposal, submitRejection, submitRequeue } from './actions';
+import { refreshRequeueStatus, submitProposal, submitRejection, submitRequeue } from './actions';
 
 type Operation = 'propose' | 'reject' | 'requeue';
 
@@ -27,7 +27,7 @@ function message(state: ReconciliationState, operation: Operation): string {
         return 'پیشنهاد ثبت شد و در انتظار تأیید بررسی‌کنندهٔ دیگری است. ثبت پیشنهاد موجودی و مسدودی را تغییر نمی‌دهد. صف را تازه کنید.';
       if (rejecting)
         return 'پیشنهاد رد شد. وجهی جابه‌جا نشد و وضعیت مسدودی تغییر نکرد. صف را تازه کنید.';
-      return 'درخواست بررسی دوباره ثبت شد. این به معنی تکمیل بازپرداخت نیست. صف را تازه کنید.';
+      return 'درخواست بررسی دوباره ثبت شد. این به معنی تکمیل بازپرداخت نیست.';
     case 'CONFLICT':
       if (proposing) return 'ثبت پیشنهاد ممکن نشد. صف را تازه کنید و وضعیت پرونده را بررسی کنید.';
       if (rejecting) return 'رد پیشنهاد ممکن نشد. صف را تازه کنید و وضعیت پیشنهاد را بررسی کنید.';
@@ -59,6 +59,65 @@ function message(state: ReconciliationState, operation: Operation): string {
               ? 'اجازهٔ رد این پیشنهاد را ندارید.'
               : 'اجازهٔ بازگرداندن این مورد به صف را ندارید.';
   }
+}
+
+function RequeueFollowUp({
+  csrfToken,
+  statusTicket,
+}: {
+  csrfToken: string;
+  statusTicket: string;
+}): JSX.Element {
+  const [status, refresh, busy] = useActionState<RequeueStatus | null, FormData>(
+    async (_, form) => {
+      try {
+        return await refreshRequeueStatus(form);
+      } catch {
+        return { kind: 'UNAVAILABLE' };
+      }
+    },
+    null,
+  );
+  function check(): void {
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrfToken);
+    form.set('statusTicket', statusTicket);
+    startTransition(() => refresh(form));
+  }
+  return (
+    <div className="space-y-2" aria-busy={busy}>
+      <Button type="button" disabled={busy} onClick={check}>
+        {busy ? 'در حال بررسی…' : 'پیگیری وضعیت بازپرداخت'}
+      </Button>
+      {!busy && status?.kind === 'UNAVAILABLE' && (
+        <p role="alert">
+          وضعیت کنونی یا سند برگشت وجه قابل تأیید نیست. می‌توانید دوباره پیگیری کنید. درخواست
+          تازه‌ای ارسال نشد.
+        </p>
+      )}
+      {!busy && status?.kind === 'PENDING' && (
+        <p role="status">
+          پرونده در صف بررسی است. تعداد تلاش‌ها پس از بازگشت به صف{' '}
+          {toPersianDigits(String(status.attempts))} است. زمان بررسی بعدی{' '}
+          <time dateTime={status.nextAttemptAt}>{formatJalaliDateTime(status.nextAttemptAt)}</time>
+        </p>
+      )}
+      {!busy && (status?.kind === 'CLOSED' || status?.kind === 'POSTED') && (
+        <p role="status">
+          بررسی پرونده در{' '}
+          <time dateTime={status.doneAt}>{formatJalaliDateTime(status.doneAt)}</time> پایان یافت.{' '}
+          {status.kind === 'POSTED' ? (
+            <>
+              ثبت سند برگشت وجه در دفتر کل شبیه‌سازی‌شده تأیید شد. زمان ثبت{' '}
+              <time dateTime={status.postedAt}>{formatJalaliDateTime(status.postedAt)}</time>
+            </>
+          ) : (
+            'پایان بررسی به معنی تأیید برگشت وجه نیست.'
+          )}
+        </p>
+      )}
+    </div>
+  );
 }
 
 export function ReconciliationForm({
@@ -139,6 +198,11 @@ export function ReconciliationForm({
           بررسی وضعیت بدون ارسال دوباره
         </Button>
       )}
+      {operation === 'requeue' &&
+        (state.kind === 'CONFIRMED' || state.kind === 'REQUEUE_RECORDED') &&
+        state.statusTicket && (
+          <RequeueFollowUp csrfToken={csrfToken} statusTicket={state.statusTicket} />
+        )}
       {canSend && (
         <form action={send} className="space-y-3" aria-label={label}>
           <input type="hidden" name={CSRF_FIELD} value={csrfToken} />

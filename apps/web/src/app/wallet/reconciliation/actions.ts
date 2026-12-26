@@ -5,16 +5,32 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import {
+  fetchRequeueStatus,
   proposeRefund,
   readRequeueRecord,
   refundObservation,
   rejectRefundProposal,
   requeueRefund,
   type ReconciliationState,
+  type RequeueStatus,
 } from '@/server/refund-reconciliation';
 import { keepUnconfirmedWith } from '@/server/unconfirmed-retry';
 
 const reasonSchema = z.string().trim().min(3).max(500);
+
+export async function refreshRequeueStatus(form: FormData): Promise<RequeueStatus> {
+  const session = await currentSession();
+  if (
+    !session ||
+    !(form instanceof FormData) ||
+    form.getAll(CSRF_FIELD).length !== 1 ||
+    !verifyCsrf(session, form).ok ||
+    form.getAll('statusTicket').length !== 1 ||
+    Array.from(form.keys()).some((key) => key !== CSRF_FIELD && key !== 'statusTicket')
+  )
+    return { kind: 'UNAVAILABLE' };
+  return fetchRequeueStatus(session, form.get('statusTicket'));
+}
 
 async function attempt(
   form: FormData,
@@ -58,8 +74,8 @@ async function attempt(
       form.getAll('checkRequeue').length !== 1
     )
       return { kind: 'INVALID' };
-    const recordedAt = await readRequeueRecord(session, ticket, submissionId, reason.data);
-    return recordedAt ? { kind: 'REQUEUE_RECORDED', recordedAt } : { kind: 'UNAVAILABLE' };
+    const record = await readRequeueRecord(session, ticket, submissionId, reason.data);
+    return record ?? { kind: 'UNAVAILABLE' };
   }
   if (!checking && (form.get('confirm') !== operation || form.getAll('confirm').length !== 1))
     return { kind: 'INVALID' };

@@ -1,14 +1,17 @@
 /** @jest-environment jsdom */
 import { fireEvent, render, screen } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { submitProposal, submitRejection, submitRequeue } from './actions';
+import { refreshRequeueStatus, submitProposal, submitRejection, submitRequeue } from './actions';
 import { ReconciliationForm } from './RequeueForm';
 
 jest.mock('./actions', () => ({
+  refreshRequeueStatus: jest.fn(),
   submitRequeue: jest.fn(),
   submitProposal: jest.fn(),
   submitRejection: jest.fn(),
 }));
+
+const followUp = { name: 'پیگیری وضعیت بازپرداخت' };
 
 it.each([
   ['propose', 'ثبت پیشنهاد بازپرداخت', 'پیشنهاد شما ثبت شده است.'],
@@ -92,7 +95,7 @@ it('checks a lost requeue response without resubmitting the command, even after 
   submit
     .mockRejectedValueOnce(new Error('timeout'))
     .mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: '-', submissionId, checked: true })
-    .mockResolvedValueOnce({ kind: 'REQUEUE_RECORDED', recordedAt });
+    .mockResolvedValueOnce({ kind: 'REQUEUE_RECORDED', recordedAt, statusTicket: 'recovered' });
   render(
     <ReconciliationForm
       operation="requeue"
@@ -114,7 +117,17 @@ it('checks a lost requeue response without resubmitting the command, even after 
   const receipt = await screen.findByRole('status');
   expect(receipt.querySelector('time')?.dateTime).toBe(recordedAt);
   expect(receipt.textContent).toContain('این به معنی تکمیل بازپرداخت نیست');
-  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('button', check)).toBeNull();
+  const doneAt = '2026-02-01T10:06:00.000Z';
+  const refresh = jest.mocked(refreshRequeueStatus);
+  refresh.mockResolvedValueOnce({ kind: 'CLOSED', doneAt });
+  fireEvent.click(screen.getByRole('button', followUp));
+  const closed = await screen.findByText(/پایان بررسی به معنی تأیید برگشت وجه نیست/);
+  expect(closed.querySelector('time')?.dateTime).toBe(doneAt);
+  expect(Object.fromEntries(refresh.mock.calls[0]![0])).toEqual({
+    [CSRF_FIELD]: 'form-token',
+    statusTicket: 'recovered',
+  });
 
   expect(submit).toHaveBeenCalledTimes(3);
   expect(submit.mock.calls[0]?.[1].get('confirm')).toBe('requeue');
@@ -130,10 +143,19 @@ it('checks a lost requeue response without resubmitting the command, even after 
   }
 });
 
-it('shows the confirmed requeue result and removes submission and receipt lookup controls', async () => {
+it('keeps the receipt through retries, a verified reversal and failed reads without resubmitting', async () => {
   const reason = 'بررسی دوبارهٔ تراکنش';
   const submit = jest.mocked(submitRequeue);
-  submit.mockResolvedValueOnce({ kind: 'CONFIRMED' });
+  submit.mockResolvedValueOnce({ kind: 'CONFIRMED', statusTicket: 'status-only' });
+  const nextAttemptAt = '2026-02-01T10:03:00.000Z';
+  const doneAt = '2026-02-01T10:04:00.000Z';
+  const postedAt = '2026-02-01T10:04:00.020Z';
+  const refresh = jest.mocked(refreshRequeueStatus);
+  refresh
+    .mockResolvedValueOnce({ kind: 'PENDING', attempts: 2, nextAttemptAt })
+    .mockResolvedValueOnce({ kind: 'POSTED', doneAt, postedAt })
+    .mockRejectedValueOnce(new Error('private-error'))
+    .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
   render(
     <ReconciliationForm
       operation="requeue"
@@ -153,8 +175,35 @@ it('shows the confirmed requeue result and removes submission and receipt lookup
   expect(screen.queryByRole('form')).toBeNull();
   expect(screen.queryByRole('textbox')).toBeNull();
   expect(screen.queryByRole('checkbox')).toBeNull();
-  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.getAllByRole('button')).toHaveLength(1);
   expect(screen.queryByRole('link')).toBeNull();
+  const check = screen.getByRole('button', followUp);
+  expect(check.closest('[dir="rtl"]')).not.toBeNull();
+  fireEvent.click(check);
+  const pending = await screen.findByText(/پرونده در صف بررسی است/);
+  expect(pending.textContent).toContain('۲');
+  expect(pending.querySelector('time')?.dateTime).toBe(nextAttemptAt);
+  fireEvent.click(check);
+  const posted = await screen.findByText(/ثبت سند برگشت وجه در دفتر کل شبیه‌سازی‌شده تأیید شد/);
+  expect(Array.from(posted.querySelectorAll('time'), (time) => time.dateTime)).toEqual([
+    doneAt,
+    postedAt,
+  ]);
+  expect(pending.isConnected).toBe(false);
+  for (const readCount of [3, 4]) {
+    fireEvent.click(check);
+    const alert = await screen.findByRole('alert');
+    expect(refresh).toHaveBeenCalledTimes(readCount);
+    expect(alert.textContent).toContain('وضعیت کنونی یا سند برگشت وجه');
+    expect(alert.textContent).not.toContain('private-error');
+    expect(posted.isConnected).toBe(false);
+    expect(result.isConnected).toBe(true);
+  }
+  for (const [form] of refresh.mock.calls)
+    expect(Object.fromEntries(form)).toEqual({
+      [CSRF_FIELD]: 'form-token',
+      statusTicket: 'status-only',
+    });
   expect(submit).toHaveBeenCalledTimes(1);
   expect(submit.mock.calls[0]?.[1].has('checkRequeue')).toBe(false);
 });
