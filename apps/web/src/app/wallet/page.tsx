@@ -20,7 +20,7 @@ import {
   paymentHistoryFilter,
   paymentId,
 } from '@/server/payment-intents';
-import { mayReadRefundQueue } from '@/server/refund-reconciliation';
+import { fetchRefundPaymentTarget, mayReadRefundQueue } from '@/server/refund-reconciliation';
 import { PAYMENT_REFRESH_FORM_ID, PaymentHistory } from './PaymentHistory';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
@@ -56,7 +56,8 @@ export default async function WalletPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/wallet');
 
-  const { kind: scope, params } = await pageParamsWithContext(session, searchParams);
+  const page = await pageParamsWithContext(session, searchParams);
+  const { kind: scope, params } = page;
   const query: TransactionListQuery = {
     status: one(params.status),
     transactionType: one(params.transactionType),
@@ -103,14 +104,22 @@ export default async function WalletPage({
   ]);
   const parsed = paymentHistoryFilter.safeParse(params);
   const simulated = provider.kind === 'OK' && provider.data.simulated;
+  const fromReview = params.refundSelection !== undefined;
+  const review =
+    fromReview && wallet.kind === 'OK' && simulated && parsed.success
+      ? await fetchRefundPaymentTarget(session, page)
+      : null;
+  const requestedId = fromReview ? review?.paymentId : params.paymentId;
   // A stale link must not offer a fresh submission in the new organization.
   // On a payment return, keep the hold intact until disclosure is confirmed.
   const topUp =
-    wallet.kind === 'OK' && scope !== 'rejected' && (simulated || params.paymentId === undefined)
+    wallet.kind === 'OK' &&
+    scope !== 'rejected' &&
+    (simulated || (!fromReview && params.paymentId === undefined))
       ? await restoreTopUp(session, wallet.data.id)
       : undefined;
 
-  const selected = paymentId.safeParse(params.paymentId).data;
+  const selected = paymentId.safeParse(requestedId).data;
   const paymentCursor = paymentId.optional().safeParse(params.paymentCursor);
   const providerRetry =
     wallet.kind === 'OK' &&
@@ -156,6 +165,16 @@ export default async function WalletPage({
       }
     />
   );
+  if (fromReview && !review) {
+    return shell(
+      <>
+        {screen()}
+        <section dir="rtl" id="payment-history">
+          <Alert>اطلاعات پرداخت این پرونده در دسترس نیست.</Alert>
+        </section>
+      </>,
+    );
+  }
   if (wallet.kind !== 'OK' || !simulated) {
     return shell(screen());
   }
@@ -179,7 +198,7 @@ export default async function WalletPage({
     filter === 'unresolved'
       ? await fetchUnresolvedPaymentIntents(session, wallet.data, cursor)
       : await fetchPaymentIntents(session, wallet.data, cursor, filter);
-  const selection = await fetchPaymentSelection(session, wallet.data, payments, params.paymentId);
+  const selection = await fetchPaymentSelection(session, wallet.data, payments, requestedId);
   // Carry only the validated query field into the next GET. Neither response
   // permits a detail read or establishes a payment outcome.
   const retryPaymentId =
@@ -199,6 +218,7 @@ export default async function WalletPage({
       <PaymentHistory
         result={payments}
         selection={selection}
+        review={review ?? undefined}
         refreshPaymentId={refreshPaymentId}
         retryCursor={payments.kind === 'UNAVAILABLE' ? cursor : undefined}
         transactions={transactions.kind === 'OK' ? query : {}}

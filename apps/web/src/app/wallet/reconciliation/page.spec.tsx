@@ -1,15 +1,19 @@
 /** @jest-environment node */
 import { renderToStaticMarkup } from 'react-dom/server';
-import { formatJalaliDateTime } from '@/lib/format';
+import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { fetchRefundQueue } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
+import { useUnresolvedStore } from '@/server/unresolved-request';
+import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { actingAccessToken } from '@/test/session-token';
+import WalletPage from '../page';
 import { submitProposal, submitRejection, submitRequeue } from './actions';
 import ReconciliationPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('../WalletScreen', () => ({ WalletScreen: () => null }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
@@ -252,11 +256,15 @@ function selected(
   return { ...Object.fromEntries(url.searchParams), ctx, selection };
 }
 
-function getFormFields(html: string, label: string): Record<string, string> {
+function getFormFields(
+  html: string,
+  label: string,
+  action = '/wallet/reconciliation',
+): Record<string, string> {
   const form = html.match(/<form\b[^>]*>.*?<\/form>/gs)?.find((entry) => entry.includes(label));
-  if (!form) throw new Error('Missing queue form');
+  if (!form) throw new Error('Missing form: ' + label);
   expect(form).toContain('method="get"');
-  expect(form).toContain('action="/wallet/reconciliation"');
+  expect(form).toContain(`action="${action}"`);
   expect(form).toContain('type="submit"');
   const params = Object.fromEntries(
     Array.from(
@@ -394,6 +402,231 @@ const refundPage = {
   items: newerPage.items.map((item) => ({ ...item, kind: 'REFUND' })),
 };
 const refundOnly = { ...empty, items: [items[0]] };
+
+describe('payment from a reconciliation case', () => {
+  const payment = {
+    id: items[0]!.paymentIntentId,
+    walletId: 'WLT-A',
+    organizationId: 'ORG-A',
+    amountMinor: '9007199254740993',
+    currency: 'IRR',
+    createdAt: escalatedAt,
+    capturedAt: escalatedAt,
+    transactionId: 'TXN-A',
+    simulated: true,
+    provider: 'mock',
+    providerReference: 'private-reference',
+    status: 'REFUNDED',
+    failureReason: null,
+    refundedAt: proposedAt,
+    refundJournal: 'POSTED',
+  };
+  const paymentPath = '/v1/payment-intents/' + payment.id;
+  const creditPath = '/v1/transactions/' + payment.transactionId;
+  let walletReads: typeof requests;
+  let paymentResponse: () => Response;
+  let simulated: boolean;
+
+  beforeEach(() => {
+    useUnresolvedStore(memoryUnresolvedStore());
+    walletReads = [];
+    paymentResponse = () => Response.json(payment);
+    simulated = true;
+    const queueFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = new URL(String(input));
+      if ([QUEUE, DISCLOSURE, detailPath(0)].includes(url.pathname)) return queueFetch(input, init);
+      walletReads.push({ url, init, session: actor });
+      switch (url.pathname) {
+        case '/v1/wallets/me':
+          return Response.json({
+            id: 'WLT-A',
+            organizationId: actor.organizationId,
+            currency: 'IRR',
+            status: 'ACTIVE',
+            ledgerBalanceMinor: '0',
+            pendingBalanceMinor: '0',
+            availableBalanceMinor: '0',
+            createdAt: escalatedAt,
+            updatedAt: escalatedAt,
+          });
+        case '/v1/wallets/provider':
+          return Response.json({ provider: 'mock', simulated });
+        case '/v1/payment-intents':
+          return Response.json({ items: [] });
+        case paymentPath:
+          return paymentResponse();
+        case creditPath:
+          return Response.json({}, { status: 403 });
+        default:
+          return Response.json(empty);
+      }
+    };
+  });
+
+  afterEach(() => {
+    useUnresolvedStore();
+    for (const { init, session } of walletReads) {
+      expect(init.method).toBe('GET');
+      expect(init.body).toBeUndefined();
+      expect(init.cache).toBe('no-store');
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+    }
+  });
+
+  function follow(html: string, label: string, target: string): Record<string, string> {
+    const link = html.match(/<a\b[^>]*>.*?<\/a>/gs)?.find((anchor) => anchor.includes(label));
+    const href = link?.match(/href="([^"]+)"/)?.[1];
+    if (!href) throw new Error('Missing link: ' + label);
+    expect(href).not.toMatch(/PAY-|PRT_|private-|ticket|paymentId/);
+    const url = new URL(href.replaceAll('&amp;', '&'), 'http://portal.test');
+    expect(url.pathname + url.hash).toBe(target);
+    return Object.fromEntries(url.searchParams);
+  }
+
+  async function openCase(): Promise<{
+    origin: Record<string, string>;
+    target: Record<string, string>;
+  }> {
+    reviewResponse = refundPage;
+    const next = paging(
+      await render({ ctx: pageContext(actor), awaitingReview: 'true', kind: 'REFUND' }),
+    );
+    reviewResponse = refundOnly;
+    const origin = selected(await render(next));
+    const target = follow(
+      await render(origin, true),
+      'مشاهدهٔ پرداخت در کیف پول',
+      '/wallet#payment-history',
+    );
+    return { origin, target };
+  }
+
+  async function wallet(params: Record<string, string | string[]>): Promise<string> {
+    const shell = await WalletPage({ searchParams: Promise.resolve(params) });
+    return renderToStaticMarkup(shell.props.children);
+  }
+
+  function back(html: string): Record<string, string> {
+    return follow(html, 'بازگشت به پروندهٔ بازپرداخت', '/wallet/reconciliation#refund-detail');
+  }
+
+  function refreshFields(html: string): Record<string, string> {
+    const fields = getFormFields(html, 'به‌روزرسانی وضعیت', '/wallet#payment-history');
+    expect(fields).not.toHaveProperty('paymentId');
+    expect(fields.refundSelection).toBeDefined();
+    return fields;
+  }
+
+  it('opens the exact off-page payment and returns to the selected filtered review after refresh', async () => {
+    const { origin, target } = await openCase();
+    expect(origin).toMatchObject({
+      kind: 'REFUND',
+      awaitingReview: 'true',
+      cursor: expect.any(String),
+    });
+    const html = await wallet(target);
+    expect(html).toContain(payment.id);
+    expect(html).toContain(formatMoney(payment.amountMinor));
+    expect(html).toContain('ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.');
+    expect(html).not.toMatch(
+      /سند برگشت این پرداخت در دفتر کل ثبت شد|بازپرداخت تکمیل شد|TXN-A|private-/,
+    );
+    expect(walletReads.slice(-2).map(({ url }) => url.pathname)).toEqual([paymentPath, creditPath]);
+    expect(back(html)).toEqual(origin);
+    const refreshed = await wallet(refreshFields(html));
+    expect(refreshed).toContain(payment.id);
+    expect(back(refreshed)).toEqual(origin);
+    expect(await render(back(refreshed), true)).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
+  });
+
+  it('only offers the payment link on a detail with confirmed simulation disclosure', async () => {
+    const list = await render();
+    const label = 'مشاهدهٔ پرداخت در کیف پول';
+    expect(list).not.toContain(label);
+    const origin = selected(list);
+    for (disclosure of [{ simulated: false }, {}]) {
+      expect(await render(origin)).not.toContain(label);
+    }
+    disclosure = { simulated: true };
+    const target = follow(await render(origin, true), label, '/wallet#payment-history');
+    expect(back(await wallet(target))).toEqual(origin);
+  });
+
+  it('rechecks access on both refresh and return after a reviewer loses their role', async () => {
+    const { target } = await openCase();
+    const html = await wallet(target);
+    const fields = refreshFields(html);
+    const origin = back(html);
+    const queueReads = requests.length;
+    walletReads = [];
+    actor = session('ORG-A', ['ORGANIZATION_ADMIN']);
+    const refreshed = await wallet(fields);
+    expect(refreshed).toContain('اطلاعات پرداخت این پرونده در دسترس نیست.');
+    expect(refreshed).not.toMatch(/PAY-|TXN-|private-|بازگشت به پرونده/);
+    expect(walletReads.some(({ url }) => url.pathname.startsWith('/v1/payment-intents'))).toBe(
+      false,
+    );
+    const denied = await render(origin);
+    expect(denied).toContain('دسترسی ندارید');
+    expect(denied).not.toMatch(/PAY-|<form|مشاهدهٔ پرداخت در کیف پول/);
+    expect(requests).toHaveLength(queueReads);
+  });
+
+  it.each([{ id: 'PAY-OTHER' }, { organizationId: 'ORG-B' }, { walletId: 'WLT-B' }])(
+    'rejects a mismatched payment without reading its transaction (%j)',
+    async (mismatch) => {
+      const { origin, target } = await openCase();
+      paymentResponse = () => Response.json({ ...payment, ...mismatch });
+      const html = await wallet(target);
+      expect(html).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+      expect(html).not.toMatch(/PAY-|TXN-|private-|ORG-B|WLT-B/);
+      expect(html).not.toContain(formatMoney(payment.amountMinor));
+      expect(back(html)).toEqual(origin);
+      expect(walletReads.at(-1)?.url.pathname).toBe(paymentPath);
+    },
+  );
+
+  it.each([403, 404])(
+    'retains the authorized return link when payment read returns %i',
+    async (code) => {
+      const { origin, target } = await openCase();
+      paymentResponse = () => Response.json(payment, { status: code });
+      const html = await wallet(target);
+      expect(html).toContain('اطلاعات این پرداخت در دسترس نیست.');
+      expect(html).not.toMatch(/PAY-|TXN-|private-|آخرین وضعیت پرداخت/);
+      expect(html).not.toContain(formatMoney(payment.amountMinor));
+      expect(back(html)).toEqual(origin);
+      expect(walletReads.at(-1)?.url.pathname).toBe(paymentPath);
+    },
+  );
+
+  it.each(['role', 'tenant', 'queue', 'case', 'removed', 'provider', 'cursor', 'mixed'])(
+    'does not read the payment after losing the selected case or disclosure (%s)',
+    async (change) => {
+      const { target } = await openCase();
+      if (change === 'role') actor = session('ORG-A', ['ORGANIZATION_ADMIN']);
+      if (change === 'tenant') {
+        actor = session('ORG-B');
+        target.ctx = pageContext(actor);
+      }
+      if (change === 'queue') status = 403;
+      if (change === 'case') detailStatus = 403;
+      if (change === 'removed') reviewResponse = empty;
+      if (change === 'provider') simulated = false;
+      if (change === 'cursor') delete target.refundCursor;
+      if (change === 'mixed') target.paymentId = 'PAY-OTHER';
+      const html = await wallet(target);
+      expect(html).toContain('اطلاعات پرداخت این پرونده در دسترس نیست.');
+      expect(html).not.toMatch(/PAY-|TXN-|private-|بازگشت به پرونده/);
+      expect(walletReads.some(({ url }) => url.pathname.startsWith('/v1/payment-intents'))).toBe(
+        false,
+      );
+    },
+  );
+});
 
 it('finds pending captures beyond the first page and carries kind through detail and refresh', async () => {
   reviewResponse = refundPage;

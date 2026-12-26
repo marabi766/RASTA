@@ -8,7 +8,7 @@ import { fetchDemoMode, type DemoMode } from './demo-mode';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError, type GatewayResponse } from './gateway';
 import { utcInstant } from './instant';
-import type { PageParamsResult } from './page-context';
+import { pageHref, type PageParamsResult } from './page-context';
 import { tokenPerson } from './realm-roles';
 import { rolesGuardAdmits } from './roles-guard';
 import { open, seal, type WebSession } from './session';
@@ -32,6 +32,13 @@ const decisionTicket = z.object({
   submissionId: z.string(),
 });
 const reviewFlag = z.enum(['true', 'false']).optional();
+const refundPaymentFields = z.object({
+  refundSelection: z.string(),
+  refundCursor: z.string().optional(),
+  refundKind: refundKind.optional(),
+  refundReview: reviewFlag,
+});
+export type RefundPaymentFields = z.infer<typeof refundPaymentFields>;
 const selectionPayload = z.object({ snapshot: z.string() });
 const paymentId = seedIdSchema(ID_PREFIXES.payment);
 const PROPOSE_PURPOSE = 'wallet-refund-propose';
@@ -466,6 +473,31 @@ export async function fetchRefundQueue(
     if (error.status === 400 && query.has('cursor')) return { kind: 'STALE' };
     return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
   }
+}
+
+// The signed selection identifies a snapshot, not an entitlement to a payment.
+// Resolve it in the current tenant and queue again on every wallet read.
+export async function fetchRefundPaymentTarget(
+  session: WebSession,
+  page: PageParamsResult,
+): Promise<{ paymentId: string; fields: RefundPaymentFields; returnHref: string } | null> {
+  if (page.kind !== 'valid' || page.params.paymentId !== undefined) return null;
+  const parsed = refundPaymentFields.safeParse(page.params);
+  if (!parsed.success) return null;
+  const {
+    refundSelection: selection,
+    refundCursor: cursor,
+    refundKind: kind,
+    refundReview: awaitingReview,
+  } = parsed.data;
+  const params = { selection, cursor, kind, awaitingReview };
+  const queue = await fetchRefundQueue(session, { kind: page.kind, params });
+  if (queue.kind !== 'OK' || !queue.detail) return null;
+  return {
+    paymentId: queue.detail.paymentIntentId,
+    fields: parsed.data,
+    returnHref: pageHref(session, '/wallet/reconciliation#refund-detail', params),
+  };
 }
 
 export function proposalOffer(

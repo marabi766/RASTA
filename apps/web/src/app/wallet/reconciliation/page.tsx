@@ -15,6 +15,7 @@ import {
   reconciliationOffer,
   refundKind,
   type RefundDetail,
+  type RefundPaymentFields,
   type RefundQueue,
 } from '@/server/refund-reconciliation';
 import { actingScope } from '@/server/session-organization';
@@ -57,14 +58,23 @@ function ReconciliationHistory({
   action,
   detail,
   awaitingReview,
+  paymentHref,
 }: {
   detail: RefundDetail;
   awaitingReview: boolean;
   action: JSX.Element | null;
+  paymentHref?: string;
 }): JSX.Element {
   return (
     <Section
       headingId={DETAIL_HEADING}
+      actions={
+        paymentHref && (
+          <ButtonLink tone="secondary" href={paymentHref}>
+            مشاهدهٔ پرداخت در کیف پول
+          </ButtonLink>
+        )
+      }
       title={
         <>
           {awaitingReview ? 'پیشنهاد در انتظار تأیید برای پرداخت' : 'سابقهٔ پیشنهادها برای پرداخت'}{' '}
@@ -154,6 +164,7 @@ function Queue({
   mode,
   context,
   cursor,
+  selection,
   kind,
   awaitingReview,
 }: {
@@ -161,6 +172,7 @@ function Queue({
   mode: DemoMode;
   context: string;
   cursor: string | undefined;
+  selection: string | undefined;
   kind: keyof typeof KIND_LABELS | undefined;
   awaitingReview: boolean;
   action: JSX.Element | null;
@@ -198,6 +210,16 @@ function Queue({
               action={action}
               detail={result.detail}
               awaitingReview={awaitingReview}
+              paymentHref={
+                mode === 'SIMULATED' && selection
+                  ? contextHref(context, '/wallet#payment-history', {
+                      refundSelection: selection,
+                      refundCursor: cursor,
+                      refundKind: kind,
+                      refundReview: awaitingReview ? 'true' : undefined,
+                    } satisfies RefundPaymentFields)
+                  : undefined
+              }
             />
           )}
           {result.items.length === 0 ? (
@@ -377,6 +399,7 @@ export default async function ReconciliationPage({
         context={context}
         awaitingReview={awaitingReview}
         cursor={typeof cursor === 'string' ? cursor : undefined}
+        selection={typeof selection === 'string' ? selection : undefined}
       />
       {/* Only an attempted read has passed the scope, filter and signed link checks. */}
       {result.kind === 'UNAVAILABLE' && RETRYABLE_READ_STATUSES.has(result.status) && (
