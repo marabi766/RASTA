@@ -1100,13 +1100,15 @@ export function AssetRecords({
     renewal && policies?.kind === 'OK' && hasUniquePolicyReferences(policies.data)
       ? policies.data.find((policy) => policy.id === renewal.id)
       : undefined;
-  const receiptPolicy =
-    quotes?.kind === 'RECEIPT_ONLY' &&
+  const recoveryPolicy =
     review?.recoveryKey &&
     originalPolicy?.renewalRecoveryKey === review.recoveryKey &&
-    !canPreviewRenewal(originalPolicy, now) &&
     canRecoverRenewal(originalPolicy, now)
       ? originalPolicy
+      : undefined;
+  const receiptPolicy =
+    quotes?.kind === 'RECEIPT_ONLY' && recoveryPolicy && !canPreviewRenewal(recoveryPolicy, now)
+      ? recoveryPolicy
       : undefined;
   const retryableComparison = validComparison
     ? !!review && Object.values(quotes.data.offers).some((offer) => offer.status === 'UNAVAILABLE')
@@ -1323,6 +1325,7 @@ export function AssetRecords({
                 review.tokens,
               ])}
               requireSelection={quoteLinks.requireSelection ?? false}
+              canRecoverWithoutQuotes={!!recoveryPolicy}
               comparisonRetryHref={validComparison ? retryHref : undefined}
               newSale={newSale}
               overlapCandidates={overlapCandidates}

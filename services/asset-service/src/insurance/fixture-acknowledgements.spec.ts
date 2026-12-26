@@ -128,6 +128,7 @@ describe('opt-in local insurance fixture evidence', () => {
           ...(bindOwnership && { ownershipBinding: renewal.ownershipBinding }),
         }),
         newSaleStatusAccess: async () => ({ ownershipBinding: renewal.ownershipBinding }),
+        renewalReceiptContext: async () => ({ window, ownershipBinding: renewal.ownershipBinding }),
         assertRenewalStatusAccess: jest.fn().mockResolvedValue(undefined),
       };
       // Only the simulated database rows and the directory survive replacement.

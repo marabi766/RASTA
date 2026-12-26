@@ -5,6 +5,7 @@ import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import type * as AssetRecordsModule from '@/server/asset-records';
 import {
   confirmInsuranceSimulation,
+  recoverInsuranceRenewal,
   reviewInsuranceQuote,
   type InsuranceQuoteRead,
 } from '@/server/asset-records';
@@ -13,13 +14,17 @@ import { currentSession } from '@/server/current-session';
 import { AssetRecords } from './AssetRecords';
 import { HistoryReceipt, InsuranceReview } from './InsuranceReview';
 import type * as InsuranceActions from './insurance-actions';
-import { submitInsuranceReview } from './insurance-actions';
+import { submitInsuranceReview, submitRenewalRecovery } from './insurance-actions';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 
-jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
+jest.mock('./insurance-actions', () => ({
+  submitInsuranceReview: jest.fn(),
+  submitRenewalRecovery: jest.fn(),
+}));
 jest.mock('@/server/asset-records', () => ({
   ...jest.requireActual<typeof AssetRecordsModule>('@/server/asset-records'),
   confirmInsuranceSimulation: jest.fn(),
+  recoverInsuranceRenewal: jest.fn(),
   reviewInsuranceQuote: jest.fn(),
 }));
 jest.mock('@/server/current-session', () => ({
@@ -152,7 +157,177 @@ const reopen = { name: 'نمایش آخرین رسید شبیه‌سازی در 
 
 beforeEach(() => {
   action.mockReset();
+  jest.mocked(submitRenewalRecovery).mockReset();
   sessionStorage.clear();
+});
+
+describe('renewal after losing the tab receipt', () => {
+  const lookup = { name: /پیگیری تمدید بدون رسید/ };
+  const renewal = { ...review, renewalPolicyId: policyId, recoveryKey: 'scope', preview };
+  const renewalProps = { samples, newSale: undefined, requireSelection: true };
+  const receipt = {
+    kind: 'SIMULATED',
+    sample: 'sampleB',
+    window: coverageWindow,
+    offer: { ...offer, premiumMinor: '9223372036854775806' },
+  } as const;
+  const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
+  const recovery = jest.mocked(submitRenewalRecovery);
+
+  it('only reads on demand, hides stale money on retry and never submits a selection', async () => {
+    let resolve!: (value: typeof receipt) => void;
+    let finishRetry!: (value: { kind: 'UNVERIFIED' }) => void;
+    recovery
+      .mockImplementationOnce(
+        () =>
+          new Promise((done) => {
+            resolve = done;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((done) => {
+            finishRetry = done;
+          }),
+      );
+    render(<InsuranceReview {...renewalProps} review={renewal} />);
+    expect(recovery).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(/درخواست تازه‌ای برای شبیه‌سازی، صدور یا پرداخت ارسال نمی‌شود/),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(screen.getByRole('button', lookup)).toBeDisabled();
+    expect(screen.getByRole('button', lookup)).toHaveAttribute('aria-busy', 'true');
+    expect(screen.queryByRole('radio')).toBeNull();
+    await act(async () => resolve(receipt));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(
+      screen.getByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
+    ).toBeVisible();
+    expect(
+      screen.getByText('فرانشیز نمونه ' + formatMoney(receipt.offer.deductibleMinor)),
+    ).toBeVisible();
+    expect(screen.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(screen.getByRole('button', lookup)).toBeDisabled();
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    await act(async () => finishRetry({ kind: 'UNVERIFIED' }));
+    expect(await screen.findByText(/درخواست یکتایی/)).toBeVisible();
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    expect(recovery).toHaveBeenCalledTimes(2);
+    for (const [asset, prior, form] of recovery.mock.calls) {
+      expect([asset, prior, ...form.entries()]).toEqual([
+        review.assetId,
+        policyId,
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+    }
+    expect(sessionStorage).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'بازگشت به بررسی بیمه' }));
+    for (const radio of screen.getAllByRole('radio')) expect(radio).not.toBeChecked();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('keeps expired policy history read-only and discards terms on scope change', async () => {
+    const history = (key: string) => (
+      <HistoryReceipt
+        review={renewal}
+        recoveryKey={key}
+        samples={samples}
+        allowPending
+        policyNumber="test-policy"
+      />
+    );
+    recovery.mockResolvedValueOnce(receipt).mockRejectedValueOnce(new Error('private-detail'));
+    const page = render(history('scope'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', lookup));
+    });
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    page.rerender(history('another-scope'));
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', lookup));
+    });
+    expect(await screen.findByText(/پیگیری فعلاً ممکن نیست/)).toBeVisible();
+    expect(screen.queryByText(/private-detail/)).toBeNull();
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('discards an outstanding receipt if the authenticated scope changes before the response', async () => {
+    let resolve!: (value: typeof receipt) => void;
+    recovery.mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    );
+    const page = render(<InsuranceReview {...renewalProps} review={renewal} />);
+    fireEvent.click(screen.getByRole('button', lookup));
+    page.rerender(
+      <InsuranceReview {...renewalProps} review={{ ...renewal, recoveryKey: 'another-scope' }} />,
+    );
+    await act(async () => resolve(receipt));
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(
+      screen.queryByText(formatMoney(receipt.offer.premiumMinor), { exact: false }),
+    ).toBeNull();
+    expect(screen.getByRole('button', lookup)).toBeEnabled();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('never offers policy discovery for new sales, unscoped reviews or a known pending reference', () => {
+    const page = render(
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection
+        review={{ ...renewal, renewalPolicyId: null }}
+      />,
+    );
+    expect(screen.queryByRole('button', lookup)).toBeNull();
+    page.rerender(
+      <InsuranceReview
+        {...renewalProps}
+        review={{ ...review, renewalPolicyId: policyId, preview }}
+      />,
+    );
+    expect(screen.queryByRole('button', lookup)).toBeNull();
+    sessionStorage.setItem('rasta:insurance:scope', 'existing-reference');
+    page.rerender(<InsuranceReview {...renewalProps} review={renewal} />);
+    expect(screen.queryByRole('button', lookup)).toBeNull();
+    expect(recovery).not.toHaveBeenCalled();
+  });
+
+  it('requires a current session and exactly one valid CSRF field, never an issue payload', async () => {
+    const { submitRenewalRecovery: submit } =
+      jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+    const form = new FormData();
+    const read = () => submit(review.assetId, policyId, form);
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    expect(await read()).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+    form.set(CSRF_FIELD, review.csrfToken);
+    jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: false, reason: 'MISMATCH' });
+    expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+    form.append(CSRF_FIELD, review.csrfToken);
+    expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+    form.set(CSRF_FIELD, review.csrfToken);
+    form.set(SUBMISSION_FIELD, 'forged');
+    jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: true });
+    expect(await read()).toEqual({ kind: 'UNAVAILABLE' });
+    expect(recoverInsuranceRenewal).not.toHaveBeenCalled();
+    form.delete(SUBMISSION_FIELD);
+    jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: true });
+    jest.mocked(recoverInsuranceRenewal).mockResolvedValueOnce(receipt);
+    expect(await read()).toEqual(receipt);
+    expect(recoverInsuranceRenewal).toHaveBeenCalledWith({}, review.assetId, policyId);
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    expect(reviewInsuranceQuote).not.toHaveBeenCalled();
+  });
 });
 
 it.each([
@@ -2105,6 +2280,24 @@ describe('saved renewal simulation against its source policy', () => {
 
   const receiptLimits = { name: 'مقایسهٔ رسید تمدید با سقف‌ها' };
 
+  it('can recover during a quote outage with a matching policy and no saved tab reference', async () => {
+    const lookup = { name: 'پیگیری تمدید بدون رسید' };
+    const recovery = jest.mocked(submitRenewalRecovery).mockResolvedValueOnce(receipt);
+    const view = render(page(source.validTo, '1000', false));
+    const comparison = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    expect(recovery).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(comparison.getByRole('button', lookup));
+    });
+    expect(await comparison.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    expect(recovery).toHaveBeenCalledWith(review.assetId, source.id, expect.any(FormData));
+    expect(comparison.getAllByRole('button')).toEqual([comparison.getByRole('button', lookup)]);
+    view.rerender(page(source.validTo, '1000', false, 'new-scope'));
+    expect(comparison.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+    expect(sessionStorage).toHaveLength(0);
+    expect(action).not.toHaveBeenCalled();
+  });
+
   const pendingSlot = 'rasta:insurance:renewal';
   const pending = 'opaque-pending-renewal';
   const earlier = { name: /^مشاهدهٔ رسید قبلی تمدید شمارهٔ ۱/ };
@@ -2641,10 +2834,14 @@ describe('saved new-sale simulation in policy history', () => {
     setCeiling(deductibleLabel, '0');
     expect(limits).toHaveTextContent('مازاد فرانشیز رسید ۳۵٬۰۰۰ ریال');
     sessionStorage.removeItem(saved);
-    fireEvent(window, new Event('pageshow'));
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
     expect(history().queryByRole('group', saleLimits)).toBeNull();
     sessionStorage.setItem(saved, reference);
-    fireEvent(window, new Event('pageshow'));
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
     expect(history().queryByText(/ریال/)).toBeNull();
     expect(action).toHaveBeenCalledTimes(1);
     fireEvent.click(await history().findByRole('button', show));
@@ -3060,7 +3257,9 @@ describe('saved new-sale simulation in policy history', () => {
     });
     expect(history().queryByRole('table', savedComparison)).toBeNull();
     sessionStorage.setItem(saved, twoReferences);
-    fireEvent(window, new Event('pageshow'));
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
     expect(history().getAllByRole('button', { name: /نمایش رسید/ })).toHaveLength(2);
     expect(history().queryByText(/ریال/)).toBeNull();
     expect(action).toHaveBeenCalledTimes(3);
@@ -3949,12 +4148,16 @@ it.each([
     );
     const updated = JSON.stringify(['newer', 'pending']);
     sessionStorage.setItem(saved, updated);
-    fireEvent(window, new Event('pageshow'));
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
     expect(screen.queryByRole('table', alternativeComparison)).toBeNull();
     expect(screen.queryByRole('table', receiptComparison)).toBeNull();
     expect(screen.queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
     sessionStorage.setItem(saved, JSON.stringify(['pending']));
-    fireEvent(window, new Event('pageshow'));
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
     expect(screen.queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'بازگشت به بررسی بیمه' }));
     expect(screen.getByRole('button', reopen)).toBeEnabled();
