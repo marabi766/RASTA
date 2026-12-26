@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
@@ -94,19 +94,33 @@ it('replaces uncertain finalization with read-only checks of the original target
     .mockResolvedValueOnce({ ...original, status: 'PENDING' })
     .mockResolvedValueOnce({ ...original, status: 'UNAVAILABLE' });
   const view = render(<RfqFinalizeForm csrfToken="csrf" baseline="signed" />);
+  function expectStatusCheckOnly(): void {
+    expectNoFinalization();
+    const action = screen.getByRole('button');
+    expect(action).toHaveAccessibleName('بررسی وضعیت ارزیابی بدون ارسال دوباره');
+    expect(action).toBeEnabled();
+    expect(view.container.querySelectorAll('form')).toHaveLength(1);
+    expect(view.container.querySelector('[name="confirm"]')).toBeNull();
+    expect(view.container).not.toHaveTextContent(/رتبه موقت|رتبه نهایی|ارزیابی نهایی شده است/);
+  }
+
   fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(screen.getByRole('button'));
   const button = await screen.findByRole('button', { name: /بررسی وضعیت ارزیابی/ });
-  expect(screen.queryByRole('checkbox')).toBeNull();
+  expectStatusCheckOnly();
   expect(button.closest('form')).toHaveAttribute('dir', 'rtl');
   view.rerender(<RfqFinalizeForm csrfToken="csrf" baseline="replacement" />);
+  expectStatusCheckOnly();
   fireEvent.click(button);
   await screen.findByText(/هنوز نهایی نشده/);
+  expectStatusCheckOnly();
   fireEvent.click(button);
   await screen.findByText(/بررسی وضعیت ممکن نشد/);
+  expectStatusCheckOnly();
   expect(screen.queryByText(/هنوز نهایی نشده/)).toBeNull();
   expect(screen.getByText(/COR-1/)).toBeVisible();
   expect(write).toHaveBeenCalledTimes(1);
+  expect(write.mock.calls[0]?.[1].get('confirm')).toBe('freeze');
   expect(check).toHaveBeenCalledTimes(2);
   for (const [previous, data] of check.mock.calls) {
     expect(previous).toMatchObject(original);
@@ -221,9 +235,18 @@ function expectNoFinalization(): void {
 it('shows only the current frozen ranking when another evaluator has finalized', async () => {
   await refreshAfterReload({ ...rfq, status: 'EVALUATED', version: rfq.version + 1 }, latest);
   expectNoFinalization();
-  expect(screen.getByText(/ارزیابی نهایی شده است/)).toBeVisible();
-  expect(screen.getByText('رتبه نهایی')).toBeVisible();
-  expect(screen.getByText('QOT-2')).toBeVisible();
+  const evaluation = screen.getByRole('region', { name: 'ارزیابی پیشنهادها' });
+  const ranking = within(evaluation);
+  expect(ranking.getByText(/ارزیابی نهایی شده است/)).toBeVisible();
+  expect(evaluation).not.toHaveTextContent(/رتبه موقت|QOT-1/);
+  expect(evaluation.querySelector('form, [name="baseline"], [name="confirm"]')).toBeNull();
+  expect(ranking.queryByRole('button')).toBeNull();
+
+  const row = within(ranking.getByRole('listitem'));
+  expect(row.getByText('QOT-2')).toBeVisible();
+  expect(row.getByText('رتبه نهایی')).toBeVisible();
+  expect(row.getByText('۱')).toBeVisible();
+  expect(row.getByRole('link')).toHaveAccessibleName(/^مشاهده .*پیشنهاد QOT-2$/);
 });
 
 it('requires a new confirmation with fresh signed fields when still eligible', async () => {
