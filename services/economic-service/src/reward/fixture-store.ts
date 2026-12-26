@@ -130,7 +130,11 @@ function load(
 export interface LocalPendingFixtureStore extends PendingFixtureStore {
   /** One authorized key lookup. null omits idle or inadmissible scopes,
    * undefined signals unavailable storage. Never enumerate other tenants. */
-  pendingJournal(organizationId: string, env: FixtureEnv): RewardFixtureJournal | null | undefined;
+  recoveryCandidate(
+    organizationId: string,
+    env: FixtureEnv,
+    includePostings: boolean,
+  ): { journal: RewardFixtureJournal; kind: 'pending' | 'postings' } | null | undefined;
 }
 
 /** Pass explicitly to RewardFixtureJournal for local tests. Each mutation
@@ -181,7 +185,7 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
   }
 
   const store: LocalPendingFixtureStore = {
-    pendingJournal(organizationId, env) {
+    recoveryCandidate(organizationId, env, includePostings) {
       if (
         process.env.NODE_ENV !== 'test' ||
         env.NODE_ENV !== 'test' ||
@@ -190,10 +194,16 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
       )
         return null;
       return access(organizationId, undefined, (db) => {
-        const { pending } = load(db, organizationId).row;
-        if (!pending) return null;
+        const { row } = load(db, organizationId);
         const journal = new RewardFixtureJournal(store, env);
-        return journal.acceptsPending(organizationId, pending) ? journal : null;
+        // Never replace a pending revision, even if it cannot be admitted.
+        if (row.pending !== null)
+          return journal.acceptsPending(organizationId, row.pending)
+            ? { journal, kind: 'pending' }
+            : null;
+        return includePostings && journal.acceptsPostings(organizationId, row)
+          ? { journal, kind: 'postings' }
+          : null;
       });
     },
     read(organizationId) {

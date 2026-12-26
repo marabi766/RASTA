@@ -117,6 +117,7 @@ type PendingDelivery = Delivery & {
 type Persist = (pending: string | null, change?: PendingChange) => boolean;
 type Head = PendingDelivery | { checkpoint: z.infer<typeof recoveryCheckpoint> };
 type ScopedHead = Head & { provinceId: string };
+type PostingSnapshot = { purchases: string | null; issuances: string | null };
 type Saved = ScopedHead & {
   record: string;
   queued: Delivery[];
@@ -232,10 +233,25 @@ export class RewardFixtureJournal {
     const { provinceId } = saved;
     const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
     const minimum = 'batch' in saved ? saved.evidence : saved.checkpoint.evidence;
+    const histories = this.#postingHistories(organizationId, provinceId);
+    if (
+      !histories ||
+      (histories.purchases?.checkpoint.postings.length ?? 0) < (minimum?.purchases ?? 0) ||
+      (histories.issuances?.checkpoint.awards.length ?? 0) < (minimum?.issuances ?? 0)
+    )
+      return null;
+    return histories;
+  }
+
+  #postingHistories(organizationId: string, provinceId: string, snapshot?: PostingSnapshot) {
     const parts = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts');
     const insurance = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'insurance');
-    const purchaseBytes = parts ? this.store.readPurchases(organizationId) : null;
-    const issuanceBytes = insurance ? this.store.readIssuances(organizationId) : null;
+    const source = snapshot ?? {
+      purchases: parts ? this.store.readPurchases(organizationId) : null,
+      issuances: insurance ? this.store.readIssuances(organizationId) : null,
+    };
+    const purchaseBytes = parts ? source.purchases : null;
+    const issuanceBytes = insurance ? source.issuances : null;
     if (purchaseBytes === undefined || issuanceBytes === undefined) return null;
     const purchases =
       purchaseBytes === null ? null : completedPurchases.parse(decode(purchaseBytes));
@@ -247,9 +263,7 @@ export class RewardFixtureJournal {
           purchases.checkpoint.organizationId !== organizationId)) ||
       (issuances &&
         (issuances.provinceId !== provinceId ||
-          issuances.checkpoint.organizationId !== organizationId)) ||
-      (purchases?.checkpoint.postings.length ?? 0) < (minimum?.purchases ?? 0) ||
-      (issuances?.checkpoint.awards.length ?? 0) < (minimum?.issuances ?? 0)
+          issuances.checkpoint.organizationId !== organizationId))
     )
       return null;
     return { parts, insurance, purchases, issuances, purchaseBytes, issuanceBytes };
@@ -397,6 +411,19 @@ export class RewardFixtureJournal {
   acceptsPending(organizationId: string, record: string): boolean {
     try {
       return this.#allowed(organizationId) && this.#parse(organizationId, record) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Retained issuance signals alone have no grant to compensate. Validate
+   * enabled histories from the same authorized row before calling restore. */
+  acceptsPostings(organizationId: string, snapshot: PostingSnapshot): boolean {
+    try {
+      if (!this.#allowed(organizationId)) return false;
+      const { provinceId } = this.env.RASTA_PROVINCE_PROFILE;
+      const histories = this.#postingHistories(organizationId, provinceId, snapshot);
+      return !!(histories?.purchases || histories?.issuances?.checkpoint.awards.length);
     } catch {
       return false;
     }

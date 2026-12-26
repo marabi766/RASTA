@@ -265,9 +265,13 @@ const permittedScopes = boundedSignals(
   (scopes) => new Set(scopes.map(({ organizationId }) => organizationId)).size === scopes.length,
 );
 
+const historyScan = start.omit({ organizationId: true }).extend({ asOf: z.date() }).optional();
+
 interface LocalRecoveryOptions {
   permitted: readonly { organizationId: string; env: FixtureEnv }[];
   maxPagesPerScope: number;
+  /** Opt in to a fresh compensation pass only for scopes with no pending work. */
+  scan?: z.input<typeof historyScan>;
   /** The trusted fixture harness supplies its existing tenant context. */
   inScope(organizationId: string, operation: () => Promise<void>): Promise<void>;
   restore(organizationId: string, journal: RewardFixtureJournal): RewardFixtureRecovery | null;
@@ -293,16 +297,19 @@ type ScopeOutcome = {
   stopReason: RecoveryRun['stopReason'] | 'FAILED';
 };
 
-/** Reopen only verified pending heads. No tenant list, authority, posting data
- * or continuation comes from a directory scan. Each journal owns its progress. */
+/** Look up permitted keys only. Within each scope a saved head takes
+ * precedence over a fresh scan, preserving its cutoff and progress. */
 export async function recoverPendingFixtures(
   store: LocalPendingFixtureStore,
-  { permitted, maxPagesPerScope, inScope, restore }: LocalRecoveryOptions,
+  { permitted, maxPagesPerScope, scan, inScope, restore }: LocalRecoveryOptions,
 ): Promise<{ scopes: ScopeOutcome[]; unavailable: number } | null> {
   if (process.env.NODE_ENV !== 'test') return null;
   const budget = pageBudget.safeParse(maxPagesPerScope).data;
   const allowed = validateScopes(permitted);
-  if (!budget || !allowed) return null;
+  const request = historyScan.safeParse(scan);
+  if (!budget || !allowed || !request.success) return null;
+  const { asOf, ...limits } = request.data ?? {};
+  const cutoff = asOf?.getTime();
   const scopes: ScopeOutcome[] = [];
   let unavailable = 0;
   for (const { organizationId, env } of allowed) {
@@ -314,11 +321,12 @@ export async function recoverPendingFixtures(
         // A retrying context wrapper must not renew this scope's page budget.
         if (attempted) return;
         attempted = true;
-        const journal = store.pendingJournal(organizationId, env);
-        if (!journal) {
-          outcome = journal;
+        const candidate = store.recoveryCandidate(organizationId, env, cutoff !== undefined);
+        if (!candidate) {
+          outcome = candidate;
           return;
         }
+        const { journal, kind } = candidate;
         outcome = {
           organizationId,
           provinceId: env.RASTA_PROVINCE_PROFILE.provinceId,
@@ -326,13 +334,22 @@ export async function recoverPendingFixtures(
         };
         const recovery = restore(organizationId, journal);
         if (!recovery) return;
+        // Claim against the exact histories and an empty pending slot. A
+        // concurrent delivery or conflicting restore must survive untouched.
+        if (kind === 'postings') {
+          if (
+            cutoff === undefined ||
+            !journal.startScan({ organizationId, ...limits }, new Date(cutoff), recovery)
+          )
+            return;
+        }
         const result = await journal.run({ organizationId }, recovery, budget);
         if (!result) return;
         const reason = result.scan?.stopReason ?? 'RETRY';
         outcome.stopReason = reason === 'EXHAUSTED' && result.queued ? 'BUDGET_EXHAUSTED' : reason;
       });
     } catch {
-      // Only a verified head can report FAILED. Keep other failures anonymous.
+      // Only a verified candidate can report FAILED. Keep other failures anonymous.
     }
     if (outcome) scopes.push(outcome);
     else if (outcome === undefined) unavailable++;

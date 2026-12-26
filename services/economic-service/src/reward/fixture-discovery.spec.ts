@@ -3,10 +3,12 @@ import { join } from 'node:path';
 import { runWithContext } from '@rasta/nest-common';
 import {
   asOf,
+  backlog,
   fixtureEnv as env,
   missedAwards,
   organizationId,
   owner,
+  retainedRecord,
   rows,
   start,
   system,
@@ -26,6 +28,9 @@ const permitted = [
   { organizationId, env },
   { organizationId: other, env: local },
 ];
+const scan = { asOf, purchaseLimit: 1, issuanceLimit: 1 };
+const beforeReversal = new Date('2026-03-31T23:59:59Z');
+const firstScope = { organizationId, provinceId: env.RASTA_PROVINCE_PROFILE.provinceId };
 const inScope = (id: string, operation: () => Promise<void>): Promise<void> =>
   runWithContext({ ...system, organizationId: id }, operation);
 
@@ -45,25 +50,7 @@ describe('bounded local reward recovery after restart', () => {
     });
   }
 
-  it('retains a failed checkpoint, completes the next province and resumes only the missing page', async () => {
-    const fixture = missedAwards();
-    const options = { permitted, inScope, maxPagesPerScope: 1 };
-    runWithContext(system, () => {
-      expect(new RewardFixtureJournal(open(), env).stage(fixture.batch, asOf)).toBe(true);
-    });
-    const first = { organizationId, provinceId: env.RASTA_PROVINCE_PROFILE.provinceId };
-    expect(
-      await recoverPendingFixtures(open(), { ...options, restore: () => fixture.recovery }),
-    ).toEqual({
-      scopes: [{ ...first, stopReason: 'BUDGET_EXHAUSTED' }],
-      unavailable: 0,
-    });
-    const read = () => runWithContext(system, () => open().read(organizationId));
-    const checkpoint = read();
-    expect(checkpoint).not.toBeNull();
-    fixture.readIssuance.mockClear();
-
-    stageIssuance(other);
+  function secondRecovery(): RewardFixtureRecovery {
     const source = missedAwards(undefined, [
       { ...rows[0], award: { ...rows[0].award, organizationId: other } },
     ]);
@@ -86,16 +73,160 @@ describe('bounded local reward recovery after restart', () => {
         usage: { organizationId: other, beneficiaryUserId, ruleId, periodKey, usedPoints: 0 },
       }),
     );
+    return new RewardFixtureRecovery(source.purchases, new IssuancePostingSimulation(postings));
+  }
+
+  function reopen(
+    fixture: ReturnType<typeof missedAwards>,
+    journal: RewardFixtureJournal,
+  ): RewardFixtureRecovery | null {
+    fixture.reopenPurchases(journal);
+    const restored = journal.restoreIssuances(
+      { organizationId },
+      fixture.issuanceStore.owner,
+      asOf,
+      fixture.resolveFixture,
+    );
+    return (
+      restored &&
+      new RewardFixtureRecovery(fixture.purchases, new IssuancePostingSimulation(restored))
+    );
+  }
+
+  async function deliver(): Promise<ReturnType<typeof missedAwards>> {
+    const fixture = missedAwards();
+    const { purchases, issuances } = fixture.batch;
+    await inScope(organizationId, async () => {
+      const journal = new RewardFixtureJournal(open(), env);
+      expect(journal.stage({ organizationId, purchases, issuances }, beforeReversal)).toBe(true);
+      expect(await journal.resume({ organizationId }, fixture.recovery)).toMatchObject({
+        acknowledged: true,
+      });
+      expect(open().read(organizationId)).toBeNull();
+    });
+    expect(fixture.query).not.toHaveBeenCalled();
+    fixture.readIssuance.mockClear();
+    return fixture;
+  }
+
+  const saved = () =>
+    runWithContext(system, () => {
+      const store = open();
+      return {
+        pending: store.read(organizationId),
+        purchases: store.readPurchases(organizationId),
+        issuances: store.readIssuances(organizationId),
+      };
+    });
+
+  it('finds late reversals beside a pending delivery and resumes the pinned scan across restarts', async () => {
+    const fixture = await deliver();
+    stageIssuance(other);
+    const options = {
+      permitted: [permitted[0]],
+      inScope,
+      maxPagesPerScope: 1,
+      scan,
+      restore: (id: string, journal: RewardFixtureJournal) =>
+        id === other ? secondRecovery() : reopen(fixture, journal),
+    };
+    expect(await recoverPendingFixtures(open(), { ...options, permitted })).toEqual({
+      scopes: [
+        { ...firstScope, stopReason: 'BUDGET_EXHAUSTED' },
+        { organizationId: other, provinceId: province.provinceId, stopReason: 'EXHAUSTED' },
+      ],
+      unavailable: 0,
+    });
+    expect(saved().pending).toEqual(expect.any(String));
+    expect(fixture.readIssuance.mock.calls).toEqual([[organizationId, rows[0].award.issuanceId]]);
+    const exhausted = { scopes: [{ ...firstScope, stopReason: 'EXHAUSTED' }], unavailable: 0 };
+    // The second pass must keep the original cursor and cutoff.
+    expect(
+      await recoverPendingFixtures(open(), {
+        ...options,
+        scan: { asOf: beforeReversal },
+      }),
+    ).toEqual(exhausted);
+    expect(fixture.readIssuance.mock.calls).toEqual(
+      rows.map(({ award }) => [organizationId, award.issuanceId]),
+    );
+    const finished = saved();
+    expect(finished.pending).toBeNull();
+    expect(await recoverPendingFixtures(open(), { ...options, scan: { asOf } })).toEqual(exhausted);
+    expect(saved()).toEqual(finished);
+    expect(fixture.resolveSettlement).toHaveBeenCalledTimes(rows.length);
+    runWithContext(system, () => {
+      const journal = new RewardFixtureJournal(open(), env);
+      const purchases = fixture.reopenPurchases(journal);
+      const issuances = journal.restoreIssuances(
+        { organizationId },
+        fixture.issuanceStore.owner,
+        asOf,
+      );
+      for (const { purchase, award } of rows) {
+        const order = purchases.reversal(purchase)?.balance(purchase);
+        const issuance = issuances?.reversal(award)?.balance(award);
+        expect(order?.compensations).toHaveLength(1);
+        expect(order?.netPoints).toBe(0n);
+        expect(issuance?.offsets).toHaveLength(1);
+        expect(issuance?.netPoints).toBe(0);
+      }
+    });
+  });
+
+  it('leaves a concurrent arrival untouched when an idle scope loses its scan claim', async () => {
+    const fixture = await deliver();
+    const before = saved();
+    let delivery: string | null = null;
+    const result = await recoverPendingFixtures(open(), {
+      permitted,
+      inScope,
+      maxPagesPerScope: 1,
+      scan,
+      restore(_, journal) {
+        const recovery = reopen(fixture, journal);
+        const purchases = [retainedRecord(backlog[2].purchase)];
+        const arrival = new RewardFixtureJournal(open(), env);
+        if (arrival.stage({ organizationId, purchases, issuances: [] }, asOf))
+          delivery = open().read(organizationId);
+        return recovery;
+      },
+    });
+    expect(result).toEqual({ scopes: [{ ...firstScope, stopReason: 'FAILED' }], unavailable: 0 });
+    expect(delivery).toEqual(expect.any(String));
+    expect(saved()).toEqual({ ...before, pending: delivery });
+    expect(fixture.query).not.toHaveBeenCalled();
+    expect(fixture.readIssuance).not.toHaveBeenCalled();
+  });
+
+  it('retains a failed checkpoint, completes the next province and resumes only the missing page', async () => {
+    const fixture = missedAwards();
+    const options = { permitted, inScope, maxPagesPerScope: 1 };
+    runWithContext(system, () => {
+      expect(new RewardFixtureJournal(open(), env).stage(fixture.batch, asOf)).toBe(true);
+    });
+    expect(
+      await recoverPendingFixtures(open(), { ...options, restore: () => fixture.recovery }),
+    ).toEqual({
+      scopes: [{ ...firstScope, stopReason: 'BUDGET_EXHAUSTED' }],
+      unavailable: 0,
+    });
+    const read = () => runWithContext(system, () => open().read(organizationId));
+    const checkpoint = read();
+    expect(checkpoint).not.toBeNull();
+    fixture.readIssuance.mockClear();
+
+    stageIssuance(other);
     const result = await recoverPendingFixtures(open(), {
       ...options,
       restore(id) {
         if (id === organizationId) throw new Error('private owner failure');
-        return new RewardFixtureRecovery(source.purchases, new IssuancePostingSimulation(postings));
+        return secondRecovery();
       },
     });
     expect(result).toEqual({
       scopes: [
-        { ...first, stopReason: 'FAILED' },
+        { ...firstScope, stopReason: 'FAILED' },
         { organizationId: other, provinceId: province.provinceId, stopReason: 'EXHAUSTED' },
       ],
       unavailable: 0,
@@ -107,21 +238,11 @@ describe('bounded local reward recovery after restart', () => {
       expect(open().readIssuances(other)).toEqual(expect.any(String));
     });
 
-    const restore = jest.fn((id: string, journal: RewardFixtureJournal) => {
-      fixture.reopenPurchases(journal);
-      const restored = journal.restoreIssuances(
-        { organizationId: id },
-        fixture.issuanceStore.owner,
-        asOf,
-        fixture.resolveFixture,
-      );
-      return (
-        restored &&
-        new RewardFixtureRecovery(fixture.purchases, new IssuancePostingSimulation(restored))
-      );
+    const restore = jest.fn((_: string, journal: RewardFixtureJournal) => {
+      return reopen(fixture, journal);
     });
     expect(await recoverPendingFixtures(open(), { ...options, restore })).toEqual({
-      scopes: [{ ...first, stopReason: 'EXHAUSTED' }],
+      scopes: [{ ...firstScope, stopReason: 'EXHAUSTED' }],
       unavailable: 0,
     });
     expect(read()).toBeNull();
@@ -201,7 +322,7 @@ describe('bounded local reward recovery after restart', () => {
       ids.map((id) => runWithContext({ ...system, organizationId: id }, () => open().read(id)));
     const pending = snapshots();
     const store = open();
-    const discover = jest.spyOn(store, 'pendingJournal');
+    const discover = jest.spyOn(store, 'recoveryCandidate');
     const restore = jest.fn();
     const options = { maxPagesPerScope: 1, restore, permitted };
     const empty = { scopes: [], unavailable: 0 };
@@ -241,7 +362,107 @@ describe('bounded local reward recovery after restart', () => {
     expect(snapshots()).toEqual(pending);
   });
 
-  it('validates the entire local permit list and page budget before any tenant work', async () => {
+  it('skips a retained revocation that preceded the first award', async () => {
+    const { batch, recovery, readIssuance } = missedAwards(undefined, [rows[0]]);
+    await inScope(organizationId, async () => {
+      // The next owner read, during delivery, will already report the revocation.
+      await readIssuance(organizationId, rows[0].award.issuanceId);
+      const journal = new RewardFixtureJournal(open(), env);
+      expect(
+        journal.stage({ organizationId, purchases: [], issuances: batch.issuances }, asOf),
+      ).toBe(true);
+      expect(await journal.resume({ organizationId }, recovery)).toMatchObject({
+        acknowledged: true,
+      });
+    });
+    const before = saved();
+    expect(before).toEqual({ pending: null, purchases: null, issuances: expect.any(String) });
+    const restore = jest.fn();
+    expect(
+      await recoverPendingFixtures(open(), {
+        permitted,
+        inScope,
+        maxPagesPerScope: 1,
+        restore,
+        scan,
+      }),
+    ).toEqual({ scopes: [], unavailable: 0 });
+    expect(restore).not.toHaveBeenCalled();
+    expect(saved()).toEqual(before);
+  });
+
+  it.each(['parts', 'insurance'] as const)(
+    'scans only enabled %s postings and preserves disabled histories',
+    async (enabled) => {
+      const fixture = await deliver();
+      const before = saved();
+      const profile = { ...env.RASTA_PROVINCE_PROFILE, modules: [enabled, 'rewards'] as const };
+      const result = await recoverPendingFixtures(open(), {
+        permitted: [{ organizationId, env: { ...env, RASTA_PROVINCE_PROFILE: profile } }],
+        inScope,
+        maxPagesPerScope: 1,
+        scan: { asOf },
+        restore: () => fixture.recovery,
+      });
+      expect(result).toEqual({
+        scopes: [{ ...firstScope, stopReason: 'EXHAUSTED' }],
+        unavailable: 0,
+      });
+      const after = saved();
+      const active = enabled === 'parts' ? 'purchases' : 'issuances';
+      expect(after[active]).not.toEqual(before[active]);
+      expect(after).toEqual({ ...before, [active]: expect.any(String) });
+      if (enabled === 'parts') expect(fixture.readIssuance).not.toHaveBeenCalled();
+      else expect(fixture.query).not.toHaveBeenCalled();
+    },
+  );
+
+  it('never restores excluded posting histories or scans past an unreadable head', async () => {
+    await deliver();
+    const before = saved();
+    const restore = jest.fn();
+    const options = { permitted: [permitted[0]], inScope, maxPagesPerScope: 1, restore, scan };
+    const empty = { scopes: [], unavailable: 0 };
+    for (const context of [owner, { ...system, organizationId: other }]) {
+      expect(
+        await recoverPendingFixtures(open(), {
+          ...options,
+          inScope: (_, operation) => runWithContext(context, operation),
+        }),
+      ).toEqual(empty);
+    }
+    const profile = env.RASTA_PROVINCE_PROFILE;
+    for (const scope of [
+      permitted[1],
+      { organizationId, env: local },
+      ...([['insurance', 'parts'], ['rewards']] as const).map((modules) => ({
+        organizationId,
+        env: { ...env, RASTA_PROVINCE_PROFILE: { ...profile, modules } },
+      })),
+    ]) {
+      expect(await recoverPendingFixtures(open(), { ...options, permitted: [scope] })).toEqual(
+        empty,
+      );
+    }
+    expect(saved()).toEqual(before);
+    const pending = 'unreadable';
+    expect(runWithContext(system, () => open().create(organizationId, pending))).toBe(true);
+    expect(await recoverPendingFixtures(open(), options)).toEqual(empty);
+    expect(saved()).toEqual({ ...before, pending });
+    expect(
+      runWithContext(system, () =>
+        open().savePostings(organizationId, pending, {
+          purchases: { expected: before.purchases ?? null, record: 'bad' },
+          clearPending: true,
+        }),
+      ),
+    ).toBe(true);
+    expect(await recoverPendingFixtures(open(), options)).toEqual(empty);
+    expect(saved()).toEqual({ ...before, purchases: 'bad' });
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it('validates all scopes, budgets and scan options before any tenant work', async () => {
     const enter = jest.fn(inScope);
     const options = { permitted, maxPagesPerScope: 1, inScope: enter, restore: jest.fn() };
     const keys = Array.from({ length: 10 }, (_, index) => ({
@@ -264,6 +485,10 @@ describe('bounded local reward recovery after restart', () => {
       { maxPagesPerScope: 0 },
       { maxPagesPerScope: 11 },
       { maxPagesPerScope: 1.5 },
+      { scan: { asOf: new Date(NaN) } },
+      { scan: { asOf, purchaseLimit: 0 } },
+      { scan: { asOf, issuanceLimit: 1.5 } },
+      { scan: { asOf, organizationId: other } },
     ]) {
       expect(await recoverPendingFixtures(open(), { ...options, ...invalid })).toBeNull();
     }
