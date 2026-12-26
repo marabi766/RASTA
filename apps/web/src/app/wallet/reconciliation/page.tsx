@@ -362,8 +362,7 @@ function PaymentCase({ result, mode }: { result: PaymentRefundCase; mode: DemoMo
         />
       );
   }
-  const paymentId =
-    result.kind === 'ESCALATED' ? result.detail.paymentIntentId : result.paymentIntentId;
+  const { paymentIntentId } = result.selection.caseTarget;
   return (
     <div className="space-y-4" dir="rtl">
       <PaymentDisclosure mode={mode} />
@@ -371,7 +370,7 @@ function PaymentCase({ result, mode }: { result: PaymentRefundCase; mode: DemoMo
         headingId={DETAIL_HEADING}
         title={
           <>
-            وضعیت رسیدگی به پرداخت <Identifier>{paymentId}</Identifier>
+            وضعیت رسیدگی به پرداخت <Identifier>{paymentIntentId}</Identifier>
           </>
         }
         description="این پرونده فقط برای مشاهده است."
@@ -410,7 +409,10 @@ export default async function ReconciliationPage({
   if (!session) redirect('/login?returnTo=/wallet/reconciliation');
   const page = await pageParamsWithContext(session, searchParams);
   const fromPayment = page.rejectedRefundCase === true || page.params.refundCase !== undefined;
-  const shell = (children: JSX.Element): JSX.Element => (
+  const shell = (
+    children: JSX.Element,
+    walletHref = fromPayment ? '/wallet#payment-history' : '/wallet',
+  ): JSX.Element => (
     <AppShell
       key={actingScope(session)}
       topBar={
@@ -425,7 +427,7 @@ export default async function ReconciliationPage({
         title={fromPayment ? 'پروندهٔ بازپرداخت' : TITLE}
         description="ارجاع برای بررسی به معنی تکمیل بازپرداخت نیست."
         actions={
-          <ButtonLink tone="secondary" href={fromPayment ? '/wallet#payment-history' : '/wallet'}>
+          <ButtonLink tone="secondary" href={walletHref}>
             بازگشت به کیف پول
           </ButtonLink>
         }
@@ -435,11 +437,13 @@ export default async function ReconciliationPage({
   );
   if (fromPayment) {
     const result = await fetchPaymentRefundCase(session, page);
-    const mode =
-      result.kind === 'ESCALATED' || result.kind === 'PENDING' || result.kind === 'DONE'
-        ? await fetchDemoMode(session)
-        : 'UNKNOWN';
-    return shell(<PaymentCase result={result} mode={mode} />);
+    const selection = 'selection' in result ? result.selection : undefined;
+    const mode = selection ? await fetchDemoMode(session) : 'UNKNOWN';
+    const walletHref =
+      selection && mode === 'SIMULATED'
+        ? contextHref(pageContext(session), '/wallet#payment-history', selection.fields)
+        : undefined;
+    return shell(<PaymentCase result={result} mode={mode} />, walletHref);
   }
 
   const result = await fetchRefundQueue(session, page);

@@ -115,9 +115,12 @@ export default async function WalletPage({
   const parsed = paymentHistoryFilter.safeParse(params);
   const simulated = provider.kind === 'OK' && provider.data.simulated;
   const fromPosting = params.paymentTransactionId !== undefined;
-  const fromReview = !fromPosting && params.refundSelection !== undefined;
+  const fromReview =
+    page.rejectedRefundCase === true ||
+    params.refundCase !== undefined ||
+    params.refundSelection !== undefined;
   const review =
-    fromReview && wallet.kind === 'OK' && simulated && parsed.success
+    fromReview && !fromPosting && wallet.kind === 'OK' && simulated && parsed.success
       ? await fetchRefundPaymentTarget(session, page)
       : null;
   const requestedId = fromPosting ? undefined : fromReview ? review?.paymentId : params.paymentId;
@@ -230,9 +233,7 @@ export default async function WalletPage({
       : walletPaymentPostings(wallet.data, transactions, payments, filter);
   // Only accept one selector and an exact ID from the freshly scoped page.
   const posting =
-    typeof params.paymentTransactionId === 'string' &&
-    params.paymentId === undefined &&
-    params.refundSelection === undefined
+    typeof params.paymentTransactionId === 'string' && params.paymentId === undefined && !fromReview
       ? postings?.get(params.paymentTransactionId)
       : undefined;
   const selection = await fetchPaymentSelection(
@@ -240,7 +241,7 @@ export default async function WalletPage({
     wallet.data,
     payments,
     posting?.paymentId ?? requestedId,
-    posting,
+    posting ?? review?.caseTarget,
   );
   // Carry only the validated query field into the next GET. Neither response
   // permits a detail read or establishes a payment outcome.
@@ -254,14 +255,30 @@ export default async function WalletPage({
     selection?.result.kind === 'OK' || selection?.result.kind === 'UNAVAILABLE'
       ? selection.id
       : retryPaymentId;
+  // The gateway can advance between the list and the detail read. Keep the
+  // returned row and its refund count in sync without adding an off-page item.
+  const returned =
+    review?.caseTarget && selection?.result.kind === 'OK' ? selection.result.data : undefined;
+  const history =
+    returned && payments.kind === 'OK'
+      ? {
+          ...payments,
+          data: {
+            ...payments.data,
+            items: payments.data.items.map((row) =>
+              row.id === returned.id ? { ...row, progress: returned.progress } : row,
+            ),
+          },
+        }
+      : payments;
   return shell(
     <>
       {screen(paymentTransactionLinks(postings, selection, posting))}
       <PaymentHistory
-        result={payments}
+        result={history}
         caseLinks={
-          scope !== 'rejected' && paymentCursor.success && payments.kind === 'OK'
-            ? paymentRefundCaseLinks(session, payments.data.items)
+          scope !== 'rejected' && paymentCursor.success && history.kind === 'OK'
+            ? paymentRefundCaseLinks(session, history.data.items)
             : undefined
         }
         offerLookup={
