@@ -29,7 +29,7 @@ type IssuanceResult = NonNullable<Awaited<ReturnType<Issuances['reconcileTenant'
 
 // Bound both evidence reads and retained results, even as new fixtures arrive.
 const maxPagesPerRun = 10;
-const pageBudget = z.number().int().min(1).max(maxPagesPerRun);
+export const pageBudget = z.number().int().min(1).max(maxPagesPerRun);
 const start = z.strictObject({
   organizationId: organizationIdSchema,
   purchaseLimit: purchaseHistoryRequest.shape.limit,
@@ -245,6 +245,7 @@ export type RecoveryRun = { pages: PageItems[] } & (
   | { stopReason: 'EXHAUSTED'; next: null }
   | { stopReason: 'RETRY' | 'BUDGET_EXHAUSTED'; next: Continuation }
 );
+export type RetainedRun = { delivery: ReplayResult; scan: RecoveryRun | null };
 
 function advance(page: Page, result: PurchaseResult | IssuanceResult): Page | null {
   // A retry can coexist with nextCursor. Replay the pinned range first.
@@ -326,7 +327,7 @@ export class RewardFixtureRecovery {
     maxPages: number,
     env: FixtureEnv,
     save?: SaveProgress,
-  ): Promise<{ delivery: ReplayResult; scan: RecoveryRun | null } | null> {
+  ): Promise<RetainedRun | null> {
     const cutoff = z.date().safeParse(asOf).data?.getTime();
     const budget = pageBudget.safeParse(maxPages).data;
     const profile = env.RASTA_PROVINCE_PROFILE;

@@ -1446,6 +1446,78 @@ describe('durable retained delivery and bounded compensation', () => {
       expectCompensatedOnce(fixture);
     }));
 
+  it('drains purchase-only, issuance-only and mixed arrivals in FIFO order at their own cutoffs', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards();
+      const { batch, recovery, issuances, resolveSettlement } = fixture;
+      const journal = new RewardFixtureJournal(open(), env);
+      const first = delivery(batch, 0);
+      const second = { ...delivery(batch, 1), purchaseLimit: 2, issuanceLimit: 2 };
+      const later = new Date('2026-04-03T00:00:00Z');
+      expect(journal.stage({ ...first, issuances: [] }, asOf)).toBe(true);
+      expect(journal.stage({ ...first, purchases: [] }, later)).toBe(true);
+      expect(journal.stage(second, asOf)).toBe(true);
+      const scans = jest.spyOn(issuances, 'reconcileTenant');
+      const posted = [{ addedPoints: points }];
+      const result = await journal.run(tenant, recovery, 3);
+      expect(result).toMatchObject({
+        completed: [
+          { delivery: { purchases: posted, issuances: [] }, scan: { stopReason: 'EXHAUSTED' } },
+          { delivery: { purchases: [], issuances: posted }, scan: { stopReason: 'EXHAUSTED' } },
+        ],
+        delivery: { purchases: posted, issuances: posted, retry: false },
+        scan: { stopReason: 'EXHAUSTED', next: null },
+      });
+      expect(result).not.toHaveProperty('queued');
+      expect(scans.mock.calls).toEqual([
+        [{ organizationId, limit: 1 }, asOf],
+        [{ organizationId, limit: 1 }, later],
+        [{ organizationId, limit: 2 }, asOf],
+      ]);
+      expect(resolveSettlement.mock.calls).toEqual(
+        rows.map(({ purchase }) => [organizationId, purchase.settlementId]),
+      );
+      expect(await restart(fixture, 3)).toBeNull();
+      expectCompensatedOnce(fixture);
+    }));
+
+  it('retains the unresolved promoted issuance and its tail without repeating confirmed purchases', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards();
+      const { batch, recovery, readIssuance } = fixture;
+      const store = open();
+      const journal = new RewardFixtureJournal(store, env);
+      const first = delivery(batch, 0);
+      const second = { ...delivery(batch, 1), purchaseLimit: 2, issuanceLimit: 2 };
+      const mixed = { ...second, issuances: first.issuances };
+      const last = { ...second, purchases: [] };
+      expect(journal.stage({ ...first, issuances: [] }, asOf)).toBe(true);
+      expect(journal.stage(mixed, asOf)).toBe(true);
+      expect(journal.stage(last, asOf)).toBe(true);
+      readIssuance.mockRejectedValueOnce(new Error('private outage'));
+      expect(await journal.run(tenant, recovery, 3)).toMatchObject({
+        completed: [{ scan: { stopReason: 'EXHAUSTED' } }],
+        delivery: { purchases: [{ addedPoints: points }], retry: true },
+        scan: null,
+        queued: 1,
+      });
+      expect(readIssuance).toHaveBeenCalledTimes(1);
+      const pending = store.read(organizationId);
+      if (!pending) throw new Error('Missing unresolved issuance');
+      expect(JSON.parse(pending.slice(pending.indexOf('\n') + 1))).toMatchObject({
+        batch: { ...mixed, purchases: [] },
+        queued: [{ batch: last, cutoff: asOf.getTime() }],
+      });
+      fixture.reopenPurchases(new RewardFixtureJournal(open(), env));
+      const posted = { purchases: [], issuances: [{ addedPoints: points }], retry: false };
+      expect(await restart(fixture, 2)).toMatchObject({
+        completed: [{ delivery: posted, scan: { stopReason: 'EXHAUSTED' } }],
+        delivery: posted,
+        scan: { stopReason: 'EXHAUSTED' },
+      });
+      expectCompensatedOnce(fixture);
+    }));
+
   it('queues distinct signals across a partial delivery and a pinned compensation retry', () =>
     runWithContext(system, async () => {
       const partial = new Set([backlog[0].purchase.orderId]);
@@ -1491,13 +1563,15 @@ describe('durable retained delivery and bounded compensation', () => {
       expect(resolveSettlement).toHaveBeenCalledTimes(1);
       expect(readIssuance).toHaveBeenCalledTimes(3);
       partial.clear();
-      expect(await restart(fixture, 2)).toMatchObject({
+      expect(await restart(fixture, 1)).toMatchObject({
         delivery: null,
         scan: { stopReason: 'EXHAUSTED', pages: [{ purchases: [{ compensatedGrants: 1 }] }] },
         queued: 2,
       });
       const promoted = store.read(organizationId);
       if (!promoted) throw new Error('Missing second delivery');
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(readIssuance).toHaveBeenCalledTimes(3);
       expect(JSON.parse(promoted.slice(promoted.indexOf('\n') + 1))).toMatchObject({
         batch: roundTrip(second),
         cutoff: later.getTime(),
@@ -1508,12 +1582,8 @@ describe('durable retained delivery and bounded compensation', () => {
         scan: { stopReason: 'BUDGET_EXHAUSTED' },
         queued: 1,
       });
-      expect(await restart(fixture, 1)).toMatchObject({
-        delivery: null,
-        scan: { stopReason: 'EXHAUSTED' },
-        queued: 1,
-      });
-      expect(await restart(fixture, 1)).toMatchObject({
+      expect(await restart(fixture, 2)).toMatchObject({
+        completed: [{ delivery: null, scan: { stopReason: 'EXHAUSTED' } }],
         delivery: { purchases: [{ addedPoints: points }], issuances: [{ addedPoints: points }] },
         scan: { stopReason: 'EXHAUSTED' },
       });
@@ -1586,17 +1656,53 @@ describe('durable retained delivery and bounded compensation', () => {
       const duplicate = withId(first.purchases[0], retainedRecord(backlog[2]!.purchase).id);
       expect(journal.stage({ ...second, purchases: [duplicate] }, asOf)).toBe(true);
       expect(journal.stage(second, asOf)).toBe(true);
-      expect((await restart(fixture, 1))?.queued).toBe(2);
       expect(await restart(fixture, 2)).toMatchObject({
+        completed: [{ scan: { stopReason: 'EXHAUSTED' } }],
         delivery: { purchases: [], issuances: [{ addedPoints: points }] },
+        scan: { stopReason: 'BUDGET_EXHAUSTED' },
         queued: 1,
       });
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
       expect(await restart(fixture, 2)).toMatchObject({
+        completed: [{ delivery: null, scan: { stopReason: 'EXHAUSTED' } }],
         delivery: { purchases: [{ addedPoints: points }], issuances: [] },
+        scan: { stopReason: 'BUDGET_EXHAUSTED' },
+      });
+      expect(await restart(fixture, 1)).toMatchObject({
+        delivery: null,
         scan: { stopReason: 'EXHAUSTED' },
       });
       expect(resolveSettlement).toHaveBeenCalledTimes(2);
       expectCompensatedOnce(fixture);
+    }));
+
+  it('stops before dispatch if an arrival replaces the committed promotion between scans', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards(new Set(), backlog);
+      const { batch, recovery, resolveSettlement } = fixture;
+      const store = open();
+      const journal = new RewardFixtureJournal(store, env);
+      expect(journal.stage(delivery(batch, 0), asOf)).toBe(true);
+      expect(journal.stage(delivery(batch, 1), asOf)).toBe(true);
+      const arrival = jest.fn(() => journal.stage(delivery(batch, 2), asOf));
+      const read = jest
+        .fn(store.read)
+        .mockImplementationOnce(store.read)
+        .mockImplementationOnce((id) => {
+          arrival();
+          return store.read(id);
+        });
+      const stale = new RewardFixtureJournal({ ...store, read }, env);
+      expect(await stale.run(tenant, recovery, 6)).toBeNull();
+      expect(arrival).toHaveReturnedWith(true);
+      expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(await restart(fixture, 5)).toMatchObject({
+        completed: [{ scan: { stopReason: 'EXHAUSTED' } }],
+        scan: { stopReason: 'EXHAUSTED' },
+      });
+      expect(resolveSettlement).toHaveBeenCalledTimes(backlog.length);
+      expectRecovered(fixture);
+      expect(store.read(organizationId)).toBeNull();
     }));
 
   it('rejects a stale append and a racing promotion without dropping a winning delivery', () =>
@@ -1654,6 +1760,11 @@ describe('durable retained delivery and bounded compensation', () => {
       expect(journal.stage(delivery(batch, 1), asOf)).toBe(true);
       const saved = store.read(organizationId);
       if (!saved) throw new Error('Missing fixture queue');
+      for (const budget of [0, 1.5, 11]) {
+        expect(await journal.run(tenant, recovery, budget)).toBeNull();
+      }
+      expect(await runWithContext(owner, () => journal.run(tenant, recovery, 3))).toBeNull();
+      expect(store.read(organizationId)).toBe(saved);
       const snapshot = JSON.parse(saved.slice(saved.indexOf('\n') + 1)) as {
         queued: { batch: { organizationId: string } }[];
       };
@@ -1661,6 +1772,7 @@ describe('durable retained delivery and bounded compensation', () => {
       const body = JSON.stringify(snapshot);
       const corrupt = createHash('sha256').update(body).digest('hex') + '\n' + body;
       expect(store.replace(organizationId, saved, corrupt)).toBe(true);
+      expect(await journal.run(tenant, recovery, 3)).toBeNull();
       expect(await journal.resume(tenant, recovery)).toBeNull();
       expect(journal.stage(first, asOf)).toBe(false);
       expect(resolveSettlement).not.toHaveBeenCalled();

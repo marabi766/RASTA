@@ -7,10 +7,12 @@ import { settlementIdSchema } from '../settlement/dto';
 import {
   admitted,
   distinctSignals,
+  pageBudget,
   queuedDeliveries,
   recoveryCheckpoint,
   remainingSignals,
   type RecoveryRun,
+  type RetainedRun,
   type RewardFixtureRecovery,
   type SaveProgress,
   stagedSignals,
@@ -48,7 +50,7 @@ export interface PendingFixtureStore {
 }
 
 type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
-type Replay = NonNullable<Awaited<ReturnType<RewardFixtureRecovery['replayRetained']>>>;
+type Replay = RetainedRun['delivery'];
 const version = 1;
 export const maxPendingFixtureBytes = 1024 * 1024;
 // An append must leave room for the head's evidence and both pinned cursors
@@ -111,9 +113,9 @@ type Saved = ScopedHead & {
   record: string;
   queued: Delivery[];
 };
-type JournalRun = { queued?: number } & (
-  { delivery: Replay; scan: RecoveryRun | null } | { delivery: null; scan: RecoveryRun }
-);
+type HeadRun = RetainedRun | { delivery: null; scan: RecoveryRun };
+type CompletedHead = { delivery: Replay | null; scan: RecoveryRun & { stopReason: 'EXHAUSTED' } };
+type JournalRun = HeadRun & { completed?: CompletedHead[]; queued?: number };
 
 // Detect accidental corruption, including well-formed changes to the cutoff.
 // This checksum does not authenticate a store.
@@ -418,21 +420,24 @@ export class RewardFixtureJournal {
     return !!record && persist(saved.record, record);
   }
 
-  /** Promote exactly one waiting delivery with the histories established by
-   * its predecessor. Its own cutoff and page budget apply on the next call. */
+  /** Promote with the histories established by the predecessor. Only this
+   * exact committed revision may continue within the current run. */
   #finish(
     saved: Saved,
     expected: string,
     recovery: RewardFixtureRecovery,
     persist: Persist,
-  ): boolean {
+  ): { promoted: string | null } | null {
     const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
     const [next, ...remaining] = saved.queued;
-    if (!next) return persist(expected) && this.store.remove(organizationId, expected);
+    if (!next)
+      return persist(expected) && this.store.remove(organizationId, expected)
+        ? { promoted: null }
+        : null;
     const evidence = recovery.deliveryEvidence(next.batch, next.cutoff, this.env);
-    if (!evidence) return false;
+    if (!evidence) return null;
     const record = pendingRecord(saved.provinceId, { ...next, evidence }, remaining);
-    return !!record && persist(expected, record);
+    return record && persist(expected, record) ? { promoted: record } : null;
   }
 
   /** Delivery-only compatibility path. Explicit scan limits require run(). */
@@ -451,7 +456,7 @@ export class RewardFixtureJournal {
       if (!result || !this.#allowed(batch.organizationId)) return null;
       const savedProgress = result.retry
         ? this.#persistDelivery(saved, result, recovery, persist)
-        : this.#finish(saved, record, recovery, persist);
+        : this.#finish(saved, record, recovery, persist) !== null;
       return {
         ...result,
         acknowledged: savedProgress && !result.retry,
@@ -498,67 +503,95 @@ export class RewardFixtureJournal {
     }
   }
 
-  /** Deliver a staged batch, then scan at most maxPages. A resume reads
-   * only the remaining streams at the original cutoff. Keep the last
-   * committed record on errors. The optional queued count reports deliveries
-   * following this head, including one promoted on exhaustion. */
+  async #runHead(
+    saved: Saved,
+    recovery: RewardFixtureRecovery,
+    remaining: number,
+  ): Promise<{ result: HeadRun; promoted: string | null } | null> {
+    const { provinceId, queued } = saved;
+    const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
+    const persist = this.#preparePostings(saved, recovery);
+    if (!persist) return null;
+    let expected = saved.record;
+    let promoted: string | null = null;
+    const save: SaveProgress = (next) => {
+      if (
+        !this.#allowed(organizationId) ||
+        this.env.RASTA_PROVINCE_PROFILE.provinceId !== provinceId
+      )
+        return false;
+      if (!next) {
+        const finished = this.#finish(saved, expected, recovery, persist);
+        if (!finished) return false;
+        promoted = finished.promoted;
+        return true;
+      }
+      const checkpoint = recovery.checkpoint(next);
+      if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
+      const record = pendingRecord(provinceId, { checkpoint }, queued);
+      if (!record) return false;
+      const advanced = queued.length
+        ? persist(expected, record)
+        : persist(expected) && this.store.replace(organizationId, expected, record);
+      if (!advanced) return false;
+      expected = record;
+      return true;
+    };
+    if ('batch' in saved) {
+      const result = await recovery.runRetained(
+        saved.batch,
+        new Date(saved.cutoff),
+        remaining,
+        this.env,
+        save,
+      );
+      if (
+        result?.delivery.retry &&
+        !this.#persistDelivery(saved, result.delivery, recovery, persist)
+      )
+        return null;
+      return result && { result, promoted };
+    }
+
+    const next = recovery.restore({ organizationId }, saved.checkpoint);
+    if (!next) return null;
+    const scan = await recovery.runTenant(next, new Date(saved.checkpoint.cutoff), remaining, save);
+    return scan && { result: { delivery: null, scan }, promoted };
+  }
+
+  /** Share maxPages across the resumed scan and FIFO promotions. Each head
+   * keeps its own cutoff and limits. Earlier results are in completed, the
+   * last attempted head is at the top level and queued counts those after it,
+   * including a promotion committed on the last available page. */
   async run(
     scope: unknown,
     recovery: RewardFixtureRecovery,
     maxPages: number,
   ): Promise<JournalRun | null> {
     try {
-      const saved = this.#load(scope);
+      let remaining = pageBudget.safeParse(maxPages).data;
+      if (!remaining) return null;
+      let saved = this.#load(scope);
       if (!saved) return null;
-      const { provinceId, queued } = saved;
-      const waiting = queued.length ? { queued: queued.length } : {};
       const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
-      const persist = this.#preparePostings(saved, recovery);
-      if (!persist) return null;
-      let expected = saved.record;
-      const save: SaveProgress = (next) => {
-        if (
-          !this.#allowed(organizationId) ||
-          this.env.RASTA_PROVINCE_PROFILE.provinceId !== provinceId
-        )
-          return false;
-        if (!next) return this.#finish(saved, expected, recovery, persist);
-        const checkpoint = recovery.checkpoint(next);
-        if (!checkpoint || checkpoint.organizationId !== organizationId) return false;
-        const record = pendingRecord(provinceId, { checkpoint }, queued);
-        if (!record) return false;
-        const advanced = queued.length
-          ? persist(expected, record)
-          : persist(expected) && this.store.replace(organizationId, expected, record);
-        if (!advanced) return false;
-        expected = record;
-        return true;
-      };
-      if ('batch' in saved) {
-        const result = await recovery.runRetained(
-          saved.batch,
-          new Date(saved.cutoff),
-          maxPages,
-          this.env,
-          save,
-        );
-        if (
-          result?.delivery.retry &&
-          !this.#persistDelivery(saved, result.delivery, recovery, persist)
-        )
-          return null;
-        return result && { ...result, ...waiting };
+      const completed: CompletedHead[] = [];
+      for (;;) {
+        const head = await this.#runHead(saved, recovery, remaining);
+        if (!head) return null;
+        const { result, promoted } = head;
+        const { delivery, scan } = result;
+        remaining -= scan?.pages.length ?? 0;
+        if (!promoted || remaining <= 0 || scan?.stopReason !== 'EXHAUSTED') {
+          return {
+            ...result,
+            ...(completed.length && { completed }),
+            ...(saved.queued.length && { queued: saved.queued.length }),
+          };
+        }
+        completed.push({ delivery, scan });
+        saved = this.#load({ organizationId });
+        if (saved?.record !== promoted) return null;
       }
-
-      const next = recovery.restore({ organizationId }, saved.checkpoint);
-      if (!next) return null;
-      const scan = await recovery.runTenant(
-        next,
-        new Date(saved.checkpoint.cutoff),
-        maxPages,
-        save,
-      );
-      return scan && { delivery: null, scan, ...waiting };
     } catch {
       // Retain the last durable position without exposing storage or owner details.
       return null;
