@@ -53,6 +53,7 @@ import {
   type PolicyVerification,
   type PolicyVerificationAdapter,
 } from './policy-verification';
+import type { RenewalIssuanceProvider } from './renewal-issuance';
 import { INSURANCE_EVENTS, validateInsurancePayload } from '../asset/events';
 import { INSURANCE_TOPIC, SERVICE_NAME, type AssetEnv } from '../config/env';
 import { policiesExpiryHeldGauge } from '../observability/metrics';
@@ -190,6 +191,7 @@ export class InsuranceService {
       simulationFixture?.acknowledgements,
       simulationFixture?.scenario,
     ),
+    readonly renewalProvider?: RenewalIssuanceProvider,
   ) {}
 
   // =========================================================================
@@ -1313,6 +1315,7 @@ export function createInsuranceService(
   // Server-side opt-in only. The default module supplies no private directory.
   localFixture?: Readonly<{ directory: string; scenario?: FixtureDispatchScenario }>,
   newSaleProvider?: NewSaleProvider,
+  renewalProvider?: RenewalIssuanceProvider,
 ): InsuranceService {
   const profile =
     env.profile && !env.profile.modules.includes('insurance')
@@ -1330,6 +1333,7 @@ export function createInsuranceService(
       scenario: localFixture.scenario,
     },
     newSaleProvider,
+    renewalProvider,
   );
 }
 

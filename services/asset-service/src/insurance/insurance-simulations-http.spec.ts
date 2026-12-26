@@ -97,7 +97,7 @@ describe('POST insurance-simulations', () => {
   function service(
     profile: typeof enabled,
     fixture?: Parameters<typeof createInsuranceService>[3],
-    newSaleProvider?: NewSaleProvider,
+    providers: { newSale?: NewSaleProvider; renewal?: RenewalIssuanceProvider } = {},
   ): InsuranceService {
     return createInsuranceService(
       repository,
@@ -112,7 +112,8 @@ describe('POST insurance-simulations', () => {
         RASTA_PROVINCE_PROFILE: profile,
       },
       fixture,
-      newSaleProvider,
+      providers.newSale,
+      providers.renewal,
     );
   }
 
@@ -188,16 +189,14 @@ describe('POST insurance-simulations', () => {
   });
 
   async function checkStatusRecovery(body: SimulationRequest, token: string): Promise<void> {
-    const recordPolicy = jest.spyOn(insurance, 'recordPolicy');
     const shared = new InMemoryFixtureAcknowledgements('FAIL_FIRST_LOOKUP_AFTER_ACCEPTANCE');
     const acknowledge = jest.spyOn(shared, 'recordIfAbsent');
-    // Both HTTP paths construct their own provider. Route only provider I/O
-    // through the same fixture so the real adapters still own every retry.
     const provider = new FixtureNewSaleProvider(shared, 'LOSE_REPLY_AFTER_ACCEPTANCE');
-    simulate.mockImplementation(recordReply.bind(provider));
-    lookup.mockImplementation(readReply.bind(provider));
-
     const renewal = 'ownershipBinding' in body;
+    await restart(
+      service(enabled, undefined, renewal ? { renewal: provider } : { newSale: provider }),
+    );
+    const recordPolicy = jest.spyOn(insurance, 'recordPolicy');
     const operation = renewal ? 'RENEWAL_STATUS' : 'NEW_SALE_STATUS';
     const status = { ...body, operation };
     const caller = (): request.Test => post().set('Authorization', `Bearer ${token}`);
@@ -246,6 +245,7 @@ describe('POST insurance-simulations', () => {
     expect(lookup).toHaveBeenCalledTimes(2);
     await denyForeignAccess();
     await caller().send(status).expect(200, receipt);
+    await caller().send(body).expect(200, receipt);
     expect(lookup.mock.calls).toEqual([[original.binding], [original.binding]]);
     expect(simulate).toHaveBeenCalledTimes(1);
     expect(acknowledge).toHaveBeenCalledTimes(1);
@@ -474,9 +474,6 @@ describe('POST insurance-simulations', () => {
     };
     const quotePath = `/v1/assets/${assetId}/insurance-quotes`;
     const submit = () => post().set('Authorization', `Bearer ${token}`);
-    function renewalService(renewalProvider: RenewalIssuanceProvider): InsuranceService {
-      return Object.assign(service(enabled), { renewalProvider });
-    }
 
     async function review() {
       findFirst.mockImplementation(({ where }) =>
@@ -549,6 +546,43 @@ describe('POST insurance-simulations', () => {
       },
     );
 
+    it('uses only the opted-in renewal provider and replays its bound receipt', async () => {
+      const body = await review();
+      const status = { ...body, operation: 'RENEWAL_STATUS' };
+      const accepted = randomUUID();
+      const renewal = {
+        simulate: jest.fn(async (binding: string) => ({
+          source: 'FIXTURE',
+          binding,
+          reference: accepted,
+        })),
+        lookup: jest.fn(),
+      };
+      const providers = { newSale: new FixtureNewSaleProvider(), renewal };
+      await restart(service(undefined, undefined, providers));
+      await submit().send(body).expect(403);
+      await submit().send(status).expect(403);
+      expect(attempts.findFirst).not.toHaveBeenCalled();
+      expect(renewal.simulate).not.toHaveBeenCalled();
+
+      await restart(service(enabled, undefined, providers));
+      const reference = `SIM-${accepted}`;
+      const receipt = {
+        status: 'SIMULATED',
+        reference,
+        receiptProof: expectedProof(token, reference, body),
+      };
+      await submit().send(body).expect('Cache-Control', 'private, no-store').expect(200, receipt);
+      await submit().send(status).expect(200, receipt);
+      await submit().send(body).expect(200, receipt);
+      expect(renewal.simulate.mock.calls).toEqual([[expect.stringMatching(/^[a-f0-9]{64}$/)]]);
+      expect(renewal.lookup).not.toHaveBeenCalled();
+      expect(simulate).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+    });
+
     it('recovers one bound renewal receipt only by status after disconnect and a lookup outage', async () => {
       await checkStatusRecovery(await review(), token);
     });
@@ -563,7 +597,7 @@ describe('POST insurance-simulations', () => {
         }),
         lookup: jest.fn((binding: string) => evidence.lookup(binding)),
       };
-      await restart(renewalService(provider));
+      await restart(service(enabled, undefined, { renewal: provider }));
       const body = await review();
       const status = { ...body, operation: 'RENEWAL_STATUS' };
       const uncertain = { status: 'UNVERIFIED' };
@@ -580,7 +614,7 @@ describe('POST insurance-simulations', () => {
         }),
       );
 
-      await restart(renewalService(provider));
+      await restart(service(enabled, undefined, { renewal: provider }));
       await submit().send(body).expect(200, uncertain);
       await post().send(status).expect(401);
       await submit().set('test-org', 'org-b').send(status).expect(404);
@@ -615,7 +649,7 @@ describe('POST insurance-simulations', () => {
           ...(kind === 'malformed' ? { unexpected: 'private-provider-data' } : {}),
         });
         const provider = { simulate: jest.fn(reply), lookup: jest.fn(reply) };
-        await restart(renewalService(provider));
+        await restart(service(enabled, undefined, { renewal: provider }));
         const body = await review();
         const status = { ...body, operation: 'RENEWAL_STATUS' };
         for (const command of [body, status, body]) {
@@ -953,7 +987,7 @@ describe('POST insurance-simulations', () => {
       }),
       lookup: jest.fn((binding: string) => accepted.lookup(binding)),
     } satisfies NewSaleProvider;
-    await restart(service(enabled, undefined, provider));
+    await restart(service(enabled, undefined, { newSale: provider }));
 
     const response = await request(app.getHttpServer())
       .get(`/v1/assets/${assetId}/insurance-quotes`)
@@ -983,7 +1017,7 @@ describe('POST insurance-simulations', () => {
       }),
     );
 
-    await restart(service(enabled, undefined, provider));
+    await restart(service(enabled, undefined, { newSale: provider }));
     await authorized().send(sale).expect(200, uncertain);
     for (const command of [sale, status]) {
       await post().send(command).expect(401);
