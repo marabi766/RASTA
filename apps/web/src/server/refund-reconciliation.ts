@@ -503,7 +503,8 @@ export type PaymentRefundCase =
   | { kind: 'PENDING'; selection: CaseSelection; createdAt: string }
   | { kind: 'DONE'; selection: CaseSelection; doneAt: string }
   | { kind: 'MISSING' }
-  | Exclude<RefundQueue, { kind: 'OK' }>;
+  | (Extract<RefundQueue, { kind: 'UNAVAILABLE' }> & { retryCase: string })
+  | Exclude<RefundQueue, { kind: 'OK' | 'UNAVAILABLE' }>;
 
 // The owner returns the latest task for this payment, including cases outside
 // the escalation queue. This read must never produce a queue action target.
@@ -596,7 +597,13 @@ export async function fetchPaymentRefundCase(
     if (!(error instanceof GatewayRequestError)) throw error;
     if (error.status === 401 || error.status === 403) return { kind: 'FORBIDDEN' };
     if (error.status === 404) return { kind: 'MISSING' };
-    return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
+    // Keep the verified link's original expiry. Only an owner-confirmed selection can reopen the wallet.
+    return {
+      kind: 'UNAVAILABLE',
+      status: error.status,
+      correlationId: error.correlationId,
+      retryCase: query.data.refundCase,
+    };
   }
 }
 

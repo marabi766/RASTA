@@ -781,6 +781,11 @@ describe('payment from a reconciliation case', () => {
       refundJournalPostedAt: null,
     };
     const active = { ...detail(), failureReason: refund.failureReason };
+    const waiting = {
+      ...active,
+      task: { ...active.task, status: 'PENDING', escalatedAt: null },
+      resolutions: [],
+    };
     const done = {
       ...active,
       failureReason: null,
@@ -794,6 +799,8 @@ describe('payment from a reconciliation case', () => {
       resolutions: [],
     };
     const label = 'مشاهدهٔ پروندهٔ بازپرداخت';
+    const refreshLabel = 'به‌روزرسانی وضعیت پرونده';
+    const retryLabel = 'تلاش دوباره برای دریافت وضعیت پرونده';
     const readOnly = 'این پرونده فقط برای مشاهده است.';
     const stale = 'دیگر معتبر نیست';
     const missing = 'برای این پرداخت پیدا نشد';
@@ -813,12 +820,134 @@ describe('payment from a reconciliation case', () => {
       return follow(html, 'بازگشت به کیف پول', '/wallet#payment-history');
     }
 
+    it.each([
+      ['completion', done, 'بسته شدن پرونده به معنی تأیید تسویه نیست.'],
+      ['escalation', active, 'درخواست بازپرداخت به ارائه‌دهنده نرسیده است'],
+    ] as const)(
+      'rechecks the same case after queue removal through pending to %s',
+      async (_, next, message) => {
+        const origin = await fromWallet();
+        walletReads = [];
+        const previousEscalation = { ...items[0]!, escalatedAt: '2026-10-10T08:00:00.000Z' };
+        response = { ...empty, items: [previousEscalation] };
+        detailResponse = {
+          ...active,
+          task: { ...active.task, escalatedAt: previousEscalation.escalatedAt },
+          resolutions: [],
+        };
+        const recheck = getFormFields(await render(origin), refreshLabel);
+        expect(recheck).toEqual(origin);
+
+        response = empty;
+        reviewResponse = empty;
+        paymentRows = [];
+        detailResponse = { ...waiting, requeues: [requeue] };
+        const pendingCase = await render(recheck);
+        expect(pendingCase).toContain('در انتظار بررسی است');
+        expect(pendingCase).not.toContain('ارجاع برای بررسی در');
+        const refresh = getFormFields(pendingCase, refreshLabel);
+        expect(refresh).toEqual(origin);
+
+        detailResponse = { ...next, requeues: [requeue] };
+        const html = await render(refresh);
+        expect(html).toContain(message);
+        expect(html).toContain(readOnly);
+        expect(html).toContain('پولی جابه‌جا نمی‌شود');
+        expect(html).not.toMatch(/در انتظار بررسی است|بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت/);
+        if (next === done) expect(html).not.toContain('<form');
+        else expect(getFormFields(html, refreshLabel)).toEqual(origin);
+        expect(toHistory(html)).toEqual(origin);
+        expect(walletReads).toEqual([]);
+        expect(requests.map(({ url }) => url.pathname)).toEqual([
+          detailPath(0),
+          DISCLOSURE,
+          detailPath(0),
+          DISCLOSURE,
+          detailPath(0),
+          DISCLOSURE,
+        ]);
+      },
+    );
+
+    async function interruptedRecheck(code: number): Promise<Record<string, string>> {
+      const origin = await fromWallet();
+      walletReads = [];
+      detailResponse = waiting;
+      const recheck = getFormFields(await render(origin), refreshLabel);
+      detailStatus = code;
+      const html = await render(recheck);
+      expect(html).toContain(malformed);
+      expect(html).toContain(`UPSTREAM_${code}`);
+      expect(html).not.toContain(payment.id);
+      expect(html).not.toMatch(/در انتظار بررسی است|حالت نمایشی|بازپرداخت تکمیل شد/);
+      expect(toHistory(html)).toEqual({});
+      const retry = getFormFields(html, retryLabel);
+      expect(retry).toEqual(origin);
+      expect(requests.map(({ url }) => url.pathname)).toEqual([
+        detailPath(0),
+        DISCLOSURE,
+        detailPath(0),
+      ]);
+      return retry;
+    }
+
+    it.each([408, 429, 500, 502, 503, 504])(
+      'retries only the scoped case read after a %i',
+      async (code) => {
+        const retry = await interruptedRecheck(code);
+        const beforeRetry = requests.length;
+        detailStatus = 200;
+        detailResponse = done;
+        const html = await render(retry);
+        expect(html).toContain('بسته شدن پرونده به معنی تأیید تسویه نیست.');
+        expect(html).not.toContain('<form');
+        expect(toHistory(html)).toEqual(retry);
+        expect(walletReads).toEqual([]);
+        expect(requests.slice(beforeRetry).map(({ url }) => url.pathname)).toEqual([
+          detailPath(0),
+          DISCLOSURE,
+        ]);
+      },
+    );
+
+    it('revalidates role and tenant before retrying an interrupted case read', async () => {
+      const retry = await interruptedRecheck(503);
+      const beforeRetry = requests.length;
+      detailStatus = 200;
+      actor = session('ORG-A', ['ORGANIZATION_ADMIN']);
+      const denied = await render(retry);
+      expect(denied).toContain('دسترسی ندارید');
+      actor = session('ORG-B');
+      const switched = await render(retry);
+      expect(switched).toContain(stale);
+      for (const html of [denied, switched]) {
+        expect(html).not.toContain('<form');
+        expect(html).not.toContain(payment.id);
+        expect(html).not.toContain(retry.refundCase!);
+        expect(toHistory(html)).toEqual({});
+      }
+      expect(requests).toHaveLength(beforeRetry);
+      expect(walletReads).toEqual([]);
+    });
+
+    it('does not use a retry link to open a wallet payment while the case owner is unavailable', async () => {
+      const retry = await interruptedRecheck(503);
+      const beforeReturn = requests.length;
+      const html = await wallet(retry);
+      expect(html).toContain('اطلاعات پرداخت این پرونده در دسترس نیست.');
+      expect(html).not.toContain(retry.refundCase!);
+      expect(html).not.toMatch(/PAY-|TXN-|private-|بازگشت به پرونده|بازپرداخت تکمیل شد/);
+      expect(requests.slice(beforeReturn).map(({ url }) => url.pathname)).toEqual([detailPath(0)]);
+      expect(
+        walletReads.some(
+          ({ url }) =>
+            url.pathname.startsWith('/v1/payment-intents') || url.pathname === creditPath,
+        ),
+      ).toBe(false);
+    });
+
     it('reopens the selected pending payment with its fresh gateway status', async () => {
-      detailResponse = {
-        ...active,
-        task: { ...active.task, status: 'PENDING', escalatedAt: null },
-        resolutions: [],
-      };
+      detailResponse = waiting;
       const origin = await fromWallet();
       const target = toHistory(await render(origin));
       expect(target).toEqual(origin);
@@ -998,12 +1127,7 @@ describe('payment from a reconciliation case', () => {
       'REFUND_DECLINED_RELEASE_PENDING',
     ])('follows a %s payment while the refund is still pending', async (failureReason) => {
       paymentRows = [{ ...refund, failureReason }];
-      detailResponse = {
-        ...active,
-        failureReason,
-        task: { ...active.task, status: 'PENDING', escalatedAt: null },
-        resolutions: [],
-      };
+      detailResponse = { ...waiting, failureReason };
       const html = await render(await fromWallet());
       expect(html).toContain('در انتظار بررسی است');
       expect(html).toContain(readOnly);
@@ -1063,6 +1187,7 @@ describe('payment from a reconciliation case', () => {
       const html = await render(await fromWallet());
       expect(html).toContain(message);
       expect(html).not.toContain(readOnly);
+      expect(html).not.toContain('<form');
       expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0)]);
     });
 
@@ -1078,15 +1203,23 @@ describe('payment from a reconciliation case', () => {
       [401, 'دسترسی ندارید'],
       [403, 'دسترسی ندارید'],
       [404, missing],
-      [503, malformed],
+      [409, malformed],
     ] as const)(
-      'handles a %i from the owner without falling back to the queue',
+      'withholds the case and retry on a %i recheck without falling back to the queue',
       async (code, message) => {
+        const recheck = getFormFields(await render(await fromWallet()), refreshLabel);
         detailStatus = code;
-        const html = await render(await fromWallet());
+        const html = await render(recheck);
         expect(html).toContain(message);
         expect(html).not.toContain(payment.id);
-        expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0)]);
+        expect(html).not.toContain('<form');
+        expect(html).not.toContain(recheck.refundCase!);
+        expect(toHistory(html)).toEqual({});
+        expect(requests.map(({ url }) => url.pathname)).toEqual([
+          detailPath(0),
+          DISCLOSURE,
+          detailPath(0),
+        ]);
       },
     );
 
