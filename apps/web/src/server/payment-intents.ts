@@ -94,11 +94,17 @@ const intent = z
 type Payment = z.infer<typeof intent>;
 type PaymentWallet = Pick<Wallet, 'id' | 'organizationId' | 'currency'>;
 export type PaymentRow = Pick<Payment, 'id' | 'createdAt' | 'amountMinor' | 'progress'>;
+type PostingEvidence =
+  | {
+      readonly originalCredit: 'POSTED';
+      readonly verifiedTransactionId: string;
+      readonly refundJournal: Payment['refundJournal'] | null;
+    }
+  | { readonly originalCredit: 'UNVERIFIED'; readonly refundJournal: 'UNVERIFIED' | null }
+  | { readonly originalCredit: null; readonly refundJournal: null };
 export type PaymentDetail = PaymentRow &
-  Pick<Payment, 'capturedAt' | 'refundedAt'> & {
-    readonly originalCredit: 'POSTED' | 'UNVERIFIED' | null;
-    readonly refundJournal: 'POSTED' | 'UNVERIFIED' | null;
-  };
+  Pick<Payment, 'capturedAt' | 'refundedAt'> &
+  PostingEvidence;
 export interface PaymentPage {
   readonly items: readonly PaymentRow[];
   readonly cursor?: string;
@@ -134,14 +140,16 @@ function sameInstant(left: string, right: string): boolean {
 
 // ADR-064: a refund reverses the journal. The original top-up remains SETTLED.
 // Even a platform reader must prove the credit belongs to this wallet's tenant.
-async function originalCredit(
-  session: WebSession,
-  payment: Payment,
-): Promise<PaymentDetail['originalCredit']> {
+async function postingEvidence(session: WebSession, payment: Payment): Promise<PostingEvidence> {
   const { transactionId, capturedAt } = payment;
-  if (!transactionId || !capturedAt) return null;
+  if (!transactionId || !capturedAt) return { originalCredit: null, refundJournal: null };
+  const refunded = payment.progress === 'REFUNDED';
+  const unverified: PostingEvidence = {
+    originalCredit: 'UNVERIFIED',
+    refundJournal: refunded ? 'UNVERIFIED' : null,
+  };
   const result = await fetchTransaction(session, transactionId);
-  if (result.kind !== 'OK') return 'UNVERIFIED';
+  if (result.kind !== 'OK') return unverified;
   const tx = result.data;
   return tx.organizationId === payment.organizationId &&
     tx.counterpartyOrganizationId === null &&
@@ -157,8 +165,12 @@ async function originalCredit(
     tx.settledAt !== null &&
     sameInstant(tx.settledAt, capturedAt) &&
     sameInstant(tx.occurredAt, capturedAt)
-    ? 'POSTED'
-    : 'UNVERIFIED';
+    ? {
+        originalCredit: 'POSTED',
+        verifiedTransactionId: tx.id,
+        refundJournal: refunded ? payment.refundJournal : null,
+      }
+    : unverified;
 }
 
 function readFailure(error: unknown): ReadResult<never> {
@@ -197,16 +209,14 @@ export async function fetchPaymentIntent(
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
     const { capturedAt, refundedAt } = parsed.data;
-    const credit = await originalCredit(session, parsed.data);
-    const refundJournal = credit === 'POSTED' ? parsed.data.refundJournal : 'UNVERIFIED';
+    const evidence = await postingEvidence(session, parsed.data);
     return {
       kind: 'OK',
       data: {
         ...displayRow(parsed.data),
         capturedAt,
         refundedAt,
-        originalCredit: credit,
-        refundJournal: parsed.data.progress === 'REFUNDED' ? refundJournal : null,
+        ...evidence,
       },
     };
   } catch (error) {

@@ -20,6 +20,7 @@ import {
   Section,
   TableScroll,
 } from '@/ui';
+import { walletFilters } from './transaction-navigation';
 
 const HISTORY = '/wallet#payment-history';
 export const PAYMENT_REFRESH_FORM_ID = 'wallet-payment-refresh';
@@ -33,8 +34,12 @@ const labels: Record<Progress, string> = {
   REFUND_UNKNOWN: 'نتیجهٔ بازپرداخت هنوز مشخص نیست',
   REFUNDED_NOT_REVERSED: 'بازپرداخت تأیید شد، در انتظار ثبت سند برگشت در دفتر کل',
   REFUND_DECLINED_RELEASE_PENDING: 'بازپرداخت رد شد و مبلغ هنوز آزاد نشده است',
-  REFUNDED: 'بازپرداخت تکمیل شد',
+  REFUNDED: 'بازپرداخت در سامانه گزارش شده است',
 };
+
+function progressLabel(progress: Progress, journal?: PaymentDetail['refundJournal']): string {
+  return progress === 'REFUNDED' && journal === 'POSTED' ? 'بازپرداخت تکمیل شد' : labels[progress];
+}
 
 function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
   function count(...states: Progress[]): number {
@@ -69,9 +74,13 @@ function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
   );
 }
 
-const reportedRefund = 'بازپرداخت در سامانه گزارش شده است';
-
-function PaymentDetailView({ result }: { result: ReadResult<PaymentDetail> }): JSX.Element {
+function PaymentDetailView({
+  result,
+  transactionHref,
+}: {
+  result: ReadResult<PaymentDetail>;
+  transactionHref: (id: string) => string;
+}): JSX.Element {
   switch (result.kind) {
     case 'FORBIDDEN':
     case 'NOT_FOUND':
@@ -116,9 +125,16 @@ function PaymentDetailView({ result }: { result: ReadResult<PaymentDetail> }): J
           )}
           <p>مبلغ {formatMoney(row.amountMinor)}</p>
           <p role="status" className="font-semibold">
-            {row.refundJournal === 'UNVERIFIED' ? reportedRefund : labels[row.progress]}
+            {progressLabel(row.progress, row.refundJournal)}
           </p>
-          {row.originalCredit === 'POSTED' && <p>افزایش موجودی کیف پول بابت این پرداخت ثبت شد.</p>}
+          {row.originalCredit === 'POSTED' && (
+            <>
+              <p>افزایش موجودی کیف پول بابت این پرداخت ثبت شد.</p>
+              <ButtonLink tone="secondary" href={transactionHref(row.verifiedTransactionId)}>
+                مشاهدهٔ تراکنش اصلی افزایش موجودی
+              </ButtonLink>
+            </>
+          )}
           {row.originalCredit === 'UNVERIFIED' && (
             <Alert>ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.</Alert>
           )}
@@ -141,6 +157,7 @@ function Rows({
   selected?: PaymentSelection;
   openHref: (id: string) => string;
 }): JSX.Element {
+  const detail = selected?.result.kind === 'OK' ? selected.result.data : undefined;
   switch (result.kind) {
     case 'FORBIDDEN':
       return <NoAccessState />;
@@ -180,12 +197,10 @@ function Rows({
                   <td className="p-3">{formatJalaliDateTime(row.createdAt)}</td>
                   <td className="p-3">{formatMoney(row.amountMinor)}</td>
                   <td className="p-3">
-                    {row.progress === 'REFUNDED' &&
-                    selected?.id === row.id &&
-                    (selected.result.kind !== 'OK' ||
-                      selected.result.data.refundJournal !== 'POSTED')
-                      ? reportedRefund
-                      : labels[row.progress]}
+                    {progressLabel(
+                      row.progress,
+                      detail?.id === row.id ? detail.refundJournal : undefined,
+                    )}
                   </td>
                   <td className="p-3">
                     <ButtonLink
@@ -228,8 +243,7 @@ export function PaymentHistory({
   refreshRequested: boolean;
 }): JSX.Element {
   const page = result.kind === 'OK' ? result.data : undefined;
-  const { status, transactionType, cursor } = transactions;
-  const filters = { status, transactionType, cursor };
+  const filters = walletFilters(transactions);
   const unresolved = mode === 'unresolved';
   const pendingRefund = mode === 'pendingRefund';
   const filter = {
@@ -292,7 +306,17 @@ export function PaymentHistory({
       }
     >
       {restarted && <Alert>فهرست تغییر کرده است. صفحهٔ اول دوباره بارگذاری شد.</Alert>}
-      {selection && <PaymentDetailView result={selection.result} />}
+      {selection && (
+        <PaymentDetailView
+          result={selection.result}
+          transactionHref={(id) =>
+            contextHref(context, `/transactions/${encodeURIComponent(id)}`, {
+              from: 'wallet',
+              ...filters,
+            })
+          }
+        />
+      )}
       {page && page.items.length > 0 && <RefundSummary items={page.items} />}
       <Rows
         result={result}
