@@ -77,22 +77,27 @@ const COMPARE_PRICES = 'compare';
 const COMPARE_ANSWERS = 'finalists';
 const RETRYABLE_READ_STATUSES = new Set([408, 429]);
 
+type ReadFailure = Extract<ReadResult<unknown>, { correlationId: string }>;
+
+function isRetryableRead(failure: ReadFailure): boolean {
+  return (
+    failure.kind === 'UNAVAILABLE' &&
+    (RETRYABLE_READ_STATUSES.has(failure.status) || (failure.status >= 500 && failure.status < 600))
+  );
+}
+
 function RfqReadFailure({
   failure,
   description,
   staleContext = false,
 }: {
-  failure: Extract<ReadResult<unknown>, { correlationId: string }>;
+  failure: ReadFailure;
   description: string;
   staleContext?: boolean;
 }): React.JSX.Element {
   // Refresh repeats the audited reads. Never offer it for a rejected context,
   // a denied request or inconsistent data (including a still-sealed review).
-  if (
-    !staleContext &&
-    failure.kind === 'UNAVAILABLE' &&
-    (RETRYABLE_READ_STATUSES.has(failure.status) || (failure.status >= 500 && failure.status < 600))
-  ) {
+  if (!staleContext && isRetryableRead(failure)) {
     return <ProcurementReadError description={description} correlationId={failure.correlationId} />;
   }
   return (
@@ -124,7 +129,7 @@ const openingQuery = z.strictObject({ side: z.literal('BUYER'), opening: z.liter
 type BuyerPanelHref = (
   panel:
     | { review: '1'; assess?: '1' }
-    | { approvals: string; resumeEvaluation?: string }
+    | { approvals: string; resumeEvaluation?: string; retryApprovals?: '1' }
     | { evaluation: '1'; ranked?: string }
     | { evaluation: ComparisonMode },
 ) => string;
@@ -184,8 +189,11 @@ export default async function RfqPage(props: {
       ...origin,
       ...panel,
     });
-  const approvalPanelHref = (approvals: string, resumeEvaluation?: string): string =>
-    buyerPanelHref({ approvals, resumeEvaluation }) + '#rfq-approvals';
+  const approvalPanelHref = (
+    approvals: string,
+    resumeEvaluation?: string,
+    retryApprovals?: '1',
+  ): string => buyerPanelHref({ approvals, resumeEvaluation, retryApprovals }) + '#rfq-approvals';
   const canViewApprovals =
     result.kind === 'OK' && side === 'BUYER' && canReadRfqApprovalStatus(session, result.data);
   const canEvaluate =
@@ -232,6 +240,16 @@ export default async function RfqPage(props: {
           query.resumeEvaluation,
           evaluationReturn,
         )?.panel
+      : undefined;
+  // A fragment-only navigation would just scroll. Alternate a fixed flag so even a
+  // second retry issues a GET, keeping only the verified return link and selection.
+  const approvalRetryHref =
+    canViewApprovals && typeof approvalSelection === 'string'
+      ? approvalPanelHref(
+          approvalSelection,
+          resume && typeof query.resumeEvaluation === 'string' ? query.resumeEvaluation : undefined,
+          query.retryApprovals === '1' ? undefined : '1',
+        )
       : undefined;
   return (
     <AppShell
@@ -366,6 +384,7 @@ export default async function RfqPage(props: {
                       result.data,
                       approvalSelection,
                       approvalPanelHref,
+                      approvalRetryHref,
                     )}
                   </div>
                 ) : (
@@ -430,16 +449,25 @@ async function approvalProgress(
   rfq: RfqDetail,
   selection: string | string[],
   approvalPanelHref: (approvals: string) => string,
+  retryHref: string | undefined,
 ): Promise<React.JSX.Element> {
   const result = await fetchRfqApprovalStatus(session, rfq, selection);
   if (result.kind === 'NOT_FOUND')
     return <Alert tone="warning">شرایط ثبت‌شده برای این رسید در دسترس نیست.</Alert>;
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
     return (
-      <ProcurementReadError
-        description="مراحل تأیید خوانده نشد. دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <>
+        <ErrorState
+          className="wrap-anywhere"
+          description="مراحل تأیید خوانده نشد."
+          correlationId={result.correlationId}
+        />
+        {retryHref && isRetryableRead(result) && (
+          <ButtonLink tone="secondary" href={retryHref}>
+            بررسی دوباره مراحل تأیید
+          </ButtonLink>
+        )}
+      </>
     );
   if (result.kind !== 'OK')
     return <Alert tone="warning">دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.</Alert>;
