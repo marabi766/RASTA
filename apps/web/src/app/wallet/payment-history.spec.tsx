@@ -73,6 +73,7 @@ const creditPosted = 'افزایش موجودی کیف پول بابت این پ
 const creditUnknown = 'ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.';
 const reversalPosted = 'سند برگشت این پرداخت در دفتر کل ثبت شد.';
 const reversalUnknown = 'ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.';
+const reportedRefund = 'بازپرداخت در سامانه گزارش شده است';
 
 function session(organizationId = 'ORG-A', roles = ['ORGANIZATION_ADMIN']): WebSession {
   return {
@@ -175,12 +176,11 @@ function expectRefundCounts(html: string, provider: string, ledger: string, rele
   ]);
 }
 
-it('refreshes the same simulated payment without claiming completion before the ledger reversal', async () => {
-  const complete = 'بازپرداخت تکمیل شد';
+it('reports refund progress without claiming a reversal from the history list alone', async () => {
   for (const [failureReason, label] of [
     ['REFUND_UNKNOWN', 'نتیجهٔ بازپرداخت هنوز مشخص نیست'],
     ['REFUNDED_NOT_REVERSED', 'بازپرداخت تأیید شد، در انتظار ثبت سند برگشت'],
-    [null, complete],
+    [null, reportedRefund],
   ] as const) {
     items = [
       {
@@ -189,12 +189,13 @@ it('refreshes the same simulated payment without claiming completion before the 
         ...(failureReason === null && {
           status: 'REFUNDED',
           refundedAt: '2026-10-10T12:00:00.000Z',
+          refundJournal: 'POSTED',
         }),
       },
     ];
     const html = await render({ ctx: pageContext(session()) });
     expect(html).toContain(label);
-    expect(html.includes(complete)).toBe(failureReason === null);
+    expect(html).not.toMatch(/بازپرداخت تکمیل شد|سند برگشت این پرداخت در دفتر کل ثبت شد|TXN-A/);
     expect(html).toContain('شبیه‌سازی');
     expect(html).toContain(formatMoney(payment.amountMinor));
     expect(html).toContain('method="get"');
@@ -360,7 +361,15 @@ function creditReads(): string[] {
     .map(({ url }) => url.pathname + url.search);
 }
 
-it('returns only the credit verdict alongside the selected payment display fields', async () => {
+function expectOriginalCreditLink(html: string, filters = ''): void {
+  const query = `from=wallet${filters}&ctx=${pageContext(session())}`;
+  const href = `href="/transactions/TXN-A?${query.replaceAll('&', '&amp;')}"`;
+  expect(html.match(/href="\/transactions\/[^"]+"/g)).toEqual([href]);
+  expect(html).toContain('مشاهدهٔ تراکنش اصلی افزایش موجودی');
+  expect(html.replace(href, '')).not.toMatch(/TXN-A|private-reference|private-actor|JRN-PRIVATE/);
+}
+
+it('exposes the verified transaction ID only on the selected payment detail', async () => {
   const row = { id: payment.id, amountMinor: payment.amountMinor, createdAt, progress: 'CAPTURED' };
   expect(await fetchPaymentIntents(session(), wallet)).toEqual({
     kind: 'OK',
@@ -374,6 +383,7 @@ it('returns only the credit verdict alongside the selected payment display field
       capturedAt: createdAt,
       refundedAt: null,
       originalCredit: 'POSTED',
+      verifiedTransactionId: topUp.id,
       refundJournal: null,
     },
   });
@@ -414,7 +424,7 @@ it.each([
   expect(html).toContain(creditUnknown);
   expect(html).not.toContain(creditPosted);
   expect(html).not.toContain(formatMoney('9007199254740992'));
-  expect(html).not.toMatch(/TXN-|ORG-B|PAY-B|private-actor|بازپرداخت تکمیل شد/);
+  expect(html).not.toMatch(/\/transactions\/|TXN-|ORG-B|PAY-B|private-actor|بازپرداخت تکمیل شد/);
 });
 
 it.each([401, 403, 404, 503])(
@@ -427,7 +437,9 @@ it.each([401, 403, 404, 503])(
     expect(html).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
     expect(html).toContain(creditUnknown);
     expect(html).not.toContain(creditPosted);
-    expect(html).not.toMatch(/PRIVATE_CODE|TXN-A|بازپرداخت تکمیل شد|method="post"/i);
+    expect(html).not.toMatch(
+      /\/transactions\/|PRIVATE_CODE|TXN-A|بازپرداخت تکمیل شد|method="post"/i,
+    );
     expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
     expectReadOnlyRequests();
   },
@@ -446,23 +458,42 @@ it.each([undefined, null, 'UNVERIFIED', 'JRN-PRIVATE', { status: 'POSTED' }])(
     detailResponse = () => Response.json(row);
     const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
     expect(html).toContain(creditPosted);
+    expectOriginalCreditLink(html);
     expect(html).toContain(reversalUnknown);
     expect(html).not.toContain(reversalPosted);
-    expect(html).not.toMatch(/JRN-PRIVATE|TXN-A|بازپرداخت تکمیل شد|زمان تکمیل بازپرداخت/);
+    expect(html).toContain(reportedRefund);
+    expect(html).not.toMatch(/بازپرداخت تکمیل شد|زمان تکمیل بازپرداخت/);
     expectReadOnlyRequests();
   },
 );
 
-it('withholds reversal confirmation when the original credit belongs to another tenant', async () => {
+it('withholds the link and reversal when the original credit belongs to another tenant', async () => {
   items = [];
   detailResponse = () =>
     Response.json({ ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' });
   transactionResponse = () => Response.json({ ...topUp, organizationId: 'ORG-B' });
   const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
   expect(html).toContain(creditUnknown);
+  expect(html).not.toContain(creditPosted);
   expect(html).toContain(reversalUnknown);
   expect(html).not.toContain(reversalPosted);
-  expect(html).not.toMatch(/ORG-B|TXN-A|بازپرداخت تکمیل شد/);
+  expect(html).not.toMatch(/\/transactions\/|ORG-B|TXN-A|بازپرداخت تکمیل شد/);
+  expectReadOnlyRequests();
+});
+
+it('confirms only the selected reversal and reads only its original credit', async () => {
+  const row = { ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' };
+  items = [{ ...row, id: 'PAY-B', transactionId: 'TXN-B' }, row];
+  detailResponse = () => Response.json(row);
+  const html = await render({ ctx: pageContext(session()), paymentId: payment.id });
+  expectOriginalCreditLink(html);
+  expect(html).toContain(reversalPosted);
+  expect(html).not.toContain('TXN-B');
+  const rows = html.split('<tbody>')[1]?.split('</tbody>')[0]?.split('</tr>');
+  expect(rows?.[0]).toContain(reportedRefund);
+  expect(rows?.[1]).toContain('بازپرداخت تکمیل شد');
+  expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+  expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
   expectReadOnlyRequests();
 });
 
@@ -501,8 +532,12 @@ it('reopens the same payment after fixture reconciliation removes it from pendin
   expect(after).not.toContain('در انتظار ثبت سند برگشت');
   for (const html of [before, after]) {
     expect(html).toContain(creditPosted);
+    expectOriginalCreditLink(
+      html,
+      '&status=SETTLED&transactionType=WALLET_TOP_UP&cursor=TXN-OTHER',
+    );
     expect(html).toContain(formatMoney(payment.amountMinor));
-    expect(html).not.toMatch(/REFUNDED|private-reference|TXN-A|method="post"/i);
+    expect(html).not.toMatch(/REFUNDED|method="post"/i);
   }
   const allLink = after.match(/href="([^"]+)"[^>]*>\s*نمایش همهٔ سوابق\s*<\/a>/)?.[1];
   expect(allLink).toBeDefined();
@@ -585,6 +620,7 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
   const opened = await render(selected);
   expect(opened).toContain('در انتظار تعیین نتیجهٔ پرداخت');
   expect(opened).not.toContain(creditPosted);
+  expect(opened).not.toContain('/transactions/');
   expect(opened).not.toMatch(/زمان تأیید پرداخت|زمان تکمیل بازپرداخت/);
   expect(creditReads()).toEqual([]);
   expect(opened).not.toMatch(/موجودی افزایش یافت|CAPTURED_|private-reference|method="post"/i);
@@ -596,16 +632,40 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
   const outcome = await render(refresh);
   expect(outcome).not.toContain('name="paymentRefresh"');
   expect(outcome).toContain(creditPosted);
+  expectOriginalCreditLink(outcome, '&status=SETTLED&cursor=TXN-OTHER');
   expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
   expect(outcome).toContain(`زمان تأیید پرداخت ${formatJalaliDateTime(payment.capturedAt)}`);
   expect(outcome).not.toContain('زمان تکمیل بازپرداخت');
   expect(outcome).toContain(formatMoney(payment.amountMinor));
-  expect(outcome).not.toMatch(/private-reference|TXN-A|method="post"/i);
+  expect(outcome).not.toMatch(/method="post"/i);
   expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
   expectReadOnlyRequests();
 });
 
 const unavailable = (): Response => Response.json({ message: 'PRIVATE_CODE' }, { status: 503 });
+
+it('drops previously verified evidence when the wallet transaction becomes unavailable', async () => {
+  const query = { ctx: pageContext(session()), paymentId: payment.id };
+  const row = { ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' };
+  items = [row];
+  detailResponse = () => Response.json(row);
+  const confirmed = await render(query);
+  expectOriginalCreditLink(confirmed);
+  expect(confirmed).toContain(reversalPosted);
+
+  transactionResponse = unavailable;
+  const failed = await render({ ...query, paymentRefresh: 'true' });
+  expect(failed).toContain(creditUnknown);
+  expect(failed).toContain(reversalUnknown);
+  expect(failed).toContain(reportedRefund);
+  expect(failed).not.toContain(creditPosted);
+  expect(failed).not.toContain(reversalPosted);
+  expect(failed).not.toMatch(
+    /\/transactions\/|TXN-A|بازپرداخت تکمیل شد|زمان تکمیل بازپرداخت|PRIVATE_CODE/,
+  );
+  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+  expectReadOnlyRequests();
+});
 
 it('withholds completion on a failed detail refresh even when history still reports a refund', async () => {
   const query = { ctx: pageContext(session()), paymentId: payment.id };
@@ -618,14 +678,16 @@ it('withholds completion on a failed detail refresh even when history still repo
   detailResponse = unavailable;
   const failed = await render({ ...query, paymentRefresh: 'true' });
   expect(failed).toContain('تلاش دوباره برای دریافت وضعیت پرداخت');
-  expect(failed).toContain('بازپرداخت در سامانه گزارش شده است');
+  expect(failed).toContain(reportedRefund);
   expect(failed).not.toContain(reversalPosted);
   expect(failed).not.toContain(creditPosted);
+  expect(failed).not.toContain('/transactions/');
   expect(failed).not.toMatch(/بازپرداخت تکمیل شد|زمان تکمیل بازپرداخت|PRIVATE_CODE/);
   expect(creditReads()).toHaveLength(1);
 
   detailResponse = confirmed;
   const recovered = await render(query);
+  expectOriginalCreditLink(recovered);
   expect(recovered).toContain(reversalPosted);
   expect(recovered).toContain('بازپرداخت تکمیل شد');
   expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
@@ -1044,7 +1106,8 @@ it('shows zero counts for completed refunds and ordinary payments, and no summar
   ];
   const html = await render();
   expectRefundCounts(html, '۰', '۰', '۰');
-  expect(html).toContain('بازپرداخت تکمیل شد');
+  expect(html).toContain(reportedRefund);
+  expect(html).not.toContain('بازپرداخت تکمیل شد');
   items = [];
   const empty = await render();
   expect(empty).toContain('درخواستی برای نمایش وجود ندارد');
@@ -1076,7 +1139,8 @@ it('requests only open payments and unfinished refunds, then restores all histor
   expectRefundCounts(all, '۲', '۱', '۱');
   expect(all).toContain('درخواست بازپرداخت در حال بررسی است');
   expect(all).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
-  expect(all).toContain('بازپرداخت تکمیل شد');
+  expect(all).toContain(reportedRefund);
+  expect(all).not.toContain('بازپرداخت تکمیل شد');
   expect(all).not.toMatch(/PRIVATE_CODE|private-reference|CAPTURED_|REFUND_|REFUNDED/);
   expect(all).toContain(`href="/wallet?unresolved=true&amp;ctx=${ctx}#payment-history"`);
   const filtered = await render({ ctx, unresolved: 'true' });
