@@ -23,7 +23,7 @@ const ENABLED = [
 const REWARDS = '/v1/rewards/me';
 const DISABLED = ['/v1/warehouses', '/v1/insurance-policies'];
 
-for (const scenario of /** @type {const} */ (['good', 'misrouted', '503'])) {
+for (const scenario of /** @type {const} */ (['good', 'misrouted', 'exposed', '503'])) {
   test(`${scenario} candidate selects the expected profile and routes without changing tenant bytes`, async () => {
     /** @type {Array<{active: ReturnType<typeof selection>, entry: number, data: Buffer}>} */
     const states = [];
@@ -58,6 +58,7 @@ for (const scenario of /** @type {const} */ (['good', 'misrouted', '503'])) {
       candidateStatus: scenario === '503' ? 503 : 200,
       restored: accepted ? null : 'previous',
       ...(scenario === 'misrouted' ? { failedRoute: REWARDS } : {}),
+      ...(scenario === 'exposed' ? { failedRoute: '/v1/warehouses' } : {}),
       enabled: accepted ? [...ENABLED, REWARDS] : ENABLED,
       disabled: accepted ? DISABLED : [REWARDS, ...DISABLED],
     });
