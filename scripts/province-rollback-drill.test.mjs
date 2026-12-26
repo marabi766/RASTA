@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
+import { fixtureGitEnv } from './fixture-git-env.mjs';
 import { offlineRecovery } from './province-offline-recovery.mjs';
 import { rollbackProvinceDrill } from './province-rollback-drill.mjs';
 
@@ -43,7 +44,7 @@ function checkoutRevision() {
   return childProcess
     .execFileSync('git', ['--no-replace-objects', 'rev-parse', 'HEAD'], {
       cwd: import.meta.dirname,
-      env: {},
+      env: fixtureGitEnv(),
       encoding: 'utf8',
     })
     .trim();
