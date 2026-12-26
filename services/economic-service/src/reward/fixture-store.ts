@@ -1,13 +1,15 @@
 import { isUtf8 } from 'node:buffer';
 import { lstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isUint8Array } from 'node:util/types';
 import { organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
-import { maxPendingFixtureBytes, type PendingFixtureStore } from '../src/reward/fixture-journal';
-import { canAccessPurchaseReservation } from '../src/reward/purchase-reservation.repository';
+import { maxPendingFixtureBytes, type PendingFixtureStore } from './fixture-journal';
+import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 
+// Keep the same private fixture location across source and compiled test runs.
+const fixtureRoot = resolve(__dirname, '../../test');
 const prefix = '.reward-fixture-';
 const busyTimeoutMs = 2_000;
 const privateFileMode = 0o600;
@@ -17,21 +19,21 @@ export const pendingFixtureFile = 'pending.sqlite';
 // Only private, synthetic test fixtures. Reopening must never provision a
 // replacement database if the original directory or file has been lost.
 function withDatabase<T>(directory: string, operation: (db: DatabaseSync) => T): T {
+  // Only accept the exact handle returned by createPendingFixtureDirectory.
+  // A trailing separator can make lstat follow a directory symlink.
   if (
     process.env.NODE_ENV !== 'test' ||
-    dirname(directory) !== __dirname ||
-    !basename(directory).startsWith(prefix)
+    directory !== join(fixtureRoot, basename(directory)) ||
+    !basename(directory).startsWith(prefix) ||
+    !lstatSync(fixtureRoot).isDirectory()
   )
     throw new Error('Invalid reward fixture directory');
-  const file = join(directory, pendingFixtureFile);
   const parent = lstatSync(directory);
+  if (!parent.isDirectory() || (parent.mode & groupOrOther) !== 0)
+    throw new Error('Unsafe reward fixture directory');
+  const file = join(directory, pendingFixtureFile);
   const entry = lstatSync(file);
-  if (
-    !parent.isDirectory() ||
-    !entry.isFile() ||
-    entry.nlink !== 1 ||
-    ((parent.mode | entry.mode) & groupOrOther) !== 0
-  )
+  if (!entry.isFile() || entry.nlink !== 1 || (entry.mode & groupOrOther) !== 0)
     throw new Error('Unsafe reward fixture storage');
 
   const db = new DatabaseSync(file, { timeout: busyTimeoutMs });
@@ -43,11 +45,14 @@ function withDatabase<T>(directory: string, operation: (db: DatabaseSync) => T):
   }
 }
 
-/** The test owns this temporary directory and removes it after all restarts. */
+/** Explicit opt-in for synthetic data. Retain the returned directory across
+ * restarts and remove it only when the fixture is finished. */
 export function createPendingFixtureDirectory(): string {
   if (process.env.NODE_ENV !== 'test') throw new Error('Reward fixtures require test mode');
-  const directory = mkdtempSync(join(__dirname, prefix));
+  let directory: string | undefined;
   try {
+    if (!lstatSync(fixtureRoot).isDirectory()) throw new Error('Invalid reward fixture root');
+    directory = mkdtempSync(join(fixtureRoot, prefix));
     writeFileSync(join(directory, pendingFixtureFile), '', { flag: 'wx', mode: privateFileMode });
     withDatabase(directory, (db) =>
       db.exec(
@@ -56,7 +61,7 @@ export function createPendingFixtureDirectory(): string {
     );
     return directory;
   } catch {
-    rmSync(directory, { recursive: true, force: true });
+    if (directory) rmSync(directory, { recursive: true, force: true });
     throw new Error('Cannot initialize reward fixture storage');
   }
 }
@@ -75,6 +80,15 @@ const fixtureRow = z.strictObject({
   pending: record.nullable(),
   purchases: record.nullable(),
   issuances: record.nullable(),
+});
+const postingChange = z.strictObject({
+  expected: z.string().nullable(),
+  record: z.string().nullable(),
+});
+const postingChanges = z.strictObject({
+  purchases: postingChange.optional(),
+  issuances: postingChange.optional(),
+  replacePending: z.string().optional(),
 });
 type FixtureRow = z.infer<typeof fixtureRow>;
 const empty: FixtureRow = { pending: null, purchases: null, issuances: null };
@@ -98,12 +112,17 @@ function load(
   if (!result) return { raw: null, row: empty };
   const raw = result.record;
   if (!isUint8Array(raw) || !isUtf8(raw)) throw new Error('Invalid reward fixture storage');
-  const row = fixtureRow.parse(JSON.parse(Buffer.from(raw).toString()));
-  if (isEmpty(row)) throw new Error('Empty reward fixture storage');
+  const encoded = Buffer.from(raw).toString();
+  const row = fixtureRow.parse(JSON.parse(encoded));
+  // Duplicate keys could otherwise mask a committed history as an empty one.
+  if (isEmpty(row) || JSON.stringify(row) !== encoded)
+    throw new Error('Invalid reward fixture storage');
   return { raw, row };
 }
 
-/** Each write commits in one SQLite statement. No lock spans owner reads or replay. */
+/** Pass explicitly to RewardFixtureJournal for local tests. Each mutation
+ * compares the whole tenant row and commits in one SQLite statement. No lock
+ * spans owner reads or replay. Opening a handle never creates a database. */
 export function openPendingFixtureStore(directory: string): PendingFixtureStore {
   function access<T>(organizationId: string, denied: T, operation: (db: DatabaseSync) => T): T {
     if (
@@ -173,10 +192,11 @@ export function openPendingFixtureStore(directory: string): PendingFixtureStore 
         row.pending && row.pending === expected ? { ...row, pending: null } : null,
       );
     },
-    savePostings(organizationId, pending, changes) {
+    savePostings(organizationId, pending, input) {
       return update(organizationId, (row) => {
-        if (!row.pending || row.pending !== pending || (!changes.purchases && !changes.issuances))
-          return null;
+        if (!row.pending || row.pending !== pending) return null;
+        const changes = postingChanges.safeParse(input).data;
+        if (!changes?.purchases && !changes?.issuances) return null;
         const next = { ...row, pending: changes.replacePending ?? row.pending };
         for (const key of ['purchases', 'issuances'] as const) {
           const change = changes[key];

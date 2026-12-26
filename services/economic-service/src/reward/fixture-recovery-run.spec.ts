@@ -12,13 +12,10 @@ import {
   system,
   userId,
 } from '../../test/reward-fixture-recovery.fixture';
-import {
-  createPendingFixtureDirectory,
-  openPendingFixtureStore,
-} from '../../test/reward-pending-store.fixture';
 import { ECONOMIC_TOPIC, SERVICE_NAME } from '../config/env';
 import { RewardFixtureJournal } from './fixture-journal';
 import { RewardFixtureRecovery } from './fixture-recovery';
+import { createPendingFixtureDirectory, openPendingFixtureStore } from './fixture-store';
 import {
   IssuancePostingFixtureStore,
   IssuancePostingSimulation,
