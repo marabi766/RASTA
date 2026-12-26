@@ -20,7 +20,7 @@ import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
 import { createInsuranceService, InsuranceService } from './insurance.service';
 import { insuranceSimulationBodySchema } from './new-sale-issuance';
-import { fixtureVerification } from './policy-verification';
+import { fixtureVerification, type PolicyVerificationAdapter } from './policy-verification';
 import {
   countsForCurrentOwner,
   DEFAULT_TRANSFER_INSURANCE_POLICY,
@@ -135,6 +135,7 @@ function service(
   warningDays = 30,
   transfer: TransferInsurancePolicy = { coveragesFollowingVehicle: [] },
   quotes?: InsuranceQuoteComparison,
+  verification?: PolicyVerificationAdapter,
 ): InsuranceService {
   const selection = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile);
   const repository = {
@@ -145,11 +146,18 @@ function service(
     policyCountsForCurrentOwner: (generation: number, row: typeof policy) =>
       countsForCurrentOwner(row, generation, transfer),
   } as unknown as AssetService;
-  if (quotes) return new InsuranceService(repository, assets, warningDays, selection, quotes);
-  return createInsuranceService(repository, assets, {
-    EXPIRY_WARNING_DAYS: warningDays,
-    RASTA_PROVINCE_PROFILE: selection,
-  });
+  if (quotes)
+    return new InsuranceService(repository, assets, warningDays, selection, quotes, verification);
+  return createInsuranceService(
+    repository,
+    assets,
+    { EXPIRY_WARNING_DAYS: warningDays, RASTA_PROVINCE_PROFILE: selection },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    verification,
+  );
 }
 
 describe('asynchronous local comparisons', () => {
@@ -623,6 +631,7 @@ describe('GET insurance-quotes', () => {
 
     beforeEach(() => {
       lookup.mockClear();
+      insurance = service(enabled, undefined, undefined, undefined, fixtureVerification);
       context = {
         ...actor,
         organizationId: scope.organizationId,
@@ -654,6 +663,22 @@ describe('GET insurance-quotes', () => {
       });
       expect(response.text).not.toMatch(/organizationId|ownershipGeneration|private-marker|ORG_B/);
     }
+
+    it('never checks a known seed without explicit opt-in through the factory or constructor', async () => {
+      insurance = service(enabled);
+      await readVerification('UNAVAILABLE');
+      insurance = service(enabled, undefined, undefined, new FixtureInsuranceComparison());
+      await readVerification('UNAVAILABLE');
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it('does not fall back to a known seed when local evidence is missing', async () => {
+      const missing = jest.fn().mockResolvedValue(undefined);
+      insurance = service(enabled, undefined, undefined, undefined, { lookup: missing });
+      await readVerification('UNAVAILABLE');
+      expect(missing.mock.calls).toStrictEqual([[scope]]);
+      expect(lookup).not.toHaveBeenCalled();
+    });
 
     it('repeats a scoped match without sending terms, money or changing cancellation', async () => {
       await readVerification('MATCH');
