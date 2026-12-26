@@ -2,36 +2,38 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
 import { assetIdSchema } from '@rasta/contracts';
-import {
-  insuranceComparisonSchema,
-  insuranceOfferSchema,
-  insuranceWindowSchema,
-} from '@rasta/contracts/dist/common/insurance-quotes';
+import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
 import { getContext, RastaError } from '@rasta/nest-common';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import {
+  newSaleAttemptKey,
   recheckAccess,
   unresolvedDispatch,
   type AttemptKey,
   type NewSaleAttemptStore,
   type Simulation,
 } from './new-sale-attempt-store';
-import { ownershipBindingSchema } from './insurance-quotes';
+import {
+  saleAdapterBinding,
+  type NewSaleProvider,
+  type SaleAdapters,
+} from './insurance-quote-comparison';
+import {
+  newSaleSelectionSchema,
+  ownershipBindingSchema,
+  type InsuranceQuoteResponse,
+} from './insurance-quotes';
 import type { InsuranceService } from './insurance.service';
 
 export const fixtureCommandSchema = z.strictObject({
   assetId: assetIdSchema,
   idempotencyKey: z.string(),
-  selection: z.strictObject({
-    kind: z.literal('REVIEWED'),
-    sample: z.enum(['sampleA', 'sampleB']),
-    window: insuranceWindowSchema,
-    offer: insuranceOfferSchema,
-  }),
+  selection: newSaleSelectionSchema.omit({ adapterBinding: true }),
 });
 
-export const insuranceSimulationBodySchema = fixtureCommandSchema.pick({ selection: true });
+const newSaleCommand = fixtureCommandSchema.extend({ selection: newSaleSelectionSchema });
+export const insuranceSimulationBodySchema = newSaleCommand.pick({ selection: true });
 export type InsuranceSimulationBody = z.infer<typeof insuranceSimulationBodySchema>;
 export const insuranceSimulationQuerySchema = z.strictObject({});
 
@@ -43,10 +45,7 @@ const replySchema = z.strictObject({
 export type FixtureReply = Readonly<z.infer<typeof replySchema>>;
 export type Operation = 'simulate' | 'lookup';
 
-export interface NewSaleProvider {
-  simulate(binding: string): Promise<unknown>;
-  lookup(binding: string): Promise<unknown>;
-}
+export type { NewSaleProvider };
 
 // The provider's evidence is independent of the application's dispatch claim.
 // Return the first acknowledgement atomically. Reads must never create one.
@@ -132,6 +131,7 @@ const maxPollMs = 500;
 // Fixture only. No policy or payment.
 export type PreparedSimulation = {
   request: AttemptKey;
+  provider?: NewSaleProvider;
   beforeClaim?: () => void;
   recheckReceipt?: () => Promise<void>;
   beforeDispatch: () => Promise<void>;
@@ -152,6 +152,7 @@ export abstract class FixtureIssuanceAdapter<
     private readonly provider: NewSaleProvider,
     private readonly timeoutMs: number,
     private readonly attempts: NewSaleAttemptStore,
+    protected readonly saleAdapters?: SaleAdapters,
   ) {
     if (!z.int32().positive().safeParse(timeoutMs).success) {
       throw RastaError.validation([], 'Invalid simulation timeout');
@@ -225,7 +226,7 @@ export abstract class FixtureIssuanceAdapter<
           await this.attempts.finish(request, token, unverified);
           throw error;
         }
-        const receipt = await this.request(request.requestHash, 'simulate');
+        const receipt = await this.request(prepared, 'simulate');
         if (await this.attempts.finish(request, token, receipt ?? unresolvedDispatch)) {
           return receipt ?? unverified;
         }
@@ -249,21 +250,24 @@ export abstract class FixtureIssuanceAdapter<
 
     // A missing or invalid lookup reply leaves the original claim recoverable.
     await recheckAccess(request);
-    const reply = await this.request(request.requestHash, 'lookup');
+    const reply = await this.request(prepared, 'lookup');
     if (!reply) return unverified;
     if (await this.attempts.finish(request, prior.token, reply)) return reply;
     const winner = await this.attempts.read(request);
     return winner?.outcome?.status === 'SIMULATED' ? winner.outcome : unverified;
   }
 
-  private async request(binding: string, operation: Operation): Promise<Receipt | null> {
+  private async request(
+    { request: { requestHash: binding }, provider = this.provider }: PreparedSimulation,
+    operation: Operation,
+  ): Promise<Receipt | null> {
     let timer: NodeJS.Timeout | undefined;
     try {
       const deadline = performance.now() + this.timeoutMs;
       const timeout = new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), this.timeoutMs);
       });
-      const reply = await Promise.race([this.provider[operation](binding), timeout]);
+      const reply = await Promise.race([provider[operation](binding), timeout]);
       // A stalled event loop can resume the provider promise before the overdue timer.
       if (performance.now() >= deadline) return null;
       const { data } = replySchema.safeParse(reply);
@@ -283,37 +287,40 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter {
   protected async prepare(input: unknown): Promise<PreparedSimulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
-    const { data } = fixtureCommandSchema.safeParse(input);
+    const { data } = newSaleCommand.safeParse(input);
     if (!data) throw RastaError.validation([], 'Invalid new-sale selection');
     const { assetId, selection } = data;
     const key = requiredIdempotencyKey(data.idempotencyKey);
 
     // Only the server can establish the ownership history for a new sale.
-    const { ownershipBinding, ...comparison } = await this.insurance.compareQuotes(
+    const { ownershipBinding, ...initial } = await this.insurance.compareQuotes(
       assetId,
       undefined,
       undefined,
       false,
       true,
     );
-    if (!ownershipBindingSchema.safeParse(ownershipBinding).success) {
+    if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
     }
-    const compare = () => this.insurance.compareQuotes(assetId, undefined, ownershipBinding);
+    const provider = this.saleAdapters?.[selection.sample];
+    const expected = provider && saleAdapterBinding(ownershipBinding, selection.sample, provider);
+    const checkAdapter = ({ saleBindings, ...comparison }: InsuranceQuoteResponse) => {
+      if (selection.adapterBinding !== expected || saleBindings?.[selection.sample] !== expected) {
+        throw RastaError.businessRule('Insurance offer changed or unavailable');
+      }
+      return comparison;
+    };
+    const comparison = checkAdapter(initial);
+    const compare = async () =>
+      checkAdapter(await this.insurance.compareQuotes(assetId, undefined, ownershipBinding));
 
-    // Keep the durable key stable across transfers. A later owner must conflict
-    // with an existing claim, never dispatch it again or recover its receipt.
-    const scope = hashRequest({ organizationId, key });
-    const binding = hashRequest({ scope, userId, assetId, selection, ownershipBinding });
     return {
-      request: {
-        key: scope,
-        requestHash: binding,
-        // Historical receipts remain available to authorized callers after expiry.
-        recheckNewSale: async () => {
-          await compare();
-        },
-      },
+      ...(provider && { provider }),
+      // Reconciliation checks the original adapter and owner even when current prices change.
+      request: newSaleAttemptKey(key, userId, assetId, selection, ownershipBinding, async () => {
+        await compare();
+      }),
       beforeClaim: () => this.assertFresh(comparison, selection),
       beforeDispatch: async () => this.assertFresh(await compare(), selection),
     };

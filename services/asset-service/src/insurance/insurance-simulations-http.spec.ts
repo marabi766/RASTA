@@ -15,6 +15,7 @@ import { AssetRepository } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
 import { hashRequest, IdempotencyStore } from '../asset/idempotency';
 import { assetEnvSchema } from '../config/env';
+import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import { ClaimService } from './claim.service';
 import { LocalFixtureAcknowledgements } from './fixture-acknowledgements';
 import type { LocalInsuranceQuoteAdapters } from './insurance-quote-comparison';
@@ -64,6 +65,9 @@ function expectedProof(token: string, reference: string, body: SimulationRequest
         offer.currency,
         offer.premiumMinor,
         offer.deductibleMinor,
+        ...('adapterBinding' in body.selection && body.selection.adapterBinding
+          ? [body.selection.adapterBinding]
+          : []),
         ...('ownershipBinding' in body ? [body.renewalPolicyId, body.ownershipBinding] : []),
       ]),
     )
@@ -873,6 +877,176 @@ describe('POST insurance-simulations', () => {
       .expect(409);
     expect(attempts.createMany).toHaveBeenCalledTimes(1);
     expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  describe('sales through the selected offline quote adapter', () => {
+    const first = { ...offers.sampleA, premiumMinor: '9007199254740992' };
+    const second = { ...first, premiumMinor: '9007199254740993' };
+    const token = 'sample-credential';
+    const caller = () => post().set('Authorization', `Bearer ${token}`);
+    const reply = async (binding: string) => ({
+      source: 'FIXTURE',
+      binding,
+      reference: randomUUID(),
+    });
+    const offline = (adapterId: string) => ({
+      adapterId,
+      quote: jest.fn(async () => ({ window, offer: first })),
+      simulate: jest.fn(reply),
+      lookup: jest.fn(reply),
+    });
+
+    async function compare() {
+      const { body } = await request(app.getHttpServer())
+        .get(`/v1/assets/${assetId}/insurance-quotes`)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      const result = insuranceQuoteResponseSchema.parse(body);
+      if (!result.saleBindings) throw new Error('Missing sale bindings');
+      expect(result.saleBindings.sampleA).not.toEqual(result.saleBindings.sampleB);
+      expect(body).not.toHaveProperty('ownershipBinding');
+      return { offers: result.offers, bindings: result.saleBindings };
+    }
+
+    it('requires fresh acceptance after recovery and claims only the selected B price and adapter', async () => {
+      const sampleA = offline('offline-a');
+      const sampleB = offline('offline-b');
+      await restart(service(enabled, undefined, { quotes: { sampleA, sampleB } }));
+      const { bindings } = await compare();
+      const reviewed = {
+        ...selection,
+        sample: 'sampleB',
+        offer: first,
+        adapterBinding: bindings.sampleB,
+      } as const;
+      await post()
+        .send({ selection: { ...selection, offer: first } })
+        .expect(422);
+      await post()
+        .send({ selection: { ...reviewed, sample: 'sampleA' } })
+        .expect(422);
+      await post().set('test-role', 'DRIVER').send({ selection: reviewed }).expect(403);
+      await post().set('test-org', 'org-b').send({ selection: reviewed }).expect(404);
+      await post().set('test-user', 'another').send({ selection: reviewed }).expect(422);
+
+      sampleB.quote.mockRejectedValue(new Error('private outage'));
+      expect((await compare()).offers).toEqual({
+        sampleA: first,
+        sampleB: { status: 'UNAVAILABLE' },
+      });
+      await post().send({ selection: reviewed }).expect(422);
+      sampleA.quote.mockRejectedValue(new Error('private outage'));
+      sampleB.quote.mockResolvedValue({ window, offer: second });
+      const recovered = await compare();
+      expect(recovered.offers).toEqual({ sampleA: { status: 'UNAVAILABLE' }, sampleB: second });
+      await post().send({ selection: reviewed }).expect(422);
+      expect(attempts.createMany).not.toHaveBeenCalled();
+
+      const accepted = { ...reviewed, offer: second, adapterBinding: recovered.bindings.sampleB };
+      const body = { selection: accepted, receipt: 'BOUND_V1' } as const;
+      const result = simulationResponseSchema.parse((await caller().send(body).expect(200)).body);
+      if (result.status !== 'SIMULATED') throw new Error('Missing fixture receipt');
+      expect(result).toHaveProperty('receiptProof', expectedProof(token, result.reference, body));
+      await caller().send(body).expect(200, result);
+      await post().send({ selection: reviewed }).expect(409);
+      expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+      expect(sampleB.simulate).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/));
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          organizationId: 'org-a',
+          endpoint: 'insurance:new-sale:fixture:v1',
+          key: hashRequest({ organizationId: 'org-a', key }),
+          requestHash: sampleB.simulate.mock.calls[0]?.[0],
+        }),
+        skipDuplicates: true,
+      });
+      expect(sampleA.simulate).not.toHaveBeenCalled();
+      expect(simulate).not.toHaveBeenCalled();
+      expectNotDisclosed(
+        [audit.mock.calls, jest.mocked(attempts.createMany).mock.calls, result],
+        [
+          sampleA.adapterId,
+          sampleB.adapterId,
+          accepted.adapterBinding,
+          second.premiumMinor,
+          'private outage',
+        ],
+      );
+    });
+
+    it('refuses same-price substitution and reconciles a timeout only with the original adapter', async () => {
+      jest.useFakeTimers({
+        now,
+        doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'queueMicrotask'],
+      });
+      const sampleA = offline('offline-a');
+      const sampleB = offline('offline-b');
+      const replacement = offline('offline-c');
+      const startWith = (adapter: typeof sampleA) =>
+        restart(service(enabled, undefined, { quotes: { sampleA: adapter, sampleB } }));
+      await startWith(sampleA);
+      const { bindings } = await compare();
+      const accepted = { ...selection, offer: first, adapterBinding: bindings.sampleA };
+      const body = { selection: accepted, receipt: 'BOUND_V1' } as const;
+      const status = { ...body, operation: 'NEW_SALE_STATUS' };
+      await startWith(replacement);
+      await caller().send(body).expect(422);
+      expect(attempts.createMany).not.toHaveBeenCalled();
+
+      let dispatched!: () => void;
+      const started = new Promise<void>((resolve) => {
+        dispatched = resolve;
+      });
+      sampleA.simulate.mockImplementation(() => {
+        dispatched();
+        return new Promise<never>(() => undefined);
+      });
+      await startWith(sampleA);
+      const pending = caller().send(body).expect(200, { status: 'UNVERIFIED' }).then();
+      await started;
+      await jest.advanceTimersByTimeAsync(IN_FLIGHT_WAIT_MS);
+      await pending;
+      await caller().send(body).expect(200, { status: 'UNVERIFIED' });
+      await startWith(replacement);
+      await caller().send(status).expect(422);
+      const other = (await compare()).bindings.sampleA;
+      await caller()
+        .send({ ...status, selection: { ...accepted, adapterBinding: other } })
+        .expect(409);
+      expect(replacement.lookup).not.toHaveBeenCalled();
+      expect(replacement.simulate).not.toHaveBeenCalled();
+
+      sampleA.quote.mockResolvedValue({ window, offer: second });
+      await startWith(sampleA);
+      await caller()
+        .send({ ...status, selection: { ...accepted, offer: second } })
+        .expect(409);
+      expect(sampleA.lookup).not.toHaveBeenCalled();
+      sampleA.lookup.mockResolvedValueOnce(await reply('wrong-attempt'));
+      await caller().send(status).expect(200, { status: 'UNVERIFIED' });
+      sampleA.quote.mockRejectedValueOnce(new Error('offline'));
+      const recovered = simulationResponseSchema.parse(
+        (await caller().send(status).expect(200)).body,
+      );
+      if (recovered.status !== 'SIMULATED') throw new Error('Missing original receipt');
+      expect(recovered).toHaveProperty(
+        'receiptProof',
+        expectedProof(token, recovered.reference, body),
+      );
+      await caller().send(body).expect(200, recovered);
+      await caller().send(status).expect(200, recovered);
+      expect(sampleA.lookup.mock.calls).toEqual([
+        ...sampleA.simulate.mock.calls,
+        ...sampleA.simulate.mock.calls,
+      ]);
+      expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(sampleB.simulate).not.toHaveBeenCalled();
+      expect(sampleB.lookup).not.toHaveBeenCalled();
+      expect(simulate).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+    });
   });
 
   it('replays one receipt across concurrent requests and a restart without policy or payment effects', async () => {

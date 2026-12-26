@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { RastaError } from '@rasta/nest-common';
 import { z } from 'zod';
 import {
@@ -10,6 +11,30 @@ import {
 /** Only the coverage window leaves the service. Sync and promised replies are untrusted. */
 export interface InsuranceProvider {
   quote(window: Readonly<InsuranceWindow>): unknown;
+}
+
+export interface NewSaleProvider {
+  simulate(binding: string): Promise<unknown>;
+  lookup(binding: string): Promise<unknown>;
+}
+
+type Sample = keyof InsuranceComparison['offers'];
+// Stable across restarts. A replacement must have its own server-configured ID.
+type SaleAdapter = NewSaleProvider & { readonly adapterId: string };
+export type SaleAdapters = Readonly<Record<Sample, SaleAdapter>>;
+export type LocalQuoteAdapter = InsuranceProvider &
+  (SaleAdapter | { adapterId?: never; simulate?: never; lookup?: never });
+
+export function saleAdapterBinding(
+  ownershipBinding: string,
+  sample: Sample,
+  adapter: SaleAdapter,
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(['rasta:insurance-adapter:v1', ownershipBinding, sample, adapter.adapterId]),
+    )
+    .digest('base64url');
 }
 
 const responseSchema = z.strictObject({
@@ -48,28 +73,57 @@ async function readOffer(
   return { status: 'UNAVAILABLE' };
 }
 
-type Providers = Readonly<Record<keyof InsuranceComparison['offers'], InsuranceProvider>>;
+type Providers = Readonly<Record<Sample, LocalQuoteAdapter>>;
 
 /** Server-side only. Each slot must have its own explicit binding. */
 export type LocalInsuranceQuoteAdapters = Providers & { readonly timeoutMs?: number };
 
 // Keep the method and receiver stable across comparison and review, never the price.
-export function bindLocalQuoteAdapter(adapter: InsuranceProvider): InsuranceProvider {
+function bindLocalQuoteAdapter(adapter: LocalQuoteAdapter): LocalQuoteAdapter {
   const quote = adapter?.quote;
   if (typeof quote !== 'function') {
     throw RastaError.validation([], 'Invalid local quote adapter');
   }
-  return { quote: quote.bind(adapter) };
+  if (!('adapterId' in adapter || 'simulate' in adapter || 'lookup' in adapter)) {
+    return { quote: quote.bind(adapter) };
+  }
+  const { adapterId, simulate, lookup } = adapter;
+  if (
+    typeof adapterId !== 'string' ||
+    !/^[a-zA-Z0-9_-]{1,64}$/.test(adapterId) ||
+    typeof simulate !== 'function' ||
+    typeof lookup !== 'function'
+  ) {
+    throw RastaError.validation([], 'Invalid local sale adapter');
+  }
+  return Object.freeze({
+    quote: quote.bind(adapter),
+    adapterId,
+    simulate: simulate.bind(adapter),
+    lookup: lookup.bind(adapter),
+  });
 }
 
 export class InsuranceQuoteComparison {
+  private readonly providers: Providers;
+  readonly newSaleAdapters?: SaleAdapters;
+
   constructor(
     private readonly source: InsuranceComparison['source'],
-    private readonly providers: Providers,
+    providers: Providers,
     private readonly timeoutMs: number,
   ) {
     if (!z.int32().positive().safeParse(timeoutMs).success) {
       throw RastaError.validation([], 'Invalid quote timeout');
+    }
+    const sampleA = bindLocalQuoteAdapter(providers.sampleA);
+    const sampleB = bindLocalQuoteAdapter(providers.sampleB);
+    this.providers = Object.freeze({ sampleA, sampleB });
+    if (sampleA.adapterId !== undefined || sampleB.adapterId !== undefined) {
+      if (!sampleA.adapterId || !sampleB.adapterId || sampleA.adapterId === sampleB.adapterId) {
+        throw RastaError.validation([], 'Invalid local sale adapter pair');
+      }
+      this.newSaleAdapters = Object.freeze({ sampleA, sampleB });
     }
   }
 
