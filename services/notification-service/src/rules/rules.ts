@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { loadProvinceProfile, provinceServices, type ProvinceProfile } from '@rasta/config';
 import {
+  amountMinorSchema,
   assetIdSchema,
+  currencySchema,
   ID_PREFIXES,
   keptTextWithin,
   organizationIdSchema,
@@ -132,6 +134,8 @@ export interface NotificationRule<TPayload = unknown> {
   readonly category: NotificationCategory;
   /** Sensitive notices require rule or category consent and fresh membership. */
   readonly requiresScopedOptIn?: boolean;
+  /** A disqualifying membership role takes precedence over a recipient role. */
+  readonly excludedRoles?: readonly string[];
   /** Verify the recording tenant's tenure immediately before dispatch. */
   readonly requiresCurrentPolicyOwner?: true;
   /**
@@ -575,6 +579,10 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
 const FULFILLMENT_PREFIX = 'FUL_';
 const DISPUTE_PREFIX = 'DSP_';
 const SETTLEMENT_PREFIX = 'STL_';
+const settlementIdSchema = z
+  .string()
+  .startsWith(SETTLEMENT_PREFIX)
+  .refine((id) => ULID_REGEX.test(id.slice(SETTLEMENT_PREFIX.length)));
 const orderParties = z.object({
   orderId: prefixedIdSchema(ID_PREFIXES.order),
   buyerOrganizationId: organizationIdSchema,
@@ -715,10 +723,7 @@ const orderCompletedPayload = orderWithAmount
   .extend({
     commissionAmountMinor: orderWithAmount.shape.totalAmountMinor,
     netAmountMinor: orderWithAmount.shape.totalAmountMinor,
-    settlementId: z
-      .string()
-      .startsWith(SETTLEMENT_PREFIX)
-      .refine((id) => ULID_REGEX.test(id.slice(SETTLEMENT_PREFIX.length))),
+    settlementId: settlementIdSchema,
     completedAt: z.iso.datetime(),
   })
   .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
@@ -1339,6 +1344,70 @@ export const REWARD_LEVEL_CHANGED_RULE: NotificationRule<
   },
 };
 
+const settlementAmount = amountMinorSchema.transform((amount) => BigInt(amount));
+const settlementCompletedPayload = z
+  .object({
+    settlementId: settlementIdSchema,
+    transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+    organizationId: organizationIdSchema,
+    payerOrganizationId: organizationIdSchema,
+    payeeOrganizationId: organizationIdSchema,
+    journalId: prefixedIdSchema(ID_PREFIXES.journal),
+    grossAmountMinor: settlementAmount,
+    commissionAmountMinor: settlementAmount,
+    netAmountMinor: settlementAmount,
+    currency: currencySchema,
+    settledAt: z.iso.datetime(),
+  })
+  .refine(
+    ({ organizationId, payerOrganizationId, payeeOrganizationId }) =>
+      organizationId === payerOrganizationId && payerOrganizationId !== payeeOrganizationId,
+    { path: ['payerOrganizationId'] },
+  )
+  .refine(
+    ({ grossAmountMinor, netAmountMinor, commissionAmountMinor }) =>
+      grossAmountMinor > 0n && grossAmountMinor === netAmountMinor + commissionAmountMinor,
+    { path: ['grossAmountMinor'] },
+  );
+
+export const SETTLEMENT_COMPLETED_RULE: NotificationRule<
+  z.infer<typeof settlementCompletedPayload>
+> = {
+  ruleKey: 'settlement.completed',
+  eventName: 'SETTLEMENT_COMPLETED',
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.economic,
+  subjectProducer: 'economic-service',
+  subjectType: 'Settlement',
+  payloadSchema: settlementCompletedPayload,
+  organizationId: ({ payerOrganizationId }) => payerOrganizationId,
+  sourceIdentity: ({ settlementId, transactionId }) => ({
+    aggregateId: settlementId,
+    streamKey: transactionId,
+    requireSequence: true,
+  }),
+  // The inbox subject is public to its reader. Keep ledger references out of it.
+  subjectId: ({ payerOrganizationId, settlementId }) =>
+    createHash('sha256').update([payerOrganizationId, settlementId].join('|')).digest('hex'),
+  dedupeBucket: () => 'completed',
+  contextAllowlist: [],
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'FINANCE',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  // Mirror economic-service settlement access, including its mixed-role auditor veto.
+  recipientRoles: ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'],
+  excludedRoles: ['AUDITOR'],
+  template: {
+    version: TEMPLATE_CATALOGUE_VERSION,
+    key: 'settlement.completed.in-app',
+    requiredVariables: [],
+    title: 'تسویه در دفتر کل رستا ثبت شد',
+    body: 'این اعلان وضعیت درگاه پرداخت یا واریز بانکی را تأیید نمی‌کند.',
+  },
+};
+
 // No amount, wallet id, operator or provider diagnostics in context or links.
 const paymentScope = {
   organizationId: (payload: z.infer<typeof simulatedPaymentPayload>): string =>
@@ -1563,6 +1632,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   ],
   [INSPECTION_EXPIRING_RULE.eventName, INSPECTION_EXPIRING_RULE as NotificationRule],
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
+  [SETTLEMENT_COMPLETED_RULE.eventName, SETTLEMENT_COMPLETED_RULE as NotificationRule],
   [PAYMENT_COMPLETED_RULE.eventName, PAYMENT_COMPLETED_RULE as NotificationRule],
   [PAYMENT_FAILED_RULE.eventName, PAYMENT_FAILED_RULE as NotificationRule],
   [

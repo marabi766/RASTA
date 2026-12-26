@@ -282,6 +282,71 @@ describe('policy recording at dispatch', () => {
 });
 
 describe('ResolutionWorker', () => {
+  it('filters auditors and inactive members before limiting settlement recipients', async () => {
+    const notice = intent({
+      organizationId: 'ORG-ONE',
+      ruleKey: 'settlement.completed',
+      contextData: {},
+    });
+    const repo = fakeRepository([notice]);
+    const admin = { status: 'ACTIVE', roles: ['ORGANIZATION_ADMIN'], email: 'admin@example.test' };
+    const items = [
+      { ...admin, id: 'auditor', roles: ['ORGANIZATION_ADMIN', 'AUDITOR'] },
+      { ...admin, id: 'inactive', status: 'SUSPENDED' },
+      { ...admin, id: 'operator', roles: ['OPERATOR'] },
+      { ...admin, id: 'org', roles: ['ORGANIZATION_ADMIN', 'UNION_ADMIN'] },
+      { ...admin, id: 'union', roles: ['UNION_ADMIN'] },
+      { ...admin, id: 'system', roles: ['SYSTEM_ADMIN'] },
+    ];
+    const directory = new IdentityHttpRecipientAdapter(
+      { baseUrl: 'http://identity.test', timeoutMs: 1000 },
+      new InternalTokenService(randomBytes(32).toString('hex'), 'rasta-internal', 300),
+      async () => Response.json({ items }),
+    );
+    const resolve = jest.spyOn(directory, 'resolve');
+    await new ResolutionWorker(
+      repo.repository,
+      directory,
+      { ...options, maxRecipients: 3 },
+      silent(),
+    ).tick();
+    expect(resolve).toHaveBeenCalledWith(
+      expect.objectContaining({ organizationId: 'ORG-ONE', fresh: true }),
+    );
+    expect(repo.dispatched).toMatchObject([
+      {
+        recipients: [
+          { userId: 'org', role: 'ORGANIZATION_ADMIN', email: null },
+          { userId: 'union', role: 'UNION_ADMIN', email: null },
+          { userId: 'system', role: 'SYSTEM_ADMIN', email: null },
+        ],
+        rule: { category: 'FINANCE', requiresScopedOptIn: true },
+        rendered: {
+          title: 'تسویه در دفتر کل رستا ثبت شد',
+          body: 'این اعلان وضعیت درگاه پرداخت یا واریز بانکی را تأیید نمی‌کند.',
+          actionPath: null,
+        },
+        emailTemplate: null,
+      },
+    ]);
+  });
+
+  it('suppresses settlement for unauthorized and conflicting directory rows', async () => {
+    const notice = intent({ ruleKey: 'settlement.completed', contextData: {} });
+    const repo = fakeRepository([notice]);
+    const directory = port(async () => ({
+      recipients: [
+        { userId: 'USR-OTHER', role: 'PROCUREMENT_USER', email: null },
+        { userId: 'USR-MIXED', role: 'SYSTEM_ADMIN', email: null },
+        { userId: 'USR-MIXED', role: 'AUDITOR', email: null },
+      ],
+      truncated: false,
+    }));
+    await new ResolutionWorker(repo.repository, directory, options, silent()).tick();
+    expect(repo.dispatched).toHaveLength(0);
+    expect(repo.suppressed).toEqual([{ id: notice.id, reason: 'NO_ELIGIBLE_RECIPIENT' }]);
+  });
+
   it.each([
     { rule: REWARD_GRANTED_RULE, title: 'پاداش تازه‌ای برای شما ثبت شد' },
     { rule: REWARD_LEVEL_CHANGED_RULE, title: 'سطح مشارکت شما تغییر کرد' },

@@ -3,6 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { rewardGranted, rewardLevelChanged } from '../../test/reward-granted';
 import { insuranceRecorded } from '../../test/insurance-recorded';
+import { settlementCompleted } from '../../test/settlement-completed';
 import { rulesForProfile } from '../rules/rules';
 import { decideIntake, ID_PREFIX, newId, PoisonEventError, POISON_REASONS } from './intake';
 
@@ -92,6 +93,58 @@ describe('policy recording intake', () => {
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
     );
     expect(decideIntake(event, delivery, parts)).toEqual({ kind: 'IGNORED' });
+  });
+});
+
+describe('recorded settlement intake', () => {
+  const rules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+  );
+  const event = settlementCompleted('ORG-ONE', 'ORG-TWO');
+  const source = { topic: 'rasta.economic.v1', partition: 0 };
+
+  it('scopes an opaque replay-stable subject to the payer and the transaction stream', () => {
+    const first = decideIntake(event, source, rules);
+    const replay = decideIntake(
+      { ...event, eventId: ulid() },
+      { ...source, topic: source.topic + '.retry' },
+      rules,
+    );
+    if (first.kind !== 'INTENT' || replay.kind !== 'INTENT')
+      throw new Error('expected settlement intents');
+    expect(first.intent).toMatchObject({
+      organizationId: 'ORG-ONE',
+      ruleKey: 'settlement.completed',
+      sourceTopic: source.topic,
+      sourcePartitionKey: event.streamKey,
+      sourceStreamSeq: 2n,
+      subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+      dedupeKey: replay.intent.dedupeKey,
+    });
+    expect(first.intent.contextData).toEqual({});
+    expect(() => decideIntake(event, delivery, rules)).toThrow(PoisonEventError);
+  });
+
+  it.each([
+    { tenantId: 'ORG-TWO' },
+    { producer: 'marketplace-service' },
+    { eventVersion: 2 },
+    { aggregateType: 'Transaction' },
+    { aggregateId: 'STL_' + ulid() },
+    { streamKey: 'TXN_' + ulid() },
+    { streamKey: undefined },
+    { streamSeq: undefined },
+    { streamSeq: 0 },
+    { payload: { ...event.payload, organizationId: 'ORG-OTHER' } },
+    { payload: { ...event.payload, payerOrganizationId: 'ORG-OTHER' } },
+    { payload: { ...event.payload, payeeOrganizationId: 'ORG-ONE' } },
+    { payload: { ...event.payload, journalId: 'invalid' } },
+    { payload: { ...event.payload, currency: 'USD' } },
+    { payload: { ...event.payload, netAmountMinor: '9007199242395314' } },
+    { payload: { ...event.payload, netAmountMinor: 'malformed' } },
+    { payload: { ...event.payload, commissionAmountMinor: 12345678 } },
+  ])('refuses conflicting scope or invalid ledger facts %#', (overrides) => {
+    expect(() => decideIntake({ ...event, ...overrides }, source, rules)).toThrow(PoisonEventError);
   });
 });
 

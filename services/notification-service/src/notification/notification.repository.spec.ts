@@ -23,6 +23,10 @@ import { returnInspected } from '../../test/return-inspected';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
 import { rewardLevelChanged } from '../../test/reward-granted';
+import {
+  expectPrivateSettlementNotice,
+  settlementCompleted,
+} from '../../test/settlement-completed';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer } from '../intake/dispatcher.consumer';
 import { decideIntake, type IntentInput } from '../intake/intake';
@@ -139,6 +143,9 @@ const rewardRules = rulesForProfile(
   parseProvinceProfile({ provinceId: 'example', modules: ['rewards'] }),
 );
 const economicSource = { topic: 'rasta.economic.v1', partition: 0 };
+const financeRules = rulesForProfile(
+  parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+);
 
 describe('notification dedupe window', () => {
   const dayMs = 86_400_000;
@@ -271,6 +278,34 @@ describe('notification dedupe window', () => {
       expect(await ingest(event)).toBe('DUPLICATE_EVENT');
       expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
       expect(create).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('stores one payer settlement intent across exact and regenerated deliveries', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { repository, create } = dedupeRepository(db, () => start);
+      const event = settlementCompleted('ORG-ONE', 'ORG-TWO');
+      const ingest = async (envelope: EventEnvelope): Promise<string> => {
+        const decision = decideIntake(envelope, economicSource, financeRules);
+        if (decision.kind !== 'INTENT') throw new Error('Expected a settlement intent');
+        return (await repository.ingest(decision.intent, 1)).kind;
+      };
+      await expect(ingest({ ...event, streamKey: 'TXN_' + ulid() })).rejects.toMatchObject({
+        reason: 'PAYLOAD_INVALID',
+      });
+      expect(create).not.toHaveBeenCalled();
+      expect(await ingest(event)).toBe('CREATED');
+      expect(await ingest(event)).toBe('DUPLICATE_EVENT');
+      expect(await ingest({ ...event, eventId: ulid() })).toBe('DEDUPED');
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(
+        db
+          .prepare('SELECT subject_id FROM notification_intent WHERE organization_id = ?')
+          .all('ORG-ONE'),
+      ).toHaveLength(1);
     } finally {
       db.close();
     }
@@ -977,6 +1012,83 @@ describe('notification dispatch transaction', () => {
     expect(h.writes).toEqual({});
   });
 
+  it('persists one private payer inbox row when a settlement claim is dispatched twice', async () => {
+    const h = fixture();
+    const event = settlementCompleted('ORG-ONE', 'ORG-TWO');
+    const decision = decideIntake(event, economicSource, financeRules);
+    if (decision.kind !== 'INTENT') throw new Error('Expected a settlement intent');
+    Object.assign(h.intent, decision.intent);
+    h.recipients[0].role = 'ORGANIZATION_ADMIN';
+    h.recipients[1].role = 'SYSTEM_ADMIN';
+    for (const userId of ['one', 'three']) {
+      h.preferences.push({
+        userId,
+        scope: 'CATEGORY',
+        scopeKey: 'FINANCE',
+        channel: 'IN_APP',
+        enabled: true,
+      });
+    }
+    const db = new DatabaseSync(':memory:');
+    try {
+      // No unique constraint on the inbox. The claim must fence the second dispatch.
+      db.exec(`
+        CREATE TABLE claim (organization_id, id, claim_token, status);
+        CREATE TABLE inbox (organization_id, notice);
+      `);
+      const { organizationId, id, claimToken, status } = h.intent;
+      db.prepare('INSERT INTO claim VALUES (?, ?, ?, ?)').run(
+        organizationId,
+        id,
+        claimToken,
+        status,
+      );
+      type Claim = Pick<NotificationIntent, 'id' | 'status' | 'claimToken'>;
+      h.updateMany.mockImplementation(
+        async ({ where, data }: { where: Claim; data: Omit<Claim, 'id'> }) => ({
+          count: db
+            .prepare(
+              `UPDATE claim SET status = ?, claim_token = ?
+            WHERE organization_id = ? AND id = ? AND claim_token = ? AND status = ?`,
+            )
+            .run(
+              data.status,
+              data.claimToken,
+              organizationId,
+              where.id,
+              where.claimToken,
+              where.status,
+            ).changes,
+        }),
+      );
+      h.inbox.mockImplementation(async ({ data }) => {
+        const insert = db.prepare('INSERT INTO inbox VALUES (?, ?)');
+        for (const row of data) insert.run(row.organizationId, JSON.stringify(row));
+        return { count: data.length };
+      });
+      await h.run();
+      await h.run();
+      expect(h.updateMany).toHaveBeenCalledTimes(2);
+      expect(h.commit).toHaveBeenCalledTimes(1);
+      expect(h.inbox).toHaveBeenCalledTimes(1);
+      const rows = db
+        .prepare('SELECT notice FROM inbox WHERE organization_id = ?')
+        .all(organizationId)
+        .map(({ notice }): unknown => JSON.parse(String(notice)));
+      expect(rows).toMatchObject([
+        {
+          organizationId: 'ORG-ONE',
+          userId: 'one',
+          ruleKey: 'settlement.completed',
+          actionPath: null,
+        },
+      ]);
+      expectPrivateSettlementNotice(rows, event);
+    } finally {
+      db.close();
+    }
+  });
+
   it.each([true, false])(
     'limits same-label notices to the owner with consent=%s',
     async (enabled) => {
@@ -1578,7 +1690,8 @@ describe('provincial notification claims', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
-  const paymentKeys = [
+  const financeKeys = [
+    'settlement.completed',
     'payment.completed',
     'payment.failed',
     'payment.refund-unreconciled',
@@ -1593,7 +1706,7 @@ describe('provincial notification claims', () => {
       modules: ['parts'],
       keys: [
         'inspection.expiring',
-        ...paymentKeys,
+        ...financeKeys,
         'order.created',
         'order.funds-held',
         'order.confirmed',
@@ -1628,7 +1741,7 @@ describe('provincial notification claims', () => {
         'insurance.claim-decided',
         'insurance.claim-settlement-recorded',
         'inspection.expiring',
-        ...paymentKeys,
+        ...financeKeys,
         'order.created',
         'order.funds-held',
         'order.confirmed',
@@ -1653,7 +1766,7 @@ describe('provincial notification claims', () => {
     },
     {
       modules: ['rewards'],
-      keys: ['inspection.expiring', ...paymentKeys, 'reward.granted', 'reward.level-changed'],
+      keys: ['inspection.expiring', ...financeKeys, 'reward.granted', 'reward.level-changed'],
     },
     { modules: ['procurement'], keys: ['inspection.expiring'] },
     { modules: [], keys: [] },

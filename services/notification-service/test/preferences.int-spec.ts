@@ -28,6 +28,7 @@ import { returnDecisions } from './return-decisions';
 import { returnInTransit } from './return-in-transit';
 import { returnReceived } from './return-received';
 import { returnResolved } from './return-resolved';
+import { expectPrivateSettlementNotice, settlementCompleted } from './settlement-completed';
 
 /**
  * `NTF-003` — a preference actually suppresses a delivery.
@@ -227,6 +228,93 @@ describe('preferences decide who is told', () => {
       expect(excluded.intents).toHaveLength(0);
       expect(excluded.inApp).toHaveLength(0);
     }
+  });
+
+  it('persists one settlement only for a consenting payer admin across duplicate deliveries', async () => {
+    const organizationId = 'ORG_' + ulid();
+    const payee = 'ORG_' + ulid();
+    organizations.push(organizationId, payee);
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const admin = newUserId();
+    const muted = newUserId();
+    const unauthorized = newUserId();
+    const globalOnly = newUserId();
+    const otherAdmin = newUserId();
+    current.recipients.answers.set(organizationId, [
+      { userId: admin, role: 'ORGANIZATION_ADMIN', email: 'private@example.test' },
+      { userId: muted, role: 'UNION_ADMIN' },
+      { userId: globalOnly, role: 'SYSTEM_ADMIN' },
+      { userId: unauthorized, role: 'ORGANIZATION_ADMIN' },
+      { userId: unauthorized, role: 'AUDITOR' },
+    ]);
+    current.recipients.answers.set(payee, [{ userId: otherAdmin, role: 'ORGANIZATION_ADMIN' }]);
+    const finance = {
+      organizationId,
+      scope: 'CATEGORY',
+      scopeKey: 'FINANCE',
+      enabled: true,
+    } as const;
+    for (const userId of [admin, muted, unauthorized])
+      await storePreference({ ...finance, userId });
+    await storePreference({ ...finance, organizationId: payee, userId: otherAdmin });
+    await storePreference({ ...finance, userId: admin, channel: 'EMAIL' });
+    await storePreference({
+      organizationId,
+      userId: globalOnly,
+      scope: 'GLOBAL',
+      scopeKey: null,
+      enabled: true,
+    });
+    await storePreference({
+      organizationId,
+      userId: muted,
+      scope: 'RULE',
+      scopeKey: 'settlement.completed',
+      enabled: false,
+    });
+
+    const event = settlementCompleted(organizationId, payee);
+    const topic = SOURCE_TOPICS.economic;
+    await expect(
+      deliver(current, { ...event, streamKey: 'TXN_' + ulid() }, topic),
+    ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
+    await expect(deliver(current, { ...event, tenantId: payee }, topic)).rejects.toMatchObject({
+      reason: 'TENANT_MISMATCH',
+    });
+    expect(await rowsFor(w.prisma, organizationId)).toMatchObject({ intents: [], inApp: [] });
+    await deliver(current, event, topic);
+    await expect(deliver(current, event, topic)).resolves.toBe('SKIPPED');
+    await current.worker.tick();
+    await expect(deliver(current, { ...event, eventId: ulid() }, topic + '.retry')).resolves.toBe(
+      'SKIPPED',
+    );
+    await current.worker.tick();
+
+    expect(current.recipients.queries).toEqual([
+      expect.objectContaining({ organizationId, fresh: true }),
+    ]);
+    const rows = await rowsFor(w.prisma, organizationId);
+    expect(rows.intents).toHaveLength(1);
+    expect(rows.intents[0]?.contextData).toEqual({});
+    expect(rows.inApp).toMatchObject([
+      {
+        userId: admin,
+        ruleKey: 'settlement.completed',
+        title: 'تسویه در دفتر کل رستا ثبت شد',
+        body: 'این اعلان وضعیت درگاه پرداخت یا واریز بانکی را تأیید نمی‌کند.',
+        actionPath: null,
+      },
+    ]);
+    expectPrivateSettlementNotice(rows.inApp, event);
+    expect(rows.resolutions.map(({ userId }) => userId)).not.toContain(unauthorized);
+    for (const row of rows.resolutions) expect(row.emailSnapshot).toBeNull();
+    expect(rows.emailDeliveries).toHaveLength(3);
+    for (const email of rows.emailDeliveries)
+      expect(email).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+    expect(await rowsFor(w.prisma, payee)).toMatchObject({ intents: [], inApp: [] });
   });
 
   it('delivers one private simulated wallet notice to the opted-in organization admin on replay', async () => {
