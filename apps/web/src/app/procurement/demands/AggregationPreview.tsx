@@ -2,7 +2,7 @@ import { useCallback, useSyncExternalStore } from 'react';
 
 import { MAX_QUANTITY, demandFormSchema } from '@/lib/demand-commands';
 import { toLatinDigits } from '@/lib/format';
-import { Alert, Button } from '@/ui';
+import { Button } from '@/ui';
 import { Fact, formatCount, ProcurementTime } from '../ProcurementFacts';
 
 export interface AggregationSnapshot {
@@ -15,16 +15,17 @@ export interface AggregationSnapshot {
 // A configured window can outlast the browser's signed 32-bit timer delay.
 const MAX_TIMER_MS = 2_147_483_647;
 
-function useWindowOpen(closesAt: string): boolean {
-  const deadline = Date.parse(closesAt);
+export function useWindowOpen(closesAt?: string): boolean {
+  const deadline = closesAt === undefined ? null : Date.parse(closesAt);
   const subscribe = useCallback(
     (notify: () => void) => {
+      if (deadline === null) return () => undefined;
       let timer: ReturnType<typeof setTimeout>;
-      function check(): void {
+      const check = (): void => {
         const remaining = deadline - Date.now();
         if (remaining > 0) timer = setTimeout(check, Math.min(remaining, MAX_TIMER_MS));
         else notify();
-      }
+      };
       check();
       return () => clearTimeout(timer);
     },
@@ -35,7 +36,7 @@ function useWindowOpen(closesAt: string): boolean {
   // (even in a throttled tab), and when the exclusive deadline arrives.
   return useSyncExternalStore(
     subscribe,
-    () => Date.now() < deadline,
+    () => deadline === null || Date.now() < deadline,
     () => true,
   );
 }
@@ -74,15 +75,7 @@ export function AggregationPreview({
   quantity: string;
   onFill: (form: HTMLFormElement, amount: number) => void;
 }): React.JSX.Element | null {
-  const open = useWindowOpen(snapshot.closesAt);
   if (productId !== snapshot.productId) return null;
-  if (!open) {
-    return (
-      <Alert tone="warning">
-        مهلت این پنجره گذشته است. برای بررسی وضعیت تجمیع، صفحه را تازه کنید.
-      </Alert>
-    );
-  }
 
   // Replace the draft with the snapshot shortfall, regardless of earlier edits.
   const shortfall = snapshot.minQuantity - snapshot.totalQuantity;

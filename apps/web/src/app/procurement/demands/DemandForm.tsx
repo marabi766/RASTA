@@ -24,9 +24,9 @@ import {
 import { toPersianDigits } from '@/lib/format';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 
-import { AggregationPreview, type AggregationSnapshot } from './AggregationPreview';
-import { submitDemandRequest } from './demand-actions';
-import { IDLE_DEMAND_FORM, type DemandFormState } from './demand-form-state';
+import { AggregationPreview, useWindowOpen, type AggregationSnapshot } from './AggregationPreview';
+import { submitContributionRequest, submitDemandRequest } from './demand-actions';
+import { CONTRIBUTION_FIELD, IDLE_DEMAND_FORM, type DemandFormState } from './demand-form-state';
 
 /**
  * The demand form (ثبت نیاز). A plain `<form>` around a server action, so it
@@ -46,6 +46,7 @@ function valuesOf(state: DemandFormState): DemandFormValues {
     case 'NOT_CHECKED':
     case 'CAPACITY':
     case 'EXPIRED':
+    case 'WINDOW_UNAVAILABLE':
       return state.values;
     default:
       return EMPTY_DEMAND_FORM;
@@ -56,12 +57,14 @@ export function DemandForm({
   csrfToken,
   recoveryHref,
   submission,
+  contribution,
   aggregation,
   products = [],
 }: {
   csrfToken: string;
   /** Unfiltered GET that reads the acting organization's current hold. */
   recoveryHref: string;
+  contribution?: string;
   aggregation?: AggregationSnapshot;
   products?: readonly CatalogueChoice[];
   /**
@@ -71,7 +74,10 @@ export function DemandForm({
    */
   submission: { readonly id: string; readonly replay: string };
 }): React.JSX.Element {
-  const [state, action, pending] = useActionState(submitDemandRequest, IDLE_DEMAND_FORM);
+  const [state, action, pending] = useActionState(
+    aggregation ? submitContributionRequest : submitDemandRequest,
+    IDLE_DEMAND_FORM,
+  );
   const [draft, setDraft] = useState<Pick<DemandFormValues, 'productId' | 'quantity'> | null>(null);
   const choiceId = useId();
 
@@ -79,13 +85,15 @@ export function DemandForm({
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
   const current =
     state.kind === 'INVALID' || state.kind === 'IN_PROGRESS'
-      ? { id: state.submissionId, replay: state.replay }
-      : submission;
+      ? { id: state.submissionId, replay: state.replay, contribution: state.contribution }
+      : { ...submission, contribution };
   const waiting = useRetryAfter(state);
   // A retry under the same key must carry exactly what was sent: the controls
   // are disabled (so they post nothing) and the sent values travel hidden.
   const locked = state.kind === 'IN_PROGRESS';
-  const closed = state.kind === 'EXPIRED' || state.kind === 'UNCONFIRMED';
+  const open = useWindowOpen(locked ? undefined : aggregation?.closesAt);
+  const closed =
+    state.kind === 'EXPIRED' || state.kind === 'UNCONFIRMED' || state.kind === 'WINDOW_UNAVAILABLE';
   const choosing = products.length > 0 && !locked && !closed && state.kind !== 'HELD';
   const preview =
     !choosing && !pending && (state.kind === 'IDLE' || state.kind === 'INVALID')
@@ -121,6 +129,9 @@ export function DemandForm({
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={current.id} />
       <input type="hidden" name={REPLAY_FIELD} value={current.replay} />
+      {current.contribution && (
+        <input type="hidden" name={CONTRIBUTION_FIELD} value={current.contribution} />
+      )}
 
       <p className="text-sm text-content-muted">{DEMAND_SUBMIT_CONSEQUENCE}</p>
       <FormBanner state={state} />
@@ -223,7 +234,12 @@ export function DemandForm({
         </Field>
       </div>
 
-      {preview && (
+      {!open && !closed && !pending && (
+        <Alert tone="warning">
+          مهلت این پنجره گذشته است. برای بررسی وضعیت تجمیع، صفحه را تازه کنید.
+        </Alert>
+      )}
+      {open && preview && (
         <AggregationPreview
           snapshot={preview}
           productId={
@@ -252,7 +268,7 @@ export function DemandForm({
       </Field>
 
       <div className="flex flex-wrap items-center gap-2 pt-2">
-        <Button type="submit" disabled={pending || waiting || closed}>
+        <Button type="submit" disabled={pending || waiting || closed || !open}>
           {pending ? 'در حال ثبت…' : waiting ? 'کمی صبر کنید…' : 'ثبت نیاز'}
         </Button>
       </div>
@@ -285,6 +301,13 @@ function FormBanner({ state }: { state: DemandFormState }) {
       );
     case 'EXPIRED':
       return <Alert tone="warning">{DEMAND_EXPIRED_MESSAGE}</Alert>;
+    case 'WINDOW_UNAVAILABLE':
+      return (
+        <Alert tone="warning">
+          باز بودن پنجرهٔ تجمیع برای این کالا تأیید نشد. برای بررسی وضعیت آن به خرید تجمیعی
+          بازگردید.
+        </Alert>
+      );
     case 'HELD':
       return (
         <Alert tone="warning">

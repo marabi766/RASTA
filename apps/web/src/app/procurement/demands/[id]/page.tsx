@@ -1,19 +1,20 @@
 import { notFound, redirect } from 'next/navigation';
 
-import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { DEMAND_NOTICES, isDemandStatus } from '@/lib/demand-commands';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { currentSession } from '@/server/current-session';
 import { discoveryViews, procurementEnabled } from '@/server/rfq-capability';
-import { fetchDemand, fetchDemandAggregation } from '@/server/demands';
+import { fetchAggregation, fetchDemand, fetchDemandAggregation } from '@/server/demands';
 import { mintWithdrawal } from '@/server/demand-withdrawal';
 import { readFlash } from '@/server/flash';
-import { pageContext, pageParams } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { demandsHref } from '../DemandsScreen';
+import { contributionHref, contributionOrigin } from '../contribution-origin';
 import { DemandDetailScreen } from './DemandDetailScreen';
 
 /**
@@ -39,7 +40,7 @@ export default async function DemandPage({
   }
   const views = discoveryViews(session);
   if (!views.includes('aggregations')) notFound();
-  const query = await pageParams(session, searchParams);
+  const { kind, params: query } = await pageParamsWithContext(session, searchParams);
   const context = pageContext(session);
   const status = typeof query.status === 'string' ? query.status.trim() : undefined;
   const cursor = typeof query.cursor === 'string' ? query.cursor.trim() || undefined : undefined;
@@ -49,9 +50,22 @@ export default async function DemandPage({
     cursor,
   });
 
-  const result = await fetchDemand(session, id);
+  const result =
+    kind === 'rejected' ? ({ kind: 'NOT_FOUND' } as const) : await fetchDemand(session, id);
   const aggregation =
     result.kind === 'OK' ? await fetchDemandAggregation(session, result.data) : null;
+  // The service chooses the window on write. The original window is only a way back.
+  const origin = contributionOrigin.safeParse(query).data;
+  const different =
+    origin && result.kind === 'OK' && origin.fromAggregation !== result.data.aggregationId;
+  const source = different ? await fetchAggregation(session, origin.fromAggregation) : aggregation;
+  const returnHref =
+    origin &&
+    result.kind === 'OK' &&
+    source?.kind === 'OK' &&
+    source.data.productId === result.data.productId
+      ? contributionHref(context, origin)
+      : null;
   const flash = query[FLASH_PARAM];
 
   return (
@@ -69,12 +83,20 @@ export default async function DemandPage({
         title="نیاز تدارکات"
         description="وضعیت نیاز و پنجره تجمیعی که به آن پیوسته است."
       />
-      <div className="mt-2">
+      <div className="mt-2 flex flex-wrap gap-2">
+        {returnHref && (
+          <ButtonLink href={returnHref} tone="secondary">
+            بازگشت به خرید تجمیعی
+          </ButtonLink>
+        )}
         <ButtonLink href={backHref} tone="quiet">
           بازگشت به فهرست نیازها
         </ButtonLink>
       </div>
       <div className="mt-4">
+        {returnHref && different && (
+          <Alert tone="warning">این نیاز به پنجرهٔ دیگری پیوسته است.</Alert>
+        )}
         <DemandDetailScreen
           context={context}
           result={result}

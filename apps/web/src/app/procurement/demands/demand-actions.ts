@@ -7,7 +7,7 @@ import { DEMAND_SUBMIT_RELEASE } from '@/server/demand-replay';
 import { settleRelease } from '@/server/release-feedback';
 import { discoveryViews } from '@/server/rfq-capability';
 
-import { type DemandFormState } from './demand-form-state';
+import { CONTRIBUTION_FIELD, type DemandFormState } from './demand-form-state';
 import { runSubmitDemand } from './demand-runner';
 
 /**
@@ -21,6 +21,14 @@ export async function submitDemandRequest(
   form: FormData,
 ): Promise<DemandFormState> {
   return runSubmitDemand(form);
+}
+
+export async function submitContributionRequest(
+  _previous: DemandFormState,
+  form: FormData,
+): Promise<DemandFormState> {
+  const tokens = form.getAll(CONTRIBUTION_FIELD);
+  return runSubmitDemand(form, tokens.length === 1 ? tokens[0] : null);
 }
 
 /**
