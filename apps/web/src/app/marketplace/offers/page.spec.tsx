@@ -1,5 +1,5 @@
 /** @jest-environment node */
-import type { ReactElement, ReactNode } from 'react';
+import React, { type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { z } from 'zod';
 import { InventoryScreen, type InventoryScreenProps } from '@/app/inventory/InventoryScreen';
@@ -14,6 +14,7 @@ import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 import ContinueOfferPage from './continue/page';
 import SellerOffersPage from './page';
+import { sellerForm } from './SellerOffersView';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/env', () => ({
@@ -1037,12 +1038,17 @@ const idle = { kind: 'IDLE' } as const;
 const saved = { ...draft, leadTimeDays: 3, minimumQuantity: 1, status: 'PUBLISHED' };
 const publishedDraft = { ...draft, status: 'PUBLISHED', revision: nextRevision };
 
-async function checkEditor(row: string, offer: SellerOffer): Promise<string> {
-  const calls = jest.mocked(fetch);
+function editorFields(row: string): FormData {
   const form = new FormData();
   for (const [, name, value] of row.matchAll(/<input [^>]*name="([^"]+)"[^>]*value="([^"]*)"/g)) {
     form.set(name!, value!);
   }
+  return form;
+}
+
+async function checkEditor(row: string, offer: SellerOffer): Promise<string> {
+  const calls = jest.mocked(fetch);
+  const form = editorFields(row);
   form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵');
   calls.mockResolvedValueOnce(
     response(
@@ -1311,6 +1317,136 @@ function formFor(offer: SellerOffer | null = null): FormData {
 describe('seller writes', () => {
   beforeEach(() => {
     jest.mocked(currentSession).mockResolvedValue(session);
+  });
+
+  const reloadLabel = 'دریافت دوبارهٔ پیشنهادهای این کالا یا خدمت';
+
+  async function submitEdit(result: Response): Promise<{ html: string; form: FormData }> {
+    const editor = sellerForm(session, draft, undefined, {
+      status: 'DRAFT',
+      offerQ: 'PRIVATE-SKU',
+    });
+    const initial = renderToStaticMarkup(editor);
+    expect(initial).not.toContain(reloadLabel);
+    const form = editorFields(initial);
+    form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵');
+    jest.mocked(fetch).mockResolvedValueOnce(result);
+    const state = await submitSellerOffer(idle, form);
+    // Static rendering has no action round trip. Supply the real result for this render only.
+    jest.spyOn(React, 'useActionState').mockReturnValueOnce([state, jest.fn(), false]);
+    const html = renderToStaticMarkup(editor);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(html.match(/<input [^>]*readOnly/gi)).toHaveLength(3);
+    return { html, form };
+  }
+
+  async function reviewAfterConflict(
+    items: SellerOffer[],
+    active = session,
+  ): Promise<{ html: string; previous: FormData }> {
+    const conflict = response(
+      {
+        code: 'CONFLICT',
+        message: 'Conflict',
+        details: [{ path: 'expectedVersion', code: 'OFFER_VERSION_STALE', message: 'Changed' }],
+      },
+      409,
+    );
+    const { html: locked, form: previous } = await submitEdit(conflict);
+    expect(locked).toMatch(/<button [^>]*disabled[^>]*>ذخیره تغییرات/);
+    expect(locked).not.toMatch(/href="[^"]*#/);
+    const params = linkParams(locked, reloadLabel);
+    expect(params).toEqual(boundQuery(session, { productId: draft.productId }));
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items, nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const { html } = await renderPage(active, params);
+    expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual(['PATCH', 'GET', 'GET']);
+    const [url, init] = calls.mock.calls[1]!;
+    const query = active.organizationId === session.organizationId ? '?productId=PRD_A' : '';
+    expect(String(url)).toBe('http://gateway.test/v1/offers' + query);
+    expect(init?.cache).toBe('no-store');
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe(active.organizationId);
+    expect(html).not.toContain(previous.get('submission'));
+    expect(html).not.toContain('۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵');
+    return { html, previous };
+  }
+
+  it('reviews fresh terms after a version conflict and submits only the new edit', async () => {
+    const current: SellerOffer = {
+      ...draft,
+      version: 2,
+      revision: nextRevision,
+      status: 'PUBLISHED',
+      unitPriceMinor: '9007199254740997',
+      availableQuantity: 17,
+      leadTimeDays: 5,
+    };
+    const { html, previous } = await reviewAfterConflict([current]);
+    const row = html.split('<tbody>')[1]!.split('</tbody>')[0]!;
+    expect(row).toContain('منتشرشده');
+    const reviewed = editorFields(row);
+    expect(reviewed.get('unitPriceMinor')).toBe('۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۷');
+    expect(reviewed.get('availableQuantity')).toBe('۱۷');
+    expect(reviewed.get('leadTimeDays')).toBe('۵');
+    expect(reviewed.get('baseline')).not.toBe(previous.get('baseline'));
+    await expect(submitSellerOffer(idle, reviewed)).resolves.toEqual({ kind: 'UNCHANGED' });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    reviewed.set('leadTimeDays', '۶');
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(
+        response({ ...current, leadTimeDays: 6, version: 3, revision: '2026-10-20T12:00:00.002Z' }),
+      );
+    await expect(submitSellerOffer(idle, reviewed)).rejects.toThrow('NEXT_REDIRECT');
+    expect(calls).toHaveBeenCalledTimes(4);
+    const [url, init] = calls.mock.calls[3]!;
+    expect(String(url)).toBe('http://gateway.test/v1/offers/' + current.id);
+    expect(init?.method).toBe('PATCH');
+    expect(new Headers(init?.headers).get('idempotency-key')).toBe(reviewed.get('submission'));
+    expect(JSON.parse(String(init?.body))).toEqual({
+      leadTimeDays: 6,
+      expectedVersion: current.version,
+      expectedRevision: current.revision,
+    });
+  });
+
+  it('shows a newly suspended offer read-only when revisiting a conflicting draft', async () => {
+    const { html } = await reviewAfterConflict([
+      { ...draft, status: 'SUSPENDED', revision: nextRevision },
+    ]);
+    const row = html.split('<tbody>')[1]!.split('</tbody>')[0]!;
+    expect(row).toContain(draft.id);
+    expect(row).toContain('فقط برای مشاهده');
+    expect(row).not.toMatch(/<form|<summary|name="baseline"/);
+  });
+
+  it('drops the conflicting product and its terms when the seller organization changes', async () => {
+    const switched = { ...session, organizationId: 'ORG_B' };
+    const other = {
+      ...draft,
+      id: 'OFR_PRIVATE_B',
+      productId: 'PRD_B',
+      supplierOrganizationId: switched.organizationId,
+      unitPriceMinor: '130',
+      availableQuantity: 4,
+      leadTimeDays: 1,
+    };
+    const { html, previous } = await reviewAfterConflict([other], switched);
+    expect(html).toContain(other.id);
+    expect(html).not.toMatch(/PRD_A|OFR_PRIVATE_A|PRIVATE-SKU|۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳|۹٬۰۰۷/);
+    expect(html).not.toContain(pageContext(session));
+    expect(html).not.toContain(previous.get('baseline'));
+    await expect(submitSellerOffer(idle, previous)).resolves.toEqual({ kind: 'STALE' });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps only the same-request retry when an edit is unconfirmed', async () => {
+    const { html, form } = await submitEdit(response({}, 503));
+    expect(html).toContain('تلاش دوباره با همین مقادیر');
+    expect(html).not.toContain(reloadLabel);
+    expect(editorFields(html).get('submission')).toBe(form.get('submission'));
   });
 
   it('refuses edits and publication even with a signed suspended offer', async () => {
