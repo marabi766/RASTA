@@ -25,7 +25,9 @@ import {
   missedAwards,
   organizationId as fixtureOrg,
   owner as fixtureReader,
+  retainedRecord,
   rows as fixtureRows,
+  start as fixtureScan,
   system as fixtureSystem,
   userId as fixtureUser,
 } from '../../test/reward-fixture-recovery.fixture';
@@ -43,6 +45,7 @@ import {
   type UpdateRewardRuleDto,
 } from './dto';
 import { RewardFixtureJournal, type PendingFixtureStore } from './fixture-journal';
+import { RewardFixtureRecovery } from './fixture-recovery';
 import { createPendingFixtureDirectory, openPendingFixtureStore } from './fixture-store';
 import {
   issuancePostingFixtureProvider,
@@ -408,12 +411,36 @@ describe('personal statements from restored posting fixtures', () => {
     harness = await start(enabled, RewardService, undefined, undefined, { NODE_ENV: 'test' });
   }
 
+  async function scanSavedAwards(): Promise<void> {
+    await runWithContext(fixtureSystem, async () => {
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      const worker = missedAwards(new Set(), [fixtureRows[0]]);
+      worker.reopenPurchases(journal);
+      const awards = journal.restoreIssuances(scope, worker.issuanceStore.owner, fixtureCutoff);
+      if (!awards) throw new Error('Missing issuance history');
+      // The next owner read observes the revocation after the original issuance.
+      expect(await worker.readIssuance(fixtureOrg, issuanceId)).toMatchObject({ status: 'ISSUED' });
+      const recovery = new RewardFixtureRecovery(
+        worker.purchases,
+        new IssuancePostingSimulation(awards),
+      );
+      expect(journal.startScan(fixtureScan, fixtureCutoff, recovery)).toBe(true);
+      expect(await journal.run(scope, recovery, 2)).toMatchObject({
+        delivery: null,
+        scan: { stopReason: 'EXHAUSTED' },
+      });
+    });
+  }
+
   afterEach(async () => {
     await harness?.app.close();
     rmSync(directory, { recursive: true, force: true });
   });
 
-  function restore(store: PendingFixtureStore = open()): {
+  function restore(
+    store: PendingFixtureStore = open(),
+    asOf = fixtureCutoff,
+  ): {
     query: jest.Mock;
     readIssuance: jest.Mock;
   } {
@@ -423,7 +450,7 @@ describe('personal statements from restored posting fixtures', () => {
     runWithContext(fixtureSystem, () =>
       harness.app.get(RewardService).restoreFixtureStatements(store, {
         purchases: { $queryRaw: query },
-        issuances: { owner, asOf: fixtureCutoff },
+        issuances: { owner, asOf },
       }),
     );
     return { query, readIssuance };
@@ -503,10 +530,89 @@ describe('personal statements from restored posting fixtures', () => {
     await next.post(issuancePath).send({ issuanceId }).expect(200, award.body);
   });
 
+  it('shows compensation committed by another worker exactly once without restarting or writing on lookup', async () => {
+    await drain('ACTIVE');
+    await startReader();
+    const store = open();
+    const mutations = (['create', 'replace', 'remove', 'savePostings'] as const).map((method) =>
+      jest.spyOn(store, method),
+    );
+    const pending = jest.spyOn(store, 'read');
+    const { query, readIssuance } = restore(store);
+    const owner = harness.api('fixture-owner');
+    const readOwner = async () => ({
+      purchase: (await owner.post(purchasePath).send({ orderId }).expect(200)).body,
+      orders: (await owner.post(purchaseHistory).send({}).expect(200)).body,
+      issuance: (await owner.post(issuancePath).send({ issuanceId }).expect(200)).body,
+      awards: (await owner.get(issuanceHistory).expect(200)).body,
+    });
+    const activePurchase = { originalPoints: '5', compensationPoints: '0', netPoints: '5' };
+    const activeIssuance = { originalPoints: '5', compensationPoints: '0', remainingPoints: '5' };
+    expect(await readOwner()).toEqual({
+      purchase: { source: 'FIXTURE', statement: activePurchase },
+      orders: { source: 'FIXTURE', items: [{ orderId, ...activePurchase }] },
+      issuance: { source: 'FIXTURE', statement: activeIssuance },
+      awards: {
+        source: 'FIXTURE',
+        history: [{ issuanceId, originalPoints: 5, compensationPoints: 0, remainingPoints: 5 }],
+        summary: activeIssuance,
+      },
+    });
+    const compensated = {
+      purchase: { source: 'FIXTURE', statement: purchase },
+      orders: { source: 'FIXTURE', items: [{ orderId, ...purchase }] },
+      issuance: { source: 'FIXTURE', statement: issuance },
+      awards: {
+        source: 'FIXTURE',
+        history: [{ issuanceId, originalPoints: 5, compensationPoints: -5, remainingPoints: 0 }],
+        summary: issuance,
+      },
+    };
+    await scanSavedAwards();
+    expect(await readOwner()).toEqual(compensated);
+    await scanSavedAwards();
+    expect(await readOwner()).toEqual(compensated);
+    for (const write of mutations) expect(write).not.toHaveBeenCalled();
+    expect(pending).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('keeps the registered cutoff when a peer saves a later revocation', async () => {
+    await drain('ACTIVE');
+    await startReader();
+    const store = open();
+    const asOf = retainedRecord(fixtureRows[0].purchase).createdAt;
+    restore(store, asOf);
+    const owner = harness.api('fixture-owner');
+    await owner
+      .post(issuancePath)
+      .send({ issuanceId })
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: { originalPoints: '5', compensationPoints: '0', remainingPoints: '5' },
+      });
+
+    asOf.setTime(fixtureCutoff.getTime());
+    await scanSavedAwards();
+    await owner.post(issuancePath).send({ issuanceId }).expect(403);
+    await owner.get(issuanceHistory).expect(403);
+    restore(store);
+    await owner
+      .post(issuancePath)
+      .send({ issuanceId })
+      .expect(200, { source: 'FIXTURE', statement: issuance });
+  });
+
   it('hides another owner’s records like absent records and never shares the tenant snapshot', async () => {
-    await drain();
+    await drain('ACTIVE');
     await startReader();
     restore();
+    await scanSavedAwards();
     const peer = harness.api('fixture-peer');
     await peer.post(purchasePath).send({ orderId }).expect(200, missing);
     await peer.post(issuancePath).send({ issuanceId }).expect(200, missing);
@@ -545,19 +651,25 @@ describe('personal statements from restored posting fixtures', () => {
     const owner = harness.api('fixture-owner');
     await owner.post(purchasePath).send({ orderId }).expect(200, missing);
     await owner.post(issuancePath).send({ issuanceId }).expect(200, missing);
-    restore();
+    const store = open();
+    const purchases = jest.spyOn(store, 'readPurchases');
+    const issuances = jest.spyOn(store, 'readIssuances');
+    restore(store);
     await owner
       .post(purchasePath)
       .send({ orderId })
       .expect(200, { source: 'FIXTURE', statement: purchase });
-    restore({ ...open(), readPurchases: () => undefined });
+    expect(issuances).not.toHaveBeenCalled();
+    purchases.mockReturnValue(undefined);
     await owner.post(purchasePath).send({ orderId }).expect(403);
     await owner.post(purchaseHistory).send({}).expect(403);
+    purchases.mockRestore();
+    expect(issuances).not.toHaveBeenCalled();
     await owner
       .post(issuancePath)
       .send({ issuanceId })
       .expect(200, { source: 'FIXTURE', statement: issuance });
-    restore({ ...open(), readIssuances: () => null });
+    issuances.mockReturnValue(null);
     await owner.post(issuancePath).send({ issuanceId }).expect(403);
     await owner.get(issuanceHistory).expect(403);
     await owner
@@ -599,7 +711,9 @@ describe('personal statements from restored posting fixtures', () => {
     await drain();
     await startReader();
     const service = harness.app.get(RewardService);
-    const store = { ...open(), readPurchases: jest.fn(), readIssuances: jest.fn() };
+    const store = open();
+    const purchases = jest.spyOn(store, 'readPurchases');
+    const issuances = jest.spyOn(store, 'readIssuances');
     const forbidden = expect.objectContaining({ code: 'FORBIDDEN' });
     for (const context of [
       fixtureReader,
@@ -618,15 +732,25 @@ describe('personal statements from restored posting fixtures', () => {
         ),
       ).toThrow(forbidden);
     }
-    expect(store.readPurchases).not.toHaveBeenCalled();
-    expect(store.readIssuances).not.toHaveBeenCalled();
-    restore();
-    runWithContext(fixtureSystem, () => {
-      expect(() => service.myPurchaseStatement(orderId)).toThrow(forbidden);
-      expect(() => service.myPurchaseHistory({})).toThrow(forbidden);
-      expect(() => service.myIssuanceStatement(issuanceId)).toThrow(forbidden);
-      expect(() => service.myIssuanceHistory({})).toThrow(forbidden);
-    });
+    restore(store);
+    const insufficientRole = expect.objectContaining({ code: 'INSUFFICIENT_ROLE' });
+    for (const [context, error] of [
+      [fixtureSystem, forbidden],
+      [{ ...fixtureReader, roles: ['DRIVER', 'AUDITOR'] }, forbidden],
+      [{ ...fixtureReader, platformUserId: false }, forbidden],
+      [{ ...fixtureReader, organizationId: tenantB }, forbidden],
+      [{ ...fixtureReader, userId: ' ' }, forbidden],
+      [{ ...fixtureReader, roles: [] }, insufficientRole],
+    ] as const) {
+      runWithContext(context, () => {
+        expect(() => service.myPurchaseStatement(orderId)).toThrow(error);
+        expect(() => service.myPurchaseHistory({})).toThrow(error);
+        expect(() => service.myIssuanceStatement(issuanceId)).toThrow(error);
+        expect(() => service.myIssuanceHistory({})).toThrow(error);
+      });
+    }
+    expect(purchases).not.toHaveBeenCalled();
+    expect(issuances).not.toHaveBeenCalled();
   });
 
   it('refuses restoration outside test mode before opening personal history', async () => {
