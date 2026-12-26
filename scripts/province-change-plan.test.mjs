@@ -5,9 +5,13 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkProvinceChange, createReverseSelection } from './province-change-plan.mjs';
+import {
+  checkProvinceChange,
+  createForwardProfile,
+  createReverseSelection,
+} from './province-change-plan.mjs';
 import { profileDigest } from './province-start.mjs';
-import { provinceBundlePlan } from './province-bundle-plan.mjs';
+import { prepareBundle, provinceBundlePlan } from './province-bundle-plan.mjs';
 
 const script = fileURLToPath(new URL('./province-change-plan.mjs', import.meta.url));
 const base = { provinceId: 'private-province', modules: ['parts', 'inventory'] };
@@ -50,6 +54,7 @@ test('a plan from the platform is accepted only in its original province and sel
 
 const upgraded = { ...base, modules: ['parts', 'procurement', 'rfq'] };
 const upgrade = JSON.stringify({ ...example, modules: upgraded.modules });
+const forwardMode = { RASTA_PROVINCE_CHANGE_OUTPUT: 'forward' };
 const exportMode = { RASTA_PROVINCE_CHANGE_OUTPUT: 'reverse' };
 const invalidProposal = 'Invalid province change proposal.';
 const staleProposal = 'The proposal does not match this deployment selection.';
@@ -146,6 +151,70 @@ test('offline upgrade verifies the current bundle and separates provisioning fro
   assert.deepEqual(preview.enable, ['procurement', 'rfq']);
   assert.deepEqual(preview.disable, ['inventory']);
   assert.doesNotMatch(output, /private-province|synthetic-private|[0-9a-f]{64}/);
+});
+
+test('forward export feeds the exact target profile directly to the bundle planner', async (t) => {
+  const { env } = fixture(t);
+  const profile = offline([script], upgrade, { ...env, ...forwardMode });
+  assert.equal(profile, JSON.stringify(upgraded) + '\n');
+
+  const bundle = await prepareBundle({ RASTA_PROVINCE_PROFILE: profile });
+  assert.ok(!('error' in bundle));
+  assert.equal(bundle.digest, profileDigest(upgraded));
+  assert.deepEqual(bundle.plan.modules, upgraded.modules);
+  assert.deepEqual(
+    bundle.plan.services,
+    [...retained, required].map((database) => database.slice('rasta_'.length)).sort(),
+  );
+  const preview = await checkProvinceChange(upgrade, config);
+  assert.ok(!('error' in preview));
+  assert.deepEqual(bundle.plan, preview.target);
+});
+
+test('a module-only forward export preserves the local province ID and still requires coverage', async (t) => {
+  const current = { ...base, provinceId: 'استان-آزمایشی' };
+  const { env } = fixture(t, current);
+  const modules = ['insurance', 'inventory', 'parts'];
+  const proposal = JSON.stringify({ ...example, source: profileDigest(current), modules });
+  const unchecked = { RASTA_PROVINCE_PROFILE: env.RASTA_PROVINCE_PROFILE };
+  assert.deepEqual(await createForwardProfile(proposal, unchecked), invalidBackup);
+  assert.deepEqual(await createForwardProfile(proposal, env), {
+    profile: JSON.stringify({ ...current, modules }),
+  });
+});
+
+test('forward export rejects stale or invalid proposals without emitting a profile', (t) => {
+  const { env } = fixture(t);
+  const source = { ...env, ...forwardMode };
+  for (const prior of [{ ...base, provinceId: 'another-province' }, upgraded]) {
+    const stale = JSON.stringify({ ...example, source: profileDigest(prior) });
+    offline([script], stale, source, 1, staleProposal);
+  }
+  for (const proposal of [
+    { ...example, provinceId: 'another-province' },
+    { ...example, modules: ['rfq'] },
+    { ...example, modules: ['inventory', 'parts'] },
+  ]) {
+    offline([script], JSON.stringify(proposal), source, 1, invalidProposal);
+  }
+});
+
+test('forward export requires verified current backups including the retiring database', (t) => {
+  const { env, directory, install, restore, dumps } = fixture(t);
+  const source = { ...env, ...forwardMode };
+  offline([script], upgrade, { ...config, ...forwardMode }, 1);
+  offline([script], upgrade, { ...source, RASTA_PROVINCE_DUMPS: undefined }, 1);
+
+  const targetDigest = profileDigest(upgraded);
+  install(
+    restore.replace(example.source, targetDigest),
+    dumps.replace(example.source, targetDigest),
+  );
+  offline([script], upgrade, source, 1);
+  install();
+  // Preserve the byte count so only the digest catches the edit.
+  writeFileSync(join(directory, retiring + '.dump'), 'synthetic-private-' + retiring.toUpperCase());
+  offline([script], upgrade, source, 1);
 });
 
 test('reverse export round-trips the exact module selection with independent backup coverage', async (t) => {

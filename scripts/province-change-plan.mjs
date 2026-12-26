@@ -6,10 +6,15 @@
 // separate immutable dump directory. Never take these paths from the proposal.
 // Verification covers selection and bytes only, not provenance, age or a restore.
 //
-// With both backup paths set, save the reverse proposal in private storage:
+// Both exports require the current backup paths above. Use private storage
+// and keep stdout only on exit 0. The forward profile includes the province ID.
+// RASTA_PROVINCE_CHANGE_OUTPUT=forward node scripts/province-change-plan.mjs < change.json > target-profile.json
+// Set RASTA_PROVINCE_PROFILE to the file contents for the bundle planner.
+//
+// Save the reverse proposal separately.
 // RASTA_PROVINCE_CHANGE_OUTPUT=reverse node scripts/province-change-plan.mjs < change.json > reverse.json
-// Keep stdout only on exit 0. Review reverse.json with the normal command
-// against the upgraded profile and its own backup before considering rollback.
+// Before considering rollback, review reverse.json with the normal command
+// against the upgraded profile and its own backup.
 // The file binds a module selection only. It cannot restore services or data.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -20,6 +25,7 @@ import { prepareBundle } from './province-bundle-plan.mjs';
 import { matchRestoreTargets } from './restore-targets.mjs';
 
 const FORMAT = 'province-change-v1';
+const FORWARD_OUTPUT = 'forward';
 const REVERSE_OUTPUT = 'reverse';
 const LIMIT = 4096;
 const MANIFEST_LIMIT = 64 * 1024;
@@ -64,21 +70,20 @@ async function checkFile(path, dump) {
       current.ctimeNs === stat.ctimeNs &&
       current.size === stat.size;
     if (!unchanged(await file.stat({ bigint: true }))) throw new Error(invalidBackup);
-    const hash = dump && createHash('sha256');
-    const manifest = hash ? undefined : Buffer.alloc(size);
+    const sink = dump ? { hash: createHash('sha256') } : { manifest: Buffer.alloc(size) };
     let read = 0;
     for await (const chunk of file.createReadStream({ autoClose: false, end: size - 1 })) {
       read += chunk.length;
-      if (hash) hash.update(chunk);
-      else manifest.set(chunk, read - chunk.length);
+      if (sink.hash) sink.hash.update(chunk);
+      else sink.manifest.set(chunk, read - chunk.length);
     }
     if (
       read !== size ||
       !unchanged(await lstat(path, { bigint: true })) ||
-      (hash && hash.digest('hex') !== dump?.sha256)
+      (sink.hash && sink.hash.digest('hex') !== dump?.sha256)
     )
       throw new Error(invalidBackup);
-    return manifest?.toString('utf8', 0, read) ?? '';
+    return sink.manifest?.toString('utf8', 0, read) ?? '';
   } finally {
     await file.close();
   }
@@ -201,13 +206,35 @@ async function validateChange(raw, source) {
 /**
  * @param {string} raw
  * @param {NodeJS.ProcessEnv} source
+ */
+async function validateExport(raw, source) {
+  const change = await validateChange(raw, source);
+  if ('error' in change) return change;
+  if (change.rollbackBackup !== 'verified') return { error: invalidBackup };
+  return change;
+}
+
+/**
+ * @param {string} raw
+ * @param {NodeJS.ProcessEnv} source
+ * @returns {Promise<{profile: string} | {error: string}>}
+ */
+export async function createForwardProfile(raw, source) {
+  const change = await validateExport(raw, source);
+  if ('error' in change) return change;
+  // Return the exact JSON used by prepareBundle, never the operator environment.
+  return { profile: change.targetProfile.RASTA_PROVINCE_PROFILE };
+}
+
+/**
+ * @param {string} raw
+ * @param {NodeJS.ProcessEnv} source
  * @returns {Promise<{selection: string} | {error: string}>}
  */
 export async function createReverseSelection(raw, source) {
-  const change = await validateChange(raw, source);
+  const change = await validateExport(raw, source);
   if ('error' in change) return change;
-  const { before, after, targetProfile, rollbackBackup } = change;
-  if (rollbackBackup !== 'verified') return { error: invalidBackup };
+  const { before, after, targetProfile } = change;
 
   const selection = JSON.stringify({
     format: FORMAT,
@@ -252,7 +279,8 @@ export async function checkProvinceChange(raw, source) {
 async function cli() {
   if (process.argv.length !== 2 || process.stdin.isTTY) return { error: invalid };
   const output = process.env.RASTA_PROVINCE_CHANGE_OUTPUT;
-  if (output !== undefined && output !== REVERSE_OUTPUT) return { error: invalid };
+  if (output !== undefined && output !== FORWARD_OUTPUT && output !== REVERSE_OUTPUT)
+    return { error: invalid };
   const input = Buffer.alloc(LIMIT);
   let bytes = 0;
   for await (const chunk of process.stdin) {
@@ -261,6 +289,7 @@ async function cli() {
     input.set(chunk, bytes - chunk.length);
   }
   const raw = input.toString('utf8', 0, bytes);
+  if (output === FORWARD_OUTPUT) return createForwardProfile(raw, process.env);
   return output === REVERSE_OUTPUT
     ? createReverseSelection(raw, process.env)
     : checkProvinceChange(raw, process.env);
@@ -270,6 +299,8 @@ if (import.meta.main) {
   if ('error' in result) {
     process.stderr.write(result.error + '\n');
     process.exitCode = 1;
+  } else if ('profile' in result) {
+    process.stdout.write(result.profile + '\n');
   } else if ('selection' in result) {
     process.stdout.write(result.selection + '\n');
   } else {
