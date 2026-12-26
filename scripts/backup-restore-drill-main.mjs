@@ -93,7 +93,7 @@ const province =
   (args.length === 6 ||
     (args.length === 8 &&
       args[6] === '--province-fault' &&
-      (args[7] === 'misrouted' || args[7] === '503'))) &&
+      ['misrouted', 'exposed', '503'].includes(args[7]))) &&
   args[2] === '--province-fixtures' &&
   pathArgument(args[3]) &&
   args[4] === '--trusted-manifests' &&
@@ -101,7 +101,7 @@ const province =
 if (!cleanupOnly && !province && (!reporting || args.length !== 2)) {
   console.error(
     'Usage: scripts/backup-restore-drill --report /path/to/new-report.json\n' +
-      '       scripts/backup-restore-drill --report FILE --province-fixtures DIR --trusted-manifests DIR [--province-fault misrouted|503] (requires RASTA_PROVINCE_PROFILE)\n' +
+      '       scripts/backup-restore-drill --report FILE --province-fixtures DIR --trusted-manifests DIR [--province-fault misrouted|exposed|503] (requires RASTA_PROVINCE_PROFILE)\n' +
       '       --province-fault requires a versioned snapshot and defaults to misrouted.\n' +
       '       scripts/backup-restore-drill --cleanup-from /path/to/that-report.json',
   );

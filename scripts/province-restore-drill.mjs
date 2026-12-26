@@ -208,7 +208,7 @@ async function pinDump(directory, { database, bytes, sha256 }) {
  * Versioned snapshots append "/<full git revision>" to both markers.
  * @param {Bundle} bundle
  * @param {Drill} drill
- * @param {'misrouted' | '503'} [fault] A requested fault requires versioned recovery evidence.
+ * @param {import('./province-rollback-drill.mjs').ProvinceFault} [fault] A requested fault requires versioned recovery evidence.
  * @returns {Promise<{databases: string[]} & Partial<Awaited<ReturnType<typeof import('./province-rollback-drill.mjs').rollbackProvinceDrill>>>>}
  */
 export async function restoreProvinceDrill(bundle, drill, fault) {
@@ -216,7 +216,7 @@ export async function restoreProvinceDrill(bundle, drill, fault) {
   try {
     if (Buffer.byteLength(bundle.restoreManifest) > MAX_MANIFEST_BYTES) throw new Error();
     versioned = Object.hasOwn(JSON.parse(bundle.restoreManifest), 'format');
-    if (fault !== undefined && (!versioned || (fault !== 'misrouted' && fault !== '503')))
+    if (fault !== undefined && (!versioned || !['misrouted', 'exposed', '503'].includes(fault)))
       throw new Error();
   } catch {
     throw new Error('Province restore drill failed during preflight.');

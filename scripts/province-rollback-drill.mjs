@@ -37,11 +37,13 @@ const ENABLED = [
 ];
 const REWARDS = '/v1/rewards/me';
 const WAREHOUSES = '/v1/warehouses';
+const INSURANCE = '/v1/insurance-policies';
 const CANDIDATE_ENABLED = [...ENABLED, REWARDS];
-const CANDIDATE_DISABLED = [WAREHOUSES, '/v1/insurance-policies'];
+const CANDIDATE_DISABLED = [WAREHOUSES, INSURANCE];
 const DISABLED = [REWARDS, ...CANDIDATE_DISABLED];
-const SCENARIOS = /** @type {const} */ (['good', 'misrouted', '503']);
+const SCENARIOS = /** @type {const} */ (['good', 'misrouted', 'exposed', '503']);
 /** @typedef {typeof SCENARIOS[number]} Scenario */
+/** @typedef {Exclude<Scenario, 'good'>} ProvinceFault */
 const HEALTH = '/health';
 const FIXTURE = 'tenants.json';
 const SEED = Buffer.from(
@@ -95,8 +97,10 @@ export async function probeFixture(slot, config) {
   const scenario = slot === 'candidate' ? process.env.DRILL_CANDIDATE : undefined;
   const server = createServer((request, response) => {
     const path = request.url ?? '';
-    // Simulate the rewards endpoint incorrectly gated by the inventory module.
-    const route = scenario === 'misrouted' && path === REWARDS ? WAREHOUSES : path;
+    // Misapply one module gate in the synthetic candidate only.
+    let route = path;
+    if (scenario === 'misrouted' && path === REWARDS) route = WAREHOUSES;
+    if (scenario === 'exposed' && path === WAREHOUSES) route = REWARDS;
     const required = config.provinceApiModule(route);
     if (path === HEALTH) {
       response.statusCode = scenario === '503' ? 503 : 200;
@@ -322,7 +326,7 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
     let restored;
     let requiredRestores;
     if (recovery !== undefined) {
-      if (scenario !== '503' && scenario !== 'misrouted') throw new Error();
+      if (scenario === 'good' || !SCENARIOS.includes(scenario)) throw new Error();
       previous.verify();
       requiredRestores = previous.preflight();
       restored = await recovery.restore({ binding: previous.binding, requiredRestores });
@@ -409,13 +413,18 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
         disabled: [...CANDIDATE_DISABLED],
       };
     }
-    const misrouted = scenario === 'misrouted';
-    const expectedFailure = misrouted
-      ? [[HEALTH, 200, 'candidate'], ...previousRoutes]
-      : [[HEALTH, 503, 'candidate']];
+    const candidateStatus = scenario === '503' ? 503 : 200;
+    const expectedFailure = [[HEALTH, candidateStatus, 'candidate']];
+    let failedRoute;
+    if (scenario === 'misrouted') {
+      failedRoute = REWARDS;
+      expectedFailure.push(...previousRoutes);
+    } else if (scenario === 'exposed') {
+      failedRoute = WAREHOUSES;
+      expectedFailure.push(...routeChecks([...CANDIDATE_ENABLED, WAREHOUSES], [INSURANCE], seed));
+    } else if (scenario !== '503') throw new Error();
     if (
-      (!misrouted && scenario !== '503') ||
-      observed.status !== (misrouted ? 0 : UNHEALTHY_EXIT) ||
+      observed.status !== (scenario === '503' ? UNHEALTHY_EXIT : 0) ||
       !isDeepStrictEqual(observed.results, expectedFailure)
     )
       throw new Error();
@@ -436,8 +445,8 @@ export async function rollbackProvinceDrill(onSelection, scenario = '503', recov
       };
     }
     return {
-      candidateStatus: misrouted ? 200 : 503,
-      ...(misrouted ? { failedRoute: REWARDS } : {}),
+      candidateStatus,
+      ...(failedRoute && { failedRoute }),
       restored: 'previous',
       ...(evidence &&
         requiredRestores && {
