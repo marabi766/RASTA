@@ -60,12 +60,17 @@ import { ENV, SUPPLIER_STANDING } from '../src/tokens';
 import type { SupplierStandingSource } from '../src/rfq/supplier-standing.client';
 import { idempotentRequest } from '../src/shared/idempotency';
 import { actor, bearer, client, key } from './api-helpers';
+import {
+  answer,
+  competitiveRfq,
+  confidential,
+  startCompetitiveRfqApi,
+  unitPriceMinor,
+} from './competitive-rfq';
 import { cleanup, newOrganizationId } from './helpers';
 import { barrier, HOUR, startRfqApi, type RfqHarness, waitForLockWaiter } from './rfq-helpers';
 
 const reviewerRole = 'UNION_ADMIN';
-const unitPriceMinor = '9007199254740993';
-const answer = 'پاسخ محرمانه';
 const role = 'ORGANIZATION_ADMIN';
 const label = 'بررسی سفارش';
 
@@ -386,6 +391,19 @@ function approvalEvents(db: PrismaService['client'], organizationId: string) {
   });
 }
 
+function approvalDecisions(
+  db: PrismaService['client'],
+  organizationId: string,
+  rfqId: string,
+  approvalId: string,
+): Promise<unknown[]> {
+  return db.$queryRaw<unknown[]>`
+    SELECT step_order AS "stepOrder", authority_organization_id AS authority, step_role AS role,
+      actor, decision, reason FROM purchase_order_approval_decision
+    WHERE organization_id=${organizationId} AND rfq_id=${rfqId} AND approval_id=${approvalId}
+    ORDER BY step_order`;
+}
+
 async function checkOrder(
   db: PrismaService['client'],
   organizationId: string,
@@ -447,7 +465,11 @@ async function checkOrder(
 
 async function requestRound(
   requester: ReturnType<typeof client>,
-  { id, selection, rfqQuantity }: Awaited<ReturnType<typeof evaluatedRfq>>,
+  {
+    id,
+    selection,
+    rfqQuantity,
+  }: Pick<Awaited<ReturnType<typeof competitiveRfq>>, 'id' | 'selection' | 'rfqQuantity'>,
   supplierOrganizationId: string,
   authorities: readonly string[],
 ) {
@@ -771,6 +793,153 @@ function signedReviewer(
   };
 }
 
+it('freezes the five-unit group at the winning sealed revision through approval and replay', async () => {
+  const h = await startCompetitiveRfqApi();
+  const suppliers: string[] = [];
+  let app: INestApplication | undefined;
+  let users: Awaited<ReturnType<typeof signedUsers>> | undefined;
+  try {
+    const { api } = h;
+    const evaluated = await competitiveRfq(h, suppliers);
+    const { organizationId, id, selection, original, rival } = evaluated;
+    const db = api.prisma.client;
+    const { OIDC_ISSUER_URL: issuer, OIDC_AUDIENCE: audience } = api.app.get<ProcurementEnv>(ENV);
+    users = await signedUsers(issuer, audience);
+    const { token, verifier } = users;
+    const authority = newOrganizationId();
+    await activatePolicy(h, organizationId, [authority]);
+    app = await isolated(api.app, { verifier });
+    const buyer = client({ app }, token(organizationId, 'USR_SELECTOR', role));
+    const { approvalId, checkHistory, amountMinor } = await requestRound(
+      buyer,
+      evaluated,
+      original.supplierOrganizationId,
+      [authority],
+    );
+    const reviewer = signedReviewer({ app }, token, issuer, approvalId);
+    const decisionKey = key();
+    const userId = 'USR_REVIEWER';
+    const approve = reviewer(authority, userId, 1, decisionKey, grant);
+    const terms = await approve.observe();
+    expect(terms).toMatchObject({
+      organizationId,
+      rfqId: id,
+      rfqVersion: selection.expectedVersion,
+      quotationId: original.quotationId,
+      supplierOrganizationId: original.supplierOrganizationId,
+      quantity: 5,
+      revision: 2,
+      rank: 1,
+      tied: false,
+      justification: null,
+      unitPriceMinor,
+      amountMinor: '45035996273704965',
+    });
+
+    // Only the signed tenant changes. Knowing the reviewer's key grants no access.
+    const requested = await approvalEvents(db, organizationId);
+    expect(requested).toHaveLength(1);
+    const foreign = newOrganizationId();
+    const denied = await reviewer(foreign, userId, 1, decisionKey, grant).decide().expect(404);
+    expect(denied.body).toMatchObject({ code: 'NOT_FOUND' });
+    const refusals = await approvalEvents(db, foreign);
+    expectDenials(refusals, foreign, approvalId, userId, ['NOT_FOUND']);
+    expectNotDisclosed(
+      [denied.body, refusals],
+      [
+        organizationId,
+        authority,
+        approvalId,
+        id,
+        ...suppliers,
+        selection.quotationId,
+        rival.quotationId,
+        decisionKey,
+        ...confidential,
+        amountMinor,
+      ],
+    );
+    await checkHistory('PENDING', 1);
+    expect(await approvalDecisions(db, organizationId, id, approvalId)).toStrictEqual([]);
+    await checkOrder(db, organizationId, id, approvalId, false, amountMinor);
+    expect(await approvalEvents(db, organizationId)).toStrictEqual(requested);
+
+    const snapshot = async () => {
+      const stored = await checkOrder(db, organizationId, id, approvalId, true, amountMinor);
+      const order = stored.rows[0]!;
+      expect(order).toMatchObject({
+        quotationId: terms.quotationId,
+        supplierOrganizationId: terms.supplierOrganizationId,
+        quantity: terms.quantity,
+        price: terms.unitPriceMinor,
+        amount: terms.amountMinor,
+      });
+      await checkHistory('APPROVED', null, order);
+      expect(await approvalDecisions(db, organizationId, id, approvalId)).toStrictEqual([
+        approve.evidence,
+      ]);
+      expect(
+        await db.$queryRaw`
+          SELECT status, terms FROM purchase_order_approval_request
+          WHERE organization_id=${organizationId} AND rfq_id=${id} AND id=${approvalId}`,
+      ).toStrictEqual([{ status: 'CONSUMED', terms }]);
+      expect(
+        await db.$queryRaw`
+          SELECT quotation_id AS "quotationId", status FROM purchase_order_quotation_result
+          WHERE organization_id=${organizationId} AND purchase_order_id=${order.id}
+          ORDER BY status`,
+      ).toStrictEqual([
+        { quotationId: rival.quotationId, status: 'NOT_SELECTED' },
+        { quotationId: terms.quotationId, status: 'SELECTED' },
+      ]);
+      expect((await h.admin(organizationId).rfq(id).expect(200)).body).toMatchObject({
+        status: 'AWARDED',
+        version: selection.expectedVersion + 1,
+      });
+      const actions = await approvalEvents(db, organizationId);
+      expect(actions).toHaveLength(2);
+      expect(actions[0]).toStrictEqual(requested[0]);
+      expect(
+        purchaseOrderApprovalDecisionPayloadSchema.parse(
+          eventEnvelopeSchema.parse(actions[1]!.payload).payload,
+        ),
+      ).toMatchObject({
+        ...approve.receipt,
+        action: 'DECIDED',
+        organizationId,
+        rfqId: id,
+        actorId: userId,
+        authorityOrganizationId: authority,
+      });
+      expectNotDisclosed([actions, stored.events], [...confidential, decisionKey, amountMinor]);
+      return { ...stored, actions };
+    };
+    await approve
+      .decide()
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, approve.receipt);
+    const issued = await snapshot();
+    await approve
+      .decide()
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, approve.receipt);
+    await approve
+      .recover()
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, approve.receipt);
+    expect(await snapshot()).toStrictEqual(issued);
+  } finally {
+    jest.restoreAllMocks();
+    try {
+      await app?.close();
+      await cleanup(suppliers);
+    } finally {
+      await users?.close();
+      await h.close();
+    }
+  }
+});
+
 it('issues one order on final approval, recovers both grants and refuses changed or revoked retries', () =>
   signedRound('APPROVED'));
 
@@ -837,13 +1006,9 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
         SELECT status, current_step_order AS cursor, terms FROM purchase_order_approval_request
         WHERE organization_id=${organizationId} AND rfq_id=${id} AND id=${approvalId}`,
       ).toStrictEqual([{ status: status === 'APPROVED' ? 'CONSUMED' : status, cursor, terms }]);
-      expect(
-        await db.$queryRaw`
-        SELECT step_order AS "stepOrder", authority_organization_id AS authority, step_role AS role,
-          actor, decision, reason FROM purchase_order_approval_decision
-        WHERE organization_id=${organizationId} AND rfq_id=${id} AND approval_id=${approvalId}
-        ORDER BY step_order`,
-      ).toStrictEqual(status === 'PENDING' ? [first.evidence] : [first.evidence, final.evidence]);
+      expect(await approvalDecisions(db, organizationId, id, approvalId)).toStrictEqual(
+        status === 'PENDING' ? [first.evidence] : [first.evidence, final.evidence],
+      );
     };
 
     await first.decide().expect('Cache-Control', 'private, no-store').expect(200, first.receipt);
