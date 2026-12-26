@@ -980,8 +980,18 @@ describe('durable retained delivery and bounded compensation', () => {
     });
   }
 
-  function expectCompensatedOnce({ purchases, issuances, resolveSettlement }: Fixture): void {
+  function expectCompensatedOnce({
+    purchases,
+    issuances,
+    issuanceStore,
+    resolveSettlement,
+  }: Fixture): void {
     expect(open().read(organizationId)).toBeNull();
+    const restored = new RewardFixtureJournal(open(), env).restoreIssuances(
+      tenant,
+      issuanceStore.owner,
+      asOf,
+    );
     expect(resolveSettlement).toHaveBeenCalledTimes(rows.length);
     for (const { purchase, award } of rows) {
       const order = purchases.reversal(purchase)?.balance(purchase);
@@ -990,6 +1000,7 @@ describe('durable retained delivery and bounded compensation', () => {
       expect(order?.netPoints).toBe(0n);
       expect(issuance?.offsets).toHaveLength(1);
       expect(issuance?.netPoints).toBe(0);
+      expect(restored?.reversal(award)?.balance(award)).toStrictEqual(issuance);
     }
   }
 
@@ -1008,6 +1019,8 @@ describe('durable retained delivery and bounded compensation', () => {
       if (!orders || !issued || !position) throw new Error('Missing fixture snapshots');
       const pending = store.read(organizationId);
       const completed = store.readPurchases(organizationId);
+      const completedIssuances = store.readIssuances(organizationId);
+      expect(completedIssuances).toBeTruthy();
       query.mockClear();
       readIssuance.mockClear();
 
@@ -1056,6 +1069,7 @@ describe('durable retained delivery and bounded compensation', () => {
         expect(wrong.restore(tenant, roundTrip(position))).toBeNull();
         expect(store.read(organizationId)).toBe(pending);
         expect(store.readPurchases(organizationId)).toBe(completed);
+        expect(store.readIssuances(organizationId)).toBe(completedIssuances);
         expect(query).not.toHaveBeenCalled();
         expect(readIssuance).not.toHaveBeenCalled();
       }

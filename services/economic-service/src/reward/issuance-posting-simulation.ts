@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { FactoryProvider } from '@nestjs/common';
+import { loadProvinceProfile } from '@rasta/config';
 import { insuranceIssuanceEvidenceSchema, insuranceIssuedEvidenceSchema } from '@rasta/contracts';
 import { RastaError, tryGetContext } from '@rasta/nest-common';
 import { z } from 'zod';
@@ -181,6 +183,15 @@ export class IssuancePostingFixtureStore {
     readonly owner: Owner,
     private readonly resolveFixture?: ResolveFixture,
   ) {}
+
+  matchesProvince(provinceId: string): boolean {
+    const { profile } = this.owner;
+    const selected =
+      typeof profile === 'string'
+        ? loadProvinceProfile({ RASTA_PROVINCE_PROFILE: profile })
+        : profile;
+    return selected?.provinceId === provinceId;
+  }
 
   private canAccess(organizationId: string): boolean {
     return (
@@ -656,6 +667,27 @@ export class IssuancePostingSimulation {
       fixture instanceof IssuancePostingFixtureStore
         ? fixture
         : new IssuancePostingFixtureStore(fixture);
+  }
+
+  /** A retry may have added grants, revocations or a first offset. Never
+   * replace a durable grant, undo an offset or forget a retained revocation. */
+  checkpointTenant(scope: unknown, provinceId: string, previous?: unknown): StoreCheckpoint | null {
+    const current = this.store.checkpoint(scope);
+    if (!current || !this.store.matchesProvince(provinceId)) return null;
+    if (previous === undefined) return current;
+    const saved = storeCheckpoint.safeParse(previous).data;
+    if (!saved || saved.organizationId !== current.organizationId) return null;
+    for (const [index, record] of saved.retained.entries()) {
+      if (!isDeepStrictEqual(record, current.retained[index])) return null;
+    }
+    for (const [index, award] of saved.awards.entries()) {
+      const live = current.awards[index];
+      if (!live) return null;
+      if (isDeepStrictEqual(award, live)) continue;
+      const beforeOffset = { grant: live.grant, evidence: { ...live.evidence, offsets: [] } };
+      if (!live.evidence.offsets.length || !isDeepStrictEqual(award, beforeOffset)) return null;
+    }
+    return current;
   }
 
   reversal(input: unknown): IssuanceReversalSimulation | null {

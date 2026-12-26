@@ -61,7 +61,7 @@ export function createPendingFixtureDirectory(): string {
   }
 }
 
-// Both records share the tenant's existing row. Acknowledging a delivery
+// All records share the tenant's existing row. Acknowledging a delivery
 // clears only pending. Bound each original record, including embedded NULs.
 const record = z
   .string()
@@ -71,11 +71,20 @@ const record = z
       Buffer.byteLength(value) <= maxPendingFixtureBytes &&
       Buffer.from(value).toString() === value,
   );
-const fixtureRow = z.strictObject({ pending: record.nullable(), purchases: record.nullable() });
+const fixtureRow = z.strictObject({
+  pending: record.nullable(),
+  purchases: record.nullable(),
+  issuances: record.nullable(),
+});
 type FixtureRow = z.infer<typeof fixtureRow>;
-const empty: FixtureRow = { pending: null, purchases: null };
+const empty: FixtureRow = { pending: null, purchases: null, issuances: null };
 // A single byte can take six bytes when escaped in JSON.
-const maxRowBytes = Buffer.byteLength(JSON.stringify(empty)) + 2 * 6 * maxPendingFixtureBytes;
+const maxRowBytes =
+  Buffer.byteLength(JSON.stringify(empty)) + Object.keys(empty).length * 6 * maxPendingFixtureBytes;
+
+function isEmpty(row: FixtureRow): boolean {
+  return Object.values(row).every((value) => value === null);
+}
 
 function load(
   db: DatabaseSync,
@@ -90,7 +99,7 @@ function load(
   const raw = result.record;
   if (!isUint8Array(raw) || !isUtf8(raw)) throw new Error('Invalid reward fixture storage');
   const row = fixtureRow.parse(JSON.parse(Buffer.from(raw).toString()));
-  if (!row.pending && !row.purchases) throw new Error('Empty reward fixture storage');
+  if (isEmpty(row)) throw new Error('Empty reward fixture storage');
   return { raw, row };
 }
 
@@ -115,7 +124,7 @@ export function openPendingFixtureStore(directory: string): PendingFixtureStore 
       const { raw, row } = load(db, organizationId);
       const next = fixtureRow.safeParse(change(row)).data;
       if (!next) return false;
-      if (!next.pending && !next.purchases)
+      if (isEmpty(next))
         return (
           raw !== null &&
           db
@@ -146,6 +155,9 @@ export function openPendingFixtureStore(directory: string): PendingFixtureStore 
     readPurchases(organizationId) {
       return access(organizationId, undefined, (db) => load(db, organizationId).row.purchases);
     },
+    readIssuances(organizationId) {
+      return access(organizationId, undefined, (db) => load(db, organizationId).row.issuances);
+    },
     create(organizationId, pending) {
       return update(organizationId, (row) =>
         row.pending === null && pending ? { ...row, pending } : null,
@@ -161,12 +173,20 @@ export function openPendingFixtureStore(directory: string): PendingFixtureStore 
         row.pending && row.pending === expected ? { ...row, pending: null } : null,
       );
     },
-    savePurchases(organizationId, pending, expected, purchases) {
-      return update(organizationId, (row) =>
-        row.pending && row.pending === pending && row.purchases === expected && purchases
-          ? { ...row, purchases }
-          : null,
-      );
+    savePostings(organizationId, pending, changes) {
+      return update(organizationId, (row) => {
+        if (!row.pending || row.pending !== pending || (!changes.purchases && !changes.issuances))
+          return null;
+        const next = { ...row };
+        for (const key of ['purchases', 'issuances'] as const) {
+          const change = changes[key];
+          if (!change) continue;
+          if (row[key] !== change.expected || (row[key] !== null && change.record === null))
+            return null;
+          next[key] = change.record;
+        }
+        return next;
+      });
     },
   };
 }

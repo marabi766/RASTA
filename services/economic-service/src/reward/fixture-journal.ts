@@ -12,9 +12,12 @@ import {
   storedSignals,
   tenantScope,
 } from './fixture-recovery';
+import { IssuancePostingFixtureStore } from './issuance-posting-simulation';
 import { PurchasePostingFixtureStore } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import type { ReversalReader } from './purchase-reversal-simulation';
+
+type PostingChange = { expected: string | null; record: string | null };
 
 /** Trusted temporary fixture storage only. One pending record per tenant.
  * Writes must be atomic. Replace and remove compare the exact original
@@ -25,14 +28,15 @@ export interface PendingFixtureStore {
   create(organizationId: string, record: string): boolean;
   replace(organizationId: string, expected: string, record: string): boolean;
   remove(organizationId: string, expected: string): boolean;
-  /** null means no completed purchases. An unreadable store returns undefined. */
+  /** null means no history. An unreadable store returns undefined. */
   readPurchases(organizationId: string): string | null | undefined;
-  /** Compare both the pending revision and the last durable purchases. */
-  savePurchases(
+  readIssuances(organizationId: string): string | null | undefined;
+  /** Compare the pending revision and all enabled histories in one write.
+   * Omit disabled streams. A null record can only confirm an empty history. */
+  savePostings(
     organizationId: string,
     pending: string,
-    expected: string | null,
-    record: string,
+    changes: { purchases?: PostingChange; issuances?: PostingChange },
   ): boolean;
 }
 
@@ -63,6 +67,11 @@ const completedPurchases = z.strictObject({
   version: z.literal(version),
   provinceId: z.string().min(1),
   checkpoint: tenantScope.extend({ postings: z.array(z.unknown()).nonempty() }),
+});
+const completedIssuances = completedPurchases.extend({
+  checkpoint: tenantScope
+    .extend({ awards: z.array(z.unknown()), retained: z.array(z.unknown()) })
+    .refine(({ awards, retained }) => awards.length > 0 || retained.length > 0),
 });
 type Saved = { record: string; provinceId: string } & (
   | { batch: z.infer<typeof stagedSignals>; cutoff: number }
@@ -117,44 +126,102 @@ export class RewardFixtureJournal {
     }
   }
 
-  /** Refuse an empty or stale live store before dispatch. Commit every
-   * verified posting and offset before advancing or clearing pending work. */
-  #preparePurchases(
+  /** Rebuild privately with the caller's owner and cutoff, even after acknowledgement. */
+  restoreIssuances(
+    scope: unknown,
+    owner: IssuancePostingFixtureStore['owner'],
+    asOf: Date,
+    resolveFixture?: ConstructorParameters<typeof IssuancePostingFixtureStore>[1],
+  ): IssuancePostingFixtureStore | null {
+    try {
+      const tenant = tenantScope.safeParse(scope).data;
+      const profile = this.env.RASTA_PROVINCE_PROFILE;
+      if (!tenant || !this.#allowed(tenant.organizationId) || !moduleSelected(profile, 'insurance'))
+        return null;
+      const record = this.store.readIssuances(tenant.organizationId);
+      if (!record) return null;
+      const saved = completedIssuances.safeParse(decode(record)).data;
+      if (!saved || saved.provinceId !== profile.provinceId) return null;
+      const restored = IssuancePostingFixtureStore.restore(
+        owner,
+        tenant,
+        saved.checkpoint,
+        asOf,
+        resolveFixture,
+      );
+      return restored?.matchesProvince(profile.provinceId) ? restored : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Refuse an empty or stale live store before dispatch. Commit both
+   * histories together before advancing or clearing pending work. */
+  #preparePostings(
     organizationId: string,
     provinceId: string,
     recovery: RewardFixtureRecovery,
   ): ((pending: string) => boolean) | null {
-    if (!moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts')) return () => true;
     const scope = { organizationId };
-    const savedRecord = this.store.readPurchases(organizationId);
-    if (savedRecord === undefined) return null;
-    let expected = savedRecord;
-    let previous: unknown;
-    if (expected !== null) {
-      const saved = completedPurchases.safeParse(decode(expected)).data;
-      if (!saved || saved.provinceId !== provinceId) return null;
-      previous = saved.checkpoint;
-    }
-    if (!recovery.purchaseCheckpoint(scope, previous)) return null;
+    const parts = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts');
+    const insurance = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'insurance');
+    const purchaseBytes = parts ? this.store.readPurchases(organizationId) : null;
+    const issuanceBytes = insurance ? this.store.readIssuances(organizationId) : null;
+    if (purchaseBytes === undefined || issuanceBytes === undefined) return null;
+    const purchases =
+      purchaseBytes === null ? null : completedPurchases.parse(decode(purchaseBytes));
+    const issuances =
+      issuanceBytes === null ? null : completedIssuances.parse(decode(issuanceBytes));
+    if (
+      (purchases && purchases.provinceId !== provinceId) ||
+      (issuances && issuances.provinceId !== provinceId)
+    )
+      return null;
+    let previousPurchases: unknown = purchases?.checkpoint;
+    let previousIssuances: unknown = issuances?.checkpoint;
+    let expectedPurchases = purchaseBytes;
+    let expectedIssuances = issuanceBytes;
+    const collect = () => {
+      const purchase = parts ? recovery.purchaseCheckpoint(scope, previousPurchases) : null;
+      const issuance = insurance
+        ? recovery.issuanceCheckpoint(scope, provinceId, previousIssuances)
+        : null;
+      if ((parts && !purchase) || (insurance && !issuance)) return null;
+      return { purchase, issuance };
+    };
+    if (!collect()) return null;
+    const serialize = (checkpoint: unknown) =>
+      encode(JSON.stringify({ version, provinceId, checkpoint }));
     return (pending) => {
       const profile = this.env.RASTA_PROVINCE_PROFILE;
       if (
         !this.#allowed(organizationId) ||
         profile.provinceId !== provinceId ||
-        !moduleSelected(profile, 'parts')
+        moduleSelected(profile, 'parts') !== parts ||
+        moduleSelected(profile, 'insurance') !== insurance
       )
         return false;
-      const checkpoint = recovery.purchaseCheckpoint(scope, previous);
-      if (!checkpoint) return false;
-      if (!checkpoint.postings.length) return expected === null;
-      const record = encode(JSON.stringify({ version, provinceId, checkpoint }));
+      const current = collect();
+      if (!current) return false;
+      const { purchase, issuance } = current;
+      const purchaseRecord = purchase?.postings.length ? serialize(purchase) : null;
+      const issuanceRecord =
+        issuance && (issuance.awards.length || issuance.retained.length)
+          ? serialize(issuance)
+          : null;
       if (
-        Buffer.byteLength(record) > maxPendingFixtureBytes ||
-        !this.store.savePurchases(organizationId, pending, expected, record)
+        (purchaseRecord && Buffer.byteLength(purchaseRecord) > maxPendingFixtureBytes) ||
+        (issuanceRecord && Buffer.byteLength(issuanceRecord) > maxPendingFixtureBytes) ||
+        !this.store.savePostings(organizationId, pending, {
+          ...(parts && { purchases: { expected: expectedPurchases, record: purchaseRecord } }),
+          ...(insurance && { issuances: { expected: expectedIssuances, record: issuanceRecord } }),
+        })
       )
         return false;
-      previous = checkpoint;
-      expected = record;
+      previousPurchases = purchase;
+      previousIssuances = issuance;
+      expectedPurchases = purchaseRecord;
+      expectedIssuances = issuanceRecord;
       return true;
     };
   }
@@ -229,7 +296,7 @@ export class RewardFixtureJournal {
       if (!saved || !('batch' in saved)) return null;
       const { batch, cutoff, record } = saved;
       if (batch.purchaseLimit !== undefined || batch.issuanceLimit !== undefined) return null;
-      const persist = this.#preparePurchases(batch.organizationId, saved.provinceId, recovery);
+      const persist = this.#preparePostings(batch.organizationId, saved.provinceId, recovery);
       if (!persist) return null;
       const result = await recovery.replayRetained(batch, new Date(cutoff), this.env);
       if (!result || !this.#allowed(batch.organizationId)) return null;
@@ -255,7 +322,7 @@ export class RewardFixtureJournal {
       if (!saved) return null;
       const { provinceId } = saved;
       const { organizationId } = 'batch' in saved ? saved.batch : saved.checkpoint;
-      const persist = this.#preparePurchases(organizationId, provinceId, recovery);
+      const persist = this.#preparePostings(organizationId, provinceId, recovery);
       if (!persist) return null;
       let expected = saved.record;
       const save: SaveProgress = (next) => {
