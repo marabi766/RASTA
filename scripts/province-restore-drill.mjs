@@ -5,7 +5,7 @@
 // independently trusted source manifests from the archives under test.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, open } from 'node:fs/promises';
+import { constants, open, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -26,6 +26,8 @@ import { DATABASES_SQL, matchRestoreTargets } from './backup-restore-drill-lib.m
 const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.url));
 export const MAX_MANIFEST_BYTES = 64 * 1024;
 const MAX_FIXTURE_BYTES = 64 * 1024 * 1024;
+const PRIVATE_WRITE = { flag: 'wx', mode: 0o600, flush: true };
+const REWARD_FAILURE = 'Province reward journal restore drill failed.';
 const CHECK_TIMEOUT_MS = 60_000;
 const DRILL_PROJECT = /^restore-drill-[a-f0-9]{16}$/;
 export const EMPTY_SQL = `SELECT json_build_array(current_database(), NOT EXISTS (
@@ -173,6 +175,30 @@ async function verify(profile, args, input, run) {
 }
 
 /**
+ * @param {string} path
+ * @param {(stat: import('node:fs').Stats) => boolean} accept
+ * @returns {Promise<Buffer>}
+ */
+async function readFixtureBytes(path, accept) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || !accept(stat)) throw new Error('Invalid dump.');
+    const bytes = stat.size;
+    const input = Buffer.alloc(bytes);
+    for (let offset = 0; offset < bytes;) {
+      const { bytesRead } = await file.read(input, offset, bytes - offset, offset);
+      if (!bytesRead) throw new Error('Truncated dump.');
+      offset += bytesRead;
+    }
+    if ((await file.stat()).size !== bytes) throw new Error('Changed dump.');
+    return input;
+  } finally {
+    await file.close();
+  }
+}
+
+/**
  * Pin bounded, verified bytes before any destination command. A replacement
  * between the planner check and opening a file must also match the source hash.
  * @param {string} directory
@@ -180,24 +206,115 @@ async function verify(profile, args, input, run) {
  * @returns {Promise<Buffer>}
  */
 export async function pinDump(directory, { database, bytes, sha256 }) {
-  const file = await open(
+  const input = await readFixtureBytes(
     join(directory, database + '.dump'),
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    (s) => s.size === bytes,
   );
+  if (createHash('sha256').update(input).digest('hex') !== sha256) throw new Error('Changed dump.');
+  return input;
+}
+
+/**
+ * The fixture store closes SQLite after each operation. Only copy this idle,
+ * private database, never a live database or an operator-supplied path.
+ * @param {string} journal
+ * @returns {Promise<void>}
+ */
+async function restoreDisposableJournal(journal) {
+  const backup = journal + '.backup';
+  /** @param {import('node:fs').Stats} stat */
+  const privateFile = (stat) =>
+    (stat.mode & 0o077) === 0 && stat.size > 0 && stat.size <= MAX_FIXTURE_BYTES;
+  const source = await readFixtureBytes(journal, privateFile);
+  await writeFile(backup, source, PRIVATE_WRITE);
+  await unlink(journal);
+  const restored = await readFixtureBytes(backup, privateFile);
+  if (!restored.equals(source)) throw new Error();
+  await writeFile(journal, restored, PRIVATE_WRITE);
+}
+
+/**
+ * Separate, opt-in storage drill. Build economic-service first, then run
+ * NODE_ENV=test RASTA_PROVINCE_REWARD_JOURNAL_DRILL=1 node scripts/province-restore-drill.mjs
+ * Only opaque synthetic records are exercised. No reward is issued or replayed.
+ * @returns {Promise<{tenants: number, pendingDeliveries: number, purchasePostings: number, issuancePostings: number}>}
+ */
+export async function restoreRewardJournalDrill() {
   try {
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== bytes) throw new Error('Invalid dump.');
-    const input = Buffer.alloc(bytes);
-    for (let offset = 0; offset < bytes;) {
-      const { bytesRead } = await file.read(input, offset, bytes - offset, offset);
-      if (!bytesRead) throw new Error('Truncated dump.');
-      offset += bytesRead;
+    if (process.env.NODE_ENV !== 'test') throw new Error();
+    const { createPendingFixtureDirectory, openPendingFixtureStore, pendingFixtureFile } =
+      await import('../services/economic-service/dist/reward/fixture-store.js');
+    const { createSystemContext, runWithContext } =
+      await import('../packages/nest-common/dist/index.js');
+    const records = TENANTS.map((organizationId, index) => ({
+      organizationId,
+      context: createSystemContext({
+        organizationId,
+        callerService: 'economic-service',
+        correlationId: 'test-reward-restore',
+      }),
+      completed: `completed/${organizationId}`,
+      pending: index === 0 ? `pending/${organizationId}/تحویل` : null,
+      purchases: `purchase/${organizationId}/خرید`,
+      issuances: `issuance/${organizationId}/صدور`,
+    }));
+    const directory = createPendingFixtureDirectory();
+    try {
+      const store = openPendingFixtureStore(directory);
+      for (const { context, organizationId, completed, pending, purchases, issuances } of records) {
+        runWithContext(context, () => {
+          if (
+            !store.create(organizationId, completed) ||
+            !store.savePostings(organizationId, completed, {
+              purchases: { expected: null, record: purchases },
+              issuances: { expected: null, record: issuances },
+            }) ||
+            !store.remove(organizationId, completed) ||
+            (pending !== null && !store.create(organizationId, pending))
+          )
+            throw new Error();
+        });
+      }
+
+      await restoreDisposableJournal(join(directory, pendingFixtureFile));
+      const reopened = openPendingFixtureStore(directory);
+      const counts = { tenants: 0, pendingDeliveries: 0, purchasePostings: 0, issuancePostings: 0 };
+      for (const { context, organizationId, pending, purchases, issuances } of records) {
+        runWithContext(context, () => {
+          if (
+            reopened.read(organizationId) !== pending ||
+            reopened.readPurchases(organizationId) !== purchases ||
+            reopened.readIssuances(organizationId) !== issuances
+          )
+            throw new Error();
+          // Even with the exact pending revision, a different tenant cannot
+          // acknowledge it or claim the other tenant's empty delivery slot.
+          for (const other of records) {
+            const id = other.organizationId;
+            if (id === organizationId) continue;
+            if (
+              reopened.read(id) !== null ||
+              reopened.readPurchases(id) !== undefined ||
+              reopened.readIssuances(id) !== undefined ||
+              (other.pending === null
+                ? reopened.create(id, other.completed)
+                : reopened.remove(id, other.pending))
+            )
+              throw new Error();
+          }
+          counts.tenants++;
+          if (pending !== null) counts.pendingDeliveries++;
+          counts.purchasePostings++;
+          counts.issuancePostings++;
+        });
+      }
+      return counts;
+    } finally {
+      await rm(directory, { recursive: true, force: true });
     }
-    if (createHash('sha256').update(input).digest('hex') !== sha256)
-      throw new Error('Changed dump.');
-    return input;
-  } finally {
-    await file.close();
+  } catch {
+    // Keep storage errors, private paths and all record contents out of operator output.
+    throw new Error(REWARD_FAILURE);
   }
 }
 
@@ -418,6 +535,16 @@ export async function restoreProvinceFixtures(
 }
 
 if (import.meta.main) {
-  process.stderr.write('An isolated backup drill runner is required.\n');
-  process.exitCode = 1;
+  if (process.env.RASTA_PROVINCE_REWARD_JOURNAL_DRILL === '1') {
+    try {
+      const rewardJournal = await restoreRewardJournalDrill();
+      process.stdout.write(JSON.stringify({ rewardJournal }) + '\n');
+    } catch {
+      process.stderr.write(REWARD_FAILURE + '\n');
+      process.exitCode = 1;
+    }
+  } else {
+    process.stderr.write('An isolated backup drill runner is required.\n');
+    process.exitCode = 1;
+  }
 }
