@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { type Actor, isAdministrator, signIn } from './refund-session';
-import { BUYER } from '../../src/test/return-fixtures';
+import { BUYER, STRANGER } from '../../src/test/return-fixtures';
 import { test as base, type BrowserContext } from '../expect';
 
 const createdAt = '2026-10-10T07:00:00.000Z';
@@ -124,15 +124,18 @@ const credit = {
 };
 // ADR-064 separates provider confirmation from the ledger reversal. These are
 // pinned gateway reads, not a local implementation of a payment processor.
+export const refundJournalPostedAt = '2026-10-10T11:04:00.000Z';
 const refundedAt = '2026-10-10T11:05:00.000Z';
 const refunded = { ...captured, status: 'REFUNDED', failureReason: null, refundedAt };
 const snapshots = {
   delayed: captured,
   unknown: captured,
   creditDenied: captured,
+  creditForeign: captured,
   reversing: { ...captured, failureReason: 'REFUNDED_NOT_REVERSED' },
   refunded,
   refundedWithoutJournal: refunded,
+  refundedWithoutPostingTime: refunded,
   refundedDelayed: refunded,
   denied: captured,
 };
@@ -228,11 +231,15 @@ async function serve(
         case paymentPath:
           if (snapshot === 'delayed' || snapshot === 'refundedDelayed') return reply({}, 504);
           if (snapshot === 'denied') return reply({ ...intent, message: 'private-denial' }, 403);
-          if (snapshot === 'refunded') return reply({ ...intent, refundJournal: 'POSTED' });
+          if (snapshot === 'refunded')
+            return reply({ ...intent, refundJournal: 'POSTED', refundJournalPostedAt });
+          if (snapshot === 'refundedWithoutPostingTime')
+            return reply({ ...intent, refundJournal: 'POSTED' });
           return reply(intent);
         case creditPath:
           if (snapshot === 'creditDenied')
             return reply({ ...credit, message: 'private-denial' }, 403);
+          if (snapshot === 'creditForeign') return reply({ ...credit, organizationId: STRANGER });
           return reply(credit);
       }
     }
