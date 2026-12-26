@@ -146,7 +146,8 @@ const confidentialTerms = [
 ];
 const comparison = 'مقایسه با درخواست ردشدهٔ';
 const empty = 'درخواست تأییدی برای این استعلام ثبت نشده است.';
-const unavailable = 'مراحل تأیید خوانده نشد. دوباره تلاش کنید.';
+const unavailable = 'مراحل تأیید خوانده نشد.';
+const retryStages = 'بررسی دوباره مراحل تأیید';
 
 function query(session = buyer): Record<string, string> {
   return { ctx: pageContext(session), side: 'BUYER', approvals: '1' };
@@ -344,6 +345,82 @@ function expectReceiptWithheld(container: HTMLElement): void {
   expect(screen.queryByRole('button', { name: /تصمیم|تأیید این گام|رد این گام/ })).toBeNull();
 }
 
+async function retryIssuedLink(): Promise<URL> {
+  const selected = await issuedLink();
+  const params = Object.fromEntries(selected.searchParams);
+  reply(awarded);
+  read.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-test'));
+  const view = render(
+    await page({
+      ...params,
+      next: '/private',
+      resumeEvaluation: 'invalid',
+      approvalId: receipt.approvalRequestId,
+    }),
+  );
+  expect(screen.getByText(unavailable)).toBeInTheDocument();
+  expectReceiptWithheld(view.container);
+  const retry = linkUrl(retryStages);
+  expect(retry.origin).toBe(window.location.origin);
+  expect(retry.pathname).toBe(selected.pathname);
+  expect(retry.hash).toBe('#rfq-approvals');
+  expect(Object.fromEntries(retry.searchParams)).toEqual({ ...params, retryApprovals: '1' });
+  expectNotDisclosed(decodeURIComponent(retry.href), confidentialTerms, { input: issued });
+  view.unmount();
+  return retry;
+}
+
+it('retries the same RFQ and issued approval with fresh GETs even on a second failure', async () => {
+  const retry = await retryIssuedLink();
+  reply(awarded);
+  read.mockRejectedValueOnce(new GatewayRequestError(429, 'COR-test'));
+  const view = render(await page(Object.fromEntries(retry.searchParams)));
+  expectReceiptWithheld(view.container);
+  const again = linkUrl(retryStages);
+  expect(again.pathname).toBe(retry.pathname);
+  expect(again.hash).toBe('#rfq-approvals');
+  expect(again.search).not.toBe(retry.search);
+  expect(Object.fromEntries(again.searchParams)).toEqual({
+    ...query(),
+    status: awarded.status,
+    cursor: 'saved-cursor',
+    approvals: retry.searchParams.get('approvals'),
+  });
+
+  reply(awarded);
+  reply({ items: [issued, redacted] });
+  view.rerender(await page(Object.fromEntries(again.searchParams)));
+  expect(screen.getByText(receipt.approvalRequestId)).toBeInTheDocument();
+  expect(screen.getByText(receipt.purchaseOrderId)).toBeInTheDocument();
+  expect(screen.queryByText('درخواست رد شد.')).toBeNull();
+  expect(screen.queryByRole('link', { name: retryStages })).toBeNull();
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+    root,
+    endpoint,
+    root,
+    endpoint,
+    root,
+    endpoint,
+    root,
+    endpoint,
+  ]);
+  expect(submitRfqApprovalPreview).not.toHaveBeenCalled();
+  expect(submitRfqApprovalRequest).not.toHaveBeenCalled();
+  expect(submitRfqApprovalReceiptLookup).not.toHaveBeenCalled();
+});
+
+it('refuses to substitute another approval for the selected request during recovery', async () => {
+  const retry = await retryIssuedLink();
+  reply(awarded);
+  reply({
+    items: [{ ...issued, receipt: { ...receipt, approvalRequestId: 'POA_' + '6'.repeat(26) } }],
+  });
+  const view = render(await page(Object.fromEntries(retry.searchParams)));
+  expect(screen.getByText(missingReceipt)).toBeInTheDocument();
+  expect(screen.queryByRole('link', { name: retryStages })).toBeNull();
+  expectReceiptWithheld(view.container);
+});
+
 it('clears the receipt on a denied refresh without showing a cached price', async () => {
   const params = Object.fromEntries((await issuedLink()).searchParams);
   reply(awarded);
@@ -360,22 +437,28 @@ it('clears the receipt on a denied refresh without showing a cached price', asyn
   expectReceiptWithheld(view.container);
 });
 
-it('withholds a saved issued receipt when the same buyer loses approval access', async () => {
-  const params = Object.fromEntries((await issuedLink()).searchParams);
-  jest.mocked(currentSession).mockResolvedValue({
-    ...buyer,
-    accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER', 'UNION_ADMIN'], {
-      rasta_uid: 'USR-test',
-    }),
-  });
-  reply(awarded);
-  const view = render(await page(params));
-  expect(screen.getByText('مشخصات استعلام')).toBeInTheDocument();
-  expect(screen.queryByText('پیگیری تأیید سفارش خرید')).toBeNull();
-  expect(screen.queryByRole('link', { name: backToHistory })).toBeNull();
-  expectReceiptWithheld(view.container);
-  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, endpoint, root]);
-});
+it.each(['saved', 'retry'])(
+  'withholds a %s issued receipt when the same buyer loses approval access',
+  async (source) => {
+    const url = source === 'retry' ? await retryIssuedLink() : await issuedLink();
+    const params = Object.fromEntries(url.searchParams);
+    read.mockClear();
+    jest.mocked(currentSession).mockResolvedValue({
+      ...buyer,
+      accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER', 'UNION_ADMIN'], {
+        rasta_uid: 'USR-test',
+      }),
+    });
+    reply(awarded);
+    const view = render(await page(params));
+    expect(screen.getByText('مشخصات استعلام')).toBeInTheDocument();
+    expect(screen.queryByText('پیگیری تأیید سفارش خرید')).toBeNull();
+    expect(screen.queryByRole('link', { name: backToHistory })).toBeNull();
+    expect(screen.queryByRole('link', { name: retryStages })).toBeNull();
+    expectReceiptWithheld(view.container);
+    expect(read.mock.calls.map(([request]) => request.path)).toEqual([root]);
+  },
+);
 
 it('avoids reading other prices for pre-award, malformed, repeated or mixed receipt links', async () => {
   const params = Object.fromEntries((await issuedLink()).searchParams);
@@ -760,15 +843,33 @@ it.each(['submitted', 'recovered'])(
     else reply({ items: [pending] });
     view.rerender(await page(Object.fromEntries(url.searchParams)));
     expect(screen.getByText(recovered ? unavailable : step.label)).toBeInTheDocument();
+    if (recovered) {
+      const retry = linkUrl(retryStages);
+      expect(retry.pathname).toBe(url.pathname);
+      expect(retry.hash).toBe('#rfq-approvals');
+      expect(Object.fromEntries(retry.searchParams)).toEqual({
+        ...Object.fromEntries(url.searchParams),
+        retryApprovals: '1',
+      });
+      expect(decodeURIComponent(retry.href)).not.toContain(approvalId);
+      reply(rfq);
+      reply({ items: [pending] });
+      view.rerender(await page(Object.fromEntries(retry.searchParams)));
+      expect(screen.getByText(step.label)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: retryStages })).toBeNull();
+    }
     expect(view.container).not.toHaveTextContent(/تأیید شد|صادر شد|ریال/);
-    expect(read.mock.calls.slice(3).map(([request]) => request.path)).toEqual([root, endpoint]);
+    const progressReads = recovered ? [root, endpoint, root, endpoint] : [root, endpoint];
+    expect(read.mock.calls.slice(3).map(([request]) => request.path)).toEqual(progressReads);
     frozenBids([terms]);
     view.rerender(await page(Object.fromEntries(linkUrl(resumeBid).searchParams)));
     expect(view.container.querySelector('#rfq-ranked-quotation')).toHaveTextContent(
       terms.quotationId,
     );
     expect(view.container).not.toHaveTextContent(approvalId);
-    expect(read.mock.calls.slice(5).map(([request]) => request.path)).toEqual(evaluationReads);
+    expect(
+      read.mock.calls.slice(3 + progressReads.length).map(([request]) => request.path),
+    ).toEqual(evaluationReads);
     expect(submitRfqApprovalPreview).toHaveBeenCalledTimes(1);
     expect(submitRfqApprovalRequest).toHaveBeenCalledTimes(1);
     expect(submitRfqApprovalReceiptLookup).toHaveBeenCalledTimes(recovered ? 1 : 0);
@@ -1032,20 +1133,35 @@ it.each([
   expect(document.body).not.toHaveTextContent(/ORG-SUPPLIER|9007199254740993|QOT_PRIVATE/);
   expect(screen.queryByText(step.label)).toBeNull();
   expect(screen.queryByText(empty)).toBeNull();
+  expect(screen.queryByRole('link', { name: retryStages })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'تلاش دوباره' })).toBeNull();
 });
 
-it.each([403, 404, 503])('keeps status failure %i distinct from an empty list', async (status) => {
-  reply(rfq);
-  read.mockRejectedValueOnce(new GatewayRequestError(status, 'COR-test'));
-  render(await page());
-  expect(
-    screen.getByText(
-      status === 503 ? unavailable : 'دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.',
-    ),
-  ).toBeInTheDocument();
-  expect(screen.queryByText(empty)).toBeNull();
-  expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, endpoint]);
-});
+it.each([401, 403, 404, 408, 429, 503])(
+  'keeps status failure %i distinct from an empty list',
+  async (status) => {
+    reply(rfq);
+    read.mockRejectedValueOnce(new GatewayRequestError(status, 'COR-test'));
+    render(await page({ ...query(), resumeEvaluation: 'unverified', next: '/private' }));
+    expect(
+      screen.getByText(
+        status === 403 || status === 404
+          ? 'دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.'
+          : unavailable,
+      ),
+    ).toBeInTheDocument();
+    if ([408, 429, 503].includes(status)) {
+      const retry = linkUrl(retryStages);
+      expect(Object.fromEntries(retry.searchParams)).toEqual({ ...query(), retryApprovals: '1' });
+      expect(screen.getByText('COR-test')).toBeInTheDocument();
+    } else {
+      expect(screen.queryByRole('link', { name: retryStages })).toBeNull();
+    }
+    expect(screen.queryByRole('button', { name: 'تلاش دوباره' })).toBeNull();
+    expect(screen.queryByText(empty)).toBeNull();
+    expect(read.mock.calls.map(([request]) => request.path)).toEqual([root, endpoint]);
+  },
+);
 
 it('discards the open panel on organization switch and binds fresh reads to the new tenant', async () => {
   reply(rfq);
