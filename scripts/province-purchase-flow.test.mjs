@@ -20,6 +20,9 @@ const { Test } = economic('@nestjs/testing');
 const { InternalTokenService, createSystemContext, runWithContext } =
   economic('@rasta/nest-common');
 const { LocalIntegrationModule } = economic('./dist/local-integration.module.js');
+const { SourceFactsClient } = economic('./dist/provenance/source-facts.client.js');
+const { RewardFixtureJournal } = economic('./dist/reward/fixture-journal.js');
+const { RewardFixtureRecovery } = economic('./dist/reward/fixture-recovery.js');
 const { LocalPurchaseDispatcher } = economic('./dist/reward/purchase-dispatcher.js');
 const { PurchasePostingSimulation } = economic('./dist/reward/purchase-posting-simulation.js');
 const { organizationId, orderId, userId } = purchase;
@@ -30,6 +33,31 @@ const system = (tenant) =>
     callerService: 'economic-service',
     correlationId: 'test-purchase-flow',
   });
+
+function reversalApplied(record) {
+  return {
+    eventId: 'test-applied',
+    eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+    eventVersion: 1,
+    producer: 'economic-service',
+    aggregateType: 'SettlementReversal',
+    aggregateId: reversalId,
+    tenantId: organizationId,
+    correlationId: record.correlationId,
+    occurredAt: new Date().toISOString(),
+    actor: { type: 'SYSTEM', id: 'economic-service' },
+    payload: { reversalId, status: 'APPLIED' },
+  };
+}
+
+function assertCompensated(statement, grant) {
+  assert.equal(statement.awardedPoints, 5n);
+  assert.equal(statement.compensationPoints, -5n);
+  assert.equal(statement.netPoints, 0n);
+  assert.equal(statement.lines.length, 1);
+  assert.equal(statement.lines[0].grantId, grant.id);
+  assert.equal(statement.lines[0].ruleId, ruleId);
+}
 
 test('isolated purchase wiring requires test, parts, rewards, a signer and explicit transport', () => {
   const adapters = {
@@ -55,10 +83,7 @@ test('isolated purchase wiring requires test, parts, rewards, a signer and expli
   }
 });
 
-test('confirmed parts order settles once, awards only its verified buyer and compensates once', async (t) => {
-  const tokens = signer();
-  const shop = await marketplace(t, tokens);
-  await shop.unsigned();
+async function settleConfirmedOrder(shop) {
   assert.equal(await shop.confirm(), 'SETTLING');
   const { result, records, settlement, readRefund } = await settleHeldOrder(
     shop.records.at(-1).payload,
@@ -67,6 +92,14 @@ test('confirmed parts order settles once, awards only its verified buyer and com
   assert.equal(matching.length, 1);
   const [record] = matching;
   assert.equal(record.payload.payload.grossAmountMinor, amount.toString());
+  return { result, record, settlement, readRefund };
+}
+
+test('confirmed parts order settles once, awards only its verified buyer and compensates once', async (t) => {
+  const tokens = signer();
+  const shop = await marketplace(t, tokens);
+  await shop.unsigned();
+  const { result, record, settlement, readRefund } = await settleConfirmedOrder(shop);
   const fixture = reservations(settlement);
   const ref = await Test.createTestingModule({
     imports: [
@@ -148,19 +181,7 @@ test('confirmed parts order settles once, awards only its verified buyer and com
     const grants = simulation.reversal(scope).postedGrants(scope);
     assert.equal(grants.length, 1);
     assert.equal(simulation.statement(scope).netPoints, 5n);
-    const applied = {
-      eventId: 'test-applied',
-      eventName: 'SETTLEMENT_REVERSAL_APPLIED',
-      eventVersion: 1,
-      producer: 'economic-service',
-      aggregateType: 'SettlementReversal',
-      aggregateId: reversalId,
-      tenantId: organizationId,
-      correlationId: record.correlationId,
-      occurredAt: new Date().toISOString(),
-      actor: { type: 'SYSTEM', id: 'economic-service' },
-      payload: { reversalId, status: 'APPLIED' },
-    };
+    const applied = reversalApplied(record);
     // A signal alone cannot reverse the grant.
     await assert.rejects(() => readRefund(false), { code: 'NOT_FOUND' });
     assert.equal(await dispatcher.dispatch(applied), null);
@@ -173,13 +194,158 @@ test('confirmed parts order settles once, awards only its verified buyer and com
       assert.deepEqual(fixture.lookups.slice(-3), ['case', 'case', 'grants']);
     }
     assert.deepEqual(await dispatcher.dispatch(record), { addedPoints: 0 });
-    const statement = simulation.statement(scope);
-    assert.equal(statement.awardedPoints, 5n);
-    assert.equal(statement.compensationPoints, -5n);
-    assert.equal(statement.netPoints, 0n);
-    assert.equal(statement.lines.length, 1);
-    assert.equal(statement.lines[0].grantId, grants[0].id);
-    assert.equal(statement.lines[0].ruleId, ruleId);
+    assertCompensated(simulation.statement(scope), grants[0]);
     assert.equal(fixture.commits.length, 1);
+  });
+});
+
+// Only serialized journal records survive the module restart alongside the owner fixtures.
+function journalStorage() {
+  let pending = null;
+  let purchases = null;
+  function replace(tenant, expected, next) {
+    if (tenant !== organizationId || pending !== expected) return false;
+    pending = next;
+    return true;
+  }
+  return {
+    read: (tenant) => (tenant === organizationId ? pending : null),
+    readPurchases: (tenant) => (tenant === organizationId ? purchases : undefined),
+    create: (tenant, next) => replace(tenant, null, next),
+    replace,
+    remove: (tenant, expected) => replace(tenant, expected, null),
+    savePurchases(tenant, delivery, expected, next) {
+      if (tenant !== organizationId || !pending || pending !== delivery || purchases !== expected)
+        return false;
+      purchases = next;
+      return true;
+    },
+  };
+}
+
+async function withModule(wiring, verify) {
+  const ref = await Test.createTestingModule({ imports: [wiring] }).compile();
+  try {
+    return await verify(ref);
+  } finally {
+    await ref.close();
+  }
+}
+
+test('a journal restart retains one purchase grant and one verified compensation across replays', async (t) => {
+  const tokens = signer();
+  const shop = await marketplace(t, tokens);
+  const { result, record, settlement, readRefund } = await settleConfirmedOrder(shop);
+  const fixture = reservations(settlement);
+  assert.equal(await shop.complete(result), 'COMPLETED');
+  fixture.receiveCompletion(shop.records.at(-1).payload);
+  const tenant = { organizationId };
+  const scope = { ...purchase, settlementId: settlement.id };
+  const batch = { ...tenant, purchases: [record], issuances: [] };
+  const store = journalStorage();
+  const restore = { ...tenant, store };
+  const rewardsEnv = { ...env, RASTA_PROVINCE_PROFILE: profile('parts', 'insurance', 'rewards') };
+  const rewards = (restorePurchases) =>
+    LocalIntegrationModule.register(rewardsEnv, {
+      createPurchase() {
+        const readers = fixture.createPurchase();
+        return {
+          ...readers,
+          restorePurchases,
+          reservation: {
+            ...readers.reservation,
+            marketplace: new SourceFactsClient({
+              marketplaceBaseUrl: 'http://marketplace.invalid',
+              timeoutMs: env.ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS,
+              tokens,
+              fetch: shop.fetch,
+            }),
+          },
+        };
+      },
+      readIssuance: () => assert.fail(),
+      resolveFixture: () => assert.fail(),
+    });
+  const standalone = (options, injection = { restorePurchases: restore }) =>
+    LocalIntegrationModule.registerPurchase(options, {
+      tokens,
+      fetch: shop.fetch,
+      createPurchase: () => ({ ...fixture.createPurchase(), ...injection }),
+    });
+  const rejected = (wiring) =>
+    assert.rejects(() => withModule(wiring, () => assert.fail()), {
+      message: 'Cannot restore local purchase checkpoint',
+    });
+
+  await runWithContext(system(organizationId), async () => {
+    await rejected(standalone(env));
+    const grants = await withModule(rewards(), async (ref) => {
+      // Interrupt after persisting the credit, before acknowledging the delivery.
+      const journal = new RewardFixtureJournal({ ...store, remove: () => false }, rewardsEnv);
+      assert.equal(journal.stage(batch, new Date()), true);
+      assert.deepEqual(await journal.resume(tenant, ref.get(RewardFixtureRecovery)), {
+        purchases: [{ addedPoints: 5 }],
+        issuances: [],
+        retry: false,
+        acknowledged: false,
+      });
+      const simulation = ref.get(PurchasePostingSimulation);
+      assert.equal(simulation.statement(scope).netPoints, 5n);
+      return simulation.reversal(scope).postedGrants(scope);
+    });
+    assert.equal(grants.length, 1);
+    assert.equal(fixture.commits.length, 1);
+
+    const other = {
+      ...env,
+      RASTA_PROVINCE_PROFILE: { ...env.RASTA_PROVINCE_PROFILE, provinceId: 'other-province' },
+    };
+    await rejected(standalone(other));
+    // Neither replacing options nor mutating a caller-owned profile can rebind a registered module.
+    const registered = standalone(other);
+    other.RASTA_PROVINCE_PROFILE.provinceId = env.RASTA_PROVINCE_PROFILE.provinceId;
+    other.RASTA_PROVINCE_PROFILE = env.RASTA_PROVINCE_PROFILE;
+    await rejected(registered);
+    await rejected(standalone(env, { store }));
+    await rejected(rewards({ ...tenant, store: { ...store, readPurchases: () => 'corrupt' } }));
+    await runWithContext(system('ORG-BETA'), () => rejected(rewards(restore)));
+    assert.equal(shop.owner.attempts, 1);
+
+    const applied = reversalApplied(record);
+    await withModule(rewards(restore), async (ref) => {
+      const simulation = ref.get(PurchasePostingSimulation);
+      assert.deepEqual(simulation.reversal(scope).postedGrants(scope), grants);
+      const journal = new RewardFixtureJournal(store, rewardsEnv);
+      const recovery = ref.get(RewardFixtureRecovery);
+      const replay = {
+        purchases: [{ addedPoints: 0 }],
+        issuances: [],
+        retry: false,
+        acknowledged: true,
+      };
+      assert.deepEqual(await journal.resume(tenant, recovery), replay);
+      assert.equal(shop.owner.attempts, 2);
+      assert.equal(store.read(organizationId), null);
+      const dispatcher = new LocalPurchaseDispatcher(simulation, rewardsEnv);
+      assert.equal(await dispatcher.dispatch(applied), null);
+      assert.equal(simulation.statement(scope).netPoints, 5n);
+      fixture.recordRefund(await readRefund(true), grants);
+      assert.deepEqual(await dispatcher.dispatch(applied), { compensatedGrants: 1 });
+      assert.deepEqual(await dispatcher.dispatch(applied), { compensatedGrants: 0 });
+      assertCompensated(simulation.statement(scope), grants[0]);
+      // Persist the offset while acknowledging a duplicate settlement delivery.
+      assert.equal(journal.stage(batch, new Date()), true);
+      assert.deepEqual(await journal.resume(tenant, recovery), replay);
+    });
+
+    await withModule(standalone(env), async (ref) => {
+      const simulation = ref.get(PurchasePostingSimulation);
+      assertCompensated(simulation.statement(scope), grants[0]);
+      const dispatcher = ref.get(LocalPurchaseDispatcher);
+      assert.deepEqual(await dispatcher.dispatch(applied), { compensatedGrants: 0 });
+      assert.deepEqual(await dispatcher.dispatch(record), { addedPoints: 0 });
+      assertCompensated(simulation.statement(scope), grants[0]);
+      assert.equal(fixture.commits.length, 1);
+    });
   });
 });

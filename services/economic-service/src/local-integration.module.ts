@@ -1,7 +1,9 @@
 import { type DynamicModule, Module } from '@nestjs/common';
+import { parseProvinceProfile } from '@rasta/config';
 import { InternalTokenService } from '@rasta/nest-common';
 import { type EconomicEnv, moduleSelected } from './config/env';
 import { SourceFactsClient } from './provenance/source-facts.client';
+import { type PendingFixtureStore, RewardFixtureJournal } from './reward/fixture-journal';
 import { RewardFixtureRecovery } from './reward/fixture-recovery';
 import {
   issuancePostingFixtureProvider,
@@ -15,9 +17,13 @@ import {
 
 type Purchase = ReturnType<Parameters<typeof purchasePostingFixtureProvider>[0]>;
 type Issuance = Parameters<typeof issuancePostingFixtureProvider>;
-type PurchaseReaders = Omit<Purchase, 'reservation' | 'resolveSettlement'> & {
+type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
+type PurchaseReaders = Omit<Purchase, 'reservation' | 'resolveSettlement' | 'store'> & {
   resolveSettlement: NonNullable<Purchase['resolveSettlement']>;
+  /** Omit for a fresh fixture. A restart requires a verified checkpoint for this tenant. */
+  restorePurchases?: { organizationId: string; store: PendingFixtureStore };
 };
+const restoreError = 'Cannot restore local purchase checkpoint';
 
 /** Transport and signing material belong to the isolated harness, never the application's env. */
 export interface LocalPurchaseAdapters {
@@ -35,15 +41,32 @@ export interface LocalRewardAdapters {
   resolveFixture: NonNullable<Issuance[1]>;
 }
 
-function bindPurchase(purchase: PurchaseReaders, reservation: Purchase['reservation']): Purchase {
-  return {
-    reservation,
+function bindPurchase(
+  env: FixtureEnv,
+  purchase: PurchaseReaders,
+  reservation: Omit<Purchase['reservation'], 'profile'>,
+): Purchase {
+  const restore = purchase.restorePurchases;
+  // A raw posting store has no province binding. Only journal evidence may cross a restart.
+  if ('store' in purchase || restore === null) throw new Error(restoreError);
+  const fixture: Purchase = {
+    reservation: { ...reservation, profile: env.RASTA_PROVINCE_PROFILE },
     resolveSettlement: purchase.resolveSettlement.bind(purchase),
     readDelivery: purchase.readDelivery.bind(purchase),
     readFrozen: purchase.readFrozen.bind(purchase),
     readReversal: purchase.readReversal.bind(purchase),
     reversalDb: purchase.reversalDb,
   };
+  if (restore !== undefined) {
+    const journal = new RewardFixtureJournal(restore.store, env);
+    const store = journal.restorePurchases(
+      { organizationId: restore.organizationId },
+      fixture.reversalDb,
+    );
+    if (!store) throw new Error(restoreError);
+    fixture.store = store;
+  }
+  return fixture;
 }
 
 @Module({})
@@ -56,10 +79,14 @@ export class LocalIntegrationModule {
     >,
     adapters: LocalPurchaseAdapters,
   ): DynamicModule {
-    const profile = env.RASTA_PROVINCE_PROFILE;
+    const {
+      NODE_ENV,
+      RASTA_PROVINCE_PROFILE: profile,
+      ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: timeoutMs,
+    } = env;
     const { fetch: transport, tokens } = adapters;
     if (
-      env.NODE_ENV !== 'test' ||
+      NODE_ENV !== 'test' ||
       !moduleSelected(profile, 'parts') ||
       !moduleSelected(profile, 'rewards') ||
       typeof transport !== 'function' ||
@@ -70,20 +97,21 @@ export class LocalIntegrationModule {
       );
     }
 
+    // Nest instantiates the providers later. Pin the verified province at registration.
+    const localEnv = { NODE_ENV, RASTA_PROVINCE_PROFILE: parseProvinceProfile(profile) };
     return {
       module: LocalIntegrationModule,
       providers: [
         purchasePostingFixtureProvider(() => {
           const purchase = adapters.createPurchase();
-          return bindPurchase(purchase, {
+          return bindPurchase(localEnv, purchase, {
             db: purchase.reservation.db,
-            profile,
             marketplace: new SourceFactsClient({
               marketplaceBaseUrl: 'http://marketplace.invalid',
               maintenanceBaseUrl: undefined,
               contractBaseUrl: undefined,
               fleetBaseUrl: undefined,
-              timeoutMs: env.ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS,
+              timeoutMs,
               tokens,
               fetch: transport,
             }),
@@ -93,7 +121,7 @@ export class LocalIntegrationModule {
           provide: LocalPurchaseDispatcher,
           inject: [PurchasePostingSimulation],
           useFactory: (simulation: PurchasePostingSimulation): LocalPurchaseDispatcher =>
-            new LocalPurchaseDispatcher(simulation, env),
+            new LocalPurchaseDispatcher(simulation, localEnv),
         },
       ],
       exports: [PurchasePostingSimulation, LocalPurchaseDispatcher],
@@ -101,9 +129,9 @@ export class LocalIntegrationModule {
   }
 
   static register(env: EconomicEnv, adapters: LocalRewardAdapters): DynamicModule {
-    const profile = env.RASTA_PROVINCE_PROFILE;
+    const { NODE_ENV, RASTA_PROVINCE_PROFILE: profile } = env;
     if (
-      env.NODE_ENV !== 'test' ||
+      NODE_ENV !== 'test' ||
       !moduleSelected(profile, 'parts') ||
       !moduleSelected(profile, 'insurance') ||
       !moduleSelected(profile, 'rewards')
@@ -115,15 +143,19 @@ export class LocalIntegrationModule {
 
     // Both simulations and the HTTP guards must use the same validated profile.
     // The existing providers own verification, replay handling and per-app stores.
+    const localEnv = { NODE_ENV, RASTA_PROVINCE_PROFILE: parseProvinceProfile(profile) };
     return {
       module: LocalIntegrationModule,
       providers: [
         purchasePostingFixtureProvider(() => {
           const purchase = adapters.createPurchase();
-          return bindPurchase(purchase, { ...purchase.reservation, profile });
+          return bindPurchase(localEnv, purchase, purchase.reservation);
         }),
         issuancePostingFixtureProvider(
-          { profile, readIssuance: adapters.readIssuance.bind(adapters) },
+          {
+            profile: localEnv.RASTA_PROVINCE_PROFILE,
+            readIssuance: adapters.readIssuance.bind(adapters),
+          },
           adapters.resolveFixture.bind(adapters),
         ),
         {
