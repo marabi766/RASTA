@@ -53,6 +53,7 @@ jest.mock('next/navigation', () => ({
 }));
 
 const gateway = jest.mocked(credentialFetch);
+const purchasesUrl = rewardsUrl + '?triggerEvent=ORDER_COMPLETED&includeReservedPoints=true';
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 beforeAll(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
@@ -142,6 +143,12 @@ async function render(
   expect(recent).toContain('۴۳ امتیاز');
   expect(recent).not.toMatch(/۱۴٬۳۴۶|۱۲٬۳۴۵|۲٬۰۰۱/);
   return html;
+}
+
+function purchaseRetry(html: string): URL {
+  const href = html.match(/href="([^"]*)"[^>]*>تلاش دوباره<\/a>/)?.[1];
+  if (!href) throw new Error('Missing purchase retry');
+  return new URL(href.replaceAll('&amp;', '&'), 'https://portal.test');
 }
 
 function issuanceSection(html: string): string {
@@ -386,7 +393,6 @@ const originalOnly = {
 };
 
 describe('issuance during a purchase history outage', () => {
-  const purchasesUrl = rewardsUrl + '?triggerEvent=ORDER_COMPLETED&includeReservedPoints=true';
   const session = member();
   const query = { ctx: pageContext(session), history: 'purchases' };
 
@@ -449,8 +455,22 @@ describe('issuance during a purchase history outage', () => {
     expect(section).not.toMatch(/−۲٬۰۰۱|name="issuanceReference"/);
   });
 
+  it('keeps the first-page filter on a retry without a purchase scope', async () => {
+    const params = { ctx: query.ctx, issuance: 'retained' };
+    const target = purchaseRetry(await show({ params }));
+    expect(target.pathname + target.hash).toBe('/rewards');
+    expect(Object.fromEntries(target.searchParams)).toEqual(params);
+  });
+
+  it('drops raw issuance input from the purchase retry', async () => {
+    const params = { ...query, issuance: issued.issuanceId, issuanceRef: revoked.issuanceId };
+    expect(Object.fromEntries(purchaseRetry(await show({ params })).searchParams)).toEqual(query);
+  });
+
   it('offers an independent lookup and history retry during dual 503s without assuming totals', async () => {
-    const section = issuanceSection(await show({ issuance: 503 }));
+    const html = await show({ issuance: 503, params: { ...query, issuance: 'retained' } });
+    expect(Object.fromEntries(purchaseRetry(html).searchParams)).toEqual(query);
+    const section = issuanceSection(html);
     expect(section).toContain('name="issuanceReference"');
     expect(section).toContain('می‌توانید امتیاز هر صدور را جداگانه بررسی کنید');
     expect(section).toContain('تلاش دوباره برای همین صفحه');
@@ -496,14 +516,22 @@ describe('issuance during a purchase history outage', () => {
     ['denied issuance', { issuance: 403 }],
     ['expired purchase authorization', { purchases: 401 }],
     ['foreign organization link', { actor: member('ORG-B') }],
-    ['stale page', { params: { ...query, issuancePage: 'stale' } }],
+    ['raw page identifier', { params: { ...query, issuancePage: issued.issuanceId } }],
     [
       'unverified offset',
       { data: { ...fixture, summary: { ...summary, compensationPoints: '0' } } },
     ],
-  ] as const)('withholds both postings for %s', async (_reason, options) => {
-    expect(await show(options)).not.toMatch(/۱۲٬۳۴۵|۲٬۰۰۱|۱۴٬۳۴۶|name="issuanceReference"/);
-  });
+  ] as const)(
+    'withholds both postings and issuance retry context for %s',
+    async (_reason, options) => {
+      const params = { ...('params' in options ? options.params : query), issuance: 'retained' };
+      const html = await show({ ...options, params });
+      expect(html).not.toMatch(/۱۲٬۳۴۵|۲٬۰۰۱|۱۴٬۳۴۶|name="issuanceReference"/);
+      expect(Object.fromEntries(purchaseRetry(html).searchParams)).toEqual(
+        'actor' in options ? {} : query,
+      );
+    },
+  );
 
   it('keeps a purchase denial closed even if issuance succeeds', async () => {
     await expect(show({ purchases: 403 })).rejects.toThrow('not found');
@@ -933,6 +961,170 @@ describe('personal issuance pages', () => {
     expect(html).not.toMatch(/private-first|private-second|nextCursor|[?&]cursor=/);
     return issuanceSection(html);
   }
+
+  const pageSummary = { ...summary, originalPoints: '14371', remainingPoints: '12370' };
+  const pageUrl = issuancePageUrl + '&cursor=' + first.nextCursor;
+
+  async function purchasePage(
+    params: Record<string, string | string[]>,
+    status: 503 | 200,
+    actor = member(),
+  ): Promise<string> {
+    jest.mocked(currentSession).mockResolvedValue(actor);
+    const owner = { organizationId: actor.organizationId, userId: 'USR-TEST' };
+    const purchase = { ...owner, triggerEvent: 'ORDER_COMPLETED' };
+    const grants = [2, 1].map((id) => ({
+      ...purchase,
+      id: 'RWD_' + String(id).padStart(26, '0'),
+      grantedAt: '2026-04-04T10:00:00.000Z',
+      points: 1,
+    }));
+    gateway.mockImplementation(async (url) => {
+      if (String(url) === pageUrl) return Response.json({ ...fixture, summary: pageSummary });
+      if (String(url).startsWith(rewardsUrl + '/purchase?')) {
+        const id = new URL(String(url)).searchParams.get('grantId');
+        const grant = grants.find((row) => row.id === id);
+        if (!grant) throw new Error('Unexpected purchase detail');
+        return Response.json({ ...owner, totalPoints: 2, grossPoints: 1, grants: [grant] });
+      }
+      if (String(url) !== purchasesUrl) return Response.json({}, { status: 403 });
+      if (status === 503) return Response.json({}, { status });
+      const rewards = grants.map((grant) => ({
+        ...grant,
+        ruleId: 'private-rule',
+        sourceReference: 'private-order-' + grant.id,
+      }));
+      return Response.json({
+        balance: { ...owner, totalPoints: 2 },
+        rewards,
+        purchaseSummary: {
+          ...purchase,
+          grossPoints: 2,
+          orderCount: 2,
+          byRule: [{ ruleGrantId: rewards[0]?.id, grossPoints: 2, grantCount: 2 }],
+        },
+      });
+    });
+    const html = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(params) }));
+    expectNotDisclosed(html, [
+      issued.issuanceId,
+      revoked.issuanceId,
+      first.nextCursor,
+      'private-old',
+      'private-order-',
+    ]);
+    return html;
+  }
+
+  it.each([
+    ['retained', 'صدور ۲۶<', 'صدور ۲۷'],
+    ['compensated', 'صدور ۲۷ (باطل‌شده)', 'صدور ۲۶'],
+  ] as const)(
+    'keeps the %s issuance page through repeated purchase retries and recovery',
+    async (issuance, visible, hidden) => {
+      const session = member();
+      const page = follow(
+        await show({ ...first, summary: pageSummary }, { ...filter, issuance }),
+        next,
+      );
+      const query = { ...page, history: 'purchases' };
+      let params: Record<string, string> = {
+        ...query,
+        issuanceRef: issued.issuanceId,
+        issuanceRetry: 'private-old',
+      };
+      gateway.mockClear();
+      for (const status of [503, 503, 200] as const) {
+        const html = await purchasePage(params, status, session);
+        const section = issuanceSection(html);
+        expect(section).toContain(visible);
+        expect(section).not.toContain(hidden);
+        expect(follow(section, reset)).toEqual({ ...filter, issuance });
+        if (status === 503) {
+          expect(html).toContain('دریافت امتیازها ممکن نشد');
+          const target = purchaseRetry(html);
+          expect(target.pathname + target.hash).toBe('/rewards#recent-grants');
+          const again = Object.fromEntries(target.searchParams);
+          expect(again).toEqual({ ...query, issuanceRetry: expect.any(String) });
+          expect(again.issuanceRetry).not.toBe(params.issuanceRetry);
+          params = again;
+        } else {
+          expect(html).not.toContain('دریافت امتیازها ممکن نشد');
+          expect(html).toContain('امتیاز خریدهای تکمیل‌شده');
+        }
+      }
+      for (const endpoint of [purchasesUrl, pageUrl]) {
+        const reads = gateway.mock.calls.filter(([url]) => String(url) === endpoint);
+        expect(reads).toHaveLength(3);
+        for (const [, init] of reads) {
+          expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+          const headers = new Headers(init.headers);
+          expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+          expect(headers.get('x-organization-id')).toBe(session.organizationId);
+        }
+      }
+    },
+  );
+
+  it('keeps a valid page without a repeated filter or a foreign selection', async () => {
+    const issuanceRef = await awardReference(member('ORG-B'));
+    const page = follow(await show({ ...first, summary: pageSummary }, { ctx: filter.ctx }), next);
+    const query = { ...page, history: 'purchases' };
+    const failed = await purchasePage(
+      { ...query, issuance: ['retained', 'compensated'], issuanceRef },
+      503,
+    );
+    expect(failed).not.toContain(issuanceRef);
+    const again = Object.fromEntries(purchaseRetry(failed).searchParams);
+    expect(again).toEqual({ ...query, issuanceRetry: expect.any(String) });
+    const recovered = issuanceSection(await purchasePage(again, 200));
+    expect(recovered).toContain('صدور ۲۶<');
+    expect(recovered).toContain('صدور ۲۷ (باطل‌شده)');
+  });
+
+  it('keeps the filtered page alongside the signed purchase pair in the GET retry', async () => {
+    const page = follow(await show({ ...first, summary: pageSummary }), next);
+    const query = { ...page, history: 'purchases' };
+    const initial = await purchasePage(query, 200);
+    const select = initial.match(/<select\b[^>]*name="pair"[^>]*>(.*?)<\/select>/)?.[1] ?? '';
+    const pair = Array.from(
+      select.matchAll(/<option value="([\w.-]+)"/g),
+      (m) => m[1] ?? '',
+    ).reverse();
+    expect(pair).toHaveLength(2);
+    const failed = await purchasePage({ ...query, pair, issuanceRef: issued.issuanceId }, 503);
+    const form = failed
+      .match(/<form\b[^>]*>.*?<\/form>/g)
+      ?.find((item) => item.includes('تلاش دوباره'));
+    expect(form).toContain('method="get"');
+    expect(form).toContain('action="/rewards#purchase-comparison"');
+    const fields = new URLSearchParams(
+      Array.from((form ?? '').matchAll(/name="([^"]+)" value="([^"]+)"/g), ([, name, value]) => [
+        name ?? '',
+        value ?? '',
+      ]),
+    );
+    const submitted = { ...Object.fromEntries(fields), pair: fields.getAll('pair') };
+    expect(submitted).toEqual({ ...query, pair, issuanceRetry: expect.any(String) });
+    const recovered = await purchasePage(submitted, 200);
+    expect(recovered).toContain('امتیاز خریدهای تکمیل‌شده');
+    expect(recovered).toContain('<h3>خرید ۲</h3><h3>خرید ۱</h3>');
+    expect(issuanceSection(recovered)).toContain('صدور ۲۷ (باطل‌شده)');
+    expect(issuanceSection(recovered)).not.toContain('صدور ۲۶');
+  });
+
+  it.each([
+    ['another organization', member('ORG-B')],
+    ['a previous login', { ...member(), issuedAt: member().issuedAt + 1 }],
+  ] as const)('discards a signed page from %s even with fresh context', async (_reason, actor) => {
+    const page = follow(await show({ ...first, summary: pageSummary }), next);
+    const query = { ctx: pageContext(actor), history: 'purchases' };
+    gateway.mockClear();
+    const failed = await purchasePage({ ...page, ...query }, 503, actor);
+    expect(Object.fromEntries(purchaseRetry(failed).searchParams)).toEqual(query);
+    expect(failed).not.toContain(page.issuancePage);
+    expect(gateway.mock.calls.some(([url]) => String(url).startsWith(issuanceUrl))).toBe(false);
+  });
 
   const reversedAward = { ...issued, compensationPoints: -12345, remainingPoints: 0 };
   const reversal = { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' };
