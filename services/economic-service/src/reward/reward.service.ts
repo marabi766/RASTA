@@ -2,13 +2,15 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { ulid } from 'ulid';
-import { ERROR_CODES, ID_PREFIXES } from '@rasta/contracts';
+import { ERROR_CODES, ID_PREFIXES, userIdSchema } from '@rasta/contracts';
 import {
   RastaError,
   InternalTokenService,
+  assertRolesAdmitted,
   getContext,
   getOrganizationId,
   runUnscoped,
+  runWithContext,
   WorkerAbandonedError,
   workerOperation,
 } from '@rasta/nest-common';
@@ -45,10 +47,12 @@ import {
   IssuancePostingSimulation,
   type PersonalIssuanceStatement,
 } from './issuance-posting-simulation';
+import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
   type PersonalPurchaseHistory,
   type PersonalPurchaseStatement,
   PurchasePostingSimulation,
+  purchaseStatementRoles,
 } from './purchase-posting-simulation';
 import type { PurchasePointsDecision } from './purchase-points';
 import { previewPurchasePointsBreakdown } from './purchase-preview';
@@ -748,6 +752,11 @@ type StatementFixtures = {
   readonly insurance: Pick<IssuancePostingSimulation, 'myStatement' | 'historyPage'> | null;
 };
 
+type StatementReader = {
+  readonly provinceId: string;
+  readonly read: (sourceModule: keyof StatementFixtures) => StatementFixtures;
+};
+
 /**
  * Rewards (docs/10 § 10.8, ADR-033).
  *
@@ -780,10 +789,7 @@ export class RewardService {
   readonly moduleEnabled: boolean;
 
   private readonly purchaseOwner?: SourceFactsClient;
-  private readonly restoredStatements = new Map<
-    string,
-    StatementFixtures & { provinceId: string }
-  >();
+  readonly #restoredStatements = new Map<string, StatementReader>();
 
   /** Internal preview only. Never spend the result or infer the buyer from the caller. */
   async previewOrderRewards(event: unknown) {
@@ -944,8 +950,8 @@ export class RewardService {
     }
   }
 
-  /** Local fixture runner only. Refresh the worker's own tenant after recovery
-   * and before serving users. Missing or invalid streams replace stale evidence. */
+  /** Local fixture runner only. Another worker can commit compensation after
+   * registration, so read the requested stream from the journal on each lookup. */
   restoreFixtureStatements(
     store: PendingFixtureStore,
     readers: {
@@ -953,7 +959,8 @@ export class RewardService {
       issuances?: { owner: IssuancePostingFixtureStore['owner']; asOf: Date };
     },
   ): void {
-    const { organizationId } = getContext();
+    const worker = getContext();
+    const { organizationId } = worker;
     const profile = this.env.RASTA_PROVINCE_PROFILE;
     if (
       this.env.NODE_ENV !== 'test' ||
@@ -966,12 +973,24 @@ export class RewardService {
 
     const journal = new RewardFixtureJournal(store, this.env);
     const scope = { organizationId };
-    this.restoredStatements.set(organizationId, {
+    const { purchases, issuances } = readers;
+    const owner = issuances?.owner;
+    const asOf = issuances?.asOf instanceof Date ? new Date(issuances.asOf) : null;
+    // Only the fixed tenant journal read runs under the registering worker.
+    // No request arguments enter it. Personal projections run as the caller.
+    this.#restoredStatements.set(organizationId, {
       provinceId: profile.provinceId,
-      parts: readers.purchases ? journal.restorePurchases(scope, readers.purchases) : null,
-      insurance: readers.issuances
-        ? journal.restoreIssuances(scope, readers.issuances.owner, readers.issuances.asOf)
-        : null,
+      read: (sourceModule) =>
+        runWithContext(worker, () => ({
+          parts:
+            sourceModule === 'parts' && purchases
+              ? journal.restorePurchases(scope, purchases)
+              : null,
+          insurance:
+            sourceModule === 'insurance' && owner && asOf
+              ? journal.restoreIssuances(scope, owner, asOf)
+              : null,
+        })),
     });
   }
 
@@ -979,7 +998,7 @@ export class RewardService {
     sourceModule: K,
   ): NonNullable<StatementFixtures[K]> {
     assertNotAuditor();
-    const { authType, organizationId, userId, platformUserId } = getContext();
+    const { authType, organizationId, userId, platformUserId, roles } = getContext();
     const profile = this.env.RASTA_PROVINCE_PROFILE;
     if (
       authType !== 'USER' ||
@@ -992,15 +1011,27 @@ export class RewardService {
     )
       throw RastaError.forbidden();
 
-    const restored = this.restoredStatements.get(organizationId);
-    if (restored && (this.env.NODE_ENV !== 'test' || restored.provinceId !== profile.provinceId))
-      throw RastaError.forbidden();
-    // Once restored, an unavailable stream cannot fall back to another simulation.
-    const fixtures: StatementFixtures = restored ?? {
-      parts:
-        this.purchaseFixture instanceof PurchasePostingSimulation ? this.purchaseFixture : null,
-      insurance: this.issuance instanceof IssuancePostingSimulation ? this.issuance : null,
-    };
+    const restored = this.#restoredStatements.get(organizationId);
+    let fixtures: StatementFixtures;
+    if (restored) {
+      if (
+        this.env.NODE_ENV !== 'test' ||
+        restored.provinceId !== profile.provinceId ||
+        !userIdSchema.safeParse(userId).success
+      )
+        throw RastaError.forbidden();
+      assertRolesAdmitted(roles, {
+        required: sourceModule === 'parts' ? purchaseStatementRoles : issuanceReaderRoles,
+      });
+      // An unavailable stream cannot fall back to another simulation.
+      fixtures = restored.read(sourceModule);
+    } else {
+      fixtures = {
+        parts:
+          this.purchaseFixture instanceof PurchasePostingSimulation ? this.purchaseFixture : null,
+        insurance: this.issuance instanceof IssuancePostingSimulation ? this.issuance : null,
+      };
+    }
     const fixture = fixtures[sourceModule];
     if (!fixture) throw RastaError.forbidden();
     return fixture;
