@@ -1,15 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
-import {
-  eventEnvelopeSchema,
-  purchaseOrderApprovalActionPayloadSchema,
-  quotationRevisedPayloadSchema,
-  quotationSubmittedPayloadSchema,
-} from '@rasta/contracts';
+import { eventEnvelopeSchema, purchaseOrderApprovalActionPayloadSchema } from '@rasta/contracts';
 import {
   AllExceptionsFilter,
   AUTH_OPTIONS,
@@ -30,27 +24,17 @@ import {
   createStatusRefusalAudit,
 } from '../src/purchase-order/buyer-approval.providers';
 import { PurchaseOrderController } from '../src/purchase-order/purchase-order.controller';
-import { rfqViewSchema } from '../src/rfq/dto';
-import { RfqEvidenceClient } from '../src/rfq/rfq-evidence.client';
 import { useProcurementBodyParser } from '../src/shared/body-parser';
 import { actor, buyer, client, key } from './api-helpers';
-import { cleanup, newOrganizationId } from './helpers';
-import { HOUR, startRfqApi, type RfqHarness } from './rfq-helpers';
-
-const unitPriceMinor = '9007199254740993';
-const answer = 'پاسخ محرمانه';
-const previousPrice = '9007199254741193';
-const previousAnswer = 'پاسخ اولیه';
-const rivalPrice = '9007199254740893';
-const rivalAnswer = 'پاسخ رقیب';
-const confidential = [
+import {
+  competitiveRfq,
+  confidential,
+  startCompetitiveRfqApi,
   unitPriceMinor,
-  answer,
-  previousPrice,
-  previousAnswer,
-  rivalPrice,
-  rivalAnswer,
-];
+} from './competitive-rfq';
+import { cleanup, newOrganizationId } from './helpers';
+import type { RfqHarness } from './rfq-helpers';
+
 const role = 'ORGANIZATION_ADMIN';
 const label = 'بررسی سفارش';
 
@@ -96,147 +80,6 @@ async function isolated(source: INestApplication): Promise<INestApplication> {
   app.use(context.use.bind(context));
   await app.init();
   return app;
-}
-
-async function evaluatedRfq(h: RfqHarness, suppliers: string[]) {
-  const { api, clock } = h;
-  const now = await clock.now(api.prisma.client);
-  // Keep the buyer's guarded history in the disposable database. The approval FK
-  // prevents the RFQ harness from deleting its quotation at teardown.
-  const { organizationId, aggregation } = await h.readyAggregation(
-    newOrganizationId(),
-    new Date(now.getTime() - 13 * HOUR),
-  );
-  const deadline = new Date(now.getTime() + 8000);
-  const body = h.issueBody(aggregation, {
-    quotationClosingAt: deadline.toISOString(),
-    criteria: [
-      { code: 'FIT', label: 'تناسب', scoringMethod: 'MANUAL_SCORE', weightBp: 10000, maxScore: 10 },
-    ],
-  });
-  suppliers.push(...body.invitedSupplierOrganizationIds);
-  const first = h.admin(organizationId, 'U1');
-  const { id } = rfqViewSchema.parse((await first.issueRfq(aggregation.id, body).expect(201)).body);
-  clock.set(null);
-  expect(suppliers).toHaveLength(2);
-  const submit = (token: string, price: string, text: string, expectedRevision?: number) =>
-    request(api.app.getHttpServer())
-      .put('/v1/rfqs/' + id + '/quotations/mine')
-      .set('authorization', 'Bearer ' + token)
-      .set('idempotency-key', key())
-      .send({
-        expectedRevision,
-        content: { unitPriceMinor: price, answers: [{ criterionCode: 'FIT', answer: text }] },
-      })
-      .expect(200);
-  const winner = actor(suppliers[1]!, ['SUPPLIER']);
-  await submit(actor(suppliers[0]!, ['SUPPLIER']), rivalPrice, rivalAnswer);
-  await submit(winner, previousPrice, previousAnswer);
-  const submitted = (await h.events(organizationId, 'QUOTATION_SUBMITTED')).map((event) =>
-    quotationSubmittedPayloadSchema.parse(event),
-  );
-  expect(submitted).toMatchObject(
-    suppliers.map((supplierOrganizationId) => ({ supplierOrganizationId, revision: 1 })),
-  );
-  const rival = submitted[0]!;
-  const original = submitted[1]!;
-  await submit(winner, unitPriceMinor, answer, original.revision);
-  const revised = quotationRevisedPayloadSchema.parse(
-    (await h.events(organizationId, 'QUOTATION_REVISED'))[0],
-  );
-  expect(revised).toMatchObject({
-    quotationId: original.quotationId,
-    supplierOrganizationId: original.supplierOrganizationId,
-    revision: 2,
-  });
-  jest.spyOn(api.get(RfqEvidenceClient), 'fetchChain').mockResolvedValue({
-    rfqId: id,
-    genesis: rival.previousReceipt,
-    head: revised.receipt,
-    links: [...submitted, revised].map((bid, index) => ({
-      seq: index + 1,
-      quotationId: bid.quotationId,
-      revision: bid.revision,
-      receivedAt: bid.receivedAt,
-      contentCommitment: bid.contentCommitment,
-      ciphertextSha256: bid.ciphertextSha256,
-      previousReceipt: bid.previousReceipt,
-      receipt: bid.receipt,
-    })),
-  });
-
-  // PostgreSQL independently enforces the closing time.
-  while ((await clock.now(api.prisma.client)) < deadline) await delay(50);
-  const closed = rfqViewSchema.parse((await first.closeRfq(id).expect(200)).body);
-  const proposal = await first.openQuotations(id, { expectedVersion: closed.version }).expect(202);
-  const confirmation = { expectedVersion: closed.version, proposal: proposal.body };
-  const self = await first.openQuotations(id, confirmation).expect(403);
-  const sealed = await first
-    .quotations(id)
-    .expect('Cache-Control', 'private, no-store')
-    .expect(200);
-  expect(sealed.body).toStrictEqual({
-    rfqId: id,
-    opened: false,
-    count: 2,
-    items: [{ receivedAt: expect.any(String) }, { receivedAt: expect.any(String) }],
-  });
-  expectNotDisclosed(
-    [proposal.body, self.body, sealed.body],
-    [...suppliers, original.quotationId, rival.quotationId, ...confidential],
-  );
-  await h
-    .admin(organizationId, 'U2')
-    .openQuotations(id, confirmation)
-    .expect(200, {
-      rfqId: id,
-      status: 'EVALUATING',
-      version: closed.version + 1,
-    });
-  const evaluatorToken = actor(organizationId, [role], { rastaUserId: 'U3' });
-  const evaluator = client(api, evaluatorToken);
-  for (const { quotationId } of submitted) {
-    await evaluator
-      .recordEvaluation(id, { kind: 'QUALIFICATION', quotationId, qualified: true })
-      .expect(201);
-    await evaluator
-      .recordEvaluation(id, {
-        kind: 'SCORE',
-        quotationId,
-        criterionCode: 'FIT',
-        scoreScaled: quotationId === revised.quotationId ? 100 : 50,
-      })
-      .expect(201);
-  }
-  const evaluated = rfqViewSchema.parse(
-    (await evaluator.evaluate(id, { expectedVersion: closed.version + 1 }).expect(200)).body,
-  );
-  await evaluator
-    .evaluation(id)
-    .expect('Cache-Control', 'private, no-store')
-    .expect(200, {
-      rfqId: id,
-      ready: true,
-      readinessBlockedBy: null,
-      ownScoring: [],
-      rows: [
-        { quotationId: revised.quotationId, totalScaled: '1000000', rank: 1, tied: false },
-        { quotationId: rival.quotationId, totalScaled: '500000', rank: 2, tied: false },
-      ],
-    });
-  return {
-    organizationId,
-    id,
-    original,
-    rival,
-    evaluatorToken,
-    rfqQuantity: evaluated.totalQuantity,
-    selection: {
-      quotationId: revised.quotationId,
-      expectedRevision: revised.revision,
-      expectedVersion: evaluated.version,
-    },
-  };
 }
 
 async function activatePolicy({ api }: RfqHarness, organizationId: string): Promise<void> {
@@ -337,17 +180,13 @@ it('binds status refusal evidence to the caller and fails closed on write errors
 });
 
 it('binds one private pending approval to the selected final revision across HTTP retries without issuing a PO', async () => {
-  const h = await startRfqApi({
-    AUDIT_SERVICE_URL: 'http://audit.test',
-    PROCUREMENT_RFQ_OPEN_FOUR_EYES: 'true',
-    PROCUREMENT_COI_RULES: 'SELECTOR_NOT_EVALUATOR',
-  });
+  const h = await startCompetitiveRfqApi();
   const suppliers: string[] = [];
   let app: INestApplication | undefined;
   try {
     const { api } = h;
     const { organizationId, id, selection, rfqQuantity, original, rival, evaluatorToken } =
-      await evaluatedRfq(h, suppliers);
+      await competitiveRfq(h, suppliers);
     const amountMinor = (BigInt(unitPriceMinor) * BigInt(rfqQuantity)).toString();
     await activatePolicy(h, organizationId);
     const path = '/v1/rfqs/' + id + '/purchase-order';
