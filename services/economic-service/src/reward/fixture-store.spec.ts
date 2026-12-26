@@ -11,6 +11,10 @@ import {
 import { maxPendingFixtureBytes, type PendingFixtureStore } from './fixture-journal';
 
 describe('isolated reward fixture storage', () => {
+  const postings = {
+    purchases: { expected: null, record: 'grant' },
+    issuances: { expected: null, record: 'award' },
+  };
   let directory: string;
   let store: PendingFixtureStore;
   beforeEach(() => {
@@ -29,7 +33,8 @@ describe('isolated reward fixture storage', () => {
     runWithContext({ ...system, organizationId: other }, () => {
       expect(store.read(organizationId)).toBeNull();
       expect(store.readPurchases(organizationId)).toBeUndefined();
-      expect(store.savePurchases(organizationId, record, null, 'other')).toBe(false);
+      expect(store.readIssuances(organizationId)).toBeUndefined();
+      expect(store.savePostings(organizationId, record, postings)).toBe(false);
       expect(store.replace(organizationId, record, 'other')).toBe(false);
       expect(store.remove(organizationId, record)).toBe(false);
       expect(store.read(other)).toBeNull();
@@ -46,7 +51,8 @@ describe('isolated reward fixture storage', () => {
       expect(store.create(organizationId, 'row')).toBe(false);
       expect(store.read(organizationId)).toBeNull();
       expect(store.readPurchases(organizationId)).toBeUndefined();
-      expect(store.savePurchases(organizationId, 'row', null, 'other')).toBe(false);
+      expect(store.readIssuances(organizationId)).toBeUndefined();
+      expect(store.savePostings(organizationId, 'row', postings)).toBe(false);
       expect(store.replace(organizationId, 'row', 'other')).toBe(false);
       expect(store.remove(organizationId, 'row')).toBe(false);
     };
@@ -80,21 +86,33 @@ describe('isolated reward fixture storage', () => {
       expect(reopened.remove(organizationId, current)).toBe(false);
     }));
 
-  it('requires both the current delivery and purchase version before saving a replacement', () =>
+  it('compares the delivery and both histories atomically, preserving disabled streams', () =>
     runWithContext(system, () => {
       const reopened = openPendingFixtureStore(directory);
+      const purchases = { expected: 'grant', record: 'offset' };
+      const issuances = { expected: 'award', record: 'revocation' };
       expect(store.create(organizationId, 'first')).toBe(true);
-      expect(reopened.savePurchases(organizationId, 'first', null, 'grant')).toBe(true);
-      expect(store.savePurchases(organizationId, 'first', null, 'stale')).toBe(false);
+      expect(reopened.savePostings(organizationId, 'first', postings)).toBe(true);
+      expect(store.savePostings(organizationId, 'first', { ...postings, purchases })).toBe(false);
+      expect(store.savePostings(organizationId, 'first', { ...postings, issuances })).toBe(false);
       expect(store.replace(organizationId, 'first', 'page')).toBe(true);
-      expect(reopened.savePurchases(organizationId, 'first', 'grant', 'late')).toBe(false);
+      expect(reopened.savePostings(organizationId, 'first', { purchases, issuances })).toBe(false);
       expect(reopened.readPurchases(organizationId)).toBe('grant');
-      expect(store.savePurchases(organizationId, 'page', 'grant', 'offset')).toBe(true);
+      expect(reopened.readIssuances(organizationId)).toBe('award');
+      expect(store.savePostings(organizationId, 'page', { purchases })).toBe(true);
       expect(reopened.remove(organizationId, 'page')).toBe(true);
       expect(store.read(organizationId)).toBeNull();
       expect(store.create(organizationId, 'second')).toBe(true);
       expect(reopened.readPurchases(organizationId)).toBe('offset');
-      expect(reopened.savePurchases(organizationId, 'second', 'grant', 'stale')).toBe(false);
+      expect(reopened.savePostings(organizationId, 'second', { purchases, issuances })).toBe(false);
+      expect(
+        reopened.savePostings(organizationId, 'second', {
+          issuances: { ...issuances, record: null },
+        }),
+      ).toBe(false);
+      expect(store.readIssuances(organizationId)).toBe('award');
+      expect(reopened.savePostings(organizationId, 'second', { issuances })).toBe(true);
+      expect(store.readIssuances(organizationId)).toBe('revocation');
       expect(store.readPurchases(organizationId)).toBe('offset');
     }));
 
@@ -111,6 +129,14 @@ describe('isolated reward fixture storage', () => {
       expect(store.remove(organizationId, '\ud800')).toBe(false);
       expect(store.remove(organizationId, '\ufffd')).toBe(true);
       expect(store.create(organizationId, exact)).toBe(true);
+      expect(
+        store.savePostings(organizationId, exact, {
+          ...postings,
+          issuances: { expected: null, record: exact + 'a' },
+        }),
+      ).toBe(false);
+      expect(store.readPurchases(organizationId)).toBeNull();
+      expect(store.readIssuances(organizationId)).toBeNull();
       expect(store.read(organizationId) === exact).toBe(true);
     }));
 
