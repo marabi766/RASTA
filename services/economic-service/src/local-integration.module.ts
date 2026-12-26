@@ -5,6 +5,7 @@ import { type EconomicEnv, moduleSelected } from './config/env';
 import { SourceFactsClient } from './provenance/source-facts.client';
 import { type PendingFixtureStore, RewardFixtureJournal } from './reward/fixture-journal';
 import { RewardFixtureRecovery } from './reward/fixture-recovery';
+import { LocalIssuanceDispatcher } from './reward/issuance-dispatcher';
 import {
   issuancePostingFixtureProvider,
   IssuancePostingSimulation,
@@ -18,12 +19,14 @@ import {
 type Purchase = ReturnType<Parameters<typeof purchasePostingFixtureProvider>[0]>;
 type Issuance = Parameters<typeof issuancePostingFixtureProvider>;
 type FixtureEnv = Pick<EconomicEnv, 'NODE_ENV' | 'RASTA_PROVINCE_PROFILE'>;
+type RestoreCheckpoint = { organizationId: string; store: PendingFixtureStore };
 type PurchaseReaders = Omit<Purchase, 'reservation' | 'resolveSettlement' | 'store'> & {
   resolveSettlement: NonNullable<Purchase['resolveSettlement']>;
   /** Omit for a fresh fixture. A restart requires a verified checkpoint for this tenant. */
-  restorePurchases?: { organizationId: string; store: PendingFixtureStore };
+  restorePurchases?: RestoreCheckpoint;
 };
 const restoreError = 'Cannot restore local purchase checkpoint';
+const issuanceRestoreError = 'Cannot restore local issuance checkpoint';
 
 /** Transport and signing material belong to the isolated harness, never the application's env. */
 export interface LocalPurchaseAdapters {
@@ -39,6 +42,8 @@ export interface LocalRewardAdapters {
   };
   readIssuance: Issuance[0]['readIssuance'];
   resolveFixture: NonNullable<Issuance[1]>;
+  /** Restore serialized awards and offsets under the caller's SYSTEM context. */
+  restoreIssuances?: RestoreCheckpoint & { asOf: Date };
 }
 
 function bindPurchase(
@@ -67,6 +72,40 @@ function bindPurchase(
     fixture.store = store;
   }
   return fixture;
+}
+
+function bindIssuance(
+  env: FixtureEnv,
+  adapters: LocalRewardAdapters,
+): ReturnType<typeof issuancePostingFixtureProvider> {
+  const owner = {
+    profile: env.RASTA_PROVINCE_PROFILE,
+    readIssuance: adapters.readIssuance.bind(adapters),
+  };
+  const resolveFixture = adapters.resolveFixture.bind(adapters);
+  const restore = adapters.restoreIssuances;
+  if ('store' in adapters || restore === null) throw new Error(issuanceRestoreError);
+  if (restore === undefined) return issuancePostingFixtureProvider(owner, resolveFixture);
+
+  // Pin the scope and cutoff before Nest runs the factory. The journal verifies
+  // the checkpoint against this province and the newly bound owner reader.
+  const { organizationId, store, asOf } = restore;
+  if (!(asOf instanceof Date) || !Number.isFinite(asOf.getTime()))
+    throw new Error(issuanceRestoreError);
+  const cutoff = new Date(asOf.getTime());
+  return {
+    provide: IssuancePostingSimulation,
+    useFactory: (): IssuancePostingSimulation => {
+      const fixture = new RewardFixtureJournal(store, env).restoreIssuances(
+        { organizationId },
+        owner,
+        cutoff,
+        resolveFixture,
+      );
+      if (!fixture) throw new Error(issuanceRestoreError);
+      return new IssuancePostingSimulation(fixture);
+    },
+  };
 }
 
 @Module({})
@@ -151,13 +190,13 @@ export class LocalIntegrationModule {
           const purchase = adapters.createPurchase();
           return bindPurchase(localEnv, purchase, purchase.reservation);
         }),
-        issuancePostingFixtureProvider(
-          {
-            profile: localEnv.RASTA_PROVINCE_PROFILE,
-            readIssuance: adapters.readIssuance.bind(adapters),
-          },
-          adapters.resolveFixture.bind(adapters),
-        ),
+        bindIssuance(localEnv, adapters),
+        {
+          provide: LocalIssuanceDispatcher,
+          inject: [IssuancePostingSimulation],
+          useFactory: (simulation: IssuancePostingSimulation): LocalIssuanceDispatcher =>
+            new LocalIssuanceDispatcher(simulation, localEnv),
+        },
         {
           provide: RewardFixtureRecovery,
           inject: [PurchasePostingSimulation, IssuancePostingSimulation],
@@ -167,7 +206,12 @@ export class LocalIntegrationModule {
           ): RewardFixtureRecovery => new RewardFixtureRecovery(purchases, issuances),
         },
       ],
-      exports: [PurchasePostingSimulation, IssuancePostingSimulation, RewardFixtureRecovery],
+      exports: [
+        PurchasePostingSimulation,
+        IssuancePostingSimulation,
+        LocalIssuanceDispatcher,
+        RewardFixtureRecovery,
+      ],
     };
   }
 }

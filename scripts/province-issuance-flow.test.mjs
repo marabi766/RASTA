@@ -3,18 +3,21 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { journalStorage } from './__tests__/province-reward-journal.mjs';
 
 const asset = createRequire(new URL('../services/asset-service/package.json', import.meta.url));
 const economic = createRequire(
   new URL('../services/economic-service/package.json', import.meta.url),
 );
 const { createInsuranceService } = asset('./dist/insurance/insurance.service.js');
+const { OfflineInsuranceIssuance } = asset('./dist/insurance/issuance-evidence.js');
 const { Test } = economic('@nestjs/testing');
 const { loadProvinceProfile } = economic('@rasta/config');
-const { insuranceIssuanceEvidenceSchema, insuranceIssuanceSignalSchema } =
-  economic('@rasta/contracts');
+const { insuranceIssuanceEvidenceSchema } = economic('@rasta/contracts');
 const { createSystemContext, getContext, runWithContext } = economic('@rasta/nest-common');
 const { LocalIntegrationModule } = economic('./dist/local-integration.module.js');
+const { RewardFixtureJournal } = economic('./dist/reward/fixture-journal.js');
+const { RewardFixtureRecovery } = economic('./dist/reward/fixture-recovery.js');
 const { LocalIssuanceDispatcher } = economic('./dist/reward/issuance-dispatcher.js');
 const { IssuancePostingSimulation } = economic('./dist/reward/issuance-posting-simulation.js');
 
@@ -35,6 +38,8 @@ const correlationId = 'test-issuance-flow';
 const asOf = new Date('2026-04-02T00:00:00Z');
 const system = (tenant = organizationId) =>
   createSystemContext({ organizationId: tenant, callerService: 'economic-service', correlationId });
+const producer = (tenant = organizationId) =>
+  createSystemContext({ organizationId: tenant, callerService: 'asset-service', correlationId });
 const ownerRead = (id = issuanceId, tenant = organizationId) => ({
   authType: 'SERVICE',
   roles: ['SYSTEM'],
@@ -54,7 +59,17 @@ const user = (tenant = organizationId, userId = beneficiaryUserId) => ({
   userId,
 });
 
-// Independent contract examples. A simulated asset receipt cannot supply verified evidence.
+// Synthetic ownership, issuance record and independent confirmation.
+const key = { organizationId, issuanceId };
+const owner = { organizationId, assetId: 'AST-ALPHA', ownershipGeneration: 3 };
+const record = {
+  ...owner,
+  issuanceId,
+  beneficiaryUserId,
+  kind: 'NEW_SALE',
+  issuedAt: '2026-03-31T23:59:59.000Z',
+  revokedAt: null,
+};
 const issued = insuranceIssuanceEvidenceSchema.parse({
   organizationId,
   issuanceId,
@@ -71,12 +86,38 @@ const revoked = insuranceIssuanceEvidenceSchema.parse({
   status: 'REVOKED',
   revokedAt: '2026-04-01T00:00:00.000Z',
 });
-const issue = insuranceIssuanceSignalSchema.parse({ organizationId, issuanceId, status: 'ISSUED' });
-const revoke = insuranceIssuanceSignalSchema.parse({
-  organizationId,
-  issuanceId,
-  status: 'REVOKED',
-});
+const active = { owner, record, response: issued };
+const cancelled = {
+  owner,
+  record: { ...record, revokedAt: revoked.revokedAt },
+  response: revoked,
+};
+
+function insuranceSource(readSnapshot) {
+  const adapter = new OfflineInsuranceIssuance(
+    {
+      async lookup(lookup) {
+        if (lookup.organizationId !== organizationId || lookup.issuanceId !== issuanceId)
+          return null;
+        return readSnapshot();
+      },
+    },
+    () => asOf,
+    { NODE_ENV: env.NODE_ENV, profile: env.RASTA_PROVINCE_PROFILE },
+  );
+  return {
+    produce: (caller = producer()) => runWithContext(caller, () => adapter.produceSignal(key)),
+    readIssuance: adapter.readIssuance,
+  };
+}
+
+async function signal(source, status) {
+  const result = await source.produce();
+  assert.deepEqual(result, { ...key, status });
+  assert.ok(Object.isFrozen(result));
+  return result;
+}
+
 const unconfirmed = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
 const rule = {
   organizationId,
@@ -110,11 +151,12 @@ function unusedPurchase() {
   };
 }
 
-async function rewards(t, readOwner) {
+async function rewards(t, readOwner, { restoreIssuances, options = env } = {}) {
   const reads = [];
   const resolved = [];
-  const wiring = LocalIntegrationModule.register(env, {
+  const wiring = LocalIntegrationModule.register(options, {
     createPurchase: unusedPurchase,
+    restoreIssuances,
     async readIssuance(tenant, id) {
       const context = getContext();
       reads.push({
@@ -132,10 +174,14 @@ async function rewards(t, readOwner) {
     },
   });
   const app = await Test.createTestingModule({ imports: [wiring] }).compile();
-  t.after(() => app.close());
+  let closing;
+  const close = () => (closing ??= app.close());
+  t.after(close);
   const simulation = app.get(IssuancePostingSimulation);
-  const dispatcher = new LocalIssuanceDispatcher(simulation, env);
+  const dispatcher = app.get(LocalIssuanceDispatcher);
   return {
+    close,
+    recovery: app.get(RewardFixtureRecovery),
     reads,
     resolved,
     deliver: (signal, caller = system()) =>
@@ -163,9 +209,27 @@ test('isolated reward wiring rejects production and incomplete module selections
   }
 });
 
-test('bound contract evidence credits only the owner once and compensates the capped grant once', async (t) => {
-  let evidence = issued;
-  const flow = await rewards(t, () => evidence);
+function assertOwnerAward(flow, compensationPoints = 0) {
+  const remainingPoints = 30 + compensationPoints;
+  assert.deepEqual(flow.statement(), {
+    originalPoints: '30',
+    compensationPoints: String(compensationPoints),
+    remainingPoints: String(remainingPoints),
+  });
+  assert.deepEqual(flow.history(), [
+    { issuanceId, originalPoints: 30, compensationPoints, remainingPoints },
+  ]);
+  for (const stranger of [user(otherTenant), user(organizationId, otherUser)]) {
+    assert.equal(flow.statement(stranger), null);
+    assert.deepEqual(flow.history(stranger), []);
+  }
+}
+
+test('asset evidence credits only the owner once and compensates the capped grant once', async (t) => {
+  let snapshot = active;
+  const source = insuranceSource(() => snapshot);
+  const issue = await signal(source, 'ISSUED');
+  const flow = await rewards(t, source.readIssuance);
   assert.equal(flow.statement(), null);
   assert.deepEqual(await flow.deliver(issue), {
     status: 'SIMULATED',
@@ -179,15 +243,7 @@ test('bound contract evidence credits only the owner once and compensates the ca
   });
   assert.deepEqual(flow.reads, [ownerRead(), ownerRead()]);
   assert.deepEqual(flow.resolved, [issued]);
-  const credited = { originalPoints: '30', compensationPoints: '0', remainingPoints: '30' };
-  assert.deepEqual(flow.statement(), credited);
-  assert.deepEqual(flow.history(), [
-    { issuanceId, originalPoints: 30, compensationPoints: 0, remainingPoints: 30 },
-  ]);
-  for (const stranger of [user(otherTenant), user(organizationId, otherUser)]) {
-    assert.equal(flow.statement(stranger), null);
-    assert.deepEqual(flow.history(stranger), []);
-  }
+  assertOwnerAward(flow);
   for (const denied of [system(), { ...user(), roles: [] }, { ...user(), platformUserId: false }]) {
     assert.throws(() => flow.statement(denied), { status: 403 });
   }
@@ -201,41 +257,151 @@ test('bound contract evidence credits only the owner once and compensates the ca
   assert.deepEqual(flow.history(user(otherTenant)), []);
 
   // Neither a stale status nor a changed beneficiary can reverse the owner's grant.
+  const revoke = await signal(
+    insuranceSource(() => cancelled),
+    'REVOKED',
+  );
   assert.deepEqual(await flow.deliver(revoke), unconfirmed);
-  evidence = { ...revoked, beneficiaryUserId: otherUser };
+  snapshot = {
+    ...cancelled,
+    record: { ...cancelled.record, beneficiaryUserId: otherUser },
+    response: { ...revoked, beneficiaryUserId: otherUser },
+  };
   assert.deepEqual(await flow.deliver(revoke), unconfirmed);
-  assert.deepEqual(flow.statement(), credited);
-  evidence = revoked;
+  assertOwnerAward(flow);
+  snapshot = cancelled;
   assert.deepEqual(await flow.deliver(revoke), { status: 'SIMULATED', addedPoints: -30 });
   assert.deepEqual(await flow.deliver(revoke), { status: 'REPLAY', addedPoints: 0 });
   assert.deepEqual(await flow.deliver(issue), unconfirmed);
-  evidence = issued;
+  snapshot = active;
   assert.deepEqual(await flow.deliver(issue), unconfirmed);
   assert.deepEqual(flow.reads.slice(3), Array(6).fill(ownerRead()));
   assert.deepEqual(flow.resolved, [issued]);
-  assert.deepEqual(flow.statement(), {
-    originalPoints: '30',
-    compensationPoints: '-30',
-    remainingPoints: '0',
+  assertOwnerAward(flow, -30);
+});
+
+test('a journal restart replays the pending award and preserves one compensation', async (t) => {
+  const scope = { organizationId };
+  const store = journalStorage(organizationId);
+  const restoreIssuances = { ...scope, store, asOf };
+  const source = insuranceSource(() => active);
+  const issue = await signal(source, 'ISSUED');
+  const batch = { ...scope, purchases: [], issuances: [issue] };
+
+  await runWithContext(system(), async () => {
+    const first = await rewards(t, source.readIssuance);
+    // Interrupt between saving the award and acknowledging the delivery.
+    const interrupted = new RewardFixtureJournal({ ...store, remove: () => false }, env);
+    assert.equal(interrupted.stage(batch, asOf), true);
+    assert.deepEqual(await interrupted.resume(scope, first.recovery), {
+      purchases: [],
+      issuances: [{ status: 'SIMULATED', addedPoints: 30, frozenPoints: 30 }],
+      retry: false,
+      acknowledged: false,
+    });
+    const pending = store.read(organizationId);
+    assert.ok(pending);
+    assert.deepEqual(first.reads, [ownerRead()]);
+    assert.deepEqual(first.resolved, [issued]);
+    assertOwnerAward(first);
+    await first.close();
+
+    let snapshot = active;
+    const rebound = insuranceSource(() => snapshot);
+    const restart = (restore = restoreIssuances, options = env) =>
+      rewards(t, rebound.readIssuance, { restoreIssuances: restore, options });
+    const rejected = (...args) =>
+      assert.rejects(restart(...args), { message: 'Cannot restore local issuance checkpoint' });
+    for (const caller of [system(otherTenant), user(), producer(), { ...system(), roles: [] }]) {
+      await runWithContext(caller, () => rejected());
+    }
+    // Even a misrouted, otherwise valid checkpoint cannot cross tenants.
+    const saved = store.readIssuances(organizationId);
+    assert.ok(saved);
+    await runWithContext(system(otherTenant), () =>
+      rejected({
+        ...restoreIssuances,
+        organizationId: otherTenant,
+        store: { ...store, readIssuances: () => saved },
+      }),
+    );
+    await rejected(null);
+    await rejected({ ...restoreIssuances, asOf: new Date(NaN) });
+    await rejected(restoreIssuances, {
+      ...env,
+      RASTA_PROVINCE_PROFILE: { ...env.RASTA_PROVINCE_PROFILE, provinceId: 'other-province' },
+    });
+    await rejected({ ...restoreIssuances, asOf: new Date('2026-03-30T00:00:00Z') });
+    await rejected({ ...restoreIssuances, store: journalStorage(organizationId) });
+    await rejected({ ...restoreIssuances, store: { ...store, readIssuances: () => 'corrupt' } });
+    assert.equal(store.read(organizationId), pending);
+    assert.equal(store.readIssuances(organizationId), saved);
+
+    const second = await restart();
+    assertOwnerAward(second);
+    const journal = new RewardFixtureJournal(store, env);
+    assert.deepEqual(await journal.resume(scope, second.recovery), {
+      purchases: [],
+      issuances: [{ status: 'REPLAY', addedPoints: 0, frozenPoints: 30 }],
+      retry: false,
+      acknowledged: true,
+    });
+    assert.equal(store.read(organizationId), null);
+    assert.deepEqual(second.reads, [ownerRead()]);
+    assertOwnerAward(second);
+
+    snapshot = cancelled;
+    const revoke = await signal(rebound, 'REVOKED');
+    // The journal only stages initial deliveries. Revoke through the dispatcher,
+    // then save the offset while refusing a late copy of the original signal.
+    assert.equal(journal.stage({ ...batch, issuances: [revoke] }, asOf), false);
+    snapshot = null;
+    assert.deepEqual(await second.deliver(revoke), unconfirmed);
+    assertOwnerAward(second);
+    snapshot = cancelled;
+    assert.deepEqual(await second.deliver(revoke), { status: 'SIMULATED', addedPoints: -30 });
+    assert.deepEqual(await second.deliver(revoke), { status: 'REPLAY', addedPoints: 0 });
+    assert.equal(journal.stage(batch, asOf), true);
+    assert.deepEqual(await journal.resume(scope, second.recovery), {
+      purchases: [],
+      issuances: [unconfirmed],
+      retry: false,
+      acknowledged: true,
+    });
+    assert.deepEqual(second.reads, Array(5).fill(ownerRead()));
+    assert.deepEqual(second.resolved, []);
+    assertOwnerAward(second, -30);
+    await second.close();
+
+    await rejected({ ...restoreIssuances, asOf: new Date(issued.issuedAt) });
+    const third = await restart();
+    assertOwnerAward(third, -30);
+    assert.deepEqual(await third.deliver(revoke), { status: 'REPLAY', addedPoints: 0 });
+    snapshot = active;
+    assert.deepEqual(await third.deliver(issue), unconfirmed);
+    assert.deepEqual(third.reads, [ownerRead(), ownerRead()]);
+    assert.deepEqual(third.resolved, []);
+    assertOwnerAward(third, -30);
   });
-  assert.deepEqual(flow.history(), [
-    { issuanceId, originalPoints: 30, compensationPoints: -30, remainingPoints: 0 },
-  ]);
 });
 
 test('duplicate revocations overtake an in-flight owner read without creating a grant', async (t) => {
   const started = Promise.withResolvers();
   const delayed = Promise.withResolvers();
-  let evidence = delayed.promise;
-  const flow = await rewards(t, () => {
-    started.resolve();
-    return evidence;
+  let snapshot = active;
+  const source = insuranceSource(() => {
+    if (snapshot === delayed.promise) started.resolve();
+    return snapshot;
   });
+  const issue = await signal(source, 'ISSUED');
+  const flow = await rewards(t, source.readIssuance);
+  snapshot = delayed.promise;
   const pending = flow.deliver(issue);
   await started.promise;
-  evidence = revoked;
+  snapshot = cancelled;
+  const revoke = await signal(source, 'REVOKED');
   const deliveries = await Promise.all([flow.deliver(revoke), flow.deliver(revoke)]);
-  delayed.resolve(issued);
+  delayed.resolve(active);
   assert.deepEqual(await pending, unconfirmed);
   assert.deepEqual(
     new Set(deliveries),
@@ -250,7 +416,16 @@ test('duplicate revocations overtake an in-flight owner read without creating a 
 });
 
 test('cross-tenant delivery and payload-supplied beneficiaries or points cannot award', async (t) => {
-  const flow = await rewards(t, () => issued);
+  const source = insuranceSource(() => active);
+  for (const caller of [producer(otherTenant), user(), { ...producer(), roles: [] }, system()]) {
+    assert.equal(await source.produce(caller), null);
+  }
+  const issue = await signal(source, 'ISSUED');
+  const revoke = await signal(
+    insuranceSource(() => cancelled),
+    'REVOKED',
+  );
+  const flow = await rewards(t, source.readIssuance);
   for (const caller of [
     system(otherTenant),
     user(),
@@ -270,7 +445,46 @@ test('cross-tenant delivery and payload-supplied beneficiaries or points cannot 
   assert.deepEqual(flow.history(user(organizationId, otherUser)), []);
 });
 
+test('missing or mismatched asset evidence blocks production and stale delivery', async (t) => {
+  let snapshot = active;
+  const source = insuranceSource(() => {
+    if (snapshot instanceof Error) throw snapshot;
+    return snapshot;
+  });
+  const issue = await signal(source, 'ISSUED');
+  const flow = await rewards(t, source.readIssuance);
+  const invalid = [
+    null,
+    { ...active, owner: { ...owner, organizationId: otherTenant } },
+    { ...active, owner: { ...owner, ownershipGeneration: owner.ownershipGeneration + 1 } },
+    { ...active, record: { ...record, assetId: 'AST-OTHER' } },
+    { ...active, record: { ...record, issuanceId: 'another-issuance' } },
+    { ...active, response: { ...issued, beneficiaryUserId: otherUser } },
+    { ...active, response: { ...issued, organizationId: otherTenant } },
+    { ...active, response: { ...issued, verified: false } },
+    { ...active, response: { ...issued, simulated: true } },
+  ];
+  for (snapshot of invalid) {
+    assert.equal(await source.produce(), null);
+    assert.deepEqual(await flow.deliver(issue), unconfirmed);
+  }
+  snapshot = new Error('private upstream detail');
+  await assert.rejects(source.produce(), { code: 'UPSTREAM_UNAVAILABLE' });
+  assert.deepEqual(await flow.deliver(issue), {
+    status: 'REFUSED',
+    reason: 'UPSTREAM_UNAVAILABLE',
+  });
+  assert.deepEqual(flow.reads, Array(invalid.length + 1).fill(ownerRead()));
+  assert.deepEqual(flow.resolved, []);
+  assert.equal(flow.statement(), null);
+  assert.deepEqual(flow.history(), []);
+});
+
 test('unconfirmed and unavailable owner reads fail closed before rule selection', async (t) => {
+  const issue = await signal(
+    insuranceSource(() => active),
+    'ISSUED',
+  );
   const responses = [
     undefined,
     { ...issued, organizationId: otherTenant },
@@ -352,9 +566,14 @@ test('asset-service simulation and status replay never establish a rewardable is
     runWithContext(caller, () =>
       insurance.simulateNewSale(assetId, 'sample-key', selection, operation),
     );
-  let status = await sale('NEW_SALE_STATUS');
+  let snapshot = active;
+  const source = insuranceSource(() => snapshot);
+  const issue = await signal(source, 'ISSUED');
+  const flow = await rewards(t, source.readIssuance);
+  const status = await sale('NEW_SALE_STATUS');
   assert.deepEqual(status, { status: 'UNVERIFIED' });
-  const flow = await rewards(t, () => status);
+  snapshot = { ...active, response: status };
+  assert.equal(await source.produce(), null);
   assert.deepEqual(await flow.deliver(issue), unconfirmed);
   const receipt = await sale('NEW_SALE_SIMULATION');
   assert.equal(receipt.status, 'SIMULATED');
@@ -365,12 +584,15 @@ test('asset-service simulation and status replay never establish a rewardable is
     code: 'IDEMPOTENCY_KEY_REUSED',
   });
   await assert.rejects(sale('NEW_SALE_STATUS', system()), { status: 403 });
-  status = await sale('NEW_SALE_STATUS');
-  assert.deepEqual(status, receipt);
+  const replay = await sale('NEW_SALE_STATUS');
+  assert.deepEqual(replay, receipt);
+  snapshot = { ...active, response: replay };
+  assert.equal(await source.produce(), null);
   assert.equal(await flow.deliver(receipt), null);
   assert.deepEqual(flow.reads, [ownerRead()]);
+  assert.deepEqual(await flow.deliver(issue), unconfirmed);
   assert.deepEqual(await flow.deliver({ ...issue, issuanceId: receipt.reference }), unconfirmed);
-  assert.deepEqual(flow.reads, [ownerRead(), ownerRead(receipt.reference)]);
+  assert.deepEqual(flow.reads, [ownerRead(), ownerRead(), ownerRead(receipt.reference)]);
   assert.deepEqual(flow.resolved, []);
   assert.equal(flow.statement(user(), receipt.reference), null);
   assert.deepEqual(flow.history(), []);
