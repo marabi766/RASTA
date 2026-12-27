@@ -2263,6 +2263,37 @@ describe('posted transaction pages', () => {
     expectReadOnlyRequests();
   });
 
+  it('restores the selected source and both histories through its original credit detail', async () => {
+    const gateway = await olderPage(await olderPage(query(), 'FIRST'), 'SECOND');
+    items = [payment];
+    const selection = { ...gateway, paymentTransactionId: topUp.id };
+    const second = target(await render(selection), next);
+    const third = target(await render(second), next);
+    const html = await render(third);
+    expect(html).toContain(creditPosted);
+    const href = html.match(/href="(\/transactions\/TXN-A\?[^"]*paymentReturn=[^"]+)"/)?.[1];
+    expect(href).toBeDefined();
+    const posted = new URL(href?.replaceAll('&amp;', '&') ?? '', 'https://wallet.test');
+    const back = historyTarget(await openPosting(posted), 'بازگشت به همین پرداخت');
+    expect(back).toEqual(third);
+    const reopened = await render(back);
+    expect(reopened).toContain(creditPosted);
+    expect(target(reopened, previous)).toMatchObject({ ...selection, cursor: topUp.id });
+    const token = posted.searchParams.get('paymentReturn') ?? '';
+    const ticket = token.split('~')[0] ?? '';
+    for (const paymentReturn of [
+      ticket,
+      `${ticket}~${second.transactionTrail}`,
+      `${token}~extra`,
+      'x'.repeat(8194),
+    ]) {
+      const rejected = await openPosting(posted, { paymentReturn });
+      expect(rejected).not.toContain('بازگشت به همین پرداخت');
+      expect(rejected).not.toContain('transactionTrail=');
+    }
+    expectReadOnlyRequests();
+  });
+
   it('rechecks the selected source on its own page and drops it when the association disappears', async () => {
     const selection = { ...query(), paymentTransactionId: topUp.id };
     const forward = target(await render(selection), next);
@@ -2355,6 +2386,28 @@ describe('posted transaction pages', () => {
     expect(loop).not.toContain(next);
     expect(target(loop, previous)).toMatchObject({ ...query(), cursor: topUp.id });
     expect(target(loop, newest)).toEqual(query());
+  });
+
+  it('keeps the sixteen nearest boundaries and a way home on a longer walk', async () => {
+    const cursor = (index: number): string => 'TXN-' + String(index).padStart(48, '0');
+    transactionListResponse = (url) => {
+      const current = Number(url.searchParams.get('cursor')?.slice(4) ?? 0);
+      return page({ ...other, id: cursor(current + 1) }, true);
+    };
+    let html = await render(query());
+    for (let index = 1; index <= 18; index++) {
+      const forward = target(html, next);
+      expect(forward.cursor).toBe(cursor(index));
+      html = await render(forward);
+    }
+    for (let index = 17; index >= 2; index--) {
+      const back = target(html, previous);
+      expect(back.cursor).toBe(cursor(index));
+      html = await render(back);
+    }
+    expect(html).not.toContain(previous);
+    expect(target(html, newest)).toEqual(query());
+    expectReadOnlyRequests();
   });
 
   it('restarts an expired walk or one issued to a different session', async () => {

@@ -123,12 +123,13 @@ export default async function WalletPage({
     return shell(<OrderRefundReview review={review} />);
   }
 
+  const { cursor: transactionCursor, transactionTrail, ...selectionParams } = params;
   const [transactionList, provider] = await Promise.all([
     fetchWalletTransactions(session, wallet, {
       status: one(params.status),
       transactionType: one(params.transactionType),
-      cursor: params.cursor,
-      transactionTrail: params.transactionTrail,
+      cursor: transactionCursor,
+      transactionTrail,
     }),
     fetchPaymentProvider(session),
   ]);
@@ -140,9 +141,15 @@ export default async function WalletPage({
     page.rejectedRefundCase === true ||
     params.refundCase !== undefined ||
     params.refundSelection !== undefined;
+  // Keep the sealed case's strict query intact. Only a verified position
+  // from a successful wallet read belongs to the separate transaction list.
+  const reviewPage =
+    params.refundCase !== undefined && query.transactionTrail && transactions.kind === 'OK'
+      ? { ...page, params: selectionParams }
+      : page;
   const review =
     fromReview && !fromPosting && wallet.kind === 'OK' && simulated && requestedFilter.success
-      ? await fetchRefundPaymentTarget(session, page)
+      ? await fetchRefundPaymentTarget(session, reviewPage)
       : null;
   // Only an owner-confirmed case can restore a position. Its original
   // trail is checked against the active wallet again below.

@@ -42,10 +42,13 @@ export type PostedPayment = Extract<PaymentDetail, { originalCredit: 'POSTED' }>
 
 const PAYMENT_HISTORY = '/wallet#payment-history';
 
-// A wallet-origin case already seals its history. Do not copy the cursor
-// into a readable URL or duplicate the signed trail in a transaction ticket.
+// The sealed case already contains its private payment position. Only
+// carry the separate, verified transaction position alongside it.
 export function paymentSelectionHistory(history: History, source?: PaymentSource): History {
-  return source && 'refundCase' in source ? {} : history;
+  if (!source || !('refundCase' in source)) return history;
+  return history.transactionTrail
+    ? { cursor: history.cursor, transactionTrail: history.transactionTrail }
+    : {};
 }
 
 export function walletReviewHref(context: string, fields?: RefundPaymentFields): string {
@@ -54,11 +57,14 @@ export function walletReviewHref(context: string, fields?: RefundPaymentFields):
 
 const RETURN_PURPOSE = 'wallet-payment-return/v1';
 const RETURN_TTL_SECONDS = 15 * 60;
+// Nesting two full histories in one signed payload exceeds its 4 KiB limit.
+// Keep the signed transaction trail alongside the ticket and bind the exact
+// pair in the purpose. Neither signed token can contain the separator.
+const RETURN_SEPARATOR = '~';
+const MAX_RETURN_LENGTH = 2 * 4096 + RETURN_SEPARATOR.length;
 const paymentReturn = z.object({
   credit: z.string(),
-  history: paymentHistoryFields.extend({
-    paymentView: z.literal(REVERSAL_VIEW).optional(),
-  }),
+  history: paymentHistoryFields.extend({ paymentView: z.literal(REVERSAL_VIEW).optional() }),
   source: z.union([
     z.literal('payment'),
     z.literal('posting'),
@@ -133,8 +139,12 @@ function returnSource(
   return selection;
 }
 
-function returnPurpose(id: string, filters: ReturnType<typeof walletFilters>): string {
-  return `${RETURN_PURPOSE}:${JSON.stringify([id, filters])}`;
+function returnPurpose(
+  id: string,
+  filters: ReturnType<typeof walletFilters>,
+  transactionTrail?: string,
+): string {
+  return `${RETURN_PURPOSE}:${JSON.stringify([id, { ...filters, transactionTrail }])}`;
 }
 
 export function paymentTransactionHref(
@@ -148,24 +158,26 @@ export function paymentTransactionHref(
   const id = row.verifiedTransactionId;
   const filters = walletFilters(history);
   const source = returnSource(selection, row);
-  const { unresolved, pendingRefund, paymentCursor, paymentTrail } = history;
+  const { unresolved, pendingRefund, paymentCursor, paymentTrail, transactionTrail } = history;
   const paymentView = reversal ? REVERSAL_VIEW : undefined;
+  const ticket =
+    source && row.capturedAt
+      ? signPayload(
+          session,
+          returnPurpose(id, filters, transactionTrail),
+          {
+            credit: creditDigest(session, row.id, row.amountMinor, row.capturedAt),
+            history: { unresolved, pendingRefund, paymentCursor, paymentTrail, paymentView },
+            source,
+          },
+          RETURN_TTL_SECONDS,
+        )
+      : undefined;
   return contextHref(context, `/transactions/${encodeURIComponent(id)}`, {
     from: 'wallet',
     ...filters,
     paymentReturn:
-      source && row.capturedAt
-        ? signPayload(
-            session,
-            returnPurpose(id, filters),
-            {
-              credit: creditDigest(session, row.id, row.amountMinor, row.capturedAt),
-              history: { unresolved, pendingRefund, paymentCursor, paymentTrail, paymentView },
-              source,
-            },
-            RETURN_TTL_SECONDS,
-          )
-        : undefined,
+      ticket && transactionTrail ? [ticket, transactionTrail].join(RETURN_SEPARATOR) : ticket,
   });
 }
 
@@ -179,8 +191,19 @@ export function paymentReturnLink(
   token: unknown,
   result: ReadResult<Transaction>,
 ): { href: string; selected: boolean; retry?: string } {
-  const ticket = verifyPayload(session, returnPurpose(id, filters), token, paymentReturn);
-  const history = { ...filters, ...ticket?.history };
+  const [signed, transactionTrail, extra] =
+    typeof token === 'string' && token.length <= MAX_RETURN_LENGTH
+      ? token.split(RETURN_SEPARATOR, 3)
+      : [];
+  const ticket =
+    extra === undefined
+      ? verifyPayload(session, returnPurpose(id, filters, transactionTrail), signed, paymentReturn)
+      : null;
+  const history = {
+    ...filters,
+    ...ticket?.history,
+    transactionTrail: ticket ? transactionTrail : undefined,
+  };
   const posting = result.kind === 'OK' ? paymentPosting.safeParse(result.data).data : undefined;
   if (
     !ticket ||
