@@ -1,7 +1,9 @@
 import { expectNotDisclosed } from '@rasta/testing';
-import { expect, test, type Page } from './expect';
+import { expect, test, type Locator, type Page } from './expect';
 import {
   buildId,
+  evidencePolicyNumber,
+  type PolicyHistoryFixture,
   insurerName,
   ownerName,
   policyNumber,
@@ -10,8 +12,82 @@ import {
   withInsurancePortal,
 } from './fixtures/province-insurance';
 
-const sale = { sample: 'بیمه‌گر نمونهٔ ب', premium: '۵۱۰٬۰۰۰', deductible: '۲۵٬۰۰۰' };
-const renewal = { sample: 'بیمه‌گر نمونهٔ الف', premium: '۵۰۰٬۰۰۰', deductible: '۳۵٬۰۰۰' };
+const sale = {
+  period: 'sale',
+  sample: 'بیمه‌گر نمونهٔ ب',
+  premium: '۵۱۰٬۰۰۰',
+  revised: '۵۱۰٬۰۰۱',
+  deductible: '۲۵٬۰۰۰',
+} as const;
+const renewal = {
+  period: 'renewal',
+  sample: 'بیمه‌گر نمونهٔ الف',
+  premium: '۵۰۰٬۰۰۰',
+  revised: '۵۰۰٬۰۰۱',
+  deductible: '۳۵٬۰۰۰',
+} as const;
+
+const reopenLabel = 'نمایش آخرین رسید شبیه‌سازی در این زبانه';
+const lookupLabel = 'بررسی سوابق و مدرک صدور';
+
+async function reviewQuote(
+  page: Page,
+  choice: typeof sale | typeof renewal,
+): Promise<{
+  confirm: Locator;
+  receipt: Locator;
+  checkReceipt: () => Promise<void>;
+}> {
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const renew = choice.period === 'renewal';
+  if (renew)
+    await page
+      .getByTestId('policy-list')
+      .getByRole('link', { name: /^بررسی پیشنهادهای تمدید آزمایشی/ })
+      .click();
+  await expect(
+    page.getByRole('heading', {
+      name: renew ? 'مقایسهٔ آزمایشی تمدید' : 'مقایسهٔ آزمایشی بیمه',
+      exact: true,
+    }),
+  ).toBeVisible();
+  if (renew) {
+    const radio = page.getByRole('radio', { name: choice.sample });
+    await radio.check();
+    await expect(radio).toBeChecked();
+  } else {
+    for (const offer of [sale, renewal]) {
+      await expect(button('بررسی پیشنهاد ' + offer.sample)).toHaveAccessibleDescription(
+        new RegExp(offer.premium + '.*' + offer.deductible),
+      );
+    }
+  }
+  const receipt = page.getByRole('heading', {
+    name: 'رسید شبیه‌سازی ' + choice.sample,
+    exact: true,
+  });
+  await button('بررسی پیشنهاد ' + choice.sample).click();
+  const premium = page.getByText('حق بیمهٔ نمونه ' + choice.premium + ' ریال', { exact: true });
+  const deductible = page.getByText('فرانشیز نمونه ' + choice.deductible + ' ریال', {
+    exact: true,
+  });
+  await expect(premium).toBeVisible();
+  await expect(deductible).toBeVisible();
+
+  return {
+    confirm: button(renew ? 'تأیید شبیه‌سازی تمدید' : 'تأیید شبیه‌سازی پیشنهاد'),
+    receipt,
+    async checkReceipt(): Promise<void> {
+      await expect(receipt).toBeVisible();
+      await expect(premium).toBeVisible();
+      await expect(deductible).toBeVisible();
+      await expect(
+        page.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+      ).toBeVisible();
+      if (renew) await expect(page.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+    },
+  };
+}
 
 async function checkNoPurchaseRewards(page: Page): Promise<void> {
   await expect(page.getByText('در این فهرست امتیازی برای نمایش وجود ندارد')).toBeVisible();
@@ -39,7 +115,6 @@ test('provincial insurance | contract fixture | sale and renewal recover once wi
     const { url, evidence, switchTenant, foreignLookup } = portal;
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const status = button('بررسی وضعیت شبیه‌سازی');
-    const reopenLabel = 'نمایش آخرین رسید شبیه‌سازی در این زبانه';
     const reopen = button(reopenLabel);
     const savedTabs: Page[] = [];
     const calls: string[] = [];
@@ -63,39 +138,10 @@ test('provincial insurance | contract fixture | sale and renewal recover once wi
     await expect(page.getByText(ownerName, { exact: true })).toBeVisible();
     await checkHistory(page);
     for (const choice of [sale, renewal]) {
-      const renew = choice === renewal;
-      if (renew)
-        await page
-          .getByTestId('policy-list')
-          .getByRole('link', { name: /^بررسی پیشنهادهای تمدید آزمایشی/ })
-          .click();
-      await expect(
-        page.getByRole('heading', {
-          name: renew ? 'مقایسهٔ آزمایشی تمدید' : 'مقایسهٔ آزمایشی بیمه',
-          exact: true,
-        }),
-      ).toBeVisible();
-      if (renew) await page.getByRole('radio', { name: choice.sample }).check();
-      else {
-        for (const offer of [sale, renewal]) {
-          await expect(button('بررسی پیشنهاد ' + offer.sample)).toHaveAccessibleDescription(
-            new RegExp(offer.premium + '.*' + offer.deductible),
-          );
-        }
-      }
-      const receipt = page.getByRole('heading', {
-        name: 'رسید شبیه‌سازی ' + choice.sample,
-        exact: true,
-      });
-      await button('بررسی پیشنهاد ' + choice.sample).click();
-      const premium = page.getByText('حق بیمهٔ نمونه ' + choice.premium + ' ریال', { exact: true });
-      const deductible = page.getByText('فرانشیز نمونه ' + choice.deductible + ' ریال', {
-        exact: true,
-      });
-      await expect(premium).toBeVisible();
-      await expect(deductible).toBeVisible();
+      const renew = choice.period === 'renewal';
+      const { confirm, receipt, checkReceipt } = await reviewQuote(page, choice);
       expect(evidence.calls).toEqual(calls);
-      await button(renew ? 'تأیید شبیه‌سازی تمدید' : 'تأیید شبیه‌سازی پیشنهاد').click();
+      await confirm.click();
       await expect(status).toBeVisible();
       await expect(receipt).toHaveCount(0);
       const operation = renew ? 'RENEWAL_SIMULATION' : 'NEW_SALE';
@@ -126,13 +172,18 @@ test('provincial insurance | contract fixture | sale and renewal recover once wi
           savedTabs.push(tab);
         }
         await recover.click();
-        await expect(receipt).toBeVisible();
-        await expect(premium).toBeVisible();
-        await expect(deductible).toBeVisible();
+        await checkReceipt();
+        const beforeLookup = evidence.historyReads;
+        await page.getByRole('button', { name: lookupLabel, exact: true }).click();
         await expect(
-          page.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+          page.getByText(
+            /در سوابق قابل بررسی برای مالک فعلی، بیمه‌نامه‌ای با نوع پوشش و تاریخ‌های روی رسید پیدا نشد/,
+          ),
         ).toBeVisible();
-        if (renew) await expect(page.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+        await expect(
+          page.getByText(/از این جست‌وجو نمی‌توان نتیجه گرفت که دارایی بیمه ندارد/),
+        ).toBeVisible();
+        expect(evidence.historyReads).toBe(beforeLookup + 1);
         calls.push(lookup);
         resolved.push(original);
         expect(evidence.resolved).toEqual(resolved);
@@ -191,6 +242,235 @@ test('provincial insurance | contract fixture | sale and renewal recover once wi
     expect(buildId()).toBe(pinned);
   });
 });
+
+for (const choice of [sale, renewal]) {
+  const { period } = choice;
+  test(`provincial insurance | ${period} | confirmation survives return and evidence needs fresh authorization`, async ({
+    page,
+  }, info) => {
+    test.setTimeout(60_000);
+    const pinned = buildId();
+    info.annotations.push({ type: 'fixture web build', description: pinned });
+    const history: PolicyHistoryFixture = {
+      period,
+      comparison: 'UNAVAILABLE',
+      issuance: 'ABSENT',
+    };
+    const renew = period === 'renewal';
+    const operation = renew ? 'RENEWAL_SIMULATION' : 'NEW_SALE';
+    const status = renew ? 'RENEWAL_STATUS' : 'NEW_SALE_STATUS';
+    const issued = 'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.';
+    const revoked = 'طبق مدرک آفلاین، صدور این بیمه‌نامه لغو شده است.';
+    await withInsurancePortal(
+      page.context(),
+      async ({ url, evidence, switchTenant }) => {
+        await page.goto(url);
+        await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+        await expect(page.getByText(ownerName, { exact: true })).toBeVisible();
+        await checkHistory(page);
+        const { confirm, receipt, checkReceipt } = await reviewQuote(page, choice);
+        const lookup = page.getByRole('button', { name: lookupLabel, exact: true });
+        const panel = page.locator('[aria-live="polite"]').filter({ has: lookup }).last();
+        const match = panel.getByRole('listitem');
+        const link = match.getByRole('link', { name: new RegExp(evidencePolicyNumber) });
+        await expect(lookup).toHaveCount(0);
+        expect(evidence.calls).toEqual([]);
+        await confirm.click();
+        await checkReceipt();
+        await expect(page.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' })).toHaveCount(0);
+        await expect(lookup).toBeVisible();
+        await expect(match).toHaveCount(0);
+        await expect(page.getByText(issued, { exact: true })).toHaveCount(0);
+        expect(evidence.calls).toEqual([operation]);
+        expect(evidence.issued).toEqual([operation]);
+        expect(evidence.originals).toHaveLength(1);
+        expect(evidence.resolved).toEqual([]);
+        expectNotDisclosed(await page.content(), evidence.originals);
+
+        const current = page.getByRole('group', { name: 'بررسی بیمه‌نامهٔ فعلی' });
+        if (renew) {
+          await expect(current.getByRole('status')).toHaveText('اطلاعات نمونه در دسترس نیست.');
+          history.comparison = 'MATCH';
+          const before = evidence.historyReads;
+          await current
+            .getByRole('button', { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' })
+            .click();
+          await expect(current.getByRole('status')).toHaveText(
+            'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
+          );
+          await expect(current).toContainText(
+            'این مقایسه پوشش فعلی را تغییر نمی‌دهد و به معنی تأیید صدور یا تمدید بیمه‌نامه نیست.',
+          );
+          expect(evidence.historyReads).toBe(before + 1);
+        } else {
+          await expect(current).toHaveCount(0);
+        }
+
+        // Only one of the two same-period records has verification for the current owner.
+        history.issuance = 'ISSUED';
+        const beforeLookup = evidence.historyReads;
+        await lookup.click();
+        await expect(match).toHaveCount(1);
+        await expect(link).toBeVisible();
+        await expect(match).toContainText('زمان شروع و پایان با رسید یکسان است.');
+        await expect(match).toContainText(issued);
+        await expect(panel).toContainText(
+          'مدرک صدور هر بیمه‌نامه مستقل است و ارتباط آن با شبیه‌سازی، پرداخت یا اعتبار فعلی پوشش را ثابت نمی‌کند.',
+        );
+        expect(evidence.historyReads).toBe(beforeLookup + 1);
+        expectNotDisclosed(await link.getAttribute('href'), [
+          ...evidence.originals,
+          evidencePolicyNumber,
+          policyNumber,
+        ]);
+        const reviewUrl = page.url();
+        await link.click();
+        const row = page
+          .getByTestId('policy-list')
+          .locator('[data-policy-number="' + evidencePolicyNumber + '"]');
+        await expect(row.getByText(issued, { exact: true })).toBeVisible();
+        await expect(row).toContainText(
+          'رسید شبیه‌سازی، مدرک صدور نیست. این بررسی پرداخت یا اعتبار فعلی پوشش را تأیید نمی‌کند.',
+        );
+        const destination = new URL(page.url());
+        expect(destination.hash).toMatch(/^#policy-/);
+        expect(destination.searchParams.get('policyFocus')).toBe(destination.hash.slice(1));
+        await expect(row).toHaveAttribute('id', destination.hash.slice(1));
+        expect(evidence.historyReads).toBeGreaterThan(beforeLookup + 1);
+        history.issuance = 'REVOKED';
+        const beforeRefresh = evidence.historyReads;
+        await row.getByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' }).click();
+        await expect(row.getByText(revoked, { exact: true })).toBeVisible();
+        await expect(row.getByText(issued, { exact: true })).toHaveCount(0);
+        expect(evidence.historyReads).toBe(beforeRefresh + 1);
+
+        // Returning and reloading must never submit a second confirmation.
+        const reopen = page.getByRole('button', { name: reopenLabel, exact: true });
+        for (const navigate of [() => page.goBack(), () => page.reload()]) {
+          await navigate();
+          await expect(page).toHaveURL(reviewUrl);
+          await expect(reopen).toBeVisible();
+          await expect(receipt).toHaveCount(0);
+          expect(evidence.calls).toEqual([operation]);
+          expect(evidence.issued).toEqual([operation]);
+        }
+        await reopen.click();
+        await checkReceipt();
+        await expect(match).toHaveCount(0);
+        await lookup.click();
+        await expect(link).toBeVisible();
+        await expect(match).toContainText(revoked);
+        await expect(match.getByText(issued, { exact: true })).toHaveCount(0);
+        expect(evidence.calls).toEqual([operation, status]);
+        expect(evidence.resolved).toEqual(evidence.originals);
+
+        // A denied recheck must remove the old evidence and its links, even with a valid receipt.
+        history.issuance = 'FORBIDDEN';
+        const beforeDenied = evidence.historyReads;
+        await lookup.click();
+        await expect(panel.getByText(/بررسی سوابق ممکن نشد/)).toBeVisible();
+        await expect(panel.getByRole('link')).toHaveCount(0);
+        await expect(match).toHaveCount(0);
+        await expect(panel).not.toContainText(revoked);
+        await expect(panel).not.toContainText(evidencePolicyNumber);
+        await expect(panel.getByText(/در سوابق قابل بررسی برای مالک فعلی/)).toHaveCount(0);
+        expect(evidence.historyReads).toBe(beforeDenied + 1);
+        await checkReceipt();
+
+        history.issuance = 'REVOKED';
+        await lookup.click();
+        await expect(link).toBeVisible();
+        const beforeSwitch = evidence.historyReads;
+        await switchTenant();
+        await lookup.click();
+        await expect(panel.getByText('فرم معتبر نیست. صفحه را تازه کنید.')).toBeVisible();
+        await expect(panel.getByRole('link')).toHaveCount(0);
+        await expect(match).toHaveCount(0);
+        await expect(panel).not.toContainText(revoked);
+        await expect(panel).not.toContainText(evidencePolicyNumber);
+        const stale = await page.goto(destination.href);
+        await expect(page.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+        await expect(page.getByText(strangerName, { exact: true })).toBeVisible();
+        await expect(page.getByTestId('policy-list')).toHaveCount(0);
+        await expect(lookup).toHaveCount(0);
+        await expect(reopen).toHaveCount(0);
+        const privateFields = [
+          ...evidence.originals,
+          ownerName,
+          policyNumber,
+          evidencePolicyNumber,
+          insurerName,
+          choice.premium,
+          choice.deductible,
+          '۶۳۰٬۰۰۰',
+        ];
+        expectNotDisclosed(await stale?.text(), privateFields);
+        expectNotDisclosed(await page.content(), privateFields);
+        expect(evidence.historyReads).toBe(beforeSwitch);
+        expect(evidence.denied).toEqual([]);
+        expect(evidence.calls).toEqual([operation, status]);
+        expect(evidence.issued).toEqual([operation]);
+        expect(evidence.resolved).toEqual(evidence.originals);
+        expect(buildId()).toBe(pinned);
+      },
+      { confirmation: 'DELIVER', history },
+    );
+  });
+
+  test(`provincial insurance | ${period} | a changed premium requires fresh review before dispatch`, async ({
+    page,
+  }, info) => {
+    test.setTimeout(60_000);
+    const pinned = buildId();
+    info.annotations.push({ type: 'fixture web build', description: pinned });
+    await withInsurancePortal(page.context(), async ({ url, evidence, raisePremiumByOneRial }) => {
+      await page.goto(url);
+      await checkHistory(page);
+      const { confirm, receipt } = await reviewQuote(page, choice);
+      raisePremiumByOneRial(period);
+      await confirm.click();
+
+      await expect(page.getByText(/در این مرحله درخواستی برای شبیه‌سازی ارسال نشد/)).toBeVisible();
+      const changes = page.getByRole('table', {
+        name: 'تغییر مبالغ پیشنهادی ' + choice.sample + ' در همان دورهٔ پوشش',
+      });
+      await expect(changes.getByRole('cell')).toHaveText([
+        choice.premium + ' ریال',
+        choice.revised + ' ریال',
+        '۱ ریال افزایش',
+        choice.deductible + ' ریال',
+        choice.deductible + ' ریال',
+        'بدون تغییر',
+      ]);
+      await expect(confirm).toHaveCount(0);
+      await expect(receipt).toHaveCount(0);
+      await expect(page.getByRole('button', { name: reopenLabel })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: lookupLabel })).toHaveCount(0);
+      expect(evidence.calls).toEqual([]);
+
+      const before = evidence.quoteReads;
+      await page
+        .getByRole('button', {
+          name: 'بررسی دوبارهٔ پیشنهاد ' + choice.sample + ' با مبالغ تازه',
+          exact: true,
+        })
+        .click();
+      await expect(confirm).toBeEnabled();
+      await expect(
+        page.getByText('حق بیمهٔ نمونه ' + choice.revised + ' ریال', { exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByText('فرانشیز نمونه ' + choice.deductible + ' ریال', { exact: true }),
+      ).toBeVisible();
+      await expect(receipt).toHaveCount(0);
+      expect(evidence.quoteReads).toBeGreaterThan(before);
+      expect(evidence.calls).toEqual([]);
+      expect(evidence.issued).toEqual([]);
+      expect(evidence.originals).toEqual([]);
+      expect(buildId()).toBe(pinned);
+    });
+  });
+}
 
 test('provincial insurance | verified issuance contract | only the owner sees the award and its reversal on refresh', async ({
   page,
@@ -274,6 +554,6 @@ test('provincial insurance | verified issuance contract | only the owner sees th
         await other.close();
       }
     },
-    award,
+    { verified: award },
   );
 });
