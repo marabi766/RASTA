@@ -1069,6 +1069,51 @@ const historyPurpose = 'reward-personal-purchase-history-' + historySortDir;
 const statementPurpose = 'reward-personal-purchase-statement';
 const historyLimit = 5;
 const historyFilter = z.array(z.enum(['true', 'false'])).max(1);
+const historyPosition = z.strictObject({
+  actor: z.string(),
+  compensatedOnly: z.boolean(),
+  cursor: purchaseOrderId.nullable(),
+  fromFirst: z.boolean().optional(),
+});
+
+export type PurchaseHistoryResume = {
+  token: string;
+  compensatedOnly: boolean;
+  page: 'first' | 'second' | 'later';
+};
+
+function openHistoryPosition(
+  session: WebSession,
+  actor: string,
+  token: string,
+): z.infer<typeof historyPosition> | null {
+  const link = verifyPayload(
+    session,
+    historyPurpose,
+    token,
+    z.strictObject({ sealed: z.string() }),
+  );
+  const position = link && open(link.sealed, webServerEnv().WEB_SESSION_SECRET, historyPosition);
+  return position?.actor === actor ? position : null;
+}
+
+// Only the opaque continuation crosses the page boundary. Recheck it on the
+// subsequent personal read, including a return to the first (cursorless) page.
+export function readPurchaseHistoryResume(
+  session: WebSession,
+  token: unknown,
+): PurchaseHistoryResume | null {
+  if (typeof token !== 'string' || !purchaseStatementsEnabled(session)) return null;
+  const actor = tokenPerson(session.accessToken)?.actorId;
+  const position = actor && openHistoryPosition(session, actor, token);
+  if (!position) return null;
+  return {
+    token,
+    compensatedOnly: position.compensatedOnly,
+    page: !position.cursor ? 'first' : position.fromFirst ? 'second' : 'later',
+  };
+}
+
 const historyItem = statementTotals.safeExtend({ orderId: purchaseOrderId });
 const historyResponse = z
   .strictObject({
@@ -1113,7 +1158,7 @@ function historyActor(
 function historyOrder(
   session: WebSession,
   form: FormData,
-): { kind: 'order'; orderId: string } | { kind: 'forbidden' | 'invalid' } {
+): { kind: 'order'; orderId: string; position?: string } | { kind: 'forbidden' | 'invalid' } {
   const actor = historyActor(session, form, 'refreshRef');
   if (!actor) return { kind: 'forbidden' };
   const references = form.getAll('refreshRef');
@@ -1129,9 +1174,15 @@ function historyOrder(
     open(
       link.sealed,
       webServerEnv().WEB_SESSION_SECRET,
-      z.strictObject({ actor: z.literal(actor), orderId: purchaseOrderId }),
+      z.strictObject({
+        actor: z.literal(actor),
+        orderId: purchaseOrderId,
+        position: z.string().optional(),
+      }),
     );
-  return target ? { kind: 'order', orderId: target.orderId } : { kind: 'invalid' };
+  return target
+    ? { kind: 'order', orderId: target.orderId, position: target.position }
+    : { kind: 'invalid' };
 }
 
 export async function refreshHistoryStatement(
@@ -1145,10 +1196,16 @@ export async function refreshHistoryStatement(
 export async function lookupHistoryPurchase(
   session: WebSession,
   form: FormData,
-): Promise<PurchaseMatch | HistoryReadFailure> {
+): Promise<(PurchaseMatch & { purchaseReturn?: string }) | HistoryReadFailure> {
   const target = historyOrder(session, form);
   if (target.kind !== 'order') return target;
-  return resolvePurchaseLookup(session, { orderId: target.orderId });
+  const match = await resolvePurchaseLookup(session, { orderId: target.orderId });
+  if (!('detail' in match) || !target.position) return match;
+  const href = pageHref(session, '/rewards#recent-grants', {
+    history: PURCHASE_HISTORY,
+    personalPage: target.position,
+  });
+  return { ...match, purchaseReturn: signPurchaseReturn(session, href) };
 }
 
 export async function readPurchaseHistory(form: FormData): Promise<PurchaseHistoryResult> {
@@ -1159,27 +1216,13 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
   if (!filter.success) return { kind: 'forbidden' };
   const compensatedOnly = filter.data[0] === 'true';
   const secret = webServerEnv().WEB_SESSION_SECRET;
-  let cursor: string | undefined;
-  if (form.has('continuation')) {
-    if (form.getAll('continuation').length !== 1) return { kind: 'stale' };
-    const link = verifyPayload(
-      session,
-      historyPurpose,
-      form.get('continuation'),
-      z.object({ sealed: z.string() }),
-    );
-    const position =
-      link &&
-      open(
-        link.sealed,
-        secret,
-        z.strictObject({
-          actor: z.literal(actor),
-          compensatedOnly: z.literal(compensatedOnly),
-          cursor: purchaseOrderId,
-        }),
-      );
-    if (!position) return { kind: 'stale' };
+  const continuation = form.get('continuation');
+  let cursor: string | null = null;
+  if (continuation !== null) {
+    if (typeof continuation !== 'string' || form.getAll('continuation').length !== 1)
+      return { kind: 'stale' };
+    const position = openHistoryPosition(session, actor, continuation);
+    if (!position || position.compensatedOnly !== compensatedOnly) return { kind: 'stale' };
     cursor = position.cursor;
   }
 
@@ -1209,6 +1252,12 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
     return { kind: 'unavailable' };
   // The last order ID doubles as the upstream cursor. Never return it to the browser.
   const suffixLength = 6;
+  const signPosition = (boundary: string | null): string => {
+    const sealed = seal({ actor, compensatedOnly, cursor: boundary, fromFirst: !cursor }, secret);
+    return signPayload(session, historyPurpose, { sealed }, purchaseLinkSeconds);
+  };
+  // Keep the original cursor's expiry even when the row or award is read again.
+  const position = continuation ?? signPosition(null);
   return {
     kind: 'page',
     items: items.map(({ orderId, ...totals }) => ({
@@ -1217,20 +1266,11 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
       refreshRef: signPayload(
         session,
         statementPurpose,
-        { sealed: seal({ actor, orderId }, secret) },
+        { sealed: seal({ actor, orderId, position }, secret) },
         purchaseLinkSeconds,
       ),
     })),
-    ...(nextCursor && {
-      next: signPayload(
-        session,
-        historyPurpose,
-        {
-          sealed: seal({ actor, compensatedOnly, cursor: nextCursor }, secret),
-        },
-        purchaseLinkSeconds,
-      ),
-    }),
+    ...(nextCursor && { next: signPosition(nextCursor) }),
   };
 }
 

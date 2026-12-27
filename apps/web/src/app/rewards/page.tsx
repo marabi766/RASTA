@@ -31,6 +31,7 @@ import {
   purchaseDiscrepancies,
   purchaseStatementsEnabled,
   readPurchaseEvaluation,
+  readPurchaseHistoryResume,
   readPurchaseReturn,
   rewardsEnabled,
   signPurchaseReturn,
@@ -1501,6 +1502,11 @@ export default async function RewardsPage({
       csrf={session.csrfToken}
       submission={lookupSubmission}
       loadAction={purchaseHistoryAction}
+      resume={
+        params.personalPage === undefined
+          ? undefined
+          : readPurchaseHistoryResume(session, params.personalPage)
+      }
       filterHint={
         purchaseOutage
           ? 'هنگام اختلال در دریافت پاداش‌ها هم می‌توانید خریدهای دارای کسر امتیاز را در کل سابقهٔ آزمایشی خود جست‌وجو کنید.'
