@@ -1,0 +1,10 @@
+{
+  "supplierId": "SUP_OWN",
+  "organizationId": "ORG-SUPPLIER",
+  "status": "UNAVAILABLE",
+  "reason": "INSUFFICIENT_DATA",
+  "eligibleSampleCount": 1,
+  "minSampleCount": 2,
+  "coverageBp": 5000,
+  "minCoverageBp": 6000
+}

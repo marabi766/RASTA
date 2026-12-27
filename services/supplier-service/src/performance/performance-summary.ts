@@ -2,7 +2,8 @@ import { referenceId } from '@rasta/contracts';
 import { RastaError } from '@rasta/nest-common';
 import { z } from 'zod';
 import { PERFORMANCE_COMPONENTS, SCORE_CENTIS_MAX, WEIGHT_TOTAL_BP } from './components';
-import type { OwnPerformance } from './performance-read.service';
+import type { OwnPerformance, UnavailablePerformance } from './performance-read.service';
+import { performanceShortfall } from './performance-replay';
 import { effectiveWeightBp } from './score-snapshot';
 
 export const performanceSupplierIdSchema = referenceId().min(1).max(64);
@@ -23,13 +24,16 @@ const summaryShape = z.union([
   z.strictObject({
     ...identity,
     status: z.enum(['UNAVAILABLE']),
-    reason: z.enum([
-      'NO_ACTIVE_FORMULA',
-      'INCOMPATIBLE_FORMULA',
-      'INCOMPATIBLE_EVIDENCE',
-      'INSUFFICIENT_DATA',
-      'INSUFFICIENT_COVERAGE',
-    ]),
+    reason: z.enum(['NO_ACTIVE_FORMULA', 'INCOMPATIBLE_FORMULA', 'INCOMPATIBLE_EVIDENCE']),
+  }),
+  z.strictObject({
+    ...identity,
+    status: z.enum(['UNAVAILABLE']),
+    reason: z.enum(['INSUFFICIENT_DATA', 'INSUFFICIENT_COVERAGE']),
+    eligibleSampleCount: z.number().int().min(0),
+    minSampleCount: z.number().int().min(1),
+    coverageBp: basisPoints,
+    minCoverageBp: basisPoints,
   }),
   z.strictObject({
     ...identity,
@@ -46,7 +50,13 @@ const summaryShape = z.union([
 ]);
 
 export const performanceSummarySchema = summaryShape.refine((row) => {
-  if (row.status === 'UNAVAILABLE') return true;
+  if (row.status === 'UNAVAILABLE') {
+    if (!('eligibleSampleCount' in row)) return true;
+    return (
+      (row.eligibleSampleCount > 0 || row.coverageBp === 0) &&
+      performanceShortfall(row.eligibleSampleCount, row.coverageBp, row) === row.reason
+    );
+  }
   const end = Date.parse(row.windowEnd);
   if (
     row.coverageBp <= 0 ||
@@ -87,6 +97,23 @@ function utcInstant(date: Date): string {
   return date.toISOString();
 }
 
+function unavailableSummary(
+  subject: Pick<PerformanceSummary, 'supplierId' | 'organizationId'>,
+  result: UnavailablePerformance,
+): Extract<PerformanceSummary, { status: 'UNAVAILABLE' }> {
+  if (!('provenance' in result))
+    return { ...subject, status: result.status, reason: result.reason };
+  return {
+    ...subject,
+    status: result.status,
+    reason: result.reason,
+    eligibleSampleCount: result.eligibleSampleCount,
+    minSampleCount: result.minSampleCount,
+    coverageBp: result.coverageBp,
+    minCoverageBp: result.minCoverageBp,
+  };
+}
+
 /** ADR-052. Even an unavailable replay may contain private evidence identifiers. */
 export function performanceSummary(
   supplierId: string,
@@ -101,7 +128,7 @@ export function performanceSummary(
   const subject = { supplierId, organizationId };
   const summary: PerformanceSummary =
     result.status === 'UNAVAILABLE'
-      ? { ...subject, status: result.status, reason: result.reason }
+      ? unavailableSummary(subject, result)
       : {
           ...subject,
           status: result.status,

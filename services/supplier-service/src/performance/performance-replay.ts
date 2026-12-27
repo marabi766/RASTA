@@ -27,10 +27,24 @@ interface Evidence {
   };
 }
 
+type Thresholds = Pick<FormulaVersionRow, 'minSampleCount' | 'minCoverageBp'>;
+type ShortfallReason = 'INSUFFICIENT_DATA' | 'INSUFFICIENT_COVERAGE';
+
+/** ADR-052 §§5–6. Sample size takes precedence. Zero coverage cannot yield a score. */
+export function performanceShortfall(
+  eligibleSampleCount: number,
+  coverageBp: number,
+  thresholds: Thresholds,
+): ShortfallReason | undefined {
+  if (eligibleSampleCount < thresholds.minSampleCount) return 'INSUFFICIENT_DATA';
+  if (coverageBp === 0 || coverageBp < thresholds.minCoverageBp) return 'INSUFFICIENT_COVERAGE';
+  return undefined;
+}
+
 /** Private replay only. Source IDs must never enter a directory or public DTO. */
 export type PerformanceReplay =
   | { status: 'UNAVAILABLE'; reason: 'INCOMPATIBLE_EVIDENCE' }
-  | (Evidence & { status: 'UNAVAILABLE'; reason: 'INSUFFICIENT_DATA' | 'INSUFFICIENT_COVERAGE' })
+  | (Evidence & Thresholds & { status: 'UNAVAILABLE'; reason: ShortfallReason })
   | (Evidence & { status: 'MEASURED'; score: string; components: ScoreComponentInput[] });
 
 interface Order {
@@ -234,9 +248,14 @@ export function replayPerformance(
       concludedOutcomeEventIds: sourceEventIds.filter((id) => completionIds.has(id)),
     },
   };
-  if (orders.size < formula.minSampleCount)
-    return { ...evidence, status: 'UNAVAILABLE', reason: 'INSUFFICIENT_DATA' };
-  if (!coverageBp || coverageBp < formula.minCoverageBp)
-    return { ...evidence, status: 'UNAVAILABLE', reason: 'INSUFFICIENT_COVERAGE' };
+  const reason = performanceShortfall(orders.size, coverageBp, formula);
+  if (reason)
+    return {
+      ...evidence,
+      status: 'UNAVAILABLE',
+      reason,
+      minSampleCount: formula.minSampleCount,
+      minCoverageBp: formula.minCoverageBp,
+    };
   return combine(formula, totals, scale, evidence);
 }

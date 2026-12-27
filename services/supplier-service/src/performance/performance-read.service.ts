@@ -16,6 +16,9 @@ export type OwnPerformance =
   | PerformanceReplay
   | { status: 'UNAVAILABLE'; reason: 'NO_ACTIVE_FORMULA' | 'INCOMPATIBLE_FORMULA' };
 
+/** Only a valid replay carries observations and the thresholds from the same transaction. */
+export type UnavailablePerformance = Extract<OwnPerformance, { status: 'UNAVAILABLE' }>;
+
 /**
  * ADR-052 §§9,12,16. Read-only owner preview, never publication. A legacy
  * snapshot cannot establish which ORDER_COMPLETED rows contributed because

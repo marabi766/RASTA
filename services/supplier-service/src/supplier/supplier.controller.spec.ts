@@ -197,12 +197,14 @@ describe('private performance projection', () => {
     },
   ];
 
-  it('removes all evidence even when an unavailable replay has sources', async () => {
+  it('exposes only the counts and thresholds from an unavailable replay with sources', async () => {
     const { controller, readOwn } = harness();
     readOwn.mockResolvedValue({
       ...evidence,
       status: 'UNAVAILABLE',
       reason: 'INSUFFICIENT_COVERAGE',
+      minSampleCount: 2,
+      minCoverageBp: 7501,
     });
     await expect(
       asOwner(() => controller.getPerformance(subject.supplierId)),
@@ -210,17 +212,31 @@ describe('private performance projection', () => {
       ...subject,
       status: 'UNAVAILABLE',
       reason: 'INSUFFICIENT_COVERAGE',
+      eligibleSampleCount: 2,
+      minSampleCount: 2,
+      coverageBp: 7500,
+      minCoverageBp: 7501,
     });
     expect(readOwn).toHaveBeenCalledWith(subject.supplierId);
   });
 
-  it('refuses another organization’s evidence even when the score is unavailable', async () => {
+  it.each([
+    { provenance: { ...evidence.provenance, organizationId: OTHER_ORG } },
+    { minSampleCount: 2 },
+    { minSampleCount: 0 },
+    { eligibleSampleCount: 0 },
+    { eligibleSampleCount: -1 },
+    { minCoverageBp: 10001 },
+    { coverageBp: 4999.5 },
+  ])('refuses foreign or inconsistent shortfalls without disclosing them %#', async (patch) => {
     const { controller, readOwn } = harness();
     readOwn.mockResolvedValue({
       ...evidence,
       status: 'UNAVAILABLE',
       reason: 'INSUFFICIENT_DATA',
-      provenance: { ...evidence.provenance, organizationId: OTHER_ORG },
+      minSampleCount: 3,
+      minCoverageBp: 7500,
+      ...patch,
     });
     await expect(
       asOwner(() => controller.getPerformance(subject.supplierId)),

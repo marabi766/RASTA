@@ -111,6 +111,21 @@ describe('private supplier performance (ADR-052)', () => {
         coverageBp: 4500,
         components: measured.components,
       });
+      const empty = await request(api.app.getHttpServer())
+        .get(`/v1/suppliers/${stranger.id}/performance`)
+        .set('authorization', `Bearer ${supplierActor(other)}`)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200);
+      expect(empty.body).toStrictEqual({
+        supplierId: stranger.id,
+        organizationId: other,
+        status: 'UNAVAILABLE',
+        reason: 'INSUFFICIENT_DATA',
+        eligibleSampleCount: 0,
+        minSampleCount: 1,
+        coverageBp: 0,
+        minCoverageBp: 4500,
+      });
     } finally {
       await api.close();
     }
