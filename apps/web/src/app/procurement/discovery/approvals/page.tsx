@@ -1,11 +1,15 @@
+import { createHmac } from 'node:crypto';
 import { notFound, redirect } from 'next/navigation';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
+import { webServerEnv } from '@/server/env';
 import { pageParamsWithContext } from '@/server/page-context';
+import { tokenPerson, type TokenAuthority } from '@/server/realm-roles';
 import { approverInboxHref, INBOX_PATH, readApproverInbox } from '@/server/rfq-approver-inbox';
 import { rfqEnabled } from '@/server/rfq-capability';
+import type { WebSession } from '@/server/session';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
 import {
   AppShell,
@@ -25,6 +29,36 @@ import { ReviewForm } from './ReviewForm';
 
 export const dynamic = 'force-dynamic';
 
+type InboxItem = Extract<
+  Awaited<ReturnType<typeof readApproverInbox>>,
+  { kind: 'OK' }
+>['items'][number];
+
+// Keep the original selection (and its submission ID) across a re-read. The
+// review token is freshly sealed on each read. Only an opaque key crosses to React.
+function reviewDraftKey(
+  session: WebSession,
+  authority: TokenAuthority,
+  step: Omit<InboxItem, 'review'>,
+): string {
+  const person = tokenPerson(session.accessToken);
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        'rasta-web/rfq-approval-review/v1',
+        authority.organizationId,
+        [...new Set(authority.roles)].sort(),
+        session.subject,
+        person?.actorId,
+        person?.platformUser,
+        person?.memberships.slice().sort(),
+        session.csrfToken,
+        step,
+      ]),
+    )
+    .digest('base64url');
+}
+
 function StepActions({
   refreshHref,
   headingId,
@@ -34,7 +68,7 @@ function StepActions({
   refreshHref: string;
   headingId: string;
   csrf: string;
-  review: string | undefined;
+  review: { scope: string; token: string } | undefined;
 }): React.JSX.Element {
   const refreshLink = (
     <ButtonLink
@@ -48,7 +82,7 @@ function StepActions({
     </ButtonLink>
   );
   return review ? (
-    <ReviewForm key={refreshHref} csrf={csrf} review={review} refreshLink={refreshLink} />
+    <ReviewForm scope={review.scope} csrf={csrf} review={review.token} refreshLink={refreshLink} />
   ) : (
     refreshLink
   );
@@ -62,7 +96,8 @@ export default async function ApprovalsPage({
   if (!rfqEnabled()) notFound();
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=' + encodeURIComponent(INBOX_PATH));
-  if (!sessionAuthority(session)?.organizationId) notFound();
+  const authority = sessionAuthority(session);
+  if (!authority?.organizationId) notFound();
   const context = await pageParamsWithContext(session, searchParams);
   // Bare visits and stripped refresh links are indistinguishable. Require the
   // same context-only link as the home shortcut to start a new list read.
@@ -125,7 +160,19 @@ export default async function ApprovalsPage({
                 refreshHref={refreshHref}
                 headingId={'approval-' + index}
                 csrf={session.csrfToken}
-                review={review}
+                review={
+                  review
+                    ? {
+                        token: review,
+                        scope: reviewDraftKey(session, authority, {
+                          approvalId,
+                          currentStepOrder,
+                          terms,
+                          refreshHref,
+                        }),
+                      }
+                    : undefined
+                }
               />
             </Section>
           ),

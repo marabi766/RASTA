@@ -44,12 +44,18 @@ async function confirmReview(previous: ReviewState | null, form: FormData): Prom
 }
 
 type StepControls = { csrf: string; refreshLink: React.ReactElement };
+type ReviewControls = StepControls & { review: string };
 
 export function ReviewForm({
-  csrf,
-  review,
-  refreshLink,
-}: StepControls & { review: string }): React.JSX.Element {
+  scope,
+  ...props
+}: ReviewControls & { scope: string }): React.JSX.Element {
+  // Reset the checkbox, action results and any receipt retry together, before
+  // rendering the next review. A late reply stays with the unmounted form.
+  return <ScopedReview key={scope} {...props} />;
+}
+
+function ScopedReview({ csrf, review, refreshLink }: ReviewControls): React.JSX.Element {
   const [result, action, pending] = useActionState(confirmReview, null);
   const confirmationId = useId();
   if (result?.kind === 'RETRY_REFUSED')
