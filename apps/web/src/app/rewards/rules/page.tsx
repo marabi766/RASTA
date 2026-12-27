@@ -39,6 +39,7 @@ import {
   StatusBadge,
   TopBar,
 } from '@/ui';
+import { purchasePointsStatus } from '../PurchasePointsOverview';
 
 export const dynamic = 'force-dynamic';
 
@@ -89,14 +90,6 @@ function digits(value: number): string {
 
 function points(value: number): string {
   return `${digits(value)} امتیاز`;
-}
-
-function purchasePointsStatus(purchasePostingAvailable: boolean | undefined): string {
-  if (purchasePostingAvailable === false)
-    return 'در حال حاضر برای تکمیل سفارش خرید حتی با وجود قاعدهٔ معتبر امتیازی ثبت نمی‌شود.';
-  if (purchasePostingAvailable === true)
-    return 'پس از تأیید تکمیل سفارش خرید، اگر شرایط قاعدهٔ معتبر برقرار باشد، امکان ثبت امتیاز غیرنقدی وجود دارد.';
-  return 'امکان دریافت امتیاز از تکمیل سفارش خرید مشخص نیست.';
 }
 
 function PurchasePointsNotice({

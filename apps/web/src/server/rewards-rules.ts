@@ -162,17 +162,26 @@ function ruleListView(
   };
 }
 
+const rulesPath = '/v1/rewards/rules';
+
+// The personal history contract does not expose this capability. Only accept it
+// from an authorized rules read, without preparing any draft actions.
+export async function fetchPurchasePostingAvailability(
+  session: WebSession,
+): Promise<boolean | undefined> {
+  const organizationId = ruleOrganization(session);
+  if (!organizationId) return undefined;
+  const rules = await readFromGateway(session, rulesPath, rulesFor(organizationId, false));
+  return rules.kind === 'OK' ? rules.data.purchasePostingAvailable : undefined;
+}
+
 export async function fetchRewardRules(
   session: WebSession,
 ): Promise<ReadResult<ReturnType<typeof ruleListView>>> {
   const organizationId = ruleOrganization(session);
   if (!organizationId) return { kind: 'FORBIDDEN' };
   const creator = ruleCreator(session);
-  const rules = await readFromGateway(
-    session,
-    '/v1/rewards/rules',
-    rulesFor(organizationId, !!creator),
-  );
+  const rules = await readFromGateway(session, rulesPath, rulesFor(organizationId, !!creator));
   return rules.kind === 'OK'
     ? { kind: 'OK', data: ruleListView(rules.data, session, creator) }
     : rules;
