@@ -6,9 +6,8 @@ import type { PrismaService } from '../prisma/prisma.service';
 
 const renewalEndpoint = 'insurance:renewal:fixture:v1';
 const newSaleEndpoint = 'insurance:new-sale:fixture:v1';
-// V1 retained only opaque hashes. Bound the work of matching a lost receipt
-// and reject an incomplete search rather than guessing which attempt to read.
-const maxRecoveryCandidates = 1024;
+const recoveryPageSize = 256;
+const digest = /^[a-f0-9]{64}$/;
 // The generic asset sweeper deletes expired rows across endpoints. No lease
 // takeover or TTL recycling is safe after a provider may have seen a request.
 const retainUntil = new Date('9999-12-31T23:59:59.999Z');
@@ -40,6 +39,10 @@ export type AttemptKey = Readonly<
   )
 >;
 type Attempt = { token: string; outcome: Outcome | null };
+type Candidate = Pick<AttemptKey, 'key' | 'requestHash'>;
+type RecoverySearch<T> =
+  | { kind: 'renewal'; matches: (row: Candidate) => T[] }
+  | { kind: 'newSale'; matches: (row: Candidate & { createdAt: Date }) => T[] };
 
 export function recheckAccess(request: AttemptKey): Promise<void> {
   return 'recheckRenewal' in request ? request.recheckRenewal() : request.recheckNewSale();
@@ -70,29 +73,45 @@ function seal(request: AttemptKey, outcome: Outcome): string {
 export class NewSaleAttemptStore {
   constructor(private readonly prisma: Pick<PrismaService, 'client'>) {}
 
-  async renewalCandidates(): Promise<Pick<AttemptKey, 'key' | 'requestHash'>[]> {
+  async uniqueRecovery<T>(
+    search: RecoverySearch<T>,
+  ): Promise<(Candidate & { review: T }) | undefined> {
+    const where = {
+      organizationId: getOrganizationId(),
+      endpoint: search.kind === 'newSale' ? newSaleEndpoint : renewalEndpoint,
+    };
     try {
-      const rows = await this.prisma.client.idempotencyKey.findMany({
-        where: { organizationId: getOrganizationId(), endpoint: renewalEndpoint },
-        select: { key: true, requestHash: true },
-        take: maxRecoveryCandidates + 1,
-      });
-      return rows.length <= maxRecoveryCandidates ? rows : [];
-    } catch {
-      throw RastaError.internal('Insurance simulation store unavailable');
-    }
-  }
-
-  async newSaleCandidates(): Promise<
-    (Pick<AttemptKey, 'key' | 'requestHash'> & { createdAt: Date })[]
-  > {
-    try {
-      const rows = await this.prisma.client.idempotencyKey.findMany({
-        where: { organizationId: getOrganizationId(), endpoint: newSaleEndpoint },
-        select: { key: true, requestHash: true, createdAt: true },
-        take: maxRecoveryCandidates + 1,
-      });
-      return rows.length <= maxRecoveryCandidates ? rows : [];
+      // V1 retains immutable keys, request hashes and claim times. Count this
+      // scope on both sides of the scan to catch even inserts behind the cursor.
+      const attempts = this.prisma.client.idempotencyKey;
+      const total = await attempts.count({ where });
+      if (!Number.isSafeInteger(total) || total < 1) return undefined;
+      let after: string | undefined;
+      let found: (Candidate & { review: T }) | undefined;
+      for (let remaining = total; remaining > 0; remaining -= recoveryPageSize) {
+        const take = Math.min(remaining, recoveryPageSize);
+        const page = await attempts.findMany({
+          where: { ...where, ...(after && { key: { gt: after } }) },
+          orderBy: { key: 'asc' },
+          select: { key: true, requestHash: true, createdAt: search.kind === 'newSale' },
+          take,
+        });
+        if (page.length !== take) return undefined;
+        for (const row of page) {
+          const { key, requestHash } = row;
+          if (!digest.test(key) || !digest.test(requestHash) || (after && key <= after))
+            return undefined;
+          if (search.kind === 'newSale' && !Number.isFinite(row.createdAt?.getTime()))
+            return undefined;
+          after = key;
+          for (const review of search.matches(row)) {
+            if (found) return undefined;
+            found = { key, requestHash, review };
+          }
+        }
+      }
+      if (!found || (await attempts.count({ where })) !== total) return undefined;
+      return found;
     } catch {
       throw RastaError.internal('Insurance simulation store unavailable');
     }

@@ -5,14 +5,18 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { AllExceptionsFilter, RolesGuard } from '@rasta/nest-common';
 import { AssetController } from '../src/asset/asset.controller';
-import { IdempotencyStore } from '../src/asset/idempotency';
+import { hashRequest, IdempotencyStore } from '../src/asset/idempotency';
 import { ClaimService } from '../src/insurance/claim.service';
 import {
   FixtureInsuranceComparison,
   fixtureWindow,
   insuranceQuoteResponseSchema,
 } from '../src/insurance/insurance-quotes';
-import { attemptDelegate } from './insurance-attempt-store';
+import {
+  attemptDelegate,
+  recoveryHistorySize,
+  seedRecoveryHistory,
+} from './insurance-attempt-store';
 import { recordTestContext } from './record-context';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
@@ -198,6 +202,7 @@ describe('durable fixture renewal', () => {
       command,
       replicas,
       replica,
+      provider,
       simulate,
       lookup,
       attempts,
@@ -206,8 +211,8 @@ describe('durable fixture renewal', () => {
     };
   }
 
-  it('finds only the actor’s bound pending renewal across replicas after browser receipt loss', async () => {
-    const { actor, org, command, replicas, attempts, lookup, simulate } = await setup();
+  it('recovers the actor’s pending renewal beyond 1,024 claims only with complete, unique evidence', async () => {
+    const { actor, org, command, replicas, attempts, provider, lookup, simulate } = await setup();
     const { assetId, renewalPolicyId, idempotencyKey, selection } = command;
     const { ownershipBinding } = await asActor(actor, () =>
       replicas[0].insurance.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
@@ -230,6 +235,20 @@ describe('durable fixture renewal', () => {
     await expect(asActor({ ...actor, userId: 'USR-OTHER' }, () => recover(1))).resolves.toEqual({
       status: 'UNVERIFIED',
     });
+    const [pending] = await attempts();
+    const endpoint = 'insurance:renewal:fixture:v1';
+    const { incomplete, conflict } = await asActor(actor, () =>
+      seedRecoveryHistory(second.client, org.a, endpoint, pending!.key),
+    );
+    const partial = new RenewalIssuanceAdapter(
+      replicas[1].insurance,
+      provider,
+      timeoutMs,
+      incomplete,
+    );
+    await expect(asActor(actor, () => partial.recover(assetId, renewalPolicyId))).resolves.toEqual(
+      unverified,
+    );
     expect(lookup).not.toHaveBeenCalled();
     const result = await asActor(actor, () => recover(1));
     expect(result).toEqual({
@@ -239,9 +258,28 @@ describe('durable fixture renewal', () => {
       ownershipBinding,
     });
     await expect(asActor(actor, () => recover(2))).resolves.toEqual(result);
+    await asActor(actor, async () => {
+      const where = { organizationId: org.a, endpoint };
+      await expect(first.client.idempotencyKey.count({ where })).resolves.toBe(
+        recoveryHistorySize + 1,
+      );
+      await first.client.idempotencyKey.createMany({
+        data: {
+          ...conflict,
+          requestHash: hashRequest({
+            scope: conflict.key,
+            userId: actor.userId,
+            assetId,
+            renewalPolicyId,
+            selection,
+            ownershipBinding,
+          }),
+        },
+      });
+      await expect(recover(2)).resolves.toEqual(unverified);
+    });
     expect(lookup).toHaveBeenCalledTimes(1);
     expect(simulate).toHaveBeenCalledTimes(1);
-    await expect(attempts()).resolves.toHaveLength(1);
   });
 
   it('keeps the active policy and original attempt after incomplete HTTP renewal evidence', async () => {
@@ -489,6 +527,13 @@ describe('durable fixture renewal', () => {
     await asActor(actor, async () => {
       await expect(replay.status(command)).rejects.toMatchObject({ status });
       await expect(replay.issue(command)).rejects.toMatchObject({ status });
+      if (change === 'transfer') {
+        await expect(
+          replay.recover(command.assetId, command.renewalPolicyId),
+        ).rejects.toMatchObject({
+          status,
+        });
+      }
     });
     await expect(attempts()).resolves.toEqual(before);
     expect(simulate).toHaveBeenCalledTimes(1);
