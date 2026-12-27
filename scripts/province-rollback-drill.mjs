@@ -2,6 +2,8 @@
 // After building @rasta/config: node scripts/province-rollback-drill.mjs
 // --offline-recovery rejects a misrouted candidate. --offline-rollback
 // deliberately replaces a healthy candidate using the verified local backup.
+// --offline-payment-reconciliation rejects a healthy gateway that loses a
+// restored task's payment link. The original payment and refund stay read-only.
 // --offline-health-recheck exercises a transient quotation outage.
 // --offline-insurance-health-recheck exercises the policy read on an insurance profile.
 // With economic-service built, NODE_ENV=test RASTA_PROVINCE_REWARD_JOURNAL_DRILL=1
@@ -28,6 +30,7 @@ import {
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { readRegularFile } from './backup-restore-drill-lib.mjs';
 import { credentialFetch } from './credential-fetch.mjs';
 import { deploymentApps, deploymentDigest } from './province-build-digest.mjs';
 import { prepareBundle } from './province-bundle-plan.mjs';
@@ -45,6 +48,7 @@ const REWARD_RECOVERY = 'reward journal recovery';
 const HEALTH_RECHECK = 'health recheck';
 const RECOVERY_VERIFICATION = 'recovery verification';
 const MAX_JOURNAL_BYTES = 64 * 1024 * 1024;
+const MAX_ROWS_BYTES = 64 * 1024;
 const ONE_PAGE = 1;
 const MY_QUOTATIONS = '/v1/rfqs/R1/quotations/mine';
 const ENABLED = [
@@ -62,10 +66,13 @@ const PROBED_ROUTES = [...ENABLED, REWARDS, WAREHOUSES, INSURANCE];
 const SCENARIOS = /** @type {const} */ (['good', 'misrouted', 'exposed', '503']);
 const OFFLINE_RECOVERY = '--offline-recovery';
 const OFFLINE_ROLLBACK = '--offline-rollback';
+const OFFLINE_PAYMENT = '--offline-payment-reconciliation';
 const OFFLINE_RECHECK = '--offline-health-recheck';
 const OFFLINE_INSURANCE_RECHECK = '--offline-insurance-health-recheck';
 const PLANNED_ROLLBACK = 'planned-rollback';
 const RECOVERY_FAULT = 'misrouted';
+const PAYMENT_FAULT = 'payment-reconciliation';
+const AFFECTED_TENANT = 1;
 /** @typedef {typeof SCENARIOS[number]} Scenario */
 /** @typedef {Exclude<Scenario, 'good'>} ProvinceFault */
 const HEALTH = '/health';
@@ -110,6 +117,59 @@ const WEB_ROUTES = [
 /** @param {Buffer} bytes @returns {string} */
 function checksum(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** @typedef {{organizationId: string, id: string, paymentIntentId?: string, taskId?: string}[][]} PaymentLinks */
+/**
+ * Project only the three payment rows from the private offline restore. Scope
+ * opaque references by tenant so a cross-tenant substitution cannot match.
+ * @param {string} root
+ * @param {readonly string[]} tenants
+ * @returns {PaymentLinks}
+ */
+function readPaymentLinks(root, tenants) {
+  const file = join(root, 'restored', 'rasta_economic', 'rows.json');
+  const options = {
+    maxBytes: MAX_ROWS_BYTES,
+    noFollow: true,
+    /** @param {import('node:fs').Stats} stat */
+    inspect(stat) {
+      if (stat.nlink !== 1 || (stat.mode & 0o077) !== 0) throw new Error();
+    },
+  };
+  const { records } = JSON.parse(readRegularFile(file, options));
+  if (!Array.isArray(records) || records.length !== tenants.length) throw new Error();
+  return tenants.map((tenant, index) => {
+    const [intent, task, resolution] = records[index];
+    if (![intent, task, resolution].every((row) => row.organizationId === tenant))
+      throw new Error();
+    /** @param {unknown} value @returns {string} */
+    function token(value) {
+      if (typeof value !== 'string' || !value.trim()) throw new Error();
+      return checksum(Buffer.from(JSON.stringify([tenant, value])));
+    }
+    const organizationId = String(index);
+    return [
+      { organizationId, id: token(intent.id) },
+      { organizationId, id: token(task.id), paymentIntentId: token(task.paymentIntentId) },
+      {
+        organizationId,
+        id: token(resolution.id),
+        taskId: token(resolution.taskId),
+        paymentIntentId: token(resolution.paymentIntentId),
+      },
+    ];
+  });
+}
+
+/** Reuse the restore verifier's intent → task → resolution checks.
+ * @param {PaymentLinks} links @returns {Promise<string[][]>} */
+async function paymentChecks(links) {
+  const { paymentFingerprints } = await import('./province-offline-recovery.mjs');
+  return links.map((rows, index) => [
+    PAYMENT_FAULT,
+    ...paymentFingerprints(String(index), rows).map((digest) => digest ?? ''),
+  ]);
 }
 
 /** @param {string} file @param {Buffer} expected @returns {boolean} */
@@ -183,6 +243,17 @@ export async function probeFixture(slot, config) {
         process.exitCode = UNHEALTHY_EXIT;
         break;
       }
+    }
+    if (process.env.DRILL_CANDIDATE === PAYMENT_FAULT) {
+      // Only the candidate's in-memory read loses the foreign key. Never
+      // change the restored database or give the gateway a path to it.
+      /** @type {PaymentLinks} */
+      const links = JSON.parse(readFileSync(0, 'utf8'));
+      if (scenario === PAYMENT_FAULT) {
+        const [, task] = links[AFFECTED_TENANT];
+        delete task.paymentIntentId;
+      }
+      results.push(...(await paymentChecks(links)));
     }
     process.stdout.write(JSON.stringify(results));
   } finally {
@@ -264,6 +335,7 @@ function stageFixture(stage, app, slot) {
  * @property {(plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>} restore
  * @property {boolean} [rewardJournal] Test-only offline recovery with retained reward histories.
  * @property {boolean} [insuranceProfile] Include policy and claim evidence in the previous profile.
+ * @property {() => PaymentLinks} [readPaymentLinks] Read-only projection from the offline restore.
  * @property {boolean} [unhealthyRestoredRoute] Inject a synthetic outage on the first restored probe.
  * @property {(route: string) => Promise<boolean>} [confirmHealthRecheck] Explicit consent for a single fresh probe.
  */
@@ -806,12 +878,12 @@ async function prepareRewardJournal(root, serializedProfile) {
 
 /**
  * With recovery inputs the isolated runner owns destination setup and cleanup.
- * Only a verified rollback can return recovery evidence. The gateway gets a
- * digest of the pinned readbacks, never database access or raw tenant rows.
+ * Only a verified rollback can return recovery evidence. The gateway gets
+ * digests of the pinned readbacks, never database access or raw tenant rows.
  * @param {(root: string) => void} [onSelection] Synchronous fault injection in the private fixture.
- * @param {Scenario | typeof PLANNED_ROLLBACK} [action] Only planned-rollback can reverse a healthy upgrade.
+ * @param {Scenario | typeof PLANNED_ROLLBACK | typeof PAYMENT_FAULT} [action] Only planned-rollback can reverse a healthy upgrade.
  * @param {RecoveryAdapter} [recovery]
- * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, enabled: string[], disabled: string[], recovery?: Recovery, rewardJournal?: RewardReport, restartRecommendation?: Recommendation, healthRecheck?: {route: string, status: number}}>}
+ * @returns {Promise<{candidateStatus: number, restored: string | null, failedRoute?: string, failedCheck?: typeof PAYMENT_FAULT, enabled: string[], disabled: string[], recovery?: Recovery, rewardJournal?: RewardReport, restartRecommendation?: Recommendation, healthRecheck?: {route: string, status: number}}>}
  */
 export async function rollbackProvinceDrill(onSelection, action = '503', recovery) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-rollback-'));
@@ -842,8 +914,10 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     phase = 'restore';
     const planned = action === PLANNED_ROLLBACK;
     const scenario = planned ? 'good' : action;
+    const payment = scenario === PAYMENT_FAULT;
+    const readLinks = payment ? recovery?.readPaymentLinks : undefined;
     if (
-      !SCENARIOS.includes(scenario) ||
+      (payment ? !readLinks || insuranceProfile || injectOutage : !SCENARIOS.includes(scenario)) ||
       (planned && !recovery) ||
       (action === 'good' && recovery !== undefined)
     )
@@ -878,6 +952,12 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       journal = await prepareRewardJournal(root, fixtureProfile(modules));
     }
     verifyBackup();
+    const pinnedPayments = readLinks ? await paymentChecks(readLinks()) : [];
+    if (
+      payment &&
+      (!pinnedPayments[AFFECTED_TENANT] || pinnedPayments.some((row) => row.includes('')))
+    )
+      throw new Error();
 
     function verifyBackup() {
       try {
@@ -924,6 +1004,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       const { cwd, env } = runtime(expected);
       const child = spawnSync(process.execPath, ['start.mjs'], {
         cwd,
+        ...(readLinks && { input: JSON.stringify(readLinks()) }),
         env: {
           ...env,
           DRILL_DATA: data,
@@ -940,7 +1021,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
 
     const previousRoutes = routeChecks(modules, seed);
     const candidateRoutes = routeChecks(candidateModules, seed);
-    const expectedPrevious = [[HEALTH, 200, 'previous'], ...previousRoutes.rows];
+    const expectedPrevious = [[HEALTH, 200, 'previous'], ...previousRoutes.rows, ...pinnedPayments];
     /** @returns {string | undefined} */
     function checkPrevious(firstRestore = false) {
       const observed = boot(previous, firstRestore && injectOutage);
@@ -990,16 +1071,25 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     try {
       select(candidate);
       observed = boot(candidate);
-      const expected = [[HEALTH, 200, 'candidate'], ...candidateRoutes.rows];
+      if (payment && backup) {
+        // A broken candidate read is only the intended fault if the original
+        // payments, journal and refund references still match both dumps.
+        phase = RECOVERY_VERIFICATION;
+        await backup.recheck();
+        runtime(candidate);
+        phase = 'candidate startup';
+      }
+      const expected = [[HEALTH, 200, 'candidate'], ...candidateRoutes.rows, ...pinnedPayments];
       accepted = observed.status === 0 && isDeepStrictEqual(observed.results, expected);
     } finally {
       // Journal writes require an exact match for the injected fault first.
       if (!accepted && !planned && !journal) {
+        const failedPhase = phase;
         phase = ROLLBACK;
         stoppedRoute = restartPrevious();
         // An unexpected candidate result must not obscure a failed rollback
         // or authorize a recheck of an unverified scenario.
-        if (!stoppedRoute) phase = 'candidate startup';
+        if (!stoppedRoute) phase = failedPhase;
       }
     }
 
@@ -1018,7 +1108,13 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     let rewardJournal;
     if (!planned) {
       const expectedFailure = [[HEALTH, candidateStatus, 'candidate']];
-      if (scenario === RECOVERY_FAULT) {
+      if (payment) {
+        // The intent must still match. Only the dependent task and its
+        // resolution lose their fingerprints, for exactly one tenant.
+        const broken = structuredClone(pinnedPayments);
+        broken[AFFECTED_TENANT] = [PAYMENT_FAULT, pinnedPayments[AFFECTED_TENANT][1], '', ''];
+        expectedFailure.push(...candidateRoutes.rows, ...broken);
+      } else if (scenario === RECOVERY_FAULT) {
         failedRoute = withRewards ? WAREHOUSES : REWARDS;
         expectedFailure.push(...previousRoutes.rows);
       } else if (scenario === 'exposed') {
@@ -1081,6 +1177,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     return {
       candidateStatus,
       ...(failedRoute && { failedRoute }),
+      ...(payment && { failedCheck: PAYMENT_FAULT }),
       ...(stoppedRoute && { healthRecheck: { route: stoppedRoute, status: 200 } }),
       restored: 'previous',
       ...(evidence && {
@@ -1104,7 +1201,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
   }
 }
 
-/** @param {typeof OFFLINE_RECOVERY | typeof OFFLINE_ROLLBACK | typeof OFFLINE_RECHECK | typeof OFFLINE_INSURANCE_RECHECK} mode */
+/** @param {typeof OFFLINE_RECOVERY | typeof OFFLINE_ROLLBACK | typeof OFFLINE_PAYMENT | typeof OFFLINE_RECHECK | typeof OFFLINE_INSURANCE_RECHECK} mode */
 async function rehearseRecovery(mode) {
   // The restore library also calls rollbackProvinceDrill. Load the offline
   // transport only from this CLI, never when the library imports us.
@@ -1120,28 +1217,30 @@ async function rehearseRecovery(mode) {
       checkoutRevision(),
     );
     const planned = mode === OFFLINE_ROLLBACK;
+    const payment = mode === OFFLINE_PAYMENT;
+    const { TENANTS } = await import('./province-restore-drill.mjs');
+    const action = planned ? PLANNED_ROLLBACK : payment ? PAYMENT_FAULT : RECOVERY_FAULT;
     const guided = mode === OFFLINE_RECHECK || insuranceProfile;
-    const report = await rollbackProvinceDrill(
-      undefined,
-      planned ? PLANNED_ROLLBACK : RECOVERY_FAULT,
-      {
-        ...adapter,
-        ...options,
-        unhealthyRestoredRoute: guided,
-        confirmHealthRecheck: (route) => confirmHealthRecheck(route, guided),
-      },
-    );
+    const report = await rollbackProvinceDrill(undefined, action, {
+      ...adapter,
+      ...options,
+      ...(payment && { readPaymentLinks: () => readPaymentLinks(root, TENANTS) }),
+      unhealthyRestoredRoute: guided,
+      confirmHealthRecheck: (route) => confirmHealthRecheck(route, guided),
+    });
     if (
       !report.recovery ||
       !report.restartRecommendation ||
       report.restored !== 'previous' ||
+      (payment && report.failedCheck !== PAYMENT_FAULT) ||
       (rewardJournal && !report.rewardJournal) ||
       (guided && report.healthRecheck?.route !== (insuranceProfile ? INSURANCE : MY_QUOTATIONS))
     )
       throw new StoppedError(RECOVERY_VERIFICATION);
     return {
       mode: mode.slice(2),
-      scenario: planned ? 'good' : RECOVERY_FAULT,
+      scenario: planned ? 'good' : action,
+      ...(payment && { verifiedReferences: [PAYMENT_FAULT, 'return-refund'] }),
       recheckedTenants: adapter.tenantCount,
       ...report,
     };
@@ -1164,6 +1263,7 @@ if (import.meta.main) {
       args.length === 1 &&
       (args[0] === OFFLINE_RECOVERY ||
         args[0] === OFFLINE_ROLLBACK ||
+        args[0] === OFFLINE_PAYMENT ||
         args[0] === OFFLINE_RECHECK ||
         args[0] === OFFLINE_INSURANCE_RECHECK)
     ) {
