@@ -1,7 +1,16 @@
 // @ts-check
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -108,9 +117,9 @@ function offline(args, input, env, status = 0, error = currentFailure) {
 /**
  * @param {import('node:test').TestContext} t
  * @param {typeof base} [profile]
- * @param {string} [additionalDatabase]
+ * @param {string[]} [databases]
  */
-function fixture(t, profile = base, additionalDatabase = retiring) {
+function fixture(t, profile = base, databases = [...retained, retiring]) {
   const settings = { RASTA_PROVINCE_PROFILE: JSON.stringify(profile) };
   const root = mkdtempSync(join(process.cwd(), '.synthetic-private-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -118,7 +127,7 @@ function fixture(t, profile = base, additionalDatabase = retiring) {
   const directory = join(root, 'dumps');
   mkdirSync(trusted, { mode: 0o700 });
   mkdirSync(directory);
-  const names = [...retained, additionalDatabase].reverse();
+  const names = [...databases].reverse();
   for (const name of names) {
     writeFileSync(join(directory, name + '.dump'), Buffer.from('synthetic-private-' + name));
   }
@@ -147,6 +156,73 @@ function fixture(t, profile = base, additionalDatabase = retiring) {
     install,
   };
 }
+
+/** @param {string} root */
+function backupFiles(root) {
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name))
+    .sort()
+    .map((path) => [path, readFileSync(path)]);
+}
+
+test('read-only actions protect shared databases and gate retirement in both directions', (t) => {
+  // RFQ and procurement still use economic and supplier when parts is disabled.
+  const shared = retained.filter((name) => name !== 'rasta_marketplace');
+  const originalOnly = [retiring, 'rasta_marketplace'];
+  const targetOnly = [required];
+  const original = fixture(t);
+  const next = fixture(t, { ...base, modules: example.modules }, [...shared, ...targetOnly]);
+  const reverse = offline([script], file, { ...original.env, ...exportMode });
+  const before = [backupFiles(original.root), backupFiles(next.root)];
+
+  for (const { proposal, env, added, removed } of [
+    { proposal: file, env: original.env, added: targetOnly, removed: originalOnly },
+    { proposal: reverse, env: next.env, added: originalOnly, removed: targetOnly },
+  ]) {
+    const profileOnly = { RASTA_PROVINCE_PROFILE: env.RASTA_PROVINCE_PROFILE };
+    for (const { settings, status, retirement } of [
+      { settings: profileOnly, status: 'unchecked', retirement: 'hold-for-verified-backup' },
+      { settings: env, status: 'verified', retirement: 'review-retirement-after-cutover' },
+    ]) {
+      const output = offline([script], proposal, settings);
+      assert.doesNotMatch(output, /private-province|synthetic-private|[0-9a-f]{64}/);
+      const preview = JSON.parse(output);
+      assert.equal(preview.rollbackBackup, status);
+      assert.deepEqual(preview.databases, {
+        retained: shared,
+        newlyRequired: added,
+        retiring: removed,
+      });
+      assert.deepEqual(preview.operatorActions, [
+        { action: 'protect-in-place', databases: shared, onRollback: 'reuse-compatible-live-data' },
+        {
+          action: 'prepare-without-overwrite',
+          databases: added,
+          onRollback: 'preserve-target-data',
+        },
+        {
+          action: retirement,
+          databases: removed,
+          onRollback: 'validate-preserved-data-before-reuse',
+        },
+      ]);
+      assert.deepEqual(preview.rollbackPrerequisites, {
+        beforeChange: ['verify-current-backup', 'retain-current-bundle', 'save-reverse-proposal'],
+        beforeRollback: ['verify-independent-target-backup', 'recheck-original-backup'],
+      });
+    }
+  }
+  assert.deepEqual([backupFiles(original.root), backupFiles(next.root)], before);
+
+  // A damaged retained dump must suppress the entire preview, including retirement advice.
+  const economic = 'rasta_economic';
+  writeFileSync(
+    join(next.directory, economic + '.dump'),
+    'synthetic-private-' + economic.toUpperCase(),
+  );
+  offline([script], reverse, next.env, 1);
+});
 
 test('offline upgrade verifies the current bundle and separates provisioning from retirement', (t) => {
   const { env } = fixture(t);
@@ -188,6 +264,14 @@ test('a module-only forward export preserves the local province ID and still req
   const modules = ['insurance', 'inventory', 'parts'];
   const proposal = JSON.stringify({ ...example, source: profileDigest(current), modules });
   const unchecked = { RASTA_PROVINCE_PROFILE: env.RASTA_PROVINCE_PROFILE };
+  const preview = JSON.parse(offline([script], proposal, unchecked));
+  assert.deepEqual(preview.operatorActions, [
+    {
+      action: 'protect-in-place',
+      databases: [...retained, retiring].sort(),
+      onRollback: 'reuse-compatible-live-data',
+    },
+  ]);
   assert.deepEqual(await createForwardProfile(proposal, unchecked), invalidBackup);
   assert.deepEqual(await createForwardProfile(proposal, env), {
     profile: JSON.stringify({ ...current, modules }),
@@ -230,7 +314,7 @@ test('forward export requires verified current backups including the retiring da
 
 test('reverse export round-trips the exact module selection with independent backup coverage', async (t) => {
   const original = fixture(t);
-  const next = fixture(t, upgraded, required);
+  const next = fixture(t, upgraded, [...retained, required]);
   const reverse = offline([script], upgrade, { ...original.env, ...exportMode });
   assert.equal(
     reverse,
@@ -319,7 +403,7 @@ function previousFixture(t, modules = upgraded.modules, database = required) {
   const proposal = JSON.stringify({ ...example, modules });
   const current = offline([script], proposal, { ...original.env, ...forwardMode });
   const reverse = offline([script], proposal, { ...original.env, ...exportMode });
-  const next = fixture(t, JSON.parse(current), database);
+  const next = fixture(t, JSON.parse(current), [...retained, database]);
   const env = {
     ...next.env,
     RASTA_PROVINCE_PROFILE: current,
@@ -525,6 +609,7 @@ test('invalid, unchanged, ambiguous or oversized proposals and unmet prerequisit
     ' '.repeat(4096) + file,
     file.replace('{', '{"source":"other",'),
     JSON.stringify({ ...example, unexpected: 'not part of the selection' }),
+    JSON.stringify({ ...example, operatorActions: [], rollbackBackup: 'verified' }),
     JSON.stringify({ ...example, format: 'other' }),
     JSON.stringify({ ...example, source: 'FAKE' }),
     ...[
