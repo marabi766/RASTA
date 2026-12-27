@@ -1,17 +1,13 @@
 import type { ReturnListSide } from '@/lib/return-fields';
-import { SETTLEMENT_READ_ROLES } from '@/lib/settlement-fields';
 import { fetchReturnOrder } from './orders';
-import { moduleEnabled, provincePageEnabled } from './province';
-import { readReturnRefund, type ReturnRefund } from './return-refund';
+import { canReadReturnCredit, readReturnRefund, type ReturnRefund } from './return-refund';
 import {
   assessShipments,
-  canReadReturns,
   fetchReturnShipments,
   returnCallerOf,
   RETURNS_PER_PAGE,
   type ReturnRequest,
 } from './returns';
-import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
 
 // Keep the received-value ceiling and all settlement references off the list.
@@ -35,15 +31,7 @@ export async function readReturnListRefunds(
 ): Promise<ReadonlyMap<string, ListRefund>> {
   const refunds = new Map<string, ListRefund>();
   const { organizationId, roles } = returnCallerOf(session);
-  if (
-    side !== 'BUYER' ||
-    !organizationId ||
-    !canReadReturns(roles) ||
-    !rolesGuardAdmits(roles, SETTLEMENT_READ_ROLES) ||
-    !moduleEnabled('parts') ||
-    !provincePageEnabled('/settlements')
-  )
-    return refunds;
+  if (side !== 'BUYER' || !organizationId || !canReadReturnCredit(roles)) return refunds;
 
   const resolved = items.filter(
     (row) =>
@@ -53,6 +41,7 @@ export async function readReturnListRefunds(
   );
   // Default to unknown even if an upstream page exceeds the requested limit.
   for (const row of resolved) refunds.set(row.id, unverified);
+  // Share an order only within this page read. A recheck must verify its parties again.
   const orders = new Map<string, ReturnType<typeof fetchReturnOrder>>();
   async function verify(row: ReturnRequest): Promise<void> {
     if (
@@ -64,7 +53,12 @@ export async function readReturnListRefunds(
     const pending = orders.get(row.orderId) ?? fetchReturnOrder(session, row.orderId);
     orders.set(row.orderId, pending);
     const order = await pending;
-    if (order.kind !== 'OK') return;
+    if (
+      order.kind !== 'OK' ||
+      order.data.buyerOrganizationId !== row.buyerOrganizationId ||
+      order.data.supplierOrganizationId !== row.supplierOrganizationId
+    )
+      return;
     const listed = await fetchReturnShipments(session, row.id, SHIPMENT_PAGES);
     if (listed.kind !== 'OK' || listed.data.items.length !== 1) return;
     const refund = await readReturnRefund(
