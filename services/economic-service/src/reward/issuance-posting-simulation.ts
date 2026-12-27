@@ -105,6 +105,7 @@ export const issuanceHistoryRequest = z.strictObject({
 });
 // Reconciliation and persisted recovery cursors always advance in posting order.
 export const personalIssuanceHistoryRequest = issuanceHistoryRequest.extend({
+  compensatedOnly: z.boolean().optional(),
   sortDir: z.enum(['asc', 'desc']).optional(),
 });
 const reconciliationPage = historyScope.extend({
@@ -447,7 +448,7 @@ export class IssuancePostingFixtureStore {
 
     const ids = this.issuanceIdsByBeneficiary.get(beneficiaryKey(scope)) ?? [];
     const awards = this.awardsByOrganization.get(scope.organizationId);
-    const { cursor, limit, sortDir } = page;
+    const { cursor, limit, sortDir, compensatedOnly } = page;
     // Mirroring converts between the stable posting position and the traversal
     // position in either direction, even after new awards have been appended.
     const indexInOrder = (position: number): number =>
@@ -463,8 +464,8 @@ export class IssuancePostingFixtureStore {
       start = indexInOrder(anchor.beneficiaryPosition) + 1;
     }
     const size = limit ?? (cursor === undefined ? ids.length : issuanceHistoryDefaultLimit);
-    const end = start + size;
     const history: IssuanceHistoryEntry[] = [];
+    let hasMore = false;
     let originalPoints = 0n;
     let compensationPoints = 0n;
     for (let position = 0; position < ids.length; position += 1) {
@@ -475,7 +476,16 @@ export class IssuancePostingFixtureStore {
       if (offset === null) return null;
       originalPoints += BigInt(award.frozenPoints);
       compensationPoints += BigInt(offset);
-      if (position < start || position >= end) continue;
+      // Totals cover all awards. Only matching rows can anchor or fill a page.
+      if (compensatedOnly && offset >= 0) {
+        if (issuanceId === cursor) throw invalidCursor();
+        continue;
+      }
+      if (position < start) continue;
+      if (history.length === size) {
+        hasMore = true;
+        continue;
+      }
       history.push({
         issuanceId,
         originalPoints: award.frozenPoints,
@@ -491,7 +501,7 @@ export class IssuancePostingFixtureStore {
         compensationPoints,
         remainingPoints: originalPoints + compensationPoints,
       },
-      ...(last && end < ids.length ? { nextCursor: last.issuanceId } : {}),
+      ...(last && hasMore ? { nextCursor: last.issuanceId } : {}),
     };
   }
 
