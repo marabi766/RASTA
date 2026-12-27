@@ -438,16 +438,22 @@ it.each([
   ['buyer', 'x'.repeat(513)],
   ['aggregations', 'current'],
   ['supplier', 'current'],
-])('rejects unusable pagination in %s and offers a scoped restart', async (view, nextCursor) => {
+])('allows retry or scoped restart on a bad %s continuation', async (view, nextCursor) => {
   const memberSession = view === 'supplier' ? supplier : buyer;
   const ctx = pageContext(memberSession);
   const status = view === 'aggregations' ? 'OPEN' : 'PUBLISHED';
+  const current = { view, ctx, status, cursor: 'current' };
   session.mockResolvedValue(memberSession);
   answer({ items: [], nextCursor });
-  const html = await list({ view, ctx, status, cursor: 'current' });
+  const html = await list(current);
   expect(html).toContain('فهرست خوانده نشد');
   expect(html).toContain('از ابتدای فهرست');
+  expect(html).toContain('تلاش دوباره');
   expect(html).not.toMatch(/cursor=|صفحه بعد|موردی در این صفحه نیست/);
+  expect(gateway).toHaveBeenCalledTimes(1);
+  answer({ items: [], nextCursor: null });
+  expect(await retryRead(html, () => list(current))).toContain('موردی در این صفحه نیست');
+
   const restartHref = html.match(/href="([^"]*)"[^>]*>از ابتدای فهرست<\/a>/)?.[1];
   if (!restartHref) throw new Error('Expected first-page link');
   const restart = new URL(restartHref.replaceAll('&amp;', '&'), 'http://web.test');
@@ -457,9 +463,10 @@ it.each([
   answer({ items: [], nextCursor: null });
   expect(await list(selection)).toContain('موردی در این صفحه نیست');
   const reads = gateway.mock.calls;
-  expect(reads).toHaveLength(2);
-  const [before, after] = reads.map(([url]) => new URL(String(url)));
+  expect(reads).toHaveLength(3);
+  const [before, retried, after] = reads.map(([url]) => new URL(String(url)));
   expect(before!.searchParams.get('cursor')).toBe('current');
+  expect(retried!.href).toBe(before!.href);
   before!.searchParams.delete('cursor');
   expect(after!.href).toBe(before!.href);
   expectScopedReads(reads, memberSession);

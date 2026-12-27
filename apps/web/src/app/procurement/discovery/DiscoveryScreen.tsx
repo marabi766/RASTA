@@ -159,8 +159,8 @@ export function DiscoveryScreen({
           <label htmlFor="rfq-status" className="flex flex-col gap-1.5 text-sm font-medium">
             {view === 'aggregations' ? 'وضعیت پنجره تجمیع' : 'وضعیت استعلام'}
             <select
-              // A refresh keeps the URL. Restore its applied filter when RFQ rows return.
-              key={view === 'aggregations' ? view : result.kind}
+              // A refresh keeps the URL. Restore its applied filter when results return.
+              key={result.kind}
               id="rfq-status"
               name="status"
               defaultValue={status ?? ''}
