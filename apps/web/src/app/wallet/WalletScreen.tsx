@@ -78,6 +78,7 @@ import { ContextField } from '@/app/ContextField';
 
 export interface WalletScreenProps {
   readonly showReconciliation?: boolean;
+  readonly walletOrigin?: string;
   readonly wallet: ReadResult<Wallet>;
   readonly holds: ReadResult<HoldsPage>;
   readonly transactions: ReadResult<TransactionPage>;
@@ -438,6 +439,7 @@ function TransactionRows({
 
 export function WalletScreen({
   showReconciliation,
+  walletOrigin,
   wallet,
   holds,
   transactions,
@@ -466,7 +468,10 @@ export function WalletScreen({
         description="موجودی سازمان فعال شما و تاریخچهٔ آن."
         actions={
           showReconciliation ? (
-            <ButtonLink tone="secondary" href="/wallet/reconciliation">
+            <ButtonLink
+              tone="secondary"
+              href={contextHref(query.context, '/wallet/reconciliation', { walletOrigin })}
+            >
               صف رسیدگی به بازپرداخت‌ها
             </ButtonLink>
           ) : undefined
