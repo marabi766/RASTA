@@ -9,6 +9,7 @@ import { PurchaseReservationRepository } from '../src/reward/purchase-reservatio
 import {
   readAppliedPurchaseReversalCases,
   readAppliedPurchaseReversals,
+  readOwnedPurchaseByReversal,
   readOwnedPurchaseReversal,
   readPendingPurchaseReversalCases,
   readPurchaseReversal,
@@ -763,6 +764,149 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       await db.$executeRaw`DROP TABLE ${schema}.fixture`;
       await db.$executeRaw`DROP SCHEMA ${schema}`;
     }
+  });
+
+  async function seedReversalLookup(tx: Tx) {
+    const orderId = id('ORD');
+    const transactionId = id('TXN');
+    const settlementId = id('STL');
+    const first = id('SRV');
+    const last = id('SRV');
+    const rule = id('RWR');
+    const globalRule = id('RWR');
+    const grants = [id('RWD'), id('RWD')].sort();
+    const at = new Date('2026-03-01T00:00:00Z');
+    const source = {
+      organizationId: buyer,
+      triggerEvent: 'ORDER_COMPLETED' as const,
+      sourceReference: orderId,
+    };
+    await seedPurchase(tx, 'PARTIALLY_REVERSED', buyer, orderId, transactionId, settlementId);
+    await applied(tx, 1n, 0n, { transactionId, settlementId, reversalId: first });
+    await tx.$executeRaw`CREATE TEMP TABLE reward_purchase_reservation_compensation_detail
+      ON COMMIT DROP AS TABLE public.reward_purchase_reservation_compensation_detail WITH NO DATA`;
+    await tx.$executeRaw`CREATE UNIQUE INDEX ON pg_temp.reward_source_evaluation
+      (organization_id, trigger_event, source_reference)`;
+    await runWithContext(reviewer(buyer), () =>
+      new PurchaseReservationRepository(tx).insert([source, 'member-a', at], id('EVT'), [
+        { ruleId: rule, points: 6, periodKey: '2026-03' },
+        { ruleId: globalRule, points: 5, periodKey: '2026-03' },
+      ]),
+    );
+    await tx.$executeRaw`INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type)
+      VALUES (${rule}, ${buyer}, 'ORDER_COMPLETED', 'POINTS'), (${globalRule}, NULL, 'ORDER_COMPLETED', 'POINTS')`;
+    await tx.$executeRaw`INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+        points, monetised, credit_amount_minor, currency, user_id, occurred_at, granted_at, period_key)
+      SELECT CASE WHEN rule_id = ${rule} THEN ${grants[1]} ELSE ${grants[0]} END,
+        organization_id, rule_id, trigger_event, source_reference, points, false, 0, 'IRR', 'member-a', ${at}, ${at}, period_key
+      FROM pg_temp.reward_purchase_reservation_detail WHERE organization_id = ${buyer} AND source_reference = ${orderId}`;
+    const read = (
+      reversalId: string,
+      userId = 'member-a',
+      organizationId = buyer,
+    ): ReturnType<typeof readOwnedPurchaseByReversal> =>
+      asActor({ organizationId, userId, subject: 'buyer-subject' }, () =>
+        readOwnedPurchaseByReversal(tx, reversalId),
+      );
+    return { orderId, transactionId, settlementId, first, last, grants, read };
+  }
+
+  it('resolves only the buyer’s applied cases to the same purchase and offsets on replay without writes', async () => {
+    await check('SETTLED', async (tx) => {
+      const { orderId, transactionId, settlementId, first, last, grants, read } =
+        await seedReversalLookup(tx);
+      const open = id('SRV');
+      const proposed = id('SRV');
+      const rejected = id('SRV');
+      await tx.$executeRaw`INSERT INTO pg_temp.settlement_reversal
+        (id, organization_id, transaction_id, settlement_id, status, gross_minor, commission_minor, net_minor)
+        VALUES (${open}, ${buyer}, ${transactionId}, ${settlementId}, 'OPEN', NULL, NULL, NULL),
+               (${proposed}, ${buyer}, ${transactionId}, ${settlementId}, 'PROPOSED', 1, 0, 1),
+               (${rejected}, ${buyer}, ${transactionId}, ${settlementId}, 'REJECTED', NULL, NULL, NULL)`;
+      const before = await writes(tx);
+      expect(await read(first)).toStrictEqual({
+        grantId: grants[1],
+        reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+        grants: [
+          { grantId: grants[1], points: 6, compensationPoints: null },
+          { grantId: grants[0], points: 5, compensationPoints: null },
+        ],
+      });
+      for (const reference of [open, proposed, rejected, id('SRV')])
+        expect(await read(reference)).toBeNull();
+      expect(await read(first, 'member-b')).toBeNull();
+      expect(await read(first, 'member-a', foreign)).toBeNull();
+      expect(await writes(tx)).toBe(before);
+
+      await tx.$executeRaw`UPDATE pg_temp.settlement_reversal SET status = 'REJECTED'
+        WHERE organization_id = ${buyer} AND settlement_id = ${settlementId} AND id IN (${open}, ${proposed})`;
+      await applied(tx, gross - 1n, defaultCommission, {
+        transactionId,
+        settlementId,
+        reversalId: last,
+      });
+      await tx.$executeRaw`UPDATE pg_temp."transaction" SET status = 'REVERSED'
+        WHERE organization_id = ${buyer} AND id = ${transactionId}`;
+      await tx.$executeRaw`INSERT INTO pg_temp.reward_purchase_reservation_compensation_detail
+        (organization_id, trigger_event, source_reference, rule_id, reserved_points, compensation_points)
+        SELECT organization_id, trigger_event, source_reference, rule_id, points, -points
+        FROM pg_temp.reward_purchase_reservation_detail WHERE organization_id = ${buyer} AND source_reference = ${orderId}`;
+      const compensated = await writes(tx);
+      for (const reference of [last, first, last]) {
+        expect(await read(reference)).toStrictEqual({
+          grantId: grants[1],
+          reversal: { status: 'APPLIED', hasPendingCase: false },
+          grants: [
+            { grantId: grants[1], points: 6, compensationPoints: -6 },
+            { grantId: grants[0], points: 5, compensationPoints: -5 },
+          ],
+        });
+      }
+      expect(await read(last, 'member-b')).toBeNull();
+      expect(await read(last, 'member-a', foreign)).toBeNull();
+      expect(await read(id('SRV'))).toBeNull();
+      expect(await writes(tx)).toBe(compensated);
+    });
+  });
+
+  it('withholds both grants when one reservation period or a sibling journal is unverified', async () => {
+    await check('SETTLED', async (tx) => {
+      const { transactionId, settlementId, first, grants, read } = await seedReversalLookup(tx);
+      await tx.$executeRaw`UPDATE pg_temp.reward SET period_key = '2026-02'
+        WHERE organization_id = ${buyer} AND id = ${grants[0]}`;
+      expect(await read(first)).toBeNull();
+      await tx.$executeRaw`UPDATE pg_temp.reward SET period_key = '2026-03'
+        WHERE organization_id = ${buyer} AND id = ${grants[0]}`;
+      expect(await read(first)).not.toBeNull();
+      await applied(tx, 1n, 0n, { transactionId, settlementId, journalOwner: foreign });
+      const before = await writes(tx);
+      expect(await read(first)).toBeNull();
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
+  it('hides a mismatched compensation record even when the other grant is intact', async () => {
+    await check('SETTLED', async (tx) => {
+      const { orderId, first, read } = await seedReversalLookup(tx);
+      await tx.$executeRaw`INSERT INTO pg_temp.reward_purchase_reservation_compensation_detail
+        (organization_id, trigger_event, source_reference, rule_id, reserved_points, compensation_points)
+        SELECT organization_id, trigger_event, source_reference, rule_id, points + 1, -points
+        FROM pg_temp.reward_purchase_reservation_detail
+        WHERE organization_id = ${buyer} AND source_reference = ${orderId} AND points = 5`;
+      const before = await writes(tx);
+      expect(await read(first)).toBeNull();
+      expect(await writes(tx)).toBe(before);
+    });
+  });
+
+  it('cannot attribute order grants to one of two eligible settlements', async () => {
+    await check('SETTLED', async (tx) => {
+      const { orderId, first, read } = await seedReversalLookup(tx);
+      await seedPurchase(tx, 'SETTLED', buyer, orderId, id('TXN'), id('STL'));
+      const before = await writes(tx);
+      expect(await read(first)).toBeNull();
+      expect(await writes(tx)).toBe(before);
+    });
   });
 
   it('restricts replayable settlement status to the evaluated buyer and withholds ambiguous coverage', async () => {

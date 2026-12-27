@@ -44,7 +44,7 @@ import {
   purchaseStatementRoles,
 } from './purchase-posting-simulation';
 import { RuleReplay, ruleReplay } from './rule-replay';
-import { purchaseReversalStatuses } from './purchase-reversal';
+import { purchaseReversalStatuses, reversalIdSchema } from './purchase-reversal';
 import { RULE_ENDPOINT } from './rule-reservation';
 import {
   assertOwnRewardRows,
@@ -54,6 +54,7 @@ import {
   type OutstandingSummary,
   type PurchaseDetail,
   type PurchaseLookup,
+  type PurchaseReversalLookup,
   type PurchaseReversals,
   type PurchaseSummary,
   RewardService,
@@ -175,6 +176,7 @@ const purchasePointSchema = {
   properties: purchasePointFields,
 };
 const purchaseReversalsQuery = z.strictObject({});
+const reversalLookupRequest = z.strictObject({ reversalId: reversalIdSchema });
 interface IssuanceView {
   source: 'FIXTURE';
   history: readonly IssuanceHistoryEntry[];
@@ -726,6 +728,76 @@ export class RewardController {
       'orderId' in body ? body.orderId : body,
       query.includeReservedPoints === 'true',
     );
+    assertOwnRewardRows([result]);
+    return result;
+  }
+
+  @Post('me/purchase/reversals/lookup')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @RequirePlatformUserId()
+  @Roles(...purchaseStatementRoles)
+  @ApiOperation({
+    summary: 'Find my purchase by an applied settlement reversal ID',
+    description:
+      'Read only. The newest grantId opens the purchase detail. Missing, foreign, unapplied and unverified references all return a null grantId. Sibling cases share the same purchase-wide compensation evidence.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['reversalId'],
+      properties: {
+        reversalId: { type: 'string', description: 'SRV_ followed by a 26-character ULID' },
+      },
+    },
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['organizationId', 'userId', 'grantId'],
+      properties: {
+        organizationId: { type: 'string' },
+        userId: { type: 'string' },
+        grantId: { type: 'string', nullable: true },
+        reversal: {
+          ...purchaseReversalSchema,
+          description: 'Verified coverage across all cases for this purchase.',
+          properties: {
+            ...purchaseReversalSchema.properties,
+            status: { type: 'string', enum: ['APPLIED', 'PARTIALLY_APPLIED'] },
+          },
+        },
+        grants: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['grantId', 'points', 'compensationPoints'],
+            properties: {
+              grantId: { type: 'string' },
+              points: { type: 'integer', minimum: 1 },
+              compensationPoints: {
+                type: 'integer',
+                maximum: -1,
+                nullable: true,
+                description: 'Stored signed points for this grant. Null if no offset is recorded.',
+              },
+            },
+          },
+        },
+      },
+    },
+  })
+  @ApiBadRequestResponse({ description: 'Invalid reversal ID or unexpected fields.' })
+  async lookupPurchaseReversal(
+    @Body(zodPipe(reversalLookupRequest)) body: z.infer<typeof reversalLookupRequest>,
+    @Query(zodPipe(purchaseReversalsQuery)) _query: z.infer<typeof purchaseReversalsQuery>,
+  ): Promise<PurchaseReversalLookup> {
+    this.assertAccess();
+    const result = await this.rewards.lookupPurchaseReversal(body.reversalId);
     assertOwnRewardRows([result]);
     return result;
   }
