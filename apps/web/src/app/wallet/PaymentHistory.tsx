@@ -3,12 +3,13 @@ import { ContextField } from '@/app/ContextField';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { formatJalaliDateTime, formatMoney, IRR, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
-import type {
-  PaymentDetail,
-  PaymentHistoryFilter,
-  PaymentHistoryNavigation,
-  PaymentPage,
-  PaymentSelection,
+import {
+  pendingRefund as pendingRefundProgress,
+  type PaymentDetail,
+  type PaymentHistoryFilter,
+  type PaymentHistoryNavigation,
+  type PaymentPage,
+  type PaymentSelection,
 } from '@/server/payment-intents';
 import type { RefundPaymentFields } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
@@ -124,18 +125,27 @@ export function selectedDetail(selection?: PaymentSelection): PaymentDetail | un
 }
 
 // fetchPaymentSelection checks the later owner read against the original list.
-// Share its progress across rows, counts and case links, keeping page membership
-// and amounts from the list and journal evidence confined to the selection.
+// Only progress can change membership. Keep amounts from the list and journal
+// evidence confined to the detail, even after it leaves the filtered page.
 export function reconcilePaymentHistory(
   history: ReadResult<PaymentPage>,
+  filter: PaymentHistoryFilter,
   selection?: PaymentSelection,
 ): ReadResult<PaymentPage> {
   const detail = selectedDetail(selection);
   if (history.kind !== 'OK' || !detail) return history;
-  const items = history.data.items.map((row) =>
-    row.id === detail.id ? { ...row, progress: detail.progress } : row,
-  );
-  return { ...history, data: { ...history.data, items } };
+  const { progress } = detail;
+  const matches =
+    filter === 'all' ||
+    (filter === 'unresolved' && (progress === 'CREATED' || progress === 'AUTHORIZED')) ||
+    pendingRefundProgress.safeParse(progress).success;
+  const items = matches
+    ? history.data.items.map((row) => (row.id === detail.id ? { ...row, progress } : row))
+    : history.data.items.filter((row) => row.id !== detail.id);
+  // The API rejects resolved cursors. Only offer another page when the list
+  // had a lookahead, and start it after the last row still in the queue.
+  const nextCursor = history.data.nextCursor ? items.at(-1)?.id : undefined;
+  return { ...history, data: { ...history.data, items, nextCursor } };
 }
 
 function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
