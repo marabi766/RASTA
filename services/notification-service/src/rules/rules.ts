@@ -1384,30 +1384,47 @@ export const ORDER_DISPUTED_RULE: NotificationRule<z.infer<typeof orderDisputedP
   template: { ...orderDisputeTemplate, key: 'order.disputed.in-app' },
 };
 
-export const ORDER_DISPUTE_RESOLVED_RULE: NotificationRule<
-  z.infer<typeof orderDisputeResolvedPayload>
-> = {
+const orderDisputeResolved = {
   ...buyerOrderRule,
-  ruleKey: 'order.dispute-resolved',
   eventName: 'ORDER_DISPUTE_RESOLVED',
   eventVersion: 1,
   payloadSchema: orderDisputeResolvedPayload,
-  dedupeBucket: ({ disputeId }) => disputeId,
+  sourceIdentity: orderSourceIdentity,
+  dedupeBucket: ({ disputeId }: z.infer<typeof orderDisputeResolvedPayload>) => disputeId,
   contextAllowlist: ['orderId', 'outcome'],
-  template: {
-    ...orderTemplate,
-    key: 'order.dispute-resolved.in-app',
-    requiredVariables: ['orderId', 'outcome'],
-    title: 'نتیجهٔ رسیدگی به اختلاف سفارش قطعات ثبت شد',
-    body: '{{outcome}} برای پیگیری، جزئیات سفارش را ببینید.',
-    choice: {
-      variable: 'outcome',
-      labels: new Map([
-        ['SETTLE', 'روند انجام سفارش از سر گرفته شد.'],
-        ['REFUND', 'فرایند لغو سفارش آغاز شد. این پیام تأیید بازگشت وجه نیست.'],
-      ]),
-    },
+} as const;
+
+const orderDisputeResolvedTemplate = {
+  ...orderTemplate,
+  requiredVariables: ['orderId', 'outcome'],
+  title: 'نتیجهٔ رسیدگی به اختلاف سفارش قطعات ثبت شد',
+  body: '{{outcome}} برای پیگیری، جزئیات سفارش را ببینید.',
+  choice: {
+    variable: 'outcome',
+    labels: new Map([
+      ['SETTLE', 'روند انجام سفارش از سر گرفته شد.'],
+      ['REFUND', 'فرایند لغو سفارش آغاز شد. این پیام تأیید بازگشت وجه نیست.'],
+    ]),
   },
+} as const;
+
+export const ORDER_DISPUTE_RESOLVED_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderDisputeResolvedPayload>
+> = {
+  ...orderDisputeResolved,
+  ...supplierReceipt,
+  ruleKey: 'order.dispute-resolved-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: { ...orderDisputeResolvedTemplate, key: 'order.dispute-resolved-supplier.in-app' },
+};
+
+export const ORDER_DISPUTE_RESOLVED_RULE: NotificationRule<
+  z.infer<typeof orderDisputeResolvedPayload>
+> = {
+  ...orderDisputeResolved,
+  ruleKey: 'order.dispute-resolved',
+  additionalRecipient: ORDER_DISPUTE_RESOLVED_SUPPLIER_RULE,
+  template: { ...orderDisputeResolvedTemplate, key: 'order.dispute-resolved.in-app' },
 };
 
 export const ORDER_FAILED_RULE: NotificationRule<z.infer<typeof orderFailurePayload>> = {

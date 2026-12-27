@@ -657,7 +657,7 @@ describe('notification dedupe window', () => {
     );
   }
 
-  it.each(orderDisputes)(
+  it.each([...orderDisputes, ...disputeResolutions])(
     'delivers once per party and dispute on replay for $scenario',
     async ({ makeEvent, ruleKey }) => {
       const db = new DatabaseSync(':memory:');
@@ -1862,6 +1862,16 @@ describe('notification dispatch transaction', () => {
       title: 'برای سفارش قطعات اختلاف ثبت شد',
       body: 'برای بررسی وضعیت اختلاف، جزئیات سفارش را ببینید.',
     },
+    ...disputeResolutions.map(({ makeEvent, outcome, ruleKey }) => ({
+      ruleKey: ruleKey + '-supplier',
+      envelope: (supplier: string) => makeEvent('ORG-BUYER', supplier),
+      title: 'نتیجهٔ رسیدگی به اختلاف سفارش قطعات ثبت شد',
+      body:
+        (outcome === 'SETTLE'
+          ? 'روند انجام سفارش از سر گرفته شد.'
+          : 'فرایند لغو سفارش آغاز شد. این پیام تأیید بازگشت وجه نیست.') +
+        ' برای پیگیری، جزئیات سفارش را ببینید.',
+    })),
     {
       ruleKey: 'order.receipt-confirmed-supplier',
       envelope: (supplier: string) => orderReceiptConfirmed(orderFulfilled('ORG-BUYER', supplier)),
@@ -2624,6 +2634,7 @@ describe('provincial notification claims', () => {
         'order.disputed',
         'order.disputed-supplier',
         'order.dispute-resolved',
+        'order.dispute-resolved-supplier',
         'return.requested',
         'return.authorized',
         'return.rejected',
@@ -2666,6 +2677,7 @@ describe('provincial notification claims', () => {
         'order.disputed',
         'order.disputed-supplier',
         'order.dispute-resolved',
+        'order.dispute-resolved-supplier',
         'return.requested',
         'return.authorized',
         'return.rejected',

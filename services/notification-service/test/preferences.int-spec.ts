@@ -102,6 +102,7 @@ describe('preferences decide who is told', () => {
         orderCancelled(orderFulfilled(buyer, supplier)),
     },
     ...orderDisputes,
+    ...disputeResolutions,
   ];
   it.each(dualReceipts)('delivers $scenario once to each authorized inbox', async (receipt) => {
     const { ruleKey, makeEvent } = receipt;
@@ -199,12 +200,16 @@ describe('preferences decide who is told', () => {
       ]),
     );
     const orderId = event.aggregateId;
+    const orderContext = {
+      orderId,
+      ...(event.eventName === 'ORDER_DISPUTE_RESOLVED' ? { outcome: event.payload.outcome } : {}),
+    };
     const buyerRows = await rowsFor(w.prisma, buyer);
     const supplierRows = await rowsFor(w.prisma, supplier);
     expect(buyerRows.intents).toHaveLength(1);
     expect(buyerRows.intents[0]?.sourceEventId).toBe(event.eventId);
     expect(buyerRows.intents[0]?.contextData).toEqual({
-      orderId,
+      ...orderContext,
       ...(ruleKey === 'order.created'
         ? { promisedDeliveryAt: event.payload.promisedDeliveryAt }
         : {}),
@@ -224,7 +229,7 @@ describe('preferences decide who is told', () => {
     });
     expect(supplierRows.intents).toHaveLength(1);
     expect(supplierRows.intents[0]?.sourceEventId).toBe(event.eventId + ':' + consent.scopeKey);
-    expect(supplierRows.intents[0]?.contextData).toEqual({ orderId });
+    expect(supplierRows.intents[0]?.contextData).toEqual(orderContext);
     expect(supplierRows.inApp).toMatchObject([
       {
         userId: seller,
@@ -237,6 +242,15 @@ describe('preferences decide who is told', () => {
       expectNotDisclosed(
         [...buyerRows.inApp, ...supplierRows.inApp],
         ['reason', 'raisedBy', 'disputeId'].map((key) => String(event.payload[key])),
+        { input: event.payload },
+      );
+    }
+    if (event.eventName === 'ORDER_DISPUTE_RESOLVED') {
+      expectNotDisclosed(
+        [...buyerRows.inApp, ...supplierRows.inApp],
+        ['resolvedBy', 'responsibility', 'disputeId', 'reason', 'resolution'].map((key) =>
+          String(event.payload[key]),
+        ),
         { input: event.payload },
       );
     }
@@ -269,7 +283,6 @@ describe('preferences decide who is told', () => {
       makeEvent: (buyer: string, supplier: string) =>
         orderCompleted(orderFulfilled(buyer, supplier)),
     },
-    ...disputeResolutions,
     ...returnDecisions,
     { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
     { scenario: 'return receipt', ruleKey: 'return.received', makeEvent: returnReceived },
@@ -337,7 +350,6 @@ describe('preferences decide who is told', () => {
     expect(rows.intents[0]?.contextData).toEqual({
       [isReturn ? 'returnRequestId' : 'orderId']: event.aggregateId,
       ...(event.eventName === 'ORDER_FUNDS_HELD' ? { status: event.payload.status } : {}),
-      ...(event.eventName === 'ORDER_DISPUTE_RESOLVED' ? { outcome: event.payload.outcome } : {}),
     });
     expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(
       recipients.map(({ userId }) => userId).sort(),
@@ -352,15 +364,6 @@ describe('preferences decide who is told', () => {
         expectNotDisclosed(
           notice,
           ['transactionId', 'totalAmountMinor', 'currency', 'supplierOrganizationId'].map((key) =>
-            String(event.payload[key]),
-          ),
-          { input: event.payload },
-        );
-      }
-      if (event.eventName === 'ORDER_DISPUTE_RESOLVED') {
-        expectNotDisclosed(
-          notice,
-          ['resolvedBy', 'responsibility', 'disputeId', 'reason', 'resolution'].map((key) =>
             String(event.payload[key]),
           ),
           { input: event.payload },
