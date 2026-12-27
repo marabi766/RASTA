@@ -408,6 +408,8 @@ describe('what goes on the wire', () => {
           [TOP_UP_READ],
           Object.create(TOP_UP_READ),
           Object.defineProperty({}, 'topUpSubmissionId', { get: getter }),
+          Object.defineProperty({ ...TOP_UP_READ }, 'extra', { get: getter }),
+          Object.defineProperty({ ...TOP_UP_READ }, Symbol('extra'), { get: getter }),
           { ...TOP_UP_READ, headers: { authorization: 'other' } },
           { ...TOP_UP_READ, method: 'POST' },
           { ...TOP_UP_READ, [Symbol('extra')]: 'other' },

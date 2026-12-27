@@ -33,6 +33,7 @@ import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { assetRegistrationRequest, driverCreationRequest } from '@/server/create-request';
 import { EMPTY_REGISTER_ASSET_FORM } from '@/lib/asset-form-fields';
 import { EMPTY_CREATE_DRIVER_FORM } from '@/lib/driver-fields';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { topUpSnapshot } from '@/server/top-up-request';
 import { actingAccessToken } from '@/test/session-token';
 import type { WebSession } from '@/server/session';
@@ -52,6 +53,9 @@ jest.mock('@/server/project-need-commands', () => ({
 jest.mock('@/server/supplier-commands', () => ({
   ...jest.requireActual('@/server/supplier-commands'),
 }));
+jest.mock('@/server/asset-records', () => ({
+  ...jest.requireActual('@/server/asset-records'),
+}));
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const pending =
@@ -62,6 +66,7 @@ const needs =
   require('@/server/project-need-commands') as typeof import('@/server/project-need-commands');
 const suppliers =
   require('@/server/supplier-commands') as typeof import('@/server/supplier-commands');
+const records = require('@/server/asset-records') as typeof import('@/server/asset-records');
 /* eslint-enable @typescript-eslint/no-require-imports */
 let storeSession: WebSession | null = null;
 jest.mock('@/server/current-session', () => ({
@@ -72,6 +77,12 @@ jest.mock('@/server/current-session', () => ({
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+import {
+  DIRECT_REFUSALS,
+  directFormArgs,
+  INSURANCE_ACTIONS,
+  REQUEUE_STATUS,
+} from './test/direct-form-actions';
 import {
   actionKey,
   coveredActions,
@@ -342,8 +353,8 @@ function signedSubmission(role = 'OPERATOR'): {
   storeSession = session;
   const submissionId = mintSubmissionId(session);
   const form = new FormData();
-  form.set('csrf', session.csrfToken);
-  form.set('submission', submissionId);
+  form.set(CSRF_FIELD, session.csrfToken);
+  form.set(SUBMISSION_FIELD, submissionId);
   return { session, submissionId, form };
 }
 
@@ -406,10 +417,11 @@ const DIRECT = new Map<string, unknown>([
     actionKey('apps/web/src/app/rewards/actions.ts', 'purchaseHistoryAction'),
     { kind: 'forbidden' },
   ],
-  [
-    actionKey('apps/web/src/app/assets/[id]/insurance-actions.ts', 'submitRenewalRecovery'),
-    { kind: 'REFUSED', reason: 'NO_SESSION' },
-  ],
+  ...Array.from(
+    DIRECT_REFUSALS.keys(),
+    (key) => [key, { kind: 'REFUSED', reason: 'NO_SESSION' }] as const,
+  ),
+  [REQUEUE_STATUS, { kind: 'UNAVAILABLE' }],
   [
     actionKey('apps/web/src/app/assets/[id]/insurance-actions.ts', 'submitPolicyVerification'),
     { kind: 'REFUSED', reason: 'NO_SESSION' },
@@ -506,7 +518,7 @@ it.each(DIRECT_CASES)(
       .mockRejectedValue(new Error('unexpected dispatch'));
     try {
       const form = new FormData();
-      const args: unknown[] = Array.from({ length: action.length }, () => form);
+      const args = directFormArgs(key, form) ?? Array.from({ length: action.length }, () => form);
       if (
         exported === 'submitParticipationReview' ||
         exported === 'submitRewardRuleReview' ||
@@ -520,27 +532,60 @@ it.each(DIRECT_CASES)(
     }
   },
 );
-it('refuses a write retry key on the direct renewal receipt lookup without dispatch', async () => {
-  const { submitRenewalRecovery } = await import('@/app/assets/[id]/insurance-actions');
-  const network = jest
-    .spyOn(globalThis, 'fetch')
-    .mockRejectedValue(new Error('unexpected dispatch'));
-  try {
-    const { form } = signedSubmission();
-    await expect(submitRenewalRecovery('AST_1', 'POL_1', form)).resolves.toEqual({
-      kind: 'UNAVAILABLE',
-    });
-    form.delete('csrf');
-    await expect(submitRenewalRecovery('AST_1', 'POL_1', form)).resolves.toEqual({
-      kind: 'REFUSED',
-      reason: 'CSRF',
-    });
-    expect(network).not.toHaveBeenCalled();
-  } finally {
-    storeSession = null;
-    network.mockRestore();
-  }
-});
+
+it.each([
+  ['submitRenewalRecovery', 'recoverInsuranceRenewal'],
+  ['submitNewSaleRecovery', 'recoverInsuranceNewSale'],
+  ['refreshInsuranceComparison', 'freshInsuranceComparison'],
+] as const)(
+  '%s refuses invalid CSRF and write retry keys before any lookup',
+  async (exported, read) => {
+    const key = actionKey(INSURANCE_ACTIONS, exported);
+    const entry = DIRECT_CASES.find((candidate) => candidate.key === key);
+    const args = DIRECT_REFUSALS.get(key);
+    if (!entry || !args) throw new Error(`Missing direct insurance action: ${exported}`);
+    const network = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected dispatch'));
+    const reads = {
+      recoverInsuranceRenewal: jest
+        .spyOn(records, 'recoverInsuranceRenewal')
+        .mockResolvedValue(undefined),
+      recoverInsuranceNewSale: jest
+        .spyOn(records, 'recoverInsuranceNewSale')
+        .mockResolvedValue(undefined),
+      freshInsuranceComparison: jest
+        .spyOn(records, 'freshInsuranceComparison')
+        .mockResolvedValue(undefined),
+    };
+    try {
+      const { session, form } = signedSubmission();
+      const invoke = (): Promise<unknown> => entry.action(...args(form));
+      await expect(invoke()).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      form.delete(SUBMISSION_FIELD);
+      const refused = { kind: 'REFUSED', reason: 'CSRF' };
+      form.append(CSRF_FIELD, session.csrfToken);
+      await expect(invoke()).resolves.toEqual(refused);
+      form.set(CSRF_FIELD, 'wrong-token');
+      await expect(invoke()).resolves.toEqual(refused);
+      form.delete(CSRF_FIELD);
+      await expect(invoke()).resolves.toEqual(refused);
+      for (const spy of Object.values(reads)) expect(spy).not.toHaveBeenCalled();
+
+      // Positive control: only the CSRF-only form reaches its own read adapter.
+      form.set(CSRF_FIELD, session.csrfToken);
+      await expect(invoke()).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      expect(reads[read]).toHaveBeenCalledWith(session, ...args(form).slice(0, -1));
+      for (const [name, spy] of Object.entries(reads)) {
+        expect(spy).toHaveBeenCalledTimes(name === read ? 1 : 0);
+      }
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      storeSession = null;
+      jest.restoreAllMocks();
+    }
+  },
+);
 
 const SHARED = CASES.filter(
   (entry) =>
@@ -554,6 +599,9 @@ const OWN_PREVIOUS = CASES.filter(({ module }) => OWN_MECHANISM[module]?.[0] ===
 it('covers every export and holds unclassified actions to the shared rule', () => {
   expect(ACKNOWLEDGEMENTS).toHaveLength(1);
   expect(PURCHASE_LOOKUPS).toHaveLength(1);
+  expect(SHARED).toContainEqual(
+    expect.objectContaining({ module: INSURANCE_ACTIONS, exported: 'submitInsuranceReview' }),
+  );
   expect(SHARED).toContainEqual(
     expect.objectContaining({
       module: 'apps/web/src/app/rewards/rules/actions.ts',

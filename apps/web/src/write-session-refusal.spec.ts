@@ -18,6 +18,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { DIRECT_REFUSALS, directFormArgs, REQUEUE_STATUS } from './test/direct-form-actions';
 import {
   actionKey,
   actionLabel,
@@ -80,17 +81,15 @@ const ACTIONS: Record<string, Record<string, unknown>> = Object.fromEntries(
  */
 const EXPORTS = Object.entries(ACTIONS).flatMap(([route, module]) => runtimeExports(route, module));
 
-/** One case per exported action; nothing here is listed by hand. */
+/** Keep automatic coverage for every submit action, plus exact direct form lookups. */
 const CASES = EXPORTS.filter(
-  ({ exported, value }) => exported.startsWith('submit') && typeof value === 'function',
+  ({ key, exported, value }) =>
+    (exported.startsWith('submit') || DIRECT_REFUSALS.has(key)) && typeof value === 'function',
 ).map(({ key, label, value }) => ({ key, label, action: value as Action }));
 
-/**
- * An exported action that is not a `submit*` form-state action has no `REFUSED` result to
- * return; it must be listed here (by `actionKey`) with the arguments to call it with and where
- * it sends a request that has no session. A new non-`submit*` export that is not listed fails the coverage case below.
- */
+/** Reads with their own missing-session response must not disclose a private result. */
 const NO_SESSION_READS = new Map<string, unknown>([
+  [REQUEUE_STATUS, { kind: 'UNAVAILABLE' }],
   [
     actionKey('apps/web/src/app/assets/[id]/record-actions.ts', 'preflightPolicy'),
     { history: 'UNAVAILABLE' },
@@ -197,32 +196,33 @@ const READ_CASES = EXPORTS.filter(({ key }) => NO_SESSION_READS.has(key));
 it.each(READ_CASES)(
   '$label returns no private result without a session',
   async ({ key, value }) => {
-    const network = jest
-      .spyOn(globalThis, 'fetch')
-      .mockRejectedValue(new Error('unexpected dispatch'));
-    try {
-      expect(await call(value as Action)).toEqual(NO_SESSION_READS.get(key));
-      expect(network).not.toHaveBeenCalled();
-    } finally {
-      network.mockRestore();
-    }
+    expect(await call(key, value as Action)).toEqual(NO_SESSION_READS.get(key));
   },
 );
 const REDIRECT_CASES = EXPORTS.filter(
   ({ key, value }) => NO_SESSION_REDIRECTS.has(key) && typeof value === 'function',
 ).map(({ key, label, value }) => ({ key, label, action: value as Action }));
 
-/** The action's own leading arguments (ids), then the previous state, then the form. */
-function call(action: Action): Promise<unknown> {
+/** Only stateful actions receive a previous state between their ids and the form. */
+async function call(key: string, action: Action): Promise<unknown> {
+  const form = new FormData();
   const ids = Array.from({ length: Math.max(0, action.length - 2) }, (_, i) => `ID_${i + 1}`);
-  return (action as (...args: unknown[]) => Promise<unknown>)(
-    ...ids,
+  const previous =
     action ===
-      ACTIONS['apps/web/src/app/procurement/discovery/[id]/quotation-actions.ts']?.submitQuotation
+    ACTIONS['apps/web/src/app/procurement/discovery/[id]/quotation-actions.ts']?.submitQuotation
       ? null
-      : { kind: 'IDLE' },
-    new FormData(),
-  );
+      : { kind: 'IDLE' };
+  const args = directFormArgs(key, form) ?? [...ids, previous, form];
+  const network = jest
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValue(new Error('unexpected dispatch'));
+  try {
+    const result = await (action as (...args: unknown[]) => Promise<unknown>)(...args);
+    expect(network).not.toHaveBeenCalled();
+    return result;
+  } finally {
+    network.mockRestore();
+  }
 }
 
 beforeEach(() => {
@@ -449,7 +449,7 @@ describe('discovery (negative control)', () => {
   });
 });
 
-it('covers every exported action of every module: a `submit*` function or a listed redirect', () => {
+it('covers every exported action through a refusal, a private read or a redirect', () => {
   // A `'use server'` export that is not exercised below would be an
   // unguarded write, so the exports and the cases must be the same set.
   expect(READ_CASES.map(({ key }) => key).sort()).toEqual([...NO_SESSION_READS.keys()].sort());
@@ -476,13 +476,13 @@ describe.each(REDIRECT_CASES)('$label', ({ key, action }) => {
   });
 });
 
-describe.each(CASES)('$label', ({ action }) => {
+describe.each(CASES)('$label', ({ key, action }) => {
   it('a request middleware marked "refresh unavailable": SESSION_UNAVAILABLE, not ended', async () => {
     forwarded.set(SESSION_STATE_HEADER, REFRESH_UNAVAILABLE);
-    expect(await call(action)).toEqual({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' });
+    expect(await call(key, action)).toEqual({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' });
   });
 
   it('any other request with no session: NO_SESSION', async () => {
-    expect(await call(action)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    expect(await call(key, action)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
   });
 });

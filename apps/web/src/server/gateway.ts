@@ -330,7 +330,8 @@ function snapshotTopUpSubmission(reference: TopUpReference): string {
   const descriptors = Object.getOwnPropertyDescriptors(reference);
   const field = descriptors.topUpSubmissionId;
   if (
-    Reflect.ownKeys(descriptors).length !== 1 ||
+    Object.getOwnPropertySymbols(descriptors).length > 0 ||
+    Object.getOwnPropertyNames(descriptors).length !== 1 ||
     !Object.hasOwn(descriptors, 'topUpSubmissionId') ||
     !Object.hasOwn(field, 'value') ||
     typeof field.value !== 'string' ||
