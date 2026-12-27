@@ -43,6 +43,12 @@ import { lockRewardConfiguration } from './configuration-lock';
 import { SourceFactsClient } from '../provenance/source-facts.client';
 import { type PendingFixtureStore, RewardFixtureJournal } from './fixture-journal';
 import {
+  type LocalRecoveryResult,
+  recoverPendingFixtures,
+  RewardFixtureRecovery,
+} from './fixture-recovery';
+import type { LocalPendingFixtureStore } from './fixture-store';
+import {
   type IssuancePostingFixtureStore,
   IssuancePostingSimulation,
   type PersonalIssuanceStatement,
@@ -928,6 +934,9 @@ export class RewardService {
     @Optional()
     @Inject(PurchasePostingSimulation)
     private readonly purchaseFixture?: PurchasePostingSimulation,
+    @Optional()
+    @Inject(RewardFixtureRecovery)
+    private readonly fixtureRecovery?: RewardFixtureRecovery,
   ) {
     this.moduleEnabled = env.RASTA_PROVINCE_PROFILE?.modules.includes('rewards') === true;
     if (
@@ -950,6 +959,38 @@ export class RewardService {
     }
   }
 
+  private fixtureOrganizationId({ organizationId }: ReturnType<typeof getContext>): string {
+    if (
+      this.env.NODE_ENV !== 'test' ||
+      !this.moduleEnabled ||
+      !moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'rewards') ||
+      !organizationId ||
+      !canAccessPurchaseReservation(organizationId)
+    )
+      throw RastaError.forbidden();
+    return organizationId;
+  }
+
+  /** One explicit worker invocation after a bounded startup pass or retry.
+   * Never run recovery from a personal statement read. */
+  async resumePendingFixtures(
+    store: LocalPendingFixtureStore,
+    maxPages: number,
+  ): Promise<LocalRecoveryResult | null> {
+    const organizationId = this.fixtureOrganizationId(getContext());
+    const recovery = this.fixtureRecovery;
+    if (process.env.NODE_ENV !== 'test' || !recovery) throw RastaError.forbidden();
+    const { NODE_ENV, RASTA_PROVINCE_PROFILE } = this.env;
+    // Already in the verified worker context. Omit scan so an idle call
+    // cannot start a fresh reconciliation of completed postings.
+    return recoverPendingFixtures(store, {
+      permitted: [{ organizationId, env: { NODE_ENV, RASTA_PROVINCE_PROFILE } }],
+      maxPagesPerScope: maxPages,
+      inScope: (_id, operation) => operation(),
+      restore: () => recovery,
+    });
+  }
+
   /** Local fixture runner only. Another worker can commit compensation after
    * registration, so read the requested stream from the journal on each lookup. */
   restoreFixtureStatements(
@@ -960,17 +1001,8 @@ export class RewardService {
     },
   ): void {
     const worker = getContext();
-    const { organizationId } = worker;
+    const organizationId = this.fixtureOrganizationId(worker);
     const profile = this.env.RASTA_PROVINCE_PROFILE;
-    if (
-      this.env.NODE_ENV !== 'test' ||
-      !this.moduleEnabled ||
-      !moduleSelected(profile, 'rewards') ||
-      !organizationId ||
-      !canAccessPurchaseReservation(organizationId)
-    )
-      throw RastaError.forbidden();
-
     const journal = new RewardFixtureJournal(store, this.env);
     const scope = { organizationId };
     const { purchases, issuances } = readers;
