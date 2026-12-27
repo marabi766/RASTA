@@ -1282,11 +1282,15 @@ function OfferPairTable({
 function CurrentOfferComparison({
   quote,
   samples,
+  choices,
+  excesses,
   reviewed,
   onSelect,
 }: {
   quote: Quote;
   samples: Labels;
+  choices: Comparison['matches'];
+  excesses: Comparison['excesses'];
   reviewed: Extract<InsuranceReviewState, { kind: 'REVIEWED' }> | undefined;
   onSelect: (id: keyof Labels) => void;
 }): ReactElement | null {
@@ -1312,11 +1316,25 @@ function CurrentOfferComparison({
             دوباره بررسی کنید. شبیه‌سازی به تأیید جداگانهٔ شما نیاز دارد.
           </p>
           <div className="grid gap-2 sm:grid-cols-2">
-            {SAMPLES.map((id) => (
-              <Button key={id} type="button" tone="secondary" onClick={() => onSelect(id)}>
-                انتخاب پیشنهاد {samples[id]} برای بررسی
-              </Button>
-            ))}
+            {SAMPLES.map((id) => {
+              if (choices.includes(id))
+                return (
+                  <Button key={id} type="button" tone="secondary" onClick={() => onSelect(id)}>
+                    انتخاب پیشنهاد {samples[id]} برای بررسی
+                  </Button>
+                );
+              const excess = excesses.find((item) => item.id === id);
+              if (!excess) return null;
+              return (
+                <div key={id} className="min-w-0 break-words" role="status">
+                  <p className="font-medium">پیشنهاد {samples[id]} قابل انتخاب نیست.</p>
+                  {excess.premium > 0n && <p>مازاد بر سقف حق بیمه {formatMoney(excess.premium)}</p>}
+                  {excess.deductible > 0n && (
+                    <p>مازاد بر سقف فرانشیز {formatMoney(excess.deductible)}</p>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
@@ -2649,10 +2667,13 @@ function OfferReview({
         !simulated &&
         !restarted &&
         quote &&
-        choices.length === SAMPLES.length && (
+        choices.length > 0 &&
+        SAMPLES.every((id) => review.tokens[id]) && (
           <CurrentOfferComparison
             quote={quote}
             samples={samples}
+            choices={choices}
+            excesses={comparison.excesses}
             reviewed={state.kind === 'REVIEWED' ? state : undefined}
             onSelect={select}
           />
