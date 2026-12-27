@@ -21,6 +21,7 @@ const draft = {
   version: 4,
   required: true,
   approvalHref: null,
+  recoveryHref: null,
 };
 const unavailable = 'پیگیری مراحل تأیید این استعلام در دسترس نیست.';
 const reason = 'تحویل زودتر قطعات';
@@ -199,6 +200,21 @@ describe('buyer approval preview', () => {
     fireEvent.change(editor(), { target: { value: 'تغییر' } });
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
     expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('removes a stale draft and confirmation when another selection appears on recheck', async () => {
+    await reviewTerms();
+    request.mockResolvedValueOnce({ kind: 'SELECTION_EXISTS' });
+    check();
+    expect(await screen.findByRole('alert')).toHaveTextContent('قبلاً انتخابی ثبت شده');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: /ارسال درخواست/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: /وضعیت ثبت‌شده/ })).toBeNull();
+    expect(screen.queryByText(reason)).toBeNull();
+    expect(screen.queryByText(formatMoney(data.amountMinor))).toBeNull();
+    expect(submit).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled();
   });
 
   it('discards the confirmation if the current RFQ changes before sending', async () => {

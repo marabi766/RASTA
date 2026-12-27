@@ -792,6 +792,44 @@ it.each(['RFQ', 'award', 'organization', 'login', 'tampered', 'duplicate'])(
   },
 );
 
+it('drops the stale selection after a refused write and reads only the persisted buyer decision', async () => {
+  jest.mocked(currentSession).mockResolvedValue(issuer);
+  const origin = { ctx: pageContext(issuer), side: 'BUYER', status: rfq.status };
+  const view = render(await page({ ...origin, evaluation: '1', ranked: selectedBid() }));
+  jest.mocked(submitRfqApprovalRequest).mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+  fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش دلیل' }));
+  fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش مراحل تأیید' }));
+  fireEvent.click(await screen.findByRole('checkbox', { name: /شرایط ثابت پیشنهاد/ }));
+  const submit = 'ارسال درخواست تأیید خرید';
+  fireEvent.click(screen.getByRole('button', { name: submit }));
+
+  const refresh = 'تازه‌سازی و مشاهده وضعیت ثبت‌شده';
+  await screen.findByRole('link', { name: refresh });
+  expect(screen.queryByRole('button', { name: submit })).toBeNull();
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  const url = linkUrl(refresh);
+  expect(url.pathname).toBe('/procurement/discovery/' + rfq.id);
+  expect(url.hash).toBe('#rfq-approvals');
+  expect(Object.fromEntries(url.searchParams)).toEqual({ ...origin, approvals: '1' });
+  reply(rfq);
+  reply({ items: [{ ...pending, terms: alternate }] });
+  view.rerender(await page(Object.fromEntries(url.searchParams)));
+  expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+    ...evaluationReads,
+    root,
+    endpoint,
+  ]);
+  expect(screen.queryByRole('link', { name: resumeBid })).toBeNull();
+  expect(view.container).toHaveTextContent(alternate.quotationId);
+  expect(view.container).toHaveTextContent(alternate.supplierOrganizationId);
+  expect(view.container).toHaveTextContent(formatMoney(alternate.amountMinor));
+  expect(view.container).not.toHaveTextContent(terms.quotationId);
+  expect(view.container).not.toHaveTextContent(terms.supplierOrganizationId);
+  expect(view.container).not.toHaveTextContent(formatMoney(terms.amountMinor));
+  expect(submitRfqApprovalRequest).toHaveBeenCalledTimes(1);
+  expect(submitRfqApprovalReceiptLookup).not.toHaveBeenCalled();
+});
+
 it.each(['submitted', 'recovered'])(
   'opens buyer progress from a %s receipt without replay',
   async (path) => {
