@@ -1,7 +1,7 @@
 import { ulid } from 'ulid';
 import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
 import { SERVICE_NAME } from '../src/config/env';
-import { Prisma, PrismaClient } from '../src/generated/prisma';
+import { type Prisma, PrismaClient } from '../src/generated/prisma';
 import { JournalReversalService } from '../src/ledger/journal-reversal.service';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import {
