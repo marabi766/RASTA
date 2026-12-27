@@ -1867,6 +1867,7 @@ function EarlierReceiptList({
 function LostReceipt({
   review,
   samples,
+  refresh,
   policyLabel = '',
   compact = false,
   onStart,
@@ -1874,6 +1875,7 @@ function LostReceipt({
 }: {
   review: ReceiptScope & Pick<InsuranceReviewForm, 'recoveryKey'>;
   samples: Labels;
+  refresh: ReviewProps['refresh'];
   policyLabel?: string;
   compact?: boolean;
   onStart?: () => void;
@@ -1929,7 +1931,7 @@ function LostReceipt({
           eligibleSamples={SAMPLES}
           samples={samples}
           review={review}
-          refresh={undefined}
+          refresh={refresh}
           renewalHref={undefined}
           source={undefined}
           quote={undefined}
@@ -2128,6 +2130,7 @@ function ReceiptHistory({
           <LostReceipt
             review={{ ...review, recoveryKey }}
             samples={samples}
+            refresh={refresh}
             policyLabel={policyLabel}
           />
         </div>
@@ -2504,6 +2507,7 @@ function OfferReview({
         key="receipt-recovery"
         review={review}
         samples={samples}
+        refresh={refresh}
         compact={!renewal && !requireSelection && choices.length > 0 && !recovering}
         onStart={() => setRecovering(true)}
         {...(choices.length > 0 && { onReturn: () => select('LEAVE_RECEIPT') })}
