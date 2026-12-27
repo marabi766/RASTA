@@ -19,7 +19,6 @@ import {
   type PaymentRefundCase,
   type RefundDetail,
   type RefundHistory,
-  type RefundPaymentFields,
   type RefundQueue,
 } from '@/server/refund-reconciliation';
 import { actingScope } from '@/server/session-organization';
@@ -37,6 +36,7 @@ import {
   TableScroll,
   TopBar,
 } from '@/ui';
+import { walletReviewHref } from '../transaction-navigation';
 import { ReconciliationForm } from './RequeueForm';
 
 export const dynamic = 'force-dynamic';
@@ -264,12 +264,12 @@ function Queue({
               }
               paymentHref={
                 mode === 'SIMULATED' && selection
-                  ? contextHref(context, '/wallet#payment-history', {
+                  ? walletReviewHref(context, {
                       refundSelection: selection,
                       refundCursor: cursor,
                       refundKind: kind,
                       refundReview: awaitingReview ? 'true' : undefined,
-                    } satisfies RefundPaymentFields)
+                    })
                   : undefined
               }
             />
@@ -439,10 +439,7 @@ export default async function ReconciliationPage({
   if (!session) redirect('/login?returnTo=/wallet/reconciliation');
   const page = await pageParamsWithContext(session, searchParams);
   const fromPayment = page.rejectedRefundCase === true || page.params.refundCase !== undefined;
-  const shell = (
-    children: JSX.Element,
-    walletHref = fromPayment ? '/wallet#payment-history' : '/wallet',
-  ): JSX.Element => (
+  const shell = (children: JSX.Element, walletHref = '/wallet'): JSX.Element => (
     <AppShell
       key={actingScope(session)}
       topBar={
@@ -470,10 +467,10 @@ export default async function ReconciliationPage({
     const context = pageContext(session);
     const selection = 'selection' in result ? result.selection : undefined;
     const mode = selection ? await fetchDemoMode(session) : 'UNKNOWN';
-    const walletHref =
-      selection && mode === 'SIMULATED'
-        ? contextHref(context, '/wallet#payment-history', selection.fields)
-        : undefined;
+    const walletHref = walletReviewHref(
+      context,
+      mode === 'SIMULATED' ? selection?.fields : undefined,
+    );
     return shell(<PaymentCase result={result} mode={mode} context={context} />, walletHref);
   }
 

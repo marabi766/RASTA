@@ -2,7 +2,14 @@ import { z } from 'zod';
 import { transactionStatusOptions } from '@/lib/labels';
 import { contextHref, type InContext } from '@/lib/page-context';
 import { transactionIdentity } from '@/server/financial-read';
-import { paymentId, paymentPosting, type PaymentDetail } from '@/server/payment-intents';
+import {
+  paymentHistoryFields,
+  paymentPosting,
+  type PaymentDetail,
+  type PaymentHistoryFields,
+  type PaymentHistoryFilter,
+  type PaymentHistoryNavigation,
+} from '@/server/payment-intents';
 import { refundKind, type RefundPaymentFields } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId } from '@/server/session-organization';
@@ -13,25 +20,42 @@ import type { TransactionListQuery } from '@/server/wallet';
 
 export const REVERSAL_VIEW = 'reversal';
 
-type History = TransactionListQuery & {
-  readonly unresolved?: string;
-  readonly pendingRefund?: string;
-  readonly paymentCursor?: string;
-  readonly paymentTrail?: string;
-};
+type History = Pick<TransactionListQuery, 'status' | 'transactionType' | 'cursor'> &
+  PaymentHistoryFields;
+
+export function paymentHistoryParams(
+  mode: PaymentHistoryFilter,
+  position?: PaymentHistoryNavigation['current'],
+): PaymentHistoryFields {
+  return {
+    unresolved: mode === 'unresolved' ? 'true' : undefined,
+    pendingRefund: mode === 'pendingRefund' ? 'true' : undefined,
+    paymentCursor: position?.paymentCursor,
+    paymentTrail: position?.paymentTrail,
+  };
+}
+
 export type PaymentSource =
   { paymentId: string } | { paymentTransactionId: string } | RefundPaymentFields;
 export type PostedPayment = Extract<PaymentDetail, { originalCredit: 'POSTED' }>;
+
+const PAYMENT_HISTORY = '/wallet#payment-history';
+
+// A wallet-origin case already seals its history. Do not copy the cursor
+// into a readable URL or duplicate the signed trail in a transaction ticket.
+export function paymentSelectionHistory(history: History, source?: PaymentSource): History {
+  return source && 'refundCase' in source ? {} : history;
+}
+
+export function walletReviewHref(context: string, fields?: RefundPaymentFields): string {
+  return fields ? contextHref(context, PAYMENT_HISTORY, fields) : PAYMENT_HISTORY;
+}
 
 const RETURN_PURPOSE = 'wallet-payment-return/v1';
 const RETURN_TTL_SECONDS = 15 * 60;
 const paymentReturn = z.object({
   credit: z.string(),
-  history: z.strictObject({
-    unresolved: z.literal('true').optional(),
-    pendingRefund: z.literal('true').optional(),
-    paymentCursor: paymentId.optional(),
-    paymentTrail: z.string().optional(),
+  history: paymentHistoryFields.extend({
     paymentView: z.literal(REVERSAL_VIEW).optional(),
   }),
   source: z.union([
@@ -66,7 +90,7 @@ export function walletPaymentHref(
   query: InContext<TransactionListQuery>,
   transactionId: string,
 ): string {
-  return contextHref(query.context, '/wallet#payment-history', {
+  return contextHref(query.context, PAYMENT_HISTORY, {
     ...walletFilters(query),
     paymentTransactionId: transactionId,
   });
@@ -160,7 +184,7 @@ export function paymentReturnLink(
     return {
       href: contextHref(
         context,
-        '/wallet#payment-history',
+        PAYMENT_HISTORY,
         { ...history, paymentView: undefined },
         { bindPath: true },
       ),
@@ -176,14 +200,10 @@ export function paymentReturnLink(
         ? { paymentTransactionId: id }
         : ticket.source;
   return {
-    href: contextHref(
-      context,
-      history.paymentView ? '/wallet#payment-reversal' : '/wallet#payment-history',
-      {
-        ...history,
-        ...selection,
-      },
-    ),
+    href: contextHref(context, history.paymentView ? '/wallet#payment-reversal' : PAYMENT_HISTORY, {
+      ...history,
+      ...selection,
+    }),
     selected: true,
   };
 }

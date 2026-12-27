@@ -12,9 +12,11 @@ import { pageHref, type PageParamsResult } from './page-context';
 import {
   fetchPaymentIntent,
   paymentCaseTarget,
+  paymentHistoryFields,
   paymentId,
   pendingRefund,
   precedes,
+  type PaymentHistoryFields,
   type PaymentRow,
 } from './payment-intents';
 import { tokenPerson } from './realm-roles';
@@ -53,6 +55,9 @@ const refundPaymentFields = z.object({
 const selectionPayload = z.object({ snapshot: z.string() });
 const PAYMENT_CASE_PURPOSE = 'wallet-payment-refund-case';
 const paymentCaseQuery = z.strictObject({ refundCase: z.string() });
+const sealedCase = paymentCaseTarget.extend({
+  history: paymentHistoryFields.optional(),
+});
 const walletCaseQuery = paymentCaseQuery.extend({
   paymentRefresh: z.literal('true').optional(),
   paymentView: z.string().optional(),
@@ -469,6 +474,7 @@ function paymentCaseKey(session: WebSession): string {
 export function paymentRefundCaseLinks(
   session: WebSession,
   rows: readonly PaymentRow[],
+  history: PaymentHistoryFields,
 ): ReadonlyMap<string, string> {
   const links = new Map<string, string>();
   if (!mayReadRefundQueue(session)) return links;
@@ -476,7 +482,10 @@ export function paymentRefundCaseLinks(
   for (const row of rows) {
     const refunded = row.progress === 'REFUNDED';
     if (!refunded && !pendingRefund.safeParse(row.progress).success) continue;
-    const target = seal({ paymentIntentId: row.id, createdAt: row.createdAt, refunded }, key);
+    const target = seal(
+      { paymentIntentId: row.id, createdAt: row.createdAt, refunded, history },
+      key,
+    );
     links.set(
       row.id,
       pageHref(session, '/wallet/reconciliation#refund-detail', {
@@ -490,6 +499,7 @@ export function paymentRefundCaseLinks(
 type CaseSelection = {
   caseTarget: z.infer<typeof paymentCaseTarget>;
   fields: z.infer<typeof paymentCaseQuery>;
+  history?: PaymentHistoryFields;
 };
 
 export type PaymentRefundCase =
@@ -521,8 +531,9 @@ export async function fetchPaymentRefundCase(
     query.data.refundCase,
     paymentCaseLink,
   );
-  const target = signed && open(signed.target, paymentCaseKey(session), paymentCaseTarget);
-  if (!target) return { kind: 'STALE' };
+  const opened = signed && open(signed.target, paymentCaseKey(session), sealedCase);
+  if (!opened) return { kind: 'STALE' };
+  const { history: paymentHistory, ...target } = opened;
 
   try {
     const response = await readReconciliation(session, target.paymentIntentId);
@@ -531,7 +542,7 @@ export async function fetchPaymentRefundCase(
     if (!parsed.success) return malformed;
     const { paymentIntentId, failureReason, task, resolutions } = parsed.data;
     if (paymentIntentId !== target.paymentIntentId) return { kind: 'STALE' };
-    const selection = { caseTarget: target, fields: query.data };
+    const selection = { caseTarget: target, fields: query.data, history: paymentHistory };
     if (!task) return { kind: 'MISSING' };
     if (
       task.kind !== 'REFUND' ||
@@ -708,6 +719,7 @@ export async function fetchRefundPaymentTarget(
   fields: RefundPaymentFields;
   returnHref: string;
   caseTarget?: CaseSelection['caseTarget'];
+  history?: PaymentHistoryFields;
 } | null> {
   if (page.kind !== 'valid' || page.params.paymentId !== undefined) return null;
   if (page.params.refundCase !== undefined) {

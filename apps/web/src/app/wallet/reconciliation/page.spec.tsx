@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
+import { PAYMENT_PAGE_SIZE, paymentHistoryNavigation } from '@/server/payment-intents';
 import { fetchRefundQueue } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
 import { useUnresolvedStore } from '@/server/unresolved-request';
@@ -708,6 +709,7 @@ describe('payment from a reconciliation case', () => {
   const recheckCredit = 'بررسی دوبارهٔ ثبت در دفتر کل';
   let walletReads: typeof requests;
   let paymentRows: unknown[];
+  let historyResponse: () => Response;
   let paymentResponse: () => Response;
   let creditResponse: () => Response;
   let simulated: boolean;
@@ -716,6 +718,7 @@ describe('payment from a reconciliation case', () => {
     useUnresolvedStore(memoryUnresolvedStore());
     walletReads = [];
     paymentRows = [];
+    historyResponse = () => Response.json({ items: paymentRows });
     paymentResponse = () => Response.json(payment);
     creditResponse = () => Response.json({}, { status: 403 });
     simulated = true;
@@ -730,7 +733,7 @@ describe('payment from a reconciliation case', () => {
         case '/v1/wallets/provider':
           return Response.json({ provider: 'mock', simulated });
         case '/v1/payment-intents':
-          return Response.json({ items: paymentRows });
+          return historyResponse();
         case paymentPath:
           return paymentResponse();
         case creditPath:
@@ -821,6 +824,171 @@ describe('payment from a reconciliation case', () => {
     function toHistory(html: string): Record<string, string> {
       return follow(html, 'بازگشت به کیف پول', '/wallet#payment-history');
     }
+
+    const historyPath = '/wallet#payment-history';
+    const secondCursor = 'PAY_' + '1'.repeat(26);
+
+    async function laterCase(): Promise<{
+      origin: Record<string, string>;
+      third: Record<string, string>;
+    }> {
+      paymentRows = Array.from({ length: PAYMENT_PAGE_SIZE + 1 }, (_, index) => ({
+        ...refund,
+        id: 'PAY_' + String(index).padStart(26, '0'),
+      }));
+      const second = {
+        ctx: pageContext(actor),
+        pendingRefund: 'true',
+        paymentCursor: secondCursor,
+      };
+      const third = follow(await wallet(second), 'پرداخت‌های قدیمی‌تر', historyPath);
+      expect(third.paymentTrail).toBeTruthy();
+      paymentRows = [refund];
+      const origin = follow(await wallet(third), label, '/wallet/reconciliation#refund-detail');
+      expect(Object.keys(origin).sort()).toEqual(['ctx', 'refundCase']);
+      const payload = Buffer.from(origin.refundCase!.split('.')[0]!, 'base64url').toString();
+      expect(payload).not.toContain(third.paymentCursor);
+      expect(payload).not.toContain(third.paymentTrail);
+      return { origin, third };
+    }
+
+    it('keeps the third page and selected refund after a retry and resolution remove it from the list', async () => {
+      const { origin, third } = await laterCase();
+      detailResponse = waiting;
+      const refresh = getFormFields(await render(origin), refreshLabel);
+      detailStatus = 503;
+      const retry = getFormFields(await render(refresh), retryLabel);
+      detailStatus = 200;
+      detailResponse = done;
+      const target = toHistory(await render(retry));
+      expect(target).toEqual(origin);
+      paymentRows = [];
+      paymentResponse = () => Response.json(refunded);
+      creditResponse = () => Response.json(originalCredit(refunded));
+      walletReads = [];
+      const html = await wallet(target);
+      expect(html).toContain('بازپرداخت تکمیل شد');
+      expect(back(html)).toEqual(origin);
+      expect(follow(html, 'صفحهٔ قبلی پرداخت‌ها', historyPath)).toEqual({
+        ctx: pageContext(actor),
+        pendingRefund: 'true',
+        paymentCursor: secondCursor,
+      });
+      const list = walletReads.find(({ url }) => url.pathname === '/v1/payment-intents');
+      expect(list?.url.searchParams.get('cursor')).toBe(third.paymentCursor);
+      expect(list?.url.searchParams.get('pendingRefund')).toBe('true');
+      const recheck = getFormFields(html, 'به‌روزرسانی وضعیت', historyPath);
+      expect(recheck).toEqual({ ...origin, paymentRefresh: 'true' });
+      const refreshed = await wallet(recheck);
+      expect(follow(refreshed, 'مشاهدهٔ سند برگشت', '/wallet#payment-reversal')).toEqual({
+        ...origin,
+        paymentView: 'reversal',
+      });
+    });
+
+    it('keeps the resolved row selected through a transaction with a full history trail', async () => {
+      const account = {
+        id: payment.walletId,
+        organizationId: payment.organizationId,
+        currency: 'IRR',
+      } as const;
+      const cursor = (index: number): string => 'PAY-' + String(index).padStart(48, '0');
+      const depth = 16;
+      let trail: string | undefined;
+      for (let index = 0; index < depth; index++) {
+        const page = { cursor: cursor(index), nextCursor: cursor(index + 1) };
+        trail = paymentHistoryNavigation(actor, account, 'all', page, trail).next?.paymentTrail;
+      }
+      expect(trail).toBeTruthy();
+      const list = await wallet({
+        ctx: pageContext(actor),
+        paymentCursor: cursor(depth),
+        paymentTrail: trail!,
+      });
+      const origin = follow(list, label, '/wallet/reconciliation#refund-detail');
+      detailResponse = done;
+      paymentRows = [refunded];
+      paymentResponse = () => Response.json(refunded);
+      creditResponse = () => Response.json(originalCredit(refunded));
+      const html = await wallet(toHistory(await render(origin)));
+      expect(html).toContain('aria-current="true"');
+      expect(follow(html, 'مشاهدهٔ پرداخت ' + payment.id, historyPath)).toEqual(origin);
+      const posting = follow(
+        html,
+        'مشاهدهٔ تراکنش اصلی افزایش موجودی',
+        `/transactions/${payment.transactionId}`,
+      );
+      const transaction = await TransactionPage({
+        params: Promise.resolve({ id: payment.transactionId }),
+        searchParams: Promise.resolve(posting),
+      });
+      const returned = follow(
+        renderToStaticMarkup((transaction.props as { children: React.ReactNode }).children),
+        'بازگشت به همین پرداخت',
+        historyPath,
+      );
+      expect(returned).toEqual(origin);
+      const reopened = await wallet(returned);
+      expect(reopened).toContain('aria-current="true"');
+      expect(reopened).toContain('paymentCursor=' + cursor(depth - 1));
+    });
+
+    it('offers a clean first page when the returning history is unavailable', async () => {
+      const { origin } = await laterCase();
+      const target = toHistory(await render(origin));
+      historyResponse = () => Response.json({}, { status: 503 });
+      paymentResponse = () => Response.json(refund);
+      const html = await wallet(target);
+      const restart = follow(html, 'نمایش سوابق از ابتدا', historyPath);
+      expect(restart).toEqual({});
+      expect(html).not.toContain('بازپرداخت تکمیل شد');
+      walletReads = [];
+      historyResponse = () => Response.json(empty);
+      const restarted = await wallet(restart);
+      expect(restarted).not.toContain('بازگشت به پروندهٔ بازپرداخت');
+      const list = walletReads.find(({ url }) => url.pathname === '/v1/payment-intents');
+      expect([...list!.url.searchParams.keys()]).toEqual(['limit']);
+      expect(walletReads.some(({ url }) => url.pathname === paymentPath)).toBe(false);
+    });
+
+    it('withholds foreign history and case links for a forged cursor under a new organization', async () => {
+      const { third } = await laterCase();
+      actor = session('ORG-B');
+      walletReads = [];
+      historyResponse = () => Response.json({ items: [refund] });
+      const html = await wallet({ ...third, ctx: pageContext(actor), paymentCursor: 'PAY-OTHER' });
+      const list = walletReads.find(({ url }) => url.pathname === '/v1/payment-intents');
+      expect(list?.url.searchParams.get('cursor')).toBe('PAY-OTHER');
+      expect(html).toContain('دریافت سوابق افزایش موجودی ممکن نشد');
+      expect(html).not.toContain(payment.id);
+      expect(html).not.toContain(formatMoney(payment.amountMinor));
+      expect(html).not.toMatch(/refundCase=|paymentTrail|private-|صفحهٔ قبلی پرداخت‌ها/);
+      expect(walletReads.some(({ url }) => url.pathname === paymentPath)).toBe(false);
+      expect(requests).toEqual([]);
+    });
+
+    it('rejects forged positions and cross-organization replays before case or payment reads', async () => {
+      const { origin, third } = await laterCase();
+      walletReads = [];
+      const forged = { ...origin, paymentCursor: 'PAY-OTHER', paymentTrail: third.paymentTrail! };
+      for (const query of [forged, { ...origin, paymentCursor: ['PAY-OTHER', secondCursor] }]) {
+        expect(await render(query)).toContain(stale);
+        expect(await wallet(query)).toContain('اطلاعات پرداخت این پرونده در دسترس نیست.');
+      }
+      actor = session('ORG-B');
+      for (const query of [origin, forged]) {
+        const replay = { ...query, ctx: pageContext(actor) };
+        expect(await render(replay)).toContain(stale);
+        const html = await wallet(replay);
+        expect(html).not.toMatch(/PAY[-_]|TXN-|private-|بازگشت به پرونده/);
+        expect(html).not.toContain(formatMoney(payment.amountMinor));
+        expect(follow(html, 'نمایش سوابق از ابتدا', historyPath)).toEqual({});
+      }
+      expect(requests).toEqual([]);
+      expect(walletReads.some(({ url }) => url.pathname.startsWith('/v1/payment-intents'))).toBe(
+        false,
+      );
+    });
 
     it('opens the off-page callback discrepancy and returns to the same payment', async () => {
       paymentRows = [{ ...refund, id: 'PAY-OTHER', transactionId: 'TXN-OTHER' }];
