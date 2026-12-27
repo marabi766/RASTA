@@ -289,7 +289,7 @@ export interface LocalFixtureWorker {
 }
 
 interface LocalRecoveryOptions extends LocalFixtureWorker {
-  /** Opt in to a fresh compensation pass only for scopes with no pending work. */
+  /** Opt in to one fresh compensation pass with any budget left after pending work. */
   scan?: FixtureHistoryScan;
 }
 
@@ -308,6 +308,7 @@ function validateScopes(input: unknown): LocalRecoveryOptions['permitted'] | nul
 }
 
 type JournalRun = NonNullable<Awaited<ReturnType<RewardFixtureJournal['run']>>>;
+type ClaimFreshScan = () => 'CLAIMED' | 'EMPTY' | 'FAILED';
 type StopReason = RecoveryRun['stopReason'] | 'FAILED';
 type StreamOutcome = StopReason | 'PENDING' | 'REJECTED' | 'DISABLED';
 type RunOutcome = { stopReason: StopReason; streams: Record<keyof Streams, StreamOutcome> };
@@ -323,12 +324,16 @@ function blocked(stopReason: 'FAILED' | 'RETRY'): RunOutcome {
   return { stopReason, streams: { purchases: state, issuances: state } };
 }
 
+function pagesUsed({ scan, completed = [] }: JournalRun): number {
+  return completed.reduce((count, head) => count + head.scan.pages.length, scan?.pages.length ?? 0);
+}
+
 /** Project only closed status codes. A live cursor can mean a pinned retry
  * or ordinary pagination. Every queued batch still needs its enabled scans. */
 function summarizeRun(result: JournalRun, maxPages: number): RunOutcome {
   const { scan, delivery, queued, completed = [] } = result;
   const heads = [...completed, result];
-  const pages = heads.reduce((count, head) => count + (head.scan?.pages.length ?? 0), 0);
+  const pages = pagesUsed(result);
   const reason = scan?.stopReason ?? 'RETRY';
   const stopReason = reason === 'EXHAUSTED' && queued ? 'BUDGET_EXHAUSTED' : reason;
 
@@ -403,14 +408,23 @@ export async function recoverPendingFixtures(
         if (!recovery) return;
         // Claim against the exact histories and an empty pending slot. A
         // concurrent delivery or conflicting restore must survive untouched.
-        if (kind === 'postings') {
-          if (
-            cutoff === undefined ||
-            !journal.startScan({ organizationId, ...limits }, new Date(cutoff), recovery)
-          )
-            return;
-        }
-        const run = await recovery.runJournalOutcome(journal, organizationId, budget);
+        const claim = (): boolean =>
+          cutoff !== undefined &&
+          journal.startScan({ organizationId, ...limits }, new Date(cutoff), recovery);
+        if (kind === 'postings' && !claim()) return;
+        const afterDrain: ClaimFreshScan = () => {
+          // A refused delivery may leave no grants. Never adopt a replacement
+          // head or restore a second worker between the two passes.
+          const next = store.recoveryCandidate(organizationId, env, true);
+          if (next === null) return 'EMPTY';
+          return next?.kind === 'postings' && claim() ? 'CLAIMED' : 'FAILED';
+        };
+        const run = await recovery.runJournalOutcome(
+          journal,
+          organizationId,
+          budget,
+          kind === 'pending' && cutoff !== undefined ? afterDrain : undefined,
+        );
         outcome = scopeOutcome(organizationId, env, run);
       });
     } catch {
@@ -487,6 +501,7 @@ export class RewardFixtureRecovery {
     journal: RewardFixtureJournal,
     organizationId: string,
     maxPages: number,
+    afterDrain?: ClaimFreshScan,
   ): Promise<RunOutcome> {
     if (process.env.NODE_ENV !== 'test' || !canAccessPurchaseReservation(organizationId))
       return blocked('FAILED');
@@ -494,7 +509,23 @@ export class RewardFixtureRecovery {
     this.#resuming.add(organizationId);
     try {
       const result = await journal.run({ organizationId }, this, maxPages);
-      return result ? summarizeRun(result, maxPages) : blocked('FAILED');
+      if (!result) return blocked('FAILED');
+      const { delivery, scan, completed = [], queued } = result;
+      if (!afterDrain || scan?.stopReason !== 'EXHAUSTED' || queued)
+        return summarizeRun(result, maxPages);
+      const remaining = maxPages - pagesUsed(result);
+      if (remaining <= 0) return summarizeRun(result, maxPages);
+
+      const claim = afterDrain();
+      if (claim === 'EMPTY') return summarizeRun(result, maxPages);
+      if (claim === 'FAILED') return blocked('FAILED');
+      const fresh = await journal.run({ organizationId }, this, remaining);
+      if (!fresh) return blocked('FAILED');
+      // Include earlier pages and terminal refusals in the same scope outcome.
+      return summarizeRun(
+        { ...fresh, completed: [...completed, { delivery, scan }, ...(fresh.completed ?? [])] },
+        maxPages,
+      );
     } finally {
       this.#resuming.delete(organizationId);
     }

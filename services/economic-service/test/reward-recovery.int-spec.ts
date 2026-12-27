@@ -45,10 +45,12 @@ import {
   userId,
 } from './reward-fixture-recovery.fixture';
 
-function settledPurchases(): ReturnType<typeof missedAwards> {
-  const fixture = missedAwards();
+function settledPurchases(
+  fixture = missedAwards(),
+  sources = rows,
+): ReturnType<typeof missedAwards> {
   // Reconciliation requires both an empty reversal list and a confirmed settlement.
-  for (const { purchase } of rows) {
+  for (const { purchase } of sources) {
     fixture.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
       {
         id: purchase.settlementId,
@@ -163,7 +165,7 @@ describe('purchase checkpoint recovery', () => {
     }),
   );
 
-  it('offsets only committed grants when a full refund interrupts a multi-rule posting', () =>
+  it.each(['early', 'late'])('offsets only committed grants for %s full refunds', (timing) =>
     runWithContext(system, async () => {
       const { purchase, reversalId } = rows[0];
       const { orderId } = purchase;
@@ -206,8 +208,6 @@ describe('purchase checkpoint recovery', () => {
       });
       expect(journal.startScan(start, asOf, recovery)).toBe(true);
 
-      // Lose the worker after delivery, before it can persist the offsets.
-      // Restart must recover from the last durable, partially posted award.
       const refund = {
         ...settled,
         eventId: 'test-interrupted-refund',
@@ -220,16 +220,25 @@ describe('purchase checkpoint recovery', () => {
         { grantId: grants[0].id, points: '-5' },
         { grantId: grants[1].id, points: '-11' },
       ];
-      expect(await initial.purchases.deliver(refund)).toEqual({ compensatedGrants: 2 });
-      expect(opening.checkpoint(purchase)).toStrictEqual({ ...checkpoint, offsets });
+      if (timing === 'early') {
+        // Lose the worker after delivery, before it can persist the offsets.
+        expect(await initial.purchases.deliver(refund)).toEqual({ compensatedGrants: 2 });
+        expect(opening.checkpoint(purchase)).toStrictEqual({ ...checkpoint, offsets });
+      }
       expect(journal.restorePurchases(tenant, initial.db)?.checkpoint(purchase)).toStrictEqual(
         checkpoint,
       );
       expect(initial.db.$executeRaw).not.toHaveBeenCalled();
 
       const restarted = worker();
+      // The pinned page still sees a settled purchase. Only a fresh pass
+      // from page one can see the newly applied refund.
+      if (timing === 'late') settledPurchases(restarted, [rows[0]]);
+      const fresh = { asOf: new Date('2026-04-03T00:00:00Z'), purchaseLimit: 2, issuanceLimit: 2 };
+      const scans = jest.spyOn(restarted.issuances, 'reconcileTenant');
       const result = await recoverPendingFixtures(open(), {
         ...options,
+        ...(timing === 'late' && { maxPagesPerScope: 2, scan: fresh }),
         restore(_id, saved) {
           restarted.reopenPurchases(saved);
           return new RewardFixtureRecovery(restarted.purchases, restarted.issuances);
@@ -240,6 +249,13 @@ describe('purchase checkpoint recovery', () => {
         unavailable: 0,
       });
       expect(open().read(organizationId)).toBeNull();
+      expect(scans.mock.calls).toEqual([
+        [{ organizationId, limit: start.issuanceLimit }, asOf],
+        ...(timing === 'late'
+          ? [[{ organizationId, limit: fresh.issuanceLimit }, fresh.asOf]]
+          : []),
+      ]);
+      expect(restarted.resolveSettlement).not.toHaveBeenCalled();
       expect(restarted.purchases.statement(purchase)).toStrictEqual({
         orderId,
         settlementId: purchase.settlementId,
@@ -280,6 +296,206 @@ describe('purchase checkpoint recovery', () => {
       expect(runWithContext({ ...owner, userId: 'USR-OTHER' }, statement)).toBeNull();
       expect(runWithContext({ ...owner, organizationId: 'ORG-OTHER' }, statement)).toBeNull();
       expect(replay.db.$executeRaw).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.each([
+    { reason: 'unresolved', mismatch: null },
+    { reason: 'wrong buyer', mismatch: { userId: 'USR-OTHER' } },
+    { reason: 'wrong tenant', mismatch: { organizationId: 'ORG-OTHER' } },
+  ])('keeps the settlement claim pending ahead of fresh compensation ($reason)', ({ mismatch }) =>
+    runWithContext(system, async () => {
+      await interrupt('after removal');
+      const fixture = missedAwards();
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      fixture.reopenPurchases(journal);
+      const evidence = open().readPurchases(organizationId);
+      const batch = {
+        ...fixture.batch,
+        purchases: fixture.batch.purchases.slice(1),
+        issuances: [],
+      };
+      expect(journal.stage(batch, asOf)).toBe(true);
+      const { journalId, settledAt } = batch.purchases[0].payload.payload;
+      fixture.resolveSettlement.mockResolvedValueOnce(
+        mismatch && { ...rows[1].purchase, journalId, settledAt, ...mismatch },
+      );
+      const result = await recoverPendingFixtures(open(), {
+        ...options,
+        maxPagesPerScope: 3,
+        scan: { asOf },
+        restore: () => new RewardFixtureRecovery(fixture.purchases, fixture.issuances),
+      });
+      expect(result).toMatchObject({
+        scopes: [{ stopReason: 'RETRY', streams: { purchases: 'RETRY', issuances: 'PENDING' } }],
+        unavailable: 0,
+      });
+      expect(fixture.resolveSettlement).toHaveBeenCalledTimes(1);
+      expect(fixture.query).not.toHaveBeenCalled();
+      expect(open().read(organizationId)).toEqual(expect.any(String));
+      expect(open().readPurchases(organizationId)).toBe(evidence);
+      expect(fixture.purchases.statement(rows[1].purchase)).toBeNull();
+    }),
+  );
+
+  it.each(['grant', 'evaluation'])(
+    'pins a late refund for retry when the %s belongs to a different buyer',
+    (source) =>
+      runWithContext(system, async () => {
+        await interrupt('after checkpoint');
+        const { purchase, reversalId } = rows[0];
+        const { orderId, settlementId } = purchase;
+        const fixture = settledPurchases(missedAwards(), [rows[0]]);
+        const before = open().readPurchases(organizationId);
+        const store = fixture.reopenPurchases(new RewardFixtureJournal(open(), fixtureEnv));
+        const grants = store.checkpoint(purchase)?.grants;
+        expect(grants).toHaveLength(1);
+        fixture.query
+          .mockResolvedValueOnce([{ reversalId, grossMinor: 100n }])
+          .mockResolvedValueOnce([{ reversalId, orderId, settlementId, status: 'APPLIED' }])
+          .mockResolvedValueOnce([
+            {
+              status: 'REVERSED',
+              cases: ['APPLIED'],
+              fullyReversed: true,
+              grants: grants?.map((grant) => ({
+                ...grant,
+                userId: source === 'grant' ? 'USR-OTHER' : userId,
+              })),
+              evaluation: {
+                userId: source === 'evaluation' ? 'USR-OTHER' : userId,
+                rules: [{ ruleId: detail.ruleId, reservedPoints: points }],
+              },
+            },
+          ]);
+        const recovery = new RewardFixtureRecovery(fixture.purchases, fixture.issuances);
+        const restore = () => recovery;
+        const result = await recoverPendingFixtures(open(), {
+          ...options,
+          maxPagesPerScope: 3,
+          scan: { asOf },
+          restore,
+        });
+        expect(result).toMatchObject({
+          scopes: [
+            { stopReason: 'RETRY', streams: { purchases: 'RETRY', issuances: 'EXHAUSTED' } },
+          ],
+          unavailable: 0,
+        });
+        expect(open().read(organizationId)).toEqual(expect.any(String));
+        expect(open().readPurchases(organizationId)).toBe(before);
+        expect(store.checkpoint(purchase)?.offsets).toEqual([]);
+        // Only a matching source on a subsequent retry can release the pinned page.
+        expect(await recoverPendingFixtures(open(), { ...options, restore })).toMatchObject({
+          scopes: [{ stopReason: 'EXHAUSTED' }],
+        });
+        expect(store.checkpoint(purchase)?.offsets).toHaveLength(1);
+        expect(fixture.resolveSettlement).not.toHaveBeenCalled();
+      }),
+  );
+
+  it('retains the refusal when a drained delivery leaves no grant to scan', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards();
+      fixture.readIssuance.mockResolvedValueOnce(null);
+      const batch = {
+        organizationId,
+        purchases: [],
+        issuances: fixture.batch.issuances.slice(0, 1),
+      };
+      expect(new RewardFixtureJournal(open(), fixtureEnv).stage(batch, asOf)).toBe(true);
+      const result = await recoverPendingFixtures(open(), {
+        ...options,
+        maxPagesPerScope: 2,
+        scan: { asOf },
+        restore: () => fixture.recovery,
+      });
+      expect(result).toMatchObject({
+        scopes: [
+          { stopReason: 'EXHAUSTED', streams: { purchases: 'EXHAUSTED', issuances: 'REJECTED' } },
+        ],
+        unavailable: 0,
+      });
+      expect(open().read(organizationId)).toBeNull();
+    }));
+
+  it('shares the page budget across queued deliveries and the fresh pass', () =>
+    runWithContext(system, async () => {
+      // One page for the first order, then two for both orders in the second batch.
+      const fixture = settledPurchases(missedAwards(), [rows[0], ...rows]);
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      const { purchases, issuances } = fixture.batch;
+      fixture.readIssuance.mockResolvedValueOnce(null);
+      for (const [index, purchase] of purchases.entries()) {
+        const batch = {
+          ...start,
+          purchases: [purchase],
+          issuances: index === 0 ? issuances.slice(0, 1) : [],
+        };
+        expect(journal.stage(batch, asOf)).toBe(true);
+      }
+      const restore = jest.fn(() => fixture.recovery);
+      const result = await recoverPendingFixtures(open(), {
+        ...options,
+        maxPagesPerScope: 4,
+        scan: { asOf, purchaseLimit: 1 },
+        restore,
+      });
+      expect(result).toMatchObject({
+        scopes: [
+          {
+            stopReason: 'BUDGET_EXHAUSTED',
+            streams: { purchases: 'BUDGET_EXHAUSTED', issuances: 'REJECTED' },
+          },
+        ],
+        unavailable: 0,
+      });
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(open().read(organizationId)).toEqual(expect.any(String));
+      const net = () =>
+        rows.map(({ purchase }) => fixture.purchases.statement(purchase)?.netPoints);
+      expect(net()).toEqual([0n, BigInt(points)]);
+      expect(await recoverPendingFixtures(open(), { ...options, restore })).toMatchObject({
+        scopes: [{ stopReason: 'EXHAUSTED' }],
+        unavailable: 0,
+      });
+      expect(net()).toEqual([0n, 0n]);
+      expect(open().read(organizationId)).toBeNull();
+      expect(fixture.resolveSettlement).toHaveBeenCalledTimes(purchases.length);
+    }));
+
+  it('leaves a delivery that wins the empty slot before the fresh scan untouched', () =>
+    runWithContext(system, async () => {
+      await interrupt('after checkpoint');
+      const fixture = settledPurchases(missedAwards(), [rows[0]]);
+      const before = open().readPurchases(organizationId);
+      let replacement: string | null = null;
+      const result = await recoverPendingFixtures(open(), {
+        ...options,
+        maxPagesPerScope: 2,
+        scan: { asOf },
+        restore(_id, journal) {
+          fixture.reopenPurchases(journal);
+          const claim = journal.startScan.bind(journal);
+          jest.spyOn(journal, 'startScan').mockImplementationOnce((...args) => {
+            const other = open();
+            const batch = {
+              ...fixture.batch,
+              purchases: fixture.batch.purchases.slice(1),
+              issuances: [],
+            };
+            if (new RewardFixtureJournal(other, fixtureEnv).stage(batch, asOf))
+              replacement = other.read(organizationId);
+            return claim(...args);
+          });
+          return new RewardFixtureRecovery(fixture.purchases, fixture.issuances);
+        },
+      });
+      expect(replacement).toEqual(expect.any(String));
+      expect(result).toMatchObject({ scopes: [{ stopReason: 'FAILED' }], unavailable: 0 });
+      expect(open().read(organizationId)).toBe(replacement);
+      expect(open().readPurchases(organizationId)).toBe(before);
+      expect(fixture.resolveSettlement).not.toHaveBeenCalled();
     }));
 
   it('leaves a replacement delivery untouched when another worker finishes during restore', () =>
