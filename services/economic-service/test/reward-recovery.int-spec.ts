@@ -31,16 +31,20 @@ describe('reward recovery R1–R2 (PostgreSQL)', () => {
   const admin = <T>(fn: () => Promise<T>) =>
     asActor({ organizationId: org.a, roles: ['SYSTEM_ADMIN'] }, fn);
 
-  beforeAll(async () => {
-    prisma = newPrisma();
-    wiring = wire(prisma, env);
-    consumer = new RewardTriggerConsumer(
+  function subscriber(services: Wiring): RewardTriggerConsumer {
+    return new RewardTriggerConsumer(
       () =>
         ({ start: async () => undefined, stop: async () => undefined }) as unknown as EventConsumer,
       prisma,
-      wiring.rewards,
+      services.rewards,
       sources,
     );
+  }
+
+  beforeAll(async () => {
+    prisma = newPrisma();
+    wiring = wire(prisma, env);
+    consumer = subscriber(wiring);
     await runUnscoped('record the operator cutover for these verified fixtures', () =>
       recordCutoverIfMissing(prisma.client, new Date('2021-01-01T00:00:00Z')),
     );
@@ -95,6 +99,97 @@ describe('reward recovery R1–R2 (PostgreSQL)', () => {
     runUnscoped('read only the grants belonging to this test tenant', () =>
       prisma.client.reward.findMany({ where: { organizationId: org.a } }),
     );
+
+  it('resumes a rolled-back second rule after restart with one credit and cap charge per grant', async () => {
+    const monthly = { periodType: 'MONTH', creditPerPointMinor: '10' } as const;
+    const five = await rule({ ...monthly, points: 5, periodCap: 6 });
+    const seven = await rule({ ...monthly, points: 7, periodCap: 9 });
+    const first = five.id < seven.id ? five : seven;
+    const source = event('2090-03-01T10:00:00Z');
+    const history = (services: Wiring, organizationId = org.a, userId = user) =>
+      asActor({ organizationId, userId }, () => services.rewards.myRewards(10));
+    const assertEffects = async (count: number, credit: bigint): Promise<void> => {
+      expect(await admin(() => wiring.wallets.getOrOpen('IRR'))).toMatchObject({
+        availableBalanceMinor: credit,
+        ledgerBalanceMinor: credit,
+      });
+      await runUnscoped('count only the effects of this tenant’s reward grants', async () => {
+        expect(await prisma.client.journal.count({ where: { organizationId: org.a } })).toBe(count);
+        expect(
+          await prisma.client.outboxMessage.count({
+            where: { organizationId: org.a, eventName: 'REWARD_GRANTED' },
+          }),
+        ).toBe(count);
+      });
+    };
+
+    // Fail after the second transaction has staged the journal, balance,
+    // history and event. Only the first transaction may survive.
+    const enqueue = wiring.ledger.enqueue.bind(wiring.ledger);
+    let attempts = 0;
+    const interrupt = jest.spyOn(wiring.ledger, 'enqueue').mockImplementation(async (...args) => {
+      await enqueue(...args);
+      if (args[1].eventName === 'REWARD_GRANTED' && ++attempts === 2) {
+        throw new Error('synthetic interruption before commit');
+      }
+    });
+    await expect(consumer.handle(source)).rejects.toMatchObject({
+      permanent: false,
+      outcomes: [{ kind: 'GRANTED', ruleId: first.id }],
+      failures: [{ ruleId: first === five ? seven.id : five.id }],
+    });
+    interrupt.mockRestore();
+    const partial = await history(wiring);
+    expect(partial).toMatchObject({
+      balance: { totalPoints: first.points, lifetimeCreditMinor: BigInt(first.points) * 10n },
+      rewards: [{ ruleId: first.id, points: first.points, sourceReference: source.aggregateId }],
+    });
+    await assertEffects(1, BigInt(first.points) * 10n);
+
+    const restarted = wire(prisma, env);
+    const retry = subscriber(restarted);
+    await expect(retry.handle(source)).resolves.toBeUndefined();
+    const complete = await history(restarted);
+    expect(complete.balance).toMatchObject({ totalPoints: 12, lifetimeCreditMinor: 120n });
+    expect(complete.rewards).toHaveLength(2);
+    expect(complete.rewards).toContainEqual(partial.rewards[0]);
+    for (const selected of [five, seven]) {
+      expect(complete.rewards).toContainEqual(
+        expect.objectContaining({
+          ruleId: selected.id,
+          points: selected.points,
+          creditAmountMinor: BigInt(selected.points) * 10n,
+          sourceReference: source.aggregateId,
+          periodKey: '2090-03',
+        }),
+      );
+    }
+    await expect(retry.handle(source)).resolves.toBe('SKIPPED');
+    await expect(retry.handle({ ...source, eventId: ulid() })).resolves.toBe('SKIPPED');
+    expect(await history(restarted)).toEqual(complete);
+    await assertEffects(2, 120n);
+    for (const other of [
+      await history(restarted, org.b),
+      await history(restarted, org.a, `USR_${ulid()}`),
+    ]) {
+      expect(other).toMatchObject({ balance: null, rewards: [] });
+    }
+
+    const next = event('2090-03-02T10:00:00Z');
+    await retry.handle(next);
+    await retry.handle(event('2090-03-03T10:00:00Z'));
+    const capped = await history(restarted);
+    expect(capped.balance).toMatchObject({ totalPoints: 15, lifetimeCreditMinor: 150n });
+    expect(capped.rewards).toHaveLength(4);
+    expect(capped.rewards).toEqual(
+      expect.arrayContaining([
+        ...complete.rewards,
+        expect.objectContaining({ ruleId: five.id, points: 1, sourceReference: next.aggregateId }),
+        expect.objectContaining({ ruleId: seven.id, points: 2, sourceReference: next.aggregateId }),
+      ]),
+    );
+    await assertEffects(4, 150n);
+  });
 
   it.each(['points', 'lifetime', 'wallet', 'period-cap', 'cashback-flag'] as const)(
     'R1: committed grant at %s boundary resumes without another financial effect',

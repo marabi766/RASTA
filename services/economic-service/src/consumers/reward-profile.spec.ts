@@ -4,17 +4,23 @@ import { MODULE_METADATA } from '@nestjs/common/constants';
 import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
 import { EnvValidationError } from '@rasta/config';
 import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
-import { EventConsumer, type HandlerOutcome } from '@rasta/nest-common';
+import {
+  createSystemContext,
+  EventConsumer,
+  type HandlerOutcome,
+  runWithContext,
+} from '@rasta/nest-common';
 import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
 import { DUPLICATE_PROFILE_KEYS } from '../../test/province';
 import { FakeSourceFacts } from '../../test/source-facts.fake';
 import { AppModule } from '../app.module';
 import { type EconomicEnv, loadEconomicEnv } from '../config/env';
 import { CONSUMED_EVENTS } from '../events/consumed';
+import type { Reward, RewardSourceEvaluation } from '../generated/prisma';
 import type { LedgerService } from '../ledger/ledger.service';
 import { withCommitReporting } from '../prisma/commit-reporting';
 import type { PrismaService } from '../prisma/prisma.service';
-import { RewardService } from '../reward/reward.service';
+import { type RewardOwner, RewardService } from '../reward/reward.service';
 import { SOURCE_FACTS } from '../tokens';
 import type { WalletService } from '../wallet/wallet.service';
 import { RewardTriggerConsumer } from './reward-trigger.consumer';
@@ -61,7 +67,7 @@ function environment(raw?: string, urls: Partial<typeof legacyUrls> = legacyUrls
   });
 }
 
-function storage() {
+function storage(cappedRules = false) {
   const marked = new Set<string>();
   const processedEvent = {
     findUnique: jest.fn(
@@ -70,12 +76,21 @@ function storage() {
     ),
     create: jest.fn(async ({ data }: { data: { eventId: string } }) => marked.add(data.eventId)),
   };
-  let evaluation: unknown = null;
+  type Evaluation = Omit<RewardSourceEvaluation, 'evaluatedAt'>;
+  type FactKey = Pick<Evaluation, 'organizationId' | 'triggerEvent' | 'sourceReference'>;
+  const evaluations: Evaluation[] = [];
+  const sameFact = (key: FactKey) => (row: FactKey) =>
+    row.organizationId === key.organizationId &&
+    row.triggerEvent === key.triggerEvent &&
+    row.sourceReference === key.sourceReference;
   const rewardSourceEvaluation = {
-    findUnique: jest.fn(async () => evaluation),
-    createMany: jest.fn(async ({ data }: { data: unknown[] }) => {
-      evaluation = data[0];
-      return { count: 1 };
+    findUnique: jest.fn(
+      async ({ where }: { where: { organizationId_triggerEvent_sourceReference: FactKey } }) =>
+        evaluations.find(sameFact(where.organizationId_triggerEvent_sourceReference)) ?? null,
+    ),
+    createMany: jest.fn(async ({ data }: { data: Evaluation[] }) => {
+      evaluations.push(...data);
+      return { count: data.length };
     }),
   };
   const validFrom = new Date('2026-01-01T00:00:00Z');
@@ -87,34 +102,95 @@ function storage() {
     points: 5,
     condition: null,
     creditPerPointMinor: null,
-    periodCap: null,
-    periodType: null,
+    periodCap: cappedRules ? 6 : null,
+    periodType: cappedRules ? 'MONTH' : null,
     validFrom,
     validTo: null,
     status: 'ACTIVE',
     statusHistory: [{ id: 1n, status: 'ACTIVE', effectiveAt: validFrom }],
   };
+  const rules = [rule];
+  if (cappedRules) rules.push({ ...rule, id: 'rule-2', points: 7, periodCap: 9 });
+  const grants: Reward[] = [];
+  const owned = (scope: RewardOwner) => (row: RewardOwner) =>
+    row.organizationId === scope.organizationId && row.userId === scope.userId;
+  const zero = { totalPoints: 0, levelId: null, lifetimeCreditMinor: 0n };
+  let balance: (RewardOwner & typeof zero) | null = null;
+  type BalanceKey = { organizationId_userId: RewardOwner };
   const client = {
     $executeRaw: async () => 1,
-    $queryRaw: async () => [{ totalPoints: 0, levelId: null, lifetimeCreditMinor: 0n }],
+    $queryRaw: async () => [balance ?? zero],
     reward: {
-      findUnique: async () => null,
-      aggregate: async () => ({ _sum: { points: null } }),
-      create: jest.fn(),
+      findUnique: async ({
+        where,
+      }: {
+        where: {
+          organizationId: string;
+          ruleId_sourceReference: Pick<Reward, 'ruleId' | 'sourceReference'>;
+        };
+      }) => {
+        const key = where.ruleId_sourceReference;
+        return (
+          grants.find(
+            (row) =>
+              row.organizationId === where.organizationId &&
+              row.ruleId === key.ruleId &&
+              row.sourceReference === key.sourceReference,
+          ) ?? null
+        );
+      },
+      findMany: async ({
+        where,
+      }: {
+        where: RewardOwner | (FactKey & { ruleId: { in: string[] } });
+      }) => {
+        if ('userId' in where) return grants.filter(owned(where));
+        return grants
+          .filter(sameFact(where))
+          .filter((row) => where.ruleId.in.includes(row.ruleId))
+          .map((row) => ({
+            ...row,
+            rule: { periodType: rules.find((r) => r.id === row.ruleId)?.periodType },
+          }));
+      },
+      aggregate: jest.fn(
+        async ({ where }: { where: RewardOwner & Pick<Reward, 'ruleId' | 'periodKey'> }) => ({
+          _sum: {
+            points: grants
+              .filter(owned(where))
+              .filter((row) => row.ruleId === where.ruleId && row.periodKey === where.periodKey)
+              .reduce((sum, row) => sum + row.points, 0),
+          },
+        }),
+      ),
+      create: jest.fn(async ({ data }: { data: Reward }) => {
+        grants.push(data);
+      }),
     },
-    rewardBalance: { update: jest.fn() },
+    rewardBalance: {
+      update: jest.fn(
+        async ({ where, data }: { where: BalanceKey; data: { totalPoints: number } }) => {
+          balance = { ...where.organizationId_userId, ...zero, totalPoints: data.totalPoints };
+        },
+      ),
+      findUnique: async ({ where }: { where: BalanceKey }) =>
+        balance && owned(where.organizationId_userId)(balance) ? balance : null,
+    },
     rewardLevel: { findMany: async () => [] },
     processedEvent,
     rewardSourceEvaluation,
-    rewardRule: { findMany: jest.fn(async () => [rule]) },
+    rewardRule: { findMany: jest.fn(async () => rules) },
     rewardEvaluationCutover: { findUnique: async () => ({ cutoverAt: new Date(0) }) },
   };
   const managed = withCommitReporting({
     $transaction: async (work: (tx: typeof client) => Promise<unknown>) => work(client),
   });
-  const prisma = { client, transaction: managed.$transaction } as unknown as PrismaService;
+  const prisma = {
+    client: { ...client, $transaction: managed.$transaction },
+    transaction: managed.$transaction,
+  } as unknown as PrismaService;
   const enqueue = jest.fn();
-  return { client, prisma, enqueue, marked };
+  return { client, prisma, enqueue, marked, rules, evaluations, grants };
 }
 
 function fixture(
@@ -154,6 +230,187 @@ function fixture(
     prisma,
   };
 }
+
+describe('reward trigger redelivery after a partial grant', () => {
+  const owner = { recordedBy: 'USR_OWNER', recordedAt: event.occurredAt };
+  const history = (
+    rewards: RewardService,
+    organizationId = usage.organizationId,
+    userId = owner.recordedBy,
+  ) =>
+    runWithContext(
+      createSystemContext({
+        correlationId: event.correlationId,
+        organizationId,
+        userId,
+        callerService: 'economic-service',
+      }),
+      () => rewards.myRewards(10),
+    );
+
+  async function subscribe(state: ReturnType<typeof storage>) {
+    const instance = fixture(profile('rewards'), state, LegacyRewardService);
+    instance.sources.recorded(usage, owner);
+    await instance.consumer.onModuleInit();
+    const deliver = instance.build.mock.calls[0]?.[0];
+    if (!deliver) throw new Error('Missing reward handler');
+    return { ...instance, deliver };
+  }
+
+  async function interrupted() {
+    const state = storage(true);
+    const first = await subscribe(state);
+    // The database need not return candidates in the saved selection order.
+    state.rules.reverse();
+    // Fail before the second rule writes. The integration test also fails after its writes.
+    state.client.reward.aggregate
+      .mockResolvedValueOnce({ _sum: { points: 0 } })
+      .mockRejectedValueOnce(new Error('synthetic cap lookup interruption'));
+    await expect(first.deliver(event)).rejects.toMatchObject({
+      permanent: false,
+      outcomes: [{ kind: 'GRANTED', ruleId: 'rule-1', points: 5 }],
+      failures: [{ ruleId: 'rule-2' }],
+    });
+    expect(state.marked.size).toBe(0);
+    const partial = await history(first.rewards);
+    expect(partial).toMatchObject({
+      balance: { totalPoints: 5 },
+      rewards: [{ ruleId: 'rule-1', points: 5, periodKey: '2026-10' }],
+    });
+    await first.consumer.stop();
+    state.rules.reverse();
+    return { state, partial };
+  }
+
+  it('resumes only the saved rules and consumes both monthly caps exactly once across restarts', async () => {
+    const { state, partial } = await interrupted();
+    const resumed = await subscribe(state);
+    const [firstRule] = state.rules;
+    if (!firstRule) throw new Error('Missing first rule');
+    state.rules.push({ ...firstRule, id: 'late-rule' });
+    await expect(resumed.deliver(event)).resolves.toBeUndefined();
+    expect(state.marked).toEqual(new Set([event.eventId]));
+    const complete = await history(resumed.rewards);
+    expect(complete).toMatchObject({
+      balance: { totalPoints: 12, lifetimeCreditMinor: 0n },
+      rewards: [partial.rewards[0], { ruleId: 'rule-2', points: 7, periodKey: '2026-10' }],
+    });
+    for (const other of [
+      await history(resumed.rewards, 'ORG_B'),
+      await history(resumed.rewards, usage.organizationId, 'USR_OTHER'),
+    ]) {
+      expect(other).toMatchObject({ balance: null, rewards: [] });
+    }
+    await resumed.consumer.stop();
+
+    const replay = await subscribe(state);
+    await expect(replay.deliver(event)).resolves.toBe('SKIPPED');
+    await expect(replay.deliver({ ...event, eventId: 'new-envelope' })).resolves.toBe('SKIPPED');
+    expect(await history(replay.rewards)).toEqual(complete);
+    expect(state.client.reward.create).toHaveBeenCalledTimes(2);
+    expect(state.client.rewardBalance.update).toHaveBeenCalledTimes(2);
+    expect(state.enqueue).toHaveBeenCalledTimes(2);
+    expect(state.client.rewardSourceEvaluation.createMany).toHaveBeenCalledTimes(1);
+    expect(resumed.sources.calls).toHaveLength(1);
+    expect(replay.sources.calls).toHaveLength(0);
+
+    state.rules.pop();
+    for (const id of ['next', 'exhausted']) {
+      const payload = { ...usage, usageRecordId: id };
+      replay.sources.recorded(payload, owner);
+      await replay.deliver({ ...event, eventId: id, aggregateId: id, payload });
+    }
+    expect(await history(replay.rewards)).toMatchObject({
+      balance: { totalPoints: 15 },
+      rewards: [
+        ...complete.rewards,
+        { ruleId: 'rule-1', sourceReference: 'next', points: 1 },
+        { ruleId: 'rule-2', sourceReference: 'next', points: 2 },
+      ],
+    });
+    await replay.consumer.stop();
+  });
+
+  it.each([0, 1])(
+    'does not acknowledge an incomplete lookup returning %i saved rules',
+    async (count) => {
+      const { state, partial } = await interrupted();
+      const resumed = await subscribe(state);
+      state.client.rewardRule.findMany.mockResolvedValueOnce(state.rules.slice(0, count));
+      await expect(resumed.deliver(event)).rejects.toMatchObject({ permanent: false });
+      expect(state.marked.size).toBe(0);
+      expect(await history(resumed.rewards)).toEqual(partial);
+      await expect(resumed.deliver(event)).resolves.toBeUndefined();
+      expect((await history(resumed.rewards)).balance?.totalPoints).toBe(12);
+      expect(state.enqueue).toHaveBeenCalledTimes(2);
+      await resumed.consumer.stop();
+    },
+  );
+
+  it('leaves an evaluated source with an empty selection unprocessed', async () => {
+    const { state, partial } = await interrupted();
+    const [evaluation] = state.evaluations;
+    if (!evaluation) throw new Error('Missing evaluation');
+    evaluation.ruleIds = [];
+    const resumed = await subscribe(state);
+    await expect(resumed.deliver(event)).rejects.toThrow('no recorded rules');
+    expect(resumed.grant).not.toHaveBeenCalled();
+    expect(state.marked.size).toBe(0);
+    expect(await history(resumed.rewards)).toEqual(partial);
+    await resumed.consumer.stop();
+  });
+
+  it('can finish an older evaluation with only a committed owner and month as evidence', async () => {
+    const { state, partial } = await interrupted();
+    const [evaluation] = state.evaluations;
+    const [grant] = state.grants;
+    if (!evaluation || !grant) throw new Error('Missing partial grant');
+    evaluation.subjectUserId = null;
+    evaluation.occurredAt = null;
+    grant.occurredAt = null;
+    const resumed = await subscribe(state);
+    await expect(resumed.deliver(event)).resolves.toBeUndefined();
+    expect(await history(resumed.rewards)).toMatchObject({
+      balance: { totalPoints: 12 },
+      rewards: [partial.rewards[0], { ruleId: 'rule-2', points: 7 }],
+    });
+    expect(state.enqueue).toHaveBeenCalledTimes(2);
+    expect(state.marked).toEqual(new Set([event.eventId]));
+    await resumed.consumer.stop();
+  });
+
+  it.each([
+    { change: { recordedBy: 'USR_OTHER' }, legacy: false },
+    { change: { recordedBy: 'SYSTEM' }, legacy: false },
+    { change: { recordedAt: '2026-11-03T10:00:00.000Z' }, legacy: false },
+    { change: { recordedBy: 'USR_OTHER' }, legacy: true },
+    { change: { recordedAt: '2026-10-04T10:00:00.000Z' }, legacy: true },
+    { change: { recordedAt: '2026-11-03T10:00:00.000Z' }, legacy: true, periodOnly: true },
+  ])('refuses changed owner facts on redelivery (%#)', async ({ change, legacy, periodOnly }) => {
+    const { state, partial } = await interrupted();
+    if (legacy) {
+      const [evaluation] = state.evaluations;
+      if (!evaluation) throw new Error('Missing evaluation');
+      evaluation.subjectUserId = null;
+      evaluation.occurredAt = null;
+    }
+    if (periodOnly) {
+      const [grant] = state.grants;
+      if (!grant) throw new Error('Missing partial grant');
+      grant.occurredAt = null;
+    }
+    const resumed = await subscribe(state);
+    resumed.sources.recorded(usage, { ...owner, ...change });
+    await expect(resumed.deliver(event)).rejects.toMatchObject({
+      reason: DLQ_REASONS.SOURCE_UNCONFIRMED,
+    });
+    expect(resumed.grant).not.toHaveBeenCalled();
+    expect(state.marked.size).toBe(0);
+    expect(await history(resumed.rewards)).toEqual(partial);
+    expect(state.enqueue).toHaveBeenCalledTimes(1);
+    await resumed.consumer.stop();
+  });
+});
 
 describe('provincial reward grants', () => {
   it.each([
