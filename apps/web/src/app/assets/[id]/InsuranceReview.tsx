@@ -1753,7 +1753,7 @@ function ReceiptPairResult({
   );
 }
 
-type EarlierRenewalsProps = {
+type EarlierReceiptsProps = {
   review: ReceiptScope;
   samples: Labels;
   slot: string;
@@ -1761,18 +1761,19 @@ type EarlierRenewalsProps = {
   policyLabel?: string;
 };
 
-function EarlierRenewals(props: EarlierRenewalsProps): ReactElement | null {
+function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
   const { slot, pendingReference, review } = props;
+  const [open, setOpen] = useState(false);
   const raw = useSyncExternalStore(
     subscribeToReceipts,
     () => receiptSnapshot(slot, pendingReference),
     () => null,
   );
-  if (!raw || review.renewalPolicyId === null || !isReference(pendingReference)) return null;
+  if (!raw || !isReference(pendingReference)) return null;
   const references = receiptReferences(raw).filter((ref) => ref !== pendingReference);
   if (!references.length) return null;
   // Discard verified terms on any change to the pending request or saved list.
-  return (
+  const list = (
     <EarlierReceiptList
       key={JSON.stringify([
         slot,
@@ -1785,6 +1786,18 @@ function EarlierRenewals(props: EarlierRenewalsProps): ReactElement | null {
       references={references}
     />
   );
+  // Keep the pending sale retry primary when there is no pair to compare.
+  if (review.renewalPolicyId !== null || references.length > 1) return list;
+  return (
+    <details
+      dir="rtl"
+      className="min-w-0 rounded-lg border border-border p-3 text-sm"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="cursor-pointer font-medium">رسید قبلی خرید بیمهٔ جدید</summary>
+      {open && list}
+    </details>
+  );
 }
 
 function EarlierReceiptList({
@@ -1794,7 +1807,7 @@ function EarlierReceiptList({
   pendingReference,
   policyLabel = '',
   references,
-}: EarlierRenewalsProps & { references: string[] }): ReactElement {
+}: EarlierReceiptsProps & { references: string[] }): ReactElement {
   const isActive = useReceiptScopeActive();
   const [lookup, check, busy] = useActionState<ReceiptLookup | null, ReceiptSelection>(
     async (previous, selection) => {
@@ -1823,14 +1836,20 @@ function EarlierReceiptList({
   const single = !busy && lookup?.kind === 'SINGLE' ? lookup : null;
   const result = single?.result;
   const opened = result?.kind === 'SIMULATED' ? single?.reference : undefined;
+  const renewal = review.renewalPolicyId !== null;
+  const titlePrefix = renewal
+    ? 'مشاهدهٔ رسید قبلی تمدید شمارهٔ '
+    : 'مشاهدهٔ رسید قبلی خرید بیمهٔ جدید شمارهٔ ';
   return (
     <div dir="rtl" aria-live="polite" className="mt-3 flex flex-col items-start gap-2">
       <p className="text-sm">
-        این رسیدها مربوط به تمدیدهای آزمایشی قبلی‌اند و نتیجهٔ درخواست در انتظار را نشان نمی‌دهند.
+        {renewal
+          ? 'این رسیدها مربوط به تمدیدهای آزمایشی قبلی‌اند و نتیجهٔ درخواست در انتظار را نشان نمی‌دهند.'
+          : 'این رسیدها شبیه‌سازی‌های قبلی خرید بیمهٔ جدید را نشان می‌دهند. نتیجهٔ درخواست در انتظار هنوز مشخص نیست.'}
       </p>
       {references.map((reference, index) => {
         const number = toPersianDigits(String(index + 1));
-        const title = 'مشاهدهٔ رسید قبلی تمدید شمارهٔ ' + number;
+        const title = titlePrefix + number;
         const compare = 'مقایسه با رسید شمارهٔ ' + number;
         return (
           <div key={reference} className="flex flex-col items-start gap-2">
@@ -2128,8 +2147,8 @@ function ReceiptHistory({
         >
           {pending ? 'در حال بررسی وضعیت…' : label}
         </Button>
-        {renewal && result?.kind === 'RECEIPT_RETRY' && result.statusRetry && (
-          <EarlierRenewals
+        {result?.kind === 'RECEIPT_RETRY' && result.statusRetry && (
+          <EarlierReceipts
             review={review}
             samples={samples}
             slot={slot}
@@ -2844,8 +2863,8 @@ function OfferReview({
             </Button>
           </form>
         )}
-        {!pending && renewal && slot && state.kind === 'RETRY' && state.statusRetry && (
-          <EarlierRenewals
+        {!pending && slot && state.kind === 'RETRY' && state.statusRetry && (
+          <EarlierReceipts
             review={review}
             samples={samples}
             slot={slot}
