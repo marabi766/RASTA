@@ -16,7 +16,7 @@ const reopenedAt = '2026-10-10T12:00:00.000Z';
 export const payment = 'PAY-A-1';
 export const otherPayment = 'PAY-A-2';
 export const queuePath = '/v1/payment-intents/reconciliation/escalated';
-const detailPath = `/v1/payment-intents/${payment}/reconciliation`;
+export const detailPath = `/v1/payment-intents/${payment}/reconciliation`;
 export const requeuePath = detailPath + '/requeue';
 const task = {
   id: 'PRT_' + '2'.repeat(26),
@@ -122,16 +122,31 @@ const credit = {
   settlement: null,
   createdBy: 'private-actor',
 };
+// Keep the journal and payment fixed when testing the original posting.
+// The two amounts would compare equal if converted to a JavaScript number.
+const shortAmount = (BigInt(amountMinor) - 1n).toString();
+const credits = {
+  matching: credit,
+  denied: { ...credit, message: 'private-denial' },
+  foreign: { ...credit, organizationId: STRANGER },
+  differentPayment: { ...credit, sourceReference: otherPayment },
+  shortByOneRial: { ...credit, grossAmountMinor: shortAmount, netAmountMinor: shortAmount },
+};
 // ADR-064 separates provider confirmation from the ledger reversal. These are
 // pinned gateway reads, not a local implementation of a payment processor.
 export const refundJournalPostedAt = '2026-10-10T11:04:00.000Z';
 const refundedAt = '2026-10-10T11:05:00.000Z';
 const refunded = { ...captured, status: 'REFUNDED', failureReason: null, refundedAt };
+const closedCase = {
+  ...receipt,
+  status: 'DONE',
+  resolution: 'REFUNDED',
+  resolvedBy: 'private-resolver',
+  doneAt: refundedAt,
+};
 const snapshots = {
   delayed: captured,
   unknown: captured,
-  creditDenied: captured,
-  creditForeign: captured,
   reversing: { ...captured, failureReason: 'REFUNDED_NOT_REVERSED' },
   refunded,
   refundedWithoutJournal: refunded,
@@ -144,6 +159,7 @@ export interface Portal {
   reads: string[];
   paymentReads: string[];
   pinPayment(snapshot: keyof typeof snapshots): void;
+  pinCredit(snapshot: keyof typeof credits): void;
   writes: { path: string; key: string | undefined; body: unknown }[];
   committed: ReadonlyMap<string, string>;
   removeSelected(): void;
@@ -159,6 +175,7 @@ async function serve(
   const reads: Portal['reads'] = [];
   const paymentReads: string[] = [];
   let snapshot: keyof typeof snapshots | undefined;
+  let creditSnapshot: keyof typeof credits = 'matching';
   const writes: Portal['writes'] = [];
   const committed = new Map<string, string>();
   let phase: 'original' | 'absent' | 'reopened' = 'original';
@@ -197,13 +214,13 @@ async function serve(
         typeof body.reason !== 'string'
       )
         return reply({}, 400);
-      // Commit before losing the response. Reads lag until the same command is replayed.
+      // The write commits before the response is lost. Subsequent reads see that commit.
       if (!committed.has(key)) {
         committed.set(key, body.reason);
+        phase = 'absent';
         return reply({}, 504);
       }
       if (committed.get(key) !== body.reason) return reply({}, 409);
-      phase = 'absent';
       return reply(receipt);
     }
     if (path.includes('/reconciliation')) reads.push(path);
@@ -237,10 +254,7 @@ async function serve(
             return reply({ ...intent, refundJournal: 'POSTED' });
           return reply(intent);
         case creditPath:
-          if (snapshot === 'creditDenied')
-            return reply({ ...credit, message: 'private-denial' }, 403);
-          if (snapshot === 'creditForeign') return reply({ ...credit, organizationId: STRANGER });
-          return reply(credit);
+          return reply(credits[creditSnapshot], creditSnapshot === 'denied' ? 403 : 200);
       }
     }
     switch (path) {
@@ -262,13 +276,16 @@ async function serve(
               ? [other]
               : [{ ...task, paymentIntentId: payment, escalatedAt: current }, other],
         });
-      case detailPath:
+      case detailPath: {
+        // Case closure is observable even when the payment lacks a posted journal.
+        const intent = snapshot && snapshots[snapshot];
+        const requeued = intent?.status === 'REFUNDED' ? closedCase : receipt;
         return reply({
           paymentIntentId: payment,
-          failureReason: 'private-failure',
+          failureReason: intent ? intent.failureReason : 'private-failure',
           task:
             phase === 'absent'
-              ? receipt
+              ? requeued
               : { ...detail, escalatedAt: current, nextAttemptAt: current },
           resolutions: [rejected],
           requeues:
@@ -282,6 +299,7 @@ async function serve(
                   createdAt: requeuedAt,
                 })),
         });
+      }
       default:
         return reply({}, 404);
     }
@@ -333,8 +351,11 @@ async function serve(
           (next === 'reversing' || snapshots[next].status === 'REFUNDED') &&
           (phase !== 'absent' || committed.size !== 1)
         )
-          throw new Error('Expected one acknowledged requeue before reconciliation');
+          throw new Error('Expected one committed requeue before reconciliation');
         snapshot = next;
+      },
+      pinCredit(next) {
+        creditSnapshot = next;
       },
       writes,
       committed,
