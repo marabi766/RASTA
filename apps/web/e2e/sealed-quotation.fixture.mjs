@@ -5,9 +5,10 @@ import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
-
+import { isDeepStrictEqual } from 'node:util';
 import { env, argv, exit } from 'node:process';
 import { writeSync } from 'node:fs';
+import { auditHandler } from './sealed-quotation.audit.mjs';
 
 function report(value) {
   writeSync(3, JSON.stringify(value) + '\n');
@@ -35,25 +36,48 @@ function matches(row, where) {
   return Object.entries(where).every(([key, value]) => {
     if (value instanceof Date)
       return row[key] instanceof Date && row[key].getTime() === value.getTime();
+    if (value?.lte instanceof Date) return row[key] instanceof Date && row[key] <= value.lte;
+    if (value?.equals !== undefined) {
+      const field = (value.path ?? []).reduce((item, part) => item?.[part], row[key]);
+      return isDeepStrictEqual(field, value.equals);
+    }
     if (key === 'OR' && Array.isArray(value)) return value.some((part) => matches(row, part));
     if (Array.isArray(value?.in)) return value.in.includes(row[key]);
     return Object.hasOwn(row, key) && row[key] === value;
   });
 }
 
-// Single writer, first revision only. Keep the Prisma tenant extension in the path.
+const suppliers = ['ORG-B', 'ORG-D', 'ORG-E'];
+const buyers = ['USR-APITEST-12345680', 'USR-APITEST-12345683'];
+const putStatuses = [];
+
+// Mirror only the named columns of the receipt read, including nulls from its left joins.
+function columns(row, names) {
+  return Object.fromEntries(names.map((name) => [name, row?.[name] ?? null]));
+}
+
+// Single writer. Keep the Prisma tenant extension in the path.
 // This does not exercise PostgreSQL constraints, lock contention or durability.
-let successfulPuts = 0;
-async function storage(database) {
+async function storage(database, advanceClock) {
   const { PrismaService } = load(
     '../../../services/procurement-service/dist/prisma/prisma.service',
   );
   const { criteriaDigest } = load('../../../services/procurement-service/dist/rfq/dto');
+  const { EnvKekProvider } = load('../../../services/procurement-service/dist/rfq/key-provider');
   const { generateSealingKeyPair } = load('@rasta/sealing');
-  const { publicKeyPem, privateKeyDer } = await generateSealingKeyPair();
-  privateKeyDer.fill(0);
+  const { QUOTATION_SEALING } = load(
+    '../../../services/procurement-service/dist/quotation/sealing',
+  );
   const scope = { organizationId: 'ORG-A', rfqId: 'RFQ_01H00000000000000000000000' };
-  const invitation = { ...scope, supplierOrganizationId: 'ORG-B' };
+  const keyId = 'fixture';
+  const keys = new EnvKekProvider(env.PROCUREMENT_RFQ_KEKS, env.PROCUREMENT_RFQ_KEK_CURRENT);
+  const { publicKeyPem, privateKeyDer } = await generateSealingKeyPair();
+  const wrapped = keys.wrap(privateKeyDer, { rfqId: scope.rfqId, keyId });
+  privateKeyDer.fill(0);
+  const invitations = suppliers.map((supplierOrganizationId) => ({
+    ...scope,
+    supplierOrganizationId,
+  }));
   const criterion = {
     ...scope,
     position: 1,
@@ -63,50 +87,89 @@ async function storage(database) {
     scoringMethod: 'MANUAL_SCORE',
     maxScore: 10,
   };
-  const rfq = {
+  const published = {
     id: scope.rfqId,
     organizationId: scope.organizationId,
-    aggregationId: 'AGG-1',
+    aggregationId: 'AGG_' + '5'.repeat(26),
     productId: 'product-marker',
     procurementNature: 'INQUIRY',
     status: 'PUBLISHED',
     totalQuantity: 3,
     version: 1,
     issuedAt: new Date(Date.now() - 60_000),
-    quotationClosingAt: new Date(Date.now() + 3_600_000),
-    invitationCount: 1,
+    // Keep the simulated deadline inside the portal's signed replay window.
+    quotationClosingAt: new Date(Date.now() + 2 * 60_000),
+    closedAt: null,
+    closedBy: null,
+    cancelledAt: null,
+    issuedBy: buyers[0],
+    issuedCorrelationId: 'fixture-issue',
+    updatedAt: new Date(),
+    invitationCount: invitations.length,
     criteriaCount: 1,
     criteriaDigest: criteriaDigest([criterion]),
-    keyId: 'fixture',
+    keyId,
+    kekId: wrapped.kekId,
+    wrapNonce: wrapped.nonce,
+    wrapTag: wrapped.tag,
+    wrappedPrivateKey: wrapped.ciphertext,
     publicKeyPem,
   };
   const rows = {
     sequences: [],
-    Rfq: [rfq],
+    Rfq: [published],
     RfqCriterion: [criterion],
-    RfqInvitation: [invitation],
+    RfqInvitation: invitations,
     Quotation: [],
     QuotationReceipt: [],
     IdempotencyKey: [],
     OutboxMessage: [],
   };
+  const invitedSupplier = (supplierOrganizationId) =>
+    rows.RfqInvitation.find((row) => matches(row, { ...scope, supplierOrganizationId }));
   const db = new PrismaService(database).client.$extends({
     query: {
       $allModels: {
-        async $allOperations({ model, operation, args: { where, data } }) {
+        async $allOperations({ model, operation, args: { where, data, orderBy, take } }) {
           const table = rows[model];
           const selected = (row) => matches(row, where);
-          if (table && operation === 'findFirst') return table.find(selected) ?? null;
-          if (table && operation === 'findMany') return table.filter(selected);
+          if (model === 'Quotation' && operation === 'count') return table.filter(selected).length;
+          if (model === 'IdempotencyKey' && operation === 'createMany') {
+            for (const row of data) {
+              const { organizationId, endpoint, key } = row;
+              if (table.some((existing) => matches(existing, { organizationId, endpoint, key })))
+                throw new Error('Duplicate fixture key');
+              table.push({ ...row });
+            }
+            return { count: data.length };
+          }
+          if (table && ['findFirst', 'findMany'].includes(operation)) {
+            const found = table.filter(selected);
+            // Prisma permits several sort keys. Apply stable sorts, least significant first.
+            for (const order of [orderBy ?? {}].flat().reverse())
+              for (const [key, sort] of Object.entries(order).reverse())
+                found.sort((a, b) => {
+                  if (a[key] === b[key]) return 0;
+                  return (a[key] < b[key] ? -1 : 1) * (sort === 'asc' ? 1 : -1);
+                });
+            const result = found.slice(0, take).map((row) => ({ ...row }));
+            return operation === 'findFirst' ? (result[0] ?? null) : result;
+          }
           if (
             operation === 'create' &&
             ['Quotation', 'QuotationReceipt', 'IdempotencyKey', 'OutboxMessage'].includes(model)
           ) {
-            const saved = model === 'Quotation' ? { withdrawnAt: null, ...data } : data;
+            const saved = { ...data };
+            if (model === 'Quotation') saved.withdrawnAt ??= null;
+            // Prisma reads the allocated stream sequence back from a bigint column.
+            if (model === 'OutboxMessage') saved.streamSeq = BigInt(data.streamSeq);
             table.push(saved);
             return saved;
           }
-          if (model === 'IdempotencyKey' && ['updateMany', 'deleteMany'].includes(operation)) {
+          if (
+            (model === 'IdempotencyKey' && operation === 'deleteMany') ||
+            (['IdempotencyKey', 'Quotation', 'Rfq'].includes(model) && operation === 'updateMany')
+          ) {
             const affected = table.filter(selected);
             for (const row of affected) {
               if (operation === 'updateMany') Object.assign(row, data);
@@ -141,13 +204,33 @@ async function storage(database) {
     },
     $queryRaw(parts, ...values) {
       const sql = parts.join('?');
+      const [rfq] = rows.Rfq;
       const [organizationId, rfqId, supplierOrganizationId] = values;
       if (sql.includes('set_config')) return [];
+      // The service locks the scoped rows before comparing them to the audit chain.
+      if (sql.includes('WHERE organization_id=? AND rfq_id=? ORDER BY')) {
+        const inRfq = (row) => matches(row, { organizationId, rfqId });
+        if (sql.startsWith('SELECT id FROM quotation ')) return rows.Quotation.filter(inRfq);
+        if (sql.startsWith('SELECT seq FROM quotation_receipt '))
+          return rows.QuotationReceipt.filter(inRfq);
+        if (sql.startsWith('SELECT position FROM rfq_criterion '))
+          return rows.RfqCriterion.filter(inRfq);
+      }
+      if (
+        sql.includes(
+          'FROM idempotency_key WHERE organization_id=? AND endpoint=? ORDER BY key FOR SHARE',
+        )
+      )
+        return rows.IdempotencyKey.filter((row) =>
+          matches(row, { organizationId, endpoint: values[1] }),
+        );
       if (
         sql.includes('FROM rfq') &&
         sql.includes('WHERE organization_id = ? AND id = ? FOR UPDATE')
       )
-        return rows.Rfq.filter((row) => matches(row, { organizationId, id: rfqId }));
+        return rows.Rfq.filter((row) => matches(row, { organizationId, id: rfqId })).map((row) => ({
+          ...row,
+        }));
       if (sql.includes('AS held')) {
         const [, endpoint, key, claimToken] = values;
         return rows.IdempotencyKey.filter((row) =>
@@ -157,34 +240,46 @@ async function storage(database) {
       if (
         sql.includes('WHERE i.supplier_organization_id = ?') &&
         sql.includes('r.organization_id = i.organization_id')
-      )
-        return organizationId === invitation.supplierOrganizationId &&
+      ) {
+        const invitation = invitedSupplier(organizationId);
+        return invitation &&
           (!values[1] || values[1] === rfq.status) &&
           (!values[3] || rfq.id < values[3])
           ? [invitation]
           : [];
+      }
       if (
         sql.includes('AS invited') &&
         sql.includes('WHERE r.id = ? AND (r.organization_id = ? OR i.rfq_id IS NOT NULL)')
       ) {
-        const [caller, allowed, , id, owner] = values;
-        const invited = caller === invitation.supplierOrganizationId;
+        const [caller, allowed, endpoint, id, owner] = values;
+        const invitation = invitedSupplier(caller);
+        const invited = Boolean(invitation);
         if (id !== rfq.id || caller !== owner || (!invited && owner !== rfq.organizationId))
           return [];
         const quote =
           allowed && invited ? rows.Quotation.find((row) => matches(row, invitation)) : undefined;
         const link =
           quote &&
-          rows.QuotationReceipt.find((row) =>
-            matches(row, {
-              ...scope,
-              quotationId: quote.id,
-              revision: quote.revision,
-              receivedAt: quote.receivedAt,
-              seq: 1,
-              contentCommitment: quote.contentCommitment,
-              ciphertextSha256: quote.ciphertextSha256,
-            }),
+          rows.QuotationReceipt.find(
+            (row) =>
+              matches(row, {
+                ...scope,
+                quotationId: quote.id,
+                revision: quote.revision,
+                receivedAt: quote.receivedAt,
+                contentCommitment: quote.contentCommitment,
+                ciphertextSha256: quote.ciphertextSha256,
+              }) &&
+              (row.seq === 1 ||
+                rows.QuotationReceipt.some((previous) =>
+                  matches(previous, { ...scope, seq: row.seq - 1, receipt: row.previousReceipt }),
+                )),
+          );
+        const proof =
+          quote &&
+          rows.IdempotencyKey.find((row) =>
+            matches(row, { organizationId: scope.organizationId, endpoint, key: quote.id }),
           );
         return [
           {
@@ -193,20 +288,27 @@ async function storage(database) {
             issuedAt: rfq.issuedAt,
             quotationClosingAt: rfq.quotationClosingAt,
             quotationId: quote?.id ?? null,
-            status: null,
-            revision: null,
-            receivedAt: null,
-            withdrawnAt: null,
-            updatedAt: null,
-            updatedBy: null,
-            contentCommitment: null,
-            receipt: null,
-            seq: null,
-            previousReceipt: null,
-            ciphertextSha256: null,
-            key: null,
-            ...quote,
-            ...link,
+            ...columns(quote, [
+              'status',
+              'revision',
+              'receivedAt',
+              'withdrawnAt',
+              'updatedAt',
+              'updatedBy',
+              'contentCommitment',
+            ]),
+            ...columns(link, ['receipt', 'seq', 'previousReceipt', 'ciphertextSha256']),
+            ...columns(proof, [
+              'key',
+              'endpoint',
+              'claimToken',
+              'requestHash',
+              'state',
+              'responseStatus',
+              'createdAt',
+              'expiresAt',
+            ]),
+            responseBody: proof ? proof.responseBody === true : null,
           },
         ];
       }
@@ -216,19 +318,32 @@ async function storage(database) {
         sql.includes('i.rfq_id = r.id')
       ) {
         if (sql.includes('WHERE r.id = ? AND i.supplier_organization_id = ?'))
-          return values[0] === rfq.id && values[1] === invitation.supplierOrganizationId
+          return values[0] === rfq.id && invitedSupplier(values[1])
             ? [{ ...rfq, supplierOrganizationId: values[1] }]
             : [];
         if (
           sql.includes('WHERE r.organization_id = ? AND r.id = ?') &&
           sql.includes('AND i.supplier_organization_id = ?')
-        )
-          return matches(invitation, { organizationId, rfqId, supplierOrganizationId }) &&
+        ) {
+          const invitation = invitedSupplier(supplierOrganizationId);
+          return invitation &&
+            matches(invitation, { organizationId, rfqId, supplierOrganizationId }) &&
+            rfq.status === 'PUBLISHED' &&
             rfq.issuedAt <= values[3] &&
             values[4] < rfq.quotationClosingAt &&
-            values[5] === null
+            (values[5] === null ||
+              rows.Quotation.some(
+                (quote) =>
+                  matches(quote, { ...invitation, id: values[6] }) &&
+                  rfq.issuedAt <= quote.submittedAt &&
+                  quote.submittedAt <= quote.receivedAt &&
+                  (quote.revision > 1 || +quote.submittedAt === +quote.receivedAt) &&
+                  +quote.receivedAt === +quote.updatedAt &&
+                  quote.receivedAt <= values[7],
+              ))
             ? [invitation]
             : [];
+        }
       }
       if (
         sql.includes('FROM rfq_criterion') &&
@@ -242,7 +357,7 @@ async function storage(database) {
       )
         return rows.Quotation.filter((row) =>
           matches(row, { organizationId, rfqId, supplierOrganizationId }),
-        );
+        ).map((row) => ({ ...row }));
       throw new Error('Unsupported fixture query ' + sql.slice(0, 90));
     },
   };
@@ -258,28 +373,61 @@ async function storage(database) {
         Boolean(row.responseBody.correlationId),
     );
   }
+  const events = (...names) =>
+    rows.OutboxMessage.filter(
+      (row) =>
+        row.organizationId === scope.organizationId &&
+        row.aggregateId === scope.rfqId &&
+        names.includes(row.eventName),
+    );
   process.on('message', (command) => {
-    if (command === 'evidence')
+    if (command === 'deadline') {
+      advanceClock(published.quotationClosingAt);
+      report('deadline');
+    }
+    if (command === 'evidence') {
+      const current = rows.Quotation.find((row) =>
+        matches(row, { ...scope, supplierOrganizationId: suppliers[0] }),
+      );
       report({
         quotations: rows.Quotation.length,
         receipts: rows.QuotationReceipt.length,
-        revision: rows.Quotation[0]?.revision,
-        receipt: rows.QuotationReceipt[0]?.receipt,
+        revision: current?.revision,
+        history: rows.QuotationReceipt.filter((link) =>
+          matches(link, { ...scope, quotationId: current?.id }),
+        ).map((link) => columns(link, ['quotationId', 'revision', 'receipt', 'previousReceipt'])),
         completed: rows.IdempotencyKey.filter(
           (row) =>
             row.state === 'COMPLETED' &&
-            row.organizationId === invitation.supplierOrganizationId &&
+            row.organizationId === suppliers[0] &&
             row.endpoint === 'PUT /v1/rfqs/{id}/quotations/mine',
         ).length,
-        supplierRead: audited('READ_OWN_RECEIPT', invitation.supplierOrganizationId),
+        supplierRead: audited('READ_OWN_RECEIPT', suppliers[0]),
         buyerRead: audited('READ_BUYER_QUOTATIONS', scope.organizationId),
-        successfulPuts,
-        submitted: rows.OutboxMessage.filter((row) => row.eventName === 'QUOTATION_SUBMITTED')
-          .length,
+        putStatuses,
+        submitted: events('QUOTATION_SUBMITTED').length,
+        revised: events('QUOTATION_REVISED').length,
+        withdrawn: events('QUOTATION_WITHDRAWN').length,
       });
+    }
+    if (command === 'opening') {
+      const endpoint = 'internal:rfq-qualification-head:v1:' + scope.rfqId;
+      report({
+        opened: events('QUOTATIONS_OPENED').map(({ payload: { payload } }) => {
+          const { proposedBy, actorId, quotationCount } = payload;
+          return { proposedBy, actorId, quotationCount };
+        }),
+        evaluation: rows.IdempotencyKey.filter((row) =>
+          matches(row, { organizationId: scope.organizationId, endpoint, state: 'COMPLETED' }),
+        )
+          .map((row) => row.key)
+          .sort(),
+      });
+    }
   });
   return {
     client,
+    audit: { scope, events, genesis: QUOTATION_SEALING.genesisReceipt(scope.rfqId) },
     stop: async () => {},
     assertRuntimeRole: () => {},
     async transaction(work) {
@@ -302,7 +450,8 @@ async function services() {
   load('reflect-metadata');
   const { Test } = load('@nestjs/testing');
   const { VersioningType } = load('@nestjs/common');
-  const { OutboxRelay, OutboxPurgeScheduler, installNestLogger } = load('@rasta/nest-common');
+  const { OutboxRelay, OutboxPurgeScheduler, installNestLogger, InternalTokenService } =
+    load('@rasta/nest-common');
   const { AppModule } = load('../../../services/procurement-service/dist/app.module');
   const { AggregationWindowSweeper } = load(
     '../../../services/procurement-service/dist/demand/aggregation-window.sweeper',
@@ -323,7 +472,8 @@ async function services() {
   const { ENV, SUPPLIER_STANDING } = load('../../../services/procurement-service/dist/tokens');
 
   const { SERVICE_NAMES } = load('../../../services/api-gateway/dist/config/routes');
-  const now = new Date();
+  let deadline;
+  const clock = { now: () => deadline ?? new Date() };
   for (const service of SERVICE_NAMES)
     env[service.toUpperCase() + '_SERVICE_URL'] = 'http://127.0.0.1:1';
   const database = 'postgresql://127.0.0.1:1/fixture';
@@ -341,6 +491,13 @@ async function services() {
     KAFKA_ALLOW_PLAINTEXT: 'true',
     KAFKA_BROKERS: '127.0.0.1:1',
   });
+  const store = await storage(database, (at) => {
+    deadline = at;
+  });
+  const audit = createServer();
+  audit.listen(0, '127.0.0.1');
+  await once(audit, 'listening');
+  env.AUDIT_SERVICE_URL = 'http://127.0.0.1:' + audit.address().port;
   const builder = Test.createTestingModule({
     imports: [
       AppModule.forRoot(
@@ -349,11 +506,13 @@ async function services() {
     ],
   })
     .overrideProvider(PrismaService)
-    .useValue(await storage(database))
+    .useValue(store)
     .overrideProvider(SUPPLIER_STANDING)
     .useValue({
       async fetchStanding(organizationId) {
-        if (organizationId !== 'ORG-B') throw new Error('Unexpected supplier standing lookup');
+        if (!suppliers.includes(organizationId))
+          throw new Error('Unexpected supplier standing lookup');
+        const now = clock.now();
         return {
           organizationId,
           contractingApprovedAt: null,
@@ -369,15 +528,15 @@ async function services() {
     )
     .useValue({
       async read(userId) {
-        if (userId !== 'USR-APITEST-12345680') throw new Error('Unexpected identity lookup');
+        if (!buyers.includes(userId)) throw new Error('Unexpected identity lookup');
         return {
-          asOf: now.toISOString(),
+          asOf: clock.now().toISOString(),
           memberships: [{ organizationId: 'ORG-A', roles: ['ORGANIZATION_ADMIN'] }],
         };
       },
     })
     .overrideProvider(DatabaseClock)
-    .useValue({ now: () => now });
+    .useValue(clock);
   for (const provider of [
     load('../../../services/procurement-service/dist/app.module').ProcurementUpkeep,
     load('../../../services/procurement-service/dist/policy/policy-reconciliation')
@@ -394,6 +553,7 @@ async function services() {
   const procurement = (await builder.compile()).createNestApplication({
     logger: false,
   });
+  audit.on('request', auditHandler(store.audit, procurement.get(InternalTokenService)));
   // A rejected profile must not masquerade as procurement-only mode.
   const profile = procurement.get(ENV).RASTA_PROVINCE_PROFILE;
   if (!profile?.modules.includes('rfq')) throw new Error('Invalid procurement fixture profile');
@@ -421,7 +581,7 @@ async function services() {
   proxy.use((req, res, next) => {
     if (req.method === 'PUT' && req.path.endsWith('/quotations/mine')) {
       res.on('finish', () => {
-        if (res.statusCode === 200) successfulPuts++;
+        putStatuses.push(res.statusCode);
       });
     }
     next();

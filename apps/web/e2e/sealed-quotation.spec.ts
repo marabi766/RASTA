@@ -13,17 +13,43 @@ import { expect, test, type BrowserContext, type Locator, type Page } from './ex
 
 const rfqId = 'RFQ_01H00000000000000000000000';
 const detail = '/procurement/discovery/' + rfqId;
-const answer = 'کیفیت ویژه نمونه محرمانه';
-const prices = [
-  '3002399751580331',
-  '9007199254740993',
-  '۳٬۰۰۲٬۳۹۹٬۷۵۱٬۵۸۰٬۳۳۱',
-  '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳',
-];
+const original = {
+  unit: '3002399751580331',
+  total: '9007199254740993',
+  answer: 'کیفیت ویژه نمونه محرمانه',
+  note: 'یادداشت نخستین پیشنهاد',
+};
+const amended = {
+  unit: '3002399751580333',
+  total: '9007199254740999',
+  answer: 'کیفیت اصلاح شده محرمانه',
+  note: 'بسته بندی اصلاح شده',
+};
+const peer = {
+  unit: '1400030000713',
+  total: '4200090002139',
+  answer: 'کیفیت نمونه مستقل',
+  note: 'بسته بندی مستقل',
+};
+const removed = {
+  unit: '2500040000473',
+  total: '7500120001419',
+  answer: 'کیفیت نمونه انصرافی',
+  note: 'یادداشت پیشنهاد انصرافی',
+};
+const stale = {
+  unit: '2100060000694',
+  total: '6300180002082',
+  answer: 'کیفیت نمونه منسوخ',
+  note: 'یادداشت درخواست منسوخ',
+};
 const identities = {
   supplier: ['ORG-B', 'SUPPLIER', 'USR-APITEST-12345678'],
   stranger: ['ORG-C', 'SUPPLIER', 'USR-APITEST-12345679'],
   buyer: ['ORG-A', 'ORGANIZATION_ADMIN', 'USR-APITEST-12345680'],
+  peer: ['ORG-D', 'SUPPLIER', 'USR-APITEST-12345681'],
+  withdrawer: ['ORG-E', 'SUPPLIER', 'USR-APITEST-12345682'],
+  confirmer: ['ORG-A', 'ORGANIZATION_ADMIN', 'USR-APITEST-12345683'],
 } as const;
 
 async function message(child: ChildProcess, channel: Interface): Promise<unknown> {
@@ -39,7 +65,80 @@ function fact(page: Page, label: string): Locator {
   return page.getByText(label, { exact: true }).locator('..').locator('dd');
 }
 
-test('an invited supplier retains one sealed quotation across reload and buyer review', async ({
+function privateTerms({ unit, total, answer, note }: typeof original): string[] {
+  return [
+    ...[unit, total].flatMap((value) => [
+      value,
+      BigInt(value).toLocaleString('fa-IR'),
+      BigInt(value).toLocaleString('fa-IR', { useGrouping: false }),
+    ]),
+    answer,
+    note,
+  ];
+}
+
+async function reviewTerms(page: Page, terms: typeof original): Promise<Locator> {
+  await page
+    .getByLabel(/قیمت واحد/)
+    .fill(BigInt(terms.unit).toLocaleString('fa-IR', { useGrouping: false }));
+  await page.getByLabel(/کیفیت/).fill(terms.answer);
+  await page.getByLabel(/یادداشت اختیاری/).fill(terms.note);
+  await page.getByRole('button', { name: 'بازبینی پیشنهاد' }).click();
+  const review = page.getByRole('region', { name: 'بازبینی نهایی پیشنهاد' });
+  for (const value of [terms.unit, terms.total])
+    await expect(review).toContainText(BigInt(value).toLocaleString('fa-IR') + ' ریال');
+  await expect(review).toContainText(terms.answer);
+  await expect(review).toContainText(terms.note);
+  return review;
+}
+
+async function submitFirst(page: Page, terms: typeof original): Promise<string> {
+  const review = await reviewTerms(page, terms);
+  await review.getByRole('button', { name: 'تأیید و ارسال پیشنهاد محرمانه' }).click();
+  await expect(fact(page, 'رسید')).toHaveText(/^[0-9a-f]{64}$/);
+  await expect(fact(page, 'نسخه')).toHaveText('۱');
+  return fact(page, 'شناسه پیشنهاد').innerText();
+}
+
+async function reviewReplacement(page: Page, terms: typeof original): Promise<Locator> {
+  await expect(page.getByLabel(/نوع درخواست/)).toHaveValue('REVISE');
+  await expect(page.getByLabel(/شماره نسخه آخرین رسید/)).toHaveValue('1');
+  const review = await reviewTerms(page, terms);
+  await expect(review).toContainText('نسخه پیشنهادی ۲');
+  return review.getByRole('button', { name: 'تأیید و ثبت نسخه جدید' });
+}
+
+// Keep the signed baseline from the first receipt in a real, independent tab.
+async function pendingReplacement(page: Page): Promise<Locator> {
+  const tab = await page.context().newPage();
+  await tab.goto(page.url());
+  return reviewReplacement(tab, stale);
+}
+
+async function expectRejected(button: Locator): Promise<void> {
+  await button.click();
+  await expect(button.page().getByText(/نسخه یا وضعیت پیشنهاد تغییر کرده است/)).toBeVisible();
+  await expect(button).toHaveCount(0);
+  await expect(button.page().getByLabel(/نوع درخواست/)).toHaveCount(0);
+  await expect(button.page().getByLabel(/قیمت واحد/)).toHaveCount(0);
+  expectNotDisclosed(await button.page().content(), privateTerms(stale));
+  await button.page().close();
+}
+
+async function openSealedReview(page: Page): Promise<void> {
+  const review = page.getByRole('link', { name: 'مشاهده پیشنهادها', exact: true });
+  await expect(review).toBeVisible();
+  await review.click();
+  await expect(page.getByText('تعداد پیشنهادهای فعال: ۲')).toBeVisible();
+}
+
+async function confirmOpening(page: Page, code: string): Promise<void> {
+  await page.getByLabel(/مرحله بازگشایی/).selectOption({ label: 'تأیید درخواست شخص دیگر' });
+  await page.getByLabel(/کد محرمانه دریافتی/).fill(code);
+  await page.getByRole('button', { name: 'تأیید بازگشایی و ورود به ارزیابی' }).click();
+}
+
+test('only the latest active sealed terms survive reload and enter authorized comparison', async ({
   browser,
   request,
 }) => {
@@ -87,6 +186,11 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
       return { url, child, channel };
     }
     const gateway = await start('services', { NODE_ENV: 'test' });
+    async function inspect(command: 'deadline' | 'evidence' | 'opening'): Promise<unknown> {
+      const result = message(gateway.child, gateway.channel);
+      gateway.child.send(command);
+      return result;
+    }
     const { url } = await start('web', {
       NODE_ENV: 'production',
       NEXT_TELEMETRY_DISABLED: '1',
@@ -143,7 +247,7 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
         headers: { Authorization: 'Bearer ' + accessToken, 'X-Organization-Id': organizationId },
       };
     }
-    const { page: supplier } = await visit('supplier');
+    const { page: supplier, headers: activeSupplier } = await visit('supplier');
     const published = { name: 'دعوت‌نامه‌های استعلام منتشرشده', exact: true };
     await supplier.goto('/');
     await expect(supplier.locator('html')).toHaveAttribute('dir', 'rtl');
@@ -157,40 +261,113 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
     );
     await supplier.locator('main a[href*="' + detail + '"]').click({ timeout: 15000 });
 
-    await supplier.getByLabel(/قیمت واحد/).fill('۳۰۰۲۳۹۹۷۵۱۵۸۰۳۳۱', { timeout: 5000 });
-    await supplier.getByLabel(/کیفیت/).fill(answer);
-    await supplier.getByRole('button', { name: 'بازبینی پیشنهاد' }).click();
-    const review = supplier.getByRole('region', { name: 'بازبینی نهایی پیشنهاد' });
-    await expect(review).toContainText('۳٬۰۰۲٬۳۹۹٬۷۵۱٬۵۸۰٬۳۳۱ ریال');
-    await expect(review).toContainText('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
-    await expect(review).toContainText(answer);
-    await review.getByRole('button', { name: 'تأیید و ارسال پیشنهاد محرمانه' }).click();
+    const quote = await submitFirst(supplier, original);
     const receipt = fact(supplier, 'رسید');
-    await expect(receipt).toHaveText(/^[0-9a-f]{64}$/);
     const digest = await receipt.innerText();
-    const quote = await fact(supplier, 'شناسه پیشنهاد').innerText();
     await supplier.reload();
     await expect(receipt).toHaveText(digest);
     await expect(fact(supplier, 'شناسه پیشنهاد')).toHaveText(quote);
     await expect(fact(supplier, 'نسخه')).toHaveText('۱');
 
     const api = gateway.url + '/v1/rfqs/' + rfqId;
+    const { page: buyer, headers: owner } = await visit('buyer');
+    async function expectSealed(count: number): Promise<void> {
+      const sealed = await request.get(api + '/quotations', { headers: owner, maxRedirects: 0 });
+      expect(sealed.status()).toBe(200);
+      expect(await sealed.json()).toStrictEqual({
+        rfqId,
+        opened: false,
+        count,
+        items: Array.from({ length: count }, () => ({ receivedAt: expect.any(String) })),
+      });
+    }
+    await expectSealed(1);
+
+    const outdated = await pendingReplacement(supplier);
+    await (await reviewReplacement(supplier, amended)).click();
+    await expect(fact(supplier, 'نسخه')).toHaveText('۲');
+    await expect(receipt).toHaveText(/^[0-9a-f]{64}$/);
+    const revisedDigest = await receipt.innerText();
+    expect(revisedDigest).not.toBe(digest);
+    await expect(supplier.getByLabel(/شماره نسخه آخرین رسید/)).toHaveValue('2');
+    await expect(supplier.getByLabel(/قیمت واحد/)).toHaveValue('');
+    await expect(supplier.getByLabel(/کیفیت/)).toHaveValue('');
+    await expect(supplier.getByLabel(/یادداشت اختیاری/)).toHaveValue('');
+    await expectRejected(outdated);
+    const reloaded = await supplier.reload();
+    await expect(receipt).toHaveText(revisedDigest);
+    await expect(fact(supplier, 'شناسه پیشنهاد')).toHaveText(quote);
+    await expect(fact(supplier, 'نسخه')).toHaveText('۲');
+    await expect(supplier.getByLabel(/شماره نسخه آخرین رسید/)).toHaveValue('2');
+    const confidential = [original, amended, stale, peer, removed].flatMap(privateTerms);
+    for (const body of [await reloaded?.text(), await supplier.content()])
+      expectNotDisclosed(body, confidential);
+    const own = await request.get(api + '/quotations/mine', {
+      headers: activeSupplier,
+      maxRedirects: 0,
+    });
+    expect(own.status()).toBe(200);
+    const snapshot: Record<string, unknown> = await own.json();
+    expectNotDisclosed(snapshot, [
+      ...confidential,
+      digest,
+      'ciphertext',
+      'unitPriceMinor',
+      'totalPriceMinor',
+    ]);
+    expect(snapshot.quotationId).toBe(quote);
+    expect(snapshot.revision).toBe(2);
+    expect(snapshot.receipt).toBe(revisedDigest);
+    expect(snapshot.status).toBe('SUBMITTED');
+    await expectSealed(1);
+
+    const { page: other } = await visit('peer');
+    await other.goto(detail);
+    const otherQuote = await submitFirst(other, peer);
+    const { page: withdrawer, headers: withdrawnSupplier } = await visit('withdrawer');
+    await withdrawer.goto(detail);
+    const withdrawnQuote = await submitFirst(withdrawer, removed);
+    const afterWithdrawal = await pendingReplacement(withdrawer);
+    await withdrawer.getByLabel(/نوع درخواست/).selectOption('WITHDRAW');
+    await withdrawer.getByRole('checkbox', { name: /می‌پذیرم/ }).check();
+    await withdrawer.getByRole('button', { name: 'انصراف قطعی' }).click();
+    const withdrawn = withdrawer.getByText('انصراف ثبت شده', { exact: true });
+    await expect(withdrawn).toBeVisible();
+    await expectRejected(afterWithdrawal);
+    await withdrawer.reload();
+    await expect(withdrawn).toBeVisible();
+    await expect(fact(withdrawer, 'شناسه پیشنهاد')).toHaveText(withdrawnQuote);
+    await expect(withdrawer.getByLabel(/نوع درخواست/)).toHaveCount(0);
+
     const { page: stranger, headers: outsider } = await visit('stranger');
     const denied = await stranger.goto(detail);
     await expect(stranger.getByText('استعلام یافت نشد')).toBeVisible();
     await expect(stranger.locator('[name=unitPriceMinor]')).toHaveCount(0);
-    const sealedFields = [
-      ...prices,
-      answer,
+    const privateReceipts = [
       digest,
+      revisedDigest,
+      await fact(other, 'رسید').innerText(),
+      await fact(withdrawer, 'رسید').innerText(),
+      'ciphertext',
+    ];
+    const sealedFields = [
+      ...confidential,
+      ...privateReceipts,
       quote,
+      otherQuote,
+      withdrawnQuote,
       'unitPriceMinor',
       'totalPriceMinor',
-      'ciphertext',
     ];
     const privateFields = [...sealedFields, 'product-marker', 'کیفیت کالا'];
     expectNotDisclosed(await denied?.text(), privateFields);
 
+    async function expectReviewDenied(headers: Record<string, string>): Promise<void> {
+      const deniedReview = await request.get(api + '/quotations', { headers, maxRedirects: 0 });
+      expect(deniedReview.status()).toBe(404);
+      expectNotDisclosed(await deniedReview.text(), privateFields);
+    }
+    await expectReviewDenied(activeSupplier);
     for (const resource of [api, api + '/quotations/mine']) {
       const deniedRead = await request.get(resource, { headers: outsider, maxRedirects: 0 });
       expect(deniedRead.status()).toBe(404);
@@ -212,42 +389,127 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
     });
     expect(deniedWrite.status()).toBe(404);
     expectNotDisclosed(await deniedWrite.text(), privateFields);
-    const { page: buyer, headers: owner } = await visit('buyer');
     await buyer.goto('/');
     const buyerShortcuts = buyer.getByRole('region', { name: 'دسترسی سریع' });
     await expect(buyerShortcuts.getByRole('link', { name: 'استعلام‌های خرید' })).toBeVisible();
     await expect(buyerShortcuts.getByRole('link', published)).toHaveCount(0);
     const buyerDetail = await buyer.goto(detail);
     expectNotDisclosed(await buyerDetail?.text(), sealedFields);
-    await buyer
-      .getByRole('link', { name: 'مشاهده پیشنهادها', exact: true })
-      .click({ timeout: 6000 });
-    await expect(buyer.getByText('تعداد پیشنهادهای فعال: ۱')).toBeVisible();
+    await openSealedReview(buyer);
     expectNotDisclosed(await buyer.content(), sealedFields);
     const response = await buyer.reload();
     await expect(buyer.getByText(/زمان دریافت پیشنهاد ۱/)).toBeVisible();
     for (const content of [await response?.text(), await buyer.content()])
       expectNotDisclosed(content, sealedFields);
-    const sealed = await request.get(api + '/quotations', { headers: owner, maxRedirects: 0 });
-    expect(sealed.status()).toBe(200);
-    expect(await sealed.json()).toStrictEqual({
-      rfqId,
-      opened: false,
-      count: 1,
-      items: [{ receivedAt: expect.any(String) }],
-    });
-    const evidence = message(gateway.child, gateway.channel);
-    gateway.child.send('evidence');
-    expect(await evidence).toStrictEqual({
-      successfulPuts: 1,
-      completed: 1,
+    await expectSealed(2);
+    expect(await inspect('evidence')).toStrictEqual({
+      putStatuses: [200, 200, 409, 200, 200, 422, 404],
+      completed: 2,
       supplierRead: true,
       buyerRead: true,
-      submitted: 1,
-      quotations: 1,
-      receipts: 1,
-      receipt: digest,
-      revision: 1,
+      submitted: 3,
+      revised: 1,
+      withdrawn: 1,
+      quotations: 3,
+      receipts: 4,
+      history: [
+        { quotationId: quote, revision: 1, receipt: digest, previousReceipt: expect.any(String) },
+        { quotationId: quote, revision: 2, receipt: revisedDigest, previousReceipt: digest },
+      ],
+      revision: 2,
+    });
+
+    expect(await inspect('deadline')).toBe('deadline');
+    await buyer.getByRole('button', { name: 'بستن استعلام' }).click();
+    await expect(fact(buyer, 'وضعیت')).toHaveText('بسته‌شده', { timeout: 15_000 });
+    await openSealedReview(buyer);
+    expectNotDisclosed(await buyer.content(), sealedFields);
+    await buyer
+      .getByLabel(/مرحله بازگشایی/)
+      .selectOption({ label: 'درخواست بازگشایی و دریافت کد' });
+    await buyer.getByRole('button', { name: 'درخواست بازگشایی', exact: true }).click();
+    const openingCode = buyer.getByLabel(/کد محرمانه بازگشایی/);
+    await expect(openingCode).toBeVisible();
+    const code = await openingCode.inputValue();
+    expectNotDisclosed(await buyer.content(), sealedFields);
+    await expectSealed(2);
+
+    await buyer.reload();
+    await confirmOpening(buyer, code);
+    await expect(buyer.getByText(/بازگشایی تأیید نشد/)).toBeVisible();
+    expectNotDisclosed(await buyer.content(), [...sealedFields, code]);
+    await expectSealed(2);
+    expect(await inspect('opening')).toStrictEqual({ opened: [], evaluation: [] });
+
+    const { page: confirmer, headers: reviewer } = await visit('confirmer');
+    await confirmer.goto(detail);
+    await openSealedReview(confirmer);
+    expectNotDisclosed(await confirmer.content(), [...sealedFields, code]);
+    await confirmOpening(confirmer, code);
+    const table = confirmer.getByRole('table', { name: 'مقایسه پیشنهادهای گشوده‌شده' });
+    await expect(table).toBeVisible();
+    const discarded = [
+      ...privateReceipts,
+      code,
+      withdrawnQuote,
+      ...[original, removed, stale].flatMap(privateTerms),
+    ];
+    expectNotDisclosed(await confirmer.content(), discarded);
+    const opened = await confirmer.reload();
+    await expect(table).toBeVisible();
+    for (const body of [await opened?.text(), await confirmer.content()])
+      expectNotDisclosed(body, discarded);
+    expect(await inspect('opening')).toStrictEqual({
+      opened: [
+        { proposedBy: identities.buyer[2], actorId: identities.confirmer[2], quotationCount: 2 },
+      ],
+      evaluation: [quote, otherQuote].sort(),
+    });
+
+    for (const headers of [activeSupplier, withdrawnSupplier, outsider])
+      await expectReviewDenied(headers);
+
+    const active = [
+      { quotationId: quote, supplierOrganizationId: identities.supplier[0], terms: amended },
+      { quotationId: otherQuote, supplierOrganizationId: identities.peer[0], terms: peer },
+    ];
+    const columns = await table.getByRole('columnheader').allInnerTexts();
+    expect(columns).toHaveLength(3);
+    for (const { quotationId, terms } of active) {
+      const column = columns.indexOf(quotationId);
+      expect(column).toBeGreaterThan(0);
+      await expect(table.locator(`tbody td:nth-child(${column + 1})`)).toHaveText([
+        BigInt(terms.unit).toLocaleString('fa-IR') + ' ریال',
+        BigInt(terms.total).toLocaleString('fa-IR') + ' ریال',
+        terms.answer,
+      ]);
+      await expect(confirmer.getByText(terms.note, { exact: true })).toBeVisible();
+    }
+    const comparison = await request.get(api + '/quotations', {
+      headers: reviewer,
+      maxRedirects: 0,
+    });
+    expect(comparison.status()).toBe(200);
+    const result: unknown = await comparison.json();
+    expectNotDisclosed(result, discarded);
+    expect(result).toHaveProperty('items', [expect.anything(), expect.anything()]);
+    expect(result).toStrictEqual({
+      rfqId,
+      opened: true,
+      count: 2,
+      items: expect.arrayContaining(
+        active.map(({ quotationId, supplierOrganizationId, terms }) => ({
+          quotationId,
+          supplierOrganizationId,
+          status: 'SUBMITTED',
+          receivedAt: expect.any(String),
+          content: {
+            unitPriceMinor: terms.unit,
+            answers: [{ criterionCode: 'QUALITY', answer: terms.answer }],
+            note: terms.note,
+          },
+        })),
+      ),
     });
   } finally {
     await Promise.all(

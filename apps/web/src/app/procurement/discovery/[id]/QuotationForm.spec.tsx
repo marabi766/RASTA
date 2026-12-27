@@ -229,6 +229,7 @@ it.each([
   ['NO_ORGANIZATION', /همان سازمان تأمین‌کننده/],
   ['SESSION_UNAVAILABLE', /بررسی نشست شما موقتاً/],
   ['STALE_FORM', /اعتبار فرم پایان یافته/],
+  ['STALE_RECEIPT', /نسخه یا وضعیت پیشنهاد تغییر کرده است/],
   ['WINDOW_CLOSED', /مهلت ارسال این درخواست پایان یافته/],
 ] as const)('protects the sealed draft on first refusal %s', async (reason, message) => {
   submit.mockResolvedValueOnce({ kind: 'REFUSED', reason });
@@ -237,6 +238,34 @@ it.each([
   expectPrivateDraftHidden();
   expect(screen.queryByRole('button')).toBeNull();
   expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it('does not revive a stale amendment after checking an uncertain receipt', async () => {
+  const held = { kind: 'UNCONFIRMED', correlationId: 'COR-TEST', seal: 'f'.repeat(64) } as const;
+  submit.mockResolvedValueOnce(held).mockResolvedValueOnce({ ...held, refusal: 'STALE_RECEIPT' });
+  const latest = { ...receipt, revision: 2, receipt: 'c'.repeat(64) };
+  check.mockResolvedValueOnce({ kind: 'UPDATED', receipt: latest });
+  render(
+    <QuotationForm
+      fields={fields}
+      initialReceipt={receipt}
+      criteria={[{ code: 'QUALITY', label: 'کیفیت' }]}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText(/قیمت واحد/), { target: { value: '۳۲' } });
+  fireEvent.change(screen.getByLabelText(/کیفیت/), { target: { value: 'synthetic' } });
+  fireEvent.click(reviewDraft().getByRole('button', { name: 'تأیید و ثبت نسخه جدید' }));
+  const retry = await screen.findByRole('button', { name: 'تکرار همان درخواست' });
+  fireEvent.click(retry);
+  await screen.findByText(/نسخه یا وضعیت پیشنهاد تغییر کرده است/);
+  expect(retry).toBeDisabled();
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' }));
+  await screen.findByText(latest.receipt);
+  expect(screen.getByText(/نتیجه ارسال مشخص نیست/)).toBeVisible();
+  expectPrivateDraftHidden();
+  expect(retry).toBeDisabled();
+  fireEvent.submit(retry.closest('form')!);
+  expect(submit).toHaveBeenCalledTimes(2);
 });
 
 it('keeps the original seal across denied checks and never retries after closing', async () => {

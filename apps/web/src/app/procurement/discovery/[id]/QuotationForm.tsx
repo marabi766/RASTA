@@ -23,6 +23,7 @@ const refusalMessages: Record<QuotationRefusal, string> = {
   NO_ORGANIZATION: 'برای ادامه با همان سازمان تأمین‌کننده وارد شوید.',
   SESSION_UNAVAILABLE: 'بررسی نشست شما موقتاً ممکن نیست. کمی بعد دوباره تلاش کنید.',
   STALE_FORM: 'نشست، سازمان یا دسترسی شما تغییر کرده یا اعتبار فرم پایان یافته است.',
+  STALE_RECEIPT: 'نسخه یا وضعیت پیشنهاد تغییر کرده است. این فرم دیگر معتبر نیست.',
   WINDOW_CLOSED: 'مهلت ارسال این درخواست پایان یافته است.',
 };
 
@@ -154,9 +155,9 @@ export function QuotationForm({
   const [check, setCheck] = useState<ReceiptCheck | 'CHECKING' | null>(null);
   const checking = check === 'CHECKING';
   const [changed, setChanged] = useState(false);
-  const [closed, setClosed] = useState(false);
+  const [terminal, setTerminal] = useState<'WINDOW_CLOSED' | 'STALE_RECEIPT' | null>(null);
   const [refusal, setRefusal] = useState<QuotationRefusal | null>(null);
-  const retryBlocked = changed || closed || refusal !== null;
+  const retryBlocked = changed || terminal !== null || refusal !== null;
   // Only the mounted form retains an uncertain post. Its key and bytes must travel together.
   const held = useRef<{ post: FormData; entries: [string, FormDataEntryValue][] } | null>(null);
   const retry = failure?.kind === 'UNCONFIRMED';
@@ -234,7 +235,8 @@ export function QuotationForm({
             : result.kind === 'UNCONFIRMED'
               ? result.refusal
               : undefined;
-        if (reason === 'WINDOW_CLOSED') setClosed(true);
+        // A receipt check cannot make the original signed revision or window current again.
+        if (reason === 'WINDOW_CLOSED' || reason === 'STALE_RECEIPT') setTerminal(reason);
         else if (reason) setRefusal(reason);
         if (!failure.seal && result.kind === 'UNCONFIRMED' && result.seal)
           setFailure({ ...failure, seal: result.seal });
@@ -431,7 +433,7 @@ export function QuotationForm({
                   اطلاعات درخواست تغییر کرده است. ارسال دوباره متوقف شد. آخرین رسید را بررسی کنید.
                 </Alert>
               )}
-              {closed && <Alert tone="danger">{refusalMessages.WINDOW_CLOSED}</Alert>}
+              {terminal && <Alert tone="danger">{refusalMessages[terminal]}</Alert>}
               {refusal && (
                 <Alert tone="danger">
                   {refusalMessages[refusal]} با همان حساب و سازمان، آخرین رسید را بررسی کنید.
