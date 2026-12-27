@@ -11,11 +11,12 @@ import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { actingAccessToken } from '@/test/session-token';
 import TransactionPage from '../../transactions/[id]/page';
 import WalletPage from '../page';
+import { WalletScreen } from '../WalletScreen';
 import { refreshRequeueStatus, submitProposal, submitRejection, submitRequeue } from './actions';
 import ReconciliationPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
-jest.mock('../WalletScreen', () => ({ WalletScreen: () => null }));
+jest.mock('../WalletScreen', () => ({ WalletScreen: jest.fn(() => null) }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
@@ -748,6 +749,7 @@ describe('payment from a reconciliation case', () => {
   let historyResponse: () => Response;
   let paymentResponse: () => Response;
   let creditResponse: () => Response;
+  let transactionResponse: (url: URL) => Response;
   let simulated: boolean;
 
   beforeEach(() => {
@@ -757,6 +759,7 @@ describe('payment from a reconciliation case', () => {
     historyResponse = () => Response.json({ items: paymentRows });
     paymentResponse = () => Response.json(payment);
     creditResponse = () => Response.json({}, { status: 403 });
+    transactionResponse = () => Response.json(empty);
     simulated = true;
     const queueFetch = globalThis.fetch;
     globalThis.fetch = async (input, init = {}) => {
@@ -770,6 +773,8 @@ describe('payment from a reconciliation case', () => {
           return Response.json({ provider: 'mock', simulated });
         case '/v1/payment-intents':
           return historyResponse();
+        case '/v1/transactions':
+          return transactionResponse(url);
         case paymentPath:
           return paymentResponse();
         case creditPath:
@@ -922,7 +927,56 @@ describe('payment from a reconciliation case', () => {
       });
     });
 
-    it('keeps the resolved row selected through a transaction with a full history trail', async () => {
+    it('separates a verified transaction page from the sealed refund position', async () => {
+      const { origin, third } = await laterCase();
+      detailResponse = done;
+      paymentRows = [];
+      paymentResponse = () => Response.json(refunded);
+      creditResponse = () => Response.json(originalCredit(refunded));
+      transactionResponse = (url) =>
+        Response.json(
+          url.searchParams.has('cursor')
+            ? empty
+            : {
+                items: [originalCredit(refunded)],
+                hasMore: true,
+                nextCursor: payment.transactionId,
+              },
+        );
+      const screen = jest.requireActual<typeof import('../WalletScreen')>('../WalletScreen');
+      jest.mocked(WalletScreen).mockImplementationOnce(screen.WalletScreen);
+      const first = await wallet(toHistory(await render(origin)));
+      const forward = follow(first, 'صفحهٔ بعد', '/wallet#transactions');
+      expect(forward).toEqual({
+        ...origin,
+        cursor: payment.transactionId,
+        transactionTrail: expect.any(String),
+      });
+      jest.mocked(WalletScreen).mockImplementationOnce(screen.WalletScreen);
+      const older = await wallet(forward);
+      expect(back(older)).toEqual(origin);
+      expect(follow(older, 'صفحهٔ قبلی تراکنش‌ها', '/wallet#transactions')).toEqual(origin);
+      expect(getFormFields(older, 'به‌روزرسانی وضعیت', historyPath)).toEqual({
+        ...forward,
+        paymentRefresh: 'true',
+      });
+      expect(follow(older, 'مشاهدهٔ سند برگشت', '/wallet#payment-reversal')).toEqual({
+        ...forward,
+        paymentView: 'reversal',
+      });
+      walletReads = [];
+      for (const invalid of [
+        { ...forward, transactionTrail: 'bad' },
+        { ...forward, cursor: 'TXN-OTHER' },
+        { ...forward, paymentId: payment.id },
+        { ...forward, paymentCursor: third.paymentCursor! },
+      ]) {
+        expect(await wallet(invalid)).toContain('اطلاعات پرداخت این پرونده در دسترس نیست.');
+      }
+      expect(walletReads.some(({ url }) => url.pathname === paymentPath)).toBe(false);
+    });
+
+    it('keeps the resolved row selected through a credit with both history trails full', async () => {
       const account = {
         id: payment.walletId,
         organizationId: payment.organizationId,
@@ -949,8 +1003,19 @@ describe('payment from a reconciliation case', () => {
       const html = await wallet(toHistory(await render(origin)));
       expect(html).toContain('aria-current="true"');
       expect(follow(html, 'مشاهدهٔ پرداخت ' + payment.id, historyPath)).toEqual(origin);
+      const screen = jest.requireActual<typeof import('../WalletScreen')>('../WalletScreen');
+      let position = origin;
+      for (let index = 1; index <= depth; index++) {
+        const id = 'TXN-' + String(index).padStart(48, '0');
+        const row = { ...originalCredit(refunded), id, sourceReference: 'PAY-OTHER' };
+        transactionResponse = () => Response.json({ items: [row], hasMore: true, nextCursor: id });
+        jest.mocked(WalletScreen).mockImplementationOnce(screen.WalletScreen);
+        position = follow(await wallet(position), 'صفحهٔ بعد', '/wallet#transactions');
+        expect(position.cursor).toBe(id);
+      }
+      transactionResponse = () => Response.json(empty);
       const posting = follow(
-        html,
+        await wallet(position),
         'مشاهدهٔ تراکنش اصلی افزایش موجودی',
         `/transactions/${payment.transactionId}`,
       );
@@ -963,7 +1028,7 @@ describe('payment from a reconciliation case', () => {
         'بازگشت به همین پرداخت',
         historyPath,
       );
-      expect(returned).toEqual(origin);
+      expect(returned).toEqual(position);
       const reopened = await wallet(returned);
       expect(reopened).toContain('aria-current="true"');
       expect(reopened).toContain('paymentCursor=' + cursor(depth - 1));

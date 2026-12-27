@@ -29,9 +29,11 @@ import type {
   HoldsPage,
   PaymentProviderDisclosure,
   ReadResult,
-  TransactionListQuery,
+  TransactionNavigation,
   TransactionPage,
+  TransactionPosition,
   Wallet,
+  WalletTransactionQuery,
 } from '@/server/wallet';
 import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
 import { demoModeOf } from '@/lib/demo-mode';
@@ -40,8 +42,13 @@ import type { TopUpFormState } from './form-state';
 import { TopUpForm } from './TopUpForm';
 import { UnresolvedTopUpNotice, type TopUpRecheck } from './UnresolvedTopUpNotice';
 import { ReleaseFeedback } from '@/app/ReleaseFeedback';
-import { walletFilters, walletPaymentHref } from './transaction-navigation';
-import { contextHref, withContext, type InContext } from '@/lib/page-context';
+import {
+  walletFilters,
+  walletListFields,
+  walletPaymentHref,
+  type PaymentContext,
+} from './transaction-navigation';
+import { contextHref, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
 
 /**
@@ -74,6 +81,8 @@ export interface WalletScreenProps {
   readonly wallet: ReadResult<Wallet>;
   readonly holds: ReadResult<HoldsPage>;
   readonly transactions: ReadResult<TransactionPage>;
+  readonly transactionNavigation?: TransactionNavigation;
+  readonly paymentContext?: PaymentContext;
   readonly paymentTransactions?: readonly string[];
   readonly orderReviews?: ReadonlyMap<string, string>;
   readonly provider: ReadResult<PaymentProviderDisclosure>;
@@ -85,7 +94,7 @@ export interface WalletScreenProps {
     mode: PaymentHistoryFilter;
     paymentRefresh?: string;
   };
-  readonly query: InContext<TransactionListQuery>;
+  readonly query: InContext<WalletTransactionQuery>;
   readonly csrfToken: string;
   readonly submissionId: string;
   readonly topUpState?: TopUpFormState;
@@ -93,17 +102,42 @@ export interface WalletScreenProps {
   readonly releaseOutcome?: string;
 }
 
-function hrefWith(
-  query: InContext<TransactionListQuery>,
-  changes: Partial<TransactionListQuery>,
-): string {
-  const params = new URLSearchParams();
-  const merged = { ...query, ...changes };
-  if (merged.status) params.set('status', merged.status);
-  if (merged.transactionType) params.set('transactionType', merged.transactionType);
-  if (merged.cursor) params.set('cursor', merged.cursor);
-  const search = params.toString();
-  return withContext(query.context, search ? `/wallet?${search}` : '/wallet');
+function TransactionPages({
+  query,
+  transactionNavigation,
+  paymentContext,
+}: Pick<
+  WalletScreenProps,
+  'query' | 'transactionNavigation' | 'paymentContext'
+>): JSX.Element | null {
+  const { previous, newest, next } = transactionNavigation ?? {};
+  if (!previous && !newest && !next) return null;
+  const href = ({ cursor, transactionTrail }: TransactionPosition): string =>
+    contextHref(
+      query.context,
+      '/wallet#transactions',
+      { ...walletFilters(query), cursor, transactionTrail, ...paymentContext },
+      { bindPath: true },
+    );
+  return (
+    <nav aria-label="صفحه‌های تراکنش‌ها" dir="rtl" className="mt-4 flex flex-wrap gap-2">
+      {previous && (
+        <ButtonLink tone="secondary" href={href(previous)}>
+          صفحهٔ قبلی تراکنش‌ها
+        </ButtonLink>
+      )}
+      {newest && (
+        <ButtonLink tone="secondary" href={href(newest)}>
+          جدیدترین تراکنش‌ها
+        </ButtonLink>
+      )}
+      {next && (
+        <ButtonLink tone="secondary" href={href(next)}>
+          صفحهٔ بعد
+        </ButtonLink>
+      )}
+    </nav>
+  );
 }
 
 const CONTROL =
@@ -188,7 +222,7 @@ function CollectionUnavailable({
 }: {
   collection: 'تراکنش‌ها' | 'وجوه در وثیقه';
   failure: Extract<ReadResult<unknown>, { kind: 'UNAVAILABLE' }>;
-  query: InContext<TransactionListQuery>;
+  query: InContext<WalletTransactionQuery>;
 }): JSX.Element {
   return (
     <>
@@ -201,7 +235,7 @@ function CollectionUnavailable({
       {/* Omit the fragment so even identical retries make a fresh request. */}
       <form method="get" action="/wallet" className="flex justify-center">
         <ContextField context={query.context} />
-        {Object.entries(walletFilters(query)).map(([name, value]) =>
+        {Object.entries(walletListFields(query)).map(([name, value]) =>
           value ? <input key={name} type="hidden" name={name} value={value} /> : null,
         )}
         <Button type="submit" tone="secondary">
@@ -216,11 +250,11 @@ function ProviderRetry({
   query,
   retry,
 }: {
-  query: InContext<TransactionListQuery>;
+  query: InContext<WalletTransactionQuery>;
   retry: NonNullable<WalletScreenProps['providerRetry']>;
 }): JSX.Element {
   const fields = {
-    ...walletFilters(query),
+    ...walletListFields(query),
     unresolved: retry.mode === 'unresolved' ? 'true' : undefined,
     pendingRefund: retry.mode === 'pendingRefund' ? 'true' : undefined,
     paymentCursor: retry.paymentCursor,
@@ -247,7 +281,7 @@ function ProviderRetry({
   );
 }
 
-function TransactionFilters({ query }: { query: InContext<TransactionListQuery> }) {
+function TransactionFilters({ query }: { query: InContext<WalletTransactionQuery> }) {
   const { types } = transactionScope();
   return (
     <form
@@ -319,7 +353,7 @@ function TransactionRows({
   orderReviews,
 }: {
   page: TransactionPage;
-  query: InContext<TransactionListQuery>;
+  query: InContext<WalletTransactionQuery>;
   paymentTransactions?: readonly string[];
   orderReviews?: ReadonlyMap<string, string>;
 }) {
@@ -398,14 +432,6 @@ function TransactionRows({
         مبلغ کل همان مبلغ ثبت‌شدهٔ تراکنش است. مبلغ خالص هنگام تسویه محاسبه می‌شود و تا آن زمان صفر
         نشان داده می‌شود؛ صفر به معنی «مبلغی در تعهد نیست» نیست و وجه در وثیقه را نشان نمی‌دهد.
       </p>
-
-      {page.hasMore && page.nextCursor ? (
-        <div className="mt-4 flex justify-start">
-          <ButtonLink tone="secondary" href={hrefWith(query, { cursor: page.nextCursor })}>
-            صفحهٔ بعد
-          </ButtonLink>
-        </div>
-      ) : null}
     </>
   );
 }
@@ -415,6 +441,8 @@ export function WalletScreen({
   wallet,
   holds,
   transactions,
+  transactionNavigation,
+  paymentContext,
   paymentTransactions,
   orderReviews,
   provider,
@@ -524,6 +552,11 @@ export function WalletScreen({
 
       <Section headingId="transactions" title="تراکنش‌ها">
         <TransactionFilters query={query} />
+        {transactionNavigation?.restarted && (
+          <Alert tone="warning">
+            پیوند صفحهٔ تراکنش‌ها معتبر نبود. فهرست را از ابتدا می‌خوانیم.
+          </Alert>
+        )}
 
         {transactions.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
         {transactions.kind === 'UNAVAILABLE' ? (
@@ -534,7 +567,12 @@ export function WalletScreen({
         ) : null}
 
         {transactions.kind === 'OK' && transactions.data.items.length === 0 ? (
-          filtered ? (
+          query.cursor ? (
+            <EmptyState
+              title="در این صفحه تراکنشی نیست"
+              description="به صفحهٔ قبل یا جدیدترین تراکنش‌ها برگردید."
+            />
+          ) : filtered ? (
             <EmptyState
               title="چیزی با این پالایش پیدا نشد"
               description="پالایه‌ها را بردارید یا ترکیب دیگری را امتحان کنید."
@@ -556,6 +594,13 @@ export function WalletScreen({
             orderReviews={orderReviews}
           />
         ) : null}
+        {transactions.kind === 'OK' && (
+          <TransactionPages
+            query={query}
+            transactionNavigation={transactionNavigation}
+            paymentContext={paymentContext}
+          />
+        )}
       </Section>
     </>
   );

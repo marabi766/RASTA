@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { credentialFetch } from './credential-fetch';
 import { callGateway, GatewayRequestError } from './gateway';
 import { financialReader, transactionIdentity } from './financial-read';
+import { signPayload, verifyPayload } from './signed-payload';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate, utcInstant } from './instant';
@@ -28,6 +29,7 @@ import {
 } from './payment-intents';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import { IRR, MoneyInputError, moneyInputMessage, parseMoneyInput } from '@/lib/format';
+import { transactionStatusOptions } from '@/lib/labels';
 import { TOP_UP_FIELDS, type TopUpFormField, type TopUpFormValues } from '@/lib/wallet-fields';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
@@ -304,11 +306,174 @@ export async function fetchTransactions(
     }
     params.set('transactionType', query.transactionType);
   }
-  if (query.cursor) params.set('cursor', query.cursor);
+  if (query.cursor !== undefined) {
+    if (!transactionIdentity.shape.id.safeParse(query.cursor).success) return { kind: 'FORBIDDEN' };
+    params.set('cursor', query.cursor);
+  }
 
   return read(session, `/v1/transactions?${params.toString()}`, (organizationId) =>
-    transactionPageSchema(organizationId, includeIncoming, query.transactionType),
+    transactionPageSchema(organizationId, includeIncoming, query.transactionType).refine(
+      ({ items }) =>
+        items.length <= TRANSACTIONS_PER_PAGE &&
+        new Set(items.map(({ id }) => id)).size === items.length &&
+        items.every(
+          ({ id, status }) => id !== query.cursor && (!query.status || status === query.status),
+        ),
+    ),
   );
+}
+
+// The service seeks towards older rows only. Null is the first page, which
+// must be reachable from page two without manufacturing a transaction ID.
+const RETURN_DEPTH = 16;
+const TRANSACTION_TRAIL_TTL_SECONDS = 15 * 60;
+const REQUEST_TIMEOUT = 408;
+const TOO_MANY_REQUESTS = 429;
+const SERVER_ERROR = 500;
+const boundary = transactionIdentity.shape.id.nullable();
+const transactionTrail = z.object({
+  cursors: z.array(boundary).max(RETURN_DEPTH),
+  origin: z.object({ id: transactionIdentity.shape.id, cursor: boundary }).optional(),
+});
+
+export interface TransactionPosition {
+  readonly cursor?: string;
+  readonly transactionTrail?: string;
+}
+
+export type WalletTransactionQuery = Pick<TransactionListQuery, 'status' | 'transactionType'> &
+  TransactionPosition;
+
+export interface TransactionNavigation {
+  readonly restarted: boolean;
+  readonly previous?: TransactionPosition;
+  readonly newest?: TransactionPosition;
+  readonly next?: TransactionPosition;
+}
+
+interface WalletPaymentPostings {
+  readonly postings?: ReadonlyMap<string, PaymentPosting>;
+  readonly posting?: PaymentPosting;
+}
+
+interface WalletTransactions {
+  readonly query: WalletTransactionQuery;
+  readonly transactions: ReadResult<TransactionPage>;
+  readonly paymentPostings: (
+    history: ReadResult<PaymentPage>,
+    filter: PaymentHistoryFilter,
+    transactionId?: string,
+  ) => Promise<WalletPaymentPostings>;
+  readonly navigation: (posting?: PaymentPosting) => TransactionNavigation;
+}
+
+/** A trail carries only scoped list boundaries. Never sign a payment ID or credit evidence. */
+export async function fetchWalletTransactions(
+  session: WebSession,
+  wallet: ReadResult<Wallet>,
+  params: {
+    status?: string;
+    transactionType?: string;
+    cursor?: unknown;
+    transactionTrail?: unknown;
+  },
+): Promise<WalletTransactions> {
+  const status = transactionStatusOptions.find(({ value }) => value === params.status)?.value;
+  const { transactionType } = params;
+  const walletId = wallet.kind === 'OK' ? wallet.data.id : undefined;
+  const purpose = (target: string | null): string =>
+    `wallet-transactions/v1:${JSON.stringify([walletId, status, transactionType, target])}`;
+  const cursor = transactionIdentity.shape.id.safeParse(params.cursor).data;
+  const token = typeof params.transactionTrail === 'string' ? params.transactionTrail : undefined;
+  const verified = verifyPayload(session, purpose(cursor ?? null), token, transactionTrail);
+  // Existing deep links can start a walk at a single service-scoped cursor.
+  // Never downgrade a mismatched signed walk to such a link.
+  const restarted =
+    (params.cursor !== undefined && !cursor) ||
+    (params.transactionTrail !== undefined && !verified);
+  const filters = { status, transactionType };
+  const transactions = await fetchTransactions(session, {
+    ...filters,
+    cursor: restarted ? undefined : cursor,
+  });
+  // Keep the boundary for a transient retry, never after the owner rejects it.
+  const retryable =
+    transactions.kind === 'UNAVAILABLE' &&
+    (transactions.status >= SERVER_ERROR ||
+      transactions.status === REQUEST_TIMEOUT ||
+      transactions.status === TOO_MANY_REQUESTS);
+  const query: WalletTransactionQuery =
+    !restarted && (transactions.kind === 'OK' || retryable)
+      ? { ...filters, cursor, transactionTrail: token }
+      : filters;
+  const trail = restarted ? [] : (verified?.cursors ?? []);
+  const origin =
+    !restarted &&
+    transactions.kind === 'OK' &&
+    verified?.origin &&
+    !transactions.data.items.some(({ id }) => id === verified.origin?.id)
+      ? verified.origin
+      : undefined;
+
+  async function paymentPostings(
+    history: ReadResult<PaymentPage>,
+    filter: PaymentHistoryFilter,
+    transactionId?: string,
+  ): Promise<WalletPaymentPostings> {
+    if (wallet.kind !== 'OK' || transactions.kind !== 'OK' || history.kind !== 'OK') return {};
+    const postings = walletPaymentPostings(wallet.data, transactions, history, filter);
+    if (!transactionId) return { postings };
+    if (origin?.id !== transactionId) {
+      return { postings, posting: postings.get(transactionId) };
+    }
+
+    // A signed origin locates a page, never a payment. Re-read the scoped
+    // source and reject conflicting claims on either page before any detail read.
+    const original = await fetchTransactions(session, {
+      ...filters,
+      cursor: origin.cursor ?? undefined,
+    });
+    const posting = walletPaymentPostings(wallet.data, original, history, filter).get(
+      transactionId,
+    );
+    const conflict =
+      posting &&
+      transactions.data.items.some(
+        (row) => row.sourceType === 'PAYMENT_INTENT' && row.sourceReference === posting.paymentId,
+      );
+    return { postings, posting: conflict ? undefined : posting };
+  }
+
+  function navigation(posting?: PaymentPosting): TransactionNavigation {
+    if (transactions.kind !== 'OK') return { restarted };
+    const { nextCursor } = transactions.data;
+    const previous = trail.at(-1);
+    const source = posting
+      ? origin?.id === posting.transactionId
+        ? origin
+        : { id: posting.transactionId, cursor: query.cursor ?? null }
+      : undefined;
+    const position = (target: string | null, cursors: (string | null)[]): TransactionPosition => {
+      const payload = { cursors, origin: source?.cursor === target ? undefined : source };
+      return {
+        cursor: target ?? undefined,
+        transactionTrail:
+          cursors.length || payload.origin
+            ? signPayload(session, purpose(target), payload, TRANSACTION_TRAIL_TTL_SECONDS)
+            : undefined,
+      };
+    };
+    return {
+      restarted,
+      previous: previous === undefined ? undefined : position(previous, trail.slice(0, -1)),
+      newest: query.cursor && previous !== null ? position(null, []) : undefined,
+      next:
+        nextCursor && !trail.includes(nextCursor)
+          ? position(nextCursor, [...trail, query.cursor ?? null].slice(-RETURN_DEPTH))
+          : undefined,
+    };
+  }
+  return { query, transactions, paymentPostings, navigation };
 }
 
 export function fetchPaymentProvider(

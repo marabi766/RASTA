@@ -17,6 +17,7 @@ import type {
   HoldsPage,
   PaymentProviderDisclosure,
   ReadResult,
+  TransactionNavigation,
   TransactionPage,
   Wallet,
 } from '@/server/wallet';
@@ -128,6 +129,7 @@ function render_(
     wallet?: ReadResult<Wallet>;
     holds?: ReadResult<HoldsPage>;
     transactions?: ReadResult<TransactionPage>;
+    transactionNavigation?: TransactionNavigation;
     provider?: ReadResult<PaymentProviderDisclosure>;
     query?: { context?: string; status?: string; transactionType?: string; cursor?: string };
     releaseOutcome?: string;
@@ -138,6 +140,7 @@ function render_(
       wallet={overrides.wallet ?? { kind: 'OK', data: WALLET }}
       holds={overrides.holds ?? { kind: 'OK', data: HOLDS }}
       transactions={overrides.transactions ?? { kind: 'OK', data: TRANSACTIONS }}
+      transactionNavigation={overrides.transactionNavigation}
       provider={overrides.provider ?? { kind: 'OK', data: PROVIDER }}
       query={{ context: TEST_CONTEXT, ...overrides.query }}
       csrfToken="csrf-token-for-this-session"
@@ -643,12 +646,19 @@ describe('transaction history', () => {
     expect(queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
 
     const { getByRole } = render_({
-      transactions: { kind: 'OK', data: { ...TRANSACTIONS, hasMore: true, nextCursor: 'CUR_2' } },
+      transactions: { kind: 'OK', data: { ...TRANSACTIONS, hasMore: true, nextCursor: 'TXN_1' } },
+      transactionNavigation: {
+        restarted: false,
+        next: { cursor: 'TXN_1', transactionTrail: 'signed-trail' },
+      },
       query: { context: TEST_CONTEXT, status: 'SETTLED' },
     });
     expect(getByRole('link', { name: 'صفحهٔ بعد' })).toHaveAttribute(
       'href',
-      withContext(TEST_CONTEXT, '/wallet?status=SETTLED&cursor=CUR_2'),
+      withContext(
+        TEST_CONTEXT,
+        '/wallet?status=SETTLED&cursor=TXN_1&transactionTrail=signed-trail#transactions',
+      ),
     );
   });
 
