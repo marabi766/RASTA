@@ -78,6 +78,7 @@ describe('in-app deployment scope', () => {
         'inspection.expiring',
         'settlement.completed',
         'settlement.refused',
+        'funds.released',
         'payment.authorized',
         'payment.completed',
         'payment.failed',
@@ -123,6 +124,8 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'settlement.completed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'settlement.refused' },
       { ...actor, userId: 'USR_B', ruleKey: 'settlement.refused' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'funds.released' },
+      { ...actor, userId: 'USR_B', ruleKey: 'funds.released' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'payment.refund-unreconciled' },
       { ...actor, userId: 'USR_B', ruleKey: 'payment.refund-unreconciled' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'payment.refunded' },
@@ -144,6 +147,7 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'order.disputed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.dispute-resolved' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved' },
+      { ...actor, id: 'NTN_14', ruleKey: 'funds.released' },
       { ...actor, id: 'NTN_13', ruleKey: 'settlement.refused' },
       { ...actor, id: 'NTN_12', ruleKey: 'settlement.completed' },
       { ...actor, id: 'NTN_11', ruleKey: 'order.settlement-started' },
@@ -167,8 +171,8 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    expect(await listPage({ actor, now, limit: 13 })).toEqual({
-      rows: rows.slice(-13),
+    expect(await listPage({ actor, now, limit: 14 })).toEqual({
+      rows: rows.slice(-14),
       hasMore: false,
     });
     expect(
@@ -186,7 +190,11 @@ describe('in-app deployment scope', () => {
       rows: [{ ...actor, id: 'NTN_13', ruleKey: 'settlement.refused' }],
       hasMore: false,
     });
-    expect(await unreadCount(actor, 14)).toBe(13);
+    expect(await listPage({ actor, now, limit: 1, ruleKey: 'funds.released' })).toEqual({
+      rows: [{ ...actor, id: 'NTN_14', ruleKey: 'funds.released' }],
+      hasMore: false,
+    });
+    expect(await unreadCount(actor, 15)).toBe(14);
   });
 
   it('cannot expand the deployment scope with a disabled rule', async () => {

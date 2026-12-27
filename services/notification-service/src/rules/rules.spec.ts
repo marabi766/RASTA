@@ -2,13 +2,14 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseProvinceProfile } from '@rasta/config';
 import { ulid } from 'ulid';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { returnInspected } from '../../test/return-inspected';
 import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { decideIntake, PoisonEventError } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import { resolvePreference } from '../preferences/precedence';
 import {
+  FUNDS_RELEASED_RULE,
   INSPECTION_EXPIRING_RULE,
   INSURANCE_EXPIRED_RULE,
   INSURANCE_RECORDED_RULE,
@@ -87,6 +88,7 @@ function declaredKeys(rule: NotificationRule): string[] {
 }
 
 const RULES = [
+  FUNDS_RELEASED_RULE,
   INSURANCE_EXPIRING_RULE,
   INSURANCE_EXPIRED_RULE,
   INSURANCE_RECORDED_RULE,
@@ -136,6 +138,7 @@ const financeEvents = [
   'INSPECTION_EXPIRING',
   'SETTLEMENT_COMPLETED',
   'SETTLEMENT_REFUSED',
+  'FUNDS_RELEASED',
   'PAYMENT_AUTHORIZED',
   'PAYMENT_COMPLETED',
   'PAYMENT_FAILED',
@@ -154,6 +157,7 @@ describe('rule catalogue', () => {
     INSURANCE_RECORDED_RULE,
     SETTLEMENT_COMPLETED_RULE,
     SETTLEMENT_REFUSED_RULE,
+    FUNDS_RELEASED_RULE,
     PAYMENT_AUTHORIZED_RULE,
   ])('requires scoped in-app consent for $ruleKey and honours a more specific refusal', (rule) => {
     const enabled = {
@@ -378,6 +382,7 @@ describe('rule catalogue', () => {
 
   it('indexes each supported event and rule key once', () => {
     expect([...RULES_BY_EVENT.keys()].sort()).toEqual([
+      'FUNDS_RELEASED',
       'INSPECTION_EXPIRING',
       'INSURANCE_CLAIM_DECIDED',
       'INSURANCE_CLAIM_DOCUMENT_ATTACHED',
@@ -510,15 +515,17 @@ describe('rule catalogue', () => {
     expect(() => renderInApp(rule.template, { kind: 'constructor' })).toThrow(RenderError);
   });
 
-  it('fails closed on unknown persisted reconciliation codes', () => {
-    const rule = PAYMENT_RECONCILIATION_RESOLVED_RULE;
-    expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
-    expect(rule.contextAllowlist).toEqual(['resolution']);
-    expect(() => renderInApp(rule.template, {})).toThrow(RenderError);
-    for (const resolution of ['UNRECOGNIZED', 'constructor']) {
-      expect(() => renderInApp(rule.template, { resolution })).toThrow(RenderError);
-    }
-  });
+  it.each([PAYMENT_RECONCILIATION_RESOLVED_RULE, FUNDS_RELEASED_RULE])(
+    'fails closed on unknown persisted resolution codes for $ruleKey',
+    (rule) => {
+      expect(emailTemplateForRule(rule.ruleKey)).toBeUndefined();
+      expect(rule.contextAllowlist).toEqual(['resolution']);
+      expect(() => renderInApp(rule.template, {})).toThrow(RenderError);
+      for (const resolution of ['UNRECOGNIZED', 'constructor']) {
+        expect(() => renderInApp(rule.template, { resolution })).toThrow(RenderError);
+      }
+    },
+  );
 
   it('never allowlists organizationId into context: the tenant lives on the row', () => {
     for (const rule of RULES) expect(rule.contextAllowlist).not.toContain('organizationId');
@@ -988,6 +995,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
 
   it.each([
     ['settlementCompletedPayload', SETTLEMENT_COMPLETED_RULE],
+    ['fundsReleasedPayload', FUNDS_RELEASED_RULE],
     ['paymentAuthorizedPayload', PAYMENT_AUTHORIZED_RULE],
     ['paymentCompletedPayload', PAYMENT_COMPLETED_RULE],
     ['paymentFailedPayload', PAYMENT_FAILED_RULE],

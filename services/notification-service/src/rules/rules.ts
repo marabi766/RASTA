@@ -1366,35 +1366,39 @@ const settlementParties = z
     { path: ['payerOrganizationId'] },
   );
 
-const settlementScope = {
+const privateFinanceScope = {
   eventVersion: 1,
   topic: SOURCE_TOPICS.economic,
   subjectProducer: 'economic-service',
-  organizationId: ({ payerOrganizationId }: z.infer<typeof settlementParties>): string =>
-    payerOrganizationId,
-  contextAllowlist: [],
   classification: 'ROUTINE',
   category: 'FINANCE',
   requiresScopedOptIn: true,
   mandatoryChannels: [],
-  // Mirror economic-service settlement access, including its mixed-role auditor veto.
+  // Mirror economic-service wallet and settlement reads, including the mixed-role auditor veto.
   recipientRoles: ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'],
   excludedRoles: ['AUDITOR'],
 } as const;
 
+const settlementScope = {
+  ...privateFinanceScope,
+  organizationId: ({ payerOrganizationId }: z.infer<typeof settlementParties>): string =>
+    payerOrganizationId,
+  contextAllowlist: [],
+} as const;
+
 // The inbox subject is public to its reader. Keep financial references out of it.
-function settlementSubjectId(payerOrganizationId: string, reference: string): string {
-  return createHash('sha256').update([payerOrganizationId, reference].join('|')).digest('hex');
+function financialSubjectId(organizationId: string, reference: string): string {
+  return createHash('sha256').update([organizationId, reference].join('|')).digest('hex');
 }
 
-const settlementAmount = amountMinorSchema.transform((amount) => BigInt(amount));
+const minorUnits = amountMinorSchema.transform((amount) => BigInt(amount));
 const settlementCompletedPayload = settlementParties
   .safeExtend({
     settlementId: settlementIdSchema,
     journalId: prefixedIdSchema(ID_PREFIXES.journal),
-    grossAmountMinor: settlementAmount,
-    commissionAmountMinor: settlementAmount,
-    netAmountMinor: settlementAmount,
+    grossAmountMinor: minorUnits,
+    commissionAmountMinor: minorUnits,
+    netAmountMinor: minorUnits,
     currency: currencySchema,
     settledAt: z.iso.datetime(),
   })
@@ -1418,7 +1422,7 @@ export const SETTLEMENT_COMPLETED_RULE: NotificationRule<
     requireSequence: true,
   }),
   subjectId: ({ payerOrganizationId, settlementId }) =>
-    settlementSubjectId(payerOrganizationId, settlementId),
+    financialSubjectId(payerOrganizationId, settlementId),
   dedupeBucket: () => 'completed',
   severity: 'INFO',
   template: {
@@ -1460,7 +1464,7 @@ export const SETTLEMENT_REFUSED_RULE: NotificationRule<z.infer<typeof settlement
     requireSequence: true,
   }),
   subjectId: ({ payerOrganizationId, transactionId }) =>
-    settlementSubjectId(payerOrganizationId, transactionId),
+    financialSubjectId(payerOrganizationId, transactionId),
   dedupeBucket: ({ refusedAt }, streamSeq) => settlementAttemptBucket(refusedAt, streamSeq),
   severity: 'WARNING',
   template: {
@@ -1492,12 +1496,61 @@ const walletTemplate = {
   actionPath: '/wallet',
 } as const;
 
+const HOLD_PREFIX = 'HLD_';
+const fundsReleasedPayload = z.object({
+  holdId: z
+    .string()
+    .startsWith(HOLD_PREFIX)
+    .refine((id) => ULID_REGEX.test(id.slice(HOLD_PREFIX.length))),
+  walletId: prefixedIdSchema(ID_PREFIXES.wallet),
+  organizationId: organizationIdSchema,
+  transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+  reference: referenceId().min(1),
+  amountMinor: minorUnits.refine((amount) => amount > 0n),
+  currency: currencySchema,
+  resolution: z.enum(['RELEASED', 'REFUNDED']),
+  resolvedAt: z.iso.datetime(),
+});
+
+export const FUNDS_RELEASED_RULE: NotificationRule<z.infer<typeof fundsReleasedPayload>> = {
+  ...privateFinanceScope,
+  ruleKey: 'funds.released',
+  eventName: 'FUNDS_RELEASED',
+  subjectType: 'WalletHold',
+  payloadSchema: fundsReleasedPayload,
+  organizationId: ({ organizationId }) => organizationId,
+  sourceIdentity: ({ holdId, transactionId }) => ({
+    aggregateId: holdId,
+    streamKey: transactionId,
+    requireSequence: true,
+  }),
+  // Holds on one transaction share a stream, but each hold resolves only once.
+  subjectId: ({ organizationId, holdId }) => financialSubjectId(organizationId, holdId),
+  dedupeBucket: () => 'resolved',
+  contextAllowlist: ['resolution'],
+  severity: 'INFO',
+  template: {
+    ...walletTemplate,
+    key: 'funds.released.in-app',
+    requiredVariables: ['resolution'],
+    title: '{{resolution}}',
+    body: 'جزئیات را در کیف پول سازمان ببینید. این اعلان تسویهٔ بانکی را تأیید نمی‌کند.',
+    choice: {
+      variable: 'resolution',
+      labels: new Map([
+        ['RELEASED', 'وجه رزروشدهٔ کیف پول آزاد شد'],
+        ['REFUNDED', 'وجه رزروشده به موجودی کیف پول بازگشت'],
+      ]),
+    },
+  },
+};
+
 // The inbox exposes subjectId. Keep it opaque and stable across replays within a tenant.
 function paymentSubjectId({
   organizationId,
   paymentIntentId,
 }: z.infer<typeof simulatedPaymentPayload>): string {
-  return createHash('sha256').update([organizationId, paymentIntentId].join('|')).digest('hex');
+  return financialSubjectId(organizationId, paymentIntentId);
 }
 
 export const PAYMENT_AUTHORIZED_RULE: NotificationRule<z.infer<typeof paymentAuthorizedPayload>> = {
@@ -1729,6 +1782,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
   [SETTLEMENT_COMPLETED_RULE.eventName, SETTLEMENT_COMPLETED_RULE as NotificationRule],
   [SETTLEMENT_REFUSED_RULE.eventName, SETTLEMENT_REFUSED_RULE as NotificationRule],
+  [FUNDS_RELEASED_RULE.eventName, FUNDS_RELEASED_RULE as NotificationRule],
   [PAYMENT_AUTHORIZED_RULE.eventName, PAYMENT_AUTHORIZED_RULE as NotificationRule],
   [PAYMENT_COMPLETED_RULE.eventName, PAYMENT_COMPLETED_RULE as NotificationRule],
   [PAYMENT_FAILED_RULE.eventName, PAYMENT_FAILED_RULE as NotificationRule],

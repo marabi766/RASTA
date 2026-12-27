@@ -1,6 +1,7 @@
 import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
+import { fundsReleased } from '../../test/funds-released';
 import {
   disputeResolutions,
   orderCancelled,
@@ -1413,7 +1414,7 @@ describe('DispatcherConsumer.handle', () => {
     });
   });
 
-  describe('simulated payment transitions', () => {
+  describe('economic transitions', () => {
     const economic = { topic: 'rasta.economic.v1', partition: 0 };
     const retry = { ...economic, topic: economic.topic + '.retry' };
     const {
@@ -1426,6 +1427,90 @@ describe('DispatcherConsumer.handle', () => {
       escalated,
       uncreditedEscalated,
     } = refundEvents('ORG_A', 'PAY_1');
+
+    describe('wallet hold resolution', () => {
+      it('keeps one opaque subject per tenant and hold on a shared transaction stream', async () => {
+        const { consumer, ingest, logger } = setup();
+        const transactionId = 'TXN_' + ulid();
+        const event = fundsReleased('ORG-ONE', 'REFUNDED', transactionId);
+        await consumer.handle(event, economic);
+        await consumer.handle({ ...event, eventId: ulid(), streamSeq: 3 }, retry);
+        await consumer.handle(fundsReleased('ORG-ONE', 'REFUNDED', transactionId), economic);
+        await consumer.handle(
+          {
+            ...event,
+            eventId: ulid(),
+            tenantId: 'ORG-TWO',
+            payload: { ...event.payload, organizationId: 'ORG-TWO' },
+          },
+          economic,
+        );
+        const [first, replay, otherHold, otherTenant] = ingest.mock.calls.map(([intent]) => intent);
+        expect(first).toMatchObject({
+          organizationId: 'ORG-ONE',
+          ruleKey: 'funds.released',
+          sourceTopic: economic.topic,
+          sourcePartitionKey: transactionId,
+          sourceStreamSeq: 2n,
+          subjectType: 'WalletHold',
+          subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+        });
+        expect(first!.contextData).toEqual({ resolution: 'REFUNDED' });
+        expect(replay).toMatchObject({
+          sourceTopic: economic.topic,
+          subjectId: first!.subjectId,
+          dedupeKey: first!.dedupeKey,
+        });
+        for (const other of [otherHold, otherTenant]) {
+          expect(other!.subjectId).not.toBe(first!.subjectId);
+          expect(other!.dedupeKey).not.toBe(first!.dedupeKey);
+        }
+        expectNotDisclosed([first!.subjectId, logger.lines], Object.values(event.payload), {
+          input: event.payload,
+        });
+      });
+
+      it('rejects mismatched sources, tenants and invalid facts before storage without logging values', async () => {
+        const { consumer, ingest, logger } = setup();
+        const event = fundsReleased('ORG-ONE', 'REFUNDED');
+        await expect(
+          consumer.handle({ ...event, tenantId: 'ORG-TWO' }, economic),
+        ).rejects.toMatchObject({ reason: 'TENANT_MISMATCH' });
+        await expect(consumer.handle(event, expiryDelivery)).rejects.toMatchObject({
+          reason: 'PAYLOAD_INVALID',
+        });
+        for (const patch of [
+          { producer: 'marketplace-service' },
+          { eventVersion: 2 },
+          { aggregateType: 'Wallet' },
+          { aggregateId: 'HLD_' + ulid() },
+          { streamKey: 'TXN_' + ulid() },
+          { streamKey: undefined },
+          { streamSeq: undefined },
+          { streamSeq: 0 },
+          { streamSeq: 1.5 },
+          ...[
+            { holdId: 'HLD_invalid' },
+            { walletId: 'WLT_invalid' },
+            { transactionId: 'TXN_invalid' },
+            { reference: '' },
+            { resolution: 'PRIVATE_STATUS' },
+            { amountMinor: 123 },
+            { amountMinor: '0' },
+            { amountMinor: '1.2' },
+            { currency: undefined },
+            { resolvedAt: 'invalid' },
+          ].map((fields) => ({ payload: { ...event.payload, ...fields } })),
+        ]) {
+          await expect(consumer.handle({ ...event, ...patch }, economic)).rejects.toMatchObject({
+            reason: 'PAYLOAD_INVALID',
+          });
+        }
+        expect(ingest).not.toHaveBeenCalled();
+        expectNotDisclosed(logger.lines, Object.values(event.payload), { input: event.payload });
+        expect(logger.lines.join(' ')).not.toContain('PRIVATE_STATUS');
+      });
+    });
 
     describe('simulated wallet top-up', () => {
       const payload = {
