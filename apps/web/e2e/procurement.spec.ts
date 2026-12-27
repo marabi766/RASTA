@@ -534,6 +534,14 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
   const rfq = '/v1/rfqs/' + rfqId;
   const { quotation, withdrawal, revision, openingRequest, finalize, writes, keys } = fixture;
   const { withdrawingBid, withdrawingReceipt } = fixture;
+  async function assertStaleQuotation(region: Locator): Promise<void> {
+    await expect(region.getByRole('alert')).toContainText(
+      'نسخه یا وضعیت پیشنهاد تغییر کرده است. این فرم دیگر معتبر نیست.',
+    );
+    await expect(region.getByRole('combobox', { name: /نوع درخواست/ })).toHaveCount(0);
+    await expect(region.getByLabel(/قیمت واحد/)).toHaveCount(0);
+  }
+
   const beforeOpening = [quotation, withdrawal, revision];
   const throughOpening = [...beforeOpening, openingRequest];
   const detail = '/procurement/discovery/' + rfqId;
@@ -627,7 +635,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       await expect(review).toContainText(amount);
       await expect(review).toContainText(fixture.answer);
       await review.getByRole('button', { name: 'تأیید و ارسال پیشنهاد محرمانه' }).click();
-      await expect(invited.getByRole('main')).toContainText('درخواست پذیرفته نشد.');
+      await assertStaleQuotation(invited.getByRole('main'));
       expect(writes).toEqual([quotation]);
       expectNotDisclosed(await invited.content(), [fixture.receipt, quotationId]);
       expectNotDisclosed(decodeURIComponent(invited.url()), [...prices, fixture.answer]);
@@ -694,7 +702,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
         .selectOption({ label: 'انصراف از پیشنهاد' });
       await own.getByRole('checkbox', { name: /می‌پذیرم که پس از انصراف/ }).check();
       await own.getByRole('button', { name: 'انصراف قطعی' }).click();
-      await expect(own).toContainText('درخواست پذیرفته نشد.');
+      await assertStaleQuotation(own);
       await expect(own).not.toContainText('انصراف قطعی ثبت شد.');
       expect(writes).toEqual([quotation, withdrawal]);
 
@@ -712,7 +720,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       expectNotDisclosed(await receipt?.text(), [...withdrawnTerms, ...otherSuppliers]);
 
       await review.getByRole('button', { name: 'تأیید و ثبت نسخه جدید' }).click();
-      await expect(stale.getByRole('main')).toContainText('درخواست پذیرفته نشد.');
+      await assertStaleQuotation(stale.getByRole('main'));
       expect(writes).toEqual(beforeOpening);
       expect(new Set(keys).size).toBe(beforeOpening.length);
       expectNotDisclosed(decodeURIComponent(stale.url()), withdrawn);
