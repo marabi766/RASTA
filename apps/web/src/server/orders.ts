@@ -28,7 +28,7 @@ import {
 } from '@/lib/order-fields';
 import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 
-import { callGateway, GatewayRequestError } from './gateway';
+import { callGateway, GatewayOutcomeUnknownError, GatewayRequestError } from './gateway';
 import { tokenPerson } from './realm-roles';
 import { OVERSIGHT_ROLE, rolesGuardAdmits, SUPER_ROLE } from './roles-guard';
 import { sessionAuthority, tenantCredential } from './session-organization';
@@ -210,6 +210,9 @@ async function read<S extends z.ZodTypeAny>(
     }
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
+    if (error instanceof GatewayOutcomeUnknownError && error.reason === 'UNREADABLE_BODY') {
+      return { kind: 'MALFORMED', correlationId: error.correlationId };
+    }
     if (error instanceof GatewayRequestError) {
       if (error.status === 403) return { kind: 'FORBIDDEN' };
       // Preserve marketplace's 404 for orders outside the caller's visibility.
