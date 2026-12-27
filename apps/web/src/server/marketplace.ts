@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { ID_PREFIXES, plainText, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayOutcomeUnknownError, GatewayRequestError } from './gateway';
@@ -52,8 +53,26 @@ const productSchema = z.object({
 
 export type Product = z.infer<typeof productSchema>;
 
-function productPageSchema(limit: number) {
-  return z.object({ items: z.array(productSchema).max(limit) });
+// Only the marketplace service can check membership in the caller's current search.
+export const catalogueCursor = z.string().regex(/^[A-Za-z0-9_-]{1,64}\.[a-f0-9]{64}$/);
+
+function productPageSchema(limit: number, cursor?: string) {
+  const anchor = cursor?.split('.')[0];
+  return z
+    .object({
+      items: z.array(productSchema).max(limit),
+      // Older gateways can still answer the initial, cursorless search.
+      nextCursor: catalogueCursor.nullable().optional(),
+    })
+    .refine(({ items, nextCursor }) => {
+      const ids = new Set(items.map(({ id }) => id));
+      if (ids.size !== items.length) return false;
+      if (anchor !== undefined && (ids.has(anchor) || nextCursor === undefined)) return false;
+      return (
+        nextCursor == null ||
+        (items.length === limit && nextCursor.split('.')[0] === items.at(-1)?.id)
+      );
+    });
 }
 
 export type ProductPage = z.infer<ReturnType<typeof productPageSchema>>;
@@ -132,12 +151,18 @@ export interface ProductSearchQuery {
   readonly limit?: (typeof PRODUCT_SEARCH_LIMITS)[number];
 }
 
-function productSearchPath(query: ProductSearchQuery): string {
+/** A continuation belongs to one search and must be cleared when filters change. */
+export interface ProductSearchRequest extends ProductSearchQuery {
+  readonly cursor?: string;
+}
+
+function productSearchPath(query: ProductSearchRequest): string {
   const params = new URLSearchParams();
   if (query.q) params.set('q', query.q);
   if (query.category) params.set('category', query.category);
   if (query.sort) params.set('sort', query.sort);
   if (query.limit !== undefined) params.set('limit', String(query.limit));
+  if (query.cursor !== undefined) params.set('cursor', query.cursor);
   const search = params.toString();
 
   return `/v1/products${search ? `?${search}` : ''}`;
@@ -145,12 +170,15 @@ function productSearchPath(query: ProductSearchQuery): string {
 
 export function searchProducts(
   session: WebSession,
-  query: ProductSearchQuery = {},
+  query: ProductSearchRequest = {},
 ): Promise<ReadResult<ProductPage>> {
+  if (query.cursor !== undefined && !catalogueCursor.safeParse(query.cursor).success) {
+    return Promise.resolve({ kind: 'UNAVAILABLE', status: 400, correlationId: randomUUID() });
+  }
   return read(
     session,
     productSearchPath(query),
-    productPageSchema(query.limit ?? DEFAULT_SEARCH_LIMIT),
+    productPageSchema(query.limit ?? DEFAULT_SEARCH_LIMIT, query.cursor),
     { unreadableBodyIsMalformed: true },
   );
 }

@@ -605,7 +605,7 @@ describe('catalogue API', () => {
       expect(response.body.items.map((p: { id: string }) => p.id)).not.toContain(product.body.id);
     });
 
-    it('ranks attainable minima before limiting and fills spare slots with unavailable products by ID', async () => {
+    it('pages attainable minima, ties and unavailable products without gaps or repeats', async () => {
       const category = sku();
       const ids: string[] = [];
       for (let i = 0; i < 6; i++) {
@@ -664,6 +664,20 @@ describe('catalogue API', () => {
             .expect(200);
           const items: { id: string; offers: { unitPriceMinor: string }[] }[] = response.body.items;
           expect(items.map(({ id }) => id)).toEqual(expected.slice(0, limit));
+          let cursor: string | null = response.body.nextCursor;
+          for (let offset = limit; offset < expected.length; offset += limit) {
+            expect(cursor).toEqual(expect.any(String));
+            const next = await request(http)
+              .get('/v1/products')
+              .query({ category, sort, limit, cursor })
+              .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+              .expect(200);
+            expect(next.body.items.map(({ id }: { id: string }) => id)).toEqual(
+              expected.slice(offset, offset + limit),
+            );
+            cursor = next.body.nextCursor;
+          }
+          expect(cursor).toBeNull();
           if (limit === 4) {
             const prices = (id: string) =>
               items.find((item) => item.id === id)?.offers.map((offer) => offer.unitPriceMinor);
@@ -678,6 +692,50 @@ describe('catalogue API', () => {
           }
         }
       }
+    });
+
+    it('refuses changed search scope, a foreign buyer and a withdrawn anchor alike', async () => {
+      const category = sku();
+      const anchor = await createProduct(supplierOrg, { category });
+      const other = await createProduct(supplierOrg, { category });
+      const offer = await publish(anchor.body.id, supplierOrg, { unitPriceMinor: '1' });
+      expect(offer.status).toBe(201);
+      expect((await publish(other.body.id, supplierOrg)).status).toBe(201);
+      const first = await request(http)
+        .get('/v1/products')
+        .query({ category, limit: 1 })
+        .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+        .expect(200);
+      expect(first.body.items).toMatchObject([{ id: anchor.body.id }]);
+      const cursor: string = first.body.nextCursor;
+      expect(cursor).toEqual(expect.any(String));
+
+      async function expectInvalid(org: string, filters: Record<string, string>): Promise<void> {
+        const response = await request(http)
+          .get('/v1/products')
+          .query({ ...filters, limit: 1, cursor })
+          .set('authorization', `Bearer ${buyer(org)}`)
+          .expect(400);
+        expect(response.body).toMatchObject({
+          code: 'VALIDATION_FAILED',
+          details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+        });
+        expect(JSON.stringify(response.body)).not.toContain(cursor);
+      }
+
+      // These filters would still match the anchor. Membership alone is insufficient.
+      await expectInvalid(buyerOrg, { category, q: 'شیلنگ' });
+      await expectInvalid(buyerOrg, {});
+      await expectInvalid(buyerOrg, { category, sort: 'PRICE_DESC' });
+      await expectInvalid(otherSupplierOrg, { category });
+
+      await request(http)
+        .patch(`/v1/offers/${offer.body.id}`)
+        .set('idempotency-key', apiKey('catalogue'))
+        .set('authorization', `Bearer ${supplier(supplierOrg)}`)
+        .send({ status: 'WITHDRAWN' })
+        .expect(200);
+      await expectInvalid(buyerOrg, { category });
     });
 
     it('ranks goods from other suppliers before LIMIT while retaining all published comparisons', async () => {

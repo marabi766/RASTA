@@ -12,6 +12,7 @@ import { productSearchesTotal } from '../observability/metrics';
 import { OrderSupplierStanding } from '../order/order-supplier-standing';
 import { MAX_ORDER_LINE_QUANTITY } from '../order/dto';
 import type {
+  CataloguePage,
   CreateOfferDto,
   CreateProductDto,
   ListOwnOffersQuery,
@@ -27,6 +28,28 @@ import { isUniqueViolation } from '../shared/prisma-errors';
 import { hashCallerRequest, invalidReplay, type RecordResponse } from '../shared/idempotency';
 
 const MAX_CONCURRENT_STANDING_CHECKS = 6;
+
+// Scope check only. No price, standing or search text travels in the cursor.
+// The ranked query must still establish that the anchor is visible to this buyer.
+function searchCursor(
+  buyerOrganizationId: string,
+  { q, category, sort }: SearchProductsQuery,
+  productId: string,
+): string {
+  const scope = hashCallerRequest({
+    purpose: 'catalogue-search-v1',
+    buyerOrganizationId,
+    q,
+    category,
+    sort,
+    productId,
+  });
+  return `${productId}.${scope}`;
+}
+
+function invalidSearchCursor(): RastaError {
+  return RastaError.validation([{ path: 'cursor', message: 'cursor is not a row of this list' }]);
+}
 
 // Price history omits stock and status. Pin the entire seller view, including
 // the assigned ID and revision, to the caller and validated request. The store
@@ -174,9 +197,16 @@ export class CatalogueService {
    * Rank by the lowest unit price (even for PRICE_DESC) or shortest lead time
    * among verified GOODS_SUPPLY suppliers other than the buyer, using only goods whose minimum fits stock and a direct order line.
    */
-  async searchProducts(query: SearchProductsQuery): Promise<{ items: ProductView[] }> {
+  async searchProducts(query: SearchProductsQuery): Promise<CataloguePage> {
     assertNotAuditor();
     const buyerOrganizationId = getOrganizationId();
+    const anchorId = query.cursor?.split('.')[0];
+    if (
+      query.cursor !== undefined &&
+      (!anchorId || query.cursor !== searchCursor(buyerOrganizationId, query, anchorId))
+    ) {
+      throw invalidSearchCursor();
+    }
 
     productSearchesTotal.inc({
       service: SERVICE_NAME,
@@ -205,7 +235,7 @@ export class CatalogueService {
     );
     const eligible = await this.eligibleSuppliers(candidates);
 
-    const rows = await runUnscoped(
+    const { rows, nextCursor } = await runUnscoped(
       'buyers rank active catalogue products and compare only published offers across suppliers',
       () =>
         this.prisma.client.$transaction(
@@ -218,31 +248,55 @@ export class CatalogueService {
               query.sort === 'LEAD_TIME_ASC'
                 ? Prisma.sql`o.lead_time_days`
                 : Prisma.sql`o.unit_price_minor`;
-            const direction = query.sort === 'PRICE_DESC' ? Prisma.sql`DESC` : Prisma.sql`ASC`;
+            const descending = query.sort === 'PRICE_DESC';
+            const direction = descending ? Prisma.sql`DESC` : Prisma.sql`ASC`;
+            const after = descending ? Prisma.sql`<` : Prisma.sql`>`;
+            // Include the anchor to distinguish a missing row from a valid last row.
+            // Unavailable products sort last in both directions and tie by ascending ID.
+            const seek = anchorId
+              ? Prisma.sql`JOIN ranked a ON a."productId" = ${anchorId}
+                  WHERE r."rankKey" ${after} a."rankKey"
+                     OR (r."rankKey" IS NULL AND a."rankKey" IS NOT NULL)
+                     OR (r."rankKey" IS NOT DISTINCT FROM a."rankKey"
+                         AND r."productId" >= a."productId")`
+              : Prisma.empty;
+            const start = anchorId ? 1 : 0;
+            const end = start + query.limit;
             const ranked = await tx.$queryRaw<{ productId: string }[]>(Prisma.sql`
-              SELECT o.product_id AS "productId"
-              ${matching}
-              GROUP BY o.product_id
-              ORDER BY MIN(${key}) FILTER (
-                WHERE ${attainable} AND o.organization_id = ANY(${[...eligible]}::text[])
-              ) ${direction} NULLS LAST, o.product_id ASC
-              LIMIT ${query.limit}
+              WITH ranked AS (
+                SELECT o.product_id AS "productId", MIN(${key}) FILTER (
+                  WHERE ${attainable} AND o.organization_id = ANY(${[...eligible]}::text[])
+                ) AS "rankKey"
+                ${matching}
+                GROUP BY o.product_id
+              )
+              SELECT r."productId" FROM ranked r
+              ${seek}
+              ORDER BY r."rankKey" ${direction} NULLS LAST, r."productId" ASC
+              LIMIT ${end + 1}
             `);
-            const ids = ranked.map(({ productId }) => productId);
-            if (!ids.length) return [];
+            if (anchorId && ranked[0]?.productId !== anchorId) throw invalidSearchCursor();
+            const ids = ranked.slice(start, end).map(({ productId }) => productId);
+            if (!ids.length) return { rows: [], nextCursor: null };
+            const lastId = ids[ids.length - 1];
             const products = await tx.product.findMany({
               where: { id: { in: ids }, status: 'ACTIVE' },
               include: { offers: { where: { status: 'PUBLISHED' }, orderBy } },
             });
             // IN does not preserve the aggregate order.
             const byId = new Map(products.map((product) => [product.id, product]));
-            return ids.map((id) => {
+            const rows = ids.map((id) => {
               const product = byId.get(id);
               if (!product) throw RastaError.internal('Ranked catalogue product missing');
               assertComparisonProduct(product, id);
               for (const offer of product.offers) assertPublishedOffer(offer, id);
               return product;
             });
+            return {
+              rows,
+              nextCursor:
+                ranked.length > end ? searchCursor(buyerOrganizationId, query, lastId) : null,
+            };
           },
           // A concurrent reprice must not change the snapshot between ranking and display.
           { isolationLevel: 'RepeatableRead' },
@@ -250,6 +304,7 @@ export class CatalogueService {
     );
 
     return {
+      nextCursor,
       items: rows.map((row) => ({
         ...toProductView(row),
         offers: comparisonOffers(row.offers, row.kind, buyerOrganizationId, eligible),

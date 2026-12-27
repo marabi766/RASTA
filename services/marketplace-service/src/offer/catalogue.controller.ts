@@ -26,11 +26,14 @@ import { CatalogueService } from './catalogue.service';
 import {
   productReceiptSchema,
   sellerOfferReceiptSchema,
+  comparisonOffersQuerySchema,
   createOfferSchema,
   createProductSchema,
   listOwnOffersQuerySchema,
   searchProductsQuerySchema,
   updateOfferSchema,
+  type CataloguePage,
+  type ComparisonOffersQuery,
   type CreateOfferDto,
   type CreateProductDto,
   type ListOwnOffersQuery,
@@ -83,9 +86,14 @@ export class ProductController {
       'with verified current GOODS_SUPPLY eligibility whose minimum fits stock, ' +
       'the direct order quantity limit and the maximum order amount. ' +
       'Products and offers unavailable for direct ordering remain visible and come last. ' +
-      'Product ties use ascending ID. Offers follow the selected sort within each availability group.',
+      'Product ties use ascending ID. Offers follow the selected sort within each availability group. ' +
+      'Pass nextCursor as cursor with the same caller, organization, q, category and sort. ' +
+      'Each page uses current listings and supplier standing. A missing or mismatched anchor ' +
+      'returns 400 VALIDATION_FAILED. A null nextCursor marks the last page.',
   })
-  async search(@Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery) {
+  async search(
+    @Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery,
+  ): Promise<CataloguePage> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.catalogue.searchProducts(query);
   }
@@ -112,7 +120,7 @@ export class ProductController {
   })
   async offers(
     @Param('id') productId: string,
-    @Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery,
+    @Query(zodPipe(comparisonOffersQuerySchema)) query: ComparisonOffersQuery,
   ) {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return { items: await this.catalogue.offersFor(productId, query.sort) };

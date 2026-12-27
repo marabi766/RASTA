@@ -125,16 +125,23 @@ export const listOwnOffersQuerySchema = z
   .strict();
 export type ListOwnOffersQuery = z.infer<typeof listOwnOffersQuerySchema>;
 
-export const searchProductsQuerySchema = z
+const MAX_SEARCH_PRODUCTS = 100;
+const searchCursor = z.string().regex(/^[A-Za-z0-9_-]{1,64}\.[a-f0-9]{64}$/);
+
+export const comparisonOffersQuerySchema = z
   .object({
     /** Free text, matched against the trigram index (ADR-042). */
     q: z.string().trim().min(1).max(MAX_CATALOGUE_QUERY).optional(),
     category: z.string().trim().min(1).max(100).optional(),
     sort: z.enum(['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC']).prefault('PRICE_ASC'),
-    limit: numberInput(z.number().int().min(1).max(100)).prefault(25),
+    limit: numberInput(z.number().int().min(1).max(MAX_SEARCH_PRODUCTS)).prefault(25),
   })
   .strict();
 
+export type ComparisonOffersQuery = z.infer<typeof comparisonOffersQuerySchema>;
+export const searchProductsQuerySchema = comparisonOffersQuerySchema.extend({
+  cursor: searchCursor.optional(),
+});
 export type SearchProductsQuery = z.infer<typeof searchProductsQuerySchema>;
 
 // ---------------------------------------------------------------------------
@@ -201,8 +208,12 @@ export const productReceiptSchema = z.object({
 });
 
 export const cataloguePageSchema = z.object({
-  items: z.array(productReceiptSchema.extend({ offers: z.array(comparisonOfferSchema) })),
+  items: z
+    .array(productReceiptSchema.extend({ offers: z.array(comparisonOfferSchema) }))
+    .max(MAX_SEARCH_PRODUCTS),
+  nextCursor: searchCursor.nullable(),
 });
+export type CataloguePage = z.infer<typeof cataloguePageSchema>;
 
 export interface ProductView {
   id: string;
