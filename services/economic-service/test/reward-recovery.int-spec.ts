@@ -1,9 +1,16 @@
+import { rmSync } from 'node:fs';
 import { ulid } from 'ulid';
-import { runUnscoped, type EventConsumer } from '@rasta/nest-common';
+import { runUnscoped, runWithContext, type EventConsumer } from '@rasta/nest-common';
 import type { EventEnvelope } from '@rasta/contracts';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
 import { recordCutoverIfMissing } from '../src/reward/evaluation-cutover';
+import { RewardFixtureJournal } from '../src/reward/fixture-journal';
+import { recoverPendingFixtures, RewardFixtureRecovery } from '../src/reward/fixture-recovery';
+import {
+  createPendingFixtureDirectory,
+  openPendingFixtureStore,
+} from '../src/reward/fixture-store';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import type { CreateRewardRuleDto } from '../src/reward/dto';
 import {
@@ -18,6 +25,174 @@ import {
   type Wiring,
 } from './helpers';
 import { FakeSourceFacts } from './source-facts.fake';
+import {
+  asOf,
+  fixtureEnv,
+  missedAwards,
+  organizationId,
+  owner,
+  points,
+  rows,
+  system,
+  userId,
+} from './reward-fixture-recovery.fixture';
+
+describe('purchase checkpoint recovery', () => {
+  let directory: string;
+  const open = () => openPendingFixtureStore(directory);
+  const options = {
+    permitted: [{ organizationId, env: fixtureEnv }],
+    maxPagesPerScope: 1,
+    inScope: (_id: string, operation: () => Promise<void>) => operation(),
+  };
+  beforeEach(() => {
+    directory = createPendingFixtureDirectory();
+  });
+  afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+  function settledPurchases(): ReturnType<typeof missedAwards> {
+    const fixture = missedAwards();
+    // Reconciliation requires both an empty reversal list and a confirmed settlement.
+    for (const { purchase } of rows) {
+      fixture.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
+        {
+          id: purchase.settlementId,
+          organizationId,
+          payerOrganizationId: organizationId,
+          sourceType: 'ORDER',
+          sourceReference: purchase.orderId,
+          transactionType: 'MARKETPLACE_ORDER',
+          businessLine: 'PARTS',
+          status: 'SETTLED',
+        },
+      ]);
+    }
+    return fixture;
+  }
+
+  const interruptions = ['after checkpoint', 'before removal', 'after removal'] as const;
+
+  async function interrupt(timing: (typeof interruptions)[number]): Promise<void> {
+    const fixture = settledPurchases();
+    const store = open();
+    const interrupted = jest.fn((...args: Parameters<typeof store.savePostings>): boolean => {
+      const changes = args[2];
+      const stop = timing === 'after checkpoint' ? changes.replacePending : changes.clearPending;
+      if (!stop) return store.savePostings(...args);
+      if (timing !== 'before removal' && !store.savePostings(...args)) return false;
+      throw new Error('Interrupted fixture write');
+    });
+    const journal = new RewardFixtureJournal({ ...store, savePostings: interrupted }, fixtureEnv);
+    const batch = {
+      ...fixture.batch,
+      purchases: fixture.batch.purchases.slice(0, 1),
+      issuances: [],
+    };
+    expect(journal.stage(batch, asOf)).toBe(true);
+    expect(await fixture.recovery.runJournal(journal, organizationId, 1)).toBe('FAILED');
+    expect(interrupted).toHaveBeenLastCalledWith(
+      organizationId,
+      expect.any(String),
+      expect.objectContaining(
+        timing === 'after checkpoint'
+          ? { replacePending: expect.any(String) }
+          : { clearPending: true },
+      ),
+    );
+    expect(interrupted.mock.results.at(-1)?.type).toBe('throw');
+    expect(fixture.resolveSettlement).toHaveBeenCalledTimes(1);
+  }
+
+  it.each(interruptions)('restarts %s without a second credit', (timing) =>
+    runWithContext(system, async () => {
+      await interrupt(timing);
+      const pending = timing !== 'after removal';
+      const evidence = open().readPurchases(organizationId);
+      expect(evidence).toEqual(expect.any(String));
+      expect(open().read(organizationId)).toEqual(pending ? expect.any(String) : null);
+
+      const restarted = settledPurchases();
+      const restore = jest.fn((_id: string, journal: RewardFixtureJournal) => {
+        restarted.reopenPurchases(journal);
+        return new RewardFixtureRecovery(restarted.purchases, restarted.issuances);
+      });
+      expect(await recoverPendingFixtures(open(), { ...options, restore })).toMatchObject({
+        scopes: pending ? [{ organizationId, stopReason: 'EXHAUSTED' }] : [],
+        unavailable: 0,
+      });
+      expect(open().read(organizationId)).toBeNull();
+      expect(await recoverPendingFixtures(open(), { ...options, restore })).toEqual({
+        scopes: [],
+        unavailable: 0,
+      });
+      expect(restore).toHaveBeenCalledTimes(pending ? 1 : 0);
+      expect(restarted.resolveSettlement).not.toHaveBeenCalled();
+      expect(open().readPurchases(organizationId)).toBe(evidence);
+
+      const reader = settledPurchases();
+      const postings = reader.reopenPurchases(new RewardFixtureJournal(open(), fixtureEnv));
+      const { purchase } = rows[0];
+      const { ruleId, periodKey } = reader.detail;
+      expect(reader.purchases.reversal(purchase)?.postedGrants(purchase)).toHaveLength(1);
+      expect(postings.usedPoints({ organizationId, userId, ruleId, periodKey })).toBe(
+        BigInt(points),
+      );
+      const totals = {
+        originalPoints: String(points),
+        compensationPoints: '0',
+        netPoints: String(points),
+      };
+      const statement = () => reader.purchases.myStatement(purchase.orderId);
+      expect(runWithContext(owner, statement)).toStrictEqual(totals);
+      expect(reader.histories().orders).toStrictEqual([{ orderId: purchase.orderId, ...totals }]);
+      for (const other of [
+        { ...owner, userId: 'USR-OTHER' },
+        { ...owner, organizationId: 'ORG-TEST-OTHER' },
+      ]) {
+        expect(runWithContext(other, statement)).toBeNull();
+        expect(reader.histories(other).orders).toEqual([]);
+      }
+    }),
+  );
+
+  it('leaves a replacement delivery untouched when another worker finishes during restore', () =>
+    runWithContext(system, async () => {
+      await interrupt('before removal');
+      const evidence = open().readPurchases(organizationId);
+      const restarted = settledPurchases();
+      let replacement: string | null = null;
+      const result = await recoverPendingFixtures(open(), {
+        ...options,
+        restore(_id, journal) {
+          restarted.reopenPurchases(journal);
+          const other = open();
+          const head = other.read(organizationId);
+          const record = other.readPurchases(organizationId);
+          const batch = {
+            ...restarted.batch,
+            purchases: restarted.batch.purchases.slice(1),
+            issuances: [],
+          };
+          if (
+            head &&
+            record &&
+            other.savePostings(organizationId, head, {
+              purchases: { expected: record, record },
+              clearPending: true,
+            }) &&
+            new RewardFixtureJournal(other, fixtureEnv).stage(batch, asOf)
+          )
+            replacement = other.read(organizationId);
+          return new RewardFixtureRecovery(restarted.purchases, restarted.issuances);
+        },
+      });
+      expect(replacement).toEqual(expect.any(String));
+      expect(result).toMatchObject({ scopes: [{ stopReason: 'FAILED' }], unavailable: 0 });
+      expect(restarted.resolveSettlement).not.toHaveBeenCalled();
+      expect(open().read(organizationId)).toBe(replacement);
+      expect(open().readPurchases(organizationId)).toBe(evidence);
+    }));
+});
 
 describe('reward recovery R1–R2 (PostgreSQL)', () => {
   const org = tenants();
@@ -25,8 +200,7 @@ describe('reward recovery R1–R2 (PostgreSQL)', () => {
   let wiring: Wiring;
   let consumer: RewardTriggerConsumer;
   const sources = new FakeSourceFacts();
-  const env = testEnv();
-  env.ECONOMIC_REWARD_CASHBACK_ENABLED = true;
+  let env: ReturnType<typeof testEnv>;
   const user = `USR_${ulid()}`;
   const admin = <T>(fn: () => Promise<T>) =>
     asActor({ organizationId: org.a, roles: ['SYSTEM_ADMIN'] }, fn);
@@ -42,6 +216,8 @@ describe('reward recovery R1–R2 (PostgreSQL)', () => {
   }
 
   beforeAll(async () => {
+    env = testEnv();
+    env.ECONOMIC_REWARD_CASHBACK_ENABLED = true;
     prisma = newPrisma();
     wiring = wire(prisma, env);
     consumer = subscriber(wiring);

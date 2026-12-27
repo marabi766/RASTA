@@ -251,6 +251,17 @@ export type RecoveryRun = { pages: PageItems[] } & (
 );
 export type RetainedRun = { delivery: ReplayResult; scan: RecoveryRun | null };
 
+/** A lost acknowledgement can mean either side of the commit. Stop here and
+ * let a fresh journal decide from the durable checkpoint, even on the last page. */
+function saveProgress(save: SaveProgress | undefined, next: Continuation | null): boolean {
+  if (!save) return true;
+  try {
+    return save(next) === true;
+  } catch {
+    return false;
+  }
+}
+
 // Charge every permitted key against the limit, including empty and denied rows.
 // The local caller can submit further disjoint batches in its own stable order.
 const maxScopesPerRun = 10;
@@ -547,7 +558,7 @@ export class RewardFixtureRecovery {
     if (delivery.retry) return { delivery, scan: null };
     const { position: first, streams } = initialScan(batch, cutoff, profile);
     const position = this.#remember(first, cutoff, streams);
-    if (save && !save(position)) return null;
+    if (!saveProgress(save, position)) return null;
     const scan = await this.#run({ position, cutoff, streams }, budget, save);
     return scan && { delivery, scan };
   }
@@ -810,7 +821,7 @@ export class RewardFixtureRecovery {
       const result = await this.#reconcilePage({ ...request, position });
       if (!result) return null;
       const { next, ...items } = result.page;
-      if (save && !save(next)) return null;
+      if (!saveProgress(save, next)) return null;
       pages.push(items);
       if (!next) return { pages, stopReason: 'EXHAUSTED', next: null };
       if (result.retry.purchases || result.retry.issuances)
