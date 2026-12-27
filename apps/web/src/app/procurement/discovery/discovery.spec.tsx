@@ -489,6 +489,18 @@ describe('RFQ pages', () => {
   function respond(...responses: unknown[]): void {
     for (const data of responses) gateway.mockResolvedValueOnce({ data, correlationId: 'COR-1' });
   }
+  function clickRetry(read: () => Promise<React.JSX.Element>): Promise<React.JSX.Element> {
+    // Simulate the App Router fetching the same server page only on refresh.
+    expect(mockRefresh).not.toHaveBeenCalled();
+    let refreshed: Promise<React.JSX.Element> | undefined;
+    mockRefresh.mockImplementationOnce(() => {
+      refreshed = read();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره' }));
+    expect(mockRefresh).toHaveBeenCalledTimes(1);
+    if (!refreshed) throw new Error('Expected a fresh procurement read');
+    return refreshed;
+  }
   function page(
     query: Record<string, string | string[]> = {
       ctx: pageContext(buyer),
@@ -531,6 +543,46 @@ describe('RFQ pages', () => {
     function link(name: string): URL {
       return new URL(screen.getByRole<HTMLAnchorElement>('link', { name }).href);
     }
+
+    it.each([undefined, 'OPEN'] as const)(
+      'restores the applied grouped status %s after retry despite an unsent edit',
+      async (status) => {
+        const ctx = pageContext(buyer);
+        const list = (): Promise<React.JSX.Element> =>
+          DiscoveryPage({
+            searchParams: Promise.resolve({ view: 'aggregations', status, cursor, ctx }),
+          });
+        gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-503'));
+        const { rerender } = render(await list());
+        expect(screen.getByText('COR-503')).toBeInTheDocument();
+        const filter = screen.getByRole('combobox', { name: 'وضعیت پنجره تجمیع' });
+        expect(filter).toHaveValue(status ?? '');
+        const draft = status ? '' : 'OPEN';
+        fireEvent.change(filter, { target: { value: draft } });
+        expect(filter).toHaveValue(draft);
+        expect(gateway).toHaveBeenCalledTimes(1);
+
+        respond({ items: [open], nextCursor: null });
+        rerender(await clickRetry(list));
+
+        expect(screen.getByRole('combobox')).toHaveValue(status ?? '');
+        expect(screen.queryByText('COR-503')).toBeNull();
+        const detail = link(`پنجره تجمیع ${open.id}`);
+        expect(Object.fromEntries(detail.searchParams)).toEqual({
+          ctx,
+          listCursor: cursor,
+          ...(status ? { status } : {}),
+        });
+        expect(gateway).toHaveBeenCalledTimes(2);
+        for (const [call] of gateway.mock.calls) {
+          expect(call.method ?? 'GET').toBe('GET');
+          expect(call.credential.organizationId).toBe(buyer.organizationId);
+          expect(call.path).toBe(
+            `/v1/aggregations?limit=20${status ? '&status=OPEN' : ''}&cursor=AGG-2%2B%26side%3DSUPPLIER`,
+          );
+        }
+      },
+    );
 
     it.each([undefined, 'OPEN'] as const)(
       'uses the grouped origin for an issued row rendered with status %s',
@@ -708,14 +760,7 @@ describe('RFQ pages', () => {
 
       // An unapplied edit must not change the page being retried or mislabel its rows.
       fireEvent.change(screen.getByRole('combobox'), { target: { value: 'CLOSED' } });
-      let refreshed: Promise<React.JSX.Element> | undefined;
-      mockRefresh.mockImplementationOnce(() => {
-        refreshed = list();
-      });
-      fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره' }));
-      expect(mockRefresh).toHaveBeenCalledTimes(1);
-      if (!refreshed) throw new Error('Expected a fresh supplier list read');
-      rerender(await refreshed);
+      rerender(await clickRetry(list));
 
       expect(gateway).toHaveBeenCalledTimes(2);
       for (const [call] of gateway.mock.calls) {
@@ -771,15 +816,7 @@ describe('RFQ pages', () => {
       expect(container.querySelector('[name="operation"]')).toBeNull();
       expect(container.innerHTML).not.toMatch(competingBid);
 
-      // Simulate the App Router fetching the same server page only on refresh.
-      let refreshed: Promise<React.JSX.Element> | undefined;
-      mockRefresh.mockImplementationOnce(() => {
-        refreshed = page(query);
-      });
-      fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره' }));
-      expect(mockRefresh).toHaveBeenCalledTimes(1);
-      if (!refreshed) throw new Error('Expected a fresh RFQ read');
-      rerender(await refreshed);
+      rerender(await clickRetry(() => page(query)));
       expect(container.innerHTML).not.toContain('COR-503');
 
       expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([

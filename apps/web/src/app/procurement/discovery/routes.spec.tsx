@@ -159,12 +159,16 @@ function answerNoQuotation(): void {
   gateway.mockResolvedValueOnce(new Response(null, { status: 204 }));
 }
 
-function expectSupplierDetailReads(offset: number): void {
+function expectSupplierDetailReads(offset: number, actor = supplier): void {
   const reads = gateway.mock.calls.slice(offset);
   expect(reads.map(([url]) => String(url))).toEqual([
     'http://gateway.test:3000/v1/rfqs/RFQ-1',
     'http://gateway.test:3000/v1/rfqs/RFQ-1/quotations/mine',
   ]);
+  expectScopedReads(reads, actor);
+}
+
+function expectScopedReads(reads: typeof gateway.mock.calls, actor: WebSession): void {
   for (const [, init] of reads) {
     expect(init).toMatchObject({
       method: 'GET',
@@ -173,8 +177,8 @@ function expectSupplierDetailReads(offset: number): void {
       body: undefined,
     });
     const headers = new Headers(init.headers);
-    expect(headers.get('x-organization-id')).toBe('ORG-B');
-    expect(headers.has('authorization')).toBe(true);
+    expect(headers.get('x-organization-id')).toBe(actor.organizationId);
+    expect(headers.get('authorization')).toBe(`Bearer ${actor.accessToken}`);
     expect(headers.has('idempotency-key')).toBe(false);
     expect(headers.has('idempotency-replay-deadline')).toBe(false);
   }
@@ -189,18 +193,21 @@ const detail = (query: Query = {}) =>
 const list = (query: Query = {}) =>
   DiscoveryPage({ searchParams: Promise.resolve(query) }).then(renderToStaticMarkup);
 
-async function retryDetail(failed: string, selection: Query): Promise<string> {
+const retryDetail = (failed: string, selection: Query): Promise<string> =>
+  retryRead(failed, () => detail(selection));
+
+async function retryRead(failed: string, read: () => Promise<string>): Promise<string> {
   expect(mockRefresh).not.toHaveBeenCalled();
   // The App Router renders the current URL again on refresh.
   let refreshed: Promise<string> | undefined;
   mockRefresh.mockImplementationOnce(() => {
-    refreshed = detail(selection);
+    refreshed = read();
   });
   const [[error]] = jest.mocked(ErrorState).mock.calls;
   expect(failed).toContain(error.correlationId);
   error.onRetry!();
   expect(mockRefresh).toHaveBeenCalledTimes(1);
-  if (!refreshed) throw new Error('Expected fresh RFQ reads');
+  if (!refreshed) throw new Error('Expected fresh procurement reads');
   const recovered = await refreshed;
   expect(recovered).not.toContain(error.correlationId);
   expect(recovered).not.toContain('تلاش دوباره');
@@ -431,17 +438,38 @@ it.each([
   ['buyer', 'x'.repeat(513)],
   ['aggregations', 'current'],
   ['supplier', 'current'],
-])('rejects unusable pagination in %s and offers a scoped restart', async (view, nextCursor) => {
+])('allows retry or scoped restart on a bad %s continuation', async (view, nextCursor) => {
   const memberSession = view === 'supplier' ? supplier : buyer;
   const ctx = pageContext(memberSession);
-  session.mockResolvedValueOnce(memberSession);
+  const status = view === 'aggregations' ? 'OPEN' : 'PUBLISHED';
+  const current = { view, ctx, status, cursor: 'current' };
+  session.mockResolvedValue(memberSession);
   answer({ items: [], nextCursor });
-  const html = await list({ view, ctx, cursor: 'current' });
+  const html = await list(current);
   expect(html).toContain('فهرست خوانده نشد');
   expect(html).toContain('از ابتدای فهرست');
-  expect(html).toContain(`view=${view}&amp;ctx=${ctx}`);
+  expect(html).toContain('تلاش دوباره');
   expect(html).not.toMatch(/cursor=|صفحه بعد|موردی در این صفحه نیست/);
   expect(gateway).toHaveBeenCalledTimes(1);
+  answer({ items: [], nextCursor: null });
+  expect(await retryRead(html, () => list(current))).toContain('موردی در این صفحه نیست');
+
+  const restartHref = html.match(/href="([^"]*)"[^>]*>از ابتدای فهرست<\/a>/)?.[1];
+  if (!restartHref) throw new Error('Expected first-page link');
+  const restart = new URL(restartHref.replaceAll('&amp;', '&'), 'http://web.test');
+  expect(restart.pathname).toBe('/procurement/discovery');
+  const selection = Object.fromEntries(restart.searchParams);
+  expect(selection).toEqual({ view, ctx, status });
+  answer({ items: [], nextCursor: null });
+  expect(await list(selection)).toContain('موردی در این صفحه نیست');
+  const reads = gateway.mock.calls;
+  expect(reads).toHaveLength(3);
+  const [before, retried, after] = reads.map(([url]) => new URL(String(url)));
+  expect(before!.searchParams.get('cursor')).toBe('current');
+  expect(retried!.href).toBe(before!.href);
+  before!.searchParams.delete('cursor');
+  expect(after!.href).toBe(before!.href);
+  expectScopedReads(reads, memberSession);
 });
 
 it('lands a supplier without a demand grant on invitations with no inherited cursor', async () => {
@@ -515,6 +543,51 @@ const issued = {
   closedAt: rfq.issuedAt,
   rfqId: rfq.id,
 };
+
+it.each([
+  ['aggregations', 'OPEN', 'aggregations?limit=20', buyer],
+  ['buyer', 'PUBLISHED', 'rfqs?side=BUYER&limit=20', buyer],
+  ['supplier', 'PUBLISHED', 'rfqs?side=SUPPLIER&limit=20', supplier],
+])('retries the filtered later page in %s', async (view, status, endpoint, actor) => {
+  session.mockResolvedValue(actor);
+  const selection = { view, status, ctx: pageContext(actor), cursor: 'previous-page' };
+  answer({ private: 'sealed-marker' }, 503);
+  const failed = await list(selection);
+  expect(failed).toContain('فهرست خوانده نشد');
+  expect(failed).toContain('تلاش دوباره');
+  expect(failed).not.toMatch(/sealed-marker|product-marker/);
+
+  answer({ items: [view === 'aggregations' ? windowRecord : rfq], nextCursor: null });
+  const recovered = await retryRead(failed, () => list(selection));
+  expect(recovered).toContain('product-marker');
+  expect(recovered).not.toMatch(/sealed-marker|فهرست خوانده نشد/);
+  const readUrl = `http://gateway.test:3000/v1/${endpoint}&status=${status}&cursor=${selection.cursor}`;
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([readUrl, readUrl]);
+  expectScopedReads(gateway.mock.calls, actor);
+});
+
+it.each([
+  ['aggregations', 'OPEN', buyer],
+  ['buyer', 'PUBLISHED', buyer],
+  ['supplier', 'PUBLISHED', supplier],
+])('hides retry and records on denied %s pages', async (view, status, actor) => {
+  session.mockResolvedValue(actor);
+  const selection = { view, status, ctx: pageContext(actor), cursor: 'private-cursor' };
+  for (const code of [401, 403]) {
+    answer({ items: [rfq], nextCursor: 'private-cursor' }, code);
+    const html = await list(selection);
+    expect(html).toContain('در دسترس نیست');
+    expect(html).not.toMatch(
+      /تلاش دوباره|از ابتدای فهرست|product-marker|private-cursor|sealed-marker/,
+    );
+  }
+  expect(jest.mocked(ErrorState)).not.toHaveBeenCalled();
+  expect(gateway.mock.calls).toHaveLength(2);
+  const [before, after] = gateway.mock.calls.map(([url]) => String(url));
+  expect(before).toContain(`status=${status}&cursor=${selection.cursor}`);
+  expect(after).toBe(before);
+  expectScopedReads(gateway.mock.calls, actor);
+});
 
 it('pages the signed OPEN queue through the gateway before applying the page limit', async () => {
   const query = { view: 'aggregations', status: 'OPEN', ctx: pageContext(buyer) };
@@ -906,7 +979,7 @@ it('never restores a grouped return on supplier detail even with a demand grant'
   const html = await detail({ ctx, side: 'SUPPLIER', from: 'aggregations', cursor: 'AGG-2' });
   expect(linkQuery(html, '/procurement/discovery')).toEqual({ view: 'supplier', ctx });
   expect(html).not.toMatch(/AGG-1|AGG-2|from=aggregations|sealed-marker/);
-  expectSupplierDetailReads(0);
+  expectSupplierDetailReads(0, actor);
 });
 
 it('keeps windows and supplier access but excludes suppliers from RFQ buyer views', async () => {
