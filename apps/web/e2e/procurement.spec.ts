@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 import { expectNotDisclosed } from '@rasta/testing';
 
 import { procurementProfile, rfqProfile } from '../src/test/procurement/profiles';
@@ -100,7 +101,7 @@ test('تکمیل آستانه تجمیع با ثبت صریح نیاز دوم و
   expect(writes).toEqual(['POST', 'POST']);
 });
 
-// Run the built portal against a read-only loopback gateway. Profiles are cached
+// Run the built portal against a loopback gateway. Profiles are cached
 // for the life of each Next process, so the disabled profile needs its own server.
 async function startPortal(
   profile: string,
@@ -299,8 +300,8 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
   }
 });
 
-// ADR-070 keeps approval commands disconnected. Check the real form submissions
-// against refusals and the authorized reads against independent snapshots of the same case.
+// ADR-070 keeps approval commands disconnected in the portal. Exercise the
+// final-step protocol on loopback and follow both read models in the real UI.
 test('grouped RFQ handoffs protect sealed and awarded terms across roles', async ({ browser }) => {
   test.setTimeout(60_000);
   const fixture = new ProcurementHandoffs();
@@ -315,14 +316,21 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     const chunks: Buffer[] = [];
     request.on('data', (chunk: Buffer) => chunks.push(chunk));
     request.on('end', () => {
-      const { status, data } = fixture.reply(
+      const reply = fixture.reply(
         request.method,
         request.url,
         request.headers,
         Buffer.concat(chunks),
       );
-      response.writeHead(status, { 'content-type': 'application/json' });
-      response.end(JSON.stringify(data));
+      if (reply === 'disconnect') {
+        response.destroy();
+        return;
+      }
+      response.writeHead(reply.status, {
+        'content-type': 'application/json',
+        'cache-control': 'private, no-store',
+      });
+      response.end(JSON.stringify(reply.data));
     });
   });
   const secret = randomBytes(32).toString('hex');
@@ -401,6 +409,22 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     const main = requester.getByRole('main');
     const invited = await visit('invited');
     const approver = await visit('approver');
+    const foreignApprover = await visit('foreignApprover');
+    const foreignBuyer = await visit('foreignBuyer');
+    const restrictedBuyer = await visit('restrictedBuyer');
+    const request = fixture.fetchAs.bind(fixture, address.port);
+    const step = '/v1/purchase-order-approvals/' + approvalId;
+    const decisionPath = step + '/decision';
+    const recoveryPath = decisionPath + '/receipt';
+    const historyPath = rfq + '/purchase-order-approvals';
+    const grant = { key: randomUUID(), body: { decision: 'GRANT' } };
+    const awardedTerms = { ...terms };
+    const deniedActors = ['foreignApprover', 'foreignBuyer', 'restrictedBuyer', 'invited'] as const;
+    const confidential = [...sealed, approvalId, purchaseOrderId, fixture.reason, grant.key];
+    async function assertDenied(response: Response, status = 404): Promise<void> {
+      expect(response.status).toBe(status);
+      expectNotDisclosed(await response.text(), confidential);
+    }
     await test.step('follow the two grouped demands into their issued RFQ', async () => {
       await requester.goto('/procurement/discovery/aggregations/' + fixture.aggregationId);
       await expect(requester.locator('html')).toHaveAttribute('dir', 'rtl');
@@ -672,23 +696,36 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       await assertAmounts(review);
       await expect(review.getByRole('button', { name: 'ثبت تصمیم این گام' })).toHaveCount(0);
       expectNotDisclosed(await approver.content(), [...otherBid, ...withdrawn]);
+      await review.getByRole('link', { name: 'به‌روزرسانی این گام' }).click();
+      await expect(review.getByRole('link', { name: 'بازگشت به کارتابل' })).toBeVisible();
+      await expect(review).toContainText(approvalId);
+      await assertAmounts(review);
+      await expect(review.getByRole('button', { name: 'ثبت بررسی این گام' })).toHaveCount(0);
+      expectNotDisclosed(decodeURIComponent(approver.url()), confidential);
       for (const [actor, denial] of [
         [requester, 'پیوند صفحه معتبر نیست'],
+        [foreignApprover, 'پیوند صفحه معتبر نیست'],
+        [restrictedBuyer, 'پیوند صفحه معتبر نیست'],
         [invited, 'کارتابل برای سازمان یا نقش فعلی در دسترس نیست.'],
       ] as const) {
-        const denied = await actor.goto(href);
-        await expect(actor.getByRole('main')).toContainText(denial);
-        expectNotDisclosed(await denied?.text(), [
-          ...prices,
-          approvalId,
-          quotationId,
-          fixture.reason,
-        ]);
-        await expect(actor.getByRole('button', { name: 'ثبت تصمیم این گام' })).toHaveCount(0);
+        // The supplier's own organization is visible in the session header.
+        const hidden =
+          actor === invited
+            ? confidential.filter((value) => value !== supplierOrganizationId)
+            : confidential;
+        for (const stolen of [href, approver.url()]) {
+          const denied = await actor.goto(stolen);
+          await expect(actor.getByRole('main')).toContainText(denial);
+          expectNotDisclosed(await denied?.text(), hidden);
+          await expect(actor.getByRole('button', { name: 'ثبت تصمیم این گام' })).toHaveCount(0);
+        }
       }
       expect(
         fixture.reads.filter((entry) => entry.endsWith(' /v1/purchase-order-approvals')),
       ).toEqual(['approver /v1/purchase-order-approvals']);
+      expect(fixture.reads.filter((entry) => entry.endsWith(' ' + step))).toEqual([
+        'approver ' + step,
+      ]);
 
       await requester.goto(detail + '?side=BUYER');
       await main.getByRole('link', { name: 'مشاهده مراحل تأیید' }).click();
@@ -696,9 +733,51 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       expectNotDisclosed(await requester.content(), [purchaseOrderId]);
     });
 
-    await test.step('one immutable PO is bound to the selected revision, quantity and exact rial amounts', async () => {
-      snapshot.status = 'AWARDED';
-      snapshot.history = 'issued';
+    await test.step('only the assigned authority can record the final step and its response is lost', async () => {
+      const current = await request('approver', step);
+      expect(current.status).toBe(200);
+      const observation = { key: grant.key, body: await current.json() };
+      await assertDenied(await request('approver', decisionPath, grant));
+      const stale = { key: grant.key, body: { ...observation.body, currentStepOrder: 2 } };
+      await assertDenied(await request('approver', step + '/observation', stale));
+      for (const actor of ['requester', ...deniedActors] as const) {
+        await assertDenied(await request(actor, step));
+        await assertDenied(await request(actor, step + '/observation', observation));
+      }
+      const recorded = await request('approver', step + '/observation', observation);
+      expect(recorded.status).toBe(204);
+      await assertDenied(await request('approver', decisionPath, { ...grant, key: randomUUID() }));
+      for (const actor of ['requester', ...deniedActors] as const)
+        await assertDenied(await request(actor, decisionPath, grant));
+      await assertDenied(await request('approver', recoveryPath, grant));
+      expect(fixture.issuanceCount).toBe(0);
+      await expect(request('approver', decisionPath, grant)).rejects.toThrow(TypeError);
+      expect(fixture.issuanceCount).toBe(1);
+      await assertDenied(await request('approver', step));
+      await assertDenied(await request('approver', step + '/observation', observation));
+
+      const expired = await approver.reload();
+      await expect(approver.getByRole('main')).toContainText('گام انتخاب‌شده دیگر در دسترس نیست');
+      expectNotDisclosed(await expired?.text(), confidential);
+      await approver.getByRole('link', { name: 'بازگشت به کارتابل' }).click();
+      await expect(approver.getByRole('main')).toContainText('درخواستی در انتظار تأیید شما نیست');
+    });
+
+    await test.step('buyer reread and exact decision replay preserve one PO and the awarded rial terms', async () => {
+      async function readHistory(): Promise<unknown> {
+        const response = await request('requester', historyPath);
+        expect(response.status).toBe(200);
+        return response.json();
+      }
+      const first = await readHistory();
+      const expectedOrder = {
+        status: 'APPROVED',
+        currentStepOrder: null,
+        steps: fixture.steps,
+        terms: awardedTerms,
+        receipt: { purchaseOrderId, approvalRequestId: approvalId, issuedAt: fixture.issuedAt },
+      };
+      expect(isDeepStrictEqual(first, { items: [expectedOrder] })).toBe(true);
       await requester.goto(detail + '?side=BUYER');
       await main.getByRole('link', { name: 'مشاهده مراحل تأیید و بررسی رسید صدور' }).click();
       const receipt = main.getByRole('link', { name: 'مشاهدهٔ شرایط ثبت‌شدهٔ این سفارش' });
@@ -710,6 +789,25 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
         await assertSelectedTerms(main);
         expectNotDisclosed(await requester.content(), [...otherBid, ...withdrawn]);
       }
+      await assertReceipt();
+      const changed = { key: grant.key, body: { decision: 'REJECT', reason: 'رد درخواست' } };
+      await assertDenied(await request('approver', decisionPath, { ...grant, key: randomUUID() }));
+      await assertDenied(await request('approver', recoveryPath, { ...grant, key: randomUUID() }));
+      await assertDenied(await request('approver', recoveryPath, changed));
+      await assertDenied(await request('approver', decisionPath, changed), 409);
+      for (const actor of ['requester', ...deniedActors] as const) {
+        await assertDenied(await request(actor, recoveryPath, grant));
+        await assertDenied(await request(actor, decisionPath, grant));
+      }
+      for (const path of [recoveryPath, decisionPath]) {
+        const result = await request('approver', path, grant);
+        expect(result.status).toBe(200);
+        const expected = { approvalId, stepOrder: 1, decision: 'APPROVED' };
+        expect(isDeepStrictEqual(await result.json(), expected)).toBe(true);
+        expect(fixture.issuanceCount).toBe(1);
+        expect(isDeepStrictEqual(await readHistory(), first)).toBe(true);
+      }
+      await requester.reload();
       await assertReceipt();
       const retry = await replayFinalization(submission, origin);
       expect(retry.status).toBe(200);
@@ -741,7 +839,21 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
         approvalId,
         purchaseOrderId,
       ]);
+      for (const actor of [foreignBuyer, restrictedBuyer]) {
+        const rejected = await actor.goto(requester.url());
+        if (actor === foreignBuyer)
+          await expect(actor.getByRole('main')).toContainText('استعلام یافت نشد');
+        else {
+          await expect(fact(actor.getByRole('main'), 'شناسه استعلام')).toHaveText(rfqId);
+          await expect(actor.getByText('پیگیری تأیید سفارش خرید', { exact: true })).toHaveCount(0);
+        }
+        await expect(actor.getByText('شناسه سفارش خرید', { exact: true })).toHaveCount(0);
+        expectNotDisclosed(await rejected?.text(), confidential);
+        expectNotDisclosed(await actor.content(), confidential);
+      }
       expect(historyReads()).toEqual(before);
+      for (const actor of ['approver', ...deniedActors] as const)
+        await assertDenied(await request(actor, historyPath));
       for (const history of ['substituted', 'repriced', 'duplicate'] as const) {
         snapshot.history = history;
         const invalid = await requester.reload();

@@ -5,6 +5,8 @@ import { actingAccessToken } from '../../src/test/session-token';
 import { taggedReceipt } from '../../src/test/procurement/quotation-receipt';
 import type { Request } from '../expect';
 
+const LOCAL_REQUEST_TIMEOUT_MS = 6500;
+
 // A replay of the actual Server Action keeps the signed baseline, CSRF field
 // and submission id. Never forward the browser's session to another origin.
 export async function replayFinalization(sent: Request, origin: string): Promise<Response> {
@@ -27,7 +29,7 @@ export async function replayFinalization(sent: Request, origin: string): Promise
       accept: 'text/x-component',
     },
     body: new Uint8Array(body),
-    signal: AbortSignal.timeout(6500),
+    signal: AbortSignal.timeout(LOCAL_REQUEST_TIMEOUT_MS),
   });
 }
 
@@ -36,6 +38,11 @@ const members = {
   invited: ['ORG-B', 'SUPPLIER', 'USR-APITEST-12345678'],
   withdrawing: ['ORG-E', 'SUPPLIER', 'USR-APITEST-12345681'],
   approver: ['ORG-C', 'UNION_ADMIN', 'USR-APITEST-12345679'],
+  // Keep the subject and role constant when changing the active organization.
+  foreignApprover: ['ORG-F', 'UNION_ADMIN', 'USR-APITEST-12345679'],
+  foreignBuyer: ['ORG-G', 'ORGANIZATION_ADMIN', 'USR-APITEST-12345680'],
+  // Can read the buyer RFQ, but the union role excludes approval history.
+  restrictedBuyer: ['ORG-A', ['PROCUREMENT_USER', 'UNION_ADMIN'], 'USR-APITEST-12345682'],
 } as const;
 type Actor = keyof typeof members;
 
@@ -62,6 +69,8 @@ const finalize = 'requester POST ' + rfq + '/evaluate';
 const preview = 'requester POST ' + rfq + '/purchase-order/approval-preview';
 const quotationId = 'QOT_02H00000000000000000000000';
 const approvalId = 'POA_03H00000000000000000000000';
+const inbox = '/v1/purchase-order-approvals';
+const stepPath = inbox + '/' + approvalId;
 const purchaseOrderId = 'PO_04H00000000000000000000000';
 const answer = 'پاسخ محرمانه به معیار کیفیت';
 const reason = 'کیفیت کالا با نیاز تجمیعی مطابقت دارد';
@@ -131,17 +140,39 @@ const issued = {
     issuedAt: instant(2),
   },
 };
+const detail = {
+  approvalId,
+  currentStepOrder: pending.currentStepOrder,
+  terms: {
+    ...terms,
+    organizationId,
+    rank: 1,
+    tied: false,
+    matrixDigest: 'a'.repeat(64),
+    justification: reason,
+  },
+};
+type Reply = { status: number; data?: unknown } | 'disconnect';
+const missing = { status: 404, data: { code: 'NOT_FOUND' } };
+const conflict = { status: 409, data: { code: 'IDEMPOTENCY_KEY_REUSED' } };
 
 const versions = { PUBLISHED: 1, CLOSED: 2, EVALUATING: 3, EVALUATED: 4, AWARDED: 5 };
 type Status = keyof typeof versions;
 
-// Only projections of an existing case. The test selects each snapshot explicitly.
-// No request advances the RFQ or receives a successful command response.
+// The portal's RFQ writes still receive refusals. Only the isolated final-step
+// contract below can advance the pending projection to its archived receipt.
 export class ProcurementHandoffs {
   private readonly sessions = new Map<string, Actor>();
+  private observedKey?: string;
+  private readonly orders: (typeof issued)[] = [];
+  get issuanceCount(): number {
+    return this.orders.length;
+  }
   readonly aggregationId = aggregationId;
   readonly approvalId = approvalId;
   readonly purchaseOrderId = purchaseOrderId;
+  readonly steps = steps;
+  readonly issuedAt = issued.receipt.issuedAt;
   readonly terms = terms;
   readonly alternative = alternative;
   readonly withdrawingBid = withdrawingBid;
@@ -219,29 +250,31 @@ export class ProcurementHandoffs {
     path: string | undefined,
     headers: Readonly<Record<string, string | string[] | undefined>>,
     body: Buffer,
-  ): { status: number; data?: unknown } {
+  ): Reply {
     const org = headers['x-organization-id'];
     const authorization =
       typeof headers.authorization === 'string' ? headers.authorization : undefined;
     if (method === 'GET') {
       const data = this.read(path, org, authorization);
       if (data === null) return { status: 204 };
-      return data ? { status: 200, data } : { status: 404, data: { code: 'NOT_FOUND' } };
+      return data ? { status: 200, data } : missing;
     }
 
     const actor = this.actor(org, authorization);
     const command = actor + ' ' + method + ' ' + path;
     const expected = this.commands.get(command);
     const key = headers['idempotency-key'];
-    let matches = false;
+    let payload: unknown;
     try {
-      matches = isDeepStrictEqual(JSON.parse(body.toString()), expected?.body);
+      payload = JSON.parse(body.toString());
     } catch {
       // A malformed command must fail the test without logging a sealed payload.
     }
+    if (method === 'POST' && path?.startsWith(stepPath + '/'))
+      return this.approve(actor, path, key, payload);
     const valid =
       expected &&
-      matches &&
+      isDeepStrictEqual(payload, expected.body) &&
       (this.snapshot.status === expected.status ||
         (command === finalize && this.snapshot.status === 'AWARDED')) &&
       (expected.withdrawn === undefined || expected.withdrawn === this.snapshot.withdrawn);
@@ -271,6 +304,60 @@ export class ProcurementHandoffs {
     return { status: 409, data: { code: 'OPTIMISTIC_LOCK_FAILED', message: 'Stale version' } };
   }
 
+  // Exercise the HTTP contracts without registering a production transport.
+  // Only test credentials are sent, and redirects cannot leave the fixture.
+  fetchAs(
+    port: number,
+    actor: Actor,
+    path: string,
+    command?: { key: string; body: unknown },
+  ): Promise<Response> {
+    const member = this.member(actor);
+    if (!path.startsWith('/v1/')) throw new Error('Expected a local API path');
+    return guardedFetch('http://127.0.0.1:' + port + path, {
+      method: command ? 'POST' : 'GET',
+      signal: AbortSignal.timeout(LOCAL_REQUEST_TIMEOUT_MS),
+      headers: {
+        authorization: 'Bearer ' + member.accessToken,
+        'x-organization-id': member.organizationId,
+        ...(command && { 'content-type': 'application/json', 'idempotency-key': command.key }),
+      },
+      ...(command && { body: JSON.stringify(command.body) }),
+    });
+  }
+
+  private approve(actor: Actor | undefined, path: string, key: unknown, body: unknown): Reply {
+    // This case has one authority and one final step. Recheck the actor even on replay.
+    if (actor !== 'approver' || typeof key !== 'string' || !key) return missing;
+    const { status, history, submitted, withdrawn } = this.snapshot;
+    const active = status === 'EVALUATED' && history === 'pending' && submitted && withdrawn;
+    if (path === stepPath + '/observation') {
+      if (!active || !isDeepStrictEqual(body, detail)) return missing;
+      if (this.observedKey && this.observedKey !== key) return conflict;
+      this.observedKey = key;
+      return { status: 204 };
+    }
+    if (key !== this.observedKey) return missing;
+    const recovery = path === stepPath + '/decision/receipt';
+    if (!recovery && path !== stepPath + '/decision') return missing;
+    const completed = this.orders.length > 0;
+    if (!isDeepStrictEqual(body, { decision: 'GRANT' }))
+      return completed && !recovery ? conflict : missing;
+    if (completed)
+      return {
+        status: 200,
+        data: { approvalId, stepOrder: detail.currentStepOrder, decision: 'APPROVED' },
+      };
+    if (recovery || !active) return missing;
+
+    // Lose the first response only after both projections are visible. Never
+    // expose the buyer's PO or the sealed terms in the authority's receipt.
+    this.orders.push({ ...issued, terms: { ...pending.terms } });
+    this.snapshot.status = 'AWARDED';
+    this.snapshot.history = 'issued';
+    return 'disconnect';
+  }
+
   // Check the selector against a real ranked link before trying an unlisted quotation.
   rankedTag(secret: string, id: string): string {
     return createHmac('sha256', secret)
@@ -280,7 +367,8 @@ export class ProcurementHandoffs {
 
   member(actor: Actor): { subject: string; organizationId: string; accessToken: string } {
     const [org, role, subject] = members[actor];
-    const accessToken = actingAccessToken(org, [role], { sub: subject, rasta_uid: subject });
+    const roles = typeof role === 'string' ? [role] : role;
+    const accessToken = actingAccessToken(org, roles, { sub: subject, rasta_uid: subject });
     this.sessions.set('Bearer ' + accessToken, actor);
     return { subject, organizationId: org, accessToken };
   }
@@ -296,31 +384,14 @@ export class ProcurementHandoffs {
     if (!actor || !path || !authorization) return;
     const { status, history } = this.snapshot;
     this.reads.push(actor + ' ' + path);
-    if (
-      path === '/v1/purchase-order-approvals' &&
-      actor === 'approver' &&
-      status === 'EVALUATED' &&
-      history === 'pending'
-    ) {
-      return {
-        items: [
-          {
-            approvalId,
-            currentStepOrder: 1,
-            terms: {
-              ...terms,
-              organizationId,
-              rank: 1,
-              tied: false,
-              matrixDigest: 'a'.repeat(64),
-              justification: reason,
-            },
-          },
-        ],
-        nextCursor: null,
-      };
+    if (actor === 'approver') {
+      const active = status === 'EVALUATED' && history === 'pending';
+      if (path === inbox) return { items: active ? [detail] : [], nextCursor: null };
+      if (path === stepPath && active) return detail;
+      return;
     }
-    if (actor === 'approver') return;
+    const supplier = actor === 'invited' || actor === 'withdrawing';
+    if (actor !== 'requester' && actor !== 'restrictedBuyer' && !supplier) return;
     if (path === rfq) {
       return {
         id: rfqId,
@@ -346,7 +417,7 @@ export class ProcurementHandoffs {
         ],
       };
     }
-    if (actor === 'invited' || actor === 'withdrawing') {
+    if (supplier) {
       if (path !== rfq + '/quotations/mine') return;
       if (actor === 'invited' && !this.snapshot.submitted) return null;
       const withdrawn = actor === 'withdrawing' && this.snapshot.withdrawn;
@@ -371,6 +442,7 @@ export class ProcurementHandoffs {
         organizationId,
       );
     }
+    if (actor !== 'requester') return;
     if (path === '/v1/aggregations/' + aggregationId) {
       return {
         id: aggregationId,
@@ -449,13 +521,14 @@ export class ProcurementHandoffs {
     }
     if (path === rfq + '/purchase-order-approvals') {
       if (status === 'EVALUATED') return { items: history === 'pending' ? [pending] : [] };
-      if (status !== 'AWARDED') return;
-      if (history === 'duplicate') return { items: [issued, issued] };
+      const order = this.orders[0];
+      if (status !== 'AWARDED' || !order) return;
+      if (history === 'duplicate') return { items: [order, order] };
       if (history === 'substituted') {
-        return { items: [{ ...issued, terms: { ...terms, revision: terms.revision + 1 } }] };
+        return { items: [{ ...order, terms: { ...terms, revision: terms.revision + 1 } }] };
       }
-      if (history === 'repriced') return { items: [{ ...issued, terms: repriced }] };
-      if (history === 'issued') return { items: [issued] };
+      if (history === 'repriced') return { items: [{ ...order, terms: repriced }] };
+      if (history === 'issued') return { items: this.orders };
     }
   }
 }
