@@ -41,6 +41,7 @@ import {
 } from '../../test/supplier-suspension';
 import {
   participationRuleChanged,
+  recognitionRuleChanged,
   rewardLevelChanged,
   rewardRuleChanged,
 } from '../../test/reward-granted';
@@ -520,16 +521,20 @@ describe('notification dedupe window', () => {
     }
   });
 
-  it('keeps draft edits and immutable participation versions distinct across both replay forms', async () => {
+  it('keeps draft edits and immutable rule versions distinct across both replay forms', async () => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
       const ruleId = 'RWR_' + ulid();
-      const participation = participationRuleChanged('ORG-ONE', 'USR-ONE', 2);
+      const versions = [
+        participationRuleChanged('ORG-ONE', 'USR-ONE', 2),
+        recognitionRuleChanged('ORG-ONE', 'USR-ONE', 2),
+      ];
       const changes = [
         ...[1, 2, 3].map((seq) => rewardRuleChanged('ORG-ONE', 'USR-ONE', ruleId, seq)),
         participationRuleChanged('ORG-ONE', 'USR-ONE', 1),
-        participation,
+        recognitionRuleChanged('ORG-ONE', 'USR-ONE', 1),
+        ...versions,
       ];
       const ingest = async (event: EventEnvelope, delivery = economicSource): Promise<string> => {
         const decision = decideIntake(event, delivery, rewardRules);
@@ -542,7 +547,9 @@ describe('notification dedupe window', () => {
         expect(await ingest(event, retry)).toBe('DUPLICATE_EVENT');
         expect(await ingest({ ...event, eventId: ulid() }, retry)).toBe('DEDUPED');
       }
-      expect(await ingest({ ...participation, eventId: ulid(), streamSeq: 2 })).toBe('DEDUPED');
+      for (const event of versions) {
+        expect(await ingest({ ...event, eventId: ulid(), streamSeq: 2 })).toBe('DEDUPED');
+      }
       expect(create.mock.calls.map(([{ data }]) => data.sourceEventId)).toEqual(
         changes.map(({ eventId }) => eventId),
       );
@@ -1502,6 +1509,11 @@ describe('notification dispatch transaction', () => {
         event: participationRuleChanged('ORG-ONE', 'USR-ONE', 2),
         body: 'نسخهٔ جدید قاعدهٔ امتیاز مشارکت ثبت شد.',
       },
+      {
+        ruleKey: 'reward.recognition-rule-changed',
+        event: recognitionRuleChanged('ORG-ONE', 'USR-ONE', 2),
+        body: 'نسخهٔ جدید قاعدهٔ سطح و نشان‌ها ثبت شد.',
+      },
     ].flatMap((receipt) =>
       [
         { role: 'SYSTEM_ADMIN', auditor: false, consent: true, expected: 1 },
@@ -1577,6 +1589,38 @@ describe('notification dispatch transaction', () => {
         });
         expect(h.writes.notificationDelivery).toBe(2);
       }
+    },
+  );
+
+  it.each([
+    { organizationId: 'ORG-ONE', userId: 'USR-TWO' },
+    { organizationId: 'ORG-TWO', userId: 'USR-ONE' },
+  ])(
+    'suppresses a recognition receipt before reading preferences for $userId in $organizationId',
+    async ({ organizationId, userId }) => {
+      const h = fixture({ module: 'rewards' });
+      const event = recognitionRuleChanged('ORG-ONE', 'USR-ONE', 1);
+      const decision = decideIntake(event, economicSource, rewardRules);
+      if (decision.kind !== 'INTENT') throw new Error('Expected a recognition receipt');
+      Object.assign(h.intent, decision.intent, { organizationId });
+      h.recipients.splice(0, h.recipients.length, {
+        userId,
+        role: 'SYSTEM_ADMIN',
+        email: 'admin@example.test',
+      });
+
+      await h.run();
+
+      expect(h.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: 'SUPPRESSED',
+            terminalReason: 'NO_ELIGIBLE_RECIPIENT',
+          }),
+        }),
+      );
+      expect(h.findPreferences).not.toHaveBeenCalled();
+      expect(h.writes).toEqual({});
     },
   );
 
@@ -2426,6 +2470,7 @@ describe('provincial notification claims', () => {
         'reward.level-changed',
         'reward.rule-changed',
         'reward.participation-rule-changed',
+        'reward.recognition-rule-changed',
       ],
     },
     { modules: ['procurement'], keys: ['inspection.expiring', ...supplierKeys] },

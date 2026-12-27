@@ -57,6 +57,7 @@ import {
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
   PARTICIPATION_RULE_CHANGED_RULE,
+  RECOGNITION_RULE_CHANGED_RULE,
   RULES_BY_EVENT,
   RULES_BY_KEY,
   ruleForEvent,
@@ -153,6 +154,7 @@ const RULES = [
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
   PARTICIPATION_RULE_CHANGED_RULE,
+  RECOGNITION_RULE_CHANGED_RULE,
   SETTLEMENT_COMPLETED_RULE,
   SETTLEMENT_REFUSED_RULE,
   SUPPLIER_QUALIFIED_RULE,
@@ -193,6 +195,7 @@ describe('rule catalogue', () => {
     REWARD_LEVEL_CHANGED_RULE,
     REWARD_RULE_CHANGED_RULE,
     PARTICIPATION_RULE_CHANGED_RULE,
+    RECOGNITION_RULE_CHANGED_RULE,
     SUPPLIER_QUALIFIED_RULE,
     SUPPLIER_REJECTED_RULE,
     SUPPLIER_SUSPENDED_RULE,
@@ -464,6 +467,7 @@ describe('rule catalogue', () => {
       'PAYMENT_REFUNDED',
       'PAYMENT_REFUND_FAILED',
       'PAYMENT_REFUND_UNRECONCILED',
+      'RECOGNITION_RULE_CHANGED',
       'RETURN_AUTHORIZED',
       'RETURN_CANCELLED',
       'RETURN_INSPECTED',
@@ -528,6 +532,7 @@ describe('rule catalogue', () => {
         'REWARD_LEVEL_CHANGED',
         'REWARD_RULE_CHANGED',
         'PARTICIPATION_RULE_CHANGED',
+        'RECOGNITION_RULE_CHANGED',
       ],
     },
     { modules: ['procurement'], events: ['INSPECTION_EXPIRING', ...supplierEvents] },
@@ -1046,17 +1051,20 @@ describe('the producers still declare the fields the catalogue reads', () => {
     for (const key of Object.keys(snapshot.shape)) expect(terms).toContain(key);
   });
 
-  it('PARTICIPATION_RULE_CHANGED', () => {
+  it.each([
+    { rule: PARTICIPATION_RULE_CHANGED_RULE, prefix: 'participation' },
+    { rule: RECOGNITION_RULE_CHANGED_RULE, prefix: 'recognition' },
+  ])('$rule.eventName', ({ rule, prefix }) => {
     const source = producerSource('economic-service/src/events/events.ts');
-    const payload = declaredObject(PARTICIPATION_RULE_CHANGED_RULE, 'in').shape['payload'];
-    if (!(payload instanceof z.ZodObject)) throw new Error('Missing participation rule payload');
+    const payload = declaredObject(rule, 'in').shape['payload'];
+    if (!(payload instanceof z.ZodObject)) throw new Error('Missing rule payload');
     expect(Object.keys(payload.shape).sort()).toEqual(
-      fieldsOf(source, 'participationRuleChangedPayload').sort(),
+      fieldsOf(source, prefix + 'RuleChangedPayload').sort(),
     );
     const terms = payload.shape['after'];
-    if (!(terms instanceof z.ZodObject)) throw new Error('Missing participation rule snapshot');
+    if (!(terms instanceof z.ZodObject)) throw new Error('Missing rule snapshot');
     expect(Object.keys(terms.shape).sort()).toEqual(
-      fieldsOf(source, 'participationRuleTerms', 'local').sort(),
+      fieldsOf(source, prefix + 'RuleTerms', 'local').sort(),
     );
   });
 
