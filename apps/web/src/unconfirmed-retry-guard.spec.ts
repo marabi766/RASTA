@@ -527,7 +527,9 @@ it.each([
       .spyOn(globalThis, 'fetch')
       .mockRejectedValue(new Error('unexpected dispatch'));
     const reads = {
-      fetchReceiptPolicies: jest.spyOn(records, 'fetchReceiptPolicies').mockResolvedValue(undefined),
+      fetchReceiptPolicies: jest
+        .spyOn(records, 'fetchReceiptPolicies')
+        .mockResolvedValue(undefined),
       recoverInsuranceRenewal: jest
         .spyOn(records, 'recoverInsuranceRenewal')
         .mockResolvedValue(undefined),
