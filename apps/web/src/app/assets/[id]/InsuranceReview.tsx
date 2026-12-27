@@ -2003,6 +2003,85 @@ function LostReceipt({
   );
 }
 
+function KnownRenewalReceipt({
+  review,
+  samples,
+  slot,
+  references,
+  policyLabel,
+  onBack,
+}: {
+  review: ReceiptScope;
+  samples: Labels;
+  slot: string;
+  references: string[];
+  policyLabel: string;
+  onBack: () => void;
+}): ReactElement {
+  const input = useRef<HTMLInputElement>(null);
+  const isActive = useReceiptScopeActive();
+  const [result, check, pending] = useActionState<SavedReceipt | string | null, string>(
+    async (_, reference) => {
+      if (!isReference(reference)) return 'شناسهٔ پیگیری تمدید معتبر نیست.';
+      // An absent reference must never replace a saved receipt or finish a pending renewal.
+      const current = (): boolean => isActive() && matchesReceiptList(slot, references);
+      if (!review.renewalPolicyId || !current()) return null;
+      const status = await readReceiptStatus(review, reference);
+      if (!current()) return null;
+      if (status?.kind === 'SIMULATED') return status;
+      if (status?.kind === 'REFUSED' || status?.kind === 'STATUS_TERMS_CHANGED')
+        return reviewMessage(status);
+      return status?.kind === 'UNAVAILABLE' || status?.kind === 'CHANGED'
+        ? RECEIPT_UNAVAILABLE_MESSAGE
+        : RECEIPT_RETRY_MESSAGE;
+    },
+    null,
+  );
+  return (
+    <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
+      {result && typeof result !== 'string' ? (
+        <ReadOnlyReceipt receipt={result} samples={samples} review={review} />
+      ) : (
+        <form
+          className="flex flex-col items-start gap-2"
+          aria-label={'پیگیری رسید تمدید با شناسه' + policyLabel}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const reference = input.current?.value ?? '';
+            if (!pending) startTransition(() => check(reference));
+          }}
+        >
+          <p className="text-sm text-content-muted">
+            شناسهٔ درخواست قبلی همین بیمه‌نامه را وارد کنید. فقط وضعیت بررسی می‌شود و درخواست
+            تازه‌ای برای تمدید، صدور یا پرداخت ارسال نمی‌شود.
+          </p>
+          <Field label="شناسهٔ پیگیری تمدید">
+            {(control) => (
+              <input
+                {...control}
+                ref={input}
+                className={controlClassName}
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                dir="ltr"
+                disabled={pending}
+              />
+            )}
+          </Field>
+          {!pending && result && <Alert tone="info">{result}</Alert>}
+          <Button type="submit" tone="secondary" disabled={pending} aria-busy={pending}>
+            {pending ? 'در حال بررسی وضعیت…' : 'بررسی وضعیت رسید'}
+          </Button>
+        </form>
+      )}
+      <Button type="button" tone="secondary" onClick={onBack}>
+        بازگشت به رسیدهای ذخیره‌شده
+      </Button>
+    </div>
+  );
+}
+
 type HistoryProps = {
   allowPending: boolean;
   emptyMessage?: string;
@@ -2066,6 +2145,7 @@ function ReceiptHistory({
 }): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
   const [limits, setLimits] = useState(EMPTY_LIMITS);
+  const [enterReference, setEnterReference] = useState(false);
   if (limits.fromPolicy && limits.premium !== source?.premiumMinor) {
     setLimits({ premium: '', deductible: limits.deductible });
   }
@@ -2174,6 +2254,19 @@ function ReceiptHistory({
       );
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
   }
+  const canEnterReference = renewal && references.length > 0 && isReference(recoveryKey);
+  if (canEnterReference && enterReference)
+    return (
+      <KnownRenewalReceipt
+        key={historyKey}
+        review={review}
+        samples={samples}
+        slot={slot}
+        references={references}
+        policyLabel={policyLabel}
+        onBack={() => setEnterReference(false)}
+      />
+    );
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {unavailable && <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>}
@@ -2260,6 +2353,20 @@ function ReceiptHistory({
           </div>
         );
       })}
+      {canEnterReference && (
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={pending}
+          aria-label={'پیگیری رسید تمدید با شناسه' + policyLabel}
+          onClick={() => {
+            setEnterReference(true);
+            startTransition(() => check(null));
+          }}
+        >
+          پیگیری رسید تمدید با شناسه
+        </Button>
+      )}
       {pending && <p>در حال بررسی رسید…</p>}
     </div>
   );
