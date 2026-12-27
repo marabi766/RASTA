@@ -26,8 +26,8 @@ import {
   type IssuanceHistoryEntry,
   issuanceHistoryDefaultLimit,
   issuanceHistoryMaxLimit,
-  issuanceHistoryRequest,
   issuanceStatementRequest,
+  personalIssuanceHistoryRequest,
   type PersonalIssuanceStatement,
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
@@ -97,12 +97,12 @@ import {
   type UpdateRewardRuleDto,
 } from './dto';
 
-const issuanceQuery = issuanceHistoryRequest.extend({
+const issuanceQuery = personalIssuanceHistoryRequest.extend({
   limit: z
     .string()
     .regex(/^[1-9][0-9]*$/)
     .transform(Number)
-    .pipe(issuanceHistoryRequest.shape.limit.unwrap())
+    .pipe(personalIssuanceHistoryRequest.shape.limit.unwrap())
     .optional(),
 });
 const statementQuery = z.strictObject({});
@@ -248,7 +248,14 @@ export class RewardController {
     name: 'limit',
     required: false,
     schema: { type: 'integer', minimum: 1, maximum: issuanceHistoryMaxLimit },
-    description: `Omit both parameters for full history. With cursor alone, returns up to ${issuanceHistoryDefaultLimit} rows.`,
+    description: `Omit limit and cursor for full history. With cursor and no limit, returns up to ${issuanceHistoryDefaultLimit} rows.`,
+  })
+  @ApiQuery({
+    name: 'sortDir',
+    required: false,
+    enum: issuanceQuery.shape.sortDir.unwrap().options,
+    description:
+      'Posting order defaults to asc (oldest first). Use desc for latest first. Keep the same direction when following nextCursor.',
   })
   @ApiQuery({
     name: 'cursor',
