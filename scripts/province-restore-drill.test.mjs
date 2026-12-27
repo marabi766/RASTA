@@ -19,7 +19,11 @@ import { gzipSync } from 'node:zlib';
 import { createProcessRunner, DATABASES_SQL } from './backup-restore-drill-lib.mjs';
 import { fixtureGitEnv } from './fixture-git-env.mjs';
 import { provinceBundlePlan } from './province-bundle-plan.mjs';
-import { offlineRecovery, paymentFingerprints } from './province-offline-recovery.mjs';
+import {
+  offlineRecovery,
+  paymentFingerprints,
+  returnJourney,
+} from './province-offline-recovery.mjs';
 import {
   provinceRestoreFailure,
   restoreProvinceDrill,
@@ -32,7 +36,10 @@ import { profileDigest as digestProfile } from './province-start.mjs';
 
 test('snapshot queries fingerprint each transaction table separately for both fixture tenants', () => {
   const tables = new Map([
-    ['rasta_marketplace', ['"order"', 'order_line']],
+    [
+      'rasta_marketplace',
+      ['"order"', 'order_line', 'return_request', 'return_line', 'return_status_history'],
+    ],
     [
       'rasta_procurement',
       [
@@ -63,7 +70,7 @@ test('snapshot queries fingerprint each transaction table separately for both fi
       scoped.map((match) => match[1]),
       tables.get(database),
     );
-    assert.equal(columns, scoped.length);
+    assert.equal(columns, scoped.length + Number(database === 'rasta_marketplace'));
     assert.equal(sql.match(/encode\(sha256\(convert_to\(jsonb_agg/g)?.length, columns);
     assert.deepEqual(
       [...sql.matchAll(/jsonb_agg\(to_jsonb\(t\) ORDER BY t\.(\w+) COLLATE "C"\)/g)].map(
@@ -124,12 +131,11 @@ const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
 const tenants = ['ORG-DRILL-A', 'ORG-DRILL-B'];
 const firstQuoteRial = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
 const paymentMinor = BigInt(Number.MAX_SAFE_INTEGER) + 10n;
-/** @type {Record<string, {organizationId: string, id?: string, purchaseOrderId?: string}[][]>} */
+const journeys = tenants.map((org, i) => returnJourney(org, i, paymentMinor.toString()));
+/** @typedef {{organizationId: string, id?: string, purchaseOrderId?: string} & Record<string, unknown>} TestRow */
+/** @type {Record<string, TestRow[][]>} */
 const records = {
-  rasta_marketplace: tenants.map((organizationId, i) => [
-    { organizationId, id: 'order-' + i },
-    { organizationId, id: 'line-' + i, orderId: 'order-' + i, quantity: i + 1 },
-  ]),
+  rasta_marketplace: journeys.map(({ marketplace }) => marketplace),
   rasta_procurement: tenants.map((organizationId, i) => [
     { organizationId, id: 'request-' + i, aggregationId: 'group-' + i },
     { organizationId, id: 'group-' + i, quantity: i + 2 },
@@ -189,19 +195,52 @@ const records = {
       amountMinor: paymentMinor.toString(),
       currency: 'IRR',
     },
+    journeys[i].refund,
   ]),
 };
 
 // An empty table for one tenant produces SQL NULL, never a hash of an empty row.
-/** @overload @param {{organizationId: string}[][]} rows @returns {string[][]} */
-/** @param {({organizationId: string} | null)[][]} rows @returns {(string | null)[][]} */
+/** @overload @param {TestRow[][]} rows @returns {string[][]} */
+/** @param {(TestRow | null)[][]} rows @returns {(string | null)[][]} */
 function fingerprints(rows) {
-  return rows.map((tables) => [
-    tables.find((row) => row !== null)?.organizationId ?? null,
-    ...tables.map((row) =>
-      row === null ? null : createHash('sha256').update(JSON.stringify(row)).digest('hex'),
-    ),
-  ]);
+  /** @param {unknown} row */
+  const hash = (row) =>
+    row === null ? null : createHash('sha256').update(JSON.stringify(row)).digest('hex');
+  return rows.map((tables) => {
+    const org = tables.find((row) => row !== null)?.organizationId ?? null;
+    const evidence = [org, ...tables.map(hash)];
+    const [order, , request] = tables;
+    const refund = tables.at(-1);
+    if (order?.economicTransactionId && request) {
+      evidence.push(
+        hash([
+          org,
+          request.id,
+          request.orderId,
+          request.supplierOrganizationId,
+          order.economicTransactionId,
+          order.economicSettlementId,
+          order.currency,
+          order.totalAmountMinor,
+        ]),
+      );
+    } else if (refund?.sourceType === 'RETURN_REQUEST') {
+      const { transaction, settlement } = /** @type {typeof journeys[number]['refund']} */ (refund);
+      evidence.push(
+        hash([
+          org,
+          refund.sourceReference,
+          transaction.sourceReference,
+          settlement.payeeOrganizationId,
+          refund.transactionId,
+          refund.settlementId,
+          settlement.currency,
+          settlement.grossAmountMinor,
+        ]),
+      );
+    }
+    return evidence;
+  });
 }
 /** @param {typeof records} tables @returns {Record<string, string[][]>} */
 function transactionEvidence(tables) {
@@ -334,7 +373,11 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
     if (input.includes('pg_catalog.pg_class')) return JSON.stringify([database, !existsSync(file)]);
     const data = JSON.parse(readFileSync(file, 'utf8'));
     if (input.includes('jsonb_agg')) {
-      assert.equal(input, TRANSACTION_CHECKS.get(database)?.sql);
+      const check =
+        database === 'rasta_economic'
+          ? await economicCheck(source)
+          : TRANSACTION_CHECKS.get(database);
+      assert.equal(input, check?.sql);
       return JSON.stringify([database, fingerprints(data.records)]);
     }
     assert.match(input, markerReadback);
@@ -449,6 +492,7 @@ async function verifyPinnedRecovery(t, fault, guided = false) {
   assert.doesNotMatch(output, /ORG-DRILL-|آزمایش|quote-|amountRial|900719925474099/);
   assertNoPurchaseOrderDetails(output);
   assertNoPaymentDetails(output);
+  assertNoReturnDetails(output);
 }
 
 for (const fault of /** @type {const} */ (['misrouted', 'exposed'])) {
@@ -479,6 +523,17 @@ function assertNoPaymentDetails(output) {
   assert.ok(!output.includes(paymentMinor.toString()));
   for (const [, ...hashes] of transactions.rasta_economic)
     for (const hash of hashes) assert.ok(!output.includes(hash));
+}
+
+/** @param {string} output */
+function assertNoReturnDetails(output) {
+  assert.doesNotMatch(
+    output,
+    /ORG-DRILL-|private synthetic|return-(?:line-)?[01]|shipment-[01]|reversal-[01]|settlement-[01]|transaction-[01]|order-[01]|product-[01]|sourceReference|grossAmountMinor|returnRequestId|900719925474099/,
+  );
+  for (const database of ['rasta_marketplace', 'rasta_economic'])
+    for (const [, ...hashes] of transactions[database])
+      for (const hash of hashes) assert.ok(!output.includes(hash));
 }
 
 test('snapshot rejects cross-revision, cross-archive and incomplete source evidence before startup', async (t) => {
@@ -557,16 +612,65 @@ test('economic SQL checks every task and resolution against the same tenant and 
   }
 });
 
+test('parts binds a resolved return to its buyer, order, lines, history and refund in the two owners', async () => {
+  const market = TRANSACTION_CHECKS.get('rasta_marketplace');
+  assert.ok(market);
+  const sql = market.sql.replace(/\s+/g, ' ');
+  assert.match(
+    sql,
+    /o\.organization_id = t\.organization_id AND o\.id = t\.order_id AND o\.supplier_organization_id = t\.supplier_organization_id/,
+  );
+  assert.match(sql, /l\.organization_id = t\.organization_id AND l\.return_request_id = t\.id/);
+  assert.match(sql, /p\.organization_id = o\.organization_id AND p\.order_id = o\.id/);
+  assert.match(sql, /p\.unit_price_minor::numeric \* p\.quantity = p\.line_total_minor/);
+  assert.match(
+    sql,
+    /h\.organization_id = t\.organization_id AND h\.return_request_id = t\.id AND h\.version = t\.version AND h\.to_status = t\.status/,
+  );
+  assert.match(sql, /l\.organization_id = r\.organization_id AND l\.order_id = r\.order_id/);
+  assert.match(
+    sql,
+    /r\.organization_id = t\.organization_id AND r\.id = t\.return_request_id AND l\.id = t\.order_line_id AND l\.product_id = t\.product_id/,
+  );
+  assert.match(sql, /t\.quantity > 0 AND t\.quantity <= l\.quantity/);
+  assert.match(
+    sql,
+    /h\.organization_id = t\.organization_id AND h\.return_request_id = t\.return_request_id AND h\.version = t\.version - 1 AND h\.to_status = t\.from_status/,
+  );
+  assert.match(sql, /r\.organization_id = tenant AND r\.status = 'RESOLVED'/);
+  assert.doesNotMatch(sql, /settlement_reversal|public\."transaction"/);
+  for (const source of [profile, rewarded]) {
+    const check = await economicCheck(source);
+    const query = check.sql.replace(/\s+/g, ' ');
+    assert.equal(check.columns, source === profile ? 6 : 8);
+    assert.match(
+      query,
+      /FROM public\.settlement_reversal r LEFT JOIN public\.settlement s ON s\.organization_id = r\.organization_id AND s\.id = r\.settlement_id AND s\.transaction_id = r\.transaction_id/,
+    );
+    assert.match(query, /s\.payer_organization_id = r\.organization_id/);
+    assert.match(
+      query,
+      /x\.organization_id = s\.organization_id AND x\.id = s\.transaction_id AND x\.counterparty_organization_id = s\.payee_organization_id/,
+    );
+    assert.match(query, /x\.transaction_type = 'MARKETPLACE_ORDER' AND x\.source_type = 'ORDER'/);
+    assert.match(query, /r\.organization_id = tenant AND r\.source_type = 'RETURN_REQUEST'/);
+    assert.match(query, /CASE WHEN bool_and\(x\.id IS NOT NULL\)/);
+    assert.doesNotMatch(query, /public\.return_request|public\."order"/);
+  }
+});
+
 test('purchase reward SQL requires both modules and checks each tenant, order and rule in both directions', async () => {
   const base = TRANSACTION_CHECKS.get('rasta_economic');
-  assert.deepEqual(await economicCheck(profile), base);
+  assert.doesNotMatch((await economicCheck(profile)).sql, /reward_purchase_reservation_detail/);
+  assert.ok(base);
+  assert.doesNotMatch(base.sql, /settlement_reversal/);
   assert.deepEqual(
     await economicCheck(JSON.stringify({ provinceId: 'آزمایش', modules: ['rewards'] })),
     base,
   );
   const { columns, sql } = await economicCheck(rewarded);
-  assert.equal(columns, 6);
-  assert.equal(sql.match(/encode\(sha256\(convert_to\(jsonb_agg\(to_jsonb\(t\)/g)?.length, columns);
+  assert.equal(columns, 8);
+  assert.equal(sql.match(/encode\(sha256\(convert_to\(jsonb_agg/g)?.length, columns);
   assert.deepEqual(
     [...sql.matchAll(/FROM public\.(\S+) t WHERE t\.organization_id = tenant/g)].map(
       (match) => match[1],
@@ -619,10 +723,44 @@ const economicFailure = {
   }),
 };
 const rewardedEvidence = transactions.rasta_economic.map((row, i) => [
-  ...row,
+  ...row.slice(0, 5),
   String(i).repeat(64),
   String(i + 2).repeat(64),
+  ...row.slice(5),
 ]);
+
+test('parts rejects incomplete return evidence and mismatched refund links before startup', async (t) => {
+  const { bundle, drill, state } = fixture(t, 'clean', profile, true);
+  const trusted = JSON.parse(bundle.restoreManifest);
+  const [a, b] = transactions.rasta_marketplace;
+  const [x, y] = transactions.rasta_economic;
+  let started = false;
+  const target = {
+    ...drill,
+    async startFresh() {
+      started = true;
+    },
+  };
+  const preflight = { message: 'Province restore drill failed during preflight.' };
+  for (const { changed, expected = preflight } of [
+    { changed: { rasta_marketplace: [a.slice(0, 3), b.slice(0, 3)] } },
+    { changed: { rasta_marketplace: [a, [...b.slice(0, 4), null, ...b.slice(5)]] } },
+    { changed: { rasta_economic: [x.slice(0, 5), y.slice(0, 5)] } },
+    { changed: { rasta_economic: [x, [...y.slice(0, -2), null, y.at(-1)]] } },
+    { changed: { rasta_economic: [x.with(-1, y[y.length - 1]), y] }, expected: economicFailure },
+  ]) {
+    const restoreManifest = JSON.stringify({
+      ...trusted,
+      transactions: { ...transactions, ...changed },
+    });
+    await assert.rejects(
+      restoreProvinceFixtures({ ...bundle, restoreManifest }, target, recoveryPlan(profile)),
+      expected,
+    );
+  }
+  assert.equal(started, false);
+  assert.equal(state.calls, 0);
+});
 
 test('preflight refuses missing or repeated tenant payment evidence before starting either profile', async (t) => {
   for (const source of [profile, rewarded]) {
@@ -675,9 +813,9 @@ test('purchase reward preflight refuses marker-only, payment-only or partial evi
   );
   for (const evidence of [
     transactions.rasta_economic,
-    [a, b.slice(0, -1)],
-    [[...a.slice(0, -2), null, a[6]], b],
-    [a, [...b.slice(0, -1), 'private customer data']],
+    [a, b.toSpliced(6, 1)],
+    [[...a.slice(0, 5), null, ...a.slice(6)], b],
+    [a, b.with(6, 'private customer data')],
   ]) {
     const restoreManifest = JSON.stringify({
       ...trusted,
@@ -691,6 +829,33 @@ test('purchase reward preflight refuses marker-only, payment-only or partial evi
   assert.equal(started, false);
   assert.equal(state.calls, 0);
 });
+
+for (const database of ['rasta_marketplace', 'rasta_economic']) {
+  test(`initial restore stops on broken return evidence in ${database}`, async (t) => {
+    const source = fixture(t, 'clean', profile, true);
+    const { run } = source.drill;
+    source.drill.run = async (command, args, options) => {
+      if (
+        options.database === database &&
+        typeof options.input === 'string' &&
+        options.input.includes('jsonb_agg')
+      ) {
+        const file = join(source.root, database);
+        const data = JSON.parse(readFileSync(file, 'utf8'));
+        if (database === 'rasta_marketplace')
+          data.records[0][3].orderLineId = data.records[1][1].id;
+        else data.records[0].pop();
+        writeFileSync(file, JSON.stringify(data));
+      }
+      return run(command, args, options);
+    };
+    await assert.rejects(disposable(source).restore(recoveryPlan(profile)), {
+      message: economicFailure.message,
+      provinceFailure: provinceRestoreFailure({ phase: 'transaction check', database }),
+    });
+    assert.deepEqual(source.state.restores, databases.slice(0, databases.indexOf(database) + 1));
+  });
+}
 
 test('purchase reward readback stops at the economic database when only one tenant lacks details', async (t) => {
   const source = fixture(t, 'clean', rewarded, true);
@@ -707,7 +872,7 @@ test('purchase reward readback stops at the economic database when only one tena
     assert.equal(options.privateOutput, true);
     queried = true;
     const [a, b] = rewardedEvidence;
-    return JSON.stringify([options.database, [a, [...b.slice(0, -1), null]]]);
+    return JSON.stringify([options.database, [a, [...b.slice(0, 6), null, ...b.slice(7)]]]);
   };
   await assert.rejects(disposable(source).restore(recoveryPlan(rewarded)), economicFailure);
   assert.ok(queried);
@@ -808,10 +973,146 @@ async function offlineRestore(t, source, targets = requiredRestores) {
   return {
     restored,
     file: join(root, 'restored', 'rasta_asset', 'rows.json'),
+    marketplaceFile: join(root, 'restored', 'rasta_marketplace', 'rows.json'),
     procurementFile: join(root, 'restored', 'rasta_procurement', 'rows.json'),
     economicFile: join(root, 'restored', 'rasta_economic', 'rows.json'),
   };
 }
+
+test('both buyers can trace a restored return to its original line and open refund case', async (t) => {
+  const { marketplaceFile, economicFile, restored } = await offlineRestore(t, profile);
+  const marketplace = JSON.parse(readFileSync(marketplaceFile, 'utf8')).records;
+  const economic = JSON.parse(readFileSync(economicFile, 'utf8')).records;
+  for (const [i, org] of tenants.entries()) {
+    const [order, line, request, returned, history] = marketplace[i];
+    const refund = economic[i].at(-1);
+    const { transaction, settlement } = refund;
+    for (const row of [
+      order,
+      line,
+      request,
+      returned,
+      ...history.events,
+      refund,
+      transaction,
+      settlement,
+    ])
+      assert.equal(row.organizationId, org);
+    assert.equal(request.orderId, order.id);
+    assert.equal(line.orderId, order.id);
+    assert.equal(line.currency, order.currency);
+    assert.equal(
+      BigInt(line.unitPriceMinor) * BigInt(line.quantity),
+      BigInt(order.totalAmountMinor),
+    );
+    assert.equal(returned.orderLineId, line.id);
+    assert.equal(returned.productId, line.productId);
+    assert.equal(returned.returnRequestId, request.id);
+    assert.ok(returned.quantity > 0 && returned.quantity <= line.quantity);
+    assert.deepEqual(
+      history.events.map(/** @param {{toStatus: string}} e */ (e) => e.toStatus),
+      ['REQUESTED', 'AUTHORIZED', 'IN_TRANSIT', 'RECEIVED', 'INSPECTED', 'RESOLVED'],
+    );
+    assert.equal(request.status, history.events.at(-1).toStatus);
+    assert.equal(refund.sourceType, 'RETURN_REQUEST');
+    assert.equal(refund.sourceReference, request.id);
+    assert.equal(refund.settlementId, order.economicSettlementId);
+    assert.equal(settlement.id, refund.settlementId);
+    assert.equal(refund.transactionId, order.economicTransactionId);
+    assert.equal(transaction.id, refund.transactionId);
+    assert.equal(transaction.sourceReference, order.id);
+    assert.equal(settlement.payeeOrganizationId, request.supplierOrganizationId);
+    assert.equal(settlement.grossAmountMinor, (firstQuoteRial + BigInt(i)).toString());
+    assert.equal(settlement.grossAmountMinor, order.totalAmountMinor);
+    assert.equal(refund.status, 'OPEN');
+    assert.equal(refund.grossMinor, null);
+    assert.equal(refund.journalId, null);
+  }
+  assertNoReturnDetails(JSON.stringify(restored));
+});
+
+/** @param {{recheck: () => Promise<unknown>}} restored @param {string} database */
+async function rejectPrivateReturnDamage(restored, database) {
+  await assert.rejects(restored.recheck(), (error) => {
+    assert.ok(error instanceof Error && 'provinceFailure' in error);
+    assert.equal(error.message, economicFailure.message);
+    assert.deepEqual(
+      error.provinceFailure,
+      provinceRestoreFailure({ phase: 'transaction check', database }),
+    );
+    assertNoReturnDetails(error.message + JSON.stringify(error));
+    return true;
+  });
+}
+
+test('a restored order cannot hide a missing, reassigned or rewritten return', async (t) => {
+  const { marketplaceFile, restored } = await offlineRestore(t, profile);
+  const {
+    rows,
+    records: [a, b],
+  } = JSON.parse(readFileSync(marketplaceFile, 'utf8'));
+  const [order, line, request, returned, history] = a;
+  for (const damaged of [
+    a.slice(0, 2),
+    a.with(2, null),
+    a.with(3, null),
+    a.with(4, null),
+    a.with(1, { ...line, unitPriceMinor: (firstQuoteRial - 1n).toString() }),
+    a.with(2, { ...request, organizationId: b[2].organizationId }),
+    a.with(2, { ...request, orderId: b[0].id }),
+    a.with(2, { ...request, supplierOrganizationId: b[0].supplierOrganizationId }),
+    a.with(2, { ...request, returnShipmentId: null }),
+    a.with(2, { ...request, reason: 'private synthetic rewritten reason' }),
+    a.with(3, { ...returned, returnRequestId: b[2].id }),
+    a.with(3, { ...returned, orderLineId: b[1].id }),
+    a.with(3, { ...returned, productId: b[1].productId }),
+    a.with(3, { ...returned, quantity: line.quantity + 1 }),
+    a.with(4, { ...history, events: history.events.toSpliced(1, 1) }),
+    a.with(4, { ...history, events: history.events.with(2, b[4].events[2]) }),
+    a.with(0, { ...order, economicSettlementId: b[0].economicSettlementId }),
+  ]) {
+    writeFileSync(marketplaceFile, JSON.stringify({ rows, records: [damaged, b] }));
+    await rejectPrivateReturnDamage(restored, 'rasta_marketplace');
+  }
+});
+
+test('refund loss or reassignment fails even with intact payment, reward and ledger records', async (t) => {
+  const { economicFile, restored } = await offlineRestore(t, rewarded);
+  const {
+    rows,
+    records: [a, b],
+  } = JSON.parse(readFileSync(economicFile, 'utf8'));
+  const refund = a.at(-1);
+  const other = b.at(-1);
+  for (const damaged of [
+    a.slice(0, -1),
+    a.with(-1, null),
+    a.with(-1, other),
+    a.with(-1, { ...refund, sourceReference: other.sourceReference }),
+    a.with(-1, { ...refund, sourceType: 'ORDER' }),
+    a.with(-1, { ...refund, settlementId: other.settlementId }),
+    a.with(-1, { ...refund, transactionId: other.transactionId }),
+    a.with(-1, { ...refund, settlement: null }),
+    a.with(-1, { ...refund, transaction: null }),
+    a.with(-1, {
+      ...refund,
+      transaction: { ...refund.transaction, sourceReference: other.transaction.sourceReference },
+    }),
+    a.with(-1, {
+      ...refund,
+      settlement: { ...refund.settlement, grossAmountMinor: other.settlement.grossAmountMinor },
+    }),
+    a.with(-1, { ...refund, journalId: 'private synthetic journal' }),
+    a.with(-1, {
+      ...refund,
+      transaction: { ...refund.transaction, commissionAmountMinor: '1' },
+      settlement: { ...refund.settlement, commissionAmountMinor: '1' },
+    }),
+  ]) {
+    writeFileSync(economicFile, JSON.stringify({ rows, records: [damaged, b] }));
+    await rejectPrivateReturnDamage(restored, 'rasta_economic');
+  }
+});
 
 test('offline recovery requires the tenant, task and intent to agree even with the ledger intact', async (t) => {
   for (const source of [profile, rewarded]) {
@@ -914,7 +1215,10 @@ test('purchase reward damage blocks recheck despite intact payments and ledger, 
     // Even a consistent rewrite of the reserved rules and split must fail.
     [{ ...reservation, ruleIds: [one.ruleId] }, [one]],
   ]) {
-    writeFileSync(economicFile, JSON.stringify({ rows, records: [[...payments, ...changed], b] }));
+    writeFileSync(
+      economicFile,
+      JSON.stringify({ rows, records: [[...payments, ...changed, ...a.slice(6)], b] }),
+    );
     await assert.rejects(restored.recheck(), (error) => {
       assert.ok(error instanceof Error && 'provinceFailure' in error);
       assert.equal(error.message, economicFailure.message);
@@ -1148,6 +1452,7 @@ for (const fault of [
   'lost marker',
   'lost order',
   'changed line quantity',
+  'reassigned return line',
   'detached demand',
   'changed group quantity',
   'detached RFQ',
@@ -1168,7 +1473,7 @@ for (const fault of [
         if (selections === 3 && fault !== 'unhealthy RFQ route') {
           const file = join(
             source.root,
-            ['lost order', 'changed line quantity'].includes(fault)
+            ['lost order', 'changed line quantity', 'reassigned return line'].includes(fault)
               ? 'rasta_marketplace'
               : 'rasta_procurement',
           );
@@ -1176,6 +1481,8 @@ for (const fault of [
           if (fault === 'lost marker') data.rows.pop();
           if (fault === 'lost order') data.records[0].shift();
           if (fault === 'changed line quantity') data.records[0][1].quantity++;
+          if (fault === 'reassigned return line')
+            data.records[0][3].orderLineId = data.records[1][1].id;
           if (fault === 'detached demand') data.records[0][0].aggregationId = null;
           if (fault === 'changed group quantity') data.records[1][1].quantity++;
           if (fault === 'detached RFQ') data.records[1][2].aggregationId = null;
@@ -1209,6 +1516,7 @@ for (const fault of [
   'missing reconciliation resolution',
   'swapped resolution evidence',
   'changed ledger amount',
+  'reassigned refund',
 ]) {
   test(`recovery rejects ${fault} with both economic markers intact`, async (t) => {
     const source = fixture(t, 'clean', profile, true);
@@ -1230,6 +1538,7 @@ for (const fault of [
               a[2].evidenceReference,
             ];
           if (fault === 'changed ledger amount') b[3].amountMinor = (paymentMinor - 1n).toString();
+          if (fault === 'reassigned refund') b.at(-1).sourceReference = a.at(-1).sourceReference;
           writeFileSync(file, JSON.stringify(data));
         },
         'misrouted',
@@ -1633,6 +1942,15 @@ child.spawnSync = (command, args, options) => {
     else a[2].paymentIntentId = b[0].id;
     fs.writeFileSync(path, JSON.stringify(data));
   }
+  if (slot === 'candidate' && (fs.existsSync('missing-return') || fs.existsSync('cross-link-refund'))) {
+    const missing = fs.existsSync('missing-return');
+    const path = join('db', missing ? 'rasta_marketplace' : 'rasta_economic');
+    const data = JSON.parse(fs.readFileSync(path, 'utf8'));
+    const [a, b] = data.records;
+    if (missing) a[2] = null;
+    else b.at(-1).sourceReference = a.at(-1).sourceReference;
+    fs.writeFileSync(path, JSON.stringify(data));
+  }
   const damage = ['change-quote', 'change-po-quantity', 'change-po-price'].find((name) => fs.existsSync(name));
   if (slot === 'candidate' && damage) {
     const path = join('db', 'rasta_procurement');
@@ -1804,6 +2122,7 @@ function guardedAttempt(root, trusted, bundle, versioned, source = profile) {
     assert.ifError(result.error);
     const raw = readFileSync(reportPath, 'utf8');
     assertNoPaymentDetails(raw + result.stdout + result.stderr);
+    assertNoReturnDetails(raw + result.stdout + result.stderr);
     assertNoPurchaseOrderDetails(raw + result.stdout + result.stderr);
     assert.doesNotMatch(
       raw + result.stdout + result.stderr,
@@ -2072,17 +2391,9 @@ for (const fault of /** @type {const} */ (['misrouted', 'exposed', '503'])) {
       const result = execute(undefined, ['--province-fault', fault]);
       const { report, operations } = result;
       assert.equal(report.cleanup.passed, true);
-      const boots = readFileSync(join(root, 'boots'), 'utf8').trim().split('\n');
-      assert.equal(boots[1]?.split(' ')[2], fault === '503' ? '503' : '200');
-      assert.deepEqual(
-        boots.map((line) => line.split(' ')[0]),
-        damage === 'change-build'
-          ? ['previous', 'candidate']
-          : ['previous', 'candidate', 'previous'],
-      );
       if (damage === 'change-build') {
-        verifyReadbacks(operations, 1);
         const steps = verifySnapshotFailure(result, 'rollback verification');
+        verifyReadbacks(operations, 1);
         assert.match(
           steps,
           /previous build pin, service database bindings and allowed and denied routes/,
@@ -2096,6 +2407,14 @@ for (const fault of /** @type {const} */ (['misrouted', 'exposed', '503'])) {
         assert.match(steps, /transaction fingerprints with the pinned snapshot/);
         assert.equal(operations.at(-1), 'transactions rasta_procurement');
       }
+      const boots = readFileSync(join(root, 'boots'), 'utf8').trim().split('\n');
+      assert.equal(boots[1]?.split(' ')[2], fault === '503' ? '503' : '200');
+      assert.deepEqual(
+        boots.map((line) => line.split(' ')[0]),
+        damage === 'change-build'
+          ? ['previous', 'candidate']
+          : ['previous', 'candidate', 'previous'],
+      );
     });
   }
 }
@@ -2180,13 +2499,19 @@ test('guarded snapshot CLI rejects payment evidence from the other tenant before
   ]);
 });
 
-for (const fault of ['missing-task', 'cross-link-resolution']) {
+for (const [fault, phase, database] of [
+  ['missing-task', 'payment reconciliation check', 'rasta_economic'],
+  ['cross-link-resolution', 'payment reconciliation check', 'rasta_economic'],
+  ['missing-return', 'transaction check', 'rasta_marketplace'],
+  ['cross-link-refund', 'transaction check', 'rasta_economic'],
+]) {
   test('guarded snapshot CLI refuses restart after late ' + fault, (t) => {
     const { root, execute } = guardedFixture(t, 'clean', true);
     writeFileSync(join(root, fault), '');
     const result = execute();
-    verifySnapshotFailure(result, 'payment reconciliation check', 'rasta_economic');
-    assert.equal(result.operations.filter((op) => op === 'transactions rasta_economic').length, 2);
+    verifySnapshotFailure(result, phase, database);
+    assert.equal(result.operations.filter((op) => op === 'transactions ' + database).length, 2);
+    assert.equal(result.operations.at(-1), 'transactions ' + database);
     assert.equal(result.report.cleanup.passed, true);
   });
 }

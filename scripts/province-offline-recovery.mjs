@@ -31,6 +31,7 @@ const READ_ROWS = {
 };
 const PRIVATE_FILE = /** @type {const} */ ({ flag: 'wx', mode: 0o600 });
 const FIRST_RIAL = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
+const MARKETPLACE = 'rasta_marketplace';
 const ASSET = 'rasta_asset';
 const ECONOMIC = 'rasta_economic';
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
@@ -81,18 +82,120 @@ function digest(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
+// Physical resolution and a request for a refund are distinct. The synthetic
+// case is open, with no awarded amount or reversal journal.
+/** @param {string} organizationId @param {number} i @param {string} amountMinor */
+export function returnJourney(organizationId, i, amountMinor) {
+  const supplierOrganizationId = 'supplier-' + i;
+  const productId = 'product-' + i;
+  const orderId = 'order-' + i;
+  const orderLineId = 'line-' + i;
+  const returnRequestId = 'return-' + i;
+  const transactionId = 'transaction-' + i;
+  const settlementId = 'settlement-' + i;
+  const statuses = ['REQUESTED', 'AUTHORIZED', 'IN_TRANSIT', 'RECEIVED', 'INSPECTED', 'RESOLVED'];
+  const events = statuses.map((toStatus, index) => ({
+    organizationId,
+    id: returnRequestId + '-event-' + index,
+    returnRequestId,
+    version: index + 1,
+    fromStatus: statuses[index - 1] ?? null,
+    toStatus,
+  }));
+  const amounts = {
+    currency: 'IRR',
+    grossAmountMinor: amountMinor,
+    commissionAmountMinor: '0',
+    netAmountMinor: amountMinor,
+  };
+  return {
+    marketplace: [
+      {
+        organizationId,
+        id: orderId,
+        supplierOrganizationId,
+        status: 'COMPLETED',
+        completedAt: '2026-12-01T00:00:00.000Z',
+        economicTransactionId: transactionId,
+        economicSettlementId: settlementId,
+        currency: amounts.currency,
+        totalAmountMinor: amountMinor,
+      },
+      {
+        organizationId,
+        id: orderLineId,
+        orderId,
+        productId,
+        quantity: 1,
+        currency: amounts.currency,
+        unitPriceMinor: amountMinor,
+        lineTotalMinor: amountMinor,
+      },
+      {
+        organizationId,
+        id: returnRequestId,
+        orderId,
+        supplierOrganizationId,
+        status: 'RESOLVED',
+        version: events.length,
+        returnShipmentId: 'shipment-' + i,
+        resolvedAt: '2026-12-03T00:00:00.000Z',
+        reason: 'private synthetic return ' + i,
+      },
+      {
+        organizationId,
+        id: 'return-line-' + i,
+        returnRequestId,
+        orderLineId,
+        productId,
+        quantity: 1,
+      },
+      { organizationId, events },
+    ],
+    refund: {
+      organizationId,
+      id: 'reversal-' + i,
+      transactionId,
+      settlementId,
+      sourceType: 'RETURN_REQUEST',
+      sourceReference: returnRequestId,
+      status: 'OPEN',
+      grossMinor: null,
+      commissionMinor: null,
+      netMinor: null,
+      journalId: null,
+      settlement: {
+        organizationId,
+        id: settlementId,
+        transactionId,
+        payerOrganizationId: organizationId,
+        payeeOrganizationId: supplierOrganizationId,
+        ...amounts,
+      },
+      transaction: {
+        organizationId,
+        id: transactionId,
+        counterpartyOrganizationId: supplierOrganizationId,
+        transactionType: 'MARKETPLACE_ORDER',
+        sourceType: 'ORDER',
+        sourceReference: orderId,
+        status: 'SETTLED',
+        ...amounts,
+      },
+    },
+  };
+}
+
 // Each tenant has its own synthetic rows in the selected check's table order.
 // No payment processor or workflow participates in this byte-for-byte check.
-/** @param {string} database @param {boolean} [purchaseRewards] */
-function transactions(database, purchaseRewards = false) {
+/** @typedef {{purchaseRewards?: boolean, returnRefunds?: boolean}} EvidenceOptions */
+/** @param {string} database @param {EvidenceOptions} options */
+function transactions(database, { purchaseRewards, returnRefunds }) {
   return TENANTS.map((organizationId, i) => {
     const amountMinor = (FIRST_RIAL + BigInt(i)).toString();
     switch (database) {
-      case 'rasta_marketplace':
-        return [
-          { organizationId, id: 'order-' + i },
-          { organizationId, id: 'line-' + i, orderId: 'order-' + i, amountMinor },
-        ];
+      case MARKETPLACE:
+        return returnJourney(organizationId, i, amountMinor).marketplace;
       case 'rasta_procurement': {
         const quantity = i + 2;
         const rfqId = 'rfq-' + i;
@@ -145,7 +248,8 @@ function transactions(database, purchaseRewards = false) {
           },
           { organizationId, id: 'journal-' + i, debitMinor: amountMinor, creditMinor: amountMinor },
         ];
-        if (!purchaseRewards) return payments;
+        const refunds = returnRefunds ? [returnJourney(organizationId, i, amountMinor).refund] : [];
+        if (!purchaseRewards) return [...payments, ...refunds];
         const order = {
           organizationId,
           triggerEvent: PURCHASE_TRIGGER,
@@ -167,7 +271,7 @@ function transactions(database, purchaseRewards = false) {
           points: i + index + 1,
           periodKey: '2026-12',
         }));
-        return [...payments, reservation, details];
+        return [...payments, reservation, details, ...refunds];
       }
       case ASSET: {
         const assetId = 'asset-' + i;
@@ -229,13 +333,13 @@ function checkPurchaseReservation(tables, organizationId) {
   }
 }
 
-/** @param {FixtureTable} row @returns {string} */
+/** @param {unknown} row @returns {string} */
 function rowDigest(row) {
   return digest(JSON.stringify(row));
 }
 
-/** @param {unknown} row @param {string} organizationId @returns {row is FixtureRow & {id: string}} */
-function tenantPaymentRow(row, organizationId) {
+/** @param {unknown} row @param {string} organizationId @returns {row is FixtureRow & {id: string} & Record<string, unknown>} */
+function tenantRow(row, organizationId) {
   return (
     row !== null &&
     typeof row === 'object' &&
@@ -247,16 +351,123 @@ function tenantPaymentRow(row, organizationId) {
   );
 }
 
+// Derive the common digest from each owner's restored records independently.
+// The dump never carries a precomputed link that could survive a reassignment.
+/** @param {string} org @param {unknown[]} tables @returns {string} */
+function returnReferences(org, [order, line, request, returned, history]) {
+  if (
+    !tenantRow(order, org) ||
+    !tenantRow(line, org) ||
+    !tenantRow(request, org) ||
+    !tenantRow(returned, org) ||
+    line.orderId !== order.id ||
+    request.orderId !== order.id ||
+    request.supplierOrganizationId !== order.supplierOrganizationId ||
+    returned.returnRequestId !== request.id ||
+    returned.orderLineId !== line.id ||
+    returned.productId !== line.productId ||
+    typeof returned.quantity !== 'number' ||
+    typeof line.quantity !== 'number' ||
+    !Number.isSafeInteger(returned.quantity) ||
+    !Number.isSafeInteger(line.quantity) ||
+    returned.quantity <= 0 ||
+    returned.quantity > line.quantity ||
+    order.status !== 'COMPLETED' ||
+    !order.completedAt ||
+    order.currency !== 'IRR' ||
+    line.currency !== order.currency ||
+    typeof line.unitPriceMinor !== 'string' ||
+    BigInt(line.unitPriceMinor) < 0n ||
+    (BigInt(line.unitPriceMinor) * BigInt(line.quantity)).toString() !== line.lineTotalMinor ||
+    line.lineTotalMinor !== order.totalAmountMinor ||
+    request.status !== 'RESOLVED' ||
+    !request.returnShipmentId ||
+    !request.resolvedAt ||
+    !history ||
+    typeof history !== 'object' ||
+    !('organizationId' in history) ||
+    history.organizationId !== org ||
+    !('events' in history) ||
+    !Array.isArray(history.events) ||
+    history.events.length !== request.version
+  )
+    throw new Error();
+  let previous = null;
+  for (const [index, event] of history.events.entries()) {
+    if (
+      !tenantRow(event, org) ||
+      event.returnRequestId !== request.id ||
+      event.version !== index + 1 ||
+      event.fromStatus !== previous ||
+      (index === 0 && event.toStatus !== 'REQUESTED')
+    )
+      throw new Error();
+    previous = event.toStatus;
+  }
+  if (previous !== request.status) throw new Error();
+  return rowDigest([
+    org,
+    request.id,
+    order.id,
+    order.supplierOrganizationId,
+    order.economicTransactionId,
+    order.economicSettlementId,
+    order.currency,
+    order.totalAmountMinor,
+  ]);
+}
+
+/** @param {string} org @param {unknown} refund @returns {string} */
+function refundReferences(org, refund) {
+  if (!tenantRow(refund, org) || refund.sourceType !== 'RETURN_REQUEST') throw new Error();
+  const { settlement, transaction } = refund;
+  if (
+    !tenantRow(settlement, org) ||
+    !tenantRow(transaction, org) ||
+    settlement.id !== refund.settlementId ||
+    settlement.transactionId !== refund.transactionId ||
+    transaction.id !== refund.transactionId ||
+    settlement.payerOrganizationId !== org ||
+    transaction.counterpartyOrganizationId !== settlement.payeeOrganizationId ||
+    transaction.transactionType !== 'MARKETPLACE_ORDER' ||
+    transaction.sourceType !== 'ORDER' ||
+    typeof transaction.status !== 'string' ||
+    !['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED'].includes(transaction.status) ||
+    settlement.currency !== 'IRR' ||
+    typeof settlement.grossAmountMinor !== 'string' ||
+    typeof settlement.commissionAmountMinor !== 'string' ||
+    typeof settlement.netAmountMinor !== 'string' ||
+    BigInt(settlement.grossAmountMinor) <= 0n ||
+    BigInt(settlement.commissionAmountMinor) + BigInt(settlement.netAmountMinor) !==
+      BigInt(settlement.grossAmountMinor) ||
+    transaction.currency !== settlement.currency ||
+    transaction.grossAmountMinor !== settlement.grossAmountMinor ||
+    transaction.commissionAmountMinor !== settlement.commissionAmountMinor ||
+    transaction.netAmountMinor !== settlement.netAmountMinor
+  )
+    throw new Error();
+  return rowDigest([
+    org,
+    refund.sourceReference,
+    transaction.sourceReference,
+    settlement.payeeOrganizationId,
+    transaction.id,
+    settlement.id,
+    settlement.currency,
+    settlement.grossAmountMinor,
+  ]);
+}
+
 // Like the SQL, invalidate the digest of a broken link even if the supplied
 // rows would otherwise hash to the expected bytes.
 /** @param {string} organizationId @param {readonly unknown[]} tables @returns {(string | null)[]} */
 export function paymentFingerprints(organizationId, [intent, task, resolution]) {
-  const validIntent = tenantPaymentRow(intent, organizationId);
+  const validIntent = tenantRow(intent, organizationId);
   const validTask =
-    validIntent && tenantPaymentRow(task, organizationId) && task.paymentIntentId === intent.id;
+    validIntent && tenantRow(task, organizationId) && task.paymentIntentId === intent.id;
   const validResolution =
     validTask &&
-    tenantPaymentRow(resolution, organizationId) &&
+    tenantRow(resolution, organizationId) &&
     resolution.taskId === task.id &&
     resolution.paymentIntentId === intent.id;
   return [
@@ -269,19 +480,28 @@ export function paymentFingerprints(organizationId, [intent, task, resolution]) 
 /**
  * @param {string} database
  * @param {FixtureTable[][]} records
- * @param {boolean} [purchaseRewards]
+ * @param {EvidenceOptions} options
  * @returns {(string | null)[][]}
  */
-function fingerprints(database, records, purchaseRewards = false) {
+function fingerprints(database, records, { purchaseRewards, returnRefunds }) {
   return records.map((tables, index) => {
+    const organizationId = TENANTS[index];
+    if (database === MARKETPLACE) {
+      return [organizationId, ...tables.map(rowDigest), returnReferences(organizationId, tables)];
+    }
     if (database === ECONOMIC) {
-      const organizationId = TENANTS[index];
       if (!Array.isArray(tables)) return [organizationId];
       const payments = paymentFingerprints(organizationId, tables);
       // Absent payment rows can shift reward columns. Report the first broken link.
       if (payments.includes(null)) return [organizationId, ...payments];
       if (purchaseRewards) checkPurchaseReservation(tables, organizationId);
-      return [organizationId, ...payments, ...tables.slice(payments.length).map(rowDigest)];
+      const evidence = [
+        organizationId,
+        ...payments,
+        ...tables.slice(payments.length).map(rowDigest),
+      ];
+      if (returnRefunds) evidence.push(refundReferences(organizationId, tables.at(-1)));
+      return evidence;
     }
     if (Array.isArray(tables[0])) throw new Error();
     if (database === ASSET) {
@@ -319,8 +539,8 @@ export async function offlineRecovery(root, profile, revision) {
   const dumps = targets.map((database) => {
     const rows = TENANTS.map((id) => [id, database + '/' + id + '/' + revision]);
     const check = checks.get(database);
-    const records = check && transactions(database, check.purchaseRewards);
-    if (records) expected[database] = fingerprints(database, records, check?.purchaseRewards);
+    const records = check && transactions(database, check);
+    if (check && records) expected[database] = fingerprints(database, records, check);
     const archive = gzipSync(JSON.stringify({ rows, records }));
     // Bind the source before writing. Never derive evidence from a dump under test.
     const dump = { database, bytes: archive.length, sha256: digest(archive) };
@@ -376,9 +596,7 @@ export async function offlineRecovery(root, profile, revision) {
     if (input === MARKERS_SQL) return JSON.stringify([database, rows]);
     const check = checks.get(database);
     if (check && input === check.sql) {
-      const evidence = Array.isArray(records)
-        ? fingerprints(database, records, check.purchaseRewards)
-        : null;
+      const evidence = Array.isArray(records) ? fingerprints(database, records, check) : null;
       return JSON.stringify([database, evidence]);
     }
     throw new Error();
