@@ -257,7 +257,9 @@ describe('restore evidence for the active province', () => {
     expect(status).toHaveAttribute('aria-atomic', 'true');
     const input = await screen.findByRole('textbox', { name: expectedPin });
     expect(input).toHaveAttribute('dir', 'ltr');
-    expect(input).toHaveAccessibleDescription(/سوابق معتبر ساخت قبلی/);
+    expect(input).toHaveAccessibleDescription(
+      /اثر انگشت ۶۴ کاراکتری ساخت قبلی را از گزارش معتبر همان ساخت وارد کنید/,
+    );
     expect(input).toHaveValue('');
     expect(status).toHaveTextContent(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/);
     expect(screen.queryByText(pinMatched)).toBeNull();
