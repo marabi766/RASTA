@@ -1,5 +1,6 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { submitDecision, submitDecisionReceipt, submitReview } from './actions';
 import { ReviewForm } from './ReviewForm';
 
@@ -9,10 +10,22 @@ jest.mock('./actions', () => ({
   submitDecisionReceipt: jest.fn(),
 }));
 
+const refreshHref = '/procurement/discovery/approvals?refresh=opaque-step&ctx=opaque-scope';
+
+function renderReview(): void {
+  render(
+    <ReviewForm
+      csrf="fixture"
+      review="sealed"
+      refreshLink={<a href={refreshHref}>به‌روزرسانی این گام</a>}
+    />,
+  );
+}
+
 it('requires confirmation and keeps the same review after losing the server action reply', async () => {
   const submit = jest.mocked(submitReview);
   submit.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ kind: 'RECORDED' });
-  render(<ReviewForm csrf="fixture" review="sealed" />);
+  renderReview();
   const checkbox = screen.getByRole('checkbox', { name: /شرایط و مبلغ/ });
   const button = screen.getByRole('button', { name: 'ثبت بررسی این گام' });
   fireEvent.click(button);
@@ -36,6 +49,45 @@ it('requires confirmation and keeps the same review after losing the server acti
     });
 });
 
+async function submitRejection(): Promise<void> {
+  jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
+  renderReview();
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button', { name: 'ثبت بررسی این گام' }));
+  fireEvent.click(await screen.findByRole('radio', { name: 'رد این گام' }));
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'نیاز به بازبینی' } });
+  fireEvent.click(screen.getByRole('button', { name: 'ثبت تصمیم این گام' }));
+}
+
+it('offers only the supplied step refresh in the unavailable decision warning without replay', async () => {
+  jest.mocked(submitDecision).mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+  await submitRejection();
+  const warning = await screen.findByRole('alert');
+  const refresh = within(warning).getByRole('link', { name: 'به‌روزرسانی این گام' });
+  expect(screen.getAllByRole('link')).toEqual([refresh]);
+  expect(refresh.getAttribute('href')).toBe(refreshHref);
+  expect(warning.textContent).toContain('تصمیم دوباره ارسال نمی‌شود');
+  expect(warning.textContent).toContain('صدور سفارش خرید را تأیید نمی‌کند');
+  expect(screen.queryByText('رد این گام ثبت شد.')).toBeNull();
+  expect(document.querySelector('form')).toBeNull();
+  expect(document.body.innerHTML).not.toMatch(/نیاز به بازبینی|recorded|fixture|sealed/);
+  refresh.addEventListener('click', (event) => event.preventDefault(), { once: true });
+  fireEvent.click(refresh);
+  expect(submitReview).toHaveBeenCalledTimes(1);
+  expect(submitDecision).toHaveBeenCalledTimes(1);
+  expect(submitDecisionReceipt).not.toHaveBeenCalled();
+});
+
+it('withholds the previous session’s step link when a decision is refused', async () => {
+  jest.mocked(submitDecision).mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+  await submitRejection();
+  expect((await screen.findByRole('alert')).textContent).toBe(SESSION_REFUSAL_MESSAGES.NO_SESSION);
+  expect(screen.queryByRole('link')).toBeNull();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(submitDecision).toHaveBeenCalledTimes(1);
+  expect(submitDecisionReceipt).not.toHaveBeenCalled();
+});
+
 it('requires a decision after review and only recovers the original rejection after a lost reply', async () => {
   jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
   jest.mocked(submitDecision).mockRejectedValueOnce(new Error('offline'));
@@ -43,7 +95,7 @@ it('requires a decision after review and only recovers the original rejection af
     .mocked(submitDecisionReceipt)
     .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
     .mockResolvedValueOnce({ kind: 'CONFIRMED', decision: 'REJECTED' });
-  render(<ReviewForm csrf="fixture" review="sealed" />);
+  renderReview();
   expect(screen.queryByRole('radio')).toBeNull();
   fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(screen.getByRole('button'));
@@ -64,6 +116,7 @@ it('requires a decision after review and only recovers the original rejection af
   fireEvent.click(button);
   const lookup = { name: 'پیگیری رسید تصمیم' };
   const retry = await screen.findByRole('button', lookup);
+  expect(screen.queryByRole('link')).toBeNull();
   expect(screen.queryByRole('radio')).toBeNull();
   expect(screen.queryByRole('textbox')).toBeNull();
   fireEvent.click(retry);
@@ -87,7 +140,7 @@ it('requires a decision after review and only recovers the original rejection af
 it('keeps the reviewed step until a rejection is corrected to 500 normalized code points', async () => {
   jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
   jest.mocked(submitDecision).mockResolvedValueOnce({ kind: 'CONFIRMED', decision: 'REJECTED' });
-  render(<ReviewForm csrf="fixture" review="sealed" />);
+  renderReview();
   fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(screen.getByRole('button', { name: 'ثبت بررسی این گام' }));
   const submit = await screen.findByRole('button', { name: 'ثبت تصمیم این گام' });
@@ -144,7 +197,7 @@ it('omits a discarded rejection reason when granting and recovering the reviewed
   const receipt = jest.mocked(submitDecisionReceipt);
   receipt.mockResolvedValueOnce({ kind: 'CONFIRMED', decision: 'APPROVED' });
 
-  render(<ReviewForm csrf="fixture" review="sealed" />);
+  renderReview();
   fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(screen.getByRole('button', { name: 'ثبت بررسی این گام' }));
   const submit = await screen.findByRole('button', { name: 'ثبت تصمیم این گام' });

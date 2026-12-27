@@ -24,6 +24,35 @@ import { ReviewForm } from './ReviewForm';
 
 export const dynamic = 'force-dynamic';
 
+function StepActions({
+  refreshHref,
+  headingId,
+  csrf,
+  review,
+}: {
+  refreshHref: string;
+  headingId: string;
+  csrf: string;
+  review: string | undefined;
+}): React.JSX.Element {
+  const refreshLink = (
+    <ButtonLink
+      href={refreshHref}
+      tone="secondary"
+      referrerPolicy="no-referrer"
+      className="mt-4"
+      aria-describedby={headingId}
+    >
+      به‌روزرسانی این گام
+    </ButtonLink>
+  );
+  return review ? (
+    <ReviewForm key={refreshHref} csrf={csrf} review={review} refreshLink={refreshLink} />
+  ) : (
+    refreshLink
+  );
+}
+
 export default async function ApprovalsPage({
   searchParams,
 }: {
@@ -91,16 +120,12 @@ export default async function ApprovalsPage({
                   </dd>
                 </div>
               </dl>
-              {review && <ReviewForm key={refreshHref} csrf={session.csrfToken} review={review} />}
-              <ButtonLink
-                href={refreshHref}
-                tone="secondary"
-                referrerPolicy="no-referrer"
-                className="mt-4"
-                aria-describedby={'approval-' + index}
-              >
-                به‌روزرسانی این گام
-              </ButtonLink>
+              <StepActions
+                refreshHref={refreshHref}
+                headingId={'approval-' + index}
+                csrf={session.csrfToken}
+                review={review}
+              />
             </Section>
           ),
         }))

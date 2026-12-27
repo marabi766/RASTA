@@ -36,7 +36,13 @@ async function confirmReview(previous: ReviewResult | null, form: FormData): Pro
   }
 }
 
-export function ReviewForm({ csrf, review }: { csrf: string; review: string }): React.JSX.Element {
+type StepControls = { csrf: string; refreshLink: React.ReactElement };
+
+export function ReviewForm({
+  csrf,
+  review,
+  refreshLink,
+}: StepControls & { review: string }): React.JSX.Element {
   const [result, action, pending] = useActionState(confirmReview, null);
   const confirmationId = useId();
   if (result?.kind === 'REFUSED')
@@ -47,11 +53,15 @@ export function ReviewForm({ csrf, review }: { csrf: string; review: string }): 
         <Alert className="mt-4" tone="success" title="بررسی این گام ثبت شد.">
           ثبت بررسی به معنای تأیید یا رد درخواست یا صدور سفارش خرید نیست.
         </Alert>
-        {'proof' in result && <DecisionForm csrf={csrf} proof={result.proof} />}
+        {'proof' in result ? (
+          <DecisionForm csrf={csrf} proof={result.proof} refreshLink={refreshLink} />
+        ) : (
+          refreshLink
+        )}
       </>
     );
 
-  return (
+  const form = (
     <form action={action} aria-busy={pending} className="mt-4 flex flex-col items-start gap-3">
       <input type="hidden" name={CSRF_FIELD} value={csrf} />
       <input type="hidden" name="review" value={review} />
@@ -87,6 +97,12 @@ export function ReviewForm({ csrf, review }: { csrf: string; review: string }): 
       </Button>
     </form>
   );
+  return (
+    <>
+      {form}
+      {refreshLink}
+    </>
+  );
 }
 
 type DecisionState = DecisionResult | { kind: 'RECOVER'; original: FormData };
@@ -111,7 +127,11 @@ async function confirmDecision(
   return recovery ?? { kind: 'RECOVER', original: form };
 }
 
-function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.JSX.Element {
+function DecisionForm({
+  csrf,
+  proof,
+  refreshLink,
+}: StepControls & { proof: string }): React.JSX.Element {
   const grantId = useId();
   const rejectId = useId();
   const [result, action, pending] = useActionState(confirmDecision, null);
@@ -122,17 +142,25 @@ function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.J
   if (result?.kind === 'REFUSED')
     return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[result.reason]}</Alert>;
   if (result?.kind === 'UNAVAILABLE')
-    return <Alert tone="warning">ثبت تصمیم تأیید نشد. این گام را دوباره به‌روزرسانی کنید.</Alert>;
-  if (result?.kind === 'CONFIRMED')
     return (
-      <Alert
-        tone="success"
-        title={result.decision === 'APPROVED' ? 'تأیید این گام ثبت شد.' : 'رد این گام ثبت شد.'}
-      >
-        این رسید فقط مربوط به تصمیم همین گام است و صدور سفارش خرید را تأیید نمی‌کند.
+      <Alert className="mt-4" tone="warning" title="ثبت تصمیم تأیید نشد." actions={refreshLink}>
+        برای دیدن وضعیت فعلی، همین گام را به‌روزرسانی کنید. تصمیم دوباره ارسال نمی‌شود و
+        به‌روزرسانی، صدور سفارش خرید را تأیید نمی‌کند.
       </Alert>
     );
-  return (
+  if (result?.kind === 'CONFIRMED')
+    return (
+      <>
+        <Alert
+          tone="success"
+          title={result.decision === 'APPROVED' ? 'تأیید این گام ثبت شد.' : 'رد این گام ثبت شد.'}
+        >
+          این رسید فقط مربوط به تصمیم همین گام است و صدور سفارش خرید را تأیید نمی‌کند.
+        </Alert>
+        {refreshLink}
+      </>
+    );
+  const form = (
     <form
       dir="rtl"
       action={action}
@@ -214,5 +242,11 @@ function DecisionForm({ csrf, proof }: { csrf: string; proof: string }): React.J
         </>
       )}
     </form>
+  );
+  return (
+    <>
+      {form}
+      {!pending && result?.kind !== 'RECOVER' && refreshLink}
+    </>
   );
 }
