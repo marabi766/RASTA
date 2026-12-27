@@ -651,7 +651,11 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
               { db: scoped, marketplace: { order: async () => ownerOrder }, profile },
               at,
             ),
-          ).resolves.toMatchObject({ eligible: true, eligiblePoints: 15 });
+          ).resolves.toMatchObject({
+            eligible: true,
+            userId: ITEST_ACTOR,
+            candidates: [{ ruleId, points: 15, periodKey: '2026-03' }],
+          });
 
           // One historical credit in the migrated tables, shared by every read and reversal.
           const grantId = id('RWD');
