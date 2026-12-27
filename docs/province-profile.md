@@ -608,6 +608,14 @@ timeout --kill-after=20s 12m node --test --test-concurrency=1 --test-name-patter
 کلید `Idempotency-Key` می‌خواهد. برای تکرار همان درخواست انصراف از تقاضا
 همان کلید را بفرستید. خواندن این مسیرها به کلید نیاز ندارد.
 
+درگاه برای کارتابل تأیید سفارش خرید فقط `GET /v1/purchase-order-approvals` و
+`GET /v1/purchase-order-approvals/:id` را به سرویس تدارکات می‌فرستد.
+هر دو مسیر به احراز هویت و فعال بودن `rfq` و پیش‌نیاز آن `procurement` نیاز دارند.
+سرویس تدارکات دسترسی به هر درخواست را با هویت و سازمان تأییدکننده می‌سنجد.
+در صفحه‌بندی، `organizationId` همراه با `approvalId` جایگاه خریدار را مشخص
+می‌کند و سازمان تأییدکننده را تغییر نمی‌دهد. ثبت مشاهده، تصمیم و رسید تصمیم
+از طریق این مسیرها در دسترس نیست.
+
 در وب فقط `apps/web/src/server/province.ts` پیکربندی `RASTA_PROVINCE_PROFILE`
 را با `loadProvinceProfile` از `@rasta/config` می‌خواند. برای بررسی فعال بودن
 نمای کشف از `provinceDiscoveryEnabled` استفاده کنید. ESLint خواندن مستقیم

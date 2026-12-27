@@ -226,6 +226,7 @@ function apiModule(resource?: string, operation?: string): ProvinceModule | unde
       return 'procurement';
     case 'rfqs':
     case 'purchase-orders':
+    case 'purchase-order-approvals':
       return 'rfq';
     case 'warehouses':
     case 'stock':

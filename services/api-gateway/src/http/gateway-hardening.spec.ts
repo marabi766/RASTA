@@ -1,7 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { createServer, request as httpRequest, type Server, type ServerResponse } from 'node:http';
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { ExpressAdapter } from '@nestjs/platform-express';
+import { parseProvinceProfile, type ProvinceProfile } from '@rasta/config';
 import {
   AllExceptionsFilter,
   InternalTokenService,
@@ -47,7 +54,7 @@ const PLATFORM_ENV = {
 interface Upstream {
   url: string;
   received: string[];
-  respond: (res: ServerResponse) => void;
+  respond: (res: ServerResponse, req: IncomingMessage) => void;
   close: () => Promise<void>;
 }
 
@@ -61,7 +68,7 @@ async function startUpstream(): Promise<Upstream> {
   };
   const server: Server = createServer((req, res) => {
     upstream.received!.push(req.url ?? '');
-    upstream.respond!(res);
+    upstream.respond!(res, req);
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
@@ -141,6 +148,7 @@ const anonymousContext: RequestContext = {
 async function startGateway(options: {
   upstream: Upstream;
   context: RequestContext;
+  profile?: ProvinceProfile;
   trustedProxies?: string[];
   /** Applies the gateway's CORS policy for these origins, as main.ts does. */
   corsOrigins?: string[];
@@ -151,7 +159,7 @@ async function startGateway(options: {
     limiter,
     PLATFORM_ENV,
     RevocationGate.off(),
-    testProfile,
+    options.profile ?? testProfile,
   );
 
   const adapter = new ExpressAdapter();
@@ -195,6 +203,176 @@ async function startGateway(options: {
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
+
+describe('RFQ approval inbox at the gateway', () => {
+  const inbox = '/v1/purchase-order-approvals';
+  const approvalId = 'POA_' + '1'.repeat(26);
+  const detail = `${inbox}/${approvalId}`;
+  const cursor = `${inbox}?approvalId=${approvalId}&organizationId=ORG-BUYER`;
+  const authority: RequestContext = {
+    ...userContext,
+    organizationId: 'ORG-A',
+    organizationIds: ['ORG-A'],
+    roles: ['UNION_ADMIN'],
+  };
+  const item = {
+    approvalId,
+    currentStepOrder: 1,
+    terms: {
+      organizationId: 'ORG-BUYER',
+      supplierOrganizationId: 'ORG-SUPPLIER',
+      rfqId: 'RFQ_' + '2'.repeat(26),
+      quotationId: 'QOT_' + '3'.repeat(26),
+      rfqVersion: 1,
+      revision: 1,
+      quantity: 1,
+      unitPriceMinor: '9007199254740993',
+      amountMinor: '9007199254740993',
+      rank: 1,
+      tied: false,
+      matrixDigest: 'a'.repeat(64),
+      justification: null,
+    },
+  };
+  const notFound = {
+    code: 'NOT_FOUND',
+    message: 'Approval not found',
+    correlationId: authority.correlationId,
+    timestamp: new Date(0).toISOString(),
+  };
+  let upstream: Upstream;
+  let authorization: string;
+  let identities: Array<Record<string, unknown>>;
+  beforeEach(async () => {
+    upstream = await startUpstream();
+    authorization = `Bearer ${randomBytes(16).toString('hex')}`;
+    identities = [];
+    upstream.respond = (res, req) => {
+      const tenant = req.headers['x-organization-id'];
+      identities.push({
+        method: req.method,
+        callerTokenForwarded: req.headers.authorization === authorization,
+        tenant,
+        user: req.headers['x-user-id'],
+        roles: req.headers['x-user-roles'],
+      });
+      // Simulate the owner's visibility decision for the same approval in both tenants.
+      const visible = tenant === authority.organizationId;
+      const missing = req.url === detail && !visible;
+      res.writeHead(missing ? 404 : 200, {
+        'content-type': 'application/json',
+        'cache-control': 'private, no-store',
+      });
+      const page = { items: visible ? [item] : [], nextCursor: null };
+      res.end(JSON.stringify(missing ? notFound : req.url === detail ? item : page));
+    };
+  });
+  afterEach(async () => upstream.close());
+
+  it('forwards both private reads with the verified authority, independent of the buyer cursor', async () => {
+    const gateway = await startGateway({ upstream, context: authority });
+    try {
+      for (const path of [inbox, cursor, detail]) {
+        const result = await gateway.send(path, {
+          authorization,
+          'x-organization-id': 'ORG-B',
+          'x-user-id': 'USR-OTHER',
+          'x-user-roles': 'SUPPLIER',
+        });
+        expect(result.status).toBe(200);
+        expect(result.headers['cache-control']).toBe('private, no-store');
+        expect(JSON.parse(result.body)).toEqual(
+          path === detail ? item : { items: [item], nextCursor: null },
+        );
+      }
+      expect(upstream.received).toEqual([inbox, cursor, detail]);
+      for (const identity of identities) {
+        expect(identity).toEqual({
+          method: 'GET',
+          callerTokenForwarded: true,
+          tenant: 'ORG-A',
+          user: authority.userId,
+          roles: 'UNION_ADMIN',
+        });
+      }
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it('preserves the owner’s empty list and 404 for a different tenant claiming the authority header', async () => {
+    const gateway = await startGateway({
+      upstream,
+      context: { ...authority, organizationId: 'ORG-B', organizationIds: ['ORG-B'] },
+    });
+    try {
+      const forged = { authorization, 'x-organization-id': 'ORG-A' };
+      const list = await gateway.send(cursor, forged);
+      expect(list.status).toBe(200);
+      expect(JSON.parse(list.body)).toEqual({ items: [], nextCursor: null });
+      const result = await gateway.send(detail, forged);
+      expect(result.status).toBe(404);
+      expect(JSON.parse(result.body)).toMatchObject({ code: notFound.code });
+      expect(result.body).not.toContain(item.terms.amountMinor);
+      expect(upstream.received).toEqual([cursor, detail]);
+      expect(identities).toHaveLength(2);
+      for (const identity of identities) {
+        expect(identity).toMatchObject({ tenant: 'ORG-B', callerTokenForwarded: true });
+      }
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it.each([['procurement'], ['parts']])(
+    'denies both reads with only %s enabled',
+    async (module) => {
+      const profile = parseProvinceProfile({ provinceId: 'test', modules: [module] });
+      const gateway = await startGateway({ upstream, context: authority, profile });
+      try {
+        for (const path of [inbox, detail]) expect((await gateway.send(path)).status).toBe(403);
+        expect(upstream.received).toEqual([]);
+      } finally {
+        await gateway.close();
+      }
+    },
+  );
+
+  it('requires authentication for both reads', async () => {
+    const gateway = await startGateway({ upstream, context: anonymousContext });
+    try {
+      for (const path of [inbox, detail]) expect((await gateway.send(path)).status).toBe(401);
+      expect(upstream.received).toEqual([]);
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it('does not expose writes or additional operations even with an idempotency key', async () => {
+    const gateway = await startGateway({ upstream, context: authority });
+    try {
+      const headers = { 'idempotency-key': randomBytes(16).toString('hex') };
+      expect((await gateway.send(`${detail}/decision`, {}, 'POST')).status).toBe(404);
+      for (const [method, path] of [
+        ['POST', inbox],
+        ['POST', detail],
+        ['PUT', detail],
+        ['PATCH', detail],
+        ['DELETE', detail],
+        ['POST', `${detail}/observation`],
+        ['POST', `${detail}/decision`],
+        ['POST', `${detail}/decision/receipt`],
+        ['GET', `${detail}/decision`],
+        ['GET', `${detail}%2Fdecision`],
+      ] as const) {
+        expect((await gateway.send(path, headers, method)).status).toBe(404);
+      }
+      expect(upstream.received).toEqual([]);
+    } finally {
+      await gateway.close();
+    }
+  });
+});
 
 // ---------------------------------------------------------------------------
 // L1-04 — dot-segments

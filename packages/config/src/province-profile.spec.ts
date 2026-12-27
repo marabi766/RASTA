@@ -222,6 +222,8 @@ describe('deployment selection', () => {
     ['/v1//aggregations/a/%72FQ/', 'rfq'],
     ['/v1/rfqs/a/quotations/mine', 'rfq'],
     ['/v1/purchase-orders', 'rfq'],
+    ['/v1/purchase-order-approvals', 'rfq'],
+    ['/v1/purchase-order-approvals/POA_1', 'rfq'],
     ['/v1/warehouses/W1', 'inventory'],
     ['/v1/stock/reservations', 'inventory'],
     ['/v1/shipments/S1/tracking', 'inventory'],

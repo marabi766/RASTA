@@ -46,6 +46,8 @@ export interface RouteRule {
   requiresIdempotencyKey?: boolean;
   /** Full path of a read sent by POST to keep confidential input out of the URL. */
   readOnlyPost?: RegExp;
+  /** When set, expose only GET requests matching this full versioned path. */
+  getOnly?: RegExp;
   /**
    * Overrides the default per-user rate limit for expensive endpoints.
    *
@@ -178,6 +180,12 @@ export const ROUTES: readonly RouteRule[] = [
     readOnlyPost: /^\/v1\/rfqs\/[A-Za-z0-9_-]+\/purchase-order\/approval-preview$/,
   },
   { prefix: 'purchase-orders', service: 'procurement', requiresIdempotencyKey: true },
+  {
+    prefix: 'purchase-order-approvals',
+    service: 'procurement',
+    // Procurement mounts only the inbox and detail reads. Keep workflow writes closed here.
+    getOnly: /^\/v1\/purchase-order-approvals(?:\/[A-Za-z0-9_-]+)?\/?$/,
+  },
   { prefix: 'suppliers', service: 'supplier' },
   // Every unsafe method of inventory-service creates a warehouse, moves stock or creates,
   // dispatches or delivers a shipment — an irreversible effect a retried POST must not repeat

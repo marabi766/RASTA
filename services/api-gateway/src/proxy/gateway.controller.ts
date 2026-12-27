@@ -65,7 +65,10 @@ export class GatewayController {
     const path = request.path.replace(/^\/v1/, '');
     const route = resolveRoute(path);
 
-    if (!route) {
+    if (
+      !route ||
+      (route.getOnly && (request.method !== 'GET' || !route.getOnly.test(request.path)))
+    ) {
       throw RastaError.notFound('Route', request.path);
     }
 
