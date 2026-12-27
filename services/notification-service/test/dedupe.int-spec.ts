@@ -200,7 +200,7 @@ describe('semantic deduplication against PostgreSQL', () => {
     expect(foreign.inApp).toHaveLength(0);
   });
 
-  it('keeps receipt and one completion per order in the buyer inbox across retries', async () => {
+  it('delivers one receipt per party and keeps completion buyer-only across retries', async () => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -231,14 +231,37 @@ describe('semantic deduplication against PostgreSQL', () => {
     ).rejects.toBeInstanceOf(PoisonEventError);
     expect((await rowsFor(w.prisma, buyer)).intents).toHaveLength(0);
 
-    for (const event of [receipt, completed, other]) {
-      await deliver(current, event, topic);
+    const supplierRuleKey = 'order.receipt-confirmed-supplier';
+    const preference = await asUser(supplier, userId, () =>
+      w.prisma.client.notificationPreference.create({
+        data: {
+          id: 'NPF_' + ulid(),
+          organizationId: supplier,
+          userId,
+          scope: 'RULE',
+          scopeKey: supplierRuleKey,
+          channel: 'IN_APP',
+          enabled: true,
+          updatedBy: userId,
+        },
+      }),
+    );
+    try {
+      for (const event of [receipt, completed, other]) {
+        await deliver(current, event, topic);
+        await current.worker.tick();
+        for (const replay of [event, { ...event, eventId: ulid() }]) {
+          await expect(deliver(current, replay, topic + '.retry')).resolves.toBe('SKIPPED');
+        }
+      }
       await current.worker.tick();
+    } finally {
+      await asUser(supplier, userId, () =>
+        w.prisma.client.notificationPreference.deleteMany({
+          where: { organizationId: supplier, userId, id: preference.id },
+        }),
+      );
     }
-    for (const replay of [completed, { ...completed, eventId: ulid() }]) {
-      await expect(deliver(current, replay, topic + '.retry')).resolves.toBe('SKIPPED');
-    }
-    await current.worker.tick();
     const rows = await rowsFor(w.prisma, buyer);
     expect(rows.intents).toHaveLength(3);
     for (const intent of rows.intents) {
@@ -246,15 +269,36 @@ describe('semantic deduplication against PostgreSQL', () => {
     }
     expect(rows.inApp).toHaveLength(3);
     const supplierRows = await rowsFor(w.prisma, supplier);
-    expect(supplierRows.intents).toHaveLength(0);
-    expect(supplierRows.inApp).toHaveLength(0);
+    expect(supplierRows.intents).toMatchObject([
+      {
+        ruleKey: supplierRuleKey,
+        subjectId: receipt.aggregateId,
+        contextData: { orderId: receipt.aggregateId },
+      },
+    ]);
+    expect(supplierRows.inApp).toHaveLength(1);
+    expect(supplierRows.emailDeliveries).toMatchObject([{ status: 'SUPPRESSED', attemptCount: 0 }]);
     const inbox = new InAppRepository(
       w.prisma,
       { enqueue: jest.fn() } as unknown as EventPublisher,
       rules,
     );
+    await asUser(supplier, userId, async () => {
+      const seller = { organizationId: supplier, userId };
+      const now = new Date();
+      const page = await inbox.listPage({ actor: seller, now, limit: 2 });
+      expect(page.rows).toMatchObject([
+        {
+          ruleKey: supplierRuleKey,
+          subjectId: receipt.aggregateId,
+          actionPath: '/orders/' + receipt.aggregateId,
+        },
+      ]);
+      expect(await inbox.findOwned(seller, rows.inApp[0]!.id, now)).toBeNull();
+    });
     await asUser(buyer, userId, async () => {
       const now = new Date();
+      expect(await inbox.findOwned(actor, supplierRows.inApp[0]!.id, now)).toBeNull();
       const page = await inbox.listPage({ actor, now, limit: 3 });
       expect(page.hasMore).toBe(false);
       expect(page.rows).toHaveLength(3);
@@ -320,9 +364,7 @@ describe('semantic deduplication against PostgreSQL', () => {
       expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
     }
     const sellerRows = await rowsFor(w.prisma, supplier);
-    expect(sellerRows.intents.map(({ ruleKey }) => ruleKey)).toEqual(
-      key === 'order.cancelled' ? ['order.cancelled-supplier'] : [],
-    );
+    expect(sellerRows.intents.map(({ ruleKey }) => ruleKey)).toEqual([key + '-supplier']);
     expect(sellerRows.inApp).toHaveLength(0);
     const inbox = new InAppRepository(
       w.prisma,

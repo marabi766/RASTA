@@ -57,6 +57,7 @@ import {
   ORDER_FULFILLED_RULE,
   ORDER_FUNDS_HELD_RULE,
   ORDER_RECEIPT_CONFIRMED_RULE,
+  ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE,
   RETURN_RESOLVED_RULE,
   ruleForKey,
   rulesForProfile,
@@ -1068,34 +1069,42 @@ describe('DispatcherConsumer.handle', () => {
       expect(replay.dedupeKey).toBe(legacy.dedupeKey);
     });
 
-    it('finishes a failed supplier write on replay under its own tenant and restores buyer scope', async () => {
-      const { consumer, ingest } = setup();
-      const placed = orderCreated(buyer, supplier);
-      const scopes: string[] = [];
-      ingest.mockImplementation(async () => {
-        scopes.push(getOrganizationId());
-        if (scopes.length === 2) throw new Error('Supplier write unavailable');
-        return { kind: scopes.length === 1 || scopes.length === 4 ? 'CREATED' : 'DUPLICATE_EVENT' };
-      });
-      await runWithContext(marketplaceContext, async () => {
-        await expect(consumer.handle(placed, marketplace)).rejects.toThrow(
-          'Supplier write unavailable',
+    it.each([
+      { record: orderCreated(buyer, supplier), ruleKey: 'order.created-supplier' },
+      { record: receipt, ruleKey: 'order.receipt-confirmed-supplier' },
+    ])(
+      'finishes a failed $ruleKey write on replay and restores buyer scope',
+      async ({ record, ruleKey }) => {
+        const { consumer, ingest } = setup();
+        const scopes: string[] = [];
+        ingest.mockImplementation(async () => {
+          scopes.push(getOrganizationId());
+          if (scopes.length === 2) throw new Error('Supplier write unavailable');
+          return {
+            kind: scopes.length === 1 || scopes.length === 4 ? 'CREATED' : 'DUPLICATE_EVENT',
+          };
+        });
+        await runWithContext(marketplaceContext, async () => {
+          await expect(consumer.handle(record, marketplace)).rejects.toThrow(
+            'Supplier write unavailable',
+          );
+          expect(getOrganizationId()).toBe(buyer);
+          await expect(consumer.handle(record, retry)).resolves.toBeUndefined();
+          await expect(consumer.handle(record, retry)).resolves.toBe('SKIPPED');
+          expect(getOrganizationId()).toBe(buyer);
+        });
+        expect(scopes).toEqual([buyer, supplier, buyer, supplier, buyer, supplier]);
+        expect(ingest.mock.calls.map(([row]) => row.sourceEventId)).toEqual(
+          Array(3)
+            .fill([record.eventId, record.eventId + ':' + ruleKey])
+            .flat(),
         );
-        expect(getOrganizationId()).toBe(buyer);
-        await expect(consumer.handle(placed, retry)).resolves.toBeUndefined();
-        await expect(consumer.handle(placed, retry)).resolves.toBe('SKIPPED');
-        expect(getOrganizationId()).toBe(buyer);
-      });
-      expect(scopes).toEqual([buyer, supplier, buyer, supplier, buyer, supplier]);
-      expect(ingest.mock.calls.map(([row]) => row.sourceEventId)).toEqual(
-        Array(3)
-          .fill([placed.eventId, placed.eventId + ':order.created-supplier'])
-          .flat(),
-      );
-    });
+      },
+    );
 
     const dualReceipts = [
       orderCreated(buyer, supplier),
+      receipt,
       orderCancelled(event),
       orderDisputes[0]!.makeEvent(buyer, supplier),
     ];
@@ -1289,19 +1298,26 @@ describe('DispatcherConsumer.handle', () => {
       expect(new Set(keys).size).toBe(3);
     });
 
-    it('deduplicates receipt separately from fulfillment and discloses only the order link', async () => {
+    it('keeps one private receipt key per party and order across retries', async () => {
       const { consumer, ingest, logger } = setup();
-      await consumer.handle(receipt, marketplace);
-      await consumer.handle(receipt, retry);
-      await consumer.handle({ ...receipt, eventId: ulid() }, retry);
-      await consumer.handle(event, marketplace);
-      await consumer.handle(orderReceiptConfirmed(orderFulfilled(buyer, supplier)), marketplace);
+      await runWithContext(marketplaceContext, async () => {
+        await consumer.handle(receipt, marketplace);
+        await consumer.handle(receipt, retry);
+        await consumer.handle({ ...receipt, eventId: ulid() }, retry);
+        await consumer.handle(event, marketplace);
+        await consumer.handle(orderReceiptConfirmed(orderFulfilled(buyer, supplier)), marketplace);
+      });
       const intent = ingest.mock.calls[0]![0];
+      const received = ingest.mock.calls[1]![0];
       const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
-      expect(keys.slice(0, 3)).toEqual(Array(3).fill(intent.dedupeKey));
-      expect(new Set(keys).size).toBe(3);
+      expect(keys).toHaveLength(9);
+      expect(keys.slice(0, 6)).toEqual(
+        Array(3).fill([intent.dedupeKey, received.dedupeKey]).flat(),
+      );
+      expect(new Set(keys).size).toBe(5);
       expect(intent).toMatchObject({
         organizationId: buyer,
+        sourceEventId: receipt.eventId,
         ruleKey: 'order.receipt-confirmed',
         subjectType: 'Order',
         subjectId: event.aggregateId,
@@ -1311,7 +1327,31 @@ describe('DispatcherConsumer.handle', () => {
       expect(ORDER_RECEIPT_CONFIRMED_RULE.recipientRoles).toEqual(
         ORDER_FULFILLED_RULE.recipientRoles,
       );
+      expect(received).toMatchObject({
+        organizationId: supplier,
+        sourceEventId: receipt.eventId + ':order.receipt-confirmed-supplier',
+        ruleKey: 'order.receipt-confirmed-supplier',
+        subjectType: 'Order',
+        subjectId: event.aggregateId,
+        sourceTopic: marketplace.topic,
+      });
+      expect(received.contextData).toEqual({ orderId: event.aggregateId });
+      expect(emailTemplateForRule(received.ruleKey)).toBeUndefined();
       expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+      const sellerNotice = renderInApp(
+        ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE.template,
+        received.contextData,
+      );
+      expect(sellerNotice).toEqual({
+        title: 'خریدار دریافت سفارش قطعات را تأیید کرد',
+        body: 'برای بررسی جزئیات، صفحهٔ سفارش را ببینید.',
+        actionPath: '/orders/' + event.aggregateId,
+      });
+      expectNotDisclosed(
+        [{ ...received, sourceStreamSeq: received.sourceStreamSeq?.toString() }, sellerNotice],
+        [buyer, 'USR_PRIVATE', '918273645', 'IRR'],
+        { input: receipt.payload },
+      );
       const notice = renderInApp(ORDER_RECEIPT_CONFIRMED_RULE.template, intent.contextData);
       expect(notice).toMatchObject({
         title: 'دریافت سفارش قطعات تأیید شد',
@@ -1328,15 +1368,28 @@ describe('DispatcherConsumer.handle', () => {
     it('rejects a supplier tenant, mismatched source and invalid receipt data', async () => {
       const { consumer, ingest, logger } = setup();
       for (const override of [
+        { eventId: receipt.eventId + ':order.receipt-confirmed-supplier' },
         { tenantId: supplier },
         { producer: 'economic-service' },
+        { eventVersion: 2 },
+        { aggregateType: 'Settlement' },
         { aggregateId: 'ORD_' + ulid() },
+        { streamKey: 'ORD_' + ulid() },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { streamSeq: 1.5 },
+        { payload: { ...receipt.payload, buyerOrganizationId: 'ORG-OTHER' } },
         { payload: { ...receipt.payload, supplierOrganizationId: buyer } },
+        { payload: { ...receipt.payload, supplierOrganizationId: '../unauthorized' } },
+        { payload: { ...receipt.payload, supplierOrganizationId: undefined } },
         { payload: { ...receipt.payload, totalAmountMinor: '1.50' } },
         { payload: { ...receipt.payload, confirmedAt: null } },
       ]) {
         await expect(
-          consumer.handle({ ...receipt, ...override }, marketplace),
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...receipt, ...override }, marketplace),
+          ),
         ).rejects.toBeInstanceOf(PoisonEventError);
       }
       expect(ingest).not.toHaveBeenCalled();
@@ -1462,15 +1515,15 @@ describe('DispatcherConsumer.handle', () => {
 
     it('deduplicates completion per buyer order independently of receipt and hides settlement data', async () => {
       const { consumer, ingest, logger } = setup();
-      await consumer.handle(receipt, marketplace);
+      await runWithContext(marketplaceContext, () => consumer.handle(receipt, marketplace));
       await consumer.handle(completion, marketplace);
       await consumer.handle(completion, retry);
       await consumer.handle({ ...completion, eventId: ulid() }, retry);
       await consumer.handle(orderCompleted(orderFulfilled(buyer, supplier)), marketplace);
-      const intent = ingest.mock.calls[1]![0];
+      const intent = ingest.mock.calls[2]![0];
       const keys = ingest.mock.calls.map(([entry]) => entry.dedupeKey);
-      expect(keys.slice(1, 4)).toEqual(Array(3).fill(intent.dedupeKey));
-      expect(new Set(keys).size).toBe(3);
+      expect(keys.slice(2, 5)).toEqual(Array(3).fill(intent.dedupeKey));
+      expect(new Set(keys).size).toBe(4);
       expect(intent).toMatchObject({
         organizationId: buyer,
         ruleKey: 'order.completed',

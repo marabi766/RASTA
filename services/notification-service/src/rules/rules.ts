@@ -1231,14 +1231,36 @@ export const ORDER_FULFILLED_RULE: NotificationRule<z.infer<typeof orderFulfille
   },
 };
 
+const orderReceiptConfirmation = {
+  ...buyerOrderRule,
+  eventName: 'ORDER_RECEIPT_CONFIRMED',
+  eventVersion: 1,
+  payloadSchema: orderReceiptConfirmedPayload,
+  sourceIdentity: orderSourceIdentity,
+  dedupeBucket: () => 'receipt-confirmed',
+} as const;
+
+export const ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderReceiptConfirmedPayload>
+> = {
+  ...orderReceiptConfirmation,
+  ...supplierReceipt,
+  ruleKey: 'order.receipt-confirmed-supplier',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...orderTemplate,
+    key: 'order.receipt-confirmed-supplier.in-app',
+    title: 'خریدار دریافت سفارش قطعات را تأیید کرد',
+    body: 'برای بررسی جزئیات، صفحهٔ سفارش را ببینید.',
+  },
+};
+
 export const ORDER_RECEIPT_CONFIRMED_RULE: NotificationRule<
   z.infer<typeof orderReceiptConfirmedPayload>
 > = {
-  ...buyerOrderRule,
+  ...orderReceiptConfirmation,
   ruleKey: 'order.receipt-confirmed',
-  eventName: 'ORDER_RECEIPT_CONFIRMED',
-  payloadSchema: orderReceiptConfirmedPayload,
-  dedupeBucket: () => 'receipt-confirmed',
+  additionalRecipient: ORDER_RECEIPT_CONFIRMED_SUPPLIER_RULE,
   template: {
     ...orderTemplate,
     key: 'order.receipt-confirmed.in-app',
