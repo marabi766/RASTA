@@ -206,7 +206,8 @@ export function fetchSupplier(
   return read(session, `/v1/suppliers/${encodeURIComponent(supplierId)}`, supplierDetailSchema);
 }
 
-const bp = z.int().min(0).max(10_000);
+const WEIGHT_TOTAL_BP = 10_000;
+const bp = z.int().min(0).max(WEIGHT_TOTAL_BP);
 const component = z.strictObject({
   component: z.enum([
     'QUALITY',
@@ -254,7 +255,7 @@ const performanceSummary = z
       Date.parse(row.windowStart) >= Date.parse(row.windowEnd) ||
       Date.parse(row.windowEnd) > Date.parse(row.calculatedAt) ||
       new Set(parts.map((x) => x.component)).size !== parts.length ||
-      parts.reduce((sum, x) => sum + x.configuredWeightBp, 0) !== 10000
+      parts.reduce((sum, x) => sum + x.configuredWeightBp, 0) !== WEIGHT_TOTAL_BP
     )
       return false;
     const covered = parts
@@ -265,8 +266,9 @@ const performanceSummary = z
       parts.every((x) =>
         x.sampleCount === 0
           ? x.componentScoreCentis === null && x.effectiveWeightBp === null
-          : x.componentScoreCentis !== null &&
-            x.effectiveWeightBp === Math.round((x.configuredWeightBp * 10000) / covered),
+          : x.sampleCount <= row.eligibleSampleCount &&
+            x.componentScoreCentis !== null &&
+            x.effectiveWeightBp === Math.round((x.configuredWeightBp * WEIGHT_TOTAL_BP) / covered),
       )
     );
   });

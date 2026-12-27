@@ -1,5 +1,6 @@
 /** @jest-environment node */
 import { actingAccessToken } from '@/test/session-token';
+import { readSource } from '@/test/service-source';
 import { fetchOwnPerformance, type SupplierDetail } from './suppliers';
 import type { WebSession } from './session';
 
@@ -82,6 +83,27 @@ function respond(data: unknown, status = 200) {
       }),
   );
 }
+it('accepts the exact private replay projection, including rounded thirds and zero scores', async () => {
+  const replaySummary: unknown = JSON.parse(
+    readSource(
+      'services',
+      'supplier-service',
+      'src',
+      'performance',
+      '__fixtures__',
+      'performance-summary.json',
+    ),
+  );
+  const supplierId = 'SUP_OWN';
+  const organizationId = 'ORG-SUPPLIER';
+  const session = viewer(['SUPPLIER'], organizationId);
+  const data = { ...detail, id: supplierId, organizationId };
+  respond(replaySummary);
+  expect(await fetchOwnPerformance(session, supplierId, { kind: 'OK', data })).toStrictEqual({
+    kind: 'OK',
+    data: replaySummary,
+  });
+});
 it.each(['SUPPLIER', 'ORGANIZATION_ADMIN', 'WORKSHOP', 'CONTRACTOR'])(
   'reads only the owner summary without dropping zero for %s',
   async (role) => {
@@ -113,27 +135,55 @@ it('skips absent, mismatched, unauthorized and cross-organization records', asyn
   ).toBeUndefined();
   expect(gateway).not.toHaveBeenCalled();
 });
+const [sampled, absent] = measured.components;
 it.each([
   { score: '100.01' },
   { score: '1' },
   { score: 0 },
   { coverageBp: 8100 },
+  { coverageBp: 10000, components: [{ ...sampled, effectiveWeightBp: 8500 }, absent] },
+  { eligibleSampleCount: 0 },
+  { coverageBp: 0, components: [{ ...absent, configuredWeightBp: 10000 }] },
   { components: [] },
+  { components: [sampled, { ...absent, component: sampled.component }] },
+  { components: [sampled, { ...absent, configuredWeightBp: 1499 }] },
+  { components: [sampled, { ...absent, componentScoreCentis: 0 }] },
+  { components: [sampled, { ...absent, effectiveWeightBp: 0 }] },
+  { components: [{ ...sampled, sampleCount: 13 }, absent] },
+  { components: [{ ...sampled, componentScoreCentis: null }, absent] },
+  { components: [{ ...sampled, effectiveWeightBp: null }, absent] },
+  { components: [{ ...sampled, effectiveWeightBp: 9999 }, absent] },
+  { components: [{ ...sampled, sourceEventIds: ['hidden'] }, absent] },
   { formulaVersion: 0 },
   { windowEnd: measured.windowStart },
+  { windowStart: measured.windowEnd, windowEnd: measured.windowStart },
+  { calculatedAt: measured.windowStart },
   { organizationId: 'ORG_X' },
   { supplierId: 'SUP_X' },
   { sourceEventIds: ['hidden'] },
-  { components: [measured.components[0], measured.components[0]] },
+  { provenance: { organizationId: identity.organizationId } },
 ])('refuses inconsistent or identifying payload %#', async (partial) => {
   respond({ ...measured, ...partial });
   expect((await fetchOwnPerformance(owner, 'SUP_1', record))?.kind).toBe('MALFORMED');
 });
-it('retains a specific data gap without inventing a score', async () => {
-  const data = { ...identity, status: 'UNAVAILABLE', reason: 'INSUFFICIENT_DATA' };
+it.each([
+  'NO_ACTIVE_FORMULA',
+  'INCOMPATIBLE_FORMULA',
+  'INCOMPATIBLE_EVIDENCE',
+  'INSUFFICIENT_DATA',
+  'INSUFFICIENT_COVERAGE',
+])('retains only the unavailable reason %s', async (reason) => {
+  const data = { ...identity, status: 'UNAVAILABLE', reason };
   respond(data);
   expect(await fetchOwnPerformance(owner, 'SUP_1', record)).toEqual({ kind: 'OK', data });
   respond({ ...data, score: '0.00' });
+  expect((await fetchOwnPerformance(owner, 'SUP_1', record))?.kind).toBe('MALFORMED');
+});
+it('rejects unknown reasons and private evidence even for unavailable summaries', async () => {
+  const data = { ...identity, status: 'UNAVAILABLE' };
+  respond({ ...data, reason: 'UNKNOWN' });
+  expect((await fetchOwnPerformance(owner, 'SUP_1', record))?.kind).toBe('MALFORMED');
+  respond({ ...data, reason: 'INSUFFICIENT_DATA', sourceEventIds: ['private'] });
   expect((await fetchOwnPerformance(owner, 'SUP_1', record))?.kind).toBe('MALFORMED');
 });
 it.each([403, 404, 503])('keeps private error bodies out of view for %d', async (status) => {

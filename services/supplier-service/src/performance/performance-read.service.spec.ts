@@ -7,12 +7,14 @@ import {
   PARTS_ENV,
   SUPPLIER_ORG,
 } from '../supplier/service-fakes';
+import replaySummary from './__fixtures__/performance-summary.json';
 import type { ConcludedOutcomeInput } from './concluded-outcome';
 import { ConcludedOutcomeRepository } from './concluded-outcome.repository';
 import { PerformanceFormulaRepository, type FormulaVersionRow } from './formula.repository';
 import type { PerformanceEventInput } from './performance-event';
 import { PerformanceEventRepository } from './performance-event.repository';
 import { PerformanceReadService } from './performance-read.service';
+import { performanceSummary } from './performance-summary';
 
 const id = 'SUP_OWN';
 const end = new Date('2026-03-01T10:00:00Z');
@@ -117,6 +119,56 @@ function harness(
 }
 
 describe('private supplier performance replay', () => {
+  it('projects one order across three sampled components into the portal contract', async () => {
+    const h = harness(
+      [completion('a')],
+      [
+        ...timed('a', 1),
+        fact('a', 'REVIEW_SUBMITTED', 'CUSTOMER_SATISFACTION', { rating: 1 }),
+        fact('a', 'ORDER_DISPUTE_RESOLVED', 'DISPUTE_ABSENCE', {
+          disputeId: 'd',
+          responsibility: 'SUPPLIER',
+        }),
+      ],
+      {
+        ...active,
+        weights: [
+          { component: 'QUALITY', weightBp: 2500 },
+          { component: 'ON_TIME', weightBp: 2500 },
+          { component: 'CUSTOMER_SATISFACTION', weightBp: 2500 },
+          { component: 'DISPUTE_ABSENCE', weightBp: 2500 },
+        ],
+      },
+    );
+    // Each third rounds to 3333 bp. A genuine zero still has nonzero coverage.
+    expect(performanceSummary(id, SUPPLIER_ORG, await asOwner(h.read))).toStrictEqual(
+      replaySummary,
+    );
+  });
+
+  it.each([
+    ['NO_ACTIVE_FORMULA', harness([], [], null)],
+    ['INCOMPATIBLE_FORMULA', harness([], [], { ...active, minSampleCount: 0 })],
+    ['INCOMPATIBLE_EVIDENCE', harness([completion('a'), completion('a')])],
+    ['INSUFFICIENT_DATA', harness()],
+    [
+      'INSUFFICIENT_COVERAGE',
+      harness([completion('a')], [], {
+        ...active,
+        minCoverageBp: 0,
+        weights: [{ component: 'ON_TIME', weightBp: 10000 }],
+      }),
+    ],
+  ] as const)('projects only identity and reason for %s', async (reason, h) => {
+    const result = await asOwner(h.read);
+    expect(performanceSummary(id, SUPPLIER_ORG, result)).toStrictEqual({
+      supplierId: id,
+      organizationId: SUPPLIER_ORG,
+      status: 'UNAVAILABLE',
+      reason,
+    });
+  });
+
   it.each([['PROCUREMENT_USER'], ['SYSTEM_ADMIN'], ['UNION_ADMIN'], ['AUDITOR', 'SUPPLIER']])(
     'denies %s before reading',
     async (...roles) => {
@@ -307,6 +359,11 @@ describe('private supplier performance replay', () => {
           sampleCount: 0,
         },
       ]),
+    });
+    // Combining the rounded components again would incorrectly yield 83.34.
+    expect(performanceSummary(id, SUPPLIER_ORG, result)).toMatchObject({
+      status: 'MEASURED',
+      score: '83.33',
     });
     expect(await asOwner(harness(orders.reverse(), events.reverse()).read)).toEqual(result);
     expect(JSON.stringify(result)).not.toContain('private-trace');

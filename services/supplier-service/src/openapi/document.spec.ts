@@ -375,6 +375,9 @@ describe('route ordering in the controller', () => {
     ]);
     expect(measured.properties.status.enum).toEqual(['MEASURED']);
     expect(measured.properties.score.type).toBe('string');
+    expect(measured.properties.eligibleSampleCount.minimum).toBe(1);
+    expect(measured.properties.coverageBp.minimum).toBe(1);
+    expect(component.properties.sampleCount.minimum).toBe(0);
     expect(component.properties.effectiveWeightBp.nullable).toBe(true);
     expect(component.properties.componentScoreCentis.nullable).toBe(true);
   });

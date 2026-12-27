@@ -1,0 +1,42 @@
+{
+  "supplierId": "SUP_OWN",
+  "organizationId": "ORG-SUPPLIER",
+  "status": "MEASURED",
+  "score": "0.00",
+  "formulaVersion": 2,
+  "windowStart": "2026-02-01T10:00:00.000Z",
+  "windowEnd": "2026-03-01T10:00:00.000Z",
+  "calculatedAt": "2026-03-01T10:00:00.000Z",
+  "eligibleSampleCount": 1,
+  "coverageBp": 7500,
+  "components": [
+    {
+      "component": "QUALITY",
+      "configuredWeightBp": 2500,
+      "effectiveWeightBp": null,
+      "componentScoreCentis": null,
+      "sampleCount": 0
+    },
+    {
+      "component": "ON_TIME",
+      "configuredWeightBp": 2500,
+      "effectiveWeightBp": 3333,
+      "componentScoreCentis": 0,
+      "sampleCount": 1
+    },
+    {
+      "component": "CUSTOMER_SATISFACTION",
+      "configuredWeightBp": 2500,
+      "effectiveWeightBp": 3333,
+      "componentScoreCentis": 0,
+      "sampleCount": 1
+    },
+    {
+      "component": "DISPUTE_ABSENCE",
+      "configuredWeightBp": 2500,
+      "effectiveWeightBp": 3333,
+      "componentScoreCentis": 0,
+      "sampleCount": 1
+    }
+  ]
+}
