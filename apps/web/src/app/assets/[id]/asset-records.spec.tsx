@@ -733,6 +733,202 @@ describe('the policies', () => {
       const issued = /صدور این بیمه‌نامه را تأیید می‌کند/;
       const revoked = /صدور این بیمه‌نامه لغو شده است/;
       const unavailable = /مدرک معتبری برای بررسی صدور در دسترس نیست/;
+      const missing = overflow.map((item) => ({
+        ...item,
+        verification: confirmed.verification,
+        issuance: 'UNAVAILABLE' as const,
+      }));
+      const evidenceBatch = () =>
+        screen.getByRole('button', { name: /بررسی گروهی مدرک صدور و نمونه/ });
+
+      it('batches matched policies with missing evidence and retries only unresolved signed rows', async () => {
+        const policies = [...missing.slice(0, 5), second];
+        const targets = policies.map(({ verificationRefresh: { policyId, token } }) => ({
+          policyId,
+          token,
+        }));
+        const outage = {
+          kind: 'CHECKED',
+          result: 'UNAVAILABLE',
+          message: 'اطلاعات نمونه در دسترس نیست.',
+        } as const;
+        let finish!: (value: VerificationResults) => void;
+        batch
+          .mockReturnValueOnce(
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+          )
+          .mockResolvedValueOnce({
+            kind: 'RESULTS',
+            checks: targets.slice(2, 5).map(({ policyId }) => ({
+              policyId,
+              state: { ...match, issuance: 'ISSUED' },
+            })),
+          });
+        render(<AssetRecords {...props} policies={ok(policies)} />);
+        const list = within(screen.getByTestId('policy-list'));
+        const fixtureOutages = () =>
+          screen.getByRole('radio', { name: /اطلاعات نمونه در دسترس نیست/ });
+        expect(fixtureOutages()).toHaveAccessibleName(/\(۱\)/);
+        expect(evidenceBatch()).toHaveTextContent('(۶)');
+        fireEvent.click(evidenceBatch());
+        expect(evidenceBatch()).toBeDisabled();
+        expect(list.getAllByText('در حال بررسی مدرک صدور…')).toHaveLength(5);
+        fireEvent.click(evidenceBatch());
+        expect(batch).toHaveBeenCalledTimes(1);
+        expect(batch).toHaveBeenCalledWith(refresh.assetId, targets, expect.any(FormData));
+        expect(Array.from(batch.mock.calls[0]![2].entries())).toEqual([
+          [CSRF_FIELD, refresh.csrfToken],
+        ]);
+        await act(async () =>
+          finish({
+            kind: 'RESULTS',
+            // Out of order, one missing verdict and one missing policy.
+            checks: [
+              { policyId: second.id, state: match },
+              { policyId: missing[3]!.id, state: match },
+              { policyId: missing[1]!.id, state: { ...outage, issuance: 'REVOKED' } },
+              { policyId: missing[0]!.id, state: { ...outage, issuance: 'ISSUED' } },
+              { policyId: missing[2]!.id, state: { ...match, issuance: 'UNAVAILABLE' } },
+            ],
+          }),
+        );
+        expect(list.getByText(issued)).toBeVisible();
+        expect(list.getByText(revoked)).toBeVisible();
+        expect(list.getAllByText(unavailable)).toHaveLength(3);
+        expect(list.getAllByText(match.message)).toHaveLength(3);
+        expect(list.getAllByText('تأیید نشده است')).toHaveLength(policies.length);
+        expect(fixtureOutages()).toHaveAccessibleName(/\(۳\)/);
+        expect(evidenceBatch()).toHaveTextContent('(۳)');
+        await act(async () => {
+          fireEvent.click(evidenceBatch());
+        });
+        expect(batch).toHaveBeenNthCalledWith(
+          2,
+          refresh.assetId,
+          targets.slice(2, 5),
+          expect.any(FormData),
+        );
+        expect(list.getAllByText(issued)).toHaveLength(4);
+        expect(list.queryByText(unavailable)).toBeNull();
+        expect(screen.queryByRole('button', { name: /بررسی گروهی/ })).toBeNull();
+        expect(action).not.toHaveBeenCalled();
+        expect(submitInsuranceReview).not.toHaveBeenCalled();
+      });
+
+      it('scopes evidence batches to the authorized history, visible filter and search', async () => {
+        const policies = ok([
+          row,
+          second,
+          ...missing.slice(0, 2).map((item) => ({ ...item, policyNumber: row.policyNumber })),
+          missing[2]!,
+          { ...missing[3]!, verificationRefresh: undefined },
+          { ...missing[4]!, verificationRefresh: refresh },
+          {
+            ...missing[5]!,
+            verificationRefresh: { ...missing[5]!.verificationRefresh, assetId: 'AST-B' },
+          },
+          { ...missing[6]!, issuance: 'REVOKED' as const },
+          { ...missing[7]!, issuance: 'ISSUED' as const },
+        ]);
+        batch
+          .mockResolvedValueOnce({
+            kind: 'RESULTS',
+            checks: [row, second].map(({ id }) => ({ policyId: id, state: match })),
+          })
+          .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+        const view = render(
+          <AssetRecords {...props} policies={policies} quotes={{ kind: 'FORBIDDEN' }} />,
+        );
+        expect(screen.queryByRole('button', { name: /بررسی گروهی/ })).toBeNull();
+        expect(screen.queryByText(unavailable)).toBeNull();
+        view.rerender(<AssetRecords {...props} policies={policies} />);
+        expect(evidenceBatch()).toHaveTextContent('(۵)');
+        expect(screen.getAllByText(unavailable)).toHaveLength(3);
+        fireEvent.change(screen.getByRole('searchbox'), { target: { value: row.policyNumber } });
+        expect(evidenceBatch()).toHaveTextContent('(۴)');
+        fireEvent.click(screen.getByRole('radio', { name: /اطلاعات نمونه در دسترس نیست/ }));
+        expect(group()).toHaveTextContent('(۲)');
+        await act(async () => {
+          fireEvent.click(group()!);
+        });
+        expect(batch).toHaveBeenNthCalledWith(
+          1,
+          refresh.assetId,
+          [
+            { policyId: row.id, token: refresh.token },
+            { policyId: second.id, token: 'two' },
+          ],
+          expect.any(FormData),
+        );
+        expect(screen.queryByRole('button', { name: /بررسی گروهی/ })).toBeNull();
+        fireEvent.click(screen.getByRole('radio', { name: /همهٔ بیمه‌نامه‌ها/ }));
+        expect(evidenceBatch()).toHaveTextContent('(۲)');
+        await act(async () => {
+          fireEvent.click(evidenceBatch());
+        });
+        expect(batch).toHaveBeenNthCalledWith(
+          2,
+          refresh.assetId,
+          missing.slice(0, 2).map(({ verificationRefresh: { policyId, token } }) => ({
+            policyId,
+            token,
+          })),
+          expect.any(FormData),
+        );
+        expect(screen.queryByRole('button', { name: /بررسی گروهی/ })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' })).toBeNull();
+        expect(action).not.toHaveBeenCalled();
+      });
+
+      it('keeps only the selected evidence retry when a mixed manual batch shrinks below the limit', async () => {
+        const policies = [confirmed, ...overflow.slice(0, MAX_VERIFICATION_SELECTIONS)];
+        action
+          .mockResolvedValueOnce(match)
+          .mockResolvedValueOnce({ ...match, issuance: 'REVOKED' });
+        batch.mockResolvedValueOnce({
+          kind: 'RESULTS',
+          checks: [{ policyId: overflow[0]!.id, state: match }],
+        });
+        render(<AssetRecords {...props} policies={ok(policies)} />);
+        // A fresh check without evidence makes the previously issued row eligible.
+        await act(async () => {
+          fireEvent.click(retry());
+        });
+        const selection = within(
+          screen.getByRole('group', { name: /انتخاب بیمه‌نامه برای بررسی مدرک صدور/ }),
+        );
+        fireEvent.click(selection.getByRole('checkbox', { name: /POL-0/ }));
+        expect(group()).toHaveTextContent('(۱)');
+        fireEvent.click(selection.getByRole('checkbox', { name: /مدرک صدور در دسترس نیست/ }));
+        expect(evidenceBatch()).toHaveTextContent('(۲)');
+        await act(async () => {
+          fireEvent.click(evidenceBatch());
+        });
+        expect(batch).toHaveBeenCalledWith(
+          refresh.assetId,
+          [
+            { policyId: confirmed.id, token: refresh.token },
+            { policyId: overflow[0]!.id, token: overflow[0]!.verificationRefresh.token },
+          ],
+          expect.any(FormData),
+        );
+        expect(evidenceBatch()).toHaveTextContent('(۱)');
+        await act(async () => {
+          fireEvent.click(evidenceBatch());
+        });
+        expect(action).toHaveBeenNthCalledWith(
+          2,
+          refresh.assetId,
+          confirmed.id,
+          refresh.token,
+          expect.any(FormData),
+        );
+        expect(screen.getByText(revoked)).toBeVisible();
+        expect(submit()).toBeDisabled();
+        expect(batch).toHaveBeenCalledTimes(1);
+      });
 
       it('replaces confirmation with revocation without changing coverage, money or live verification', async () => {
         let finish!: (value: VerificationState) => void;
