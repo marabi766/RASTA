@@ -2223,9 +2223,13 @@ function OfferReview({
         ? { sample: failed, window: quote.window, offer: priorOffer }
         : undefined));
   const choosing = state.kind === 'IDLE' || canReopen || state.kind === 'REVIEW_RETRY';
+  // A changed scope without verified repricing must discard the previous terms.
+  const needsFreshPage =
+    expired?.kind === 'CHANGED' && expired.comparisonHref && !expired.repricing;
   const refreshControl =
     previous &&
     slot &&
+    !needsFreshPage &&
     !pending &&
     !restored &&
     !recovering &&
