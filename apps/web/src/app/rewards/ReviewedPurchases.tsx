@@ -1,8 +1,147 @@
 'use client';
 
+import { Label } from '@radix-ui/react-label';
+import { unstable_rethrow } from 'next/navigation';
 import { useState } from 'react';
 import { ContextField } from '@/app/ContextField';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { toPersianDigits } from '@/lib/format';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { Button } from '@/ui';
+import { controlClassName } from '@/ui/form/Field';
+import { submitPurchaseReversalLookup } from './actions';
+import { PointTotals } from './PurchaseLookup';
+
+type Lookup = Awaited<ReturnType<typeof submitPurchaseReversalLookup>>;
+type LookupState = Lookup | { kind: 'loading' } | null;
+const lookupMessages = {
+  invalid: 'شناسهٔ کامل برگشت تسویه را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.',
+  missing: 'برای این شناسه در خریدهای شما برگشت تأییدشده‌ای پیدا نشد.',
+  forbidden: 'دسترسی به سابقهٔ خرید تأیید نشد. صفحه را دوباره باز کنید.',
+  unavailable: 'دریافت اطلاعات برگشت ممکن نشد. کمی بعد دوباره تلاش کنید.',
+};
+
+function lookupLabel(result: LookupState): string {
+  switch (result?.kind) {
+    case 'loading':
+      return 'در حال بررسی…';
+    case 'unavailable':
+      return 'تلاش دوباره برای بررسی برگشت';
+    case 'found':
+      return 'بررسی دوبارهٔ برگشت';
+    default:
+      return 'بررسی امتیاز خرید با شناسهٔ برگشت';
+  }
+}
+
+function ReversalResult({ result }: { result: Lookup }): React.JSX.Element {
+  if (result.kind !== 'found') {
+    return (
+      <p role="alert">
+        {result.kind === 'REFUSED'
+          ? SESSION_REFUSAL_MESSAGES[result.reason]
+          : lookupMessages[result.kind]}
+      </p>
+    );
+  }
+  const { reversal, totals, lines } = result;
+  return (
+    <div role="status" className="space-y-3 rounded-lg bg-surface-sunken p-4 text-sm">
+      <p>
+        {reversal.status === 'APPLIED'
+          ? 'برگشت کل مبلغ تسویه ثبت شده است.'
+          : 'برگشت بخشی از مبلغ تسویه ثبت شده است.'}
+        {reversal.hasPendingCase && ' درخواست دیگری هم در دست بررسی است.'}
+      </p>
+      <h3 className="font-bold">جمع امتیاز همین خرید</h3>
+      <p>
+        این جمع همهٔ برگشت‌های این خرید را پوشش می‌دهد. هر کسر ثبت‌شده فقط یک بار در آن حساب می‌شود.
+      </p>
+      <PointTotals totals={totals} perGrant />
+      {lines.length > 1 && (
+        <ol className="space-y-3">
+          {lines.map((line, index) => (
+            <li key={index} className="space-y-1">
+              <strong>پاداش {toPersianDigits(String(index + 1))}</strong>
+              <PointTotals totals={line} perGrant />
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+export function PurchaseReversalLookup({
+  csrf,
+  submission,
+}: {
+  csrf: string;
+  submission: string;
+}): React.JSX.Element {
+  const [result, setResult] = useState<LookupState>(null);
+  const busy = result?.kind === 'loading';
+
+  async function lookup(form: HTMLFormElement): Promise<void> {
+    if (busy) return;
+    const request = { kind: 'loading' } as const;
+    setResult(request);
+    let response: Lookup;
+    try {
+      response = await submitPurchaseReversalLookup(new FormData(form));
+    } catch (error) {
+      unstable_rethrow(error);
+      response = { kind: 'unavailable' };
+    }
+    // An edit, reset or newer request retires this snapshot, even for the same ID.
+    setResult((current) => (current === request ? response : current));
+  }
+
+  return (
+    <form
+      method="post"
+      dir="rtl"
+      aria-busy={busy}
+      className="mb-4 space-y-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void lookup(event.currentTarget);
+      }}
+      onReset={() => setResult(null)}
+    >
+      <input type="hidden" name={CSRF_FIELD} value={csrf} />
+      <input type="hidden" name={SUBMISSION_FIELD} value={submission} />
+      <Label id="reversal-label" htmlFor="reversalId">
+        شناسهٔ برگشت تسویه
+      </Label>
+      <p className="text-sm text-content-muted" id="reversal-hint">
+        برای بررسی امتیازهای خرید و کسرهای ثبت‌شده، شناسهٔ کامل برگشت تسویه را وارد کنید.
+      </p>
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <input
+          id="reversalId"
+          name="reversalId"
+          aria-labelledby="reversal-label"
+          aria-describedby="reversal-hint"
+          dir="ltr"
+          autoComplete="off"
+          autoCapitalize="none"
+          spellCheck={false}
+          required
+          onChange={() => setResult(null)}
+          className={controlClassName}
+        />
+        <Button type="submit" disabled={busy}>
+          {lookupLabel(result)}
+        </Button>
+        <Button type="reset" tone="quiet">
+          پاک کردن شناسه و نتیجه
+        </Button>
+      </div>
+      {result && result.kind !== 'loading' && <ReversalResult result={result} />}
+    </form>
+  );
+}
 
 export function ReviewedPurchases({
   heading,

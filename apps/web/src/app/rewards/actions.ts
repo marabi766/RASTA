@@ -14,7 +14,9 @@ import {
   lookupHistoryPurchase,
   lookupIssuance,
   lookupPurchase,
+  lookupPurchaseReversal,
   lookupPurchaseStatement,
+  type PurchaseReversalResult,
   type PurchaseStatementIntent,
   type PurchaseStatementResult,
   PURCHASE_HISTORY,
@@ -23,6 +25,7 @@ import {
   refreshHistoryStatement,
   rewardsEnabled,
 } from '@/server/rewards';
+import type { WebSession } from '@/server/session';
 import { sessionOrganization } from '@/server/session-organization';
 import { isBoundSubmissionId } from '@/server/submission';
 
@@ -51,18 +54,37 @@ export async function submitPurchaseStatementRefresh(
   return refreshHistoryStatement(session, form);
 }
 
+function boundLookupForm(session: WebSession, form: FormData): boolean {
+  return (
+    form instanceof FormData &&
+    [CSRF_FIELD, SUBMISSION_FIELD].every((field) => form.getAll(field).length === 1) &&
+    verifyCsrf(session, form).ok &&
+    isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
+  );
+}
+
+const reversalFields = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, 'reversalId']);
+
+export async function submitPurchaseReversalLookup(
+  form: FormData,
+): Promise<PurchaseReversalResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
+  if (
+    form.getAll('reversalId').length !== 1 ||
+    Array.from(form.keys()).some((field) => !reversalFields.has(field))
+  )
+    return { kind: 'invalid' };
+  return lookupPurchaseReversal(session, form.get('reversalId'));
+}
+
 export async function submitIssuanceLookup(
   form: FormData,
 ): Promise<IssuanceLookupResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  if (
-    !(form instanceof FormData) ||
-    [CSRF_FIELD, SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1) ||
-    !verifyCsrf(session, form).ok ||
-    !isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
-  )
-    return { kind: 'forbidden' };
+  if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
   const references = form.getAll('issuanceReference');
   const rechecks = form.getAll('recheckRef');
   if (references.length + rechecks.length !== 1) return { kind: 'invalid' };

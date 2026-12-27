@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import {
@@ -6,12 +6,17 @@ import {
   fetchMyParticipation,
   fetchMyRecognition,
   fetchMyRewards,
+  lookupPurchaseReversal,
+  type PurchaseReversalResult,
   type ReversalReview,
 } from '@/server/rewards';
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/province', () => ({
+  moduleEnabled: (name: string) => ['rewards', 'parts'].includes(name),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({ WEB_SESSION_SECRET: 'test-only-review-context' }),
 }));
@@ -21,10 +26,14 @@ jest.mock('@/server/rewards', () => ({
   fetchMyRewards: jest.fn(),
   fetchMyParticipation: jest.fn(),
   fetchMyRecognition: jest.fn(),
+  lookupPurchaseReversal: jest.fn(),
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
-jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
+jest.mock('next/navigation', () => ({
+  useRouter: () => ({ refresh: jest.fn() }),
+  unstable_rethrow: jest.fn(),
+}));
 
 const session = {
   subject: 'subject',
@@ -83,6 +92,135 @@ async function page(review: ReversalReview): Promise<React.JSX.Element> {
     }),
   });
 }
+
+describe('private reversal investigation', () => {
+  const lookup = jest.mocked(lookupPurchaseReversal);
+  beforeEach(() => {
+    lookup.mockReset();
+  });
+  const reference = 'SRV_' + '1'.repeat(26);
+  const sibling = 'SRV_' + '2'.repeat(26);
+  const snapshot: PurchaseReversalResult = {
+    kind: 'found',
+    reversal: { status: 'PARTIALLY_APPLIED', hasPendingCase: true },
+    totals: { originalPoints: '16', compensationPoints: '-7', netPoints: '9' },
+    lines: [
+      { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+      { originalPoints: '11', compensationPoints: '-2', netPoints: '9' },
+    ],
+  };
+
+  function investigation(): {
+    form: HTMLFormElement;
+    input: HTMLInputElement;
+    view: ReturnType<typeof within>;
+  } {
+    const input = screen.getByRole<HTMLInputElement>('textbox', { name: 'شناسهٔ برگشت تسویه' });
+    const { form } = input;
+    if (!form) throw new Error('Missing reversal form');
+    return { form, input, view: within(form) };
+  }
+
+  it('replaces shared offsets across references without changing gross totals or echoing IDs', async () => {
+    lookup.mockResolvedValue(snapshot);
+    render(await page(first));
+    const { input, form, view } = investigation();
+    expect(form).toHaveAttribute('method', 'post');
+    expect(form).toHaveAttribute('dir', 'rtl');
+    expect(input).toHaveAttribute('autocomplete', 'off');
+    expect(input).toHaveAttribute('dir', 'ltr');
+    for (const value of [reference, sibling]) {
+      fireEvent.change(input, { target: { value } });
+      expect(view.queryByRole('status')).toBeNull();
+      fireEvent.submit(form);
+      const result = await view.findByRole('status');
+      expect(lookup).toHaveBeenLastCalledWith(session, value);
+      expect(result).toHaveTextContent('برگشت بخشی از مبلغ تسویه');
+      expect(result).toHaveTextContent('درخواست دیگری هم در دست بررسی است');
+      expect(view.getByText('−۷')).toHaveAttribute('dir', 'ltr');
+      expect(view.getByText('۱۶')).toBeVisible();
+      const [firstGrant, secondGrant] = view.getAllByRole('listitem');
+      expect(firstGrant).toHaveTextContent('−۵');
+      expect(secondGrant).toHaveTextContent('−۲');
+      expect(secondGrant).toHaveTextContent('۹');
+      expect(document.body).not.toHaveTextContent(value);
+      expect(window.location.href).not.toContain(value);
+      expect(screen.getByText('کل امتیازهای کسب‌شده از خرید').nextElementSibling).toHaveTextContent(
+        '۲۲۵',
+      );
+      expect(screen.getByText('۱٬۲۳۴')).toBeVisible();
+    }
+    fireEvent.click(view.getByRole('button', { name: 'پاک کردن شناسه و نتیجه' }));
+    expect(input).toHaveValue('');
+    expect(view.queryByRole('status')).toBeNull();
+  });
+
+  it('clears stale amounts on a failed refresh and retries without inferring an offset', async () => {
+    const points = { originalPoints: '5', compensationPoints: null, netPoints: '5' };
+    lookup
+      .mockResolvedValueOnce(snapshot)
+      .mockRejectedValueOnce(new Error(reference))
+      .mockResolvedValueOnce({
+        kind: 'found',
+        reversal: { status: 'APPLIED', hasPendingCase: false },
+        totals: points,
+        lines: [points],
+      });
+    render(await page(first));
+    const { input, form, view } = investigation();
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    await view.findByText('−۷');
+    fireEvent.click(view.getByRole('button', { name: 'بررسی دوبارهٔ برگشت' }));
+    expect(view.queryByRole('status')).toBeNull();
+    expect(await view.findByRole('alert')).toHaveTextContent('دریافت اطلاعات برگشت ممکن نشد');
+    expect(form).not.toHaveTextContent(reference);
+    expect(input).toHaveValue(reference);
+    fireEvent.click(view.getByRole('button', { name: 'تلاش دوباره برای بررسی برگشت' }));
+    expect(await view.findByRole('status')).toHaveTextContent('برگشت کل مبلغ تسویه');
+    expect(view.getByText('کسری ثبت نشده است')).toBeVisible();
+    expect(view.queryByText('−۷')).toBeNull();
+    expect(view.queryByRole('list')).toBeNull();
+  });
+
+  it('ignores a late reply after an edit and a newer missing result', async () => {
+    let finish!: (value: PurchaseReversalResult) => void;
+    lookup
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({ kind: 'missing' });
+    render(await page(first));
+    const { input, form, view } = investigation();
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    expect(view.getByRole('button', { name: 'در حال بررسی…' })).toBeDisabled();
+    fireEvent.change(input, { target: { value: sibling } });
+    fireEvent.submit(form);
+    const error = await view.findByRole('alert');
+    expect(error).toHaveTextContent('برگشت تأییدشده‌ای پیدا نشد');
+    await act(async () => {
+      finish(snapshot);
+    });
+    expect(error).toBeVisible();
+    expect(view.queryByRole('status')).toBeNull();
+    expect(form).not.toHaveTextContent(sibling);
+  });
+
+  it('discards the reference and result on a fresh page submission context', async () => {
+    lookup.mockResolvedValueOnce(snapshot);
+    const { rerender } = render(await page(first));
+    const { input, form, view } = investigation();
+    fireEvent.change(input, { target: { value: reference } });
+    fireEvent.submit(form);
+    await view.findByRole('status');
+    rerender(await page(first));
+    expect(investigation().input).toHaveValue('');
+    expect(investigation().view.queryByRole('status')).toBeNull();
+  });
+});
 
 const all = 'همهٔ خریدهای این صفحه';
 function select(name: string, numbers: string[], summary: string): void {

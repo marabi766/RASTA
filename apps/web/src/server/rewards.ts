@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 
 import { EnvValidationError } from '@rasta/config';
-import { ID_PREFIXES, prefixedIdSchema } from '@rasta/contracts';
+import { ID_PREFIXES, prefixedIdSchema, ULID_REGEX } from '@rasta/contracts';
 import { z } from 'zod';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { verifyCsrf } from './csrf';
@@ -62,13 +62,14 @@ export function isPurchaseDiscrepancy(value: unknown): value is PurchaseDiscrepa
 
 const purchaseTrigger = 'ORDER_COMPLETED';
 // Only an applied reversal can coexist with a separate pending case.
+const appliedReversal = z.strictObject({
+  status: z.enum(['PARTIALLY_APPLIED', 'APPLIED']),
+  hasPendingCase: z.boolean(),
+});
 const purchaseReversal = z.union([
   z.strictObject({ status: z.literal('PENDING'), hasPendingCase: z.literal(true) }),
   z.strictObject({ status: z.literal('REJECTED'), hasPendingCase: z.literal(false) }),
-  z.strictObject({
-    status: z.enum(['PARTIALLY_APPLIED', 'APPLIED']),
-    hasPendingCase: z.boolean(),
-  }),
+  appliedReversal,
 ]);
 const reversalComparisonSeconds = 5 * 60;
 const comparisonReference = z.object({ sealed: z.string() });
@@ -1026,15 +1027,109 @@ export type HistoryReadFailure = { kind: 'invalid' | 'missing' | 'forbidden' | '
 export type PurchaseStatementResult =
   { kind: 'found'; totals: StatementTotals; lines?: StatementTotals[] } | HistoryReadFailure;
 
+function personalPurchaseOwner(session: WebSession): ReturnType<typeof rewardOwner> {
+  const owner = rewardOwner(session);
+  if (!owner || !moduleEnabled('parts') || !tokenPerson(session.accessToken)?.platformUser)
+    return null;
+  return owner;
+}
+
 export function purchaseStatementsEnabled(session: WebSession): boolean {
   // Only a deployment with PurchasePostingSimulation registered may opt in.
-  // The personal statement also requires a platform ID, unlike ordinary lookup.
   return (
     process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE === 'true' &&
-    rewardOwner(session) !== null &&
-    moduleEnabled('parts') &&
-    tokenPerson(session.accessToken)?.platformUser === true
+    personalPurchaseOwner(session) !== null
   );
+}
+
+export function purchaseReversalLookupEnabled(session: WebSession): boolean {
+  return personalPurchaseOwner(session) !== null;
+}
+
+const reversalReference = z.string().regex(new RegExp('^SRV_' + ULID_REGEX.source.slice(1)));
+const reversalGrant = z
+  .strictObject({
+    grantId: grantCursor,
+    points: z.int().positive().max(maxGrantPoints),
+    compensationPoints: z.int().negative().nullable(),
+  })
+  .refine(
+    ({ points, compensationPoints }) =>
+      compensationPoints === null || compensationPoints >= -points,
+  );
+
+export type PurchasePoints = Omit<StatementTotals, 'compensationPoints'> & {
+  compensationPoints: string | null;
+};
+export type PurchaseReversalResult =
+  | {
+      kind: 'found';
+      reversal: z.infer<typeof appliedReversal>;
+      totals: PurchasePoints;
+      lines: PurchasePoints[];
+    }
+  | HistoryReadFailure;
+
+function purchasePoints(original: bigint, offset: bigint): PurchasePoints {
+  return {
+    originalPoints: original.toString(),
+    // Recorded offsets are strictly negative. Zero means no offset was reported.
+    compensationPoints: offset === 0n ? null : offset.toString(),
+    netPoints: (original + offset).toString(),
+  };
+}
+
+export async function lookupPurchaseReversal(
+  session: WebSession,
+  reversalId: unknown,
+): Promise<PurchaseReversalResult> {
+  const owner = personalPurchaseOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  const parsed = reversalReference.safeParse(reversalId);
+  if (!parsed.success) return { kind: 'invalid' };
+  const reply = await writeThroughGateway(session, {
+    method: 'POST',
+    path: '/v1/rewards/me/purchase/reversals/lookup',
+    idempotency: 'NONE',
+    body: { reversalId: parsed.data },
+    schema: z.union([
+      z.strictObject({ ...owner, grantId: z.null() }),
+      z
+        .strictObject({
+          ...owner,
+          grantId: grantCursor,
+          reversal: appliedReversal,
+          grants: z.array(reversalGrant).nonempty(),
+        })
+        .refine(
+          ({ grantId, grants }) =>
+            grants[0]?.grantId === grantId &&
+            new Set(grants.map((grant) => grant.grantId)).size === grants.length,
+        ),
+    ]),
+    mapping: { paths: {}, fallback: 'بررسی امتیاز خرید انجام نشد.' },
+  });
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  if (reply.data.grantId === null) return { kind: 'missing' };
+
+  // Sibling reversals share this purchase's offsets. Count each verified grant once
+  // and return a single snapshot without owner, grant or reversal references.
+  let original = 0n;
+  let offset = 0n;
+  const lines = reply.data.grants.map(({ points, compensationPoints }) => {
+    const gross = BigInt(points);
+    const deduction = BigInt(compensationPoints ?? 0);
+    original += gross;
+    offset += deduction;
+    return purchasePoints(gross, deduction);
+  });
+  return {
+    kind: 'found',
+    reversal: reply.data.reversal,
+    totals: purchasePoints(original, offset),
+    lines,
+  };
 }
 
 export async function lookupPurchaseStatement(

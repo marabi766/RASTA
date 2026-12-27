@@ -1520,6 +1520,7 @@ describe('exact purchase lookup', () => {
     expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*۱٬۲۰۰ امتیاز/);
     expect(purchaseFilterQuery(html, backToPurchases)).toEqual(filteredHistory);
     expect(html.match(/name="orderId"/g)).toHaveLength(1);
+    expect(html).not.toContain('name="reversalId"');
     expect(html).toContain('بررسی خرید دیگر');
     expect(html).not.toContain('صورت‌حساب امتیاز آزمایشی');
     gateway.mockClear();
@@ -1741,6 +1742,7 @@ describe('exact purchase lookup', () => {
       const disabled = renderPage(await page({ searchParams: Promise.resolve(query) }));
       expect(disabled).toContain('دریافت امتیازها ممکن نشد');
       expect(disabled).toContain('name="orderId"');
+      expect(disabled.match(/name="reversalId"/g)).toHaveLength(1);
       expect(disabled).not.toContain('سابقهٔ آزمایشی خرید');
       expect(disabled).not.toContain('فقط خریدهای دارای کسر امتیاز');
       expect(disabled).not.toContain('صورت‌حساب امتیاز آزمایشی');
@@ -1753,6 +1755,7 @@ describe('exact purchase lookup', () => {
     answer({}, 503);
     const html = await render(query);
     expect(html).toContain('جست‌وجوی امتیاز خرید');
+    expect(html).not.toContain('name="reversalId"');
     expect(html).not.toContain('صورت‌حساب امتیاز آزمایشی');
     expect(html).not.toContain('سابقهٔ آزمایشی خرید');
     expect(html).not.toContain('فقط خریدهای دارای کسر امتیاز');
@@ -1772,7 +1775,7 @@ describe('exact purchase lookup', () => {
     'does not offer outage lookup on denied, invalid or malformed history (%i)',
     async (status) => {
       answer({}, status);
-      expect(await render(query)).not.toContain('name="orderId"');
+      expect(await render(query)).not.toMatch(/name="(?:orderId|reversalId)"/);
     },
   );
 

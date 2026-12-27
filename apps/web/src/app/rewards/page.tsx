@@ -29,6 +29,7 @@ import {
   isPurchaseDiscrepancy,
   lookupIssuance,
   purchaseDiscrepancies,
+  purchaseReversalLookupEnabled,
   purchaseStatementsEnabled,
   readPurchaseEvaluation,
   readPurchaseHistoryResume,
@@ -55,7 +56,7 @@ import {
 import { IssuanceLookup } from './IssuanceLookup';
 import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh, IssuanceRowAction } from './IssuanceRefresh';
-import { ReviewedPurchases } from './ReviewedPurchases';
+import { PurchaseReversalLookup, ReviewedPurchases } from './ReviewedPurchases';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
 import { points, PurchasePointsOverview, PurchaseTotals } from './PurchasePointsOverview';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
@@ -1514,6 +1515,15 @@ export default async function RewardsPage({
       }
     />
   );
+  const reversalLookup = lookupSubmission &&
+    !lookupOnly &&
+    purchaseReversalLookupEnabled(session) && (
+      <PurchaseReversalLookup
+        key={'reversal-' + lookupSubmission}
+        csrf={session.csrfToken}
+        submission={lookupSubmission}
+      />
+    );
   const orderLookup = lookupSubmission && (
     <form action={findPurchasePoints} className="mb-4 space-y-2">
       <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
@@ -1870,6 +1880,7 @@ export default async function RewardsPage({
               )}
               {personalHistory}
               {orderLookup}
+              {reversalLookup}
               {rule && !detail && (
                 <div className="mb-3 flex flex-wrap items-center gap-2">
                   <strong>فقط پاداش‌های قاعدهٔ انتخابی</strong>
@@ -2220,6 +2231,7 @@ export default async function RewardsPage({
               <Section headingId="order-lookup" title="جست‌وجوی امتیاز یک سفارش">
                 {personalHistory}
                 {orderLookup}
+                {reversalLookup}
               </Section>
             )}
           </div>
