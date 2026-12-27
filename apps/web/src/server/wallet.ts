@@ -11,7 +11,6 @@ import {
   topUpReceiptProof,
 } from '@rasta/contracts';
 import { z } from 'zod';
-import { credentialFetch } from './credential-fetch';
 import { callGateway, GatewayRequestError } from './gateway';
 import { financialReader, transactionIdentity } from './financial-read';
 import { signPayload, verifyPayload } from './signed-payload';
@@ -514,16 +513,14 @@ export async function readTopUpReference(
 
   try {
     const env = webServerEnv();
-    const response = await callGateway<unknown>({
-      baseUrl: env.API_GATEWAY_URL,
-      path: '/v1/wallets/' + encodeURIComponent(walletId) + '/top-up/reference',
-      credential: tenantCredential(session),
-      fetchImpl: (url, init) => {
-        const headers = new Headers(init?.headers);
-        headers.set('x-top-up-submission', submissionId);
-        return credentialFetch(url, { ...init, headers });
+    const response = await callGateway<unknown>(
+      {
+        baseUrl: env.API_GATEWAY_URL,
+        path: '/v1/wallets/' + encodeURIComponent(walletId) + '/top-up/reference',
+        credential: tenantCredential(session),
       },
-    });
+      { topUpSubmissionId: submissionId },
+    );
     const parsed = topUpReferenceSchema.safeParse(response.data);
     const malformed = { kind: 'MALFORMED', correlationId: response.correlationId } as const;
     if (!parsed.success) return malformed;
