@@ -184,11 +184,11 @@ export function remainingSignals(
   };
 }
 
-// A dispatcher may throw after posting. Treat its outcome as unknown so only
-// that stream pauses and replay can verify the posting without exposing errors.
-async function dispatchOrNull<T>(dispatch: () => Promise<T>): Promise<T | null> {
+// A delivery or scan may throw after posting. Keep the outcome unknown so
+// replay can verify that stream without exposing private error details.
+async function attemptOrNull<T>(operation: () => Promise<T>): Promise<T | null> {
   try {
-    return await dispatch();
+    return await operation();
   } catch {
     return null;
   }
@@ -357,10 +357,18 @@ export async function recoverPendingFixtures(
   return { scopes, unavailable };
 }
 
-function advance(page: Page, result: PurchaseResult | IssuanceResult): Page | null {
+async function scanPage<T extends PurchaseResult | IssuanceResult>(
+  page: Page | null,
+  read: (page: Page) => Promise<T | null>,
+): Promise<{ items: T['items'] | null; next: Page | null; retry: boolean }> {
+  if (!page) return { items: null, next: null, retry: false };
+  const result = await attemptOrNull(() => read(page));
+  if (!result) return { items: null, next: page, retry: true };
+  const { items, retryPage, nextCursor } = result;
   // A retry can coexist with nextCursor. Replay the pinned range first.
-  if (result.retryPage) return { ...result.retryPage };
-  return result.nextCursor === undefined ? null : { cursor: result.nextCursor, limit: page.limit };
+  if (retryPage) return { items, next: { ...retryPage }, retry: true };
+  const next = nextCursor === undefined ? null : { cursor: nextCursor, limit: page.limit };
+  return { items, next, retry: false };
 }
 
 function initialScan(
@@ -386,8 +394,9 @@ function initialScan(
 /** Local points fixtures only. Pass next back unchanged to this instance
  * or checkpoint it for an explicit restart against the same fixture data.
  * Both cursors resume the original scan. Only a fresh start sets a new cutoff.
- * A null stream is exhausted. If either store refuses a page, no continuation
- * is issued. Retrying the same input is safe even if its sibling already ran. */
+ * Null items with a live cursor mean the page must be retried. A null cursor
+ * means the stream is exhausted or disabled. If neither scan returns a page,
+ * the caller retains the original input. */
 export class RewardFixtureRecovery {
   // Validate both positions before either store can offset points. Frozen local
   // continuations cannot be spliced across tenants or unrelated fixture stores.
@@ -477,7 +486,7 @@ export class RewardFixtureRecovery {
     const issuances = new LocalIssuanceDispatcher(this.issuances, env);
     const result: ReplayResult = { purchases: [], issuances: [], retry: false };
     for (const record of batch.purchases) {
-      const delivery = await dispatchOrNull(() => purchases.dispatchCompletion(record));
+      const delivery = await attemptOrNull(() => purchases.dispatchCompletion(record));
       if (!canAccessPurchaseReservation(organizationId)) return null;
       result.purchases.push(delivery);
       // Only a verified posting, replay or frozen refusal advances purchase order.
@@ -487,7 +496,7 @@ export class RewardFixtureRecovery {
       }
     }
     for (const signal of batch.issuances) {
-      const delivery = await dispatchOrNull(() => issuances.dispatch(signal, new Date(cutoff)));
+      const delivery = await attemptOrNull(() => issuances.dispatch(signal, new Date(cutoff)));
       if (!canAccessPurchaseReservation(organizationId)) return null;
       result.issuances.push(delivery);
       // Preserve order within a shared period cap until both lookups are conclusive.
@@ -736,30 +745,25 @@ export class RewardFixtureRecovery {
     const { organizationId, purchases, issuances } = request;
     if (!canAccessPurchaseReservation(organizationId)) return null;
     const [orders, awards] = await Promise.all([
-      purchases && this.purchases.reconcileTenant({ organizationId, ...purchases }),
-      issuances &&
-        this.issuances.reconcileTenant({ organizationId, ...issuances }, new Date(cutoff)),
+      scanPage(purchases, (page) => this.purchases.reconcileTenant({ organizationId, ...page })),
+      scanPage(issuances, (page) =>
+        this.issuances.reconcileTenant({ organizationId, ...page }, new Date(cutoff)),
+      ),
     ]);
-    if (
-      !canAccessPurchaseReservation(organizationId) ||
-      (purchases && !orders) ||
-      (issuances && !awards)
-    )
+    if (!canAccessPurchaseReservation(organizationId) || (!orders.items && !awards.items))
       return null;
 
-    const nextOrders = purchases && orders && advance(purchases, orders);
-    const nextAwards = issuances && awards && advance(issuances, awards);
     const next =
-      nextOrders || nextAwards
+      orders.next || awards.next
         ? this.#remember(
-            { organizationId, purchases: nextOrders, issuances: nextAwards },
+            { organizationId, purchases: orders.next, issuances: awards.next },
             cutoff,
             streams,
           )
         : null;
     return {
-      page: { purchases: orders?.items ?? null, issuances: awards?.items ?? null, next },
-      retry: !!(orders?.retryPage || awards?.retryPage),
+      page: { purchases: orders.items, issuances: awards.items, next },
+      retry: orders.retry || awards.retry,
     };
   }
 }
