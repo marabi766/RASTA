@@ -11,6 +11,12 @@ jest.mock('./issue-actions', () => ({
   loadRfqSuppliers: jest.fn(),
 }));
 
+const aggregation = {
+  id: 'AGG_01H00000000000000000000000',
+  productId: 'PRD_01J00000000000000000000001',
+  demandCount: 2,
+  totalQuantity: 5000,
+};
 const tokens = { csrfToken: 'csrf', baseline: 'initial-token' };
 const pickerFields = { ...tokens, canBrowseSuppliers: true };
 const browseLabel = 'انتخاب از فهرست تأمین‌کنندگان';
@@ -27,7 +33,15 @@ function changeWeight(index: number, value: string): void {
 it('recalculates the allocation on edits, additions and removals and blocks direct invalid submits', () => {
   const submit = jest.mocked(submitRfqIssue).mockClear();
   const lock = jest.fn();
-  render(<IssueForm fields={tokens} maxCriteria={2} natures={['INQUIRY']} onLockChange={lock} />);
+  render(
+    <IssueForm
+      aggregation={aggregation}
+      fields={tokens}
+      maxCriteria={2}
+      natures={['INQUIRY']}
+      onLockChange={lock}
+    />,
+  );
   const issue = screen.getByRole<HTMLButtonElement>('button', { name: reviewLabel });
   const status = screen.getByRole('status');
   const form = issue.form;
@@ -59,7 +73,9 @@ it('recalculates the allocation on edits, additions and removals and blocks dire
 
 it('requires every weight even when the valid rows already allocate the full total', () => {
   const submit = jest.mocked(submitRfqIssue).mockClear();
-  render(<IssueForm fields={tokens} maxCriteria={2} natures={['INQUIRY']} />);
+  render(
+    <IssueForm aggregation={aggregation} fields={tokens} maxCriteria={2} natures={['INQUIRY']} />,
+  );
   const issue = screen.getByRole<HTMLButtonElement>('button', { name: reviewLabel });
   const form = issue.form;
   if (!form) throw new Error('Missing issue form');
@@ -88,7 +104,9 @@ it('reviews both weighted criteria and requires fresh confirmation after validat
     .mockClear()
     .mockResolvedValueOnce({ kind: 'INVALID', message: 'مهلت را تغییر دهید.' })
     .mockResolvedValueOnce({ kind: 'CONFIRMED', href });
-  render(<IssueForm fields={tokens} maxCriteria={2} natures={['INQUIRY']} />);
+  render(
+    <IssueForm aggregation={aggregation} fields={tokens} maxCriteria={2} natures={['INQUIRY']} />,
+  );
   fireEvent.change(screen.getByLabelText(/ماهیت خرید/), { target: { value: 'INQUIRY' } });
   fireEvent.change(screen.getByLabelText(/مهلت دریافت پیشنهادها/), {
     target: { value: '۱۴۰۵/۰۶/۲۸ ۲۳:۵۹' },
@@ -143,7 +161,9 @@ it('reviews both weighted criteria and requires fresh confirmation after validat
 });
 
 it('keeps manual entries editable without a directory grant', () => {
-  render(<IssueForm fields={tokens} maxCriteria={50} natures={['INQUIRY']} />);
+  render(
+    <IssueForm aggregation={aggregation} fields={tokens} maxCriteria={50} natures={['INQUIRY']} />,
+  );
   expect(screen.queryByText(browseLabel)).toBeNull();
   const field = screen.getByLabelText(/شناسه سازمان‌های دعوت/);
   fireEvent.change(field, { target: { value: 'ORG-B' } });
@@ -155,7 +175,14 @@ it('keeps the draft through empty pages and lookup failure', async () => {
     .mocked(loadRfqSuppliers)
     .mockResolvedValueOnce({ kind: 'OK', items: [], nextCursor: 'next' })
     .mockRejectedValueOnce(new Error('private-error'));
-  render(<IssueForm fields={pickerFields} maxCriteria={50} natures={['INQUIRY']} />);
+  render(
+    <IssueForm
+      aggregation={aggregation}
+      fields={pickerFields}
+      maxCriteria={50}
+      natures={['INQUIRY']}
+    />,
+  );
   const field = screen.getByLabelText(/شناسه سازمان‌های دعوت/);
   fireEvent.change(field, { target: { value: 'ORG-B' } });
   fireEvent.click(screen.getByText(browseLabel));
@@ -174,7 +201,7 @@ it('shows only the linked RFQ after a lost reply without confirming or reposting
   const check = jest.mocked(checkRfqIssue).mockClear().mockResolvedValueOnce(href);
   render(
     <AggregationActions
-      issue={{ fields: tokens, maxCriteria: 2, natures: ['INQUIRY'] }}
+      issue={{ aggregation, fields: tokens, maxCriteria: 2, natures: ['INQUIRY'] }}
       cancel={tokens}
     />,
   );
@@ -227,6 +254,7 @@ it('edits paged and manual invitations before confirming and retries only the ex
   const lock = jest.fn();
   render(
     <IssueForm
+      aggregation={aggregation}
       fields={pickerFields}
       maxCriteria={50}
       natures={['INQUIRY', 'RFP']}
@@ -265,6 +293,10 @@ it('edits paged and manual invitations before confirming and retries only the ex
   fireEvent.submit(form);
   fireEvent.submit(form);
   const review = within(screen.getByRole('region', { name: reviewLabel }));
+  expect(review.getByText(aggregation.id)).toBeTruthy();
+  expect(review.getByText(aggregation.productId)).toBeTruthy();
+  expect(review.getByText('شمار نیازهای زنده').nextElementSibling?.textContent).toBe('۲');
+  expect(review.getByText('جمع مقدار نیازهای زنده').nextElementSibling?.textContent).toBe('۵٬۰۰۰');
   expect(review.getByText('استعلام')).toBeTruthy();
   expect(review.getByText('مهلت دریافت پیشنهادها به وقت تهران')).toBeTruthy();
   expect(review.getByText('۱۴۰۵/۰۶/۲۸ ۲۳:۵۹')).toBeTruthy();
@@ -306,6 +338,7 @@ it('edits paged and manual invitations before confirming and retries only the ex
   expect(screen.queryByLabelText(/وزن به واحد پایه/)).toBeNull();
   expect(screen.queryByText(/مجموع وزن‌های معتبر/)).toBeNull();
   const post = submit.mock.calls[0]![1];
+  for (const name of Object.keys(aggregation)) expect(post.has(name)).toBe(false);
   const submitted = Array.from(post.entries());
   expect(submit.mock.calls[0]![0]).toBeNull();
   expect(post.get('csrf')).toBe(tokens.csrfToken);
@@ -371,7 +404,7 @@ it.each([
     const fields = { csrfToken: 'csrf', baseline: 'signed-cancel' };
     render(
       <AggregationActions
-        issue={{ fields, maxCriteria: 50, natures: ['INQUIRY'] }}
+        issue={{ aggregation, fields, maxCriteria: 50, natures: ['INQUIRY'] }}
         cancel={fields}
       />,
     );
@@ -404,7 +437,7 @@ it('locks issuance and retries only the frozen cancellation after a lost respons
   const fields = { csrfToken: 'csrf', baseline: 'signed-cancel' };
   render(
     <AggregationActions
-      issue={{ fields, maxCriteria: 50, natures: ['INQUIRY'] }}
+      issue={{ aggregation, fields, maxCriteria: 50, natures: ['INQUIRY'] }}
       cancel={fields}
     />,
   );
@@ -446,7 +479,7 @@ it('preserves the RFQ draft after reason validation and observes the digest retr
     const fields = { csrfToken: 'csrf', baseline: 'signed-cancel' };
     render(
       <AggregationActions
-        issue={{ fields, maxCriteria: 50, natures: ['INQUIRY'] }}
+        issue={{ aggregation, fields, maxCriteria: 50, natures: ['INQUIRY'] }}
         cancel={fields}
       />,
     );

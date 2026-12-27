@@ -111,13 +111,19 @@ export default async function AggregationPage({
           </ButtonLink>
         </div>
       )}
-      {(issue || cancel) && (
+      {result.kind === 'OK' && (issue || cancel) && (
         <AggregationActions
           key={cancel?.baseline ?? issue?.baseline}
           cancel={cancel}
           issue={
             issue && {
               fields: issue,
+              aggregation: {
+                id: result.data.id,
+                productId: result.data.productId,
+                demandCount: result.data.demandCount,
+                totalQuantity: result.data.totalQuantity,
+              },
               maxCriteria: MAX_CRITERIA,
               natures: rfqDetailSchema.shape.procurementNature.options,
             }
