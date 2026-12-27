@@ -1217,6 +1217,23 @@ describe('RFQ opening', () => {
     },
   );
 
+  it('refuses a current-version opening while suppliers can still revise bids', async () => {
+    const f = fixture();
+    f.rfq.status = 'PUBLISHED';
+    f.rfq.version = 1;
+    await expect(f.call(first, undefined, {}, 'early-key', f.rfq.version)).rejects.toMatchObject({
+      status: 409,
+      code: 'INVALID_STATE_TRANSITION',
+    });
+    expect(f.fetchChain).not.toHaveBeenCalled();
+    expect(f.sign).not.toHaveBeenCalled();
+    expect(f.unwrap).not.toHaveBeenCalled();
+    expect(f.moveRfq).not.toHaveBeenCalled();
+    expect(f.complete).not.toHaveBeenCalled();
+    expect(f.saved.size).toBe(0);
+    expect(f.enqueue).toHaveBeenCalledTimes(1);
+  });
+
   it('retains the stale version error for an authorized caller', async () => {
     const f = fixture();
     await expect(f.call(first, undefined, {}, 'fresh-key', 1)).rejects.toMatchObject({
