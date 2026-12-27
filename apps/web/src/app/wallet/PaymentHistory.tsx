@@ -403,6 +403,31 @@ function historyFields(fields: Record<string, string | undefined>): JSX.Element 
   );
 }
 
+function postingRecheck(
+  source: PaymentSource | undefined,
+  detail: PaymentDetail | undefined,
+  postingUnavailable?: boolean,
+): { label: string; note: string; view?: typeof REVERSAL_VIEW } | undefined {
+  if (!source) return undefined;
+  if (detail?.refundJournal === 'UNVERIFIED') {
+    return {
+      label: 'بررسی دوبارهٔ ثبت سند برگشت در دفتر کل',
+      note: 'وضعیت تراکنش اصلی و ثبت سند برگشت بررسی می‌شود. پرداخت یا بازپرداخت تازه‌ای انجام نمی‌شود.',
+      view: REVERSAL_VIEW,
+    };
+  }
+  if (
+    (postingUnavailable && 'paymentTransactionId' in source) ||
+    detail?.originalCredit === 'UNVERIFIED'
+  ) {
+    return {
+      label: 'بررسی دوبارهٔ ثبت در دفتر کل',
+      note: 'این بررسی فقط وضعیت ثبت افزایش موجودی را نشان می‌دهد. پرداخت تازه‌ای انجام نمی‌شود.',
+    };
+  }
+  return undefined;
+}
+
 export function PaymentHistory({
   session,
   result,
@@ -445,19 +470,15 @@ export function PaymentHistory({
   const filter = { ...filters, ...paymentHistoryParams(mode) };
   const current = { ...filter, ...navigation.current };
   const selectedHistory = paymentSelectionHistory(current, review?.fields);
-  const recheckPosting =
-    refreshSelection &&
-    ((postingUnavailable && 'paymentTransactionId' in refreshSelection) ||
-      selectedDetail(selection)?.originalCredit === 'UNVERIFIED');
-  const refreshLabel = recheckPosting
-    ? 'بررسی دوبارهٔ ثبت در دفتر کل'
-    : refreshSelection && selection?.result.kind !== 'OK'
+  const detail = selectedDetail(selection);
+  const recheckPosting = postingRecheck(refreshSelection, detail, postingUnavailable);
+  const refreshLabel =
+    recheckPosting?.label ??
+    (refreshSelection && selection?.result.kind !== 'OK'
       ? 'تلاش دوباره برای دریافت وضعیت پرداخت'
-      : 'به‌روزرسانی وضعیت';
+      : 'به‌روزرسانی وضعیت');
   const reversal =
-    refreshSelection &&
-    selection?.result.kind === 'OK' &&
-    selection.result.data.refundJournal === 'POSTED'
+    refreshSelection && detail?.refundJournal === 'POSTED'
       ? {
           open: showReversal,
           href: showReversal
@@ -465,13 +486,16 @@ export function PaymentHistory({
             : walletReversalHref(context, selectedHistory, refreshSelection),
         }
       : undefined;
+  const retryReversal =
+    refreshSelection && selection?.result.kind === 'UNAVAILABLE' && showReversal;
   const refreshForm = (
     <form method="get" action={HISTORY} dir="rtl">
       <ContextField context={context} />
       {historyFields({
         ...selectedHistory,
         ...refreshSelection,
-        paymentView: reversal?.open ? REVERSAL_VIEW : undefined,
+        // Request the receipt on the next owner read. Only a verified posting can open it.
+        paymentView: reversal?.open || retryReversal ? REVERSAL_VIEW : recheckPosting?.view,
         paymentRefresh,
       })}
       <Button
@@ -483,7 +507,7 @@ export function PaymentHistory({
       </Button>
       {recheckPosting && (
         <p id="payment-posting-note" className="mt-2 text-sm text-content-muted">
-          این بررسی فقط وضعیت ثبت افزایش موجودی را نشان می‌دهد. پرداخت تازه‌ای انجام نمی‌شود.
+          {recheckPosting.note}
         </p>
       )}
     </form>
