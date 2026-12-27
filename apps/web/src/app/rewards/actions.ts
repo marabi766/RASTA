@@ -15,6 +15,7 @@ import {
   lookupIssuance,
   lookupPurchase,
   lookupPurchaseStatement,
+  type PurchaseStatementIntent,
   type PurchaseStatementResult,
   PURCHASE_HISTORY,
   readPurchaseReturn,
@@ -73,12 +74,12 @@ export async function submitIssuanceLookup(
 
 export async function findPurchasePoints(
   form: FormData,
-  intent: 'statement',
+  intent: PurchaseStatementIntent,
 ): Promise<PurchaseStatementResult>;
 export async function findPurchasePoints(form: FormData): Promise<void>;
 export async function findPurchasePoints(
   form: FormData,
-  intent?: 'statement',
+  intent?: PurchaseStatementIntent,
 ): Promise<void | PurchaseStatementResult> {
   if (!rewardsEnabled()) notFound();
   const session = await currentSession();
@@ -94,7 +95,8 @@ export async function findPurchasePoints(
   if (
     !(form instanceof FormData) ||
     (returns.length > 0 && (!purchaseReturn || intent !== undefined || form.has('recheck'))) ||
-    (intent !== undefined && (intent !== 'statement' || form.has('recheck'))) ||
+    (intent !== undefined &&
+      ((intent !== 'statement' && intent !== 'breakdown') || form.has('recheck'))) ||
     [CSRF_FIELD, SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1) ||
     form.getAll('orderId').length + form.getAll('recheck').length !== 1 ||
     !verifyCsrf(session, form).ok ||
@@ -102,7 +104,7 @@ export async function findPurchasePoints(
   ) {
     redirect(pageHref(session, purchasePath, { history, purchaseReturn, lookup: 'stale' }));
   }
-  if (intent === 'statement') return lookupPurchaseStatement(session, form.get('orderId'));
+  if (intent !== undefined) return lookupPurchaseStatement(session, form.get('orderId'), intent);
   const result = form.has('recheck')
     ? await recheckPurchase(session, form.get('recheck'))
     : await lookupPurchase(session, form.get('orderId'));

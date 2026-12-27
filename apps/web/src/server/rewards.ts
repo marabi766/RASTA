@@ -971,9 +971,32 @@ const statementTotals = z
     return BigInt(originalPoints) + BigInt(compensationPoints) === BigInt(netPoints);
   });
 
+const purchaseBreakdown = statementTotals
+  .safeExtend({ lines: z.array(statementTotals).min(1) })
+  .refine(({ lines, ...totals }) =>
+    (['originalPoints', 'compensationPoints', 'netPoints'] as const).every(
+      (field) =>
+        lines.reduce((sum, line) => sum + BigInt(line[field]), 0n) === BigInt(totals[field]),
+    ),
+  )
+  .transform(({ lines, ...totals }) => ({ totals, lines }));
+
+const purchaseStatementReads = {
+  statement: {
+    path: '/v1/rewards/me/purchase/statement',
+    schema: statementTotals.transform((totals) => ({ totals })),
+  },
+  breakdown: {
+    path: '/v1/rewards/me/purchase/breakdown',
+    schema: purchaseBreakdown,
+  },
+} as const;
+
+export type PurchaseStatementIntent = keyof typeof purchaseStatementReads;
+type StatementTotals = z.infer<typeof statementTotals>;
 export type HistoryReadFailure = { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
 export type PurchaseStatementResult =
-  { kind: 'found'; totals: z.infer<typeof statementTotals> } | HistoryReadFailure;
+  { kind: 'found'; totals: StatementTotals; lines?: StatementTotals[] } | HistoryReadFailure;
 
 export function purchaseStatementsEnabled(session: WebSession): boolean {
   // Only a deployment with PurchasePostingSimulation registered may opt in.
@@ -989,24 +1012,27 @@ export function purchaseStatementsEnabled(session: WebSession): boolean {
 export async function lookupPurchaseStatement(
   session: WebSession,
   orderId: unknown,
+  intent: PurchaseStatementIntent = 'statement',
 ): Promise<PurchaseStatementResult> {
   if (!purchaseStatementsEnabled(session)) return { kind: 'forbidden' };
   const parsed = purchaseOrderId.safeParse(orderId);
   if (!parsed.success) return { kind: 'invalid' };
+  const read = purchaseStatementReads[intent];
   // The personal endpoint derives both owner keys from the authenticated request.
   const reply = await writeThroughGateway(session, {
     method: 'POST',
-    path: '/v1/rewards/me/purchase/statement',
+    path: read.path,
     idempotency: 'NONE',
     body: { orderId: parsed.data },
-    schema: z.strictObject({ source: z.literal('FIXTURE'), statement: statementTotals.nullable() }),
+    schema: z.strictObject({
+      source: z.literal('FIXTURE'),
+      statement: read.schema.nullable(),
+    }),
     mapping: { paths: {}, fallback: 'دریافت صورت‌حساب امتیاز خرید انجام نشد.' },
   });
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
-  return reply.data.statement
-    ? { kind: 'found', totals: reply.data.statement }
-    : { kind: 'missing' };
+  return reply.data.statement ? { kind: 'found', ...reply.data.statement } : { kind: 'missing' };
 }
 
 const historySortDir = 'desc';

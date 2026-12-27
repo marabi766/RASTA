@@ -36,6 +36,10 @@ const gateway = jest.mocked(credentialFetch);
 const orderId = 'ORD_' + '1'.repeat(26);
 const totals = { originalPoints: '5', compensationPoints: '-5', netPoints: '0' };
 const fixture = { source: 'FIXTURE', statement: totals };
+const partial = { originalPoints: '11', compensationPoints: '-2', netPoints: '9' };
+const breakdownTotals = { originalPoints: '16', compensationPoints: '-7', netPoints: '9' };
+const breakdown = { ...breakdownTotals, lines: [totals, partial] };
+const breakdownFixture = { source: 'FIXTURE', statement: breakdown };
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 const originalFixture = process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
 
@@ -79,6 +83,7 @@ afterEach(() => {
 const admin = member('ORG-A', ['ORGANIZATION_ADMIN']);
 const owner = { organizationId: admin.organizationId, userId: 'USR-A' };
 const statementLabel = 'صورت‌حساب امتیاز آزمایشی';
+const breakdownLabel = 'ریز پاداش‌های آزمایشی';
 
 async function purchasesPage(): Promise<string> {
   jest.mocked(currentSession).mockResolvedValue(admin);
@@ -104,16 +109,22 @@ async function purchasesPage(): Promise<string> {
   expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase/statement'))).toBe(
     false,
   );
+  expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase/breakdown'))).toBe(
+    false,
+  );
   gateway.mockReset();
   return html;
 }
 
 it('keeps ordinary admin lookup usable without a fixture and refuses forged statement requests', async () => {
   delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
-  expect(await purchasesPage()).not.toContain(statementLabel);
+  const html = await purchasesPage();
+  expect(html).not.toContain(statementLabel);
+  expect(html).not.toContain(breakdownLabel);
   const forged = submission(admin);
   forged.set('fixture', 'true');
   await expect(findPurchasePoints(forged, 'statement')).resolves.toEqual({ kind: 'forbidden' });
+  await expect(findPurchasePoints(forged, 'breakdown')).resolves.toEqual({ kind: 'forbidden' });
   expect(gateway).not.toHaveBeenCalled();
 
   gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null }));
@@ -125,7 +136,9 @@ it('keeps ordinary admin lookup usable without a fixture and refuses forged stat
 });
 
 it('offers the fixture to an authorized admin and rechecks availability on submission', async () => {
-  expect(await purchasesPage()).toContain(statementLabel);
+  const html = await purchasesPage();
+  expect(html).toContain(statementLabel);
+  expect(html).toContain(breakdownLabel);
   gateway.mockResolvedValueOnce(Response.json(fixture));
   await expect(findPurchasePoints(submission(admin), 'statement')).resolves.toEqual({
     kind: 'found',
@@ -134,6 +147,9 @@ it('offers the fixture to an authorized admin and rechecks availability on submi
   for (const setting of ['false', '1', 'true ']) {
     process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = setting;
     await expect(findPurchasePoints(submission(admin), 'statement')).resolves.toEqual({
+      kind: 'forbidden',
+    });
+    await expect(findPurchasePoints(submission(admin), 'breakdown')).resolves.toEqual({
       kind: 'forbidden',
     });
   }
@@ -158,35 +174,51 @@ it.each([
   await expect(findPurchasePoints(submission(session), 'statement')).resolves.toEqual({
     kind: 'forbidden',
   });
+  await expect(findPurchasePoints(submission(session), 'breakdown')).resolves.toEqual({
+    kind: 'forbidden',
+  });
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it('retries the same private read with only the order in the body and the session tenant', async () => {
-  const session = member();
-  jest.mocked(currentSession).mockResolvedValue(session);
-  const form = submission(session);
-  const submissionProof = form.get(SUBMISSION_FIELD);
-  expect(submissionProof).toEqual(expect.any(String));
-  gateway
-    .mockResolvedValueOnce(Response.json({ orderId }, { status: 503 }))
-    .mockResolvedValueOnce(Response.json(fixture));
-  expect(await findPurchasePoints(form, 'statement')).toEqual({ kind: 'unavailable' });
-  expect(await findPurchasePoints(form, 'statement')).toEqual({ kind: 'found', totals });
-  expect(gateway).toHaveBeenCalledTimes(2);
-  for (const [url, init] of gateway.mock.calls) {
-    expect(String(url)).not.toContain(orderId);
-    expect(String(url)).toBe('http://gateway.test:3000/v1/rewards/me/purchase/statement');
-    expect(init?.method).toBe('POST');
-    const body = String(init?.body);
-    expect(body).not.toContain(session.csrfToken);
-    expect(body).not.toContain(submissionProof);
-    expect(JSON.parse(body)).toEqual({ orderId });
-    const headers = new Headers(init?.headers);
-    expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
-    expect(headers.get('x-organization-id')).toBe(session.organizationId);
-    expect(headers.has('idempotency-key')).toBe(false);
-  }
-});
+it.each([
+  { intent: 'statement', payload: fixture, expected: { kind: 'found', totals } },
+  {
+    intent: 'breakdown',
+    payload: breakdownFixture,
+    expected: { kind: 'found', totals: breakdownTotals, lines: [totals, partial] },
+  },
+] as const)(
+  'retries the private $intent with only the order in the body and the session tenant',
+  async ({ intent, payload, expected }) => {
+    const session = member();
+    jest.mocked(currentSession).mockResolvedValue(session);
+    const form = submission(session);
+    form.set('organizationId', 'ORG-B');
+    form.set('userId', 'USR-B');
+    const submissionProof = form.get(SUBMISSION_FIELD);
+    expect(submissionProof).toEqual(expect.any(String));
+    gateway
+      .mockResolvedValueOnce(Response.json({ orderId }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(payload));
+    expect(await findPurchasePoints(form, intent)).toEqual({ kind: 'unavailable' });
+    expect(await findPurchasePoints(form, intent)).toEqual(expected);
+    expect(gateway).toHaveBeenCalledTimes(2);
+    for (const [url, init] of gateway.mock.calls) {
+      expect(String(url)).not.toContain(orderId);
+      expect(String(url)).toBe('http://gateway.test:3000/v1/rewards/me/purchase/' + intent);
+      expect(init?.method).toBe('POST');
+      expect(init?.cache).toBe('no-store');
+      const body = String(init?.body);
+      expect(body).not.toContain(session.csrfToken);
+      expect(body).not.toContain(submissionProof);
+      expect(JSON.parse(body)).toEqual({ orderId });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+  },
+);
 
 it('preserves exact integer strings beyond safe JS numbers', async () => {
   const statement = {
@@ -198,6 +230,16 @@ it('preserves exact integer strings beyond safe JS numbers', async () => {
   expect(await findPurchasePoints(submission(), 'statement')).toEqual({
     kind: 'found',
     totals: statement,
+  });
+  const lines = [
+    { originalPoints: '9007199254740993', compensationPoints: '0', netPoints: '9007199254740993' },
+    { originalPoints: '4', compensationPoints: '-4', netPoints: '0' },
+  ];
+  gateway.mockResolvedValueOnce(Response.json({ ...fixture, statement: { ...statement, lines } }));
+  expect(await findPurchasePoints(submission(), 'breakdown')).toEqual({
+    kind: 'found',
+    totals: statement,
+    lines,
   });
 });
 
@@ -221,36 +263,125 @@ it.each([
   expect(await findPurchasePoints(submission(), 'statement')).toEqual({ kind: 'unavailable' });
 });
 
-it('treats unknown and unowned orders alike and never echoes a denial', async () => {
-  gateway
-    .mockResolvedValueOnce(Response.json({ ...fixture, statement: null }))
-    .mockResolvedValueOnce(Response.json({ code: 'FORBIDDEN', message: orderId }, { status: 403 }));
-  expect(await findPurchasePoints(submission(), 'statement')).toEqual({ kind: 'missing' });
-  expect(await findPurchasePoints(submission(), 'statement')).toEqual({ kind: 'forbidden' });
+it.each([
+  fixture,
+  { ...breakdownFixture, source: 'LIVE' },
+  { ...breakdownFixture, orderId },
+  ...[
+    { lines: [] },
+    { lines: [partial] }, // Same net, different original and compensated totals.
+    { lines: [totals, { ...partial, compensationPoints: 'bad' }] },
+    { lines: [totals, { ...partial, originalPoints: 11 }] },
+    { lines: [totals, { ...partial, grantId: 'private' }] },
+    { lines: [totals, { ...partial, creditAmountMinor: '123' }] },
+    {
+      lines: [
+        { ...totals, netPoints: '1' },
+        { ...partial, netPoints: '8' },
+      ],
+    },
+    {
+      lines: [
+        { ...totals, compensationPoints: '-6', netPoints: '-1' },
+        { ...partial, compensationPoints: '-1', netPoints: '10' },
+      ],
+    },
+    { originalPoints: '17', netPoints: '10' },
+    { compensationPoints: '-8', netPoints: '8' },
+    {
+      originalPoints: '9007199254740992',
+      compensationPoints: '0',
+      netPoints: '9007199254740992',
+      lines: [
+        {
+          originalPoints: '9007199254740993',
+          compensationPoints: '0',
+          netPoints: '9007199254740993',
+        },
+      ],
+    },
+  ].map((fields) => ({ ...fixture, statement: { ...breakdown, ...fields } })),
+])('withholds the entire breakdown on inconsistent or disclosing data %#', async (reply) => {
+  gateway.mockResolvedValueOnce(Response.json(reply));
+  expect(await findPurchasePoints(submission(), 'breakdown')).toEqual({ kind: 'unavailable' });
 });
+
+it.each(['statement', 'breakdown'] as const)(
+  'treats unknown and unowned orders alike and never echoes a denial for %s',
+  async (intent) => {
+    gateway
+      .mockResolvedValueOnce(Response.json({ ...fixture, statement: null }))
+      .mockResolvedValueOnce(
+        Response.json({ code: 'FORBIDDEN', message: orderId }, { status: 403 }),
+      );
+    expect(await findPurchasePoints(submission(), intent)).toEqual({ kind: 'missing' });
+    expect(await findPurchasePoints(submission(), intent)).toEqual({ kind: 'forbidden' });
+  },
+);
 
 it('rejects invalid input and auditor access before dispatch', async () => {
   const form = submission();
   form.set('orderId', 'bad');
   expect(await findPurchasePoints(form, 'statement')).toEqual({ kind: 'invalid' });
+  expect(await findPurchasePoints(form, 'breakdown')).toEqual({ kind: 'invalid' });
   const auditor = member('ORG-A', ['AUDITOR', 'DRIVER']);
   jest.mocked(currentSession).mockResolvedValue(auditor);
   expect(await findPurchasePoints(submission(auditor), 'statement')).toEqual({ kind: 'forbidden' });
+  expect(await findPurchasePoints(submission(auditor), 'breakdown')).toEqual({ kind: 'forbidden' });
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it('blocks CSRF, duplicate orders, rechecks and cross-tenant forms without URL disclosure', async () => {
-  const csrf = submission();
-  csrf.delete(CSRF_FIELD);
-  const duplicate = submission();
-  duplicate.append('orderId', orderId);
-  const recheck = submission();
-  recheck.delete('orderId');
-  recheck.set('recheck', orderId);
-  for (const form of [csrf, duplicate, recheck, submission(member('ORG-B'))]) {
-    const attempt = findPurchasePoints(form, 'statement');
+it.each(['statement', 'breakdown'] as const)(
+  'blocks CSRF, duplicate orders, rechecks and cross-tenant forms for %s without URL disclosure',
+  async (intent) => {
+    const csrf = submission();
+    csrf.delete(CSRF_FIELD);
+    const duplicateCsrf = submission();
+    duplicateCsrf.append(CSRF_FIELD, 'forged');
+    const duplicateProof = submission();
+    duplicateProof.append(SUBMISSION_FIELD, 'forged');
+    const duplicate = submission();
+    duplicate.append('orderId', orderId);
+    const recheck = submission();
+    recheck.delete('orderId');
+    recheck.set('recheck', orderId);
+    for (const form of [
+      csrf,
+      duplicateCsrf,
+      duplicateProof,
+      duplicate,
+      recheck,
+      submission(member('ORG-B')),
+    ]) {
+      const attempt = findPurchasePoints(form, intent);
+      await expect(attempt).rejects.toThrow('lookup=stale');
+      await expect(attempt).rejects.not.toThrow(orderId);
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
+
+it('cannot replay a successful breakdown after switching tenant, user, or login', async () => {
+  const form = submission();
+  gateway.mockResolvedValueOnce(Response.json(breakdownFixture));
+  expect(await findPurchasePoints(form, 'breakdown')).toEqual({
+    kind: 'found',
+    totals: breakdownTotals,
+    lines: [totals, partial],
+  });
+  const nextUser = {
+    ...member(),
+    subject: 'other',
+    accessToken: actingAccessToken('ORG-A', ['DRIVER'], { sub: 'other', rasta_uid: 'USR-B' }),
+  };
+  for (const session of [member('ORG-B'), nextUser, { ...member(), csrfToken: 'new-login' }]) {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    form.set(CSRF_FIELD, session.csrfToken);
+    const attempt = findPurchasePoints(form, 'breakdown');
     await expect(attempt).rejects.toThrow('lookup=stale');
     await expect(attempt).rejects.not.toThrow(orderId);
   }
-  expect(gateway).not.toHaveBeenCalled();
+  jest.mocked(currentSession).mockResolvedValue(null);
+  await expect(findPurchasePoints(form, 'breakdown')).rejects.toThrow('/login?returnTo=/rewards');
+  expect(gateway).toHaveBeenCalledTimes(1);
 });
