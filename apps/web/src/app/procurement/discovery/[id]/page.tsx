@@ -92,22 +92,30 @@ function RfqReadFailure({
   failure,
   description,
   staleContext = false,
+  retryHref,
 }: {
   failure: ReadFailure;
   description: string;
   staleContext?: boolean;
+  retryHref?: string;
 }): React.JSX.Element {
-  // Refresh repeats the audited reads. Never offer it for a rejected context,
-  // a denied request or inconsistent data (including a still-sealed review).
-  if (!staleContext && isRetryableRead(failure)) {
+  const canRetry = !staleContext && isRetryableRead(failure);
+  if (canRetry && !retryHref) {
     return <ProcurementReadError description={description} correlationId={failure.correlationId} />;
   }
   return (
-    <ErrorState
-      className="wrap-anywhere"
-      description={description}
-      correlationId={failure.correlationId}
-    />
+    <>
+      <ErrorState
+        className="wrap-anywhere"
+        description={description}
+        correlationId={failure.correlationId}
+      />
+      {canRetry && retryHref && (
+        <ButtonLink tone="secondary" href={retryHref}>
+          تلاش دوباره
+        </ButtonLink>
+      )}
+    </>
   );
 }
 
@@ -662,15 +670,12 @@ async function selectedQuotation(
   session: WebSession,
   rfq: RfqDetail,
   rows: BuyerEvaluation['rows'],
-  selection: unknown,
+  quotationId: string | undefined,
 ): Promise<ReadResult<SelectedQuotation>> {
-  const selected =
-    typeof selection === 'string' &&
-    rows.find(({ quotationId }) => rankedQuotationTag(rfq, quotationId) === selection);
-  if (!selected) return { kind: 'NOT_FOUND' };
+  if (!quotationId) return { kind: 'NOT_FOUND' };
   const bids = await fetchRankedBids(session, rfq, rows);
   if (bids.kind !== 'OK') return bids;
-  const bid = bids.data.find(({ item }) => item.quotationId === selected.quotationId)?.item;
+  const bid = bids.data.find(({ item }) => item.quotationId === quotationId)?.item;
   if (!bid) return { kind: 'NOT_FOUND' };
   return {
     kind: 'OK',
@@ -746,16 +751,33 @@ async function evaluationView({
   selection: unknown;
   compare: ComparisonMode | undefined;
 }): Promise<{ view: React.JSX.Element; approvalHref?: string }> {
+  const comparisonPanelHref = (mode: ComparisonMode): string =>
+    buyerPanelHref({ evaluation: mode });
+  // Retry links omit fragments so clicking them makes a new request on the same panel URL.
+  const comparisonHref = compare ? comparisonPanelHref(compare) : undefined;
   const result = await fetchBuyerEvaluation(session, rfq);
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
-    return { view: <RfqReadFailure description="مشاهده ارزیابی ممکن نشد." failure={result} /> };
+    return {
+      view: (
+        <RfqReadFailure
+          description="مشاهده ارزیابی ممکن نشد."
+          failure={result}
+          retryHref={comparisonHref}
+        />
+      ),
+    };
   if (result.kind !== 'OK')
     return { view: <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert> };
   const { readinessBlockedBy, rows } = result.data;
   const frozen = rfq.status === 'EVALUATED';
+  const selectedId =
+    frozen && typeof selection === 'string'
+      ? rows.find(({ quotationId }) => rankedQuotationTag(rfq, quotationId) === selection)
+          ?.quotationId
+      : undefined;
   const quotation =
     frozen && selection !== undefined
-      ? await selectedQuotation(session, rfq, rows, selection)
+      ? await selectedQuotation(session, rfq, rows, selectedId)
       : undefined;
   const comparable = frozen && rows.length > 1 && !quotation;
   const comparison =
@@ -783,12 +805,16 @@ async function evaluationView({
   const details = canDraft
     ? 'تأمین‌کننده، قیمت واحد، مبلغ کل و پاسخ‌ها'
     : 'تأمین‌کننده، قیمت واحد و مبلغ کل';
+  function rankedPanelHref(quotationId?: string): string {
+    return buyerPanelHref({
+      evaluation: '1',
+      ranked: quotationId === undefined ? undefined : rankedQuotationTag(rfq, quotationId),
+    });
+  }
   function evaluationHref(quotationId?: string): string {
     return (
-      buyerPanelHref({
-        evaluation: '1',
-        ranked: quotationId === undefined ? undefined : rankedQuotationTag(rfq, quotationId),
-      }) + (quotationId === undefined ? '#rfq-evaluation' : '#rfq-ranked-quotation')
+      rankedPanelHref(quotationId) +
+      (quotationId === undefined ? '#rfq-evaluation' : '#rfq-ranked-quotation')
     );
   }
   const fields = mintFinalization(session, rfq, result.data);
@@ -811,17 +837,13 @@ async function evaluationView({
             <div className="flex flex-wrap gap-2">
               <ButtonLink
                 tone="quiet"
-                href={
-                  buyerPanelHref({
-                    evaluation: COMPARE_PRICES,
-                  }) + '#rfq-evaluation'
-                }
+                href={comparisonPanelHref(COMPARE_PRICES) + '#rfq-evaluation'}
               >
                 مقایسه مبلغ کل پیشنهادهای رتبه‌دار (مشاهده ثبت می‌شود)
               </ButtonLink>
               <ButtonLink
                 tone="quiet"
-                href={buyerPanelHref({ evaluation: COMPARE_ANSWERS }) + '#rfq-evaluation'}
+                href={comparisonPanelHref(COMPARE_ANSWERS) + '#rfq-evaluation'}
               >
                 مقایسه پاسخ‌ها و مبلغ کل پیشنهادهای رتبه‌دار (مشاهده ثبت می‌شود)
               </ButtonLink>
@@ -853,9 +875,10 @@ async function evaluationView({
                   )}
                 </>
               ) : comparison.kind === 'MALFORMED' || comparison.kind === 'UNAVAILABLE' ? (
-                <ProcurementReadError
+                <RfqReadFailure
                   description="خواندن مبلغ پیشنهادها برای مقایسه ممکن نشد."
-                  correlationId={comparison.correlationId}
+                  failure={comparison}
+                  retryHref={comparisonHref}
                 />
               ) : (
                 <Alert tone="warning">مقایسه مبلغ پیشنهادها در دسترس نیست.</Alert>
@@ -868,7 +891,11 @@ async function evaluationView({
           {quotation && quotation.kind !== 'OK' && (
             <div id="rfq-ranked-quotation">
               {quotation.kind === 'MALFORMED' || quotation.kind === 'UNAVAILABLE' ? (
-                <RfqReadFailure description="خواندن جزئیات پیشنهاد ممکن نشد." failure={quotation} />
+                <RfqReadFailure
+                  description="خواندن جزئیات پیشنهاد ممکن نشد."
+                  failure={quotation}
+                  retryHref={selectedId ? rankedPanelHref(selectedId) : undefined}
+                />
               ) : (
                 <Alert tone="warning">جزئیات این پیشنهاد در دسترس نیست.</Alert>
               )}

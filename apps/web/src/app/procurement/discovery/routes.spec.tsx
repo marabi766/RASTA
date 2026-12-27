@@ -2500,6 +2500,31 @@ describe('provisional buyer evaluation', () => {
       return params;
     }
 
+    async function followRetry(html: string, initial: Query): Promise<string> {
+      const [[error]] = jest.mocked(ErrorState).mock.calls;
+      expect(html).toContain(error.correlationId);
+      expect(error.onRetry).toBeUndefined();
+      expect(html).not.toMatch(privateData);
+      expect(html).not.toMatch(reviewContent);
+      expect(html).not.toMatch(/<textarea|\/award|\/purchase-order/);
+      const links = [...html.matchAll(/<a\b[^>]*href="([^"]*)"[^>]*>تلاش دوباره<\/a>/g)];
+      expect(links).toHaveLength(1);
+      const panel = initial.ranked ? 'rfq-ranked-quotation' : 'rfq-evaluation';
+      expect(html.slice(0, links[0]!.index)).toContain(`id="${panel}"`);
+      const url = new URL(links[0]![1]!.replaceAll('&amp;', '&'), 'http://web.test');
+      expect(url.origin).toBe('http://web.test');
+      expect(url.pathname).toBe('/procurement/discovery/RFQ-1');
+      expect(url.hash).toBe('');
+      expect(url.href).not.toMatch(/QOT-|ORG-|private-|9007199254740993/);
+      expect([...url.searchParams]).toHaveLength(Object.keys(initial).length);
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual(initial);
+      const next = await detail(params);
+      expect(next).not.toContain(error.correlationId);
+      expect(next).not.toContain('تلاش دوباره');
+      return next;
+    }
+
     function reviewPanel(html: string): string {
       expect(html.match(/id="rfq-bid-review"/g)).toHaveLength(1);
       const panel = html.match(
@@ -2527,6 +2552,43 @@ describe('provisional buyer evaluation', () => {
 
     describe('explicit comparison of final ranks', () => {
       const compare = (): Query => ({ ...query(), evaluation: 'compare' });
+
+      it.each(['compare', 'finalists'])('retries the same %s comparison', async (evaluation) => {
+        const view = { ...query(), evaluation };
+        answer(frozen);
+        answer(matrix);
+        answer(review, 503);
+        const failed = await detail(view);
+
+        answer(frozen);
+        answer(matrix);
+        answer(review);
+        const recovered = await followRetry(failed, view);
+        expect(recovered).toContain('۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال');
+        if (evaluation === 'finalists') {
+          expect(recovered).toContain('private-answer-QOT-2');
+        } else {
+          expect(recovered).not.toMatch(/private-|ORG-[BCDE]/);
+        }
+        expect(recovered).not.toMatch(/private-note|QOT-4|\/award|\/purchase-order/);
+        expectRankedReads('quotations', 'quotations');
+      });
+
+      it('keeps the filtered comparison link but skips bids if evaluation access is revoked', async () => {
+        const view = { ...compare(), status: 'EVALUATED', cursor: 'RFQ-2+&assess=1#test' };
+        answer(frozen);
+        answer(matrix, 503);
+        const failed = await detail({ ...view, returnTo: 'private-target' });
+        expect(failed).not.toContain('QOT-');
+
+        answer(frozen);
+        answer(matrix, 403);
+        const denied = await followRetry(failed, view);
+        expect(denied).toContain('دسترسی به ارزیابی این استعلام امکان‌پذیر نیست');
+        expect(denied).not.toMatch(privateData);
+        expect(denied).not.toMatch(/QOT-|ranked=|<textarea|\/award|\/purchase-order/);
+        expectRankedReads('evaluation', 'evaluation');
+      });
 
       function rankedAmounts(html: string): string[][] {
         return [...html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)]
@@ -2665,6 +2727,7 @@ describe('provisional buyer evaluation', () => {
             /مقایسه مبلغ پیشنهادها در دسترس نیست|خواندن مبلغ پیشنهادها برای مقایسه ممکن نشد/,
           );
           expect(html).not.toMatch(privateData);
+          expect(html).not.toContain('تلاش دوباره');
           expect(html).not.toContain('مبلغ کل برای مقدار درخواستی');
           expect(html).not.toContain('اختلاف با کمترین مبلغ کل');
           expect(gateway).toHaveBeenCalledTimes(3);
@@ -2866,22 +2929,14 @@ describe('provisional buyer evaluation', () => {
       expect(html).not.toMatch(/ORG-[BDE]|QOT-4|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|\/award|\/purchase-orders/);
     }
 
-    function expectRankedReads(attempts: number): void {
+    function expectRankedReads(...lastReads: ('evaluation' | 'quotations')[]): void {
       const base = 'http://gateway.test:3000/v1/rfqs/RFQ-1';
       const ranking = [base, base + '/evaluation'];
       const reviewPaths = [...ranking, base + '/quotations'];
-      expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
-        ...ranking,
-        ...Array.from({ length: attempts }, () => reviewPaths).flat(),
-      ]);
-      for (const [, init] of gateway.mock.calls) {
-        expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
-        expect(init.body).toBeUndefined();
-        const headers = new Headers(init.headers);
-        expect(headers.get('authorization')).toBe('Bearer ' + evaluator.accessToken);
-        expect(headers.get('x-organization-id')).toBe('ORG-A');
-        expect(headers.has('idempotency-key')).toBe(false);
-      }
+      expect(gateway.mock.calls.map(([url]) => String(url))).toEqual(
+        lastReads.flatMap((last) => (last === 'evaluation' ? ranking : reviewPaths)),
+      );
+      expectScopedReads(gateway.mock.calls, evaluator);
     }
 
     it('matches the second tied row by ID across shuffled bids and ignores unranked bids', async () => {
@@ -2891,7 +2946,7 @@ describe('provisional buyer evaluation', () => {
       answer(review);
       const html = await detail(selection);
       expectSecondQuotation(html);
-      expectRankedReads(1);
+      expectRankedReads('evaluation', 'quotations');
     });
 
     it('replaces a tied review with a lower rank, then hides it without rereading bids', async () => {
@@ -2923,29 +2978,62 @@ describe('provisional buyer evaluation', () => {
       expect(gateway).toHaveBeenCalledTimes(10);
     });
 
-    it.each([408, 429, 503])(
-      'refreshes the same tied quotation in place after HTTP %i',
-      async (status) => {
+    it('refreshes the selection without echoing its tag until the ranking can be verified', async () => {
+      const selection = await selectSecond();
+      answer(frozen);
+      answer(matrix, 503);
+      const failed = await detail(selection);
+      expect(failed).not.toMatch(privateData);
+      expect(failed).not.toMatch(/QOT-|ranked=|<textarea|\/award|\/purchase-order/);
+      expect(failed).not.toContain(selection.ranked);
+
+      answer(frozen);
+      answer(matrix);
+      answer(review);
+      expectSecondQuotation(await retryDetail(failed, selection));
+      expectRankedReads('evaluation', 'evaluation', 'quotations');
+    });
+
+    it.each([408, 429, 503])('retries the same tied quotation after HTTP %i', async (status) => {
+      const selection = await selectSecond();
+      answer(frozen);
+      answer(matrix);
+      answer(review, status);
+      const failed = await detail(selection);
+      clearedQuery(failed);
+      expect(gateway).toHaveBeenCalledTimes(5);
+
+      answer(frozen);
+      answer(matrix);
+      answer({ ...review, items: [...items].reverse() });
+      const recovered = await followRetry(failed, selection);
+      expectSecondQuotation(recovered);
+      clearedQuery(recovered);
+      expectRankedReads('evaluation', 'quotations', 'quotations');
+    });
+
+    it.each([
+      ['access is revoked', review, 403],
+      ['the quotation is removed', { ...review, count: 3, items: items.slice(0, 3) }, 200],
+    ] as const)(
+      'withholds quotation terms and purchase actions when %s before retry',
+      async (_reason, payload, status) => {
         const selection = await selectSecond();
         answer(frozen);
         answer(matrix);
-        answer(review, status);
+        answer(review, 503);
         const failed = await detail(selection);
-        expect(failed).toMatch(
-          /id="rfq-ranked-quotation"[\s\S]*?<button type="button"[^>]*>تلاش دوباره<\/button>/,
-        );
-        expect(failed).not.toMatch(privateData);
-        expect(failed).not.toMatch(reviewContent);
-        clearedQuery(failed);
-        expect(gateway).toHaveBeenCalledTimes(5);
 
         answer(frozen);
         answer(matrix);
-        answer({ ...review, items: [...items].reverse() });
-        const recovered = await retryDetail(failed, selection);
-        expectSecondQuotation(recovered);
-        clearedQuery(recovered);
-        expectRankedReads(2);
+        answer(payload, status);
+        const denied = await followRetry(failed, selection);
+        expect(denied).toContain('جزئیات این پیشنهاد در دسترس نیست');
+        expect(denied).not.toMatch(privateData);
+        expect(denied).not.toMatch(reviewContent);
+        expect(denied).not.toMatch(/<textarea|\/award|\/purchase-order/);
+        clearedQuery(denied);
+        expectRankedReads('evaluation', 'quotations', 'quotations');
       },
     );
 
