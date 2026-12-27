@@ -2500,6 +2500,19 @@ describe('provisional buyer evaluation', () => {
       return params;
     }
 
+    function retryQuery(html: string, initial: Query): Query {
+      const links = [...html.matchAll(/<a\b[^>]*href="([^"]*)"[^>]*>تلاش دوباره<\/a>/g)];
+      expect(links).toHaveLength(1);
+      const url = new URL(links[0]![1]!.replaceAll('&amp;', '&'), 'http://web.test');
+      expect(url.origin).toBe('http://web.test');
+      expect(url.pathname).toBe('/procurement/discovery/RFQ-1');
+      expect(url.hash).toBe('');
+      expect(url.href).not.toMatch(/QOT-|ORG-|private-|9007199254740993/);
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual(initial);
+      return params;
+    }
+
     function reviewPanel(html: string): string {
       expect(html.match(/id="rfq-bid-review"/g)).toHaveLength(1);
       const panel = html.match(
@@ -2527,6 +2540,31 @@ describe('provisional buyer evaluation', () => {
 
     describe('explicit comparison of final ranks', () => {
       const compare = (): Query => ({ ...query(), evaluation: 'compare' });
+
+      it.each(['compare', 'finalists'])('retries the same %s comparison', async (evaluation) => {
+        const view = { ...query(), evaluation };
+        answer(frozen);
+        answer(matrix);
+        answer(review, 503);
+        const failed = await detail(view);
+        expect(failed).not.toMatch(privateData);
+        expect(failed).not.toMatch(reviewContent);
+        const retry = retryQuery(failed, view);
+
+        answer(frozen);
+        answer(matrix);
+        answer(review);
+        const recovered = await detail(retry);
+        expect(recovered).not.toContain('تلاش دوباره');
+        expect(recovered).toContain('۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال');
+        if (evaluation === 'finalists') {
+          expect(recovered).toContain('private-answer-QOT-2');
+        } else {
+          expect(recovered).not.toMatch(/private-|ORG-[BCDE]/);
+        }
+        expect(recovered).not.toMatch(/private-note|QOT-4|\/award|\/purchase-order/);
+        expectRankedReads(2, false);
+      });
 
       function rankedAmounts(html: string): string[][] {
         return [...html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/g)]
@@ -2665,6 +2703,7 @@ describe('provisional buyer evaluation', () => {
             /مقایسه مبلغ پیشنهادها در دسترس نیست|خواندن مبلغ پیشنهادها برای مقایسه ممکن نشد/,
           );
           expect(html).not.toMatch(privateData);
+          expect(html).not.toContain('تلاش دوباره');
           expect(html).not.toContain('مبلغ کل برای مقدار درخواستی');
           expect(html).not.toContain('اختلاف با کمترین مبلغ کل');
           expect(gateway).toHaveBeenCalledTimes(3);
@@ -2866,12 +2905,12 @@ describe('provisional buyer evaluation', () => {
       expect(html).not.toMatch(/ORG-[BDE]|QOT-4|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|\/award|\/purchase-orders/);
     }
 
-    function expectRankedReads(attempts: number): void {
+    function expectRankedReads(attempts: number, openedFromRanking = true): void {
       const base = 'http://gateway.test:3000/v1/rfqs/RFQ-1';
       const ranking = [base, base + '/evaluation'];
       const reviewPaths = [...ranking, base + '/quotations'];
       expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
-        ...ranking,
+        ...(openedFromRanking ? ranking : []),
         ...Array.from({ length: attempts }, () => reviewPaths).flat(),
       ]);
       for (const [, init] of gateway.mock.calls) {
@@ -2923,28 +2962,51 @@ describe('provisional buyer evaluation', () => {
       expect(gateway).toHaveBeenCalledTimes(10);
     });
 
-    it.each([408, 429, 503])(
-      'refreshes the same tied quotation in place after HTTP %i',
-      async (status) => {
+    it.each([408, 429, 503])('retries the same tied quotation after HTTP %i', async (status) => {
+      const selection = await selectSecond();
+      answer(frozen);
+      answer(matrix);
+      answer(review, status);
+      const failed = await detail(selection);
+      expect(failed).toContain('id="rfq-ranked-quotation"');
+      const retry = retryQuery(failed, selection);
+      expect(failed).not.toMatch(privateData);
+      expect(failed).not.toMatch(reviewContent);
+      clearedQuery(failed);
+      expect(gateway).toHaveBeenCalledTimes(5);
+
+      answer(frozen);
+      answer(matrix);
+      answer({ ...review, items: [...items].reverse() });
+      const recovered = await detail(retry);
+      expectSecondQuotation(recovered);
+      expect(recovered).not.toContain('تلاش دوباره');
+      clearedQuery(recovered);
+      expectRankedReads(2);
+    });
+
+    it.each([
+      ['access is revoked', review, 403],
+      ['the quotation is removed', { ...review, count: 3, items: items.slice(0, 3) }, 200],
+    ] as const)(
+      'withholds quotation terms and purchase actions when %s before retry',
+      async (_reason, payload, status) => {
         const selection = await selectSecond();
         answer(frozen);
         answer(matrix);
-        answer(review, status);
-        const failed = await detail(selection);
-        expect(failed).toMatch(
-          /id="rfq-ranked-quotation"[\s\S]*?<button type="button"[^>]*>تلاش دوباره<\/button>/,
-        );
-        expect(failed).not.toMatch(privateData);
-        expect(failed).not.toMatch(reviewContent);
-        clearedQuery(failed);
-        expect(gateway).toHaveBeenCalledTimes(5);
+        answer(review, 503);
+        const retry = retryQuery(await detail(selection), selection);
 
         answer(frozen);
         answer(matrix);
-        answer({ ...review, items: [...items].reverse() });
-        const recovered = await retryDetail(failed, selection);
-        expectSecondQuotation(recovered);
-        clearedQuery(recovered);
+        answer(payload, status);
+        const denied = await detail(retry);
+        expect(denied).toContain('جزئیات این پیشنهاد در دسترس نیست');
+        expect(denied).not.toContain('تلاش دوباره');
+        expect(denied).not.toMatch(privateData);
+        expect(denied).not.toMatch(reviewContent);
+        expect(denied).not.toMatch(/<textarea|\/award|\/purchase-order/);
+        clearedQuery(denied);
         expectRankedReads(2);
       },
     );
