@@ -47,7 +47,7 @@ import {
   APPROVAL_OBSERVATIONS,
   type ApprovalObservationRepository,
 } from '../src/purchase-order/approval-observation';
-import { approvalDetailSchema } from '../src/purchase-order/approver-inbox';
+import { approvalDetailSchema, type ApprovalDetail } from '../src/purchase-order/approver-inbox';
 import {
   ApproverInboxReadController,
   ApprovalObservationController,
@@ -774,9 +774,22 @@ function signedReviewer(
     const decision: 'APPROVED' | 'REJECTED' =
       command.decision === 'GRANT' ? 'APPROVED' : 'REJECTED';
     const receipt = { approvalId, stepOrder, decision };
+    const readDetail = async (): Promise<ApprovalDetail> => {
+      const response = await caller
+        .get(path)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200);
+      const detail = approvalDetailSchema.parse(response.body);
+      expect(detail).toMatchObject({ approvalId, currentStepOrder: stepOrder });
+      return detail;
+    };
+    const submitObservation = (detail: ApprovalDetail): request.Test =>
+      caller.post(path + '/observation', detail, decisionKey);
     return {
       decisionKey,
       receipt,
+      readDetail,
+      submitObservation,
       evidence: {
         stepOrder,
         authority,
@@ -786,16 +799,8 @@ function signedReviewer(
         reason: command.decision === 'REJECT' ? command.reason : null,
       },
       async observe() {
-        const response = await caller
-          .get(path)
-          .expect('Cache-Control', 'private, no-store')
-          .expect(200);
-        const detail = approvalDetailSchema.parse(response.body);
-        expect(detail).toMatchObject({ approvalId, currentStepOrder: stepOrder });
-        await caller
-          .post(path + '/observation', detail, decisionKey)
-          .expect('Cache-Control', 'private, no-store')
-          .expect(204);
+        const detail = await readDetail();
+        await submitObservation(detail).expect('Cache-Control', 'private, no-store').expect(204);
         return detail.terms;
       },
       decide: (body: Decision = command) => caller.post(path + '/decision', body, decisionKey),
@@ -832,7 +837,8 @@ it('freezes the five-unit group at the winning sealed revision through approval 
     const decisionKey = key();
     const userId = 'USR_REVIEWER';
     const approve = reviewer(authority, userId, 1, decisionKey, grant);
-    const terms = await approve.observe();
+    const detail = await approve.readDetail();
+    const { terms } = detail;
     expect(terms).toMatchObject({
       organizationId,
       rfqId: id,
@@ -848,16 +854,39 @@ it('freezes the five-unit group at the winning sealed revision through approval 
       amountMinor: '45035996273704965',
     });
 
-    // Only the signed tenant changes. Knowing the reviewer's key grants no access.
     const requested = await approvalEvents(db, organizationId);
     expect(requested).toHaveLength(1);
+    // One rial less rounds to the same JS Number. Keep the submitted total consistent.
+    const changedPrice = BigInt(terms.unitPriceMinor) - 1n;
+    const changedTerms = {
+      ...terms,
+      unitPriceMinor: changedPrice.toString(),
+      amountMinor: (changedPrice * BigInt(terms.quantity)).toString(),
+    };
+    const changed = await approve.submitObservation({ ...detail, terms: changedTerms }).expect(404);
+    const unobserved = await approve.decide().expect(404);
+    for (const response of [changed, unobserved])
+      expect(response.body).toMatchObject({ code: 'NOT_FOUND' });
+    expect(await h.events(authority, 'PURCHASE_ORDER_APPROVAL_DENIED')).toStrictEqual(
+      [changed, unobserved].map((response, index) => ({
+        action: index === 0 ? 'INBOX' : 'DECISION',
+        organizationId: authority,
+        actorId: userId,
+        refusalCode: 'NOT_FOUND',
+        requestId: response.headers['x-request-id'],
+        correlationId: response.headers['x-correlation-id'],
+      })),
+    );
+    expect(await approve.observe()).toStrictEqual(terms);
+
+    // Only the signed tenant changes. Knowing the reviewer's key grants no access.
     const foreign = newOrganizationId();
     const denied = await reviewer(foreign, userId, 1, decisionKey, grant).decide().expect(404);
     expect(denied.body).toMatchObject({ code: 'NOT_FOUND' });
     const refusals = await approvalEvents(db, foreign);
     expectDenials(refusals, foreign, approvalId, userId, ['NOT_FOUND']);
     expectNotDisclosed(
-      [denied.body, refusals],
+      [changed.body, unobserved.body, denied.body, refusals],
       [
         organizationId,
         authority,
@@ -869,6 +898,9 @@ it('freezes the five-unit group at the winning sealed revision through approval 
         decisionKey,
         ...confidential,
         amountMinor,
+        terms.matrixDigest,
+        changedTerms.unitPriceMinor,
+        changedTerms.amountMinor,
       ],
     );
     await checkHistory('PENDING', 1);

@@ -141,6 +141,13 @@ export async function competitiveRfq(
   );
   const rival = submitted[0]!;
   const original = submitted[1]!;
+
+  // The buyer has the current version and both bids, but suppliers can still revise.
+  const fetchChain = jest
+    .spyOn(api.get(RfqEvidenceClient), 'fetchChain')
+    .mockRejectedValue(new Error('Unexpected receipt lookup before close'));
+  const early = await first.openQuotations(id, { expectedVersion: issued.version }).expect(409);
+  expect(early.body).toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
   await submit(winner, unitPriceMinor, answer, original.revision);
   const revised = quotationRevisedPayloadSchema.parse(
     (await h.events(organizationId, 'QUOTATION_REVISED'))[0],
@@ -150,7 +157,24 @@ export async function competitiveRfq(
     supplierOrganizationId: original.supplierOrganizationId,
     revision: 2,
   });
-  jest.spyOn(api.get(RfqEvidenceClient), 'fetchChain').mockResolvedValue({
+  expect(Date.parse(revised.receivedAt)).toBeLessThan(deadline.getTime());
+  expect(await h.events(organizationId, 'RFQ_OPENING')).toStrictEqual([
+    {
+      rfqId: id,
+      organizationId,
+      rfqVersion: issued.version,
+      actorId: 'U1',
+      outcome: 'DENIED',
+      refusalCode: 'INVALID_STATE_TRANSITION',
+    },
+  ]);
+  expect(await h.events(organizationId, 'QUOTATIONS_OPENED')).toStrictEqual([]);
+  const published = await first
+    .quotations(id)
+    .expect('Cache-Control', 'private, no-store')
+    .expect(200);
+  expect(fetchChain).not.toHaveBeenCalled();
+  fetchChain.mockResolvedValue({
     rfqId: id,
     genesis: rival.previousReceipt,
     head: revised.receipt,
@@ -176,6 +200,7 @@ export async function competitiveRfq(
     .quotations(id)
     .expect('Cache-Control', 'private, no-store')
     .expect(200);
+  expect(published.body).toStrictEqual(sealed.body);
   expect(sealed.body).toStrictEqual({
     rfqId: id,
     opened: false,
@@ -183,7 +208,7 @@ export async function competitiveRfq(
     items: [{ receivedAt: expect.any(String) }, { receivedAt: expect.any(String) }],
   });
   expectNotDisclosed(
-    [proposal.body, self.body, sealed.body],
+    [early.body, proposal.body, self.body, sealed.body],
     [...suppliers, original.quotationId, rival.quotationId, ...confidential],
   );
   await h
