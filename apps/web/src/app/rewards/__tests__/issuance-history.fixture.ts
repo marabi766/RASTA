@@ -3,6 +3,7 @@ import { issuanceUrl, type issued, stubReads as stubRewardReads } from '@/test/r
 export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';
 
 export const compensatedPageUrl = issuancePageUrl + '&compensatedOnly=true';
+export const retainedPageUrl = issuancePageUrl + '&retainedOnly=true';
 
 // Keep the shared fixture's tenant checks and transport doubles. Only serve
 // issuance pages to a reader that explicitly requests newest-first order.
@@ -15,7 +16,7 @@ export function stubReads(...args: Parameters<typeof stubRewardReads>): void {
     const path = String(url);
     if (path === issuanceUrl || path.startsWith(issuanceUrl + '?')) {
       if (
-        ![issuancePageUrl, compensatedPageUrl].some(
+        ![issuancePageUrl, compensatedPageUrl, retainedPageUrl].some(
           (base) => path === base || path.startsWith(base + '&cursor='),
         )
       )
@@ -30,19 +31,23 @@ export function stubReads(...args: Parameters<typeof stubRewardReads>): void {
 export function issuanceResponse(postings: readonly (typeof issued)[], path: string): Response {
   const { origin, pathname, searchParams } = new URL(path);
   const limit = Number(searchParams.get('limit'));
+  const compensatedOnly = searchParams.get('compensatedOnly') === 'true';
+  const retainedOnly = searchParams.get('retainedOnly') === 'true';
   if (
     origin + pathname !== issuanceUrl ||
     searchParams.get('sortDir') !== 'desc' ||
+    (compensatedOnly && retainedOnly) ||
     !Number.isInteger(limit) ||
     limit < 1 ||
     limit > 100
   )
     throw new Error('Invalid issuance read');
   const all = [...postings].reverse();
-  const rows =
-    searchParams.get('compensatedOnly') === 'true'
-      ? all.filter((row) => row.compensationPoints < 0)
-      : all;
+  const rows = all.filter(
+    (row) =>
+      (!compensatedOnly || row.compensationPoints < 0) &&
+      (!retainedOnly || row.compensationPoints === 0),
+  );
   const cursor = searchParams.get('cursor');
   const start = cursor === null ? 0 : rows.findIndex((row) => row.issuanceId === cursor) + 1;
   if (cursor !== null && !start) return Response.json({}, { status: 400 });

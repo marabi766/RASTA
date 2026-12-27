@@ -17,7 +17,7 @@ import {
   reversedStatement,
   revoked,
 } from '@/test/reward-issuance';
-import { issuancePageUrl, stubReads } from './__tests__/issuance-history.fixture';
+import { issuancePageUrl, retainedPageUrl, stubReads } from './__tests__/issuance-history.fixture';
 import { IssuanceRefresh } from './IssuanceRefresh';
 import RewardsPage from './page';
 
@@ -74,13 +74,13 @@ async function page(
   data: unknown,
   session: WebSession = member(),
   status = 200,
-  filter: 'retained' | 'all' = 'retained',
+  filter: 'retained' | 'retainedOnly' | 'all' = 'retained',
 ): Promise<React.JSX.Element> {
   jest.mocked(currentSession).mockResolvedValue(session);
   stubReads(gateway, session, data, status, json);
   const searchParams = Promise.resolve({
     ctx: pageContext(session),
-    ...(filter === 'retained' && { issuance: filter }),
+    ...(filter !== 'all' && { issuance: filter }),
   });
   return RewardsPage({ searchParams });
 }
@@ -144,6 +144,21 @@ it('compares the whole fixture even under a filter, advancing the baseline on re
   expect(view.container.innerHTML).not.toMatch(
     /private-active|private-revoked|issuanceId|990001|۹۹۰٬۰۰۱/,
   );
+});
+
+it('refreshes retained history without attributing a global reversal to a missing award', async () => {
+  const session = member();
+  const view = render(await page({ ...fixture, history: [issued] }, session, 200, 'retainedOnly'));
+  expect(issuanceRegion()).toHaveTextContent('صدور ۱');
+  refresh();
+  view.rerender(await page({ ...compensated, history: [] }, session, 200, 'retainedOnly'));
+  expectChanges('۰', '−۱۲٬۳۴۵', '−۱۲٬۳۴۵');
+  expect(changedAwards()).toBeNull();
+  expect(issuanceRegion()).toHaveTextContent('موردی با این فیلتر پیدا نشد');
+  expect(issuanceRegion()).not.toHaveTextContent('صدور ۱');
+  expect(
+    gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith(issuanceUrl)),
+  ).toEqual([retainedPageUrl, retainedPageUrl]);
 });
 
 it('matches only previously visible awards despite new seals, equal points, reordering and unchanged totals', async () => {

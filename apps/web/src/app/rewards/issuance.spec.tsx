@@ -30,6 +30,7 @@ import {
   compensatedPageUrl,
   issuancePageUrl,
   issuanceResponse,
+  retainedPageUrl,
   stubReads,
 } from './__tests__/issuance-history.fixture';
 import RewardsPage from './page';
@@ -990,6 +991,8 @@ describe('personal issuance pages', () => {
   const last = { ...fixture, history: [revoked], summary: totals };
   const filter = { ctx: pageContext(member()) };
   const compensated = { ...filter, issuance: 'compensated' };
+  const retainedOnly = { ...filter, issuance: 'retainedOnly' };
+  const retainedLabel = 'دارای امتیاز باقی‌مانده در کل سابقه';
   const next = 'صفحهٔ بعدی سابقهٔ صدور';
   const previous = 'صفحهٔ قبلی سابقهٔ صدور';
   const reset = 'صفحهٔ اول سابقهٔ صدور';
@@ -1278,6 +1281,170 @@ describe('personal issuance pages', () => {
     expect(recovered).toContain('صدور ۲۶ (باطل‌شده)');
     expect(recovered).not.toContain('امتیاز آزمایشی این صدور');
     expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+  });
+
+  it('finds a retained award behind 50 newer compensated postings in one filtered read', async () => {
+    const postings = [
+      issued,
+      ...[...first.history, ...second.history].map((row) => ({
+        ...row,
+        compensationPoints: -row.originalPoints,
+        remainingPoints: 0,
+      })),
+    ];
+    const start = await show(await issuanceResponse(postings, issuancePageUrl).json());
+    expect(start).toContain(next);
+    expect(start).toContain('صدور ۲۵ (باطل‌شده)');
+    const query = follow(start, retainedLabel);
+    expect(query).toEqual(retainedOnly);
+    const result = await show(await issuanceResponse(postings, retainedPageUrl).json(), query);
+    expect(result).toMatch(
+      /شبیه‌سازی.*کل سابقه.*۱۲٬۳۹۵.*−۵۰.*۱۲٬۳۴۵.*۱ مورد انتخاب‌شده.*۱۲٬۳۴۵.*>۰<.*۱۲٬۳۴۵.*صدور ۱<.*۱۲٬۳۴۵/,
+    );
+    expect(result).not.toMatch(/همه \(|صدور ۲|\(باطل‌شده\)/);
+    expect(result).not.toContain(next);
+    expect(follow(result, 'همه')).toEqual({});
+    expect(
+      gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith(issuanceUrl)),
+    ).toEqual([issuancePageUrl, retainedPageUrl]);
+  });
+
+  it('distinguishes no retained awards from no postings and preserves the global reversal', async () => {
+    const data = await issuanceResponse([revoked], retainedPageUrl).json();
+    const result = await show(data, retainedOnly);
+    expect(result).toMatch(/کل سابقه.*۲٬۰۰۱.*−۲٬۰۰۱.*>۰<.*۰ مورد انتخاب‌شده/);
+    expect(result).toContain('موردی با این فیلتر پیدا نشد');
+    expect(result).not.toMatch(/هنوز امتیازی|<details|همه \(/);
+    expect(follow(result, 'همه')).toEqual({});
+  });
+
+  it('filters every forward, prefix, return and refresh read without losing reversed totals', async () => {
+    // Long references force the reader to verify a digest instead of inlining the prefix.
+    const retained = [...first.history, ...second.history].map((row) => ({
+      ...row,
+      issuanceId: row.issuanceId.padEnd(80, 'x'),
+    }));
+    const postings = [issued, ...retained, revoked];
+    gateway.mockImplementation(async (url) => issuanceResponse(postings, String(url)));
+    async function read(page?: string): Promise<IssuanceHistory> {
+      const result = await fetchMyIssuance(member(), page, retainedOnly.issuance);
+      if (result?.kind !== 'OK') throw new Error('Rejected retained page ' + result?.kind);
+      expect(result.data.summary).toEqual({
+        originalPoints: '14396',
+        compensationPoints: '-2001',
+        remainingPoints: '12395',
+      });
+      expect(result.data.history.every((row) => row.compensationPoints === 0)).toBe(true);
+      expect(JSON.stringify(result.data)).not.toContain('private-');
+      return result.data;
+    }
+    const start = await read();
+    const middle = await read(start.nextPage);
+    const end = await read(middle.nextPage);
+    expect(end.history).toMatchObject([{ remainingPoints: issued.remainingPoints }]);
+    expect(end.nextPage).toBeUndefined();
+    expect((await read(end.previousPage)).offset).toBe(size);
+    expect((await read(end.refreshPage)).offset).toBe(2 * size);
+    const queries = gateway.mock.calls.map(([url]) => new URL(String(url)).searchParams);
+    expect(queries.some((query) => query.get('limit') === String(2 * size))).toBe(true);
+    for (const query of queries) {
+      expect(query.getAll('retainedOnly')).toEqual(['true']);
+      expect(query.has('compensatedOnly')).toBe(false);
+    }
+  });
+
+  it('rejects a compensated row in the retained prefix before disclosing the refreshed page', async () => {
+    gateway
+      .mockResolvedValueOnce(Response.json(first))
+      .mockResolvedValueOnce(Response.json({ ...second, nextCursor: undefined }));
+    const start = await fetchMyIssuance(member(), undefined, retainedOnly.issuance);
+    if (start?.kind !== 'OK' || !start.data.nextPage) throw new Error('Missing retained page');
+    const end = await fetchMyIssuance(member(), start.data.nextPage, retainedOnly.issuance);
+    if (end?.kind !== 'OK' || !end.data.refreshPage) throw new Error('Missing retained refresh');
+
+    // Same identifiers and a balanced summary, but the first row is no longer retained.
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(
+      Response.json({
+        ...first,
+        history: first.history.map((row, i) =>
+          i === 0 ? { ...row, compensationPoints: -1, remainingPoints: 0 } : row,
+        ),
+        summary: { originalPoints: '2051', compensationPoints: '-2002', remainingPoints: '49' },
+      }),
+    );
+    const refreshed = await fetchMyIssuance(member(), end.data.refreshPage, retainedOnly.issuance);
+    expect(refreshed).toMatchObject({ kind: 'MALFORMED' });
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([retainedPageUrl]);
+  });
+
+  it('keeps the retained cursor only for the same mode and rejects foreign continuations before reads', async () => {
+    const query = follow(await show(first, retainedOnly), next);
+    const page = query.issuancePage;
+    if (!page) throw new Error('Missing retained continuation');
+    const end = await show({ ...second, nextCursor: undefined }, query);
+    expect(end).toMatch(/جمع امتیازهای ۲۵ مورد انتخاب‌شده در این صفحه.*صدور ۲۶<.*صدور ۵۰</);
+    expect(end).toContain('با تغییر فیلتر، نمایش از صفحهٔ اول شروع می‌شود.');
+    expect(follow(end, retainedLabel)).toEqual(query);
+    expect(follow(end, 'همه')).toEqual({});
+    expect(follow(end, 'باطل‌شده')).toEqual(compensated);
+    expect(follow(end, 'با امتیاز باقی‌مانده')).toEqual({ ...filter, issuance: 'retained' });
+    expect(follow(end, reset)).toEqual(retainedOnly);
+    const outage = await show(second, query, 503);
+    expect(follow(outage, retry)).toEqual({ ...query, issuanceRetry: expect.any(String) });
+    const other = follow(await show(reversedFirst, compensated), next);
+    expect(follow(await show({ ...last, summary: reversedSummary }, other), retainedLabel)).toEqual(
+      retainedOnly,
+    );
+    gateway.mockClear();
+    for (const [session, params] of [
+      [member(), { ...query, issuancePage: 'x' + page }],
+      [member('ORG-B'), { ...query, ctx: pageContext(member('ORG-B')) }],
+      [member(), { ...filter, issuancePage: page }],
+      [member(), { ...query, issuance: 'retained' }],
+      [member(), { ...query, issuance: 'compensated' }],
+      [member(), { ...other, issuance: retainedOnly.issuance }],
+    ] as const) {
+      const section = issuanceSection(await render(session, first, 200, params));
+      expect(section).toContain('پیوند این صفحه معتبر نیست');
+      expect(section).not.toMatch(/جمع امتیاز|فیلتر سابقه|صدور ۱|private-/);
+      expect(section).not.toContain(page);
+    }
+    const otherActor = actingAccessToken('ORG-A', ['DRIVER'], {
+      sub: 'subject',
+      rasta_uid: 'USR-OTHER',
+    });
+    for (const session of [
+      { ...member(), accessToken: otherActor },
+      { ...member(), issuedAt: member().issuedAt + 1 },
+    ]) {
+      expect(await fetchMyIssuance(session, page, retainedOnly.issuance)).toEqual({
+        kind: 'STALE',
+      });
+    }
+    expect(gateway.mock.calls.some(([url]) => String(url).startsWith(issuanceUrl))).toBe(false);
+  });
+
+  it.each([
+    fixture,
+    originalOnly,
+    { ...fixture, history: [] },
+    { ...first, nextCursor: undefined },
+    {
+      ...first,
+      summary: { originalPoints: '2051', remainingPoints: '24', compensationPoints: '-2027' },
+    },
+    {
+      ...first,
+      summary: { originalPoints: '26', remainingPoints: '25', compensationPoints: '-1' },
+    },
+    { ...fixture, history: [issued], summary: { ...summary, remainingPoints: '12344' } },
+    { ...fixture, history: [issued], organizationId: 'ORG-B' },
+    { ...fixture, history: [{ ...issued, beneficiaryUserId: 'USR-OTHER' }] },
+  ])('withholds inconsistent or foreign retained responses %#', async (data) => {
+    const section = await show(data, retainedOnly);
+    expect(section).toContain('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد');
+    expect(section).not.toMatch(/جمع امتیاز|فیلتر سابقه|صدور ۱|ORG-B|USR-OTHER/);
   });
 
   it('finds an older reversal directly from a full first page of retained postings', async () => {
