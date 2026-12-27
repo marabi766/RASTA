@@ -5235,6 +5235,62 @@ describe('saved renewal simulation against its source policy', () => {
     );
   }
 
+  const issued = 'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.';
+  const unavailableIssuance = 'مدرک معتبری برای بررسی صدور در دسترس نیست.';
+  const retryPolicy = { name: 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی' };
+
+  it.each([
+    ['refused', { kind: 'REFUSED', reason: 'CSRF' }],
+    ['unavailable', { ...match, issuance: 'UNAVAILABLE' }],
+    ['omitted', match],
+  ] as const)(
+    'shows separate source issuance on a saved renewal and clears it when evidence is %s',
+    async (_, next) => {
+      sessionStorage.setItem(slot, reference);
+      action.mockResolvedValueOnce(receipt);
+      verifyPolicy
+        .mockResolvedValueOnce({ ...match, issuance: 'ISSUED' })
+        .mockResolvedValueOnce(next);
+      render(
+        <VerificationProvider>
+          {recoveryView(false, 'renewal', renewalHref, sourceRefresh)}
+        </VerificationProvider>,
+      );
+      fireEvent.click(screen.getByRole('button', reopen));
+      const status = within(await screen.findByRole('group', policyStatus));
+      expect(status.queryByText(issued)).toBeNull();
+      expect(verifyPolicy).not.toHaveBeenCalled();
+      const check = status.getByRole('button', checkPolicy);
+      fireEvent.click(check);
+      expect(check).toBeDisabled();
+      fireEvent.click(check);
+      expect(await status.findByText(match.message)).toBeVisible();
+      expect(status.getByText('مدرک صدور بیمه‌نامهٔ فعلی')).toBeVisible();
+      expect(status.getByText(issued)).toBeVisible();
+      expect(status.getByText(/رسید شبیه‌سازی، مدرک صدور نیست/)).toBeVisible();
+      expect(status.queryByRole('button')).toBeNull();
+      expect(verifyPolicy).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole('button', retryPolicy));
+      expect(status.getByText('در حال بررسی مدرک صدور…')).toBeVisible();
+      expect(status.queryByText(issued)).toBeNull();
+      expect(await status.findByText(unavailableIssuance)).toBeVisible();
+      expect(status.queryByText(issued)).toBeNull();
+      if (next.kind === 'REFUSED') {
+        expect(status.getByText(/صفحه را تازه کنید/)).toBeVisible();
+        expect(screen.queryByRole('button', retryPolicy)).toBeNull();
+        expect(status.queryByRole('button')).toBeNull();
+      } else {
+        expect(status.getByText(match.message)).toBeVisible();
+        expect(screen.getByRole('button', retryPolicy)).toBeEnabled();
+      }
+      expect(verifyPolicy).toHaveBeenCalledTimes(2);
+      expect(readPolicies).not.toHaveBeenCalled();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect({ ...sessionStorage }).toEqual({ [slot]: reference });
+    },
+  );
+
   it('retries the current policy from a saved renewal pair without changing its terms', async () => {
     const saved = JSON.stringify([reference, otherReference]);
     sessionStorage.setItem(slot, saved);
@@ -5242,7 +5298,9 @@ describe('saved renewal simulation against its source policy', () => {
       .mockResolvedValueOnce(receipt)
       .mockResolvedValueOnce(receipt)
       .mockResolvedValueOnce(otherReceipt);
-    verifyPolicy.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce(match);
+    verifyPolicy
+      .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+      .mockResolvedValueOnce({ ...match, issuance: 'REVOKED' });
     const { container } = render(page(source.validTo, null, true, 'renewal', sourceRefresh));
     await openRenewalPair();
     const table = await screen.findByRole('table', savedComparison);
@@ -5251,8 +5309,13 @@ describe('saved renewal simulation against its source policy', () => {
     expect(verifyPolicy).not.toHaveBeenCalled();
     fireEvent.click(status.getByRole('button', checkPolicy));
     expect(await status.findByText(/دوباره تلاش کنید/)).toBeVisible();
+    expect(status.getByText(unavailableIssuance)).toBeVisible();
     fireEvent.click(status.getByRole('button', checkPolicy));
     expect(await status.findByText(match.message)).toBeVisible();
+    expect(status.getByText('طبق مدرک آفلاین، صدور این بیمه‌نامه لغو شده است.')).toBeVisible();
+    expect(status.queryByText(issued)).toBeNull();
+    expect(status.queryByRole('button')).toBeNull();
+    expect(readPolicies).not.toHaveBeenCalled();
     expect(document.getElementById(source.historyAnchor)).toHaveAttribute(
       'data-unavailable',
       'false',
@@ -5319,6 +5382,32 @@ describe('saved renewal simulation against its source policy', () => {
     expect(verifyPolicy).not.toHaveBeenCalled();
   });
 
+  it('only shows issuance for the bound renewal pair even when fixture data is missing', async () => {
+    sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
+    action.mockResolvedValue(receipt);
+    verifyPolicy.mockResolvedValueOnce({
+      kind: 'CHECKED',
+      result: 'UNAVAILABLE',
+      message: 'اطلاعات نمونه در دسترس نیست.',
+      issuance: 'ISSUED',
+    });
+    const view = render(pairHistory(sourceRefresh));
+    await openRenewalPair();
+    const table = await screen.findByRole('table', savedComparison);
+    const status = within(screen.getByRole('group', policyStatus));
+    fireEvent.click(status.getByRole('button', checkPolicy));
+    expect(await status.findByText(issued)).toBeVisible();
+    expect(status.getByText('اطلاعات نمونه در دسترس نیست.')).toBeVisible();
+    expect(status.getAllByRole('button')).toEqual([status.getByRole('button', checkPolicy)]);
+
+    view.rerender(pairHistory(sourceRefresh, { ...sourceRefresh, policyId: 'INS-OTHER' }));
+    expect(screen.queryByRole('group', policyStatus)).toBeNull();
+    expect(screen.queryByText(issued)).toBeNull();
+    expect(screen.getByRole('table', savedComparison)).toBe(table);
+    expect(verifyPolicy).toHaveBeenCalledTimes(1);
+    expect(readPolicies).not.toHaveBeenCalled();
+  });
+
   it.each([{ policyId: 'INS-OTHER' }, { csrfToken: 'another-session' }])(
     'discards a saved renewal pair and ignores a late verification after %o changes',
     async (change) => {
@@ -5347,10 +5436,12 @@ describe('saved renewal simulation against its source policy', () => {
       expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
       await openRenewalPair();
       await screen.findByRole('table', savedComparison);
-      await act(async () => finish(match));
+      await act(async () => finish({ ...match, issuance: 'ISSUED' }));
       expect(screen.queryByText(match.message)).toBeNull();
+      expect(screen.queryByText(issued)).toBeNull();
       fireEvent.click(screen.getByRole('button', checkPolicy));
       expect(await screen.findByText(/صفحه را تازه کنید/)).toBeVisible();
+      expect(screen.getByText(unavailableIssuance)).toBeVisible();
       expect(screen.queryByRole('button', checkPolicy)).toBeNull();
       expect(verifyPolicy).toHaveBeenCalledTimes(2);
       const [asset, policy, token, form] = verifyPolicy.mock.calls[1]!;
