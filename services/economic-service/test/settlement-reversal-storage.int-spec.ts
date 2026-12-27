@@ -1,8 +1,13 @@
 import { ulid } from 'ulid';
-import { runUnscoped } from '@rasta/nest-common';
+import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
+import { SERVICE_NAME } from '../src/config/env';
 import { Prisma, PrismaClient } from '../src/generated/prisma';
 import { JournalReversalService } from '../src/ledger/journal-reversal.service';
 import type { PrismaService } from '../src/prisma/prisma.service';
+import {
+  PurchaseReversalCatchUp,
+  type PurchaseReversalPage,
+} from '../src/settlement/purchase-reversal-catch-up';
 import {
   asActor,
   cleanup,
@@ -10,6 +15,7 @@ import {
   databaseUrl,
   fundWallet,
   newPrisma,
+  ORDER_HOLD_DEADLINE,
   ownerDatabaseUrl,
   PLATFORM_ORGANIZATION_ID,
   tenants,
@@ -116,19 +122,34 @@ describe('settlement reversal storage (real database, runtime role)', () => {
     await owner.$disconnect();
   });
 
+  // Only the marketplace owner can originate ORDER obligations, including fixtures.
+  const createOrder = (counterpartyOrganizationId: string, gross: bigint, holdFunds: boolean) =>
+    runWithContext(
+      createSystemContext({
+        organizationId: payer,
+        callerService: 'marketplace-service',
+        correlationId: ulid(),
+      }),
+      () =>
+        wiring.transactions.create({
+          transactionType: 'MARKETPLACE_ORDER',
+          sourceType: 'ORDER',
+          sourceReference: `ORD_${ulid()}`,
+          ...(counterpartyOrganizationId === chargedPayee
+            ? { businessLine: 'PARTS' as const }
+            : {}),
+          counterpartyOrganizationId,
+          grossAmountMinor: gross.toString(),
+          currency: 'IRR',
+          holdFunds,
+          ...(holdFunds ? { holdNotAfter: ORDER_HOLD_DEADLINE } : {}),
+        }),
+    );
+
   /** A really settled transaction, through the service's own settlement path. */
   async function settled(charged = false, holdFunds = true): Promise<Settled> {
     const payeeOrganizationId = charged ? chargedPayee : payee;
-    const transaction = await asActor({ organizationId: payer }, () =>
-      wiring.transactions.create({
-        transactionType: 'MARKETPLACE_ORDER',
-        ...(charged ? { businessLine: 'PARTS' as const } : {}),
-        counterpartyOrganizationId: payeeOrganizationId,
-        grossAmountMinor: GROSS.toString(),
-        currency: 'IRR',
-        holdFunds,
-      }),
-    );
+    const transaction = await createOrder(payeeOrganizationId, GROSS, holdFunds);
     await asActor({ organizationId: payer }, () =>
       wiring.transactions.authoriseSettlement(transaction.id),
     );
@@ -1093,15 +1114,7 @@ describe('settlement reversal storage (real database, runtime role)', () => {
     });
 
     it('does not let an unsettled transaction become reversed', async () => {
-      const held = await asActor({ organizationId: payer }, () =>
-        wiring.transactions.create({
-          transactionType: 'MARKETPLACE_ORDER',
-          counterpartyOrganizationId: payee,
-          grossAmountMinor: '100',
-          currency: 'IRR',
-          holdFunds: true,
-        }),
-      );
+      const held = await createOrder(payee, 100n, true);
       await expect(moveTransaction(runtime, held.id, 'REVERSED')).rejects.toThrow(
         /Only a settled transaction is reversed/,
       );
@@ -1896,6 +1909,59 @@ describe('settlement reversal storage (real database, runtime role)', () => {
   });
 
   describe('tenancy', () => {
+    it('pages only the payer’s APPLIED parts cases, breaking a creation-time tie by case ID', async () => {
+      const fixture = await settled(true);
+      // Both rows get the same PostgreSQL CURRENT_TIMESTAMP.
+      const [a, b] = await runtime.$transaction(
+        async (tx) =>
+          [await open(fixture, {}, tx), await open(fixture, { sourceType: 'MANUAL' }, tx)] as const,
+      );
+      const part = { gross: 1_000n, commission: 100n, net: 900n };
+      for (const id of [a, b]) {
+        await propose(id, part);
+        await apply(fixture, id, part, 'PARTIALLY_REVERSED');
+      }
+      // Newer cases must not displace either result.
+      await propose(await open(fixture), part);
+      const unclassified = await settled();
+      const unrelated = await open(unclassified);
+      await propose(unrelated, noCommission(GROSS));
+      await apply(unclassified, unrelated, GROSS, 'REVERSED');
+
+      const scan = new PurchaseReversalCatchUp(prisma, {
+        async reconcilePurchaseReversalInTransaction(tx, { organizationId, reversalId }) {
+          const fact = await tx.settlementReversal.findFirst({
+            where: {
+              organizationId,
+              id: reversalId,
+              transactionId: fixture.transactionId,
+              settlementId: fixture.settlementId,
+              status: 'APPLIED',
+            },
+            select: { id: true },
+          });
+          return fact ? 'NO_GRANTS' : 'SOURCE_UNCONFIRMED';
+        },
+      });
+      const page = (organizationId: string, cursor: PurchaseReversalPage['nextCursor'] = null) =>
+        runWithContext(
+          createSystemContext({
+            organizationId,
+            callerService: SERVICE_NAME,
+            correlationId: ulid(),
+          }),
+          () => scan.runPage({ organizationId, cursor, limit: 1 }),
+        );
+      expect(await page(chargedPayee)).toEqual({ results: [], nextCursor: null });
+      const [high, low] = a > b ? [a, b] : [b, a];
+      const first = await page(payer);
+      expect(first.results).toEqual([{ reversalId: high, status: 'NO_GRANTS' }]);
+      expect(first.nextCursor).toEqual({ organizationId: payer, reversalId: high });
+      expect((await page(payer, first.nextCursor)).results).toEqual([
+        { reversalId: low, status: 'NO_GRANTS' },
+      ]);
+    });
+
     it('another organization neither reads a case nor writes it through the guarded client', async () => {
       const id = await open(await settled());
       const other = `${org.c}-RLG`;
