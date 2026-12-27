@@ -1,6 +1,7 @@
 import { CatalogueLimitField, CatalogueSearchField } from '@/app/CatalogueSearchFields';
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
+import { z } from 'zod';
 import { ContextField } from '@/app/ContextField';
 import { toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
@@ -16,6 +17,7 @@ import { pageContext, pageHref, pageParams, type PageParams } from '@/server/pag
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
 import type { WebSession } from '@/server/session';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 import {
   STATUS_LABELS,
   sellerForm,
@@ -50,9 +52,59 @@ export const dynamic = 'force-dynamic';
 
 const HTTP_UNAUTHORIZED = 401;
 const HTTP_SERVER_ERROR_MIN = 500;
+const MAX_OFFER_CURSORS = 16;
+const OFFER_HISTORY_SECONDS = 55 * 60;
 
 type CatalogueOrigin = { returnQ: string; returnLimit: string | undefined };
 type OfferListParams = SellerOfferFilters & Partial<CatalogueOrigin>;
+
+// Keep the API cursor separate. Only deeper links need a trail, scoped to this
+// seller's exact list without copying search text into the signed payload.
+const offerHistory = z.strictObject({
+  cursors: z
+    .array(sellerProductFilter.unwrap())
+    .min(1)
+    .max(MAX_OFFER_CURSORS)
+    .refine((ids) => new Set(ids).size === ids.length),
+  truncated: z.boolean(),
+});
+
+function historyPurpose(filters: OfferListParams): string {
+  return `seller-offer-history:${JSON.stringify(filters)}`;
+}
+
+function offerPosition(
+  session: WebSession,
+  filters: OfferListParams,
+  { history, cursor }: PageParams,
+): z.infer<typeof offerHistory> | null {
+  if (history === undefined) {
+    return { cursors: typeof cursor === 'string' ? [cursor] : [], truncated: false };
+  }
+  const position = verifyPayload(session, historyPurpose(filters), history, offerHistory);
+  return position?.cursors.at(-1) === cursor ? position : null;
+}
+
+function offerPageHref(
+  session: WebSession,
+  filters: OfferListParams,
+  cursors: readonly string[],
+  truncated: boolean,
+): string {
+  const history =
+    cursors.length > 1 || truncated
+      ? signPayload(
+          session,
+          historyPurpose(filters),
+          {
+            cursors: cursors.slice(-MAX_OFFER_CURSORS),
+            truncated: truncated || cursors.length > MAX_OFFER_CURSORS,
+          },
+          OFFER_HISTORY_SECONDS,
+        )
+      : undefined;
+  return pageHref(session, '/marketplace/offers', { ...filters, cursor: cursors.at(-1), history });
+}
 
 function catalogueLimit(
   raw: PageParams[string],
@@ -254,7 +306,17 @@ export default async function SellerOffersPage({
   const params = await pageParams(session, searchParams);
   if (params.focus !== undefined || params.stockFocus !== undefined || params.resume !== undefined)
     return focusedOffer(session, params);
-  const { cursor } = params;
+  const offerQ = parseSellerOfferQuery(params.offerQ).data;
+  const productId = sellerProductFilter.safeParse(params.productId).data;
+  const status = sellerOfferFilter.options.find((value) => value === params.status);
+  const filters = { status, offerQ, productId };
+  // Catalogue navigation belongs to GET links only, never the signed offer worklist.
+  const origin = productId ? catalogueOrigin(params) : undefined;
+  const listParams = { ...filters, ...origin };
+  const position = offerPosition(session, listParams, params);
+  // A non-scalar cursor follows the adapter's local rejection path after its
+  // seller and filter checks, without fetching or reflecting a bad history.
+  const cursor = position ? params.cursor : [];
   const result = await listSellerOffers(
     session,
     cursor,
@@ -265,14 +327,16 @@ export default async function SellerOffersPage({
   if (result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED) {
     return sellerShell(session, null, <NoAccessState />);
   }
-  const offerQ = parseSellerOfferQuery(params.offerQ).data;
-  const productId = sellerProductFilter.safeParse(params.productId).data;
-  const status = sellerOfferFilter.options.find((value) => value === params.status);
-  const filters = { status, offerQ, productId };
-  // Catalogue navigation belongs to GET links only, never the signed offer worklist.
-  const origin = productId ? catalogueOrigin(params) : undefined;
-  const listParams = { ...filters, ...origin };
+  const { cursors, truncated } = position ?? { cursors: [], truncated: false };
+  const previous =
+    result.kind === 'OK' && cursors.length > (truncated ? 1 : 0)
+      ? offerPageHref(session, listParams, cursors.slice(0, -1), truncated)
+      : undefined;
   const nextCursor = result.kind === 'OK' ? result.data.nextCursor : null;
+  const next =
+    nextCursor && !cursors.includes(nextCursor)
+      ? offerPageHref(session, listParams, [...cursors, nextCursor], truncated)
+      : undefined;
   const showFirst =
     cursor !== undefined &&
     result.kind !== 'FORBIDDEN' &&
@@ -288,6 +352,7 @@ export default async function SellerOffersPage({
         href={pageHref(session, '/marketplace/offers', {
           ...listParams,
           cursor: typeof cursor === 'string' ? cursor : undefined,
+          history: typeof params.history === 'string' ? params.history : undefined,
         })}
         tone="secondary"
       >
@@ -486,22 +551,20 @@ export default async function SellerOffersPage({
               />
             </>
           ))}
-        {(showFirst || nextCursor) && (
-          <nav aria-label="صفحه‌بندی پیشنهادها" className="mt-4 flex flex-wrap gap-3">
+        {(showFirst || next) && (
+          <nav aria-label="صفحه‌بندی پیشنهادها" dir="rtl" className="mt-4 flex flex-wrap gap-3">
             {showFirst && (
               <ButtonLink href={pageHref(session, '/marketplace/offers', listParams)} tone="quiet">
                 صفحهٔ نخست
               </ButtonLink>
             )}
-            {nextCursor && (
-              <ButtonLink
-                href={pageHref(session, '/marketplace/offers', {
-                  ...listParams,
-                  cursor: nextCursor,
-                })}
-                tone="secondary"
-                rel="next"
-              >
+            {previous && (
+              <ButtonLink href={previous} tone="secondary" rel="prev">
+                صفحهٔ قبل
+              </ButtonLink>
+            )}
+            {next && (
+              <ButtonLink href={next} tone="secondary" rel="next">
                 صفحهٔ بعد
               </ButtonLink>
             )}
