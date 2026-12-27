@@ -6,8 +6,8 @@
  * instead of a live stack (`playwright.config.ts`, `e2e/layout/harness.ts`).
  * It answers GET only, with **populated** pages — rows as long as the real
  * ones (twenty-six-character ids, full Persian titles, nine-digit rial
- * amounts) — because a layout test against an empty table proves nothing about
- * a table's width. Everything else is a 404 in the platform's error envelope.
+ * amounts). Only the buyer's scoped catalogue searches exercise error responses.
+ * Unregistered routes and writes return a 404 in the platform's error envelope.
  *
  * It holds no session, no tenant and no authority: it is a fixture server for
  * a throwaway portal on a loopback port, never a gateway.
@@ -16,10 +16,10 @@
 import { createServer } from 'node:http';
 import { URLSearchParams } from 'node:url';
 import { loadProvinceProfile } from '@rasta/config';
+import { BUYER_ROLES, isLayoutBuyer, LAYOUT_ORGANIZATION as ORG } from './identity.mjs';
 
 const PORT = Number(process.env.LAYOUT_GATEWAY_PORT ?? 3291);
 
-const ORG = 'ORG-LAYOUT-0001';
 const SUPPLIERS = ['ORG-DEH-0002', 'ORG-DEH-0003', 'ORG_01J9ZK4W8Q2M6R1T5V7X3C9B0D', ORG];
 const ID = (prefix, n) => `${prefix}_01J9ZK4W8Q2M6R1T5V7X3C${String(n).padStart(4, '0')}`;
 const ISO = (day) => new Date(Date.UTC(2026, 8, 10 + day, 8, 30)).toISOString();
@@ -118,6 +118,48 @@ const PRODUCT_ID = ID('PRD', 1);
 const products = Array.from({ length: 6 }, (_, i) =>
   product(i === 0 ? PRODUCT_ID : ID('PRD', i + 1), i + 1),
 );
+
+// Each browser search gets its own nonce. A concurrent worker (or a previous
+// failed run) must never consume the retry intended for another search.
+const interruptedSearches = new Set();
+function buyerCatalogue(headers, params, response) {
+  const reject = (statusCode, code) => {
+    response.statusCode = statusCode;
+    response.end(JSON.stringify({ code, message: 'Layout catalogue fixture', statusCode }));
+  };
+  if (
+    headers['x-organization-id'] !== ORG ||
+    headers['idempotency-key'] !== undefined ||
+    headers['content-length'] !== undefined ||
+    headers['transfer-encoding'] !== undefined
+  ) {
+    return reject(403, 'FORBIDDEN');
+  }
+  if (!params.size) return response.end(JSON.stringify({ items: products }));
+  const q = params.get('q');
+  if (
+    params.size !== 4 ||
+    params.get('category') !== products[0].category ||
+    params.get('sort') !== 'LEAD_TIME_ASC' ||
+    params.get('limit') !== '50' ||
+    !q
+  ) {
+    return reject(400, 'VALIDATION_ERROR');
+  }
+  if (q === 'شیلنگ + بدنه') return response.end('{"items":[');
+  if (q === 'شیلنگ & واشر') {
+    // A numeric price violates the wire contract. Even the valid first row must disappear.
+    const invalid = {
+      ...products[1],
+      offers: [{ ...products[1].offers[0], unitPriceMinor: 12345 }],
+    };
+    return response.end(JSON.stringify({ items: [products[0], invalid] }));
+  }
+  if (!/^شیلنگ \+ مهره & واشر [a-f0-9-]{36}$/.test(q)) return reject(400, 'VALIDATION_ERROR');
+  if (interruptedSearches.delete(q)) return response.end(JSON.stringify({ items: [products[0]] }));
+  interruptedSearches.add(q);
+  return reject(503, 'SERVICE_UNAVAILABLE');
+}
 
 const requests = Array.from({ length: 8 }, (_, i) => ({
   id: ID('MNT', i + 1),
@@ -354,6 +396,21 @@ createServer((request, response) => {
       JSON.stringify({ code: 'NOT_FOUND', message: 'No such fixture', statusCode: 404 }),
     );
     return;
+  }
+  if (isLayoutBuyer(request.headers)) {
+    if (pathname === '/v1/users/me') {
+      response.end(
+        JSON.stringify({
+          ...body,
+          memberships: [{ organizationId: ORG, status: 'ACTIVE', roles: BUYER_ROLES }],
+        }),
+      );
+      return;
+    }
+    if (pathname === '/v1/products') {
+      buyerCatalogue(request.headers, new URLSearchParams(query), response);
+      return;
+    }
   }
   response.end(JSON.stringify(body));
 }).listen(PORT, '127.0.0.1');

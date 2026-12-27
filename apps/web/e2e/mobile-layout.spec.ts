@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -144,6 +144,23 @@ async function pageOverflow(page: Page) {
   }));
 }
 
+async function expectRtlLayout(page: Page, width: number): Promise<void> {
+  await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+  const size = await pageOverflow(page);
+  expect(size.innerWidth).toBe(width);
+  expect(Math.max(size.body, size.html)).toBeLessThanOrEqual(width);
+}
+
+function changeWithoutInventory(): { format: string; source: string; modules: ProvinceModule[] } {
+  return {
+    format: 'province-change-v1',
+    source: createHash('sha256')
+      .update(JSON.stringify([profile.provinceId, [...allModules].sort()]))
+      .digest('hex'),
+    modules: allModules.filter((key) => key !== 'inventory' && key !== 'return-shipments').sort(),
+  };
+}
+
 // A fixture pin must match the configured province. A plan is a download,
 // never a server action or a modification to the currently enabled modules.
 if (fullProfile) {
@@ -168,13 +185,13 @@ if (fullProfile) {
             writeFile(join(dir, name + '.dump'), 'isolated fixture for ' + name),
           ),
         );
-        function cli(...args: string[]) {
+        function cli(...args: string[]): Buffer {
           return execFileSync(
             process.execPath,
             [join(__dirname, '../../../scripts/province-bundle-plan.mjs'), ...args],
             {
               input: JSON.stringify(destinations),
-              env: { RASTA_PROVINCE_PROFILE: JSON.stringify(profile) },
+              env: { NODE_ENV: 'test', RASTA_PROVINCE_PROFILE: JSON.stringify(profile) },
               timeout: 15_000,
             },
           );
@@ -230,15 +247,7 @@ if (fullProfile) {
         const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
         expect(download.suggestedFilename()).toBe('rasta-province-change.json');
         const raw = await readFile(await download.path(), 'utf8');
-        expect(JSON.parse(raw)).toEqual({
-          format: 'province-change-v1',
-          source: createHash('sha256')
-            .update(JSON.stringify([profile.provinceId, [...allModules].sort()]))
-            .digest('hex'),
-          modules: allModules
-            .filter((key) => key !== 'inventory' && key !== 'return-shipments')
-            .sort(),
-        });
+        expect(JSON.parse(raw)).toEqual(changeWithoutInventory());
         await page.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }).click();
         await expect(inventory).toBeChecked();
         await expect(returns).toBeChecked();
@@ -259,6 +268,208 @@ if (fullProfile) {
     await expect(page.getByRole('heading', { name: 'پیکربندی استان' })).toHaveCount(0);
     await expect(page.getByText('بررسی پوشش پشتیبان')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' })).toHaveCount(0);
+  });
+}
+
+const catalogueCases = ['unreadable JSON', 'invalid price', 'HTTP 503'] as const;
+
+async function checkBuyerCatalogue(
+  page: Page,
+  width: number,
+  outcome: (typeof catalogueCases)[number],
+): Promise<void> {
+  const context = page.context();
+  await installLayoutSession(context, 'buyer');
+  trackBrowserErrors(page);
+  const blocked: string[] = [];
+  const sentReferrer: boolean[] = [];
+  await context.route('**/*', (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin === LAYOUT_ORIGIN && request.method() === 'GET') {
+      if (url.pathname.startsWith('/_next/static/')) return route.continue();
+      // The portal shell prefetches the global search link without any search terms.
+      if (
+        url.pathname === '/search' &&
+        request.resourceType() === 'fetch' &&
+        request.headers().rsc === '1' &&
+        [...url.searchParams.keys()].every((key) => key === '_rsc')
+      ) {
+        return route.continue();
+      }
+      if (url.pathname === '/marketplace' && request.isNavigationRequest()) {
+        sentReferrer.push('referer' in request.headers());
+        return route.continue();
+      }
+    }
+    blocked.push([request.method(), request.resourceType()].join(' '));
+    return route.abort();
+  });
+
+  expect((await page.goto('/marketplace'))?.status()).toBe(200);
+  const table = page.getByRole('table');
+  await expect(table.locator('tbody tr')).toHaveCount(6);
+  const form = page.getByRole('form', { name: 'جست‌وجوی کالا و خدمت' });
+  await expect(form).toHaveAttribute('method', 'get');
+  const ctx = await form.locator('input[name="ctx"]').inputValue();
+  expect(ctx).toBeTruthy();
+  const terms = {
+    'unreadable JSON': 'شیلنگ + بدنه',
+    'invalid price': 'شیلنگ & واشر',
+    'HTTP 503': `شیلنگ + مهره & واشر ${randomUUID()}`,
+  };
+  const search = { q: terms[outcome], category: 'قطعات یدکی', sort: 'LEAD_TIME_ASC', limit: '50' };
+  const q = form.getByRole('searchbox', { name: 'جست‌وجو' });
+  const category = form.getByRole('searchbox', { name: 'دسته' });
+  const quantity = form.getByLabel('تعداد درخواستی (اختیاری)');
+  const sort = form.getByRole('combobox', { name: 'ترتیب' });
+  const limit = form.getByRole('combobox', { name: 'تعداد نتایج' });
+  await q.fill(`  ${search.q}  `);
+  await category.fill(search.category);
+  await quantity.fill('۱۵');
+  await sort.selectOption(search.sort);
+  await limit.selectOption(search.limit);
+  await form.getByRole('button', { name: 'جست‌وجو' }).click();
+
+  const error = page.getByRole('main').getByRole('alert');
+  const retry = page.getByRole('link', { name: 'تلاش دوباره برای جست‌وجوی کالا و خدمت' });
+  await expect(error).toBeVisible();
+  await expect(table).toHaveCount(0);
+  await expect(page.getByText(PRODUCT)).toHaveCount(0);
+  await expectRtlLayout(page, width);
+  expect(sentReferrer).toHaveLength(2);
+  if (outcome !== 'HTTP 503') {
+    await expect(error).toHaveAttribute('data-error-code', 'CONTRACT_MISMATCH');
+    await expect(error).toContainText('پاسخ فهرست کالا و خدمت معتبر نیست و نمایش داده نمی‌شود.');
+    await expect(page.getByRole('main').getByRole('link', { name: /تلاش دوباره/ })).toHaveCount(0);
+    await expect(page.locator('a[href*="retryContext"]')).toHaveCount(0);
+  } else {
+    await expect(error).toHaveAttribute('data-error-code', 'UPSTREAM_503');
+    await expect(error).toContainText('فهرست کالا و خدمت در دسترس نیست.');
+    await expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL((await retry.getAttribute('href')) ?? '', LAYOUT_ORIGIN);
+    expect(url.origin + url.pathname).toBe(LAYOUT_ORIGIN + '/marketplace');
+    expect(url.username + url.password + url.hash).toBe('');
+    const expected = { ...search, quantity: '15', ctx, retryContext: expect.any(String) };
+    expect(url.searchParams.size).toBe(Object.keys(expected).length);
+    expect(Object.fromEntries(url.searchParams)).toEqual(expected);
+    expect(url.searchParams.get('retryContext')).toBeTruthy();
+
+    await retry.click();
+    await expect(table.locator('tbody tr')).toHaveCount(1);
+    await expect(table.getByRole('link')).toHaveAttribute(
+      'href',
+      `/marketplace/${PRODUCT}?sort=${search.sort}&quantity=15&ctx=${ctx}`,
+    );
+    await expect(table.getByText('ناموجود برای سفارش')).toBeVisible();
+    await expect(error).toHaveCount(0);
+    await expect(retry).toHaveCount(0);
+    await expect(q).toHaveValue(search.q);
+    await expect(category).toHaveValue(search.category);
+    await expect(quantity).toHaveValue('15');
+    await expect(sort).toHaveValue(search.sort);
+    await expect(limit).toHaveValue(search.limit);
+    await expectRtlLayout(page, width);
+    expect(sentReferrer).toHaveLength(3);
+    expect(sentReferrer[2]).toBe(false);
+  }
+  expect(blocked).toEqual([]);
+  expect(browserErrors.get(page)).toEqual([]);
+}
+
+for (const width of [390, 1280]) {
+  test.describe(`read-only review at ${width} px`, () => {
+    test.use({
+      viewport: { width, height: 800 },
+      isMobile: width === 390,
+      hasTouch: width === 390,
+      serviceWorkers: 'block',
+    });
+
+    if (parts) {
+      for (const outcome of catalogueCases) {
+        test(`buyer catalogue handles ${outcome}`, async ({ page }) => {
+          await checkBuyerCatalogue(page, width, outcome);
+        });
+      }
+    }
+
+    if (fullProfile) {
+      test('province-change-v1 stays local and requires a valid, explicit preview', async ({
+        context,
+        page,
+      }) => {
+        await installLayoutSession(context, 'platform');
+        trackBrowserErrors(page);
+        expect((await page.goto('/platform'))?.status()).toBe(200);
+        await page.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }).click();
+        const review = page.getByRole('region', { name: 'بررسی فایل طرح' });
+        const picker = review.getByLabel('انتخاب فایل طرح');
+        const preview = review.getByRole('button', { name: 'پیش‌نمایش طرح فایل' });
+        const inventory = page.getByRole('checkbox', { name: 'مدیریت موجودی انبار' });
+        const returns = page.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' });
+        const link = page.getByRole('link', { name: 'دریافت فایل طرح' });
+        await expect(review).toBeVisible();
+
+        // After hydration even a GET could disclose the file. Block and count all traffic
+        // across the context, including requests made by a new tab or a download.
+        const requests: string[] = [];
+        await context.route('**/*', (route) => {
+          requests.push(route.request().method());
+          return route.abort();
+        });
+        const plan = changeWithoutInventory();
+        const choose = (value: unknown): Promise<void> =>
+          picker.setInputFiles({
+            name: 'rasta-province-change.json',
+            mimeType: 'application/json',
+            buffer: Buffer.from(JSON.stringify(value)),
+          });
+        const expectOriginal = async (): Promise<void> => {
+          await expect(inventory).toBeChecked();
+          await expect(returns).toBeChecked();
+          await expect(link).toHaveCount(0);
+          await expect(picker).toHaveValue('');
+        };
+
+        // An invalid replacement must also revoke an already reviewed candidate.
+        await choose(plan);
+        await expect(preview).toBeEnabled();
+        for (const [invalid, message] of [
+          [{ ...plan, source: '0'.repeat(64) }, 'طرح با نمایهٔ فعلی این استان هم‌خوان نیست'],
+          [{ ...plan, modules: [...plan.modules, 'unknown-module'].sort() }, 'فایل طرح معتبر نیست'],
+          [
+            { ...plan, modules: [...plan.modules, 'return-shipments'].sort() },
+            'پیش‌نیازهای ماژول‌های این طرح کامل نیست',
+          ],
+        ] as const) {
+          await choose(invalid);
+          await expect(review.getByRole('alert')).toContainText(message);
+          await expect(preview).toHaveCount(0);
+          await expectOriginal();
+        }
+
+        await choose(plan);
+        await expect(review.getByRole('status')).toHaveText('تغییرهای فایل نسبت به وضعیت فعلی');
+        await expect(review).toContainText('مدیریت موجودی انبار');
+        await expect(review).toContainText('حمل مرجوعی قطعات');
+        await expectOriginal();
+        await expectRtlLayout(page, width);
+        await preview.click();
+        await expect(page.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toBeFocused();
+        await expect(preview).toHaveCount(0);
+        await expect(inventory).not.toBeChecked();
+        await expect(returns).not.toBeChecked();
+        await expectRtlLayout(page, width);
+        const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
+        expect(download.suggestedFilename()).toBe('rasta-province-change.json');
+        expect(await readFile(await download.path(), 'utf8')).toBe(JSON.stringify(plan));
+        await page.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }).click();
+        await expectOriginal();
+        expect(requests).toEqual([]);
+        expect(browserErrors.get(page)).toEqual([]);
+      });
+    }
   });
 }
 
