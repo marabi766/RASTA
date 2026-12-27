@@ -158,6 +158,54 @@ it('rejects a client-supplied quantity before writing a sealed quotation', async
   expect(gateway).toHaveBeenCalledTimes(1);
 });
 
+it.each(['REVISE', 'WITHDRAW'] as const)(
+  'will not rebase %s on a client-supplied revision',
+  async (operation) => {
+    const form = formFor(operation);
+    form.set('expectedRevision', '۲');
+    gateway.mockResolvedValueOnce(Response.json(rfq));
+    expect(await writeQuotation(supplier, form)).toEqual({ kind: 'INVALID' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each([
+  ['REVISE', 409, 'OPTIMISTIC_LOCK_FAILED', null],
+  ['WITHDRAW', 409, 'OPTIMISTIC_LOCK_FAILED', null],
+  ['REVISE', 422, 'BUSINESS_RULE_VIOLATION', 'QUOTATION_NOT_SUBMITTED'],
+  ['WITHDRAW', 422, 'BUSINESS_RULE_VIOLATION', 'QUOTATION_NOT_SUBMITTED'],
+] as const)(
+  'retires a stale %s on %i %s without echoing details',
+  async (operation, status, code, reason) => {
+    const message = 'private quotation details';
+    const details = reason ? [{ path: 'quotation', code: reason, message }] : undefined;
+    gateway.mockResolvedValueOnce(Response.json(rfq));
+    gateway.mockResolvedValueOnce(
+      Response.json({ code, message, details, correlationId: 'COR-1' }, { status }),
+    );
+    expect(await writeQuotation(supplier, formFor(operation))).toEqual({
+      kind: 'REFUSED',
+      reason: 'STALE_RECEIPT',
+    });
+    expect(gateway).toHaveBeenCalledTimes(2);
+  },
+);
+
+it('does not classify a different business refusal as a stale receipt by its text', async () => {
+  gateway.mockResolvedValueOnce(Response.json(rfq));
+  gateway.mockResolvedValueOnce(
+    Response.json(
+      {
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: 'QUOTATION_NOT_SUBMITTED',
+        correlationId: 'COR-1',
+      },
+      { status: 422 },
+    ),
+  );
+  expect(await writeQuotation(supplier, formFor('REVISE'))).toEqual({ kind: 'REJECTED' });
+});
+
 it.each([
   ['NEW', { ...submitted, receivedAt: beforeIssue }, false],
   ['NEW', { ...submitted, receivedAt: atClose }, false],

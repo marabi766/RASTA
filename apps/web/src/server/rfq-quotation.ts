@@ -58,9 +58,10 @@ export interface QuotationFields {
   baseline: string;
   totalQuantity: number;
 }
-export type QuotationRefusal = SessionRefusal | 'STALE_FORM' | 'WINDOW_CLOSED';
+export type QuotationRefusal = SessionRefusal | 'STALE_FORM' | 'STALE_RECEIPT' | 'WINDOW_CLOSED';
 type Refused = { kind: 'REFUSED'; reason: QuotationRefusal };
 const staleForm = { kind: 'REFUSED', reason: 'STALE_FORM' } as const;
+const staleReceipt = { kind: 'REFUSED', reason: 'STALE_RECEIPT' } as const;
 const closedWindow = { kind: 'REFUSED', reason: 'WINDOW_CLOSED' } as const;
 const noSession = { kind: 'REFUSED', reason: 'NO_SESSION' } as const;
 const unavailable = { kind: 'UNAVAILABLE' } as const;
@@ -430,7 +431,11 @@ export async function writeQuotation(
     ),
     mapping: {
       paths: {},
-      byDetailCode: { QUOTATION_WINDOW_CLOSED: closedWindow.reason },
+      byCode: { OPTIMISTIC_LOCK_FAILED: staleReceipt.reason },
+      byDetailCode: {
+        QUOTATION_NOT_SUBMITTED: staleReceipt.reason,
+        QUOTATION_WINDOW_CLOSED: closedWindow.reason,
+      },
       fallback: 'درخواست پذیرفته نشد.',
     },
   });
@@ -446,6 +451,7 @@ export async function writeQuotation(
     case 'IN_PROGRESS':
       return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
     case 'INVALID':
+      if (result.message === staleReceipt.reason) return staleReceipt;
       return result.message === closedWindow.reason ? closedWindow : { kind: 'REJECTED' };
     case 'FORBIDDEN':
       return staleForm;
