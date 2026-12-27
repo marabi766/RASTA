@@ -65,7 +65,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     'archive restore',
-    'Treat the import as incomplete. Check archive integrity and target capacity. Never resume a partial import.',
+    'Treat the entire restore as incomplete, including databases that passed readback. Never resume a partial import. Check archive integrity and target capacity.',
   ],
   [
     'tenant marker check',
@@ -131,7 +131,8 @@ export function provinceRestoreFailure({ phase, database }, cleaned = false) {
           ]
         : []),
       'After confirmed cleanup, retry all databases on a fresh empty isolated target with a new private report.',
-      'Require a fresh final report confirming both tenants in every database, all applicable transaction fingerprints, rollback checks and cleanup before considering any rehearsal restart.',
+      'For a CLI retry, keep the pinned revision and RASTA_PROVINCE_PROFILE. Replace the paths in `scripts/backup-restore-drill --report NEW_PRIVATE_REPORT --province-fixtures ORIGINAL_ARCHIVES --trusted-manifests ORIGINAL_TRUSTED_DIR`. Repeat the original --province-fault option if supplied.',
+      'Require a fresh final report confirming both tenants in every database, all applicable transaction fingerprints, rollback, recovery verification and cleanup before considering any rehearsal restart.',
     ],
   };
 }
