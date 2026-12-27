@@ -295,7 +295,7 @@ const ASSET_WARNING_RECIPIENTS = ['FLEET_MANAGER', 'ORGANIZATION_ADMIN'] as cons
 // ---------------------------------------------------------------------------
 
 /** Bumped whenever any template's text changes, so a delivery can name what it rendered. */
-export const TEMPLATE_CATALOGUE_VERSION = 6;
+export const TEMPLATE_CATALOGUE_VERSION = 7;
 
 const insuranceExpiringTemplate: InAppTemplate = {
   key: 'insurance.expiring.in-app',
@@ -1998,7 +1998,8 @@ export const FUNDS_RELEASED_RULE: NotificationRule<z.infer<typeof fundsReleasedP
       variable: 'resolution',
       labels: new Map([
         ['RELEASED', 'وجه رزروشدهٔ کیف پول آزاد شد'],
-        ['REFUNDED', 'وجه رزروشده به موجودی کیف پول بازگشت'],
+        // Both a successful and a declined PAY_ refund close the hold. Neither implies a credit.
+        ['REFUNDED', 'رزرو وجه در کیف پول سازمان پایان یافت'],
       ]),
     },
   },
