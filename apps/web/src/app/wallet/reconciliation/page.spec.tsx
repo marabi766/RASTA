@@ -475,6 +475,101 @@ function follow(html: string, label: string, target: string): Record<string, str
   return Object.fromEntries(url.searchParams);
 }
 
+describe('scoped previous refund pages', () => {
+  const path = '/wallet/reconciliation';
+  const middle = {
+    ...refundPage,
+    items: refundPage.items.map((row, i) => ({
+      ...row,
+      id: 'PRT_PAY-MID-' + i,
+      paymentIntentId: 'PAY-MID-' + i,
+    })),
+    nextCursor: 'PRT_PAY-MID-9',
+  };
+
+  async function traverse() {
+    const filters = { ctx: pageContext(actor), kind: 'REFUND', awaitingReview: 'true' };
+    reviewResponse = refundPage;
+    const start = await render(filters);
+    expect(start).not.toContain('صفحهٔ قبل');
+    const second = paging(start);
+    reviewResponse = middle;
+    const third = paging(await render(second));
+    reviewResponse = refundOnly;
+    return { filters, second, third };
+  }
+
+  it('walks three pages, returns from a case and steps back using only scoped GETs', async () => {
+    const { filters, second, third } = await traverse();
+    const last = await render(third);
+    expect(last).toContain('PAY-A-0');
+    expect(getFormFields(last, 'تازه‌سازی از ابتدای صف')).toEqual(filters);
+    expect(getFormFields(last, 'فیلتر نوع بازپرداخت')).toEqual({
+      ctx: filters.ctx,
+      awaitingReview: 'true',
+    });
+    expect(getFormFields(last, 'فیلتر صف بازپرداخت‌ها')).toEqual({
+      ctx: filters.ctx,
+      kind: 'REFUND',
+    });
+    const opened = await render(selected(last), true);
+    const resume = follow(opened, 'ادامهٔ رسیدگی در زبانهٔ جدید', path);
+    expect(resume).toEqual(third);
+    const back = follow(await render(resume), 'صفحهٔ قبل', path);
+    expect(back).toEqual(second);
+    reviewResponse = middle;
+    const earlier = await render(back);
+    expect(earlier).toContain('PAY-MID-0');
+    expect(requests.at(-2)?.url.search).toBe(
+      '?limit=10&awaitingReview=true&kind=REFUND&cursor=' + refundPage.nextCursor,
+    );
+    const firstPage = follow(earlier, 'صفحهٔ قبل', path);
+    expect(firstPage).toEqual(filters);
+    reviewResponse = refundPage;
+    expect(await render(firstPage)).toContain('PAY-FIRST-0');
+    expect(requests.every(({ init }) => init.method === 'GET')).toBe(true);
+  });
+
+  it('rejects altered filters, substituted boundaries and expired previous cursors before reads', async () => {
+    const { second, third } = await traverse();
+    const back = follow(await render(third), 'صفحهٔ قبل', path);
+    const count = requests.length;
+    const changes: Record<string, string>[] = [
+      { kind: 'UNCREDITED_REFUND' },
+      { awaitingReview: 'false' },
+      { cursor: second.cursor },
+      { queueTrail: 'bad' },
+    ];
+    for (const change of changes) {
+      const stale = await render({ ...third, ...change });
+      expect(stale).toContain('دیگر معتبر نیست');
+      expect(stale).not.toContain('صفحهٔ قبل');
+    }
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60_000);
+    try {
+      expect(await render(back)).toContain('دیگر معتبر نیست');
+    } finally {
+      now.mockRestore();
+    }
+    expect(requests).toHaveLength(count);
+  });
+
+  it('withholds previous links and case data after denial or an organization switch', async () => {
+    const { third } = await traverse();
+    status = 403;
+    const denied = await render(third);
+    expect(denied).toContain('دسترسی ندارید');
+    expect(denied).not.toMatch(/صفحهٔ قبل|queueTrail|PAY-|<form/);
+    const count = requests.length;
+    actor = session('ORG-B');
+    expect(await render({ ...third, ctx: pageContext(actor) })).toContain('دیگر معتبر نیست');
+    actor = session('ORG-A', ['OPERATOR']);
+    expect(await render(third)).toContain('دسترسی ندارید');
+    expect(requests).toHaveLength(count);
+    expect(requests.every(({ init }) => init.method === 'GET')).toBe(true);
+  });
+});
+
 async function offPageReview(): Promise<Record<string, string>> {
   reviewResponse = refundPage;
   const next = paging(
