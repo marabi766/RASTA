@@ -48,7 +48,10 @@ import {
   type ApprovalObservationRepository,
 } from '../src/purchase-order/approval-observation';
 import { approvalDetailSchema } from '../src/purchase-order/approver-inbox';
-import { ApproverInboxController } from '../src/purchase-order/approver-inbox.controller';
+import {
+  ApproverInboxReadController,
+  ApprovalObservationController,
+} from '../src/purchase-order/approver-inbox.controller';
 import { approverInboxProvider } from '../src/purchase-order/approver-inbox.providers';
 import { BuyerApprovalStatusController } from '../src/purchase-order/approval-status.controller';
 import { approvalStatusProvider } from '../src/purchase-order/approval-status.providers';
@@ -135,7 +138,8 @@ async function isolated(
     controllers: [
       BuyerApprovalStatusController,
       PurchaseOrderController,
-      ApproverInboxController,
+      ApproverInboxReadController,
+      ApprovalObservationController,
       ApprovalDecisionController,
     ],
     providers: [
@@ -318,10 +322,10 @@ function observation(id: string, authorityOrganizationId: string, issuer: string
   return { scope, caller };
 }
 
-it('isolated wiring resolves only the signed observation and keeps production routes closed', async () => {
+it('isolated wiring resolves only the signed observation and keeps production commands closed', async () => {
   for (const controller of [
     PurchaseOrderController,
-    ApproverInboxController,
+    ApprovalObservationController,
     ApprovalDecisionController,
   ])
     expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(controller);
@@ -984,7 +988,10 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
       api,
       actor(authorities[0], [reviewerRole], { rastaUserId: 'USR_FIRST' }),
     );
-    await production.get(path).expect(404);
+    const pending = await production
+      .get(path)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200);
     await production.post(path + '/observation', {}).expect(404);
     const changedReason = 'دلیل متفاوت';
     const reviewer = signedReviewer(http, token, issuer, approvalId);
@@ -997,6 +1004,7 @@ async function signedRound(outcome: 'APPROVED' | 'REJECTED'): Promise<void> {
       outcome === 'REJECTED' ? reject : grant,
     );
     const terms = await first.observe();
+    expect(pending.body).toStrictEqual({ approvalId, currentStepOrder: 1, terms });
     expect(terms).toMatchObject({ organizationId, rfqId: id, amountMinor, unitPriceMinor });
     const checkState = async (status: 'PENDING' | typeof outcome): Promise<void> => {
       const cursor = status === 'PENDING' ? 2 : null;

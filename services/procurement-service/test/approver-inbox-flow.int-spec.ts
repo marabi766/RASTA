@@ -18,24 +18,30 @@ import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
 import { ulid } from 'ulid';
 import type { ProcurementEnv } from '../src/config/env';
+import { buildProcurementOpenApiDocument } from '../src/openapi/document';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { recordApprovalRequest } from '../src/purchase-order/approval-request';
 import { createEnqueueRequestAudit } from '../src/purchase-order/approval-request-audit';
 import { approvalDetailSchema } from '../src/purchase-order/approver-inbox';
-import { ApproverInboxController } from '../src/purchase-order/approver-inbox.controller';
+import {
+  ApproverInboxReadController,
+  ApprovalObservationController,
+} from '../src/purchase-order/approver-inbox.controller';
 import {
   approverInboxProvider,
   approvalObservationProvider,
 } from '../src/purchase-order/approver-inbox.providers';
 import { frozenEvaluation } from '../src/rfq/evaluation-record';
 import type { RfqKeyProvider } from '../src/rfq/key-provider';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { ENV, RFQ_KEY_PROVIDER } from '../src/tokens';
 import { rfqViewSchema } from '../src/rfq/dto';
 import { RfqEvidenceClient } from '../src/rfq/rfq-evidence.client';
 import { useProcurementBodyParser } from '../src/shared/body-parser';
 import { actor, client, key } from './api-helpers';
 import { cleanup, newOrganizationId } from './helpers';
+import { responseSchemaOf, validateBody } from './openapi-body';
 import { HOUR, startRfqApi, type RfqHarness } from './rfq-helpers';
 
 const unitPriceMinor = '9007199254740993';
@@ -62,7 +68,7 @@ function selector(organizationId: string) {
 
 async function isolated(resolve: (token: InjectionToken) => unknown): Promise<INestApplication> {
   const module = await Test.createTestingModule({
-    controllers: [ApproverInboxController],
+    controllers: [ApproverInboxReadController, ApprovalObservationController],
     providers: [
       AllExceptionsFilter,
       ...[...approverInboxProvider.inject, AUTH_OPTIONS].map((provide) => ({
@@ -280,10 +286,13 @@ it('binds one PostgreSQL observation to the authorized HTTP review and rejects f
     const authority = h.org();
     const foreign = h.org();
     const token = actor(authority, [role], { rastaUserId: 'USR_APPROVER' });
-    await client(api, token).get(path).expect(404);
+    const inbox = client(api, token);
+    await inbox.get(path).expect(200, { items: [], nextCursor: null });
     app = await isolated((provide) => api.app.get<unknown>(provide));
     const reviewer = client({ app }, token);
-    const outsider = client({ app }, actor(foreign, [role], { rastaUserId: 'USR_FOREIGN' }));
+    const foreignToken = actor(foreign, [role], { rastaUserId: 'USR_FOREIGN' });
+    const foreignInbox = client(api, foreignToken);
+    const outsider = client({ app }, foreignToken);
     const expected = await pendingApproval(h, suppliers, authority);
     const { approvalId, terms } = expected;
     const { organizationId, rfqId } = terms;
@@ -297,18 +306,26 @@ it('binds one PostgreSQL observation to the authorized HTTP review and rejects f
       FROM purchase_order_approval_observation
       WHERE organization_id=${organizationId} AND rfq_id=${rfqId} AND approval_id=${approvalId}`;
 
-    await reviewer
+    const list = await inbox
       .get(path)
       .expect('Cache-Control', 'private, no-store')
       .expect(200, { items: [expected], nextCursor: null });
-    const response = await reviewer
+    const response = await inbox
       .get(detail)
       .expect('Cache-Control', 'private, no-store')
       .expect(200);
+    const document = buildProcurementOpenApiDocument(api.app);
+    for (const [route, result] of [
+      [path, list],
+      [path + '/{id}', response],
+    ] as const) {
+      const schema = responseSchemaOf(document, 'GET', route, result.status);
+      expect(validateBody(document, schema, result.body)).toEqual([]);
+    }
     const reviewed = approvalDetailSchema.parse(response.body);
     expect(reviewed).toStrictEqual(expected);
     expectNotDisclosed(reviewed, [answer, 'USR_SELECTOR']);
-    await outsider.get(path).expect(200, { items: [], nextCursor: null });
+    await foreignInbox.get(path).expect(200, { items: [], nextCursor: null });
     const reviewKey = key();
     const refusals = new Map<string, object[]>();
     async function refused(call: request.Test, tenant: string, actorId: string): Promise<void> {
@@ -338,8 +355,21 @@ it('binds one PostgreSQL observation to the authorized HTTP review and rejects f
       refusals.set(tenant, entries);
     }
 
-    await refused(outsider.get(detail), foreign, 'USR_FOREIGN');
+    await refused(foreignInbox.get(detail), foreign, 'USR_FOREIGN');
     await refused(outsider.post(observe, reviewed), foreign, 'USR_FOREIGN');
+    // Keep the signed token and the pending row, but remove the live step role.
+    const revoked = jest.spyOn(api.get(OpeningMemberships), 'read').mockResolvedValue({
+      asOf: (await h.clock.now(db)).toISOString(),
+      memberships: [{ organizationId: authority, roles: ['ORGANIZATION_ADMIN'] }],
+    });
+    try {
+      await refused(inbox.get(path), authority, 'USR_APPROVER');
+      await refused(inbox.get(detail), authority, 'USR_APPROVER');
+      expect(revoked).toHaveBeenCalledTimes(2);
+      expect(revoked).toHaveBeenCalledWith('USR_APPROVER');
+    } finally {
+      revoked.mockRestore();
+    }
     const wrongRole = client(
       { app },
       actor(authority, ['ORGANIZATION_ADMIN'], { rastaUserId: 'USR_OTHER' }),

@@ -19,6 +19,7 @@ import {
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiParam,
   ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
@@ -37,6 +38,7 @@ import {
 } from './approval-observation';
 import {
   approvalDetailSchema,
+  approverInboxSchema,
   getApproverInboxDetail,
   listApproverInbox,
   type ApprovalDetail,
@@ -44,18 +46,16 @@ import {
   type ApproverInboxDependencies,
 } from './approver-inbox';
 
-// ADR-070 §6. Keep out of the production module until storage and refusal audit are wired.
 export const APPROVER_INBOX_DEPENDENCIES = Symbol('APPROVER_INBOX_DEPENDENCIES');
+const INBOX_ROOT = { path: 'purchase-order-approvals', version: '1' };
 
 @ApiTags('purchase-order-approvals')
 @UseGuards(RfqEnabledGuard)
-@Controller({ path: 'purchase-order-approvals', version: '1' })
-export class ApproverInboxController {
+@Controller(INBOX_ROOT)
+export class ApproverInboxReadController {
   constructor(
     @Inject(APPROVER_INBOX_DEPENDENCIES)
     private readonly dependencies: ApproverInboxDependencies,
-    @Inject(APPROVAL_OBSERVATIONS)
-    private readonly observations: ApprovalObservationRepository,
   ) {}
 
   @Get()
@@ -66,14 +66,18 @@ export class ApproverInboxController {
     summary: 'List pending steps for the authenticated approval authority',
     description: 'Omit both parameters on the first page. Send both fields of nextCursor together.',
   })
-  @ApiQuery({ name: 'approvalId', type: String, required: false })
+  @ApiQuery({
+    name: 'approvalId',
+    schema: toJsonSchema(approvalDetailSchema.shape.approvalId),
+    required: false,
+  })
   @ApiQuery({
     name: 'organizationId',
-    type: String,
+    schema: toJsonSchema(approvalDetailSchema.shape.terms.shape.organizationId),
     required: false,
     description: 'Buyer cursor position only. The authority comes from the authenticated context.',
   })
-  @ApiOkResponse({ description: 'Authorized approval terms and a nullable nextCursor.' })
+  @ApiOkResponse({ schema: toJsonSchema(approverInboxSchema) })
   list(@Query() query: Record<string, unknown>): Promise<ApproverInbox> {
     // Preserve duplicates and unknown fields for strict validation and refusal audit.
     return listApproverInbox(this.dependencies, Object.keys(query).length ? query : undefined);
@@ -86,6 +90,7 @@ export class ApproverInboxController {
     operationId: 'getPurchaseOrderApproval',
     summary: 'Read frozen purchase order terms for the current approval authority',
   })
+  @ApiParam({ name: 'id', schema: toJsonSchema(approvalDetailSchema.shape.approvalId) })
   @ApiOkResponse({ schema: toJsonSchema(approvalDetailSchema) })
   @ApiNotFoundResponse({ description: 'No visible pending approval for this ID.' })
   detail(
@@ -94,6 +99,19 @@ export class ApproverInboxController {
   ): Promise<ApprovalDetail> {
     return getApproverInboxDetail(this.dependencies, id, query);
   }
+}
+
+// ADR-070 §6. Observation is a write and remains confined to the isolated workflow fixtures.
+@ApiTags('purchase-order-approvals')
+@UseGuards(RfqEnabledGuard)
+@Controller(INBOX_ROOT)
+export class ApprovalObservationController {
+  constructor(
+    @Inject(APPROVER_INBOX_DEPENDENCIES)
+    private readonly dependencies: ApproverInboxDependencies,
+    @Inject(APPROVAL_OBSERVATIONS)
+    private readonly observations: ApprovalObservationRepository,
+  ) {}
 
   @Post(':id/observation')
   @RequirePlatformUserId()

@@ -40,6 +40,11 @@ import {
   BUYER_APPROVAL_STATUS_DEPENDENCIES,
   BuyerApprovalStatusController,
 } from '../purchase-order/approval-status.controller';
+import { approvalDetailSchema, approverInboxSchema } from '../purchase-order/approver-inbox';
+import {
+  APPROVER_INBOX_DEPENDENCIES,
+  ApproverInboxReadController,
+} from '../purchase-order/approver-inbox.controller';
 import { AggregationRfqController, RfqController } from '../rfq/rfq.controller';
 import { QuotationController } from '../quotation/quotation.controller';
 import { QuotationService } from '../quotation/quotation.service';
@@ -108,6 +113,14 @@ const cursorPageOf = (item: z.ZodTypeAny) =>
 const MATRIX_ENDPOINT = 'GET /v1/rfqs/{id}/evaluation';
 const PREVIEW_ENDPOINT = 'POST /v1/rfqs/{id}/purchase-order/approval-preview';
 const APPROVAL_STATUS_ENDPOINT = 'GET /v1/rfqs/{id}/purchase-order-approvals';
+const INBOX_ENDPOINT = 'GET /v1/purchase-order-approvals';
+const INBOX_DETAIL_ENDPOINT = INBOX_ENDPOINT + '/{id}';
+const PRIVATE_APPROVAL_READS = new Set([
+  PREVIEW_ENDPOINT,
+  APPROVAL_STATUS_ENDPOINT,
+  INBOX_ENDPOINT,
+  INBOX_DETAIL_ENDPOINT,
+]);
 const MATRIX_ERRORS: Record<string, string> = {
   400: 'Invalid RFQ identifier.',
   409: 'RFQ changed, lacks verified opening evidence or is outside evaluation.',
@@ -122,7 +135,17 @@ const REVIEW_ERRORS: Record<string, string> = {
   503: 'A required verification service or key is unavailable. No quotations returned.',
 };
 
+const INBOX_ERRORS = {
+  400: 'Invalid approval ID or query.',
+  403: 'RFQ disabled, platform user missing or access denied.',
+  404: 'Missing or inaccessible pending approval or authority.',
+  500: 'Approval storage, integrity or audit failure. No terms returned.',
+  503: 'Membership verification or key unavailable. No terms returned.',
+};
+
 const READ_ERRORS: Record<string, Record<string, string>> = {
+  [INBOX_ENDPOINT]: INBOX_ERRORS,
+  [INBOX_DETAIL_ENDPOINT]: INBOX_ERRORS,
   [MATRIX_ENDPOINT]: MATRIX_ERRORS,
   [REVIEW_ENDPOINT]: REVIEW_ERRORS,
   [APPROVAL_STATUS_ENDPOINT]: {
@@ -157,6 +180,8 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   [MATRIX_ENDPOINT]: { status: '200', schema: evaluationMatrixSchema },
   [PREVIEW_ENDPOINT]: { status: '200', schema: approvalPreviewSchema },
   [APPROVAL_STATUS_ENDPOINT]: { status: '200', schema: approvalStatusesSchema },
+  [INBOX_ENDPOINT]: { status: '200', schema: approverInboxSchema },
+  [INBOX_DETAIL_ENDPOINT]: { status: '200', schema: approvalDetailSchema },
   [EVALUATE_ENDPOINT]: { status: '200', schema: rfqViewSchema },
   [QUALIFY_ENDPOINT]: { status: '201', schema: evaluationResultSchema },
   [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
@@ -352,12 +377,14 @@ export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIO
     RfqQualificationController,
     RfqOpeningController,
     BuyerApprovalStatusController,
+    ApproverInboxReadController,
     QuotationController,
     AggregationSettingController,
   ],
   providers: [
     { provide: ProcurementAccess, useValue: {} },
     { provide: BUYER_APPROVAL_STATUS_DEPENDENCIES, useValue: {} },
+    { provide: APPROVER_INBOX_DEPENDENCIES, useValue: {} },
     { provide: ENV, useValue: {} },
     { provide: DemandService, useValue: {} },
     { provide: RfqQualificationService, useValue: {} },
@@ -441,7 +468,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         delete operation.responses['201'];
         operation.responses[response.status] = {
           description: 'Success',
-          ...(key === PREVIEW_ENDPOINT || key === APPROVAL_STATUS_ENDPOINT
+          ...(PRIVATE_APPROVAL_READS.has(key)
             ? {
                 headers: {
                   'Cache-Control': { schema: { type: 'string', enum: ['private, no-store'] } },
@@ -458,8 +485,6 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
           content: { 'application/json': { schema: toJsonSchema(openingProposalSchema) } },
         };
       for (const [status, description] of Object.entries(ERROR_DESCRIPTIONS)) {
-        // A route with no `{id}` names no existing row, so it cannot answer 404.
-        if (status === '404' && !path.includes('{id}')) continue;
         const readError = READ_ERRORS[key]?.[status];
         if (readError) {
           operation.responses[status] = {
@@ -468,6 +493,8 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
           };
           continue;
         }
+        // Collections have no resource to hide unless a read-specific refusal applies.
+        if (status === '404' && !path.includes('{id}')) continue;
         // Only a route with a query, a body or an Idempotency-Key can answer 400 (the id is an
         // opaque string).
         if (status === '400' && !query && !body && !idempotent) continue;

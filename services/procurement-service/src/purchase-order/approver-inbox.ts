@@ -51,7 +51,11 @@ export const approvalDetailSchema = z.strictObject({
 });
 export type ApprovalDetail = z.infer<typeof approvalDetailSchema>;
 type Cursor = z.infer<typeof cursorSchema>;
-export type ApproverInbox = { items: ApprovalDetail[]; nextCursor: Cursor | null };
+export const approverInboxSchema = z.strictObject({
+  items: z.array(approvalDetailSchema).max(PAGE_SIZE),
+  nextCursor: cursorSchema.nullable(),
+});
+export type ApproverInbox = z.infer<typeof approverInboxSchema>;
 type StoredRound = ApprovalDetail & {
   policy: PolicySnapshot;
   requester: ActorIdentity;

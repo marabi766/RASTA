@@ -80,6 +80,8 @@ import { PolicyCommands } from './policy/policy.commands';
 import { PurchaseOrderPolicies } from './policy/policy.service';
 import { BuyerApprovalStatusController } from './purchase-order/approval-status.controller';
 import { approvalStatusProvider } from './purchase-order/approval-status.providers';
+import { ApproverInboxReadController } from './purchase-order/approver-inbox.controller';
+import { approverInboxProvider } from './purchase-order/approver-inbox.providers';
 import { DemandRepository } from './demand/demand.repository';
 import { DemandService } from './demand/demand.service';
 import { AggregationSettingController } from './setting/setting.controller';
@@ -134,6 +136,11 @@ const APPROVAL_STATUS_ROUTES = {
   reads: [':id/purchase-order-approvals'],
   commands: [],
 } as const;
+const APPROVER_INBOX_ROOT = { path: 'purchase-order-approvals', version: '1' };
+const APPROVER_INBOX_ROUTES = {
+  reads: ['/', ':id'],
+  commands: [],
+} as const;
 
 function denyDisabledRfq(): never {
   throw RastaError.forbidden(MODULE_DISABLED);
@@ -179,18 +186,29 @@ class DisabledRfqController {
   }
 }
 
+@ApiExcludeController()
+@Controller(APPROVER_INBOX_ROOT)
+class DisabledApproverInboxController {
+  @RequirePlatformUserId()
+  @Get([...APPROVER_INBOX_ROUTES.reads])
+  denyRead(): never {
+    return denyDisabledRfq();
+  }
+}
+
 const evidenceDependencies = [InternalTokenService] as const;
 
 // Keep enabled bindings aligned with the disabled HTTP surface. A decorated
 // class alone can be empty, point to the wrong operation or bypass a guard.
 function hasRfqRoutes(
   controller: Type,
-  routes: typeof OPENING_ROUTES | typeof EVALUATION_ROUTES | typeof APPROVAL_STATUS_ROUTES,
+  routes: { readonly reads: readonly string[]; readonly commands: readonly string[] },
+  root = RFQ_ROOT,
 ): boolean {
   if (
     Reflect.getMetadata(CONTROLLER_WATERMARK, controller) !== true ||
-    Reflect.getMetadata(PATH_METADATA, controller) !== RFQ_ROOT.path ||
-    Reflect.getMetadata(VERSION_METADATA, controller) !== RFQ_ROOT.version
+    Reflect.getMetadata(PATH_METADATA, controller) !== root.path ||
+    Reflect.getMetadata(VERSION_METADATA, controller) !== root.version
   )
     return false;
 
@@ -209,7 +227,7 @@ function hasRfqRoutes(
       metadata.getAllAndOverride(ALLOW_SERVICE_KEY, targets) ||
       metadata.getAllAndOverride(SKIP_TENANT_SCOPE_KEY, targets) ||
       metadata.getAllAndOverride(REQUIRE_PLATFORM_USER_ID_KEY, targets) !== true ||
-      (metadata.get(VERSION_METADATA, handler) ?? RFQ_ROOT.version) !== RFQ_ROOT.version
+      (metadata.get(VERSION_METADATA, handler) ?? root.version) !== root.version
     )
       return false;
     const paths: unknown = Reflect.getMetadata(PATH_METADATA, handler);
@@ -239,6 +257,7 @@ function completeRegistration(
     ENV,
     ProcurementSelection,
     approvalStatusProvider.provide,
+    approverInboxProvider.provide,
     SUPPLIER_STANDING,
     SupplierStandingClient,
     QuotationRepository,
@@ -270,6 +289,7 @@ function completeRegistration(
     hasRfqRoutes(registration.openingController, OPENING_ROUTES) &&
     hasRfqRoutes(registration.evaluationController, EVALUATION_ROUTES) &&
     hasRfqRoutes(BuyerApprovalStatusController, APPROVAL_STATUS_ROUTES) &&
+    hasRfqRoutes(ApproverInboxReadController, APPROVER_INBOX_ROUTES, APPROVER_INBOX_ROOT) &&
     (typeof evidenceToken === 'symbol' || typeof evidenceToken === 'function') &&
     !reservedTokens.has(evidenceToken) &&
     !!evidence &&
@@ -297,7 +317,7 @@ class ProcurementSelection {
     this.rfq = profile.modules.includes('rfq');
     const controllers: Type[] = [AggregationRfqController, RfqController, QuotationController];
     if (this.rfq) {
-      controllers.push(BuyerApprovalStatusController);
+      controllers.push(BuyerApprovalStatusController, ApproverInboxReadController);
       const registration = reviewedRfqRegistration(env);
       if (!registration || !completeRegistration(registration, controllers)) {
         throw new Error(INCOMPLETE_RFQ);
@@ -305,7 +325,7 @@ class ProcurementSelection {
       this.registration = registration;
       controllers.push(registration.openingController, registration.evaluationController);
     } else {
-      controllers.push(DisabledRfqController);
+      controllers.push(DisabledRfqController, DisabledApproverInboxController);
     }
     this.rfqControllers = new Set(controllers);
   }
@@ -744,6 +764,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
           registration.opening,
           registration.evaluation,
           approvalStatusProvider,
+          approverInboxProvider,
         ]
       : [
           { provide: RfqService, useValue: disabledRfqService },

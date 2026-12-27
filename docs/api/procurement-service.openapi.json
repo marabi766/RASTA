@@ -5499,6 +5499,484 @@
         ]
       }
     },
+    "/v1/purchase-order-approvals": {
+      "get": {
+        "description": "Omit both parameters on the first page. Send both fields of nextCursor together.",
+        "operationId": "listPurchaseOrderApprovals",
+        "parameters": [
+          {
+            "name": "organizationId",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                  "description": "ORG identifier"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                }
+              ]
+            },
+            "description": "Buyer cursor position only. The authority comes from the authenticated context."
+          },
+          {
+            "name": "approvalId",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": ["private, no-store"]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "approvalId": {
+                            "type": "string",
+                            "pattern": "^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+                          },
+                          "currentStepOrder": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "terms": {
+                            "type": "object",
+                            "properties": {
+                              "rfqId": {
+                                "type": "string",
+                                "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                              },
+                              "rfqVersion": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 2147483647
+                              },
+                              "quotationId": {
+                                "type": "string",
+                                "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                              },
+                              "revision": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "supplierOrganizationId": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                    "description": "ORG identifier"
+                                  },
+                                  {
+                                    "type": "string",
+                                    "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                                  }
+                                ]
+                              },
+                              "quantity": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 2147483647,
+                                "description": "The aggregation's total, frozen at issue: the quantity every quotation prices."
+                              },
+                              "unitPriceMinor": {
+                                "type": "string",
+                                "pattern": "^\\d{1,30}$",
+                                "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                              },
+                              "amountMinor": {
+                                "type": "string",
+                                "pattern": "^\\d{1,30}$",
+                                "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                              },
+                              "organizationId": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                    "description": "ORG identifier"
+                                  },
+                                  {
+                                    "type": "string",
+                                    "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                                  }
+                                ]
+                              },
+                              "matrixDigest": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{64}$"
+                              },
+                              "rank": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "tied": {
+                                "type": "boolean"
+                              },
+                              "justification": {
+                                "type": "string",
+                                "minLength": 1,
+                                "nullable": true
+                              }
+                            },
+                            "required": [
+                              "rfqId",
+                              "rfqVersion",
+                              "quotationId",
+                              "revision",
+                              "supplierOrganizationId",
+                              "quantity",
+                              "unitPriceMinor",
+                              "amountMinor",
+                              "organizationId",
+                              "matrixDigest",
+                              "rank",
+                              "tied",
+                              "justification"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": ["approvalId", "currentStepOrder", "terms"],
+                        "additionalProperties": false
+                      },
+                      "maxItems": 20
+                    },
+                    "nextCursor": {
+                      "type": "object",
+                      "properties": {
+                        "approvalId": {
+                          "type": "string",
+                          "pattern": "^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+                        },
+                        "organizationId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                              "description": "ORG identifier"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                            }
+                          ]
+                        }
+                      },
+                      "required": ["approvalId", "organizationId"],
+                      "additionalProperties": false,
+                      "nullable": true
+                    }
+                  },
+                  "required": ["items", "nextCursor"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid approval ID or query.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "RFQ disabled, platform user missing or access denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Missing or inaccessible pending approval or authority.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Approval storage, integrity or audit failure. No terms returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Membership verification or key unavailable. No terms returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List pending steps for the authenticated approval authority",
+        "tags": ["purchase-order-approvals"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/purchase-order-approvals/{id}": {
+      "get": {
+        "operationId": "getPurchaseOrderApproval",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string",
+              "pattern": "^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": ["private, no-store"]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "approvalId": {
+                      "type": "string",
+                      "pattern": "^POA_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+                    },
+                    "currentStepOrder": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "terms": {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string",
+                          "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "rfqVersion": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "quotationId": {
+                          "type": "string",
+                          "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "supplierOrganizationId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                              "description": "ORG identifier"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                            }
+                          ]
+                        },
+                        "quantity": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 2147483647,
+                          "description": "The aggregation's total, frozen at issue: the quantity every quotation prices."
+                        },
+                        "unitPriceMinor": {
+                          "type": "string",
+                          "pattern": "^\\d{1,30}$",
+                          "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                        },
+                        "amountMinor": {
+                          "type": "string",
+                          "pattern": "^\\d{1,30}$",
+                          "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                        },
+                        "organizationId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                              "description": "ORG identifier"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                            }
+                          ]
+                        },
+                        "matrixDigest": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$"
+                        },
+                        "rank": {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        "tied": {
+                          "type": "boolean"
+                        },
+                        "justification": {
+                          "type": "string",
+                          "minLength": 1,
+                          "nullable": true
+                        }
+                      },
+                      "required": [
+                        "rfqId",
+                        "rfqVersion",
+                        "quotationId",
+                        "revision",
+                        "supplierOrganizationId",
+                        "quantity",
+                        "unitPriceMinor",
+                        "amountMinor",
+                        "organizationId",
+                        "matrixDigest",
+                        "rank",
+                        "tied",
+                        "justification"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["approvalId", "currentStepOrder", "terms"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid approval ID or query.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "RFQ disabled, platform user missing or access denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Missing or inaccessible pending approval or authority.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Approval storage, integrity or audit failure. No terms returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Membership verification or key unavailable. No terms returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Read frozen purchase order terms for the current approval authority",
+        "tags": ["purchase-order-approvals"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/rfqs/{id}/quotations/mine": {
       "get": {
         "description": "Returns only receipt metadata, including withdrawal status. After request guards, a caller without supplier access to another organization’s RFQ receives 404 NOT_FOUND whether invited or not. Reads and denials are audited only for the buyer or a currently invited organization. No quotation is submitted or replayed.",

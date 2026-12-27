@@ -14,7 +14,6 @@ import {
 import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
-import { AppModule } from '../app.module';
 import type { ProcurementEnv } from '../config/env';
 import type { Prisma, Quotation, Rfq } from '../generated/prisma';
 import { WORKFLOW } from '../policy/policy.state-machine';
@@ -29,7 +28,11 @@ import {
 } from './approval-decision-target';
 import { APPROVAL_OBSERVATIONS, type ApprovalObservationRepository } from './approval-observation';
 import type { ApproverInboxDependencies } from './approver-inbox';
-import { APPROVER_INBOX_DEPENDENCIES, ApproverInboxController } from './approver-inbox.controller';
+import {
+  APPROVER_INBOX_DEPENDENCIES,
+  ApproverInboxReadController,
+  ApprovalObservationController,
+} from './approver-inbox.controller';
 
 const path = '/v1/purchase-order-approvals';
 const authority = 'ORG-AUTHORITY';
@@ -300,7 +303,7 @@ describe('isolated purchase order approver inbox', () => {
       verify: async () => ({ callerService: 'test-service', organizationId: authority }),
     };
     const module = await Test.createTestingModule({
-      controllers: [ApproverInboxController],
+      controllers: [ApproverInboxReadController, ApprovalObservationController],
       providers: [
         { provide: APPROVAL_OBSERVATIONS, useValue: repository },
         { provide: APPROVER_INBOX_DEPENDENCIES, useValue: dependencies },
@@ -334,8 +337,14 @@ describe('isolated purchase order approver inbox', () => {
   });
   afterAll(async () => app.close());
 
-  it('stays out of the production module', () => {
-    expect(Reflect.getMetadata('controllers', AppModule)).not.toContain(ApproverInboxController);
+  it('returns an empty private page without recording an observation', async () => {
+    query.mockResolvedValueOnce([]);
+    await get()
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { items: [], nextCursor: null });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(appendOnce).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
   });
 
   it('binds concurrent reviews once and resolves the original after the inbox advances', async () => {
