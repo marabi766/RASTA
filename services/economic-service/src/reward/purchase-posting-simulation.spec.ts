@@ -583,6 +583,10 @@ describe('isolated purchase posting simulation', () => {
       const history = (cursor?: string) =>
         runWithContext(buyer, () => fresh.myHistory({ cursor, limit: 1 }));
       expect(history()).toStrictEqual(page);
+      const compensated = () =>
+        runWithContext(buyer, () => fresh.myHistory({ compensatedOnly: true, limit: 1 }));
+      expect(compensated()).toStrictEqual({ items: page.items });
+      expect(db.$queryRaw).not.toHaveBeenCalled();
       const totals = { originalPoints: '7', compensationPoints: '0', netPoints: '7' };
       expect(history(page.nextCursor)).toStrictEqual({
         items: [{ orderId: last.purchase.orderId, ...totals }],
@@ -604,6 +608,7 @@ describe('isolated purchase posting simulation', () => {
         ]),
       ).toEqual([{ addedPoints: 0 }, { addedPoints: 0 }, { addedPoints: 0 }]);
       expect(await offset.compensate(organizationId, caseId)).toBe(0);
+      expect(compensated()).toStrictEqual({ items: page.items });
       expect(original.read).toHaveBeenCalledTimes(1);
       for (const { scope, checkpoint } of entries)
         expect(fresh.checkpoint(scope)).toStrictEqual(checkpoint);
@@ -849,6 +854,7 @@ describe('isolated purchase posting simulation', () => {
         { limit: 101 },
         { limit: 1.5 },
         { sortDir: 'desc' },
+        { compensatedOnly: true },
         { cursor: other.orderId },
         { cursor: suppressed.orderId },
         { cursor: 'invalid' },
@@ -907,6 +913,7 @@ describe('isolated purchase posting simulation', () => {
         { userId },
         { settlementId: applied.settlementId },
         { sortDir: 'desc' },
+        { compensatedOnly: true },
         { cursor: second.orderId },
         { cursor: 'invalid' },
         { limit: 0 },
@@ -1111,6 +1118,14 @@ describe('isolated purchase posting simulation', () => {
         5n,
         0n,
       ]);
+      const newest = (cursor?: string) =>
+        runWithContext(buyer, () =>
+          handler.myHistory({ compensatedOnly: true, sortDir: 'desc', limit: 1, cursor }),
+        );
+      const head = newest();
+      expect(head.nextCursor).toBe(fourth.orderId);
+      expect(newest(head.nextCursor).items.map((item) => item.orderId)).toEqual([first.orderId]);
+      expect(() => newest(second.orderId)).toThrow('Request validation failed');
 
       const fifth = { ...first, orderId: 'ORD_00000000000000000000000005' };
       expect(await handler.simulate(fifth)).toBe(5);
@@ -1130,6 +1145,10 @@ describe('isolated purchase posting simulation', () => {
         (order) => handler.statement(purchase(order))?.compensationPoints,
       );
       expect(offsets).toEqual([-5n, -5n, 0n, -5n, 0n]);
+      // The late offset moves the fourth posting's index, never its order ID cursor.
+      expect(newest()).toStrictEqual(head);
+      expect(newest(head.nextCursor).nextCursor).toBe(second.orderId);
+      expect(newest(second.orderId).items.map((item) => item.orderId)).toEqual([first.orderId]);
     }));
 
   it('recovers missed deliveries across an outage and races event replay without financial writes', () =>
@@ -1394,6 +1413,7 @@ describe('isolated purchase posting simulation', () => {
       expect(history({})).toStrictEqual({ items: [] });
       for (const order of [third, peer, first]) expect(await handler().simulate(order)).toBe(5);
       expect(await handler().simulate(suppressed)).toBe(0);
+      expect(history({ compensatedOnly: true })).toStrictEqual({ items: [] });
       const awarded = { originalPoints: '5', compensationPoints: '0', netPoints: '5' };
       const page = history({ limit: 1 });
       expect(page).toStrictEqual({
@@ -1449,6 +1469,17 @@ describe('isolated purchase posting simulation', () => {
       });
       expect(history({ sortDir: 'desc' })).toStrictEqual({ items: [reversedItem, ...page.items] });
       expect(history({})).toStrictEqual({ items: [...page.items, reversedItem] });
+      expect(history({ compensatedOnly: false })).toStrictEqual(history({}));
+      expect(history({ compensatedOnly: true })).toStrictEqual({ items: [reversedItem] });
+      expect(history({ compensatedOnly: true, cursor: first.orderId })).toStrictEqual({
+        items: [],
+      });
+      expect(() => history({ compensatedOnly: 'false' })).toThrow('Request validation failed');
+      expect(() =>
+        runWithContext(foreign, () =>
+          handler().myHistory({ compensatedOnly: true, cursor: first.orderId }),
+        ),
+      ).toThrow('Request validation failed');
       expect(history({ cursor: first.orderId })).toStrictEqual({ items: [] });
       expect(query).not.toHaveBeenCalled();
     }));
@@ -1561,11 +1592,17 @@ describe('isolated purchase posting simulation', () => {
       expect(handler().statement(purchase)).toEqual(opening);
 
       expect(personal()).toStrictEqual(awarded);
+      const compensated = () =>
+        runWithContext(buyer, () => handler().myHistory({ compensatedOnly: true }));
+      expect(compensated()).toStrictEqual({ items: [] });
       snapshot = full;
       const results = await Promise.all([reversalId, sibling, reversalId].map(compensate));
       expect(results.sort()).toEqual([0, 0, 2]);
       expect(await compensate(sibling)).toBe(0);
       expect(personal()).toStrictEqual({ ...awarded, compensationPoints: '-16', netPoints: '0' });
+      expect(compensated()).toStrictEqual({
+        items: [{ orderId: first.orderId, ...awarded, compensationPoints: '-16', netPoints: '0' }],
+      });
       const closing = {
         ...opening,
         compensationPoints: -16n,

@@ -57,7 +57,10 @@ import {
 } from './issuance-posting-simulation';
 import { scoreParticipation } from './participation';
 import { ParticipationService } from './participation.service';
-import { PurchasePostingSimulation } from './purchase-posting-simulation';
+import {
+  purchaseHistoryDefaultLimit,
+  PurchasePostingSimulation,
+} from './purchase-posting-simulation';
 import { recognise } from './recognition';
 import { RecognitionService } from './recognition.service';
 import { RewardController } from './reward.controller';
@@ -973,7 +976,6 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
   const enabled = profile('parts', 'rewards');
   const orderId = 'ORD_00000000000000000000000001';
   const scope = { organizationId: tenantA, userId: 'USR-BUYER', orderId };
-  const settlementId = orderId.replace('ORD', 'STL');
   const ruleId = `RWR_${'1'.repeat(26)}`;
   let harness: Awaited<ReturnType<typeof start>>;
   let simulation: PurchasePostingSimulation;
@@ -1009,6 +1011,28 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
   afterEach(async () => {
     await harness.app.close();
   });
+
+  async function compensateAndReplay(reference: string, reversalId: string): Promise<void> {
+    const settlementId = reference.replace('ORD', 'STL');
+    const purchase = { ...scope, orderId: reference, settlementId };
+    const grants = simulation.reversal(purchase)?.postedGrants(purchase);
+    if (!grants) throw new Error('Expected seeded grants');
+    const target = { reversalId, orderId: reference, settlementId, status: 'APPLIED' };
+    const evidence = {
+      status: 'REVERSED',
+      cases: ['APPLIED'],
+      fullyReversed: true,
+      grants: grants.map((grant) => ({ ...grant, userId: scope.userId })),
+      evaluation: { userId: scope.userId, rules: [{ ruleId, reservedPoints: 5 }] },
+    };
+    for (const added of [1, 0]) {
+      query
+        .mockResolvedValueOnce([target])
+        .mockResolvedValueOnce([target])
+        .mockResolvedValueOnce([evidence]);
+      expect(await simulation.compensate(tenantA, reversalId)).toBe(added);
+    }
+  }
 
   it('returns only private fixture statements and rejects cursors outside the caller’s history', async () => {
     harness = await start(enabled, RewardService, undefined, simulation);
@@ -1083,12 +1107,123 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
+  it('pages older compensated purchases once in posting order past a full page of active purchases', async () => {
+    harness = await start(enabled, RewardService, undefined, simulation);
+    const principal = createSystemContext({
+      organizationId: tenantA,
+      callerService: 'economic-service',
+      correlationId: 'test-compensated-history',
+    });
+    const active = 'ORD_00000000000000000000000002';
+    const third = 'ORD_00000000000000000000000003';
+    const fourth = 'ORD_00000000000000000000000004';
+    const newer = Array.from(
+      { length: purchaseHistoryDefaultLimit },
+      (_, index) => `ORD_${String(index + 5).padStart(26, '0')}`,
+    );
+    await runWithContext(principal, async () => {
+      for (const reference of [orderId, active, third, fourth, ...newer]) {
+        expect(await simulation.simulate({ ...scope, orderId: reference })).toBe(5);
+      }
+      for (const reference of [fourth, orderId, third]) {
+        await compensateAndReplay(reference, reference.replace('ORD', 'SRV'));
+        expect(await simulation.simulate({ ...scope, orderId: reference })).toBe(0);
+      }
+    });
+    query.mockClear();
+    const buyer = harness.api('buyer');
+    const all = await buyer.post(history).send({ sortDir: 'desc' }).expect(200);
+    expect(all.body).toStrictEqual({
+      source: 'FIXTURE',
+      items: [...newer].reverse().map((id) => ({
+        orderId: id,
+        originalPoints: '5',
+        compensationPoints: '0',
+        netPoints: '5',
+      })),
+      nextCursor: newer[0],
+    });
+    await buyer
+      .post(history)
+      .send({ sortDir: 'desc', compensatedOnly: false })
+      .expect(200, all.body);
+    const offset = (id: string) => ({
+      orderId: id,
+      originalPoints: '5',
+      compensationPoints: '-5',
+      netPoints: '0',
+    });
+    const filter = { compensatedOnly: true, limit: 2, sortDir: 'desc' };
+    await buyer
+      .post(history)
+      .send(filter)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        items: [offset(fourth), offset(third)],
+        nextCursor: third,
+      });
+    await buyer
+      .post(history)
+      .send({ ...filter, cursor: third })
+      .expect(200, {
+        source: 'FIXTURE',
+        items: [offset(orderId)],
+      });
+    await buyer
+      .post(history)
+      .send({ compensatedOnly: true, limit: 1 })
+      .expect(200, {
+        source: 'FIXTURE',
+        items: [offset(orderId)],
+        nextCursor: orderId,
+      });
+    await buyer
+      .post(history)
+      .send({ compensatedOnly: true, cursor: orderId, limit: 2 })
+      .expect(200, {
+        source: 'FIXTURE',
+        items: [offset(third), offset(fourth)],
+      });
+    for (const actor of ['peer', 'other']) {
+      await harness
+        .api(actor)
+        .post(history)
+        .send(filter)
+        .expect(200, { source: 'FIXTURE', items: [] });
+    }
+    for (const [actor, cursor] of [
+      ['peer', third],
+      ['other', third],
+      ['buyer', active],
+    ] as const) {
+      const refused = await harness
+        .api(actor)
+        .post(history)
+        .send({ ...filter, cursor })
+        .expect(400);
+      expect(refused.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+      });
+      expect(refused.text).not.toContain(cursor);
+    }
+    expect(query).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
   it('rejects unauthorized history, scope overrides and invalid bounds before reading', async () => {
     const read = jest.spyOn(simulation, 'myHistory');
     harness = await start(enabled, RewardService, undefined, simulation);
     await request(harness.app.getHttpServer()).post(history).send({}).expect(401);
+    await request(harness.app.getHttpServer())
+      .post(history)
+      .send({ compensatedOnly: true })
+      .expect(401);
     for (const actor of ['no-id', 'supplier', 'auditor']) {
       await harness.api(actor).post(history).send({}).expect(403);
+      await harness.api(actor).post(history).send({ compensatedOnly: true }).expect(403);
     }
     const buyer = harness.api('buyer');
     for (const body of [
@@ -1105,10 +1240,18 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
       { sortDir: ['asc', 'desc'] },
       { sortDir: 'desc', userId: scope.userId },
       { sortDir: 'desc', organizationId: tenantB },
+      { compensatedOnly: 'true' },
+      { compensatedOnly: 1 },
+      { compensatedOnly: null },
+      { compensatedOnly: [true] },
+      { compensatedOnly: true, userId: scope.userId },
+      { compensatedOnly: true, organizationId: tenantB },
+      { compensatedOnly: true, grantId: 'not-an-input' },
     ])
       await buyer.post(history).send(body).expect(400);
     await buyer.post(history).query({ cursor: orderId }).send({}).expect(400);
     await buyer.post(history).query({ sortDir: 'desc' }).send({}).expect(400);
+    await buyer.post(history).query({ compensatedOnly: true }).send({}).expect(400);
     expect(read).not.toHaveBeenCalled();
   });
 
@@ -1130,27 +1273,7 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
         statement: { originalPoints: '5', compensationPoints: '0', netPoints: '5' },
       });
     expect(query).not.toHaveBeenCalled();
-    await runWithContext(principal, async () => {
-      const purchase = { ...scope, settlementId };
-      const grants = simulation.reversal(purchase)?.postedGrants(purchase);
-      if (!grants) throw new Error('Expected seeded grants');
-      const reversalId = `SRV_${'2'.repeat(26)}`;
-      const target = { reversalId, orderId, settlementId, status: 'APPLIED' };
-      const evidence = {
-        status: 'REVERSED',
-        cases: ['APPLIED'],
-        fullyReversed: true,
-        grants: grants.map((grant) => ({ ...grant, userId: scope.userId })),
-        evaluation: { userId: scope.userId, rules: [{ ruleId, reservedPoints: 5 }] },
-      };
-      for (const added of [1, 0]) {
-        query
-          .mockResolvedValueOnce([target])
-          .mockResolvedValueOnce([target])
-          .mockResolvedValueOnce([evidence]);
-        expect(await simulation.compensate(tenantA, reversalId)).toBe(added);
-      }
-    });
+    await runWithContext(principal, () => compensateAndReplay(orderId, `SRV_${'2'.repeat(26)}`));
     query.mockClear();
     await harness
       .api('buyer')

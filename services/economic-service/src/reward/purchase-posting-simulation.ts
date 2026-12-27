@@ -67,7 +67,9 @@ export const purchaseHistoryRequest = z.strictObject({
 // Reconciliation and persisted recovery cursors always advance in posting order.
 export const personalPurchaseHistoryRequest = purchaseHistoryRequest.extend({
   sortDir: z.enum(['asc', 'desc']).optional(),
+  compensatedOnly: z.boolean().optional(),
 });
+export type PersonalPurchaseHistoryRequest = z.input<typeof personalPurchaseHistoryRequest>;
 export type PersonalPurchaseHistory = {
   items: ({ orderId: string } & PersonalPurchaseStatement)[];
   nextCursor?: string;
@@ -76,6 +78,7 @@ const reconciliationPage = buyerSchema.extend(purchaseHistoryRequest.shape);
 const tenantPage = reconciliationPage.omit({ userId: true });
 type PostingPage = z.infer<typeof reconciliationPage> | z.infer<typeof tenantPage>;
 type PostingPosition = { buyer: number; tenant: number };
+type BuyerPostings = { ids: string[]; compensated: number[] };
 type ReconciliationResult = {
   items: ({ orderId: string } & PurchaseReconciliation)[];
   nextCursor?: string;
@@ -85,6 +88,19 @@ type ReconciliationResult = {
 
 function buyerKey(organizationId: string, userId: string): string {
   return JSON.stringify([organizationId, userId]);
+}
+
+// Offsets can arrive out of posting order. Locate the same posting for insertion,
+// replay and cursor validation without scanning the buyer's intervening orders.
+function lowerBound(positions: readonly number[], target: number): number {
+  let low = 0;
+  let high = positions.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (positions[middle] < target) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
 function personalBuyer(): z.infer<typeof buyerSchema> {
@@ -294,12 +310,14 @@ type Reversal = Pick<PurchaseReversalSimulation, keyof PurchaseReversalSimulatio
 function trackPosting(
   seed: PurchaseReversalSimulation,
   purchase: Purchase,
+  onCompensated: () => void,
 ): {
   reversal: Reversal;
   totals: () => PersonalPurchaseStatement | null;
 } {
   function project(): PersonalPurchaseStatement | null {
     const snapshot = seed.statement(purchase);
+    if (snapshot && snapshot.compensationPoints < 0n) onCompensated();
     return (
       snapshot && {
         originalPoints: snapshot.awardedPoints.toString(),
@@ -340,7 +358,7 @@ export class PurchasePostingFixtureStore {
     string,
     { orderId: string; claim: SettlementClaim; orderOrigin?: OrderOrigin }
   >();
-  private readonly postedIdsByBuyer = new Map<string, string[]>();
+  private readonly postingsByBuyer = new Map<string, BuyerPostings>();
   private readonly postedIdsByTenant = new Map<string, string[]>();
 
   // A tenant/order has exactly one frozen buyer. Bind that buyer and the entire
@@ -378,7 +396,7 @@ export class PurchasePostingFixtureStore {
     if (!scope || !canAccessPurchaseReservation(scope.organizationId)) return null;
     const { organizationId, userId, ruleId, periodKey } = scope;
     let used = 0n;
-    for (const orderId of this.postedIdsByBuyer.get(buyerKey(organizationId, userId)) ?? []) {
+    for (const orderId of this.postingsByBuyer.get(buyerKey(organizationId, userId))?.ids ?? []) {
       const order = this.orders.get(JSON.stringify([organizationId, orderId]));
       if (!order?.posted || order.userId !== userId) return null;
       const award = order.rules.get(ruleId);
@@ -407,8 +425,7 @@ export class PurchasePostingFixtureStore {
     const request = personalPurchaseHistoryRequest.safeParse(input);
     if (!request.success)
       throw RastaError.validation([{ path: 'body', message: 'Invalid purchase history request' }]);
-    const { sortDir, ...paging } = request.data;
-    const page = this.postingPage({ ...buyer, ...paging }, sortDir === 'desc');
+    const page = this.postingPage({ ...buyer, ...request.data });
     if (!page) throw invalidCursor();
     const { batch, ...continuation } = page;
     const items = batch.map((orderId) => {
@@ -591,29 +608,36 @@ export class PurchasePostingFixtureStore {
 
   /** Seed order is append-only. Replay and compensation never move an anchor. */
   private postingPage(
-    page: PostingPage,
-    newestFirst = false,
+    page: PostingPage & Pick<PersonalPurchaseHistoryRequest, 'sortDir' | 'compensatedOnly'>,
   ): { batch: string[]; nextCursor?: string } | null {
     const { organizationId, cursor, limit } = page;
-    const ids =
-      ('userId' in page
-        ? this.postedIdsByBuyer.get(buyerKey(organizationId, page.userId))
-        : this.postedIdsByTenant.get(organizationId)) ?? [];
+    const newestFirst = page.sortDir === 'desc';
+    const buyer =
+      'userId' in page
+        ? this.postingsByBuyer.get(buyerKey(organizationId, page.userId))
+        : undefined;
+    const ids = ('userId' in page ? buyer?.ids : this.postedIdsByTenant.get(organizationId)) ?? [];
+    const positions = page.compensatedOnly ? (buyer?.compensated ?? []) : undefined;
     let start = 0;
-    let end = ids.length;
+    let end = positions?.length ?? ids.length;
     if (cursor !== undefined) {
       const previous = this.orders.get(JSON.stringify([organizationId, cursor]));
       if (!previous?.position || ('userId' in page && previous.userId !== page.userId)) return null;
-      const position = 'userId' in page ? previous.position.buyer : previous.position.tenant;
-      if (ids[position] !== cursor) return null;
+      const anchor = 'userId' in page ? previous.position.buyer : previous.position.tenant;
+      if (ids[anchor] !== cursor) return null;
+      const position = positions ? lowerBound(positions, anchor) : anchor;
+      if (positions && positions[position] !== anchor) return null;
       if (newestFirst) end = position;
       else start = position + 1;
     }
 
     // Freeze the page before any reads. Only reverse the bounded copy before the anchor.
-    const batch = newestFirst
-      ? ids.slice(Math.max(0, end - limit), end).reverse()
-      : ids.slice(start, start + limit);
+    const from = newestFirst ? Math.max(0, end - limit) : start;
+    const to = newestFirst ? end : start + limit;
+    const batch = positions
+      ? positions.slice(from, to).map((position) => ids[position])
+      : ids.slice(from, to);
+    if (newestFirst) batch.reverse();
     const last = batch.at(-1);
     return end - start > limit && last ? { batch, nextCursor: last } : { batch };
   }
@@ -865,17 +889,23 @@ export class PurchasePostingFixtureStore {
     const key = JSON.stringify([organizationId, orderId]);
     // Remember reversal-first delivery so stale clearance cannot reopen it.
     let position: PostingPosition | undefined;
+    let posting: ReturnType<typeof trackPosting> | null = null;
     if (reversal) {
       const buyer = buyerKey(organizationId, userId);
-      const ids = this.postedIdsByBuyer.get(buyer) ?? [];
+      const postings = this.postingsByBuyer.get(buyer) ?? { ids: [], compensated: [] };
       const tenantIds = this.postedIdsByTenant.get(organizationId) ?? [];
-      position = { buyer: ids.length, tenant: tenantIds.length };
-      ids.push(orderId);
+      const buyerPosition = postings.ids.length;
+      position = { buyer: buyerPosition, tenant: tenantIds.length };
+      postings.ids.push(orderId);
       tenantIds.push(orderId);
-      this.postedIdsByBuyer.set(buyer, ids);
+      this.postingsByBuyer.set(buyer, postings);
       this.postedIdsByTenant.set(organizationId, tenantIds);
+      posting = trackPosting(reversal, purchase, () => {
+        const { compensated } = postings;
+        const index = lowerBound(compensated, buyerPosition);
+        if (compensated[index] !== buyerPosition) compensated.splice(index, 0, buyerPosition);
+      });
     }
-    const posting = reversal && trackPosting(reversal, purchase);
     this.orders.set(key, { userId, settlementId, rules, posted, posting, position });
   }
 }
