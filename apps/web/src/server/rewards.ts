@@ -979,6 +979,7 @@ const historySortDir = 'desc';
 const historyPurpose = 'reward-personal-purchase-history-' + historySortDir;
 const statementPurpose = 'reward-personal-purchase-statement';
 const historyLimit = 5;
+const historyFilter = z.array(z.enum(['true', 'false'])).max(1);
 const historyItem = statementTotals.safeExtend({ orderId: purchaseOrderId });
 const historyResponse = z
   .strictObject({
@@ -1006,6 +1007,7 @@ function historyActor(
   field: 'continuation' | 'refreshRef',
 ): string | null {
   const allowed = new Set<string>([CSRF_FIELD, SUBMISSION_FIELD, field]);
+  if (field === 'continuation') allowed.add('compensatedOnly');
   if (
     !session ||
     !purchaseStatementsEnabled(session) ||
@@ -1064,6 +1066,9 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
   const session = await currentSession();
   const actor = historyActor(session, form, 'continuation');
   if (!session || !actor) return { kind: 'forbidden' };
+  const filter = historyFilter.safeParse(form.getAll('compensatedOnly'));
+  if (!filter.success) return { kind: 'forbidden' };
+  const compensatedOnly = filter.data[0] === 'true';
   const secret = webServerEnv().WEB_SESSION_SECRET;
   let cursor: string | undefined;
   if (form.has('continuation')) {
@@ -1079,7 +1084,11 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
       open(
         link.sealed,
         secret,
-        z.strictObject({ actor: z.literal(actor), cursor: purchaseOrderId }),
+        z.strictObject({
+          actor: z.literal(actor),
+          compensatedOnly: z.literal(compensatedOnly),
+          cursor: purchaseOrderId,
+        }),
       );
     if (!position) return { kind: 'stale' };
     cursor = position.cursor;
@@ -1089,7 +1098,12 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
     method: 'POST',
     path: '/v1/rewards/me/purchase/history',
     idempotency: 'NONE',
-    body: { limit: historyLimit, sortDir: historySortDir, ...(cursor && { cursor }) },
+    body: {
+      limit: historyLimit,
+      sortDir: historySortDir,
+      ...(compensatedOnly && { compensatedOnly }),
+      ...(cursor && { cursor }),
+    },
     schema: historyResponse,
     mapping: { paths: {}, fallback: 'دریافت سابقهٔ آزمایشی خرید انجام نشد.' },
   });
@@ -1097,7 +1111,13 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
   if (reply.kind === 'INVALID') return { kind: 'stale' };
   if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
   const { items, nextCursor } = reply.data;
-  if (items.some((item) => item.orderId === cursor)) return { kind: 'unavailable' };
+  // The owner filters before pagination. Dropping rows locally would hide a broken page.
+  if (
+    items.some(
+      (item) => item.orderId === cursor || (compensatedOnly && item.compensationPoints === '0'),
+    )
+  )
+    return { kind: 'unavailable' };
   // The last order ID doubles as the upstream cursor. Never return it to the browser.
   const suffixLength = 6;
   return {
@@ -1117,7 +1137,7 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
         session,
         historyPurpose,
         {
-          sealed: seal({ actor, cursor: nextCursor }, secret),
+          sealed: seal({ actor, compensatedOnly, cursor: nextCursor }, secret),
         },
         purchaseLinkSeconds,
       ),

@@ -1694,6 +1694,8 @@ describe('exact purchase lookup', () => {
       expect(html).toContain('دریافت امتیازها ممکن نشد');
       expect(html).toContain('تلاش دوباره');
       expect(html).toContain('نمایش سابقهٔ آزمایشی خرید');
+      expect(html).toContain('فقط خریدهای دارای کسر امتیاز');
+      expect(html).toContain('در کل سابقهٔ آزمایشی خود');
       expect(html).toContain('صورت‌حساب امتیاز آزمایشی');
       expectNotDisclosed(html, [orderId, 'private-outage']);
       expect(transport.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(
@@ -1738,6 +1740,7 @@ describe('exact purchase lookup', () => {
       expect(disabled).toContain('دریافت امتیازها ممکن نشد');
       expect(disabled).toContain('name="orderId"');
       expect(disabled).not.toContain('سابقهٔ آزمایشی خرید');
+      expect(disabled).not.toContain('فقط خریدهای دارای کسر امتیاز');
       expect(disabled).not.toContain('صورت‌حساب امتیاز آزمایشی');
       expectNotDisclosed(disabled, [orderId, foreignOrder, 'private-outage']);
     });
@@ -1750,6 +1753,7 @@ describe('exact purchase lookup', () => {
     expect(html).toContain('جست‌وجوی امتیاز خرید');
     expect(html).not.toContain('صورت‌حساب امتیاز آزمایشی');
     expect(html).not.toContain('سابقهٔ آزمایشی خرید');
+    expect(html).not.toContain('فقط خریدهای دارای کسر امتیاز');
     const form = renderedLookup(html);
     gateway.mockClear();
     await expect(findPurchasePoints(form, 'statement')).resolves.toEqual({ kind: 'forbidden' });

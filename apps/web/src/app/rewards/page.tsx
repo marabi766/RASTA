@@ -1541,6 +1541,11 @@ export default async function RewardsPage({
       csrf={session.csrfToken}
       submission={lookupSubmission}
       loadAction={purchaseHistoryAction}
+      filterHint={
+        purchaseOutage
+          ? 'هنگام اختلال در دریافت پاداش‌ها هم می‌توانید خریدهای دارای کسر امتیاز را در کل سابقهٔ آزمایشی خود جست‌وجو کنید.'
+          : 'این گزینه خریدهایی را پیدا می‌کند که بخشی یا تمام امتیازشان کسر شده است. فیلترهای بالا روی این فهرست اثری ندارند.'
+      }
     />
   );
   const orderLookup = lookupSubmission && (
