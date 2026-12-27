@@ -1201,13 +1201,12 @@ export class RewardService {
       input.triggerEvent,
       input.occurredAt,
     );
-    const allowed = input.onlyRuleIds ? new Set(input.onlyRuleIds) : null;
-    const applicable =
-      allowed === null
-        ? applicableRules(rules, input.organizationId, input.triggerEvent, input.occurredAt)
-        : rules.filter((rule) => allowed.has(rule.id));
-
-    if (applicable.length === 0) {
+    const ruleIds =
+      input.onlyRuleIds ??
+      applicableRules(rules, input.organizationId, input.triggerEvent, input.occurredAt).map(
+        (rule) => rule.id,
+      );
+    if (ruleIds.length === 0) {
       rewardsSkippedTotal.inc({ service: SERVICE_NAME, reason: 'no_rule' });
       return [];
     }
@@ -1217,7 +1216,18 @@ export class RewardService {
     // only delay money that is owed.
     const outcomes: GrantOutcome[] = [];
     const failures: RewardGrantFailure[] = [];
-    for (const rule of applicable) {
+    // Walk the durable selection in order. Intersecting it with a partial
+    // lookup could acknowledge the event with a grant still outstanding.
+    const byId = new Map(rules.map((rule) => [rule.id, rule]));
+    for (const ruleId of new Set(ruleIds)) {
+      const rule = byId.get(ruleId);
+      if (!rule) {
+        failures.push({
+          ruleId,
+          error: RastaError.internal('An evaluated reward rule is unavailable'),
+        });
+        continue;
+      }
       try {
         outcomes.push(await workerOperation(() => this.grantOne({ ...input, userId, rule })));
       } catch (error) {
@@ -1386,12 +1396,14 @@ export class RewardService {
         const balance = await this.lockBalance(tx, input.organizationId, input.userId);
 
         // A committed grant wins over every mutable eligibility/capacity guard.
-        // Scope by the unique identity first, then validate all attribution.
-        const existing = await runUnscoped('validate a grant replay under the subject lock', () =>
+        // A settlement may reward the payee rather than the calling tenant.
+        const existing = await runUnscoped('check the grant for the explicit reward tenant', () =>
           tx.reward.findUnique({
             where: {
+              organizationId: input.organizationId,
               ruleId_sourceReference: { ruleId: rule.id, sourceReference: input.sourceReference },
             },
+            select: { organizationId: true, userId: true, triggerEvent: true },
           }),
         );
         if (existing) {

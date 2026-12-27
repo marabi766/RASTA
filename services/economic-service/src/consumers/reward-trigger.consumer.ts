@@ -1,6 +1,7 @@
 import { Logger, type OnApplicationShutdown, type OnModuleInit } from '@nestjs/common';
 import { DLQ_REASONS, type EventEnvelope, legacyParse } from '@rasta/contracts';
 import {
+  RastaError,
   WorkerBoundary,
   WorkerAbandonedError,
   assertWorkerActive,
@@ -23,6 +24,7 @@ import {
   isPermanentGrantFailure,
   type GrantOutcome,
 } from '../reward/reward.service';
+import { isoWeekWindow, periodKeyFor } from '../reward/rule-engine';
 import {
   CONSUMED_EVENTS,
   MAINTENANCE_COMPLETED_FIELDS,
@@ -256,7 +258,7 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
       const evaluation = prior ?? (await this.evaluateFirst(envelope, claim, fact));
       if (!evaluation) return this.alreadyEvaluated(envelope, claim);
 
-      if (evaluation.outcome !== 'EVALUATED' || !fact.subject) {
+      if (evaluation.outcome !== 'EVALUATED') {
         // A first NO_RULE or NO_SUBJECT evaluation committed together with its
         // processed_event. Reaching here with a prior row means a resumed one,
         // which has nothing left to do but say so.
@@ -264,7 +266,7 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
         return evaluation.outcome === 'NO_SUBJECT' ? 'SKIPPED' : undefined;
       }
 
-      const subject = fact.subject;
+      const subject = await this.subjectForGrant(envelope.eventName, claim, evaluation, fact);
       const grantContext = createSystemContext({
         correlationId: envelope.correlationId,
         organizationId: fact.organizationId,
@@ -297,6 +299,61 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
       await this.markProcessed(envelope.eventId);
       return undefined;
     });
+  }
+
+  /** A retry must finish the same user's grants in the same cap period. */
+  private async subjectForGrant(
+    eventName: string,
+    claim: Claim,
+    evaluation: Evaluation,
+    fact: ConfirmedFact,
+  ): Promise<string> {
+    if (evaluation.ruleIds.length === 0) {
+      throw RastaError.internal('An evaluated reward source has no recorded rules');
+    }
+
+    // Evaluations before ADR-047 lack both fields. Each committed grant
+    // still identifies the recipient and at least the original cap period.
+    const committed =
+      evaluation.subjectUserId === null || evaluation.occurredAt === null
+        ? await workerOperation(() =>
+            this.prisma.client.reward.findMany({
+              where: {
+                organizationId: claim.organizationId,
+                triggerEvent: eventName,
+                sourceReference: claim.sourceReference,
+                ruleId: { in: [...evaluation.ruleIds] },
+                rule: { OR: [{ organizationId: claim.organizationId }, { organizationId: null }] },
+              },
+              select: {
+                userId: true,
+                occurredAt: true,
+                periodKey: true,
+                rule: { select: { periodType: true } },
+              },
+            }),
+          )
+        : [];
+    const conflicts = committed.some((grant) => {
+      if (grant.userId !== fact.subject) return true;
+      if (grant.occurredAt) return grant.occurredAt.getTime() !== fact.occurredAt.getTime();
+      const { periodType } = grant.rule;
+      return periodType === 'WEEK'
+        ? !isoWeekWindow(fact.occurredAt).legacyKeys.includes(grant.periodKey)
+        : periodKeyFor(periodType, fact.occurredAt) !== grant.periodKey;
+    });
+    if (
+      !fact.subject ||
+      (evaluation.subjectUserId !== null && evaluation.subjectUserId !== fact.subject) ||
+      (evaluation.occurredAt && evaluation.occurredAt.getTime() !== fact.occurredAt.getTime()) ||
+      conflicts
+    ) {
+      throw new UnprocessableEventError(
+        DLQ_REASONS.SOURCE_UNCONFIRMED,
+        `The owner no longer confirms the reward evaluation for ${eventName} ${claim.sourceReference}`,
+      );
+    }
+    return fact.subject;
   }
 
   /**
@@ -584,7 +641,7 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
     if (holder === null || !resumes(holder, envelope)) return null;
     return {
       inserted: count === 1,
-      evaluation: { outcome: holder.outcome, ruleIds: holder.ruleIds },
+      evaluation: holder,
     };
   }
 
@@ -666,6 +723,8 @@ type EvaluationOutcome = 'NO_RULE' | 'NO_SUBJECT' | 'EVALUATED';
 interface Evaluation {
   outcome: string;
   ruleIds: readonly string[];
+  subjectUserId: string | null;
+  occurredAt: Date | null;
 }
 
 /**
