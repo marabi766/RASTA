@@ -244,10 +244,15 @@ async function selectLast(): Promise<Record<string, string>> {
 }
 
 function expectOnlyReads(detailCount: number, listPath = path, reviewer = actor()): void {
+  expectReadPaths(
+    [listPath, ...Array<string>(detailCount).fill(path + '/' + last.approvalId)],
+    reviewer,
+  );
+}
+
+function expectReadPaths(paths: string[], reviewer = actor()): void {
   expect(gateway.mock.calls.map(([url]) => String(url))).toEqual(
-    [listPath, ...Array<string>(detailCount).fill(path + '/' + last.approvalId)].map(
-      (p) => 'http://gateway.test:3000' + p,
-    ),
+    paths.map((p) => 'http://gateway.test:3000' + p),
   );
   for (const [, init] of gateway.mock.calls) {
     expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
@@ -820,7 +825,8 @@ describe('explicit review after detail refresh', () => {
 
   describe('decisions bound to a recorded review', () => {
     const adapter = jest.fn();
-    const url = 'http://gateway.test:3000' + path + '/' + last.approvalId + '/decision';
+    const detailPath = path + '/' + last.approvalId;
+    const url = 'http://gateway.test:3000' + detailPath + '/decision';
     const receipt = {
       approvalId: last.approvalId,
       stepOrder: last.currentStepOrder,
@@ -839,12 +845,16 @@ describe('explicit review after detail refresh', () => {
       key: string;
       review: FormData;
       back: Record<string, string>;
+      refresh: Record<string, string>;
     }> {
       const params = selected?.params ?? (await selectLast());
       gateway.mockResolvedValueOnce(Response.json(last));
       const detail = await render(params, true);
       const review = reviewForm(detail);
       const back = returnParams(detail, selected?.origin);
+      const refresh = refreshParams(detail);
+      expect(refresh).toEqual(params);
+      expect(detail.match(/به‌روزرسانی این گام/g)).toHaveLength(1);
       gateway
         .mockResolvedValueOnce(Response.json(last))
         .mockResolvedValueOnce(new Response(null, { status: 204 }))
@@ -859,7 +869,7 @@ describe('explicit review after detail refresh', () => {
       form.set('csrf', actor().csrfToken);
       form.set('proof', result.proof);
       form.set('decision', 'GRANT');
-      return { form, key, review, back };
+      return { form, key, review, back, refresh };
     }
 
     async function expectReturnAfterDecision(back: Record<string, string>): Promise<void> {
@@ -981,8 +991,75 @@ describe('explicit review after detail refresh', () => {
       expect(adapter).not.toHaveBeenCalled();
     });
 
-    it('grants only the recorded step under the original key', async () => {
-      const { form, key, back } = await recordedForm();
+    it('refreshes an unchanged pending step after a refused decision with only an authorized GET', async () => {
+      const { form, refresh, review } = await recordedForm();
+      gateway.mockResolvedValueOnce(Response.json(last));
+      adapter.mockResolvedValueOnce(
+        Response.json({ code: 'CONFLICT', message: 'conflict' }, { status: 409 }),
+      );
+      await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      expectReadPaths([detailPath]);
+      gateway.mockClear();
+
+      gateway.mockResolvedValueOnce(Response.json(last));
+      const pending = await render(refresh, true);
+      expect(reviewForm(pending).get('review')).not.toBe(review.get('review'));
+      expect(refreshParams(pending)).toEqual(refresh);
+      expect(pending).not.toMatch(/ثبت تصمیم این گام|تأیید این گام ثبت شد|سفارش خرید صادر شد/);
+      expectReadPaths([detailPath]);
+      expect(adapter.mock.calls.map(([target]) => String(target))).toEqual([url]);
+    });
+
+    it.each([
+      [200, 'گام انتخاب‌شده دیگر در دسترس نیست'],
+      [404, 'گام انتخاب‌شده دیگر در دسترس نیست'],
+      [403, 'کارتابل برای سازمان یا نقش فعلی در دسترس نیست'],
+    ] as const)(
+      'withholds the step on refresh after an unavailable decision and a %i read',
+      async (status, message) => {
+        const { form, refresh } = await recordedForm();
+        gateway.mockResolvedValueOnce(new Response(null, { status: 503 }));
+        await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        gateway.mockResolvedValueOnce(Response.json({ ...last, currentStepOrder: 4 }, { status }));
+        const html = await render(refresh);
+        withheld(html);
+        expect(html).toContain(message);
+        expect(html).not.toMatch(/به‌روزرسانی این گام|تأیید این گام ثبت شد|سفارش خرید صادر شد/);
+        expectReadPaths([detailPath, detailPath]);
+        expect(adapter).not.toHaveBeenCalled();
+      },
+    );
+
+    it('blocks reuse of the unavailable step link after switching organizations', async () => {
+      const { form, refresh } = await recordedForm();
+      gateway.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      const other = actor('ORG-B');
+      session.mockResolvedValue(other);
+      withheld(await render(refresh));
+      withheld(await render({ ...refresh, ctx: pageContext(other) }));
+      expectReadPaths([detailPath]);
+      expect(adapter).not.toHaveBeenCalled();
+    });
+
+    it('rejects expired decision proof and refresh even with a renewed session', async () => {
+      const { form, refresh } = await recordedForm();
+      jest.useFakeTimers({ now: (actor().accessTokenExpiresAt + 1) * 1000 });
+      try {
+        session.mockResolvedValue(actor());
+        await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        const html = await render(refresh);
+        withheld(html);
+        expect(html).toContain('پیوند صفحه معتبر نیست');
+        expect(gateway).not.toHaveBeenCalled();
+        expect(adapter).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('grants only the recorded step under the original key and never replays it on refresh', async () => {
+      const { form, key, back, refresh } = await recordedForm();
       gateway.mockResolvedValueOnce(Response.json(last));
       adapter.mockResolvedValueOnce(Response.json(receipt));
       await expect(submitDecision(form)).resolves.toEqual({
@@ -994,6 +1071,14 @@ describe('explicit review after detail refresh', () => {
       expect(String(target)).toBe(url);
       expect(new Headers(init.headers).get('idempotency-key')).toBe(key);
       expect(JSON.parse(init.body)).toStrictEqual({ decision: 'GRANT' });
+      gateway.mockClear();
+      gateway.mockResolvedValueOnce(Response.json({ ...last, currentStepOrder: 4 }));
+      const advanced = await render(refresh);
+      withheld(advanced);
+      expect(advanced).toContain('گام انتخاب‌شده دیگر در دسترس نیست');
+      expect(advanced).not.toMatch(/تأیید این گام ثبت شد|سفارش خرید صادر شد/);
+      expectReadPaths([detailPath]);
+      expect(adapter).toHaveBeenCalledTimes(1);
       await expectReturnAfterDecision(back);
     });
 
