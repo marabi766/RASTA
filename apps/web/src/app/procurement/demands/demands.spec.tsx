@@ -117,6 +117,7 @@ const AGGREGATION: AggregationRecord = {
 };
 
 const QUERY = { context: 'ctx-1' };
+const RETRY_LIST = 'تلاش دوباره برای خواندن فهرست نیازها';
 
 describe('the list', () => {
   it('draws each demand with its status and a link to it', () => {
@@ -176,6 +177,19 @@ describe('the list', () => {
     expect(screen.getByText('نیازهای این سازمان برای نقش شما در دسترس نیست.')).toBeTruthy();
   });
 
+  it.each([408, 429, 500])('offers a fresh GET for an unfiltered list after HTTP %i', (status) => {
+    render(
+      <DemandsScreen
+        result={{ kind: 'UNAVAILABLE', status, correlationId: 'transient' }}
+        query={QUERY}
+      />,
+    );
+    expect(screen.getByRole('link', { name: RETRY_LIST })).toHaveAttribute(
+      'href',
+      '/procurement/demands',
+    );
+  });
+
   it('a filter link starts from the first page', () => {
     render(
       <DemandsScreen
@@ -222,7 +236,89 @@ describe('buyer demand pages', () => {
     useUnresolvedStore();
   });
 
-  it.each(['list 503', 'unreadable hold'])(
+  it.each(['recovered', 400, 401, 403] as const)(
+    'keeps the filtered second-page request after an outage (%s)',
+    async (outcome) => {
+      useUnresolvedStore(memoryUnresolvedStore());
+      const first = { ...DEMAND, id: 'DMR_FIRST', note: 'برای کارگاه جنوبی' };
+      const cursor = 'second+/=&page';
+      const status = DEMAND.status;
+      const ctx = pageContext(buyer);
+      const gateway = jest
+        .mocked(callGateway)
+        .mockResolvedValueOnce({
+          data: { items: [first], nextCursor: cursor },
+          correlationId: 'first-page',
+        })
+        .mockRejectedValueOnce(new GatewayRequestError(503, 'second-page-outage'));
+      if (outcome === 'recovered') {
+        gateway.mockResolvedValueOnce({
+          data: { items: [DEMAND], nextCursor: null },
+          correlationId: 'recovered',
+        });
+      } else {
+        gateway.mockRejectedValueOnce(new GatewayRequestError(outcome, 'denied'));
+      }
+
+      const load = (params: PageParams) => DemandsPage({ searchParams: Promise.resolve(params) });
+      const view = render(await load({ status, ctx }));
+      expect(screen.getByRole('link', { name: /DMR_FIRST/ })).toBeInTheDocument();
+      const next = new URL(screen.getByRole<HTMLAnchorElement>('link', { name: 'صفحه بعد' }).href);
+      view.rerender(await load(Object.fromEntries(next.searchParams)));
+      expect(screen.getByText('second-page-outage')).toBeInTheDocument();
+      expectNotDisclosed(view.container.innerHTML, [first.id, DEMAND.id]);
+
+      const retry = new URL(screen.getByRole<HTMLAnchorElement>('link', { name: RETRY_LIST }).href);
+      expect(retry.href).toBe(next.href);
+      expect(Object.fromEntries(retry.searchParams)).toEqual({ status, cursor, ctx });
+      view.rerender(await load(Object.fromEntries(retry.searchParams)));
+      expect(screen.queryByRole('link', { name: RETRY_LIST })).toBeNull();
+      if (outcome === 'recovered') {
+        const detail = screen.getByRole<HTMLAnchorElement>('link', { name: /DMR_1/ });
+        const url = new URL(detail.href);
+        expect(url.pathname).toBe('/procurement/demands/DMR_1');
+        expect(Object.fromEntries(url.searchParams)).toEqual({ status, cursor, ctx });
+        expect(
+          screen.getByText(labels.demandStatusLabel(status), { selector: 'span' }),
+        ).toBeVisible();
+        expectNotDisclosed(view.container.innerHTML, [first.id]);
+      } else {
+        if (outcome === 403) {
+          expect(
+            screen.getByText('نیازهای این سازمان برای نقش شما در دسترس نیست.'),
+          ).toBeInTheDocument();
+        } else {
+          expect(screen.getByText('denied')).toBeInTheDocument();
+          expect(screen.getByText('فهرست نیازها خوانده نشد.')).toBeVisible();
+        }
+        expectNotDisclosed(view.container.innerHTML, [
+          first.id,
+          first.note,
+          DEMAND.id,
+          DEMAND.productId,
+          DEMAND.note!,
+        ]);
+      }
+
+      expect(gateway).toHaveBeenCalledTimes(3);
+      const requests = gateway.mock.calls.map(([request]) => request);
+      expect(requests[2]).toEqual(requests[1]);
+      for (const [index, request] of requests.entries()) {
+        expect(request.method ?? 'GET').toBe('GET');
+        expect(request.credential).toMatchObject({
+          organizationId: buyer.organizationId,
+          accessToken: buyer.accessToken,
+        });
+        const url = new URL(request.path, request.baseUrl);
+        expect(url.pathname).toBe('/v1/demand-requests');
+        expect(url.searchParams.get('status')).toBe(status);
+        expect(url.searchParams.get('cursor')).toBe(index === 0 ? null : cursor);
+      }
+      expect(submitDemand).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['list 503', 'unreadable hold', 'filtered list 503'])(
     'rechecks after %s by GET without a second write or disclosure after a switch',
     async (failure) => {
       const store = memoryUnresolvedStore();
@@ -258,35 +354,36 @@ describe('buyer demand pages', () => {
         data: { items: [original], nextCursor: null },
         correlationId: 'list',
       });
-      if (failure === 'list 503') {
+      if (failure !== 'unreadable hold') {
         gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'unavailable'));
       } else {
         gateway.mockResolvedValueOnce(empty);
         jest.spyOn(store, 'read').mockRejectedValueOnce(new UnresolvedStoreUnavailable());
       }
-      const view = render(
-        await DemandsPage({
-          searchParams: Promise.resolve({
-            ctx: pageContext(buyer),
-            status: 'LAPSED',
-            cursor: 'old',
-          }),
-        }),
-      );
-      const retry = screen.getByRole('link', { name: 'بررسی دوباره وضعیت ثبت نیاز' });
-      expect(retry).toHaveAttribute('href', '/procurement/demands');
+      const filtered = failure === 'filtered list 503';
+      const query = {
+        ctx: pageContext(buyer),
+        status: filtered ? original.status : 'LAPSED',
+        cursor: 'old',
+      };
+      const view = render(await DemandsPage({ searchParams: Promise.resolve(query) }));
+      const retry = screen.getByRole<HTMLAnchorElement>('link', {
+        name: filtered ? RETRY_LIST : 'بررسی دوباره وضعیت ثبت نیاز',
+      });
+      const search = filtered ? `?status=${original.status}&cursor=old&ctx=${query.ctx}` : '';
+      expect(retry).toHaveAttribute('href', `/procurement/demands${search}`);
       expect(screen.queryByRole('searchbox')).toBeNull();
       expect(screen.queryByRole('button', { name: 'ثبت نیاز' })).toBeNull();
       expect(screen.queryByRole('checkbox')).toBeNull();
       expectNotDisclosed(view.container.innerHTML, [id, replay]);
 
-      const params = Object.fromEntries(new URL((retry as HTMLAnchorElement).href).searchParams);
+      const params = Object.fromEntries(new URL(retry.href).searchParams);
       const recheck = () => DemandsPage({ searchParams: Promise.resolve(params) });
       view.rerender(await recheck());
       expect(screen.queryByRole('searchbox')).toBeNull();
       expect(screen.getByRole('link', { name: /DMR_1/ })).toHaveAttribute(
         'href',
-        '/procurement/demands/DMR_1',
+        `/procurement/demands/DMR_1${search}`,
       );
       expect(screen.getByTestId('unresolved-demand')).toHaveTextContent(id);
       const held = new FormData(screen.getByRole('button', { name: 'ثبت نیاز' }).closest('form')!);
@@ -312,6 +409,12 @@ describe('buyer demand pages', () => {
         view.rerender(await recheck());
         expect(screen.getByText(message)).toBeInTheDocument();
         expect(screen.queryByTestId('unresolved-demand')).toBeNull();
+        expect(screen.queryByRole('link', { name: RETRY_LIST })).toBeNull();
+        const [request] = gateway.mock.calls.at(-1)!;
+        expect(request.credential).toMatchObject({ organizationId });
+        const url = new URL(request.path, request.baseUrl);
+        expect(url.searchParams.has('cursor')).toBe(false);
+        expect(url.searchParams.has('status')).toBe(false);
         expectNotDisclosed(view.container.innerHTML, [
           id,
           replay,
