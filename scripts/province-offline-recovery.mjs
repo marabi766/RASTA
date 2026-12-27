@@ -91,13 +91,46 @@ function transactions(database) {
           { organizationId, id: 'order-' + i },
           { organizationId, id: 'line-' + i, orderId: 'order-' + i, amountMinor },
         ];
-      case 'rasta_procurement':
+      case 'rasta_procurement': {
+        const quantity = i + 2;
+        const rfqId = 'rfq-' + i;
+        const quotationId = 'quote-' + i;
+        const supplierOrganizationId = 'supplier-' + i;
+        const purchaseOrderId = 'po-' + i;
+        // The synthetic quotation is per unit. Preserve every rial in the
+        // original snapshot even above JavaScript's safe integer range.
+        const unitPriceMinor = amountMinor;
         return [
           { organizationId, id: 'request-' + i },
-          { organizationId, id: 'group-' + i, requestId: 'request-' + i },
-          { organizationId, id: 'rfq-' + i, groupId: 'group-' + i },
-          { organizationId, id: 'quote-' + i, rfqId: 'rfq-' + i, amountMinor },
+          { organizationId, id: 'group-' + i, requestId: 'request-' + i, quantity },
+          {
+            organizationId,
+            id: rfqId,
+            groupId: 'group-' + i,
+            status: 'AWARDED',
+            totalQuantity: quantity,
+          },
+          {
+            organizationId,
+            id: quotationId,
+            rfqId,
+            supplierOrganizationId,
+            status: 'SUBMITTED',
+            withdrawnAt: null,
+            amountMinor,
+          },
+          {
+            organizationId,
+            id: purchaseOrderId,
+            rfqId,
+            quotationId,
+            supplierOrganizationId,
+            status: 'ISSUED',
+            amountMinor: (BigInt(quantity) * BigInt(unitPriceMinor)).toString(),
+          },
+          { organizationId, purchaseOrderId, quantity, unitPriceMinor },
         ];
+      }
       case 'rasta_economic':
         return [
           { organizationId, id: 'intent-' + i, amountMinor, currency: 'IRR' },
@@ -121,7 +154,7 @@ function transactions(database) {
 
 /**
  * @param {string} database
- * @param {{organizationId: string, id: string, assetId?: string, policyId?: string}[][]} records
+ * @param {{organizationId: string, id?: string, assetId?: string, policyId?: string}[][]} records
  * @returns {string[][]}
  */
 function fingerprints(database, records) {

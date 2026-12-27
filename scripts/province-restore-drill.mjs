@@ -147,6 +147,9 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
      FROM public.order_line t WHERE t.organization_id = tenant)
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+// One immutable line per issued PO. Check the buyer, winning bid and exact
+// terms without opening the sealed quotation. Hash every row, including the
+// order's issuance metadata. A broken link must invalidate the whole tenant.
 const PROCUREMENT_SQL = `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -159,7 +162,24 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
      FROM public.rfq t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
-     FROM public.quotation t WHERE t.organization_id = tenant)
+     FROM public.quotation t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.quotation q
+       JOIN public.rfq r ON r.organization_id = q.organization_id AND r.id = q.rfq_id
+       JOIN public.purchase_order_line l ON l.organization_id = t.organization_id AND l.purchase_order_id = t.id
+       WHERE q.organization_id = t.organization_id AND q.id = t.quotation_id AND q.rfq_id = t.rfq_id
+         AND q.supplier_organization_id = t.supplier_organization_id
+         AND q.status = 'SUBMITTED' AND q.withdrawn_at IS NULL
+         AND r.status = 'AWARDED' AND t.status = 'ISSUED'
+         AND l.quantity = r.total_quantity AND l.quantity > 0 AND l.unit_price_minor > 0
+         AND t.amount_minor = l.quantity::numeric * l.unit_price_minor
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.purchase_order t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN count(*) = count(DISTINCT t.purchase_order_id) AND bool_and(EXISTS (
+       SELECT 1 FROM public.purchase_order p
+       WHERE p.organization_id = t.organization_id AND p.id = t.purchase_order_id
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.purchase_order_id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.purchase_order_line t WHERE t.organization_id = tenant)
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 // Each ledger leg belongs to its own organization, even in a shared journal.
@@ -203,7 +223,7 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 /** @type {ReadonlyMap<string, {columns: number, sql: string}>} */
 export const TRANSACTION_CHECKS = new Map([
   [MARKETPLACE, { columns: 2, sql: MARKETPLACE_SQL }],
-  [PROCUREMENT, { columns: 4, sql: PROCUREMENT_SQL }],
+  [PROCUREMENT, { columns: 6, sql: PROCUREMENT_SQL }],
   [ECONOMIC, { columns: 4, sql: ECONOMIC_SQL }],
   [ASSET, { columns: 2, sql: INSURANCE_SQL }],
 ]);
