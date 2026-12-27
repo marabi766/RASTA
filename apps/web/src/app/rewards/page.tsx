@@ -57,7 +57,7 @@ import {
   TopBar,
 } from '@/ui';
 import { IssuanceLookup } from './IssuanceLookup';
-import { IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
+import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
 import { IssuanceRefresh, IssuanceRowAction } from './IssuanceRefresh';
 import { ReviewedPurchases } from './ReviewedPurchases';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
@@ -909,11 +909,12 @@ function issuanceRows(
   { history, offset = 0 }: IssuanceHistory,
   filter: IssuanceNavigation['issuance'],
 ): IssuanceDisplayRow[] {
-  return history.map((row, index) => {
-    // The reader accepts only intact awards or a single full offset.
-    const status = row.compensationPoints === 0 ? 'retained' : 'compensated';
-    return { row, number: offset + index + 1, visible: !filter || filter === status };
-  });
+  return history.map((row, index) => ({
+    row,
+    number: offset + index + 1,
+    // Only the page-local comparison keeps other rows for refresh matching.
+    visible: filter !== 'retained' || row.compensationPoints === 0,
+  }));
 }
 
 function IssuanceDetails({
@@ -968,40 +969,17 @@ function IssuanceDetails({
   if (!history.length && summary.originalPoints === '0')
     return <p>هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است.</p>;
   const matches = rows.filter(({ visible }) => visible);
-  const retained = rows.filter(({ row }) => row.compensationPoints === 0).length;
   const paged = offset > 0 || !!nextPage;
-  const options = [
-    { value: undefined, label: 'همه', count: history.length },
-    { value: 'retained', label: 'با امتیاز باقی‌مانده', count: retained },
-    {
-      value: 'compensated',
-      label: 'باطل‌شده با کسر کامل امتیاز',
-      count: history.length - retained,
-    },
-  ] as const;
   return (
     <>
       <h3 className="font-semibold">جمع امتیازهای صدور در کل سابقه</h3>
       <IssuancePoints values={summary} />
+      <IssuanceFilters history={history} navigation={navigation} paged={paged} href={href} />
       {paged && (
-        <p>
-          فیلتر «باطل‌شده با کسر کامل امتیاز» کل سابقه را جست‌وجو می‌کند. فیلتر «با امتیاز
-          باقی‌مانده» فقط برای همین صفحه است.
+        <p className="text-sm text-content-muted">
+          با تغییر فیلتر، نمایش از صفحهٔ اول شروع می‌شود.
         </p>
       )}
-      <nav aria-label="فیلتر سابقهٔ صدور" className="flex flex-wrap gap-2">
-        {options.map(({ value, label, count }) => (
-          <ButtonLink
-            key={value ?? 'all'}
-            href={href(value, value === filter ? page : undefined)}
-            tone={filter === value ? 'primary' : 'secondary'}
-            aria-current={filter === value ? 'true' : undefined}
-          >
-            {label}
-            {!paged && filter !== 'compensated' && ' (' + points(count) + ')'}
-          </ButtonLink>
-        ))}
-      </nav>
       {(filter || paged) && (
         <IssuanceSubtotal rows={matches.map(({ row }) => row)} filtered={!!filter} paged={paged} />
       )}
