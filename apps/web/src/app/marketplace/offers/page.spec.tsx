@@ -4,10 +4,17 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { z } from 'zod';
 import { InventoryScreen, type InventoryScreenProps } from '@/app/inventory/InventoryScreen';
 import InventoryPage from '@/app/inventory/page';
+import { FLASH_PARAM } from '@/lib/form-fields';
 import { currentSession } from '@/server/current-session';
+import { mintFlash } from '@/server/flash';
 import { pageContext } from '@/server/page-context';
 import { submitSellerOffer } from './actions';
-import { listSellerOffers, mintSellerForm, type SellerOffer } from '@/server/seller-offers';
+import {
+  listSellerOffers,
+  mintSellerForm,
+  OFFER_SAVED,
+  type SellerOffer,
+} from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { boundQuery } from '@/test/page-context';
@@ -61,6 +68,7 @@ const published: SellerOffer = {
 };
 const suspended: SellerOffer = { ...draft, id: 'OFR_2', status: 'SUSPENDED' };
 const listRetryLabel = 'دریافت دوبارهٔ فهرست پیشنهادها';
+const savedOfferLabel = 'مشاهدهٔ پیشنهاد ذخیره‌شده';
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -1157,6 +1165,58 @@ describe('saved offer lookup', () => {
     };
   }
 
+  it('withholds post-save recovery unless both references are current and match this seller and offer', async () => {
+    const other = { ...session, organizationId: 'ORG_B' };
+    const { focus } = continuation(session);
+    const expired = signPayload(session, 'seller-offer-link', { ...target, filters: {} }, -1);
+    const foreign = continuation(other).focus;
+    const flash = mintFlash(session, target.offerId, OFFER_SAVED);
+    const cases = [
+      { saved: expired, [FLASH_PARAM]: flash },
+      { saved: foreign, [FLASH_PARAM]: flash },
+      { saved: focus + 'x', [FLASH_PARAM]: flash },
+      { saved: [focus, focus], [FLASH_PARAM]: flash },
+      { saved: focus },
+      { saved: focus, [FLASH_PARAM]: flash + 'x' },
+      { saved: focus, [FLASH_PARAM]: mintFlash(session, target.offerId, OFFER_SAVED, 0) },
+      { saved: focus, [FLASH_PARAM]: mintFlash(other, target.offerId, OFFER_SAVED) },
+      { saved: focus, [FLASH_PARAM]: mintFlash(session, published.id, OFFER_SAVED) },
+    ];
+    for (const params of cases) {
+      jest.mocked(fetch).mockResolvedValueOnce(response({}, 503));
+      const { html } = await renderPage(session, boundQuery(session, params));
+      expect(html).toContain('data-error-code="UPSTREAM_503"');
+      expect(html).not.toContain(savedOfferLabel);
+      expect(html).not.toMatch(/درخواست شما ثبت شد|focus=|OFR_|۹٬۰۰۷|name="baseline"/);
+      expect(linkParams(html, listRetryLabel)).toEqual({});
+    }
+    expect(fetch).toHaveBeenCalledTimes(cases.length);
+
+    for (const token of [expired, foreign]) {
+      const { html } = await renderPage(session, boundQuery(session, { focus: token }));
+      expect(html).toContain('دسترسی ندارید');
+      expect(html).not.toMatch(/OFR_|PRD_|۹٬۰۰۷|ویرایش پیشنهاد|name="baseline"/);
+      expect(html).not.toContain(retryLabel);
+    }
+    expect(fetch).toHaveBeenCalledTimes(cases.length);
+  });
+
+  it.each([401, 403])('hides even valid post-save actions on access failure %i', async (status) => {
+    jest.mocked(fetch).mockResolvedValueOnce(response({}, status));
+    const { html } = await renderPage(
+      session,
+      boundQuery(session, {
+        saved: continuation(session).focus,
+        [FLASH_PARAM]: mintFlash(session, target.offerId, OFFER_SAVED),
+      }),
+    );
+    expect(html).toContain('دسترسی ندارید');
+    expect(html).not.toContain(savedOfferLabel);
+    expect(html).not.toContain(listRetryLabel);
+    expect(html).not.toMatch(/درخواست شما ثبت شد|focus=|OFR_|۹٬۰۰۷|name="baseline"/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it.each([true, false])(
     'retries a 503 with GET only and opens the exact editor (resumed %s)',
     async (resumed) => {
@@ -1560,6 +1620,86 @@ describe('seller writes', () => {
   beforeEach(() => {
     jest.mocked(currentSession).mockResolvedValue(session);
   });
+
+  it.each([
+    { code: 'UPSTREAM_503', status: 503, body: { message: 'PRIVATE_DETAIL' } },
+    {
+      code: 'CONTRACT_MISMATCH',
+      status: 200,
+      body: { items: [saved, { ...published, supplierOrganizationId: 'ORG_B' }], nextCursor: null },
+    },
+  ])(
+    'reopens the saved offer via scoped GET after a post-save list $code',
+    async ({ code, status, body }) => {
+      const form = formFor();
+      const fresh = { ...saved, revision: nextRevision, availableQuantity: 7 };
+      const calls = jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(response(saved, 201))
+        .mockResolvedValueOnce(response(body, status))
+        .mockResolvedValueOnce(response({ items: [published, fresh], nextCursor: null }))
+        .mockResolvedValueOnce(response({ simulated: true }));
+      const redirect = await submitSellerOffer(idle, form).catch(
+        (error: Error & { digest: string }) => {
+          expect(error.message).toBe('NEXT_REDIRECT');
+          return error.digest.split(';')[2];
+        },
+      );
+      if (typeof redirect !== 'string') throw new Error('Missing redirect');
+      const url = new URL(redirect, 'http://portal.test');
+      expect(url.origin + url.pathname).toBe('http://portal.test/marketplace/offers');
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual({
+        ...boundQuery(session),
+        saved: expect.any(String),
+        [FLASH_PARAM]: expect.any(String),
+      });
+
+      const failed = await renderPage(session, params);
+      expect(failed.html).toContain(`data-error-code="${code}"`);
+      expect(failed.html).not.toMatch(
+        /درخواست شما ثبت شد|PRIVATE_DETAIL|OFR_|۹٬۰۰۷|<table|name="baseline"/,
+      );
+      expect(calls).toHaveBeenCalledTimes(2);
+      if (status === 503) expect(linkParams(failed.html, listRetryLabel)).toEqual({});
+      else expect(failed.html).not.toContain(listRetryLabel);
+      const focus = linkParams(failed.html, savedOfferLabel);
+      expect(focus).toEqual(boundQuery(session, { focus: params.saved }));
+
+      const { html } = await renderPage(session, focus);
+      expect(html).toContain(saved.id);
+      expect(html).not.toMatch(/OFR_PUBLIC|درخواست شما ثبت شد/);
+      expect(html.match(/ویرایش پیشنهاد/g)).toHaveLength(1);
+      const editor = editorFields(html);
+      expect(editor.get('csrf')).toBe(session.csrfToken);
+      const schema = z.object({
+        submissionId: z.string(),
+        offer: z.unknown(),
+        worklist: z.unknown(),
+      });
+      expect(verifyPayload(session, 'seller-offer', editor.get('baseline'), schema)).toEqual({
+        submissionId: editor.get('submission'),
+        offer: fresh,
+        worklist: {},
+      });
+      expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual([
+        'POST',
+        'GET',
+        'GET',
+        'GET',
+      ]);
+      expect(new Headers(calls.mock.calls[0]![1]?.headers).get('idempotency-key')).toBe(
+        form.get('submission'),
+      );
+      expect(calls.mock.calls.slice(1, 3).map(([url]) => String(url))).toEqual([
+        'http://gateway.test/v1/offers',
+        `http://gateway.test/v1/offers?q=${saved.id}&productId=${saved.productId}`,
+      ]);
+      for (const [, init] of calls.mock.calls) {
+        expect(new Headers(init?.headers).get('x-organization-id')).toBe(session.organizationId);
+      }
+    },
+  );
 
   const reloadLabel = 'دریافت دوبارهٔ پیشنهادهای این کالا یا خدمت';
 

@@ -231,6 +231,24 @@ async function newOffer(
   );
 }
 
+function savedOfferAction(
+  session: WebSession,
+  params: PageParams,
+): { offerId: string; link: ReactElement } | null {
+  const { saved } = params;
+  if (typeof saved !== 'string') return null;
+  const offer = readSavedOfferLink(session, saved);
+  if (!offer || !readFlash(session, params[FLASH_PARAM], offer.offerId, [OFFER_SAVED])) return null;
+  return {
+    offerId: offer.offerId,
+    link: (
+      <ButtonLink href={pageHref(session, '/marketplace/offers', { focus: saved })} tone="quiet">
+        مشاهدهٔ پیشنهاد ذخیره‌شده
+      </ButtonLink>
+    ),
+  };
+}
+
 export default async function SellerOffersPage({
   searchParams,
 }: {
@@ -266,28 +284,31 @@ export default async function SellerOffersPage({
     result.kind !== 'INVALID_SEARCH';
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
 
-  const saved = readSavedOfferLink(session, params.saved);
+  const saved = savedOfferAction(session, params);
+  const listRetry =
+    result.kind === 'UNAVAILABLE' && result.status >= HTTP_SERVER_ERROR_MIN ? (
+      <ButtonLink
+        href={pageHref(session, '/marketplace/offers', {
+          ...filters,
+          cursor: typeof cursor === 'string' ? cursor : undefined,
+        })}
+        tone="secondary"
+      >
+        دریافت دوبارهٔ فهرست پیشنهادها
+      </ButtonLink>
+    ) : undefined;
+
   return sellerShell(
     session,
     mode,
     <>
-      {saved &&
-        typeof params.saved === 'string' &&
-        result.kind === 'OK' &&
-        readFlash(session, params[FLASH_PARAM], saved.offerId, [OFFER_SAVED]) && (
-          <Alert tone="success" title="درخواست شما ثبت شد">
-            {result.data.items.some(({ id }) => id === saved.offerId) ? (
-              'وضعیت فعلی پیشنهاد را در فهرست بررسی کنید.'
-            ) : (
-              <ButtonLink
-                href={pageHref(session, '/marketplace/offers', { focus: params.saved })}
-                tone="quiet"
-              >
-                مشاهدهٔ پیشنهاد ذخیره‌شده
-              </ButtonLink>
-            )}
-          </Alert>
-        )}
+      {result.kind === 'OK' && saved && (
+        <Alert tone="success" title="درخواست شما ثبت شد">
+          {result.data.items.some(({ id }) => id === saved.offerId)
+            ? 'وضعیت فعلی پیشنهاد را در فهرست بررسی کنید.'
+            : saved.link}
+        </Alert>
+      )}
       {result.kind === 'OK' && status !== 'SUSPENDED' && (
         <Section headingId="seller-offer-create" title="پیشنهاد جدید">
           <p className="text-sm">
@@ -401,17 +422,14 @@ export default async function SellerOffersPage({
           <ErrorState
             title="دریافت پیشنهادها ممکن نشد"
             description={
-              result.kind === 'UNAVAILABLE' && result.status >= HTTP_SERVER_ERROR_MIN ? (
-                <ButtonLink
-                  href={pageHref(session, '/marketplace/offers', {
-                    ...filters,
-                    cursor: typeof cursor === 'string' ? cursor : undefined,
-                  })}
-                  tone="secondary"
-                >
-                  دریافت دوبارهٔ فهرست پیشنهادها
-                </ButtonLink>
-              ) : undefined
+              saved ? (
+                <span className="flex flex-wrap justify-center gap-2">
+                  {saved.link}
+                  {listRetry}
+                </span>
+              ) : (
+                listRetry
+              )
             }
             correlationId={result.correlationId}
             code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
