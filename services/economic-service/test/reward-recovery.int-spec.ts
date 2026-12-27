@@ -11,6 +11,7 @@ import {
   createPendingFixtureDirectory,
   openPendingFixtureStore,
 } from '../src/reward/fixture-store';
+import { PurchasePostingFixtureStore } from '../src/reward/purchase-posting-simulation';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import type { CreateRewardRuleDto } from '../src/reward/dto';
 import {
@@ -27,12 +28,14 @@ import {
 import { FakeSourceFacts } from './source-facts.fake';
 import {
   asOf,
+  detail,
   fixtureEnv,
   missedAwards,
   organizationId,
   owner,
   points,
   rows,
+  start,
   system,
   userId,
 } from './reward-fixture-recovery.fixture';
@@ -154,6 +157,125 @@ describe('purchase checkpoint recovery', () => {
       }
     }),
   );
+
+  it('offsets only committed grants when a full refund interrupts a multi-rule posting', () =>
+    runWithContext(system, async () => {
+      const { purchase, reversalId } = rows[0];
+      const { orderId } = purchase;
+      const scope = { organizationId, userId, orderId };
+      const details = [
+        detail,
+        { ...detail, ruleId: `RWR_${'2'.repeat(26)}`, points: 7 },
+        { ...detail, ruleId: `RWR_${'3'.repeat(26)}`, points: 11 },
+      ];
+      // The middle rule was reserved but never posted. Grant identity, not
+      // position in the evaluation, determines which lines can be offset.
+      const grants = [
+        { id: `RWD_${'4'.repeat(26)}`, ruleId: details[0].ruleId, points },
+        { id: `RWD_${'5'.repeat(26)}`, ruleId: details[2].ruleId, points: 11 },
+      ];
+      const worker = () =>
+        missedAwards(new Set(), [rows[0]], { details, grants: [...grants].reverse() });
+      const initial = worker();
+      const settled = initial.batch.purchases[0].payload;
+      const checkpoint = { purchase, claim: settled.payload, details, grants, offsets: [] };
+      const opening = PurchasePostingFixtureStore.restore(initial.db, purchase, checkpoint);
+      if (!opening) throw new Error('Rejected interrupted purchase');
+      const usage = (store: PurchasePostingFixtureStore) =>
+        details.map(({ ruleId, periodKey }) =>
+          store.usedPoints({ organizationId, userId, ruleId, periodKey }),
+        );
+      expect(usage(opening)).toEqual([5n, 7n, 11n]);
+      initial.reopenPurchases(opening);
+      expect(initial.purchases.statement(purchase)?.netPoints).toBe(16n);
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      const recovery = new RewardFixtureRecovery(initial.purchases, initial.issuances);
+      const tenant = { organizationId };
+      expect(
+        journal.stage({ organizationId, purchases: initial.batch.purchases, issuances: [] }, asOf),
+      ).toBe(true);
+      expect(await journal.resume(tenant, recovery)).toMatchObject({
+        purchases: [{ addedPoints: 0 }],
+        retry: false,
+        acknowledged: true,
+      });
+      expect(journal.startScan(start, asOf, recovery)).toBe(true);
+
+      // Lose the worker after delivery, before it can persist the offsets.
+      // Restart must recover from the last durable, partially posted award.
+      const refund = {
+        ...settled,
+        eventId: 'test-interrupted-refund',
+        eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+        aggregateType: 'SettlementReversal',
+        aggregateId: reversalId,
+        payload: { reversalId, status: 'APPLIED' },
+      };
+      const offsets = [
+        { grantId: grants[0].id, points: '-5' },
+        { grantId: grants[1].id, points: '-11' },
+      ];
+      expect(await initial.purchases.deliver(refund)).toEqual({ compensatedGrants: 2 });
+      expect(opening.checkpoint(purchase)).toStrictEqual({ ...checkpoint, offsets });
+      expect(journal.restorePurchases(tenant, initial.db)?.checkpoint(purchase)).toStrictEqual(
+        checkpoint,
+      );
+      expect(initial.db.$executeRaw).not.toHaveBeenCalled();
+
+      const restarted = worker();
+      const result = await recoverPendingFixtures(open(), {
+        ...options,
+        restore(_id, saved) {
+          restarted.reopenPurchases(saved);
+          return new RewardFixtureRecovery(restarted.purchases, restarted.issuances);
+        },
+      });
+      expect(result).toMatchObject({
+        scopes: [{ organizationId, stopReason: 'EXHAUSTED' }],
+        unavailable: 0,
+      });
+      expect(open().read(organizationId)).toBeNull();
+      expect(restarted.purchases.statement(purchase)).toStrictEqual({
+        orderId,
+        settlementId: purchase.settlementId,
+        awardedPoints: 16n,
+        compensationPoints: -16n,
+        netPoints: 0n,
+        lines: grants.map(({ id: grantId, ruleId, points: amount }) => ({
+          grantId,
+          ruleId,
+          awardedPoints: BigInt(amount),
+          compensationPoints: -BigInt(amount),
+          netPoints: 0n,
+        })),
+      });
+      expect(restarted.db.$executeRaw).not.toHaveBeenCalled();
+
+      const replay = worker();
+      const store = replay.reopenPurchases(new RewardFixtureJournal(open(), fixtureEnv));
+      expect(store.checkpoint(purchase)).toStrictEqual({ ...checkpoint, offsets });
+      // A stale clearance on a fresh worker must never complete the missing rule.
+      expect(await replay.purchases.deliver(settled)).toEqual({ addedPoints: 0 });
+      const duplicate = () => replay.purchases.deliver(refund);
+      expect(await Promise.all([duplicate(), duplicate()])).toEqual([
+        { compensatedGrants: 0 },
+        { compensatedGrants: 0 },
+      ]);
+      expect(store.checkpoint(purchase)).toStrictEqual({ ...checkpoint, offsets });
+      expect(details.map(({ ruleId }) => store.postedPoints(scope, ruleId))).toEqual([
+        points,
+        undefined,
+        11,
+      ]);
+      expect(usage(store)).toEqual([5n, 7n, 11n]);
+      const totals = { originalPoints: '16', compensationPoints: '-16', netPoints: '0' };
+      const statement = () => replay.purchases.myStatement(orderId);
+      expect(runWithContext(owner, statement)).toStrictEqual(totals);
+      expect(replay.histories().orders).toStrictEqual([{ orderId, ...totals }]);
+      expect(runWithContext({ ...owner, userId: 'USR-OTHER' }, statement)).toBeNull();
+      expect(runWithContext({ ...owner, organizationId: 'ORG-OTHER' }, statement)).toBeNull();
+      expect(replay.db.$executeRaw).not.toHaveBeenCalled();
+    }));
 
   it('leaves a replacement delivery untouched when another worker finishes during restore', () =>
     runWithContext(system, async () => {

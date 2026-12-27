@@ -360,11 +360,15 @@ export class PurchasePostingFixtureStore {
     if (!authorized) return undefined;
     const { organizationId, userId, orderId } = authorized;
     const order = this.orders.get(JSON.stringify([organizationId, orderId]));
-    return order?.posted && order.userId === userId ? order.rules.get(ruleId)?.points : undefined;
+    if (!order?.posted || order.userId !== userId) return undefined;
+    if (!order.posting) return order.rules.get(ruleId)?.points;
+    return order.posting.reversal
+      .postedGrants({ ...authorized, settlementId: order.settlementId })
+      ?.find((grant) => grant.ruleId === ruleId)?.points;
   }
 
-  /** Match purchase reservation usage. A reversal offsets the balance but
-   * never releases the original award's buyer/rule/period cap. */
+  /** Count each frozen rule once, including outstanding reservations. Offsets
+   * never release the original buyer/rule/period cap. */
   usedPoints(input: unknown): bigint | null {
     const scope = purchaseUsage.safeParse(input).data;
     if (!scope || !canAccessPurchaseReservation(scope.organizationId)) return null;
@@ -557,15 +561,12 @@ export class PurchasePostingFixtureStore {
       if (
         claim.organizationId !== organizationId ||
         claim.payerOrganizationId !== organizationId ||
-        claim.settlementId !== settlementId ||
-        rules.size !== details.length ||
-        rules.size !== grants.length ||
-        grants.some((grant) => rules.get(grant.ruleId)?.points !== grant.points)
+        claim.settlementId !== settlementId
       )
         return null;
 
       if (!uniquePosting(row, seen)) return null;
-      const seed = PurchaseReversalSimulation.restore(db, scope, grants, offsets);
+      const seed = PurchaseReversalSimulation.restore(db, scope, grants, offsets, details);
       if (!seed) return null;
       store.retain(scope, rules, true, seed);
       store.completions.set(JSON.stringify([organizationId, settlementId]), {
@@ -678,7 +679,9 @@ export class PurchasePostingFixtureStore {
         if (order && order.settlementId !== settlementId) return null;
         if (!order?.posted) {
           this.reversedSettlements.add(settlementKey(organizationId, orderId, settlementId));
-          return 0;
+          // Block stale credit, but never acknowledge grants without their
+          // original posting. Recovery must restore it before compensating.
+          return snapshot.grants.length === 0 ? 0 : null;
         }
       }
 

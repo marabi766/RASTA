@@ -30,7 +30,7 @@ export const fixtureEnv = {
 const issuedAt = '2026-03-31T23:59:59Z';
 const ruleId = 'RWR_00000000000000000000000001';
 export const points = 5;
-const detail = { ruleId, points, periodKey: '2026-03' };
+export const detail = { ruleId, points, periodKey: '2026-03' };
 export const backlog = ['1', '2', '3'].map((digit) => {
   const suffix = digit.repeat(26);
   const orderId = 'ORD_' + suffix;
@@ -208,7 +208,9 @@ interface MissedAwardsFixture {
   batch: Batch;
   recovery: RewardFixtureRecovery;
   readonly purchases: PurchasePostingSimulation;
-  reopenPurchases(journal: RewardFixtureJournal): PurchasePostingFixtureStore;
+  reopenPurchases(
+    source: RewardFixtureJournal | PurchasePostingFixtureStore,
+  ): PurchasePostingFixtureStore;
   detail: typeof detail;
   issuanceStore: IssuancePostingFixtureStore;
   issuances: IssuancePostingSimulation;
@@ -226,7 +228,15 @@ interface MissedAwardsFixture {
 
 // Start with empty stores. Each source first confirms the missed award, then
 // exposes a later applied reversal or revocation to the compensation reader.
-export function missedAwards(partial = new Set<string>(), sources = rows): MissedAwardsFixture {
+export function missedAwards(
+  partial = new Set<string>(),
+  sources = rows,
+  interrupted?: Pick<
+    NonNullable<ReturnType<PurchasePostingFixtureStore['checkpoint']>>,
+    'details' | 'grants'
+  >,
+): MissedAwardsFixture {
+  const purchaseDetails = interrupted?.details ?? [{ ...detail }];
   const batch: Batch = {
     ...start,
     purchases: sources.map(({ purchase }) => retainedRecord(purchase)),
@@ -236,7 +246,6 @@ export function missedAwards(partial = new Set<string>(), sources = rows): Misse
       status: 'ISSUED',
     })),
   };
-  const detail = { ruleId, points, periodKey: '2026-03' };
   const query = jest.fn();
   const db = { $queryRaw: query, $executeRaw: jest.fn() };
   const reversed = new Set<string>();
@@ -267,15 +276,15 @@ export function missedAwards(partial = new Set<string>(), sources = rows): Misse
       } as const;
       return {
         settlementId: row.purchase.settlementId,
-        decision: { eligible: true, source, userId, candidates: [detail] },
+        decision: { eligible: true, source, userId, candidates: purchaseDetails },
         evaluation: {
           ...source,
           origin: 'EVENT',
           outcome: 'EVALUATED',
           subjectUserId: userId,
-          ruleIds: [ruleId],
+          ruleIds: purchaseDetails.map((rule) => rule.ruleId),
         },
-        details: [detail],
+        details: purchaseDetails,
       };
     },
     (purchase) =>
@@ -338,12 +347,18 @@ export function missedAwards(partial = new Set<string>(), sources = rows): Misse
       // that the remaining amount of a split refund has also been applied.
       if (!sql.join('').includes('jsonb_agg'))
         return [{ reversalId, grossMinor: splitOrders.has(orderId) ? 40n : 100n }];
-      const grants = purchases.reversal(purchase)?.postedGrants(purchase);
+      const grants = interrupted?.grants ?? purchases.reversal(purchase)?.postedGrants(purchase);
       return [
         {
           ...reversalState(orderId),
           grants: grants?.map((grant) => ({ ...grant, userId })),
-          evaluation: { userId, rules: [{ ruleId, reservedPoints: points }] },
+          evaluation: {
+            userId,
+            rules: purchaseDetails.map(({ ruleId, points }) => ({
+              ruleId,
+              reservedPoints: points,
+            })),
+          },
         },
       ];
     }
@@ -364,13 +379,16 @@ export function missedAwards(partial = new Set<string>(), sources = rows): Misse
     get purchases() {
       return purchases;
     },
-    reopenPurchases(journal: RewardFixtureJournal) {
-      const store = journal.restorePurchases({ organizationId }, db);
+    reopenPurchases(source: RewardFixtureJournal | PurchasePostingFixtureStore) {
+      const store =
+        source instanceof PurchasePostingFixtureStore
+          ? source
+          : source.restorePurchases({ organizationId }, db);
       if (!store) throw new Error('Missing completed purchases');
       purchases = new PurchasePostingSimulation(...purchaseReaders, store, resolveSettlement);
       return store;
     },
-    detail,
+    detail: purchaseDetails[0],
     issuanceStore,
     issuances,
     resolveSettlement,
