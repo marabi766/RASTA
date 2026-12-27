@@ -1007,6 +1007,27 @@ export class RewardService {
     readers: FixtureStatementReaders,
   ): Promise<LocalRecoveryResult | null> {
     const result = await this.resumePendingFixtures(store, maxPages);
+    return this.finishLocalStartup(store, readers, result);
+  }
+
+  /** Explicit test-only restart after refunds or cancellations may have arrived
+   * offline. Reconciliation handles pending work and posted history in one
+   * budget, preserving any saved cutoff and cursors. Reads never trigger it. */
+  async restartLocalFixtures(
+    store: LocalPendingFixtureStore,
+    maxPages: number,
+    scan: FixtureHistoryScan,
+    readers: FixtureStatementReaders,
+  ): Promise<LocalRecoveryResult | null> {
+    const result = await this.reconcilePostedFixtures(store, maxPages, scan);
+    return this.finishLocalStartup(store, readers, result);
+  }
+
+  private finishLocalStartup(
+    store: LocalPendingFixtureStore,
+    readers: FixtureStatementReaders,
+    result: LocalRecoveryResult | null,
+  ): LocalRecoveryResult | null {
     if (
       result?.unavailable === 0 &&
       result.scopes.every(({ stopReason }) => stopReason !== 'FAILED')
