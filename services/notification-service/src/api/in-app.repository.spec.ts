@@ -98,6 +98,7 @@ describe('in-app deployment scope', () => {
         'order.fulfilled',
         'order.receipt-confirmed',
         'order.cancelled',
+        'order.cancelled-supplier',
         'order.completed',
         'review.submitted',
         'order.failed',

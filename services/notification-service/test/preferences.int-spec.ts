@@ -16,6 +16,7 @@ import {
 } from './helpers';
 import {
   disputeResolutions,
+  orderCancelled,
   orderCompleted,
   orderConfirmed,
   orderCreated,
@@ -92,7 +93,8 @@ describe('preferences decide who is told', () => {
     );
   }
 
-  it('delivers placement once to each authorized inbox with independent supplier consent', async () => {
+  const dualReceipts = ['order.created', 'order.cancelled'] as const;
+  it.each(dualReceipts)('delivers %s once to each authorized inbox', async (ruleKey) => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -125,7 +127,7 @@ describe('preferences decide who is told', () => {
     for (const userId of [purchaser, admin, mutedBuyer]) {
       await storePreference({ ...orders, userId, channel: 'EMAIL', enabled: true });
     }
-    const consent = { scope: 'RULE', scopeKey: 'order.created-supplier', enabled: true } as const;
+    const consent = { scope: 'RULE', scopeKey: ruleKey + '-supplier', enabled: true } as const;
     for (const userId of [seller, unauthorized]) {
       await storePreference({ ...consent, organizationId: supplier, userId });
     }
@@ -144,13 +146,16 @@ describe('preferences decide who is told', () => {
       enabled: true,
     });
 
-    const event = orderCreated(buyer, supplier);
+    const event =
+      ruleKey === 'order.created'
+        ? orderCreated(buyer, supplier)
+        : orderCancelled(orderFulfilled(buyer, supplier));
     const source = createSystemContext({
       organizationId: buyer,
       callerService: event.producer,
       correlationId: event.correlationId,
     });
-    const placement = (record: EventEnvelope, topic: string) =>
+    const dispatchOrder = (record: EventEnvelope, topic: string) =>
       runWithContext(source, () =>
         current.consumer.handle(record, {
           topic,
@@ -159,16 +164,16 @@ describe('preferences decide who is told', () => {
         }),
       );
     const topic = SOURCE_TOPICS.marketplace;
-    await expect(placement({ ...event, tenantId: supplier }, topic)).rejects.toMatchObject({
+    await expect(dispatchOrder({ ...event, tenantId: supplier }, topic)).rejects.toMatchObject({
       reason: 'TENANT_MISMATCH',
     });
     for (const org of [buyer, supplier]) {
       expect(await rowsFor(w.prisma, org)).toMatchObject({ intents: [], inApp: [] });
     }
-    await expect(placement(event, topic)).resolves.toBeUndefined();
+    await expect(dispatchOrder(event, topic)).resolves.toBeUndefined();
     await current.worker.tick();
     for (const replay of [event, { ...event, eventId: ulid() }]) {
-      await expect(placement(replay, topic + '.retry')).resolves.toBe('SKIPPED');
+      await expect(dispatchOrder(replay, topic + '.retry')).resolves.toBe('SKIPPED');
     }
     await current.worker.tick();
 
@@ -193,12 +198,14 @@ describe('preferences decide who is told', () => {
     expect(buyerRows.intents[0]?.sourceEventId).toBe(event.eventId);
     expect(buyerRows.intents[0]?.contextData).toEqual({
       orderId,
-      promisedDeliveryAt: event.payload.promisedDeliveryAt,
+      ...(ruleKey === 'order.created'
+        ? { promisedDeliveryAt: event.payload.promisedDeliveryAt }
+        : {}),
     });
     expect(buyerRows.inApp.map(({ userId }) => userId).sort()).toEqual([admin, purchaser].sort());
     for (const notice of buyerRows.inApp) {
       expect(notice).toMatchObject({
-        ruleKey: 'order.created',
+        ruleKey,
         subjectId: orderId,
         actionPath: '/orders/' + orderId,
       });

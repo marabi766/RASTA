@@ -199,13 +199,13 @@ describe('parts-only preferences', () => {
   );
 });
 
-it('keeps supplier order consent independent of the buyer and unavailable for email', async () => {
+const supplierOrders = ['order.created-supplier', 'order.cancelled-supplier'];
+it.each(supplierOrders)('keeps %s consent separate and in-app only', async (ruleKey) => {
   const repository = { listOwn: jest.fn().mockResolvedValue([]), replaceOwn: jest.fn() };
   const service = new PreferencesService(
     repository as unknown as PreferencesRepository,
     rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
   );
-  const ruleKey = 'order.created-supplier';
   const optIn = { scope: 'RULE', scopeKey: ruleKey, channel: 'IN_APP', enabled: true } as const;
   await runWithContext(context(), async () => {
     const query = { ruleKey, channel: 'IN_APP' } as const;
@@ -219,7 +219,7 @@ it('keeps supplier order consent independent of the buyer and unavailable for em
     expect(repository.replaceOwn).toHaveBeenCalledWith(
       expect.objectContaining({ organizationId: 'ORG_A', userId: 'USR_1' }),
       [optIn],
-      expect.arrayContaining(['order.created', ruleKey]),
+      expect.arrayContaining([ruleKey.replace('-supplier', ''), ruleKey]),
     );
     await expect(service.effective(query)).resolves.toMatchObject({
       enabled: true,

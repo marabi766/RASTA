@@ -43,6 +43,7 @@ import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
 import {
   ORDER_CANCELLED_RULE,
+  ORDER_CANCELLED_SUPPLIER_RULE,
   ORDER_COMPLETED_RULE,
   ORDER_CONFIRMED_RULE,
   ORDER_CREATED_RULE,
@@ -547,7 +548,7 @@ describe('DispatcherConsumer.handle', () => {
     const settlement = { ...failure, eventName: 'ORDER_SETTLEMENT_FAILED' };
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
     const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
-    const placementSource = createSystemContext({
+    const marketplaceContext = createSystemContext({
       organizationId: buyer,
       callerService: 'marketplace-service',
       correlationId: ulid(),
@@ -962,7 +963,7 @@ describe('DispatcherConsumer.handle', () => {
       const placed = orderCreated(buyer, supplier);
       const orderId = placed.aggregateId;
       const payload = { ...placed.payload, quotationAmount: '123456789', note: 'PRIVATE-NOTE' };
-      await runWithContext(placementSource, () =>
+      await runWithContext(marketplaceContext, () =>
         consumer.handle({ ...placed, payload }, marketplace),
       );
       await consumer.handle(
@@ -1044,7 +1045,7 @@ describe('DispatcherConsumer.handle', () => {
       const placed = orderCreated(buyer, supplier);
       const payload = { ...placed.payload };
       delete payload.promisedDeliveryAt;
-      await runWithContext(placementSource, async () => {
+      await runWithContext(marketplaceContext, async () => {
         await consumer.handle({ ...placed, payload }, marketplace);
         await consumer.handle(
           {
@@ -1075,7 +1076,7 @@ describe('DispatcherConsumer.handle', () => {
         if (scopes.length === 2) throw new Error('Supplier write unavailable');
         return { kind: scopes.length === 1 || scopes.length === 4 ? 'CREATED' : 'DUPLICATE_EVENT' };
       });
-      await runWithContext(placementSource, async () => {
+      await runWithContext(marketplaceContext, async () => {
         await expect(consumer.handle(placed, marketplace)).rejects.toThrow(
           'Supplier write unavailable',
         );
@@ -1092,36 +1093,34 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
-    it('rejects placements outside the marketplace buyer context before either write', async () => {
+    const dualReceipts = [orderCreated(buyer, supplier), orderCancelled(event)];
+    it.each(dualReceipts)('rejects misbound $eventName before either write', async (record) => {
       const { consumer, ingest } = setup();
-      const placed = orderCreated(buyer, supplier);
-      await expect(consumer.handle(placed, marketplace)).rejects.toBeInstanceOf(PoisonEventError);
+      await expect(consumer.handle(record, marketplace)).rejects.toBeInstanceOf(PoisonEventError);
       for (const context of [
-        { ...placementSource, organizationId: supplier },
-        { ...placementSource, callerService: 'economic-service' },
-        { ...placementSource, roles: [] },
+        { ...marketplaceContext, organizationId: supplier },
+        { ...marketplaceContext, callerService: 'economic-service' },
+        { ...marketplaceContext, roles: [] },
       ]) {
         await expect(
-          runWithContext(context, () => consumer.handle(placed, marketplace)),
+          runWithContext(context, () => consumer.handle(record, marketplace)),
         ).rejects.toBeInstanceOf(PoisonEventError);
       }
-      await runWithContext(placementSource, async () => {
+      await runWithContext(marketplaceContext, async () => {
         await expect(
-          consumer.handle(placed, { ...marketplace, key: 'ORD_' + ulid() }),
+          consumer.handle(record, { ...marketplace, key: 'ORD_' + ulid() }),
         ).rejects.toBeInstanceOf(PoisonEventError);
-        await expect(consumer.handle(placed, { ...marketplace, key: null })).rejects.toBeInstanceOf(
+        await expect(consumer.handle(record, { ...marketplace, key: null })).rejects.toBeInstanceOf(
           PoisonEventError,
         );
       });
       expect(ingest).not.toHaveBeenCalled();
     });
 
-    it('ignores both sides of placement when parts is disabled', async () => {
+    it.each(dualReceipts)('skips both sides of $eventName without parts', async (record) => {
       const { consumer, ingest } = setup('procurement');
       await expect(
-        runWithContext(placementSource, () =>
-          consumer.handle(orderCreated(buyer, supplier), marketplace),
-        ),
+        runWithContext(marketplaceContext, () => consumer.handle(record, marketplace)),
       ).resolves.toBe('SKIPPED');
       expect(ingest).not.toHaveBeenCalled();
     });
@@ -1153,11 +1152,13 @@ describe('DispatcherConsumer.handle', () => {
         ),
       ]) {
         await expect(
-          runWithContext(placementSource, () => consumer.handle({ ...placed, ...override }, retry)),
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...placed, ...override }, retry),
+          ),
         ).rejects.toBeInstanceOf(PoisonEventError);
       }
       await expect(
-        runWithContext(placementSource, () => consumer.handle(placed, delivery)),
+        runWithContext(marketplaceContext, () => consumer.handle(placed, delivery)),
       ).rejects.toBeInstanceOf(PoisonEventError);
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(logger.lines, [supplier, 'PRIVATE-DATE', 'PRIVATE-OFFER', '459136823'], {
@@ -1339,27 +1340,31 @@ describe('DispatcherConsumer.handle', () => {
       });
     });
 
-    it('alerts the buyer once per final cancellation without disclosing cancellation or payment data', async () => {
+    it('alerts both parties privately when the buyer cancels', async () => {
       const cancellation = orderCancelled(event);
       const { consumer, ingest, logger } = setup();
-      await consumer.handle(cancellation, marketplace);
-      await consumer.handle(
-        {
-          ...cancellation,
-          eventId: ulid(),
-          payload: { ...cancellation.payload, cancellationCause: undefined },
-        },
-        retry,
-      );
+      await runWithContext(marketplaceContext, () => consumer.handle(cancellation, marketplace));
+      expect(ingest).toHaveBeenCalledTimes(2);
       const intent = ingest.mock.calls[0]![0];
+      const received = ingest.mock.calls[1]![0];
       expect(intent).toMatchObject({
         organizationId: buyer,
+        sourceEventId: cancellation.eventId,
         ruleKey: 'order.cancelled',
         subjectType: 'Order',
         subjectId: event.aggregateId,
         sourceTopic: marketplace.topic,
       });
-      expect(ingest.mock.calls[1]![0].dedupeKey).toBe(intent.dedupeKey);
+      expect(received).toMatchObject({
+        organizationId: supplier,
+        sourceEventId: cancellation.eventId + ':order.cancelled-supplier',
+        ruleKey: 'order.cancelled-supplier',
+        subjectType: 'Order',
+        subjectId: event.aggregateId,
+        sourceTopic: marketplace.topic,
+      });
+      expect(received.dedupeKey).not.toBe(intent.dedupeKey);
+      expect(received.contextData).toEqual({ orderId: event.aggregateId });
       expect(intent.contextData).toEqual({ orderId: event.aggregateId });
       expect(ORDER_CANCELLED_RULE.recipientRoles).toEqual([
         'ORGANIZATION_ADMIN',
@@ -1377,14 +1382,53 @@ describe('DispatcherConsumer.handle', () => {
         [supplier, 'PRIVATE-REASON', 'PRIVATE-ACTOR', '918273645', 'IRR'],
         { input: cancellation.payload },
       );
+      const sellerNotice = renderInApp(
+        ORDER_CANCELLED_SUPPLIER_RULE.template,
+        received.contextData,
+      );
+      expectNotDisclosed(
+        [{ ...received, sourceStreamSeq: received.sourceStreamSeq?.toString() }, sellerNotice],
+        [buyer, 'PRIVATE-REASON', 'PRIVATE-ACTOR', '918273645', 'IRR'],
+        { input: cancellation.payload },
+      );
     });
+
+    it.each(['SUPPLIER', 'PLATFORM', 'UNDETERMINED', undefined])(
+      'preserves only the buyer receipt for cancellation cause %s',
+      async (cancellationCause) => {
+        const { consumer, ingest } = setup();
+        const cancellation = orderCancelled(event);
+        const record = {
+          ...cancellation,
+          ...(cancellationCause === undefined && { streamKey: undefined, streamSeq: undefined }),
+          payload: { ...cancellation.payload, cancellationCause },
+        };
+        await consumer.handle(record, marketplace);
+        await consumer.handle({ ...record, eventId: ulid() }, retry);
+        expect(ingest).toHaveBeenCalledTimes(2);
+        const { dedupeKey } = ingest.mock.calls[0]![0];
+        for (const [intent] of ingest.mock.calls) {
+          expect(intent).toMatchObject({
+            organizationId: buyer,
+            ruleKey: 'order.cancelled',
+            dedupeKey,
+          });
+        }
+      },
+    );
 
     it('rejects misbound or malformed cancellations before creating an intent', async () => {
       const cancellation = orderCancelled(event);
       const { consumer, ingest, logger } = setup();
       const { payload } = cancellation;
       for (const override of [
+        { eventId: cancellation.eventId + ':order.cancelled-supplier' },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { streamSeq: 1.5 },
         { tenantId: supplier },
+        { tenantId: 'ORG-FOREIGN' },
         { producer: 'economic-service' },
         { eventVersion: 2 },
         { aggregateType: 'Settlement' },
@@ -1392,13 +1436,17 @@ describe('DispatcherConsumer.handle', () => {
         { streamKey: 'ORD_' + ulid() },
         { payload: { ...payload, buyerOrganizationId: 'ORG-OTHER' } },
         { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, supplierOrganizationId: '../unauthorized' } },
+        { payload: { ...payload, supplierOrganizationId: undefined } },
         { payload: { ...payload, totalAmountMinor: '1.50' } },
         { payload: { ...payload, cancelledAt: null } },
         { payload: { ...payload, reason: '  ' } },
         { payload: { ...payload, cancellationCause: 'UNKNOWN' } },
       ]) {
         await expect(
-          consumer.handle({ ...cancellation, ...override }, marketplace),
+          runWithContext(marketplaceContext, () =>
+            consumer.handle({ ...cancellation, ...override }, marketplace),
+          ),
         ).rejects.toBeInstanceOf(PoisonEventError);
       }
       expect(ingest).not.toHaveBeenCalled();

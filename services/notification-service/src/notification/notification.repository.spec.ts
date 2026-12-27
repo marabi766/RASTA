@@ -656,16 +656,35 @@ describe('notification dedupe window', () => {
     );
   }
 
-  const supplierReceipts = [...supplierDecisions, 'REVIEW_SUBMITTED', 'ORDER_CREATED'] as const;
+  const supplierReceipts = [
+    ...supplierDecisions,
+    'REVIEW_SUBMITTED',
+    'ORDER_CREATED',
+    'ORDER_CANCELLED',
+  ] as const;
+
+  function supplierEvent(
+    name: (typeof supplierReceipts)[number],
+    buyer: string,
+    supplier: string,
+  ): EventEnvelope {
+    if (name === 'ORDER_CANCELLED') return orderCancelled(orderFulfilled(buyer, supplier));
+    if (name === 'ORDER_CREATED') return orderCreated(buyer, supplier);
+    if (name === 'REVIEW_SUBMITTED') return reviewSubmitted(supplier);
+    return supplierTransition(name, { organizationId: supplier });
+  }
+
   it.each(supplierReceipts)('deduplicates %s retries by event and subject', async (name) => {
     const db = new DatabaseSync(':memory:');
     const organizationId = 'ORG_' + ulid();
     const buyer = 'ORG_' + ulid();
+    const supplierIntents: Prisma.NotificationIntentCreateInput[] = [];
     const { repository, create } = dedupeRepository(
       db,
       () => start,
       (row) => {
         expect(getOrganizationId()).toBe(row.organizationId);
+        if (row.organizationId === organizationId) supplierIntents.push(row);
         return row;
       },
     );
@@ -705,7 +724,7 @@ describe('notification dedupe window', () => {
     });
     try {
       await consumer.start();
-      const isOrder = name === 'ORDER_CREATED';
+      const isOrder = name === 'ORDER_CREATED' || name === 'ORDER_CANCELLED';
       const marketplace = isOrder || name === 'REVIEW_SUBMITTED';
       const { topic, partition } = marketplace ? marketplaceSource : supplierDelivery;
       const retry = topic + '.retry';
@@ -714,11 +733,7 @@ describe('notification dedupe window', () => {
       }
       const deliver = transport.run.mock.calls[0]?.[0].eachMessage;
       if (!deliver) throw new Error('Dispatcher did not register a message handler');
-      const event = isOrder
-        ? orderCreated(buyer, organizationId)
-        : name === 'REVIEW_SUBMITTED'
-          ? reviewSubmitted(organizationId)
-          : supplierTransition(name, { organizationId });
+      const event = supplierEvent(name, buyer, organizationId);
       for (const [offset, record] of [event, event, { ...event, eventId: ulid() }].entries()) {
         await deliver({
           topic: offset === 0 ? topic : retry,
@@ -737,21 +752,45 @@ describe('notification dedupe window', () => {
       }
       expect(create).toHaveBeenCalledTimes(isOrder ? 2 : 1);
       if (isOrder) {
+        const ruleKey = name === 'ORDER_CREATED' ? 'order.created' : 'order.cancelled';
         expect(create.mock.calls[0]![0].data).toMatchObject({
           organizationId: buyer,
           sourceEventId: event.eventId,
-          ruleKey: 'order.created',
+          ruleKey,
           subjectId: event.aggregateId,
         });
         expect(create.mock.calls[1]![0].data).toMatchObject({
-          sourceEventId: event.eventId + ':order.created-supplier',
-          ruleKey: 'order.created-supplier',
+          sourceEventId: event.eventId + ':' + ruleKey + '-supplier',
+          ruleKey: ruleKey + '-supplier',
         });
         expect(
           db
             .prepare('SELECT seen_count FROM notification_dedupe WHERE organization_id = ?')
             .all(buyer),
         ).toEqual([{ seen_count: 2 }]);
+        const supplierRule = ruleKey + '-supplier';
+        const h = dispatchFixtures().sellerFixture(supplierRule);
+        for (const intent of supplierIntents) {
+          Object.assign(h.intent, intent);
+          await h.run();
+        }
+        expect(h.inbox).toHaveBeenCalledTimes(1);
+        expect(h.inbox).toHaveBeenCalledWith({
+          data: [
+            expect.objectContaining({
+              organizationId,
+              userId: 'one',
+              ruleKey: supplierRule,
+              subjectId: event.aggregateId,
+            }),
+          ],
+        });
+        expect(h.writes.deliveryAttempt).toBe(1);
+        expect(h.deliveries).toHaveBeenCalledWith({
+          data: expect.arrayContaining([
+            expect.objectContaining({ channel: 'EMAIL', status: 'SUPPRESSED', attemptCount: 0 }),
+          ]),
+        });
       }
       expect(create.mock.calls[isOrder ? 1 : 0]![0].data).toMatchObject({
         organizationId,
@@ -1090,7 +1129,7 @@ describe('notification dedupe window', () => {
   );
 });
 
-describe('notification dispatch transaction', () => {
+function dispatchFixtures() {
   const batches = [
     'recipientResolution',
     'notificationDelivery',
@@ -1236,6 +1275,28 @@ describe('notification dispatch transaction', () => {
       logger,
     };
   }
+
+  function sellerFixture(ruleKey: string) {
+    const h = fixture();
+    h.recipients[0]!.role = 'SUPPLIER';
+    h.recipients[1]!.role = 'ORGANIZATION_ADMIN';
+    h.recipients[2]!.role = 'PROCUREMENT_USER';
+    h.recipients.push({ userId: 'four', role: 'AUDITOR', email: null });
+    const optIn = { scope: 'CATEGORY', scopeKey: 'SUPPLIERS', channel: 'IN_APP', enabled: true };
+    h.preferences.length = 0;
+    h.preferences.push(
+      ...h.recipients.map(({ userId }) => ({ ...optIn, userId })),
+      { ...optIn, userId: 'one', channel: 'EMAIL' },
+      { ...optIn, userId: 'two', scope: 'RULE', scopeKey: ruleKey, enabled: false },
+    );
+    return h;
+  }
+
+  return { batches, fixture, sellerFixture };
+}
+
+describe('notification dispatch transaction', () => {
+  const { batches, fixture, sellerFixture } = dispatchFixtures();
 
   function policyFixture() {
     const event = insuranceRecorded('ORG_' + ulid(), 2);
@@ -1682,6 +1743,12 @@ describe('notification dispatch transaction', () => {
 
   const sellerReceipts = [
     {
+      ruleKey: 'order.cancelled-supplier',
+      envelope: (supplier: string) => orderCancelled(orderFulfilled('ORG-BUYER', supplier)),
+      title: 'سفارش قطعات لغو شد',
+      body: 'آماده‌سازی و ارسال این سفارش را متوقف کنید. جزئیات را در صفحه سفارش ببینید.',
+    },
+    {
       ruleKey: 'order.created-supplier',
       envelope: (supplier: string) => orderCreated('ORG-BUYER', supplier),
       title: 'سفارش جدید قطعات دریافت شد',
@@ -1702,26 +1769,24 @@ describe('notification dispatch transaction', () => {
   ];
 
   it.each(sellerReceipts)('writes a private $ruleKey receipt with consent', async (receipt) => {
-    const h = fixture();
     const organizationId = 'ORG_' + ulid();
     const { ruleKey, envelope, title, body } = receipt;
+    const h = sellerFixture(ruleKey);
     const event = envelope(organizationId);
     const decision = decideIntake(event, marketplaceSource, financeRules);
     if (decision.kind !== 'INTENT') throw new Error('Expected a seller receipt');
-    const seller = ruleKey === 'order.created-supplier' ? decision.additional : decision;
-    if (!seller) throw new Error('Missing supplier receipt');
+    const seller = decision.additional ?? decision;
+    expect(seller.intent.ruleKey).toBe(ruleKey);
     Object.assign(h.intent, seller.intent);
-    h.recipients[0]!.role = 'SUPPLIER';
-    h.recipients[1]!.role = 'ORGANIZATION_ADMIN';
-    h.recipients[2]!.role = 'PROCUREMENT_USER';
-    const optIn = { scope: 'CATEGORY', scopeKey: 'SUPPLIERS', channel: 'IN_APP', enabled: true };
-    h.preferences.length = 0;
-    h.preferences.push(
-      ...h.recipients.map(({ userId }) => ({ ...optIn, userId })),
-      { ...optIn, userId: 'one', channel: 'EMAIL' },
-      { ...optIn, userId: 'two', scope: 'RULE', scopeKey: ruleKey, enabled: false },
-    );
     await h.run();
+    expect(h.resolve).toHaveBeenCalledWith(
+      expect.objectContaining({
+        organizationId,
+        fresh: true,
+        roles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+        excludedRoles: ['AUDITOR'],
+      }),
+    );
     expect(h.findPreferences).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { organizationId, userId: { in: ['one', 'two'] } },
@@ -2435,6 +2500,7 @@ describe('provincial notification claims', () => {
         'order.fulfilled',
         'order.receipt-confirmed',
         'order.cancelled',
+        'order.cancelled-supplier',
         'order.completed',
         'review.submitted',
         'order.failed',
@@ -2474,6 +2540,7 @@ describe('provincial notification claims', () => {
         'order.fulfilled',
         'order.receipt-confirmed',
         'order.cancelled',
+        'order.cancelled-supplier',
         'order.completed',
         'review.submitted',
         'order.failed',

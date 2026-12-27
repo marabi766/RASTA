@@ -24,6 +24,7 @@ import {
   MAINTENANCE_DUE_RULE,
   OFFER_PUBLISHED_RULE,
   ORDER_CANCELLED_RULE,
+  ORDER_CANCELLED_SUPPLIER_RULE,
   ORDER_COMPLETED_RULE,
   ORDER_CONFIRMED_RULE,
   ORDER_CREATED_RULE,
@@ -123,6 +124,7 @@ const RULES = [
   MAINTENANCE_DUE_RULE,
   OFFER_PUBLISHED_RULE,
   ORDER_CANCELLED_RULE,
+  ORDER_CANCELLED_SUPPLIER_RULE,
   ORDER_COMPLETED_RULE,
   ORDER_CONFIRMED_RULE,
   ORDER_CREATED_RULE,
@@ -193,6 +195,7 @@ const financeEvents = [
 
 describe('rule catalogue', () => {
   it.each([
+    ORDER_CANCELLED_SUPPLIER_RULE,
     ORDER_CREATED_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
     REWARD_GRANTED_RULE,
@@ -558,6 +561,9 @@ describe('rule catalogue', () => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
     expect([...rules.keys()]).toEqual(events);
     expect(rulesByKey(rules).has(ORDER_CREATED_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(ORDER_CANCELLED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );
     const topics = ['rasta.insurance.v1'];
