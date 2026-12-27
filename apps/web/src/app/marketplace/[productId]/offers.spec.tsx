@@ -11,6 +11,7 @@ import { currentSession } from '@/server/current-session';
 import type { WebSession } from '@/server/session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
+import type { SupplierSummary } from '@/server/suppliers';
 import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -198,17 +199,32 @@ function buyerSession(organizationId = 'ORG-BUYER'): WebSession {
   };
 }
 
-function mockReads(failure?: { read: 'product' | 'offers'; status: number }): void {
-  const seller = {
-    id: 'SUP_9',
-    organizationId: 'ORG-SELLER',
-    displayName: 'بازرگانی البرز',
-    status: 'ACTIVE',
-    capabilities: ['GOODS_SUPPLY'],
-    qualifiedFor: ['GOODS_SUPPLY'],
-    registeredAt: '2026-08-01T08:00:00.000Z',
-  };
+const SELLER: SupplierSummary = {
+  id: 'SUP_9',
+  organizationId: 'ORG-SELLER',
+  displayName: 'بازرگانی البرز',
+  status: 'ACTIVE',
+  capabilities: ['GOODS_SUPPLY'],
+  qualifiedFor: ['GOODS_SUPPLY'],
+  registeredAt: '2026-08-01T08:00:00.000Z',
+};
 
+const CATALOGUE_OFFER: Offer = {
+  ...OFFER,
+  supplierOrganizationId: SELLER.organizationId,
+  supplierQualification: 'QUALIFIED',
+};
+
+function mockReads(
+  failure?: { read: 'product' | 'offers' | 'directory'; status: number },
+  {
+    offers = [CATALOGUE_OFFER],
+    suppliers = [SELLER],
+  }: {
+    offers?: readonly Offer[];
+    suppliers?: readonly SupplierSummary[];
+  } = {},
+): void {
   const gateway = jest.mocked(callGateway);
   if (failure?.read === 'product') {
     gateway.mockRejectedValueOnce(new GatewayRequestError(failure.status, 'product-failure'));
@@ -219,22 +235,16 @@ function mockReads(failure?: { read: 'product' | 'offers'; status: number }): vo
     gateway.mockRejectedValueOnce(new GatewayRequestError(failure.status, 'offers-failure'));
   } else {
     gateway.mockResolvedValueOnce({
-      data: {
-        items: [
-          {
-            ...OFFER,
-            supplierOrganizationId: seller.organizationId,
-            supplierQualification: 'QUALIFIED',
-          },
-        ],
-      },
+      data: { items: offers },
       correlationId: 'offers',
     });
   }
   gateway.mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
-  if (failure?.read !== 'offers') {
+  if (failure?.read === 'directory') {
+    gateway.mockRejectedValueOnce(new GatewayRequestError(failure.status, 'directory-failure'));
+  } else if (failure?.read !== 'offers') {
     gateway.mockResolvedValueOnce({
-      data: { items: [seller], nextCursor: null, hasMore: false },
+      data: { items: suppliers, nextCursor: null, hasMore: false },
       correlationId: 'directory',
     });
   }
@@ -260,6 +270,12 @@ function retryUrl(view: ReturnType<typeof render>): URL {
   return new URL(retry.href);
 }
 
+function comparisonForm(view: ReturnType<typeof render>, name: string | RegExp): HTMLFormElement {
+  const form = view.getByRole('form', { name });
+  if (!(form instanceof HTMLFormElement)) throw new Error('Expected a comparison form');
+  return form;
+}
+
 describe('reading the offers page', () => {
   beforeEach(() => {
     jest.mocked(callGateway).mockReset();
@@ -279,7 +295,7 @@ describe('reading the offers page', () => {
     jest.restoreAllMocks();
   });
 
-  it.each(['product', 'offers'] as const)(
+  it.each(['product', 'offers', 'directory'] as const)(
     'recovers from a %s 503 by reading the same comparison again without ordering',
     async (read) => {
       const buyer = buyerSession();
@@ -287,8 +303,20 @@ describe('reading the offers page', () => {
       const query = boundQuery(buyer, { sort, quantity: '5' });
       mockReads({ read, status: 503 });
       const failed = await readPage(buyer, PRODUCT.id, { ...query, extra: 'discard' });
-      expect(failed.getByRole('alert')).toHaveTextContent(read + '-failure');
-      expect(failed.queryByRole('table')).toBeNull();
+      if (read === 'directory') {
+        const table = within(failed.getByRole('table'));
+        expect(table.getByText('وضعیت نامشخص')).toBeInTheDocument();
+        expect(table.getByText('فقط برای مقایسه')).toBeInTheDocument();
+        expect(table.getByText(formatMoney(OFFER.unitPriceMinor))).toBeInTheDocument();
+        expect(table.getByText('۵ روز')).toBeInTheDocument();
+        expect(table.queryByRole('button')).toBeNull();
+        expect(failed.container).not.toHaveTextContent(SELLER.displayName);
+        const sortForm = comparisonForm(failed, 'ترتیب پیشنهادها');
+        expect(Object.fromEntries(new FormData(sortForm))).toEqual(query);
+      } else {
+        expect(failed.getByRole('alert')).toHaveTextContent(read + '-failure');
+        expect(failed.queryByRole('table')).toBeNull();
+      }
       expect(failed.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
       const url = retryUrl(failed);
       expect(url.origin).toBe(window.location.origin);
@@ -311,14 +339,19 @@ describe('reading the offers page', () => {
         expect.arrayContaining([
           '/v1/products/PRD_1',
           '/v1/products/PRD_1/offers?sort=LEAD_TIME_ASC',
+          '/v1/suppliers?limit=200&organizationId=ORG-SELLER',
         ]),
       );
       expect(recovered.getByRole('combobox', { name: 'ترتیب' })).toHaveValue(sort);
       expect(recovered.getByRole('textbox', { name: /تعداد برای مقایسه/ })).toHaveValue('5');
+      expect(recovered.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
       const table = within(recovered.getByRole('table'));
+      expect(table.getByText('واجد صلاحیت')).toBeInTheDocument();
       expect(table.getByText(formatMoney(OFFER.unitPriceMinor))).toBeInTheDocument();
-      fireEvent.click(table.getByRole('button', { name: /انتخاب پیشنهاد/ }));
       const checkout = within(recovered.getByRole('form', { name: 'ثبت سفارش' }));
+      expect(checkout.getByRole('combobox')).toHaveValue('');
+      expect(checkout.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+      fireEvent.click(table.getByRole('button', { name: /انتخاب پیشنهاد/ }));
       expect(checkout.getByRole('combobox')).toHaveValue(OFFER.id);
       expect(checkout.getByRole('region', { name: 'خلاصهٔ سفارش' })).toHaveTextContent(
         formatMoney(1_500_000n),
@@ -327,6 +360,78 @@ describe('reading the offers page', () => {
       expect(callGatewayWrite).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    { standing: 'وضعیت نامشخص', suppliers: [], retryable: true },
+    {
+      standing: 'معلق',
+      suppliers: [{ ...SELLER, status: 'SUSPENDED' as const }],
+      retryable: false,
+    },
+    { standing: 'فاقد صلاحیت', suppliers: [{ ...SELLER, qualifiedFor: [] }], retryable: false },
+  ])(
+    'keeps the offer comparison-only when the directory returns $standing on retry',
+    async ({ standing, suppliers, retryable }) => {
+      const buyer = buyerSession();
+      const query = boundQuery(buyer, { sort: 'PRICE_DESC', quantity: '7' });
+      mockReads({ read: 'directory', status: 503 });
+      const first = await readPage(buyer, PRODUCT.id, query);
+      const url = retryUrl(first);
+      first.unmount();
+
+      mockReads(undefined, { suppliers });
+      const view = await readPage(buyer, PRODUCT.id, Object.fromEntries(url.searchParams));
+      const table = within(view.getByRole('table'));
+      expect(table.getByText(standing)).toBeInTheDocument();
+      expect(table.getByText('فقط برای مقایسه')).toBeInTheDocument();
+      expect(table.getByText(formatMoney(OFFER.unitPriceMinor))).toBeInTheDocument();
+      expect(table.queryByRole('button')).toBeNull();
+      expect(view.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+      if (retryable) {
+        expect(Object.fromEntries(retryUrl(view).searchParams)).toEqual(query);
+      } else {
+        expect(view.queryByText(/تلاش دوباره/)).toBeNull();
+      }
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reloads mixed standing with only the applied sort, context and live valid quantity', async () => {
+    const buyer = buyerSession();
+    const query = boundQuery(buyer, { sort: 'PRICE_DESC', quantity: '5' });
+    mockReads(undefined, {
+      offers: [
+        CATALOGUE_OFFER,
+        { ...CATALOGUE_OFFER, id: 'OFR_2', supplierOrganizationId: 'ORG-MISSING' },
+      ],
+    });
+    const view = await readPage(buyer, PRODUCT.id, query);
+    const table = within(view.getByRole('table'));
+    expect(table.getByText('وضعیت نامشخص')).toBeInTheDocument();
+    fireEvent.click(table.getByRole('button', { name: /انتخاب پیشنهاد/ }));
+    fireEvent.change(view.getByRole('combobox', { name: 'ترتیب' }), {
+      target: { value: 'PRICE_ASC' },
+    });
+    const quantity = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
+    fireEvent.change(quantity, { target: { value: '۷' } });
+    const form = comparisonForm(view, /تلاش دوباره/);
+    expect(form.method).toBe('get');
+    expect(form.action).toBe(window.location.origin + '/marketplace/' + PRODUCT.id);
+    expect(form).toHaveAttribute('rel', 'noreferrer');
+    const submissions: FormData[] = [];
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      submissions.push(new FormData(form));
+    });
+    fireEvent.click(within(form).getByRole('button', { name: /تلاش دوباره/ }));
+    expect(submissions).toHaveLength(1);
+    expect(Object.fromEntries(submissions[0]!)).toEqual({ ...query, quantity: '7' });
+    fireEvent.change(quantity, { target: { value: '۰' } });
+    expect(new FormData(form).has('quantity')).toBe(false);
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
 
   it.each(['product', 'offers'] as const)(
     'keeps offers hidden after a denied %s read',
@@ -348,10 +453,12 @@ describe('reading the offers page', () => {
     { name: 'sorted', filters: { sort: 'PRICE_DESC' } },
     { name: 'quantity-only', filters: { quantity: '7' } },
     { name: 'sorted with quantity', filters: { sort: 'LEAD_TIME_ASC', quantity: '5' } },
-  ])('rejects a stale $name retry before any reads or orders', async ({ filters }) => {
+    { name: 'unknown standing', filters: null, directory: true },
+  ])('rejects a stale $name retry before any reads or orders', async ({ filters, directory }) => {
     const buyer = buyerSession();
-    mockReads({ read: 'product', status: 503 });
-    const failed = await readPage(buyer, PRODUCT.id, filters ? boundQuery(buyer, filters) : {});
+    mockReads({ read: directory ? 'directory' : 'product', status: 503 });
+    const query = directory ? { sort: 'unknown', quantity: ['5', '7'] } : filters;
+    const failed = await readPage(buyer, PRODUCT.id, query ? boundQuery(buyer, query) : {});
     const url = retryUrl(failed);
     expect(url.pathname).toBe('/marketplace/' + PRODUCT.id);
     const params = Object.fromEntries(url.searchParams);

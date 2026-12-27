@@ -101,23 +101,29 @@ const CONTROL =
   'focus-visible:outline-focus';
 
 function SortControl({
-  productId,
+  action,
   sort,
   context,
+  preservedQuantity,
 }: {
-  productId: string;
+  action: string;
   sort?: string;
   context: string;
+  preservedQuantity?: string;
 }) {
   return (
     <form
       method="get"
-      action={`/marketplace/${encodeURIComponent(productId)}`}
+      action={action}
       className="flex flex-wrap items-end gap-4"
       aria-label="ترتیب پیشنهادها"
     >
       <ContextField context={context} />
-      <SortQuantity />
+      {preservedQuantity ? (
+        <input type="hidden" name="quantity" value={preservedQuantity} />
+      ) : (
+        <SortQuantity />
+      )}
       <label htmlFor="filter-sort" className="flex flex-col gap-1 text-sm text-content-muted">
         ترتیب
         <select id="filter-sort" name="sort" defaultValue={sort ?? ''} className={CONTROL}>
@@ -329,6 +335,7 @@ const NO_SUPPLIERS: ReadonlyMap<string, SupplierSummary> = new Map();
 
 // contextHref leaves a bare path unbound. Even an unfiltered retry belongs to this organization.
 const OFFERS_NAVIGATION = { from: 'offers' } as const;
+const RETRY_STANDING = 'تلاش دوباره برای بررسی وضعیت تأمین‌کنندگان';
 
 export function OffersScreen({
   context,
@@ -342,19 +349,21 @@ export function OffersScreen({
   demoMode,
 }: OffersScreenProps) {
   const quantity = ordering?.initialQuantity;
-  const retry = (
+  const comparisonPath = `/marketplace/${encodeURIComponent(productId)}`;
+  const retryLink = (label: string): React.JSX.Element => (
     <ButtonLink
       href={contextHref(
         context,
-        `/marketplace/${encodeURIComponent(productId)}`,
+        comparisonPath,
         sort || quantity ? { sort, quantity } : OFFERS_NAVIGATION,
       )}
       tone="secondary"
       referrerPolicy="no-referrer"
     >
-      تلاش دوباره برای مشاهدهٔ پیشنهادها
+      {label}
     </ButtonLink>
   );
+  const retry = retryLink('تلاش دوباره برای مشاهدهٔ پیشنهادها');
 
   if (
     product.kind === 'OK' &&
@@ -370,6 +379,15 @@ export function OffersScreen({
       </>
     );
   }
+  // Service eligibility cannot be inferred by reloading a GOODS_SUPPLY approval.
+  const unknownStanding =
+    product.kind === 'OK' &&
+    product.data.kind === 'GOOD' &&
+    offers.kind === 'OK' &&
+    offers.data.items.some(
+      ({ supplierOrganizationId: id }) =>
+        offerSupplierStanding(id, suppliers.get(id)).state === 'UNKNOWN',
+    );
   // Only expose row controls for the same offers the server will sign for checkout.
   const orderable =
     ordering &&
@@ -432,8 +450,42 @@ export function OffersScreen({
 
       {product.kind === 'OK' ? (
         <Section headingId="offers" title="پیشنهادهای تأمین‌کنندگان">
-          <SortControl productId={productId} sort={sort} context={context} />
+          <SortControl
+            action={comparisonPath}
+            sort={sort}
+            context={context}
+            preservedQuantity={unknownStanding && orderable.length === 0 ? quantity : undefined}
+          />
           {orderable.length > 0 && <ComparisonQuantity />}
+
+          {unknownStanding && (
+            <Alert
+              tone="info"
+              actions={
+                orderable.length > 0 ? (
+                  // Mixed results have a live quantity. Read it without submitting the order form.
+                  <form
+                    method="get"
+                    action={comparisonPath}
+                    rel="noreferrer"
+                    aria-label={RETRY_STANDING}
+                  >
+                    <ContextField context={context} />
+                    {sort && <input type="hidden" name="sort" value={sort} />}
+                    <SortQuantity />
+                    <Button type="submit" tone="secondary">
+                      {RETRY_STANDING}
+                    </Button>
+                  </form>
+                ) : (
+                  retryLink(RETRY_STANDING)
+                )
+              }
+            >
+              وضعیت صلاحیت برخی تأمین‌کنندگان مشخص نیست. پیشنهادهای آن‌ها فقط برای مقایسه نمایش داده
+              می‌شوند.
+            </Alert>
+          )}
 
           {offers.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
           {offers.kind === 'UNAVAILABLE' || offers.kind === 'MALFORMED' ? (
