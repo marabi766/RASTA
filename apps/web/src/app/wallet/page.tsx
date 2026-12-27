@@ -279,6 +279,7 @@ export default async function WalletPage({
     <>
       {screen(paymentTransactionLinks(postings, selection, posting))}
       <PaymentHistory
+        session={session}
         result={history}
         caseLinks={caseLinks}
         selectedCaseHref={offPage && caseLinks?.get(offPage.id)}

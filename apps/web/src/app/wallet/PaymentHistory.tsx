@@ -10,6 +10,7 @@ import type {
   PaymentSelection,
 } from '@/server/payment-intents';
 import type { RefundPaymentFields } from '@/server/refund-reconciliation';
+import type { WebSession } from '@/server/session';
 import type { ReadResult, TransactionListQuery } from '@/server/wallet';
 import {
   Alert,
@@ -23,7 +24,14 @@ import {
   TableScroll,
 } from '@/ui';
 import { PaymentIdField } from './PaymentIdField';
-import { REVERSAL_VIEW, walletFilters, walletReversalHref } from './transaction-navigation';
+import {
+  REVERSAL_VIEW,
+  paymentTransactionHref,
+  walletFilters,
+  walletReversalHref,
+  type PaymentSource,
+  type PostedPayment,
+} from './transaction-navigation';
 
 const HISTORY = '/wallet#payment-history';
 type Progress = PaymentPage['items'][number]['progress'];
@@ -120,7 +128,7 @@ function PaymentDetailView({
 }: {
   result: ReadResult<PaymentDetail>;
   caseHref?: string;
-  transactionHref: (id: string) => string;
+  transactionHref: (payment: PostedPayment) => string;
   reversal?: { open: boolean; href: string };
 }): JSX.Element {
   switch (result.kind) {
@@ -175,7 +183,11 @@ function PaymentDetailView({
               <p>افزایش موجودی کیف پول بابت این پرداخت ثبت شد.</p>
               {row.refundJournal === 'POSTED' && <p>سند برگشت این پرداخت در دفتر کل ثبت شد.</p>}
               <div className="flex flex-wrap gap-2">
-                <ButtonLink tone="secondary" href={transactionHref(row.verifiedTransactionId)}>
+                <ButtonLink
+                  tone="secondary"
+                  href={transactionHref(row)}
+                  referrerPolicy="no-referrer"
+                >
                   مشاهدهٔ تراکنش اصلی افزایش موجودی
                 </ButtonLink>
                 {row.refundJournal === 'POSTED' && reversal && (
@@ -316,6 +328,7 @@ function historyFields(fields: Record<string, string | undefined>): JSX.Element 
 }
 
 export function PaymentHistory({
+  session,
   result,
   caseLinks,
   selectedCaseHref,
@@ -332,6 +345,7 @@ export function PaymentHistory({
   paymentRefresh,
   showReversal,
 }: {
+  session: WebSession;
   result: ReadResult<PaymentPage>;
   caseLinks?: ReadonlyMap<string, string>;
   selectedCaseHref?: string;
@@ -339,7 +353,7 @@ export function PaymentHistory({
   selection?: PaymentSelection;
   postingUnavailable?: boolean;
   review?: { paymentId: string; fields: RefundPaymentFields; returnHref: string };
-  refreshSelection?: { paymentId: string } | { paymentTransactionId: string } | RefundPaymentFields;
+  refreshSelection?: PaymentSource;
   navigation: PaymentHistoryNavigation;
   transactions: TransactionListQuery;
   context: string;
@@ -475,11 +489,15 @@ export function PaymentHistory({
           result={selection.result}
           caseHref={selectedCaseHref}
           reversal={reversal}
-          transactionHref={(id) =>
-            contextHref(context, `/transactions/${encodeURIComponent(id)}`, {
-              from: 'wallet',
-              ...filters,
-            })
+          transactionHref={(row) =>
+            paymentTransactionHref(
+              session,
+              context,
+              current,
+              refreshSelection,
+              row,
+              !!reversal?.open,
+            )
           }
         />
       )}

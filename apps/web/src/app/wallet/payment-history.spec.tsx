@@ -16,6 +16,7 @@ import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { fetchUnresolvedPaymentIntents } from '@/server/wallet';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
+import TransactionPage from '../transactions/[id]/page';
 import { submitTopUp } from './actions';
 import { IDLE_TOP_UP_FORM } from './form-state';
 import WalletPage from './page';
@@ -153,6 +154,8 @@ beforeEach(() => {
         return Response.json({ items: transactionItems, nextCursor: null, hasMore: false });
       case '/v1/transactions/TXN-A':
         return transactionResponse();
+      case '/v1/transactions/TXN-B':
+        return Response.json({ ...topUp, id: 'TXN-B' });
       default:
         return Response.json({ items: [], nextCursor: null, hasMore: false });
     }
@@ -699,12 +702,26 @@ describe('from a wallet transaction to payment evidence', () => {
   });
 });
 
-function expectOriginalCreditLink(html: string, filters = ''): void {
-  const query = `from=wallet${filters}&ctx=${pageContext(session())}`;
+function expectOriginalCreditLink(html: string, filters = ''): URL {
+  const token = html.match(/&amp;paymentReturn=([\w-]+\.[\w-]+)&amp;ctx=/)?.[1];
+  expect(token).toBeDefined();
+  const query = `from=wallet${filters}&paymentReturn=${token}&ctx=${pageContext(session())}`;
   const href = `href="/transactions/TXN-A?${query.replaceAll('&', '&amp;')}"`;
   expect(html.match(/href="\/transactions\/[^"]+"/g)).toEqual([href]);
   expect(html).toContain('مشاهدهٔ تراکنش اصلی افزایش موجودی');
   expect(html.replace(href, '')).not.toMatch(/TXN-A|private-reference|private-actor|JRN-PRIVATE/);
+  return new URL(`/transactions/TXN-A?${query}`, 'https://wallet.test');
+}
+
+async function openPosting(
+  url: URL,
+  patch: Record<string, string | string[]> = {},
+): Promise<string> {
+  const page = await TransactionPage({
+    params: Promise.resolve({ id: url.pathname.split('/').at(-1) ?? '' }),
+    searchParams: Promise.resolve({ ...Object.fromEntries(url.searchParams), ...patch }),
+  });
+  return renderToStaticMarkup((page.props as { children: React.ReactNode }).children);
 }
 
 it('exposes the verified transaction ID only on the selected payment detail', async () => {
@@ -1219,13 +1236,17 @@ function noticeRecheck(html: string): Record<string, string> {
   return historyTarget(html, recheckLabel);
 }
 
-function historyTarget(html: string, text: string): Record<string, string> {
+function historyTarget(
+  html: string,
+  text: string,
+  anchor = 'payment-history',
+): Record<string, string> {
   const links = Array.from(html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]*)<\/a>/g)).filter(
     ([, , label]) => label === text,
   );
   expect(links).toHaveLength(1);
   const url = new URL(links[0]?.[1]?.replaceAll('&amp;', '&') ?? '', 'https://wallet.test');
-  expect(url.origin + url.pathname + url.hash).toBe('https://wallet.test/wallet#payment-history');
+  expect(url.origin + url.pathname + url.hash).toBe(`https://wallet.test/wallet#${anchor}`);
   expect(url.searchParams.size).toBe(new Set(url.searchParams.keys()).size);
   return Object.fromEntries(url.searchParams);
 }
@@ -1915,6 +1936,179 @@ async function olderPage(
   items = Array.from({ length: 11 }, (_, i) => ({ ...refund, id: `PAY-${prefix}-${i}` }));
   return historyTarget(await render(query), olderPayments);
 }
+
+describe('payment history round trip through the original posting', () => {
+  const samePayment = 'بازگشت به همین پرداخت';
+  const historyOnly = 'بازگشت به سوابق پرداخت';
+  const selected = (): Record<string, string> => ({
+    ctx: pageContext(session()),
+    paymentId: payment.id,
+  });
+
+  it('rechecks a transaction-scoped reversal when its credit leaves the list', async () => {
+    const reversed = { ...reconciled, capturedAt: createdAt, refundJournal: 'POSTED' };
+    items = [reversed];
+    detailResponse = () => Response.json(reversed);
+    transactionItems = [topUp];
+    const query = {
+      ctx: pageContext(session()),
+      paymentTransactionId: topUp.id,
+      paymentView: 'reversal',
+    };
+    const html = await render(query);
+    // The refresh form and close-reversal link retain the scoped transaction.
+    const posted = expectOriginalCreditLink(
+      html
+        .replace('name="paymentTransactionId" value="TXN-A"', '')
+        .replace('paymentTransactionId=TXN-A&amp;', ''),
+    );
+    const back = historyTarget(await openPosting(posted), samePayment, 'payment-reversal');
+    expect(back).toEqual(query);
+    transactionItems = [];
+    const stale = await render(back);
+    expect(stale).not.toContain(creditPosted);
+    expect(stale).not.toContain(reversalPosted);
+    expect(detailReads()).toHaveLength(1);
+    expectReadOnlyRequests();
+  });
+
+  it('restores an off-page callback payment with both lists and the signed previous page', async () => {
+    const second = {
+      ctx: pageContext(session()),
+      unresolved: 'true',
+      paymentCursor: 'PAY-OLD',
+      status: 'SETTLED',
+      transactionType: 'WALLET_TOP_UP',
+      cursor: 'TXN-Z',
+    };
+    const third = await olderPage(second, 'TWO');
+    expect(third.paymentTrail).toBeTruthy();
+    items = [];
+    const selection = { ...third, paymentId: payment.id };
+    const posted = expectOriginalCreditLink(
+      await render({
+        ...selection,
+        callback: 'success',
+        providerReference: payment.providerReference,
+        flash: 'private-flash',
+      }),
+      '&status=SETTLED&transactionType=WALLET_TOP_UP&cursor=TXN-Z',
+    );
+    const payload = Buffer.from(
+      posted.searchParams.get('paymentReturn')?.split('.')[0] ?? '',
+      'base64url',
+    );
+    expect(payload.toString()).not.toMatch(
+      /PAY-A|TXN-A|9007199254740993|private-|callback|csrf|ORG-A/,
+    );
+    const back = historyTarget(
+      await openPosting(posted, {
+        paymentId: 'PAY-B',
+        paymentCursor: 'PAY-OTHER',
+        returnTo: 'https://other.test',
+        flash: 'private-flash',
+      }),
+      samePayment,
+    );
+    expect(back).toEqual(selection);
+    const reopened = await render(back);
+    expect(reopened).toContain(creditPosted);
+    expect(historyTarget(reopened, previousPayments)).toEqual(second);
+    expect(historyTarget(reopened, 'بازگشت به فهرست پرداخت‌ها')).toEqual(third);
+    expect(detailReads()).toEqual(Array(2).fill('/v1/payment-intents/PAY-A'));
+    expect(creditReads()).toEqual(Array(3).fill('/v1/transactions/TXN-A'));
+    expectReadOnlyRequests();
+  });
+
+  it('replays only a verified return token on retry and rechecks the owner on return', async () => {
+    const posted = expectOriginalCreditLink(await render(selected()));
+    transactionResponse = unavailable;
+    const failed = await openPosting(posted, { paymentId: 'PAY-B', flash: 'private-flash' });
+    expect(failed).not.toContain(samePayment);
+    expect(failed).toContain(`href="${posted.pathname}${posted.search.replaceAll('&', '&amp;')}"`);
+    transactionResponse = () => Response.json(topUp);
+    const back = historyTarget(await openPosting(posted), samePayment);
+    expect(back).toEqual(selected());
+    detailResponse = () => new Response(null, { status: 404 });
+    const expired = await render(back);
+    expect(expired).toContain('اطلاعات این پرداخت در دسترس نیست.');
+    expect(expired).not.toContain(creditPosted);
+    expect(historyTarget(expired, 'بازگشت به فهرست پرداخت‌ها')).toEqual({});
+    expectReadOnlyRequests();
+  });
+
+  it('accepts the same capture instant in another zone but not a new sign-in', async () => {
+    const posted = expectOriginalCreditLink(await render(selected()));
+    const occurredAt = '2026-10-10T12:30:00.000000+03:30';
+    transactionResponse = () => Response.json({ ...topUp, occurredAt, settledAt: occurredAt });
+    expect(historyTarget(await openPosting(posted), samePayment)).toEqual(selected());
+    jest.mocked(currentSession).mockResolvedValue({ ...session(), csrfToken: 'new-login' });
+    const stale = await openPosting(posted);
+    expect(stale).not.toContain(samePayment);
+    expect(historyTarget(stale, historyOnly)).toEqual({ ctx: pageContext(session()) });
+    expectReadOnlyRequests();
+  });
+
+  it('offers fresh history and a new selection when the return token expires', async () => {
+    const posted = expectOriginalCreditLink(
+      await render({ ...selected(), paymentCursor: 'PAY-OLD' }),
+    );
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60 * 1000);
+    try {
+      const expired = await openPosting(posted);
+      expect(expired).toContain('پرداخت را دوباره از سوابق انتخاب کنید');
+      expect(expired).not.toContain(samePayment);
+      const back = historyTarget(expired, historyOnly);
+      expect(back).toEqual({ ctx: pageContext(session()) });
+      const fresh = await render(back);
+      expect(fresh).not.toContain(creditPosted);
+      expect(historyTarget(fresh, 'مشاهدهٔ پرداخت')).toEqual(selected());
+      expect(detailReads()).toHaveLength(1);
+      expectReadOnlyRequests();
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each([
+    { sourceReference: 'PAY-B' },
+    { sourceType: null, sourceReference: null },
+    { grossAmountMinor: '1', netAmountMinor: '1' },
+    { occurredAt: '2026-10-10T09:00:00.0001Z', settledAt: '2026-10-10T09:00:00.0001Z' },
+    { organizationId: 'ORG-B' },
+  ])('rejects a changed or unrelated credit %j', async (patch) => {
+    const posted = expectOriginalCreditLink(await render(selected()));
+    transactionResponse = () => Response.json({ ...topUp, ...patch });
+    const html = await openPosting(posted);
+    expect(html).not.toContain(samePayment);
+    expect(historyTarget(html, historyOnly)).toEqual({ ctx: pageContext(session()) });
+    expect(detailReads()).toHaveLength(1);
+    expectReadOnlyRequests();
+  });
+
+  it('rejects a substituted transaction, duplicate or altered token and a changed organization', async () => {
+    const posted = expectOriginalCreditLink(await render(selected()));
+    const token = posted.searchParams.get('paymentReturn') ?? '';
+    const other = new URL(posted);
+    other.pathname = '/transactions/TXN-B';
+    const otherHtml = await openPosting(other);
+    expect(otherHtml).toContain('TXN-B');
+    expect(await openPosting(posted, { cursor: 'TXN-OTHER' })).not.toContain(samePayment);
+    for (const html of [
+      otherHtml,
+      await openPosting(posted, { paymentReturn: [token, token] }),
+      await openPosting(posted, { paymentReturn: `x${token}` }),
+    ]) {
+      expect(html).not.toContain(samePayment);
+      expect(historyTarget(html, historyOnly)).toEqual({ ctx: pageContext(session()) });
+    }
+    const before = requests.length;
+    jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
+    expect(await openPosting(posted)).not.toMatch(/PAY-A|TXN-A|paymentReturn|#payment-history/);
+    expect(requests).toHaveLength(before);
+    expectReadOnlyRequests();
+  });
+});
 
 it('returns from an older uncertain payment to the preceding live page without another top-up', async () => {
   const before = await prepareHeldWallet();
