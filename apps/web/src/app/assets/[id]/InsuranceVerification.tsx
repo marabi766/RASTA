@@ -322,6 +322,27 @@ export const issuanceText: Record<PolicyIssuanceStatus, string> = {
   UNAVAILABLE: 'مدرک معتبری برای بررسی صدور در دسترس نیست.',
 };
 
+function IssuanceEvidence({
+  initial,
+  state,
+}: {
+  initial: PolicyIssuanceStatus;
+  state: State | undefined;
+}): ReactNode {
+  return (
+    <>
+      <span role="status" className="font-medium">
+        {state?.kind === 'PENDING'
+          ? 'در حال بررسی مدرک صدور…'
+          : issuanceText[issuanceResult(initial, state)]}
+      </span>
+      <span className="text-content-muted">
+        رسید شبیه‌سازی، مدرک صدور نیست. این بررسی پرداخت یا اعتبار فعلی پوشش را تأیید نمی‌کند.
+      </span>
+    </>
+  );
+}
+
 export function IssuanceStatus({
   initial,
   refresh,
@@ -331,21 +352,14 @@ export function IssuanceStatus({
 }): ReactNode {
   const context = useContext(Verification);
   const state = context?.states.get(refresh.token);
-  const status = issuanceResult(initial, state);
-  const pending = state?.kind === 'PENDING';
   return (
     <span dir="rtl" className="flex flex-col items-start gap-2">
-      <span role="status" className="font-medium">
-        {pending ? 'در حال بررسی مدرک صدور…' : issuanceText[status]}
-      </span>
-      <span className="text-content-muted">
-        رسید شبیه‌سازی، مدرک صدور نیست. این بررسی پرداخت یا اعتبار فعلی پوشش را تأیید نمی‌کند.
-      </span>
+      <IssuanceEvidence initial={initial} state={state} />
       {context && state?.kind !== 'REFUSED' && (
         <Button
           type="button"
           tone="secondary"
-          disabled={pending}
+          disabled={state?.kind === 'PENDING'}
           onClick={() => void context.check([refresh])}
         >
           بررسی دوبارهٔ صدور و نمونه
@@ -420,6 +434,12 @@ export function FixtureStatus({
         <p className="text-content-muted">
           این مقایسه پوشش فعلی را تغییر نمی‌دهد و به معنی تأیید صدور یا تمدید بیمه‌نامه نیست.
         </p>
+        {state && (
+          <div className="flex flex-col gap-2 border-t border-border pt-2">
+            <p className="font-medium">مدرک صدور بیمه‌نامهٔ فعلی</p>
+            <IssuanceEvidence initial="UNAVAILABLE" state={state} />
+          </div>
+        )}
       </div>
       {resolved && action}
     </div>
