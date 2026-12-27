@@ -307,12 +307,18 @@ describe('new sale after losing the tab receipt', () => {
     recovery.mockResolvedValueOnce(receipt);
     render(
       <VerificationProvider>
-        <InsuranceReview {...saleProps} review={sale} refresh={policyRefresh} />
+        <InsuranceReview
+          {...saleProps}
+          review={sale}
+          refresh={policyRefresh}
+          renewalHref={renewalHref}
+        />
       </VerificationProvider>,
     );
     fireEvent.click(screen.getByRole('button', lookup));
     expect(await screen.findByRole('heading', heading)).toBeVisible();
     expect(screen.queryByRole('group', policyStatus)).toBeNull();
+    expect(screen.queryByRole('link', renewalRecord)).toBeNull();
     expect(verifyPolicy).not.toHaveBeenCalled();
     expect(action).not.toHaveBeenCalled();
   });
@@ -487,7 +493,7 @@ describe('renewal after losing the tab receipt', () => {
             finishRetry = done;
           }),
       );
-    render(<InsuranceReview {...renewalProps} review={renewal} />);
+    render(<InsuranceReview {...renewalProps} review={renewal} renewalHref={renewalHref} />);
     expect(recovery).not.toHaveBeenCalled();
     expect(
       screen.getByText(/درخواست تازه‌ای برای شبیه‌سازی، صدور یا پرداخت ارسال نمی‌شود/),
@@ -496,8 +502,10 @@ describe('renewal after losing the tab receipt', () => {
     expect(screen.getByRole('button', lookup)).toBeDisabled();
     expect(screen.getByRole('button', lookup)).toHaveAttribute('aria-busy', 'true');
     expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('link', renewalRecord)).toBeNull();
     await act(async () => resolve(receipt));
     expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expectReceiptRecord(policyId);
     expect(
       screen.getByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
     ).toBeVisible();
@@ -508,10 +516,12 @@ describe('renewal after losing the tab receipt', () => {
     fireEvent.click(screen.getByRole('button', lookup));
     expect(screen.getByRole('button', lookup)).toBeDisabled();
     expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByRole('link', renewalRecord)).toBeNull();
     expect(screen.queryByText(/ریال/)).toBeNull();
     await act(async () => finishRetry({ kind: 'UNVERIFIED' }));
     expect(await screen.findByText(/درخواست یکتایی/)).toBeVisible();
     expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByRole('link', renewalRecord)).toBeNull();
     expect(screen.queryByText(/ریال/)).toBeNull();
     expect(recovery).toHaveBeenCalledTimes(2);
     for (const [asset, prior, form] of recovery.mock.calls) {
@@ -532,6 +542,7 @@ describe('renewal after losing the tab receipt', () => {
       <HistoryReceipt
         review={renewal}
         recoveryKey={key}
+        renewalHref={renewalHref}
         samples={samples}
         allowPending
         policyNumber="test-policy"
@@ -543,14 +554,17 @@ describe('renewal after losing the tab receipt', () => {
       fireEvent.click(screen.getByRole('button', lookup));
     });
     expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expectReceiptRecord(policyId);
     page.rerender(history('another-scope'));
     expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByRole('link', renewalRecord)).toBeNull();
     expect(screen.queryByText(/ریال/)).toBeNull();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', lookup));
     });
     expect(await screen.findByText(/پیگیری فعلاً ممکن نیست/)).toBeVisible();
     expect(screen.queryByText(/private-detail/)).toBeNull();
+    expect(screen.queryByRole('link', renewalRecord)).toBeNull();
     expect(screen.getAllByRole('button')).toHaveLength(1);
     expect(action).not.toHaveBeenCalled();
   });
@@ -3955,10 +3969,21 @@ describe('saved renewal simulation against its source policy', () => {
       fireEvent.click(comparison.getByRole('button', lookup));
     });
     expect(await comparison.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+    const link = comparison.getByRole('link', renewalRecord);
+    expect(link).toHaveAttribute('href', renewalHref);
+    expect(document.getElementById('policy-source')).toHaveAttribute(
+      'data-policy-number',
+      source.policyNumber,
+    );
+    expect(comparison.getByText(/هیچ پرداختی انجام نشد/)).toHaveTextContent(
+      'هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد. بیمه‌نامهٔ فعلی تمدید نشد.',
+    );
     expect(recovery).toHaveBeenCalledWith(review.assetId, source.id, expect.any(FormData));
     expect(comparison.getAllByRole('button')).toEqual([comparison.getByRole('button', lookup)]);
     view.rerender(page(source.validTo, '1000', false, 'new-scope'));
     expect(comparison.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+    expect(comparison.queryByRole('link', renewalRecord)).toBeNull();
+    expect(recovery).toHaveBeenCalledTimes(1);
     expect(sessionStorage).toHaveLength(0);
     expect(action).not.toHaveBeenCalled();
   });
@@ -3991,6 +4016,59 @@ describe('saved renewal simulation against its source policy', () => {
       />
     );
   };
+
+  const withoutReference = { name: /پیگیری تمدید بدون رسید/ };
+  const invalidRenewalHrefs = [
+    null,
+    `https://example.invalid${renewalHref}`,
+    renewalHref.replace(review.assetId, 'AST-OTHER'),
+    renewalHref.replace('#policy-source', '#policy-other'),
+    renewalHref.replace('&ctx=org-a', ''),
+    renewalHref.replace('#', '&ctx=org-b#'),
+    renewalHref.replace('#', '&reference=unexpected#'),
+  ];
+
+  it.each(invalidRenewalHrefs)(
+    'keeps a recovered simulation read-only without an exact source link (case %#)',
+    async (href) => {
+      const recovery = jest.mocked(submitRenewalRecovery).mockResolvedValueOnce(receipt);
+      render(recoveryView(true, 'renewal', href));
+      fireEvent.click(screen.getByRole('button', withoutReference));
+      expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+      expect(screen.queryByRole('link')).toBeNull();
+      expect(recovery).toHaveBeenCalledTimes(1);
+      expect(sessionStorage).toHaveLength(0);
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { history: false, changed: renewalHref.replace('org-a', 'org-b') },
+    { history: true, changed: overlapHref },
+  ])(
+    'discards a reference-free lookup when its source changes (history $history)',
+    async ({ history, changed }) => {
+      let finish!: (value: typeof receipt) => void;
+      const recovery = jest.mocked(submitRenewalRecovery).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const view = render(recoveryView(history));
+      fireEvent.click(screen.getByRole('button', withoutReference));
+      view.rerender(recoveryView(history, 'renewal', changed));
+      await act(async () => finish(receipt));
+      expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+      expect(screen.queryByRole('link', renewalRecord)).toBeNull();
+      expect(
+        screen.queryByText(formatMoney(receipt.offer.premiumMinor), { exact: false }),
+      ).toBeNull();
+      expect(recovery).toHaveBeenCalledTimes(1);
+      expect(sessionStorage).toHaveLength(0);
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     'reads older renewals after a failed status check and retries only the pending request (history %s)',
@@ -4187,14 +4265,7 @@ describe('saved renewal simulation against its source policy', () => {
       },
     );
 
-    it.each([
-      null,
-      `https://example.invalid${renewalHref}`,
-      renewalHref.replace(review.assetId, 'AST-OTHER'),
-      renewalHref.replace('#policy-source', '#policy-other'),
-      renewalHref.replace('&ctx=org-a', ''),
-      renewalHref.replace('#', '&reference=unexpected#'),
-    ])(
+    it.each(invalidRenewalHrefs)(
       'withholds an absent or mismatched source link on both earlier receipt routes (case %#)',
       async (href) => {
         sessionStorage.setItem(pendingSlot, pending);

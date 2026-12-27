@@ -1788,8 +1788,8 @@ type EarlierReceiptsProps = ReceiptViewProps & {
 type EarlierReceiptListProps = EarlierReceiptsProps & { references: string[] };
 
 // AssetRecords selects the authorized policy. Only carry its exact, context-bound
-// history link through a pending lookup, never a URL derived from a receipt reference.
-function earlierRenewalHref({ review, renewalHref }: ReceiptViewProps): string | undefined {
+// history link through recovery, never a URL derived from a receipt reference.
+function validatedRenewalHref({ review, renewalHref }: ReceiptViewProps): string | undefined {
   if (!review.renewalPolicyId || !renewalHref) return undefined;
   const [path, anchor] = renewalHref.split('#');
   if (!anchor || !/^policy-[\w-]+$/.test(anchor)) return undefined;
@@ -1811,7 +1811,7 @@ function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
   );
   if (raw === null || !isReference(pendingReference)) return null;
   const references = receiptReferences(raw).filter((ref) => ref !== pendingReference);
-  const renewalHref = earlierRenewalHref(props);
+  const renewalHref = validatedRenewalHref(props);
   // Discard verified terms on any change to the source, pending request or saved list.
   const key = JSON.stringify([
     slot,
@@ -1970,23 +1970,33 @@ function EarlierReceiptList({
   );
 }
 
-function LostReceipt({
-  review,
-  samples,
-  refresh,
-  policyLabel = '',
-  compact = false,
-  onStart,
-  onReturn,
-}: {
+type LostReceiptProps = {
   review: ReceiptScope & Pick<InsuranceReviewForm, 'recoveryKey'>;
   samples: Labels;
   refresh: ReviewProps['refresh'];
+  renewalHref: string | undefined;
   policyLabel?: string;
   compact?: boolean;
   onStart?: () => void;
   onReturn?: () => void;
-}): ReactElement {
+};
+
+function LostReceipt(props: LostReceiptProps): ReactElement {
+  const renewalHref = validatedRenewalHref(props);
+  // A completed or in-flight lookup belongs to its original policy and context.
+  return <LostReceiptLookup key={renewalHref} {...props} renewalHref={renewalHref} />;
+}
+
+function LostReceiptLookup({
+  review,
+  samples,
+  refresh,
+  renewalHref,
+  policyLabel = '',
+  compact = false,
+  onStart,
+  onReturn,
+}: LostReceiptProps): ReactElement {
   const renewal = review.renewalPolicyId !== null;
   const [open, setOpen] = useState(false);
   const [result, check, pending] = useActionState(async (): Promise<InsuranceRecoveryState> => {
@@ -2038,7 +2048,7 @@ function LostReceipt({
           samples={samples}
           review={review}
           refresh={refresh}
-          renewalHref={undefined}
+          renewalHref={renewalHref}
           source={undefined}
           quote={undefined}
           overlapCandidates={undefined}
@@ -2332,6 +2342,7 @@ function ReceiptHistory({
             review={{ ...review, recoveryKey }}
             samples={samples}
             refresh={refresh}
+            renewalHref={renewalHref}
             policyLabel={policyLabel}
           />
         </div>
@@ -2736,6 +2747,7 @@ function OfferReview({
         review={review}
         samples={samples}
         refresh={refresh}
+        renewalHref={renewalHref}
         compact={!renewal && !requireSelection && choices.length > 0 && !recovering}
         onStart={() => setRecovering(true)}
         {...(choices.length > 0 && { onReturn: () => select('LEAVE_RECEIPT') })}
