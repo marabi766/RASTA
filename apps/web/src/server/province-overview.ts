@@ -5,9 +5,9 @@ import { formatJalaliDate } from '@/lib/format/datetime';
 import { normalizePersianText, withoutBidiControls } from '@/lib/format';
 
 import {
-  PENDING_PAGE_SIZE,
+  PENDING_SUMMARY_SIZE,
   pendingCursor,
-  pendingSearch,
+  pendingSummarySearch,
   REGISTRATION_REQUESTS,
 } from './pending-registration-query';
 import {
@@ -40,11 +40,11 @@ const directoryPage = z.object({
   : nextCursor === null);
 
 const requestPage = z.object({
-  items: z.array(pendingReference.extend({ createdAt: z.iso.datetime({ offset: true }).optional() })).max(PENDING_PAGE_SIZE),
+  items: z.array(pendingReference.extend({ createdAt: z.iso.datetime({ offset: true }).optional() })).max(PENDING_SUMMARY_SIZE),
   hasMore: z.boolean(),
   nextCursor: pendingCursor.nullable(),
 }).refine(({ items, hasMore, nextCursor }) => hasMore
-  ? items.length === PENDING_PAGE_SIZE && nextCursor !== null
+  ? items.length === PENDING_SUMMARY_SIZE && nextCursor !== null
   : nextCursor === null);
 
 async function collect<T extends { id: string }>(
@@ -125,7 +125,7 @@ async function loadCoverage(input: WebSession) {
   const { provinceId } = provinceProfile();
   const offices = rows.flatMap(row => provincialOffice(row, provinceId));
   const requests = offices.length
-    ? await collect(session, cursor => REGISTRATION_REQUESTS + pendingSearch(cursor), requestPage)
+    ? await collect(session, cursor => REGISTRATION_REQUESTS + pendingSummarySearch(cursor), requestPage)
     : null;
   // Legacy location text can place an office on the board, but cannot prove a pin's province.
   const canViewConfiguration =
