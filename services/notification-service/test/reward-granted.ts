@@ -115,3 +115,55 @@ export function rewardRuleChanged(
     },
   };
 }
+
+interface ParticipationTerms {
+  version: number;
+  windowDays: number;
+  contributions: { triggerEvent: string; weight: number; maxPerWindow: number | null }[];
+  label: string | null;
+}
+
+export function participationRuleChanged(
+  organizationId: string,
+  changedBy: string,
+  version: number,
+): EventEnvelope<{
+  ruleId: string;
+  change: 'CREATED';
+  changedBy: string;
+  changedAt: string;
+  before: ParticipationTerms | null;
+  after: ParticipationTerms;
+}> {
+  const ruleId = 'PRL_' + ulid();
+  const changedAt = '2026-09-17T06:00:00.000Z';
+  const terms = (revision: number): ParticipationTerms => ({
+    version: revision,
+    windowDays: 30,
+    contributions: [{ triggerEvent: 'ORDER_COMPLETED', weight: 98765, maxPerWindow: 76543 }],
+    label: 'private-label-' + revision,
+  });
+  return {
+    eventId: ulid(),
+    eventName: 'PARTICIPATION_RULE_CHANGED',
+    eventVersion: 1,
+    occurredAt: changedAt,
+    producer: 'economic-service',
+    producerVersion: '0.1.0',
+    tenantId: organizationId,
+    actor: { type: 'USER', id: changedBy },
+    correlationId: 'COR_' + ulid(),
+    aggregateType: 'ParticipationRule',
+    aggregateId: ruleId,
+    streamKey: ruleId,
+    streamSeq: 1,
+    payload: {
+      ruleId,
+      change: 'CREATED',
+      changedBy,
+      changedAt,
+      before: version === 1 ? null : terms(version - 1),
+      after: terms(version),
+    },
+  };
+}

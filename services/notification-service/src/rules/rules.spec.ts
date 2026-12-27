@@ -54,6 +54,7 @@ import {
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
+  PARTICIPATION_RULE_CHANGED_RULE,
   RULES_BY_EVENT,
   RULES_BY_KEY,
   ruleForEvent,
@@ -144,6 +145,7 @@ const RULES = [
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
+  PARTICIPATION_RULE_CHANGED_RULE,
   SETTLEMENT_COMPLETED_RULE,
   SETTLEMENT_REFUSED_RULE,
   SUPPLIER_SUSPENDED_RULE,
@@ -173,6 +175,7 @@ describe('rule catalogue', () => {
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
     REWARD_RULE_CHANGED_RULE,
+    PARTICIPATION_RULE_CHANGED_RULE,
     SUPPLIER_SUSPENDED_RULE,
     SUPPLIER_REINSTATED_RULE,
     INSURANCE_RECORDED_RULE,
@@ -430,6 +433,7 @@ describe('rule catalogue', () => {
       'ORDER_RECEIPT_CONFIRMED',
       'ORDER_SETTLEMENT_FAILED',
       'ORDER_SETTLEMENT_STARTED',
+      'PARTICIPATION_RULE_CHANGED',
       'PAYMENT_AUTHORIZED',
       'PAYMENT_CAPTURE_UNRECONCILED',
       'PAYMENT_COMPLETED',
@@ -491,7 +495,13 @@ describe('rule catalogue', () => {
     { modules: ['procurement', 'rfq'], events: [...financeEvents, ...supplierEvents] },
     {
       modules: ['rewards'],
-      events: [...financeEvents, 'REWARD_GRANTED', 'REWARD_LEVEL_CHANGED', 'REWARD_RULE_CHANGED'],
+      events: [
+        ...financeEvents,
+        'REWARD_GRANTED',
+        'REWARD_LEVEL_CHANGED',
+        'REWARD_RULE_CHANGED',
+        'PARTICIPATION_RULE_CHANGED',
+      ],
     },
     { modules: ['procurement'], events: ['INSPECTION_EXPIRING', ...supplierEvents] },
     {
@@ -1005,6 +1015,20 @@ describe('the producers still declare the fields the catalogue reads', () => {
     const snapshot = declaredObject(REWARD_RULE_CHANGED_RULE, 'in').shape['after'];
     if (!(snapshot instanceof z.ZodObject)) throw new Error('Missing reward rule snapshot');
     for (const key of Object.keys(snapshot.shape)) expect(terms).toContain(key);
+  });
+
+  it('PARTICIPATION_RULE_CHANGED', () => {
+    const source = producerSource('economic-service/src/events/events.ts');
+    const payload = declaredObject(PARTICIPATION_RULE_CHANGED_RULE, 'in').shape['payload'];
+    if (!(payload instanceof z.ZodObject)) throw new Error('Missing participation rule payload');
+    expect(Object.keys(payload.shape).sort()).toEqual(
+      fieldsOf(source, 'participationRuleChangedPayload').sort(),
+    );
+    const terms = payload.shape['after'];
+    if (!(terms instanceof z.ZodObject)) throw new Error('Missing participation rule snapshot');
+    expect(Object.keys(terms.shape).sort()).toEqual(
+      fieldsOf(source, 'participationRuleTerms', 'local').sort(),
+    );
   });
 
   it('INSURANCE_EXPIRING', () => {

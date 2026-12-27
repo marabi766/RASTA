@@ -17,6 +17,7 @@ import {
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
 import { insuranceExpired } from '../../test/insurance-expired';
+import { participationRuleChanged } from '../../test/reward-granted';
 import { expectPrivateAuthorization, paymentAuthorized } from '../../test/payment-authorized';
 import { returnDecisions } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
@@ -156,6 +157,34 @@ describe('DispatcherConsumer.handle', () => {
       consumer: new DispatcherConsumer(noConsumer, repository, 45, logger, rules),
     };
   }
+
+  describe('participation rule receipts', () => {
+    const economic = { topic: 'rasta.economic.v1', partition: 0 };
+    const retry = { ...economic, topic: economic.topic + '.retry' };
+    const event = participationRuleChanged('ORG-ONE', 'USR-ONE', 2);
+
+    it('never persists or logs the actor or rule terms, including on refusal', async () => {
+      const { consumer, ingest, logger } = setup('rewards');
+      await consumer.handle(event, economic);
+      const mismatch = { ...event, payload: { ...event.payload, changedBy: 'USR-TWO' } };
+      await expect(consumer.handle(mismatch, retry)).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).toHaveBeenCalledTimes(1);
+      const [intent] = ingest.mock.calls[0]!;
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, logger.lines],
+        ['USR-ONE', 'USR-TWO', 'private-label', 'ORDER_COMPLETED', /\b98765\b/, /\b76543\b/],
+        { input: mismatch },
+      );
+    });
+
+    it('skips both live and retry deliveries without rewards', async () => {
+      const { consumer, ingest } = setup('parts');
+      for (const delivery of [economic, retry]) {
+        await expect(consumer.handle(event, delivery)).resolves.toBe('SKIPPED');
+      }
+      expect(ingest).not.toHaveBeenCalled();
+    });
+  });
 
   describe('supplier suspension notices', () => {
     const retry = { ...supplierDelivery, topic: supplierDelivery.topic + '.retry' };
