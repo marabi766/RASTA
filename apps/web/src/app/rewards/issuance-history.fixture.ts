@@ -2,6 +2,8 @@ import { issuanceUrl, type issued, stubReads as stubRewardReads } from '@/test/r
 
 export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';
 
+export const compensatedPageUrl = issuancePageUrl + '&compensatedOnly=true';
+
 // Keep the shared fixture's tenant checks and transport doubles. Only serve
 // issuance pages to a reader that explicitly requests newest-first order.
 export function stubReads(...args: Parameters<typeof stubRewardReads>): void {
@@ -12,7 +14,11 @@ export function stubReads(...args: Parameters<typeof stubRewardReads>): void {
   request.mockImplementation((url, init) => {
     const path = String(url);
     if (path === issuanceUrl || path.startsWith(issuanceUrl + '?')) {
-      if (path !== issuancePageUrl && !path.startsWith(issuancePageUrl + '&cursor='))
+      if (
+        ![issuancePageUrl, compensatedPageUrl].some(
+          (base) => path === base || path.startsWith(base + '&cursor='),
+        )
+      )
         throw new Error('Expected a descending issuance page');
       return read(issuanceUrl, init);
     }
@@ -32,13 +38,17 @@ export function issuanceResponse(postings: readonly (typeof issued)[], path: str
     limit > 100
   )
     throw new Error('Invalid issuance read');
-  const rows = [...postings].reverse();
+  const all = [...postings].reverse();
+  const rows =
+    searchParams.get('compensatedOnly') === 'true'
+      ? all.filter((row) => row.compensationPoints < 0)
+      : all;
   const cursor = searchParams.get('cursor');
   const start = cursor === null ? 0 : rows.findIndex((row) => row.issuanceId === cursor) + 1;
   if (cursor !== null && !start) return Response.json({}, { status: 400 });
   const history = rows.slice(start, start + limit);
   const total = (key: 'originalPoints' | 'remainingPoints' | 'compensationPoints'): string =>
-    String(rows.reduce((sum, row) => sum + BigInt(row[key]), 0n));
+    String(all.reduce((sum, row) => sum + BigInt(row[key]), 0n));
   return Response.json({
     source: 'FIXTURE',
     history,
