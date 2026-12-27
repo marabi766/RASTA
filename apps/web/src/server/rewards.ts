@@ -849,10 +849,8 @@ export function readPurchaseEvaluation(
   return evaluationNotice.safeParse({ ...notice, outstandingPoints }).data;
 }
 
-type LookupResult =
-  | { detail: string }
-  | { evaluation: string }
-  | { lookup: 'invalid' | 'missing' | 'unavailable' | 'stale' };
+type PurchaseMatch = { detail: string } | { evaluation: string };
+type LookupResult = PurchaseMatch | { lookup: 'invalid' | 'missing' | 'unavailable' | 'stale' };
 
 export async function lookupPurchase(session: WebSession, orderId: unknown): Promise<LookupResult> {
   const parsed = purchaseOrderId.safeParse(orderId);
@@ -870,9 +868,9 @@ const statementTotals = z
     return BigInt(originalPoints) + BigInt(compensationPoints) === BigInt(netPoints);
   });
 
+export type HistoryReadFailure = { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
 export type PurchaseStatementResult =
-  | { kind: 'found'; totals: z.infer<typeof statementTotals> }
-  | { kind: 'invalid' | 'missing' | 'forbidden' | 'unavailable' };
+  { kind: 'found'; totals: z.infer<typeof statementTotals> } | HistoryReadFailure;
 
 export function purchaseStatementsEnabled(session: WebSession): boolean {
   // Only a deployment with PurchasePostingSimulation registered may opt in.
@@ -951,10 +949,10 @@ function historyActor(
   return tokenPerson(session.accessToken)?.actorId ?? null;
 }
 
-export async function refreshHistoryStatement(
+function historyOrder(
   session: WebSession,
   form: FormData,
-): Promise<PurchaseStatementResult> {
+): { kind: 'order'; orderId: string } | { kind: 'forbidden' | 'invalid' } {
   const actor = historyActor(session, form, 'refreshRef');
   if (!actor) return { kind: 'forbidden' };
   const references = form.getAll('refreshRef');
@@ -972,8 +970,24 @@ export async function refreshHistoryStatement(
       webServerEnv().WEB_SESSION_SECRET,
       z.strictObject({ actor: z.literal(actor), orderId: purchaseOrderId }),
     );
-  if (!target) return { kind: 'invalid' };
-  return lookupPurchaseStatement(session, target.orderId);
+  return target ? { kind: 'order', orderId: target.orderId } : { kind: 'invalid' };
+}
+
+export async function refreshHistoryStatement(
+  session: WebSession,
+  form: FormData,
+): Promise<PurchaseStatementResult> {
+  const target = historyOrder(session, form);
+  return target.kind === 'order' ? lookupPurchaseStatement(session, target.orderId) : target;
+}
+
+export async function lookupHistoryPurchase(
+  session: WebSession,
+  form: FormData,
+): Promise<PurchaseMatch | HistoryReadFailure> {
+  const target = historyOrder(session, form);
+  if (target.kind !== 'order') return target;
+  return resolvePurchaseLookup(session, { orderId: target.orderId });
 }
 
 export async function readPurchaseHistory(form: FormData): Promise<PurchaseHistoryResult> {
@@ -1091,8 +1105,20 @@ async function readPurchaseLookup(
   body: { orderId: string } | z.infer<typeof evaluationLookup>,
   purpose = purchasePurpose,
 ): Promise<LookupResult> {
+  const result = await resolvePurchaseLookup(session, body, purpose);
+  // Manual lookups keep their generic error. A history read must also clear rows on denial.
+  if ('kind' in result)
+    return { lookup: result.kind === 'forbidden' ? 'unavailable' : result.kind };
+  return result;
+}
+
+async function resolvePurchaseLookup(
+  session: WebSession,
+  body: { orderId: string } | z.infer<typeof evaluationLookup>,
+  purpose = purchasePurpose,
+): Promise<PurchaseMatch | { kind: 'missing' | 'forbidden' | 'unavailable' }> {
   const owner = rewardOwner(session);
-  if (!owner) return { lookup: 'unavailable' };
+  if (!owner) return { kind: 'forbidden' };
   // This read uses POST solely to keep purchase references out of request URLs.
   const reply = await writeThroughGateway(session, {
     method: 'POST',
@@ -1107,10 +1133,11 @@ async function readPurchaseLookup(
     ]),
     mapping: { paths: {}, fallback: 'جست‌وجوی امتیاز خرید انجام نشد.' },
   });
-  if (reply.kind !== 'CREATED') return { lookup: 'unavailable' };
+  if (personalReadDenied(reply)) return { kind: 'forbidden' };
+  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
   if (reply.data.grantId !== null)
     return { detail: purchaseToken(session, reply.data.grantId, purpose) };
-  if (!('evaluation' in reply.data)) return { lookup: 'missing' };
+  if (!('evaluation' in reply.data)) return { kind: 'missing' };
   // The redirect is signed but readable. Seal the total and omit all identifiers.
   const { evaluation, outstandingRuleCount, outstandingPoints } = reply.data;
   const sealedPoints =

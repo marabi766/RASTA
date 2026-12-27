@@ -8,8 +8,10 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageHref } from '@/server/page-context';
 import {
   readPurchaseHistory,
+  type HistoryReadFailure,
   type PurchaseHistoryResult,
   type IssuanceLookupResult,
+  lookupHistoryPurchase,
   lookupIssuance,
   lookupPurchase,
   lookupPurchaseStatement,
@@ -22,6 +24,23 @@ import {
 } from '@/server/rewards';
 import { sessionOrganization } from '@/server/session-organization';
 import { isBoundSubmissionId } from '@/server/submission';
+
+const purchasePath = '/rewards#recent-grants';
+
+export async function submitHistoryPurchaseLookup(
+  form: FormData,
+): Promise<
+  { kind: 'found'; href: string } | HistoryReadFailure | { kind: 'REFUSED'; reason: SessionRefusal }
+> {
+  const session = await currentSession();
+  if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  const result = await lookupHistoryPurchase(session, form);
+  if ('kind' in result) return result;
+  return {
+    kind: 'found',
+    href: pageHref(session, purchasePath, { history: PURCHASE_HISTORY, ...result }),
+  };
+}
 
 export async function submitPurchaseStatementRefresh(
   form: FormData,
@@ -65,7 +84,6 @@ export async function findPurchasePoints(
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/rewards');
   if (!sessionOrganization(session)) notFound();
-  const path = '/rewards#recent-grants';
   const history = PURCHASE_HISTORY;
   const returns = form instanceof FormData ? form.getAll('purchaseReturn') : [];
   const [token] = returns;
@@ -82,13 +100,13 @@ export async function findPurchasePoints(
     !verifyCsrf(session, form).ok ||
     !isBoundSubmissionId(form.get(SUBMISSION_FIELD), session)
   ) {
-    redirect(pageHref(session, path, { history, purchaseReturn, lookup: 'stale' }));
+    redirect(pageHref(session, purchasePath, { history, purchaseReturn, lookup: 'stale' }));
   }
   if (intent === 'statement') return lookupPurchaseStatement(session, form.get('orderId'));
   const result = form.has('recheck')
     ? await recheckPurchase(session, form.get('recheck'))
     : await lookupPurchase(session, form.get('orderId'));
-  redirect(pageHref(session, path, { history, purchaseReturn, ...result }));
+  redirect(pageHref(session, purchasePath, { history, purchaseReturn, ...result }));
 }
 
 export async function purchaseHistoryAction(form: FormData): Promise<PurchaseHistoryResult> {
