@@ -140,6 +140,10 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
     requiredRestores: services.map((service) => ({ service, database: 'rasta_' + service })),
   });
   assert.doesNotMatch(stdout, /ORG-DRILL|90071992547|quote-|amountMinor|ready|\.province-/i);
+  assert.doesNotMatch(
+    stdout,
+    /po-[01]|supplier-[01]|purchaseOrderId|unitPriceMinor|18014398509481986|27021597764222982/,
+  );
 }
 
 test('offline CLI binds the restored backup to the previous profile and rechecks both tenants', () => {
@@ -427,7 +431,7 @@ function traceCLI(flag, fault, phase, input) {
       const damage = phase === 'rollback preflight' ? slot === 'candidate'
         : phase === 'second check' ? checks === 2 && check
         : probe && checks === ${flag === GUIDED && phase === 'recovery verification' ? 2 : 1};
-      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'journal', 'tenant'].includes(fault)) {
+      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant'].includes(fault)) {
         if (fault === 'retained backup') {
           const bytes = fs.readFileSync(archive);
           bytes[0] ^= 1;
@@ -437,6 +441,11 @@ function traceCLI(flag, fault, phase, input) {
           if (fault === 'order') data.records[1][1].orderId = data.records[0][0].id;
           if (fault === 'group') data.records[1][1].requestId = data.records[0][0].id;
           if (fault === 'quotation') data.records[1][3].amountMinor = data.records[0][3].amountMinor;
+          if (fault === 'PO quantity') data.records[1][5].quantity++;
+          if (fault === 'PO unit price') {
+            const line = data.records[0][5];
+            line.unitPriceMinor = (BigInt(line.unitPriceMinor) - 1n).toString();
+          }
           if (fault === 'journal') data.records[1][3].debitMinor = data.records[0][3].debitMinor;
           if (fault === 'tenant') data.rows[1][1] = data.rows[0][1];
           writeFileSync(restored, JSON.stringify(data));
@@ -463,6 +472,8 @@ for (const [flag, fault, phase] of [
   [OFFLINE, 'archive', 'restore'],
   [OFFLINE, 'restore', 'restore'],
   [OFFLINE, 'quotation', 'recovery verification'],
+  [OFFLINE, 'PO quantity', 'recovery verification'],
+  [OFFLINE, 'PO unit price', 'recovery verification'],
   [OFFLINE, 'tenant', 'recovery verification'],
   [OFFLINE, 'retained backup', 'recovery verification'],
   [ROLLBACK, 'misrouted', 'candidate startup'],
@@ -471,6 +482,8 @@ for (const [flag, fault, phase] of [
   [ROLLBACK, 'order', 'rollback preflight'],
   [ROLLBACK, 'group', 'rollback preflight'],
   [ROLLBACK, 'quotation', 'rollback preflight'],
+  [ROLLBACK, 'PO quantity', 'rollback preflight'],
+  [ROLLBACK, 'PO unit price', 'rollback preflight'],
   [ROLLBACK, 'journal', 'rollback preflight'],
   [ROLLBACK, 'tenant', 'rollback preflight'],
   [ROLLBACK, 'unhealthy quotation', 'rollback'],
