@@ -136,18 +136,20 @@ describe('SYSTEM issuance store recovery', () => {
     ).resolves.toStrictEqual(partial);
 
     const fresh = setup();
-    for (const [current, other, expected, history] of [
+    for (const [current, other, expected, history, retainedHistory] of [
       [
         organizationId,
         otherTenant,
         { originalPoints: '50', compensationPoints: '-50', remainingPoints: '0' },
         [{ issuanceId, originalPoints: 50, compensationPoints: -50, remainingPoints: 0 }],
+        [],
       ],
       [
         otherTenant,
         organizationId,
         { originalPoints: '30', compensationPoints: '0', remainingPoints: '30' },
         [],
+        [{ issuanceId, originalPoints: 30, compensationPoints: 0, remainingPoints: 30 }],
       ],
     ] as const) {
       const restored = runWithContext(principal(current), () => {
@@ -165,21 +167,21 @@ describe('SYSTEM issuance store recovery', () => {
       };
       const read = () => restored.myStatement(issuanceId);
       expect(runWithContext(reader, read)).toStrictEqual(expected);
-      const filtered = () =>
-        restored.historyPage(
-          { organizationId: current, beneficiaryUserId },
-          { compensatedOnly: true },
-        );
-      expect(runWithContext(reader, filtered)).toStrictEqual({
-        history,
-        summary: {
-          originalPoints: BigInt(expected.originalPoints),
-          compensationPoints: BigInt(expected.compensationPoints),
-          remainingPoints: BigInt(expected.remainingPoints),
-        },
-      });
-      expect(runWithContext({ ...reader, organizationId: other }, filtered)).toBeNull();
-      expect(runWithContext({ ...reader, userId: otherUser }, filtered)).toBeNull();
+      const summary = {
+        originalPoints: BigInt(expected.originalPoints),
+        compensationPoints: BigInt(expected.compensationPoints),
+        remainingPoints: BigInt(expected.remainingPoints),
+      };
+      for (const [filter, rows] of [
+        [{ compensatedOnly: true }, history],
+        [{ retainedOnly: true }, retainedHistory],
+      ] as const) {
+        const filtered = () =>
+          restored.historyPage({ organizationId: current, beneficiaryUserId }, filter);
+        expect(runWithContext(reader, filtered)).toStrictEqual({ history: rows, summary });
+        expect(runWithContext({ ...reader, organizationId: other }, filtered)).toBeNull();
+        expect(runWithContext({ ...reader, userId: otherUser }, filtered)).toBeNull();
+      }
       expect(runWithContext({ ...reader, organizationId: other }, read)).toBeNull();
       expect(runWithContext({ ...reader, userId: otherUser }, read)).toBeNull();
       expect(() => runWithContext(principal(current), read)).toThrow();
@@ -212,6 +214,10 @@ describe('SYSTEM issuance store recovery', () => {
     );
     expect(head?.history.map((row) => row.issuanceId)).toStrictEqual([ids[27], ids[26]]);
     expect(head?.nextCursor).toBe(ids[26]);
+    const retained = { ...order, retainedOnly: true, limit: 2 };
+    expect(runWithContext(reader, () => store.historyPage(historyScope, retained))).toStrictEqual(
+      head,
+    );
     expect(head?.summary).toStrictEqual({
       originalPoints: 28n,
       compensationPoints: 0n,
@@ -236,6 +242,9 @@ describe('SYSTEM issuance store recovery', () => {
     const summary = { originalPoints: 29n, compensationPoints: -1n, remainingPoints: 28n };
     const latestFirst = [...ids].reverse();
     runWithContext(reader, () => {
+      expect(() =>
+        restored.historyPage(historyScope, { ...retained, cursor: head?.nextCursor }),
+      ).toThrow(expect.objectContaining({ code: 'VALIDATION_FAILED' }));
       const middle = restored.historyPage(historyScope, { ...order, cursor: head?.nextCursor });
       expect(middle?.history).toHaveLength(25);
       expect(middle?.summary).toStrictEqual(summary);
@@ -2228,9 +2237,13 @@ describe('isolated issuance awards', () => {
         simulation.historyPage(historyScope, { ...page, organizationId: otherTenant }),
       ).toBeNull();
       expect(simulation.historyPage(historyScope, { limit: 101 })).toBeNull();
-      for (const compensatedOnly of ['true', 'false', 1, null, [true]]) {
-        expect(simulation.historyPage(historyScope, { compensatedOnly })).toBeNull();
+      for (const value of ['true', 'false', 1, null, [true]]) {
+        expect(simulation.historyPage(historyScope, { compensatedOnly: value })).toBeNull();
+        expect(simulation.historyPage(historyScope, { retainedOnly: value })).toBeNull();
       }
+      expect(
+        simulation.historyPage(historyScope, { compensatedOnly: true, retainedOnly: true }),
+      ).toBeNull();
       expect(simulation.summary({ ...historyScope, beneficiaryUserId: otherUser })).toBeNull();
       expect(simulation.history({ ...historyScope, organizationId: otherTenant })).toBeNull();
       expect(simulation.reversal(request)).toBeNull();
