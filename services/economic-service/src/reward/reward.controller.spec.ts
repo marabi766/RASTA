@@ -73,10 +73,15 @@ const root = '/v1/rewards';
 const purchaseBreakdown = root + '/me/purchase/breakdown';
 const issuanceBreakdown = root + '/me/issuance/breakdown';
 const issuanceRevocation = root + '/me/issuance/revocation';
+const issuanceRevocations = root + '/me/issuance/revocations';
 const retainedRevocation = {
   source: 'FIXTURE',
   revocation: { status: 'REVOKED_BEFORE_AWARD', addedPoints: '0' },
 };
+const retainedPage = (...ids: string[]) => ({
+  source: 'FIXTURE',
+  revocations: ids.map((issuanceId) => ({ issuanceId, ...retainedRevocation.revocation })),
+});
 const missingRevocation = { source: 'FIXTURE', revocation: null };
 const tenantA = 'ORG-ALPHA';
 const tenantB = 'ORG-BETA';
@@ -496,7 +501,7 @@ describe('personal statements from restored posting fixtures', () => {
     return { query, readIssuance };
   }
 
-  it('recovers retained pre-award revocation evidence only for the beneficiary', async () => {
+  it('discovers retained fixture revocations only for the beneficiary after double replay and restart', async () => {
     await runWithContext(fixtureSystem, async () => {
       const worker = missedAwards(new Set(), [fixtureRows[0]]);
       const fixture = {
@@ -518,6 +523,7 @@ describe('personal statements from restored posting fixtures', () => {
       });
       const saved = open().readIssuances(fixtureOrg);
       await expect(deliver('REVOKED')).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
+      await expect(deliver('REVOKED')).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
       worker.readIssuance.mockResolvedValueOnce(issued);
       await expect(deliver('ISSUED')).resolves.toStrictEqual({
         status: 'REFUSED',
@@ -529,6 +535,12 @@ describe('personal statements from restored posting fixtures', () => {
     await startReader();
     const { query, readIssuance } = restore();
     const owner = harness.api('fixture-owner');
+    await owner
+      .get(issuanceRevocations)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, retainedPage(issuanceId));
+    await harness.api('fixture-peer').get(issuanceRevocations).expect(200, retainedPage());
+    await harness.api('fixture-foreign').get(issuanceRevocations).expect(403);
     await owner
       .post(issuanceRevocation)
       .send({ issuanceId })
@@ -1010,7 +1022,8 @@ describe('personal statements from restored posting fixtures', () => {
     const award = await owner.post(issuancePath).send({ issuanceId }).expect(403);
     const breakdown = await owner.post(issuanceBreakdown).send({ issuanceId }).expect(403);
     const revocation = await owner.post(issuanceRevocation).send({ issuanceId }).expect(403);
-    for (const response of [order, award, breakdown, revocation]) {
+    const revocations = await owner.get(issuanceRevocations).expect(403);
+    for (const response of [order, award, breakdown, revocation, revocations]) {
       expectNotDisclosed(response.body, [
         privateText,
         orderId,
@@ -1067,6 +1080,7 @@ describe('personal statements from restored posting fixtures', () => {
         expect(() => service.myIssuanceStatement(issuanceId)).toThrow(error);
         expect(() => service.myIssuanceBreakdown(issuanceId)).toThrow(error);
         expect(() => service.myIssuanceRevocation(issuanceId)).toThrow(error);
+        expect(() => service.myIssuanceRevocations({})).toThrow(error);
         expect(() => service.myIssuanceHistory({})).toThrow(error);
       });
     }
@@ -1639,18 +1653,115 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
 
   function revokeAward(
     issuanceId: string,
+    target = owner,
   ): ReturnType<IssuancePostingSimulation['deliverRevocation']> {
     const simulation = harness.app.get(IssuancePostingSimulation);
     readIssuance.mockResolvedValueOnce({
       ...issued,
+      ...target,
       issuanceId,
       status: 'REVOKED',
       revokedAt: '2026-04-01T00:00:00Z',
     });
-    return runWithContext(principal(tenantA), () =>
-      simulation.deliverRevocation({ organizationId: tenantA, issuanceId }, asOf),
+    return runWithContext(principal(target.organizationId), () =>
+      simulation.deliverRevocation({ organizationId: target.organizationId, issuanceId }, asOf),
     );
   }
+
+  it('pages only personal pre-award fixture rows without changing grants or balances', async () => {
+    harness = await start(enabled, RewardService, provider);
+    const simulation = harness.app.get(IssuancePostingSimulation);
+    const beneficiary = { organizationId: fixtureOrg, beneficiaryUserId: fixtureUser };
+    const peer = { ...beneficiary, beneficiaryUserId: 'USR-TEST-PEER' };
+    const foreign = { ...beneficiary, organizationId: tenantB };
+    const active = { ...beneficiary, issuanceId: 'active' };
+    const offset = { ...beneficiary, issuanceId: 'offset' };
+    await award(active);
+    await award(offset);
+    await expect(revokeAward(offset.issuanceId, beneficiary)).resolves.toStrictEqual({
+      status: 'SIMULATED',
+      addedPoints: -30,
+    });
+    const buyer = harness.api('fixture-owner');
+    const history = await buyer.get(path).expect(200);
+    expect(history.body.summary).toStrictEqual({
+      originalPoints: '80',
+      compensationPoints: '-30',
+      remainingPoints: '50',
+    });
+    const balances = () =>
+      runWithContext(principal(fixtureOrg), () =>
+        [active, offset].map((key) => simulation.reversal(key)?.balance(key)),
+      );
+    const before = balances();
+    expect(before).toMatchObject([{ netPoints: 50 }, { netPoints: 0 }]);
+    for (const [id, target] of [
+      ['z-first', beneficiary],
+      ['peer-row', peer],
+      ['foreign-row', foreign],
+      ['a-last', beneficiary],
+      ['a-last', foreign],
+    ] as const) {
+      await expect(revokeAward(id, target)).resolves.toStrictEqual({
+        status: 'RETAINED',
+        addedPoints: 0,
+      });
+    }
+    readIssuance.mockClear();
+    const checkpoint = () =>
+      runWithContext(principal(fixtureOrg), () =>
+        simulation.checkpointTenant({ organizationId: fixtureOrg }, 'test'),
+      );
+    const saved = checkpoint();
+    expect(saved).not.toBeNull();
+    await buyer
+      .get(issuanceRevocations)
+      .query({ limit: 1 })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { ...retainedPage('z-first'), nextCursor: 'z-first' });
+    await buyer
+      .get(issuanceRevocations)
+      .query({ cursor: 'z-first', limit: 1 })
+      .expect(200, retainedPage('a-last'));
+    await buyer.get(issuanceRevocations).query({ cursor: 'a-last' }).expect(200, retainedPage());
+    await harness
+      .api('fixture-peer')
+      .get(issuanceRevocations)
+      .expect(200, retainedPage('peer-row'));
+    await harness
+      .api('fixture-foreign')
+      .get(issuanceRevocations)
+      .expect(200, retainedPage('foreign-row', 'a-last'));
+    for (const [actor, cursor] of [
+      ['fixture-peer', 'z-first'],
+      ['fixture-foreign', 'z-first'],
+      ['fixture-owner', 'peer-row'],
+      ['fixture-owner', 'foreign-row'],
+      ['fixture-owner', 'active'],
+      ['fixture-owner', 'offset'],
+      ['fixture-owner', 'missing'],
+    ] as const) {
+      const refused = await harness
+        .api(actor)
+        .get(issuanceRevocations)
+        .query({ cursor })
+        .expect(400);
+      expect(refused.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+      });
+      expect(refused.text).not.toContain(cursor);
+      expect(refused.body).not.toHaveProperty('revocations');
+    }
+    await buyer.get(path).query({ cursor: 'z-first' }).expect(400);
+    await buyer.get(path).expect(200, history.body);
+    expect(balances()).toStrictEqual(before);
+    expect(checkpoint()).toStrictEqual(saved);
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
 
   it('keeps duplicate pre-award revocations private and outside award totals', async () => {
     harness = await start(enabled, RewardService, provider);
@@ -2314,6 +2425,8 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
   it('rejects unauthorized callers, scope overrides and malformed pages before the adapter', async () => {
     harness = await start(enabled, RewardService, provider);
     const history = jest.spyOn(harness.app.get(IssuancePostingSimulation), 'historyPage');
+    const revocations = jest.spyOn(harness.app.get(IssuancePostingSimulation), 'myRevocations');
+    await request(harness.app.getHttpServer()).get(issuanceRevocations).expect(401);
     await request(harness.app.getHttpServer()).get(path).expect(401);
     await request(harness.app.getHttpServer())
       .get(path)
@@ -2322,6 +2435,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     await request(harness.app.getHttpServer()).get(path).query({ retainedOnly: true }).expect(401);
     await request(harness.app.getHttpServer()).get(path).query({ cappedOnly: true }).expect(401);
     for (const actor of ['supplier', 'auditor', 'no-id']) {
+      await harness.api(actor).get(issuanceRevocations).expect(403);
       await harness.api(actor).get(path).expect(403);
       await harness.api(actor).get(path).query({ limit: 1, cursor: scope.issuanceId }).expect(403);
       await harness.api(actor).get(path).query({ sortDir: 'desc' }).expect(403);
@@ -2359,13 +2473,17 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
       ...['', 'bad/id', 'x'.repeat(129)].map((cursor) => ({ cursor })),
     ]) {
       await harness.api('buyer').get(path).query(query).expect(400);
+      await harness.api('buyer').get(issuanceRevocations).query(query).expect(400);
     }
+    await harness.api('buyer').get(issuanceRevocations).query({ retainedOnly: true }).expect(400);
+    expect(revocations).not.toHaveBeenCalled();
     expect(history).not.toHaveBeenCalled();
   });
 
   it.each(['insurance', 'rewards'])('denies access with only %s selected', async (selected) => {
     harness = await start(profile(selected), RewardService, provider);
     const history = jest.spyOn(harness.app.get(IssuancePostingSimulation), 'historyPage');
+    await harness.api('buyer').get(issuanceRevocations).expect(403);
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
     await harness
       .api('buyer')
@@ -2387,6 +2505,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
 
   it('fails closed without an explicit adapter', async () => {
     harness = await start(enabled);
+    await harness.api('buyer').get(issuanceRevocations).expect(403);
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
     await harness
       .api('buyer')
@@ -2409,6 +2528,11 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
     });
     harness = await start(enabled, RewardService, adapter);
     for (const actor of ['buyer', 'operator', 'admin', 'manager', 'unionAdmin', 'orgAdmin']) {
+      await harness
+        .api(actor)
+        .get(issuanceRevocations)
+        .query({ limit: 100 })
+        .expect(200, retainedPage());
       await harness
         .api(actor)
         .post(statement)
@@ -2434,6 +2558,7 @@ describe('GET /v1/rewards/me/issuance and POST statement, breakdown and revocati
         });
     }
     modules.pop();
+    await harness.api('buyer').get(issuanceRevocations).expect(403);
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
     await harness
       .api('buyer')
