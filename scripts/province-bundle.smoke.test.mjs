@@ -20,6 +20,7 @@ import { createServer } from 'node:net';
 import { join, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
+import { assertLauncherError } from './__tests__/province-start-errors.mjs';
 import { credentialFetch } from './credential-fetch.mjs';
 import { profileDigest } from './province-start.mjs';
 
@@ -176,7 +177,7 @@ function sandboxFlags(cwd) {
   ];
 }
 
-function runIsolated(cwd, env, args, expectedStatus) {
+function runIsolated(cwd, env, args, expectedStatus, issue) {
   const result = spawnSync(process.execPath, [...sandboxFlags(cwd), ...args], {
     cwd,
     // Suppress the preload's deliberate Prisma probe and allow no connections.
@@ -190,8 +191,8 @@ function runIsolated(cwd, env, args, expectedStatus) {
   assert.equal(result.signal, null);
   assert.equal(result.status, expectedStatus);
   // Never include captured settings in test diagnostics, even on regression.
-  const error = expectedStatus === 1 ? 'Invalid province runtime configuration.\n' : '';
-  assert.ok(result.stderr === error, 'Unexpected launcher error');
+  if (expectedStatus === 1) assertLauncherError(result.stderr, issue);
+  else assert.ok(result.stderr === '', 'Unexpected launcher error');
   // The preload reports each listener, connection violation and Prisma attempt.
   const events = result.output[3].trim().split('\n');
   assert.equal(events.length, 1, 'Expected only the exit report');
@@ -199,13 +200,14 @@ function runIsolated(cwd, env, args, expectedStatus) {
   return result.stdout;
 }
 
-function assertInvocation(cwd, env, args, expectedStatus, policyCase) {
+function assertInvocation(cwd, env, args, expectedStatus, { policyCase, issue } = {}) {
   const flags = policyCase ? ['--import', 'data:text/javascript;base64,' + policyProbe] : [];
   const output = runIsolated(
     cwd,
     { ...env, SMOKE_POLICY_CASE: policyCase },
     [...flags, 'start.mjs', ...args],
     expectedStatus,
+    issue,
   );
   assert.ok(output === (policyCase ? 'policy checked\n' : ''), 'Unexpected launcher output');
 }
@@ -242,39 +244,80 @@ test('packaged launcher --check validates settings without starting an applicati
     const env = settings(app, 3200, 5432, JSON.stringify(profile));
     const databaseSetting = env.SMOKE_DATABASE ?? null;
     writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: '@rasta/' + app }));
-    writeFileSync(selection, JSON.stringify({ digest, databaseSetting }));
+    const metadata = JSON.stringify({ digest, databaseSetting });
+    writeFileSync(selection, metadata);
     await t.test(app, () => {
       assertInvocation(cwd, env, [], started);
-      assertInvocation(cwd, env, ['--check'], 0);
+      if (app !== 'marketplace-service') assertInvocation(cwd, env, ['--check'], 0);
     });
     if (app !== 'marketplace-service') continue;
 
     const wrongRole = new URL(env.DATABASE_URL_MARKETPLACE);
     wrongRole.username = 'rasta_supplier';
-    for (const [reason, override] of [
+    const marker = 'offline-private-canary';
+    for (const [reason, issue, override] of [
+      ['missing profile', 'profile', { RASTA_PROVINCE_PROFILE: undefined }],
+      ['invalid profile JSON', 'profile', { RASTA_PROVINCE_PROFILE: '{"provinceId":"' + marker }],
+      [
+        'rfq without procurement',
+        'profile',
+        { RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: marker, modules: ['rfq'] }) },
+      ],
+      [
+        'service disabled by the runtime profile',
+        'disabled',
+        {
+          RASTA_PROVINCE_PROFILE: JSON.stringify({ ...profile, modules: ['procurement', 'rfq'] }),
+        },
+      ],
       [
         'different profile with the same services',
+        'mismatch',
         {
           RASTA_PROVINCE_PROFILE: JSON.stringify({ ...profile, modules: ['parts', 'procurement'] }),
         },
       ],
-      ['wrong database role', { DATABASE_URL_MARKETPLACE: wrongRole.href }],
-      ['supplier URL with a path', { SUPPLIER_SERVICE_URL: 'https://supplier.invalid/private' }],
+      ['wrong database role', 'database', { DATABASE_URL_MARKETPLACE: wrongRole.href }],
+      ['malformed database URL', 'database', { DATABASE_URL_MARKETPLACE: marker }],
+      [
+        'migrator role',
+        'credentials',
+        {
+          DATABASE_URL_MARKETPLACE: wrongRole.href.replace(
+            'rasta_supplier',
+            'rasta_marketplace_migrator',
+          ),
+        },
+      ],
+      ['inherited database target', 'inherited', { PGDATABASE: marker }],
+      [
+        'supplier URL with a path',
+        'supplier',
+        { SUPPLIER_SERVICE_URL: 'https://supplier.invalid/' + marker },
+      ],
     ]) {
       await t.test('rejects ' + reason, () =>
-        assertInvocation(cwd, { ...env, ...override }, ['--check'], 1),
+        assertInvocation(cwd, { ...env, ...override }, ['--check'], 1, { issue }),
       );
     }
     await t.test('rejects unexpected arguments without starting', () => {
-      assertInvocation(cwd, env, ['--chek'], 1);
-      assertInvocation(cwd, env, ['--check', 'extra'], 1);
+      assertInvocation(cwd, env, ['--chek'], 1, { issue: 'usage' });
+      assertInvocation(cwd, env, ['--check', marker], 1, { issue: 'usage' });
     });
     await t.test('rejects a foreign database selection', () => {
       writeFileSync(
         selection,
         JSON.stringify({ digest, databaseSetting: 'DATABASE_URL_SUPPLIER' }),
       );
-      assertInvocation(cwd, env, ['--check'], 1);
+      assertInvocation(cwd, env, ['--check'], 1, { issue: 'bundle' });
+    });
+    await t.test('suppresses parser details from broken bundle metadata', () => {
+      writeFileSync(selection, marker);
+      assertInvocation(cwd, env, ['--check'], 1, { issue: 'bundle' });
+    });
+    await t.test('accepts the corrected parts, procurement and rfq profile silently', () => {
+      writeFileSync(selection, metadata);
+      assertInvocation(cwd, env, ['--check'], 0);
     });
   }
 });
@@ -602,7 +645,7 @@ for (const scenario of [
       // Use a distinct origin from identity, including a stale inherited URL when disabled.
       if (scenario === 'missing') delete env[assetService];
       else env[assetService] = 'https://assets.example.invalid/';
-      assertInvocation(cwd, env, ['--check'], 0, scenario);
+      assertInvocation(cwd, env, ['--check'], 0, { policyCase: scenario });
     },
   );
 }
