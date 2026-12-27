@@ -580,8 +580,17 @@ test('permission loss blocks revision and only the latest authorized terms reach
     });
 
     expect(await inspect('deadline')).toBe('deadline');
-    await buyer.getByRole('button', { name: 'بستن استعلام' }).click();
-    await buyer.waitForURL(
+    // Register before the submit. Next updates the router with a server-action
+    // redirect and need not fire a second document load in the current tab.
+    const [close] = await Promise.all([
+      buyer.waitForResponse((result) => {
+        const target = new URL(result.url());
+        return result.request().method() === 'POST' && target.origin === url && target.pathname === detail;
+      }, transitionTimeout),
+      buyer.getByRole('button', { name: 'بستن استعلام' }).click(),
+    ]);
+    expect(close.status()).toBe(303);
+    await expect(buyer).toHaveURL(
       ({ pathname, searchParams }) =>
         pathname === detail && searchParams.get('side') === 'BUYER' && !searchParams.has('review'),
       transitionTimeout,
@@ -611,7 +620,7 @@ test('permission loss blocks revision and only the latest authorized terms reach
     await openSealedReview(confirmer);
     expectNotDisclosed(await confirmer.content(), [...sealedFields, code]);
     await confirmOpening(confirmer, code);
-    await confirmer.waitForURL(
+    await expect(confirmer).toHaveURL(
       ({ pathname, searchParams }) =>
         pathname === detail &&
         searchParams.get('review') === '1' &&
