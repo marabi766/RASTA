@@ -31,7 +31,7 @@ import {
   paymentRefundCaseLinks,
 } from '@/server/refund-reconciliation';
 import { PaymentHistory, reconcilePaymentHistory, selectedDetail } from './PaymentHistory';
-import { REVERSAL_VIEW } from './transaction-navigation';
+import { paymentHistoryParams, REVERSAL_VIEW } from './transaction-navigation';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
@@ -112,7 +112,7 @@ export default async function WalletPage({
     fetchTransactions(session, query),
     fetchPaymentProvider(session),
   ]);
-  const parsed = paymentHistoryFilter.safeParse(params);
+  const requestedFilter = paymentHistoryFilter.safeParse(params);
   const simulated = provider.kind === 'OK' && provider.data.simulated;
   const fromPosting = params.paymentTransactionId !== undefined;
   const fromReview =
@@ -120,9 +120,13 @@ export default async function WalletPage({
     params.refundCase !== undefined ||
     params.refundSelection !== undefined;
   const review =
-    fromReview && !fromPosting && wallet.kind === 'OK' && simulated && parsed.success
+    fromReview && !fromPosting && wallet.kind === 'OK' && simulated && requestedFilter.success
       ? await fetchRefundPaymentTarget(session, page)
       : null;
+  // Only an owner-confirmed case can restore a position. Its original
+  // trail is checked against the active wallet again below.
+  const historyParams = review?.history ?? params;
+  const parsed = review?.history ? paymentHistoryFilter.safeParse(review.history) : requestedFilter;
   const requestedId = fromPosting ? undefined : fromReview ? review?.paymentId : params.paymentId;
   // A stale link must not offer a fresh submission in the new organization.
   // On a payment return, keep the hold intact until disclosure is confirmed.
@@ -134,7 +138,7 @@ export default async function WalletPage({
       : undefined;
 
   const selected = paymentId.safeParse(requestedId).data;
-  const paymentCursor = paymentId.optional().safeParse(params.paymentCursor);
+  const paymentCursor = paymentId.optional().safeParse(historyParams.paymentCursor);
   // An identical GET with a fragment can stay in the current document.
   // Alternate a UI-only flag so each recheck reads the wallet again.
   const paymentRefresh = params.paymentRefresh === 'true' ? undefined : 'true';
@@ -154,7 +158,7 @@ export default async function WalletPage({
             wallet.data,
             parsed.data,
             { cursor: paymentCursor.data },
-            params.paymentTrail,
+            historyParams.paymentTrail,
           ).current,
           mode: parsed.data,
           paymentRefresh,
@@ -200,6 +204,9 @@ export default async function WalletPage({
         {screen()}
         <section dir="rtl" id="payment-history">
           <Alert>اطلاعات پرداخت این پرونده در دسترس نیست.</Alert>
+          <ButtonLink tone="secondary" href="/wallet#payment-history">
+            نمایش سوابق از ابتدا
+          </ButtonLink>
         </section>
       </>,
     );
@@ -222,7 +229,7 @@ export default async function WalletPage({
     );
   }
   const filter = parsed.data;
-  const cursor = one(params.paymentCursor);
+  const cursor = one(historyParams.paymentCursor);
   const payments =
     filter === 'unresolved'
       ? await fetchUnresolvedPaymentIntents(session, wallet.data, cursor)
@@ -264,6 +271,15 @@ export default async function WalletPage({
         ? (review?.fields ?? { paymentId: refreshPaymentId })
         : undefined;
   const history = reconcilePaymentHistory(payments, selection);
+  const navigation = paymentHistoryNavigation(
+    session,
+    wallet.data,
+    filter,
+    payments.kind === 'OK'
+      ? payments.data
+      : { cursor: payments.kind === 'UNAVAILABLE' ? paymentCursor.data : undefined },
+    paymentCursor.success ? historyParams.paymentTrail : undefined,
+  );
   const caseRows =
     scope !== 'rejected' && paymentCursor.success && history.kind === 'OK'
       ? history.data.items
@@ -274,7 +290,12 @@ export default async function WalletPage({
   const offPage =
     direct && caseRows && !caseRows.some(({ id }) => id === direct.id) ? direct : undefined;
   const caseLinks =
-    caseRows && paymentRefundCaseLinks(session, offPage ? [...caseRows, offPage] : caseRows);
+    caseRows &&
+    paymentRefundCaseLinks(
+      session,
+      offPage ? [...caseRows, offPage] : caseRows,
+      paymentHistoryParams(filter, navigation.current),
+    );
   return shell(
     <>
       {screen(paymentTransactionLinks(postings, selection, posting))}
@@ -295,15 +316,7 @@ export default async function WalletPage({
         postingUnavailable={fromPosting && !selection}
         review={review ?? undefined}
         refreshSelection={refreshSelection}
-        navigation={paymentHistoryNavigation(
-          session,
-          wallet.data,
-          filter,
-          payments.kind === 'OK'
-            ? payments.data
-            : { cursor: payments.kind === 'UNAVAILABLE' ? paymentCursor.data : undefined },
-          paymentCursor.success ? params.paymentTrail : undefined,
-        )}
+        navigation={navigation}
         transactions={transactions.kind === 'OK' ? query : {}}
         context={context}
         mode={filter}

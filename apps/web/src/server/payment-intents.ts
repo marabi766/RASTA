@@ -24,6 +24,15 @@ export const paymentHistoryFilter = z
   });
 
 export const paymentId = seedIdSchema(ID_PREFIXES.payment);
+// Only the active filter and the position verified by paymentHistoryNavigation
+// travel with a payment. Transaction filters and selectors are separate.
+export const paymentHistoryFields = z.strictObject({
+  unresolved: z.literal('true').optional(),
+  pendingRefund: z.literal('true').optional(),
+  paymentCursor: paymentId.optional(),
+  paymentTrail: z.string().min(1).optional(),
+});
+export type PaymentHistoryFields = z.infer<typeof paymentHistoryFields>;
 export const paymentCaseTarget = z.strictObject({
   paymentIntentId: paymentId,
   createdAt: utcInstant,

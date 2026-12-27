@@ -26,6 +26,8 @@ import {
 import { PaymentIdField } from './PaymentIdField';
 import {
   REVERSAL_VIEW,
+  paymentHistoryParams,
+  paymentSelectionHistory,
   paymentTransactionHref,
   walletFilters,
   walletReversalHref,
@@ -366,12 +368,9 @@ export function PaymentHistory({
   const filters = walletFilters(transactions);
   const unresolved = mode === 'unresolved';
   const pendingRefund = mode === 'pendingRefund';
-  const filter = {
-    ...filters,
-    unresolved: unresolved ? 'true' : undefined,
-    pendingRefund: pendingRefund ? 'true' : undefined,
-  };
+  const filter = { ...filters, ...paymentHistoryParams(mode) };
   const current = { ...filter, ...navigation.current };
+  const selectedHistory = paymentSelectionHistory(current, review?.fields);
   const recheckPosting =
     refreshSelection &&
     ((postingUnavailable && 'paymentTransactionId' in refreshSelection) ||
@@ -388,15 +387,15 @@ export function PaymentHistory({
       ? {
           open: showReversal,
           href: showReversal
-            ? contextHref(context, HISTORY, { ...current, ...refreshSelection })
-            : walletReversalHref(context, current, refreshSelection),
+            ? contextHref(context, HISTORY, { ...selectedHistory, ...refreshSelection })
+            : walletReversalHref(context, selectedHistory, refreshSelection),
         }
       : undefined;
   const refreshForm = (
     <form method="get" action={HISTORY} dir="rtl">
       <ContextField context={context} />
       {historyFields({
-        ...current,
+        ...selectedHistory,
         ...refreshSelection,
         paymentView: reversal?.open ? REVERSAL_VIEW : undefined,
         paymentRefresh,
@@ -452,10 +451,16 @@ export function PaymentHistory({
             {pendingRefund ? 'نمایش همهٔ سوابق' : 'فقط بازپرداخت‌های ناتمام'}
           </ButtonLink>
           {!recheckPosting && refreshForm}
-          {(selection || recheckPosting) && (
-            <ButtonLink tone="quiet" href={contextHref(context, HISTORY, current)}>
-              بازگشت به فهرست پرداخت‌ها
+          {!page && review ? (
+            <ButtonLink tone="secondary" href={HISTORY}>
+              نمایش سوابق از ابتدا
             </ButtonLink>
+          ) : (
+            (selection || recheckPosting) && (
+              <ButtonLink tone="quiet" href={contextHref(context, HISTORY, current)}>
+                بازگشت به فهرست پرداخت‌ها
+              </ButtonLink>
+            )
           )}
         </div>
       }
@@ -493,7 +498,7 @@ export function PaymentHistory({
             paymentTransactionHref(
               session,
               context,
-              current,
+              selectedHistory,
               refreshSelection,
               row,
               !!reversal?.open,
@@ -508,10 +513,13 @@ export function PaymentHistory({
         caseLinks={caseLinks}
         selected={selection}
         openHref={(id) =>
-          contextHref(context, HISTORY, {
-            ...current,
-            ...(review?.paymentId === id ? review.fields : { paymentId: id }),
-          })
+          contextHref(
+            context,
+            HISTORY,
+            review?.paymentId === id
+              ? { ...selectedHistory, ...review.fields }
+              : { ...current, paymentId: id },
+          )
         }
       />
       {page?.cursor || navigation.previous || navigation.next ? (
