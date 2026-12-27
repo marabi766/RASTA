@@ -49,6 +49,7 @@ import {
   type InventorySelection,
   type InventoryWriteView,
 } from './InventoryScreen';
+import { shipmentNavigation } from './shipment-navigation';
 import { actingScope } from '@/server/session-organization';
 import {
   pageContext,
@@ -363,6 +364,7 @@ async function inventoryOverview(
 ): Promise<React.JSX.Element> {
   const chosen = one(params.warehouse);
   const { side, sides } = shipmentFilter(session, params.side);
+  const navigation = shipmentNavigation(side, params.scursor);
   const productId = params.productId;
   const invalidProduct =
     productId !== undefined &&
@@ -378,7 +380,7 @@ async function inventoryOverview(
     cursor: productId === undefined ? one(params.cursor) : undefined,
     movementCursor: one(params.mcursor),
     shipmentSide: side ?? undefined,
-    shipmentCursor: side === null ? undefined : one(params.scursor),
+    shipmentCursor: navigation.scursor,
   };
 
   const [warehouses, selection, shipments] = await Promise.all([
@@ -386,7 +388,7 @@ async function inventoryOverview(
     readSelection(session, query),
     side === null
       ? ({ kind: 'FORBIDDEN' } as const)
-      : fetchShipments(session, { side, cursor: query.shipmentCursor }),
+      : fetchShipments(session, { side, cursor: navigation.cursor }),
   ]);
 
   const flash = params[FLASH_PARAM];
