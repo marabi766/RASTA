@@ -255,6 +255,14 @@ export default async function WalletPage({
     selection?.result.kind === 'OK' || selection?.result.kind === 'UNAVAILABLE'
       ? selection.id
       : retryPaymentId;
+  // fetchPaymentSelection withholds transaction-linked details until the credit
+  // is verified. Keep the scoped transaction so each GET rechecks its reference.
+  const refreshSelection =
+    posting && (!selection || refreshPaymentId)
+      ? { paymentTransactionId: posting.transactionId }
+      : refreshPaymentId
+        ? (review?.fields ?? { paymentId: refreshPaymentId })
+        : undefined;
   const history = reconcilePaymentHistory(payments, selection);
   const caseRows =
     scope !== 'rejected' && paymentCursor.success && history.kind === 'OK'
@@ -284,9 +292,8 @@ export default async function WalletPage({
         }
         selection={selection}
         postingUnavailable={fromPosting && !selection}
-        paymentTransactionId={posting?.transactionId}
         review={review ?? undefined}
-        refreshPaymentId={refreshPaymentId}
+        refreshSelection={refreshSelection}
         navigation={paymentHistoryNavigation(
           session,
           wallet.data,
