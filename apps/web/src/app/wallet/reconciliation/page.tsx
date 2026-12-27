@@ -9,6 +9,7 @@ import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import { pageContext, pageParamsWithContext, type PageParamsResult } from '@/server/page-context';
+import { readWalletOrigin } from './wallet-origin';
 import {
   ALL_PROPOSALS,
   fetchPaymentRefundCase,
@@ -199,6 +200,7 @@ function Queue({
   result,
   mode,
   context,
+  walletOrigin,
   cursor,
   selection,
   kind,
@@ -208,6 +210,7 @@ function Queue({
   result: RefundQueue;
   mode: DemoMode;
   context: string;
+  walletOrigin: string | undefined;
   cursor: string | undefined;
   selection: string | undefined;
   kind: keyof typeof KIND_LABELS | undefined;
@@ -215,7 +218,12 @@ function Queue({
   showHistory: boolean;
   action: JSX.Element | null;
 }): JSX.Element {
-  const queueParams = { awaitingReview: awaitingReview ? 'true' : undefined, kind, cursor };
+  const queueParams = {
+    walletOrigin,
+    awaitingReview: awaitingReview ? 'true' : undefined,
+    kind,
+    cursor,
+  };
   switch (result.kind) {
     case 'FORBIDDEN':
       return <NoAccessState />;
@@ -452,7 +460,10 @@ export default async function ReconciliationPage({
 }): Promise<JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/wallet/reconciliation');
-  const page = await pageParamsWithContext(session, searchParams);
+  const { page, origin } = readWalletOrigin(
+    session,
+    await pageParamsWithContext(session, searchParams),
+  );
   const fromPayment = page.rejectedRefundCase === true || page.params.refundCase !== undefined;
   const shell = (children: JSX.Element, walletHref = '/wallet'): JSX.Element => (
     <AppShell
@@ -511,6 +522,10 @@ export default async function ReconciliationPage({
   const awaitingReview = queuePage.params.awaitingReview === 'true';
   const showHistory = queuePage.params.history === ALL_PROPOSALS;
   const { cursor, selection } = queuePage.params;
+  const walletOrigin = result.kind === 'FORBIDDEN' ? undefined : origin?.token;
+  const originField = walletOrigin && (
+    <input type="hidden" name="walletOrigin" value={walletOrigin} />
+  );
 
   return shell(
     <>
@@ -523,6 +538,7 @@ export default async function ReconciliationPage({
           dir="rtl"
         >
           <ContextField context={context} />
+          {originField}
           {kind && <input type="hidden" name="kind" value={kind} />}
           <Button
             type="submit"
@@ -553,6 +569,7 @@ export default async function ReconciliationPage({
           dir="rtl"
         >
           <ContextField context={context} />
+          {originField}
           {awaitingReview && <input type="hidden" name="awaitingReview" value="true" />}
           <Button type="submit" aria-pressed={!kind} tone={kind ? 'secondary' : 'primary'}>
             همهٔ انواع بازپرداخت
@@ -595,6 +612,7 @@ export default async function ReconciliationPage({
         result={result}
         mode={mode}
         context={context}
+        walletOrigin={walletOrigin}
         awaitingReview={awaitingReview}
         showHistory={showHistory}
         cursor={typeof cursor === 'string' ? cursor : undefined}
@@ -604,6 +622,7 @@ export default async function ReconciliationPage({
       {result.kind === 'UNAVAILABLE' && RETRYABLE_READ_STATUSES.has(result.status) && (
         <form method="get" action={PATH} dir="rtl" className="flex justify-center">
           <ContextField context={context} />
+          {originField}
           {kind && <input type="hidden" name="kind" value={kind} />}
           {queuePage.params.awaitingReview !== undefined && (
             <input type="hidden" name="awaitingReview" value={String(awaitingReview)} />
@@ -623,6 +642,7 @@ export default async function ReconciliationPage({
       {result.kind !== 'FORBIDDEN' && (
         <form method="get" action={PATH} className="flex flex-wrap gap-3">
           <ContextField context={context} />
+          {originField}
           {kind && <input type="hidden" name="kind" value={kind} />}
           {awaitingReview && <input type="hidden" name="awaitingReview" value="true" />}
           <Button type="submit" tone="secondary">
@@ -636,5 +656,6 @@ export default async function ReconciliationPage({
         </form>
       )}
     </>,
+    walletOrigin ? contextHref(context, '/wallet#payment-history', { walletOrigin }) : undefined,
   );
 }

@@ -45,6 +45,11 @@ import {
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import {
+  readWalletOrigin,
+  restoreWalletPage,
+  walletQueueOrigin,
+} from './reconciliation/wallet-origin';
 
 /**
  * The `/wallet` route — کیف پول و تراکنش (docs/16 § ۱۶٫۶, role
@@ -76,9 +81,10 @@ export default async function WalletPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/wallet');
 
-  const page = await pageParamsWithContext(session, searchParams);
-  const { kind: scope, params } = page;
+  const request = readWalletOrigin(session, await pageParamsWithContext(session, searchParams));
   const wallet = await fetchWallet(session);
+  const page = restoreWalletPage(request, wallet.kind === 'OK' ? wallet.data.id : undefined);
+  const { kind: scope, params } = page;
   const holds =
     wallet.kind === 'OK'
       ? await fetchHolds(session, wallet.data.id, undefined, wallet.data.currency)
@@ -194,6 +200,7 @@ export default async function WalletPage({
       : undefined;
 
   const context = pageContext(session);
+  const showReconciliation = mayReadRefundQueue(session);
   const screen = (
     paymentTransactions?: readonly string[],
     paymentIntentId?: string,
@@ -204,7 +211,17 @@ export default async function WalletPage({
       scopeRejected={scope === 'rejected'}
       providerRetry={providerRetry}
       topUpRecheck={topUp ? { context, paymentRefresh } : undefined}
-      showReconciliation={mayReadRefundQueue(session)}
+      showReconciliation={showReconciliation}
+      walletOrigin={
+        showReconciliation && scope === 'valid' && wallet.kind === 'OK' && paymentContext
+          ? walletQueueOrigin(
+              session,
+              wallet.data.id,
+              transactions.kind === 'OK' ? query : {},
+              paymentContext,
+            )
+          : undefined
+      }
       wallet={wallet}
       holds={holds}
       transactions={transactions}
