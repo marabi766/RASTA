@@ -45,6 +45,7 @@ import { readShipmentOrder, shipmentOrderTag } from '@/app/orders/[id]/OrderDeta
 import { InventoryCommands, type OfferedInventoryCommand } from './InventoryCommands';
 import {
   InventoryScreen,
+  movementPosition,
   type InventoryQuery,
   type InventorySelection,
   type InventoryWriteView,
@@ -371,14 +372,15 @@ async function inventoryOverview(
     (typeof productId !== 'string' || !PRODUCT_ID_PATTERN.test(productId));
   // A warehouse id the service could not have issued is dropped, not forwarded
   // to earn a refusal the person cannot act on.
+  // A malformed or repeated product must never open unrelated stock.
+  const warehouse = !invalidProduct && isWarehouseId(chosen) ? chosen : undefined;
   const query: InventoryQuery = {
-    // A malformed or repeated product must never open unrelated stock.
-    warehouse: !invalidProduct && isWarehouseId(chosen) ? chosen : undefined,
+    warehouse,
     productId: invalidProduct ? undefined : productId,
     stockFocus,
     warehouseCursor: one(params.wcursor),
     cursor: productId === undefined ? one(params.cursor) : undefined,
-    movementCursor: one(params.mcursor),
+    ...movementPosition(warehouse, params.mcursor, params.mhistory),
     shipmentSide: side ?? undefined,
     shipmentCursor: navigation.scursor,
   };

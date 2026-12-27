@@ -16,6 +16,7 @@ import {
   InventoryScreen,
   inventoryHref,
   inventoryView,
+  movementPosition,
   type InventoryScreenProps,
   type InventorySelection,
   type InventoryWriteView,
@@ -148,9 +149,20 @@ const operator = (organizationId: string): WebSession => ({
   issuedAt: 1_900_000_000,
 });
 
+async function visit(query: Record<string, string | string[]>, id?: string): Promise<void> {
+  cleanup();
+  const searchParams = Promise.resolve(query);
+  const result = id
+    ? await ShipmentPage({ params: Promise.resolve({ id }), searchParams })
+    : await InventoryPage({ searchParams });
+  const { children } = result.props as { children: React.ReactNode };
+  render(<>{children}</>);
+}
+
 describe('warehouse and movement history recovery', () => {
   const retry = 'تلاش دوباره برای خواندن دفتر حرکت موجودی';
   const older = 'حرکت‌های قدیمی‌تر';
+  const newer = 'حرکت‌های جدیدتر';
   const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
   const movementCursor = 'SMV_01HZZZZZZZZZZZZZZZZZZZZZZZ';
   const session = operator('ORG_A');
@@ -189,7 +201,7 @@ describe('warehouse and movement history recovery', () => {
   const ledger = (
     sourceReference: string,
     nextCursor: string | null = null,
-  ): ReadResult<MovementPage> => ({
+  ): Extract<ReadResult<MovementPage>, { kind: 'OK' }> => ({
     kind: 'OK',
     data: {
       items: [
@@ -351,6 +363,178 @@ describe('warehouse and movement history recovery', () => {
     );
   });
 
+  describe('movement pagination', () => {
+    const secondCursor = 'SMV_01HZZZZZZZZZZZZZZZZZZZZZZY';
+    const other = { ...WAREHOUSE, id: 'WHS_01HZZZZZZZZZZZZZZZZZZZZZZY', name: 'انبار دوم' };
+    const shared = {
+      ctx: context,
+      wcursor: 'WHS_LIST',
+      side: 'origin',
+      scursor: 'SHP_0',
+    };
+    const start = { ...shared, warehouse: WAREHOUSE_ID, cursor: 'SKI_PAGE' };
+    const gateway = jest.mocked(callGateway);
+
+    beforeEach(() => {
+      jest.clearAllMocks();
+      jest.mocked(currentSession).mockResolvedValue(session);
+      let failThird = true;
+      gateway.mockImplementation(async ({ path }) => {
+        const { pathname, searchParams } = new URL(path, 'http://gateway.test');
+        const correlationId = 'movement-read';
+        const organizationId = session.organizationId;
+        const warehouseId = searchParams.get('warehouseId');
+        const list = [WAREHOUSE, other].map((row) => ({ ...row, organizationId }));
+        if (pathname === '/v1/warehouses') return { data: { items: list }, correlationId };
+        const warehouse = list.find((row) => pathname === `/v1/warehouses/${row.id}`);
+        if (warehouse) return { data: warehouse, correlationId };
+        if (pathname === '/v1/stock') {
+          return { data: { items: [{ ...ITEM, warehouseId, organizationId }] }, correlationId };
+        }
+        if (pathname === '/v1/shipments') return { data: { items: [] }, correlationId };
+        if (pathname !== '/v1/stock/movements') throw new Error('Unexpected read');
+        const cursor = searchParams.get('cursor');
+        if (cursor === secondCursor && failThird) {
+          failThird = false;
+          return { data: null, correlationId };
+        }
+        const { data } =
+          cursor === secondCursor
+            ? ledger('REF_THIRD')
+            : cursor === movementCursor
+              ? ledger('REF_SECOND', secondCursor)
+              : ledger('REF_FIRST', movementCursor);
+        const items = data.items.map((row) => ({
+          ...row,
+          warehouseId,
+          createdBy: session.subject,
+        }));
+        return { data: { ...data, items }, correlationId };
+      });
+    });
+
+    afterEach(() => {
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+      expect(submitInventoryCommand).not.toHaveBeenCalled();
+    });
+
+    function reads(pathname: string): URLSearchParams[] {
+      return gateway.mock.calls
+        .map(([{ path }]) => new URL(path, 'http://gateway.test'))
+        .filter((url) => url.pathname === pathname)
+        .map((url) => url.searchParams);
+    }
+
+    function target(name: string): Record<string, string> {
+      const link = screen.getByRole<HTMLAnchorElement>('link', { name });
+      expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+      expect(link.closest('form')).toBeNull();
+      const params = Object.fromEntries(new URL(link.href).searchParams);
+      expect(params).toMatchObject(start);
+      return params;
+    }
+
+    it('retries page three, walks back twice and resets only warehouse-specific positions', async () => {
+      await visit(start);
+      expect(screen.queryByRole('link', { name: newer })).toBeNull();
+      const second = target(older);
+      await visit(second);
+      expect(screen.getByRole('cell', { name: 'REF_SECOND' })).toBeInTheDocument();
+      const third = target(older);
+      await visit(third);
+      expect(screen.getByRole('alert')).toHaveTextContent('movement-read');
+      expect(screen.queryByText('REF_SECOND')).toBeNull();
+      expect(target(retry)).toEqual(third);
+      expect(target(newer)).toEqual(second);
+      await visit(target(retry));
+      expect(screen.getByRole('cell', { name: 'REF_THIRD' })).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: older })).toBeNull();
+      const change = screen.getByRole<HTMLAnchorElement>('link', { name: other.name });
+      const selected = Object.fromEntries(new URL(change.href).searchParams);
+      expect(selected).toStrictEqual({ ...shared, warehouse: other.id });
+      expect(target(newer)).toEqual(second);
+      await visit(target(newer));
+      expect(screen.getByRole('cell', { name: 'REF_SECOND' })).toBeInTheDocument();
+      expect(target(newer)).toEqual(start);
+      await visit(target(newer));
+      expect(screen.getByRole('cell', { name: 'REF_FIRST' })).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: newer })).toBeNull();
+      expect(reads('/v1/stock/movements').map((p) => p.get('cursor'))).toEqual([
+        null,
+        movementCursor,
+        secondCursor,
+        secondCursor,
+        movementCursor,
+        null,
+      ]);
+      const stockReads = reads('/v1/stock');
+      expect(stockReads).toHaveLength(6);
+      for (const params of stockReads) {
+        expect(params.get('cursor')).toBe(start.cursor);
+        expect(params.get('warehouseId')).toBe(WAREHOUSE_ID);
+      }
+      await visit(selected);
+      expect(screen.queryByRole('link', { name: newer })).toBeNull();
+      const last = reads('/v1/stock/movements').at(-1);
+      expect(last?.get('warehouseId')).toBe(other.id);
+      expect(last?.has('cursor')).toBe(false);
+      for (const [{ credential, method, path }] of gateway.mock.calls) {
+        expect(path).not.toContain('mhistory');
+        expect(method ?? 'GET').toBe('GET');
+        expect(credentialHeaders(credential)['x-organization-id']).toBe(session.organizationId);
+      }
+
+      jest.mocked(currentSession).mockResolvedValueOnce(operator('ORG_B'));
+      gateway.mockClear();
+      await visit(third);
+      expect(gateway).not.toHaveBeenCalled();
+      expect(screen.queryByRole('link', { name: newer })).toBeNull();
+    });
+
+    it('restarts on a foreign warehouse, malformed history or a repeated cursor', async () => {
+      await visit({ ...start, mcursor: movementCursor });
+      const third = target(older);
+      const changes: Record<string, string | string[]>[] = [
+        { warehouse: other.id },
+        { mhistory: '[' },
+        { mhistory: [third.mhistory!, third.mhistory!] },
+        { mcursor: movementCursor },
+      ];
+      for (const change of changes) {
+        await visit({ ...third, ...change });
+        expect(reads('/v1/stock/movements').at(-1)?.has('cursor')).toBe(false);
+        expect(screen.queryByRole('link', { name: newer })).toBeNull();
+      }
+    });
+
+    it('keeps only recent opaque cursors within the history limits', () => {
+      const previous = Array.from({ length: 17 }, (_, i) => `opaque+/${i}=`);
+      for (const history of [previous, ['a'.repeat(512), 'b'.repeat(512)]]) {
+        const url = inventoryHref(later, { movementHistory: history });
+        const params = new URL(url, 'http://portal.test').searchParams;
+        expect(
+          movementPosition(WAREHOUSE_ID, params.get('mcursor'), params.get('mhistory')),
+        ).toEqual({
+          movementCursor,
+          movementHistory: history.slice(1),
+        });
+      }
+    });
+
+    it('retains the product filter on an empty page and hides a looping next link', () => {
+      const third = { ...query, movementCursor: secondCursor, movementHistory: [movementCursor] };
+      const empty = { items: [], hasMore: false, nextCursor: null };
+      const { rerender } = render(view({ kind: 'OK', data: empty }, third));
+      expect(screen.getByText('در این صفحه حرکتی پیدا نشد')).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: newer })).toHaveAttribute(
+        'href',
+        `${withContext(context, href)}#movements`,
+      );
+      rerender(view(ledger('REF_THIRD', movementCursor), third));
+      expect(screen.queryByRole('link', { name: older })).toBeNull();
+    });
+  });
+
   it.each([UNAVAILABLE, MALFORMED])(
     'recovers the same older page after $kind without repeating a command',
     async (failure) => {
@@ -389,12 +573,16 @@ describe('warehouse and movement history recovery', () => {
     expect(submitInventoryCommand).not.toHaveBeenCalled();
   });
 
-  it.each(['FORBIDDEN', 'NOT_FOUND'] as const)('withdraws retry on %s', (kind) => {
-    const { rerender } = render(view(UNAVAILABLE));
-    rerender(view({ kind }));
-    expect(screen.queryByRole('link', { name: retry })).toBeNull();
-    expect(screen.queryByRole('link', { name: older })).toBeNull();
-  });
+  it.each([{ kind: 'FORBIDDEN' }, { kind: 'NOT_FOUND' }, { ...UNAVAILABLE, status: 401 }] as const)(
+    'withdraws retry on $kind',
+    (failure) => {
+      const { rerender } = render(view(UNAVAILABLE));
+      rerender(view(failure));
+      expect(screen.queryByRole('link', { name: retry })).toBeNull();
+      expect(screen.queryByRole('link', { name: older })).toBeNull();
+      expect(screen.queryByRole('link', { name: newer })).toBeNull();
+    },
+  );
 });
 
 describe('shipments on the current page', () => {
@@ -470,16 +658,6 @@ describe('shipments on the current page', () => {
       expect(callGatewayWrite).not.toHaveBeenCalled();
       expect(submitInventoryCommand).not.toHaveBeenCalled();
     });
-
-    async function visit(query: Record<string, string | string[]>, id?: string): Promise<void> {
-      cleanup();
-      const searchParams = Promise.resolve(query);
-      const result = id
-        ? await ShipmentPage({ params: Promise.resolve({ id }), searchParams })
-        : await InventoryPage({ searchParams });
-      const { children } = result.props as { children: React.ReactNode };
-      render(<>{children}</>);
-    }
 
     function target(name: string): URL {
       const link = screen.getByRole<HTMLAnchorElement>('link', { name });
