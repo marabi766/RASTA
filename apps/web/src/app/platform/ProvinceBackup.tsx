@@ -4,7 +4,12 @@ import { CheckCircle2, Files, RotateCcw, ShieldCheck } from 'lucide-react';
 import { useId, useRef, useState, type ChangeEvent, type ReactElement } from 'react';
 import { Button } from '@/ui';
 import { databaseName, inspectFiles, MAX_LIST_BYTES, type BackupTarget } from './province-backup';
-import { inspectDrill, type Evidence } from './province-drill';
+import {
+  inspectDrillDetails,
+  type DrillInspection,
+  type Evidence,
+  type EvidenceSection,
+} from './province-drill';
 
 const fa = new Intl.NumberFormat('fa-IR');
 type Result = Awaited<ReturnType<typeof inspectFiles>> | { kind: 'reading' | 'unreadable' } | null;
@@ -22,10 +27,16 @@ const messages: Record<Evidence | 'reading', string> = {
   mismatch:
     'شواهد با فهرست، نمایه یا مشخصات ساخت‌ها هم‌خوانی ندارد. گزارش مربوط به همین فهرست و نمایه را پیدا کنید و شناسه‌های ساخت را با مرجع معتبر بسنجید.',
   incomplete:
-    'پوشش سرویس‌ها در گزارش ناقص است. تمرین را با مجموعهٔ کامل سرویس‌ها در محیط جداگانه تکرار کنید.',
+    'پوشش سرویس‌ها در گزارش ناقص است. تمرین را با مجموعهٔ کامل سرویس‌ها در محیط جداگانه تکرار کنید و گزارش نهایی را دوباره انتخاب کنید.',
   misrouted: matchingEvidence('خطای مسیر پاداش'),
   exposed: matchingEvidence('باز بودن غیرمجاز مسیر انبارها'),
   '503': matchingEvidence('پاسخ ۵۰۳ در بررسی سلامت'),
+};
+
+const sectionLabels: Record<EvidenceSection, string> = {
+  drill: 'فهرست پایگاه‌های دادهٔ تمرین',
+  recovery: 'بخش بازیابی',
+  restart: 'پیشنهاد راه‌اندازی دوباره',
 };
 
 function Findings({ result }: { result: Result }): ReactElement | null {
@@ -105,7 +116,7 @@ function BackupView({ services, source }: Props): ReactElement {
   const ticket = useRef(0);
   const control = useRef<HTMLInputElement>(null);
   const [result, setResult] = useState<Result>(null);
-  const [evidence, setEvidence] = useState<Evidence | 'reading' | null>(null);
+  const [evidence, setEvidence] = useState<DrillInspection | { kind: 'reading' } | null>(null);
   const coverage = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
   function reset(): void {
     ticket.current++;
@@ -132,16 +143,16 @@ function BackupView({ services, source }: Props): ReactElement {
     event.currentTarget.value = '';
     const [file] = files;
     if (!coverage?.manifestHash || files.length !== 1 || !file.size || file.size > MAX_LIST_BYTES) {
-      setEvidence('unverified');
+      setEvidence({ kind: 'unverified' });
       return;
     }
-    setEvidence('reading');
+    setEvidence({ kind: 'reading' });
     try {
       const raw = await file.text();
       if (current === ticket.current)
-        setEvidence(inspectDrill(raw, coverage.manifestHash, source, services));
+        setEvidence(inspectDrillDetails(raw, coverage.manifestHash, source, services));
     } catch {
-      if (current === ticket.current) setEvidence('unverified');
+      if (current === ticket.current) setEvidence({ kind: 'unverified' });
     }
   }
 
@@ -224,8 +235,18 @@ function BackupView({ services, source }: Props): ReactElement {
                 onChange={selectReport}
               />
             </label>
-            <div role="status" aria-atomic="true">
-              {evidence && <p>{messages[evidence]}</p>}
+            <div role="status" aria-atomic="true" className="space-y-1 break-words">
+              {evidence && <p>{messages[evidence.kind]}</p>}
+              {evidence?.kind === 'incomplete' && evidence.missing.length > 0 && (
+                <ul aria-label="سرویس‌های دارای شواهد ناقص" className="list-inside list-disc">
+                  {evidence.missing.map(({ label, sections }) => (
+                    <li key={label}>
+                      {label} در {sections.map((section) => sectionLabels[section]).join(' و ')} ثبت
+                      نشده است.
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           </div>
         )}

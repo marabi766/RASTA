@@ -75,24 +75,34 @@ const report = z.object({
 });
 
 export type Evidence = 'unverified' | 'mismatch' | 'incomplete' | 'misrouted' | 'exposed' | '503';
+export type EvidenceSection = 'drill' | 'recovery' | 'restart';
+export type DrillInspection =
+  | { kind: Exclude<Evidence, 'incomplete'> }
+  | { kind: 'incomplete'; missing: { label: string; sections: EvidenceSection[] }[] };
 
-export function inspectDrill(
+export function inspectDrill(...args: Parameters<typeof inspectDrillDetails>): Evidence {
+  return inspectDrillDetails(...args).kind;
+}
+
+export function inspectDrillDetails(
   raw: string,
   manifestHash: string,
   source: string,
   services: readonly BackupTarget[],
-): Evidence {
-  if (!raw || raw.length > MAX_LIST_BYTES) return 'unverified';
+): DrillInspection {
+  const unverified = { kind: 'unverified' } as const;
+  const mismatch = { kind: 'mismatch' } as const;
+  if (!raw || raw.length > MAX_LIST_BYTES) return unverified;
   try {
     const value: unknown = JSON.parse(raw);
     // Compare with the writer's serialization, ignoring formatting but never
     // accepting duplicate keys (including escaped spellings) lost by JSON.parse.
     const compact = raw.replace(/"(?:[^"\\]|\\.)*"|\s+/g, (s) => (s.startsWith('"') ? s : ''));
-    if (JSON.stringify(value) !== compact) return 'unverified';
+    if (JSON.stringify(value) !== compact) return unverified;
     const parsed = report.safeParse(value);
-    if (!parsed.success) return 'unverified';
+    if (!parsed.success) return unverified;
     const { province, startedAt, finishedAt } = parsed.data;
-    if (Date.parse(finishedAt) < Date.parse(startedAt)) return 'unverified';
+    if (Date.parse(finishedAt) < Date.parse(startedAt)) return unverified;
     const { recovery } = province;
     const { rejected } = recovery;
     if (
@@ -102,27 +112,39 @@ export function inspectDrill(
       rejected.pin === recovery.pin ||
       rejected.revision !== recovery.revision
     )
-      return 'mismatch';
+      return mismatch;
 
-    const expected = new Map(services.map((target) => [databaseName(target), target.service]));
-    if (!expected.size || expected.size !== services.length) return 'unverified';
+    const expected = new Map(services.map((target) => [databaseName(target), target]));
+    if (!expected.size || expected.size !== services.length) return unverified;
     const { requiredRestores } = province.restartRecommendation;
-    if (requiredRestores.some(({ database, service }) => expected.get(database) !== service))
-      return 'mismatch';
-    let incomplete = transactionOwners.some((name) => !expected.has(name));
-    for (const list of [
-      province.databases,
-      recovery.databases,
-      requiredRestores.map((row) => row.database),
-    ]) {
-      if (new Set(list).size !== list.length || list.some((db) => !expected.has(db)))
-        return 'mismatch';
-      if (list.length < expected.size) incomplete = true;
+    if (
+      requiredRestores.some(({ database, service }) => expected.get(database)?.service !== service)
+    )
+      return mismatch;
+    const coverage: { section: EvidenceSection; seen: Set<string> }[] = [];
+    for (const [section, list] of [
+      ['drill', province.databases],
+      ['recovery', recovery.databases],
+      ['restart', requiredRestores.map((row) => row.database)],
+    ] as const) {
+      const seen = new Set(list);
+      if (seen.size !== list.length || list.some((db) => !expected.has(db))) return mismatch;
+      coverage.push({ section, seen });
     }
-    if (incomplete) return 'incomplete';
-    if (province.candidateStatus === HEALTH_UNAVAILABLE) return '503';
-    return province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted';
+
+    // Only the active manifest supplies display names, after all lists have matched.
+    const missing = [];
+    for (const [database, { label }] of expected) {
+      const sections = coverage
+        .filter(({ seen }) => !seen.has(database))
+        .map(({ section }) => section);
+      if (sections.length) missing.push({ label, sections });
+    }
+    if (missing.length || transactionOwners.some((name) => !expected.has(name)))
+      return { kind: 'incomplete', missing };
+    if (province.candidateStatus === HEALTH_UNAVAILABLE) return { kind: '503' };
+    return { kind: province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted' };
   } catch {
-    return 'unverified';
+    return unverified;
   }
 }
