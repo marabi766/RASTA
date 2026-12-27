@@ -163,12 +163,15 @@ export function IssuanceLookup({
         )}
       </>
     ) : null;
+  const rowAction = navigation?.cappedOnly
+    ? 'جزئیات سقف و اصلاح صدور'
+    : 'بررسی دوبارهٔ امتیاز صدور';
   const recheck = target && (
     <Button type="button" tone="secondary" disabled={busy} onClick={() => void lookup()}>
       {pending
         ? 'در حال بررسی…'
         : row
-          ? `بررسی دوبارهٔ امتیاز صدور ${row.number}`
+          ? `${rowAction} ${row.number}`
           : 'بررسی دوبارهٔ امتیاز همین صدور'}
     </Button>
   );

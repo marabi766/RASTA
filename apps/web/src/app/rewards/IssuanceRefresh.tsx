@@ -65,12 +65,14 @@ export function IssuanceRefreshButton(): React.JSX.Element | null {
 export function IssuanceRefresh({
   readId,
   summary,
+  cappedOnly,
   rows,
   refreshHref,
   children,
 }: {
   readId: string;
   summary: Summary | null;
+  cappedOnly?: boolean;
   rows: readonly RefreshRow[];
   refreshHref?: string | undefined;
   children?: React.ReactNode;
@@ -133,6 +135,12 @@ export function IssuanceRefresh({
   const controls = (
     <div className="mb-3">
       <IssuanceRefreshButton />
+      {cappedOnly && summary && !pending && (
+        <p className="mt-2 text-sm text-content-muted">
+          در این فهرست فقط صدورهایی را می‌بینید که امتیازشان هنگام صدور به‌دلیل سقف کاهش یافته است.
+          جمع کل و تغییرات آن شامل همهٔ صدورهاست.
+        </p>
+      )}
       <div role="status" aria-atomic="true" className="text-sm">
         {pending
           ? 'در حال دریافت سابقهٔ صدور…'

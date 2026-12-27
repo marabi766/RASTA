@@ -21,6 +21,18 @@ export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';
 
 export const compensatedPageUrl = issuancePageUrl + '&compensatedOnly=true';
 export const retainedPageUrl = issuancePageUrl + '&retainedOnly=true';
+export const cappedPageUrl = issuancePageUrl + '&cappedOnly=true';
+export const cappedRetainedPageUrl = cappedPageUrl + '&retainedOnly=true';
+export const cappedCompensatedPageUrl = cappedPageUrl + '&compensatedOnly=true';
+
+const pageUrls = [
+  issuancePageUrl,
+  compensatedPageUrl,
+  retainedPageUrl,
+  cappedPageUrl,
+  cappedRetainedPageUrl,
+  cappedCompensatedPageUrl,
+];
 
 // Keep the shared fixture's tenant checks and transport doubles. Only serve
 // issuance pages to a reader that explicitly requests newest-first order.
@@ -32,11 +44,7 @@ export function stubReads(...args: Parameters<typeof stubRewardReads>): void {
   request.mockImplementation((url, init) => {
     const path = String(url);
     if (path === issuanceUrl || path.startsWith(issuanceUrl + '?')) {
-      if (
-        ![issuancePageUrl, compensatedPageUrl, retainedPageUrl].some(
-          (base) => path === base || path.startsWith(base + '&cursor='),
-        )
-      )
+      if (!pageUrls.some((base) => path === base || path.startsWith(base + '&cursor=')))
         throw new Error('Expected a descending issuance page');
       return read(issuanceUrl, init);
     }
@@ -45,11 +53,16 @@ export function stubReads(...args: Parameters<typeof stubRewardReads>): void {
 }
 
 // Model the service's append order, exclusive cursor and whole-history totals.
-export function issuanceResponse(postings: readonly (typeof issued)[], path: string): Response {
+export function issuanceResponse(
+  postings: readonly (typeof issued)[],
+  path: string,
+  capped: ReadonlySet<string> = new Set(),
+): Response {
   const { origin, pathname, searchParams } = new URL(path);
   const limit = Number(searchParams.get('limit'));
   const compensatedOnly = searchParams.get('compensatedOnly') === 'true';
   const retainedOnly = searchParams.get('retainedOnly') === 'true';
+  const cappedOnly = searchParams.get('cappedOnly') === 'true';
   if (
     origin + pathname !== issuanceUrl ||
     searchParams.get('sortDir') !== 'desc' ||
@@ -62,6 +75,7 @@ export function issuanceResponse(postings: readonly (typeof issued)[], path: str
   const all = [...postings].reverse();
   const rows = all.filter(
     (row) =>
+      (!cappedOnly || capped.has(row.issuanceId)) &&
       (!compensatedOnly || row.compensationPoints < 0) &&
       (!retainedOnly || row.compensationPoints === 0),
   );
