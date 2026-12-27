@@ -1,5 +1,10 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
-import { supplierRecordHref, type SupplierRecordScope } from '@/app/suppliers/supplier-record-link';
+import {
+  supplierComparison,
+  supplierRecordHref,
+  type SupplierComparison,
+  type SupplierRecordScope,
+} from '@/app/suppliers/supplier-record-link';
 import {
   Alert,
   Button,
@@ -34,6 +39,7 @@ import {
   OfferSelection,
   PlaceOrderForm,
   SortQuantity,
+  SupplierComparisonLink,
 } from './PlaceOrderForm';
 import { hasPermittedQuantity, minimumAmountIssue, validOfferSnapshot } from '../offer-snapshot';
 import type { Binding } from '@/lib/unresolved-tenancy';
@@ -147,12 +153,16 @@ function confirmedForOrder(offer: Offer, standing: OfferSupplierState): boolean 
 }
 
 function OfferRows({
+  context,
+  comparison,
   offers,
   orderable,
   productKind,
   suppliers,
   supplierScope,
 }: {
+  context: string;
+  comparison?: SupplierComparison;
   offers: OffersPage;
   orderable: ReadonlySet<Offer>;
   productKind: Product['kind'];
@@ -210,9 +220,13 @@ function OfferRows({
                 <td className="p-3">
                   <IsolatedText className="wrap-anywhere">
                     {supplierHref ? (
-                      <a href={supplierHref} className="font-medium underline">
+                      <SupplierComparisonLink
+                        href={supplierHref}
+                        context={context}
+                        comparison={comparison}
+                      >
                         {standing.name}
-                      </a>
+                      </SupplierComparisonLink>
                     ) : (
                       (standing.name ?? OFFER_SUPPLIER_NAME_UNKNOWN)
                     )}
@@ -505,6 +519,8 @@ export function OffersScreen({
           ) : null}
           {offers.kind === 'OK' ? (
             <OfferRows
+              context={context}
+              comparison={supplierComparison({ fromProduct: productId, sort, quantity })}
               offers={offers.data}
               orderable={new Set(orderable)}
               productKind={product.data.kind}

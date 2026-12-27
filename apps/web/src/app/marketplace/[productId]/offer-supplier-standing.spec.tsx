@@ -35,6 +35,8 @@ const PRODUCT: Product = {
   offers: [],
 };
 
+const comparisonQuery = `?fromProduct=${PRODUCT.id}&ctx=${TEST_CONTEXT}`;
+
 const SUPPLIER: SupplierSummary = {
   id: 'SUP_1',
   organizationId: 'ORG_9',
@@ -79,7 +81,7 @@ describe('the supplier name and qualification beside an offer', () => {
     const { getByRole, getByText, container } = screen(withSupplier(overrides));
     expect(getByRole('link', { name: 'بازرگانی البرز' })).toHaveAttribute(
       'href',
-      '/suppliers/SUP_1',
+      `/suppliers/SUP_1${comparisonQuery}`,
     );
     expect(getByText(label)).toBeInTheDocument();
     expect(container.querySelector(`[data-status="${badge}"]`)).not.toBeNull();
@@ -108,12 +110,12 @@ describe('the supplier name and qualification beside an offer', () => {
       within(table.getByRole('row', { name: /ORG_9/ })).getByRole('link', {
         name: SUPPLIER.displayName,
       }),
-    ).toHaveAttribute('href', '/suppliers/SUP_1');
+    ).toHaveAttribute('href', `/suppliers/SUP_1${comparisonQuery}`);
     expect(
       within(table.getByRole('row', { name: /ORG_7/ })).getByRole('link', {
         name: second.displayName,
       }),
-    ).toHaveAttribute('href', '/suppliers/SUP_2%3F%23');
+    ).toHaveAttribute('href', `/suppliers/SUP_2%3F%23${comparisonQuery}`);
   });
 
   it.each(['', '   ', '.', '..'])('keeps the name and standing unlinked for record id %j', (id) => {

@@ -14,8 +14,10 @@ import {
 
 import { Alert, Button, EmptyState, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
+import type { SupplierComparison } from '@/app/suppliers/supplier-record-link';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatMoney, toPersianDigits, withoutBidiControls } from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 import {
   canonicalQuantity,
   EMPTY_PLACE_ORDER_FORM,
@@ -100,6 +102,33 @@ export function SortQuantity(): React.JSX.Element | null {
   const checkout = useContext(ActiveCheckout);
   if (!checkout?.choices.size || checkout.count === null) return null;
   return <input type="hidden" name="quantity" value={checkout.count} />;
+}
+
+export function SupplierComparisonLink({
+  href,
+  context,
+  comparison,
+  children,
+}: {
+  href: string;
+  context: string;
+  comparison?: SupplierComparison;
+  children: ReactNode;
+}): React.JSX.Element {
+  const checkout = useContext(ActiveCheckout);
+  // A cleared or invalid edit must also clear the count from the original URL.
+  const quantity = checkout?.choices.size ? checkout.count : comparison?.quantity;
+  return (
+    <a
+      href={contextHref(context, href, comparison ? { ...comparison, quantity } : {}, {
+        bindPath: true,
+      })}
+      className="font-medium underline"
+      referrerPolicy="no-referrer"
+    >
+      {children}
+    </a>
+  );
 }
 
 // An unnamed editor outside both forms. Keep the buyer's original digits here.

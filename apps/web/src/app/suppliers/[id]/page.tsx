@@ -3,6 +3,7 @@ import { redirect } from 'next/navigation';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { FLASH_PARAM } from '@/lib/form-fields';
+import { contextHref } from '@/lib/page-context';
 import { SUPPLIER_NOTICES } from '@/lib/supplier-commands';
 import { readFlash } from '@/server/flash';
 import { fetchOwnPerformance, fetchSupplier } from '@/server/suppliers';
@@ -14,11 +15,11 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
 import { supplierDirectoryParams } from '../supplier-directory';
-import { supplierRecordScope } from '../supplier-record-link';
+import { supplierComparison, supplierRecordScope } from '../supplier-record-link';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
 import { actingScope } from '@/server/session-organization';
 import { NO_COMMANDS, supplierCommandsFor } from './SupplierCommands';
-import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 
 /**
  * The `/suppliers/[id]` route — پرونده‌ی تأمین‌کننده (docs/16 § ۱۶٫۶).
@@ -70,10 +71,20 @@ export default async function SupplierPage({
     result.kind !== 'NOT_FOUND' &&
     !(result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED);
   const performance = await fetchOwnPerformance(session, id, result);
-  const directoryHref =
-    kind === 'valid' && result.kind === 'OK'
-      ? pageHref(session, '/suppliers', supplierDirectoryParams(query))
-      : '/suppliers';
+  const context = pageContext(session);
+  const canReturn = kind === 'valid' && result.kind === 'OK';
+  const comparison = canReturn ? supplierComparison(query) : undefined;
+  const comparisonHref = comparison
+    ? contextHref(
+        context,
+        `/marketplace/${encodeURIComponent(comparison.fromProduct)}`,
+        { sort: comparison.sort, quantity: comparison.quantity },
+        { bindPath: true },
+      )
+    : undefined;
+  const directoryHref = canReturn
+    ? contextHref(context, '/suppliers', supplierDirectoryParams(query))
+    : '/suppliers';
 
   return (
     <AppShell
@@ -88,8 +99,12 @@ export default async function SupplierPage({
     >
       <PageHeader title="پرونده‌ی تأمین‌کننده" description="صلاحیت‌ها، وضعیت و تاریخچه‌ی تعلیق." />
       <div className="mt-2">
-        <ButtonLink href={directoryHref} tone="quiet">
-          بازگشت به فهرست تأمین‌کنندگان
+        <ButtonLink
+          href={comparisonHref ?? directoryHref}
+          tone="quiet"
+          referrerPolicy="no-referrer"
+        >
+          {comparisonHref ? 'بازگشت به مقایسهٔ پیشنهادها' : 'بازگشت به فهرست تأمین‌کنندگان'}
         </ButtonLink>
       </div>
       {showPending && unresolved ? (
@@ -105,7 +120,7 @@ export default async function SupplierPage({
       <div className="mt-4">
         <SupplierDetailScreen
           result={result}
-          retry={{ id, context: pageContext(session) }}
+          retry={{ id, context }}
           performance={performance}
           notice={readFlash(
             session,

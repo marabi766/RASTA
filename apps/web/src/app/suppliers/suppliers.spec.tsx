@@ -684,6 +684,7 @@ describe('supplier reads from the response to the page', () => {
 
     function expectNoPrivateRecord(): void {
       expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute('href', '/suppliers');
+      expect(screen.queryByRole('link', { name: /بازگشت به مقایسه/ })).toBeNull();
       expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
       expect(document.body).not.toHaveTextContent(SUSPENSION_WIRE.reason);
       expect(document.body).not.toHaveTextContent(QUALIFICATION_WIRE.statement);
@@ -691,6 +692,75 @@ describe('supplier reads from the response to the page', () => {
       expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
       expect(document.querySelector('form')).toBeNull();
     }
+
+    it('preserves a bound comparison with no explicit sort or quantity', async () => {
+      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
+      const ctx = pageContext(platform);
+      render(await readPage(`/suppliers/SUP_1?fromProduct=PRD-DEMO&ctx=${ctx}`, platform));
+      expect(screen.getByRole('link', { name: /بازگشت به مقایسه/ })).toHaveAttribute(
+        'href',
+        `/marketplace/PRD-DEMO?ctx=${ctx}`,
+      );
+      expectOwnerReads(detailPath);
+    });
+
+    it.each([
+      'fromProduct=https://invalid.test',
+      'fromProduct=//invalid.test',
+      'fromProduct=%2Forders%2FORD_1',
+      'fromProduct=PRD_1%2F..%2Forders',
+      'fromProduct=PRD_1%3Fquantity%3D5%23x',
+      'fromProduct=ORD_1',
+      `fromProduct=PRD_${'x'.repeat(61)}`,
+      'fromProduct=PRD_1&fromProduct=PRD_2',
+      'fromProduct=PRD_1&returnTo=//invalid.test',
+      'fromProduct=PRD_1&sort=UNKNOWN',
+      'fromProduct=PRD_1&sort=PRICE_ASC&sort=PRICE_ASC',
+      'fromProduct=PRD_1&quantity=4&quantity=5',
+      'fromProduct=PRD_1&quantity=01',
+      'fromProduct=PRD_1&quantity=۴',
+      'fromProduct=PRD_1&quantity=0',
+      'fromProduct=PRD_1&quantity=1000001',
+    ])(
+      'discards an invalid comparison destination on a readable record, case %#',
+      async (query) => {
+        mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
+        render(await readPage(`/suppliers/SUP_1?${query}&ctx=${pageContext(platform)}`, platform));
+        expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute(
+          'href',
+          '/suppliers',
+        );
+        expect(screen.queryByRole('link', { name: /بازگشت به مقایسه/ })).toBeNull();
+        expectOwnerReads(detailPath);
+      },
+    );
+
+    it('ignores a comparison without an organization tag', async () => {
+      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
+      render(await readPage('/suppliers/SUP_1?fromProduct=PRD_1&quantity=4', platform));
+      expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute('href', '/suppliers');
+      expectOwnerReads(detailPath);
+    });
+
+    it('keeps only directory state when a comparison is mixed into a filtered link', async () => {
+      const state = `${selection}&ctx=${pageContext(platform)}`;
+      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
+      render(await readPage(`/suppliers/SUP_1?${state}&fromProduct=PRD_1&quantity=4`, platform));
+      expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute(
+        'href',
+        `/suppliers?${state}`,
+      );
+      expect(screen.queryByRole('link', { name: /بازگشت به مقایسه/ })).toBeNull();
+      expectOwnerReads(detailPath);
+    });
+
+    it('rejects a comparison from another organization before reading a record or pending write', async () => {
+      const href = `/suppliers/SUP_1?fromProduct=PRD_1&quantity=4&ctx=${pageContext(platform)}`;
+      render(await readPage(href, switched));
+      expectNoPrivateRecord();
+      expectOwnerReads();
+      expect(mockReadUnresolved).not.toHaveBeenCalled();
+    });
 
     it('round-trips an authorized filtered directory and resets only the empty page cursor', async () => {
       const other = { ...SUPPLIER, organizationId: switched.organizationId };
@@ -913,7 +983,7 @@ describe('supplier reads from the response to the page', () => {
       async (mismatch) => {
         const href = await failedDetailRead();
         mockCallGateway.mockResolvedValueOnce({ data: { ...DETAIL_WIRE, ...mismatch } });
-        render(await readPage(href));
+        render(await readPage(`${href}&fromProduct=PRD_1&quantity=4`));
         expectOwnerReads(detailPath, detailPath);
         expectNoPrivateRecord();
       },
