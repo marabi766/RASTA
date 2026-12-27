@@ -128,10 +128,18 @@ function DemandsBody({ result, query }: Pick<DemandsScreenProps, 'result' | 'que
   }
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
     return (
-      <ErrorState
-        description="فهرست نیازها خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full wrap-anywhere"
+          description="فهرست نیازها خوانده نشد. کمی بعد دوباره تلاش کنید."
+          correlationId={result.correlationId}
+        />
+        {result.kind === 'UNAVAILABLE' && (
+          <ButtonLink href={demandsHref(query)} tone="secondary">
+            تلاش دوباره برای خواندن فهرست نیازها
+          </ButtonLink>
+        )}
+      </div>
     );
   }
 

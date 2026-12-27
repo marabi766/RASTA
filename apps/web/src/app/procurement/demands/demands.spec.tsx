@@ -222,6 +222,83 @@ describe('buyer demand pages', () => {
     useUnresolvedStore();
   });
 
+  it.each(['recovered', 'denied'])(
+    'keeps the filtered second-page request after an outage (%s)',
+    async (outcome) => {
+      useUnresolvedStore(memoryUnresolvedStore());
+      const first = { ...DEMAND, id: 'DMR_FIRST', note: 'برای کارگاه جنوبی' };
+      const cursor = 'second+/=&page';
+      const status = DEMAND.status;
+      const ctx = pageContext(buyer);
+      const retryLabel = 'تلاش دوباره برای خواندن فهرست نیازها';
+      const gateway = jest
+        .mocked(callGateway)
+        .mockResolvedValueOnce({
+          data: { items: [first], nextCursor: cursor },
+          correlationId: 'first-page',
+        })
+        .mockRejectedValueOnce(new GatewayRequestError(503, 'second-page-outage'));
+      if (outcome === 'recovered') {
+        gateway.mockResolvedValueOnce({
+          data: { items: [DEMAND], nextCursor: null },
+          correlationId: 'recovered',
+        });
+      } else {
+        gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'denied'));
+      }
+
+      const load = (params: PageParams) => DemandsPage({ searchParams: Promise.resolve(params) });
+      const view = render(await load({ status, ctx }));
+      expect(screen.getByRole('link', { name: /DMR_FIRST/ })).toBeInTheDocument();
+      const next = new URL(screen.getByRole<HTMLAnchorElement>('link', { name: 'صفحه بعد' }).href);
+      view.rerender(await load(Object.fromEntries(next.searchParams)));
+      expect(screen.getByText('second-page-outage')).toBeInTheDocument();
+      expectNotDisclosed(view.container.innerHTML, [first.id, DEMAND.id]);
+
+      const retry = new URL(screen.getByRole<HTMLAnchorElement>('link', { name: retryLabel }).href);
+      expect(retry.href).toBe(next.href);
+      expect(Object.fromEntries(retry.searchParams)).toEqual({ status, cursor, ctx });
+      view.rerender(await load(Object.fromEntries(retry.searchParams)));
+      expect(screen.queryByRole('link', { name: retryLabel })).toBeNull();
+      if (outcome === 'recovered') {
+        const detail = screen.getByRole<HTMLAnchorElement>('link', { name: /DMR_1/ });
+        const url = new URL(detail.href);
+        expect(url.pathname).toBe('/procurement/demands/DMR_1');
+        expect(Object.fromEntries(url.searchParams)).toEqual({ status, cursor, ctx });
+        expect(
+          screen.getByText(labels.demandStatusLabel(status), { selector: 'span' }),
+        ).toBeVisible();
+        expectNotDisclosed(view.container.innerHTML, [first.id]);
+      } else {
+        expect(
+          screen.getByText('نیازهای این سازمان برای نقش شما در دسترس نیست.'),
+        ).toBeInTheDocument();
+        expectNotDisclosed(view.container.innerHTML, [
+          first.id,
+          first.note,
+          DEMAND.id,
+          DEMAND.note!,
+        ]);
+      }
+
+      expect(gateway).toHaveBeenCalledTimes(3);
+      const requests = gateway.mock.calls.map(([request]) => request);
+      expect(requests[2]).toEqual(requests[1]);
+      for (const [index, request] of requests.entries()) {
+        expect(request.method ?? 'GET').toBe('GET');
+        expect(request.credential).toMatchObject({
+          organizationId: buyer.organizationId,
+          accessToken: buyer.accessToken,
+        });
+        const url = new URL(request.path, request.baseUrl);
+        expect(url.pathname).toBe('/v1/demand-requests');
+        expect(url.searchParams.get('status')).toBe(status);
+        expect(url.searchParams.get('cursor')).toBe(index === 0 ? null : cursor);
+      }
+      expect(submitDemand).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(['list 503', 'unreadable hold'])(
     'rechecks after %s by GET without a second write or disclosure after a switch',
     async (failure) => {
