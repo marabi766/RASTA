@@ -27,6 +27,7 @@ import { returnResolved } from '../../test/return-resolved';
 import {
   privateActor,
   privateReason,
+  supplierDecisions,
   supplierDelivery,
   supplierTransition,
   supplierTransitions,
@@ -187,14 +188,15 @@ describe('DispatcherConsumer.handle', () => {
     });
   });
 
-  describe('supplier suspension notices', () => {
+  describe('supplier notices', () => {
     const retry = { ...supplierDelivery, topic: supplierDelivery.topic + '.retry' };
 
     it.each(supplierTransitions)(
       'retries %s privately and skips both forms of replay',
       async (name) => {
         const { consumer, ingest, logger } = setup('procurement');
-        const event = supplierTransition(name);
+        const source = supplierTransition(name);
+        const event = { ...source, payload: { ...source.payload, internalNote: privateReason } };
         const replay = { ...event, eventId: ulid(), streamSeq: 4 };
         const unavailable = new Error('ingest unavailable');
         const processed = new Set<string>();
@@ -218,7 +220,7 @@ describe('DispatcherConsumer.handle', () => {
         const intent = ingest.mock.calls[0]![0];
         expect(intent).toMatchObject({
           organizationId: event.tenantId,
-          subjectType: 'Suspension',
+          subjectType: event.aggregateType,
           subjectId: event.aggregateId,
           sourcePartitionKey: event.streamKey,
           sourceTopic: supplierDelivery.topic,
@@ -226,7 +228,15 @@ describe('DispatcherConsumer.handle', () => {
         expect(intent.contextData).toEqual({ supplierId: event.streamKey });
         expect(created).toEqual(new Set([intent.dedupeKey]));
         expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
-        const notice = renderInApp(ruleForKey(intent.ruleKey)!.template, intent.contextData);
+        const rule = ruleForKey(intent.ruleKey)!;
+        if (event.aggregateType === 'Qualification') {
+          expect(rule.payloadSchema.parse(event.payload)).toEqual({
+            supplierId: event.streamKey,
+            organizationId: event.tenantId,
+            qualificationId: event.aggregateId,
+          });
+        }
+        const notice = renderInApp(rule.template, intent.contextData);
         expect(notice.actionPath).toBe('/suppliers/' + event.streamKey);
         expectNotDisclosed(
           [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
@@ -239,31 +249,95 @@ describe('DispatcherConsumer.handle', () => {
     it('keeps the two transitions and later episodes distinct on one supplier stream', async () => {
       const { consumer, ingest } = setup();
       const first = supplierTransition('SUPPLIER_SUSPENDED');
-      const lifted = supplierTransition('SUPPLIER_REINSTATED', first.streamKey, first.aggregateId);
-      const next = supplierTransition('SUPPLIER_SUSPENDED', first.streamKey);
+      const supplierId = first.streamKey!;
+      const lifted = supplierTransition('SUPPLIER_REINSTATED', {
+        supplierId,
+        aggregateId: first.aggregateId,
+      });
+      const next = supplierTransition('SUPPLIER_SUSPENDED', { supplierId });
       for (const event of [first, lifted, { ...next, streamSeq: 4 }]) {
         await consumer.handle(event, supplierDelivery);
       }
       expect(new Set(ingest.mock.calls.map(([row]) => row.dedupeKey)).size).toBe(3);
     });
 
+    it.each(supplierDecisions)('scopes %s to the qualification and tenant', async (name) => {
+      const { consumer, ingest } = setup('parts');
+      const first = supplierTransition(name);
+      const supplierId = first.streamKey!;
+      const next = supplierTransition(name, { supplierId });
+      const foreign = supplierTransition(name, {
+        supplierId,
+        aggregateId: first.aggregateId,
+        organizationId: 'ORG-FOREIGN',
+      });
+      for (const event of [first, { ...next, streamSeq: 4 }, foreign]) {
+        await consumer.handle(event, supplierDelivery);
+      }
+      expect(new Set(ingest.mock.calls.map(([row]) => row.dedupeKey)).size).toBe(3);
+    });
+
+    it.each(supplierDecisions)(
+      'fails closed on invalid %s decisions without exposing them',
+      async (name) => {
+        const { consumer, ingest, logger } = setup();
+        const event = supplierTransition(name);
+        const invalid =
+          name === 'SUPPLIER_QUALIFIED'
+            ? [{ qualifiedFor: [] }, { qualifiedFor: [privateReason] }]
+            : [
+                { rejectedFor: [] },
+                { rejectedFor: [privateReason] },
+                { reason: '' },
+                { reason: privateReason.repeat(30) },
+              ];
+        for (const change of [...invalid, { decidedBy: '' }, { decidedAt: privateReason }]) {
+          const payload = { ...event.payload, ...change };
+          await expect(
+            consumer.handle({ ...event, payload }, supplierDelivery),
+          ).rejects.toMatchObject({
+            name: 'PoisonEventError',
+            message: expect.not.stringMatching(new RegExp(privateReason + '|' + privateActor)),
+          });
+        }
+        expect(ingest).not.toHaveBeenCalled();
+        expectNotDisclosed(logger.lines, [privateReason, privateActor], {
+          input: [event.payload, invalid],
+        });
+      },
+    );
+
     it.each(supplierTransitions)(
       'rejects misrouted or malformed %s before ingest',
       async (name) => {
         const { consumer, ingest, logger } = setup();
         const event = supplierTransition(name);
-        const other = name === 'SUPPLIER_SUSPENDED' ? 'SUPPLIER_REINSTATED' : 'SUPPLIER_SUSPENDED';
+        const other = {
+          SUPPLIER_QUALIFIED: 'SUPPLIER_REJECTED',
+          SUPPLIER_REJECTED: 'SUPPLIER_QUALIFIED',
+          SUPPLIER_SUSPENDED: 'SUPPLIER_REINSTATED',
+          SUPPLIER_REINSTATED: 'SUPPLIER_SUSPENDED',
+        }[name];
+        const qualification = event.aggregateType === 'Qualification';
+        const aggregateField = qualification ? 'qualificationId' : 'suspensionId';
+        const unsafePath = event.streamKey + '/../other';
         for (const override of [
           { tenantId: 'ORG-FOREIGN' },
           { producer: 'marketplace-service' },
           { eventVersion: 2 },
           { aggregateType: 'Supplier' },
-          { aggregateId: 'SSP_' + ulid() },
+          { aggregateId: (qualification ? 'QLF_' : 'SSP_') + ulid() },
           { streamKey: 'SUP_' + ulid() },
+          { streamKey: undefined },
           { streamSeq: 0 },
+          { streamSeq: undefined },
           { eventName: other },
-          { payload: { ...event.payload, suspensionId: privateActor }, aggregateId: privateActor },
+          {
+            payload: { ...event.payload, [aggregateField]: privateActor },
+            aggregateId: privateActor,
+          },
           { payload: { ...event.payload, supplierId: privateActor }, streamKey: privateActor },
+          { payload: { ...event.payload, supplierId: unsafePath }, streamKey: unsafePath },
         ]) {
           await expect(consumer.handle({ ...event, ...override }, retry)).rejects.toBeInstanceOf(
             PoisonEventError,
@@ -271,7 +345,9 @@ describe('DispatcherConsumer.handle', () => {
         }
         await expect(consumer.handle(event, delivery)).rejects.toBeInstanceOf(PoisonEventError);
         expect(ingest).not.toHaveBeenCalled();
-        expectNotDisclosed(logger.lines, [privateReason, privateActor], { input: event.payload });
+        const canaries =
+          name === 'SUPPLIER_QUALIFIED' ? [privateActor] : [privateReason, privateActor];
+        expectNotDisclosed(logger.lines, canaries, { input: event.payload });
       },
     );
   });

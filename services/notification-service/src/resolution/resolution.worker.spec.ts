@@ -286,9 +286,15 @@ describe('policy recording at dispatch', () => {
   });
 });
 
-describe('supplier suspension recipients', () => {
+describe('supplier notice recipients', () => {
   const affected = 'ORG-AFFECTED';
   const roles = ['ORGANIZATION_ADMIN', 'SUPPLIER', 'WORKSHOP', 'CONTRACTOR'];
+  const titles = {
+    SUPPLIER_QUALIFIED: 'درخواست احراز صلاحیت تأمین‌کننده تأیید شد',
+    SUPPLIER_REJECTED: 'درخواست احراز صلاحیت تأمین‌کننده رد شد',
+    SUPPLIER_SUSPENDED: 'فعالیت تأمین‌کننده تعلیق شد',
+    SUPPLIER_REINSTATED: 'تعلیق تأمین‌کننده رفع شد',
+  };
 
   function setup(
     name: (typeof supplierTransitions)[number],
@@ -354,10 +360,8 @@ describe('supplier suspension recipients', () => {
           emailTemplate: null,
           rule: { category: 'SUPPLIERS', requiresScopedOptIn: true },
           rendered: {
-            title:
-              name === 'SUPPLIER_SUSPENDED'
-                ? 'فعالیت تأمین‌کننده تعلیق شد'
-                : 'تعلیق تأمین‌کننده رفع شد',
+            title: titles[name],
+            actionPath: '/suppliers/' + row.sourcePartitionKey,
           },
         },
       ]);

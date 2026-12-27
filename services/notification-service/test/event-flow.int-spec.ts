@@ -26,6 +26,12 @@ import {
 import { refundEvents } from './refund-events';
 import { returnInspected } from './return-inspected';
 import { cancellationCases, returnReceipts } from './return-receipts';
+import {
+  privateActor,
+  privateReason,
+  supplierDecisions,
+  supplierTransition,
+} from './supplier-suspension';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { rulesForProfile, SOURCE_TOPICS, subscribedTopics } from '../src/rules/rules';
 import {
@@ -245,7 +251,7 @@ describeWithKafka('event flow over Kafka', () => {
   async function optOutOfCategory(
     organizationId: string,
     userId: string,
-    scopeKey: 'FINANCE' | 'ORDERS',
+    scopeKey: 'FINANCE' | 'ORDERS' | 'SUPPLIERS',
   ): Promise<void> {
     await runUnscoped('seed scoped in-app category opt-out', () =>
       w.prisma.client.notificationPreference.create({
@@ -1441,6 +1447,127 @@ describeWithKafka('event flow over Kafka', () => {
         deliveries: [],
         attempts: [],
         resolutions: [],
+      });
+    },
+    2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
+  it.each(supplierDecisions)(
+    'delivers %s once to a consenting supplier in the affected organization only',
+    async (name) => {
+      const organizationId = 'ORG_' + ulid();
+      const foreign = 'ORG_' + ulid();
+      organizations.push(organizationId, foreign);
+      const event = supplierTransition(name, { organizationId });
+      const approved = name === 'SUPPLIER_QUALIFIED';
+      const ruleKey = approved ? 'supplier.qualified' : 'supplier.rejected';
+      const supplier = newUserId();
+      const muted = newUserId();
+      const foreignOptIn = newUserId();
+      const auditor = newUserId();
+      const buyer = newUserId();
+      w.recipients.answers.set(organizationId, [
+        { userId: supplier, role: 'SUPPLIER' },
+        { userId: muted, role: 'ORGANIZATION_ADMIN' },
+        { userId: foreignOptIn, role: 'WORKSHOP' },
+        { userId: auditor, role: 'CONTRACTOR' },
+        { userId: auditor, role: 'AUDITOR' },
+        { userId: buyer, role: 'PROCUREMENT_USER' },
+      ]);
+      w.recipients.answers.set(foreign, [{ userId: supplier, role: 'SUPPLIER' }]);
+      for (const userId of [supplier, auditor, buyer]) {
+        await optIntoRule(organizationId, userId, ruleKey);
+      }
+      await optOutOfCategory(organizationId, muted, 'SUPPLIERS');
+      await optIntoRule(foreign, foreignOptIn, ruleKey);
+      await optIntoRule(foreign, supplier, ruleKey);
+
+      // Same supplier partition. The valid record and both replays must advance past the mismatch.
+      const topic = SOURCE_TOPICS.supplier;
+      await publish(topic, { ...event, eventId: ulid(), tenantId: foreign });
+      await publish(topic, event);
+      await waitFor(
+        'supplier decision',
+        intentFor(event.eventId, organizationId),
+        DELIVERY_TIMEOUT_MS,
+        250,
+      );
+      await w.worker.tick();
+      await replayAndWait(topic, organizationId, event);
+      await w.worker.tick();
+
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(rows.intents).toMatchObject([
+        {
+          sourceEventId: event.eventId,
+          sourcePartitionKey: event.streamKey,
+          subjectType: 'Qualification',
+          subjectId: event.aggregateId,
+          ruleKey,
+          status: 'DISPATCHED',
+        },
+      ]);
+      expect(rows.intents[0]?.contextData).toEqual({ supplierId: event.streamKey });
+      expect(rows.dedupe).toMatchObject([{ seenCount: 2 }]);
+      expect(rows.resolutions).toHaveLength(3);
+      expect(rows.resolutions.every((row) => row.emailSnapshot === null)).toBe(true);
+      expect(rows.emailDeliveries).toHaveLength(3);
+      expect(rows.emailDeliveries.every((row) => row.status === 'SUPPRESSED')).toBe(true);
+      expect(rows.deliveries).toHaveLength(3);
+      expect(rows.deliveries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ userId: supplier, status: 'SENT' }),
+          ...[muted, foreignOptIn].map((userId) =>
+            expect.objectContaining({
+              userId,
+              status: 'SUPPRESSED',
+              suppressionReason: 'PREFERENCE_OPT_OUT',
+              attemptCount: 0,
+            }),
+          ),
+        ]),
+      );
+      expect(rows.attempts).toHaveLength(1);
+      expect(rows.inApp).toHaveLength(1);
+      const page = await asUser(organizationId, supplier, () => inbox.list({ limit: 2 }));
+      expect(page.items).toMatchObject([
+        {
+          ruleKey,
+          subjectId: event.aggregateId,
+          title: approved
+            ? 'درخواست احراز صلاحیت تأمین‌کننده تأیید شد'
+            : 'درخواست احراز صلاحیت تأمین‌کننده رد شد',
+          actionPath: '/suppliers/' + event.streamKey,
+        },
+      ]);
+      expectNotDisclosed(
+        [rows.inApp, page],
+        approved
+          ? [privateActor, 'GOODS_SUPPLY']
+          : [privateActor, privateReason, 'WORKSHOP_SERVICE'],
+        { input: event.payload },
+      );
+      for (const [tenant, actor] of [
+        [organizationId, muted],
+        [organizationId, foreignOptIn],
+        [organizationId, auditor],
+        [organizationId, buyer],
+        [foreign, supplier],
+      ] as const) {
+        await asUser(tenant, actor, async () => {
+          expect((await inbox.list({ limit: 2 })).items).toEqual([]);
+          await expect(inbox.get(rows.inApp[0]!.id)).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+            status: 404,
+          });
+        });
+      }
+      expect(await rowsFor(w.prisma, foreign)).toMatchObject({
+        intents: [],
+        dedupe: [],
+        deliveries: [],
+        emailDeliveries: [],
+        inApp: [],
       });
     },
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,

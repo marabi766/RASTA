@@ -1,7 +1,8 @@
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
-import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { createSystemContext, EventConsumer, runWithContext } from '@rasta/nest-common';
+import type { ConsumerRunConfig } from 'kafkajs';
 import { ulid } from 'ulid';
 import { fundsHeld, reservationNotices } from '../../test/funds-held';
 import { fundsReleased, holdNotices } from '../../test/funds-released';
@@ -27,6 +28,11 @@ import { returnInspected } from '../../test/return-inspected';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
 import {
+  supplierDecisions,
+  supplierDelivery,
+  supplierTransition,
+} from '../../test/supplier-suspension';
+import {
   participationRuleChanged,
   rewardLevelChanged,
   rewardRuleChanged,
@@ -36,12 +42,12 @@ import {
   settlementNotices,
 } from '../../test/settlement-completed';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
-import { DispatcherConsumer } from '../intake/dispatcher.consumer';
+import { DispatcherConsumer, type ConsumerFactory } from '../intake/dispatcher.consumer';
 import { decideIntake, type IntentInput } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import type { PrismaService } from '../prisma/prisma.service';
 import { ResolutionWorker } from '../resolution/resolution.worker';
-import { INSPECTION_EXPIRING_RULE, rulesForProfile } from '../rules/rules';
+import { INSPECTION_EXPIRING_RULE, rulesForProfile, subscribedTopics } from '../rules/rules';
 import { LeaseLostError, NotificationRepository } from './notification.repository';
 
 describe('quietWindowFor', () => {
@@ -532,17 +538,103 @@ describe('notification dedupe window', () => {
     }
   });
 
-  function partsConsumer(repository: NotificationRepository): DispatcherConsumer {
+  function partsConsumer(
+    repository: NotificationRepository,
+    createConsumer: ConsumerFactory = () => {
+      throw new Error('Unexpected broker access');
+    },
+  ): DispatcherConsumer {
     return new DispatcherConsumer(
-      () => {
-        throw new Error('Unexpected broker access');
-      },
+      createConsumer,
       repository,
       1,
       { info: jest.fn(), warn: jest.fn(), debug: jest.fn(), error: jest.fn() },
       financeRules,
     );
   }
+
+  it.each(supplierDecisions)('deduplicates %s retries by event and qualification', async (name) => {
+    const db = new DatabaseSync(':memory:');
+    const { repository, create } = dedupeRepository(db, () => start);
+    const transport = {
+      events: { CRASH: 'consumer.crash' },
+      on: jest.fn(),
+      connect: jest.fn(),
+      subscribe: jest.fn(),
+      run: jest.fn<Promise<void>, [ConsumerRunConfig]>().mockResolvedValue(undefined),
+      disconnect: jest.fn(),
+    };
+    const consumer = partsConsumer(repository, (handler) => {
+      const platform = new EventConsumer(
+        {
+          brokers: ['broker.invalid:9092'],
+          clientId: 'notification-service',
+          groupId: 'notification-service.dispatcher',
+          topics: subscribedTopics(financeRules),
+          deadLetterTopic: 'rasta.notification.v1.dlq',
+          maxRetries: 1,
+          retryBackoffMs: 0,
+        },
+        handler,
+        { log: jest.fn(), warn: jest.fn(), error: jest.fn() },
+      );
+      // Replace KafkaJS before start. The platform still decodes each record
+      // and establishes the tenant context used by the real dispatcher.
+      Object.assign(platform, {
+        kafka: {
+          consumer: () => transport,
+          producer: () => {
+            throw new Error('Unexpected dead letter');
+          },
+        },
+      });
+      return platform;
+    });
+    try {
+      await consumer.start();
+      const { topic, partition } = supplierDelivery;
+      const retry = topic + '.retry';
+      for (const source of [topic, retry]) {
+        expect(transport.subscribe).toHaveBeenCalledWith({ topic: source, fromBeginning: false });
+      }
+      const deliver = transport.run.mock.calls[0]?.[0].eachMessage;
+      if (!deliver) throw new Error('Dispatcher did not register a message handler');
+      const organizationId = 'ORG_' + ulid();
+      const event = supplierTransition(name, { organizationId });
+      for (const [offset, record] of [event, event, { ...event, eventId: ulid() }].entries()) {
+        await deliver({
+          topic: offset === 0 ? topic : retry,
+          partition,
+          message: {
+            key: Buffer.from(record.streamKey ?? record.aggregateId),
+            value: Buffer.from(JSON.stringify(record)),
+            timestamp: String(start),
+            offset: String(offset),
+            attributes: 0,
+            headers: {},
+          },
+          heartbeat: async () => undefined,
+          pause: () => () => undefined,
+        });
+      }
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0]![0].data).toMatchObject({
+        organizationId,
+        sourceTopic: topic,
+        sourcePartitionKey: event.streamKey,
+        subjectId: event.aggregateId,
+        contextData: { supplierId: event.streamKey },
+      });
+      expect(
+        db
+          .prepare('SELECT seen_count FROM notification_dedupe WHERE organization_id = ?')
+          .all(organizationId),
+      ).toEqual([{ seen_count: 2 }]);
+    } finally {
+      await consumer.stop();
+      db.close();
+    }
+  });
 
   it('keeps one notice per recorded payment transition and discards late pending retries per tenant', async () => {
     const db = new DatabaseSync(':memory:');
@@ -1416,6 +1508,62 @@ describe('notification dispatch transaction', () => {
     },
   );
 
+  it.each(supplierDecisions)('applies scoped opt-in and rule opt-out to %s', async (name) => {
+    const h = fixture();
+    const event = supplierTransition(name);
+    const decision = decideIntake(event, supplierDelivery, financeRules);
+    if (decision.kind !== 'INTENT') throw new Error('Expected a supplier decision');
+    Object.assign(h.intent, decision.intent);
+    for (const recipient of h.recipients) recipient.role = 'SUPPLIER';
+    h.preferences.length = 0;
+    h.preferences.push(
+      ...['one', 'two'].map((userId) => ({
+        userId,
+        scope: 'CATEGORY',
+        scopeKey: 'SUPPLIERS',
+        channel: 'IN_APP',
+        enabled: true,
+      })),
+      {
+        userId: 'two',
+        scope: 'RULE',
+        scopeKey: decision.rule.ruleKey,
+        channel: 'IN_APP',
+        enabled: false,
+      },
+    );
+    await h.run();
+    expect(h.findPreferences).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId: event.tenantId, userId: { in: ['one', 'two', 'three'] } },
+      }),
+    );
+    expect(h.inbox).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          organizationId: event.tenantId,
+          userId: 'one',
+          ruleKey: decision.rule.ruleKey,
+          subjectId: event.aggregateId,
+          actionPath: '/suppliers/' + event.streamKey,
+        }),
+      ],
+    });
+    expect(h.writes.deliveryAttempt).toBe(1);
+    expect(h.deliveries).toHaveBeenCalledWith({
+      data: expect.arrayContaining(
+        ['two', 'three'].map((userId) =>
+          expect.objectContaining({
+            userId,
+            channel: 'IN_APP',
+            status: 'SUPPRESSED',
+            suppressionReason: 'PREFERENCE_OPT_OUT',
+          }),
+        ),
+      ),
+    });
+  });
+
   it.each(claimNotices)(
     'writes one $outcome notice per opted-in reviewer',
     async ({ makeEvent, ruleKey, body }) => {
@@ -1992,7 +2140,12 @@ describe('provincial notification claims', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
-  const supplierKeys = ['supplier.suspended', 'supplier.reinstated'];
+  const supplierKeys = [
+    'supplier.qualified',
+    'supplier.rejected',
+    'supplier.suspended',
+    'supplier.reinstated',
+  ];
   const financeKeys = [
     'settlement.completed',
     'settlement.refused',

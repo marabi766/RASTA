@@ -110,6 +110,8 @@ describe('in-app deployment scope', () => {
         'return.received',
         'return.inspected',
         'return.resolved',
+        'supplier.qualified',
+        'supplier.rejected',
         'supplier.suspended',
         'supplier.reinstated',
       ],
