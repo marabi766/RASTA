@@ -2155,7 +2155,6 @@ function validatedRenewalHref({ review, renewalHref }: ReceiptViewProps): string
 
 function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
   const { slot, pendingReference, review } = props;
-  const [open, setOpen] = useState(false);
   const raw = useSyncExternalStore(
     subscribeToReceipts,
     () => receiptSnapshot(slot, pendingReference),
@@ -2174,12 +2173,14 @@ function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
     pendingReference,
     references,
   ]);
-  const listProps = { ...props, renewalHref, references };
-  if (review.renewalPolicyId) return <EarlierRenewals key={key} {...listProps} />;
-  if (!references.length) return null;
-  const list = <EarlierReceiptList key={key} {...listProps} />;
-  // Keep the pending sale retry primary when there is no pair to compare.
-  if (references.length > 1) return list;
+  return (
+    <EarlierReceiptOptions key={key} {...props} renewalHref={renewalHref} references={references} />
+  );
+}
+
+// Keep the pending sale retry primary when there is no pair to compare.
+function SingleEarlierSale(props: EarlierReceiptListProps): ReactElement {
+  const [open, setOpen] = useState(false);
   return (
     <details
       dir="rtl"
@@ -2187,17 +2188,23 @@ function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
       <summary className="cursor-pointer font-medium">رسید قبلی خرید بیمهٔ جدید</summary>
-      {open && list}
+      {open && <EarlierReceiptList {...props} />}
     </details>
   );
 }
 
-function EarlierRenewals(props: EarlierReceiptListProps): ReactElement {
+function EarlierReceiptOptions(props: EarlierReceiptListProps): ReactElement {
   const [open, setOpen] = useState(false);
   const { references, policyLabel = '' } = props;
   return (
     <>
-      {!open && references.length > 0 && <EarlierReceiptList {...props} />}
+      {!open &&
+        references.length > 0 &&
+        (props.review.renewalPolicyId === null && references.length === 1 ? (
+          <SingleEarlierSale {...props} />
+        ) : (
+          <EarlierReceiptList {...props} />
+        ))}
       <details
         dir="rtl"
         className="min-w-0 rounded-lg border border-border p-3 text-sm"
@@ -2205,10 +2212,11 @@ function EarlierRenewals(props: EarlierReceiptListProps): ReactElement {
         onToggle={(event) => setOpen(event.currentTarget.open)}
       >
         <summary className="cursor-pointer font-medium">
-          پیگیری رسید تمدید با شناسه{policyLabel}
+          {knownReceiptLabel(props.review)}
+          {policyLabel}
         </summary>
         {open && (
-          <KnownRenewalReceipt {...props} policyLabel={policyLabel} onBack={() => setOpen(false)} />
+          <KnownReceipt {...props} policyLabel={policyLabel} onBack={() => setOpen(false)} />
         )}
       </details>
     </>
@@ -2437,7 +2445,13 @@ function LostReceiptLookup({
   );
 }
 
-function KnownRenewalReceipt({
+function knownReceiptLabel(review: ReceiptScope): string {
+  return review.renewalPolicyId === null
+    ? 'پیگیری رسید خرید بیمهٔ جدید با شناسه'
+    : 'پیگیری رسید تمدید با شناسه';
+}
+
+function KnownReceipt({
   review,
   samples,
   renewalHref,
@@ -2455,20 +2469,31 @@ function KnownRenewalReceipt({
 }): ReactElement {
   const input = useRef<HTMLInputElement>(null);
   const isActive = useReceiptScopeActive();
+  const renewal = review.renewalPolicyId !== null;
+  const fieldLabel = renewal ? 'شناسهٔ پیگیری تمدید' : 'شناسهٔ پیگیری خرید بیمهٔ جدید';
   const [result, check, pending] = useActionState<SavedReceipt | string | null, string>(
     async (_, reference) => {
-      if (!isReference(reference)) return 'شناسهٔ پیگیری تمدید معتبر نیست.';
-      if (pendingReference && (reference === pendingReference || references.includes(reference)))
-        return 'شناسهٔ تمدید دیگری را وارد کنید که در فهرست رسیدها نیست.';
-      // An absent reference must never replace a saved receipt or finish a pending renewal.
+      if (!isReference(reference)) return fieldLabel + ' معتبر نیست.';
+      if (
+        (!renewal || pendingReference) &&
+        (reference === pendingReference || references.includes(reference))
+      )
+        return renewal
+          ? 'شناسهٔ تمدید دیگری را وارد کنید که در فهرست رسیدها نیست.'
+          : 'شناسهٔ خرید دیگری را وارد کنید که در فهرست رسیدها نیست.';
+      // A manual lookup must never replace saved receipts or resolve another pending request.
       const current = (): boolean =>
         isActive() && matchesReceiptList(slot, references, pendingReference);
-      if (!review.renewalPolicyId || !current()) return null;
+      if ((renewal && !review.renewalPolicyId) || !current()) return null;
       const status = await readReceiptStatus(review, reference);
       if (!current()) return null;
       if (status?.kind === 'SIMULATED') return status;
       if (status?.kind === 'REFUSED' || status?.kind === 'STATUS_TERMS_CHANGED')
         return reviewMessage(status);
+      if (!renewal && status?.kind === 'UNVERIFIED')
+        return 'پاسخ شبیه‌ساز تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.';
+      if (!renewal && status && isTransientStatus(status))
+        return 'نتیجهٔ شبیه‌سازی خرید بیمهٔ جدید هنوز مشخص نیست. کمی بعد وضعیت همین درخواست را دوباره بررسی کنید.';
       return status?.kind === 'UNAVAILABLE' || status?.kind === 'CHANGED'
         ? RECEIPT_UNAVAILABLE_MESSAGE
         : RECEIPT_RETRY_MESSAGE;
@@ -2479,7 +2504,10 @@ function KnownRenewalReceipt({
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {pendingReference && (
         <p className="text-sm">
-          این بررسی فقط مربوط به تمدید آزمایشی قبلی است. نتیجهٔ درخواست در انتظار هنوز مشخص نیست.
+          {renewal
+            ? 'این بررسی فقط مربوط به تمدید آزمایشی قبلی است.'
+            : 'این بررسی فقط مربوط به خرید آزمایشی قبلی است.'}{' '}
+          نتیجهٔ درخواست در انتظار هنوز مشخص نیست.
         </p>
       )}
       {result && typeof result !== 'string' ? (
@@ -2492,7 +2520,7 @@ function KnownRenewalReceipt({
       ) : (
         <form
           className="flex flex-col items-start gap-2"
-          aria-label={'پیگیری رسید تمدید با شناسه' + policyLabel}
+          aria-label={knownReceiptLabel(review) + policyLabel}
           onSubmit={(event) => {
             event.preventDefault();
             const reference = input.current?.value ?? '';
@@ -2500,10 +2528,11 @@ function KnownRenewalReceipt({
           }}
         >
           <p className="text-sm text-content-muted">
-            شناسهٔ درخواست قبلی همین بیمه‌نامه را وارد کنید. فقط وضعیت بررسی می‌شود و درخواست
-            تازه‌ای برای تمدید، صدور یا پرداخت ارسال نمی‌شود.
+            {renewal
+              ? 'شناسهٔ درخواست قبلی همین بیمه‌نامه را وارد کنید. فقط وضعیت بررسی می‌شود و درخواست تازه‌ای برای تمدید، صدور یا پرداخت ارسال نمی‌شود.'
+              : 'شناسهٔ درخواست قبلی خرید بیمه برای همین دارایی را وارد کنید. فقط وضعیت بررسی می‌شود و درخواست تازه‌ای برای خرید، صدور یا پرداخت ارسال نمی‌شود.'}
           </p>
-          <Field label="شناسهٔ پیگیری تمدید">
+          <Field label={fieldLabel}>
             {(control) => (
               <input
                 {...control}
@@ -2559,12 +2588,16 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
   const canFindReceipt =
     props.allowPending &&
     (renewalPolicyId !== null || (!props.newSale && isReference(props.recoveryKey)));
+  const canEnterReference =
+    isReference(props.recoveryKey) &&
+    (renewalPolicyId === null ? props.allowPending && references !== null : !!references?.length);
   if (!references && !pendingReference && !props.emptyMessage && !canFindReceipt) return null;
   return (
     <ReceiptHistory
       key={JSON.stringify([props.recoveryKey, assetId, renewalPolicyId, csrfToken])}
       {...props}
       canFindReceipt={canFindReceipt}
+      canEnterReference={canEnterReference}
       references={references ?? []}
       pendingReference={pendingReference}
     />
@@ -2574,6 +2607,7 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
 function ReceiptHistory({
   review,
   canFindReceipt,
+  canEnterReference,
   refresh,
   emptyMessage,
   recoveryKey,
@@ -2588,6 +2622,7 @@ function ReceiptHistory({
   pendingReference,
 }: HistoryProps & {
   canFindReceipt: boolean;
+  canEnterReference: boolean;
   references: string[];
   pendingReference: string | null;
 }): ReactElement | null {
@@ -2689,26 +2724,12 @@ function ReceiptHistory({
       </div>
     );
   }
-  if (!references.length && !unavailable) {
-    if (canFindReceipt)
-      return (
-        <div dir="rtl" className="flex flex-col gap-2">
-          {emptyMessage && <Alert tone="info">{emptyMessage}</Alert>}
-          <LostReceipt
-            review={{ ...review, recoveryKey }}
-            samples={samples}
-            refresh={refresh}
-            renewalHref={renewalHref}
-            policyLabel={policyLabel}
-          />
-        </div>
-      );
+  const empty = !references.length && !unavailable;
+  if (empty && !canFindReceipt && !canEnterReference)
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
-  }
-  const canEnterReference = renewal && references.length > 0 && isReference(recoveryKey);
   if (canEnterReference && enterReference)
     return (
-      <KnownRenewalReceipt
+      <KnownReceipt
         key={historyKey}
         review={review}
         samples={samples}
@@ -2720,6 +2741,16 @@ function ReceiptHistory({
     );
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
+      {empty && emptyMessage && <Alert tone="info">{emptyMessage}</Alert>}
+      {empty && canFindReceipt && (
+        <LostReceipt
+          review={{ ...review, recoveryKey }}
+          samples={samples}
+          refresh={refresh}
+          renewalHref={renewalHref}
+          policyLabel={policyLabel}
+        />
+      )}
       {unavailable && <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>}
       {comparison && (
         <ReceiptPairResult
@@ -2811,13 +2842,13 @@ function ReceiptHistory({
           type="button"
           tone="secondary"
           disabled={pending}
-          aria-label={'پیگیری رسید تمدید با شناسه' + policyLabel}
+          aria-label={knownReceiptLabel(review) + policyLabel}
           onClick={() => {
             setEnterReference(true);
             startTransition(() => check(null));
           }}
         >
-          پیگیری رسید تمدید با شناسه
+          {knownReceiptLabel(review)}
         </Button>
       )}
       {pending && <p>در حال بررسی رسید…</p>}
