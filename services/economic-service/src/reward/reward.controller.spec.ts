@@ -70,6 +70,7 @@ import { RewardService } from './reward.service';
 import { rewardChangeCause } from './rule-reservation';
 
 const root = '/v1/rewards';
+const purchaseBreakdown = root + '/me/purchase/breakdown';
 const tenantA = 'ORG-ALPHA';
 const tenantB = 'ORG-BETA';
 const key = 'reward-profile-key';
@@ -491,6 +492,11 @@ describe('personal statements from restored posting fixtures', () => {
       .expect('Cache-Control', 'private, no-store')
       .expect(200, { source: 'FIXTURE', statement: purchase });
     await owner
+      .post(purchaseBreakdown)
+      .send({ orderId })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { source: 'FIXTURE', statement: { ...purchase, lines: [purchase] } });
+    await owner
       .post(issuancePath)
       .send({ issuanceId })
       .expect('Cache-Control', 'private, no-store')
@@ -823,6 +829,7 @@ describe('personal statements from restored posting fixtures', () => {
     await scanSavedAwards();
     const peer = harness.api('fixture-peer');
     await peer.post(purchasePath).send({ orderId }).expect(200, missing);
+    await peer.post(purchaseBreakdown).send({ orderId }).expect(200, missing);
     await peer.post(issuancePath).send({ issuanceId }).expect(200, missing);
     await peer.post(purchaseHistory).send({}).expect(200, { source: 'FIXTURE', items: [] });
     await peer.get(issuanceHistory).expect(200, {
@@ -841,6 +848,7 @@ describe('personal statements from restored posting fixtures', () => {
       .expect(200, missing);
     const foreign = harness.api('fixture-foreign');
     await foreign.post(purchasePath).send({ orderId }).expect(403);
+    await foreign.post(purchaseBreakdown).send({ orderId }).expect(403);
     await foreign.post(issuancePath).send({ issuanceId }).expect(403);
     await foreign.post(purchaseHistory).send({}).expect(403);
     await foreign.get(issuanceHistory).expect(403);
@@ -870,6 +878,7 @@ describe('personal statements from restored posting fixtures', () => {
     expect(issuances).not.toHaveBeenCalled();
     purchases.mockReturnValue(undefined);
     await owner.post(purchasePath).send({ orderId }).expect(403);
+    await owner.post(purchaseBreakdown).send({ orderId }).expect(403);
     await owner.post(purchaseHistory).send({}).expect(403);
     purchases.mockRestore();
     expect(issuances).not.toHaveBeenCalled();
@@ -953,6 +962,7 @@ describe('personal statements from restored posting fixtures', () => {
     ] as const) {
       runWithContext(context, () => {
         expect(() => service.myPurchaseStatement(orderId)).toThrow(error);
+        expect(() => service.myPurchaseBreakdown(orderId)).toThrow(error);
         expect(() => service.myPurchaseHistory({})).toThrow(error);
         expect(() => service.myIssuanceStatement(issuanceId)).toThrow(error);
         expect(() => service.myIssuanceHistory({})).toThrow(error);
@@ -972,7 +982,7 @@ describe('personal statements from restored posting fixtures', () => {
   });
 });
 
-describe('POST /v1/rewards/me/purchase/statement and history', () => {
+describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => {
   const path = root + '/me/purchase/statement';
   const history = root + '/me/purchase/history';
   const enabled = profile('parts', 'rewards');
@@ -983,11 +993,11 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
   let simulation: PurchasePostingSimulation;
   let query: jest.Mock;
 
-  beforeEach(() => {
+  function purchaseSimulation(
+    details = [{ ruleId, points: 5, periodKey: '2026-03' }],
+  ): PurchasePostingSimulation {
     const source = { organizationId: tenantA, triggerEvent: 'ORDER_COMPLETED' as const };
-    query = jest.fn();
-    const details = [{ ruleId, points: 5, periodKey: '2026-03' }];
-    simulation = new PurchasePostingSimulation(
+    return new PurchasePostingSimulation(
       async ({ orderId: sourceReference }) => ({
         settlementId: sourceReference.replace('ORD', 'STL'),
         decision: {
@@ -1002,19 +1012,27 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
           origin: 'EVENT',
           outcome: 'EVALUATED',
           subjectUserId: scope.userId,
-          ruleIds: [ruleId],
+          ruleIds: details.map((detail) => detail.ruleId),
         },
         details,
       }),
       (purchase) => ({ ...purchase, status: 'SETTLED', cases: [], fullyReversed: false }),
       { $queryRaw: query },
     );
+  }
+  beforeEach(() => {
+    query = jest.fn();
+    simulation = purchaseSimulation();
   });
   afterEach(async () => {
     await harness.app.close();
   });
 
-  async function compensateAndReplay(reference: string, reversalId: string): Promise<void> {
+  async function compensateAndReplay(
+    reference: string,
+    reversalId: string,
+    rules = [{ ruleId, reservedPoints: 5 }],
+  ): Promise<void> {
     const settlementId = reference.replace('ORD', 'STL');
     const purchase = { ...scope, orderId: reference, settlementId };
     const grants = simulation.reversal(purchase)?.postedGrants(purchase);
@@ -1025,9 +1043,9 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
       cases: ['APPLIED'],
       fullyReversed: true,
       grants: grants.map((grant) => ({ ...grant, userId: scope.userId })),
-      evaluation: { userId: scope.userId, rules: [{ ruleId, reservedPoints: 5 }] },
+      evaluation: { userId: scope.userId, rules },
     };
-    for (const added of [1, 0]) {
+    for (const added of [rules.length, 0]) {
       query
         .mockResolvedValueOnce([target])
         .mockResolvedValueOnce([target])
@@ -1257,6 +1275,65 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  it('returns only points per grant and the matching statement totals after replay', async () => {
+    const bonus = `RWR_${'2'.repeat(26)}`;
+    simulation = purchaseSimulation([
+      { ruleId, points: 5, periodKey: '2026-03' },
+      { ruleId: bonus, points: 11, periodKey: '2026-03' },
+    ]);
+    harness = await start(enabled, RewardService, undefined, simulation);
+    const principal = createSystemContext({
+      organizationId: tenantA,
+      callerService: 'economic-service',
+      correlationId: 'test-breakdown',
+    });
+    const owner = harness.api('buyer');
+    expect(await runWithContext(principal, () => simulation.simulate(scope))).toBe(16);
+    await owner
+      .post(purchaseBreakdown)
+      .send({ orderId })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: {
+          originalPoints: '16',
+          compensationPoints: '0',
+          netPoints: '16',
+          lines: [
+            { originalPoints: '5', compensationPoints: '0', netPoints: '5' },
+            { originalPoints: '11', compensationPoints: '0', netPoints: '11' },
+          ],
+        },
+      });
+    expect(query).not.toHaveBeenCalled();
+    await runWithContext(principal, () =>
+      compensateAndReplay(orderId, `SRV_${'3'.repeat(26)}`, [
+        { ruleId: bonus, reservedPoints: 11 },
+        { ruleId, reservedPoints: 5 },
+      ]),
+    );
+    query.mockClear();
+    const totals = { originalPoints: '16', compensationPoints: '-16', netPoints: '0' };
+    await owner.post(path).send({ orderId }).expect(200, { source: 'FIXTURE', statement: totals });
+    await owner
+      .post(purchaseBreakdown)
+      .send({ orderId })
+      .expect(200, {
+        source: 'FIXTURE',
+        statement: {
+          ...totals,
+          lines: [
+            { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+            { originalPoints: '11', compensationPoints: '-11', netPoints: '0' },
+          ],
+        },
+      });
+    expect(query).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
   it('only discloses fixture totals to the buyer and gives peers and foreign tenants the same miss', async () => {
     harness = await start(enabled, RewardService, undefined, simulation);
     const principal = createSystemContext({
@@ -1309,10 +1386,21 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
         .send({ orderId })
         .expect('Cache-Control', 'private, no-store')
         .expect(200, missing);
+      await harness
+        .api(actor)
+        .post(purchaseBreakdown)
+        .send({ orderId })
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, missing);
     }
     await harness
       .api('buyer')
       .post(path)
+      .send({ orderId: 'ORD_00000000000000000000000002' })
+      .expect(200, missing);
+    await harness
+      .api('buyer')
+      .post(purchaseBreakdown)
       .send({ orderId: 'ORD_00000000000000000000000002' })
       .expect(200, missing);
     expect(query).not.toHaveBeenCalled();
@@ -1323,25 +1411,35 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
   it('denies access without an explicit fixture', async () => {
     harness = await start(enabled);
     await harness.api('buyer').post(path).send({ orderId }).expect(403);
+    await harness.api('buyer').post(purchaseBreakdown).send({ orderId }).expect(403);
     await harness.api('buyer').post(history).send({}).expect(403);
   });
 
   it.each(['parts', 'rewards'])('denies access with only %s enabled', async (selected) => {
     const read = jest.spyOn(simulation, 'myStatement');
+    const breakdown = jest.spyOn(simulation, 'myBreakdown');
     const readHistory = jest.spyOn(simulation, 'myHistory');
     harness = await start(profile(selected), RewardService, undefined, simulation);
     await harness.api('buyer').post(path).send({ orderId }).expect(403);
+    await harness.api('buyer').post(purchaseBreakdown).send({ orderId }).expect(403);
     await harness.api('buyer').post(history).send({}).expect(403);
+    expect(breakdown).not.toHaveBeenCalled();
     expect(readHistory).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
   });
 
   it('rejects unauthorized readers and client-supplied scope before any lookup', async () => {
     const read = jest.spyOn(simulation, 'myStatement');
+    const breakdown = jest.spyOn(simulation, 'myBreakdown');
     harness = await start(enabled, RewardService, undefined, simulation);
     await request(harness.app.getHttpServer()).post(path).send({ orderId }).expect(401);
+    await request(harness.app.getHttpServer())
+      .post(purchaseBreakdown)
+      .send({ orderId })
+      .expect(401);
     for (const actor of ['no-id', 'supplier', 'auditor']) {
       await harness.api(actor).post(path).send({ orderId }).expect(403);
+      await harness.api(actor).post(purchaseBreakdown).send({ orderId }).expect(403);
     }
     const buyer = harness.api('buyer');
     for (const body of [
@@ -1351,10 +1449,19 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
       { orderId, userId: scope.userId },
       { orderId, organizationId: tenantB },
       { orderId, settlementId: 'test' },
+      { orderId, ruleId },
+      { orderId, grantId: 'test' },
     ]) {
       await buyer.post(path).send(body).expect(400);
+      await buyer.post(purchaseBreakdown).send(body).expect(400);
     }
     await buyer.post(path).query({ userId: scope.userId }).send({ orderId }).expect(400);
+    await buyer
+      .post(purchaseBreakdown)
+      .query({ userId: scope.userId })
+      .send({ orderId })
+      .expect(400);
+    expect(breakdown).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
   });
 });

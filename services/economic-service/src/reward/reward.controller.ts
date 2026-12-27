@@ -32,6 +32,7 @@ import {
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
+  type PersonalPurchaseBreakdown,
   type PersonalPurchaseHistory,
   personalPurchaseHistoryRequest,
   type PersonalPurchaseStatement,
@@ -119,10 +120,22 @@ const issuancePointFields = {
   compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
   remainingPoints: { type: 'string', pattern: '^[0-9]+$' },
 };
+const purchaseStatementBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['orderId'],
+  properties: { orderId: { type: 'string', description: 'Order ID (ORD_…)' } },
+};
 const purchasePointFields = {
   originalPoints: { type: 'string', pattern: '^[1-9][0-9]*$' },
   compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
   netPoints: { type: 'string', pattern: '^(0|[1-9][0-9]*)$' },
+};
+const purchasePointSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: Object.keys(purchasePointFields),
+  properties: purchasePointFields,
 };
 const purchaseReversalsQuery = z.strictObject({});
 interface IssuanceView {
@@ -526,14 +539,38 @@ export class RewardController {
     description:
       'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Points are decimal strings, with signed offsets and no spendable credit. Returns null for the statement unless the caller owns a posting with seeded grants for reversal tracking.',
   })
-  @ApiBody({
+  @ApiBody({ schema: purchaseStatementBody })
+  @ApiBadRequestResponse({ description: 'Expected only a valid orderId in the body and no query.' })
+  @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
+  @ApiOkResponse({
     schema: {
       type: 'object',
       additionalProperties: false,
-      required: ['orderId'],
-      properties: { orderId: { type: 'string', description: 'Order ID (ORD_…)' } },
+      required: ['source', 'statement'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        statement: { ...purchasePointSchema, nullable: true },
+      },
     },
   })
+  myPurchaseStatement(
+    @Body(zodPipe(purchaseStatementRequest)) body: z.infer<typeof purchaseStatementRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; statement: PersonalPurchaseStatement | null } {
+    return { source: 'FIXTURE', statement: this.rewards.myPurchaseStatement(body.orderId) };
+  }
+
+  @Post('me/purchase/breakdown')
+  @HttpCode(200)
+  @Roles(...purchaseStatementRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated purchase statement with one line per grant',
+    description:
+      'Read only. Requires parts, rewards and an explicitly supplied or restored fixture. Each line shows the awarded points, its matched signed compensation and the remaining net points in posting order. All values are decimal strings with no spendable credit. Missing, foreign and unseeded orders return a null statement.',
+  })
+  @ApiBody({ schema: purchaseStatementBody })
   @ApiBadRequestResponse({ description: 'Expected only a valid orderId in the body and no query.' })
   @ApiForbiddenResponse({ description: 'Personal purchase fixture access is unavailable.' })
   @ApiOkResponse({
@@ -547,17 +584,20 @@ export class RewardController {
           type: 'object',
           nullable: true,
           additionalProperties: false,
-          required: Object.keys(purchasePointFields),
-          properties: purchasePointFields,
+          required: [...Object.keys(purchasePointFields), 'lines'],
+          properties: {
+            ...purchasePointFields,
+            lines: { type: 'array', minItems: 1, items: purchasePointSchema },
+          },
         },
       },
     },
   })
-  myPurchaseStatement(
+  myPurchaseBreakdown(
     @Body(zodPipe(purchaseStatementRequest)) body: z.infer<typeof purchaseStatementRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
-  ): { source: 'FIXTURE'; statement: PersonalPurchaseStatement | null } {
-    return { source: 'FIXTURE', statement: this.rewards.myPurchaseStatement(body.orderId) };
+  ): { source: 'FIXTURE'; statement: PersonalPurchaseBreakdown | null } {
+    return { source: 'FIXTURE', statement: this.rewards.myPurchaseBreakdown(body.orderId) };
   }
 
   @Post('me/purchase/lookup')
