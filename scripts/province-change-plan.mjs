@@ -105,11 +105,13 @@ async function checkFile(path, dump) {
   }
 }
 
+/** @typedef {'unchecked' | 'verified'} BackupStatus */
+
 /**
  * @param {string | undefined} trusted
  * @param {string | undefined} directory
  * @param {{digest: string, plan: {services: string[]}}} bundle
- * @returns {Promise<'unchecked' | 'verified'>}
+ * @returns {Promise<BackupStatus>}
  */
 async function checkBackup(trusted, directory, bundle) {
   const {
@@ -293,29 +295,64 @@ export async function createPreviousProfile(raw, source) {
 /**
  * @param {string} raw
  * @param {NodeJS.ProcessEnv} source
+ * @returns {Promise<ReturnType<typeof changePreview> | {error: string}>}
  */
 export async function checkProvinceChange(raw, source) {
   const change = await validateChange(raw, source);
   if ('error' in change) return change;
-  const { before, after, rollbackBackup } = change;
-  const prior = before.plan;
-  const target = after.plan;
+  return changePreview(change.before.plan, change.after.plan, change.rollbackBackup);
+}
+
+/**
+ * @param {import('./province-bundle-plan.mjs').BundlePlan} prior
+ * @param {import('./province-bundle-plan.mjs').BundlePlan} target
+ * @param {BackupStatus} rollbackBackup
+ */
+function changePreview(prior, target, rollbackBackup) {
   const start = target.services.filter((name) => !prior.services.includes(name));
   const retireCandidates = prior.services.filter((name) => !target.services.includes(name));
-  return {
+  const databases = {
+    retained: databaseNames(prior.services.filter((name) => target.services.includes(name))),
+    newlyRequired: databaseNames(start),
+    retiring: databaseNames(retireCandidates),
+  };
+  // Service membership says nothing about physical existence. A reverse proposal
+  // can require databases that still hold data from before the change.
+  const operatorActions = /** @type {const} */ ([
+    {
+      action: 'protect-in-place',
+      databases: databases.retained,
+      onRollback: 'reuse-compatible-live-data',
+    },
+    {
+      action: 'prepare-without-overwrite',
+      databases: databases.newlyRequired,
+      onRollback: 'preserve-target-data',
+    },
+    {
+      action:
+        rollbackBackup === 'verified'
+          ? 'review-retirement-after-cutover'
+          : 'hold-for-verified-backup',
+      databases: databases.retiring,
+      onRollback: 'validate-preserved-data-before-reuse',
+    },
+  ]).filter((step) => step.databases.length > 0);
+  return /** @type {const} */ ({
     kind: 'change-preview',
     enable: target.modules.filter((key) => !prior.modules.includes(key)),
     disable: prior.modules.filter((key) => !target.modules.includes(key)),
     start,
     retireCandidates,
-    databases: {
-      retained: databaseNames(prior.services.filter((name) => target.services.includes(name))),
-      newlyRequired: databaseNames(start),
-      retiring: databaseNames(retireCandidates),
-    },
+    databases,
+    operatorActions,
     rollbackBackup,
+    rollbackPrerequisites: {
+      beforeChange: ['verify-current-backup', 'retain-current-bundle', 'save-reverse-proposal'],
+      beforeRollback: ['verify-independent-target-backup', 'recheck-original-backup'],
+    },
     target,
-  };
+  });
 }
 
 async function cli() {
