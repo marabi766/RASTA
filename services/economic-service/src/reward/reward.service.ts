@@ -971,8 +971,11 @@ export class RewardService {
     return organizationId;
   }
 
-  /** One explicit worker invocation after a bounded startup pass or retry.
-   * Never run recovery from a personal statement read. */
+  /** One explicit worker pass. Keep the scope stopReason for scheduling and
+   * use streams for anonymous diagnostics. RETRY identifies a pinned range
+   * or delivery, PENDING a sibling paused before its scan could finish.
+   * REJECTED reports a terminal refusal seen this pass. EXHAUSTED describes
+   * scan progress only. Never run recovery from a personal statement read. */
   async resumePendingFixtures(
     store: LocalPendingFixtureStore,
     maxPages: number,

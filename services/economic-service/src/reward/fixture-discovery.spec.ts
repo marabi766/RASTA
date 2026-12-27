@@ -42,7 +42,27 @@ const permitted = [
 ];
 const scan = { asOf, purchaseLimit: 1, issuanceLimit: 1 };
 const beforeReversal = new Date('2026-03-31T23:59:59Z');
-const firstScope = { organizationId, provinceId: env.RASTA_PROVINCE_PROFILE.provinceId };
+type Scope = LocalRecoveryResult['scopes'][number];
+
+function firstScope(
+  stopReason: Scope['stopReason'],
+  purchases: Scope['streams']['purchases'] = stopReason,
+  issuances: Scope['streams']['issuances'] = stopReason,
+): Scope {
+  return {
+    organizationId,
+    provinceId: env.RASTA_PROVINCE_PROFILE.provinceId,
+    stopReason,
+    streams: { purchases, issuances },
+  };
+}
+
+const secondScope: Scope = {
+  organizationId: other,
+  provinceId: province.provinceId,
+  stopReason: 'EXHAUSTED',
+  streams: { purchases: 'DISABLED', issuances: 'EXHAUSTED' },
+};
 const inScope = (id: string, operation: () => Promise<void>): Promise<void> =>
   runWithContext({ ...system, organizationId: id }, operation);
 
@@ -163,15 +183,12 @@ describe('bounded local reward recovery after restart', () => {
         id === other ? secondRecovery() : reopen(fixture, journal),
     };
     expect(await recoverPendingFixtures(open(), { ...options, permitted })).toEqual({
-      scopes: [
-        { ...firstScope, stopReason: 'BUDGET_EXHAUSTED' },
-        { organizationId: other, provinceId: province.provinceId, stopReason: 'EXHAUSTED' },
-      ],
+      scopes: [firstScope('BUDGET_EXHAUSTED'), secondScope],
       unavailable: 0,
     });
     expect(saved().pending).toEqual(expect.any(String));
     expect(fixture.readIssuance.mock.calls).toEqual([[organizationId, rows[0].award.issuanceId]]);
-    const exhausted = { scopes: [{ ...firstScope, stopReason: 'EXHAUSTED' }], unavailable: 0 };
+    const exhausted = { scopes: [firstScope('EXHAUSTED')], unavailable: 0 };
     // The second pass must keep the original cursor and cutoff.
     expect(
       await recoverPendingFixtures(open(), {
@@ -208,7 +225,7 @@ describe('bounded local reward recovery after restart', () => {
         return recovery;
       },
     });
-    expect(result).toEqual({ scopes: [{ ...firstScope, stopReason: 'FAILED' }], unavailable: 0 });
+    expect(result).toEqual({ scopes: [firstScope('FAILED')], unavailable: 0 });
     expect(delivery).toEqual(expect.any(String));
     expect(saved()).toEqual({ ...before, pending: delivery });
     expect(fixture.query).not.toHaveBeenCalled();
@@ -224,7 +241,7 @@ describe('bounded local reward recovery after restart', () => {
     expect(
       await recoverPendingFixtures(open(), { ...options, restore: () => fixture.recovery }),
     ).toEqual({
-      scopes: [{ ...firstScope, stopReason: 'BUDGET_EXHAUSTED' }],
+      scopes: [firstScope('BUDGET_EXHAUSTED')],
       unavailable: 0,
     });
     const read = () => runWithContext(system, () => open().read(organizationId));
@@ -241,10 +258,7 @@ describe('bounded local reward recovery after restart', () => {
       },
     });
     expect(result).toEqual({
-      scopes: [
-        { ...firstScope, stopReason: 'FAILED' },
-        { organizationId: other, provinceId: province.provinceId, stopReason: 'EXHAUSTED' },
-      ],
+      scopes: [firstScope('FAILED'), secondScope],
       unavailable: 0,
     });
     expect(read()).toBe(checkpoint);
@@ -258,7 +272,7 @@ describe('bounded local reward recovery after restart', () => {
       return reopen(fixture, journal);
     });
     expect(await recoverPendingFixtures(open(), { ...options, restore })).toEqual({
-      scopes: [{ ...firstScope, stopReason: 'EXHAUSTED' }],
+      scopes: [firstScope('EXHAUSTED')],
       unavailable: 0,
     });
     expect(read()).toBeNull();
@@ -274,8 +288,8 @@ describe('bounded local reward recovery after restart', () => {
   describe('bounded recovery on the same local worker', () => {
     const modules: TestingModule[] = [];
     const idle = { scopes: [], unavailable: 0 };
-    const stopped = (stopReason: LocalRecoveryResult['scopes'][number]['stopReason']) => ({
-      scopes: [{ ...firstScope, stopReason }],
+    const stopped = (...reasons: Parameters<typeof firstScope>) => ({
+      scopes: [firstScope(...reasons)],
       unavailable: 0,
     });
 
@@ -320,14 +334,15 @@ describe('bounded local reward recovery after restart', () => {
         maxPagesPerScope: 1,
         restore: () => recovery,
       });
-      expect(await resume()).toEqual(stopped('RETRY'));
+      expect(await resume()).toEqual(stopped('RETRY', 'PENDING', 'PENDING'));
       expect(await startup).toEqual(stopped('BUDGET_EXHAUSTED'));
       expect(readIssuance).not.toHaveBeenCalled();
       expect(saved().pending).toEqual(expect.any(String));
 
       const pages = jest.spyOn(fixture.issuances, 'reconcileTenant');
       const first = resume();
-      expect(await resume()).toEqual(stopped('RETRY'));
+      expect(await resume()).toEqual(stopped('RETRY', 'PENDING', 'PENDING'));
+      // The next batch still scans the first batch's purchases one at a time.
       expect(await first).toEqual(stopped('BUDGET_EXHAUSTED'));
       expect(pages).toHaveBeenCalledTimes(1);
       expect(saved().pending).toEqual(expect.any(String));
@@ -376,7 +391,11 @@ describe('bounded local reward recovery after restart', () => {
         interrupted.mockRejectedValueOnce(new Error('private owner failure'));
         await inScope(organizationId, async () => {
           expect(new RewardFixtureJournal(store, env).stage(fixture.batch, asOf)).toBe(true);
-          expect(await service.resumePendingFixtures(store, 2)).toEqual(stopped('RETRY'));
+          expect(await service.resumePendingFixtures(store, 2)).toEqual(
+            stream === 'purchase'
+              ? stopped('RETRY', 'RETRY', 'PENDING')
+              : stopped('RETRY', 'PENDING', 'RETRY'),
+          );
           expect(interrupted).toHaveBeenCalledTimes(1);
           expect(fixture.query).not.toHaveBeenCalled();
           expect(saved().pending).toEqual(expect.any(String));
@@ -437,7 +456,11 @@ describe('bounded local reward recovery after restart', () => {
             maxPagesPerScope: 2,
             restore: () => recovery,
           }),
-        ).toEqual(stopped('RETRY'));
+        ).toEqual(
+          stream === 'purchase'
+            ? stopped('RETRY', 'RETRY', 'PENDING')
+            : stopped('RETRY', 'PENDING', 'RETRY'),
+        );
         expect(fixture.resolveSettlement).toHaveBeenCalledTimes(1);
         expect(await resume(1)).toEqual(stopped('BUDGET_EXHAUSTED'));
         expect(sibling).toHaveBeenCalledTimes(1);
@@ -462,6 +485,114 @@ describe('bounded local reward recovery after restart', () => {
         });
       },
     );
+
+    it.each(['purchase', 'issuance'])(
+      'retries only the rejected %s page after the sibling is exhausted',
+      async (stream) => {
+        const fixture = missedAwards();
+        const service = await worker(fixture.recovery);
+        const store = open();
+        const purchases = jest.spyOn(fixture.purchases, 'reconcileTenant');
+        const issuances = jest.spyOn(fixture.issuances, 'reconcileTenant');
+        const failed = stream === 'purchase' ? purchases : issuances;
+        failed.mockRejectedValueOnce(new Error('private owner failure'));
+        const batch = { ...fixture.batch, purchaseLimit: rows.length, issuanceLimit: rows.length };
+        await inScope(organizationId, async () => {
+          expect(new RewardFixtureJournal(store, env).stage(batch, asOf)).toBe(true);
+          expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(
+            stream === 'purchase'
+              ? stopped('RETRY', 'RETRY', 'EXHAUSTED')
+              : stopped('RETRY', 'EXHAUSTED', 'RETRY'),
+          );
+          expect(saved().pending).toEqual(expect.any(String));
+          expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(stopped('EXHAUSTED'));
+          expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(idle);
+        });
+        expect(purchases).toHaveBeenCalledTimes(stream === 'purchase' ? 2 : 1);
+        expect(issuances).toHaveBeenCalledTimes(stream === 'issuance' ? 2 : 1);
+        expectReversedOnce(fixture);
+      },
+    );
+
+    it('limits only the unfinished stream when page sizes differ', async () => {
+      const fixture = missedAwards();
+      const service = await worker(fixture.recovery);
+      const store = open();
+      const purchases = jest.spyOn(fixture.purchases, 'reconcileTenant');
+      await inScope(organizationId, async () => {
+        const batch = { ...fixture.batch, purchaseLimit: rows.length };
+        expect(new RewardFixtureJournal(store, env).stage(batch, asOf)).toBe(true);
+        expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(
+          stopped('BUDGET_EXHAUSTED', 'EXHAUSTED', 'BUDGET_EXHAUSTED'),
+        );
+        expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(stopped('EXHAUSTED'));
+      });
+      expect(purchases).toHaveBeenCalledTimes(1);
+      expectReversedOnce(fixture);
+    });
+
+    it.each([1, 2])(
+      'distinguishes a pinned retry from a normal cursor with budget %i',
+      async (budget) => {
+        const fixture = missedAwards();
+        const service = await worker(fixture.recovery);
+        const store = open();
+        fixture.query.mockRejectedValueOnce(new Error('private owner failure'));
+        await inScope(organizationId, async () => {
+          expect(new RewardFixtureJournal(store, env).stage(fixture.batch, asOf)).toBe(true);
+          expect(await service.resumePendingFixtures(store, budget)).toStrictEqual(
+            stopped('RETRY', 'RETRY', budget === 1 ? 'BUDGET_EXHAUSTED' : 'PENDING'),
+          );
+          expect(await service.resumePendingFixtures(store, 2)).toStrictEqual(stopped('EXHAUSTED'));
+          expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(idle);
+        });
+        expectReversedOnce(fixture);
+      },
+    );
+
+    it('keeps a terminal issuance refusal separate from a purchase retry', async () => {
+      const fixture = await deliver();
+      const issuances = jest.spyOn(fixture.issuances, 'reconcileTenant');
+      fixture.query.mockRejectedValueOnce(new Error('private owner failure'));
+      fixture.readIssuance.mockResolvedValueOnce(null);
+      const result = await recoverPendingFixtures(open(), {
+        permitted,
+        inScope,
+        maxPagesPerScope: 1,
+        scan: { asOf },
+        restore: () => fixture.recovery,
+      });
+      expect(result).toStrictEqual(stopped('RETRY', 'RETRY', 'REJECTED'));
+      expect(saved().pending).toEqual(expect.any(String));
+      await inScope(organizationId, async () => {
+        const journal = new RewardFixtureJournal(open(), env);
+        expect(await fixture.recovery.runJournal(journal, organizationId, 1)).toBe('EXHAUSTED');
+      });
+      expect(issuances).toHaveBeenCalledTimes(1);
+      expect(saved().pending).toBeNull();
+    });
+
+    it('retains a terminal refusal when a later batch drains in the same pass', async () => {
+      const fixture = missedAwards();
+      const store = open();
+      const service = await worker(fixture.recovery);
+      fixture.readIssuance.mockResolvedValueOnce(null);
+      await inScope(organizationId, async () => {
+        const journal = new RewardFixtureJournal(store, env);
+        const { purchases, issuances } = fixture.batch;
+        expect(
+          journal.stage({ organizationId, purchases: [], issuances: issuances.slice(0, 1) }, asOf),
+        ).toBe(true);
+        expect(
+          journal.stage({ organizationId, purchases, issuances: issuances.slice(1) }, asOf),
+        ).toBe(true);
+        expect(await service.resumePendingFixtures(store, 2)).toStrictEqual(
+          stopped('EXHAUSTED', 'EXHAUSTED', 'REJECTED'),
+        );
+        expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(idle);
+      });
+      expect(fixture.histories().awards).toHaveLength(1);
+    });
 
     it('refuses production, missing providers and unauthorized workers before reading a tenant', async () => {
       const { batch, recovery } = missedAwards();
@@ -525,9 +656,7 @@ describe('bounded local reward recovery after restart', () => {
       },
     });
     expect(result).toEqual({
-      scopes: [
-        { organizationId, provinceId: env.RASTA_PROVINCE_PROFILE.provinceId, stopReason: 'RETRY' },
-      ],
+      scopes: [firstScope('RETRY', 'PENDING', 'RETRY')],
       unavailable: 0,
     });
     expect(restore).toHaveBeenCalledTimes(1);
@@ -567,7 +696,7 @@ describe('bounded local reward recovery after restart', () => {
         scan,
       }),
     ).toStrictEqual({
-      scopes: [{ organizationId: other, provinceId: province.provinceId, stopReason: 'EXHAUSTED' }],
+      scopes: [secondScope],
       unavailable: 1,
     });
     expect(restore.mock.calls.map(([id]) => id)).toEqual([other]);
@@ -581,7 +710,7 @@ describe('bounded local reward recovery after restart', () => {
 
     // Reopen with the original profile and no fresh scan. Only the saved head can run.
     expect(await recoverPendingFixtures(open(), { ...options, permitted })).toStrictEqual({
-      scopes: [{ ...firstScope, stopReason: 'EXHAUSTED' }],
+      scopes: [firstScope('EXHAUSTED')],
       unavailable: 0,
     });
     expect(saved().pending).toBeNull();
@@ -694,7 +823,11 @@ describe('bounded local reward recovery after restart', () => {
         restore: () => fixture.recovery,
       });
       expect(result).toEqual({
-        scopes: [{ ...firstScope, stopReason: 'EXHAUSTED' }],
+        scopes: [
+          enabled === 'parts'
+            ? firstScope('EXHAUSTED', 'EXHAUSTED', 'DISABLED')
+            : firstScope('EXHAUSTED', 'DISABLED', 'EXHAUSTED'),
+        ],
         unavailable: 0,
       });
       const after = saved();
