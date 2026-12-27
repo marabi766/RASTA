@@ -60,8 +60,10 @@ export function purchaseSettlementReader(
          AND NOT EXISTS (
            SELECT 1 FROM settlement_reversal r
             WHERE r.organization_id = ${organizationId}
-              AND r.transaction_id = t.id AND r.settlement_id = s.id
-              AND r.status IS DISTINCT FROM 'REJECTED'
+              AND (r.transaction_id = t.id OR r.settlement_id = s.id)
+              -- Only a rejected, unposted case on this exact pair is harmless.
+              AND (r.status IS DISTINCT FROM 'REJECTED' OR r.journal_id IS NOT NULL
+                   OR r.transaction_id IS DISTINCT FROM t.id OR r.settlement_id IS DISTINCT FROM s.id)
          )
     `;
     const [row] = rows;

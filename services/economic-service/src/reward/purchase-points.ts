@@ -102,7 +102,20 @@ export interface PurchasePointsReader {
 const unconfirmed = { eligible: false, reason: 'SOURCE_UNCONFIRMED' } as const;
 const unavailable = { eligible: false, reason: 'UPSTREAM_UNAVAILABLE' } as const;
 
-async function verifiedBuyer(reader: PurchasePointsReader, claim: Claim): Promise<string | null> {
+type CompletionReader = Pick<PurchasePointsReader, 'order' | 'settlement'>;
+type VerifiedCompletion = {
+  source: SourceKey;
+  userId: string;
+  transactionId: string;
+  at: Date;
+  payload: Claim;
+};
+type Snapshot = NonNullable<Awaited<ReturnType<PurchasePointsReader['snapshot']>>>;
+
+async function verifiedBuyer(
+  reader: CompletionReader,
+  claim: Claim,
+): Promise<Pick<VerifiedCompletion, 'userId' | 'transactionId'> | null> {
   const { buyerOrganizationId: buyer, supplierOrganizationId: supplier, orderId } = claim;
   const order = z
     .object({
@@ -159,7 +172,7 @@ async function verifiedBuyer(reader: PurchasePointsReader, claim: Claim): Promis
       }),
     })
     .safeParse(await reader.settlement(buyer, orderId));
-  return settled.success ? placedBy : null;
+  return settled.success ? { userId: placedBy, transactionId: economicTransactionId } : null;
 }
 
 const fields = createRewardRuleSchema.shape;
@@ -229,12 +242,12 @@ export async function explainPurchasePoints(
     : { eligible: false, reason: 'NO_ELIGIBLE_RULE', ...details };
 }
 
-async function evaluatePurchasePoints(
+/** The same owner and settlement proof is required even for a retained reservation. */
+export async function verifyPurchaseCompletion(
   event: unknown,
   profile: ProvinceProfileInput,
-  reader: PurchasePointsReader,
-  asOf: Date,
-): Promise<Evaluation | Unevaluated> {
+  reader: CompletionReader,
+): Promise<VerifiedCompletion | Unevaluated> {
   if (!moduleSelected(profile, 'parts') || !moduleSelected(profile, 'rewards'))
     return { eligible: false, reason: 'DISABLED' };
   const parsed = completion.safeParse(event);
@@ -252,50 +265,94 @@ async function evaluatePurchasePoints(
     return unconfirmed;
 
   try {
-    const userId = await verifiedBuyer(reader, payload);
-    if (!userId) return unconfirmed;
+    const buyer = await verifiedBuyer(reader, payload);
+    if (!buyer) return unconfirmed;
     const source = {
       organizationId: tenantId,
       triggerEvent: TRIGGER,
       sourceReference: aggregateId,
     } as const;
-    const state = await reader.snapshot(source, userId, at);
-    if (!state || typeof state.evaluated !== 'boolean') return unavailable;
-    if (state.evaluated) return { eligible: false, reason: 'ALREADY_EVALUATED' };
-    if (!(state.cutoverAt.getTime() <= at.getTime() && at.getTime() <= asOf.getTime()))
-      return { eligible: false, reason: 'OUTSIDE_WINDOW' };
-
-    const awards: Evaluation['awards'] = [];
-    const exclusions: Exclusion[] = [];
-    const seen = new Set<string>();
-    const rules = applicableRules(state.rules, tenantId, TRIGGER, at);
-    const facts = { ...payload, totalCostMinor: payload.totalAmountMinor };
-    for (const rule of rules) {
-      const validated = pointsRule.safeParse(rule);
-      if (!validated.success || !knownFields(validated.data.condition, facts)) continue;
-      if (seen.has(rule.id)) return unavailable;
-      seen.add(rule.id);
-      const used =
-        rule.periodCap === null
-          ? 0
-          : state.pointsInPeriod(rule.id, periodKeyFor(rule.periodType, at));
-      if (!Number.isSafeInteger(used) || used < 0) return unavailable;
-      const decision = evaluate({ ...rule, condition: validated.data.condition }, facts, at, used);
-      if (isRefusal(decision)) {
-        if (decision.reason !== 'no_rule')
-          exclusions.push({ ruleId: rule.id, reason: decision.reason });
-        continue;
-      }
-      awards.push({
-        ruleId: rule.id,
-        points: decision.points,
-        periodKey: decision.periodKey,
-        partial: decision.points < rule.points,
-      });
-    }
-    return { source, userId, awards, exclusions };
+    return { source, ...buyer, at, payload };
   } catch {
     // Reader failures may contain sensitive owner responses.
     return unavailable;
   }
+}
+
+async function evaluatePurchasePoints(
+  event: unknown,
+  profile: ProvinceProfileInput,
+  reader: PurchasePointsReader,
+  asOf: Date,
+): Promise<Evaluation | Unevaluated> {
+  const verified = await verifyPurchaseCompletion(event, profile, reader);
+  if ('reason' in verified) return verified;
+  const { source, userId, at } = verified;
+  try {
+    const state = await reader.snapshot(source, userId, at);
+    if (!state || typeof state.evaluated !== 'boolean') return unavailable;
+    if (state.evaluated) return { eligible: false, reason: 'ALREADY_EVALUATED' };
+    return evaluateRules(verified, state, asOf);
+  } catch {
+    return unavailable;
+  }
+}
+
+/** Recheck one frozen detail against the historical rule and the remaining room
+ * excluding this reservation. Never increase or replace its stored amount. */
+export function matchesReservedPoints(
+  verified: VerifiedCompletion,
+  state: Snapshot,
+  detail: Candidate,
+  asOf: Date,
+): boolean {
+  if (state.evaluated !== true || state.rules.length !== 1) return false;
+  const result = evaluateRules(verified, state, asOf);
+  if ('reason' in result) return false;
+  const [award] = result.awards;
+  return (
+    award?.ruleId === detail.ruleId &&
+    award.points === detail.points &&
+    award.periodKey === detail.periodKey
+  );
+}
+
+function evaluateRules(
+  { source, userId, at, payload }: VerifiedCompletion,
+  state: Snapshot,
+  asOf: Date,
+): Evaluation | Unevaluated {
+  const tenantId = source.organizationId;
+  if (!(state.cutoverAt.getTime() <= at.getTime() && at.getTime() <= asOf.getTime()))
+    return { eligible: false, reason: 'OUTSIDE_WINDOW' };
+
+  const awards: Evaluation['awards'] = [];
+  const exclusions: Exclusion[] = [];
+  const seen = new Set<string>();
+  const rules = applicableRules(state.rules, tenantId, TRIGGER, at);
+  const facts = { ...payload, totalCostMinor: payload.totalAmountMinor };
+  for (const rule of rules) {
+    const validated = pointsRule.safeParse(rule);
+    if (!validated.success || !knownFields(validated.data.condition, facts)) continue;
+    if (seen.has(rule.id)) return unavailable;
+    seen.add(rule.id);
+    const used =
+      rule.periodCap === null
+        ? 0
+        : state.pointsInPeriod(rule.id, periodKeyFor(rule.periodType, at));
+    if (!Number.isSafeInteger(used) || used < 0) return unavailable;
+    const decision = evaluate({ ...rule, condition: validated.data.condition }, facts, at, used);
+    if (isRefusal(decision)) {
+      if (decision.reason !== 'no_rule')
+        exclusions.push({ ruleId: rule.id, reason: decision.reason });
+      continue;
+    }
+    awards.push({
+      ruleId: rule.id,
+      points: decision.points,
+      periodKey: decision.periodKey,
+      partial: decision.points < rule.points,
+    });
+  }
+  return { source, userId, awards, exclusions };
 }
