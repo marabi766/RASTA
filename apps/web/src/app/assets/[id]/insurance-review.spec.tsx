@@ -1329,8 +1329,49 @@ describe('coverage before confirmation', () => {
   });
 });
 
+const currentComparisonToggle = 'مقایسهٔ دو پیشنهاد موجود';
+
+async function chooseFromComparison(id: keyof typeof samples): Promise<void> {
+  fireEvent.click(screen.getByText(currentComparisonToggle));
+  fireEvent.click(
+    await screen.findByRole('button', { name: `انتخاب پیشنهاد ${samples[id]} برای بررسی` }),
+  );
+}
+
+it.each([
+  ['NO_SESSION', /نشست شما پایان یافته است/],
+  ['CSRF', /فرم معتبر نیست/],
+] as const)(
+  'requires authorization after choosing a direct sale from the comparison (%s)',
+  async (reason, message) => {
+    action.mockImplementation(
+      jest.requireActual<typeof InsuranceActions>('./insurance-actions').submitInsuranceReview,
+    );
+    render(
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection={false}
+        review={{ ...review, recoveryKey: 'scope', renewalPolicyId: null }}
+      />,
+    );
+    expect(screen.queryByRole('radio')).toBeNull();
+    await chooseFromComparison('sampleB');
+    expect(screen.getByRole('radio', { name: samples.sampleB })).toBeChecked();
+    expect(screen.queryByRole('button', { name: `بررسی پیشنهاد ${samples.sampleA}` })).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    if (reason === 'NO_SESSION') jest.mocked(currentSession).mockResolvedValueOnce(null);
+    else jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: false, reason: 'MISMATCH' });
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(reviewInsuranceQuote).not.toHaveBeenCalled();
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+  },
+);
+
 describe.each([null, policyId])('current offer comparison (policy %s)', (renewalPolicyId) => {
-  const toggle = 'مقایسهٔ دو پیشنهاد موجود';
+  const toggle = currentComparisonToggle;
   const comparison = { name: 'حق بیمه و فرانشیز دو پیشنهاد در همین دورهٔ پوشش' };
   const high = '9223372036854775807';
   const lower = '9223372036854775806';
@@ -1359,6 +1400,138 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
       />
     );
   }
+
+  it.each(['sampleA', 'sampleB'] as const)(
+    'requires fresh review and explicit confirmation when choosing %s over reviewed B',
+    async (id) => {
+      const { submitInsuranceReview: submit } =
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+      action.mockResolvedValueOnce(freshSecond).mockImplementation(submit);
+      render(page(preview.offers));
+      fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      expect(await screen.findByRole('button', confirm)).toBeEnabled();
+
+      await chooseFromComparison(id);
+      const selected = screen.getByRole('radio', { name: samples[id] });
+      expect(selected).toBeChecked();
+      expect(selected).toHaveFocus();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(sessionStorage).toHaveLength(0);
+
+      const confirmation = `reviewed-${id}`;
+      const recoveryReference = `pending-${id}`;
+      jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: true }).mockReturnValueOnce({ ok: true });
+      jest.mocked(reviewInsuranceQuote).mockResolvedValueOnce({
+        ...freshSecond,
+        sample: id,
+        offer: preview.offers[id],
+        confirmation,
+        recoveryReference,
+      });
+      fireEvent.click(screen.getByRole('button', { name: `بررسی پیشنهاد ${samples[id]}` }));
+      const button = await screen.findByRole('button', confirm);
+      expect(reviewInsuranceQuote).toHaveBeenCalledWith(
+        {},
+        review.assetId,
+        renewalPolicyId,
+        review.tokens[id],
+      );
+      expect([...reviewCall(1)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens[id]],
+      ]);
+      expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+      expect(sessionStorage).toHaveLength(0);
+
+      jest
+        .mocked(confirmInsuranceSimulation)
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: recoveryReference });
+      fireEvent.click(button);
+      expect(await screen.findByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' })).toBeEnabled();
+      expect([...reviewCall(2)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [SUBMISSION_FIELD, confirmation],
+      ]);
+      expect(confirmInsuranceSimulation).toHaveBeenCalledTimes(1);
+      expect(confirmInsuranceSimulation).toHaveBeenCalledWith(
+        {},
+        review.assetId,
+        renewalPolicyId,
+        confirmation,
+        'CONFIRM',
+      );
+      expect(sessionStorage.getItem('rasta:insurance:buyer-org-a')).toBe(recoveryReference);
+    },
+  );
+
+  it.each(['CHANGED', 'UNAVAILABLE'] as const)(
+    'discards the comparison after %s and a failed refresh, then reviews only fresh terms',
+    async (kind) => {
+      action.mockResolvedValueOnce({ kind }).mockResolvedValueOnce(freshSecond);
+      refreshOffers.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
+        kind: 'COMPARISON',
+        quote: { source: 'FIXTURE', window: coverageWindow, offers: preview.offers },
+        tokens: { sampleA: 'replacement-a', sampleB: 'replacement-b' },
+        ...(renewalPolicyId && { current: preview.current }),
+      });
+      render(page(preview.offers));
+      await chooseFromComparison('sampleA');
+      fireEvent.click(screen.getByRole('button', { name: `بررسی پیشنهاد ${samples.sampleA}` }));
+      const refresh = await screen.findByRole('button', refreshComparison);
+      expect(screen.queryByText(toggle)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      fireEvent.click(refresh);
+      expect(await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/)).toBeVisible();
+      expect(screen.queryByText(toggle)).toBeNull();
+      expect(screen.queryByRole('radio')).toBeNull();
+      expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', refreshComparison));
+      await screen.findByText(toggle);
+      expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+      await chooseFromComparison('sampleB');
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      expect(await screen.findByRole('button', confirm)).toBeEnabled();
+      expect([...reviewCall(1)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, 'replacement-b'],
+      ]);
+      expect(action).toHaveBeenCalledTimes(2);
+      expect(sessionStorage).toHaveLength(0);
+    },
+  );
+
+  it('recovers a request that became pending while comparing instead of starting another review', async () => {
+    render(page(preview.offers));
+    fireEvent.click(screen.getByText(toggle));
+    const choose = await screen.findByRole('button', {
+      name: `انتخاب پیشنهاد ${samples.sampleA} برای بررسی`,
+    });
+    const slot = 'rasta:insurance:buyer-org-a';
+    sessionStorage.setItem(slot, 'existing-reference');
+    fireEvent.click(choose);
+    const status = screen.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' });
+    expect(screen.queryByText(toggle)).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    action.mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'existing-reference' });
+    await act(async () => {
+      fireEvent.click(status);
+    });
+    expect(action).toHaveBeenCalledTimes(1);
+    expect([...reviewCall(0)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [renewalPolicyId ? RENEWAL_STATUS_FIELD : NEW_SALE_STATUS_FIELD, 'existing-reference'],
+    ]);
+    expect(sessionStorage.getItem(slot)).toBe('existing-reference');
+  });
 
   it('updates exact one-rial differences and ties without making a selection or crossing tenants', async () => {
     const { rerender } = render(page(pair));
