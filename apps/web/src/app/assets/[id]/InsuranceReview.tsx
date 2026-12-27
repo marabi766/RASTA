@@ -1864,12 +1864,16 @@ type EarlierReceiptsProps = ReceiptViewProps & {
 
 type EarlierReceiptListProps = EarlierReceiptsProps & { references: string[] };
 
+const POLICY_ANCHOR_PREFIX = 'policy-';
+
 // AssetRecords selects the authorized policy. Only carry its exact, context-bound
 // history link through recovery, never a URL derived from a receipt reference.
 function validatedRenewalHref({ review, renewalHref }: ReceiptViewProps): string | undefined {
   if (!review.renewalPolicyId || !renewalHref) return undefined;
   const [path, anchor] = renewalHref.split('#');
-  if (!anchor || !/^policy-[\w-]+$/.test(anchor)) return undefined;
+  if (!anchor?.startsWith(POLICY_ANCHOR_PREFIX)) return undefined;
+  const suffix = anchor.slice(POLICY_ANCHOR_PREFIX.length);
+  if (!/^[\w-]+$/.test(suffix)) return undefined;
   const context = new URLSearchParams(path?.split('?')[1]).get(CONTEXT_PARAM);
   if (!context || !/^[\w-]+$/.test(context)) return undefined;
   const expected = contextHref(context, `/assets/${encodeURIComponent(review.assetId)}#${anchor}`, {
