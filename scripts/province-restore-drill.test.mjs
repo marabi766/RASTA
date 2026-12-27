@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -268,7 +269,7 @@ const stockedTargets = [
   ...requiredRestores,
   { service: 'inventory', database: 'rasta_inventory' },
 ].sort((a, b) => a.service.localeCompare(b.service));
-const first = databases[0];
+const [first, second] = databases;
 const last = databases[databases.length - 1];
 // Both offline transports return all rows, so require the same unfiltered SQL.
 const markerReadback =
@@ -2214,6 +2215,7 @@ child.spawnSync = (command, args, options) => {
 };
 syncBuiltinESMExports();
 `;
+const interruptedBytes = 8;
 const transport = `
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
@@ -2252,8 +2254,8 @@ if (args[0] === 'compose') {
     fs.writeFileSync(path, '', { flag: 'wx' });
   } else if (args[3] === 'pg_restore') {
     trace('restore ' + db);
-    if (db === 'rasta_audit' && fs.existsSync('interrupt')) {
-      fs.writeFileSync(path, input.subarray(0, 8));
+    if (db === '${second}' && fs.existsSync('interrupt')) {
+      fs.writeFileSync(path, input.subarray(0, ${interruptedBytes}));
       fs.writeFileSync('in-flight.json', JSON.stringify(report), {mode: 0o600});
       process.kill(process.pid, 'SIGTERM');
     }
@@ -2301,8 +2303,10 @@ function guardedFixture(t, markers = 'clean', versioned = false, source = profil
 }
 
 /** @param {string} root @param {string} trusted @param {ReturnType<typeof fixture>['bundle']} bundle @param {boolean} versioned */
-function guardedAttempt(root, trusted, bundle, versioned, source = profile) {
-  mkdirSync(join(root, 'db'));
+function guardedAttempt(root, trusted, bundle, versioned, source = profile, existingTarget = '') {
+  // Only the synthetic transport shares database files. Each run owns a separate report.
+  if (existingTarget) symlinkSync(existingTarget, join(root, 'db'), 'dir');
+  else mkdirSync(join(root, 'db'));
   writeFileSync(join(root, 'inject.mjs'), inject);
   writeFileSync(join(root, 'transport.cjs'), transport);
   writeFileSync(
@@ -2488,6 +2492,7 @@ function verifySnapshotRollback(t, fault, attempt = guardedFixture(t, 'clean', t
     '/v1/rfqs',
     '/v1/rfqs/R1/quotations/mine',
   ]);
+  assert.deepEqual(operations.slice(0, created.length + 1), ['up', ...created]);
   verifyReadbacks(operations, 2);
   t.diagnostic(JSON.stringify(recovery));
   return report;
@@ -2541,10 +2546,11 @@ test('guarded snapshot CLI verifies all transaction owners and both tenants agai
   verifySnapshotRollback(t);
 });
 
-test('interrupted import and final tenant mismatch require a fresh, fully verified retry from unchanged sources', (t) => {
+test('interrupting the second restore blocks target reuse and requires a fully verified fresh retry', (t) => {
   const interrupted = guardedFixture(t, 'clean', true);
   const { root, trusted, bundle } = interrupted;
-  const retry = () => guardedAttempt(mkdtempSync(join(root, 'retry-')), trusted, bundle, true);
+  const retry = (target = '') =>
+    guardedAttempt(mkdtempSync(join(root, 'retry-')), trusted, bundle, true, profile, target);
   const sources = [
     join(trusted, 'restore-manifest.json'),
     join(trusted, 'dump-manifest.json'),
@@ -2563,15 +2569,49 @@ test('interrupted import and final tenant mismatch require a fresh, fully verifi
     return { project: report.project, operations, steps };
   }
 
-  const partial = failedAttempt(interrupted, 'interrupt', 'archive restore', 'rasta_audit');
+  const partial = failedAttempt(interrupted, 'interrupt', 'archive restore', second);
   assert.match(partial.steps, /Never resume a partial import/);
-  assert.equal(partial.operations.at(-1), 'restore rasta_audit');
-  assert.equal(readFileSync(join(root, 'db', 'rasta_audit')).length, 8);
+  assert.match(partial.steps, /including databases that passed readback/);
+  assert.match(partial.steps, /pinned revision and RASTA_PROVINCE_PROFILE/);
+  assert.match(
+    partial.steps,
+    /scripts\/backup-restore-drill --report NEW_PRIVATE_REPORT --province-fixtures ORIGINAL_ARCHIVES --trusted-manifests ORIGINAL_TRUSTED_DIR/,
+  );
+  assert.deepEqual(partial.operations, [
+    'up',
+    ...created,
+    'restore ' + first,
+    ...restoredDatabase(first)
+      .slice(1)
+      .map((op) => op + '/' + revision),
+    'restore ' + second,
+  ]);
+  const target = join(root, 'db');
+  const readTargets = () => {
+    assert.deepEqual(readdirSync(target).sort(), databases);
+    return databases.map((db) => readFileSync(join(target, db)));
+  };
+  const interruptedTargets = readTargets();
+  assert.ok(interruptedTargets[0].length > 0);
+  assert.equal(interruptedTargets[1].length, interruptedBytes);
+  assert.ok(interruptedTargets.slice(2).every((data) => data.length === 0));
   const checkpoint = JSON.parse(readFileSync(join(root, 'in-flight.json'), 'utf8'));
-  assert.deepEqual(checkpoint.provinceCheck, { phase: 'archive restore', database: 'rasta_audit' });
+  assert.deepEqual(checkpoint.provinceCheck, { phase: 'archive restore', database: second });
   assert.equal(checkpoint.passed, false);
   assert.equal(checkpoint.province, undefined);
+  const pending = provinceRestoreFailure(checkpoint.provinceCheck).steps.join(' ');
+  assert.match(
+    pending,
+    /verify ownership and use --cleanup-from.*After confirmed cleanup, retry all/,
+  );
   const firstReport = readFileSync(join(root, 'report.json'));
+
+  const refused = retry(target).execute();
+  const refusal = verifySnapshotFailure(refused, 'destination setup');
+  assert.match(refusal, /Never drop or reuse an existing database/);
+  assert.deepEqual(refused.operations, ['up']);
+  assert.deepEqual(readTargets(), interruptedTargets);
+  assert.deepEqual(snapshot(), original);
 
   const mismatch = retry();
   const swapped = failedAttempt(mismatch, 'swap-last', 'tenant marker check', last);
@@ -2582,7 +2622,11 @@ test('interrupted import and final tenant mismatch require a fresh, fully verifi
   );
   const secondReport = readFileSync(join(mismatch.root, 'report.json'));
   const clean = verifySnapshotRollback(t, undefined, retry());
-  assert.equal(new Set([partial.project, swapped.project, clean.project]).size, 3);
+  assert.equal(
+    new Set([partial.project, refused.report.project, swapped.project, clean.project]).size,
+    4,
+  );
+  assert.deepEqual(readTargets(), interruptedTargets);
   assert.deepEqual(snapshot(), original);
   assert.deepEqual(readFileSync(join(root, 'report.json')), firstReport);
   assert.deepEqual(readFileSync(join(mismatch.root, 'report.json')), secondReport);
