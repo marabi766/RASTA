@@ -1066,6 +1066,201 @@ it('follows the rendered link past 100 and resets it when the active organizatio
   expect(new Headers(requests.mock.calls[4]?.[1]?.headers).get('x-organization-id')).toBe('ORG_B');
 });
 
+describe('seller offer page history', () => {
+  const filters = { status: draft.status, productId: draft.productId, offerQ: 'لنت & PAD' };
+  const origin = { returnQ: 'ترمز & +', returnLimit: '50' };
+  const list = { ...filters, ...origin };
+  const first = { ...draft, id: 'OFR_STEP_1' };
+  const second = { ...draft, id: 'OFR_STEP_2' };
+
+  function queuePage(offer: SellerOffer | null, nextCursor: string | null): void {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: offer ? [offer] : [], nextCursor }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+  }
+
+  async function thirdPageLink(): Promise<Record<string, string>> {
+    queuePage(first, first.id);
+    queuePage(second, second.id);
+    const start = await renderPage(session, boundQuery(session, list));
+    expect(start.html).not.toContain('صفحهٔ قبل');
+    const next = linkParams(start.html, 'صفحهٔ بعد');
+    expect(next).toEqual(boundQuery(session, { ...list, cursor: first.id }));
+    const middle = await renderPage(session, next);
+    const third = linkParams(middle.html, 'صفحهٔ بعد');
+    expect(third).toMatchObject(boundQuery(session, { ...list, cursor: second.id }));
+    return third;
+  }
+
+  afterEach(() => {
+    for (const [, init] of jest.mocked(fetch).mock.calls) {
+      expect(init?.method).toBe('GET');
+      expect(init?.cache).toBe('no-store');
+    }
+  });
+
+  it('walks back through filtered offers and an empty last page without mutating an offer', async () => {
+    const third = await thirdPageLink();
+    queuePage(draft, draft.id);
+    queuePage(null, null);
+    queuePage(draft, draft.id);
+    queuePage(second, second.id);
+    queuePage(first, first.id);
+
+    const forward = await renderPage(session, third);
+    const last = await renderPage(session, linkParams(forward.html, 'صفحهٔ بعد'));
+    expect(last.html).toContain('به پایان فهرست رسیدید');
+    expect(last.html).not.toContain('صفحهٔ بعد');
+    expect(last.html).toContain('rel="prev"');
+    const back = linkParams(last.html, 'صفحهٔ قبل');
+    expect(back).toMatchObject(boundQuery(session, { ...list, cursor: second.id }));
+    const restored = await renderPage(session, back);
+    expect(linkParams(restored.html, 'صفحهٔ نخست')).toEqual(boundQuery(session, list));
+    expect(linkParams(restored.html, 'منتشرشده')).toEqual(
+      boundQuery(session, { ...list, status: 'PUBLISHED' }),
+    );
+    expect(
+      linkParams(
+        restored.html,
+        catalogueReturnLabel,
+        '/marketplace/offers',
+        '#seller-offer-create',
+      ),
+    ).toEqual(boundQuery(session, { q: origin.returnQ, limit: origin.returnLimit }));
+    const table = restored.html.split('<tbody>')[1]!.split('</tbody>')[0]!;
+    expect(table).not.toMatch(
+      /name="(?:history|cursor|returnQ|returnLimit)"|[?&](?:amp;)?(?:history|cursor|returnQ|returnLimit)=/,
+    );
+    expect(table).toContain(`name="csrf" value="${session.csrfToken}"`);
+    const stamp = table.match(/name="baseline" value="([^"]+)"/)?.[1];
+    const schema = z.object({
+      submissionId: z.string(),
+      offer: z.unknown(),
+      worklist: z.unknown(),
+    });
+    expect(verifyPayload(session, 'seller-offer', stamp, schema)).toEqual({
+      submissionId: table.match(/name="submission" value="([^"]+)"/)?.[1],
+      offer: draft,
+      worklist: filters,
+    });
+    const previous = linkParams(restored.html, 'صفحهٔ قبل');
+    expect(previous).toEqual(boundQuery(session, { ...list, cursor: first.id }));
+    const middle = await renderPage(session, previous);
+    const restart = linkParams(middle.html, 'صفحهٔ قبل');
+    expect(restart).toEqual(boundQuery(session, list));
+    const start = await renderPage(session, restart);
+    expect(start.html).toContain(first.id);
+    expect(start.html).not.toContain('صفحهٔ قبل');
+    const calls = jest.mocked(fetch).mock.calls;
+    const cursors = [undefined, first.id, second.id, draft.id, second.id, first.id, undefined];
+    expect(calls).toHaveLength(cursors.length * 2);
+    for (const [index, cursor] of cursors.entries()) {
+      const [url, init] = calls[index * 2]!;
+      const query = new URLSearchParams({
+        status: filters.status,
+        q: filters.offerQ,
+        productId: filters.productId,
+      });
+      if (cursor) query.set('cursor', cursor);
+      expect(String(url)).toBe(`http://gateway.test/v1/offers?${query}`);
+      expect(new Headers(init?.headers).get('x-organization-id')).toBe(session.organizationId);
+    }
+  });
+
+  it('restarts the same filters after a previous cursor is rejected without echoing it', async () => {
+    const third = await thirdPageLink();
+    queuePage(draft, null);
+    const end = await renderPage(session, third);
+    jest.mocked(fetch).mockResolvedValueOnce(response({ message: 'PRIVATE_DETAIL' }, 400));
+    const failed = await renderPage(session, linkParams(end.html, 'صفحهٔ قبل'));
+    expect(failed.html).toContain('پیوند این صفحه معتبر نیست');
+    expect(failed.html).not.toMatch(
+      /OFR_|PRIVATE_DETAIL|صفحهٔ قبل|صفحهٔ بعد|<table|name="baseline"/,
+    );
+    expect(failed.html).not.toContain(listRetryLabel);
+    const restart = linkParams(failed.html, 'صفحهٔ نخست');
+    expect(restart).toEqual(boundQuery(session, list));
+    queuePage(first, first.id);
+    const start = await renderPage(session, restart);
+    expect(start.html).toContain(first.id);
+    expect(start.html).not.toContain('صفحهٔ قبل');
+    expect(fetch).toHaveBeenCalledTimes(9);
+  });
+
+  it('rejects altered, repeated or out-of-scope history before any lookup', async () => {
+    const third = await thirdPageLink();
+    const history = third.history!;
+    for (const params of [
+      { ...third, history: history + 'x' },
+      { ...third, history: [history, history] },
+      { ...third, cursor: 'OFR_OTHER' },
+      { ...third, cursor: undefined },
+      { ...third, status: 'PUBLISHED' },
+      { ...third, offerQ: 'other' },
+      { ...third, productId: 'PRD_B' },
+      { ...third, returnLimit: '10' },
+    ]) {
+      const { html } = await renderPage(session, params);
+      expect(html).toContain('پیوند این صفحه معتبر نیست');
+      expect(html).not.toMatch(/OFR_|صفحهٔ قبل|صفحهٔ بعد|<table/);
+      expect(linkParams(html, 'صفحهٔ نخست')).not.toHaveProperty('history');
+    }
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('drops stale navigation on organization change and rejects history rebound to the new context', async () => {
+    const third = await thirdPageLink();
+    const other = { ...session, organizationId: 'ORG_B' };
+    const rebound = await renderPage(other, { ...third, ctx: pageContext(other) });
+    expect(rebound.html).toContain('پیوند این صفحه معتبر نیست');
+    expect(rebound.html).not.toMatch(/OFR_|صفحهٔ قبل|صفحهٔ بعد|<table/);
+    expect(fetch).toHaveBeenCalledTimes(4);
+
+    queuePage(null, null);
+    const switched = await renderPage(other, third);
+    expect(switched.html).not.toMatch(/OFR_|PRD_A|ترمز|PAD|صفحهٔ نخست|صفحهٔ قبل|صفحهٔ بعد/);
+    const [url, init] = jest.mocked(fetch).mock.calls[4]!;
+    expect(String(url)).toBe('http://gateway.test/v1/offers');
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe(other.organizationId);
+  });
+
+  it('keeps the previous link through a transient retry and stops a repeated next cursor', async () => {
+    const third = await thirdPageLink();
+    jest.mocked(fetch).mockResolvedValueOnce(response({ message: 'PRIVATE_DETAIL' }, 503));
+    const failed = await renderPage(session, third);
+    expect(failed.html).not.toMatch(/PRIVATE_DETAIL|صفحهٔ قبل|صفحهٔ بعد|<table/);
+    const retry = linkParams(failed.html, listRetryLabel);
+    expect(retry).toEqual(third);
+    queuePage(first, first.id);
+    const restored = await renderPage(session, retry);
+    expect(restored.html).not.toContain('صفحهٔ بعد');
+    expect(linkParams(restored.html, 'صفحهٔ قبل')).toEqual(
+      boundQuery(session, { ...list, cursor: first.id }),
+    );
+    expect(fetch).toHaveBeenCalledTimes(7);
+  });
+
+  it('keeps a bounded trail without labelling the first page as a missing predecessor', async () => {
+    const capacity = 16;
+    let params = boundQuery(session, list);
+    for (let step = 1; step <= capacity + 1; step++) {
+      const id = `OFR_STEP_${step}`;
+      queuePage({ ...draft, id }, id);
+      params = linkParams((await renderPage(session, params)).html, 'صفحهٔ بعد');
+    }
+    for (let step = capacity + 1; step > 2; step--) {
+      queuePage(null, null);
+      params = linkParams((await renderPage(session, params)).html, 'صفحهٔ قبل');
+      expect(params.cursor).toBe(`OFR_STEP_${step - 1}`);
+    }
+    queuePage(null, null);
+    const oldest = await renderPage(session, params);
+    expect(oldest.html).not.toContain('صفحهٔ قبل');
+    expect(linkParams(oldest.html, 'صفحهٔ نخست')).toEqual(boundQuery(session, list));
+  });
+});
+
 it('retries page two after a 503 with GET only and restores the filtered signed editor', async () => {
   const firstOffer = { ...draft, id: 'OFR_Z' };
   const filters = { status: draft.status, productId: draft.productId, offerQ: 'لنت & PAD' };
