@@ -17,6 +17,7 @@ const {
   getContext,
   runWithContext,
 } = economic('@rasta/nest-common');
+const { parseProvinceProfile } = economic('@rasta/config');
 const { insuranceIssuanceEvidenceSchema } = economic('@rasta/contracts');
 const request = economic('supertest');
 const { LocalIntegrationModule } = economic('./dist/local-integration.module.js');
@@ -144,13 +145,33 @@ export async function compensatedRewards(t) {
     }
   });
 
+  function histories(store) {
+    return runWithContext(worker, () => {
+      const purchases = store.readPurchases(organizationId);
+      const issuances = store.readIssuances(organizationId);
+      assert.ok(purchases && issuances, 'Both compensated histories must be retained');
+      return { purchases, issuances };
+    });
+  }
+  const original = histories(order.reopen());
   const reopen = order.restoreCopy();
+  async function verifyCopy() {
+    const store = reopen();
+    const current = histories(store);
+    assert.ok(current.purchases === original.purchases, 'Purchase history changed');
+    assert.ok(current.issuances === original.issuances, 'Issuance history changed');
+    // The same owners and organization must not recover this copy in another province.
+    const read = await statementApi(t, store, { otherProvince: true });
+    await read('purchase', 'buyer', { orderId }).expect(403);
+    await read('issuance', 'owner', { issuanceId }).expect(403);
+  }
+  await verifyCopy();
   return {
     reopen,
     orderId,
     issuanceId,
-    replay: () =>
-      runWithContext(worker, async () => {
+    replay: async () => {
+      await runWithContext(worker, async () => {
         const store = reopen();
         assert.ok(store.read(organizationId));
         const app = await start(store);
@@ -173,7 +194,9 @@ export async function compensatedRewards(t) {
         } finally {
           await app.close();
         }
-      }),
+      });
+      await verifyCopy();
+    },
     withoutHistory: (missing) =>
       runWithContext(worker, async () => {
         const source = order.reopen();
@@ -227,9 +250,12 @@ const tokenVerifier = {
   },
 };
 
-export async function statementApi(t, store, { disabled, missing } = {}) {
+export async function statementApi(t, store, { disabled, missing, otherProvince = false } = {}) {
   const selected = modules.filter((name) => name !== disabled);
-  const selection = profile(...selected);
+  const local = profile(...selected);
+  const selection = otherProvince
+    ? parseProvinceProfile({ ...local, provinceId: local.provinceId + '-other' })
+    : local;
   const service = new RewardService(
     {},
     {},
@@ -282,8 +308,8 @@ export async function statementApi(t, store, { disabled, missing } = {}) {
     const post = request(app.getHttpServer()).post('/v1/rewards/me/' + stream + '/statement');
     if (actor) post.set('Authorization', 'Bearer ' + actor);
     return post.send(body).expect(({ status, body: result }) => {
-      // Only a valid customer request may reach its own stream, even if it is missing.
-      const lookup = status === 200 || stream === missing;
+      // Valid owners reach their scoped stream even when the evidence cannot be restored.
+      const lookup = status === 200 || stream === missing || otherProvince;
       assert.deepEqual(reads.splice(0), lookup ? [[stream, organizationId]] : []);
       if (status >= 400) {
         const payload = JSON.stringify(result);
