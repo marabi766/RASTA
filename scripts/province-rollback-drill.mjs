@@ -2,7 +2,8 @@
 // After building @rasta/config: node scripts/province-rollback-drill.mjs
 // --offline-recovery rejects a misrouted candidate. --offline-rollback
 // deliberately replaces a healthy candidate using the verified local backup.
-// --offline-health-recheck also exercises a transient restored-route outage.
+// --offline-health-recheck exercises a transient quotation outage.
+// --offline-insurance-health-recheck exercises the policy read on an insurance profile.
 // With economic-service built, NODE_ENV=test RASTA_PROVINCE_REWARD_JOURNAL_DRILL=1
 // adds a disposable SQLite journal to --offline-rollback or --offline-recovery. Only generated builds
 // and synthetic records. No deployment paths or live upstreams. See docs/province-profile.md.
@@ -37,6 +38,7 @@ const PROBE_TIMEOUT_MS = 3_000;
 const UNHEALTHY_EXIT = 75;
 const GATEWAY = 'api-gateway';
 const PREVIOUS = ['parts', 'procurement', 'rfq'];
+const INSURANCE_MODULES = [...PREVIOUS, 'insurance'];
 const REWARD_MODULES = [...PREVIOUS, 'rewards', 'insurance'];
 const ROLLBACK = 'rollback';
 const REWARD_RECOVERY = 'reward journal recovery';
@@ -56,13 +58,12 @@ const REWARDS = '/v1/rewards/me';
 const WAREHOUSES = '/v1/warehouses';
 const RETURN_SHIPMENTS = '/v1/return-shipments';
 const INSURANCE = '/v1/insurance-policies';
-const CANDIDATE_ENABLED = [...ENABLED, REWARDS];
-const CANDIDATE_DISABLED = [WAREHOUSES, INSURANCE];
-const DISABLED = [REWARDS, ...CANDIDATE_DISABLED];
+const PROBED_ROUTES = [...ENABLED, REWARDS, WAREHOUSES, INSURANCE];
 const SCENARIOS = /** @type {const} */ (['good', 'misrouted', 'exposed', '503']);
 const OFFLINE_RECOVERY = '--offline-recovery';
 const OFFLINE_ROLLBACK = '--offline-rollback';
 const OFFLINE_RECHECK = '--offline-health-recheck';
+const OFFLINE_INSURANCE_RECHECK = '--offline-insurance-health-recheck';
 const PLANNED_ROLLBACK = 'planned-rollback';
 const RECOVERY_FAULT = 'misrouted';
 /** @typedef {typeof SCENARIOS[number]} Scenario */
@@ -143,14 +144,18 @@ export async function probeFixture(slot, config) {
     if (path === HEALTH) {
       response.statusCode = scenario === '503' ? 503 : 200;
       response.end(slot);
-    } else if (path === MY_QUOTATIONS && process.env.DRILL_RESTORED_ROUTE === '503') {
-      response.statusCode = 503;
-      response.end();
-    } else if (required && profile.modules.includes(required)) {
-      response.end(marker);
-    } else {
+    } else if (!required || !profile.modules.includes(required)) {
       response.statusCode = required ? 403 : 404;
       response.end();
+    } else if (
+      slot === 'previous' &&
+      (path === MY_QUOTATIONS || path === INSURANCE) &&
+      path === process.env.DRILL_RESTORED_ROUTE
+    ) {
+      response.statusCode = 503;
+      response.end();
+    } else {
+      response.end(marker);
     }
   });
   const host = '127.0.0.1';
@@ -160,7 +165,7 @@ export async function probeFixture(slot, config) {
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error();
     const results = [];
-    for (const path of [HEALTH, ...ENABLED, ...DISABLED]) {
+    for (const path of [HEALTH, ...PROBED_ROUTES]) {
       const response = await credentialFetch(`http://${host}:${address.port}${path}`, {
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
       });
@@ -258,6 +263,7 @@ function stageFixture(stage, app, slot) {
  * @typedef {object} RecoveryAdapter
  * @property {(plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>} restore
  * @property {boolean} [rewardJournal] Test-only offline recovery with retained reward histories.
+ * @property {boolean} [insuranceProfile] Include policy and claim evidence in the previous profile.
  * @property {boolean} [unhealthyRestoredRoute] Inject a synthetic outage on the first restored probe.
  * @property {(route: string) => Promise<boolean>} [confirmHealthRecheck] Explicit consent for a single fresh probe.
  */
@@ -284,6 +290,12 @@ function checkoutRevision() {
   ).trim();
   if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error();
   return revision;
+}
+
+/** @param {Pick<RecoveryAdapter, 'rewardJournal' | 'insuranceProfile'>} [options] @returns {string[]} */
+function fixtureModules(options) {
+  if (options?.rewardJournal === true) return REWARD_MODULES;
+  return options?.insuranceProfile === true ? INSURANCE_MODULES : PREVIOUS;
 }
 
 /** @param {string[]} modules @returns {string} */
@@ -367,13 +379,22 @@ class StoppedError extends DrillError {
   }
 }
 
-/** @param {string[]} enabled @param {string[]} disabled @param {Buffer} data @returns {(string | number)[][]} */
-function routeChecks(enabled, disabled, data) {
+// Predict the complete matrix from the requested modules, independently of
+// the generated gateway's route mapping and observed responses.
+/** @param {string[]} modules @param {Buffer} data @returns {{enabled: string[], disabled: string[], rows: (string | number)[][]}} */
+function routeChecks(modules, data) {
+  const enabled = [...ENABLED];
+  if (modules.includes('rewards')) enabled.push(REWARDS);
+  if (modules.includes('inventory')) enabled.push(WAREHOUSES);
+  if (modules.includes('insurance')) enabled.push(INSURANCE);
   const marker = checksum(data);
-  return [
-    ...enabled.map((path) => [path, 200, marker]),
-    ...disabled.map((path) => [path, 403, '']),
-  ];
+  return {
+    enabled,
+    disabled: PROBED_ROUTES.filter((path) => !enabled.includes(path)),
+    rows: PROBED_ROUTES.map((path) =>
+      enabled.includes(path) ? [path, 200, marker] : [path, 403, ''],
+    ),
+  };
 }
 
 /** @param {string} path @returns {Buffer} */
@@ -799,24 +820,24 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
   let journal;
   try {
     const withRewards = recovery?.rewardJournal === true;
+    const insuranceProfile = recovery?.insuranceProfile === true;
+    const outageRoute = insuranceProfile ? INSURANCE : MY_QUOTATIONS;
+    const injectOutage = recovery?.unhealthyRestoredRoute === true;
     if (
       withRewards &&
       (process.env.NODE_ENV !== 'test' ||
         (action !== PLANNED_ROLLBACK && action !== RECOVERY_FAULT) ||
+        insuranceProfile ||
         recovery.unhealthyRestoredRoute)
     )
       throw new Error();
     const active = join(root, 'active.json');
     const data = join(root, FIXTURE);
     const revision = checkoutRevision();
-    const modules = withRewards ? REWARD_MODULES : PREVIOUS;
+    const modules = fixtureModules(recovery);
+    const candidateModules = [...modules, withRewards ? 'inventory' : 'rewards'];
     const previous = await assemble(root, 'previous', modules, revision);
-    const candidate = await assemble(
-      root,
-      'candidate',
-      [...modules, withRewards ? 'inventory' : 'rewards'],
-      revision,
-    );
+    const candidate = await assemble(root, 'candidate', candidateModules, revision);
 
     phase = 'restore';
     const planned = action === PLANNED_ROLLBACK;
@@ -907,7 +928,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
           ...env,
           DRILL_DATA: data,
           DRILL_CANDIDATE: scenario,
-          ...(unhealthyRoute ? { DRILL_RESTORED_ROUTE: '503' } : {}),
+          ...(unhealthyRoute ? { DRILL_RESTORED_ROUTE: outageRoute } : {}),
         },
         encoding: 'utf8',
         timeout: TIMEOUT_MS,
@@ -917,22 +938,19 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       return { status: child.status, results: JSON.parse(child.stdout) };
     }
 
-    const previousRoutes = withRewards
-      ? [
-          ...routeChecks(CANDIDATE_ENABLED, [WAREHOUSES], seed),
-          ...routeChecks([INSURANCE], [], seed),
-        ]
-      : routeChecks(ENABLED, DISABLED, seed);
-    const expectedPrevious = [[HEALTH, 200, 'previous'], ...previousRoutes];
+    const previousRoutes = routeChecks(modules, seed);
+    const candidateRoutes = routeChecks(candidateModules, seed);
+    const expectedPrevious = [[HEALTH, 200, 'previous'], ...previousRoutes.rows];
     /** @returns {string | undefined} */
     function checkPrevious(firstRestore = false) {
-      const observed = boot(previous, firstRestore && recovery?.unhealthyRestoredRoute);
+      const observed = boot(previous, firstRestore && injectOutage);
       if (observed.status !== 0) throw new Error();
       if (isDeepStrictEqual(observed.results, expectedPrevious)) return;
       // Only a single empty 503 on an enabled route can be rechecked. Never
       // accept a wrong marker, open gate, or route name from the child.
       if (firstRestore && backup) {
-        const failed = ENABLED.find((path) =>
+        const recheckable = insuranceProfile ? [INSURANCE] : ENABLED;
+        const failed = recheckable.find((path) =>
           isDeepStrictEqual(
             observed.results,
             expectedPrevious.map((row) => (row[0] === path ? [path, 503, ''] : row)),
@@ -972,12 +990,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     try {
       select(candidate);
       observed = boot(candidate);
-      const expected = [
-        [HEALTH, 200, 'candidate'],
-        ...(withRewards
-          ? routeChecks([...ENABLED, ...DISABLED], [], seed)
-          : routeChecks(CANDIDATE_ENABLED, CANDIDATE_DISABLED, seed)),
-      ];
+      const expected = [[HEALTH, 200, 'candidate'], ...candidateRoutes.rows];
       accepted = observed.status === 0 && isDeepStrictEqual(observed.results, expected);
     } finally {
       // Journal writes require an exact match for the injected fault first.
@@ -996,8 +1009,8 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       return {
         candidateStatus: 200,
         restored: null,
-        enabled: [...CANDIDATE_ENABLED],
-        disabled: [...CANDIDATE_DISABLED],
+        enabled: candidateRoutes.enabled,
+        disabled: candidateRoutes.disabled,
       };
     }
     const candidateStatus = scenario === '503' ? 503 : 200;
@@ -1007,10 +1020,10 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       const expectedFailure = [[HEALTH, candidateStatus, 'candidate']];
       if (scenario === RECOVERY_FAULT) {
         failedRoute = withRewards ? WAREHOUSES : REWARDS;
-        expectedFailure.push(...previousRoutes);
+        expectedFailure.push(...previousRoutes.rows);
       } else if (scenario === 'exposed') {
         failedRoute = WAREHOUSES;
-        expectedFailure.push(...routeChecks([...CANDIDATE_ENABLED, WAREHOUSES], [INSURANCE], seed));
+        expectedFailure.push(...routeChecks([...candidateModules, 'inventory'], seed).rows);
       } else if (scenario !== '503') throw new Error();
       if (
         observed.status !== (scenario === '503' ? UNHEALTHY_EXIT : 0) ||
@@ -1050,6 +1063,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     let evidence;
     if (backup) {
       phase = RECOVERY_VERIFICATION;
+      if (injectOutage && stoppedRoute !== outageRoute) throw new Error();
       await backup.recheck();
       runtime(previous);
       if (journal) {
@@ -1078,8 +1092,8 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
         },
       }),
       ...(rewardJournal && { rewardJournal }),
-      enabled: withRewards ? [...CANDIDATE_ENABLED, INSURANCE] : [...ENABLED],
-      disabled: withRewards ? [WAREHOUSES] : [...DISABLED],
+      enabled: previousRoutes.enabled,
+      disabled: previousRoutes.disabled,
     };
   } catch {
     if (isStoppedPhase(phase)) throw new StoppedError(phase);
@@ -1090,7 +1104,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
   }
 }
 
-/** @param {typeof OFFLINE_RECOVERY | typeof OFFLINE_ROLLBACK | typeof OFFLINE_RECHECK} mode */
+/** @param {typeof OFFLINE_RECOVERY | typeof OFFLINE_ROLLBACK | typeof OFFLINE_RECHECK | typeof OFFLINE_INSURANCE_RECHECK} mode */
 async function rehearseRecovery(mode) {
   // The restore library also calls rollbackProvinceDrill. Load the offline
   // transport only from this CLI, never when the library imports us.
@@ -1098,19 +1112,21 @@ async function rehearseRecovery(mode) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-offline-'));
   try {
     const rewardJournal = process.env.RASTA_PROVINCE_REWARD_JOURNAL_DRILL === '1';
+    const insuranceProfile = mode === OFFLINE_INSURANCE_RECHECK;
+    const options = { rewardJournal, insuranceProfile };
     const adapter = await offlineRecovery(
       root,
-      fixtureProfile(rewardJournal ? REWARD_MODULES : PREVIOUS),
+      fixtureProfile(fixtureModules(options)),
       checkoutRevision(),
     );
     const planned = mode === OFFLINE_ROLLBACK;
-    const guided = mode === OFFLINE_RECHECK;
+    const guided = mode === OFFLINE_RECHECK || insuranceProfile;
     const report = await rollbackProvinceDrill(
       undefined,
       planned ? PLANNED_ROLLBACK : RECOVERY_FAULT,
       {
         ...adapter,
-        rewardJournal,
+        ...options,
         unhealthyRestoredRoute: guided,
         confirmHealthRecheck: (route) => confirmHealthRecheck(route, guided),
       },
@@ -1120,7 +1136,7 @@ async function rehearseRecovery(mode) {
       !report.restartRecommendation ||
       report.restored !== 'previous' ||
       (rewardJournal && !report.rewardJournal) ||
-      (guided && report.healthRecheck?.route !== MY_QUOTATIONS)
+      (guided && report.healthRecheck?.route !== (insuranceProfile ? INSURANCE : MY_QUOTATIONS))
     )
       throw new StoppedError(RECOVERY_VERIFICATION);
     return {
@@ -1146,7 +1162,10 @@ if (import.meta.main) {
       throw new DrillError('Invalid province rollback drill arguments.');
     if (
       args.length === 1 &&
-      (args[0] === OFFLINE_RECOVERY || args[0] === OFFLINE_ROLLBACK || args[0] === OFFLINE_RECHECK)
+      (args[0] === OFFLINE_RECOVERY ||
+        args[0] === OFFLINE_ROLLBACK ||
+        args[0] === OFFLINE_RECHECK ||
+        args[0] === OFFLINE_INSURANCE_RECHECK)
     ) {
       const report = await rehearseRecovery(args[0]);
       process.stdout.write(JSON.stringify(report) + '\n');

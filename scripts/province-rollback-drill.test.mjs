@@ -27,10 +27,12 @@ const ENABLED = [
   '/v1/rfqs/R1/quotations/mine',
 ];
 const REWARDS = '/v1/rewards/me';
-const DISABLED = ['/v1/warehouses', '/v1/insurance-policies'];
+const INSURANCE = '/v1/insurance-policies';
+const DISABLED = ['/v1/warehouses', INSURANCE];
 const OFFLINE = '--offline-recovery';
 const ROLLBACK = '--offline-rollback';
 const GUIDED = '--offline-health-recheck';
+const GUIDED_INSURANCE = '--offline-insurance-health-recheck';
 const STOPPED = 'STOPPED — راه‌اندازی و اعمال مجدد تغییرات ممنوع است. ';
 const EXPECTED_ACTION = {
   rollback:
@@ -45,6 +47,8 @@ const EXPECTED_ACTION = {
 /** @typedef {keyof typeof EXPECTED_ACTION} StoppedPhase */
 const ROUTE_FAILURE =
   'STOPPED — تمرین محلی متوقف شد. مسیر /v1/rfqs/R1/quotations/mine در نسخهٔ قبلی پاسخ 503 داد.\n';
+const POLICY_FAILURE =
+  'STOPPED — تمرین محلی متوقف شد. مسیر /v1/insurance-policies در نسخهٔ قبلی پاسخ 503 داد.\n';
 const PROMPT =
   'راه‌اندازی و اعمال مجدد تغییرات مجاز نیست. برای یک بار بررسی دوبارهٔ داده‌ها و مسیرها تا 60 ثانیه recheck را وارد کنید. برای پایان، Enter بزنید.\n';
 const CLI = join(import.meta.dirname, 'province-rollback-drill.mjs');
@@ -91,13 +95,18 @@ function assertStopped(run, phase, prefix = '') {
 /** @param {string} flag @param {ReturnType<typeof runCLI>} [run] @returns {void} */
 function checkOfflineReport(flag, run = runCLI([flag])) {
   const planned = flag === ROLLBACK;
+  const insurance = flag === GUIDED_INSURANCE;
   const { status, stdout, stderr } = run;
-  assert.equal(stderr, flag === GUIDED ? ROUTE_FAILURE + PROMPT : '');
+  const failure = insurance ? POLICY_FAILURE : ROUTE_FAILURE;
+  assert.equal(stderr, flag === GUIDED || insurance ? failure + PROMPT : '');
   assert.equal(status, 0);
   const result = JSON.parse(stdout);
   assert.equal(result.mode, flag.slice(2));
-  if (flag === GUIDED)
-    assert.deepEqual(result.healthRecheck, { route: ENABLED.at(-1), status: 200 });
+  if (flag === GUIDED || insurance)
+    assert.deepEqual(result.healthRecheck, {
+      route: insurance ? INSURANCE : ENABLED.at(-1),
+      status: 200,
+    });
   else assert.equal(Object.hasOwn(result, 'healthRecheck'), false);
   assert.equal(result.scenario, planned ? 'good' : 'misrouted');
   assert.equal(result.candidateStatus, 200);
@@ -105,14 +114,20 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
   else assert.equal(result.failedRoute, REWARDS);
   assert.equal(result.restored, 'previous');
   assert.equal(result.recheckedTenants, 2);
-  assert.deepEqual(result.enabled, ENABLED);
-  assert.deepEqual(result.disabled, [REWARDS, ...DISABLED]);
+  assert.deepEqual(result.enabled, insurance ? [...ENABLED, INSURANCE] : ENABLED);
+  assert.deepEqual(result.disabled, insurance ? [REWARDS, DISABLED[0]] : [REWARDS, ...DISABLED]);
   const { recovery, restartRecommendation } = result;
   assert.equal(Object.hasOwn(recovery, planned ? 'rejected' : 'replaced'), false);
   const candidate = planned ? recovery.replaced : recovery.rejected;
   const revision = checkoutRevision();
   assert.equal(recovery.revision, revision);
   assert.equal(candidate.revision, revision);
+  const modules = insurance ? [...PREVIOUS, 'insurance'] : PREVIOUS;
+  assert.equal(recovery.profileDigest, profileDigest({ provinceId: 'آزمایش', modules }));
+  assert.equal(
+    candidate.profileDigest,
+    profileDigest({ provinceId: 'آزمایش', modules: [...modules, 'rewards'] }),
+  );
   for (const field of ['pin', 'profileDigest']) {
     assert.match(recovery[field], /^[a-f0-9]{64}$/);
     assert.match(candidate[field], /^[a-f0-9]{64}$/);
@@ -143,6 +158,10 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
   assert.doesNotMatch(stdout, /ORG-DRILL|90071992547|quote-|amountMinor|ready|\.province-/i);
   assert.doesNotMatch(
     stdout,
+    /policy-[01]|claim-[01]|asset-[01]|policyId|assetId|premiumMinor|claimedAmountMinor/i,
+  );
+  assert.doesNotMatch(
+    stdout,
     /po-[01]|supplier-[01]|purchaseOrderId|unitPriceMinor|18014398509481986|27021597764222982/,
   );
 }
@@ -165,6 +184,7 @@ test('reward journal requires test mode and one explicit offline rollback or rec
     ['test', [OFFLINE, 'private.sqlite']],
     ['test', [OFFLINE, ROLLBACK]],
     ['test', [GUIDED]],
+    ['test', [GUIDED_INSURANCE]],
   ])) {
     const setup = `process.env.NODE_ENV = '${mode}';
       process.env.RASTA_PROVINCE_REWARD_JOURNAL_DRILL = '1';`;
@@ -508,6 +528,9 @@ test('CLI forbids paths, unknown switches and extra arguments without echo or fa
     [OFFLINE, ROLLBACK],
     [GUIDED, 'private.dump'],
     [GUIDED, ROLLBACK],
+    [GUIDED_INSURANCE, 'private.dump'],
+    [GUIDED_INSURANCE, GUIDED],
+    [GUIDED_INSURANCE, INSURANCE],
   ]) {
     const { status, stdout, stderr } = runCLI(args);
     assert.equal(status, 1);
@@ -520,6 +543,7 @@ test('CLI forbids paths, unknown switches and extra arguments without echo or fa
 // so every failure must leave stdout empty and stderr free of fixture values.
 /** @param {string} flag @param {string} fault @param {string} phase @param {string} [input] */
 function traceCLI(flag, fault, phase, input) {
+  const guided = flag === GUIDED || flag === GUIDED_INSURANCE;
   const observer = `
     import fs from 'node:fs';
     import child from 'node:child_process';
@@ -528,6 +552,7 @@ function traceCLI(flag, fault, phase, input) {
     import { PassThrough } from 'node:stream';
     const fault = ${JSON.stringify(fault)};
     const phase = ${JSON.stringify(phase)};
+    const policy = ${JSON.stringify(INSURANCE)};
     if (phase === 'timeout' || phase === 'interrupt') {
       // Keep input open until the real prompt registers its deadline and interrupt handler.
       Object.defineProperty(process, 'stdin', { value: new PassThrough() });
@@ -537,7 +562,7 @@ function traceCLI(flag, fault, phase, input) {
           ? schedule(phase === 'interrupt' ? () => process.emit('SIGINT') : fn, 1)
           : schedule(fn, delay, ...args);
     }
-    const owner = { order: 'marketplace', journal: 'economic' }[fault] ?? 'procurement';
+    const owner = { order: 'marketplace', journal: 'economic', premium: 'asset', claim: 'asset' }[fault] ?? 'procurement';
     const trace = (value) => fs.writeSync(3, value + '\\n');
     const { writeFileSync, renameSync } = fs;
     fs.renameSync = (from, to) => {
@@ -567,9 +592,24 @@ function traceCLI(flag, fault, phase, input) {
       const check = args[1] === '--check';
       if (check) checks++;
       const probe = !check && checks > 0;
-      if (probe && fault === 'unhealthy quotation') options.env.DRILL_RESTORED_ROUTE = '503';
+      if (probe && fault === 'unhealthy quotation') options.env.DRILL_RESTORED_ROUTE = ${JSON.stringify(ENABLED.at(-1))};
+      if (probe && ['unhealthy policy', 'disabled policy', 'disabled outage'].includes(fault))
+        options.env.DRILL_RESTORED_ROUTE = policy;
+      if (probe && fault === 'missing outage') delete options.env.DRILL_RESTORED_ROUTE;
       const result = spawnSync(command, args, options);
       trace(slot + (args[1] || ''));
+      if (probe && phase === 'policy trace') {
+        const row = JSON.parse(result.stdout).find(([path]) => path === policy);
+        trace('policy ' + row[1]);
+      }
+      if (probe && (fault === 'disabled outage' || (checks === 2 && fault === 'closed policy'))) {
+        const routes = JSON.parse(result.stdout);
+        const row = routes.find(([path]) => path === policy);
+        row[1] = fault === 'disabled outage' ? 503 : 403;
+        row[2] = '';
+        result.stdout = JSON.stringify(routes);
+        return result;
+      }
       if (check && fault === 'launcher' && checks === (phase === 'second check' ? 2 : 1))
         throw new Error('private launcher failure ' + options.cwd + '\\nrecheck');
       if (probe && checks === 1 && ['two outages', 'order outage'].includes(fault)) {
@@ -591,8 +631,8 @@ function traceCLI(flag, fault, phase, input) {
       }
       const damage = phase === 'rollback preflight' ? slot === 'candidate'
         : phase === 'second check' ? checks === 2 && check
-        : probe && checks === ${flag === GUIDED && phase === 'recovery verification' ? 2 : 1};
-      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant'].includes(fault)) {
+        : probe && checks === ${guided && phase === 'recovery verification' ? 2 : 1};
+      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim'].includes(fault)) {
         if (fault === 'retained backup') {
           const bytes = fs.readFileSync(archive);
           bytes[0] ^= 1;
@@ -608,6 +648,11 @@ function traceCLI(flag, fault, phase, input) {
             line.unitPriceMinor = (BigInt(line.unitPriceMinor) - 1n).toString();
           }
           if (fault === 'journal') data.records[1][3].debitMinor = data.records[0][3].debitMinor;
+          if (fault === 'premium') {
+            const policy = data.records[1][0];
+            policy.premiumMinor = (BigInt(policy.premiumMinor) + 1n).toString();
+          }
+          if (fault === 'claim') data.records[1][1].policyId = data.records[0][0].id;
           if (fault === 'tenant') data.rows[1][1] = data.rows[0][1];
           writeFileSync(restored, JSON.stringify(data));
         }
@@ -699,6 +744,89 @@ test('guided recovery verifies the same restored selection without applying it a
   checkOfflineReport(GUIDED, run);
   assert.deepEqual(steps, [...STOPPED_STEPS, 'previous--check', 'previous']);
 });
+
+test('guided insurance recovery confirms one fresh policy read on the same restored selection', () => {
+  const { run, steps } = traceCLI(GUIDED_INSURANCE, '', 'policy trace', 'recheck\n');
+  checkOfflineReport(GUIDED_INSURANCE, run);
+  assert.deepEqual(steps, [
+    ...STOPPED_STEPS,
+    'policy 503',
+    'previous--check',
+    'previous',
+    'policy 200',
+  ]);
+});
+
+for (const [reason, input] of [
+  ['refusal', '\n'],
+  ['invalid confirmation', 'private-value\n'],
+  ['repeated confirmation', 'recheck\nrecheck\n'],
+]) {
+  test(`guided insurance recovery stops on ${reason} without another launch`, () => {
+    const { run, steps } = traceCLI(GUIDED_INSURANCE, '', '', input);
+    assertStopped(run, 'rollback', POLICY_FAILURE + PROMPT);
+    assert.deepEqual(steps, STOPPED_STEPS);
+  });
+}
+
+test('a persistent policy outage exhausts the single confirmed recheck', () => {
+  const { run, steps } = traceCLI(
+    GUIDED_INSURANCE,
+    'unhealthy policy',
+    'policy trace',
+    'recheck\n',
+  );
+  assertStopped(run, 'health recheck', POLICY_FAILURE + PROMPT);
+  assert.deepEqual(steps, [
+    ...STOPPED_STEPS,
+    'policy 503',
+    'previous--check',
+    'previous',
+    'policy 503',
+  ]);
+});
+
+test('insurance disabled in the restored profile stays forbidden even under outage injection', () => {
+  const { run, steps } = traceCLI(GUIDED, 'disabled policy', 'policy trace', 'recheck\n');
+  assertStopped(run, 'recovery verification');
+  assert.deepEqual(steps, [...STOPPED_STEPS, 'policy 403']);
+});
+
+test('a substituted 503 on a disabled policy route is never eligible for confirmation', () => {
+  const { run, steps } = traceCLI(GUIDED, 'disabled outage', 'policy trace', 'recheck\n');
+  assertStopped(run, 'rollback');
+  assert.deepEqual(steps, [...STOPPED_STEPS, 'policy 403']);
+});
+
+test('a guided insurance report requires the expected policy outage', () => {
+  const { run, steps } = traceCLI(GUIDED_INSURANCE, 'missing outage', 'policy trace', 'recheck\n');
+  assertStopped(run, 'recovery verification');
+  assert.deepEqual(steps, [...STOPPED_STEPS, 'policy 200']);
+});
+
+for (const fault of ['order outage', 'two outages', 'private body', 'private route']) {
+  test(`guided insurance recovery rejects ${fault} before confirmation`, () => {
+    const { run, steps } = traceCLI(GUIDED_INSURANCE, fault, '', 'recheck\n');
+    assertStopped(run, 'rollback');
+    assert.deepEqual(steps, STOPPED_STEPS);
+  });
+}
+
+for (const [fault, when, ...extra] of [
+  ['closed policy', 'probe', 'previous--check', 'previous'],
+  ['premium', 'pause', 'altered'],
+  ['claim', 'recovery verification', 'previous--check', 'previous', 'altered'],
+]) {
+  test(`guided insurance recovery stops on ${fault} during ${when}`, () => {
+    const { run, steps } = traceCLI(GUIDED_INSURANCE, fault, when, 'recheck\n');
+    assertStopped(
+      run,
+      when === 'recovery verification' ? when : 'health recheck',
+      POLICY_FAILURE + PROMPT,
+    );
+    assert.deepEqual(steps, [...STOPPED_STEPS, ...extra]);
+  });
+}
 
 for (const [reason, input] of /** @type {const} */ ([
   ['timeout', undefined],
