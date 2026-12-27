@@ -66,7 +66,7 @@ describe.each(PROFILES)('brokerAcls(%s)', (profile) => {
     }
   });
 
-  it('grants notification-service read-only access to marketplace, economic and their retries', () => {
+  it('grants the dispatcher read-only access to marketplace, economic and supplier deliveries', () => {
     const topics = where(acls, { principal: 'notification-service', resourceType: 'TOPIC' });
     for (const acl of topics) expect(acl.patternType).toBe('LITERAL');
     for (const resourceName of [
@@ -74,9 +74,12 @@ describe.each(PROFILES)('brokerAcls(%s)', (profile) => {
       'rasta.marketplace.v1.retry',
       'rasta.economic.v1',
       'rasta.economic.v1.retry',
+      'rasta.supplier.v1',
+      'rasta.supplier.v1.retry',
     ]) {
       expect(where(topics, { resourceName }).map((acl) => acl.operation)).toEqual(['READ']);
     }
+    expect(where(topics, { resourceName: 'rasta.supplier.v1.dlq' })).toEqual([]);
     expect(
       where(topics, { operation: 'WRITE' })
         .map((acl) => acl.resourceName)
@@ -363,7 +366,7 @@ describe('the committed bootstrap files', () => {
     );
   });
 
-  it('lists every notification DLQ source including refunds and retries', () => {
+  it('lists every notification DLQ source including suppliers and retries', () => {
     const dlq = brokerTopics().find((topic) => topic.name === 'rasta.notification.v1.dlq');
     expect(dlq?.sources).toEqual([
       'rasta.economic.v1',
@@ -374,6 +377,8 @@ describe('the committed bootstrap files', () => {
       'rasta.maintenance.v1.retry',
       'rasta.marketplace.v1',
       'rasta.marketplace.v1.retry',
+      'rasta.supplier.v1',
+      'rasta.supplier.v1.retry',
     ]);
   });
 

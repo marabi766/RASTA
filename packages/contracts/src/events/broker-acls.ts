@@ -91,6 +91,8 @@ export const PLATFORM_TOPIC_PREFIX = 'rasta.';
 export const DLQ_TOPIC_SUFFIX = '.dlq';
 
 const declaredTopics = (): string[] => Object.keys(TOPIC_PRODUCERS).sort();
+// ACLs, provisioned topics and DLQ sources must agree on the replay route.
+const retry = (name: string): string => `${name}${RETRY_TOPIC_SUFFIX}`;
 const consumers = (): [string, { subscribes: readonly string[]; deadLetterTopic: string }][] =>
   Object.entries(
     TOPIC_CONSUMERS as Record<string, { subscribes: readonly string[]; deadLetterTopic: string }>,
@@ -124,7 +126,6 @@ export function brokerAcls(profile: BrokerProfile): AclBinding[] {
   const topic = (principal: string, name: string, operation: AclOperation): void => {
     allow(principal, 'TOPIC', name, operation);
   };
-  const retry = (name: string): string => `${name}${RETRY_TOPIC_SUFFIX}`;
   const groupNamespace = (service: string): string => `${service}${CONSUMER_GROUP_SEPARATOR}`;
 
   // Producers write what they own.
@@ -281,7 +282,7 @@ export function brokerTopics(): BrokerTopic[] {
     // Evidence, retained as such: the explicit audit trail and the replay record.
     const kind = name === AUDIT_TRAIL_TOPIC || name === OPS_REPLAY_TOPIC ? 'audit-trail' : 'stream';
     add(name, kind, TOPIC_MESSAGE_MAX_BYTES);
-    add(`${name}${RETRY_TOPIC_SUFFIX}`, 'retry', TOPIC_MESSAGE_MAX_BYTES);
+    add(retry(name), 'retry', TOPIC_MESSAGE_MAX_BYTES);
   }
   for (const [deadLetterTopic, sources] of deadLetterSources()) {
     const limits = sources.map((source) => {
@@ -319,7 +320,7 @@ export function deadLetterSources(): Map<string, string[]> {
     const into = sources.get(deadLetterTopic) ?? new Set<string>();
     for (const topic of subscribes) {
       into.add(topic);
-      into.add(`${topic}${RETRY_TOPIC_SUFFIX}`);
+      into.add(retry(topic));
     }
     sources.set(deadLetterTopic, into);
   }
