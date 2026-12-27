@@ -427,15 +427,16 @@ async function applied(
     settlementId = settlement,
     journalOwner = organizationId,
     reversalId = id('SRV'),
+    journalId: journal = id('JRN'),
   }: {
     organizationId?: string;
     transactionId?: string;
     settlementId?: string;
     journalOwner?: string;
     reversalId?: string;
+    journalId?: string;
   } = {},
 ): Promise<void> {
-  const journal = id('JRN');
   await tx.$executeRaw`
     INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
     VALUES (${journal}, ${journalOwner}, ${transactionId}, 'SETTLEMENT_REVERSAL')
@@ -480,12 +481,12 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     );
   }
 
-  it('recovers a missed reversal on settlement replay and reloads one committed fixture offset', async () => {
+  it('recovers successive partial refunds and offsets once on replay of the fully reversed settlement', async () => {
     const orderId = id('ORD');
     const transactionId = id('TXN');
     const settlementId = id('STL');
     const journalId = id('JRN');
-    const reversalId = id('SRV');
+    const otherOrderCase = id('SRV');
     const ruleId = id('RWR');
     const userId = 'USR-TEST-BUYER';
     const settledAt = '2026-03-01T00:00:00.000Z';
@@ -523,13 +524,39 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       },
     };
     const resolve = async () => ({ ...purchase, journalId, settledAt });
-    const reversed = {
-      ...purchase,
-      status: 'REVERSED',
-      cases: ['APPLIED'],
-      fullyReversed: true,
-    } as const;
     const replay = { ...settled, eventId: id('EVT') };
+    const refund = (amount: bigint, fee: bigint) => {
+      const reversalId = id('SRV');
+      const event = {
+        ...settled,
+        eventId: id('EVT'),
+        eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+        aggregateType: 'SettlementReversal',
+        aggregateId: reversalId,
+        payload: { reversalId, status: 'APPLIED' },
+      };
+      return { reversalId, journalId: id('JRN'), amount, fee, event };
+    };
+    const first = refund(1n, 0n);
+    const second = refund(gross - 2n, defaultCommission);
+    const last = refund(1n, 0n);
+    const excess = refund(1n, 0n);
+
+    async function seedReservation(
+      tx: Tx,
+      status: TransactionStatus,
+    ): Promise<PurchaseReservationRepository> {
+      await seedPurchase(tx, status, buyer, orderId, transactionId, settlementId);
+      await tx.$executeRaw`CREATE UNIQUE INDEX ON pg_temp.reward_source_evaluation
+        (organization_id, trigger_event, source_reference)`;
+      const repo = new PurchaseReservationRepository(tx);
+      expect(
+        await repo.insert([source, userId, new Date(settledAt)], settled.eventId, candidates),
+      ).toBe(true);
+      await tx.$executeRaw`INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type)
+        VALUES (${ruleId}, ${buyer}, 'ORDER_COMPLETED', 'POINTS')`;
+      return repo;
+    }
 
     // Only the simulation checkpoint crosses transactions. Never put a negative
     // amount in an immutable reservation or write to a financial journal.
@@ -546,15 +573,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     try {
       await check('SETTLED', (tx) =>
         runWithContext(principal, async () => {
-          await seedPurchase(tx, 'SETTLED', buyer, orderId, transactionId, settlementId);
-          await tx.$executeRaw`CREATE UNIQUE INDEX ON pg_temp.reward_source_evaluation
-          (organization_id, trigger_event, source_reference)`;
-          const repo = new PurchaseReservationRepository(tx);
-          expect(
-            await repo.insert([source, userId, new Date(settledAt)], id('EVT'), candidates),
-          ).toBe(true);
-          await tx.$executeRaw`INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type)
-          VALUES (${ruleId}, ${buyer}, 'ORDER_COMPLETED', 'POINTS')`;
+          const repo = await seedReservation(tx, 'SETTLED');
           const read = jest.fn(async () => ({
             settlementId,
             decision: { eligible: true as const, source, userId, candidates },
@@ -583,55 +602,162 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
           const prior = store.checkpoint(purchase);
           const grant = prior?.grants[0];
           if (!grant) throw new Error('Expected a seeded purchase grant');
-          await tx.$executeRaw`
-          INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
-            points, monetised, credit_amount_minor, journal_id, currency, user_id)
-          VALUES (${grant.id}, ${buyer}, ${ruleId}, 'ORDER_COMPLETED', ${orderId},
-            ${grant.points}, false, 0, NULL, 'IRR', ${userId})
-        `;
-          await tx.$executeRaw`UPDATE pg_temp."transaction" SET status = 'REVERSED'
-          WHERE organization_id = ${buyer} AND id = ${transactionId}`;
-          await applied(tx, gross, defaultCommission, {
-            transactionId,
-            settlementId,
-            organizationId: foreign,
-          });
-          const handler = new PurchasePostingSimulation(read, () => reversed, store, resolve);
-          const before = await writes(tx);
-          expect(await handler.deliver(replay)).toBeNull();
-          expect(store.checkpoint(purchase)).toStrictEqual(prior);
-          expect(await writes(tx)).toBe(before);
-
-          await applied(tx, gross, defaultCommission, { transactionId, settlementId, reversalId });
-          const after = await writes(tx);
-          expect(await handler.deliver(replay)).toEqual({ addedPoints: 0 });
-          const saved = store.checkpoint(purchase);
-          expect(saved?.offsets).toEqual([{ grantId: grant.id, points: '-5' }]);
-          expect(await handler.deliver(settled)).toEqual({ addedPoints: 0 });
-          expect(await handler.compensate(buyer, reversalId)).toBe(0);
-          expect(store.checkpoint(purchase)).toStrictEqual(saved);
           expect(read).toHaveBeenCalledTimes(1);
-          expect(await repo.read(source)).toStrictEqual(candidates);
-          expect(await writes(tx)).toBe(after);
           await tx.$executeRaw`INSERT INTO ${schema}.fixture (organization_id, order_id, grant_id, snapshot)
-          VALUES (${buyer}, ${orderId}, ${grant.id}, ${JSON.stringify(saved)}::jsonb)`;
+            VALUES (${buyer}, ${orderId}, ${grant.id}, ${JSON.stringify(prior)}::jsonb)`;
         }),
       );
 
-      await db.$transaction((tx) =>
-        runWithContext(principal, async () => {
-          const rows = await tx.$queryRaw<{ grantId: string; snapshot: unknown }[]>`
-          SELECT grant_id AS "grantId", snapshot FROM ${schema}.fixture
-          WHERE organization_id = ${buyer} AND order_id = ${orderId}
-        `;
-          expect(rows).toHaveLength(1);
-          const fresh = PurchasePostingFixtureStore.restore(tx, purchase, rows[0]?.snapshot);
-          expect(fresh?.reversal(purchase)?.balance(purchase)).toEqual({
-            netPoints: 0n,
-            compensations: [{ grantId: rows[0]!.grantId, points: -5n }],
+      // Rebuild only the synthetic owner evidence. Each delivery group starts
+      // with the JSONB checkpoint committed by the preceding transaction.
+      async function recover(
+        status: 'PARTIALLY_REVERSED' | 'REVERSED',
+        history: readonly (typeof first)[],
+        verify: (
+          handler: PurchasePostingSimulation,
+          store: PurchasePostingFixtureStore,
+        ) => Promise<void>,
+      ): Promise<void> {
+        await check('REVERSED', (tx) =>
+          runWithContext(principal, async () => {
+            const repo = await seedReservation(tx, status);
+            const rows = await tx.$queryRaw<{ grantId: string; snapshot: unknown }[]>`
+              SELECT grant_id AS "grantId", snapshot FROM ${schema}.fixture
+              WHERE organization_id = ${buyer} AND order_id = ${orderId}
+            `;
+            expect(rows).toHaveLength(1);
+            const { grantId, snapshot } = rows[0]!;
+            const store = PurchasePostingFixtureStore.restore(tx, purchase, snapshot);
+            if (!store) throw new Error('Expected a recoverable posting');
+            expect(store.checkpoint(purchase)).toStrictEqual(snapshot);
+            await tx.$executeRaw`
+              INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+                points, monetised, credit_amount_minor, journal_id, currency, user_id)
+              VALUES (${grantId}, ${buyer}, ${ruleId}, 'ORDER_COMPLETED', ${orderId},
+                ${candidates[0]!.points}, false, 0, NULL, 'IRR', ${userId})
+            `;
+            await applied(tx, gross, defaultCommission, { reversalId: otherOrderCase });
+            await applied(tx, gross, defaultCommission, {
+              transactionId,
+              settlementId,
+              organizationId: foreign,
+            });
+            for (const { reversalId, journalId, amount, fee } of history)
+              await applied(tx, amount, fee, {
+                transactionId,
+                settlementId,
+                reversalId,
+                journalId,
+              });
+
+            const read = jest.fn(async () => null);
+            const handler = new PurchasePostingSimulation(
+              read,
+              () => ({
+                ...purchase,
+                status,
+                cases: ['APPLIED'],
+                fullyReversed: status === 'REVERSED',
+              }),
+              store,
+              resolve,
+            );
+            const before = await writes(tx);
+            expect(await readPurchaseReversalCase(tx, buyer, otherOrderCase)).toMatchObject({
+              orderId: order,
+              settlementId: settlement,
+              status: 'APPLIED',
+            });
+            expect(await store.reversal(purchase)?.simulate(purchase, otherOrderCase)).toBeNull();
+            expect(store.checkpoint(purchase)).toStrictEqual(snapshot);
+            if (status === 'PARTIALLY_REVERSED') {
+              const cases = await readAppliedPurchaseReversalCases(
+                tx,
+                buyer,
+                orderId,
+                settlementId,
+              );
+              expect(cases?.items).toHaveLength(history.length);
+              expect(cases?.items).toEqual(
+                expect.arrayContaining(
+                  history.map(({ reversalId, amount, fee }) => ({
+                    reversalId,
+                    grossMinor: amount,
+                    commissionMinor: fee,
+                    netMinor: amount - fee,
+                  })),
+                ),
+              );
+            }
+            await verify(handler, store);
+            expect(read).not.toHaveBeenCalled();
+            expect(await repo.read(source)).toStrictEqual(candidates);
+            expect(await writes(tx)).toBe(before);
+            const saved = store.checkpoint(purchase);
+            expect(saved?.grants).toEqual([{ id: grantId, ruleId, points: 5 }]);
+            expect(
+              await tx.$executeRaw`UPDATE ${schema}.fixture SET snapshot = ${JSON.stringify(saved)}::jsonb
+              WHERE organization_id = ${buyer} AND order_id = ${orderId} AND grant_id = ${grantId}`,
+            ).toBe(1);
+          }),
+        );
+      }
+
+      const opening = { netPoints: 5n, compensations: [] };
+      await recover('REVERSED', [], async (handler, store) => {
+        expect(await handler.deliver(replay)).toBeNull();
+        expect(store.reversal(purchase)?.balance(purchase)).toEqual(opening);
+      });
+      for (const { history, deliveries } of [
+        { history: [first], deliveries: [first, first] },
+        { history: [first, second], deliveries: [second, first, second] },
+      ]) {
+        await recover('PARTIALLY_REVERSED', history, async (handler, store) => {
+          const reversal = store.reversal(purchase);
+          const prior = store.checkpoint(purchase);
+          for (const { event } of deliveries) {
+            expect(await handler.deliver(event)).toBeNull();
+            expect(reversal?.balance(purchase)).toEqual(opening);
+          }
+          expect(await handler.deliver(replay)).toBeNull();
+          expect(await reversal?.reconcile(purchase)).toEqual({
+            status: 'UNRESOLVED',
+            compensatedGrants: null,
           });
-        }),
-      );
+          expect(store.checkpoint(purchase)).toStrictEqual(prior);
+        });
+      }
+
+      const complete = [first, second, last];
+      await recover('REVERSED', complete, async (handler, store) => {
+        expect(store.reversal(purchase)?.balance(purchase)).toEqual(opening);
+        // The last case is documented, but its event has not arrived yet.
+        expect(await handler.deliver(replay)).toEqual({ addedPoints: 0 });
+        const saved = store.checkpoint(purchase);
+        expect(saved?.offsets).toEqual([{ grantId: saved?.grants[0]?.id, points: '-5' }]);
+        expect(await handler.deliver(settled)).toEqual({ addedPoints: 0 });
+        expect(await handler.compensate(buyer, first.reversalId)).toBe(0);
+        expect(store.checkpoint(purchase)).toStrictEqual(saved);
+      });
+      await recover('REVERSED', complete, async (handler, store) => {
+        const saved = store.checkpoint(purchase);
+        const closing = {
+          netPoints: 0n,
+          compensations: [{ grantId: saved?.grants[0]?.id, points: -5n }],
+        };
+        expect(store.reversal(purchase)?.balance(purchase)).toEqual(closing);
+        for (const { event } of [second, last, first, last]) {
+          expect(await handler.deliver(event)).toEqual({ compensatedGrants: 0 });
+          expect(store.reversal(purchase)?.balance(purchase)).toEqual(closing);
+        }
+        expect(store.checkpoint(purchase)).toStrictEqual(saved);
+      });
+      await recover('REVERSED', [...complete, excess], async (handler, store) => {
+        const saved = store.checkpoint(purchase);
+        expect(await handler.deliver(excess.event)).toBeNull();
+        expect(await handler.deliver(first.event)).toBeNull();
+        expect(store.checkpoint(purchase)).toStrictEqual(saved);
+      });
     } finally {
       // ISOLATION-ALLOW-UNBOUNDED: both drops target only this run’s UUID-named fixture schema, without CASCADE.
       await db.$executeRaw`DROP TABLE ${schema}.fixture`;
