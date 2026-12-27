@@ -437,9 +437,22 @@ describe('personal statements from restored posting fixtures', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
+  const registrations = ['together', 'purchases first', 'issuances first'] as const;
+
+  function register(
+    store: PendingFixtureStore,
+    readers: Parameters<RewardService['restoreFixtureStatements']>[1],
+    worker = fixtureSystem,
+  ): void {
+    runWithContext(worker, () =>
+      harness.app.get(RewardService).restoreFixtureStatements(store, readers),
+    );
+  }
+
   function restore(
     store: PendingFixtureStore = open(),
     asOf = fixtureCutoff,
+    order: (typeof registrations)[number] = 'together',
   ): {
     query: jest.Mock;
     readIssuance: jest.Mock;
@@ -447,12 +460,14 @@ describe('personal statements from restored posting fixtures', () => {
     const query = jest.fn();
     const readIssuance = jest.fn();
     const owner = { profile: fixtureEnv.RASTA_PROVINCE_PROFILE, readIssuance };
-    runWithContext(fixtureSystem, () =>
-      harness.app.get(RewardService).restoreFixtureStatements(store, {
-        purchases: { $queryRaw: query },
-        issuances: { owner, asOf },
-      }),
-    );
+    const purchases = { $queryRaw: query };
+    const issuances = { owner, asOf };
+    if (order === 'together') register(store, { purchases, issuances });
+    else {
+      const streams = [{ purchases }, { issuances }];
+      if (order === 'issuances first') streams.reverse();
+      for (const stream of streams) register(store, stream);
+    }
     return { query, readIssuance };
   }
 
@@ -530,7 +545,7 @@ describe('personal statements from restored posting fixtures', () => {
     await next.post(issuancePath).send({ issuanceId }).expect(200, award.body);
   });
 
-  it('shows compensation committed by another worker exactly once without restarting or writing on lookup', async () => {
+  it.each(registrations)('shows peer compensation exactly once (%s)', async (order) => {
     await drain('ACTIVE');
     await startReader();
     const store = open();
@@ -538,7 +553,7 @@ describe('personal statements from restored posting fixtures', () => {
       jest.spyOn(store, method),
     );
     const pending = jest.spyOn(store, 'read');
-    const { query, readIssuance } = restore(store);
+    const { query, readIssuance } = restore(store, fixtureCutoff, order);
     const owner = harness.api('fixture-owner');
     const readOwner = async () => ({
       purchase: (await owner.post(purchasePath).send({ orderId }).expect(200)).body,
@@ -598,20 +613,132 @@ describe('personal statements from restored posting fixtures', () => {
       });
 
     asOf.setTime(fixtureCutoff.getTime());
+    register(store, { purchases: { $queryRaw: jest.fn() } });
     await scanSavedAwards();
     await owner.post(issuancePath).send({ issuanceId }).expect(403);
     await owner.get(issuanceHistory).expect(403);
-    restore(store);
+    register(store, {
+      issuances: {
+        owner: { profile: enabled, readIssuance: jest.fn() },
+        asOf: fixtureCutoff,
+      },
+    });
     await owner
       .post(issuancePath)
       .send({ issuanceId })
       .expect(200, { source: 'FIXTURE', statement: issuance });
+    await owner
+      .post(purchasePath)
+      .send({ orderId })
+      .expect(200, { source: 'FIXTURE', statement: purchase });
+  });
+
+  it.each(['store', 'worker', 'role grant', 'profile'])(
+    'does not carry a purchase reader across a change of %s',
+    async (change) => {
+      await drain();
+      await startReader();
+      const store = open();
+      const purchases = jest.spyOn(store, 'readPurchases');
+      register(store, { purchases: { $queryRaw: jest.fn() } });
+      const owner = harness.api('fixture-owner');
+      const next = change === 'store' ? open() : store;
+      const nextPurchases = jest.spyOn(next, 'readPurchases');
+      const worker = {
+        ...fixtureSystem,
+        requestId: change === 'worker' ? 'other-worker' : fixtureSystem.requestId,
+        roles: change === 'role grant' ? [...fixtureSystem.roles] : fixtureSystem.roles,
+      };
+      if (change === 'profile') {
+        Object.assign(harness.app.get<EconomicEnv>(ENV), {
+          RASTA_PROVINCE_PROFILE: loadProvinceProfile({
+            RASTA_PROVINCE_PROFILE: profile('parts', 'insurance', 'rewards', 'inventory'),
+          }),
+        });
+        await owner.post(purchasePath).send({ orderId }).expect(403);
+      }
+      register(
+        next,
+        {
+          issuances: { owner: { profile: enabled, readIssuance: jest.fn() }, asOf: fixtureCutoff },
+        },
+        worker,
+      );
+      await owner.post(purchasePath).send({ orderId }).expect(403);
+      await owner.post(purchaseHistory).send({}).expect(403);
+      expect(purchases).not.toHaveBeenCalled();
+      expect(nextPurchases).not.toHaveBeenCalled();
+      await owner
+        .post(issuancePath)
+        .send({ issuanceId })
+        .expect(200, { source: 'FIXTURE', statement: issuance });
+    },
+  );
+
+  it('refuses a carried issuance reader if its owner profile changes', async () => {
+    await drain();
+    await startReader();
+    const store = open();
+    const issuances = jest.spyOn(store, 'readIssuances');
+    const modules: string[] = [...fixtureEnv.RASTA_PROVINCE_PROFILE.modules];
+    const owner = {
+      profile: { ...fixtureEnv.RASTA_PROVINCE_PROFILE, modules },
+      readIssuance: jest.fn(),
+    };
+    register(store, { issuances: { owner, asOf: fixtureCutoff } });
+    register(store, { purchases: { $queryRaw: jest.fn() } });
+    modules.push('inventory');
+    const user = harness.api('fixture-owner');
+    await user.post(issuancePath).send({ issuanceId }).expect(403);
+    await user.get(issuanceHistory).expect(403);
+    expect(issuances).not.toHaveBeenCalled();
+    await user.post(purchasePath).send({ orderId }).expect(200);
+  });
+
+  it('does not reauthorize a revoked issuance reader on the next purchase registration', async () => {
+    await drain();
+    await startReader();
+    const store = open();
+    const issuances = jest.spyOn(store, 'readIssuances');
+    const roles = [...fixtureSystem.roles];
+    const worker = { ...fixtureSystem, roles };
+    register(
+      store,
+      { issuances: { owner: { profile: enabled, readIssuance: jest.fn() }, asOf: fixtureCutoff } },
+      worker,
+    );
+    roles.length = 0;
+    const owner = harness.api('fixture-owner');
+    await owner.get(issuanceHistory).expect(403);
+    const purchases = { $queryRaw: jest.fn() };
+    expect(() => register(store, { purchases }, worker)).toThrow(
+      expect.objectContaining({ code: 'FORBIDDEN' }),
+    );
+    register(store, { purchases });
+    await owner.post(issuancePath).send({ issuanceId }).expect(403);
+    await owner.get(issuanceHistory).expect(403);
+    expect(issuances).not.toHaveBeenCalled();
+    await owner.post(purchasePath).send({ orderId }).expect(200);
+  });
+
+  it('clears both readers on empty registration without reviving an omitted stream', async () => {
+    await drain();
+    await startReader();
+    const store = open();
+    restore(store);
+    register(store, {});
+    const owner = harness.api('fixture-owner');
+    await owner.post(purchaseHistory).send({}).expect(403);
+    await owner.get(issuanceHistory).expect(403);
+    register(store, { purchases: { $queryRaw: jest.fn() } });
+    await owner.get(issuanceHistory).expect(403);
+    await owner.post(purchasePath).send({ orderId }).expect(200);
   });
 
   it('hides another owner’s records like absent records and never shares the tenant snapshot', async () => {
     await drain('ACTIVE');
     await startReader();
-    restore();
+    restore(open(), fixtureCutoff, 'purchases first');
     await scanSavedAwards();
     const peer = harness.api('fixture-peer');
     await peer.post(purchasePath).send({ orderId }).expect(200, missing);
@@ -654,7 +781,7 @@ describe('personal statements from restored posting fixtures', () => {
     const store = open();
     const purchases = jest.spyOn(store, 'readPurchases');
     const issuances = jest.spyOn(store, 'readIssuances');
-    restore(store);
+    restore(store, fixtureCutoff, 'issuances first');
     await owner
       .post(purchasePath)
       .send({ orderId })
@@ -732,7 +859,7 @@ describe('personal statements from restored posting fixtures', () => {
         ),
       ).toThrow(forbidden);
     }
-    restore(store);
+    restore(store, fixtureCutoff, 'purchases first');
     const insufficientRole = expect.objectContaining({ code: 'INSUFFICIENT_ROLE' });
     for (const [context, error] of [
       [fixtureSystem, forbidden],

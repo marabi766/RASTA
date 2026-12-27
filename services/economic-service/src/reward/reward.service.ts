@@ -35,7 +35,7 @@ import type { IdempotentAnswer } from '../shared/idempotency';
 import { rewardsGrantedTotal, rewardsSkippedTotal } from '../observability/metrics';
 import { ENV } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { moduleSelected } from '../config/province-profile';
+import { moduleSelected, type ProvinceProfileInput } from '../config/province-profile';
 import { Prisma, type Reward, type RewardBalance, type RewardLevel } from '../generated/prisma';
 import { reportAfterCommit } from '../prisma/commit-reporting';
 import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
@@ -759,9 +759,18 @@ type StatementFixtures = {
 };
 
 type StatementReader = {
-  readonly provinceId: string;
-  readonly read: (sourceModule: keyof StatementFixtures) => StatementFixtures;
+  readonly store: PendingFixtureStore;
+  readonly profile: ProvinceProfileInput;
+  readonly worker: ReturnType<typeof getContext>;
+  readonly parts?: () => StatementFixtures['parts'];
+  readonly insurance?: () => StatementFixtures['insurance'];
 };
+
+function snapshotStatementProfile(profile: ProvinceProfileInput): ProvinceProfileInput {
+  if (!profile || typeof profile === 'string') return profile;
+  if (!Array.isArray(profile.modules)) return undefined;
+  return { ...profile, modules: [...profile.modules] };
+}
 
 /**
  * Rewards (docs/10 § 10.8, ADR-033).
@@ -1006,26 +1015,45 @@ export class RewardService {
     const worker = getContext();
     const organizationId = this.fixtureOrganizationId(worker);
     const profile = this.env.RASTA_PROVINCE_PROFILE;
+    const { purchases, issuances } = readers;
+    const previous = this.#restoredStatements.get(organizationId);
+    // runWithContext copies the context on each call. Require the same worker
+    // claims and live role grant, even when both workers are economic-service.
+    const retained =
+      previous &&
+      (purchases || issuances) &&
+      previous.store === store &&
+      previous.worker.roles === worker.roles &&
+      isDeepStrictEqual(previous.worker, worker) &&
+      isDeepStrictEqual(previous.profile, profile)
+        ? previous
+        : undefined;
     const journal = new RewardFixtureJournal(store, this.env);
     const scope = { organizationId };
-    const { purchases, issuances } = readers;
     const owner = issuances?.owner;
+    const ownerProfile = snapshotStatementProfile(owner?.profile);
     const asOf = issuances?.asOf instanceof Date ? new Date(issuances.asOf) : null;
-    // Only the fixed tenant journal read runs under the registering worker.
-    // No request arguments enter it. Personal projections run as the caller.
+    // Each callback retains its own worker, fixed tenant and cutoff. Read the
+    // journal lazily, then run the personal projection as the requesting user.
+    const parts = purchases
+      ? () => runWithContext(worker, () => journal.restorePurchases(scope, purchases))
+      : undefined;
+    const insurance =
+      owner && ownerProfile && asOf
+        ? () =>
+            runWithContext(worker, () =>
+              isDeepStrictEqual(owner.profile, ownerProfile)
+                ? journal.restoreIssuances(scope, owner, asOf)
+                : null,
+            )
+        : undefined;
+    // Only an omitted sibling survives. An empty registration clears both.
     this.#restoredStatements.set(organizationId, {
-      provinceId: profile.provinceId,
-      read: (sourceModule) =>
-        runWithContext(worker, () => ({
-          parts:
-            sourceModule === 'parts' && purchases
-              ? journal.restorePurchases(scope, purchases)
-              : null,
-          insurance:
-            sourceModule === 'insurance' && owner && asOf
-              ? journal.restoreIssuances(scope, owner, asOf)
-              : null,
-        })),
+      store,
+      worker,
+      profile: snapshotStatementProfile(profile),
+      parts: Object.hasOwn(readers, 'purchases') ? parts : retained?.parts,
+      insurance: Object.hasOwn(readers, 'issuances') ? insurance : retained?.insurance,
     });
   }
 
@@ -1051,7 +1079,7 @@ export class RewardService {
     if (restored) {
       if (
         this.env.NODE_ENV !== 'test' ||
-        restored.provinceId !== profile.provinceId ||
+        !isDeepStrictEqual(restored.profile, profile) ||
         !userIdSchema.safeParse(userId).success
       )
         throw RastaError.forbidden();
@@ -1059,7 +1087,10 @@ export class RewardService {
         required: sourceModule === 'parts' ? purchaseStatementRoles : issuanceReaderRoles,
       });
       // An unavailable stream cannot fall back to another simulation.
-      fixtures = restored.read(sourceModule);
+      fixtures = {
+        parts: sourceModule === 'parts' ? (restored.parts?.() ?? null) : null,
+        insurance: sourceModule === 'insurance' ? (restored.insurance?.() ?? null) : null,
+      };
     } else {
       fixtures = {
         parts:
