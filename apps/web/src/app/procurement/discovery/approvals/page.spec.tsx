@@ -677,7 +677,7 @@ describe('explicit review after detail refresh', () => {
     return form;
   }
 
-  function postKey(index = -1): string {
+  function postKey(index = -1, reviewer = actor()): string {
     const [url, init] = gateway.mock.calls.at(index)!;
     expect(String(url)).toBe(
       'http://gateway.test:3000' + path + '/' + last.approvalId + '/observation',
@@ -685,10 +685,10 @@ describe('explicit review after detail refresh', () => {
     expect(init).toMatchObject({ method: 'POST', cache: 'no-store', redirect: 'manual' });
     expect(JSON.parse(init.body)).toStrictEqual(last);
     const headers = new Headers(init.headers);
-    expect(headers.get('authorization')).toBe('Bearer ' + actor().accessToken);
+    expect(headers.get('authorization')).toBe('Bearer ' + reviewer.accessToken);
     expect(headers.get('x-organization-id')).toBe(authority);
     const key = headers.get('idempotency-key');
-    expect(isBoundSubmissionId(key, actor())).toBe(true);
+    expect(isBoundSubmissionId(key, reviewer)).toBe(true);
     return key!;
   }
 
@@ -872,10 +872,13 @@ describe('explicit review after detail refresh', () => {
       jest.mocked(decisionTransport).mockReturnValue(adapter);
     });
 
-    async function recordedForm(selected?: {
-      params: Record<string, string>;
-      origin: Record<string, string>;
-    }): Promise<{
+    async function recordedForm(
+      selected?: {
+        params: Record<string, string>;
+        origin: Record<string, string>;
+      },
+      reviewer = actor(),
+    ): Promise<{
       form: FormData;
       key: string;
       review: FormData;
@@ -897,11 +900,11 @@ describe('explicit review after detail refresh', () => {
       const result = await submitReview(review);
       if (!('proof' in result)) throw new Error('Missing decision proof');
       expectConfidential(result.proof);
-      const key = postKey(-2);
+      const key = postKey(-2, reviewer);
       expect(gateway.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
       gateway.mockClear();
       const form = new FormData();
-      form.set('csrf', actor().csrfToken);
+      form.set('csrf', reviewer.csrfToken);
       form.set('proof', result.proof);
       form.set('decision', 'GRANT');
       return { form, key, review, back, refresh };
@@ -1006,6 +1009,38 @@ describe('explicit review after detail refresh', () => {
       await invalid();
       expect(gateway).not.toHaveBeenCalled();
       expect(adapter).not.toHaveBeenCalled();
+    });
+
+    it('requires a new review after a same-organization handoff or revocation before a fresh decision', async () => {
+      const previous = await recordedForm();
+      const other = actor(authority, { rasta_uid: 'USR-OTHER' });
+      for (const user of [other, actor(authority, { org_roles: ['ORG-A:AUDITOR'] })]) {
+        session.mockResolvedValue(user);
+        withheld(await render(previous.refresh));
+        await expect(submitReview(previous.review)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        for (const action of [submitDecision, submitDecisionReceipt]) {
+          await expect(action(previous.form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        }
+      }
+      expect(gateway).not.toHaveBeenCalled();
+      expect(adapter).not.toHaveBeenCalled();
+
+      session.mockResolvedValue(other);
+      const fresh = await recordedForm(undefined, other);
+      expect(fresh.key).not.toBe(previous.key);
+      expect(fresh.form.get('proof')).not.toBe(previous.form.get('proof'));
+      gateway.mockResolvedValueOnce(Response.json(last));
+      adapter.mockResolvedValueOnce(Response.json(receipt));
+      await expect(submitDecision(fresh.form)).resolves.toEqual({
+        kind: 'CONFIRMED',
+        decision: 'APPROVED',
+      });
+      expectReadPaths([detailPath], other);
+      expect(adapter).toHaveBeenCalledTimes(1);
+      const headers = new Headers(adapter.mock.calls[0]![1].headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + other.accessToken);
+      expect(headers.get('x-organization-id')).toBe(authority);
+      expect(headers.get('idempotency-key')).toBe(fresh.key);
     });
 
     it('blocks recovery and earlier proofs after role revocation or a terms change', async () => {

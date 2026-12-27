@@ -1,8 +1,28 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import { currentSession } from '@/server/current-session';
+import { readApproverInbox } from '@/server/rfq-approver-inbox';
+import type { WebSession } from '@/server/session';
+import { actingAccessToken } from '@/test/session-token';
 import { submitDecision, submitDecisionReceipt, submitReview } from './actions';
+import ApprovalsPage from './page';
 import { ReviewForm } from './ReviewForm';
+
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({ WEB_SESSION_SECRET: 'test'.repeat(10) }),
+}));
+jest.mock('@/server/page-context', () => ({
+  pageParamsWithContext: () => ({ kind: 'valid', params: {} }),
+}));
+jest.mock('@/server/rfq-capability', () => ({ rfqEnabled: () => true }));
+jest.mock('@/server/rfq-approver-inbox', () => ({
+  approverInboxHref: () => '/procurement/discovery/approvals',
+  readApproverInbox: jest.fn(),
+}));
 
 jest.mock('./actions', () => ({
   submitReview: jest.fn(),
@@ -15,6 +35,7 @@ const refreshHref = '/procurement/discovery/approvals?refresh=opaque-step&ctx=op
 function renderReview(): void {
   render(
     <ReviewForm
+      scope="fixture-scope"
       csrf="fixture"
       review="sealed"
       refreshLink={<a href={refreshHref}>به‌روزرسانی این گام</a>}
@@ -144,15 +165,190 @@ it('reports a first refusal without claiming a lost review', async () => {
   expectSameReview(1);
 });
 
-async function submitRejection(): Promise<void> {
-  jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
-  renderReview();
+function confirmStep(): void {
   fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(screen.getByRole('button', { name: 'ثبت بررسی این گام' }));
+}
+
+async function draftRejection(): Promise<void> {
+  jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
+  confirmStep();
   fireEvent.click(await screen.findByRole('radio', { name: 'رد این گام' }));
   fireEvent.change(screen.getByRole('textbox'), { target: { value: 'نیاز به بازبینی' } });
+}
+
+async function submitRejection(): Promise<void> {
+  renderReview();
+  await draftRejection();
   fireEvent.click(screen.getByRole('button', { name: 'ثبت تصمیم این گام' }));
 }
+
+describe('review scope', () => {
+  function actor(
+    id: string,
+    role = 'UNION_ADMIN',
+    claims: Record<string, unknown> = {},
+  ): WebSession {
+    return {
+      subject: 'subject',
+      username: 'test',
+      organizationId: 'ORG-A',
+      accessToken: actingAccessToken('ORG-A', [role], { rasta_uid: id, ...claims }),
+      accessTokenExpiresAt: 2000000000,
+      issuedAt: 1900000000,
+      csrfToken: 'fixture',
+      refreshToken: 'test',
+    };
+  }
+  const reviewer = actor('USR-FIRST');
+  const other = actor('USR-SECOND');
+  const step = {
+    approvalId: 'POA_' + '1'.repeat(26),
+    currentStepOrder: 3,
+    refreshHref,
+    review: 'sealed',
+    terms: {
+      organizationId: 'ORG-BUYER',
+      supplierOrganizationId: 'ORG-SUPPLIER',
+      rfqId: 'RFQ_' + '1'.repeat(26),
+      quotationId: 'QOT_' + '2'.repeat(26),
+      rfqVersion: 6,
+      revision: 2,
+      quantity: 3,
+      unitPriceMinor: '9007199254740993',
+      amountMinor: '27021597764222979',
+      rank: 1,
+      tied: true,
+      matrixDigest: 'a'.repeat(64),
+      justification: 'زمان تحویل کوتاه‌تر',
+    },
+  };
+
+  async function page(
+    user = reviewer,
+    item: typeof step | null = step,
+  ): Promise<React.JSX.Element> {
+    jest.mocked(currentSession).mockResolvedValueOnce(user);
+    const returnHref = '/procurement/discovery/approvals';
+    jest
+      .mocked(readApproverInbox)
+      .mockResolvedValueOnce(
+        item
+          ? { kind: 'OK', items: [item], returnHref, nextHref: null, first: false }
+          : { kind: 'FORBIDDEN' },
+      );
+    return ApprovalsPage({ searchParams: Promise.resolve({}) });
+  }
+
+  function expectFreshStep(): void {
+    expect(screen.getByRole<HTMLInputElement>('checkbox').checked).toBe(false);
+    expect(screen.getByRole('button', { name: 'ثبت بررسی این گام' })).toBeTruthy();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(document.querySelector('input[name="proof"]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'پیگیری رسید تصمیم' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'تلاش دوباره برای ثبت بررسی' })).toBeNull();
+    expect(screen.queryByText('تأیید این گام ثبت شد.')).toBeNull();
+    expect(document.body.innerHTML).not.toContain('نیاز به بازبینی');
+  }
+
+  it('discards the previous reviewer’s reason and proof and requires a fresh decision in the same organization', async () => {
+    const { rerender } = render(await page());
+    await draftRejection();
+    const renewed = actor('USR-FIRST', 'UNION_ADMIN', { iat: 1900000100 });
+    rerender(await page(renewed, { ...step, review: 'resealed' }));
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox').value).toBe('نیاز به بازبینی');
+    expect(document.querySelector<HTMLInputElement>('input[name="proof"]')?.value).toBe('recorded');
+
+    rerender(await page(other, { ...step, review: 'resealed' }));
+    expectFreshStep();
+    expectSameReview(1);
+    jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'RECORDED', proof: 'fresh-proof' });
+    jest.mocked(submitDecision).mockResolvedValueOnce({ kind: 'CONFIRMED', decision: 'APPROVED' });
+    confirmStep();
+    fireEvent.click(await screen.findByRole('radio', { name: 'تأیید این گام' }));
+    fireEvent.click(screen.getByRole('button', { name: 'ثبت تصمیم این گام' }));
+    await screen.findByText('تأیید این گام ثبت شد.');
+    expect(Object.fromEntries(jest.mocked(submitReview).mock.calls[1]![0])).toEqual({
+      csrf: 'fixture',
+      review: 'resealed',
+      confirmed: 'yes',
+    });
+    expect(submitDecision).toHaveBeenCalledTimes(1);
+    expect(Object.fromEntries(jest.mocked(submitDecision).mock.calls[0]![0])).toEqual({
+      csrf: 'fixture',
+      proof: 'fresh-proof',
+      decision: 'GRANT',
+    });
+    rerender(await page(reviewer));
+    expectFreshStep();
+    expect(submitDecisionReceipt).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['subject', { ...reviewer, subject: 'another-subject' }, step],
+    ['authority', actor('USR-FIRST', 'ORGANIZATION_ADMIN'), step],
+    ['membership', actor('USR-FIRST', 'UNION_ADMIN', { org_ids: ['ORG-A', 'ORG-B'] }), step],
+    ['CSRF', { ...reviewer, csrfToken: 'rotated' }, step],
+    ['approval step', reviewer, { ...step, currentStepOrder: 4 }],
+    ['terms', reviewer, { ...step, terms: { ...step.terms, revision: 3 } }],
+    [
+      'selection',
+      reviewer,
+      { ...step, refreshHref: refreshHref.replace('opaque-step', 'new-step') },
+    ],
+  ] as const)(
+    'clears an uncertain review and its confirmation after a change of %s',
+    async (_label, user, item) => {
+      const { rerender } = render(await page());
+      jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME' });
+      confirmStep();
+      await confirmedRetry();
+      rerender(await page(user, item));
+      expectFreshStep();
+      expectSameReview(1);
+    },
+  );
+
+  it('drops receipt recovery on reviewer change and revocation without replaying the original decision', async () => {
+    const { rerender } = render(await page());
+    await draftRejection();
+    jest.mocked(submitDecision).mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME' });
+    fireEvent.click(screen.getByRole('button', { name: 'ثبت تصمیم این گام' }));
+    await screen.findByRole('button', { name: 'پیگیری رسید تصمیم' });
+    rerender(await page(reviewer, { ...step, review: 'resealed' }));
+    expect(screen.getByRole('button', { name: 'پیگیری رسید تصمیم' })).toBeTruthy();
+    rerender(await page(other));
+    expectFreshStep();
+    await draftRejection();
+    rerender(await page(actor('USR-SECOND', 'AUDITOR'), null));
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(document.querySelector('input[name="proof"]')).toBeNull();
+    expect(document.body.innerHTML).not.toContain('نیاز به بازبینی');
+    rerender(await page(other));
+    expectFreshStep();
+    expect(submitDecision).toHaveBeenCalledTimes(1);
+    expect(submitDecisionReceipt).not.toHaveBeenCalled();
+  });
+
+  it('ignores a proof returned after a reviewer switch', async () => {
+    let resolveReview!: (result: Awaited<ReturnType<typeof submitReview>>) => void;
+    jest.mocked(submitReview).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveReview = resolve;
+      }),
+    );
+    const { rerender } = render(await page());
+    confirmStep();
+    expectSameReview(1);
+    rerender(await page(other));
+    await act(async () => {
+      resolveReview({ kind: 'RECORDED', proof: 'late-proof' });
+    });
+    expectFreshStep();
+    expectSameReview(1);
+  });
+});
 
 it('offers only the supplied step refresh in the unavailable decision warning without replay', async () => {
   jest.mocked(submitDecision).mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
