@@ -2,11 +2,22 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { ulid } from 'ulid';
-import { ERROR_CODES, ID_PREFIXES, userIdSchema } from '@rasta/contracts';
+import {
+  AUDIT_EVENT_RECORDED,
+  AUDIT_EVENT_RECORDED_VERSION,
+  AUDIT_TRAIL_TOPIC,
+  auditTrailPayloadSchemaV1,
+  ERROR_CODES,
+  ID_PREFIXES,
+  parseEnvelope,
+  userIdSchema,
+} from '@rasta/contracts';
 import {
   RastaError,
   InternalTokenService,
+  allocateStreamSeqSql,
   assertRolesAdmitted,
+  buildOutboxRow,
   getContext,
   getOrganizationId,
   runUnscoped,
@@ -66,7 +77,11 @@ import {
   compensationRequest,
   lockPurchaseCompensation,
   type PurchaseCompensationAudit,
+  type PurchaseCompensationEffect,
+  type PurchaseCompensationEntry,
+  type PurchaseCompensationRequest,
   type PurchaseCompensationResult,
+  type PurchaseCompensationTransactionResult,
 } from './purchase-compensation';
 import {
   type PersonalPurchaseBreakdown,
@@ -870,63 +885,150 @@ export class RewardService {
     );
   }
 
-  /** Internal recovery of previously posted purchase grants. Never run on a member read. */
+  private purchaseReversalClaim(
+    request: unknown,
+  ): PurchaseCompensationRequest | 'DISABLED' | 'SOURCE_UNCONFIRMED' {
+    const mode = this.env.ECONOMIC_PURCHASE_REWARD_MODE;
+    if (!this.purchaseOwner || (mode !== 'RESERVE' && mode !== 'POINTS')) return 'DISABLED';
+    const claim = compensationRequest.safeParse(request);
+    // Envelope provenance gives a user precedence over the service actor.
+    if (!claim.success || getContext().userId) return 'SOURCE_UNCONFIRMED';
+    return claim.data;
+  }
+
+  /**
+   * Settlement calls this after journaling and marking the case APPLIED, under
+   * the tenant's economic SYSTEM context. The caller owns commit and must abort
+   * on SOURCE_UNCONFIRMED or a thrown error. COMPENSATED is provisional until
+   * commit. Partial coverage, no grants and replay leave rewards unchanged.
+   */
+  async reconcilePurchaseReversalInTransaction(
+    tx: ExtendedPrismaClient,
+    request: unknown,
+  ): Promise<PurchaseCompensationTransactionResult> {
+    const claim = this.purchaseReversalClaim(request);
+    if (typeof claim === 'string') return claim;
+    try {
+      const effect = await this.offsetPurchaseGrants(tx, claim);
+      if (typeof effect === 'string') return effect;
+      await this.auditPurchaseCompensation(tx, effect);
+      return 'COMPENSATED';
+    } catch {
+      // A returned failure could commit the offsets without their evidence.
+      throw RastaError.upstreamUnavailable(SERVICE_NAME);
+    }
+  }
+
+  /** Compatibility helper for isolated recovery fixtures. */
   async reconcilePurchaseReversal(
     request: unknown,
     appendAudit: PurchaseCompensationAudit,
   ): Promise<PurchaseCompensationResult> {
-    const mode = this.env.ECONOMIC_PURCHASE_REWARD_MODE;
-    if (!this.purchaseOwner || (mode !== 'RESERVE' && mode !== 'POINTS')) return 'DISABLED';
-    const claim = compensationRequest.safeParse(request);
-    if (!claim.success) return 'SOURCE_UNCONFIRMED';
+    const claim = this.purchaseReversalClaim(request);
+    if (typeof claim === 'string') return claim;
     if (typeof appendAudit !== 'function') return 'UPSTREAM_UNAVAILABLE';
     try {
       return await this.prisma.transaction(async (tx) => {
-        const plan = await lockPurchaseCompensation(tx, claim.data);
-        if (typeof plan === 'string') return plan;
-        const { organizationId, orderId, userId, grants, points } = plan;
-        const balance = await this.lockBalance(tx, organizationId, userId);
-        if (balance.totalPoints < points) return 'SOURCE_UNCONFIRMED';
-
-        // A sibling case and a redelivery share the same immutable award key.
-        // An unexpected conflict must roll back every line in this batch.
-        const inserted = await tx.$executeRaw`
-          INSERT INTO reward_purchase_reservation_compensation_detail
-            (organization_id, trigger_event, source_reference, rule_id,
-             reserved_points, compensation_points)
-          SELECT ${organizationId}, ${PURCHASE_TRIGGER}, ${orderId}, d.rule_id, d.points, -d.points
-            FROM unnest(${grants.map((g) => g.ruleId)}::text[], ${grants.map((g) => g.points)}::integer[])
-              AS d(rule_id, points)
-          ON CONFLICT (organization_id, trigger_event, source_reference, rule_id) DO NOTHING
-        `;
-        if (inserted !== grants.length) throw new Error('UPSTREAM_UNAVAILABLE');
-        const totalPoints = balance.totalPoints - points;
-        const at = new Date();
-        const { levelId } = await this.applyLevel(
-          tx,
-          organizationId,
-          userId,
-          totalPoints,
-          balance.levelId,
-          0n,
-          at,
-          'reversal',
-        );
-        const audited = await appendAudit(tx, {
-          ...plan,
-          actor: SERVICE_NAME,
-          correlationId: getContext().correlationId,
-          occurredAt: at.toISOString(),
-          totalPoints,
-          previousLevelId: balance.levelId,
-          levelId,
-        });
-        if (audited !== 1) throw new Error('UPSTREAM_UNAVAILABLE');
+        const effect = await this.offsetPurchaseGrants(tx, claim);
+        if (typeof effect === 'string') return effect;
+        if ((await appendAudit(tx, effect)) !== 1)
+          throw RastaError.upstreamUnavailable(SERVICE_NAME);
         return 'COMPENSATED';
       });
     } catch {
       return 'UPSTREAM_UNAVAILABLE';
     }
+  }
+
+  private async offsetPurchaseGrants(
+    tx: ExtendedPrismaClient,
+    claim: PurchaseCompensationRequest,
+  ): Promise<PurchaseCompensationEffect> {
+    const plan = await lockPurchaseCompensation(tx, claim);
+    if (typeof plan === 'string') return plan;
+    const { organizationId, orderId, userId, grants, points } = plan;
+    const balance = await this.lockBalance(tx, organizationId, userId);
+    if (balance.totalPoints < points) return 'SOURCE_UNCONFIRMED';
+
+    // A sibling case and a redelivery share the same immutable award key.
+    // An unexpected conflict must roll back every line in this batch.
+    const inserted = await tx.$executeRaw`
+      INSERT INTO reward_purchase_reservation_compensation_detail
+        (organization_id, trigger_event, source_reference, rule_id,
+         reserved_points, compensation_points)
+      SELECT ${organizationId}, ${PURCHASE_TRIGGER}, ${orderId}, d.rule_id, d.points, -d.points
+        FROM unnest(${grants.map((g) => g.ruleId)}::text[], ${grants.map((g) => g.points)}::integer[])
+          AS d(rule_id, points)
+      ON CONFLICT (organization_id, trigger_event, source_reference, rule_id) DO NOTHING
+    `;
+    if (inserted !== grants.length) throw RastaError.upstreamUnavailable(SERVICE_NAME);
+    const totalPoints = balance.totalPoints - points;
+    const at = new Date();
+    const { levelId } = await this.applyLevel(
+      tx,
+      organizationId,
+      userId,
+      totalPoints,
+      balance.levelId,
+      0n,
+      at,
+      'reversal',
+    );
+    return {
+      ...plan,
+      actor: SERVICE_NAME,
+      correlationId: getContext().correlationId,
+      occurredAt: at.toISOString(),
+      totalPoints,
+      previousLevelId: balance.levelId,
+      levelId,
+    };
+  }
+
+  private async auditPurchaseCompensation(
+    tx: ExtendedPrismaClient,
+    entry: PurchaseCompensationEntry,
+  ): Promise<void> {
+    const { organizationId, reversalId, totalPoints, points, previousLevelId, levelId } = entry;
+    const resourceType = 'PurchaseRewardCompensation';
+    const payload = {
+      organizationId,
+      actor: { type: 'SERVICE', id: entry.actor, roles: ['SYSTEM'] },
+      action: 'reward.purchase.compensate',
+      resourceType,
+      resourceId: reversalId,
+      outcome: 'SUCCESS',
+      changes: [
+        { field: 'totalPoints', from: totalPoints + points, to: totalPoints },
+        ...(previousLevelId === levelId
+          ? []
+          : [{ field: 'levelId', from: previousLevelId, to: levelId }]),
+      ],
+    };
+    const partitionKey = `${organizationId}:${entry.orderId}`;
+    const streamSeq = await allocateStreamSeqSql(tx, AUDIT_TRAIL_TOPIC, partitionKey);
+    const row = buildOutboxRow(
+      {
+        aggregateType: resourceType,
+        aggregateId: reversalId,
+        eventName: AUDIT_EVENT_RECORDED,
+        eventVersion: AUDIT_EVENT_RECORDED_VERSION,
+        topic: AUDIT_TRAIL_TOPIC,
+        organizationId,
+        occurredAt: new Date(entry.occurredAt),
+        payload,
+        partitionKey,
+        streamSeq,
+        streamKey: partitionKey,
+      },
+      { producer: SERVICE_NAME, producerVersion: this.env.SERVICE_VERSION },
+    );
+    const envelope = parseEnvelope(row.payload, auditTrailPayloadSchemaV1);
+    const inserted = await tx.outboxMessage.create({
+      data: { ...row, payload: envelope },
+      select: { id: true },
+    });
+    if (inserted.id !== row.id) throw RastaError.upstreamUnavailable(SERVICE_NAME);
   }
 
   // The legacy worker subscribes to both fleet and maintenance. Neither is
@@ -1731,7 +1833,7 @@ export class RewardService {
         data: {
           totalPoints,
           levelId,
-          lifetimeCreditMinor: { increment: creditDeltaMinor },
+          ...(cause === 'grant' ? { lifetimeCreditMinor: { increment: creditDeltaMinor } } : {}),
         },
       }),
     );

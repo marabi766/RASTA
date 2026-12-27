@@ -29,6 +29,7 @@ import {
 } from '../order/dto';
 import {
   cataloguePageSchema,
+  comparisonOffersQuerySchema,
   comparisonPageSchema,
   createOfferSchema,
   createProductSchema,
@@ -139,7 +140,7 @@ const QUERY_SCHEMAS: Record<string, JsonSchema> = {
   'GET /v1/orders': toJsonSchema(listOrdersQuerySchema),
   'GET /v1/offers': toJsonSchema(listOwnOffersQuerySchema),
   'GET /v1/products': toJsonSchema(searchProductsQuerySchema),
-  'GET /v1/products/{id}/offers': toJsonSchema(searchProductsQuerySchema),
+  'GET /v1/products/{id}/offers': toJsonSchema(comparisonOffersQuerySchema),
   'GET /v1/returns': toJsonSchema(listReturnsQuerySchema),
 };
 
@@ -206,7 +207,7 @@ const ERRORS: Record<string, readonly number[]> = {
   'POST /v1/orders/{id}/disputes/resolve': WRITE,
   'POST /v1/orders/{id}/cancel': WRITE,
   'POST /v1/orders/{id}/reviews': WRITE,
-  'GET /v1/products': COMMON,
+  'GET /v1/products': [...COMMON, 400],
   'GET /v1/products/{id}/offers': READ_ONE,
   'POST /v1/products': WRITE,
   'GET /v1/offers': [...COMMON, 400],

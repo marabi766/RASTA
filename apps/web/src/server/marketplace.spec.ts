@@ -82,6 +82,10 @@ const PRODUCT = {
 
 const TRUNCATED_PAGE = '{"correlationId":"sample-untrusted-id","items":[{"name":"sample-private';
 
+function cursorFor(id: string): string {
+  return `${id}.${'a'.repeat(64)}`;
+}
+
 describe('seller catalogue choices', () => {
   const seller = { ...SESSION, accessToken: actingAccessToken('ORG_1', ['SUPPLIER']) };
   const products = Array.from({ length: 101 }, (_, index) => ({
@@ -106,7 +110,7 @@ describe('seller catalogue choices', () => {
     const items = products.slice(0, 100);
     const id = 'PRD-BRAKE';
     items[99] = { ...PRODUCT, id, sku: 'SKU-100' };
-    const { impl, urls } = answering({ items });
+    const { impl, urls } = answering({ items, nextCursor: cursorFor(id) });
     const result = await withFetch(impl, () => searchCatalogueChoices(seller, id, 100));
     expect(urls).toEqual(['http://gateway.test:3000/v1/products?q=PRD-BRAKE&limit=100']);
     expect(result).toEqual({
@@ -143,6 +147,81 @@ describe('seller catalogue choices', () => {
 });
 
 describe('searching the catalogue', () => {
+  const items = Array.from({ length: 25 }, (_, index) => ({
+    ...PRODUCT,
+    id: `PRD_${index + 2}`,
+    sku: `SKU-${index + 2}`,
+    offers: [],
+  }));
+  const cursor = cursorFor('PRD_26');
+
+  it('continues the same tenant search and preserves the exact price and availability', async () => {
+    const filters = { q: 'شیلنگ + بست', category: 'PARTS', sort: 'PRICE_DESC', limit: 25 } as const;
+    const first = answering({ items, nextCursor: cursor });
+    const page = await withFetch(first.impl, () => searchProducts(SESSION, filters));
+    expect(page).toStrictEqual({ kind: 'OK', data: { items, nextCursor: cursor } });
+    const last = {
+      items: [{ ...PRODUCT, offers: [{ ...OFFER, unitPriceMinor: '9007199254740997' }] }],
+      nextCursor: null,
+    };
+    const next = answering(last);
+    const organizations: (string | null)[] = [];
+    const result = await withFetch(
+      async (url, init) => {
+        organizations.push(new Headers(init?.headers).get('x-organization-id'));
+        return next.impl(url, init);
+      },
+      () => searchProducts(SESSION, { ...filters, cursor }),
+    );
+    expect(organizations).toEqual([SESSION.organizationId]);
+    const expected = new URL(first.urls[0]!);
+    expected.searchParams.set('cursor', cursor);
+    expect(next.urls).toEqual([expected.href]);
+    expect(Object.fromEntries(expected.searchParams)).toEqual({ ...filters, limit: '25', cursor });
+    expect(result).toStrictEqual({ kind: 'OK', data: last });
+  });
+
+  it.each(['', 'PRD_1', cursorFor('x'.repeat(65)), cursor + '&q=sample-private'])(
+    'rejects malformed input before sending a gateway request (case %#)',
+    async (invalid) => {
+      const { impl, urls } = answering({ items: [] });
+      const result = await withFetch(impl, () => searchProducts(SESSION, { cursor: invalid }));
+      expect(urls).toHaveLength(0);
+      expect(result).toStrictEqual({
+        kind: 'UNAVAILABLE',
+        status: 400,
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
+  it('does not retry a refused cursor as a first page or reflect the error body', async () => {
+    const { impl, urls } = answering({ code: 'VALIDATION_FAILED', message: cursor }, 400);
+    const result = await withFetch(impl, () => searchProducts(SESSION, { cursor }));
+    expect(urls).toHaveLength(1);
+    expect(result).toStrictEqual({
+      kind: 'UNAVAILABLE',
+      status: 400,
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    ['missing continuation field', { items: [PRODUCT] }],
+    ['repeated anchor', { items: [items.at(-1)], nextCursor: null }],
+    ['duplicate products', { items: [PRODUCT, PRODUCT], nextCursor: null }],
+    ['unusable cursor', { items: [PRODUCT], nextCursor: 'sample-private' }],
+    ['short page with a cursor', { items: [PRODUCT], nextCursor: cursorFor(PRODUCT.id) }],
+    [
+      'wrong last product',
+      { items: [PRODUCT, ...items.slice(0, -1)], nextCursor: cursorFor(PRODUCT.id) },
+    ],
+  ] as const)('rejects a malformed continuation with %s', async (_, body) => {
+    const { impl } = answering(body);
+    const result = await withFetch(impl, () => searchProducts(SESSION, { cursor }));
+    expect(result).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
   it('sends only the filters the caller set', async () => {
     const { impl, urls } = answering({ items: [PRODUCT] });
     await withFetch(impl, () => searchProducts(SESSION, { q: 'شیلنگ', category: 'PARTS' }));

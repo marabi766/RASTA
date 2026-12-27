@@ -95,6 +95,12 @@ const dispatchQueue = `${supplierQueues}[href*="&status=CONFIRMED&"]`;
 const receiptQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=BUYER&"]';
 const outboundQueue = '[aria-labelledby="home-shortcuts"] a[href^="/inventory/shipments/"]';
 const originPath = '/v1/shipments?limit=20&side=origin';
+const directoryA = '/v1/suppliers?limit=20&organizationId=ORG-A';
+const directoryB = '/v1/suppliers?limit=20&organizationId=ORG-B';
+const buyerOrdersRead = '/v1/orders?role=BUYER&limit=20';
+const sellerReads = ['/v1/orders?role=SUPPLIER&limit=20', '/v1/offers'];
+const buyerSearch = [buyerOrdersRead, directoryA];
+const sellerSearch = [...sellerReads, directoryA];
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
 const evaluatedRfqs = `${buyer}&status=EVALUATED`;
@@ -107,7 +113,7 @@ const journey = (href: string): boolean =>
 async function portal(
   actor: WebSession,
   expected: readonly string[],
-  searchScope?: 'BUYER' | 'SUPPLIER' | 'RFQ',
+  searchPaths?: readonly string[],
   additionalHomeReads: readonly string[] = [],
 ): Promise<{ entries: SearchEntry[]; home: HTMLElement }> {
   mockSession = actor;
@@ -116,13 +122,15 @@ async function portal(
   const { loadSearchCatalog } = await import('./search/catalog');
   const { portalNavForSession } = await import('@/server/portal-nav');
   const sellerLinks = (href: string): boolean => href === offers || href === registration;
-  expect(portalNavForSession(actor).map(({ href }) => href).filter(sellerLinks)).toEqual(
-    expected.filter(sellerLinks),
-  );
-  const { callGateway } = await import('@/server/gateway');
+  expect(
+    portalNavForSession(actor)
+      .map(({ href }) => href)
+      .filter(sellerLinks),
+  ).toEqual(expected.filter(sellerLinks));
+  const { callGateway, callGatewayWrite } = await import('@/server/gateway');
   const { RETURNS_PER_PAGE } = await import('@/server/returns');
   const gateway = jest.mocked(callGateway);
-  if (searchScope) expect(gateway).not.toHaveBeenCalled();
+  if (searchPaths !== undefined) expect(gateway).not.toHaveBeenCalled();
   const beforeHome = gateway.mock.calls.length;
   const seller = expected.includes(offers);
   const { canPlaceOrder } = await import('@/server/place-order');
@@ -132,14 +140,20 @@ async function portal(
     ...(seller ? [`/v1/returns?role=SUPPLIER&limit=${RETURNS_PER_PAGE}&status=REQUESTED`] : []),
     ...(buyerReturns ? [`/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED`] : []),
   ];
-  returnReads.forEach(() => gateway.mockResolvedValueOnce({
-    data: { items: [], nextCursor: null }, correlationId: 'home-returns',
-  }));
+  returnReads.forEach(() =>
+    gateway.mockResolvedValueOnce({
+      data: { items: [], nextCursor: null },
+      correlationId: 'home-returns',
+    }),
+  );
   const home = document.createElement('div');
   home.innerHTML = renderToStaticMarkup(await HomePage());
   const homeReads = [...returnReads, ...additionalHomeReads];
-  expect(gateway.mock.calls.slice(beforeHome).map(([{ path, credential }]) => [path, credential.organizationId]))
-    .toEqual(homeReads.map(path => [path, actor.organizationId]));
+  expect(
+    gateway.mock.calls
+      .slice(beforeHome)
+      .map(([{ path, credential }]) => [path, credential.organizationId]),
+  ).toEqual(homeReads.map((path) => [path, actor.organizationId]));
   expect(home.querySelectorAll(lowStockQueue)).toHaveLength(seller ? 1 : 0);
   const returns = home.querySelector('[aria-labelledby="home-shortcuts"] a[href^="/returns?"]');
   if (seller) expect(returns?.textContent).toContain('(۰)');
@@ -149,25 +163,37 @@ async function portal(
       journey,
     );
   // Verify catalog reads separately from requests made when following a shortcut.
-  const searchPaths: string[] = [];
-  if (searchScope) {
+  const directoryPath = `/v1/suppliers?limit=20&organizationId=${actor.organizationId}`;
+  if (searchPaths !== undefined) {
     gateway.mockClear();
-    if (searchScope === 'RFQ') {
-      if (expected.includes(buyer)) searchPaths.push('/v1/rfqs?side=BUYER&limit=20');
-    } else {
-      const { ORDERS_PER_PAGE } = await import('@/server/orders');
-      searchPaths.push(`/v1/orders?role=${searchScope}&limit=${ORDERS_PER_PAGE}`);
-      if (expected.includes(offers)) searchPaths.push('/v1/offers');
-    }
-    searchPaths.forEach(() => gateway.mockResolvedValueOnce({
-      data: { items: [], nextCursor: null },
-      correlationId: 'search-catalog',
-    }));
+    searchPaths.forEach((path) =>
+      gateway.mockResolvedValueOnce({
+        data: { items: [], nextCursor: null, ...(path === directoryPath && { hasMore: false }) },
+        correlationId: 'search-catalog',
+      }),
+    );
   }
-  const { entries } = await loadSearchCatalog(actor);
-  if (searchScope) {
-    expect(gateway.mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]))
-      .toEqual(searchPaths.map(path => [path, actor.organizationId]));
+  const { entries, recordCoverage } = await loadSearchCatalog(actor);
+  if (searchPaths !== undefined) {
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+    expect(
+      gateway.mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]),
+    ).toEqual(searchPaths.map((path) => [path, actor.organizationId]));
+    const directory = recordCoverage.find(({ group }) => group === 'supplier');
+    const link = entries.find(({ id }) => id === '/suppliers');
+    if (searchPaths.includes(directoryPath)) {
+      expect(link?.href).toMatch(/^\/suppliers\?ctx=[A-Za-z0-9_-]+$/);
+      expect(directory).toMatchObject({
+        state: 'READY',
+        count: 0,
+        limited: false,
+        href: link?.href,
+      });
+    } else {
+      expect(directory).toBeUndefined();
+      expect(link).toBeUndefined();
+      expect(entries).not.toContainEqual(expect.objectContaining({ group: 'supplier' }));
+    }
     gateway.mockClear();
   }
   const hrefs = entries.map(({ href }) => href).filter(journey);
@@ -199,7 +225,12 @@ it.each([
   { modules: ['parts', 'procurement', 'rfq'], links: [...selling, ...grouped, supplier] },
 ])('agrees across sidebar, home and search with $modules', async ({ modules, links }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
-  const { entries, home } = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
+  const searchPaths = modules.includes('parts') ? [buyerOrdersRead, ...sellerSearch] : [directoryA];
+  const { entries, home } = await portal(
+    session(['PROCUREMENT_USER', 'SUPPLIER']),
+    links,
+    searchPaths,
+  );
   expect(Array.from(home.querySelectorAll(supplierQueues), link => link.getAttribute('aria-label')))
     .toEqual(modules.includes('parts') ? ['سفارش‌های در انتظار تأیید فروشنده', 'سفارش‌های آمادهٔ ارسال'] : []);
   expect(home.querySelectorAll(receiptQueue)).toHaveLength(modules.includes('parts') ? 1 : 0);
@@ -244,7 +275,9 @@ it.each([
     modules: ['procurement', 'rfq'],
   });
   const actor = session(roles);
-  const { entries, home } = await portal(actor, [...grouped, link], 'RFQ');
+  const searchPaths =
+    side === 'BUYER' ? ['/v1/rfqs?side=BUYER&limit=20', directoryA] : [directoryA];
+  const { entries, home } = await portal(actor, [...grouped, link], searchPaths);
   const [entry] = searchEntries(entries, 'RFQ');
   const href = status ? home.querySelector(publishedQueue)?.getAttribute('href') : entry?.href;
   if (!href) throw new Error('Missing RFQ navigation');
@@ -314,7 +347,11 @@ it.each([
   };
   const { callGateway } = await import('@/server/gateway');
   const { ORDERS_PER_PAGE } = await import('@/server/orders');
-  const { home } = await portal(actor, isBuyer ? purchase : selling, isBuyer ? 'BUYER' : 'SUPPLIER');
+  const { home } = await portal(
+    actor,
+    isBuyer ? purchase : selling,
+    isBuyer ? buyerSearch : sellerSearch,
+  );
   expect(home.querySelector(isBuyer ? supplierQueues : receiptQueue)).toBeNull();
   const link = home.querySelector(selector);
   expect(link?.getAttribute('aria-label')).toBe(label);
@@ -369,7 +406,11 @@ it.each([
   expect(other.textContent).toContain('این پیوند برای سازمان فعلی معتبر نیست');
   expect(other.textContent).not.toContain(order.id);
   expect(other.textContent).not.toContain('۵۰٬۰۰۰');
-  const switchedHome = (await portal(switched, isBuyer ? selling : purchase)).home;
+  const { home: switchedHome } = await portal(
+    switched,
+    isBuyer ? selling : purchase,
+    isBuyer ? [...sellerReads, directoryB] : [buyerOrdersRead, directoryB],
+  );
   expect(switchedHome.querySelector(selector)).toBeNull();
 });
 
@@ -382,7 +423,7 @@ it('opens low stock only for the seller organization that issued the shortcut', 
       org_roles: ['ORG-A:SUPPLIER', 'ORG-B:SUPPLIER'],
     }),
   };
-  const { home } = await portal(actor, selling, 'SUPPLIER');
+  const { home } = await portal(actor, selling, sellerSearch);
   const link = home.querySelector(lowStockQueue);
   expect(link?.getAttribute('aria-label')).toBe('کمبود موجودی قطعات');
   const href = link?.getAttribute('href') ?? '';
@@ -417,7 +458,7 @@ it('opens low stock only for the seller organization that issued the shortcut', 
 it('takes a supplier to its own offer editor with the provider disclosure', async () => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
   const actor = session(['SUPPLIER']);
-  const { entries, home } = await portal(actor, selling, 'SUPPLIER');
+  const { entries, home } = await portal(actor, selling, sellerSearch);
   const title = 'پیشنهادهای فروش سازمان';
   expect(
     home.querySelector(`[aria-labelledby="home-shortcuts"] a[href="${offers}"]`)?.textContent,
@@ -467,7 +508,7 @@ it('takes a supplier to its own offer editor with the provider disclosure', asyn
 it('takes a seller from registration to the confirmed product in its own offer editor', async () => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
   const [actor, switched] = switchingSessions('SUPPLIER');
-  const { home, entries } = await portal(actor, selling, 'SUPPLIER');
+  const { home, entries } = await portal(actor, selling, sellerSearch);
   const title = 'ثبت کالا یا خدمت جدید';
   const link = home.querySelector<HTMLAnchorElement>(`nav a[href="${registration}"]`);
   if (!link) throw new Error('Missing product registration link');
@@ -924,7 +965,7 @@ it.each(['insurance', 'inventory'])(
       const { callGateway } = await import('@/server/gateway');
       jest.mocked(callGateway).mockResolvedValueOnce({ data: { items: [] }, correlationId: 'shipments' });
     }
-    const { entries, home } = await portal(actor, [], undefined, inventory ? [originPath] : []);
+    const { entries, home } = await portal(actor, [], [], inventory ? [originPath] : []);
     expect(home.querySelector(outboundQueue)).toBeNull();
     const excluded = [
       'drivers', 'usage', 'maintenance', 'fleet-insights', 'projects', 'tenders',
@@ -943,6 +984,29 @@ it.each(['insurance', 'inventory'])(
     expect(searchEntries(entries, 'انبار نخست')).toHaveLength(inventory ? 1 : 0);
   },
 );
+
+it('does not carry supplier directory access across an organization switch', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+    provinceId: 'sample',
+    modules: ['procurement'],
+  });
+  const actor = {
+    ...session(['DRIVER']),
+    accessToken: actingAccessToken('ORG-B', ['SUPPLIER'], {
+      org_ids: ['ORG-A', 'ORG-B'],
+      org_roles: ['ORG-A:DRIVER', 'ORG-B:SUPPLIER'],
+    }),
+  };
+  const seller = { ...actor, organizationId: 'ORG-B' };
+  const { entries } = await portal(seller, [], [directoryB]);
+  const href = entries.find(({ id }) => id === '/suppliers')?.href;
+  if (!href) throw new Error('Missing supplier directory link');
+  const params = Object.fromEntries(new URL(href, 'https://portal.test').searchParams);
+  const { pageParamsWithContext } = await import('@/server/page-context');
+  expect(await pageParamsWithContext(seller, params)).toEqual({ kind: 'valid', params: {} });
+  await portal(actor, [], []);
+  expect(await pageParamsWithContext(actor, params)).toEqual({ kind: 'rejected', params: {} });
+});
 
 it('keeps the existing journeys usable in a build without discovery pages', async () => {
   process.env.WEB_HAS_DISCOVERY_PAGES = 'false';
@@ -1026,7 +1090,7 @@ describe('discovery with configured procurement roles', () => {
 
 it('excludes oversight and platform roles from confidential discovery even with tenant grants', async () => {
   const roles = ['PROCUREMENT_USER', 'SUPPLIER'];
-  await portal(session([...roles, 'AUDITOR']), []);
+  await portal(session([...roles, 'AUDITOR']), [], []);
   await portal(session(roles, ['SYSTEM_ADMIN']), selling);
 });
 
@@ -1208,7 +1272,7 @@ it('drops stale links, counts, records, tabs and cursors when switching organiza
 
 it('offers help when only personal links remain available', async () => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
-  const { home } = await portal(session(['AUDITOR', 'PROCUREMENT_USER']), []);
+  const { home } = await portal(session(['AUDITOR', 'PROCUREMENT_USER']), [], []);
   expect(home.querySelector('#organization-actions')).toBeNull();
   expect(home.textContent).toContain('در این سازمان کاری برای شما در دسترس نیست');
   expect(home.querySelector('a[href="/help"]')).not.toBeNull();

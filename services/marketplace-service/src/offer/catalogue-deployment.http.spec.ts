@@ -186,6 +186,24 @@ describe('catalogue deployment access', () => {
     expectNoEffects();
   });
 
+  it.each([
+    ['/v1/products', ''],
+    ['/v1/products', 'PRD_TEST'],
+    ['/v1/products', `${'a'.repeat(65)}.${'0'.repeat(64)}`],
+    ['/v1/products', `PRD_TEST.${'0'.repeat(64)}`],
+    ['/v1/products/PRD_TEST/offers', `PRD_TEST.${'0'.repeat(64)}`],
+  ])('rejects invalid continuation on %s before storage (%#)', async (path, cursor) => {
+    env.RASTA_PROVINCE_PROFILE = enabled;
+    const response = await request(app.getHttpServer())
+      .get(path)
+      .query({ cursor })
+      .set('Authorization', 'Bearer ' + buyer)
+      .expect(400);
+    expect(response.body.code).toBe('VALIDATION_FAILED');
+    if (cursor) expect(JSON.stringify(response.body)).not.toContain(cursor);
+    expectNoEffects();
+  });
+
   describe.each([
     { command: 'draft', method: 'post', path: '/v1/offers', body: offer },
     { command: 'publish', method: 'post', path: '/v1/offers', body: { ...offer, publish: true } },
