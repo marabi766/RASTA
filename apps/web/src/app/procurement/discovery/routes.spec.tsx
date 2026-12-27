@@ -693,6 +693,33 @@ it.each(['OPEN', undefined])(
   },
 );
 
+it('keeps only the grouped list cursor through issued RFQ detail and buyer review', async () => {
+  const ctx = pageContext(buyer);
+  const path = '/procurement/discovery';
+  const listCursor = 'AGG-2+&review=1#test';
+  answer(issued);
+  answer({ items: [], nextCursor: null });
+  const windowHtml = await aggregation({
+    ctx,
+    listCursor,
+    contributions: '1',
+    cursor: 'DMD-2',
+  });
+  const selected = linkQuery(windowHtml, path + '/' + rfq.id);
+  expect(selected).toEqual({ side: 'BUYER', from: 'aggregations', cursor: listCursor, ctx });
+  answer(rfq);
+  const html = await detail({ ...selected, returnTo: '//foreign.test', note: 'private-note' });
+  expect(html).not.toMatch(/foreign\.test|private-note|sealed-marker|DMD-2/);
+  const review = linkQuery(html, path + '/' + rfq.id);
+  expect(review).toEqual({ ...selected, review: '1' });
+  expect(gateway).toHaveBeenCalledTimes(3);
+  answer(rfq);
+  answer({ rfqId: rfq.id, count: 0, opened: false, items: [] });
+  const reviewed = await detail(review);
+  expect(linkQuery(reviewed, path)).toEqual({ view: 'aggregations', cursor: listCursor, ctx });
+  expect(gateway).toHaveBeenCalledTimes(5);
+});
+
 it('discards untagged list and member state on a bare window read', async () => {
   answer(windowRecord);
   const html = await aggregation({
@@ -855,6 +882,31 @@ it('keeps a configured issuer without a demand grant on the buyer side and hides
   expect(await detail()).not.toContain('AGG-1');
   await expect(aggregation()).rejects.toThrow('not found');
   expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+it('drops a grouped return after losing the demand grant while retaining buyer access', async () => {
+  mockDemandRoles = 'FLEET_MANAGER';
+  process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+  const issuer = member('ORG-A', 'OPERATOR');
+  session.mockResolvedValue(issuer);
+  const ctx = pageContext(issuer);
+  answer(rfq);
+  const html = await detail({ ctx, side: 'BUYER', from: 'aggregations', cursor: 'AGG-2' });
+  expect(linkQuery(html, '/procurement/discovery')).toEqual({ view: 'buyer', ctx });
+  expect(html).not.toMatch(/AGG-1|AGG-2|from=aggregations|sealed-marker/);
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it('never restores a grouped return on supplier detail even with a demand grant', async () => {
+  const actor = member('ORG-B', 'PROCUREMENT_USER', 'SUPPLIER');
+  session.mockResolvedValue(actor);
+  const ctx = pageContext(actor);
+  answer(rfq);
+  answerNoQuotation();
+  const html = await detail({ ctx, side: 'SUPPLIER', from: 'aggregations', cursor: 'AGG-2' });
+  expect(linkQuery(html, '/procurement/discovery')).toEqual({ view: 'supplier', ctx });
+  expect(html).not.toMatch(/AGG-1|AGG-2|from=aggregations|sealed-marker/);
+  expectSupplierDetailReads(0);
 });
 
 it('keeps windows and supplier access but excludes suppliers from RFQ buyer views', async () => {

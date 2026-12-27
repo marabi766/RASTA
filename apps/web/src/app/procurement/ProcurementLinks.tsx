@@ -3,24 +3,56 @@ import { Identifier } from '@/ui';
 import { contextHref } from '@/lib/page-context';
 import type { RfqDiscovery, RfqSide } from '@/server/rfqs';
 
+type RfqListOrigin =
+  | { from?: undefined; status?: RfqDiscovery['status']; cursor?: string }
+  | { from: 'aggregations'; status?: 'OPEN'; cursor?: string };
+
 export function rfqHref(
   context: string,
   id: string,
   side: RfqSide,
-  { status, cursor }: { status?: RfqDiscovery['status']; cursor?: string } = {},
+  origin: RfqListOrigin = {},
 ): string {
   return contextHref(context, `/procurement/discovery/${encodeURIComponent(id)}`, {
     side,
-    status,
-    cursor,
+    from: origin.from,
+    status: origin.status,
+    cursor: origin.cursor,
   });
 }
 
-export type AggregationOrigin = {
-  context: string;
+export type AggregationListState = {
   status?: 'OPEN';
   listCursor?: string;
 };
+
+export type AggregationOrigin = AggregationListState & { context: string };
+
+export function IssuedRfqLink({
+  id,
+  context,
+  listOrigin,
+}: {
+  id: string;
+  context: string;
+  listOrigin?: AggregationListState;
+}): React.JSX.Element {
+  const href = rfqHref(
+    context,
+    id,
+    'BUYER',
+    listOrigin && {
+      from: 'aggregations',
+      status: listOrigin.status,
+      cursor: listOrigin.listCursor,
+    },
+  );
+  return (
+    <Link className="underline" href={href}>
+      مشاهده استعلام <Identifier>{id}</Identifier>
+    </Link>
+  );
+}
 
 export function aggregationHref(
   id: string,

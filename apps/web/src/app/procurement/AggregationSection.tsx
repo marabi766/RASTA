@@ -1,4 +1,3 @@
-import Link from 'next/link';
 import { Fact, formatCount, ProcurementTime } from './ProcurementFacts';
 import { ProcurementReadError } from './ProcurementReadError';
 import { EmptyState, Identifier, IsolatedText, NoAccessState, Section, StatusBadge } from '@/ui';
@@ -6,7 +5,7 @@ import { toPersianDigits } from '@/lib/format';
 import { aggregationStatusLabel, shortfallPolicyLabel } from '@/lib/labels';
 import { ownText } from '@/lib/own-key';
 import type { AggregationRecord, ReadResult } from '@/server/demands';
-import { AggregationLink, rfqHref } from './ProcurementLinks';
+import { AggregationLink, type AggregationListState, IssuedRfqLink } from './ProcurementLinks';
 
 const progress: Record<AggregationRecord['status'], string> = {
   OPEN: 'نتیجه پس از پایان پنجره ثبت می‌شود. رسیدن به آستانه به‌تنهایی به معنای صدور استعلام نیست.',
@@ -21,11 +20,13 @@ export function AggregationSection({
   result,
   context,
   allowBuyerRfq,
+  listOrigin,
   embedded = false,
 }: {
   result: ReadResult<AggregationRecord> | null;
   context: string;
   allowBuyerRfq: boolean;
+  listOrigin?: AggregationListState;
   embedded?: boolean;
 }): React.JSX.Element | null {
   if (result === null) return null;
@@ -111,9 +112,7 @@ export function AggregationSection({
         )}
         {window.rfqId === null || !allowBuyerRfq ? null : (
           <Fact label="استعلام">
-            <Link className="underline" href={rfqHref(context, window.rfqId, 'BUYER')}>
-              مشاهده استعلام <Identifier>{window.rfqId}</Identifier>
-            </Link>
+            <IssuedRfqLink id={window.rfqId} context={context} listOrigin={listOrigin} />
           </Fact>
         )}
       </dl>

@@ -86,6 +86,7 @@ export default async function AggregationPage({
         allowBuyerRfq={views.includes('buyer')}
         result={result}
         context={context}
+        listOrigin={status || listCursor ? { status, listCursor } : undefined}
       />
       {result.kind === 'OK' && (
         <WindowContributions
