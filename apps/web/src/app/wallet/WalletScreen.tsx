@@ -33,6 +33,7 @@ import type {
   TransactionPage,
   TransactionPosition,
   Wallet,
+  WalletHold,
   WalletTransactionQuery,
 } from '@/server/wallet';
 import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
@@ -81,6 +82,7 @@ export interface WalletScreenProps {
   readonly walletOrigin?: string;
   readonly wallet: ReadResult<Wallet>;
   readonly holds: ReadResult<HoldsPage>;
+  readonly holdOrders?: ReadonlyMap<WalletHold, string>;
   readonly transactions: ReadResult<TransactionPage>;
   readonly transactionNavigation?: TransactionNavigation;
   readonly paymentContext?: PaymentContext;
@@ -167,7 +169,13 @@ function Balances({ wallet }: { wallet: Wallet }) {
   );
 }
 
-function HoldRows({ holds }: { holds: HoldsPage }) {
+function HoldRows({
+  holds,
+  holdOrders,
+}: {
+  holds: HoldsPage;
+  holdOrders?: WalletScreenProps['holdOrders'];
+}): JSX.Element {
   if (holds.items.length === 0) {
     return (
       <EmptyState
@@ -206,6 +214,7 @@ function HoldRows({ holds }: { holds: HoldsPage }) {
               </td>
               <td className="p-3 text-content-muted">
                 <Identifier>{hold.reference}</Identifier>
+                <OrderLink href={holdOrders?.get(hold)}>مشاهدهٔ سفارش</OrderLink>
               </td>
               <td className="p-3 text-content-muted">{formatJalaliDateLong(hold.placedAt)}</td>
             </tr>
@@ -333,7 +342,7 @@ function TransactionFilters({ query }: { query: InContext<WalletTransactionQuery
   );
 }
 
-function OrderReviewLink({ href }: { href?: string }): React.JSX.Element | null {
+function OrderLink({ href, children }: { href?: string; children: string }): JSX.Element | null {
   if (!href) return null;
   return (
     <Link
@@ -342,7 +351,7 @@ function OrderReviewLink({ href }: { href?: string }): React.JSX.Element | null 
       href={href}
       className="mt-1 block text-xs underline"
     >
-      بررسی بازپرداخت سفارش
+      {children}
     </Link>
   );
 }
@@ -402,7 +411,9 @@ function TransactionRows({
                       بررسی پرداخت و بازپرداخت
                     </Link>
                   )}
-                  <OrderReviewLink href={orderReviews?.get(transaction.id)} />
+                  <OrderLink href={orderReviews?.get(transaction.id)}>
+                    بررسی بازپرداخت سفارش
+                  </OrderLink>
                 </td>
                 <td className="p-3">
                   {formatMoney(transaction.netAmountMinor)}
@@ -442,6 +453,7 @@ export function WalletScreen({
   walletOrigin,
   wallet,
   holds,
+  holdOrders,
   transactions,
   transactionNavigation,
   paymentContext,
@@ -502,7 +514,16 @@ export function WalletScreen({
           <Balances wallet={wallet.data} />
 
           <Section headingId="holds" title="وجوه در وثیقه">
-            {holds.kind === 'OK' ? <HoldRows holds={holds.data} /> : null}
+            {holds.kind === 'OK' ? (
+              <>
+                {holdOrders?.size ? (
+                  <p className="mb-2 text-sm text-content-muted">
+                    وجه در وثیقه به‌تنهایی ثبت در دفتر کل، پرداخت یا تسویهٔ سفارش را تأیید نمی‌کند.
+                  </p>
+                ) : null}
+                <HoldRows holds={holds.data} holdOrders={holdOrders} />
+              </>
+            ) : null}
             {holds.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
             {holds.kind === 'UNAVAILABLE' ? (
               <CollectionUnavailable collection="وجوه در وثیقه" failure={holds} query={query} />

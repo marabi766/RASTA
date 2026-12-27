@@ -30,7 +30,11 @@ import {
   mayReadRefundQueue,
   paymentRefundCaseLinks,
 } from '@/server/refund-reconciliation';
-import { readWalletRefundReview, walletOrderReviews } from '@/server/wallet-return';
+import {
+  readWalletHoldOrders,
+  readWalletRefundReview,
+  walletOrderReviews,
+} from '@/server/wallet-return';
 import {
   OrderRefundReview,
   PaymentHistory,
@@ -204,6 +208,15 @@ export default async function WalletPage({
 
   const context = pageContext(session);
   const showReconciliation = mayReadRefundQueue(session);
+  const holdOrders =
+    scope !== 'rejected' && simulated && wallet.kind === 'OK' && holds.kind === 'OK'
+      ? await readWalletHoldOrders(
+          session,
+          wallet.data,
+          holds.data,
+          transactions.kind === 'OK' ? transactions.data : undefined,
+        )
+      : undefined;
   const screen = (
     paymentTransactions?: readonly string[],
     reference?: ReadResult<string>,
@@ -237,6 +250,7 @@ export default async function WalletPage({
       }
       wallet={wallet}
       holds={holds}
+      holdOrders={holdOrders}
       transactions={transactions}
       transactionNavigation={transactionList.navigation(selectedPosting)}
       paymentContext={paymentContext}
