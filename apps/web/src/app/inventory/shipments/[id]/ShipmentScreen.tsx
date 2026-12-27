@@ -23,11 +23,12 @@ import {
   type InventoryCommand,
 } from '@/lib/inventory-commands';
 import type { OrderListRole } from '@/lib/order-fields';
+import { contextHref } from '@/lib/page-context';
 import type { Binding } from '@/lib/unresolved-order';
 import type { ReadResult, ShipmentSummary, ShipmentTracking } from '@/server/inventory';
 
 import { InventoryCommands, type OfferedInventoryCommand } from '../../InventoryCommands';
-import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
+import type { ShipmentPosition } from '../../shipment-navigation';
 
 const SHIPMENT_PATH = /^\/inventory\/shipments\/SHP_[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -55,6 +56,8 @@ export interface ShipmentScreenProps {
   /** The command a signed flash confirms just happened, if any. */
   readonly notice?: InventoryCommand;
   readonly pageHref: string;
+  /** Read links only. Command submissions keep the canonical shipment path. */
+  readonly position?: ShipmentPosition;
   /** The tag every link of the page carries: the organization the session acts for (`lib/page-context.ts`). */
   readonly context: string;
 }
@@ -71,6 +74,7 @@ export function ShipmentScreen({
   sessionMaxAgeSeconds,
   notice,
   pageHref,
+  position,
   context,
 }: ShipmentScreenProps) {
   if (shipment.kind === 'NOT_FOUND') {
@@ -86,12 +90,10 @@ export function ShipmentScreen({
   if (shipment.kind === 'FORBIDDEN') {
     return <NoAccessState description="محموله‌ها در اختیار نقش شما نیست." />;
   }
+  const retryHref = SHIPMENT_PATH.test(pageHref)
+    ? contextHref(context, pageHref, position, { bindPath: true })
+    : null;
   if (shipment.kind === 'UNAVAILABLE' || shipment.kind === 'MALFORMED') {
-    // The shipment is unverified. Keep only the canonical path and the acting organization tag.
-    const retryHref =
-      shipment.kind === 'UNAVAILABLE' && SHIPMENT_PATH.test(pageHref)
-        ? `${pageHref}?${new URLSearchParams({ [CONTEXT_PARAM]: context })}`
-        : null;
     return (
       <div dir="rtl" className="flex flex-col items-center gap-3">
         <ErrorState
@@ -99,7 +101,7 @@ export function ShipmentScreen({
           description="این محموله خوانده نشد. کمی بعد دوباره تلاش کنید."
           correlationId={shipment.correlationId}
         />
-        {retryHref && (
+        {shipment.kind === 'UNAVAILABLE' && retryHref && (
           <ButtonLink href={retryHref} tone="secondary" referrerPolicy="no-referrer">
             تلاش دوباره برای مشاهدهٔ محموله
           </ButtonLink>
@@ -233,8 +235,8 @@ export function ShipmentScreen({
         headingId="shipment-tracking"
         title="پیگیری محموله"
         actions={
-          tracking.kind === 'UNAVAILABLE' ? (
-            <ButtonLink href={pageHref} tone="secondary" referrerPolicy="no-referrer">
+          tracking.kind === 'UNAVAILABLE' && retryHref ? (
+            <ButtonLink href={retryHref} tone="secondary" referrerPolicy="no-referrer">
               تلاش دوباره برای پیگیری محموله
             </ButtonLink>
           ) : null

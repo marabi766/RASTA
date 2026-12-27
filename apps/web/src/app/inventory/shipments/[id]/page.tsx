@@ -5,6 +5,7 @@ import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { INVENTORY_COMMANDS } from '@/lib/inventory-commands';
 import type { OrderListRole } from '@/lib/order-fields';
+import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
@@ -12,6 +13,8 @@ import {
   fetchShipment,
   fetchShipmentTracking,
   matchesShipmentRequest,
+  shipmentFilter,
+  type ReadResult,
   type ShipmentSummary,
 } from '@/server/inventory';
 import {
@@ -23,7 +26,7 @@ import {
 } from '@/server/inventory-commands';
 import { mintInventorySubmission } from '@/server/inventory-replay';
 import { fetchOrder } from '@/server/orders';
-import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageParamsWithContext, type PageParams } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import { RETURN_ORDER_ID_PATTERN, sideOf } from '@/server/returns';
 import type { WebSession } from '@/server/session';
@@ -33,6 +36,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import type { OfferedInventoryCommand } from '../../InventoryCommands';
+import { shipmentPosition, type ShipmentPosition } from '../../shipment-navigation';
 import { ShipmentScreen } from './ShipmentScreen';
 
 /**
@@ -80,6 +84,27 @@ async function verifiedOrderRole(
   return sideOf(caller, order.data);
 }
 
+function returnPosition(
+  session: WebSession,
+  query: PageParams,
+  shipment: ReadResult<ShipmentSummary>,
+  caller: InventoryCaller,
+): ShipmentPosition | undefined {
+  if (query.from !== 'inventory' || (shipment.kind !== 'OK' && shipment.kind !== 'UNAVAILABLE')) {
+    return undefined;
+  }
+  // The context binds the organization, not the filter. Recheck both the role
+  // and, once the detail is available, this organization's side of the shipment.
+  const { side } = shipmentFilter(session, query.side);
+  if (shipment.kind === 'OK') {
+    if (side === 'origin' && caller.organizationId !== shipment.data.organizationId)
+      return undefined;
+    if (side === 'consignee' && caller.organizationId !== shipment.data.consigneeOrganizationId)
+      return undefined;
+  }
+  return shipmentPosition(side, query.scursor);
+}
+
 export default async function ShipmentPage({
   params,
   searchParams,
@@ -108,6 +133,16 @@ export default async function ShipmentPage({
       ? ({ kind: 'NOT_FOUND' } as const)
       : detail;
   const caller = inventoryCallerOf(session);
+  const context = pageContext(session);
+  const position = returnPosition(session, query, shipment, caller);
+  const backHref = position
+    ? contextHref(
+        context,
+        '/inventory#shipments',
+        { side: position.side, scursor: position.scursor },
+        { bindPath: true },
+      )
+    : '/inventory';
   const consigneeOnly = shipment.kind === 'OK' && isConsigneeOnly(caller, shipment.data);
   const [tracking, orderRole] = await Promise.all([
     shipment.kind === 'OK' ? fetchShipmentTracking(session, id, shipment.data) : shipment,
@@ -141,8 +176,8 @@ export default async function ShipmentPage({
         description="این محموله کجاست، چه مرحله‌هایی از حمل دارد و در این مرحله چه اقدامی از سوی شما ممکن است."
       />
       <div className="mt-2">
-        <ButtonLink href="/inventory" tone="quiet">
-          بازگشت به انبار
+        <ButtonLink href={backHref} tone="quiet" referrerPolicy="no-referrer">
+          {position ? 'بازگشت به فهرست محموله‌ها' : 'بازگشت به انبار'}
         </ButtonLink>
       </div>
       <div className="mt-4">
@@ -155,7 +190,8 @@ export default async function ShipmentPage({
           orderRole={orderRole}
           csrfToken={session.csrfToken}
           binding={submissionBinding(session)}
-          context={pageContext(session)}
+          context={context}
+          position={position}
           sessionMaxAgeSeconds={webServerEnv().WEB_SESSION_MAX_AGE_SECONDS}
           notice={notice}
           pageHref={href}

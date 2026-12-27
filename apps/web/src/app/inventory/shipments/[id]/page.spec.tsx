@@ -1,11 +1,12 @@
 import { fireEvent, render, screen, within, type RenderResult } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
+import InventoryPage from '@/app/inventory/page';
 import OrderPage from '@/app/orders/[id]/page';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
-import { pageContext } from '@/server/page-context';
+import { pageContext, type PageParams } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
@@ -57,6 +58,8 @@ const delivered = {
   version: 3,
 };
 const shipmentPath = `/v1/shipments/${delivered.id}`;
+const pageCursor = 'SHP_01J00000000000000000000009';
+const backToShipments = { name: 'بازگشت به فهرست محموله‌ها' };
 const dispatched = { ...delivered, status: 'DISPATCHED', deliveredAt: null, version: 2 };
 const orderPath = `/v1/orders/${ORDER_ID}`;
 const linkName = 'مشاهدهٔ سفارش';
@@ -113,8 +116,12 @@ function reads(
       if (order instanceof GatewayRequestError) throw order;
       return { data: order, correlationId };
     }
-    if (path.startsWith('/v1/shipments?'))
+    if (path.startsWith('/v1/shipments?')) {
+      if (shipment instanceof GatewayRequestError) throw shipment;
       return { data: { items: [shipment], nextCursor: null, hasMore: false }, correlationId };
+    }
+    if (path.startsWith('/v1/warehouses?'))
+      return { data: { items: [], nextCursor: null, hasMore: false }, correlationId };
     if (path.startsWith('/v1/returns?'))
       return { data: { items: [], nextCursor: null }, correlationId };
     if (path === '/v1/wallets/provider/disclosure')
@@ -126,12 +133,18 @@ function reads(
 async function visit(
   page: typeof ShipmentPage,
   id: string,
-  query: Record<string, string> = {},
+  query: PageParams = {},
 ): Promise<RenderResult> {
   const result = await page({
     params: Promise.resolve({ id }),
     searchParams: Promise.resolve(query),
   });
+  const { children } = result.props as { children: ReactNode };
+  return render(<>{children}</>);
+}
+
+async function visitInventory(query: Record<string, string>): Promise<RenderResult> {
+  const result = await InventoryPage({ searchParams: Promise.resolve(query) });
   const { children } = result.props as { children: ReactNode };
   return render(<>{children}</>);
 }
@@ -189,12 +202,12 @@ afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
-function expectBuyerGets(buyer: WebSession): void {
+function expectGets(viewer: WebSession): void {
   for (const [{ credential, method }] of gateway.mock.calls) {
     expect(method ?? 'GET').toBe('GET');
     expect(credentialHeaders(credential)).toEqual({
-      authorization: `Bearer ${buyer.accessToken}`,
-      'x-organization-id': BUYER,
+      authorization: `Bearer ${viewer.accessToken}`,
+      'x-organization-id': viewer.organizationId,
     });
   }
 }
@@ -203,8 +216,144 @@ function expectBuyerReads(buyer: WebSession): void {
   expect(gateway.mock.calls.map(([request]) => request.path).sort()).toEqual(
     [shipmentPath, `${shipmentPath}/tracking`, orderPath].sort(),
   );
-  expectBuyerGets(buyer);
+  expectGets(buyer);
 }
+
+it.each([
+  [BUYER, 'consignee', retryShipment],
+  [SUPPLIER, 'origin', { name: retryName }],
+] as const)('returns %s to the same %s page after a transient read', async (org, side, retry) => {
+  const viewer = org === BUYER ? actAs(org) : actAs(org, ['SUPPLIER', 'OPERATOR']);
+  const ctx = pageContext(viewer);
+  const list = await visitInventory({ side, scursor: pageCursor, ctx, wcursor: 'warehouse-only' });
+  const link = screen.getByRole<HTMLAnchorElement>('link', { name: delivered.id });
+  const href = `/inventory/shipments/${delivered.id}?from=inventory&side=${side}&scursor=${pageCursor}&ctx=${ctx}`;
+  expect(link).toHaveAttribute('href', href);
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const detail = Object.fromEntries(new URL(link.href).searchParams);
+  list.unmount();
+
+  const outage = new GatewayRequestError(503, 'unavailable');
+  if (org === BUYER) reads(outage);
+  else reads(delivered, awaitingReceipt, outage);
+  const unavailable = await visit(ShipmentPage, delivered.id, {
+    ...detail,
+    returnTo: '//outside.test',
+    shipmentOrder: ORDER_ID,
+    organizationId: STRANGER,
+  });
+  const again = screen.getByRole<HTMLAnchorElement>('link', retry);
+  expect(again).toHaveAttribute('href', href);
+  expect(again).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const retryQuery = Object.fromEntries(new URL(again.href).searchParams);
+  unavailable.unmount();
+
+  reads();
+  const recovered = await visit(ShipmentPage, delivered.id, retryQuery);
+  expect(screen.queryByRole('link', retry)).toBeNull();
+  const back = screen.getByRole<HTMLAnchorElement>('link', backToShipments);
+  expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(back).toHaveAttribute(
+    'href',
+    `/inventory?side=${side}&scursor=${pageCursor}&ctx=${ctx}#shipments`,
+  );
+  const backQuery = Object.fromEntries(new URL(back.href).searchParams);
+  recovered.unmount();
+  reads(outage);
+  const interrupted = await visitInventory(backQuery);
+  const reload = screen.getByRole<HTMLAnchorElement>('link', {
+    name: 'تلاش دوباره برای خواندن فهرست محموله‌ها',
+  });
+  expect(reload).toHaveAttribute(
+    'href',
+    `/inventory?side=${side}&scursor=${pageCursor}&ctx=${ctx}`,
+  );
+  const reloadQuery = Object.fromEntries(new URL(reload.href).searchParams);
+  interrupted.unmount();
+  reads();
+  await visitInventory(reloadQuery);
+  expect(screen.getByRole('link', { name: delivered.id })).toHaveAttribute('href', href);
+  const pages = gateway.mock.calls
+    .map(([{ path }]) => path)
+    .filter((path) => path.startsWith('/v1/shipments?'))
+    .map((path) => new URL(path, 'http://portal.test').searchParams);
+  expect(pages.map((params) => [params.get('side'), params.get('cursor')])).toEqual([
+    [side, pageCursor],
+    [side, pageCursor],
+    [side, pageCursor],
+  ]);
+  expectGets(viewer);
+});
+
+it.each([
+  {},
+  { from: 'inventory', side: 'consignee', scursor: pageCursor },
+  { from: 'inventory', ctx: 'expired', scursor: pageCursor },
+  { from: 'inventory', ctx: ['invalid', 'duplicate'], scursor: pageCursor },
+])('uses a plain inventory link for direct or unbound navigation %#', async (query) => {
+  await visit(ShipmentPage, delivered.id, query);
+  expect(screen.getByRole('link', { name: 'بازگشت به انبار' })).toHaveAttribute(
+    'href',
+    '/inventory',
+  );
+  if (query.ctx) expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([
+  { from: '//outside.test' },
+  { from: ['inventory', 'inventory'] },
+  { side: 'origin' },
+  { side: 'unknown' },
+  { side: ['consignee', 'origin'] },
+  { scursor: `${pageCursor}&shipmentOrder=${ORDER_ID}` },
+  { scursor: [pageCursor, pageCursor] },
+  { scursor: '' },
+])('drops the entire mismatched or malformed list position %#', async (query) => {
+  await visit(ShipmentPage, delivered.id, {
+    ctx: pageContext(actAs(BUYER)),
+    from: 'inventory',
+    side: 'consignee',
+    scursor: pageCursor,
+    ...query,
+  });
+  expect(screen.getByRole('link', { name: 'بازگشت به انبار' })).toHaveAttribute(
+    'href',
+    '/inventory',
+  );
+});
+
+it('binds even the first unfiltered page and rejects its return after an account switch', async () => {
+  const ctx = pageContext(actAs(BUYER));
+  const view = await visit(ShipmentPage, delivered.id, { from: 'inventory', ctx });
+  const back = screen.getByRole<HTMLAnchorElement>('link', backToShipments);
+  expect(back).toHaveAttribute('href', `/inventory?ctx=${ctx}#shipments`);
+  const query = Object.fromEntries(new URL(back.href).searchParams);
+  view.unmount();
+  gateway.mockClear();
+  actAs(SUPPLIER);
+  const switched = await visitInventory(query);
+  expect(gateway).not.toHaveBeenCalled();
+  expect(switched.container.querySelector('form')).toBeNull();
+});
+
+it('drops an unauthorized direction before retrying an unavailable detail', async () => {
+  const ctx = pageContext(actAs(SUPPLIER, ['SUPPLIER', 'OPERATOR']));
+  reads(new GatewayRequestError(503, 'unavailable'));
+  await visit(ShipmentPage, delivered.id, {
+    from: 'inventory',
+    ctx,
+    side: 'consignee',
+    scursor: pageCursor,
+  });
+  expect(screen.getByRole('link', retryShipment)).toHaveAttribute(
+    'href',
+    `/inventory/shipments/${delivered.id}?ctx=${ctx}`,
+  );
+  expect(screen.getByRole('link', { name: 'بازگشت به انبار' })).toHaveAttribute(
+    'href',
+    '/inventory',
+  );
+});
 
 async function retryAfterOutage(
   buyer: WebSession,
@@ -219,7 +368,7 @@ async function retryAfterOutage(
     role: 'SUPPLIER',
   });
   expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([shipmentPath]);
-  expectBuyerGets(buyer);
+  expectGets(buyer);
   expect(screen.getByRole('alert')).toHaveTextContent('shipment-unavailable');
   expect(first.container.querySelector('form')).toBeNull();
   const link = screen.getByRole<HTMLAnchorElement>('link', retryShipment);
@@ -269,7 +418,7 @@ it.each([awaitingReceipt, COMPLETED_ORDER])(
       Object.fromEntries(url.searchParams),
     );
     expect(gateway).toHaveBeenCalledWith(expect.objectContaining({ path: orderPath }));
-    expectBuyerGets(buyer);
+    expectGets(buyer);
     const receipt = screen.getByText('تأیید دریافت توسط خریدار').nextElementSibling;
     const form = { name: 'تأیید دریافت' };
     if (order.receiptConfirmedAt) {
@@ -292,7 +441,7 @@ it.each([
     const buyer = actAs(BUYER);
     const view = await retryAfterOutage(buyer, result);
     expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([shipmentPath]);
-    expectBuyerGets(buyer);
+    expectGets(buyer);
     expect(screen.getByText(message)).toBeVisible();
     expect(screen.queryByRole('link', retryShipment)).toBeNull();
     expect(view.container.querySelector('form')).toBeNull();
@@ -327,7 +476,10 @@ it('retries unavailable tracking with GETs for the same shipment and buyer', asy
   expect(unavailable.queryByRole('list')).toBeNull();
   const retry = unavailable.getByRole('link', { name: retryName });
   expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
-  expect(retry).toHaveAttribute('href', `/inventory/shipments/${delivered.id}`);
+  expect(retry).toHaveAttribute(
+    'href',
+    `/inventory/shipments/${delivered.id}?ctx=${pageContext(buyer)}`,
+  );
   const url = new URL((retry as HTMLAnchorElement).href);
   first.unmount();
   gateway.mockClear();
@@ -427,7 +579,13 @@ it.each([
   const context = pageContext(actAs(from));
   actAs(to);
   reads(dispatched);
-  const view = await visit(ShipmentPage, delivered.id, { [CONTEXT_PARAM]: context });
+  const view = await visit(ShipmentPage, delivered.id, {
+    [CONTEXT_PARAM]: context,
+    from: 'inventory',
+    side: from === BUYER ? 'consignee' : 'origin',
+    scursor: pageCursor,
+  });
+  expect(view.container.innerHTML).not.toContain(pageCursor);
   expect(gateway).not.toHaveBeenCalled();
   expect(view.container.querySelector('form')).toBeNull();
   expect(view.container).not.toHaveTextContent(ORDER_ID);
