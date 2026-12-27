@@ -1,6 +1,7 @@
 import type { ReactElement } from 'react';
 import {
   Button,
+  ButtonLink,
   EmptyState,
   Identifier,
   ErrorState,
@@ -15,6 +16,7 @@ import { productKindLabel } from '@/lib/labels';
 import { formatMoney, toPersianDigits } from '@/lib/format';
 import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 import {
+  MAX_CATALOGUE_QUERY,
   PRODUCT_SEARCH_LIMITS,
   type Product,
   type ProductPage,
@@ -26,6 +28,9 @@ import { ContextField } from '@/app/ContextField';
 import { hasPermittedQuantity, maximumQuantity, validOfferSnapshot } from './offer-snapshot';
 
 type CatalogueQuery = InContext<ProductSearchQuery & { readonly quantity?: string }>;
+
+/** Matches searchProductsQuerySchema in the marketplace service. */
+export const MAX_CATALOGUE_CATEGORY = 100;
 
 /**
  * `/marketplace` — جست‌وجوی کالا و خدمت (docs/16 § ۱۶٫۶, role
@@ -43,8 +48,11 @@ type CatalogueQuery = InContext<ProductSearchQuery & { readonly quantity?: strin
 
 export interface MarketplaceScreenProps {
   readonly buyerOrganizationId: string | null;
-  readonly result: ReadResult<ProductPage> | { readonly kind: 'INVALID_QUANTITY' };
+  readonly result:
+    ReadResult<ProductPage> | { readonly kind: 'INVALID_QUANTITY' | 'INVALID_FILTERS' };
   readonly query: CatalogueQuery;
+  /** Issued by the route only for a transient catalogue read failure. */
+  readonly retryContext?: string;
   /** What the provider says (`fetchDemoMode`, Q-14): «حالت نمایشی», nothing, or that it is unknown. */
   readonly demoMode: DemoMode;
 }
@@ -80,6 +88,7 @@ function Filters({
           // rule asks of a control it can read in full (`AssetsScreen` sets
           // the same precedent).
           aria-labelledby="filter-q-label"
+          maxLength={MAX_CATALOGUE_QUERY}
           defaultValue={query.q ?? ''}
           className={CONTROL}
         />
@@ -92,6 +101,7 @@ function Filters({
           name="category"
           type="search"
           aria-labelledby="filter-category-label"
+          maxLength={MAX_CATALOGUE_CATEGORY}
           defaultValue={query.category ?? ''}
           className={CONTROL}
         />
@@ -307,12 +317,23 @@ function ProductRows({
 export function MarketplaceScreen({
   result,
   query,
+  retryContext,
   demoMode,
   buyerOrganizationId,
 }: MarketplaceScreenProps): ReactElement {
   const filtered = Boolean(query.q || query.category);
   const limit = query.limit ?? PRODUCT_SEARCH_LIMITS[0];
   const maximum = PRODUCT_SEARCH_LIMITS.at(-1);
+  const retryHref = retryContext
+    ? contextHref(query.context, '/marketplace', {
+        q: query.q,
+        category: query.category,
+        sort: query.sort,
+        quantity: query.quantity,
+        limit: query.limit?.toString(),
+        retryContext,
+      })
+    : undefined;
 
   return (
     <>
@@ -325,6 +346,13 @@ export function MarketplaceScreen({
 
       <Section headingId="filters" title="جست‌وجو">
         <Filters query={query} invalidQuantity={result.kind === 'INVALID_QUANTITY'} />
+        {result.kind === 'INVALID_FILTERS' ? (
+          <p role="alert" className="mt-2 text-sm">
+            عبارت جست‌وجو یا دسته معتبر نیست. برای جست‌وجو حداکثر{' '}
+            {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه و برای دسته حداکثر{' '}
+            {toPersianDigits(String(MAX_CATALOGUE_CATEGORY))} نویسه وارد کنید.
+          </p>
+        ) : null}
         {result.kind === 'INVALID_QUANTITY' ? (
           <p id="quantity-error" role="alert" className="mt-2 text-sm">
             تعداد درخواستی باید عددی صحیح از ۱ تا{' '}
@@ -341,11 +369,31 @@ export function MarketplaceScreen({
         {result.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
 
         {result.kind === 'UNAVAILABLE' ? (
-          <ErrorState correlationId={result.correlationId} code={`UPSTREAM_${result.status}`} />
+          <div dir="rtl" className="flex flex-col items-center gap-3">
+            <ErrorState
+              className="w-full"
+              description={
+                retryHref
+                  ? 'فهرست کالا و خدمت در دسترس نیست. کمی بعد همین جست‌وجو را تکرار کنید.'
+                  : 'درخواست دریافت فهرست کالا و خدمت پذیرفته نشد.'
+              }
+              correlationId={result.correlationId}
+              code={`UPSTREAM_${result.status}`}
+            />
+            {retryHref ? (
+              <ButtonLink href={retryHref} tone="secondary" referrerPolicy="no-referrer">
+                تلاش دوباره برای جست‌وجوی کالا و خدمت
+              </ButtonLink>
+            ) : null}
+          </div>
         ) : null}
 
         {result.kind === 'MALFORMED' ? (
-          <ErrorState correlationId={result.correlationId} code="CONTRACT_MISMATCH" />
+          <ErrorState
+            description="پاسخ فهرست کالا و خدمت معتبر نیست و نمایش داده نمی‌شود."
+            correlationId={result.correlationId}
+            code="CONTRACT_MISMATCH"
+          />
         ) : null}
 
         {result.kind === 'NOT_FOUND' ? (

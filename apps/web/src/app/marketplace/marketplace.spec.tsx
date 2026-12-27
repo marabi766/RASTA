@@ -8,7 +8,7 @@ import { MarketplaceScreen } from './MarketplaceScreen';
 import MarketplacePage from './page';
 import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
-import { callGateway } from '@/server/gateway';
+import { callGateway, GatewayRequestError } from '@/server/gateway';
 import type { Offer, ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
 import { credentialHeaders } from '@/server/session-organization';
 import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
@@ -16,11 +16,15 @@ import { actingAccessToken } from '@/test/session-token';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/demo-mode', () => ({ fetchDemoMode: async () => 'UNKNOWN' }));
-jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+  callGateway: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
   }),
 }));
 
@@ -97,6 +101,144 @@ describe('ranked marketplace results', () => {
     const shell = await MarketplacePage({ searchParams: Promise.resolve(params) });
     return (shell.props as { children: ReactElement }).children;
   }
+
+  function renderedRetry(): Record<string, string> {
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name: /تلاش دوباره/ });
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(link.href);
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe('/marketplace');
+    expect(url.hash).toBe('');
+    const params = Object.fromEntries(url.searchParams);
+    expect([...url.searchParams]).toHaveLength(Object.keys(params).length);
+    return params;
+  }
+
+  it('retries the same Persian catalogue search once by GET from the rendered link', async () => {
+    jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(503, 'trace-search'));
+    const search = {
+      ...filters,
+      q: 'پیچ‌گوشتی + مهره & واشر',
+      category: 'قطعات یدکی',
+      limit: '50',
+    };
+    const initial = boundQuery(buyer, {
+      ...search,
+      q: `  ${search.q}  `,
+      quantity: '۱۵',
+      csrfToken: 'untrusted',
+      idempotencyKey: 'ignored',
+      offerId: 'OFR_1',
+      returnTo: '/orders',
+    });
+    const view = render(await results(initial));
+    expect(screen.getByText(/trace-search/)).toBeVisible();
+    expect(screen.getByRole('form')).toHaveAttribute('method', 'get');
+    expect(screen.queryByRole('table')).toBeNull();
+    const retry = renderedRetry();
+    expect(retry).toEqual({
+      ...search,
+      quantity: '15',
+      ctx: initial.ctx,
+      retryContext: expect.any(String),
+    });
+    expect(await axe(view.container)).toHaveNoViolations();
+    expect(callGateway).toHaveBeenCalledTimes(1);
+    view.unmount();
+
+    render(await results(retry));
+    expect(callGateway).toHaveBeenCalledTimes(2);
+    for (const [request] of jest.mocked(callGateway).mock.calls) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(request).not.toHaveProperty('body');
+      expect(request).not.toHaveProperty('idempotencyKey');
+      expect(request.path).toBe(`/v1/products?${new URLSearchParams(search)}`);
+      expect(credentialHeaders(request.credential)['x-organization-id']).toBe(buyer.organizationId);
+    }
+    expect(screen.getByRole('searchbox', { name: 'جست‌وجو' })).toHaveValue(search.q);
+    expect(screen.getByRole('searchbox', { name: 'دسته' })).toHaveValue(search.category);
+    expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue(search.limit);
+    expect(screen.getAllByRole('link')[0]).toHaveAttribute(
+      'href',
+      `/marketplace/PRD_1?sort=LEAD_TIME_ASC&quantity=15&ctx=${initial.ctx}`,
+    );
+    expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
+  });
+
+  it.each([408, 429, 500, 502])(
+    'omits invalid and ambiguous options from a %i retry',
+    async (status) => {
+      jest
+        .mocked(callGateway)
+        .mockRejectedValueOnce(new GatewayRequestError(status, 'trace-default'));
+      const initial = boundQuery(buyer, {
+        q: ' ',
+        category: '',
+        sort: 'bad',
+        limit: ['50', '100'],
+      });
+      render(await results(initial));
+      expect(renderedRetry()).toEqual({ ctx: initial.ctx, retryContext: expect.any(String) });
+    },
+  );
+
+  it('drops the previous search if the retry marker has been altered', async () => {
+    jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(503, 'trace-retry'));
+    const view = render(await results(boundQuery(buyer, { ...filters, quantity: '5' })));
+    const retry = renderedRetry();
+    view.unmount();
+    render(await results({ ...retry, retryContext: `x${retry.retryContext}` }));
+    expect(jest.mocked(callGateway).mock.calls[1][0].path).toBe('/v1/products');
+    expect(screen.getAllByRole('link')[0]).toHaveAttribute('href', '/marketplace/PRD_1');
+  });
+
+  it.each([
+    ['buyer', { subject: 'USR_2' }],
+    ['login', { csrfToken: 'new-login' }],
+    ['organization', { organizationId: 'ORG_OTHER', accessToken: actingAccessToken('ORG_OTHER') }],
+  ] as const)('drops the rendered retry filters after switching %s', async (_, change) => {
+    jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(504, 'trace-switch'));
+    const view = render(
+      await results(boundQuery(buyer, { ...filters, limit: '100', quantity: '5' })),
+    );
+    const retry = renderedRetry();
+    view.unmount();
+    const current = { ...buyer, ...change };
+    jest.mocked(currentSession).mockResolvedValue(current);
+    render(await results(retry));
+    const [{ path, credential }] = jest.mocked(callGateway).mock.calls[1];
+    expect(path).toBe('/v1/products');
+    expect(credentialHeaders(credential)['x-organization-id']).toBe(current.organizationId);
+    expect(screen.getByRole('searchbox', { name: 'جست‌وجو' })).toHaveValue('');
+    expect(screen.getByRole('textbox', { name: /تعداد درخواستی/ })).toHaveValue('');
+    expect(screen.getAllByRole('link')[0]).toHaveAttribute('href', '/marketplace/PRD_1');
+  });
+
+  it.each([
+    { q: 'ک'.repeat(201) },
+    { category: 'ک'.repeat(101) },
+    { q: ['الف', 'ب'] },
+    { q: 'الف\u202e' },
+    { category: 'الف\nب' },
+  ])('rejects invalid search text before a lookup or retry %#', async (input) => {
+    render(await results(boundQuery(buyer, input)));
+    expect(screen.getByRole('alert')).toHaveTextContent('عبارت جست‌وجو یا دسته معتبر نیست');
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(callGateway).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [400, 'درخواست دریافت فهرست کالا و خدمت پذیرفته نشد.'],
+    [401, 'درخواست دریافت فهرست کالا و خدمت پذیرفته نشد.'],
+    [403, 'دسترسی ندارید'],
+    [404, 'فهرستی یافت نشد'],
+    [422, 'درخواست دریافت فهرست کالا و خدمت پذیرفته نشد.'],
+  ] as const)('offers no retry for a %i response', async (status, message) => {
+    jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(status, 'trace-reject'));
+    render(await results(boundQuery(buyer, filters)));
+    expect(screen.getByText(message)).toBeVisible();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
 
   it.each(['50', '100'])('expands 25 to %s through the bound search form', async (limit) => {
     const initial = boundQuery(buyer, filters);
@@ -286,6 +428,7 @@ describe('ranked marketplace results', () => {
       expect(input).toHaveAttribute('aria-describedby', alert.id);
       expect(input).toHaveAccessibleDescription(message);
       expect(screen.queryByRole('table')).toBeNull();
+      expect(screen.queryByRole('link')).toBeNull();
       expect(callGateway).not.toHaveBeenCalled();
     },
   );
@@ -368,6 +511,8 @@ describe('ranked marketplace results', () => {
     });
     render(await results(boundQuery(buyer, { limit: '25' })));
     expect(screen.getByText(/test-oversize/)).toBeVisible();
+    expect(screen.getByText(/پاسخ فهرست کالا و خدمت معتبر نیست/)).toBeVisible();
+    expect(screen.queryByRole('link')).toBeNull();
     expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
   });
 });

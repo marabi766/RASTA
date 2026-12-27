@@ -1,10 +1,13 @@
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
+import { z } from 'zod';
 import { canonicalQuantity } from '@/lib/place-order-fields';
 import { AppShell, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
+import { webServerEnv } from '@/server/env';
 import {
+  catalogueQuery,
   OFFER_SORTS,
   PRODUCT_SEARCH_LIMITS,
   searchProducts,
@@ -12,9 +15,10 @@ import {
 } from '@/server/marketplace';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import { MarketplaceScreen } from './MarketplaceScreen';
+import { MAX_CATALOGUE_CATEGORY, MarketplaceScreen } from './MarketplaceScreen';
 import { actingOrganizationId, actingScope } from '@/server/session-organization';
-import { pageContext, pageParams } from '@/server/page-context';
+import { pageContext, pageParams, type PageParams } from '@/server/page-context';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 
 /**
  * The `/marketplace` route — جست‌وجوی کالا و خدمت (docs/16 § ۱۶٫۶, role
@@ -28,17 +32,21 @@ import { pageContext, pageParams } from '@/server/page-context';
  */
 export const dynamic = 'force-dynamic';
 
-function one(value: string | string[] | undefined): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
+const RETRY_PURPOSE = 'marketplace-catalogue-retry';
+const RETRY_CONTEXT_SCHEMA = z.object({});
+const RETRYABLE_CLIENT_STATUSES = new Set([408, 429]);
+const SERVER_ERROR_RANGE = { min: 500, max: 599 } as const;
+const searchText = catalogueQuery.regex(/^\P{Cc}*$/u);
+const searchTerm = searchText.optional();
+const categoryTerm = searchText.max(MAX_CATALOGUE_CATEGORY).optional();
+
+function nonBlank(value: string | string[] | undefined): string | string[] | undefined {
+  return typeof value === 'string' ? value.trim() || undefined : value;
 }
 
 function sortOf(value: string | string[] | undefined): (typeof OFFER_SORTS)[number] | undefined {
-  const raw = one(value);
-  return raw && (OFFER_SORTS as readonly string[]).includes(raw)
-    ? (raw as (typeof OFFER_SORTS)[number])
-    : undefined;
+  const raw = nonBlank(value);
+  return OFFER_SORTS.find((sort) => sort === raw);
 }
 
 function requestedQuantity(value: string | string[] | undefined): string | null | undefined {
@@ -54,10 +62,19 @@ export default async function MarketplacePage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/marketplace');
 
-  const params = await pageParams(session, searchParams);
+  // ctx is shared within an organization. A retry also belongs to this login.
+  // The signed marker contains only an expiry, never a filter or an identity.
+  const scoped = await pageParams(session, searchParams);
+  const params: PageParams =
+    scoped.retryContext === undefined ||
+    verifyPayload(session, RETRY_PURPOSE, scoped.retryContext, RETRY_CONTEXT_SCHEMA)
+      ? scoped
+      : {};
+  const q = searchTerm.safeParse(nonBlank(params.q));
+  const category = categoryTerm.safeParse(nonBlank(params.category));
   const query: ProductSearchQuery = {
-    q: one(params.q),
-    category: one(params.category),
+    q: q.data,
+    category: category.data,
     sort: sortOf(params.sort),
     limit: PRODUCT_SEARCH_LIMITS.find((limit) => String(limit) === params.limit),
   };
@@ -67,7 +84,15 @@ export default async function MarketplacePage({
   const result =
     quantity === null
       ? ({ kind: 'INVALID_QUANTITY' } as const)
-      : await searchProducts(session, query);
+      : !q.success || !category.success
+        ? ({ kind: 'INVALID_FILTERS' } as const)
+        : await searchProducts(session, query);
+  const retryContext =
+    result.kind === 'UNAVAILABLE' &&
+    (RETRYABLE_CLIENT_STATUSES.has(result.status) ||
+      (result.status >= SERVER_ERROR_RANGE.min && result.status <= SERVER_ERROR_RANGE.max))
+      ? signPayload(session, RETRY_PURPOSE, {}, webServerEnv().WEB_SESSION_MAX_AGE_SECONDS)
+      : undefined;
 
   const demoMode = await fetchDemoMode(session);
 
@@ -85,6 +110,7 @@ export default async function MarketplacePage({
       <MarketplaceScreen
         buyerOrganizationId={actingOrganizationId(session)}
         result={result}
+        retryContext={retryContext}
         query={{ ...query, quantity: quantity ?? undefined, context: pageContext(session) }}
         demoMode={demoMode}
       />
