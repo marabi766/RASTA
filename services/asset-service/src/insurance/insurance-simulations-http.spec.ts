@@ -1120,6 +1120,31 @@ describe('POST insurance-simulations', () => {
       return { offers: result.offers, bindings: result.saleBindings };
     }
 
+    it('recovers the exact original adapter without fetching a quote or disclosing its binding', async () => {
+      const sampleA = offline('offline-a');
+      const sampleB = offline('offline-b');
+      sampleA.quote.mockResolvedValue({ window, offer: offers.sampleA });
+      await restart(service(enabled, undefined, { quotes: { sampleA, sampleB } }));
+      const { bindings } = await compare();
+      await caller()
+        .send({ selection: { ...selection, adapterBinding: bindings.sampleA } })
+        .expect(200);
+      sampleA.quote.mockClear().mockRejectedValue(new Error('private outage'));
+      const recovery = { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' };
+      const result = await caller().send(recovery).expect(200);
+      expect(result.body).toMatchObject({ status: 'RECOVERED', selection });
+      expectNotDisclosed(result.body, [bindings.sampleA, sampleA.adapterId, 'private outage']);
+      expect(sampleA.quote).not.toHaveBeenCalled();
+
+      const replacement = offline('offline-c');
+      await restart(service(enabled, undefined, { quotes: { sampleA: replacement, sampleB } }));
+      await caller().send(recovery).expect(200, { status: 'UNVERIFIED' });
+      expect(replacement.lookup).not.toHaveBeenCalled();
+      expect(replacement.simulate).not.toHaveBeenCalled();
+      expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    });
+
     it('requires fresh acceptance after recovery and claims only the selected B price and adapter', async () => {
       const sampleA = offline('offline-a');
       const sampleB = offline('offline-b');
@@ -1394,6 +1419,192 @@ describe('POST insurance-simulations', () => {
 
   const statusRequest = { selection, receipt: 'BOUND_V1', operation: 'NEW_SALE_STATUS' };
   const authorized = () => post().set('Authorization', 'Bearer sample-credential');
+
+  describe('lost new-sale receipt', () => {
+    const recovery = { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' };
+    const recover = (nonce = randomUUID()): request.Test =>
+      authorized().set('Idempotency-Key', nonce).send(recovery);
+    const returned = {
+      organizationId: 'org-a',
+      status: 'ACTIVE',
+      ownershipGeneration: 2,
+      transfers: [{ id: 'moved' }, { id: 'returned' }],
+    };
+
+    async function loseReceipt(): Promise<void> {
+      const shared = new InMemoryFixtureAcknowledgements();
+      await restart(
+        service(enabled, undefined, {
+          newSale: new FixtureNewSaleProvider(shared, 'LOSE_REPLY_AFTER_ACCEPTANCE'),
+        }),
+      );
+      await authorized()
+        .send({ selection, receipt: 'BOUND_V1' })
+        .expect(200, { status: 'UNVERIFIED' });
+      await restart(service(enabled, undefined, { newSale: new FixtureNewSaleProvider(shared) }));
+    }
+
+    it('retries only the original lookup after restart, lost storage and a date change', async () => {
+      await loseReceipt();
+      const compare = jest.spyOn(insurance, 'compareQuotes');
+      jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
+      lookup.mockRejectedValueOnce(new Error('private lookup error'));
+      const nonce = randomUUID();
+      await recover(nonce).expect(200, { status: 'UNVERIFIED' });
+      const response = await recover(nonce)
+        .expect('Cache-Control', /no-store/)
+        .expect(200);
+      const receipt = simulationResponseSchema.parse(response.body);
+      if (receipt.status !== 'RECOVERED') throw new Error('Missing receipt');
+      const { reference, ownershipBinding } = receipt;
+      const proof = createHmac('sha256', 'sample-credential')
+        .update(
+          JSON.stringify([
+            'rasta:insurance-new-sale-recovery:v1',
+            'org-a',
+            'user-sample',
+            assetId,
+            nonce,
+            reference,
+            ownershipBinding,
+            selection.sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            selection.offer.currency,
+            selection.offer.premiumMinor,
+            selection.offer.deductibleMinor,
+          ]),
+        )
+        .digest('base64url');
+      expect(response.body).toEqual({
+        status: 'RECOVERED',
+        reference,
+        ownershipBinding,
+        selection,
+        receiptProof: proof,
+      });
+      await recover(nonce).expect(200, response.body);
+      const again = await recover().expect(200);
+      expect(again.body).toEqual({ ...receipt, receiptProof: expect.not.stringMatching(proof) });
+      expect(compare).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledTimes(2);
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          operation: 'NEW_SALE_RECOVERY',
+          status: 'RECOVERED',
+        }),
+      );
+      expectNotDisclosed(audit.mock.calls, [
+        'sample-credential',
+        'private lookup error',
+        nonce,
+        proof,
+        reference,
+        ownershipBinding,
+        selection.offer.premiumMinor,
+        selection.offer.deductibleMinor,
+      ]);
+    });
+
+    it('rejects unbound or mixed commands and never reveals another tenant, actor or owner’s receipt', async () => {
+      await loseReceipt();
+      await post().send(recovery).expect(401);
+      await authorized().set('test-role', 'DRIVER').send(recovery).expect(403);
+      await authorized().send({ operation: recovery.operation }).expect(400);
+      await authorized()
+        .send({ ...recovery, selection })
+        .expect(400);
+      await authorized()
+        .send({ ...recovery, renewalPolicyId: 'INS_01J0000000000000000000000A' })
+        .expect(400);
+      await authorized().set('test-org', 'org-b').send(recovery).expect(404);
+      expect(attempts.findMany).not.toHaveBeenCalled();
+      await authorized()
+        .set('test-user', 'another')
+        .send(recovery)
+        .expect(200, { status: 'UNVERIFIED' });
+      findFirst.mockResolvedValue(returned);
+      await recover().expect(200, { status: 'UNVERIFIED' });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('discloses nothing when ownership changes during the lookup', async () => {
+      await loseReceipt();
+      lookup.mockImplementationOnce(async function (this: FixtureNewSaleProvider, binding: string) {
+        const reply = await readReply.call(this, binding);
+        findFirst.mockResolvedValue(returned);
+        return reply;
+      });
+      await recover().expect(404);
+      await recover().expect(200, { status: 'UNVERIFIED' });
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not guess between missing, pending and completed attempts', async () => {
+      await recover().expect(200, { status: 'UNVERIFIED' });
+      expect(attempts.createMany).not.toHaveBeenCalled();
+      await loseReceipt();
+      await authorized()
+        .set('Idempotency-Key', randomUUID())
+        .send({ selection: { ...selection, sample: 'sampleB', offer: offers.sampleB } })
+        .expect(200);
+      await recover().expect(200, { status: 'UNVERIFIED' });
+      expect(simulate).toHaveBeenCalledTimes(2);
+      expect(attempts.createMany).toHaveBeenCalledTimes(2);
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it('rechecks uniqueness if a second attempt arrives during lookup', async () => {
+      await loseReceipt();
+      lookup.mockImplementationOnce(async function (this: FixtureNewSaleProvider, binding: string) {
+        const reply = await readReply.call(this, binding);
+        await authorized().set('Idempotency-Key', randomUUID()).send({ selection }).expect(200);
+        return reply;
+      });
+      await recover().expect(200, { status: 'UNVERIFIED' });
+      await recover().expect(200, { status: 'UNVERIFIED' });
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(2);
+      expect(attempts.createMany).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects incomplete searches and keeps failures and candidate hashes private', async () => {
+      await loseReceipt();
+      const candidates = jest.mocked(attempts.findMany);
+      const query = {
+        where: { organizationId: 'org-a', endpoint: 'insurance:new-sale:fixture:v1' },
+        select: { key: true, requestHash: true, createdAt: true },
+        take: 1025,
+      };
+      const rows = await attempts.findMany(query);
+      expect(rows).toHaveLength(1);
+      candidates.mockClear();
+      candidates.mockResolvedValueOnce([
+        ...rows,
+        ...Array.from({ length: 1024 }, (_, index) => ({
+          ...rows[0]!,
+          key: hashRequest({ index }),
+        })),
+      ]);
+      await recover().expect(200, { status: 'UNVERIFIED' });
+      expect(candidates).toHaveBeenCalledWith(query);
+      candidates.mockRejectedValueOnce(new Error('private database detail'));
+      const error = await recover().expect(500);
+      expectNotDisclosed(
+        [error.body, audit.mock.calls],
+        ['private database detail', rows[0]!.key, rows[0]!.requestHash],
+      );
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it('never claims a missing attempt or treats an invalid status request as a sale', async () => {
     await post().send(statusRequest).expect(401);

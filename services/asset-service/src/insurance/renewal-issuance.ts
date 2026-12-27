@@ -21,6 +21,8 @@ import {
   type NewSaleProvider,
   type Operation,
   type PreparedSimulation,
+  type Recovered,
+  type Recovery,
 } from './new-sale-issuance';
 
 const renewalSchema = fixtureCommandSchema.extend({
@@ -34,11 +36,6 @@ const boundRenewalSchema = renewalSchema.omit({ ownershipGeneration: true }).ext
 const renewalCommand = z.union([renewalSchema, boundRenewalSchema]);
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
-type Recovered = Pick<BoundReview, 'selection' | 'ownershipBinding'> & {
-  status: 'RECOVERED';
-  reference: Extract<Simulation, { status: 'SIMULATED' }>['reference'];
-};
-type Recovery = Recovered | Extract<Simulation, { status: 'UNVERIFIED' }>;
 
 function renewalHash(scope: string, userId: string, review: Review): string {
   return hashRequest({ scope, userId, ...review });
@@ -169,6 +166,10 @@ export const simulationRequestSchema = z.union([
     operation: z.literal('NEW_SALE_STATUS'),
     receipt: z.literal('BOUND_V1'),
   }),
+  z.strictObject({
+    operation: z.literal('NEW_SALE_RECOVERY'),
+    receipt: z.literal('BOUND_V1'),
+  }),
   renewalBody,
   renewalBody.omit({ ownershipGeneration: true }).extend({
     ownershipBinding: ownershipBindingSchema,
@@ -231,23 +232,28 @@ export class InsuranceSimulations {
     const result =
       'renewalPolicyId' in body
         ? await this.runRenewal(assetId, idempotencyKey, body)
-        : await this.insurance.simulateNewSale(
-            assetId,
-            idempotencyKey,
-            body.selection,
-            'operation' in body ? body.operation : undefined,
-          );
+        : !('selection' in body)
+          ? await this.insurance.recoverNewSale(assetId)
+          : await this.insurance.simulateNewSale(
+              assetId,
+              idempotencyKey,
+              body.selection,
+              'operation' in body ? body.operation : undefined,
+            );
     if (result.status === 'RECOVERED') {
-      if (!token || !('renewalPolicyId' in body)) throw RastaError.forbidden();
+      if (!token || 'selection' in body) throw RastaError.forbidden();
       const { sample, window, offer } = result.selection;
+      const renewal = body.operation === 'RENEWAL_RECOVERY';
       const receiptProof = createHmac('sha256', token)
         .update(
           JSON.stringify([
-            'rasta:insurance-renewal-recovery:v1',
+            renewal
+              ? 'rasta:insurance-renewal-recovery:v1'
+              : 'rasta:insurance-new-sale-recovery:v1',
             getOrganizationId(),
             getContext().userId,
             assetId,
-            body.renewalPolicyId,
+            ...(renewal ? [body.renewalPolicyId] : []),
             idempotencyKey,
             result.reference,
             result.ownershipBinding,

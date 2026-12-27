@@ -54,6 +54,7 @@ import {
   type FixtureDispatchScenario,
   type InsuranceSimulationBody,
   type NewSaleProvider,
+  type Recovery,
 } from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import {
@@ -306,14 +307,27 @@ export class InsuranceService {
     selection: InsuranceSimulationBody['selection'],
     operation: 'NEW_SALE_STATUS' | 'NEW_SALE_SIMULATION' = 'NEW_SALE_SIMULATION',
   ): Promise<Simulation> {
+    const command = { assetId, idempotencyKey, selection };
+    return this.auditNewSale(assetId, operation, () =>
+      operation === 'NEW_SALE_STATUS'
+        ? this.newSales.status(command)
+        : this.newSales.issue(command),
+    );
+  }
+
+  async recoverNewSale(assetId: string): Promise<Recovery> {
+    return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () => this.newSales.recover(assetId));
+  }
+
+  private async auditNewSale<T extends Simulation | Recovery>(
+    assetId: string,
+    operation: 'NEW_SALE_STATUS' | 'NEW_SALE_SIMULATION' | 'NEW_SALE_RECOVERY',
+    run: () => Promise<T>,
+  ): Promise<T> {
     const { userId, organizationId, requestId, correlationId } = getContext();
-    let result: Simulation | undefined;
+    let result: T | undefined;
     try {
-      const command = { assetId, idempotencyKey, selection };
-      result =
-        operation === 'NEW_SALE_STATUS'
-          ? await this.newSales.status(command)
-          : await this.newSales.issue(command);
+      result = await run();
       return result;
     } finally {
       this.logger.log({

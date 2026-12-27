@@ -395,6 +395,31 @@ describe('durable fixture issuance', () => {
       });
       await post(app).send(sale).expect(200, receipt.body);
       await post(app).send(status).expect(200, receipt.body);
+      // A fresh challenge after storage loss resolves the same durable row.
+      // Neither the old submission key nor the selection is sent by the caller.
+      jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
+      const recovery = { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' };
+      await post(app)
+        .set('test-org', org.b)
+        .set('Idempotency-Key', randomUUID())
+        .send(recovery)
+        .expect(404);
+      await post(app)
+        .set('test-user', id('USR'))
+        .set('Idempotency-Key', randomUUID())
+        .send(recovery)
+        .expect(200, uncertain);
+      const recovered = await post(app)
+        .set('Idempotency-Key', randomUUID())
+        .send(recovery)
+        .expect(200);
+      expect(recovered.body).toEqual({
+        status: 'RECOVERED',
+        reference: result.reference,
+        selection: reviewed,
+        ownershipBinding,
+        receiptProof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      });
       expect(simulate.mock.calls).toEqual([[binding]]);
       expect(lookup.mock.calls).toEqual([[binding], [binding]]);
       await expect(attempts()).resolves.toEqual([

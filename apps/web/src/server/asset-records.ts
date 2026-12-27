@@ -688,7 +688,7 @@ const simulationReceipt = z.union([
   }),
   z.strictObject({ status: z.literal('UNVERIFIED') }),
 ]);
-const renewalReceipt = z.union([
+const recoveredReceipt = z.union([
   simulationReceipt.options[0].extend({
     status: z.literal('RECOVERED'),
     ownershipBinding: opaqueBinding,
@@ -1144,48 +1144,73 @@ export async function reviewInsuranceQuote(
   };
 }
 
-export type RenewalRecoveryResult =
+export type InsuranceRecoveryResult =
   ({ kind: 'SIMULATED' } & ReviewedTerms) | { kind: 'UNVERIFIED' } | { kind: 'UNAVAILABLE' };
 
-// No original submission key or browser-held terms are needed for this read.
-// The fresh request ID binds the receipt to this check and can never authorize issuance.
 export async function recoverInsuranceRenewal(
   session: WebSession,
   assetId: string,
   renewalPolicyId: string,
-): Promise<RenewalRecoveryResult | undefined> {
+): Promise<InsuranceRecoveryResult | undefined> {
+  return recoverInsuranceReceipt(session, assetId, {
+    operation: 'RENEWAL_RECOVERY',
+    renewalPolicyId,
+  });
+}
+
+export async function recoverInsuranceNewSale(
+  session: WebSession,
+  assetId: string,
+  recoveryKey: string,
+): Promise<InsuranceRecoveryResult | undefined> {
+  return recoverInsuranceReceipt(session, assetId, { operation: 'NEW_SALE_RECOVERY', recoveryKey });
+}
+
+// The session slot pins the open sale form to its original scope. Neither it
+// nor browser-held terms go to the gateway. A fresh request ID binds the reply.
+async function recoverInsuranceReceipt(
+  session: WebSession,
+  assetId: string,
+  target:
+    | { operation: 'RENEWAL_RECOVERY'; renewalPolicyId: string }
+    | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string },
+): Promise<InsuranceRecoveryResult | undefined> {
   const organizationId = actingOrganizationId(session);
+  const renewal = target.operation === 'RENEWAL_RECOVERY';
   if (
     !organizationId ||
     !canReviewInsurance(session, assetId) ||
     !insuranceEnabled() ||
-    !policyId.safeParse(renewalPolicyId).success
+    (renewal
+      ? !policyId.safeParse(target.renewalPolicyId).success
+      : target.recoveryKey !== insuranceRecoveryKey(session, assetId, null))
   )
     return undefined;
+  const renewalPolicyId = renewal ? target.renewalPolicyId : null;
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId, 'RECEIPT');
-  if (fresh?.kind !== 'OK' || !fresh.renewal) return { kind: 'UNAVAILABLE' };
+  if (fresh?.kind !== 'OK' || (renewal && !fresh.renewal)) return { kind: 'UNAVAILABLE' };
   const submissionId = randomUUID();
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
-    body: { operation: 'RENEWAL_RECOVERY', renewalPolicyId, receipt: 'BOUND_V1' },
+    body: { operation: target.operation, ...(renewal && { renewalPolicyId }), receipt: 'BOUND_V1' },
     submissionId,
     unresolvedOn422: true,
-    schema: renewalReceipt,
+    schema: recoveredReceipt,
     mapping: { paths: {} },
   });
   if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
   if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
   const { sample, window, offer } = result.data.selection;
-  if (Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
+  if (fresh.renewal && Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
     return { kind: 'UNAVAILABLE' };
   const expected = createHmac('sha256', session.accessToken)
     .update(
       JSON.stringify([
-        'rasta:insurance-renewal-recovery:v1',
+        renewal ? 'rasta:insurance-renewal-recovery:v1' : 'rasta:insurance-new-sale-recovery:v1',
         organizationId,
         session.subject,
         assetId,
-        renewalPolicyId,
+        ...(renewal ? [renewalPolicyId] : []),
         submissionId,
         result.data.reference,
         result.data.ownershipBinding,

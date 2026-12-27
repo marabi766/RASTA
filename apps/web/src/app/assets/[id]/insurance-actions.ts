@@ -13,15 +13,17 @@ import {
   confirmInsuranceSimulation,
   freshInsuranceComparison,
   freshInsuranceComparisonHref,
+  recoverInsuranceNewSale,
   recoverInsuranceRenewal,
   reviewInsuranceQuote,
-  type RenewalRecoveryResult,
+  type InsuranceRecoveryResult,
   type InsuranceReviewResult,
   type InsuranceSimulationResult,
 } from '@/server/asset-records';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
 import { isUnresolvedState, keepUnconfirmed } from '@/server/unconfirmed-retry';
 
 export type VerificationState =
@@ -81,14 +83,33 @@ export async function submitPolicyVerifications(
   };
 }
 
-export type RenewalRecoveryState =
-  RenewalRecoveryResult | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' };
+export type InsuranceRecoveryState =
+  InsuranceRecoveryResult | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' };
 
 export async function submitRenewalRecovery(
   assetId: string,
   renewalPolicyId: string,
   form: FormData,
-): Promise<RenewalRecoveryState> {
+): Promise<InsuranceRecoveryState> {
+  return submitReceiptRecovery(form, (session) =>
+    recoverInsuranceRenewal(session, assetId, renewalPolicyId),
+  );
+}
+
+export async function submitNewSaleRecovery(
+  assetId: string,
+  recoveryKey: string,
+  form: FormData,
+): Promise<InsuranceRecoveryState> {
+  return submitReceiptRecovery(form, (session) =>
+    recoverInsuranceNewSale(session, assetId, recoveryKey),
+  );
+}
+
+async function submitReceiptRecovery(
+  form: FormData,
+  read: (session: WebSession) => Promise<InsuranceRecoveryResult | undefined>,
+): Promise<InsuranceRecoveryState> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (
@@ -98,9 +119,7 @@ export async function submitRenewalRecovery(
   )
     return { kind: 'REFUSED', reason: 'CSRF' };
   if (Array.from(form.keys()).some((key) => key !== CSRF_FIELD)) return { kind: 'UNAVAILABLE' };
-  return (
-    (await recoverInsuranceRenewal(session, assetId, renewalPolicyId)) ?? { kind: 'UNAVAILABLE' }
-  );
+  return (await read(session)) ?? { kind: 'UNAVAILABLE' };
 }
 
 export type ComparisonState =

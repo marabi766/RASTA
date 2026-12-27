@@ -17,6 +17,7 @@ import type * as InsuranceActions from './insurance-actions';
 import {
   refreshInsuranceComparison,
   submitInsuranceReview,
+  submitNewSaleRecovery,
   submitRenewalRecovery,
 } from './insurance-actions';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
@@ -24,6 +25,7 @@ import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fi
 jest.mock('./insurance-actions', () => ({
   refreshInsuranceComparison: jest.fn(),
   submitInsuranceReview: jest.fn(),
+  submitNewSaleRecovery: jest.fn(),
   submitRenewalRecovery: jest.fn(),
 }));
 jest.mock('@/server/asset-records', () => ({
@@ -165,8 +167,139 @@ const reopen = { name: 'نمایش آخرین رسید شبیه‌سازی در 
 beforeEach(() => {
   action.mockReset();
   refreshOffers.mockReset();
+  jest.mocked(submitNewSaleRecovery).mockReset();
   jest.mocked(submitRenewalRecovery).mockReset();
   sessionStorage.clear();
+});
+
+describe('new sale after losing the tab receipt', () => {
+  const lookup = { name: 'پیگیری خرید بیمهٔ جدید بدون رسید' };
+  const sale = { ...review, recoveryKey: 'sale-scope', renewalPolicyId: null };
+  const saleProps = { ...choiceProps, requireSelection: true };
+  const recovery = jest.mocked(submitNewSaleRecovery);
+  const receipt = {
+    kind: 'SIMULATED',
+    sample: 'sampleB',
+    window: coverageWindow,
+    offer: { ...offer, premiumMinor: '9223372036854775806' },
+  } as const;
+  const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
+
+  it('keeps recovery separate from the direct offer and only looks up after explicit consent', async () => {
+    recovery.mockResolvedValueOnce(receipt);
+    render(salePage(preview.offers, false));
+    const direct = { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' };
+    expect(screen.getByRole('button', direct)).toBeVisible();
+    expect(screen.queryByRole('button', lookup)).toBeNull();
+    fireEvent.click(screen.getByText('رسید خرید قبلی بیمه را ندارم'));
+    const button = await screen.findByRole('button', lookup);
+    expect(recovery).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(screen.queryByRole('button', direct)).toBeNull();
+    expect(recovery).toHaveBeenCalledTimes(1);
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('finds a lost sale on demand after storage is cleared, without resubmitting an offer', async () => {
+    sessionStorage.setItem('rasta:insurance:sale-scope', 'lost-reference');
+    const first = render(salePage(preview.offers, true));
+    expect(screen.queryByRole('button', lookup)).toBeNull();
+    first.unmount();
+    sessionStorage.clear();
+    let finish!: (value: typeof receipt) => void;
+    recovery.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(salePage(preview.offers, true));
+    expect(recovery).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(screen.getByRole('button', lookup)).toBeDisabled();
+    expect(screen.getByRole('button', lookup)).toHaveAttribute('aria-busy', 'true');
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    await act(async () => finish(receipt));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(
+      screen.getByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
+    ).toBeVisible();
+    expect(
+      screen.getByText('فرانشیز نمونه ' + formatMoney(receipt.offer.deductibleMinor)),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+    ).toBeVisible();
+    expect(recovery).toHaveBeenCalledTimes(1);
+    expect(recovery).toHaveBeenCalledWith(sale.assetId, sale.recoveryKey, expect.any(FormData));
+    for (const [, , form] of recovery.mock.calls) {
+      expect(Array.from(form.entries())).toEqual([[CSRF_FIELD, sale.csrfToken]]);
+    }
+    expect(sessionStorage).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'بازگشت به بررسی بیمه' }));
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    for (const radio of screen.getAllByRole('radio')) expect(radio).not.toBeChecked();
+    expect(action).not.toHaveBeenCalled();
+    expect(submitRenewalRecovery).not.toHaveBeenCalled();
+  });
+
+  it('retries during a quote outage and removes all receipt terms on an unverified result', async () => {
+    recovery
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+    render(
+      <AssetRecords
+        now={new Date('2027-01-10T08:00:00Z')}
+        inspections={{ kind: 'OK', data: [] }}
+        policies={{ kind: 'OK', data: [] }}
+        quoteLinks={{ assetId: sale.assetId, context: 'test-context', requireSelection: true }}
+        renewal={undefined}
+        quotes={{
+          kind: 'UNAVAILABLE',
+          status: 503,
+          correlationId: 'test-outage',
+          review: { ...sale, tokens: {} },
+        }}
+      />,
+    );
+    const history = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+    fireEvent.click(history.getByRole('button', lookup));
+    expect(
+      await screen.findByText(/پیگیری فعلاً ممکن نیست. نتیجهٔ خرید آزمایشی مشخص نیست/),
+    ).toBeVisible();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    expect(await screen.findByText(/درخواست یکتایی برای این دارایی تأیید نشد/)).toBeVisible();
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    expect(recovery).toHaveBeenCalledTimes(3);
+    expect(action).not.toHaveBeenCalled();
+    expect(refreshOffers).not.toHaveBeenCalled();
+  });
+
+  it('discards the prior owner’s terms when the scope changes and requires a recovery key', async () => {
+    recovery.mockResolvedValueOnce(receipt);
+    const page = render(<InsuranceReview {...saleProps} review={sale} />);
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    page.rerender(
+      <InsuranceReview {...saleProps} review={{ ...sale, recoveryKey: 'other-owner' }} />,
+    );
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(
+      screen.queryByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
+    ).toBeNull();
+    page.rerender(<InsuranceReview {...saleProps} review={{ ...review, renewalPolicyId: null }} />);
+    expect(screen.queryByRole('button', lookup)).toBeNull();
+    expect(recovery).toHaveBeenCalledTimes(1);
+    expect(action).not.toHaveBeenCalled();
+  });
 });
 
 describe('renewal after losing the tab receipt', () => {

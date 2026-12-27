@@ -13,13 +13,25 @@ export function attemptDelegate(): PrismaService['client']['idempotencyKey'] {
   const rows = new Map<string, Row>();
   const index = (row: Row): string => JSON.stringify([row.organizationId, row.endpoint, row.key]);
   const idempotencyKey = {
-    async findMany({ where, take }: { where: Row; take: number }) {
+    async findMany({
+      where,
+      take,
+      select,
+    }: {
+      where: Row;
+      take: number;
+      select?: { createdAt?: boolean };
+    }) {
       return [...rows.values()]
         .filter(
           (row) => row.organizationId === where.organizationId && row.endpoint === where.endpoint,
         )
         .slice(0, take)
-        .map(({ key, requestHash }) => ({ key, requestHash }));
+        .map(({ key, requestHash, createdAt }) => ({
+          key,
+          requestHash,
+          ...(select?.createdAt && { createdAt }),
+        }));
     },
     async findFirst({ where }: { where: Row }) {
       return rows.get(index(where)) ?? null;
