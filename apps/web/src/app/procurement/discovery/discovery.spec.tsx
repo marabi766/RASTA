@@ -6,6 +6,7 @@ import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RfqPage from './[id]/page';
+import AggregationPage from './aggregations/[id]/page';
 import { DiscoveryScreen } from './DiscoveryScreen';
 import DiscoveryPage from './page';
 import { checkQuotationStatus } from './quotation-status-actions';
@@ -512,10 +513,36 @@ describe('RFQ pages', () => {
       version: 3,
       rfqId: rfq.id,
     };
+    const open = { ...issued, status: 'OPEN', closedAt: null, rfqId: null, version: 1 };
 
     function link(name: string): URL {
       return new URL(screen.getByRole<HTMLAnchorElement>('link', { name }).href);
     }
+
+    it.each([undefined, 'OPEN'] as const)(
+      'uses the grouped origin for an issued row rendered with status %s',
+      (status) => {
+        const ctx = pageContext(buyer);
+        render(
+          <DiscoveryScreen
+            views={['aggregations', 'buyer', 'supplier']}
+            view="aggregations"
+            context={ctx}
+            status={status}
+            cursor={status ? cursor : undefined}
+            result={{ kind: 'OK', data: { items: [issued], nextCursor: null } }}
+          />,
+        );
+        const detail = link(`مشاهده استعلام ${rfq.id}`);
+        expect(detail.pathname).toBe(`/procurement/discovery/${rfq.id}`);
+        expect(Object.fromEntries(detail.searchParams)).toEqual({
+          side: 'BUYER',
+          from: 'aggregations',
+          ...(status ? { status, cursor } : {}),
+          ctx,
+        });
+      },
+    );
 
     it.each([undefined, 'OPEN'] as const)(
       'returns from the issued RFQ to the second grouped page with status %s',
@@ -523,7 +550,10 @@ describe('RFQ pages', () => {
         const ctx = pageContext(buyer);
         const list = (query: Record<string, string | undefined>) =>
           DiscoveryPage({ searchParams: Promise.resolve(query) });
-        respond({ items: [], nextCursor: cursor });
+        respond({
+          items: [{ ...open, id: 'AGG-2', productId: 'another-product' }],
+          nextCursor: cursor,
+        });
         const { rerender } = render(await list({ view: 'aggregations', status, ctx }));
         const next = link('صفحه بعد');
         expect(Object.fromEntries(next.searchParams)).toEqual({
@@ -532,22 +562,25 @@ describe('RFQ pages', () => {
           cursor,
           ctx,
         });
+        respond({ items: [status ? open : issued], nextCursor: null });
+        rerender(await list(Object.fromEntries(next.searchParams)));
         if (status) {
-          // Exercise the UI contract with an issued row and the filter carried by the page.
-          // An actual OPEN read never includes issued rows.
+          // An OPEN window can issue an RFQ between the list and the detail reads.
+          expect(screen.queryByRole('link', { name: /مشاهده استعلام/ })).not.toBeInTheDocument();
+          const selected = link(`پنجره تجمیع ${issued.id}`);
+          expect(selected.pathname).toBe(`/procurement/discovery/aggregations/${issued.id}`);
+          expect(Object.fromEntries(selected.searchParams)).toEqual({
+            status,
+            listCursor: cursor,
+            ctx,
+          });
+          respond(issued);
           rerender(
-            <DiscoveryScreen
-              views={['aggregations', 'buyer']}
-              view="aggregations"
-              context={ctx}
-              status={status}
-              cursor={next.searchParams.get('cursor') ?? undefined}
-              result={{ kind: 'OK', data: { items: [issued], nextCursor: null } }}
-            />,
+            await AggregationPage({
+              params: Promise.resolve({ id: issued.id }),
+              searchParams: Promise.resolve(Object.fromEntries(selected.searchParams)),
+            }),
           );
-        } else {
-          respond({ items: [issued], nextCursor: null });
-          rerender(await list(Object.fromEntries(next.searchParams)));
         }
 
         const detail = link(`مشاهده استعلام ${rfq.id}`);
@@ -561,6 +594,7 @@ describe('RFQ pages', () => {
         });
         respond(rfq);
         rerender(await page(Object.fromEntries(detail.searchParams)));
+        expect(screen.getByRole('heading', { name: 'مشخصات استعلام' })).toBeVisible();
         const back = link('بازگشت به خریدهای تجمیعی');
         expect(back.href).toBe(next.href);
 
@@ -578,9 +612,13 @@ describe('RFQ pages', () => {
 
     it.each([
       { from: 'https://other.invalid' },
+      { from: 'invalid', status: 'PUBLISHED' },
       { from: ['aggregations', 'aggregations'] },
+      { from: ['aggregations', 'aggregations'], status: 'PUBLISHED' },
       { status: 'PUBLISHED' },
+      { status: ['OPEN', 'OPEN'] },
       { cursor: '   ' },
+      { cursor: ['first', 'second'] },
       { ctx: 'wrong-tenant' },
     ])('drops invalid grouped origin %j from the buyer return link', async (override) => {
       const ctx = pageContext(buyer);

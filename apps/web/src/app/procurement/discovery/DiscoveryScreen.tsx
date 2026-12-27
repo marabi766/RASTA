@@ -5,7 +5,12 @@ import { ownText } from '@/lib/own-key';
 import { compareRfqInstants } from '@/server/rfq-instant';
 import type { DiscoveryView as View } from '@/server/rfq-navigation';
 import Link from 'next/link';
-import { AggregationLink, rfqHref } from '../ProcurementLinks';
+import {
+  AggregationLink,
+  type AggregationListState,
+  IssuedRfqLink,
+  rfqHref,
+} from '../ProcurementLinks';
 import {
   Button,
   ButtonLink,
@@ -121,6 +126,10 @@ export function DiscoveryScreen({
     return <NoAccessState description="این فهرست در دسترس نیست." />;
   const canNavigate = result.kind !== 'FORBIDDEN' && result.kind !== 'NOT_FOUND';
   const firstPage = discoveryHref(context, view, undefined, status);
+  const listOrigin: AggregationListState = {
+    status: status === 'OPEN' ? status : undefined,
+    listCursor: cursor,
+  };
   const at = new Date().toISOString();
   return (
     <div className="flex flex-col gap-4">
@@ -225,14 +234,7 @@ export function DiscoveryScreen({
                   {'demandCount' in row ? (
                     <>
                       <p>
-                        <AggregationLink
-                          id={row.id}
-                          origin={{
-                            context,
-                            status: status === 'OPEN' ? status : undefined,
-                            listCursor: cursor,
-                          }}
-                        />
+                        <AggregationLink id={row.id} origin={{ context, ...listOrigin }} />
                       </p>
                       <StatusBadge status={row.status} label={aggregationStatusLabel(row.status)} />
                       <p>
@@ -256,16 +258,7 @@ export function DiscoveryScreen({
                         context={context}
                       />
                       {views.includes('buyer') && row.rfqId ? (
-                        <Link
-                          className="underline"
-                          href={rfqHref(context, row.rfqId, 'BUYER', {
-                            from: 'aggregations',
-                            status: status === 'OPEN' ? status : undefined,
-                            cursor,
-                          })}
-                        >
-                          مشاهده استعلام <Identifier>{row.rfqId}</Identifier>
-                        </Link>
+                        <IssuedRfqLink id={row.rfqId} context={context} listOrigin={listOrigin} />
                       ) : null}
                     </>
                   ) : (
