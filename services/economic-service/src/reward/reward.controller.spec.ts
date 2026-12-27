@@ -1034,6 +1034,38 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
       .post(history)
       .send({ cursor: orderId, limit: 100 })
       .expect(200, { source: 'FIXTURE', items: [{ orderId: next, ...points }] });
+    await buyer
+      .post(history)
+      .send({ sortDir: 'desc', limit: 1 })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { source: 'FIXTURE', items: [{ orderId: next, ...points }], nextCursor: next });
+    await buyer
+      .post(history)
+      .send({ sortDir: 'desc', cursor: next, limit: 1 })
+      .expect(200, { source: 'FIXTURE', items: [{ orderId, ...points }] });
+    for (const actor of ['peer', 'other']) {
+      await harness
+        .api(actor)
+        .post(history)
+        .send({ sortDir: 'desc' })
+        .expect(200, { source: 'FIXTURE', items: [] });
+    }
+    for (const [actor, cursor] of [
+      ['peer', next],
+      ['other', next],
+      ['buyer', 'ORD_00000000000000000000000003'],
+    ] as const) {
+      const refused = await harness
+        .api(actor)
+        .post(history)
+        .send({ sortDir: 'desc', cursor })
+        .expect(400);
+      expect(refused.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+      });
+      expect(refused.text).not.toContain(cursor);
+    }
     for (const actor of [
       'peer',
       'other',
@@ -1068,9 +1100,15 @@ describe('POST /v1/rewards/me/purchase/statement and history', () => {
       { limit: 101 },
       { limit: 1.5 },
       { limit: '1' },
+      { sortDir: 'DESC' },
+      { sortDir: null },
+      { sortDir: ['asc', 'desc'] },
+      { sortDir: 'desc', userId: scope.userId },
+      { sortDir: 'desc', organizationId: tenantB },
     ])
       await buyer.post(history).send(body).expect(400);
     await buyer.post(history).query({ cursor: orderId }).send({}).expect(400);
+    await buyer.post(history).query({ sortDir: 'desc' }).send({}).expect(400);
     expect(read).not.toHaveBeenCalled();
   });
 

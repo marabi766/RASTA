@@ -33,10 +33,10 @@ import {
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
   type PersonalPurchaseHistory,
+  personalPurchaseHistoryRequest,
   type PersonalPurchaseStatement,
   purchaseHistoryDefaultLimit,
   purchaseHistoryMaxLimit,
-  purchaseHistoryRequest,
   purchaseStatementRequest,
   purchaseStatementRoles,
 } from './purchase-posting-simulation';
@@ -438,6 +438,13 @@ export class RewardController {
       additionalProperties: false,
       properties: {
         cursor: { type: 'string', description: 'Last order ID from this buyer’s page (ORD_…)' },
+        sortDir: {
+          type: 'string',
+          enum: personalPurchaseHistoryRequest.shape.sortDir.unwrap().options,
+          default: 'asc',
+          description:
+            'Use desc for newest postings first. Keep the same direction when following nextCursor.',
+        },
         limit: {
           type: 'integer',
           minimum: 1,
@@ -473,7 +480,8 @@ export class RewardController {
     },
   })
   myPurchaseHistory(
-    @Body(zodPipe(purchaseHistoryRequest)) body: z.infer<typeof purchaseHistoryRequest>,
+    @Body(zodPipe(personalPurchaseHistoryRequest))
+    body: z.infer<typeof personalPurchaseHistoryRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE' } & PersonalPurchaseHistory {
     return { source: 'FIXTURE', ...this.rewards.myPurchaseHistory(body) };
