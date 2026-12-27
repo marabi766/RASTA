@@ -8,7 +8,7 @@ import { CalendarDays, ClipboardList } from 'lucide-react';
 import { Alert, AppShell, ButtonLink, TopBar } from '@/ui';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import { pageParams, pageHref } from '@/server/page-context';
+import { pageHref, pageParamsWithContext } from '@/server/page-context';
 import { currentSession } from '@/server/current-session';
 import { actingScope } from '@/server/session-organization';
 import { buyer, purchasing } from '@/server/work-insights';
@@ -24,20 +24,17 @@ export default async function Insights({
   const session = await currentSession();
   if (!session) redirect('/login');
   if (!buyer(session)) notFound();
+  const { kind, params } = await pageParamsWithContext(session, searchParams);
+  // A retry from another organization must not open the current buyer's default report.
+  if (kind === 'rejected') notFound();
   const shared = canPresent(session);
-  const [params, view, company] = await Promise.all([
-    pageParams(session, searchParams),
-    shared ? presentationView(session) : null,
-    purchasing(session),
-  ]);
   const sample = shared && params.source !== 'company';
   const companyHref = pageHref(session, '/procurement/insights', { source: 'company' });
+  const view = sample ? await presentationView(session) : null;
   const data = sample
-    ? view
-      ? { groups: view.groups, entries: view.groups, partial: false }
-      : null
-    : company;
-  const picked = sample ? view?.groups.find((g) => g.id === params.group) : undefined;
+    ? view && { groups: view.groups, entries: view.groups, partial: false }
+    : await purchasing(session);
+  const picked = view?.groups.find((g) => g.id === params.group);
   return (
     <AppShell
       key={actingScope(session)}

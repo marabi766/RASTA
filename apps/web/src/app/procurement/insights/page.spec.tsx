@@ -103,6 +103,7 @@ it.each([true, false])('retries company data with sample controls enabled = %s',
   const screenView = render(await navigate(path));
   if (shared) {
     expect(screen.getByRole('heading', { name: sampleTitle })).toBeVisible();
+    expect(fetchDemands).not.toHaveBeenCalled();
     screenView.rerender(
       await navigate(linkHref(screen.getByRole('link', { name: 'خریدهای سازمان' }))),
     );
@@ -145,10 +146,23 @@ it.each([true, false])('retries company data with sample controls enabled = %s',
   });
   screenView.rerender(await navigate(retryHref));
 
+  expect(fetchDemands).toHaveBeenCalledTimes(2);
+  expect(fetchDemands).toHaveBeenLastCalledWith(session, { cursor: undefined });
+  expect(presentationView).toHaveBeenCalledTimes(shared ? 1 : 0);
   expect(fetchDemandAggregation).toHaveBeenCalledWith(session, demand);
   expect(screen.getByRole('heading', { name: companyTitle })).toBeVisible();
   expect(screen.queryByText(sampleTitle)).not.toBeInTheDocument();
   expect(screen.queryByRole('link', { name: 'تلاش دوباره' })).not.toBeInTheDocument();
+});
+
+it('keeps an unavailable sample report separate from the company retry', async () => {
+  jest.mocked(presentationView).mockResolvedValue(null);
+  render(await navigate(path));
+
+  expect(screen.getByRole('alert')).toHaveTextContent('اطلاعات خرید در دسترس نیست.');
+  expect(screen.queryByRole('link', { name: 'تلاش دوباره' })).not.toBeInTheDocument();
+  expect(screen.getByRole('link', { name: 'خریدهای سازمان' })).toBeVisible();
+  expect(fetchDemands).not.toHaveBeenCalled();
 });
 
 it('rechecks buyer access before reading either report on retry', async () => {
@@ -171,6 +185,30 @@ it('rechecks buyer access before reading either report on retry', async () => {
   expect(fetchDemandAggregation).not.toHaveBeenCalled();
   expect(presentationView).not.toHaveBeenCalled();
 });
+
+it.each([true, false])(
+  'rejects a company retry after switching organizations, even with sample controls = %s',
+  async (shared) => {
+    jest.mocked(canPresent).mockReturnValue(false);
+    render(await navigate(path));
+    const retryHref = linkHref(screen.getByRole('link', { name: 'تلاش دوباره' }));
+
+    jest.mocked(currentSession).mockResolvedValue({
+      ...session,
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['OPERATOR', 'ORGANIZATION_ADMIN']),
+    });
+    jest.mocked(canPresent).mockReturnValue(shared);
+    jest.clearAllMocks();
+
+    await expect(navigate(retryHref)).rejects.toMatchObject({
+      digest: 'NEXT_HTTP_ERROR_FALLBACK;404',
+    });
+    expect(fetchDemands).not.toHaveBeenCalled();
+    expect(fetchDemandAggregation).not.toHaveBeenCalled();
+    expect(presentationView).not.toHaveBeenCalled();
+  },
+);
 
 it('keeps company data unavailable when the retry returns another organization’s demand', async () => {
   jest.mocked(canPresent).mockReturnValue(false);
