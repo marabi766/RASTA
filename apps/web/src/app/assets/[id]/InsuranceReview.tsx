@@ -310,7 +310,9 @@ type ActivePolicy = {
   end: number;
   insurerName: string;
   policyNumber: string;
+  // Receipt destinations and reviewed renewals have separate scopes.
   href: string | undefined;
+  renewalReviewHref?: string | undefined;
 };
 
 type ReviewProps = {
@@ -1416,10 +1418,12 @@ function CurrentOfferComparison({
 function PolicyOverlaps({
   period,
   policies,
+  renewal,
   simulated,
 }: {
   period: Quote['window'];
   policies: ReviewProps['overlapCandidates'];
+  renewal: boolean;
   simulated: boolean;
 }): ReactElement | null {
   const start = Date.parse(period.validFrom);
@@ -1464,7 +1468,22 @@ function PolicyOverlaps({
       {unavailable}
       <ul aria-label={label} className="flex flex-col gap-2">
         {matches.map(
-          ({ policy: { href, insurerName, policyNumber, start, end }, from, to }, index) => {
+          (
+            {
+              policy: {
+                href: receiptHref,
+                renewalReviewHref,
+                insurerName,
+                policyNumber,
+                start,
+                end,
+              },
+              from,
+              to,
+            },
+            index,
+          ) => {
+            const href = renewal ? renewalReviewHref : simulated ? receiptHref : undefined;
             const title = (
               <>
                 <IsolatedText>{insurerName}</IsolatedText>، شمارهٔ{' '}
@@ -1473,7 +1492,7 @@ function PolicyOverlaps({
             );
             return (
               <li key={href ?? index} className="break-words">
-                {simulated && href ? (
+                {href ? (
                   <a href={href} className="underline underline-offset-4">
                     {title}
                   </a>
@@ -1592,7 +1611,12 @@ function OfferTerms({
         <RenewalReceiptComparison source={source} receipt={state} />
       )}
       {(!renewal || !simulated) && (
-        <PolicyOverlaps period={state.window} policies={overlapCandidates} simulated={simulated} />
+        <PolicyOverlaps
+          period={state.window}
+          policies={overlapCandidates}
+          renewal={renewal}
+          simulated={simulated}
+        />
       )}
       {!shifted && available.length > 0 && (
         <>
