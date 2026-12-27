@@ -32,6 +32,7 @@ const READ_ROWS = {
 const PRIVATE_FILE = /** @type {const} */ ({ flag: 'wx', mode: 0o600 });
 const FIRST_RIAL = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
 const MARKETPLACE = 'rasta_marketplace';
+const INVENTORY = 'rasta_inventory';
 const ASSET = 'rasta_asset';
 const ECONOMIC = 'rasta_economic';
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
@@ -84,9 +85,12 @@ function digest(value) {
 
 // Physical resolution and a request for a refund are distinct. The synthetic
 // case is open, with no awarded amount or reversal journal.
-/** @param {string} organizationId @param {number} i @param {string} amountMinor */
-export function returnJourney(organizationId, i, amountMinor) {
-  const supplierOrganizationId = 'supplier-' + i;
+/** @param {string} organizationId @param {number} i @param {string} amountMinor @param {boolean} [purchaseFulfilment] */
+export function returnJourney(organizationId, i, amountMinor, purchaseFulfilment = false) {
+  const supplierOrganizationId = purchaseFulfilment
+    ? TENANTS[TENANTS.length - 1 - i]
+    : 'supplier-' + i;
+  const fulfilledAt = '2026-11-29T12:00:00.000Z';
   const productId = 'product-' + i;
   const orderId = 'order-' + i;
   const orderLineId = 'line-' + i;
@@ -115,6 +119,11 @@ export function returnJourney(organizationId, i, amountMinor) {
         id: orderId,
         supplierOrganizationId,
         status: 'COMPLETED',
+        ...(purchaseFulfilment && {
+          fulfilledAt,
+          receiptConfirmedAt: '2026-11-30T12:00:00.000Z',
+          receiptConfirmedBy: 'synthetic-buyer-' + i,
+        }),
         completedAt: '2026-12-01T00:00:00.000Z',
         economicTransactionId: transactionId,
         economicSettlementId: settlementId,
@@ -151,6 +160,18 @@ export function returnJourney(organizationId, i, amountMinor) {
         quantity: 1,
       },
       { organizationId, events },
+      ...(purchaseFulfilment
+        ? [
+            {
+              organizationId,
+              id: 'fulfilment-' + i,
+              orderId,
+              fulfilledAt,
+              fulfilledBy: 'synthetic-seller-' + i,
+              fulfilledByOrganizationId: supplierOrganizationId,
+            },
+          ]
+        : []),
     ],
     refund: {
       organizationId,
@@ -188,14 +209,50 @@ export function returnJourney(organizationId, i, amountMinor) {
 
 // Each tenant has its own synthetic rows in the selected check's table order.
 // No payment processor or workflow participates in this byte-for-byte check.
-/** @typedef {{purchaseRewards?: boolean, returnRefunds?: boolean}} EvidenceOptions */
+/** @typedef {{purchaseRewards?: boolean, returnRefunds?: boolean, purchaseFulfilment?: boolean}} EvidenceOptions */
 /** @param {string} database @param {EvidenceOptions} options */
-function transactions(database, { purchaseRewards, returnRefunds }) {
+function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfilment }) {
   return TENANTS.map((organizationId, i) => {
     const amountMinor = (FIRST_RIAL + BigInt(i)).toString();
     switch (database) {
       case MARKETPLACE:
-        return returnJourney(organizationId, i, amountMinor).marketplace;
+        return returnJourney(organizationId, i, amountMinor, purchaseFulfilment).marketplace;
+      case INVENTORY: {
+        // Stock and outbound shipments belong to the seller. The other
+        // tenant is the consignee, and owns the corresponding order.
+        const buyer = TENANTS.length - 1 - i;
+        const warehouseId = 'warehouse-' + i;
+        const stockItemId = 'stock-' + i;
+        const orderReference = 'order-' + buyer;
+        return [
+          { organizationId, id: stockItemId, warehouseId, productId: 'product-' + buyer },
+          {
+            organizationId,
+            id: 'reservation-' + i,
+            warehouseId,
+            stockItemId,
+            holderOrganizationId: organizationId,
+            orderReference,
+            quantity: 1,
+            status: 'CONSUMED',
+            endedAt: '2026-11-29T10:00:00.000Z',
+            endedBy: 'synthetic-picker-' + i,
+          },
+          {
+            organizationId,
+            id: 'outbound-' + i,
+            originWarehouseId: warehouseId,
+            consigneeOrganizationId: TENANTS[buyer],
+            orderReference,
+            status: 'DELIVERED',
+            version: 3,
+            dispatchedAt: '2026-11-29T11:00:00.000Z',
+            dispatchedBy: 'synthetic-dispatcher-' + i,
+            deliveredAt: '2026-11-30T11:00:00.000Z',
+            deliveredBy: 'synthetic-carrier-' + i,
+          },
+        ];
+      }
       case 'rasta_procurement': {
         const quantity = i + 2;
         const rfqId = 'rfq-' + i;
@@ -248,7 +305,9 @@ function transactions(database, { purchaseRewards, returnRefunds }) {
           },
           { organizationId, id: 'journal-' + i, debitMinor: amountMinor, creditMinor: amountMinor },
         ];
-        const refunds = returnRefunds ? [returnJourney(organizationId, i, amountMinor).refund] : [];
+        const refunds = returnRefunds
+          ? [returnJourney(organizationId, i, amountMinor, purchaseFulfilment).refund]
+          : [];
         if (!purchaseRewards) return [...payments, ...refunds];
         const order = {
           organizationId,
@@ -349,6 +408,84 @@ function tenantRow(row, organizationId) {
     'organizationId' in row &&
     row.organizationId === organizationId
   );
+}
+
+/** @param {unknown} value @returns {value is string} */
+function nonempty(value) {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+/** @param {unknown} start @param {unknown} end @returns {boolean} */
+function inSequence(start, end) {
+  return nonempty(start) && nonempty(end) && Date.parse(start) <= Date.parse(end);
+}
+
+// Hash the buyer's confirmation with the supplier's fulfilment. The final
+// digest uses only the purchase fields independently available to both owners.
+/** @param {string} org @param {unknown[]} tables @returns {(string | null)[]} */
+function receiptEvidence(org, [order, line, , , , fulfilment, ...extra]) {
+  if (
+    extra.length ||
+    !tenantRow(order, org) ||
+    !tenantRow(line, org) ||
+    !tenantRow(fulfilment, org) ||
+    fulfilment.orderId !== order.id ||
+    fulfilment.fulfilledByOrganizationId !== order.supplierOrganizationId ||
+    fulfilment.fulfilledAt !== order.fulfilledAt ||
+    !nonempty(fulfilment.fulfilledBy) ||
+    !nonempty(order.receiptConfirmedBy) ||
+    !inSequence(order.fulfilledAt, order.receiptConfirmedAt) ||
+    !inSequence(order.receiptConfirmedAt, order.completedAt)
+  )
+    return [null, null];
+  return [
+    rowDigest([fulfilment, order.receiptConfirmedAt, order.receiptConfirmedBy]),
+    rowDigest([org, order.supplierOrganizationId, order.id, line.productId, line.quantity]),
+  ];
+}
+
+/** @param {string} org @param {unknown[]} tables @returns {(string | null)[]} */
+function inventoryEvidence(org, [item, reservation, shipment, ...extra]) {
+  if (
+    !tenantRow(item, org) ||
+    !tenantRow(reservation, org) ||
+    reservation.holderOrganizationId !== org ||
+    reservation.stockItemId !== item.id ||
+    reservation.warehouseId !== item.warehouseId ||
+    reservation.status !== 'CONSUMED' ||
+    !nonempty(reservation.orderReference) ||
+    !nonempty(reservation.endedBy) ||
+    !nonempty(reservation.endedAt) ||
+    typeof reservation.quantity !== 'number' ||
+    !Number.isSafeInteger(reservation.quantity) ||
+    reservation.quantity <= 0
+  )
+    return [null, null, null, null];
+  const stock = [rowDigest(item), rowDigest(reservation)];
+  if (
+    extra.length ||
+    !tenantRow(shipment, org) ||
+    shipment.originWarehouseId !== reservation.warehouseId ||
+    shipment.orderReference !== reservation.orderReference ||
+    !nonempty(shipment.consigneeOrganizationId) ||
+    shipment.consigneeOrganizationId === org ||
+    shipment.status !== 'DELIVERED' ||
+    !nonempty(shipment.dispatchedBy) ||
+    !nonempty(shipment.deliveredBy) ||
+    !inSequence(shipment.dispatchedAt, shipment.deliveredAt)
+  )
+    return [...stock, null, null];
+  return [
+    ...stock,
+    rowDigest(shipment),
+    rowDigest([
+      shipment.consigneeOrganizationId,
+      org,
+      reservation.orderReference,
+      item.productId,
+      reservation.quantity,
+    ]),
+  ];
 }
 
 // Derive the common digest from each owner's restored records independently.
@@ -483,11 +620,16 @@ export function paymentFingerprints(organizationId, [intent, task, resolution]) 
  * @param {EvidenceOptions} options
  * @returns {(string | null)[][]}
  */
-function fingerprints(database, records, { purchaseRewards, returnRefunds }) {
+function fingerprints(database, records, { purchaseRewards, returnRefunds, purchaseFulfilment }) {
   return records.map((tables, index) => {
     const organizationId = TENANTS[index];
+    if (database === INVENTORY)
+      return [organizationId, ...inventoryEvidence(organizationId, tables)];
     if (database === MARKETPLACE) {
-      return [organizationId, ...tables.map(rowDigest), returnReferences(organizationId, tables)];
+      const evidence = purchaseFulfilment
+        ? [...tables.slice(0, 5).map(rowDigest), ...receiptEvidence(organizationId, tables)]
+        : tables.map(rowDigest);
+      return [organizationId, ...evidence, returnReferences(organizationId, tables)];
     }
     if (database === ECONOMIC) {
       if (!Array.isArray(tables)) return [organizationId];

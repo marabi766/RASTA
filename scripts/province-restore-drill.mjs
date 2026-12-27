@@ -44,6 +44,10 @@ const DATABASE_NAMES = summaryRegistry(servicesFromLibrary()).databases;
 const INSURANCE_CHECK = 'insurance evidence check';
 const RECONCILIATION_CHECK = 'payment reconciliation check';
 const TRANSACTION_CHECK = 'transaction check';
+const STOCK_CHECK = 'stock reservation check';
+const SHIPMENT_CHECK = 'shipment check';
+const RECEIPT_CHECK = 'purchase receipt check';
+const FULFILMENT_CHECK = 'purchase fulfilment check';
 const ROLLBACK_VERIFICATION = 'rollback verification';
 const RECOVERY_VERIFICATION = 'recovery verification';
 const DATABASE_CHECKS = new Map([
@@ -70,6 +74,22 @@ const DATABASE_CHECKS = new Map([
   [
     TRANSACTION_CHECK,
     'Compare both tenants’ transaction fingerprints with the pinned snapshot. Never edit restored transactions to force a match.',
+  ],
+  [
+    STOCK_CHECK,
+    'Compare the supplier’s stock item, warehouse and consumed reservation with the pinned purchase. Never reserve or consume stock again or replay dispatch.',
+  ],
+  [
+    SHIPMENT_CHECK,
+    'Compare the original shipment, origin warehouse, consignee and delivery evidence with the pinned purchase. Never replay dispatch or delivery.',
+  ],
+  [
+    RECEIPT_CHECK,
+    'Check the buyer’s receipt and supplier fulfilment against the same completed order in the pinned snapshot. Never replay dispatch or confirm receipt again.',
+  ],
+  [
+    FULFILMENT_CHECK,
+    'Compare both owners’ pinned purchase links for the same buyer, supplier, order, product and quantity. Never replay dispatch or regenerate evidence from the target.',
   ],
   [
     RECONCILIATION_CHECK,
@@ -139,13 +159,77 @@ FROM public.province_restore_marker;`;
 export const TENANTS = Object.freeze(['ORG-DRILL-A', 'ORG-DRILL-B']);
 export const SNAPSHOT_FORMAT = 'province-postgres-v1';
 const MARKETPLACE = 'rasta_marketplace';
+const INVENTORY = 'rasta_inventory';
 const PROCUREMENT = 'rasta_procurement';
 const ECONOMIC = 'rasta_economic';
 const ASSET = 'rasta_asset';
+// In the combined drill each tenant buys from the other. The shipment's
+// order reference is the link. Free-form tracking references are not IDs.
+const PURCHASE_RECEIPT_SQL = `
+  (SELECT CASE WHEN bool_and((
+       o.status = 'COMPLETED' AND o.supplier_organization_id = t.fulfilled_by_organization_id
+       AND o.fulfilled_at = t.fulfilled_at AND btrim(t.fulfilled_by) <> ''
+       AND o.receipt_confirmed_at BETWEEN o.fulfilled_at AND o.completed_at
+       AND btrim(o.receipt_confirmed_by) <> ''
+     ) IS TRUE) THEN encode(sha256(convert_to(jsonb_agg(jsonb_build_array(
+       to_jsonb(t), o.receipt_confirmed_at, o.receipt_confirmed_by
+     ) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.fulfillment t
+     LEFT JOIN public."order" o ON o.organization_id = t.organization_id AND o.id = t.order_id
+     WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and(o.id IS NOT NULL AND EXISTS (
+       SELECT 1 FROM public.fulfillment f
+       WHERE f.organization_id = l.organization_id AND f.order_id = l.order_id
+     )) THEN encode(sha256(convert_to(jsonb_agg(jsonb_build_array(
+       l.organization_id, o.supplier_organization_id, l.order_id, l.product_id, l.quantity
+     ) ORDER BY l.order_id COLLATE "C", l.product_id COLLATE "C", l.quantity)::text, 'UTF8')), 'hex') END
+     FROM public.order_line l
+     LEFT JOIN public."order" o ON o.organization_id = l.organization_id AND o.id = l.order_id
+     WHERE l.organization_id = tenant),`;
+const INVENTORY_SQL = `
+SET TIME ZONE 'UTC';
+SET DateStyle = 'ISO, YMD';
+SET bytea_output = 'hex';
+SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
+  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.stock_item t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and((
+       t.status = 'CONSUMED' AND t.quantity > 0 AND t.holder_organization_id = t.organization_id
+       AND t.ended_at IS NOT NULL AND btrim(t.ended_by) <> '' AND btrim(t.order_reference) <> ''
+       AND EXISTS (
+         SELECT 1 FROM public.stock_item i
+         WHERE i.organization_id = t.organization_id AND i.warehouse_id = t.warehouse_id AND i.id = t.stock_item_id
+       )
+     ) IS TRUE) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.stock_reservation t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and((
+       t.status = 'DELIVERED' AND t.consignee_organization_id <> t.organization_id
+       AND btrim(t.consignee_organization_id) <> ''
+       AND t.dispatched_at <= t.delivered_at AND btrim(t.dispatched_by) <> '' AND btrim(t.delivered_by) <> ''
+       AND EXISTS (
+         SELECT 1 FROM public.stock_reservation r
+         WHERE r.organization_id = t.organization_id AND r.warehouse_id = t.origin_warehouse_id
+           AND r.order_reference = t.order_reference
+       )
+     ) IS TRUE) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.shipment t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and(s.id IS NOT NULL) THEN encode(sha256(convert_to(jsonb_agg(jsonb_build_array(
+       s.consignee_organization_id, r.organization_id, r.order_reference, i.product_id, r.quantity
+     ) ORDER BY r.order_reference COLLATE "C", i.product_id COLLATE "C", r.quantity)::text, 'UTF8')), 'hex') END
+     FROM public.stock_reservation r
+     JOIN public.stock_item i ON i.organization_id = r.organization_id AND i.warehouse_id = r.warehouse_id
+       AND i.id = r.stock_item_id
+     LEFT JOIN public.shipment s ON s.organization_id = r.organization_id AND s.origin_warehouse_id = r.warehouse_id
+       AND s.order_reference = r.order_reference
+     WHERE r.organization_id = tenant)
+) ORDER BY tenant COLLATE "C"))
+FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 // In the synthetic parts snapshot each resolved return has a refund case.
 // The owners independently hash the same ordered references in their last
 // column. No customer fields or individual references leave either database.
-const MARKETPLACE_SQL = `
+/** @param {boolean} [purchaseFulfilment] @returns {string} */
+function marketplaceSql(purchaseFulfilment = false) {
+  return `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
 SET bytea_output = 'hex';
@@ -193,7 +277,7 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
        WHERE h.organization_id = t.organization_id AND h.return_request_id = t.return_request_id
          AND h.version = t.version - 1 AND h.to_status = t.from_status
      ))) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
-     FROM public.return_status_history t WHERE t.organization_id = tenant),
+     FROM public.return_status_history t WHERE t.organization_id = tenant),${purchaseFulfilment ? PURCHASE_RECEIPT_SQL : ''}
   (SELECT encode(sha256(convert_to(jsonb_agg(jsonb_build_array(
        r.organization_id, r.id, r.order_id, r.supplier_organization_id,
        o.economic_transaction_id, o.economic_settlement_id, o.currency, o.total_amount_minor::text
@@ -203,6 +287,7 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
      WHERE r.organization_id = tenant AND r.status = 'RESOLVED')
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+}
 // One immutable line per issued PO. Check the buyer, winning bid and exact
 // terms without opening the sealed quotation. Hash every row, including the
 // order's issuance metadata. A broken link must invalidate the whole tenant.
@@ -344,9 +429,9 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 // The isolated source runner saves the second element of each result under
 // transactions[database] before export. Only digests leave PostgreSQL.
 // Require non-null digests for every selected check and both tenants.
-/** @type {ReadonlyMap<string, {columns: number, sql: string, purchaseRewards?: boolean, returnRefunds?: boolean}>} */
+/** @type {ReadonlyMap<string, {columns: number, sql: string, purchaseRewards?: boolean, returnRefunds?: boolean, purchaseFulfilment?: boolean}>} */
 export const TRANSACTION_CHECKS = new Map([
-  [MARKETPLACE, { columns: 6, sql: MARKETPLACE_SQL }],
+  [MARKETPLACE, { columns: 6, sql: marketplaceSql() }],
   [PROCUREMENT, { columns: 6, sql: PROCUREMENT_SQL }],
   [ECONOMIC, { columns: 4, sql: economicSql() }],
   [ASSET, { columns: 2, sql: INSURANCE_SQL }],
@@ -361,7 +446,17 @@ export function transactionChecksFor({ modules, services }) {
   const checks = new Map([...TRANSACTION_CHECKS].filter(([database]) => owners.has(database)));
   if (modules.includes('parts')) {
     if (!checks.has(MARKETPLACE) || !checks.has(ECONOMIC)) throw new Error();
-    const options = { purchaseRewards: modules.includes('rewards'), returnRefunds: true };
+    const purchaseFulfilment = modules.includes('inventory');
+    if (purchaseFulfilment) {
+      if (!owners.has(INVENTORY)) throw new Error();
+      checks.set(MARKETPLACE, { columns: 8, sql: marketplaceSql(true), purchaseFulfilment });
+      checks.set(INVENTORY, { columns: 4, sql: INVENTORY_SQL });
+    }
+    const options = {
+      purchaseRewards: modules.includes('rewards'),
+      returnRefunds: true,
+      purchaseFulfilment,
+    };
     checks.set(ECONOMIC, {
       columns: options.purchaseRewards ? 8 : 6,
       sql: economicSql(options),
@@ -413,16 +508,18 @@ function validFingerprints(rows, columns) {
   );
 }
 
-// Both economic profiles start with the tenant and the three payment digests.
-// Keep ledger and reward mismatches in the general transaction check.
+// Identify a failed stage without including any returned values in the report.
 const PAYMENT_COLUMNS = 3;
-/** @param {unknown} rows @returns {unknown[] | undefined} */
-function paymentEvidence(rows) {
+const STOCK_COLUMNS = 2;
+const RECEIPT_COLUMN = 6; // After the tenant and five marketplace table digests.
+const RECEIPT_COLUMNS = 2; // The confirmation and the common purchase link.
+/** @param {unknown} rows @param {number} columns @param {number} [start] @returns {unknown[] | undefined} */
+function stageEvidence(rows, columns, start = 1) {
   if (!Array.isArray(rows)) return;
-  const payments = rows.map((row) =>
-    Array.isArray(row) ? row.slice(0, PAYMENT_COLUMNS + 1) : null,
+  const evidence = rows.map((row) =>
+    Array.isArray(row) ? [row[0], ...row.slice(start, start + columns)] : null,
   );
-  return validFingerprints(payments, PAYMENT_COLUMNS) ? payments : undefined;
+  return validFingerprints(evidence, columns) ? evidence : undefined;
 }
 
 /**
@@ -691,12 +788,25 @@ export async function restoreProvinceFixtures(
       throw new Error();
     const checks = transactionChecksFor(selection.plan);
     const source = binding && snapshot(restoreManifest, dumpManifest, binding);
-    for (const [database, { columns, purchaseRewards }] of checks) {
+    if (!source && checks.has(INVENTORY)) {
+      checking(FULFILMENT_CHECK, INVENTORY);
+      throw new Error();
+    }
+    for (const [database, { columns, purchaseRewards, purchaseFulfilment }] of checks) {
       if (!source && database !== ASSET && !purchaseRewards) continue;
       const evidence = source?.transactions?.[database];
       if (!validFingerprints(evidence, columns)) {
         if (database === ASSET) checking(INSURANCE_CHECK, ASSET);
-        else if (source && database === ECONOMIC && !paymentEvidence(evidence))
+        else if (database === INVENTORY)
+          checking(stageEvidence(evidence, STOCK_COLUMNS) ? SHIPMENT_CHECK : STOCK_CHECK, database);
+        else if (database === MARKETPLACE && purchaseFulfilment)
+          checking(
+            stageEvidence(evidence, RECEIPT_COLUMNS, RECEIPT_COLUMN)
+              ? TRANSACTION_CHECK
+              : RECEIPT_CHECK,
+            database,
+          );
+        else if (source && database === ECONOMIC && !stageEvidence(evidence, PAYMENT_COLUMNS))
           checking(RECONCILIATION_CHECK, ECONOMIC);
         else if (purchaseRewards) checking(TRANSACTION_CHECK, database);
         throw new Error();
@@ -709,6 +819,16 @@ export async function restoreProvinceFixtures(
       // must then independently reproduce both of these exact tenant digests.
       if (checks.get(ECONOMIC)?.returnRefunds) {
         for (const index of TENANTS.keys()) {
+          // Each buyer's purchase must match the opposite tenant's dispatch.
+          // The last marketplace column remains the independent refund link.
+          if (
+            checks.has(INVENTORY) &&
+            source.transactions[MARKETPLACE][index].at(-2) !==
+              source.transactions[INVENTORY][TENANTS.length - 1 - index].at(-1)
+          ) {
+            checking(FULFILMENT_CHECK, INVENTORY);
+            throw new Error();
+          }
           if (
             source.transactions[MARKETPLACE][index].at(-1) !==
             source.transactions[ECONOMIC][index].at(-1)
@@ -825,17 +945,29 @@ export async function restoreProvinceFixtures(
       if (!isDeepStrictEqual(actual, [database, expected])) throw new Error();
       const check = checks.get(database);
       if (source && check) {
-        checking(database === ASSET ? INSURANCE_CHECK : TRANSACTION_CHECK, database);
+        if (database === INVENTORY) checking(STOCK_CHECK, database);
+        else checking(database === ASSET ? INSURANCE_CHECK : TRANSACTION_CHECK, database);
         const records = await query(check.sql, database);
         const trusted = source.transactions[database];
         if (!isDeepStrictEqual(records, [database, trusted])) {
-          if (
-            database === ECONOMIC &&
-            Array.isArray(records) &&
-            records[0] === database &&
-            !isDeepStrictEqual(paymentEvidence(records[1]), paymentEvidence(trusted))
-          )
-            checking(RECONCILIATION_CHECK, ECONOMIC);
+          if (Array.isArray(records) && records[0] === database) {
+            /** @param {number} columns @param {number} [start] */
+            const matches = (columns, start) =>
+              isDeepStrictEqual(
+                stageEvidence(records[1], columns, start),
+                stageEvidence(trusted, columns, start),
+              );
+            if (database === ECONOMIC && !matches(PAYMENT_COLUMNS))
+              checking(RECONCILIATION_CHECK, database);
+            else if (database === INVENTORY && matches(STOCK_COLUMNS))
+              checking(SHIPMENT_CHECK, database);
+            else if (
+              database === MARKETPLACE &&
+              check.purchaseFulfilment &&
+              !matches(RECEIPT_COLUMNS, RECEIPT_COLUMN)
+            )
+              checking(RECEIPT_CHECK, database);
+          }
           throw new Error();
         }
         return [actual, records];
