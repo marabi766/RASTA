@@ -136,10 +136,11 @@ describe('SYSTEM issuance store recovery', () => {
     ).resolves.toStrictEqual(partial);
 
     const fresh = setup();
-    for (const [current, other, expected, history, retainedHistory] of [
+    for (const [current, other, capReductionPoints, expected, history, retainedHistory] of [
       [
         organizationId,
         otherTenant,
+        '0',
         { originalPoints: '50', compensationPoints: '-50', remainingPoints: '0' },
         [{ issuanceId, originalPoints: 50, compensationPoints: -50, remainingPoints: 0 }],
         [],
@@ -147,6 +148,7 @@ describe('SYSTEM issuance store recovery', () => {
       [
         otherTenant,
         organizationId,
+        '20',
         { originalPoints: '30', compensationPoints: '0', remainingPoints: '30' },
         [],
         [{ issuanceId, originalPoints: 30, compensationPoints: 0, remainingPoints: 30 }],
@@ -167,6 +169,14 @@ describe('SYSTEM issuance store recovery', () => {
       };
       const read = () => restored.myStatement(issuanceId);
       expect(runWithContext(reader, read)).toStrictEqual(expected);
+      const breakdown = () => restored.myBreakdown(issuanceId);
+      expect(runWithContext(reader, breakdown)).toStrictEqual({
+        ...expected,
+        grantPoints: '50',
+        capReductionPoints,
+      });
+      expect(runWithContext({ ...reader, organizationId: other }, breakdown)).toBeNull();
+      expect(runWithContext({ ...reader, userId: otherUser }, breakdown)).toBeNull();
       const summary = {
         originalPoints: BigInt(expected.originalPoints),
         compensationPoints: BigInt(expected.compensationPoints),
@@ -568,6 +578,51 @@ describe('SYSTEM issuance delivery', () => {
   const key = { organizationId, issuanceId };
   const disabled = { status: 'REFUSED', reason: 'DISABLED' };
   const unavailable = { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+
+  it('retains the capped breakdown through restoration and replay under changed terms', () =>
+    runWithContext(principal(), async () => {
+      const terms = { rule: { ...rule }, usage: { ...usage, usedPoints: 70 } };
+      const resolve = jest.fn(() => terms);
+      const { store, readIssuance } = setup(undefined, resolve);
+      await expect(store.deliverIssuance(key, asOf)).resolves.toStrictEqual(partial);
+      const tenant = { organizationId };
+      const saved = store.checkpoint(tenant);
+      terms.rule.points = 90;
+      terms.usage.usedPoints = 0;
+      const restored = IssuancePostingFixtureStore.restore(
+        store.owner,
+        tenant,
+        saved,
+        asOf,
+        resolve,
+      );
+      if (!restored) throw new Error('restore failed');
+      const reader = {
+        ...principal(),
+        authType: 'USER' as const,
+        roles: ['DRIVER'],
+        platformUserId: true,
+        userId: beneficiaryUserId,
+      };
+      const read = () => runWithContext(reader, () => restored.myBreakdown(issuanceId));
+      const expected = {
+        grantPoints: '50',
+        capReductionPoints: '20',
+        originalPoints: '30',
+        compensationPoints: '0',
+        remainingPoints: '30',
+      };
+      expect(read()).toStrictEqual(expected);
+      await expect(restored.deliverIssuance(key, asOf)).resolves.toStrictEqual({
+        status: 'REPLAY',
+        frozenPoints: 30,
+        addedPoints: 0,
+      });
+      expect(read()).toStrictEqual(expected);
+      expect(resolve).toHaveBeenCalledTimes(1);
+      expect(readIssuance).toHaveBeenCalledTimes(2);
+      expect(restored.checkpoint(tenant)).toStrictEqual(saved);
+    }));
 
   it('replays the capped award without terms but still requires terms for unseen issuances', () =>
     runWithContext(principal(), async () => {

@@ -57,6 +57,7 @@ import type { LocalPendingFixtureStore } from './fixture-store';
 import {
   type IssuancePostingFixtureStore,
   IssuancePostingSimulation,
+  type PersonalIssuanceBreakdown,
   type PersonalIssuanceHistoryRequest,
   type PersonalIssuanceStatement,
 } from './issuance-posting-simulation';
@@ -780,7 +781,10 @@ type StatementFixtures = {
     PurchasePostingSimulation,
     'myStatement' | 'myBreakdown' | 'myHistory'
   > | null;
-  readonly insurance: Pick<IssuancePostingSimulation, 'myStatement' | 'historyPage'> | null;
+  readonly insurance: Pick<
+    IssuancePostingSimulation,
+    'myStatement' | 'myBreakdown' | 'historyPage'
+  > | null;
 };
 
 type FixtureStatementReaders = {
@@ -1264,6 +1268,10 @@ export class RewardService {
 
   myIssuanceStatement(issuanceId: string): PersonalIssuanceStatement | null {
     return this.personalFixture('insurance').myStatement(issuanceId);
+  }
+
+  myIssuanceBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
+    return this.personalFixture('insurance').myBreakdown(issuanceId);
   }
 
   myIssuanceHistory(
