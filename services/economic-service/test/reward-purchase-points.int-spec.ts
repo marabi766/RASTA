@@ -469,7 +469,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
   });
 
   it.each(['POINTS', 'RESERVE'] as const)(
-    'drives signed order evidence through the %s worker, once',
+    'reserves signed order evidence once without posting through the %s worker',
     async (mode) => {
       const env = testEnv(profile.modules);
       const tokens = new InternalTokenService(
@@ -523,7 +523,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             service.transaction(async (tx) => {
               await seed(tx, {});
               await seedCutover(tx);
-              // Prisma posts to the migrated public table and enforces the real rule FK.
+              // Use the migrated rule table to enforce the real foreign key.
               await tx.rewardRule.create({
                 data: {
                   id: id('RRL'),
@@ -539,7 +539,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
                 MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:' + address.port,
                 ECONOMIC_PURCHASE_REWARD_MODE: mode,
               });
-              expect(rewards.purchasePostingAvailable).toBe(mode === 'POINTS');
+              expect(rewards.purchasePostingAvailable).toBe(false);
               expect(rewards.grantsAvailable).toBe(false);
               const worker = new PurchaseRewardConsumer(() => ({}) as EventConsumer, rewards);
               const parsed = { ...eventEnvelopeSchema.parse(event), payload: event.payload };
@@ -557,30 +557,29 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
                 where: { ...where, sourceReference: orderId },
               });
               const balance = await tx.rewardBalance.findFirst({ where });
-              expect(balance?.totalPoints).toBe(mode === 'POINTS' ? 15 : 0);
+              expect(balance).toMatchObject({
+                totalPoints: 0,
+                levelId: null,
+                lifetimeCreditMinor: 0n,
+              });
+              await expect(
+                new PurchaseReservationRepository(tx).read({
+                  organizationId: buyer,
+                  triggerEvent: 'ORDER_COMPLETED',
+                  sourceReference: orderId,
+                }),
+              ).resolves.toEqual([
+                { ruleId: expect.any(String), periodKey: '2026-03', points: 15 },
+              ]);
               const messages = await tx.outboxMessage.findMany({
                 where: {
                   organizationId: buyer,
                   correlationId: event.correlationId,
-                  eventName: 'REWARD_GRANTED',
+                  eventName: { in: ['REWARD_GRANTED', 'REWARD_LEVEL_CHANGED'] },
                 },
               });
-              if (mode === 'POINTS') {
-                expect(grants).toMatchObject([
-                  {
-                    ...where,
-                    points: 15,
-                    periodKey: '2026-03',
-                    monetised: false,
-                    creditAmountMinor: 0n,
-                    journalId: null,
-                  },
-                ]);
-                expect(messages).toMatchObject([{ aggregateId: grants[0]!.id }]);
-              } else {
-                expect(grants).toHaveLength(0);
-                expect(messages).toHaveLength(0);
-              }
+              expect(grants).toHaveLength(0);
+              expect(messages).toHaveLength(0);
               throw rollback;
             }),
           ),
@@ -1038,7 +1037,7 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
     `;
   }
 
-  it('rolls back a posting, then posts each verified order once under contention at the cap', async () => {
+  it('rolls back, then reserves once at the cap under contention even in POINTS', async () => {
     const member = { organizationId: buyer, userId: ITEST_ACTOR };
     const ruleId = id('RWR');
     const caller = createSystemContext({
@@ -1096,14 +1095,14 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
         await seedActiveHistory(tx, ruleId);
         const result = await run(tx);
         if (abort) {
-          const grant = await tx.reward.findFirst({
-            where: { ...member, ruleId, sourceReference: orderId },
-            select: { id: true },
-          });
-          if (grant) {
-            staged = await tx.outboxMessage.count({ where: { ...outbox, aggregateId: grant.id } });
-          }
-          throw new Error('rollback after enqueue');
+          staged = (
+            await new PurchaseReservationRepository(tx).read({
+              organizationId: buyer,
+              triggerEvent: 'ORDER_COMPLETED',
+              sourceReference: orderId,
+            })
+          ).length;
+          throw new Error('rollback after reservation');
         }
         return result;
       });
@@ -1112,7 +1111,7 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
       MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:9',
       ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
     });
-    const post = (claim: typeof event): Promise<PurchasePointsDecision> =>
+    const reserveAtGate = (claim: typeof event): Promise<PurchasePointsDecision> =>
       runWithContext(caller, () => rewards.processOrderRewards(claim));
     const grants = () =>
       asActor(member, () =>
@@ -1146,13 +1145,16 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
           release();
           return orderFacts(...args);
         });
-      return Promise.all([post(first).finally(release), post(second).finally(release)]);
+      return Promise.all([
+        reserveAtGate(first).finally(release),
+        reserveAtGate(second).finally(release),
+      ]);
     }
     try {
       await asActor(member, () =>
         service.client.rewardRule.create({ data: { id: ruleId, ...monthlyPointsRule } }),
       );
-      await expect(post(event)).resolves.toEqual({
+      await expect(reserveAtGate(event)).resolves.toEqual({
         eligible: false,
         reason: 'UPSTREAM_UNAVAILABLE',
       });
@@ -1180,7 +1182,7 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
       const winning = claims[winner]!;
       const losing = claims[1 - winner]!;
       for (const claim of [event, ...claims]) {
-        await expect(post({ ...claim, eventId: id('EVT') })).resolves.toEqual(replay);
+        await expect(reserveAtGate({ ...claim, eventId: id('EVT') })).resolves.toEqual(replay);
       }
 
       const decisions = await reservations();
@@ -1196,56 +1198,28 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
           rule_ids: skipped ? [] : [ruleId],
         });
       }
-      expect(await balances()).toEqual([{ points: 20n, credit: 0n }]);
-      const posted = await grants();
-      expect(posted).toHaveLength(2);
-      expect((await messages()).map((m) => m.aggregateId).sort()).toEqual(
-        posted.map((g) => g.id).sort(),
-      );
-      for (const [claim, detail, grant] of [
-        [event, full, posted[0]!],
-        [winning, clipped, posted[1]!],
+      expect(await balances()).toEqual([{ points: 0n, credit: 0n }]);
+      expect(await grants()).toHaveLength(0);
+      expect(await messages()).toHaveLength(0);
+      for (const [claim, detail] of [
+        [event, full],
+        [winning, clipped],
       ] as const) {
         const key = claim.aggregateId;
         expect(await details(key)).toEqual([detail]);
-        expect(grant).toMatchObject({
-          ...member,
-          ...detail,
-          sourceReference: key,
-          monetised: false,
-          creditAmountMinor: 0n,
-          journalId: null,
-        });
         const lookup = () => rewards.lookupPurchase(key, true);
-        const read = () => rewards.myPurchase(grant.id, true);
-        expect(await asActor(member, lookup)).toEqual({ ...member, grantId: grant.id });
-        expect(await asActor(member, read)).toEqual({
+        expect(await asActor(member, lookup)).toEqual({
           ...member,
-          totalPoints: 20,
-          grossPoints: detail.points,
-          grants: [
-            {
-              ...member,
-              id: grant.id,
-              triggerEvent: event.eventName,
-              grantedAt: grant.grantedAt.toISOString(),
-              points: detail.points,
-              matchesEvaluation: true,
-              matchesReservationPoints: true,
-              reservedPoints: detail.points,
-            },
-          ],
-          outstandingRuleCount: 0,
-          outstandingPoints: 0,
-          reservationShortfallPoints: 0,
-          reservationExcessPoints: 0,
+          grantId: null,
+          evaluation: 'EVALUATED',
+          outstandingRuleCount: 1,
+          outstandingPoints: detail.points,
         });
         for (const other of [
           { ...member, userId: event.actor.id },
           { ...member, organizationId: foreign },
         ]) {
           expect(await asActor(other, lookup)).toEqual({ ...other, grantId: null });
-          await expect(asActor(other, read)).rejects.toThrow('Invalid purchase grant');
         }
       }
       expect(await details(losing.aggregateId)).toEqual([]);

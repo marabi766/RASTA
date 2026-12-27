@@ -844,8 +844,7 @@ export class RewardService {
     );
   }
 
-  /** Only a verified order can select its buyer, rules and non-monetary amounts.
-   * Reservations and postings are committed together, never via the legacy grant worker. */
+  /** Freeze verified eligibility only until the refund path is wired end to end. */
   async processOrderRewards(event: unknown): Promise<PurchasePointsDecision> {
     const mode = this.env.ECONOMIC_PURCHASE_REWARD_MODE;
     if (!this.purchaseOwner || (mode !== 'RESERVE' && mode !== 'POINTS'))
@@ -856,21 +855,6 @@ export class RewardService {
         db: this.prisma,
         marketplace: this.purchaseOwner,
         profile: this.env.RASTA_PROVINCE_PROFILE,
-        onReserved: async (tx, decision, occurredAt) => {
-          if (mode !== 'POINTS') return;
-          const { source, userId, candidates } = decision;
-          for (const candidate of candidates) {
-            const balance = await this.lockBalance(tx, source.organizationId, userId);
-            await this.recordGrant(
-              tx,
-              { ...source, userId, occurredAt },
-              candidate.ruleId,
-              candidate.periodKey,
-              balance,
-              { points: candidate.points, creditAmountMinor: 0n, monetised: false },
-            );
-          }
-        },
       },
       new Date(),
     );
@@ -887,9 +871,9 @@ export class RewardService {
     return this.moduleEnabled === true && this.grantsEnabled === true;
   }
 
-  // The purchase owner is configured only when both parts and rewards are selected.
+  // POINTS must stay reservation-only while the worker only sees order completions.
   get purchasePostingAvailable(): boolean {
-    return this.purchaseOwner !== undefined && this.env.ECONOMIC_PURCHASE_REWARD_MODE === 'POINTS';
+    return false;
   }
 
   // Configuration support is independent of permission to grant points.

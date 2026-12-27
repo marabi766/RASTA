@@ -4460,20 +4460,20 @@ describe('reward module selection', () => {
     }
 
     it.each([
-      ['OFF', enabled, marketplace, false],
-      ['RESERVE', enabled, marketplace, false],
-      ['POINTS', enabled, marketplace, true],
-      [undefined, enabled, marketplace, false],
-      ['POINTS', profile('rewards'), marketplace, false],
-      ['POINTS', enabled, undefined, false],
+      ['OFF', enabled, marketplace],
+      ['RESERVE', enabled, marketplace],
+      ['POINTS', enabled, marketplace],
+      [undefined, enabled, marketplace],
+      ['POINTS', profile('rewards'), marketplace],
+      ['POINTS', enabled, undefined],
     ] as const)(
-      'reports the configured capability for mode %s, profile %s and owner %s',
-      async (mode, raw, url, available) => {
+      'withholds posting for mode %s, profile %s and owner %s',
+      async (mode, raw, url) => {
         harness = await startPosting(raw, mode, url);
         const { api, run, enqueue } = harness;
         await api('admin')
           .get(root + '/rules')
-          .expect(200, { items: [], ...draftCapabilities, purchasePostingAvailable: available });
+          .expect(200, { items: [], ...draftCapabilities });
         expect(run).not.toHaveBeenCalled();
         expect(enqueue).not.toHaveBeenCalled();
       },
