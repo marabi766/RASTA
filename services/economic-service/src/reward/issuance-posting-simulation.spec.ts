@@ -1,6 +1,7 @@
 import { createSystemContext, runWithContext, tryGetContext } from '@rasta/nest-common';
 import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
+  issuanceHistoryDefaultLimit,
   IssuancePostingFixtureStore,
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
@@ -479,6 +480,52 @@ describe('SYSTEM issuance store recovery', () => {
       expect(readIssuance).not.toHaveBeenCalled();
     }));
 
+  it('resumes a bounded personal fixture page after restart and two replays of its cursor', () =>
+    runWithContext(principal(), async () => {
+      const { store, simulation, readIssuance } = setup();
+      const reader = {
+        ...principal(),
+        authType: 'USER' as const,
+        roles: ['DRIVER'],
+        platformUserId: true,
+        userId: beneficiaryUserId,
+      };
+      const expected = Array.from({ length: issuanceHistoryDefaultLimit + 2 }, (_, i) => ({
+        issuanceId: `retained-${i}`,
+        status: 'REVOKED_BEFORE_AWARD',
+        addedPoints: '0',
+      }));
+      readIssuance.mockImplementation(async (_tenant, id) => ({ ...revoked, issuanceId: id }));
+      const worker = dispatcher(simulation);
+      for (const { issuanceId } of expected) {
+        await expect(
+          worker.dispatch({ ...tenant, issuanceId, status: 'REVOKED' }, asOf),
+        ).resolves.toStrictEqual({ status: 'RETAINED', addedPoints: 0 });
+      }
+      const page = runWithContext(reader, () => simulation.myRevocations({}));
+      expect(page).toStrictEqual({
+        revocations: expected.slice(0, issuanceHistoryDefaultLimit),
+        nextCursor: expected[issuanceHistoryDefaultLimit - 1]?.issuanceId,
+      });
+      const saved = store.checkpoint(tenant);
+      const restored = IssuancePostingFixtureStore.restore(store.owner, tenant, saved, asOf);
+      if (!restored) throw new Error('restore failed');
+      const recovered = new IssuancePostingSimulation(restored);
+      const restarted = dispatcher(recovered);
+      const signal = { ...tenant, issuanceId: page.nextCursor, status: 'REVOKED' };
+      await expect(restarted.dispatch(signal, asOf)).resolves.toStrictEqual(duplicate);
+      await expect(restarted.dispatch(signal, asOf)).resolves.toStrictEqual(duplicate);
+      readIssuance.mockClear();
+      runWithContext(reader, () => {
+        expect(recovered.myRevocations({})).toStrictEqual(page);
+        expect(recovered.myRevocations({ cursor: page.nextCursor })).toStrictEqual({
+          revocations: expected.slice(issuanceHistoryDefaultLimit),
+        });
+      });
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(restored.checkpoint(tenant)).toStrictEqual(saved);
+    }));
+
   it('retains a revocation that arrived before posting and rejects contradictory grants', () =>
     runWithContext(principal(), async () => {
       const { store, readIssuance, simulation } = setup();
@@ -518,10 +565,20 @@ describe('SYSTEM issuance store recovery', () => {
         userId: beneficiaryUserId,
       };
       const read = () => recovered.myRevocation(issuanceId);
+      const list = () => recovered.myRevocations({});
       readIssuance.mockClear();
       expect(read).toThrow();
+      expect(list).toThrow();
       for (const change of [{ platformUserId: false }, { roles: [] }, { roles: ['AUDITOR'] }]) {
         expect(() => runWithContext({ ...reader, ...change }, read)).toThrow();
+        expect(() => runWithContext({ ...reader, ...change }, list)).toThrow();
+      }
+      for (const query of [
+        { beneficiaryUserId: otherUser },
+        { organizationId: otherTenant },
+        { limit: 0 },
+      ]) {
+        expect(() => runWithContext(reader, () => recovered.myRevocations(query))).toThrow();
       }
       expect(runWithContext(reader, read)).toStrictEqual({
         status: 'REVOKED_BEFORE_AWARD',

@@ -81,6 +81,11 @@ interface Period {
   readonly remaining: number;
 }
 
+interface RetainedRevocation {
+  readonly record: ConfirmedRevocation;
+  readonly beneficiaryPosition: number;
+}
+
 interface Award {
   readonly grant: FrozenGrant;
   readonly bucket: string;
@@ -103,6 +108,7 @@ export const issuanceHistoryRequest = z.strictObject({
   limit: pageSize.optional(),
   cursor: issuanceReversalScope.shape.issuanceId.optional(),
 });
+export type IssuancePageRequest = z.input<typeof issuanceHistoryRequest>;
 // Reconciliation and persisted recovery cursors always advance in posting order.
 export const personalIssuanceHistoryRequest = issuanceHistoryRequest
   .extend({
@@ -168,6 +174,11 @@ export const preAwardRevocation = Object.freeze({
 } as const);
 export type PersonalIssuanceRevocation = typeof preAwardRevocation;
 
+export interface PersonalIssuanceRevocationPage {
+  readonly revocations: readonly (PersonalIssuanceRevocation & { readonly issuanceId: string })[];
+  readonly nextCursor?: string;
+}
+
 export interface IssuanceHistoryPage {
   readonly history: readonly IssuanceHistoryEntry[];
   readonly summary: IssuanceSummary;
@@ -222,7 +233,8 @@ export class IssuancePostingFixtureStore {
   private readonly awardsByOrganization = new Map<string, Map<string, Award>>();
   private readonly issuanceIdsByOrganization = new Map<string, string[]>();
   private readonly issuanceIdsByBeneficiary = new Map<string, string[]>();
-  private readonly revokedBeforeAward = new Map<string, Map<string, ConfirmedRevocation>>();
+  private readonly revokedBeforeAward = new Map<string, Map<string, RetainedRevocation>>();
+  private readonly revokedIdsByBeneficiary = new Map<string, string[]>();
   private readonly ruleTerms = new Map<string, string>();
   private readonly periods = new Map<string, Period>();
 
@@ -283,7 +295,7 @@ export class IssuancePostingFixtureStore {
     }
     const retained = Array.from(
       this.revokedBeforeAward.get(organizationId)?.values() ?? [],
-      (record) => ({ ...record }),
+      ({ record }) => ({ ...record }),
     );
     return { organizationId, awards, retained };
   }
@@ -344,8 +356,8 @@ export class IssuancePostingFixtureStore {
   private retain(record: ConfirmedRevocation): 'RETAINED' | 'REPLAY' | null {
     const { organizationId, issuanceId } = record;
     const retained =
-      this.revokedBeforeAward.get(organizationId) ?? new Map<string, ConfirmedRevocation>();
-    const prior = retained.get(issuanceId);
+      this.revokedBeforeAward.get(organizationId) ?? new Map<string, RetainedRevocation>();
+    const prior = retained.get(issuanceId)?.record;
     if (prior)
       return prior.beneficiaryUserId === record.beneficiaryUserId &&
         prior.kind === record.kind &&
@@ -353,8 +365,13 @@ export class IssuancePostingFixtureStore {
         Date.parse(prior.revokedAt) === Date.parse(record.revokedAt)
         ? 'REPLAY'
         : null;
-    retained.set(issuanceId, record);
+    // Restore rebuilds this index in checkpoint order. Replays never move a cursor.
+    const key = beneficiaryKey(record);
+    const ids = this.revokedIdsByBeneficiary.get(key) ?? [];
+    retained.set(issuanceId, { record, beneficiaryPosition: ids.length });
     this.revokedBeforeAward.set(organizationId, retained);
+    ids.push(issuanceId);
+    this.revokedIdsByBeneficiary.set(key, ids);
     return 'RETAINED';
   }
 
@@ -455,29 +472,66 @@ export class IssuancePostingFixtureStore {
     return { originalPoints, compensationPoints, remainingPoints };
   }
 
-  private personalScope(issuanceId: string): z.infer<typeof issuanceReversalScope> {
+  private personalBeneficiary(): z.infer<typeof historyScope> {
     const caller = tryGetContext();
     if (caller?.authType !== 'USER') throw RastaError.forbidden();
-    const scope = issuanceReversalScope.safeParse({
+    const scope = historyScope.safeParse({
       organizationId: caller.organizationId,
       beneficiaryUserId: caller.userId,
-      issuanceId,
     }).data;
     if (!scope || !canReadIssuanceHistory(this.owner, scope)) throw RastaError.forbidden();
     return scope;
   }
 
+  private personalScope(issuanceId: string): z.infer<typeof issuanceReversalScope> {
+    const scope = this.personalBeneficiary();
+    const key = issuanceStatementRequest.safeParse({ issuanceId }).data;
+    if (!key) throw RastaError.forbidden();
+    return { ...scope, ...key };
+  }
+
+  private retainedFor(
+    scope: z.infer<typeof historyScope>,
+    issuanceId: string,
+  ): RetainedRevocation | undefined {
+    const retained = this.revokedBeforeAward.get(scope.organizationId)?.get(issuanceId);
+    const record = retained?.record;
+    if (
+      record?.organizationId !== scope.organizationId ||
+      record.issuanceId !== issuanceId ||
+      record.beneficiaryUserId !== scope.beneficiaryUserId
+    )
+      return undefined;
+    return retained;
+  }
+
   /** Expose only the points outcome. The authenticated owner record stays private. */
   myRevocation(issuanceId: string): PersonalIssuanceRevocation | null {
     const scope = this.personalScope(issuanceId);
-    const record = this.revokedBeforeAward.get(scope.organizationId)?.get(scope.issuanceId);
-    if (
-      record?.organizationId !== scope.organizationId ||
-      record.issuanceId !== scope.issuanceId ||
-      record.beneficiaryUserId !== scope.beneficiaryUserId
-    )
-      return null;
-    return preAwardRevocation;
+    return this.retainedFor(scope, scope.issuanceId) ? preAwardRevocation : null;
+  }
+
+  /** First retention order within the authenticated beneficiary, separate from posted grants. */
+  myRevocations(request: unknown): PersonalIssuanceRevocationPage {
+    const scope = this.personalBeneficiary();
+    const page = issuanceHistoryRequest.safeParse(request).data;
+    if (!page) throw RastaError.forbidden();
+    const ids = this.revokedIdsByBeneficiary.get(beneficiaryKey(scope)) ?? [];
+    const { cursor, limit = issuanceHistoryDefaultLimit } = page;
+    let start = 0;
+    if (cursor !== undefined) {
+      const anchor = this.retainedFor(scope, cursor);
+      if (!anchor || ids[anchor.beneficiaryPosition] !== cursor) throw invalidCursor();
+      start = anchor.beneficiaryPosition + 1;
+    }
+    const end = start + limit;
+    const revocations = ids.slice(start, end).map((issuanceId, index) => {
+      if (this.retainedFor(scope, issuanceId)?.beneficiaryPosition !== start + index)
+        throw RastaError.forbidden();
+      return { issuanceId, ...preAwardRevocation };
+    });
+    const last = revocations.at(-1);
+    return { revocations, ...(last && end < ids.length ? { nextCursor: last.issuanceId } : {}) };
   }
 
   /** Look up only the caller's frozen award. No history scan, repricing or owner request. */
@@ -893,6 +947,10 @@ export class IssuancePostingSimulation {
 
   myRevocation(issuanceId: string): PersonalIssuanceRevocation | null {
     return this.store.myRevocation(issuanceId);
+  }
+
+  myRevocations(request: unknown): PersonalIssuanceRevocationPage {
+    return this.store.myRevocations(request);
   }
 
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {

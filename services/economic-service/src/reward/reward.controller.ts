@@ -27,10 +27,12 @@ import {
   type IssuanceHistoryEntry,
   issuanceHistoryDefaultLimit,
   issuanceHistoryMaxLimit,
+  issuanceHistoryRequest,
   issuanceStatementRequest,
   type PersonalIssuanceBreakdown,
   personalIssuanceHistoryRequest,
   type PersonalIssuanceRevocation,
+  type PersonalIssuanceRevocationPage,
   type PersonalIssuanceStatement,
   preAwardRevocation,
 } from './issuance-posting-simulation';
@@ -107,17 +109,21 @@ const issuanceFilter = z
   .enum(['true', 'false'])
   .transform((value) => value === 'true')
   .optional();
+const issuanceLimit = z
+  .string()
+  .regex(/^[1-9][0-9]*$/)
+  .transform(Number)
+  .optional();
+const issuanceRevocationsQuery = issuanceHistoryRequest
+  .extend({ limit: issuanceLimit })
+  .pipe(issuanceHistoryRequest);
 const issuanceQuery = z
   .strictObject({
     ...personalIssuanceHistoryRequest.shape,
     cappedOnly: issuanceFilter,
     compensatedOnly: issuanceFilter,
     retainedOnly: issuanceFilter,
-    limit: z
-      .string()
-      .regex(/^[1-9][0-9]*$/)
-      .transform(Number)
-      .optional(),
+    limit: issuanceLimit,
   })
   .pipe(personalIssuanceHistoryRequest);
 const statementQuery = z.strictObject({});
@@ -329,6 +335,61 @@ export class RewardController {
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; revocation: PersonalIssuanceRevocation | null } {
     return { source: 'FIXTURE', revocation: this.rewards.myIssuanceRevocation(body.issuanceId) };
+  }
+
+  @Get('me/issuance/revocations')
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s fixture revocations retained before an issuance award',
+    description:
+      'Read only, in first retention order within the active organization. Requires insurance, rewards and an explicitly supplied or restored fixture. Each row added zero points and is separate from grants and compensations.',
+  })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    schema: {
+      type: 'integer',
+      minimum: 1,
+      maximum: issuanceHistoryMaxLimit,
+      default: issuanceHistoryDefaultLimit,
+    },
+  })
+  @ApiQuery({
+    name: 'cursor',
+    required: false,
+    schema: issuanceStatementBody.properties.issuanceId,
+    description: 'Pass nextCursor to resume after your last retained pre-award revocation.',
+  })
+  @ApiBadRequestResponse({ description: 'Invalid query or cursor outside this list.' })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'revocations'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        nextCursor: issuanceStatementBody.properties.issuanceId,
+        revocations: {
+          type: 'array',
+          maxItems: issuanceHistoryMaxLimit,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['issuanceId', 'status', 'addedPoints'],
+            properties: { ...issuanceStatementBody.properties, ...issuanceRevocationFields },
+          },
+        },
+      },
+    },
+  })
+  myIssuanceRevocations(
+    @Query(zodPipe(issuanceRevocationsQuery)) query: z.infer<typeof issuanceRevocationsQuery>,
+  ): { source: 'FIXTURE' } & PersonalIssuanceRevocationPage {
+    const { revocations, nextCursor } = this.rewards.myIssuanceRevocations(query);
+    return { source: 'FIXTURE', revocations, ...(nextCursor ? { nextCursor } : {}) };
   }
 
   @Get('me/issuance')

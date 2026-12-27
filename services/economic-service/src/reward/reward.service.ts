@@ -67,11 +67,13 @@ import {
 import type { LocalPendingFixtureStore } from './fixture-store';
 import {
   type IssuanceHistoryPage,
+  type IssuancePageRequest,
   type IssuancePostingFixtureStore,
   IssuancePostingSimulation,
   type PersonalIssuanceBreakdown,
   type PersonalIssuanceHistoryRequest,
   type PersonalIssuanceRevocation,
+  type PersonalIssuanceRevocationPage,
   type PersonalIssuanceStatement,
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
@@ -808,7 +810,7 @@ type StatementFixtures = {
   > | null;
   readonly insurance: Pick<
     IssuancePostingSimulation,
-    'myStatement' | 'myBreakdown' | 'myRevocation' | 'historyPage'
+    'myStatement' | 'myBreakdown' | 'myRevocation' | 'myRevocations' | 'historyPage'
   > | null;
 };
 
@@ -1388,6 +1390,10 @@ export class RewardService {
 
   myIssuanceRevocation(issuanceId: string): PersonalIssuanceRevocation | null {
     return this.personalFixture('insurance').myRevocation(issuanceId);
+  }
+
+  myIssuanceRevocations(request: IssuancePageRequest): PersonalIssuanceRevocationPage {
+    return this.personalFixture('insurance').myRevocations(request);
   }
 
   /** Apply cap and compensation filters in the caller's single history scan, before paging. */
