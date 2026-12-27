@@ -57,6 +57,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
+import { QuotationStatusRefresh } from '../QuotationStatusCheck';
 import { RfqCancelForm } from './RfqCancelForm';
 import { webServerEnv } from '@/server/env';
 import { sessionSecondsLeft, type WebSession } from '@/server/session';
@@ -132,6 +133,11 @@ const aggregationListStateSchema = z.object({
   cursor: discoveryCursorSchema.optional(),
 });
 const buyerListStateSchema = listStateSchema.or(aggregationListStateSchema);
+const quotationStatusQuery = z.strictObject({
+  ...listStateSchema.shape,
+  side: z.literal('SUPPLIER'),
+  quotation: z.literal('status'),
+});
 const openingQuery = z.strictObject({ side: z.literal('BUYER'), opening: z.literal('1') });
 type BuyerPanelHref = (
   panel:
@@ -155,6 +161,13 @@ export default async function RfqPage(props: {
   if (!buyer && !supplier) notFound();
   const { searchParams } = props;
   const { params: query, kind: contextKind } = await pageParamsWithContext(session, searchParams);
+  // A stale or untagged status link must never fall back to an editable invitation.
+  const quotationStatusOnly = (await searchParams).quotation !== undefined;
+  if (
+    quotationStatusOnly &&
+    (!quotationStatusQuery.safeParse(query).success || !canAccessQuotation(session))
+  )
+    notFound();
   const resumeOpening = query.opening !== undefined;
   if (resumeOpening && (!openingQuery.safeParse(query).success || !canIssueRfq(session)))
     notFound();
@@ -300,6 +313,7 @@ export default async function RfqPage(props: {
             {' '}
             <RfqDetails
               rfq={result.data}
+              quotationStatusOnly={quotationStatusOnly}
               quotation={
                 contextKind !== 'rejected' &&
                 query.approvals === undefined &&
@@ -976,14 +990,18 @@ function RfqDetails({
   cancelOptions,
   closeFields,
   quotation,
+  quotationStatusOnly,
   showWindow,
 }: {
   cancelOptions: RfqCancelOptions | null;
   closeFields: RfqCloseFields | null;
   quotation: QuotationRead | undefined;
+  quotationStatusOnly: boolean;
   rfq: RfqDetail;
   showWindow: boolean;
 }): React.JSX.Element {
+  const verifiedQuotation = quotation && !('kind' in quotation) ? quotation : null;
+  const fields = quotationStatusOnly ? null : (verifiedQuotation?.fields ?? null);
   return (
     <div className="flex flex-col gap-4">
       <Section
@@ -1061,19 +1079,36 @@ function RfqDetails({
         </Section>
       )}
       {quotation !== undefined && (
-        <Section headingId="rfq-quotation" title="پیشنهاد محرمانه">
+        <Section
+          headingId="rfq-quotation"
+          title="پیشنهاد محرمانه"
+          actions={
+            quotationStatusOnly && verifiedQuotation ? <QuotationStatusRefresh /> : undefined
+          }
+          description={
+            quotationStatusOnly
+              ? 'این بخش فقط برای پیگیری است. آخرین وضعیت ثبت‌شده لزوماً نتیجه آخرین تلاش شما برای ارسال را مشخص نمی‌کند.'
+              : undefined
+          }
+        >
           {quotation === null || 'kind' in quotation ? (
             <ProcurementReadError
               description="وضعیت پیشنهاد خوانده نشد. دسترسی خود را بررسی کنید و دوباره تلاش کنید."
               correlationId={quotation?.correlationId ?? 'در دسترس نیست'}
             />
-          ) : quotation.fields || quotation.receipt ? (
+          ) : fields || quotation.receipt ? (
             <QuotationForm
-              key={quotation.fields?.baseline ?? quotation.receipt?.receipt}
-              fields={quotation.fields}
+              // Withdrawal keeps the receipt digest. Refresh the form's local copy on status changes.
+              key={fields?.baseline ?? `${quotation.receipt?.receipt}:${quotation.receipt?.status}`}
+              fields={fields}
               initialReceipt={quotation.receipt}
               criteria={rfq.criteria}
             />
+          ) : quotationStatusOnly ? (
+            <p>
+              هنوز رسیدی برای سازمان شما یافت نشد. اگر پاسخ ارسال قبلی را نگرفته‌اید، دوباره وضعیت
+              را بررسی کنید.
+            </p>
           ) : (
             <p>تا این لحظه پیشنهادی از سازمان شما ثبت نشده است.</p>
           )}

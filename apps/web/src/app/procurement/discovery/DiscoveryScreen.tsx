@@ -130,6 +130,7 @@ export function DiscoveryScreen({
     status: status === 'OPEN' ? status : undefined,
     listCursor: cursor,
   };
+  const rfqOrigin = { status: status === 'OPEN' ? undefined : status, cursor };
   const at = new Date().toISOString();
   return (
     <div className="flex flex-col gap-4">
@@ -266,10 +267,12 @@ export function DiscoveryScreen({
                       <Link
                         className="font-medium underline"
                         prefetch={view === 'supplier' ? false : undefined}
-                        href={rfqHref(context, row.id, view === 'supplier' ? 'SUPPLIER' : 'BUYER', {
-                          status: status === 'OPEN' ? undefined : status,
-                          cursor,
-                        })}
+                        href={rfqHref(
+                          context,
+                          row.id,
+                          view === 'supplier' ? 'SUPPLIER' : 'BUYER',
+                          rfqOrigin,
+                        )}
                       >
                         استعلام <Identifier>{row.id}</Identifier>
                       </Link>
@@ -286,6 +289,7 @@ export function DiscoveryScreen({
                           key={`${context}:${row.id}`}
                           rfqId={row.id}
                           context={context}
+                          origin={rfqOrigin}
                           csrfToken={quotationCsrf}
                         />
                       ) : null}
