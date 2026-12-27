@@ -1,6 +1,7 @@
 import { insuranceIssuanceSignalSchema } from '@rasta/contracts';
 import { type EconomicEnv, moduleSelected } from '../config/env';
 import type { IssuancePostingSimulation } from './issuance-posting-simulation';
+import { issuanceDeliveryRefusal } from './issuance-reversal-simulation';
 
 type Delivery = IssuancePostingSimulation['deliverPendingIssuance' | 'deliverRevocation'];
 
@@ -27,6 +28,8 @@ export class LocalIssuanceDispatcher {
     const parsed = insuranceIssuanceSignalSchema.safeParse(input);
     if (!parsed.success) return null;
     const { status, ...key } = parsed.data;
+    const refusal = issuanceDeliveryRefusal(key.organizationId);
+    if (refusal) return refusal;
     return status === 'ISSUED'
       ? this.simulation.deliverPendingIssuance(key, asOf)
       : this.simulation.deliverRevocation(key, asOf);

@@ -170,6 +170,68 @@ describe('SYSTEM issuance store recovery', () => {
     expect(fresh.readIssuance).not.toHaveBeenCalled();
   });
 
+  it('rejects foreign signals before dispatch and rejects swapped evidence on revocation retry', () =>
+    runWithContext(principal(), async () => {
+      const { simulation, store, readIssuance } = setup(undefined, () => fixture);
+      const adapter = dispatcher(simulation);
+      const next = { ...tenant, issuanceId: nextIssuance.issuanceId };
+      await expect(adapter.dispatch({ ...key, status: 'ISSUED' }, asOf)).resolves.toStrictEqual(
+        first,
+      );
+      await expect(adapter.dispatch({ ...next, status: 'ISSUED' }, asOf)).resolves.toStrictEqual(
+        partial,
+      );
+      const before = store.checkpoint(tenant);
+      readIssuance.mockClear();
+      const posting = jest.spyOn(simulation, 'deliverPendingIssuance');
+      const reversal = jest.spyOn(simulation, 'deliverRevocation');
+      for (const status of ['ISSUED', 'REVOKED']) {
+        const signal = { ...next, status };
+        await expect(
+          runWithContext(principal(otherTenant), () => adapter.dispatch(signal, asOf)),
+        ).resolves.toStrictEqual(refused);
+        await expect(
+          adapter.dispatch({ ...signal, organizationId: otherTenant }, asOf),
+        ).resolves.toStrictEqual(refused);
+      }
+      expect(posting).not.toHaveBeenCalled();
+      expect(reversal).not.toHaveBeenCalled();
+      expect(readIssuance).not.toHaveBeenCalled();
+
+      const deliver = () => adapter.dispatch({ ...next, status: 'REVOKED' }, asOf);
+      readIssuance
+        .mockRejectedValueOnce(new Error('unavailable'))
+        .mockResolvedValueOnce({ ...revoked, ...next, organizationId: otherTenant })
+        .mockResolvedValueOnce(revoked)
+        .mockResolvedValue({ ...revoked, ...next });
+      await expect(deliver()).resolves.toStrictEqual({
+        status: 'REFUSED',
+        reason: 'UPSTREAM_UNAVAILABLE',
+      });
+      await expect(deliver()).resolves.toStrictEqual(refused);
+      await expect(deliver()).resolves.toStrictEqual(refused);
+      expect(store.checkpoint(tenant)).toStrictEqual(before);
+
+      expect(await Promise.all([deliver(), deliver()])).toEqual(
+        expect.arrayContaining([
+          { status: 'SIMULATED', addedPoints: -partial.frozenPoints },
+          duplicate,
+        ]),
+      );
+      expect(readIssuance.mock.calls).toStrictEqual(
+        Array.from({ length: 5 }, () => [organizationId, next.issuanceId]),
+      );
+      expect(simulation.history(historyScope)).toStrictEqual([
+        { issuanceId, originalPoints: 50, compensationPoints: 0, remainingPoints: 50 },
+        {
+          issuanceId: next.issuanceId,
+          originalPoints: 30,
+          compensationPoints: -30,
+          remainingPoints: 0,
+        },
+      ]);
+    }));
+
   it('reopens the original bucket and ordered history without regranting or offsetting twice', () =>
     runWithContext(principal(), async () => {
       const { simulate, readIssuance, store } = setup();
