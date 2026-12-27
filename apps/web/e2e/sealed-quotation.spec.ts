@@ -1,5 +1,5 @@
 import { fork, type ChildProcess } from 'node:child_process';
-import { createInterface, type Interface } from 'node:readline';
+import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -13,6 +13,7 @@ import { expect, test, type BrowserContext, type Locator, type Page } from './ex
 
 const rfqId = 'RFQ_01H00000000000000000000000';
 const detail = '/procurement/discovery/' + rfqId;
+const transitionTimeout = { timeout: 15_000 };
 const original = {
   unit: '3002399751580331',
   total: '9007199254740993',
@@ -43,6 +44,12 @@ const stale = {
   answer: 'کیفیت نمونه منسوخ',
   note: 'یادداشت درخواست منسوخ',
 };
+const refused = {
+  unit: '1800020000531',
+  total: '5400060001593',
+  answer: 'کیفیت نمونه بدون مجوز',
+  note: 'یادداشت اصلاح بدون مجوز',
+};
 const identities = {
   supplier: ['ORG-B', 'SUPPLIER', 'USR-APITEST-12345678'],
   stranger: ['ORG-C', 'SUPPLIER', 'USR-APITEST-12345679'],
@@ -51,15 +58,7 @@ const identities = {
   withdrawer: ['ORG-E', 'SUPPLIER', 'USR-APITEST-12345682'],
   confirmer: ['ORG-A', 'ORGANIZATION_ADMIN', 'USR-APITEST-12345683'],
 } as const;
-
-async function message(child: ChildProcess, channel: Interface): Promise<unknown> {
-  return Promise.race([
-    once(channel, 'line').then(([value]) => JSON.parse(value) as unknown),
-    once(child, 'exit').then(() => {
-      throw new Error('Quotation fixture exited');
-    }),
-  ]);
-}
+type Permission = (typeof identities)[keyof typeof identities][1] | 'DRIVER';
 
 function fact(page: Page, label: string): Locator {
   return page.getByText(label, { exact: true }).locator('..').locator('dd');
@@ -138,7 +137,7 @@ async function confirmOpening(page: Page, code: string): Promise<void> {
   await page.getByRole('button', { name: 'تأیید بازگشایی و ورود به ارزیابی' }).click();
 }
 
-test('only the latest active sealed terms survive reload and enter authorized comparison', async ({
+test('permission loss blocks revision and only the latest authorized terms reach opening', async ({
   browser,
   request,
 }) => {
@@ -146,7 +145,7 @@ test('only the latest active sealed terms survive reload and enter authorized co
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const secret = randomBytes(32).toString('hex');
   const kid = 'quotation-test';
-  const members = new Map<string, (typeof identities)[keyof typeof identities]>();
+  const members = new Map<string, readonly [string, Permission, string]>();
   const keys = issuerServer(publicKey, kid, members);
   const contexts: BrowserContext[] = [];
   const children: ChildProcess[] = [];
@@ -159,7 +158,7 @@ test('only the latest active sealed terms survive reload and enter authorized co
     async function start(
       mode: 'services' | 'web',
       environment: NodeJS.ProcessEnv,
-    ): Promise<{ url: string; child: ChildProcess; channel: Interface }> {
+    ): Promise<{ url: string; child: ChildProcess; message: () => Promise<unknown> }> {
       const child = fork(resolve(__dirname, 'sealed-quotation.fixture.mjs'), [mode], {
         cwd: resolve(__dirname, '..'),
         stdio: ['ignore', 'inherit', 'inherit', 'pipe', 'ipc'],
@@ -180,14 +179,32 @@ test('only the latest active sealed terms survive reload and enter authorized co
       const output = child.stdio[3];
       if (!(output instanceof Readable)) throw new Error('Missing fixture channel');
       const channel = createInterface({ input: output });
-      const url = await message(child, channel);
+      const exited = once(child, 'exit').then(() => {
+        throw new Error('Quotation fixture exited');
+      });
+      function message(): Promise<unknown> {
+        return Promise.race([
+          once(channel, 'line').then(([value]) => JSON.parse(value) as unknown),
+          exited,
+        ]);
+      }
+      const url = await message();
       if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url))
         throw new Error('Missing local fixture');
-      return { url, child, channel };
+      return { url, child, message };
     }
     const gateway = await start('services', { NODE_ENV: 'test' });
-    async function inspect(command: 'deadline' | 'evidence' | 'opening'): Promise<unknown> {
-      const result = message(gateway.child, gateway.channel);
+    async function inspect(
+      command:
+        | 'rememberOriginal'
+        | 'amendmentEvidence'
+        | 'withdrawApproval'
+        | 'restoreApproval'
+        | 'deadline'
+        | 'evidence'
+        | 'opening',
+    ): Promise<unknown> {
+      const result = gateway.message();
       gateway.child.send(command);
       return result;
     }
@@ -200,10 +217,13 @@ test('only the latest active sealed terms survive reload and enter authorized co
       OIDC_CLIENT_ID: 'rasta-web',
       API_GATEWAY_URL: gateway.url,
     });
-    async function visit(
+    async function setSession(
+      context: BrowserContext,
       role: keyof typeof identities,
-    ): Promise<{ page: Page; headers: Record<string, string> }> {
-      const [organizationId, permission, subject] = identities[role];
+      csrfToken: string,
+      permission: Permission = identities[role][1],
+    ): Promise<Record<string, string>> {
+      const [organizationId, , subject] = identities[role];
       const now = Math.floor(Date.now() / 1000);
       const accessToken = await new SignJWT({
         org_id: organizationId,
@@ -215,10 +235,14 @@ test('only the latest active sealed terms survive reload and enter authorized co
         .setIssuer(issuer)
         .setAudience('rasta-api')
         .setSubject(subject)
+        .setJti(randomUUID())
         .setIssuedAt()
         .setExpirationTime('5m')
         .sign(privateKey);
-      members.set('Bearer ' + accessToken, identities[role]);
+      for (const [bearer, member] of members) {
+        if (member[2] === subject) members.delete(bearer);
+      }
+      members.set('Bearer ' + accessToken, [organizationId, permission, subject]);
       const value = sealSession(
         {
           subject,
@@ -228,10 +252,19 @@ test('only the latest active sealed terms survive reload and enter authorized co
           issuedAt: now,
           accessTokenExpiresAt: now + 300,
           refreshToken: 'fixture',
-          csrfToken: newCsrfToken(),
+          csrfToken,
         },
         secret,
       );
+      await context.addCookies([
+        { name: SESSION_COOKIE, value, url, httpOnly: true, sameSite: 'Strict' },
+      ]);
+      return { Authorization: 'Bearer ' + accessToken, 'X-Organization-Id': organizationId };
+    }
+    async function visit(
+      role: keyof typeof identities,
+      csrfToken = newCsrfToken(),
+    ): Promise<{ page: Page; headers: Record<string, string> }> {
       const context = await browser.newContext({
         baseURL: url,
         reducedMotion: 'reduce',
@@ -239,15 +272,11 @@ test('only the latest active sealed terms survive reload and enter authorized co
         timezoneId: 'Asia/Tehran',
       });
       contexts.push(context);
-      await context.addCookies([
-        { name: SESSION_COOKIE, value, url, httpOnly: true, sameSite: 'Strict' },
-      ]);
-      return {
-        page: await context.newPage(),
-        headers: { Authorization: 'Bearer ' + accessToken, 'X-Organization-Id': organizationId },
-      };
+      const headers = await setSession(context, role, csrfToken);
+      return { page: await context.newPage(), headers };
     }
-    const { page: supplier, headers: activeSupplier } = await visit('supplier');
+    const supplierCsrf = newCsrfToken();
+    const { page: supplier } = await visit('supplier', supplierCsrf);
     const published = { name: 'دعوت‌نامه‌های استعلام منتشرشده', exact: true };
     await supplier.goto('/');
     await expect(supplier.locator('html')).toHaveAttribute('dir', 'rtl');
@@ -259,15 +288,25 @@ test('only the latest active sealed terms survive reload and enter authorized co
     await expect(supplier.getByRole('combobox', { name: 'وضعیت استعلام' })).toHaveValue(
       'PUBLISHED',
     );
-    await supplier.locator('main a[href*="' + detail + '"]').click({ timeout: 15000 });
+    await supplier.locator('main a[href*="' + detail + '"]').click(transitionTimeout);
 
     const quote = await submitFirst(supplier, original);
     const receipt = fact(supplier, 'رسید');
     const digest = await receipt.innerText();
-    await supplier.reload();
-    await expect(receipt).toHaveText(digest);
-    await expect(fact(supplier, 'شناسه پیشنهاد')).toHaveText(quote);
-    await expect(fact(supplier, 'نسخه')).toHaveText('۱');
+    const confidential = [original, refused, amended, stale, peer, removed].flatMap(privateTerms);
+    async function reopenOriginal(): Promise<void> {
+      const response = await supplier.reload();
+      expect(response?.status()).toBe(200);
+      await expect(receipt).toHaveText(digest);
+      await expect(fact(supplier, 'شناسه پیشنهاد')).toHaveText(quote);
+      await expect(fact(supplier, 'نسخه')).toHaveText('۱');
+      await expect(supplier.getByLabel(/قیمت واحد/)).toHaveValue('');
+      await expect(supplier.getByLabel(/کیفیت/)).toHaveValue('');
+      await expect(supplier.getByLabel(/یادداشت اختیاری/)).toHaveValue('');
+      for (const body of [await response?.text(), await supplier.content()])
+        expectNotDisclosed(body, confidential);
+    }
+    await reopenOriginal();
 
     const api = gateway.url + '/v1/rfqs/' + rfqId;
     const { page: buyer, headers: owner } = await visit('buyer');
@@ -282,6 +321,105 @@ test('only the latest active sealed terms survive reload and enter authorized co
       });
     }
     await expectSealed(1);
+    expect(await inspect('rememberOriginal')).toStrictEqual({
+      quotations: 1,
+      receipts: 1,
+      writes: 1,
+      events: 1,
+    });
+
+    async function submitDenied(button: Locator, notice: RegExp): Promise<void> {
+      const [submission] = await Promise.all([
+        supplier.waitForRequest(
+          (outgoing) => outgoing.method() === 'POST' && new URL(outgoing.url()).pathname === detail,
+        ),
+        button.click(),
+      ]);
+      await expect(supplier.getByText(notice)).toBeVisible();
+      await expect(button).toHaveCount(0);
+      const refusal = await submission.response();
+      expect(refusal?.status()).toBe(200);
+      expectNotDisclosed(await refusal?.text(), [...confidential, quote, digest]);
+    }
+
+    // Keep the person, tenant and CSRF binding of the already reviewed form.
+    const pending = await reviewReplacement(supplier, refused);
+    const restricted = await setSession(supplier.context(), 'supplier', supplierCsrf, 'DRIVER');
+    await submitDenied(pending, /نشست، سازمان یا دسترسی شما تغییر کرده/);
+    await expect(receipt).toHaveCount(0);
+    const editor = supplier.getByLabel(/نوع درخواست|قیمت واحد|کیفیت|یادداشت اختیاری/);
+    await expect(editor).toHaveCount(0);
+    expectNotDisclosed(await supplier.content(), confidential);
+
+    const protectedFields = [
+      ...confidential,
+      quote,
+      digest,
+      'ciphertext',
+      'contentCommitment',
+      'receiptTag',
+      'previousReceipt',
+      'unitPriceMinor',
+      'totalPriceMinor',
+      'product-marker',
+      'کیفیت کالا',
+    ];
+    const reopened = await supplier.reload();
+    // Next can stream the layout before notFound() resolves the session.
+    expect([200, 404]).toContain(reopened?.status());
+    expect(new URL(supplier.url()).pathname).toBe(detail);
+    await expect(supplier.getByRole('heading', { name: '404', exact: true })).toBeVisible();
+    await expect(editor).toHaveCount(0);
+    for (const body of [await reopened?.text(), await supplier.content()])
+      expectNotDisclosed(body, protectedFields);
+    const mine = api + '/quotations/mine';
+    const deniedReceipt = await request.get(mine, { headers: restricted, maxRedirects: 0 });
+    expect(deniedReceipt.status()).toBe(404);
+    expectNotDisclosed(await deniedReceipt.text(), protectedFields);
+    const deniedRevision = await request.put(mine, {
+      headers: {
+        ...restricted,
+        'Idempotency-Key': randomUUID(),
+        'Idempotency-Replay-Deadline': String(Date.now() + 60_000),
+      },
+      maxRedirects: 0,
+      data: {
+        expectedRevision: 1,
+        content: {
+          unitPriceMinor: refused.unit,
+          answers: [{ criterionCode: 'QUALITY', answer: refused.answer }],
+          note: refused.note,
+        },
+      },
+    });
+    expect(deniedRevision.status()).toBe(403);
+    expectNotDisclosed(await deniedRevision.text(), protectedFields);
+    expect(await inspect('amendmentEvidence')).toStrictEqual({
+      originalIntact: true,
+      receiptDenied: true,
+      approvalChecks: [true],
+      putStatuses: [200, 403],
+    });
+
+    const activeSupplier = await setSession(supplier.context(), 'supplier', supplierCsrf);
+    await reopenOriginal();
+    // An authorized member can also lose goods-supply approval before the PUT.
+    const unapproved = await reviewReplacement(supplier, refused);
+    expect(await inspect('withdrawApproval')).toBe(false);
+    await submitDenied(unapproved, /درخواست پذیرفته نشد/);
+    // The supplier can still see their local draft, but no sealed terms or new receipt.
+    await expect(receipt).toHaveText(digest);
+    await expect(fact(supplier, 'نسخه')).toHaveText('۱');
+    expectNotDisclosed(await supplier.content(), privateTerms(original));
+    await reopenOriginal();
+    expect(await inspect('amendmentEvidence')).toStrictEqual({
+      originalIntact: true,
+      receiptDenied: true,
+      approvalChecks: [true, false],
+      putStatuses: [200, 403, 422],
+    });
+    await expectSealed(1);
+    expect(await inspect('restoreApproval')).toBe(true);
 
     const outdated = await pendingReplacement(supplier);
     await (await reviewReplacement(supplier, amended)).click();
@@ -289,6 +427,13 @@ test('only the latest active sealed terms survive reload and enter authorized co
     await expect(receipt).toHaveText(/^[0-9a-f]{64}$/);
     const revisedDigest = await receipt.innerText();
     expect(revisedDigest).not.toBe(digest);
+    expect(await inspect('amendmentEvidence')).toStrictEqual({
+      originalIntact: false,
+      receiptDenied: true,
+      approvalChecks: [true, false, true],
+      putStatuses: [200, 403, 422, 200],
+    });
+    await expectSealed(1);
     await expect(supplier.getByLabel(/شماره نسخه آخرین رسید/)).toHaveValue('2');
     await expect(supplier.getByLabel(/قیمت واحد/)).toHaveValue('');
     await expect(supplier.getByLabel(/کیفیت/)).toHaveValue('');
@@ -299,7 +444,6 @@ test('only the latest active sealed terms survive reload and enter authorized co
     await expect(fact(supplier, 'شناسه پیشنهاد')).toHaveText(quote);
     await expect(fact(supplier, 'نسخه')).toHaveText('۲');
     await expect(supplier.getByLabel(/شماره نسخه آخرین رسید/)).toHaveValue('2');
-    const confidential = [original, amended, stale, peer, removed].flatMap(privateTerms);
     for (const body of [await reloaded?.text(), await supplier.content()])
       expectNotDisclosed(body, confidential);
     const own = await request.get(api + '/quotations/mine', {
@@ -389,6 +533,7 @@ test('only the latest active sealed terms survive reload and enter authorized co
     });
     expect(deniedWrite.status()).toBe(404);
     expectNotDisclosed(await deniedWrite.text(), privateFields);
+    await Promise.all([supplier, other, withdrawer, stranger].map((page) => page.close()));
     await buyer.goto('/');
     const buyerShortcuts = buyer.getByRole('region', { name: 'دسترسی سریع' });
     await expect(buyerShortcuts.getByRole('link', { name: 'استعلام‌های خرید' })).toBeVisible();
@@ -403,7 +548,7 @@ test('only the latest active sealed terms survive reload and enter authorized co
       expectNotDisclosed(content, sealedFields);
     await expectSealed(2);
     expect(await inspect('evidence')).toStrictEqual({
-      putStatuses: [200, 200, 409, 200, 200, 422, 404],
+      putStatuses: [200, 403, 422, 200, 409, 200, 200, 422, 404],
       completed: 2,
       supplierRead: true,
       buyerRead: true,
@@ -421,7 +566,12 @@ test('only the latest active sealed terms survive reload and enter authorized co
 
     expect(await inspect('deadline')).toBe('deadline');
     await buyer.getByRole('button', { name: 'بستن استعلام' }).click();
-    await expect(fact(buyer, 'وضعیت')).toHaveText('بسته‌شده', { timeout: 15_000 });
+    await buyer.waitForURL(
+      ({ pathname, searchParams }) =>
+        pathname === detail && searchParams.get('side') === 'BUYER' && !searchParams.has('review'),
+      transitionTimeout,
+    );
+    await expect(fact(buyer, 'وضعیت')).toHaveText('بسته‌شده');
     await openSealedReview(buyer);
     expectNotDisclosed(await buyer.content(), sealedFields);
     await buyer
@@ -446,13 +596,20 @@ test('only the latest active sealed terms survive reload and enter authorized co
     await openSealedReview(confirmer);
     expectNotDisclosed(await confirmer.content(), [...sealedFields, code]);
     await confirmOpening(confirmer, code);
+    await confirmer.waitForURL(
+      ({ pathname, searchParams }) =>
+        pathname === detail &&
+        searchParams.get('review') === '1' &&
+        searchParams.get('assess') === '1',
+      transitionTimeout,
+    );
     const table = confirmer.getByRole('table', { name: 'مقایسه پیشنهادهای گشوده‌شده' });
     await expect(table).toBeVisible();
     const discarded = [
       ...privateReceipts,
       code,
       withdrawnQuote,
-      ...[original, removed, stale].flatMap(privateTerms),
+      ...[original, refused, removed, stale].flatMap(privateTerms),
     ];
     expectNotDisclosed(await confirmer.content(), discarded);
     const opened = await confirmer.reload();
