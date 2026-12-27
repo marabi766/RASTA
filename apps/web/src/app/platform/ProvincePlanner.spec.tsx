@@ -7,6 +7,9 @@ import { ProvinceConfiguration } from './ProvinceConfiguration';
 import { ProvincePlanner } from './ProvincePlanner';
 
 jest.mock('@/server/province', () => ({ provinceProfile: jest.fn() }));
+afterEach(() => {
+  jest.restoreAllMocks();
+});
 const provinceId = 'test-only-organization-setting';
 function boot(modules: ProvinceModule[]) {
   jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile({ provinceId, modules }));
@@ -19,17 +22,14 @@ function toggle(name: string) {
 }
 const getPlan = () => screen.queryByRole('link', { name: 'دریافت فایل طرح' });
 const download = () => decodeURIComponent(getPlan()?.getAttribute('href')?.split(',')[1] ?? '');
-const file = (text: string) => ({
-  name: 'private-file-name.json',
-  size: new TextEncoder().encode(text).length,
-  text: async () => text,
-});
+const file = (contents: BlobPart): File =>
+  new File([contents], 'private-file-name.json', { type: 'application/json' });
 const picker = () => screen.getByLabelText('انتخاب فایل طرح');
 const preview = () => screen.queryByRole('button', { name: 'پیش‌نمایش طرح فایل' });
 const reset = () => fireEvent.click(screen.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }));
 const confirmRemoval = (): HTMLElement =>
   screen.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' });
-function pick(...files: ReturnType<typeof file>[]): void {
+function pick(...files: File[]): void {
   fireEvent.change(picker(), { target: { files } });
 }
 
@@ -301,19 +301,33 @@ const plan = {
   modules: ['parts'],
 };
 const raw = JSON.stringify(plan);
+const limit = 4096;
+
+// Hold only the first read, then let the browser finish it after a newer action.
+function pickPendingFile(): () => Promise<void> {
+  let resume!: () => Promise<void>;
+  jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+    this: FileReader,
+    part: Blob,
+  ) {
+    resume = () =>
+      new Promise<void>((done) => {
+        this.addEventListener('loadend', () => done(), { once: true });
+        this.readAsArrayBuffer(part);
+      });
+  });
+  pick(file(raw));
+  return resume;
+}
 
 it('keeps file review and removal confirmation mutually exclusive even for a late file read', async () => {
   boot(['insurance']);
   toggle('تجمیع تقاضاها');
   toggle('استعلام محرمانهٔ قیمت');
   const draft = download();
-  let resolve!: (value: string) => void;
-  const pending = new Promise<string>((done) => {
-    resolve = done;
-  });
-  pick({ ...file(raw), text: () => pending });
+  const finish = pickPendingFile();
   toggle('تجمیع تقاضاها');
-  await act(async () => resolve(raw));
+  await act(finish);
   expect(preview()).toBeNull();
   expect(confirmRemoval()).toBeEnabled();
   expect(getPlan()).toBeNull();
@@ -325,6 +339,8 @@ it('keeps file review and removal confirmation mutually exclusive even for a lat
 
 it.each([
   ['malformed JSON', '{"private-value"'],
+  ['UTF-8 BOM', '\uFEFF' + raw],
+  ['malformed UTF-8', new Uint8Array([...new TextEncoder().encode(raw), 0xc3])],
   ['non-object', 'null'],
   ['extra field', JSON.stringify({ ...plan, token: 'private-value' })],
   ['duplicate field', raw.replace('"modules":', '"modules":["private-value"],"modules":')],
@@ -369,7 +385,11 @@ it('rejects unchanged plans and clears an earlier review even when the new file 
   expect(await screen.findByRole('alert')).toHaveTextContent('با وضعیت فعلی یکسان');
   pick(file(raw));
   expect(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' })).toBeEnabled();
-  pick({ ...file(raw), text: jest.fn().mockRejectedValue(new Error('private-error')) });
+  const unreadable = file(raw);
+  jest.spyOn(unreadable, 'slice').mockImplementation(() => {
+    throw new Error('private-error');
+  });
+  pick(unreadable);
   expect(await screen.findByRole('alert')).toHaveTextContent('خواندن فایل ممکن نشد');
   expect(container.innerHTML).not.toContain('private');
   expect(preview()).toBeNull();
@@ -425,26 +445,49 @@ it('shows shared services unchanged for an RFQ and drops the open review on a pr
   expect(getPlan()).toBeNull();
 });
 
-it('bounds a single file in bytes before reading and lets the operator discard a review', async () => {
+it('rejects empty, multiple, oversized or inconsistent files before reading any bytes', async () => {
   boot(['insurance']);
-  const limit = 4096;
-  const atLimit = file(raw.padEnd(limit));
-  const read = jest.fn().mockResolvedValue(raw);
-  const multibyte = file(raw.padEnd(limit - 1) + 'آ');
-  const oversized = { ...multibyte, text: read };
-  for (const files of [
-    [oversized],
-    [{ ...oversized, size: 0 }],
-    [{ ...atLimit, text: read }, oversized],
-  ]) {
+  const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
+  const oversized = file(raw.padEnd(limit - 1) + 'آ');
+  const longer = file(raw.padEnd(limit) + 'x');
+  const shorter = file(raw);
+  jest.spyOn(longer, 'size', 'get').mockReturnValue(limit);
+  jest.spyOn(shorter, 'size', 'get').mockReturnValue(limit);
+  for (const files of [[oversized], [file('')], [file(raw), oversized], [longer], [shorter]]) {
     pick(...files);
     expect(await screen.findByRole('alert')).toHaveTextContent('۴۰۹۶ بایت');
+    expect(preview()).toBeNull();
   }
   expect(read).not.toHaveBeenCalled();
-  pick({ ...multibyte, size: limit });
-  expect(await screen.findByRole('alert')).toHaveTextContent('۴۰۹۶ بایت');
+});
+
+it.each([
+  ['aborted', 'خواندن فایل ممکن نشد'],
+  ['short', '۴۰۹۶ بایت'],
+])('fails closed when the read is %s even with a valid plan prefix', async (outcome, message) => {
+  boot(['insurance']);
+  const read = FileReader.prototype.readAsArrayBuffer;
+  jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+    this: FileReader,
+  ) {
+    read.call(this, file(raw));
+    if (outcome === 'aborted') this.abort();
+  });
+  pick(file(raw + ' '));
+  expect(await screen.findByRole('alert')).toHaveTextContent(message);
+  expect(preview()).toBeNull();
+  expect(getPlan()).toBeNull();
+});
+
+it('reads a bounded slice at exactly 4096 bytes and lets the operator discard a review', async () => {
+  boot(['insurance']);
+  const atLimit = file(raw.padEnd(limit));
+  const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
   pick(atLimit);
   expect(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' })).toBeEnabled();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(read.mock.calls[0]?.[0]).not.toBe(atLimit);
+  expect(read.mock.calls[0]?.[0].size).toBe(limit);
   expect(getPlan()).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'کنار گذاشتن فایل' }));
   expect(picker()).toHaveFocus();
@@ -458,11 +501,7 @@ it('bounds a single file in bytes before reading and lets the operator discard a
 
 it.each(['reset', 'close', 'replace'])('ignores a late file read after %s', async (action) => {
   boot(['insurance']);
-  let resolve!: (value: string) => void;
-  const pending = new Promise<string>((done) => {
-    resolve = done;
-  });
-  pick({ ...file(raw), text: () => pending });
+  const finish = pickPendingFile();
   expect(screen.getByText('در حال بررسی فایل طرح…')).toBeInTheDocument();
   if (action === 'reset') reset();
   if (action === 'close') {
@@ -473,7 +512,7 @@ it.each(['reset', 'close', 'replace'])('ignores a late file read after %s', asyn
     pick(file('null'));
     expect(await screen.findByRole('alert')).toBeInTheDocument();
   }
-  await act(async () => resolve(raw));
+  await act(finish);
   if (action === 'replace') expect(screen.getByRole('alert')).toHaveTextContent('معتبر نیست');
   else expect(screen.queryByRole('alert')).toBeNull();
   expect(preview()).toBeNull();
