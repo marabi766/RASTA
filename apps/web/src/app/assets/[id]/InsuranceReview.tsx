@@ -850,9 +850,9 @@ function receiptSnapshot(slot: string | undefined, pendingReference = ''): strin
 }
 
 function matchesReceiptList(slot: string, references: string[], pendingReference = ''): boolean {
-  const saved = receiptReferences(receiptSnapshot(slot, pendingReference)).filter(
-    (ref) => ref !== pendingReference,
-  );
+  const raw = receiptSnapshot(slot, pendingReference);
+  if (raw === null) return false;
+  const saved = receiptReferences(raw).filter((ref) => ref !== pendingReference);
   return (
     saved.length === references.length && saved.every((ref, index) => references[index] === ref)
   );
@@ -1783,6 +1783,8 @@ type EarlierReceiptsProps = {
   policyLabel?: string;
 };
 
+type EarlierReceiptListProps = EarlierReceiptsProps & { references: string[] };
+
 function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
   const { slot, pendingReference, review } = props;
   const [open, setOpen] = useState(false);
@@ -1791,25 +1793,22 @@ function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
     () => receiptSnapshot(slot, pendingReference),
     () => null,
   );
-  if (!raw || !isReference(pendingReference)) return null;
+  if (raw === null || !isReference(pendingReference)) return null;
   const references = receiptReferences(raw).filter((ref) => ref !== pendingReference);
-  if (!references.length) return null;
   // Discard verified terms on any change to the pending request or saved list.
-  const list = (
-    <EarlierReceiptList
-      key={JSON.stringify([
-        slot,
-        review.assetId,
-        review.renewalPolicyId,
-        pendingReference,
-        references,
-      ])}
-      {...props}
-      references={references}
-    />
-  );
+  const key = JSON.stringify([
+    slot,
+    review.assetId,
+    review.renewalPolicyId,
+    pendingReference,
+    references,
+  ]);
+  if (review.renewalPolicyId)
+    return <EarlierRenewals key={key} {...props} references={references} />;
+  if (!references.length) return null;
+  const list = <EarlierReceiptList key={key} {...props} references={references} />;
   // Keep the pending sale retry primary when there is no pair to compare.
-  if (review.renewalPolicyId !== null || references.length > 1) return list;
+  if (references.length > 1) return list;
   return (
     <details
       dir="rtl"
@@ -1822,6 +1821,29 @@ function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
   );
 }
 
+function EarlierRenewals(props: EarlierReceiptListProps): ReactElement {
+  const [open, setOpen] = useState(false);
+  const { references, policyLabel = '' } = props;
+  return (
+    <>
+      {!open && references.length > 0 && <EarlierReceiptList {...props} />}
+      <details
+        dir="rtl"
+        className="min-w-0 rounded-lg border border-border p-3 text-sm"
+        open={open}
+        onToggle={(event) => setOpen(event.currentTarget.open)}
+      >
+        <summary className="cursor-pointer font-medium">
+          پیگیری رسید تمدید با شناسه{policyLabel}
+        </summary>
+        {open && (
+          <KnownRenewalReceipt {...props} policyLabel={policyLabel} onBack={() => setOpen(false)} />
+        )}
+      </details>
+    </>
+  );
+}
+
 function EarlierReceiptList({
   review,
   samples,
@@ -1829,7 +1851,7 @@ function EarlierReceiptList({
   pendingReference,
   policyLabel = '',
   references,
-}: EarlierReceiptsProps & { references: string[] }): ReactElement {
+}: EarlierReceiptListProps): ReactElement {
   const isActive = useReceiptScopeActive();
   const [lookup, check, busy] = useActionState<ReceiptLookup | null, ReceiptSelection>(
     async (previous, selection) => {
@@ -2030,6 +2052,7 @@ function KnownRenewalReceipt({
   samples,
   slot,
   references,
+  pendingReference = '',
   policyLabel,
   onBack,
 }: {
@@ -2037,6 +2060,7 @@ function KnownRenewalReceipt({
   samples: Labels;
   slot: string;
   references: string[];
+  pendingReference?: string;
   policyLabel: string;
   onBack: () => void;
 }): ReactElement {
@@ -2045,8 +2069,11 @@ function KnownRenewalReceipt({
   const [result, check, pending] = useActionState<SavedReceipt | string | null, string>(
     async (_, reference) => {
       if (!isReference(reference)) return 'شناسهٔ پیگیری تمدید معتبر نیست.';
+      if (pendingReference && (reference === pendingReference || references.includes(reference)))
+        return 'شناسهٔ تمدید دیگری را وارد کنید که در فهرست رسیدها نیست.';
       // An absent reference must never replace a saved receipt or finish a pending renewal.
-      const current = (): boolean => isActive() && matchesReceiptList(slot, references);
+      const current = (): boolean =>
+        isActive() && matchesReceiptList(slot, references, pendingReference);
       if (!review.renewalPolicyId || !current()) return null;
       const status = await readReceiptStatus(review, reference);
       if (!current()) return null;
@@ -2061,6 +2088,11 @@ function KnownRenewalReceipt({
   );
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
+      {pendingReference && (
+        <p className="text-sm">
+          این بررسی فقط مربوط به تمدید آزمایشی قبلی است. نتیجهٔ درخواست در انتظار هنوز مشخص نیست.
+        </p>
+      )}
       {result && typeof result !== 'string' ? (
         <ReadOnlyReceipt receipt={result} samples={samples} review={review} />
       ) : (
@@ -2098,7 +2130,7 @@ function KnownRenewalReceipt({
         </form>
       )}
       <Button type="button" tone="secondary" onClick={onBack}>
-        بازگشت به رسیدهای ذخیره‌شده
+        {pendingReference ? 'بازگشت به درخواست در انتظار' : 'بازگشت به رسیدهای ذخیره‌شده'}
       </Button>
     </div>
   );
@@ -2249,7 +2281,7 @@ function ReceiptHistory({
         >
           {pending ? 'در حال بررسی وضعیت…' : label}
         </Button>
-        {result?.kind === 'RECEIPT_RETRY' && result.statusRetry && (
+        {result?.kind === 'RECEIPT_RETRY' && result.statusRetry && isReference(recoveryKey) && (
           <EarlierReceipts
             review={review}
             samples={samples}
