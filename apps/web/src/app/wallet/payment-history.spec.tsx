@@ -76,6 +76,7 @@ const topUp = {
 };
 const creditPosted = 'افزایش موجودی کیف پول بابت این پرداخت ثبت شد.';
 const creditUnknown = 'ثبت مبلغ این پرداخت در کیف پول قابل تأیید نیست.';
+const postingRecheckLabel = 'بررسی دوبارهٔ ثبت در دفتر کل';
 const reversalPosted = 'سند برگشت این پرداخت در دفتر کل ثبت شد.';
 const reversalUnknown = 'ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.';
 const reportedRefund = 'بازپرداخت در سامانه گزارش شده است';
@@ -450,6 +451,58 @@ describe('from a wallet transaction to payment evidence', () => {
     expectReadOnlyRequests();
   });
 
+  it('keeps the original transaction through unavailable and mismatched posting reads', async () => {
+    items = [];
+    const query = {
+      ...fromTransaction(),
+      status: 'SETTLED',
+      transactionType: 'WALLET_TOP_UP',
+      cursor: 'TXN-Z',
+      paymentCursor: 'PAY-Z',
+    };
+    transactionResponse = unavailable;
+    const delayed = await render({ ...query, paymentView: 'reversal' });
+    const retry = historyRefreshFields(delayed, postingRecheckLabel);
+    expect(retry).toEqual({ ...query, paymentRefresh: 'true' });
+
+    transactionResponse = () => Response.json({ ...topUp, sourceReference: 'PAY-B' });
+    const mismatch = await render(retry);
+    const again = historyRefreshFields(mismatch, postingRecheckLabel);
+    expect(again).toEqual(query);
+    for (const html of [delayed, mismatch]) {
+      expect(html).toContain('اطلاعات پرداخت این تراکنش قابل تأیید نیست.');
+      expect(html).toContain('پرداخت تازه‌ای انجام نمی‌شود.');
+      expect(html).not.toContain(linkLabel);
+      expect(html).not.toContain(creditPosted);
+      expect(html).not.toContain(reversalPosted);
+      expect(html).not.toMatch(
+        /آخرین وضعیت پرداخت شبیه‌سازی‌شده|مشاهدهٔ تراکنش اصلی افزایش موجودی|PAY-B|PRIVATE_CODE|private-reference|private-actor/,
+      );
+    }
+
+    transactionResponse = () => Response.json(topUp);
+    const posted = await render(again);
+    expect(posted).toContain(creditPosted);
+    expect(posted).toContain('مشاهدهٔ تراکنش اصلی افزایش موجودی');
+    expect(posted).not.toContain(postingRecheckLabel);
+    expect(historyRefreshFields(posted)).toEqual(retry);
+    expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
+    expect(creditReads()).toEqual(Array(3).fill('/v1/transactions/TXN-A'));
+    expectReadOnlyRequests();
+  });
+
+  it('stops rechecking when the originating transaction leaves the scoped page', async () => {
+    transactionResponse = unavailable;
+    const retry = historyRefreshFields(await render(fromTransaction()), postingRecheckLabel);
+    transactionItems = [];
+    const stale = await render(retry);
+    expect(stale).not.toContain(postingRecheckLabel);
+    expect(historyRefreshFields(stale)).toEqual({ ctx: retry.ctx });
+    expect(detailReads()).toHaveLength(1);
+    expect(creditReads()).toHaveLength(1);
+    expectReadOnlyRequests();
+  });
+
   it('rechecks the scoped transaction selection before opening its reversal', async () => {
     items = [reversed];
     detailResponse = () => Response.json(reversed);
@@ -547,6 +600,8 @@ describe('from a wallet transaction to payment evidence', () => {
       expect(html).not.toContain(creditPosted);
       expect(html).not.toContain(reversalPosted);
       expect(html).not.toMatch(/private-reference|TXN-B|WLT-B|ORG-B/);
+      expect(html).not.toContain(postingRecheckLabel);
+      expect(html).not.toContain('name="paymentTransactionId"');
       expectReadOnlyRequests();
     },
   );
@@ -622,16 +677,25 @@ describe('from a wallet transaction to payment evidence', () => {
   ])('does not follow a stale or ambiguous selection %j', async (patch) => {
     const html = await render({ ...fromTransaction(), ...patch });
     expect(html).not.toContain(creditPosted);
+    expect(html).not.toContain(postingRecheckLabel);
+    expect(html).not.toContain('name="paymentTransactionId"');
     expect(detailReads()).toEqual([]);
     expect(creditReads()).toEqual([]);
   });
 
   it('drops the link and selected transaction on an organization switch', async () => {
-    jest.mocked(currentSession).mockResolvedValue(session('ORG-B'));
-    const html = await render(fromTransaction());
+    transactionResponse = unavailable;
+    const retry = historyRefreshFields(await render(fromTransaction()), postingRecheckLabel);
+    const before = requests.length;
+    const switched = session('ORG-B');
+    jest.mocked(currentSession).mockResolvedValue(switched);
+    const html = await render(retry);
     expect(html).not.toMatch(/PAY-A|TXN-A|WLT-A|private-reference/);
-    expect(detailReads()).toEqual([]);
-    expect(creditReads()).toEqual([]);
+    expect(html).not.toContain(postingRecheckLabel);
+    expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+    expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+    expectReadOnlyRequests(requests.slice(0, before));
+    expectReadOnlyRequests(requests.slice(before), switched);
   });
 });
 
@@ -949,10 +1013,15 @@ it.each([
   expect(await fetchPaymentIntents(session(), wallet)).toMatchObject({ kind: 'MALFORMED' });
 });
 
-function historyRefreshFields(html: string): Record<string, string> {
+function historyRefreshFields(html: string, expectedLabel?: string): Record<string, string> {
   const form =
     html.match(/<form[^>]*action="\/wallet#payment-history"[^>]*>.*?<\/form>/s)?.[0] ?? '';
   expect(form).toContain('method="get"');
+  if (expectedLabel) {
+    expect(form).toContain(expectedLabel);
+    expect(form).toContain('type="submit"');
+    expect(form).not.toMatch(/formaction|formmethod/i);
+  }
   expect(form.match(/name="ctx"/g)).toHaveLength(1);
   return Object.fromEntries(
     Array.from(form.matchAll(/name="([^"]+)" value="([^"]*)"/g), (match) => [match[1], match[2]]),
@@ -1554,7 +1623,7 @@ it('drops a foreign selection and never treats another payment’s credit as con
   expect(mismatch).not.toContain('PAY-B');
 
   detailResponse = () => Response.json({ ...payment, organizationId: 'ORG-B' });
-  const rejected = await render(historyRefreshFields(mismatch));
+  const rejected = await render(historyRefreshFields(mismatch, postingRecheckLabel));
   expect(rejected).toContain('اطلاعات این پرداخت قابل تأیید نیست');
   expect(noticeRecheck(rejected)).toEqual({ ctx: query.ctx, unresolved: 'true' });
   expect(rejected).not.toContain(creditPosted);
@@ -1883,6 +1952,7 @@ it('returns from an older uncertain payment to the preceding live page without a
   const opened = await render(selected);
   expect(opened).toContain('در انتظار تعیین نتیجهٔ پرداخت');
   expect(opened).not.toContain(creditPosted);
+  expect(opened).not.toContain(postingRecheckLabel);
   expect(creditReads()).toEqual([]);
 
   // The intent leaves the unresolved list before its posting can be verified.
@@ -1890,12 +1960,18 @@ it('returns from an older uncertain payment to the preceding live page without a
   detailResponse = () => Response.json(payment);
   transactionResponse = unavailable;
   const captured = await render(historyRefreshFields(opened));
-  expect(captured).toContain('پرداخت تأیید شد');
-  expect(captured).toContain(creditUnknown);
-  expect(captured).not.toContain(creditPosted);
+  transactionResponse = () => Response.json({ ...topUp, status: 'PENDING', settledAt: null });
+  const unsettled = await render(historyRefreshFields(captured, postingRecheckLabel));
+  for (const html of [captured, unsettled]) {
+    expect(html).toContain('پرداخت تأیید شد');
+    expect(html).toContain(creditUnknown);
+    expect(html).not.toContain(creditPosted);
+    expect(html).not.toMatch(/TXN-A|private-reference|private-actor|JRN-PRIVATE/);
+  }
   transactionResponse = () => Response.json(topUp);
-  const posted = await render(historyRefreshFields(captured));
+  const posted = await render(historyRefreshFields(unsettled, postingRecheckLabel));
   expect(posted).toContain(creditPosted);
+  expect(posted).not.toContain(postingRecheckLabel);
   expect(posted).toContain(formatMoney(payment.amountMinor));
   expect(posted).not.toMatch(/PRIVATE_CODE|private-reference|CAPTURED_NOT_CREDITED/);
   expect(historyTarget(posted, 'بازگشت به فهرست پرداخت‌ها')).toEqual(third);
@@ -1911,11 +1987,11 @@ it('returns from an older uncertain payment to the preceding live page without a
   expect(historySearches()).toEqual([
     filteredSearch,
     `${filteredSearch}&cursor=PAY-9`,
-    ...Array(4).fill(`${filteredSearch}&cursor=PAY-19`),
+    ...Array(5).fill(`${filteredSearch}&cursor=PAY-19`),
     `${filteredSearch}&cursor=PAY-9`,
   ]);
-  expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
-  expect(creditReads()).toEqual(Array(2).fill('/v1/transactions/TXN-A'));
+  expect(detailReads()).toEqual(Array(4).fill('/v1/payment-intents/PAY-A'));
+  expect(creditReads()).toEqual(Array(3).fill('/v1/transactions/TXN-A'));
   expect(await readHeldSnapshot()).toEqual(held);
   expectReadOnlyRequests(requests.slice(before));
   expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);

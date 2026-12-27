@@ -321,10 +321,9 @@ export function PaymentHistory({
   selectedCaseHref,
   offerLookup,
   selection,
-  paymentTransactionId,
   postingUnavailable,
   review,
-  refreshPaymentId,
+  refreshSelection,
   navigation,
   transactions,
   context,
@@ -338,10 +337,9 @@ export function PaymentHistory({
   selectedCaseHref?: string;
   offerLookup: boolean;
   selection?: PaymentSelection;
-  paymentTransactionId?: string;
   postingUnavailable?: boolean;
   review?: { paymentId: string; fields: RefundPaymentFields; returnHref: string };
-  refreshPaymentId?: string;
+  refreshSelection?: { paymentId: string } | { paymentTransactionId: string } | RefundPaymentFields;
   navigation: PaymentHistoryNavigation;
   transactions: TransactionListQuery;
   context: string;
@@ -360,12 +358,15 @@ export function PaymentHistory({
     pendingRefund: pendingRefund ? 'true' : undefined,
   };
   const current = { ...filter, ...navigation.current };
-  const retry = refreshPaymentId && selection?.result.kind !== 'OK';
-  const refreshSelection = !refreshPaymentId
-    ? undefined
-    : paymentTransactionId
-      ? { paymentTransactionId }
-      : (review?.fields ?? { paymentId: refreshPaymentId });
+  const recheckPosting =
+    refreshSelection &&
+    ((postingUnavailable && 'paymentTransactionId' in refreshSelection) ||
+      selectedDetail(selection)?.originalCredit === 'UNVERIFIED');
+  const refreshLabel = recheckPosting
+    ? 'بررسی دوبارهٔ ثبت در دفتر کل'
+    : refreshSelection && selection?.result.kind !== 'OK'
+      ? 'تلاش دوباره برای دریافت وضعیت پرداخت'
+      : 'به‌روزرسانی وضعیت';
   const reversal =
     refreshSelection &&
     selection?.result.kind === 'OK' &&
@@ -377,6 +378,29 @@ export function PaymentHistory({
             : walletReversalHref(context, current, refreshSelection),
         }
       : undefined;
+  const refreshForm = (
+    <form method="get" action={HISTORY} dir="rtl">
+      <ContextField context={context} />
+      {historyFields({
+        ...current,
+        ...refreshSelection,
+        paymentView: reversal?.open ? REVERSAL_VIEW : undefined,
+        paymentRefresh,
+      })}
+      <Button
+        type="submit"
+        tone="secondary"
+        aria-describedby={recheckPosting ? 'payment-posting-note' : undefined}
+      >
+        {refreshLabel}
+      </Button>
+      {recheckPosting && (
+        <p id="payment-posting-note" className="mt-2 text-sm text-content-muted">
+          این بررسی فقط وضعیت ثبت افزایش موجودی را نشان می‌دهد. پرداخت تازه‌ای انجام نمی‌شود.
+        </p>
+      )}
+    </form>
+  );
   return (
     <Section
       headingId="payment-history"
@@ -413,19 +437,8 @@ export function PaymentHistory({
           >
             {pendingRefund ? 'نمایش همهٔ سوابق' : 'فقط بازپرداخت‌های ناتمام'}
           </ButtonLink>
-          <form method="get" action={HISTORY}>
-            <ContextField context={context} />
-            {historyFields({
-              ...current,
-              ...refreshSelection,
-              paymentView: reversal?.open ? REVERSAL_VIEW : undefined,
-              paymentRefresh,
-            })}
-            <Button type="submit" tone="secondary">
-              {retry ? 'تلاش دوباره برای دریافت وضعیت پرداخت' : 'به‌روزرسانی وضعیت'}
-            </Button>
-          </form>
-          {selection && (
+          {!recheckPosting && refreshForm}
+          {(selection || recheckPosting) && (
             <ButtonLink tone="quiet" href={contextHref(context, HISTORY, current)}>
               بازگشت به فهرست پرداخت‌ها
             </ButtonLink>
@@ -470,6 +483,7 @@ export function PaymentHistory({
           }
         />
       )}
+      {recheckPosting && refreshForm}
       {page && page.items.length > 0 && <RefundSummary items={page.items} />}
       <Rows
         result={result}
