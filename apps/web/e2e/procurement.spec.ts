@@ -1,17 +1,18 @@
 import { fork, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
-import { expectNotDisclosed } from '@rasta/testing';
+import { expectNotDisclosed, guardedFetch } from '@rasta/testing';
 
 import { toJalaliInput } from '../src/lib/format/jalali-input';
 import { procurementProfile, rfqProfile } from '../src/test/procurement/profiles';
 import { BUYER } from '../src/test/return-fixtures';
+import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from './expect';
+import { listenOnLoopback } from './fixtures/loopback-http';
 import { ProcurementHandoffs, replayFinalization } from './fixtures/procurement-handoffs';
 import { ProcurementIssuance } from './fixtures/procurement-issuance';
 import { buyer, currentMember, supplier } from './fixtures/procurement-session';
@@ -208,7 +209,7 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
   page.on('request', (request) => {
     if (!['GET', 'HEAD'].includes(request.method())) writes.push(request.method());
   });
-  const gateway = createServer((request, response) => {
+  const gateway = listenOnLoopback((request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     if (request.method !== 'GET') writes.push(request.method ?? 'unknown');
     let body: unknown;
@@ -248,7 +249,6 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
 
   const children: ChildProcess[] = [];
   try {
-    gateway.listen(0, '127.0.0.1');
     await once(gateway, 'listening');
     const address = gateway.address();
     if (!address || typeof address === 'string') throw new Error('Missing fixture address');
@@ -338,7 +338,7 @@ async function withRfqPortal<Actor extends string>(
     secret: string,
   ) => Promise<void>,
 ): Promise<void> {
-  const gateway = createServer((request, response) => {
+  const gateway = listenOnLoopback((request, response) => {
     const chunks: Buffer[] = [];
     request.on('data', (chunk: Buffer) => chunks.push(chunk));
     request.on('end', () => {
@@ -363,7 +363,6 @@ async function withRfqPortal<Actor extends string>(
   const children: ChildProcess[] = [];
   const contexts: BrowserContext[] = [];
   try {
-    gateway.listen(0, '127.0.0.1');
     await once(gateway, 'listening');
     const address = gateway.address();
     if (!address || typeof address === 'string') throw new Error('Missing fixture address');
@@ -556,9 +555,149 @@ async function assertRedactedDenial(
   expectNotDisclosed(await response.text(), confidential);
 }
 
+type HandoffActor = Parameters<ProcurementHandoffs['member']>[0];
+type HandoffReply = ReturnType<ProcurementHandoffs['reply']>;
+const selectionTimeoutMs = 6500;
+
+// Two distinct buyer sessions share one grouped RFQ. As with the independent
+// grant below, only the loopback test API accepts the approval command.
+class CompetingSelections extends ProcurementHandoffs {
+  private readonly buyer = super.member('requester');
+  private readonly subject = 'USR-APITEST-12345683';
+  private readonly evaluator = {
+    subject: this.subject,
+    organizationId: this.buyer.organizationId,
+    accessToken: actingAccessToken(this.buyer.organizationId, ['ORGANIZATION_ADMIN'], {
+      sub: this.subject,
+      rasta_uid: this.subject,
+    }),
+  };
+  private readonly rfq = '/v1/rfqs/' + this.terms.rfqId;
+  readonly selectionPath = this.rfq + '/purchase-order';
+  readonly secondReason = 'قیمت پیشنهادی برای تمام مقدار نیاز کمتر است';
+  readonly secondProposal = {
+    expectedVersion: this.terms.rfqVersion,
+    quotationId: this.alternative.quotationId,
+    justification: this.secondReason,
+  };
+  readonly evaluatorReads: string[] = [];
+  private readonly reviewed = new Map<string, unknown>();
+  private accepted?: { actor: string; key: string };
+
+  override member(actor: HandoffActor | 'evaluator'): ReturnType<ProcurementHandoffs['member']> {
+    return actor === 'evaluator' ? this.evaluator : super.member(actor);
+  }
+
+  override reply(...args: Parameters<ProcurementHandoffs['reply']>): HandoffReply {
+    const [method, path, headers, body] = args;
+    const { authorization } = headers;
+    const second = authorization === 'Bearer ' + this.evaluator.accessToken;
+    const buyer = authorization === 'Bearer ' + this.buyer.accessToken;
+    const denied = { status: 404, data: { code: 'NOT_FOUND' } };
+    if ((!second && !buyer) || headers['x-organization-id'] !== this.buyer.organizationId)
+      return path === this.selectionPath ? denied : super.reply(...args);
+    if (method === 'GET' && second) {
+      // Reuse only the fixture's organization-wide read models. Never share
+      // another member's commands, receipts, inbox or private supplier views.
+      if (
+        !path ||
+        !['', '/evaluation', '/quotations', '/purchase-order-approvals'].some(
+          (suffix) => path === this.rfq + suffix,
+        )
+      )
+        return denied;
+      this.evaluatorReads.push(path);
+      return super.reply(
+        method,
+        path,
+        { ...headers, authorization: 'Bearer ' + this.buyer.accessToken },
+        body,
+      );
+    }
+    if (
+      method !== 'POST' ||
+      (path !== this.selectionPath && path !== this.selectionPath + '/approval-preview')
+    )
+      return super.reply(...args);
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(body.toString());
+    } catch {
+      return denied;
+    }
+    if (typeof payload !== 'object' || !payload || Array.isArray(payload)) return denied;
+    const actor = second ? this.evaluator.subject : this.buyer.subject;
+    const key = headers['idempotency-key'];
+    if (path !== this.selectionPath) {
+      if (this.snapshot.status !== 'EVALUATED' || key !== undefined) return denied;
+      if (second && !isDeepStrictEqual(payload, this.secondProposal)) return denied;
+      const {
+        quotationId,
+        supplierOrganizationId,
+        content: { unitPriceMinor },
+      } = this.alternative;
+      const reply = second
+        ? {
+            status: 200,
+            data: {
+              ...this.terms,
+              quotationId,
+              supplierOrganizationId,
+              unitPriceMinor,
+              amountMinor: (BigInt(unitPriceMinor) * BigInt(this.terms.quantity)).toString(),
+              steps: this.steps,
+            },
+          }
+        : super.reply(...args);
+      if (reply !== 'disconnect' && reply.status === 200)
+        this.reviewed.set(actor, { ...payload, expectedRevision: this.terms.revision });
+      return reply;
+    }
+    if (typeof key !== 'string' || !key || !this.reviewed.has(actor)) return denied;
+    const replay = this.accepted?.actor === actor && this.accepted.key === key;
+    if (!isDeepStrictEqual(payload, this.reviewed.get(actor)))
+      return replay ? { status: 409, data: { code: 'IDEMPOTENCY_KEY_REUSED' } } : denied;
+    if (!replay) {
+      if (this.snapshot.history !== 'none' || this.snapshot.status !== 'EVALUATED')
+        return {
+          status: 409,
+          data: { code: 'CONFLICT', details: [{ path: 'purchaseOrder', code: 'APPROVAL_STALE' }] },
+        };
+      // The pending round and the eventual PO in this scenario are bound to
+      // the first ranked bid. Never serve them for a different selection.
+      if (!('quotationId' in payload) || payload.quotationId !== this.terms.quotationId)
+        throw new Error('Selection differs from the frozen approval terms');
+      this.accepted = { actor, key };
+      this.snapshot.history = 'pending';
+    }
+    return { status: 202, data: { approvalId: this.approvalId } };
+  }
+
+  override fetchAs(
+    port: number,
+    actor: HandoffActor | 'evaluator',
+    path: string,
+    command?: { key: string; body: unknown },
+  ): Promise<Response> {
+    if (actor !== 'evaluator') return super.fetchAs(port, actor, path, command);
+    if (!path.startsWith('/v1/')) throw new Error('Expected a local API path');
+    return guardedFetch('http://127.0.0.1:' + port + path, {
+      method: command ? 'POST' : 'GET',
+      signal: AbortSignal.timeout(selectionTimeoutMs),
+      headers: {
+        authorization: 'Bearer ' + this.evaluator.accessToken,
+        'x-organization-id': this.evaluator.organizationId,
+        ...(command && { 'content-type': 'application/json', 'idempotency-key': command.key }),
+      },
+      ...(command && { body: JSON.stringify(command.body) }),
+    });
+  }
+}
+
 test('grouped RFQ handoffs protect sealed and awarded terms across roles', async ({ browser }) => {
   test.setTimeout(60_000);
-  const fixture = new ProcurementHandoffs();
+  const fixture = new CompetingSelections();
   const { snapshot, terms, approvalId, purchaseOrderId, alternative, repriced } = fixture;
   const { rfqId, quotationId, supplierOrganizationId } = terms;
   const rfq = '/v1/rfqs/' + rfqId;
@@ -581,6 +720,8 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     alternative.supplierOrganizationId,
     alternative.content.unitPriceMinor,
     '۲٬۵۰۰٬۰۰۰',
+    '7500000',
+    '۷٬۵۰۰٬۰۰۰',
     alternative.content.answers[0].answer,
   ];
   const otherSuppliers = [
@@ -615,7 +756,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     const foreignApprover = await visit('foreignApprover');
     const foreignBuyer = await visit('foreignBuyer');
     const restrictedBuyer = await visit('restrictedBuyer');
-    const request = fixture.fetchAs.bind(fixture, port);
+    const fetchAs = fixture.fetchAs.bind(fixture, port);
     const step = '/v1/purchase-order-approvals/' + approvalId;
     const decisionPath = step + '/decision';
     const recoveryPath = decisionPath + '/receipt';
@@ -623,7 +764,14 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     const grant = { key: randomUUID(), body: { decision: 'GRANT' } };
     const awardedTerms = { ...terms };
     const deniedActors = ['foreignApprover', 'foreignBuyer', 'restrictedBuyer', 'invited'] as const;
-    const confidential = [...sealed, approvalId, purchaseOrderId, fixture.reason, grant.key];
+    const confidential = [
+      ...sealed,
+      approvalId,
+      purchaseOrderId,
+      fixture.reason,
+      fixture.secondReason,
+      grant.key,
+    ];
     const assertDenied = assertRedactedDenial.bind(null, confidential);
     await test.step('follow the two grouped demands into their issued RFQ', async () => {
       await requester.goto('/procurement/discovery/aggregations/' + fixture.aggregationId);
@@ -876,8 +1024,106 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       expectNotDisclosed(decodeURIComponent(requester.url()), [reason, ...prices, quotationId]);
     });
 
+    const evaluator = await visit('evaluator');
+    const second = evaluator.getByRole('main');
+    const competing = {
+      key: randomUUID(),
+      body: { ...fixture.secondProposal, expectedRevision: terms.revision },
+    };
+    const selection = {
+      key: randomUUID(),
+      body: {
+        expectedVersion: terms.rfqVersion,
+        expectedRevision: terms.revision,
+        quotationId,
+        justification: fixture.reason,
+      },
+    };
+    await test.step('a second buyer recovers from a stale winner at the same RFQ version', async () => {
+      expect(evaluator.context()).not.toBe(requester.context());
+      expect(fixture.member('evaluator').subject).not.toBe(fixture.member('requester').subject);
+      await evaluator.goto(detail + '?side=BUYER');
+      await second.getByRole('link', { name: 'مشاهده ارزیابی' }).click();
+      await second
+        .getByRole('link', { name: new RegExp('مشاهده .*' + alternative.quotationId) })
+        .click();
+      const reason = second.getByRole('textbox', { name: 'پیش‌نویس دلیل انتخاب' });
+      await reason.fill(fixture.secondReason);
+      await second.getByRole('button', { name: 'پیش‌نمایش دلیل' }).click();
+      const check = second.getByRole('button', { name: 'پیش‌نمایش مراحل تأیید' });
+      await check.click();
+      const preview = second.getByRole('region', { name: 'پیش‌نمایش تأیید خرید' });
+      await expect(fact(preview, 'شناسه پیشنهاد')).toHaveText(alternative.quotationId);
+      await expect(fact(preview, 'شناسه تأمین‌کننده')).toHaveText(
+        alternative.supplierOrganizationId,
+      );
+      await expect(fact(preview, 'مبلغ کل')).toContainText('۷٬۵۰۰٬۰۰۰');
+      await expect(second.getByRole('button', { name: 'ارسال درخواست تأیید خرید' })).toBeDisabled();
+      expect(fixture.evaluatorReads).toContain(historyPath);
+      const { selectionPath } = fixture;
+      for (const actor of ['approver', ...deniedActors] as const)
+        await assertDenied(await fetchAs(actor, selectionPath, selection));
+      expect(snapshot.history).toBe('none');
+      for (const change of [
+        { supplierOrganizationId: alternative.supplierOrganizationId },
+        { quantity: terms.quantity + 1 },
+        { unitPriceMinor: alternative.content.unitPriceMinor },
+        { amountMinor: repriced.amountMinor },
+        { expectedRevision: terms.revision + 1 },
+      ])
+        await assertDenied(
+          await fetchAs('requester', selectionPath, {
+            key: randomUUID(),
+            body: { ...selection.body, ...change },
+          }),
+        );
+      const submit = (): Promise<Response> => fetchAs('requester', selectionPath, selection);
+      for (const result of [await submit(), await submit()]) {
+        expect(result.status).toBe(202);
+        expect(isDeepStrictEqual(await result.json(), { approvalId })).toBe(true);
+      }
+      await assertDenied(await fetchAs('evaluator', selectionPath, selection));
+      await assertDenied(
+        await fetchAs('requester', selectionPath, {
+          ...selection,
+          body: { ...selection.body, quotationId: alternative.quotationId },
+        }),
+        409,
+      );
+      const conflict = await fetchAs('evaluator', selectionPath, competing);
+      expect(conflict.status).toBe(409);
+      const refusal = await conflict.text();
+      expectNotDisclosed(refusal, confidential);
+      expect(JSON.parse(refusal)).toMatchObject({
+        code: 'CONFLICT',
+        details: [{ code: 'APPROVAL_STALE' }],
+      });
+      expect(fixture.issuanceCount).toBe(0);
+
+      // Rechecking the original browser draft must resolve the race against
+      // persisted history, even though its frozen RFQ version is still current.
+      await check.click();
+      await expect(second).toContainText('پیش‌نویس شما جایگزین آن نشد.');
+      await expect(reason).toHaveCount(0);
+      await expect(preview).toHaveCount(0);
+      await expect(check).toHaveCount(0);
+      await expect(second.getByRole('button', { name: 'ارسال درخواست تأیید خرید' })).toHaveCount(0);
+      const reads = fixture.evaluatorReads.length;
+      await second.getByRole('link', { name: 'تازه‌سازی و مشاهده وضعیت ثبت‌شده' }).click();
+      await expect(second).toContainText('در انتظار بررسی');
+      expect(fixture.evaluatorReads.slice(reads)).toContain(historyPath);
+      await assertSelectedTerms(second, terms);
+      await expect(reason).toHaveCount(0);
+      expectNotDisclosed(decodeURIComponent(evaluator.url()), confidential);
+      expectNotDisclosed(await evaluator.content(), [
+        ...otherBid,
+        ...withdrawn,
+        fixture.secondReason,
+        purchaseOrderId,
+      ]);
+    });
+
     await test.step('independent approver sees the request, buyer and supplier cannot approve', async () => {
-      snapshot.history = 'pending';
       const inbox = '/procurement/discovery/approvals';
       await approver.goto(inbox);
       const review = approver.getByRole('main');
@@ -934,27 +1180,27 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     });
 
     await test.step('only the assigned authority can record the final step and its response is lost', async () => {
-      const current = await request('approver', step);
+      const current = await fetchAs('approver', step);
       expect(current.status).toBe(200);
       const observation = { key: grant.key, body: await current.json() };
-      await assertDenied(await request('approver', decisionPath, grant));
+      await assertDenied(await fetchAs('approver', decisionPath, grant));
       const stale = { key: grant.key, body: { ...observation.body, currentStepOrder: 2 } };
-      await assertDenied(await request('approver', step + '/observation', stale));
-      for (const actor of ['requester', ...deniedActors] as const) {
-        await assertDenied(await request(actor, step));
-        await assertDenied(await request(actor, step + '/observation', observation));
+      await assertDenied(await fetchAs('approver', step + '/observation', stale));
+      for (const actor of ['requester', 'evaluator', ...deniedActors] as const) {
+        await assertDenied(await fetchAs(actor, step));
+        await assertDenied(await fetchAs(actor, step + '/observation', observation));
       }
-      const recorded = await request('approver', step + '/observation', observation);
+      const recorded = await fetchAs('approver', step + '/observation', observation);
       expect(recorded.status).toBe(204);
-      await assertDenied(await request('approver', decisionPath, { ...grant, key: randomUUID() }));
-      for (const actor of ['requester', ...deniedActors] as const)
-        await assertDenied(await request(actor, decisionPath, grant));
-      await assertDenied(await request('approver', recoveryPath, grant));
+      await assertDenied(await fetchAs('approver', decisionPath, { ...grant, key: randomUUID() }));
+      for (const actor of ['requester', 'evaluator', ...deniedActors] as const)
+        await assertDenied(await fetchAs(actor, decisionPath, grant));
+      await assertDenied(await fetchAs('approver', recoveryPath, grant));
       expect(fixture.issuanceCount).toBe(0);
-      await expect(request('approver', decisionPath, grant)).rejects.toThrow(TypeError);
+      await expect(fetchAs('approver', decisionPath, grant)).rejects.toThrow(TypeError);
       expect(fixture.issuanceCount).toBe(1);
-      await assertDenied(await request('approver', step));
-      await assertDenied(await request('approver', step + '/observation', observation));
+      await assertDenied(await fetchAs('approver', step));
+      await assertDenied(await fetchAs('approver', step + '/observation', observation));
 
       const expired = await approver.reload();
       await expect(approver.getByRole('main')).toContainText('گام انتخاب‌شده دیگر در دسترس نیست');
@@ -965,7 +1211,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
 
     await test.step('buyer reread and exact decision replay preserve one PO and the awarded rial terms', async () => {
       async function readHistory(): Promise<unknown> {
-        const response = await request('requester', historyPath);
+        const response = await fetchAs('requester', historyPath);
         expect(response.status).toBe(200);
         return response.json();
       }
@@ -978,6 +1224,19 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
         receipt: { purchaseOrderId, approvalRequestId: approvalId, issuedAt: fixture.issuedAt },
       };
       expect(isDeepStrictEqual(first, { items: [expectedOrder] })).toBe(true);
+      await evaluator.reload();
+      await expect(fact(second, 'شناسه سفارش خرید')).toHaveText(purchaseOrderId);
+      await expect(fact(second, 'شناسه درخواست تأیید')).toHaveText(approvalId);
+      await assertSelectedTerms(second, terms);
+      expectNotDisclosed(await evaluator.content(), [
+        ...otherBid,
+        ...withdrawn,
+        fixture.secondReason,
+      ]);
+      await assertDenied(await fetchAs('evaluator', fixture.selectionPath, competing), 409);
+      for (const actor of ['approver', ...deniedActors] as const)
+        await assertDenied(await fetchAs(actor, fixture.selectionPath, selection));
+      expect(fixture.issuanceCount).toBe(1);
       await requester.goto(detail + '?side=BUYER');
       await main.getByRole('link', { name: 'مشاهده مراحل تأیید و بررسی رسید صدور' }).click();
       const receipt = main.getByRole('link', { name: 'مشاهدهٔ شرایط ثبت‌شدهٔ این سفارش' });
@@ -991,16 +1250,16 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       }
       await assertReceipt();
       const changed = { key: grant.key, body: { decision: 'REJECT', reason: 'رد درخواست' } };
-      await assertDenied(await request('approver', decisionPath, { ...grant, key: randomUUID() }));
-      await assertDenied(await request('approver', recoveryPath, { ...grant, key: randomUUID() }));
-      await assertDenied(await request('approver', recoveryPath, changed));
-      await assertDenied(await request('approver', decisionPath, changed), 409);
-      for (const actor of ['requester', ...deniedActors] as const) {
-        await assertDenied(await request(actor, recoveryPath, grant));
-        await assertDenied(await request(actor, decisionPath, grant));
+      await assertDenied(await fetchAs('approver', decisionPath, { ...grant, key: randomUUID() }));
+      await assertDenied(await fetchAs('approver', recoveryPath, { ...grant, key: randomUUID() }));
+      await assertDenied(await fetchAs('approver', recoveryPath, changed));
+      await assertDenied(await fetchAs('approver', decisionPath, changed), 409);
+      for (const actor of ['requester', 'evaluator', ...deniedActors] as const) {
+        await assertDenied(await fetchAs(actor, recoveryPath, grant));
+        await assertDenied(await fetchAs(actor, decisionPath, grant));
       }
       for (const path of [recoveryPath, decisionPath]) {
-        const result = await request('approver', path, grant);
+        const result = await fetchAs('approver', path, grant);
         expect(result.status).toBe(200);
         const expected = { approvalId, stepOrder: 1, decision: 'APPROVED' };
         expect(isDeepStrictEqual(await result.json(), expected)).toBe(true);
@@ -1053,7 +1312,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       }
       expect(historyReads()).toEqual(before);
       for (const actor of ['approver', ...deniedActors] as const)
-        await assertDenied(await request(actor, historyPath));
+        await assertDenied(await fetchAs(actor, historyPath));
       for (const history of ['substituted', 'repriced', 'duplicate'] as const) {
         snapshot.history = history;
         const invalid = await requester.reload();
@@ -1107,7 +1366,7 @@ test('grouped RFQ refusal survives interrupted receipt reads and contradictory r
   const assertDenied = assertRedactedDenial.bind(null, confidential);
 
   await withRfqPortal(browser, fixture, async (visit, _origin, port) => {
-    const request = fixture.fetchAs.bind(fixture, port);
+    const fetchAs = fixture.fetchAs.bind(fixture, port);
     const requester = await visit('requester');
     const approver = await visit('approver');
     const foreign = await visit('foreignApprover');
@@ -1147,28 +1406,28 @@ test('grouped RFQ refusal survives interrupted receipt reads and contradictory r
 
     await test.step('lose the authorized refusal response and interrupt its first matching receipt read', async () => {
       // Exercise the isolated HTTP contract only. The portal exposes no decision transport.
-      const current = await request('approver', step);
+      const current = await fetchAs('approver', step);
       expect(current.status).toBe(200);
       const observation = { key, body: await current.json() };
-      await assertDenied(await request('foreignApprover', step));
-      await assertDenied(await request('foreignApprover', step + '/observation', observation));
-      await assertDenied(await request('approver', decision, refusal));
-      expect((await request('approver', step + '/observation', observation)).status).toBe(204);
-      await assertDenied(await request('foreignApprover', decision, refusal));
-      await assertDenied(await request('approver', receipt, refusal));
-      await expect(request('approver', decision, refusal)).rejects.toThrow(TypeError);
+      await assertDenied(await fetchAs('foreignApprover', step));
+      await assertDenied(await fetchAs('foreignApprover', step + '/observation', observation));
+      await assertDenied(await fetchAs('approver', decision, refusal));
+      expect((await fetchAs('approver', step + '/observation', observation)).status).toBe(204);
+      await assertDenied(await fetchAs('foreignApprover', decision, refusal));
+      await assertDenied(await fetchAs('approver', receipt, refusal));
+      await expect(fetchAs('approver', decision, refusal)).rejects.toThrow(TypeError);
       fixture.interruptNextReceipt = true;
-      await assertDenied(await request('foreignApprover', receipt, refusal));
-      await assertDenied(await request('approver', receipt, { ...refusal, key: randomUUID() }));
-      await expect(request('approver', receipt, refusal)).rejects.toThrow(TypeError);
+      await assertDenied(await fetchAs('foreignApprover', receipt, refusal));
+      await assertDenied(await fetchAs('approver', receipt, { ...refusal, key: randomUUID() }));
+      await expect(fetchAs('approver', receipt, refusal)).rejects.toThrow(TypeError);
       expect(fixture.interruptNextReceipt).toBe(false);
       expect(fixture.issuanceCount).toBe(0);
       const closed = await approver.reload();
       await expect(review).toContainText('گام انتخاب‌شده دیگر در دسترس نیست');
       expectNotDisclosed(await closed?.text(), confidential);
       await assertForeignDenial();
-      await assertDenied(await request('approver', step));
-      await assertDenied(await request('approver', step + '/observation', observation));
+      await assertDenied(await fetchAs('approver', step));
+      await assertDenied(await fetchAs('approver', step + '/observation', observation));
     });
 
     async function assertRefusal(): Promise<void> {
@@ -1181,7 +1440,7 @@ test('grouped RFQ refusal survives interrupted receipt reads and contradictory r
     }
 
     async function assertOriginalReceipt(path: string): Promise<void> {
-      const result = await request('approver', path, refusal);
+      const result = await fetchAs('approver', path, refusal);
       expect(result.status).toBe(200);
       const expected = { approvalId, stepOrder: 1, decision: 'REJECTED' };
       expect(isDeepStrictEqual(await result.json(), expected)).toBe(true);
@@ -1199,16 +1458,16 @@ test('grouped RFQ refusal survives interrupted receipt reads and contradictory r
 
     await test.step('a changed reason or grant cannot replace the refusal or issue a PO', async () => {
       for (const command of [grant, changed]) {
-        await assertDenied(await request('approver', receipt, command));
-        await assertDenied(await request('approver', decision, command), 409);
+        await assertDenied(await fetchAs('approver', receipt, command));
+        await assertDenied(await fetchAs('approver', decision, command), 409);
       }
-      await assertDenied(await request('approver', decision, { ...grant, key: randomUUID() }));
-      await assertDenied(await request('foreignApprover', decision, refusal));
-      await assertDenied(await request('foreignApprover', decision, grant));
-      await assertDenied(await request('foreignApprover', history));
+      await assertDenied(await fetchAs('approver', decision, { ...grant, key: randomUUID() }));
+      await assertDenied(await fetchAs('foreignApprover', decision, refusal));
+      await assertDenied(await fetchAs('foreignApprover', decision, grant));
+      await assertDenied(await fetchAs('foreignApprover', history));
       await assertOriginalReceipt(decision);
       await assertOriginalReceipt(receipt);
-      const result = await request('requester', history);
+      const result = await fetchAs('requester', history);
       expect(result.status).toBe(200);
       const round = { status: 'REJECTED', currentStepOrder: null, steps: fixture.steps, terms };
       expect(isDeepStrictEqual(await result.json(), { items: [round] })).toBe(true);

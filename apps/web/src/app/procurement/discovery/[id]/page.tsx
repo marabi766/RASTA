@@ -933,6 +933,7 @@ async function evaluationView({
                       <SelectedAnswers criteria={rfq.criteria} answers={bid.answers} />
                       <RfqSelectionDraft
                         approvalHref={approvalHref ?? null}
+                        recoveryHref={approvalPanelHref?.(APPROVAL_HISTORY) ?? null}
                         context={pageContext(session)}
                         quotationTag={rankedQuotationTag(rfq, row.quotationId)}
                         version={rfq.version}

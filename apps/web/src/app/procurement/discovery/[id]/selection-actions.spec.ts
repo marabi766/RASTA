@@ -89,6 +89,7 @@ const terms = {
 };
 const unavailable = { kind: 'UNAVAILABLE' };
 const root = `http://gateway.test:3000/v1/rfqs/${rfq.id}`;
+const rejected = { status: 'REJECTED', currentStepOrder: null, steps: [step], terms: null };
 
 beforeEach(() => {
   Object.assign(process.env, {
@@ -104,10 +105,10 @@ beforeEach(() => {
   jest.mocked(currentSession).mockResolvedValue(buyer);
 });
 
-function form(id = first.quotationId, reason = ''): FormData {
+function form(id = first.quotationId, reason = '', session: WebSession = buyer): FormData {
   const data = new FormData();
-  data.set('csrf', buyer.csrfToken);
-  data.set('context', pageContext(buyer));
+  data.set('csrf', session.csrfToken);
+  data.set('context', pageContext(session));
   data.set('rfqId', rfq.id);
   data.set('version', String(rfq.version));
   data.set('quotationTag', rankedQuotationTag(rfq, id));
@@ -155,6 +156,8 @@ it('rechecks each finalist and posts only the preview command without a replay k
     const reason = bid === first ? '' : '  ا\u0653ماده\r\nتحویل  ';
     frozen();
     answer({ ...terms, ...bid });
+    answer(rfq);
+    answer({ items: bid === first ? [] : [rejected] });
     expect(await submitRfqApprovalPreview(form(bid.quotationId, reason))).toEqual({
       kind: 'PREVIEW',
       data: { ...terms, ...bid },
@@ -164,6 +167,8 @@ it('rechecks each finalist and posts only the preview command without a replay k
       [root + '/evaluation', 'GET'],
       [root + '/quotations', 'GET'],
       [root + '/purchase-order/approval-preview', 'POST'],
+      [root, 'GET'],
+      [root + '/purchase-order-approvals', 'GET'],
     ]);
     for (const [, init] of gateway.mock.calls) {
       const headers = new Headers(init?.headers);
@@ -178,6 +183,43 @@ it('rechecks each finalist and posts only the preview command without a replay k
     });
     gateway.mockClear();
   }
+});
+
+it.each([
+  { status: 'PENDING', currentStepOrder: step.stepOrder },
+  { status: 'APPROVED', currentStepOrder: null },
+])(
+  'discards the competing preview for a $status selection at the same RFQ version',
+  async (round) => {
+    frozen();
+    answer({ ...terms, ...second });
+    answer(rfq);
+    answer({ items: [rejected, { ...round, steps: [step], terms: null }] });
+    expect(await submitRfqApprovalPreview(form(second.quotationId, 'موجودی کافی'))).toEqual({
+      kind: 'SELECTION_EXISTS',
+    });
+    expect(gateway).toHaveBeenCalledTimes(6);
+  },
+);
+
+it.each([{ organizationId: 'ORG-E' }, { version: 5 }, { status: 'AWARDED' }, { totalQuantity: 4 }])(
+  'withholds the preview before reading history if the buyer RFQ changed %j',
+  async (change) => {
+    frozen();
+    answer(terms);
+    answer({ ...rfq, ...change });
+    expect(await submitRfqApprovalPreview(form())).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(5);
+  },
+);
+
+it.each([200, 403, 503])('withholds the preview for unverified history (%i)', async (status) => {
+  frozen();
+  answer(terms);
+  answer(rfq);
+  answer({ items: [{ ...rejected, status: 'PENDING', terms: second }] }, status);
+  expect(await submitRfqApprovalPreview(form())).toEqual(unavailable);
+  expect(gateway).toHaveBeenCalledTimes(6);
 });
 
 it.each([
@@ -291,11 +333,15 @@ describe('frozen purchase approval request', () => {
     post.mockReset();
   });
 
-  async function confirmed(text = reason): Promise<FormData> {
+  async function confirmed(
+    text = reason,
+    session: WebSession = buyer,
+    bid = first,
+  ): Promise<FormData> {
     frozen();
-    answer(terms);
-    const input = form(first.quotationId, text);
-    const review = await reviewRfqApproval(buyer, input, post);
+    answer({ ...terms, ...bid });
+    const input = form(bid.quotationId, text, session);
+    const review = await reviewRfqApproval(session, input, post);
     if (review.kind !== 'PREVIEW' || !review.confirmation) throw new Error('Missing confirmation');
     input.set('confirmation', review.confirmation);
     input.set('confirmed', 'yes');
@@ -318,6 +364,51 @@ describe('frozen purchase approval request', () => {
     });
     expect(gateway).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it('does not retry or report a receipt when a competing selection wins after review', async () => {
+    const evaluator: WebSession = {
+      ...buyer,
+      subject: 'second',
+      username: 'evaluator',
+      csrfToken: 'test-second-csrf',
+      accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], {
+        sub: 'second',
+        rasta_uid: 'USR-second',
+      }),
+    };
+    const winner = await confirmed();
+    const input = await confirmed(reason, evaluator, second);
+    frozen();
+    answer(terms);
+    post.mockResolvedValueOnce(Response.json({ approvalId }, { status: 202 }));
+    expect(await requestRfqApproval(buyer, winner, post)).toEqual({ kind: 'PENDING', approvalId });
+    frozen();
+    answer({ ...terms, ...second });
+    post.mockResolvedValueOnce(
+      Response.json(
+        {
+          code: 'CONFLICT',
+          message: 'Conflict',
+          details: [{ path: 'purchaseOrder', code: 'APPROVAL_STALE', message: 'Stale selection' }],
+        },
+        { status: 409 },
+      ),
+    );
+    expect(await requestRfqApproval(evaluator, input, post)).toEqual(unavailable);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(gateway).toHaveBeenCalledTimes(8);
+    const sent = post.mock.calls[1]?.[1];
+    const headers = new Headers(sent?.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + evaluator.accessToken);
+    expect(isBoundSubmissionId(headers.get('idempotency-key'), evaluator)).toBe(true);
+    expect(isBoundSubmissionId(headers.get('idempotency-key'), buyer)).toBe(false);
+    expect(JSON.parse(String(sent?.body))).toEqual({
+      expectedVersion: rfq.version,
+      expectedRevision: terms.revision,
+      quotationId: second.quotationId,
+      justification: reason,
+    });
   });
 
   it('rechecks the exact terms and sends one tenant-bound keyed command for a pending receipt', async () => {

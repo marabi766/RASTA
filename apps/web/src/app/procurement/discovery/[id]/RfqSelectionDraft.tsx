@@ -26,10 +26,23 @@ const justification = plainText()
 
 interface DraftProps {
   approvalHref: string | null;
+  recoveryHref: string | null;
   context: string;
   quotationTag: string;
   version: number;
   required: boolean;
+}
+
+type DraftMode = 'EDITING' | 'LOCKED' | 'SELECTION_EXISTS' | 'UNAVAILABLE';
+
+function RefreshDecision({ recoveryHref }: Pick<DraftProps, 'recoveryHref'>): React.JSX.Element {
+  return recoveryHref ? (
+    <ButtonLink tone="quiet" href={recoveryHref}>
+      تازه‌سازی و مشاهده وضعیت ثبت‌شده
+    </ButtonLink>
+  ) : (
+    <p>صفحه استعلام را تازه کنید و دسترسی خود را بررسی کنید.</p>
+  );
 }
 
 export function RfqSelectionDraft(props: DraftProps): React.JSX.Element {
@@ -41,7 +54,8 @@ export function RfqSelectionDraft(props: DraftProps): React.JSX.Element {
 function Editor({ required, ...selection }: DraftProps): React.JSX.Element {
   const [text, setText] = useState('');
   const [review, setReview] = useState(false);
-  const [locked, setLocked] = useState(false);
+  const [mode, setMode] = useState<DraftMode>('EDITING');
+  const locked = mode === 'LOCKED';
   const parsed = justification.safeParse(text);
   const error = !parsed.success
     ? 'دلیل باید حداکثر ۲٬۰۰۰ نویسه باشد و نویسه‌های کنترل جهت متن نداشته باشد.'
@@ -53,6 +67,18 @@ function Editor({ required, ...selection }: DraftProps): React.JSX.Element {
     setText(value);
     setReview(false);
   }
+
+  if (mode === 'SELECTION_EXISTS' || mode === 'UNAVAILABLE')
+    return (
+      <div dir="rtl" className="my-3 flex flex-col gap-3">
+        <Alert tone="warning">
+          {mode === 'SELECTION_EXISTS'
+            ? 'برای این استعلام قبلاً انتخابی ثبت شده است. پیش‌نویس شما جایگزین آن نشد.'
+            : 'امکان ارسال درخواست نیست. پیش از انتخاب دوباره، وضعیت ثبت‌شده استعلام را بررسی کنید.'}
+        </Alert>
+        <RefreshDecision recoveryHref={selection.recoveryHref} />
+      </div>
+    );
 
   return (
     <div dir="rtl" className="my-3 flex flex-col gap-3">
@@ -87,7 +113,7 @@ function Editor({ required, ...selection }: DraftProps): React.JSX.Element {
         {review && !error && <bdi>{parsed.data || 'بدون دلیل انتخاب'}</bdi>}
       </div>
       {review && !error && parsed.success && (
-        <ApprovalPreview {...selection} reason={parsed.data} setLocked={setLocked} />
+        <ApprovalPreview {...selection} reason={parsed.data} setMode={setMode} />
       )}
     </div>
   );
@@ -212,21 +238,22 @@ function ReceiptCheck({
 }
 
 type Submission =
-  | Exclude<ApprovalRequestState, { kind: 'UNKNOWN_OUTCOME' }>
+  | Exclude<ApprovalRequestState, { kind: 'UNKNOWN_OUTCOME' | 'UNAVAILABLE' }>
   | { kind: 'SENDING' }
   | UncertainSubmission;
 
 // Editing the reason unmounts this panel, including any pending reply.
 function ApprovalPreview({
   approvalHref,
+  recoveryHref,
   context,
   quotationTag,
   version,
   reason,
-  setLocked,
+  setMode,
 }: Omit<DraftProps, 'required'> & {
   reason: string;
-  setLocked: (value: boolean) => void;
+  setMode: (mode: DraftMode) => void;
 }): React.JSX.Element {
   const [state, setState] = useState<ApprovalReview | { kind: 'LOADING' } | null>(null);
   const confirmationId = useId();
@@ -246,7 +273,7 @@ function ApprovalPreview({
   }
 
   async function check(): Promise<void> {
-    if (sending.current) return;
+    if (sending.current || pending) return;
     setConfirmed(false);
     setRequest(null);
     const form = selectionForm();
@@ -255,11 +282,18 @@ function ApprovalPreview({
       return;
     }
     setState({ kind: 'LOADING' });
+    setMode('LOCKED');
     try {
-      setState(await submitRfqApprovalPreview(form));
+      const result = await submitRfqApprovalPreview(form);
+      if (result.kind === 'SELECTION_EXISTS') {
+        setMode(result.kind);
+        return;
+      }
+      setState(result);
     } catch {
       setState({ kind: 'UNAVAILABLE' });
     }
+    setMode('EDITING');
   }
 
   async function send(): Promise<void> {
@@ -268,7 +302,7 @@ function ApprovalPreview({
     setState(null);
     setConfirmed(false);
     if (!form || form.get('rfqId') !== state.data.rfqId) {
-      setRequest({ kind: 'UNAVAILABLE' });
+      setMode('UNAVAILABLE');
       return;
     }
     form.set('confirmed', 'yes');
@@ -280,14 +314,18 @@ function ApprovalPreview({
       bid: { quotationId, revision },
     };
     sending.current = true;
-    setLocked(true);
+    setMode('LOCKED');
     setRequest({ kind: 'SENDING' });
     try {
       const result = await submitRfqApprovalRequest(form);
+      if (result.kind === 'UNAVAILABLE') {
+        setMode(result.kind);
+        return;
+      }
       setRequest(result.kind === 'UNKNOWN_OUTCOME' ? uncertain : result);
-      if (result.kind === 'REFUSED' || result.kind === 'UNAVAILABLE') {
+      if (result.kind === 'REFUSED') {
         sending.current = false;
-        setLocked(false);
+        setMode('EDITING');
       }
     } catch {
       setRequest(uncertain);
@@ -310,11 +348,6 @@ function ApprovalPreview({
       {request?.kind === 'REFUSED' && (
         <Alert tone="warning">{SESSION_REFUSAL_MESSAGES[request.reason]}</Alert>
       )}
-      {request?.kind === 'UNAVAILABLE' && (
-        <Alert tone="warning">
-          امکان ارسال درخواست نیست. شرایط و مراحل تأیید را دوباره بررسی کنید.
-        </Alert>
-      )}
       <p className="text-sm">
         این بررسی انتخاب را ثبت نمی‌کند، درخواست تأیید نمی‌فرستد و سفارش خریدی صادر نمی‌کند.
       </p>
@@ -326,9 +359,12 @@ function ApprovalPreview({
           <Alert tone="warning">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>
         )}
         {state?.kind === 'UNAVAILABLE' && (
-          <Alert tone="warning">
-            پیش‌نمایش در دسترس نیست. صفحه را تازه کنید و پیشنهاد را دوباره بررسی کنید.
-          </Alert>
+          <>
+            <Alert tone="warning">
+              پیش‌نمایش در دسترس نیست. پیش از انتخاب دوباره، وضعیت استعلام را بررسی کنید.
+            </Alert>
+            <RefreshDecision recoveryHref={recoveryHref} />
+          </>
         )}
         {state?.kind === 'PREVIEW' && (
           <div className="flex flex-col gap-3">
