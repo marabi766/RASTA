@@ -9,6 +9,7 @@ import { CONFIRM_DUPLICATE_FIELD, CONFIRM_DUPLICATE_VALUE } from './form-state';
 export type TopUpRecheck = {
   readonly context: string;
   readonly paymentRefresh?: string;
+  readonly retryReference?: boolean;
 };
 
 export function UnresolvedPaymentsLink({
@@ -55,6 +56,25 @@ export function UnresolvedTopUpNotice({
         تراکنش‌ها و موجودی را بررسی کنید. فهرست خالی یا فیلترشده ثابت نمی‌کند که درخواست انجام نشده
         است. درخواست در حال اجرا رها نمی‌شود. پس از پایان آن دوباره بررسی کنید.
       </p>
+      {recheck?.retryReference && !paymentIntentId && (
+        <div dir="rtl" className="my-2 flex flex-col items-start gap-2">
+          <p>
+            دریافت شناسهٔ پرداخت درخواست پیشین ممکن نشد. بررسی دوباره درخواست تازه‌ای برای افزایش
+            موجودی ثبت نمی‌کند.
+          </p>
+          <ButtonLink
+            tone="secondary"
+            href={contextHref(
+              recheck.context,
+              '/wallet#top-up',
+              { paymentRefresh: recheck.paymentRefresh },
+              { bindPath: true },
+            )}
+          >
+            تلاش دوباره برای دریافت شناسهٔ پرداخت
+          </ButtonLink>
+        </div>
+      )}
       {recheck && <UnresolvedPaymentsLink recheck={recheck} paymentIntentId={paymentIntentId} />}
       <form action={releaseUnresolvedTopUp.bind(null, walletId)} className="flex flex-col gap-2">
         <input type="hidden" name={CSRF_FIELD} value={csrfToken} />

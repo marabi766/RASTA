@@ -5,10 +5,11 @@ import { currentSession } from '@/server/current-session';
 import {
   fetchHolds,
   fetchPaymentProvider,
-  fetchTopUpReference,
   fetchWalletTransactions,
   fetchUnresolvedPaymentIntents,
   fetchWallet,
+  readTopUpReference,
+  type ReadResult,
 } from '@/server/wallet';
 import { readReleaseFeedback } from '@/server/release-feedback';
 import { restoreTopUp } from '@/server/top-up-request';
@@ -66,6 +67,10 @@ export const dynamic = 'force-dynamic';
 const REQUEST_TIMEOUT = 408;
 const TOO_MANY_REQUESTS = 429;
 const SERVER_ERROR = 500;
+
+function retryableRead(status: number): boolean {
+  return status >= SERVER_ERROR || status === REQUEST_TIMEOUT || status === TOO_MANY_REQUESTS;
+}
 
 function one(value: string | string[] | undefined): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -179,9 +184,7 @@ export default async function WalletPage({
   const providerRetry =
     wallet.kind === 'OK' &&
     provider.kind === 'UNAVAILABLE' &&
-    (provider.status >= SERVER_ERROR ||
-      provider.status === REQUEST_TIMEOUT ||
-      provider.status === TOO_MANY_REQUESTS) &&
+    retryableRead(provider.status) &&
     selected &&
     parsed.success &&
     paymentCursor.success
@@ -203,14 +206,24 @@ export default async function WalletPage({
   const showReconciliation = mayReadRefundQueue(session);
   const screen = (
     paymentTransactions?: readonly string[],
-    paymentIntentId?: string,
+    reference?: ReadResult<string>,
     paymentContext?: PaymentContext,
     selectedPosting?: PaymentPosting,
   ): JSX.Element => (
     <WalletScreen
       scopeRejected={scope === 'rejected'}
       providerRetry={providerRetry}
-      topUpRecheck={topUp ? { context, paymentRefresh } : undefined}
+      topUpRecheck={
+        topUp
+          ? {
+              context,
+              paymentRefresh,
+              retryReference:
+                reference?.kind === 'MALFORMED' ||
+                (reference?.kind === 'UNAVAILABLE' && retryableRead(reference.status)),
+            }
+          : undefined
+      }
       showReconciliation={showReconciliation}
       walletOrigin={
         showReconciliation && scope === 'valid' && wallet.kind === 'OK' && paymentContext
@@ -237,7 +250,11 @@ export default async function WalletPage({
       query={{ ...query, context }}
       csrfToken={session.csrfToken}
       submissionId={topUp?.submissionId ?? ''}
-      topUpState={topUp?.kind === 'HELD' && paymentIntentId ? { ...topUp, paymentIntentId } : topUp}
+      topUpState={
+        topUp?.kind === 'HELD' && reference?.kind === 'OK'
+          ? { ...topUp, paymentIntentId: reference.data }
+          : topUp
+      }
       releaseOutcome={
         wallet.kind === 'OK' && topUp
           ? readReleaseFeedback(
@@ -325,12 +342,12 @@ export default async function WalletPage({
   const history = reconcilePaymentHistory(payments, selection);
   // Rebuild the link from the sealed hold after every reload, even when the
   // initial response never arrived. A rejected read cannot supply a reference.
-  const heldPaymentId =
+  const heldReference =
     topUp?.kind === 'HELD' &&
     paymentCursor.success &&
     canReadPaymentDetail(history) &&
     (!selection || selection.result.kind === 'OK')
-      ? await fetchTopUpReference(
+      ? await readTopUpReference(
           session,
           wallet.data.id,
           topUp.submissionId,
@@ -376,7 +393,7 @@ export default async function WalletPage({
     <>
       {screen(
         paymentTransactionLinks(postings, selection, posting),
-        heldPaymentId,
+        heldReference,
         paymentContext,
         detail ? posting : undefined,
       )}
@@ -387,7 +404,7 @@ export default async function WalletPage({
         selectedCaseHref={offPage && caseLinks?.get(offPage.id)}
         offerLookup={
           topUp?.kind === 'HELD' &&
-          !heldPaymentId &&
+          heldReference?.kind === 'NOT_FOUND' &&
           !fromReview &&
           !fromPosting &&
           requestedId === undefined &&
