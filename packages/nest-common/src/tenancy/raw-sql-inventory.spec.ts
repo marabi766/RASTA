@@ -315,10 +315,12 @@ describe('asset insurance', () => {
 });
 describe('economic purchase rewards', () => {
   const reward = 'services/economic-service/src/reward/';
+  const compensation = 'purchase-compensation.ts';
   const bound = 'has bound organization predicate';
   const insert = /^platform-wide: INSERT binds /;
   it.each<[string, (string | RegExp)[]]>([
     ['participation.service.ts', [bound, bound]],
+    [compensation, [bound, bound]],
     ['purchase-reservation.repository.ts', [insert, insert, bound]],
     ['purchase-reservation.ts', [insert, bound, bound]],
     ['purchase-reversal-impact.ts', [bound]],
@@ -333,6 +335,7 @@ describe('economic purchase rewards', () => {
         bound,
         bound,
         bound,
+        insert,
         /^platform-wide: creates the reward balance /,
         bound,
         bound,
@@ -354,10 +357,12 @@ describe('economic purchase rewards', () => {
     expect(unclassified(actual, reviewed)).toEqual([]);
   });
 
-  it.each<[string, string, number]>([
+  const allMockReferences = /\.\$(?:query|execute)Raw\b/g;
+  it.each<[string, string | RegExp, number]>([
     ['fixture-recovery-run.spec.ts', 'fixture.db.$executeRaw', 5],
     ['fixture-recovery.spec.ts', 'db.$queryRaw', 2],
-    ['purchase-points.spec.ts', 'tx.$executeRaw', 21],
+    ['purchase-compensation.spec.ts', allMockReferences, 12],
+    ['purchase-points.spec.ts', allMockReferences, 23],
     ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 53],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
     ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 25],
@@ -370,12 +375,43 @@ describe('economic purchase rewards', () => {
     for (const row of reviewed) {
       expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
     }
-    const changed = source.replace(reference, reference + '(sql)');
-    expect(unclassified(sites(changed, file), reviewed)).toHaveLength(1);
+    const changed = source.replace(reference, '$&(sql)');
+    expect(unclassified(sites(changed, file), reviewed)).toHaveLength(
+      typeof reference === 'string' ? 1 : count,
+    );
   });
 
   it.each<[string, string, string]>([
     ['participation.service.ts', 'subject_user_id = ${userId}', 'TRUE'],
+    [compensation, 's.transaction_id = t.id', 'TRUE'],
+    [compensation, 's.organization_id = ${organizationId}', 'TRUE'],
+    [compensation, 'r.settlement_id = s.id', 'TRUE'],
+    [compensation, 'r.transaction_id = t.id', 'TRUE'],
+    [compensation, 'r.organization_id = ${organizationId}', 'TRUE'],
+    [compensation, 't.organization_id = ${organizationId}', 'TRUE'],
+    [compensation, 'r.id = ${reversalId}', 'TRUE'],
+    [compensation, "r.status = 'APPLIED'", 'TRUE'],
+    [compensation, 'FOR UPDATE OF t, s', ''],
+    [compensation, 'g.organization_id = ${organizationId}', 'TRUE'],
+    [compensation, 'g.trigger_event = ${PURCHASE_TRIGGER}', 'TRUE'],
+    [compensation, 'g.source_reference = ${orderId}', 'TRUE'],
+    [compensation, 'e.organization_id = g.organization_id', 'TRUE'],
+    [compensation, 'e.trigger_event = g.trigger_event', 'TRUE'],
+    [compensation, 'e.source_reference = g.source_reference', 'TRUE'],
+    [compensation, 'e.subject_user_id = g.user_id', 'TRUE'],
+    [compensation, 'e.occurred_at = g.occurred_at', 'TRUE'],
+    [compensation, 'g.rule_id = ANY(e.rule_ids)', 'TRUE'],
+    [compensation, "e.origin = 'EVENT' AND e.outcome = 'EVALUATED'", 'TRUE'],
+    [compensation, 'd.organization_id = e.organization_id', 'TRUE'],
+    [compensation, 'd.trigger_event = e.trigger_event', 'TRUE'],
+    [compensation, 'd.source_reference = e.source_reference', 'TRUE'],
+    [compensation, 'd.rule_id = g.rule_id', 'TRUE'],
+    [compensation, 'd.period_key = g.period_key', 'TRUE'],
+    [compensation, 'd.points = g.points', 'TRUE'],
+    [compensation, 'c.organization_id = d.organization_id', 'TRUE'],
+    [compensation, 'c.trigger_event = d.trigger_event', 'TRUE'],
+    [compensation, 'c.source_reference = d.source_reference', 'TRUE'],
+    [compensation, 'c.rule_id = d.rule_id', 'TRUE'],
     [
       'purchase-reservation.repository.ts',
       'ON CONFLICT (organization_id, trigger_event',
@@ -390,6 +426,25 @@ describe('economic purchase rewards', () => {
     ['purchase-reversal.ts', 'CASE WHEN ${includeMembers}', 'CASE WHEN TRUE'],
     ['purchase-settlement.ts', 'AND s.payer_organization_id = ${organizationId}', ''],
     ['purchase-snapshot.ts', 'AND e.subject_user_id = ${userId}', ''],
+    [
+      'reward.service.ts',
+      'SELECT ${organizationId}, ${PURCHASE_TRIGGER}',
+      'SELECT ${foreignOrganizationId}, ${PURCHASE_TRIGGER}',
+    ],
+    ['reward.service.ts', '${orderId}, d.rule_id', '${reversalId}, d.rule_id'],
+    ['reward.service.ts', 'grants.map((g) => g.ruleId)', 'grants.map((g) => g.id)'],
+    ['reward.service.ts', 'grants.map((g) => g.points)', 'grants.map(() => points)'],
+    ['reward.service.ts', 'd.points, -d.points', 'd.points, d.points'],
+    [
+      'reward.service.ts',
+      'ON CONFLICT (organization_id, trigger_event, source_reference, rule_id)',
+      'ON CONFLICT (trigger_event, source_reference, rule_id)',
+    ],
+    [
+      'reward.service.ts',
+      'ON CONFLICT (organization_id, trigger_event, source_reference, rule_id) DO NOTHING',
+      'ON CONFLICT (organization_id, trigger_event, source_reference) DO NOTHING',
+    ],
     [
       'reward.service.ts',
       'WHERE id = ${id} AND (organization_id = ${organizationId}',
@@ -412,13 +467,42 @@ describe('economic purchase rewards', () => {
     expect(mutated).not.toBe(source);
     expect(unclassified(sites(mutated, file), inventory)).toHaveLength(1);
   });
+
+  it('refuses a second copy of the reviewed compensation INSERT', () => {
+    const file = reward + 'reward.service.ts';
+    const source = readFileSync(join(root, file), 'utf8');
+    const duplicate = source.replace(
+      /tx\.\$executeRaw`\s*INSERT INTO reward_purchase_reservation_compensation_detail\b[^`]*`/,
+      '$&; await $&',
+    );
+    const reviewed = inventory.find((row) => row.file === file && insert.test(row.decision))!;
+    expect(unclassified(sites(duplicate, file), inventory)).toEqual([
+      { file, hash: reviewed.hash, occurrence: 1 },
+    ]);
+  });
 });
 
-describe('interpolated SQL fragments', () => {
+describe('interpolated SQL fragments and compensation guards', () => {
   const reward = 'services/economic-service/src/reward/';
-  // Call hashes stop at interpolations. Pin the reviewed SQL builders and local
-  // fragments separately so changing a join or binding also requires review.
+  // Call hashes stop at interpolations. Compensation also relies on the caller's
+  // tenant, the locked grant plan, replay checks and rollback on a short batch.
   it.each<[string, Record<string, string>]>([
+    [
+      reward + 'purchase-compensation.ts',
+      {
+        compensationRequest: '362c4fe992b47244b128c10ad553e2a934b7bd38cb1aaab696e4a9af20d8f0c9',
+        grantSchema: 'f33222e3b4be3e834323d89db41e8a99546beb23310f9c93f530edb8add351f1',
+        'lockPurchaseCompensation()':
+          'bfc55a98e24c45fcdf456a55789dc8861ef26bb5a1a3a6d5b090916073de5e67',
+      },
+    ],
+    [
+      reward + 'purchase-reservation.repository.ts',
+      {
+        'canAccessPurchaseReservation()':
+          '042b540f2a5bad4e3b62809923d57eae77fb3532b384d25bf58a523e177367bf',
+      },
+    ],
     [
       reward + 'purchase-reversal.ts',
       {
@@ -450,6 +534,8 @@ describe('interpolated SQL fragments', () => {
     [
       reward + 'reward.service.ts',
       {
+        'reconcilePurchaseReversal()':
+          '62004329cd68cff50c537b25b19254d33fa978e9e39a2c301c86206d54238367',
         frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
         'outstandingBoundary()': 'c29afeedf897ddc5cd89564fc8c09917d1fe4e9629681958070de25ffa27160a',
         'outstandingEvaluations()':
@@ -481,7 +567,7 @@ describe('interpolated SQL fragments', () => {
         visibility: '83a6d995fc4c791458b1cc913217056586398dc31710b1a486c1310640da4290',
       },
     ],
-  ])('keeps the reviewed SQL fragments in %s', (file, reviewed) => {
+  ])('keeps the reviewed SQL fragments and guards in %s', (file, reviewed) => {
     const parsed = ts.createSourceFile(
       file,
       readFileSync(join(root, file), 'utf8'),
@@ -490,8 +576,9 @@ describe('interpolated SQL fragments', () => {
     );
     const actual: Record<string, string> = {};
     function visit(node: ts.Node): void {
-      if ((ts.isFunctionDeclaration(node) || ts.isVariableDeclaration(node)) && node.name) {
-        const label = node.name.getText(parsed) + (ts.isFunctionDeclaration(node) ? '()' : '');
+      const callable = ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node);
+      if ((callable || ts.isVariableDeclaration(node)) && node.name) {
+        const label = node.name.getText(parsed) + (callable ? '()' : '');
         if (Object.hasOwn(reviewed, label)) {
           expect(actual).not.toHaveProperty(label);
           actual[label] = createHash('sha256').update(node.getText(parsed)).digest('hex');
