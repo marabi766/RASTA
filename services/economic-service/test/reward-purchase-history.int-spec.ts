@@ -1,9 +1,21 @@
+import { rmSync } from 'node:fs';
+import { Test } from '@nestjs/testing';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { reverseEntries, type DraftEntry } from '../src/ledger/journal';
-import type { PrismaService, ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import { LedgerService } from '../src/ledger/ledger.service';
+import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import { RewardFixtureJournal } from '../src/reward/fixture-journal';
+import { RewardFixtureRecovery } from '../src/reward/fixture-recovery';
+import {
+  createPendingFixtureDirectory,
+  openPendingFixtureStore,
+} from '../src/reward/fixture-store';
 import { readPurchaseReversalCase } from '../src/reward/purchase-reversal';
 import { PurchaseReversalSimulation } from '../src/reward/purchase-reversal-simulation';
+import { assertOwnRewardStanding, RewardService } from '../src/reward/reward.service';
+import { ENV } from '../src/tokens';
+import { WalletService } from '../src/wallet/wallet.service';
 import {
   asActor,
   fundWallet,
@@ -15,6 +27,172 @@ import {
   tenants,
   wire,
 } from './helpers';
+import * as recoveryFixture from './reward-fixture-recovery.fixture';
+
+it('reads one durable purchase before recovery acknowledgement and after restart and replay', async () => {
+  const { asOf, fixtureEnv, missedAwards, organizationId, owner, points, rows, system } =
+    recoveryFixture;
+  const [row] = rows;
+  const { orderId, settlementId } = row.purchase;
+  const settled = () => {
+    const worker = missedAwards(new Set(), [row]);
+    worker.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      {
+        id: settlementId,
+        organizationId,
+        payerOrganizationId: organizationId,
+        sourceType: 'ORDER',
+        sourceReference: orderId,
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        status: 'SETTLED',
+      },
+    ]);
+    return worker;
+  };
+  const directory = createPendingFixtureDirectory();
+  const open = () => openPendingFixtureStore(directory);
+  const totals = {
+    originalPoints: String(points),
+    compensationPoints: '0',
+    netPoints: String(points),
+  };
+  const forbidden = expect.objectContaining({ code: 'FORBIDDEN' });
+  async function checkStatements(): Promise<void> {
+    const reader = missedAwards();
+    const module = await Test.createTestingModule({
+      providers: [
+        RewardService,
+        { provide: ENV, useValue: fixtureEnv },
+        { provide: PrismaService, useValue: {} },
+        { provide: LedgerService, useValue: {} },
+        { provide: WalletService, useValue: {} },
+      ],
+    }).compile();
+    try {
+      const service = module.get(RewardService);
+      const store = open();
+      const readPurchases = jest.fn(store.readPurchases);
+      service.restoreFixtureStatements({ ...store, readPurchases }, { purchases: reader.db });
+      const lookup = () => service.myPurchaseStatement(orderId);
+      const history = () => service.myPurchaseHistory({ limit: 1 });
+      runWithContext(owner, () => {
+        const interruptedRead = (): never => {
+          throw new Error('Interrupted purchase read');
+        };
+        readPurchases
+          .mockImplementationOnce(interruptedRead)
+          .mockImplementationOnce(interruptedRead);
+        expect(history).toThrow(forbidden);
+        expect(lookup).toThrow(forbidden);
+        expect(history()).toStrictEqual({ items: [{ orderId, ...totals }] });
+        expect(lookup()).toStrictEqual(totals);
+      });
+      runWithContext({ ...owner, userId: 'USR-OTHER' }, () => {
+        expect(history()).toStrictEqual({ items: [] });
+        expect(lookup()).toBeNull();
+      });
+      runWithContext({ ...owner, organizationId: 'ORG-OTHER' }, () => {
+        expect(history).toThrow(forbidden);
+        expect(lookup).toThrow(forbidden);
+      });
+      expect(reader.query).not.toHaveBeenCalled();
+      expect(reader.db.$executeRaw).not.toHaveBeenCalled();
+    } finally {
+      await module.close();
+    }
+  }
+  try {
+    await runWithContext(system, async () => {
+      const worker = settled();
+      const batch = { ...worker.batch, issuances: [] };
+      const store = open();
+      const interrupted = new RewardFixtureJournal(
+        {
+          ...store,
+          savePostings: (...args) => {
+            const saved = store.savePostings(...args);
+            if (saved && args[2].replacePending) throw new Error('Lost checkpoint acknowledgement');
+            return saved;
+          },
+        },
+        fixtureEnv,
+      );
+      expect(interrupted.stage(batch, asOf)).toBe(true);
+      expect(await worker.recovery.runJournal(interrupted, organizationId, 1)).toBe('FAILED');
+      const pending = open().read(organizationId);
+      const evidence = open().readPurchases(organizationId);
+      expect(pending).toEqual(expect.any(String));
+      expect(evidence).toEqual(expect.any(String));
+      await checkStatements();
+      expect(open().read(organizationId)).toBe(pending);
+
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      const restarted = settled();
+      restarted.reopenPurchases(journal);
+      const recovery = new RewardFixtureRecovery(restarted.purchases, restarted.issuances);
+      expect(await recovery.runJournal(journal, organizationId, 1)).toBe('EXHAUSTED');
+      expect(open().read(organizationId)).toBeNull();
+      await checkStatements();
+      expect(restarted.resolveSettlement).not.toHaveBeenCalled();
+      expect(journal.stage(batch, asOf)).toBe(false);
+      const delivery = { organizationId, purchases: batch.purchases, issuances: [] };
+      expect(await recovery.replayRetained(delivery, asOf, fixtureEnv)).toStrictEqual({
+        purchases: [{ addedPoints: 0 }],
+        issuances: [],
+        retry: false,
+      });
+      expect(runWithContext(owner, () => restarted.purchases.myStatement(orderId))).toStrictEqual(
+        totals,
+      );
+      expect(open().read(organizationId)).toBeNull();
+      expect(open().readPurchases(organizationId)).toBe(evidence);
+      await checkStatements();
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it('rejects a zero purchase summary when the owner page contains a posted grant', () => {
+  const { organizationId, userId, points, asOf, owner, rows } = recoveryFixture;
+  const scope = { organizationId, userId };
+  const triggerEvent = 'ORDER_COMPLETED' as const;
+  const grant = {
+    ...scope,
+    id: `RWD_${ulid()}`,
+    ruleId: `RWR_${ulid()}`,
+    triggerEvent,
+    sourceReference: rows[0].purchase.orderId,
+    points,
+    creditAmountMinor: 0n,
+    currency: 'IRR',
+    monetised: false,
+    journalId: null,
+    periodKey: '2026-04',
+    occurredAt: asOf,
+    grantedAt: asOf,
+  };
+  const snapshot = {
+    balance: {
+      ...scope,
+      totalPoints: points,
+      levelId: null,
+      level: null,
+      lifetimeCreditMinor: 0n,
+      updatedAt: asOf,
+    },
+    rewards: [grant],
+    hasMore: false,
+    purchaseSummary: { ...scope, triggerEvent, grossPoints: 0, orderCount: 0, byRule: [] },
+  };
+  runWithContext(owner, () => {
+    expect(() => assertOwnRewardStanding({ ...snapshot, rewards: [] }, triggerEvent)).not.toThrow();
+    expect(() => assertOwnRewardStanding(snapshot, triggerEvent)).toThrow(
+      expect.objectContaining({ code: 'FORBIDDEN' }),
+    );
+  });
+});
 
 it('lists only the latest owned purchase evaluations even before the first grant', async () => {
   const prisma = newPrisma();
@@ -565,8 +743,26 @@ it('counts every purchase grant but each member order once across cursor pages',
     // Legacy references can point outside the reader's visible rules. Only
     // the member's saved grants are authoritative for historical points.
     const hiddenRule = await createRule(foreign, 11);
-    const before = await seed(member, 5, sharedOrder, triggerEvent, new Date(start.getTime() - 1));
-    const sibling = await seed(member, 7, sharedOrder, triggerEvent, start, localRule);
+    const beforeRule = await createRule(member, 5);
+    const earlier = new Date(start.getTime() - 1);
+    const before = await seed(
+      member,
+      5,
+      sharedOrder,
+      triggerEvent,
+      earlier,
+      beforeRule,
+      `RWD_${ulid(earlier.getTime())}`,
+    );
+    const sibling = await seed(
+      member,
+      7,
+      sharedOrder,
+      triggerEvent,
+      start,
+      localRule,
+      `RWD_${ulid(start.getTime())}`,
+    );
     const tied = new Date(end.getTime() - 1);
     const head = await seed(
       member,
@@ -761,16 +957,26 @@ it('counts every purchase grant but each member order once across cursor pages',
           eventId: `EVT_${ulid()}`,
           subjectUserId: member.userId,
           occurredAt: at,
-          ruleIds: [localRule, peerRule],
+          ruleIds: [beforeRule, localRule, peerRule],
         },
       }),
     );
     try {
       expect(await lookup(sharedOrder)).toEqual({ ...member, grantId: sibling });
       const mixed = await asActor(member, () => rewards.myPurchase(grantId));
-      expect((await read()).outstandingPurchases).toMatchObject([
+      const reopened = wire(prisma).rewards;
+      const page = await asActor(member, () =>
+        reopened.myRewards(1, undefined, triggerEvent, { includeReservedPoints: 'true' }),
+      );
+      expect(page.outstandingPurchases).toMatchObject([
         { matchedGrantId: sibling, outstandingRuleCount: 1 },
       ]);
+      expect(page.outstandingSummary).toMatchObject({ orderCount: 1, outstandingPoints: null });
+      expect(await asActor(member, () => reopened.lookupPurchase(sharedOrder, true))).toEqual({
+        ...member,
+        grantId: sibling,
+      });
+      expect(await asActor(member, () => reopened.myPurchase(sibling, true))).toEqual(mixed);
       expect(mixed).toMatchObject({
         grossPoints: 23,
         totalPoints: 72,
@@ -778,12 +984,13 @@ it('counts every purchase grant but each member order once across cursor pages',
         grants: [
           { id: head, matchesEvaluation: false },
           { id: sibling, matchesEvaluation: true },
-          { id: before, matchesEvaluation: false },
+          { id: before, matchesEvaluation: true },
         ],
       });
       expect(mixed.grants[1]).not.toHaveProperty('matchesReservationPoints');
+      expect(mixed).not.toHaveProperty('outstandingPoints');
       expect(await asActor(member, () => rewards.myPurchase(grantId, true))).toEqual(mixed);
-      for (const privateId of [peerId, peerRule, localRule, hiddenRule, sharedOrder])
+      for (const privateId of [peerId, peerRule, localRule, beforeRule, hiddenRule, sharedOrder])
         expect(JSON.stringify(mixed)).not.toContain(privateId);
     } finally {
       await asActor(member, () =>
