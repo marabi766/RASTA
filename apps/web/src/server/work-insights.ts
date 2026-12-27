@@ -39,12 +39,20 @@ export async function purchasing(session:WebSession){
   seen.add(cursor);
  }
  partial=!!cursor;
- const distinct=Array.from(new Set(demands.map(d=>d.aggregationId)));
+ const active = actingOrganizationId(session);
+ if (!active || demands.some(d => d.organizationId !== active)) return null;
+ const byId = new Map<string, DemandRecord>();
+ for (const demand of demands) {
+   const known = byId.get(demand.aggregationId);
+   if (known && (known.productId !== demand.productId || known.organizationId !== demand.organizationId)) return null;
+   byId.set(demand.aggregationId, demand);
+ }
+ const distinct = [...byId.values()];
  const ids=distinct.slice(0,40);
  if(ids.length!==distinct.length)partial=true;
  const windows:AggregationRecord[]=[];
  for(let i=0;i<ids.length;i+=4){
-  const batch=await Promise.all(ids.slice(i,i+4).map(aggregationId=>fetchDemandAggregation(session,{aggregationId})));
+  const batch=await Promise.all(ids.slice(i,i+4).map(demand=>fetchDemandAggregation(session,demand)));
   for(const entry of batch){
     if(entry.kind==='OK')windows.push(entry.data);
     else if(entry.kind==='FORBIDDEN'||entry.kind==='MALFORMED')return null;
