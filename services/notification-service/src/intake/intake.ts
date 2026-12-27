@@ -132,12 +132,16 @@ export function decideIntake(
   }
 
   const subjectId = rule.subjectId(payload);
-  const source = rule.sourceIdentity?.(payload);
+  // Only an applicable second receipt requires cross-tenant stream binding.
+  // Older buyer-only events may omit the cause and stream metadata.
+  const additional =
+    rule.additionalRecipient?.matches?.(payload) === false ? undefined : rule.additionalRecipient;
+  const source = rule.sourceIdentity?.(payload) ?? additional?.sourceIdentity?.(payload);
   const sourceTopic = originalDelivery(delivery).topic;
   if (
     sourceTopic !== rule.topic ||
-    (rule.additionalRecipient && !ULID_REGEX.test(envelope.eventId)) ||
-    ((rule.recipientOrganizationId || rule.additionalRecipient) &&
+    (additional && !ULID_REGEX.test(envelope.eventId)) ||
+    ((rule.recipientOrganizationId || additional) &&
       (!rule.subjectProducer ||
         !rule.eventVersion ||
         !source?.requireSequence ||
@@ -204,7 +208,6 @@ export function decideIntake(
   };
 
   const primary = forRecipient(rule, envelope.eventId);
-  const additional = rule.additionalRecipient;
   if (!additional) return { kind: 'INTENT', ...primary };
 
   // Both processed_event and notification_intent use globally unique event IDs.

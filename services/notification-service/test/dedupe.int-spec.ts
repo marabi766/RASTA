@@ -319,7 +319,11 @@ describe('semantic deduplication against PostgreSQL', () => {
     for (const delivery of rows.emailDeliveries) {
       expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
     }
-    expect((await rowsFor(w.prisma, supplier)).intents).toHaveLength(0);
+    const sellerRows = await rowsFor(w.prisma, supplier);
+    expect(sellerRows.intents.map(({ ruleKey }) => ruleKey)).toEqual(
+      key === 'order.cancelled' ? ['order.cancelled-supplier'] : [],
+    );
+    expect(sellerRows.inApp).toHaveLength(0);
     const inbox = new InAppRepository(
       w.prisma,
       { enqueue: jest.fn() } as unknown as EventPublisher,

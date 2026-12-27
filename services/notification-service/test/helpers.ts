@@ -94,10 +94,11 @@ export function asUser<T>(
 export function asConsumer<T>(
   organizationId: string,
   correlationId: string,
+  callerService: string,
   fn: () => Promise<T>,
 ): Promise<T> {
   return runWithContext(
-    createSystemContext({ correlationId, organizationId, callerService: 'asset-service' }),
+    createSystemContext({ correlationId, organizationId, callerService }),
     async () => fn(),
   );
 }
@@ -325,7 +326,7 @@ export function wire(
 
 /** Delivers one envelope the way the consumer would: inside the event's tenant context. */
 export function deliver(wiring: Wiring, envelope: EventEnvelope, topic = INSURANCE_TOPIC) {
-  return asConsumer(envelope.tenantId as string, envelope.correlationId, () =>
+  return asConsumer(envelope.tenantId as string, envelope.correlationId, envelope.producer, () =>
     wiring.consumer.handle(envelope, Object.freeze({ topic, partition: 0 })),
   );
 }

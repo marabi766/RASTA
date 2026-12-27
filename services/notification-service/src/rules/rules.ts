@@ -1131,16 +1131,18 @@ interface AdditionalRecipient<TPayload> extends NotificationRule<TPayload> {
 
 const placementBody = 'شمارهٔ سفارش شما {{orderId}} است.';
 
+const orderSourceIdentity = ({ orderId }: z.infer<typeof orderParties>) => ({
+  aggregateId: orderId,
+  streamKey: orderId,
+  requireSequence: true,
+});
+
 const orderPlacement = {
   ...buyerOrderRule,
   eventName: 'ORDER_CREATED',
   eventVersion: 1,
   payloadSchema: orderCreatedPayload,
-  sourceIdentity: ({ orderId }: z.infer<typeof orderCreatedPayload>) => ({
-    aggregateId: orderId,
-    streamKey: orderId,
-    requireSequence: true,
-  }),
+  sourceIdentity: orderSourceIdentity,
   dedupeBucket: () => 'created',
 } as const;
 
@@ -1245,13 +1247,35 @@ export const ORDER_RECEIPT_CONFIRMED_RULE: NotificationRule<
   },
 };
 
-export const ORDER_CANCELLED_RULE: NotificationRule<z.infer<typeof orderCancelledPayload>> = {
+const orderCancellation = {
   ...buyerOrderRule,
-  ruleKey: 'order.cancelled',
   eventName: 'ORDER_CANCELLED',
   eventVersion: 1,
   payloadSchema: orderCancelledPayload,
   dedupeBucket: () => 'cancelled',
+} as const;
+
+export const ORDER_CANCELLED_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderCancelledPayload>
+> = {
+  ...orderCancellation,
+  ...supplierReceipt,
+  ruleKey: 'order.cancelled-supplier',
+  matches: ({ cancellationCause }) => cancellationCause === 'BUYER',
+  sourceIdentity: orderSourceIdentity,
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: {
+    ...orderTemplate,
+    key: 'order.cancelled-supplier.in-app',
+    title: 'سفارش قطعات لغو شد',
+    body: 'آماده‌سازی و ارسال این سفارش را متوقف کنید. جزئیات را در صفحه سفارش ببینید.',
+  },
+};
+
+export const ORDER_CANCELLED_RULE: NotificationRule<z.infer<typeof orderCancelledPayload>> = {
+  ...orderCancellation,
+  ruleKey: 'order.cancelled',
+  additionalRecipient: ORDER_CANCELLED_SUPPLIER_RULE,
   template: {
     ...orderTemplate,
     key: 'order.cancelled.in-app',
