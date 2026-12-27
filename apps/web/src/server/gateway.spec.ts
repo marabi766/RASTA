@@ -62,6 +62,8 @@ const CREDENTIAL = tenantCredential({ accessToken: TOKEN, organizationId: ORG })
 const GATEWAY = 'http://gateway.test:3000';
 const MOUNT = GATEWAY + '/portal';
 const VERSION_MOUNT = GATEWAY + '/v1';
+const TOP_UP_REFERENCE = '/v1/wallets/WLT_00000000000000000000000001/top-up/reference';
+const TOP_UP_READ = { topUpSubmissionId: 'sub_' + 'Ab_9-'.repeat(7) + 'X2z' };
 const versionMountCases = [VERSION_MOUNT, VERSION_MOUNT + '/'].flatMap((baseUrl) =>
   ['/v1/', 'v1/'].map((prefix) => ({ baseUrl, prefix })),
 );
@@ -131,35 +133,35 @@ describe('the portal may call the gateway and nothing else', () => {
     '/v1/../../portal-other/v1/users/me',
     '//other.test/v1/users/me',
     GATEWAY + '/v1/users/me',
-  ])(
-    'refuses an out-of-scope target before sending credentials to %s',
-    async (path) => {
-      const baseUrl = MOUNT + '/';
-      const fetchImpl = jest.fn(async () => new Response('{}'));
-      await expect(
-        callGateway({ baseUrl, path, credential: CREDENTIAL, fetchImpl }),
-      ).rejects.toBeInstanceOf(GatewayOriginError);
-      expect(fetchImpl).not.toHaveBeenCalled();
-      expect(() => gatewayUrl(baseUrl, path)).toThrow(GatewayOriginError);
-    },
-  );
+  ])('refuses an out-of-scope target before sending credentials to %s', async (path) => {
+    const baseUrl = MOUNT + '/';
+    const fetchImpl = jest.fn(async () => new Response('{}'));
+    await expect(
+      callGateway({ baseUrl, path, credential: CREDENTIAL, fetchImpl }),
+    ).rejects.toBeInstanceOf(GatewayOriginError);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(() => gatewayUrl(baseUrl, path)).toThrow(GatewayOriginError);
+  });
 });
 
 describe('provincial economic access', () => {
   afterEach(() => jest.restoreAllMocks());
 
   it.each(versionMountCases)(
-    'blocks disabled operations under $baseUrl for $prefix before sending a write',
+    'blocks disabled operations under $baseUrl for $prefix before sending a request',
     async ({ baseUrl, prefix }) => {
       jest.replaceProperty(process, 'env', {
         ...process.env,
         RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['inventory'] }),
       });
       await jest.isolateModulesAsync(async () => {
-        const { callGatewayWrite } = await import('./gateway');
+        const { callGateway, callGatewayWrite } = await import('./gateway');
         const { tenantCredential } = await import('./session-organization');
         const credential = tenantCredential({ accessToken: TOKEN, organizationId: ORG });
         const fetchImpl = jest.fn(async () => new Response(null, { status: 409 }));
+        await expect(
+          callGateway({ baseUrl, path: TOP_UP_REFERENCE, credential, fetchImpl }, TOP_UP_READ),
+        ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
         for (const resource of ['orders', 'demand-requests/', 'rfqs/R1/quotations', 'ledger']) {
           await expect(
             callGatewayWrite({
@@ -218,7 +220,13 @@ describe('provincial economic access', () => {
           ['GET', '/v1/commissions/rules', economic],
           ['GET', '/v1/ledger/accounts', economic],
           ['GET', '/v1/ledger/accounts', economic, MOUNT],
-          ['POST', '/v1/payment-intents/P1/refund', economic, MOUNT + '/', { reason: 'test refund' }],
+          [
+            'POST',
+            '/v1/payment-intents/P1/refund',
+            economic,
+            MOUNT + '/',
+            { reason: 'test refund' },
+          ],
           ['GET', '/portal/v1/ledger', economic, MOUNT + '/'],
           ['GET', 'v1/%4CEDGER/journals/J1', economic, GATEWAY + '/portal/'],
           ['GET', '/v1/settlements', economic],
@@ -281,6 +289,154 @@ describe('what goes on the wire', () => {
     const switched = actingAccessToken('ORG-B', [], {
       org_ids: [ORG, 'ORG-B'],
       org_roles: [ORG + ':UNION_ADMIN', 'ORG-B:OPERATOR'],
+    });
+
+    describe('wallet top-up reference', () => {
+      const credential = tenantCredential({ organizationId: ORG, accessToken: switched });
+      const read = { baseUrl: GATEWAY, path: TOP_UP_REFERENCE, credential };
+
+      it.each([
+        [GATEWAY, TOP_UP_REFERENCE],
+        [MOUNT, '/portal' + TOP_UP_REFERENCE],
+        [VERSION_MOUNT, TOP_UP_REFERENCE.slice(1)],
+      ] as const)(
+        'forwards the submission only in the pinned tenant GET header under %s',
+        async (baseUrl, path) => {
+          const { impl, calls } = fakeFetch(new Response('{}'));
+          await callGateway({ ...read, baseUrl, path, fetchImpl: impl }, TOP_UP_READ);
+          expect(calls).toHaveLength(1);
+          const { url, init } = calls[0]!;
+          expect(url).toBe(baseUrl + TOP_UP_REFERENCE);
+          expect(init).toMatchObject({ method: 'GET', redirect: 'manual', cache: 'no-store' });
+          expect(init.body).toBeUndefined();
+          expect(Object.fromEntries(new Headers(init.headers))).toEqual({
+            accept: 'application/json',
+            authorization: 'Bearer ' + switched,
+            'x-organization-id': ORG,
+            'x-correlation-id': expect.any(String),
+            'x-top-up-submission': TOP_UP_READ.topUpSubmissionId,
+          });
+        },
+      );
+
+      it('does not attach a prior submission to another read with the same credential', async () => {
+        const { impl, calls } = fakeFetch(new Response('{}'));
+        const path = '/v1/wallets/WLT-TEST/top-up/reference';
+        await callGateway({ ...read, method: 'GET', path, fetchImpl: impl }, TOP_UP_READ);
+        expect(new Headers(calls[0]!.init.headers).get('x-top-up-submission')).toBe(
+          TOP_UP_READ.topUpSubmissionId,
+        );
+        const ordinary = fakeFetch(new Response('{}'));
+        await callGateway({ ...read, path: '/v1/wallets/me', fetchImpl: ordinary.impl });
+        expect(new Headers(ordinary.calls[0]!.init.headers).has('x-top-up-submission')).toBe(false);
+      });
+
+      it('keeps the submission and credentials on the gateway across URL and redirect checks', async () => {
+        const foreign = 'https://other.test' + TOP_UP_REFERENCE;
+        const { impl, calls } = fakeFetch(
+          new Response(null, { status: 307, headers: { location: foreign } }),
+        );
+        await expect(
+          callGateway({ ...read, path: foreign, fetchImpl: impl }, TOP_UP_READ),
+        ).rejects.toBeInstanceOf(GatewayOriginError);
+        expect(calls).toHaveLength(0);
+        await expect(callGateway({ ...read, fetchImpl: impl }, TOP_UP_READ)).rejects.toMatchObject({
+          status: 503,
+          reason: 'TRANSPORT',
+        });
+        expect(calls.map(({ url }) => url)).toEqual([GATEWAY + TOP_UP_REFERENCE]);
+      });
+
+      it.each([
+        '/v1/wallets/me',
+        '/v1/wallets/WLT-A/top-up',
+        '/v1/orders/WLT-A/top-up/reference',
+        '/v1/wallets/ORG-A/top-up/reference',
+        '/v1/wallets/WLT-A%2FB/top-up/reference',
+        '/v1/wallets/WLT-A/../WLT-B/top-up/reference',
+        TOP_UP_REFERENCE + '/',
+        TOP_UP_REFERENCE + '?other=1',
+        TOP_UP_REFERENCE + '#fragment',
+        '/v1/other' + TOP_UP_REFERENCE,
+      ])('refuses the submission on %s before sending', async (path) => {
+        const fetchImpl = jest.fn();
+        await expect(callGateway({ ...read, path, fetchImpl }, TOP_UP_READ)).rejects.toThrow(
+          /top-up reference/,
+        );
+        expect(fetchImpl).not.toHaveBeenCalled();
+      });
+
+      it.each(['POST', 'PUT', 'PATCH', 'DELETE'] as const)(
+        'refuses a submission on %s through either entry',
+        async (method) => {
+          const fetchImpl = jest.fn();
+          const request = { ...read, method, fetchImpl };
+          // @ts-expect-error Exercise a non-GET sent by untyped code.
+          await expect(callGateway(request, TOP_UP_READ)).rejects.toThrow(/read sends only GET/);
+          // @ts-expect-error The writer has no reference option, even for this route.
+          await expect(callGatewayWrite(request, TOP_UP_READ)).rejects.toThrow(/read option/);
+          expect(fetchImpl).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each([
+        undefined,
+        null,
+        123,
+        '',
+        'SUB_' + 'x'.repeat(38),
+        'sub_' + 'x'.repeat(37),
+        'sub_' + 'x'.repeat(39),
+        'sub_' + 'x'.repeat(37) + ' ',
+        TOP_UP_READ.topUpSubmissionId + '\r\nAuthorization: other',
+        { toString: () => TOP_UP_READ.topUpSubmissionId },
+      ])('refuses malformed submission #%# without disclosing it', async (topUpSubmissionId) => {
+        const fetchImpl = jest.fn();
+        // @ts-expect-error Non-string header values must fail at runtime too.
+        await expect(callGateway({ ...read, fetchImpl }, { topUpSubmissionId })).rejects.toThrow(
+          /^invalid top-up submission$/,
+        );
+        expect(fetchImpl).not.toHaveBeenCalled();
+      });
+
+      it('refuses getters, inherited fields and extra options without invoking caller code', async () => {
+        const fetchImpl = jest.fn();
+        const getter = jest.fn(() => TOP_UP_READ.topUpSubmissionId);
+        const invalidOptions: unknown[] = [
+          null,
+          TOP_UP_READ.topUpSubmissionId,
+          [TOP_UP_READ],
+          Object.create(TOP_UP_READ),
+          Object.defineProperty({}, 'topUpSubmissionId', { get: getter }),
+          { ...TOP_UP_READ, headers: { authorization: 'other' } },
+          { ...TOP_UP_READ, method: 'POST' },
+          { ...TOP_UP_READ, [Symbol('extra')]: 'other' },
+        ];
+        for (const options of invalidOptions) {
+          // @ts-expect-error Exercise malformed options supplied by untyped callers.
+          await expect(callGateway({ ...read, fetchImpl }, options)).rejects.toThrow(
+            /invalid top-up submission/,
+          );
+        }
+        expect(getter).not.toHaveBeenCalled();
+        expect(fetchImpl).not.toHaveBeenCalled();
+      });
+
+      it('still requires a minted tenant credential', async () => {
+        const fetchImpl = jest.fn();
+        for (const other of [
+          personalCredential({ organizationId: ORG, accessToken: switched }),
+          platformCredential({ organizationId: null, accessToken: platform }),
+        ]) {
+          await expect(
+            callGateway({ ...read, credential: other, fetchImpl }, TOP_UP_READ),
+          ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+        }
+        await expect(
+          callGateway({ ...read, credential: { ...credential }, fetchImpl }, TOP_UP_READ),
+        ).rejects.toThrow(/credential from session-organization/);
+        expect(fetchImpl).not.toHaveBeenCalled();
+      });
     });
 
     it.each(versionMountCases)(
@@ -357,21 +513,18 @@ describe('what goes on the wire', () => {
       pending.replace('registration', '%72egistration'),
       '/portal' + pending + '&limit=50',
       '/portal' + pending.replace('registration', '%72egistration'),
-    ])(
-      'requires an exact path and query for mounted platform GET %s',
-      async (path) => {
-        const { impl, calls } = fakeFetch(new Response('{}'));
-        await expect(
-          callGateway({
-            baseUrl: MOUNT,
-            path,
-            credential: platformCredential({ organizationId: null, accessToken: platform }),
-            fetchImpl: impl,
-          }),
-        ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
-        expect(calls).toHaveLength(0);
-      },
-    );
+    ])('requires an exact path and query for mounted platform GET %s', async (path) => {
+      const { impl, calls } = fakeFetch(new Response('{}'));
+      await expect(
+        callGateway({
+          baseUrl: MOUNT,
+          path,
+          credential: platformCredential({ organizationId: null, accessToken: platform }),
+          fetchImpl: impl,
+        }),
+      ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+      expect(calls).toHaveLength(0);
+    });
 
     it('refuses a mounted tenant write to the registration list before fetch', async () => {
       const { impl, calls } = fakeFetch(new Response('{}'));
@@ -418,7 +571,12 @@ describe('what goes on the wire', () => {
       [directory, null, platform, platformCredential],
       [directory + '?membersAfter=M_2&pendingAfter=P_2', ORG, assigned, platformCredential],
       [pending, null, platform, platformCredential],
-      [pending + '&cursor=next_2', ORG, actingAccessToken(ORG, ['OPERATOR'], globalAdmin), platformCredential],
+      [
+        pending + '&cursor=next_2',
+        ORG,
+        actingAccessToken(ORG, ['OPERATOR'], globalAdmin),
+        platformCredential,
+      ],
       ['/v1/organizations?limit=100', null, platform, platformCredential],
       [
         '/v1/organizations/ORG-B',
@@ -446,7 +604,10 @@ describe('what goes on the wire', () => {
     );
 
     it('refuses to issue credentials when a forged global role is the only tenant grant', () => {
-      const session = { organizationId: ORG, accessToken: actingAccessToken(ORG, ['SYSTEM_ADMIN']) };
+      const session = {
+        organizationId: ORG,
+        accessToken: actingAccessToken(ORG, ['SYSTEM_ADMIN']),
+      };
       for (const issue of [personalCredential, platformCredential, tenantCredential]) {
         expect(() => issue(session)).toThrow(UnresolvedSessionOrganization);
       }
@@ -1076,6 +1237,7 @@ describe('FU-219 gateway runtime boundary', () => {
     ['method PUT', { method: 'PUT' }, /read sends only GET/],
     ['method PATCH', { method: 'PATCH' }, /read sends only GET/],
     ['method DELETE', { method: 'DELETE' }, /read sends only GET/],
+    ['method null', { method: null }, /read sends only GET/],
     ['method get', { method: 'get' }, /read sends only GET/],
     ['method " GET"', { method: ' GET' }, /read sends only GET/],
     ['a String object GET', { method: new String('GET') }, /read sends only GET/],
