@@ -126,6 +126,7 @@ function RefundSection({ id, lookup }: { id: string; lookup: RefundLookup }): Re
 
 export interface SettlementDetailScreenProps {
   readonly result: ReadResult<Settlement>;
+  readonly retryHref?: string | undefined;
   readonly lookup?: RefundLookup | undefined;
   readonly transactionContext?: string | undefined;
 }
@@ -141,6 +142,7 @@ function Row({ term, children }: { term: string; children: React.ReactNode }) {
 
 export function SettlementDetailScreen({
   result,
+  retryHref,
   lookup,
   transactionContext,
 }: SettlementDetailScreenProps): React.JSX.Element {
@@ -154,10 +156,18 @@ export function SettlementDetailScreen({
   }
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
     return (
-      <ErrorState
-        description="این تسویه خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full"
+          description="این تسویه خوانده نشد. کمی بعد دوباره تلاش کنید."
+          correlationId={result.correlationId}
+        />
+        {result.kind === 'UNAVAILABLE' && retryHref ? (
+          <ButtonLink href={retryHref} referrerPolicy="no-referrer">
+            تلاش دوباره برای خواندن تسویه
+          </ButtonLink>
+        ) : null}
+      </div>
     );
   }
 

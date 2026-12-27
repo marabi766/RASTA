@@ -9,6 +9,7 @@ import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
+import { settlementReturnPurpose } from '@/server/return-refund';
 import { fetchReturn } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
@@ -178,6 +179,19 @@ function respond(...rows: unknown[]): void {
     jest.mocked(callGateway).mockResolvedValueOnce({ data, correlationId: 'fixture' });
 }
 
+function expectBuyerReads(...paths: string[]): void {
+  const calls = jest.mocked(callGateway).mock.calls;
+  const buyer = session();
+  expect(calls.map(([call]) => call.path)).toEqual(paths);
+  for (const [{ method, credential }] of calls) {
+    expect(method ?? 'GET').toBe('GET');
+    expect(credentialHeaders(credential)).toEqual({
+      authorization: `Bearer ${buyer.accessToken}`,
+      'x-organization-id': buyer.organizationId,
+    });
+  }
+}
+
 function page(
   query: Record<string, string | string[]> = {},
   id = settlement.id,
@@ -217,6 +231,138 @@ beforeEach(() => {
 
 afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+const settlementRetryName = 'تلاش دوباره برای خواندن تسویه';
+
+function orderLookup(): Record<string, string> {
+  return {
+    [CONTEXT_PARAM]: pageContext(session()),
+    returnId: RETURN_ID,
+    lookup: signPayload(
+      session(),
+      settlementReturnPurpose(settlement.id),
+      { returnId: RETURN_ID },
+      3600,
+    ),
+  };
+}
+
+async function unavailableSettlement(
+  query: Record<string, string | string[]> = {},
+): Promise<Record<string, string>> {
+  jest.mocked(signPayload).mockClear();
+  jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(503, 'C-503'));
+  const view = render(await page(query));
+  expectBuyerReads(path);
+  expect(signPayload).not.toHaveBeenCalled();
+  expect(document.body).toHaveTextContent('C-503');
+  expect(document.body).not.toHaveTextContent(formatMoney(settlement.netAmountMinor));
+  expect(screen.queryByText(credit)).toBeNull();
+  expect(screen.queryByRole('form', { name: formName })).toBeNull();
+  expect(screen.queryByRole('link', { name: transactionLink })).toBeNull();
+  expectNoReturnLink();
+  const retry = screen.getByRole<HTMLAnchorElement>('link', { name: settlementRetryName });
+  expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const url = new URL(retry.href);
+  expect(url.origin).toBe(window.location.origin);
+  expect(url.pathname).toBe(`/settlements/${settlement.id}`);
+  view.unmount();
+  return Object.fromEntries(url.searchParams);
+}
+
+it.each(['manual', 'order'])(
+  'recovers the verified %s return lookup after a settlement 503 using only authenticated reads',
+  async (source) => {
+    const query = source === 'manual' ? await submittedForm() : orderLookup();
+    const retry = await unavailableSettlement({
+      ...query,
+      returnTo: '/payments',
+      flash: 'private',
+    });
+    expect(retry).toEqual(query);
+    respond(settlement, credited, request, order, shipments, reversal);
+    render(await page(retry));
+    expect(screen.getByText(settlement.journalId)).toBeVisible();
+    expect(screen.getByText(credit)).toBeVisible();
+    expect(screen.getByText(/هیچ انتقال بانکی واقعی انجام نشده است/)).toBeVisible();
+    expect(screen.getByRole('link', { name: returnLink })).toBeVisible();
+    expect(screen.queryByRole('link', { name: settlementRetryName })).toBeNull();
+    expectBuyerReads(path, path, transactionPath, ...returnEvidencePaths);
+  },
+);
+
+it.each([{ returnId: 'private-input' }, { returnId: [RETURN_ID, RETURN_ID] }])(
+  'drops a malformed or repeated manual return ID and its stamp from the retry URL',
+  async (invalid) => {
+    const retry = await unavailableSettlement({ ...(await submittedForm()), ...invalid });
+    expect(retry).toEqual({ [CONTEXT_PARAM]: pageContext(session()) });
+  },
+);
+
+it('rejects tampered return selection, signature or organization on retry before any more reads', async () => {
+  const retry = await unavailableSettlement(orderLookup());
+  const changes: Record<string, string | string[]>[] = [
+    { returnId: otherReturnId },
+    { lookup: 'invalid' },
+    { [CONTEXT_PARAM]: 'invalid' },
+    { [CONTEXT_PARAM]: [pageContext(session()), pageContext(session())] },
+    { [CONTEXT_PARAM]: pageContext(session(SUPPLIER)) },
+  ];
+  for (const change of changes) {
+    await expect(page({ ...retry, ...change })).rejects.toThrow('NEXT_REDIRECT');
+    expect(redirect).toHaveBeenLastCalledWith('/settlements');
+  }
+  expectBuyerReads(path);
+});
+
+it('omits the return lookup from the retry when parts is disabled', async () => {
+  await jest.mocked(moduleEnabled).withImplementation(
+    (name) => name === 'procurement' || name === 'rfq',
+    async () => {
+      const retry = await unavailableSettlement(orderLookup());
+      expect(retry).toEqual({ [CONTEXT_PARAM]: pageContext(session()) });
+    },
+  );
+});
+
+it('binds even a bare settlement retry to the original organization', async () => {
+  const retry = await unavailableSettlement();
+  expect(retry).toEqual({ [CONTEXT_PARAM]: pageContext(session()) });
+  jest.mocked(currentSession).mockResolvedValue(session(SUPPLIER));
+  await expect(page(retry)).rejects.toThrow('NEXT_REDIRECT');
+  expect(redirect).toHaveBeenCalledWith('/settlements');
+  expectBuyerReads(path);
+});
+
+it('rechecks the settlement role before retrying a signed return lookup', async () => {
+  const retry = await unavailableSettlement(orderLookup());
+  jest.mocked(currentSession).mockResolvedValue(session(BUYER, ['PROCUREMENT_USER']));
+  render(await page(retry));
+  expect(screen.getByText('این تسویه در اختیار شما نیست.')).toBeVisible();
+  expect(screen.queryByRole('link', { name: settlementRetryName })).toBeNull();
+  expectNoReturnLink();
+  expectBuyerReads(path);
+});
+
+it('does not replay the signed lookup after a new login to the same organization', async () => {
+  const retry = await unavailableSettlement(orderLookup());
+  jest.mocked(currentSession).mockResolvedValue({ ...session(), csrfToken: 'next-login' });
+  await expect(page(retry)).rejects.toThrow('NEXT_REDIRECT');
+  expect(redirect).toHaveBeenCalledWith('/settlements');
+  expectBuyerReads(path);
+});
+
+it('withholds a foreign settlement on retry without reading transaction or refund evidence', async () => {
+  const retry = await unavailableSettlement(orderLookup());
+  respond({ ...settlement, payerOrganizationId: STRANGER });
+  render(await page(retry));
+  expect(screen.getByText(/این تسویه خوانده نشد/)).toBeVisible();
+  expect(screen.queryByRole('link', { name: settlementRetryName })).toBeNull();
+  expect(document.body).not.toHaveTextContent(STRANGER);
+  expect(document.body).not.toHaveTextContent(formatMoney(settlement.netAmountMinor));
+  expectNoReturnLink();
+  expectBuyerReads(path, path);
 });
 
 async function openTransaction(
@@ -535,26 +681,13 @@ async function appliedReturnTarget(): Promise<Parameters<typeof ReturnPage>[0]> 
   };
 }
 
-function expectReturnReads(...postingPaths: string[]): void {
-  const calls = jest.mocked(callGateway).mock.calls;
-  const buyer = session();
-  expect(calls.map(([call]) => call.path)).toEqual([...returnEvidencePaths, ...postingPaths]);
-  for (const [{ method, credential }] of calls) {
-    expect(method ?? 'GET').toBe('GET');
-    expect(credentialHeaders(credential)).toEqual({
-      authorization: `Bearer ${buyer.accessToken}`,
-      'x-organization-id': buyer.organizationId,
-    });
-  }
-}
-
 it('opens only the applied refund’s exact return and rejects the same link after switching parties', async () => {
   const target = await appliedReturnTarget();
   respond(request, order, shipments, reversal, credited, settlement);
   const detail = render(await ReturnPage(target));
   expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
   expect(screen.getByText(/در تسویهٔ نمایشی این سفارش/)).toHaveTextContent(credit);
-  expectReturnReads(transactionPath, path);
+  expectBuyerReads(...returnEvidencePaths, transactionPath, path);
   const link = screen.getByRole('link', { name: refundTransactionLink });
   expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
   expect(link).toHaveAttribute(
@@ -590,7 +723,7 @@ it.each([
   const target = await appliedReturnTarget();
   respond(request, order, shipments, reversal, ...postings);
   const detail = render(await ReturnPage(target));
-  expectReturnReads(...paths);
+  expectBuyerReads(...returnEvidencePaths, ...paths);
   expect(screen.getByText(/در تسویهٔ نمایشی این سفارش/)).toHaveTextContent(credit);
   expect(screen.queryByRole('link', { name: refundTransactionLink })).toBeNull();
   expect(detail.container.querySelector('a[href^="/transactions/"]')).toBeNull();

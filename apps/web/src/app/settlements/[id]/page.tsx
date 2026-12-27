@@ -2,6 +2,7 @@ import { redirect } from 'next/navigation';
 import { z } from 'zod';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { fetchReturnOrder } from '@/server/orders';
@@ -107,17 +108,31 @@ export default async function SettlementPage({
   }
 
   const result = await fetchSettlement(session, id);
+  const context = pageContext(session);
   const caller = returnCallerOf(session);
   const payer = result.kind === 'OK' && caller.organizationId === result.data.payerOrganizationId;
   const parsed = returnIdSchema.safeParse(query.returnId);
-  const canLookup = moduleEnabled('parts') && payer && canReadReturns(caller.roles);
+  const canReadRefunds = moduleEnabled('parts') && canReadReturns(caller.roles);
+  // Keep the original verified stamp and expiry. Even a bare retry belongs to this organization.
+  const retryHref =
+    result.kind === 'UNAVAILABLE'
+      ? contextHref(
+          context,
+          `/settlements/${encodeURIComponent(id)}`,
+          canReadRefunds && parsed.success && typeof query.lookup === 'string'
+            ? { returnId: parsed.data, lookup: query.lookup }
+            : {},
+          { bindPath: true },
+        )
+      : undefined;
+  const canLookup = canReadRefunds && payer;
   const [transactionContext, refund] = await Promise.all([
     result.kind === 'OK' ? verifiedTransactionContext(session, result.data) : undefined,
     canLookup && parsed.success ? lookupRefund(session, result.data, parsed.data) : undefined,
   ]);
   const lookup = canLookup
     ? {
-        context: pageContext(session),
+        context,
         stamp: signPayload(session, purpose, {}, webServerEnv().WEB_SESSION_MAX_AGE_SECONDS),
         invalid: submitted && !parsed.success,
         evidence: parsed.success && refund ? { returnId: parsed.data, refund } : undefined,
@@ -144,6 +159,7 @@ export default async function SettlementPage({
       <div className="mt-4">
         <SettlementDetailScreen
           result={result}
+          retryHref={retryHref}
           lookup={lookup}
           transactionContext={transactionContext}
         />
