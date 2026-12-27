@@ -822,7 +822,7 @@ export class RewardService {
   readonly moduleEnabled: boolean;
 
   private readonly purchaseOwner?: SourceFactsClient;
-  readonly #restoredStatements = new Map<string, StatementReader>();
+  readonly #restoredStatements = new Map<string, StatementReader | symbol>();
 
   /** Internal preview only. Never spend the result or infer the buyer from the caller. */
   async previewOrderRewards(event: unknown) {
@@ -1006,8 +1006,9 @@ export class RewardService {
     maxPages: number,
     readers: FixtureStatementReaders,
   ): Promise<LocalRecoveryResult | null> {
-    const result = await this.resumePendingFixtures(store, maxPages);
-    return this.finishLocalStartup(store, readers, result);
+    return this.replaceFixtureStatements(store, readers, () =>
+      this.resumePendingFixtures(store, maxPages),
+    );
   }
 
   /** Explicit test-only restart after refunds or cancellations may have arrived
@@ -1019,20 +1020,29 @@ export class RewardService {
     scan: FixtureHistoryScan,
     readers: FixtureStatementReaders,
   ): Promise<LocalRecoveryResult | null> {
-    const result = await this.reconcilePostedFixtures(store, maxPages, scan);
-    return this.finishLocalStartup(store, readers, result);
+    return this.replaceFixtureStatements(store, readers, () =>
+      this.reconcilePostedFixtures(store, maxPages, scan),
+    );
   }
 
-  private finishLocalStartup(
+  private async replaceFixtureStatements(
     store: LocalPendingFixtureStore,
     readers: FixtureStatementReaders,
-    result: LocalRecoveryResult | null,
-  ): LocalRecoveryResult | null {
+    recover: () => Promise<LocalRecoveryResult | null>,
+  ): Promise<LocalRecoveryResult | null> {
+    const organizationId = this.fixtureOrganizationId(getContext());
+    const previous = this.#restoredStatements.get(organizationId);
+    // Deleting the reader would reopen injected simulations. Keep this tenant
+    // closed even on rejection, and never publish over a newer registration.
+    const pending = Symbol();
+    this.#restoredStatements.set(organizationId, pending);
+    const result = await recover();
     if (
+      this.#restoredStatements.get(organizationId) === pending &&
       result?.unavailable === 0 &&
       result.scopes.every(({ stopReason }) => stopReason !== 'FAILED')
     )
-      this.restoreFixtureStatements(store, readers);
+      this.registerFixtureStatements(store, readers, previous);
     return result;
   }
 
@@ -1078,15 +1088,24 @@ export class RewardService {
   /** Local fixture runner only. Another worker can commit compensation after
    * registration, so read the requested stream from the journal on each lookup. */
   restoreFixtureStatements(store: PendingFixtureStore, readers: FixtureStatementReaders): void {
+    this.registerFixtureStatements(store, readers);
+  }
+
+  private registerFixtureStatements(
+    store: PendingFixtureStore,
+    readers: FixtureStatementReaders,
+    prior?: StatementReader | symbol,
+  ): void {
     const worker = getContext();
     const organizationId = this.fixtureOrganizationId(worker);
     const profile = this.env.RASTA_PROVINCE_PROFILE;
     const { purchases, issuances } = readers;
-    const previous = this.#restoredStatements.get(organizationId);
+    const previous = prior ?? this.#restoredStatements.get(organizationId);
     // runWithContext copies the context on each call. Require the same worker
     // claims and live role grant, even when both workers are economic-service.
     const retained =
       previous &&
+      typeof previous !== 'symbol' &&
       (purchases || issuances) &&
       previous.store === store &&
       previous.worker.roles === worker.roles &&
@@ -1150,6 +1169,7 @@ export class RewardService {
     let fixtures: StatementFixtures;
     if (restored) {
       if (
+        typeof restored === 'symbol' ||
         this.env.NODE_ENV !== 'test' ||
         !isDeepStrictEqual(restored.profile, profile) ||
         !userIdSchema.safeParse(userId).success

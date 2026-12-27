@@ -32,6 +32,7 @@ import {
   IssuancePostingFixtureStore,
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
+import { PurchasePostingSimulation } from './purchase-posting-simulation';
 import { RewardService } from './reward.service';
 
 const other = 'ORG-TEST-SECOND';
@@ -83,13 +84,15 @@ describe('bounded local reward recovery after restart', () => {
     });
   }
 
-  function secondRecovery(): RewardFixtureRecovery {
+  function secondRecovery(
+    profile: IssuancePostingFixtureStore['owner']['profile'] = province,
+  ): RewardFixtureRecovery {
     const source = missedAwards(undefined, [
       { ...rows[0], award: { ...rows[0].award, organizationId: other } },
     ]);
     const { ruleId, points, periodKey } = source.detail;
     const postings = new IssuancePostingFixtureStore(
-      { profile: province, readIssuance: source.readIssuance },
+      { profile, readIssuance: source.readIssuance },
       ({ beneficiaryUserId, issuedAt, kind }) => ({
         rule: {
           organizationId: other,
@@ -297,6 +300,7 @@ describe('bounded local reward recovery after restart', () => {
     async function worker(
       recovery?: RewardFixtureRecovery,
       settings: FixtureEnv = env,
+      fallback?: ReturnType<typeof missedAwards>,
     ): Promise<RewardService> {
       const localModule = await Test.createTestingModule({
         providers: [
@@ -306,6 +310,12 @@ describe('bounded local reward recovery after restart', () => {
           { provide: LedgerService, useValue: {} },
           { provide: WalletService, useValue: {} },
           ...(recovery ? [{ provide: RewardFixtureRecovery, useValue: recovery }] : []),
+          ...(fallback
+            ? [
+                { provide: PurchasePostingSimulation, useValue: fallback.purchases },
+                { provide: IssuancePostingSimulation, useValue: fallback.issuances },
+              ]
+            : []),
         ],
       }).compile();
       modules.push(localModule);
@@ -447,6 +457,119 @@ describe('bounded local reward recovery after restart', () => {
       expect(saved()).toEqual(finished);
       expect(fixture.resolveSettlement).toHaveBeenCalledTimes(rows.length);
       expectReversedOnce(fixture);
+    });
+
+    it.each(['unavailable', 'invalid', 'failed'])(
+      'closes restored statements on %s replacement until a healthy retry',
+      async (failure) => {
+        const fixture = await deliver();
+        const service = await worker(fixture.recovery, env, fixture);
+        const readers = readersFor(fixture);
+        const store = open();
+        const startReader = () =>
+          runWithContext(system, () => service.startLocalFixtures(store, 1, readers));
+        const restart = () =>
+          runWithContext(system, () => service.restartLocalFixtures(store, 1, { asOf }, readers));
+        // A missing tenant registration would fall back to these live simulations.
+        expectStatements(service, { purchase: points, issuance: points });
+        expect(await startReader()).toStrictEqual(idle);
+        expectStatements(service, { purchase: points, issuance: points });
+        const before = saved();
+
+        if (failure === 'unavailable') {
+          jest.spyOn(store, 'recoveryCandidate').mockReturnValueOnce(undefined);
+          expect(await startReader()).toStrictEqual({ scopes: [], unavailable: 1 });
+        } else if (failure === 'invalid') {
+          expect(
+            await runWithContext(system, () =>
+              service.restartLocalFixtures(store, 0, scan, readers),
+            ),
+          ).toBeNull();
+        } else {
+          jest
+            .spyOn(fixture.recovery, 'runJournalOutcome')
+            .mockRejectedValueOnce(new Error('private'));
+          expect(await restart()).toStrictEqual(stopped('FAILED'));
+        }
+        runWithContext(owner, () => expectDenied(service));
+        expect(saved()).toMatchObject({ purchases: before.purchases, issuances: before.issuances });
+
+        if (failure !== 'failed') {
+          expect(await startReader()).toStrictEqual(idle);
+          expectStatements(service, { purchase: points, issuance: points });
+        }
+        expect(await restart()).toStrictEqual(stopped('EXHAUSTED'));
+        expectStatements(service, { purchase: 0, issuance: 0 });
+        runWithContext(owner, () => {
+          expect(service.myPurchaseHistory({}).items).toHaveLength(rows.length);
+          expect(service.myIssuanceHistory({}).history).toHaveLength(rows.length);
+        });
+        expectReversedOnce(fixture);
+      },
+    );
+
+    it('retains an omitted reader only across successful starts on the same store', async () => {
+      const fixture = await deliver();
+      const service = await worker(fixture.recovery);
+      const store = open();
+      const { purchases, issuances } = readersFor(fixture);
+      await inScope(organizationId, async () => {
+        expect(await service.startLocalFixtures(store, 1, { purchases })).toStrictEqual(idle);
+        expect(await service.startLocalFixtures(store, 1, { issuances })).toStrictEqual(idle);
+        expectStatements(service, { purchase: points, issuance: points });
+        expect(await service.startLocalFixtures(store, 0, { purchases })).toBeNull();
+        runWithContext(owner, () => expectDenied(service));
+        expect(await service.startLocalFixtures(store, 1, { purchases })).toStrictEqual(idle);
+        runWithContext(owner, () => {
+          expect(service.myPurchaseHistory({}).items).toHaveLength(rows.length);
+          const forbidden = expect.objectContaining({ code: 'FORBIDDEN' });
+          expect(() => service.myIssuanceStatement(rows[0].award.issuanceId)).toThrow(forbidden);
+          expect(() => service.myIssuanceHistory({})).toThrow(forbidden);
+        });
+      });
+    });
+
+    it('isolates a failed replacement from another tenant and an older startup', async () => {
+      const fixture = await deliver();
+      const service = await worker(fixture.recovery);
+      const store = open();
+      const readers = readersFor(fixture);
+      const startReader = (budget: number) => service.startLocalFixtures(store, budget, readers);
+      expect(await runWithContext(system, () => startReader(1))).toStrictEqual(idle);
+      await inScope(other, async () => {
+        const journal = new RewardFixtureJournal(store, env);
+        const signal = { ...fixture.batch.issuances[0], organizationId: other };
+        const batch = { organizationId: other, purchases: [], issuances: [signal] };
+        expect(journal.stage(batch, beforeReversal)).toBe(true);
+        expect(
+          await journal.resume(
+            { organizationId: other },
+            secondRecovery(env.RASTA_PROVINCE_PROFILE),
+          ),
+        ).toMatchObject({ acknowledged: true });
+        expect(await startReader(1)).toStrictEqual(idle);
+      });
+      const expectOtherAward = () =>
+        runWithContext({ ...owner, organizationId: other }, () => {
+          expect(service.myIssuanceStatement(rows[0].award.issuanceId)).toMatchObject({
+            remainingPoints: String(points),
+          });
+          expect(service.myIssuanceStatement(rows[1].award.issuanceId)).toBeNull();
+          expect(service.myIssuanceHistory({}).history).toHaveLength(1);
+        });
+      expectOtherAward();
+      await expect(runWithContext(owner, () => startReader(0))).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      expectStatements(service, { purchase: points, issuance: points });
+
+      const older = runWithContext(system, () => startReader(1));
+      runWithContext(owner, () => expectDenied(service));
+      const replacement = runWithContext(system, () => startReader(0));
+      expect(await replacement).toBeNull();
+      expect(await older).toStrictEqual(idle);
+      runWithContext(owner, () => expectDenied(service));
+      expectOtherAward();
     });
 
     it.each(['startup', 'restart'])('keeps readers closed on failed %s', async (operation) => {
