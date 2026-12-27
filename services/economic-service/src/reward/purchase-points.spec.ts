@@ -177,6 +177,8 @@ describe('purchase settlement reader and composed preview', () => {
     // Exercise decisions and failure handling only. Lock contention requires PostgreSQL.
     function reservationFixture(reservations = 0n, used = 0n, inserted = 1) {
       const marketplace = { order: jest.fn().mockResolvedValue(order) };
+      const onReserved = jest.fn().mockResolvedValue(undefined);
+      const rollback = jest.fn();
       const tx = {
         $queryRaw: jest
           .fn()
@@ -203,15 +205,20 @@ describe('purchase settlement reader and composed preview', () => {
       };
       const db = {
         transaction<T>(work: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
-          return work(tx as unknown as ExtendedPrismaClient);
+          return work(tx as unknown as ExtendedPrismaClient).catch((error: unknown) => {
+            rollback(error);
+            throw error;
+          });
         },
       };
       return {
         marketplace,
         tx,
+        onReserved,
+        rollback,
         reserve: (claim = event) =>
           runWithContext(principal, () =>
-            reservePurchasePoints(claim, { marketplace, db, profile }, after),
+            reservePurchasePoints(claim, { marketplace, db, profile, onReserved }, after),
           ),
       };
     }
@@ -279,16 +286,35 @@ describe('purchase settlement reader and composed preview', () => {
       }
     });
 
-    it('never reports a lost source insert as reserved', async () => {
-      const { reserve, tx } = reservationFixture(0n, 0n, 0);
+    it('propagates a clipped grant failure to the transaction before redacting it', async () => {
+      const { reserve, tx, onReserved, rollback } = reservationFixture(0n, 15n);
+      const error = new Error(payload.totalAmountMinor);
+      onReserved.mockRejectedValueOnce(error);
+      await expect(reserve()).resolves.toEqual(unavailable);
+      expect(onReserved).toHaveBeenCalledTimes(1);
+      expect(onReserved).toHaveBeenCalledWith(
+        tx,
+        expect.objectContaining({
+          userId: placedBy,
+          candidates: [{ ruleId: rule.id, points: 5, periodKey: '2026-03' }],
+        }),
+        at,
+      );
+      expect(rollback).toHaveBeenCalledWith(error);
+    });
+
+    it('never posts or reports a lost source insert as reserved', async () => {
+      const { reserve, tx, onReserved } = reservationFixture(0n, 0n, 0);
       await expect(reserve()).resolves.toEqual({ eligible: false, reason: 'ALREADY_EVALUATED' });
       expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+      expect(onReserved).not.toHaveBeenCalled();
     });
 
     it('fails closed on a short detail write or a private database error', async () => {
       const short = reservationFixture();
       short.tx.$executeRaw.mockResolvedValueOnce(0);
       await expect(short.reserve()).resolves.toEqual(unavailable);
+      expect(short.onReserved).not.toHaveBeenCalled();
       const failed = reservationFixture();
       failed.tx.$executeRaw.mockRejectedValueOnce(new Error(payload.totalAmountMinor));
       await expect(failed.reserve()).resolves.toEqual(unavailable);
