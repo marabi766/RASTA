@@ -172,10 +172,14 @@ describe('restore evidence for the active province', () => {
   const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است/;
   const pinMismatch = /شناسهٔ مورد انتظار با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست/;
 
+  // jsdom supplies Crypto but may omit SubtleCrypto. Leave all other globals intact.
+  const originalSubtle = Object.getOwnPropertyDescriptor(crypto, 'subtle');
   beforeEach(() => {
-    jest.spyOn(window, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);
+    Object.defineProperty(crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
   });
   afterEach(() => {
+    if (originalSubtle) Object.defineProperty(crypto, 'subtle', originalSubtle);
+    else Reflect.deleteProperty(crypto, 'subtle');
     jest.restoreAllMocks();
   });
 
