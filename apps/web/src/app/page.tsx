@@ -338,6 +338,14 @@ export default async function HomePage() {
       }
       sidebar={<PortalSidebar session={session} currentHref="/" />}
     >
+      {navigation.some(item => item.href === '/presentation') && (
+        <div className="flex flex-wrap items-center gap-3 font-bold text-accent-on-surface">
+          <Link href="/presentation">نقشه و گزارش استان</Link>
+          {navigation.some(item => item.href === '/procurement/insights') && (
+            <Link href="/procurement/insights">تحلیل خرید تجمیعی</Link>
+          )}
+        </div>
+      )}
       {isPlatform ? (
         <>
           <header className="flex flex-wrap items-center justify-between gap-2 text-content">
