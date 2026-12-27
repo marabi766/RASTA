@@ -10,10 +10,17 @@ import { webServerEnv } from '@/server/env';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { stampOffer } from '@/server/offer-stamp';
 import { fetchOfferSuppliers } from '@/server/offer-suppliers';
-import { fetchOffers, fetchProduct, OFFER_SORTS } from '@/server/marketplace';
+import {
+  catalogueQuery,
+  fetchOffers,
+  fetchProduct,
+  OFFER_SORTS,
+  PRODUCT_SEARCH_LIMITS,
+} from '@/server/marketplace';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { supplierRecordScope } from '@/app/suppliers/supplier-record-link';
+import { MAX_CATALOGUE_CATEGORY } from '../MarketplaceScreen';
 import { OffersScreen } from './OffersScreen';
 import {
   actingOrganizationId,
@@ -32,11 +39,12 @@ import { pageContext, pageParamsWithContext } from '@/server/page-context';
  */
 export const dynamic = 'force-dynamic';
 
-function sortOf(value: string | string[] | undefined): (typeof OFFER_SORTS)[number] | undefined {
-  const raw = typeof value === 'string' ? value.trim() : undefined;
-  return raw && (OFFER_SORTS as readonly string[]).includes(raw)
-    ? (raw as (typeof OFFER_SORTS)[number])
-    : undefined;
+// Match the catalogue's bounds and reject embedded control characters on re-entry.
+const searchText = catalogueQuery.regex(/^\P{Cc}*$/u);
+const categoryText = searchText.max(MAX_CATALOGUE_CATEGORY);
+
+function singleTerm(value: string | string[] | undefined): string | undefined {
+  return typeof value === 'string' ? value.trim() : undefined;
 }
 
 // Only accept a single count in the exact format emitted by the order link.
@@ -53,7 +61,7 @@ export default async function ProductOffersPage({
 }: {
   params: Promise<{ productId: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<ReactElement> {
   const { productId } = await params;
 
   const session = await currentSession();
@@ -76,7 +84,13 @@ export default async function ProductOffersPage({
       </>,
     );
   }
-  const sort = sortOf(search.sort);
+  const sort = OFFER_SORTS.find((option) => option === singleTerm(search.sort));
+  const catalogue = {
+    q: searchText.safeParse(singleTerm(search.q)).data,
+    category: categoryText.safeParse(singleTerm(search.category)).data,
+    limit: PRODUCT_SEARCH_LIMITS.find((limit) => String(limit) === search.limit),
+    quantity: quantityOf(search.quantity),
+  };
 
   const [product, offers] = await Promise.all([
     fetchProduct(session, productId),
@@ -108,11 +122,12 @@ export default async function ProductOffersPage({
       supplierScope={supplierRecordScope(session)}
       productId={productId}
       sort={sort}
+      catalogue={catalogue}
       demoMode={demoMode}
       ordering={
         canOrder
           ? {
-              initialQuantity: quantityOf(search.quantity),
+              initialQuantity: catalogue.quantity,
               csrfToken: session.csrfToken,
               mintSubmissionId: () => mintSubmissionId(session),
               stampOffer: (offer) => stampOffer(session, offer),

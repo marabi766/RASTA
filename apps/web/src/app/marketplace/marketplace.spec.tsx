@@ -102,16 +102,20 @@ describe('ranked marketplace results', () => {
     return (shell.props as { children: ReactElement }).children;
   }
 
-  function renderedRetry(): Record<string, string> {
-    const link = screen.getByRole<HTMLAnchorElement>('link', { name: /تلاش دوباره/ });
+  function renderedQuery(name: string | RegExp, path: string): Record<string, string> {
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name });
     expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
     const url = new URL(link.href);
     expect(url.origin).toBe(window.location.origin);
-    expect(url.pathname).toBe('/marketplace');
+    expect(url.pathname).toBe(path);
     expect(url.hash).toBe('');
     const params = Object.fromEntries(url.searchParams);
     expect([...url.searchParams]).toHaveLength(Object.keys(params).length);
     return params;
+  }
+
+  function renderedRetry(): Record<string, string> {
+    return renderedQuery(/تلاش دوباره/, '/marketplace');
   }
 
   it('retries the same Persian catalogue search once by GET from the rendered link', async () => {
@@ -158,9 +162,8 @@ describe('ranked marketplace results', () => {
     expect(screen.getByRole('searchbox', { name: 'جست‌وجو' })).toHaveValue(search.q);
     expect(screen.getByRole('searchbox', { name: 'دسته' })).toHaveValue(search.category);
     expect(screen.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue(search.limit);
-    expect(screen.getAllByRole('link')[0]).toHaveAttribute(
-      'href',
-      `/marketplace/PRD_1?sort=LEAD_TIME_ASC&quantity=15&ctx=${initial.ctx}`,
+    expect(renderedQuery('شیلنگ مدل 1', '/marketplace/PRD_1')).toEqual(
+      boundQuery(buyer, { ...search, quantity: '15' }),
     );
     expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
   });
@@ -265,9 +268,8 @@ describe('ranked marketplace results', () => {
     expect(links).toHaveLength(26);
     expect(screen.queryByText(/تعداد نتایج را افزایش دهید/)).toBeNull();
     expect(links[25]).toHaveTextContent('شیلنگ مدل 26');
-    expect(links[25]).toHaveAttribute(
-      'href',
-      `/marketplace/PRD_26?sort=LEAD_TIME_ASC&ctx=${initial.ctx}`,
+    expect(renderedQuery('شیلنگ مدل 26', '/marketplace/PRD_26')).toEqual(
+      boundQuery(buyer, { ...filters, limit }),
     );
   });
 
@@ -476,12 +478,18 @@ describe('ranked marketplace results', () => {
     },
   );
 
-  it('keeps only the scoped sort and normalized quantity in comparison links', async () => {
+  it('keeps the scoped search and normalized quantity on every comparison link', async () => {
     const query = boundQuery(buyer, { ...filters, limit: '50', quantity: '۱۵' });
     render(await results(query));
 
+    const expected = new URLSearchParams({
+      ...filters,
+      quantity: '15',
+      limit: '50',
+      ctx: String(query.ctx),
+    });
     expect(screen.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
-      matches.map(({ id }) => `/marketplace/${id}?sort=LEAD_TIME_ASC&quantity=15&ctx=${query.ctx}`),
+      matches.map(({ id }) => `/marketplace/${id}?${expected}`),
     );
   });
 
@@ -656,16 +664,18 @@ describe('the marketplace search', () => {
           offers: [{ ...fastest, productId: 'PRD_2' }],
         };
         const items = sort === 'PRICE_ASC' ? [mixed, other] : [other, mixed];
+        const search = { q: 'قطعه', category: 'PARTS', sort };
         const { getAllByRole, getByRole } = render(
           <MarketplaceScreen
             buyerOrganizationId="ORG_BUYER"
             demoMode="REAL"
             result={page({ items })}
-            query={{ context: TEST_CONTEXT, sort, q: 'قطعه', category: 'PARTS' }}
+            query={{ context: TEST_CONTEXT, ...search }}
           />,
         );
+        const params = new URLSearchParams({ ...search, ctx: TEST_CONTEXT });
         expect(getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
-          expected.map((id) => `/marketplace/${id}?sort=${sort}&ctx=${TEST_CONTEXT}`),
+          expected.map((id) => `/marketplace/${id}?${params}`),
         );
         expect(getByRole('columnheader', { name: 'شروع قیمت' })).toBeInTheDocument();
         expect(getByRole('link', { name: mixed.name }).closest('tr')).toHaveTextContent(
