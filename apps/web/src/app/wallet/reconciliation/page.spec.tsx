@@ -534,12 +534,13 @@ describe('scoped previous refund pages', () => {
     const { second, third } = await traverse();
     const back = follow(await render(third), 'صفحهٔ قبل', path);
     const count = requests.length;
-    for (const change of [
+    const changes: Record<string, string>[] = [
       { kind: 'UNCREDITED_REFUND' },
       { awaitingReview: 'false' },
       { cursor: second.cursor },
       { queueTrail: 'bad' },
-    ]) {
+    ];
+    for (const change of changes) {
       const stale = await render({ ...third, ...change });
       expect(stale).toContain('دیگر معتبر نیست');
       expect(stale).not.toContain('صفحهٔ قبل');
