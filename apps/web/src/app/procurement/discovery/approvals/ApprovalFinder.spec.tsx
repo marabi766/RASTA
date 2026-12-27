@@ -1,5 +1,5 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { readApproverInbox } from '@/server/rfq-approver-inbox';
 import { submitNextMatch, type MatchResult } from './actions';
 import ApprovalsPage from './page';
@@ -119,7 +119,7 @@ beforeEach(() => {
   find.mockReset();
 });
 
-const match: MatchResult = {
+const match = {
   kind: 'FOUND',
   nextHref: null,
   matches: [
@@ -130,7 +130,7 @@ const match: MatchResult = {
       refreshHref: inbox + '?refresh=sealed&ctx=scope',
     },
   ],
-};
+} satisfies MatchResult;
 
 it('searches only on click from an empty filtered page and keeps normalized criteria out of links', async () => {
   render(await page(first));
@@ -186,16 +186,26 @@ it('allows retry after temporary session loss and stops at the end of the inbox'
   expect(screen.queryByText('تلاش دوباره')).toBeNull();
 });
 
-it('sends one search while pending and preserves the signed detail link', async () => {
-  render(await page(first));
-  fireEvent.change(screen.getByRole('searchbox', { name: /خریدار/ }), {
-    target: { value: 'target' },
-  });
+function deferSearch(): (result: MatchResult) => Promise<void> {
   let resolveSearch!: (result: MatchResult) => void;
   const pendingSearch = new Promise<MatchResult>((resolve) => {
     resolveSearch = resolve;
   });
   find.mockReturnValueOnce(pendingSearch);
+  return async (result) => {
+    await act(async () => {
+      resolveSearch(result);
+      await pendingSearch;
+    });
+  };
+}
+
+it('sends one search while pending and preserves the signed detail link', async () => {
+  render(await page(first));
+  fireEvent.change(screen.getByRole('searchbox', { name: /خریدار/ }), {
+    target: { value: 'target' },
+  });
+  const finishSearch = deferSearch();
 
   const search = screen.getByRole('button', { name: 'یافتن مورد بعدی' });
   fireEvent.click(search);
@@ -204,8 +214,8 @@ it('sends one search while pending and preserves the signed detail link', async 
   expect(find).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole('link', { name: /مشاهدهٔ درخواست/ })).toBeNull();
 
-  resolveSearch(match);
-  const detail = await screen.findByRole('link', { name: /مشاهدهٔ درخواست.*POA_TEST/ });
+  await finishSearch(match);
+  const detail = screen.getByRole('link', { name: /مشاهدهٔ درخواست.*POA_TEST/ });
   expect(detail.getAttribute('href')).toBe(match.matches[0]!.refreshHref);
   expect(find).toHaveBeenCalledTimes(1);
 });
@@ -223,3 +233,170 @@ it('discards late matches after editing and stops on expired scope', async () =>
   expect(screen.queryByText('یافتن مورد بعدی')).toBeNull();
   expect(screen.queryByText('تلاش دوباره')).toBeNull();
 });
+
+const previousResults = 'صفحهٔ قبلی نتایج';
+const secondStart = inbox + '?cursor=second&ctx=scope';
+const afterSecond = inbox + '?cursor=after-second&ctx=scope';
+const freshDetail = inbox + '?refresh=resealed&ctx=scope';
+const secondRow = {
+  ...match.matches[0]!,
+  buyerId: 'ORG-TARGET-B',
+  approvalId: 'POA_SECOND',
+  refreshHref: inbox + '?refresh=second&ctx=scope',
+};
+
+function detailLinks(): (string | null)[] {
+  return screen
+    .queryAllByRole('link', { name: /مشاهدهٔ درخواست/ })
+    .map((link) => link.getAttribute('href'));
+}
+
+async function openTwoMatches(nextHref: string | null): Promise<void> {
+  render(await page(first));
+  fireEvent.change(screen.getByRole('searchbox', { name: /خریدار/ }), {
+    target: { value: ' target ' },
+  });
+  fireEvent.change(screen.getByRole('searchbox', { name: /استعلام/ }), {
+    target: { value: 'rfq_۷۷' },
+  });
+  find
+    .mockResolvedValueOnce({ ...match, nextHref: secondStart })
+    .mockResolvedValueOnce({ kind: 'FOUND', matches: [secondRow], nextHref });
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  await screen.findByText('ORG-TARGET');
+  expect(screen.queryByText(previousResults)).toBeNull();
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  await screen.findByText('ORG-TARGET-B');
+  expect(detailLinks()).toEqual([secondRow.refreshHref]);
+}
+
+it('rechecks the previous match from a final page and uses only the fresh detail and continuation', async () => {
+  await openTwoMatches(null);
+  expect(screen.queryByText('یافتن مورد بعدی')).toBeNull();
+  const updatedStart = inbox + '?cursor=updated&ctx=scope';
+  find
+    .mockResolvedValueOnce({
+      kind: 'FOUND',
+      matches: [{ ...match.matches[0]!, refreshHref: freshDetail }],
+      nextHref: updatedStart,
+    })
+    .mockResolvedValueOnce({ kind: 'END' });
+
+  const previous = screen.getByRole('button', { name: previousResults });
+  fireEvent.click(previous);
+  expect(previous).toHaveProperty('disabled', true);
+  fireEvent.click(previous);
+  expect(detailLinks()).toEqual([]);
+  expect(screen.queryByText('ORG-TARGET-B')).toBeNull();
+  await screen.findByText('ORG-TARGET');
+  expect(detailLinks()).toEqual([freshDetail]);
+  expect(screen.queryByText(previousResults)).toBeNull();
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  await screen.findByText(/تا پایان کارتابل/);
+  expect(find.mock.calls.map(([form]) => Object.fromEntries(form))).toEqual(
+    [next, secondStart, next, updatedStart].map((href) => ({
+      href,
+      csrf: 'csrf',
+      buyer: 'TARGET',
+      rfq: 'RFQ_77',
+    })),
+  );
+});
+
+it('skips empty windows on the way back from END and retries the failed position without losing earlier matches', async () => {
+  await openTwoMatches(afterSecond);
+  const lastWindow = inbox + '?cursor=last&ctx=scope';
+  const retry = inbox + '?cursor=retry&ctx=scope';
+  find
+    .mockResolvedValueOnce({ kind: 'MORE', nextHref: lastWindow })
+    .mockResolvedValueOnce({ kind: 'END' })
+    .mockResolvedValueOnce({ kind: 'UNAVAILABLE', nextHref: retry })
+    .mockResolvedValueOnce({
+      kind: 'FOUND',
+      matches: [{ ...secondRow, refreshHref: freshDetail }],
+      nextHref: null,
+    })
+    .mockResolvedValueOnce({ kind: 'END' });
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  await screen.findByText(/در این سه صفحه/);
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  await screen.findByText(/تا پایان کارتابل/);
+  expect(detailLinks()).toEqual([]);
+  fireEvent.click(screen.getByText(previousResults));
+  const retryButton = await screen.findByText('تلاش دوباره');
+  expect(detailLinks()).toEqual([]);
+  fireEvent.click(retryButton);
+  await screen.findByText('ORG-TARGET-B');
+  expect(detailLinks()).toEqual([freshDetail]);
+  fireEvent.click(screen.getByText(previousResults));
+  await screen.findByText(/تا پایان کارتابل/);
+  expect(detailLinks()).toEqual([]);
+  expect(screen.queryByText(previousResults)).toBeNull();
+  expect(find.mock.calls.map(([form]) => form.get('href'))).toEqual([
+    next,
+    secondStart,
+    afterSecond,
+    lastWindow,
+    secondStart,
+    retry,
+    next,
+  ]);
+});
+
+it('drops history and late revisit results when the filters change', async () => {
+  await openTwoMatches(afterSecond);
+  const rfq = screen.getByRole('searchbox', { name: /استعلام/ });
+  const finishRevisit = deferSearch();
+  fireEvent.click(screen.getByText(previousResults));
+  expect(screen.getByText('یافتن مورد بعدی')).toHaveProperty('disabled', true);
+  fireEvent.change(rfq, { target: { value: 'rfq_۸۸' } });
+  await finishRevisit(match);
+  expect(detailLinks()).toEqual([]);
+  expect(screen.queryByText(previousResults)).toBeNull();
+  find.mockResolvedValueOnce({ kind: 'END' });
+  fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+  await screen.findByText(/تا پایان کارتابل/);
+  expect(Object.fromEntries(find.mock.calls.at(-1)![0])).toEqual({
+    href: next,
+    csrf: 'csrf',
+    buyer: 'TARGET',
+    rfq: 'RFQ_88',
+  });
+  expect(screen.queryByText(previousResults)).toBeNull();
+});
+
+it.each<[MatchResult, RegExp]>([
+  [{ kind: 'EXPIRED' }, /کارتابل را دوباره باز کنید/],
+  [{ kind: 'REFUSED', reason: 'NO_SESSION' }, /نشست شما پایان یافته/],
+  [{ kind: 'REFUSED', reason: 'NO_ORGANIZATION' }, /هیچ سازمانی انتخاب نشده/],
+  [{ kind: 'INVALID' }, /بررسی و اصلاح کنید/],
+])(
+  'clears all previous positions and detail links on %j during a revisit',
+  async (refusal, message) => {
+    await openTwoMatches(afterSecond);
+    const thirdRow = {
+      ...secondRow,
+      buyerId: 'ORG-TARGET-C',
+      refreshHref: inbox + '?refresh=third&ctx=scope',
+    };
+    find
+      .mockResolvedValueOnce({ kind: 'FOUND', matches: [thirdRow], nextHref: null })
+      .mockResolvedValueOnce(refusal);
+    fireEvent.click(screen.getByText('یافتن مورد بعدی'));
+    await screen.findByText('ORG-TARGET-C');
+    expect(detailLinks()).toEqual([thirdRow.refreshHref]);
+    fireEvent.click(screen.getByText(previousResults));
+    await screen.findByText(message);
+    expect(detailLinks()).toEqual([]);
+    expect(screen.queryByText(/ORG-TARGET/)).toBeNull();
+    expect(screen.queryByText(previousResults)).toBeNull();
+    expect(screen.queryByText('یافتن مورد بعدی')).toBeNull();
+    expect(screen.queryByText('تلاش دوباره')).toBeNull();
+    expect(find.mock.calls.map(([form]) => form.get('href'))).toEqual([
+      next,
+      secondStart,
+      afterSecond,
+      secondStart,
+    ]);
+  },
+);
