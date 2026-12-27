@@ -168,6 +168,9 @@ describe('restore evidence for the active province', () => {
   const missing = { name: 'سرویس‌های دارای شواهد ناقص' };
   const configure = { name: 'بازگشت به پیکربندی استان' };
   const matched = /شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است/;
+  const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
+  const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است/;
+  const pinMismatch = /شناسهٔ مورد انتظار با شناسهٔ ساخت قبلی در گزارش هم‌خوان نیست/;
 
   beforeEach(() => {
     jest.spyOn(window, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);
@@ -243,8 +246,75 @@ describe('restore evidence for the active province', () => {
     const { select, container } = open(current);
     select(file(drill.manifest));
     await screen.findByLabelText('انتخاب گزارش تمرین');
-    return { container, ...drill };
+    return { container, select, ...drill };
   }
+
+  it('compares the independent pin locally and never accepts the rejected build or a revision', async () => {
+    const { importReport, recovery, container } = await openDrill();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    importReport();
+    const status = screen.getByText(/در حال بررسی گزارش تمرین/).closest('[role="status"]');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    const input = await screen.findByRole('textbox', { name: expectedPin });
+    expect(input).toHaveAttribute('dir', 'ltr');
+    expect(input).toHaveAccessibleDescription(/سوابق معتبر ساخت قبلی/);
+    expect(input).toHaveValue('');
+    expect(status).toHaveTextContent(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/);
+    expect(screen.queryByText(pinMatched)).toBeNull();
+
+    fireEvent.change(input, { target: { value: recovery.pin } });
+    expect(status).toHaveTextContent(pinMatched);
+    expect(screen.getByText(pinMatched)).toHaveTextContent(
+      /تمرین آفلاین.*بازیابی در محیط عملیاتی را تأیید نمی‌کند/,
+    );
+    expect(container.innerHTML).not.toContain(recovery.pin);
+
+    fireEvent.change(input, { target: { value: recovery.rejected.pin } });
+    expect(screen.getByRole('alert')).toHaveTextContent(pinMismatch);
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByText(matched)).toBeNull();
+    expect(container.innerHTML).not.toContain(recovery.rejected.pin);
+    expect(await axe(container)).toHaveNoViolations();
+
+    for (const value of [recovery.revision, recovery.pin.toUpperCase(), recovery.pin + '0']) {
+      fireEvent.change(input, { target: { value } });
+      expect(input).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByRole('alert')).toHaveTextContent(/دقیقاً ۶۴ نویسه/);
+      expect(screen.queryByText(pinMatched)).toBeNull();
+    }
+    fireEvent.change(input, { target: { value: '' } });
+    expect(screen.getByText(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/)).toBeVisible();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('resets the comparison on either file change and rejects another build of the same revision', async () => {
+    const { importReport, recovery, select, manifest } = await openDrill();
+    importReport();
+    fireEvent.change(await screen.findByLabelText(expectedPin), {
+      target: { value: recovery.pin },
+    });
+    expect(screen.getByText(pinMatched)).toBeVisible();
+
+    const rebuilt = { ...recovery, pin: hash('rebuilt at same revision') };
+    importReport({ recovery: rebuilt });
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    const next = await screen.findByLabelText(expectedPin);
+    expect(next).toHaveValue('');
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    fireEvent.change(next, { target: { value: recovery.pin } });
+    expect(screen.getByRole('alert')).toHaveTextContent(pinMismatch);
+    expect(screen.queryByText(matched)).toBeNull();
+    fireEvent.change(next, { target: { value: rebuilt.pin } });
+    expect(screen.getByText(pinMatched)).toBeVisible();
+
+    select(file(manifest));
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    await screen.findByLabelText('انتخاب گزارش تمرین');
+    importReport({ recovery: rebuilt });
+    expect(await screen.findByLabelText(expectedPin)).toHaveValue('');
+    expect(screen.queryByText(pinMatched)).toBeNull();
+  });
 
   it.each([
     { modules: ['parts'], owners: ['تدارکات'] },
@@ -292,6 +362,7 @@ describe('restore evidence for the active province', () => {
       },
     });
     const gaps = within(await screen.findByRole('list', missing));
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
     expect(gaps.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
       'مالی در بخش بازیابی ثبت نشده است.',
       'بازارگاه در فهرست پایگاه‌های دادهٔ تمرین و بخش بازیابی ثبت نشده است.',
@@ -330,6 +401,7 @@ describe('restore evidence for the active province', () => {
     ]) {
       importReport({ databases: [], ...conflict });
       expect(await screen.findByText(/شواهد با فهرست، نمایه یا مشخصات ساخت‌ها/)).toBeVisible();
+      expect(screen.queryByLabelText(expectedPin)).toBeNull();
       expect(container.innerHTML).not.toMatch(/forged-|rasta_|never-render/);
       expect(screen.queryByRole('list', missing)).toBeNull();
       expect(screen.queryByText(matched)).toBeNull();
@@ -341,6 +413,7 @@ describe('restore evidence for the active province', () => {
     expect(screen.getByLabelText('انتخاب گزارش تمرین')).toHaveAccessibleDescription(/تدارکات/);
     importReport();
     expect(await screen.findByText(/پوشش سرویس‌ها در گزارش ناقص است/)).toBeVisible();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
     expect(screen.queryByRole('list', missing)).toBeNull();
     expect(screen.queryByText(matched)).toBeNull();
     expect(screen.getByRole('alert')).toHaveTextContent('تدارکات');

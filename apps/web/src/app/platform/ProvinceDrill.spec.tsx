@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { ProvinceBackup } from './ProvinceBackup';
 import { MAX_LIST_BYTES } from './province-backup';
-import { inspectDrill } from './province-drill';
+import { inspectDrill, inspectDrillDetails } from './province-drill';
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 const profile = parseProvinceProfile({
@@ -78,6 +78,37 @@ const raw = writeReport(province);
 const check = (text: string) => inspectDrill(text, hash(manifest), source, services);
 const withProvince = (changes: Partial<typeof province>) =>
   writeReport({ ...province, ...changes });
+
+it.each([
+  { fault: 'misrouted', evidence: province },
+  { fault: 'exposed', evidence: exposed },
+  { fault: '503', evidence: unhealthy },
+])('compares only the previous pin for a verified $fault drill', ({ evidence, fault }) => {
+  const result = inspectDrillDetails(writeReport(evidence), hash(manifest), source, services);
+  expect(result.kind).toBe(fault);
+  if (!('comparePreviousPin' in result)) throw new Error('Missing previous build comparison');
+  expect(result.comparePreviousPin(recovery.pin)).toBe('match');
+  expect(result.comparePreviousPin(rejected.pin)).toBe('mismatch');
+  expect(result.comparePreviousPin(hash('same revision, different artifact'))).toBe('mismatch');
+  expect(result.comparePreviousPin(revision)).toBe('invalid');
+  expect(JSON.stringify(result)).not.toContain(recovery.pin);
+});
+
+it('withholds the pin check until the exact manifest, profile, cleanup and restore lists pass', () => {
+  for (const result of [
+    inspectDrillDetails(raw, hash(manifest.trimEnd()), source, services),
+    inspectDrillDetails(raw, hash(manifest), hash('other profile'), services),
+    inspectDrillDetails(
+      JSON.stringify({ ...report, cleanup: { passed: false } }),
+      hash(manifest),
+      source,
+      services,
+    ),
+    inspectDrillDetails(withProvince({ databases: [] }), hash(manifest), source, services),
+  ]) {
+    expect(result).not.toHaveProperty('comparePreviousPin');
+  }
+});
 
 it('checks the restored build against the active profile and distinguishes the rejected build', () => {
   expect(check(raw)).toBe('misrouted');
@@ -343,11 +374,15 @@ it('rejects oversize reports before reading and suppresses reader errors', async
 });
 
 it('forgets evidence across replacement, reset and profile changes even when reads finish late', async () => {
+  const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
+  const pinMatched = /شناسهٔ ساخت قبلی با شناسهٔ مورد انتظار هم‌خوان است/;
   const { input, rerender } = open();
   select(input, file(manifest));
   const picker = await screen.findByLabelText(reportLabel);
   select(picker, file(raw));
   await screen.findByText(matching);
+  fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: recovery.pin } });
+  expect(screen.getByText(pinMatched)).toBeVisible();
   let resolve!: (value: string) => void;
   const slow = {
     size: raw.length,
@@ -358,10 +393,13 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   };
   select(picker, slow);
   expect(screen.queryByText(matching)).toBeNull();
+  expect(screen.queryByText(pinMatched)).toBeNull();
+  expect(screen.queryByLabelText(expectedPin)).toBeNull();
   select(picker, file(withProvince({ databases: [] })));
   await screen.findByText(/پوشش سرویس‌ها در گزارش ناقص است/);
   await act(async () => resolve(raw));
   expect(screen.getByText(/پوشش سرویس‌ها در گزارش ناقص است/)).toBeVisible();
+  expect(screen.queryByLabelText(expectedPin)).toBeNull();
   select(picker, slow);
   fireEvent.click(screen.getByRole('button', { name: 'پاک کردن نتیجه' }));
   await act(async () => resolve(raw));
@@ -371,7 +409,11 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   expect(screen.queryByText(matching)).toBeNull();
   select(next, file(raw));
   await screen.findByText(matching);
+  fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: recovery.pin } });
+  expect(screen.getByText(pinMatched)).toBeVisible();
   rerender(<ProvinceBackup source={hash('new profile')} services={services} />);
+  expect(screen.queryByText(pinMatched)).toBeNull();
+  expect(screen.queryByLabelText(expectedPin)).toBeNull();
   expect(screen.queryByText(matching)).toBeNull();
   expect(screen.queryByLabelText(reportLabel)).toBeNull();
 });

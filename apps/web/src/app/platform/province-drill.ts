@@ -80,15 +80,29 @@ const report = z.object({
   ]),
 });
 
-export type Evidence = 'unverified' | 'mismatch' | 'incomplete' | 'misrouted' | 'exposed' | '503';
 export type EvidenceSection = 'drill' | 'recovery' | 'restart';
+export type PinComparison = 'invalid' | 'mismatch' | 'match';
+export type MatchedDrill = {
+  kind: 'misrouted' | 'exposed' | '503';
+  comparePreviousPin: (expected: string) => PinComparison;
+};
 export type DrillInspection =
-  | { kind: Exclude<Evidence, 'incomplete'> }
+  | MatchedDrill
+  | { kind: 'unverified' | 'mismatch' }
   | {
       kind: 'incomplete';
       missingOwners: TransactionOwner[];
       missing: { label: string; sections: EvidenceSection[] }[];
     };
+export type Evidence = DrillInspection['kind'];
+
+// Keep the report's pin out of the view. A revision can identify several builds.
+function previousPinCheck(pin: string): MatchedDrill['comparePreviousPin'] {
+  return (expected) => {
+    if (!sha256.safeParse(expected).success) return 'invalid';
+    return expected === pin ? 'match' : 'mismatch';
+  };
+}
 
 // Owner requirements come from the versioned drill, never from an imported file.
 export function missingTransactionOwners(services: readonly BackupTarget[]): TransactionOwner[] {
@@ -159,8 +173,12 @@ export function inspectDrillDetails(
     const missingOwners = missingTransactionOwners(services);
     if (missing.length || missingOwners.length)
       return { kind: 'incomplete', missing, missingOwners };
-    if (province.candidateStatus === HEALTH_UNAVAILABLE) return { kind: '503' };
-    return { kind: province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted' };
+    const comparePreviousPin = previousPinCheck(recovery.pin);
+    if (province.candidateStatus === HEALTH_UNAVAILABLE) return { kind: '503', comparePreviousPin };
+    return {
+      kind: province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted',
+      comparePreviousPin,
+    };
   } catch {
     return unverified;
   }
