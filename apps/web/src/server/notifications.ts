@@ -16,6 +16,7 @@ import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
 const INBOX_LIMIT = 100;
+export const REWARD_RULES_PATH = '/rewards/rules';
 export const notificationId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 const message = z.object({
   id: notificationId,
@@ -58,6 +59,7 @@ const paymentSubject = z.discriminatedUnion('ruleKey', [
 type InboxItem = z.infer<typeof message> & {
   paymentHistory?: true;
   reward?: true;
+  rewardRules?: true;
   orderId?: string;
   returnId?: string;
   insurance?: { kind: 'claims' | 'expiry'; assetId: string };
@@ -77,6 +79,13 @@ function inboxItem({
       actionPath === '/wallet' &&
       paymentSubject.safeParse({ ruleKey, subjectId }).success
       ? { ...item, paymentHistory: true }
+      : item;
+  }
+  if (ruleKey === 'reward.rule-changed') {
+    return subjectType === 'RewardRule' &&
+      actionPath === REWARD_RULES_PATH &&
+      subjectDigest.safeParse(subjectId).success
+      ? { ...item, rewardRules: true }
       : item;
   }
   if (ruleKey === 'reward.granted' || ruleKey === 'reward.level-changed') {
