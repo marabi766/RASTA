@@ -3721,9 +3721,10 @@ it.each([
       'href',
       '/assets/current?ctx=buyer#policies',
     );
-    expect(
-      screen.getByText(/بیمه‌نامه‌ای با نوع پوشش و تاریخ‌های روی رسید پیدا نشد/),
-    ).toBeVisible();
+    const empty = screen.getByText(/بیمه‌نامه‌ای با نوع پوشش و تاریخ‌های روی رسید پیدا نشد/);
+    expect(empty).toBeVisible();
+    expect(empty).toHaveTextContent('در سوابق قابل بررسی برای مالک فعلی');
+    expect(empty).toHaveTextContent('از این جست‌وجو نمی‌توان نتیجه گرفت که دارایی بیمه ندارد');
     expect(readPolicies).toHaveBeenCalledTimes(1);
     expect(readPolicies).toHaveBeenCalledWith(
       review.assetId,
