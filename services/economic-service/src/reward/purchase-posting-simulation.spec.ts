@@ -1490,11 +1490,13 @@ describe('isolated purchase posting simulation', () => {
       const read = jest.fn().mockResolvedValue(await reserve(first, 15n));
       const simulation = new PurchasePostingSimulation(read, clear, db);
       const personal = () => simulation.myStatement(first.orderId);
+      const breakdown = () => simulation.myBreakdown(first.orderId);
       expect(await simulation.simulate(first)).toBe(5);
       const purchase = { ...first, settlementId: applied.settlementId };
       const reversal = simulation.reversal(purchase);
       expect(reversal).not.toBeNull();
       expect(personal).toThrow();
+      expect(breakdown).toThrow();
       const history = () => simulation.myHistory({});
       expect(history).toThrow();
       for (const change of [
@@ -1503,12 +1505,23 @@ describe('isolated purchase posting simulation', () => {
         { platformUserId: false },
       ]) {
         expect(() => runWithContext({ ...buyer, ...change }, personal)).toThrow();
+        expect(() => runWithContext({ ...buyer, ...change }, breakdown)).toThrow();
         expect(() => runWithContext({ ...buyer, ...change }, history)).toThrow();
       }
       expect(runWithContext({ ...buyer, organizationId: supplier }, personal)).toBeNull();
       expect(runWithContext({ ...buyer, userId: 'USR-OTHER' }, personal)).toBeNull();
+      expect(runWithContext({ ...buyer, organizationId: supplier }, breakdown)).toBeNull();
+      expect(runWithContext({ ...buyer, userId: 'USR-OTHER' }, breakdown)).toBeNull();
       await runWithContext(buyer, async () => {
         expect(simulation.myStatement(second.orderId)).toBeNull();
+        expect(simulation.myBreakdown(second.orderId)).toBeNull();
+        const detail = breakdown();
+        if (!detail) throw new Error('Missing fixture breakdown');
+        detail.netPoints = '0';
+        detail.lines[0]!.originalPoints = '0';
+        detail.lines.pop();
+        const points = { originalPoints: '5', compensationPoints: '0', netPoints: '5' };
+        expect(breakdown()).toStrictEqual({ ...points, lines: [points] });
         const copy = personal();
         if (!copy) throw new Error('Missing fixture statement');
         copy.netPoints = '0';
@@ -1707,6 +1720,17 @@ describe('isolated purchase posting simulation', () => {
       };
       const snapshot = handler().statement(purchase);
       expect(snapshot).toEqual(opening);
+      const breakdown = () => runWithContext(buyer, () => handler().myBreakdown(first.orderId));
+      const before = breakdown();
+      expect(before).toStrictEqual({
+        originalPoints: '16',
+        compensationPoints: '0',
+        netPoints: '16',
+        lines: [
+          { originalPoints: '5', compensationPoints: '0', netPoints: '5' },
+          { originalPoints: '11', compensationPoints: '0', netPoints: '11' },
+        ],
+      });
       const otherBuyer = { ...purchase, userId: 'USR-TEST-OTHER' };
       const otherSettlement = { ...purchase, settlementId: `STL_${'9'.repeat(26)}` };
       expect(handler().statement(otherBuyer)).toBeNull();
@@ -1741,6 +1765,7 @@ describe('isolated purchase posting simulation', () => {
       ]);
       expect(await reversal.simulate(purchase, reversalId)).toBeNull();
       expect(handler().statement(purchase)).toEqual(opening);
+      expect(breakdown()).toStrictEqual(before);
 
       const closing = {
         ...base,
@@ -1761,6 +1786,21 @@ describe('isolated purchase posting simulation', () => {
         });
         expect(await handler().simulate(first)).toBe(0);
         expect(handler().statement(purchase)).toEqual(closing);
+        const after = breakdown();
+        if (!after) throw new Error('Missing replayed breakdown');
+        const { lines, ...totals } = after;
+        expect(lines).toStrictEqual([
+          { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+          { originalPoints: '11', compensationPoints: '-11', netPoints: '0' },
+        ]);
+        expect(totals).toStrictEqual(
+          runWithContext(buyer, () => handler().myStatement(first.orderId)),
+        );
+        for (const key of ['originalPoints', 'compensationPoints', 'netPoints'] as const) {
+          expect(lines.reduce((sum, line) => sum + BigInt(line[key]), 0n)).toBe(
+            BigInt(totals[key]),
+          );
+        }
         expect(handler().statement(otherBuyer)).toBeNull();
         expect(handler().statement(otherSettlement)).toBeNull();
         expect(reversal.postedGrants(purchase)).toEqual(grants);
@@ -2061,6 +2101,7 @@ describe('isolated purchase posting simulation', () => {
       expect(ledger.postedPoints(second, ruleId)).toBe(5);
       // This fixture has no grant identities for verifying offsets.
       expect(runWithContext(buyer, () => ledger.myStatement(second.orderId))).toBeNull();
+      expect(runWithContext(buyer, () => ledger.myBreakdown(second.orderId))).toBeNull();
       expect(runWithContext(buyer, () => ledger.myHistory({}))).toStrictEqual({ items: [] });
       const exhausted = await reserve(third, 20n);
       expect(exhausted.decision).toEqual({ eligible: false, reason: 'NO_ELIGIBLE_RULE' });

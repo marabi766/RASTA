@@ -62,6 +62,7 @@ import {
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
+  type PersonalPurchaseBreakdown,
   type PersonalPurchaseHistory,
   type PersonalPurchaseHistoryRequest,
   type PersonalPurchaseStatement,
@@ -769,7 +770,10 @@ export function assertVisibleRewardRules(
 }
 
 type StatementFixtures = {
-  readonly parts: Pick<PurchasePostingSimulation, 'myStatement' | 'myHistory'> | null;
+  readonly parts: Pick<
+    PurchasePostingSimulation,
+    'myStatement' | 'myBreakdown' | 'myHistory'
+  > | null;
   readonly insurance: Pick<IssuancePostingSimulation, 'myStatement' | 'historyPage'> | null;
 };
 
@@ -1199,6 +1203,10 @@ export class RewardService {
 
   myPurchaseStatement(orderId: string): PersonalPurchaseStatement | null {
     return this.personalFixture('parts').myStatement(orderId);
+  }
+
+  myPurchaseBreakdown(orderId: string): PersonalPurchaseBreakdown | null {
+    return this.personalFixture('parts').myBreakdown(orderId);
   }
 
   myPurchaseHistory(request: PersonalPurchaseHistoryRequest): PersonalPurchaseHistory {

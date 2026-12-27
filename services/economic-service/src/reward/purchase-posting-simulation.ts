@@ -56,6 +56,9 @@ export type PersonalPurchaseStatement = {
   compensationPoints: string;
   netPoints: string;
 };
+export type PersonalPurchaseBreakdown = PersonalPurchaseStatement & {
+  lines: PersonalPurchaseStatement[];
+};
 
 const buyerSchema = scopeSchema.omit({ orderId: true });
 export const purchaseHistoryDefaultLimit = 25;
@@ -304,6 +307,21 @@ function matches(rules: Rules, rows: readonly z.infer<typeof detail>[]): boolean
 
 type Reversal = Pick<PurchaseReversalSimulation, keyof PurchaseReversalSimulation>;
 
+type PurchaseProjection = {
+  totals: PersonalPurchaseStatement;
+  lines: PersonalPurchaseStatement[];
+};
+
+function personalPoints(
+  points: Pick<PurchasePointsStatement, 'awardedPoints' | 'compensationPoints' | 'netPoints'>,
+): PersonalPurchaseStatement {
+  return {
+    originalPoints: points.awardedPoints.toString(),
+    compensationPoints: points.compensationPoints.toString(),
+    netPoints: points.netPoints.toString(),
+  };
+}
+
 // Project under the posting service's authority. Every compensation path,
 // including direct fixture deliveries and recovery, passes through this handle.
 // A personal read never acquires the service identity or the reversal handle.
@@ -313,18 +331,13 @@ function trackPosting(
   onCompensated: () => void,
 ): {
   reversal: Reversal;
-  totals: () => PersonalPurchaseStatement | null;
+  points: () => PurchaseProjection | null;
 } {
-  function project(): PersonalPurchaseStatement | null {
+  function project(): PurchaseProjection | null {
     const snapshot = seed.statement(purchase);
-    if (snapshot && snapshot.compensationPoints < 0n) onCompensated();
-    return (
-      snapshot && {
-        originalPoints: snapshot.awardedPoints.toString(),
-        compensationPoints: snapshot.compensationPoints.toString(),
-        netPoints: snapshot.netPoints.toString(),
-      }
-    );
+    if (!snapshot) return null;
+    if (snapshot.compensationPoints < 0n) onCompensated();
+    return { totals: personalPoints(snapshot), lines: snapshot.lines.map(personalPoints) };
   }
   let current = project();
   return {
@@ -344,7 +357,7 @@ function trackPosting(
         return result;
       },
     }),
-    totals: () => current && { ...current },
+    points: () => current,
   };
 }
 
@@ -406,18 +419,22 @@ export class PurchasePostingFixtureStore {
   }
 
   myStatement(orderId: string): PersonalPurchaseStatement | null {
-    const { organizationId, userId } = personalBuyer();
-    if (!scopeSchema.shape.orderId.safeParse(orderId).success) throw RastaError.forbidden();
-    return this.ownedTotals(organizationId, userId, orderId);
+    const points = this.ownedPoints(orderId);
+    return points && { ...points.totals };
   }
 
-  private ownedTotals(
-    organizationId: string,
-    userId: string,
+  myBreakdown(orderId: string): PersonalPurchaseBreakdown | null {
+    const points = this.ownedPoints(orderId);
+    return points && { ...points.totals, lines: points.lines.map((line) => ({ ...line })) };
+  }
+
+  private ownedPoints(
     orderId: string,
-  ): PersonalPurchaseStatement | null {
+    { organizationId, userId } = personalBuyer(),
+  ): PurchaseProjection | null {
+    if (!scopeSchema.shape.orderId.safeParse(orderId).success) throw RastaError.forbidden();
     const order = this.orders.get(JSON.stringify([organizationId, orderId]));
-    return order && order.userId === userId ? (order.posting?.totals() ?? null) : null;
+    return order && order.userId === userId ? (order.posting?.points() ?? null) : null;
   }
 
   myHistory(input: unknown): PersonalPurchaseHistory {
@@ -429,7 +446,7 @@ export class PurchasePostingFixtureStore {
     if (!page) throw invalidCursor();
     const { batch, ...continuation } = page;
     const items = batch.map((orderId) => {
-      const totals = this.ownedTotals(buyer.organizationId, buyer.userId, orderId);
+      const totals = this.ownedPoints(orderId, buyer)?.totals;
       if (!totals) throw RastaError.forbidden();
       return { orderId, ...totals };
     });
@@ -945,6 +962,10 @@ export class PurchasePostingSimulation {
 
   myStatement(orderId: string): PersonalPurchaseStatement | null {
     return this.store.myStatement(orderId);
+  }
+
+  myBreakdown(orderId: string): PersonalPurchaseBreakdown | null {
+    return this.store.myBreakdown(orderId);
   }
 
   myHistory(input: unknown): PersonalPurchaseHistory {
