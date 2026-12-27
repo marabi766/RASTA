@@ -2820,7 +2820,76 @@ describe('admin requeue', () => {
     expect(requests.at(-1)?.url.pathname).toBe(REQUEUE);
   });
 
-  it('replays the same key after a lost response and performs one requeue even across tabs', async () => {
+  it('recovers a committed requeue from the case if the original confirmation is submitted again', async () => {
+    actor = asResolver();
+    const form = await offeredForm();
+    onRequeue = jest.fn(() => {
+      detailResponse = recorded;
+      response = empty;
+      throw new TypeError('response lost');
+    });
+    const lost = await submitRequeue(idle, form);
+    expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    const before = requests.length;
+    const recovered = await submitRequeue(lost, form);
+    expect(recovered).toEqual({
+      kind: 'REQUEUE_RECORDED',
+      statusTicket: expect.any(String),
+      recordedAt: record.createdAt,
+      submissionId: form.get('submission'),
+    });
+    expect(await submitRequeue(recovered, form)).toEqual({ kind: 'STALE' });
+    expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+      DISCLOSURE,
+      detailPath(0),
+    ]);
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps repeated confirmations read-only when the case is unchanged or denied', async () => {
+    actor = asResolver();
+    const form = await offeredForm();
+    onRequeue = jest.fn(() => new Response(null, { status: 504 }));
+    const lost = await submitRequeue(idle, form);
+    expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    let held = lost;
+    for (detailStatus of [200, 403, 200]) {
+      const before = requests.length;
+      held = await submitRequeue(held, form);
+      expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+        DISCLOSURE,
+        detailPath(0),
+      ]);
+      expect(held).toEqual({ ...lost, checked: true });
+    }
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not trust a checked flag or changed credentials on a repeated confirmation', async () => {
+    const { lost, form } = await timedOutRequeue();
+    const held = { ...lost, checked: true };
+    const before = requests.length;
+    form.delete('checkRequeue');
+    form.set('confirm', 'requeue');
+    for (const field of ['submission', 'csrf', 'ticket', 'confirm']) {
+      const original = form.get(field)!;
+      form.append(field, original);
+      expect(await submitRequeue(held, form)).toMatchObject(lost);
+      form.set(field, original);
+    }
+    for (actor of [
+      asResolver('USR-OTHER'),
+      asResolver('USR-SECOND', 'ORG-B'),
+      asResolver('USR-SECOND', 'ORG-A', []),
+    ]) {
+      form.set('csrf', actor.csrfToken);
+      expect(await submitRequeue(held, form)).toMatchObject(lost);
+    }
+    expect(requests).toHaveLength(before);
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it('replays the same key in an independent tab unaware of the first tab’s lost response', async () => {
     const form = await offeredForm();
     const tab = await offeredForm();
     expect(tab.get('submission')).toBe(form.get('submission'));
@@ -2836,8 +2905,8 @@ describe('admin requeue', () => {
     };
     const lost = await submitRequeue(idle, form);
     expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
-    // A lagging queue read still offers this escalation.
-    expect(await submitRequeue(lost, tab)).toMatchObject({ kind: 'CONFIRMED' });
+    // A lagging queue read still offers this escalation in the other tab.
+    expect(await submitRequeue(idle, tab)).toMatchObject({ kind: 'CONFIRMED' });
     expect(keys).toEqual([form.get('submission'), form.get('submission')]);
     expect(committed.size).toBe(1);
     response = empty;
@@ -2851,7 +2920,7 @@ describe('admin requeue', () => {
     const lost = await submitRequeue(idle, form);
     expect(lost.kind).toBe('UNCONFIRMED');
     response = empty;
-    expect(await submitRequeue(lost, form)).toEqual(lost);
+    expect(await submitRequeue(lost, form)).toEqual({ ...lost, checked: true });
     response = first;
     form.set('submission', 'another-key');
     expect(await submitRequeue(lost, form)).toEqual(lost);

@@ -54,31 +54,26 @@ async function attempt(
     ['reason', 'ticket', SUBMISSION_FIELD].some((field) => form.getAll(field).length !== 1)
   )
     return { kind: 'INVALID' };
-  const checking = form.has('checkResolution');
-  if (
-    checking &&
-    (!retry ||
-      operation === 'requeue' ||
-      form.has('checkRequeue') ||
-      form.has('confirm') ||
-      form.get('checkResolution') !== '1' ||
-      form.getAll('checkResolution').length !== 1)
-  )
-    return { kind: 'INVALID' };
-  if (form.has('checkRequeue')) {
+  const checking = form.has('checkResolution') || form.has('checkRequeue');
+  if (checking) {
+    const field = operation === 'requeue' ? 'checkRequeue' : 'checkResolution';
     if (
-      operation !== 'requeue' ||
       !retry ||
       form.has('confirm') ||
-      form.get('checkRequeue') !== '1' ||
-      form.getAll('checkRequeue').length !== 1
+      (form.has('checkResolution') && form.has('checkRequeue')) ||
+      form.get(field) !== '1' ||
+      form.getAll(field).length !== 1
     )
       return { kind: 'INVALID' };
+  } else if (form.get('confirm') !== operation || form.getAll('confirm').length !== 1)
+    return { kind: 'INVALID' };
+
+  // Even a queued second confirmation must only read the held case. A missing
+  // record cannot distinguish a lagging read from a command that never arrived.
+  if (operation === 'requeue' && retry) {
     const record = await readRequeueRecord(session, ticket, submissionId, reason.data);
     return record ?? { kind: 'UNAVAILABLE' };
   }
-  if (!checking && (form.get('confirm') !== operation || form.getAll('confirm').length !== 1))
-    return { kind: 'INVALID' };
   if (operation === 'propose') {
     if (['providerOutcome', 'evidenceReference'].some((field) => form.getAll(field).length !== 1))
       return { kind: 'INVALID' };
@@ -100,8 +95,8 @@ async function submit(
   form: FormData,
   operation: 'propose' | 'reject' | 'requeue',
 ): Promise<ReconciliationState> {
-  // Unlike a redirect, the validated receipt is rendered inline. Only that
-  // receipt may settle an earlier send whose response never arrived.
+  // An authorized history match can show the requeue without claiming that
+  // the original command receipt or a refund posting was observed.
   return keepUnconfirmedWith(
     previous,
     form,
@@ -114,7 +109,9 @@ async function submit(
         : {
             kind: 'UNCONFIRMED',
             correlationId,
-            ...((form.has('checkRequeue') || form.has('checkResolution')) && { checked: true }),
+            ...((form.has('checkRequeue') ||
+              form.has('checkResolution') ||
+              (operation === 'requeue' && state.kind === 'UNAVAILABLE')) && { checked: true }),
           },
   );
 }
@@ -130,6 +127,8 @@ export async function submitRequeue(
   previous: ReconciliationState,
   form: FormData,
 ): Promise<ReconciliationState> {
+  if (previous.kind !== 'IDLE' && previous.kind !== 'INVALID' && previous.kind !== 'UNCONFIRMED')
+    return { kind: 'STALE' };
   return submit(previous, form, 'requeue');
 }
 
