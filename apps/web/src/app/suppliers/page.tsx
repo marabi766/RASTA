@@ -1,9 +1,8 @@
 import { redirect } from 'next/navigation';
 
 import { AppShell, PageHeader, TopBar } from '@/ui';
-import { isSupplierCapability, isSupplierStatus } from '@/lib/supplier-fields';
 import { currentSession } from '@/server/current-session';
-import { fetchSuppliers, type SupplierListQuery } from '@/server/suppliers';
+import { fetchSuppliers } from '@/server/suppliers';
 import { mintSubmissionId } from '@/server/submission';
 import { canRegisterSupplier, supplierActor } from '@/server/supplier-commands';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
@@ -13,6 +12,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { RegisterSupplierForm } from './SupplierForms';
 import { SuppliersScreen } from './SuppliersScreen';
+import { supplierDirectoryParams } from './supplier-directory';
 import { supplierRecordScope } from './supplier-record-link';
 import { actingScope } from '@/server/session-organization';
 import { SupplierPendingNotices } from './UnresolvedSupplierNotice';
@@ -31,12 +31,6 @@ import { pageContext, pageParams } from '@/server/page-context';
  */
 export const dynamic = 'force-dynamic';
 
-function one(value: string | string[] | undefined): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
 export default async function SuppliersPage({
   searchParams,
 }: {
@@ -46,15 +40,7 @@ export default async function SuppliersPage({
   if (!session) redirect('/login?returnTo=/suppliers');
 
   const params = await pageParams(session, searchParams);
-  const status = one(params.status);
-  const capability = one(params.capability);
-  // A value the service would not accept is dropped, not forwarded to earn a
-  // 400 the person cannot act on.
-  const query: SupplierListQuery = {
-    status: isSupplierStatus(status) ? status : undefined,
-    capability: isSupplierCapability(capability) ? capability : undefined,
-    cursor: one(params.cursor),
-  };
+  const query = supplierDirectoryParams(params);
 
   const [result, unresolved] = await Promise.all([
     fetchSuppliers(session, query),

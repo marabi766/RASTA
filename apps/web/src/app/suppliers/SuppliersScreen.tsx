@@ -26,7 +26,8 @@ import type {
   SupplierSummary,
   ReadResult,
 } from '@/server/suppliers';
-import { withContext, type InContext } from '@/lib/page-context';
+import { contextHref, type InContext } from '@/lib/page-context';
+import { isSupplierCursor, supplierDirectoryParams } from './supplier-directory';
 import { supplierRecordHref, type SupplierRecordScope } from './supplier-record-link';
 
 /**
@@ -34,7 +35,8 @@ import { supplierRecordHref, type SupplierRecordScope } from './supplier-record-
  *
  * A pure function of what the server read, like `ProjectsScreen`: every state
  * is renderable in a test. Filters and paging live in the URL, so no
- * JavaScript is involved and a filtered list is a link somebody can send.
+ * JavaScript is involved. Both the filters and record links are bound to
+ * the current organization.
  *
  * This is the cross-tenant directory (`GET /v1/suppliers`): catalogue-safe
  * fields only, the same object for every organization that may browse it.
@@ -60,13 +62,11 @@ function hrefWith(
   query: InContext<SupplierListQuery>,
   changes: Partial<SupplierListQuery>,
 ): string {
-  const merged = { ...query, ...changes };
-  const params = new URLSearchParams();
-  if (merged.status) params.set('status', merged.status);
-  if (merged.capability) params.set('capability', merged.capability);
-  if (merged.cursor) params.set('cursor', merged.cursor);
-  const text = params.toString();
-  return withContext(query.context, text ? `/suppliers?${text}` : '/suppliers');
+  return contextHref(
+    query.context,
+    '/suppliers',
+    supplierDirectoryParams({ ...query, ...changes }),
+  );
 }
 
 function StatusFilter({ query }: { query: InContext<SupplierListQuery> }) {
@@ -117,17 +117,24 @@ function SupplierRow({
   supplier,
   own,
   supplierScope,
+  query,
 }: {
   supplier: SupplierSummary;
   own: boolean;
   supplierScope?: SupplierRecordScope;
+  query: InContext<SupplierListQuery>;
 }) {
-  const href = supplierRecordHref(supplierScope, supplier);
+  const path = supplierRecordHref(supplierScope, supplier);
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        {href ? (
-          <Link href={href} className="font-medium underline">
+        {path ? (
+          <Link
+            href={contextHref(query.context, path, supplierDirectoryParams(query), {
+              bindPath: true,
+            })}
+            className="font-medium underline"
+          >
             {supplier.displayName}
           </Link>
         ) : (
@@ -211,10 +218,25 @@ function SuppliersBody({
   }
 
   const page = result.data;
+  const nextCursor =
+    page.hasMore && isSupplierCursor(page.nextCursor) && page.nextCursor !== query.cursor
+      ? page.nextCursor
+      : undefined;
 
   return (
     <Section headingId="suppliers" title="تأمین‌کنندگان">
-      {page.items.length === 0 ? (
+      {page.items.length === 0 && (query.cursor || nextCursor) ? (
+        <EmptyState
+          title="در این صفحه تأمین‌کننده‌ای نیست"
+          action={
+            query.cursor ? (
+              <ButtonLink href={hrefWith(query, { cursor: undefined })} tone="secondary">
+                بازگشت به صفحهٔ اول
+              </ButtonLink>
+            ) : undefined
+          }
+        />
+      ) : page.items.length === 0 ? (
         <EmptyState
           title="تأمین‌کننده‌ای نیست"
           description={
@@ -243,6 +265,7 @@ function SuppliersBody({
                 key={supplier.id}
                 supplier={supplier}
                 supplierScope={supplierScope}
+                query={query}
                 own={ownOrganizationId !== null && supplier.organizationId === ownOrganizationId}
               />
             ))}
@@ -250,9 +273,9 @@ function SuppliersBody({
         </>
       )}
 
-      {page.nextCursor ? (
+      {nextCursor ? (
         <div className="mt-4">
-          <ButtonLink href={hrefWith(query, { cursor: page.nextCursor })} tone="secondary">
+          <ButtonLink href={hrefWith(query, { cursor: nextCursor })} tone="secondary">
             صفحه‌ی بعد
           </ButtonLink>
         </div>

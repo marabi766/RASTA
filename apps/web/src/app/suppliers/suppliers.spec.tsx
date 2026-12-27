@@ -1,7 +1,10 @@
+import { parse as parseQuery } from 'node:querystring';
+
 import { render, screen, within, type BoundFunctions, type queries } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { GatewayRequestError } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
 import {
   fetchSupplier,
   fetchSuppliers,
@@ -13,6 +16,7 @@ import {
 } from '@/server/suppliers';
 
 import { SuppliersScreen } from './SuppliersScreen';
+import SuppliersPage from './page';
 import { supplierRecordScope } from './supplier-record-link';
 import { SupplierDetailScreen } from './[id]/SupplierDetailScreen';
 import SupplierDetailPage from './[id]/page';
@@ -189,7 +193,7 @@ describe('the supplier directory', () => {
     expect(screen.queryByRole('link', { name: other.displayName })).toBeNull();
     expect(screen.getByRole('link', { name: SUPPLIER.displayName })).toHaveAttribute(
       'href',
-      '/suppliers/SUP_1',
+      `/suppliers/SUP_1?ctx=${TEST_CONTEXT}`,
     );
     expect(screen.getAllByText('فعال').length).toBeGreaterThan(0);
     // The capability also names a filter link, so the row's own text is one of several matches.
@@ -224,7 +228,7 @@ describe('the supplier directory', () => {
       render(
         <SuppliersScreen
           result={page([SUPPLIER])}
-          query={{ context: TEST_CONTEXT }}
+          query={{ context: TEST_CONTEXT, status: 'ACTIVE', cursor: 'c2' }}
           supplierScope={supplierRecordScope({ accessToken, organizationId })}
         />,
       );
@@ -271,6 +275,33 @@ describe('the supplier directory', () => {
       <SuppliersScreen result={page([])} query={{ context: TEST_CONTEXT, status: 'SUSPENDED' }} />,
     );
     expect(screen.getByText('تأمین‌کننده‌ای با این فیلتر یافت نشد.')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toBeNull();
+  });
+
+  it.each([
+    ['c3', true],
+    ['c2', false],
+    ['//invalid.test', false],
+  ] as const)('offers only a usable next cursor on an empty page (%s)', (cursor, advances) => {
+    render(
+      <SuppliersScreen
+        result={page([], cursor)}
+        query={{ context: TEST_CONTEXT, status: 'ACTIVE', cursor: 'c2' }}
+      />,
+    );
+    expect(screen.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toHaveAttribute(
+      'href',
+      withContext(TEST_CONTEXT, '/suppliers?status=ACTIVE'),
+    );
+    const next = screen.queryByRole('link', { name: 'صفحه‌ی بعد' });
+    if (advances) {
+      expect(next).toHaveAttribute(
+        'href',
+        withContext(TEST_CONTEXT, '/suppliers?status=ACTIVE&cursor=c3'),
+      );
+    } else {
+      expect(next).toBeNull();
+    }
   });
 
   it('renders a refusal as no access', () => {
@@ -548,7 +579,7 @@ describe('supplier reads from the response to the page', () => {
     suspensions: [SUSPENSION_WIRE],
   };
 
-  describe('private supplier retries', () => {
+  describe('private supplier navigation and retries', () => {
     const owner = {
       ...session,
       accessToken: actingAccessToken(session.organizationId, ['SUPPLIER']),
@@ -584,6 +615,14 @@ describe('supplier reads from the response to the page', () => {
       organizationId: 'ORG_OTHER',
       accessToken: actingAccessToken('ORG_OTHER', ['SUPPLIER']),
     };
+    const platform = {
+      ...owner,
+      accessToken: actingAccessToken(owner.organizationId, ['UNION_ADMIN']),
+    };
+    const filters = 'status=ACTIVE&capability=WORKSHOP_SERVICE';
+    const selection = `${filters}&cursor=SUP_prev-1`;
+    const directoryPath = '/v1/suppliers?limit=20';
+    const returnLabel = 'بازگشت به فهرست تأمین‌کنندگان';
     const detailPath = '/v1/suppliers/SUP_1';
     const performancePath = `${detailPath}/performance`;
     const initialHref = '/suppliers/SUP_1?flash=ignored&filter=private';
@@ -592,6 +631,19 @@ describe('supplier reads from the response to the page', () => {
       mockReadUnresolved.mockReset().mockResolvedValue({ kind: 'NONE' });
     });
 
+    async function readDirectory(
+      href: string,
+      items: SupplierSummary[],
+    ): Promise<React.ReactElement> {
+      const url = new URL(href, window.location.origin);
+      mockCurrentSession.mockResolvedValueOnce(platform);
+      mockCallGateway.mockResolvedValueOnce({ data: { items, hasMore: false, nextCursor: null } });
+      const page: React.ReactElement<{ children: React.ReactNode }> = await SuppliersPage({
+        searchParams: Promise.resolve(parseQuery(url.search.slice(1))),
+      });
+      return <>{page.props.children}</>;
+    }
+
     async function readPage(href: string, viewer = owner): Promise<React.ReactElement> {
       const url = new URL(href, window.location.origin);
       mockCurrentSession.mockResolvedValueOnce(viewer);
@@ -599,7 +651,7 @@ describe('supplier reads from the response to the page', () => {
         params: Promise.resolve({
           id: decodeURIComponent(url.pathname.slice('/suppliers/'.length)),
         }),
-        searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+        searchParams: Promise.resolve(parseQuery(url.search.slice(1))),
       });
       return <>{page.props.children}</>;
     }
@@ -625,6 +677,7 @@ describe('supplier reads from the response to the page', () => {
     }
 
     function expectNoPrivateRecord(): void {
+      expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute('href', '/suppliers');
       expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
       expect(document.body).not.toHaveTextContent(SUSPENSION_WIRE.reason);
       expect(document.body).not.toHaveTextContent(QUALIFICATION_WIRE.statement);
@@ -632,6 +685,78 @@ describe('supplier reads from the response to the page', () => {
       expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
       expect(document.querySelector('form')).toBeNull();
     }
+
+    it('round-trips an authorized filtered directory and resets only the empty page cursor', async () => {
+      const other = { ...SUPPLIER, organizationId: switched.organizationId };
+      const state = `${selection}&ctx=${pageContext(platform)}`;
+      const junk = '&returnTo=//invalid.test&flash=ignored&limit=1&organizationId=ORG_OTHER';
+      const directory = render(await readDirectory(`/suppliers?${state}${junk}`, [other]));
+      const record = screen.getByRole<HTMLAnchorElement>('link', { name: other.displayName });
+      expect(record).toHaveAttribute('href', `/suppliers/SUP_1?${state}`);
+      directory.unmount();
+
+      mockCallGateway.mockResolvedValueOnce({ data: { ...DETAIL_WIRE, ...other } });
+      const detail = render(await readPage(record.href + junk, platform));
+      expect(panel().queryByRole('progressbar')).toBeNull();
+      const back = screen.getByRole<HTMLAnchorElement>('link', { name: returnLabel });
+      expect(back).toHaveAttribute('href', `/suppliers?${state}`);
+      detail.unmount();
+
+      render(await readDirectory(back.href, []));
+      expect(screen.getByText('در این صفحه تأمین‌کننده‌ای نیست')).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toHaveAttribute(
+        'href',
+        `/suppliers?${filters}&ctx=${pageContext(platform)}`,
+      );
+      expect(screen.queryByRole('link', { name: 'صفحه‌ی بعد' })).toBeNull();
+      const request = `${directoryPath}&${selection}`;
+      expectOwnerReads(request, detailPath, request);
+    });
+
+    it.each([
+      [
+        'status=ACTIVE&status=SUSPENDED&capability=GOODS_SUPPLY&cursor=c2',
+        'capability=GOODS_SUPPLY',
+      ],
+      ['status=ACTIVE&capability=CONTRACTING&capability=CONTRACTING&cursor=c2', 'status=ACTIVE'],
+      ['status=UNKNOWN&capability=OTHER&cursor=c2', ''],
+      ['cursor=c2&cursor=c3', ''],
+      ['status=ACTIVE&cursor=%2F%2Finvalid.test', 'status=ACTIVE'],
+      [`cursor=${'x'.repeat(513)}`, ''],
+    ])('sanitizes directory state on both routes for case %#', async (input, safe) => {
+      const ctx = `ctx=${pageContext(platform)}`;
+      const query = `?${input}&${ctx}&returnTo=https://invalid.test`;
+      const directory = render(await readDirectory('/suppliers' + query, [SUPPLIER]));
+      expect(screen.getByRole('link', { name: SUPPLIER.displayName })).toHaveAttribute(
+        'href',
+        `/suppliers/SUP_1?${safe ? safe + '&' : ''}${ctx}`,
+      );
+      directory.unmount();
+
+      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
+      render(await readPage('/suppliers/SUP_1' + query, platform));
+      expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute(
+        'href',
+        safe ? `/suppliers?${safe}&${ctx}` : '/suppliers',
+      );
+      expectOwnerReads(safe ? directoryPath + '&' + safe : directoryPath, detailPath);
+    });
+
+    it('ignores unbound filters and destinations on a direct record link', async () => {
+      mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
+      render(await readPage(`/suppliers/SUP_1?${selection}&returnTo=//invalid.test`, platform));
+      expect(screen.getByRole('heading', { name: SUPPLIER.displayName })).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute('href', '/suppliers');
+      expectOwnerReads(detailPath);
+    });
+
+    it('rejects duplicate context tags before any private read', async () => {
+      const tag = pageContext(owner);
+      render(await readPage(`/suppliers/SUP_1?${selection}&ctx=${tag}&ctx=${tag}`));
+      expectOwnerReads();
+      expect(mockReadUnresolved).not.toHaveBeenCalled();
+      expectNoPrivateRecord();
+    });
 
     async function failedDetailRead(): Promise<string> {
       mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(503, 'corr-detail-outage'));
@@ -706,7 +831,7 @@ describe('supplier reads from the response to the page', () => {
 
     it('rejects a switched organization before looking up the supplier or a pending write', async () => {
       const href = await failedDetailRead();
-      render(await readPage(href, switched));
+      render(await readPage(`${href}&${selection}`, switched));
       expectOwnerReads(detailPath);
       expect(mockReadUnresolved).toHaveBeenCalledTimes(1);
       expectNoPrivateRecord();
@@ -717,7 +842,7 @@ describe('supplier reads from the response to the page', () => {
       const href = await failedDetailRead();
       mockCallGateway.mockResolvedValueOnce({ data: DETAIL_WIRE });
       render(
-        await readPage(href, {
+        await readPage(`${href}&${selection}`, {
           ...owner,
           accessToken: actingAccessToken(owner.organizationId, ['SUPPLIER', 'AUDITOR']),
         }),

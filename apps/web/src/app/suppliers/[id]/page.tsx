@@ -13,11 +13,12 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
+import { supplierDirectoryParams } from '../supplier-directory';
 import { supplierRecordScope } from '../supplier-record-link';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
 import { actingScope } from '@/server/session-organization';
 import { NO_COMMANDS, supplierCommandsFor } from './SupplierCommands';
-import { pageContext, pageParamsWithContext } from '@/server/page-context';
+import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 
 /**
  * The `/suppliers/[id]` route — پرونده‌ی تأمین‌کننده (docs/16 § ۱۶٫۶).
@@ -45,7 +46,7 @@ export default async function SupplierPage({
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/suppliers/${id}`)}`);
   const { kind, params: query } = await pageParamsWithContext(session, searchParams);
 
-  // An old retry must not select a record or a pending write in a new organization.
+  // An old link must not select a record or a pending write in a new organization.
   const [record, unresolved] =
     kind === 'rejected'
       ? ([{ kind: 'NOT_FOUND' }, null] as const)
@@ -69,6 +70,10 @@ export default async function SupplierPage({
     result.kind !== 'NOT_FOUND' &&
     !(result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED);
   const performance = await fetchOwnPerformance(session, id, result);
+  const directoryHref =
+    kind === 'valid' && result.kind === 'OK'
+      ? pageHref(session, '/suppliers', supplierDirectoryParams(query))
+      : '/suppliers';
 
   return (
     <AppShell
@@ -83,7 +88,7 @@ export default async function SupplierPage({
     >
       <PageHeader title="پرونده‌ی تأمین‌کننده" description="صلاحیت‌ها، وضعیت و تاریخچه‌ی تعلیق." />
       <div className="mt-2">
-        <ButtonLink href="/suppliers" tone="quiet">
+        <ButtonLink href={directoryHref} tone="quiet">
           بازگشت به فهرست تأمین‌کنندگان
         </ButtonLink>
       </div>
