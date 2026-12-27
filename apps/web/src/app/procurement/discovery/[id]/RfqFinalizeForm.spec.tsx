@@ -1,12 +1,18 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 
 import { currentSession } from '@/server/current-session';
-import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import {
+  callGateway,
+  callGatewayWrite,
+  GatewayOutcomeUnknownError,
+  GatewayRequestError,
+} from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
-import type { BuyerEvaluation, RfqDetail } from '@/server/rfqs';
+import { rankedQuotationTag, type BuyerEvaluation, type RfqDetail } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
 import { rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
+import DiscoveryPage from '../page';
 import RfqPage from './page';
 import { RfqFinalizeForm } from './RfqFinalizeForm';
 import { checkFinalization, submitFinalization } from './evaluation-actions';
@@ -18,6 +24,9 @@ jest.mock('./evaluation-actions', () => ({
 
 jest.mock('next/navigation', () => ({
   ...jest.requireActual('next/navigation'),
+  notFound: () => {
+    throw new Error('not found');
+  },
   useRouter: () => ({ refresh: jest.fn() }),
   useSearchParams: () => new URLSearchParams(window.location.search),
 }));
@@ -66,6 +75,18 @@ const rfq: RfqDetail = {
 };
 const read = jest.mocked(callGateway);
 const originalUrl = window.location.href;
+const detailPath = '/procurement/discovery/' + rfq.id;
+
+function rankingHref(origin: Record<string, string> = {}): string {
+  const query = new URLSearchParams({
+    side: 'BUYER',
+    ...origin,
+    evaluation: '1',
+    ctx: pageContext(buyer),
+  });
+  return detailPath + '?' + query;
+}
+
 beforeEach(() => {
   Object.assign(process.env, {
     API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -93,12 +114,17 @@ it('replaces uncertain finalization with read-only checks of the original target
   check
     .mockResolvedValueOnce({ ...original, status: 'PENDING' })
     .mockResolvedValueOnce({ ...original, status: 'UNAVAILABLE' });
-  const view = render(<RfqFinalizeForm csrfToken="csrf" baseline="signed" />);
+  const props = { csrfToken: 'csrf', refreshHref: rankingHref() };
+  const view = render(<RfqFinalizeForm {...props} baseline="signed" />);
   function expectStatusCheckOnly(): void {
     expectNoFinalization();
     const action = screen.getByRole('button');
     expect(action).toHaveAccessibleName('بررسی وضعیت ارزیابی بدون ارسال دوباره');
     expect(action).toBeEnabled();
+    expect(screen.getByRole('link', { name: 'تازه‌سازی وضعیت ارزیابی' })).toHaveAttribute(
+      'href',
+      props.refreshHref,
+    );
     expect(view.container.querySelectorAll('form')).toHaveLength(1);
     expect(view.container.querySelector('[name="confirm"]')).toBeNull();
     expect(view.container).not.toHaveTextContent(/رتبه موقت|رتبه نهایی|ارزیابی نهایی شده است/);
@@ -109,7 +135,7 @@ it('replaces uncertain finalization with read-only checks of the original target
   const button = await screen.findByRole('button', { name: /بررسی وضعیت ارزیابی/ });
   expectStatusCheckOnly();
   expect(button.closest('form')).toHaveAttribute('dir', 'rtl');
-  view.rerender(<RfqFinalizeForm csrfToken="csrf" baseline="replacement" />);
+  view.rerender(<RfqFinalizeForm {...props} baseline="replacement" />);
   expectStatusCheckOnly();
   fireEvent.click(button);
   await screen.findByText(/هنوز نهایی نشده/);
@@ -157,23 +183,25 @@ function reply(data: RfqDetail | BuyerEvaluation): void {
   read.mockResolvedValueOnce({ data, correlationId: 'COR-test' });
 }
 
-async function refreshAfterReload(
-  detail: RfqDetail,
-  evaluation?: BuyerEvaluation | 503 | 403,
-): Promise<FormDataEntryValue | null> {
-  const query = new URLSearchParams({ side: 'BUYER', evaluation: '1', ctx: pageContext(buyer) });
-  const path = '/procurement/discovery/' + rfq.id + '?' + query.toString();
-  window.history.replaceState(null, '', path + '&ranked=saved#rfq-evaluation');
+async function openRanking(origin: Record<string, string>): Promise<ReturnType<typeof render>> {
+  const query = new URLSearchParams({
+    side: 'BUYER',
+    ...origin,
+    evaluation: '1',
+    ctx: pageContext(buyer),
+    ranked: rankedQuotationTag(rfq, 'QOT-2'),
+    returnTo: '/other',
+  });
+  window.history.replaceState(null, '', detailPath + '?' + query + '#rfq-evaluation');
   reply(rfq);
   reply(matrix);
   const view = await renderPage();
   expect(screen.getByText('QOT-1')).toBeVisible();
-  const confirm = screen.getByRole('checkbox');
-  const original = new FormData(confirm.closest('form')!).get('baseline');
-  expect(original).toBeTruthy();
+  return view;
+}
 
-  // The actual action must reject the stale CSRF before reaching the gateway.
-  jest.mocked(currentSession).mockResolvedValue(renewedBuyer);
+async function submitForRefresh(): Promise<HTMLAnchorElement> {
+  const confirm = screen.getByRole('checkbox');
   jest
     .mocked(submitFinalization)
     .mockImplementationOnce(
@@ -190,21 +218,40 @@ async function refreshAfterReload(
   expect(refresh.closest('form')).toBeNull();
   expect(screen.queryByRole('checkbox')).toBeNull();
   expect(screen.queryByText('نهایی کردن ارزیابی')).toBeNull();
+  return refresh;
+}
 
+function followLink(view: ReturnType<typeof render>, link: HTMLAnchorElement): URL {
   // jsdom cannot navigate. Only follow the link if React allowed the native GET.
   let destination = '';
   window.addEventListener(
     'click',
     (event) => {
-      if (!event.defaultPrevented) destination = refresh.href;
+      if (!event.defaultPrevented) destination = link.href;
       event.preventDefault();
     },
     { once: true },
   );
-  fireEvent.click(refresh);
-  expect(destination).toBe(window.location.origin + path);
+  fireEvent.click(link);
+  expect(destination).not.toBe('');
   view.unmount();
   window.history.replaceState(null, '', destination);
+  return new URL(destination);
+}
+
+async function refreshAfterReload(
+  detail: RfqDetail,
+  evaluation?: BuyerEvaluation | 503 | 403,
+): Promise<FormDataEntryValue | null> {
+  const origin = { status: 'EVALUATING', cursor: 'next-page' };
+  const view = await openRanking(origin);
+  const original = new FormData(screen.getByRole('checkbox').closest('form')!).get('baseline');
+  expect(original).toBeTruthy();
+
+  // The actual action must reject the stale CSRF before reaching the gateway.
+  jest.mocked(currentSession).mockResolvedValue(renewedBuyer);
+  const destination = followLink(view, await submitForRefresh());
+  expect(destination.href).toBe(window.location.origin + rankingHref(origin));
   reply(detail);
   if (typeof evaluation === 'number')
     read.mockRejectedValueOnce(new GatewayRequestError(evaluation, 'COR-test'));
@@ -231,6 +278,89 @@ function expectNoFinalization(): void {
   expect(screen.queryByRole('checkbox')).toBeNull();
   expect(screen.queryByText('نهایی کردن ارزیابی')).toBeNull();
 }
+
+it.each([
+  { status: 'invalid', cursor: 'discard' },
+  { status: 'EVALUATING', cursor: '  ' },
+])('drops the entire invalid queue origin %j on reload', async (origin) => {
+  const view = await openRanking(origin);
+  jest.mocked(currentSession).mockResolvedValue(renewedBuyer);
+  const destination = followLink(view, await submitForRefresh());
+  expect(destination.href).toBe(window.location.origin + rankingHref());
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['buyer', 'EVALUATING', 'بازگشت به استعلام‌های سازمان'],
+  ['aggregations', 'OPEN', 'بازگشت به خریدهای تجمیعی'],
+] as const)(
+  'returns to the filtered %s queue after a lost response and rechecks access',
+  async (view, status, backLabel) => {
+    const cursor = 'page+2&ranked=other#tail';
+    const origin: Record<string, string> =
+      view === 'buyer' ? { status, cursor } : { from: view, status, cursor };
+    const initial = await openRanking(origin);
+    jest
+      .mocked(callGatewayWrite)
+      .mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'COR-lost', 'TRANSPORT'));
+    const refresh = await submitForRefresh();
+    expect(screen.getByText(/COR-lost/)).toBeVisible();
+    expect(screen.queryByText(/ارزیابی نهایی شده است/)).toBeNull();
+    const rfqPath = '/v1/rfqs/' + rfq.id;
+    expect(callGatewayWrite).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: rfqPath + '/evaluate',
+        method: 'POST',
+        body: { expectedVersion: rfq.version },
+        credential: expect.objectContaining({ organizationId: buyer.organizationId }),
+        idempotencyKey: expect.any(String),
+      }),
+    );
+
+    const rankingUrl = followLink(initial, refresh);
+    const ctx = pageContext(buyer);
+    expect(rankingUrl.href).toBe(window.location.origin + rankingHref(origin));
+    reply({ ...rfq, status: 'EVALUATED', version: rfq.version + 1 });
+    reply(latest);
+    const ranking = await renderPage();
+    expectNoFinalization();
+    expect(screen.getByText('QOT-2')).toBeVisible();
+    expect(document.body).not.toHaveTextContent(/QOT-1|COR-lost|پنهان کردن جزئیات/);
+
+    const back = screen.getByRole<HTMLAnchorElement>('link', { name: backLabel });
+    const queueUrl = followLink(ranking, back);
+    const queueQuery = new URLSearchParams({ view, status, cursor, ctx });
+    expect(queueUrl.href).toBe(window.location.origin + '/procurement/discovery?' + queueQuery);
+    const queueProps = { searchParams: Promise.resolve(Object.fromEntries(queueUrl.searchParams)) };
+    read.mockResolvedValueOnce({
+      data: { items: [], nextCursor: null },
+      correlationId: 'COR-list',
+    });
+    const queue = render(await DiscoveryPage(queueProps));
+    expect(screen.getByRole('combobox')).toHaveValue(status);
+    queue.unmount();
+
+    jest.mocked(currentSession).mockResolvedValue({
+      ...buyer,
+      accessToken: actingAccessToken('ORG-A', ['SUPPLIER'], { rasta_uid: 'USR-test' }),
+    });
+    await expect(DiscoveryPage(queueProps)).rejects.toThrow('not found');
+    window.history.replaceState(null, '', rankingUrl.href);
+    await expect(renderPage()).rejects.toThrow('not found');
+    const listPath = view === 'buyer' ? '/v1/rfqs?side=BUYER&' : '/v1/aggregations?';
+    const filters = new URLSearchParams({ limit: '20', status, cursor });
+    expect(read.mock.calls.map(([request]) => request.path)).toEqual([
+      rfqPath,
+      rfqPath + '/evaluation',
+      rfqPath,
+      rfqPath + '/evaluation',
+      listPath + filters,
+    ]);
+    expect(submitFinalization).toHaveBeenCalledTimes(1);
+    expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+    expect(checkFinalization).not.toHaveBeenCalled();
+  },
+);
 
 it('shows only the current frozen ranking when another evaluator has finalized', async () => {
   await refreshAfterReload({ ...rfq, status: 'EVALUATED', version: rfq.version + 1 }, latest);
