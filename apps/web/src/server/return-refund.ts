@@ -21,7 +21,7 @@ import type { WebSession } from './session';
 import { readSettlementEvidence } from './settlement-evidence';
 import { fetchReturnReversal, type ReturnReversal } from './settlements';
 import { signPayload } from './signed-payload';
-import { fetchTransaction } from './transactions';
+import { fetchTransaction, type Transaction } from './transactions';
 
 type Outcome = ReturnReversal['outcome'];
 export type ReturnRefund =
@@ -32,7 +32,7 @@ export type ReturnRefund =
       readonly transactionHref?: string;
     });
 
-function canReadReturnCredit(roles: readonly string[]): boolean {
+export function canReadReturnCredit(roles: readonly string[]): boolean {
   return (
     canReadReturns(roles) &&
     rolesGuardAdmits(roles, SETTLEMENT_READ_ROLES) &&
@@ -124,10 +124,10 @@ function disposedValue(
 
 // A return reverses the original order transaction. Its cumulative status can
 // include other reversals, so even a small credit can belong to a full reversal.
-async function postedTransactionHref(
+async function postedTransaction(
   session: WebSession,
   record: ReturnReversal,
-): Promise<string | undefined> {
+): Promise<Transaction | undefined> {
   if (record.outcome.status !== 'APPLIED' || !provincePageEnabled('/transactions')) return;
   const result = await fetchTransaction(session, record.transactionId);
   if (result.kind !== 'OK') return;
@@ -151,22 +151,23 @@ async function postedTransactionHref(
     return;
 
   if ((await readSettlementEvidence(session, transaction)) !== 'VERIFIED') return;
-  return contextHref(
-    pageContext(session),
-    `/transactions/${encodeURIComponent(transaction.id)}`,
-    {},
-    { bindPath: true },
-  );
+  return transaction;
 }
 
-export async function readReturnRefund(
+export interface ReturnRefundEvidence {
+  readonly refund: ReturnRefund;
+  // Server-only comparison with the selected wallet row. Only refund goes to the UI.
+  readonly posting?: Pick<Transaction, 'settledAt' | 'netAmountMinor'>;
+}
+
+export async function readReturnRefundEvidence(
   session: WebSession,
   id: string,
   request: ReturnRequest,
   order: ReturnOrder | null,
   shipments: ShipmentAssessment | null,
   options?: { readonly includeTransaction: boolean },
-): Promise<ReturnRefund | null> {
+): Promise<ReturnRefundEvidence | null> {
   const caller = returnCallerOf(session);
   if (
     request.status !== 'RESOLVED' ||
@@ -177,7 +178,7 @@ export async function readReturnRefund(
   )
     return null;
 
-  const unavailable = { status: 'UNVERIFIED' } as const;
+  const unavailable = { refund: { status: 'UNVERIFIED' } } as const;
   if (request.id !== id || !order?.economicSettlementId || !order.economicTransactionId)
     return unavailable;
   const ceiling = disposedValue(request, order, shipments);
@@ -199,19 +200,35 @@ export async function readReturnRefund(
   )
     return unavailable;
   const { outcome } = record;
-  if (outcome.status !== 'APPLIED') return { status: outcome.status };
+  if (outcome.status !== 'APPLIED') return { refund: { status: outcome.status } };
   if (BigInt(outcome.grossMinor) > ceiling) return unavailable;
   // Only the detail page needs a destination. Its availability cannot change
   // the journal evidence or add transaction reads to order and list summaries.
-  const transactionHref = options?.includeTransaction
-    ? await postedTransactionHref(session, record)
+  const transaction = options?.includeTransaction
+    ? await postedTransaction(session, record)
     : undefined;
-  return {
+  const refund = {
     status: outcome.status,
     grossMinor: outcome.grossMinor,
     receivedValueMinor: ceiling.toString(),
-    ...(transactionHref ? { transactionHref } : {}),
+  } as const;
+  if (!transaction) return { refund };
+  const transactionHref = contextHref(
+    pageContext(session),
+    `/transactions/${encodeURIComponent(transaction.id)}`,
+    {},
+    { bindPath: true },
+  );
+  return {
+    refund: { ...refund, transactionHref },
+    posting: { netAmountMinor: transaction.netAmountMinor, settledAt: transaction.settledAt },
   };
+}
+
+export async function readReturnRefund(
+  ...args: Parameters<typeof readReturnRefundEvidence>
+): Promise<ReturnRefund | null> {
+  return (await readReturnRefundEvidence(...args))?.refund ?? null;
 }
 
 // Bound the extra reads on an order page. Never present a prefix as the total.
@@ -284,11 +301,25 @@ export interface OrderReturnCredit {
   readonly byRequest: ReadonlyMap<string, OrderReturnOutcome>;
 }
 
+/** A payment selected in the wallet must be the order owner's original posting. */
+export function matchesOrderPayment(order: ReturnOrder, payment: Transaction): boolean {
+  return (
+    order.id === payment.sourceReference &&
+    order.economicTransactionId === payment.id &&
+    order.economicSettlementId === payment.settlement?.id &&
+    order.buyerOrganizationId === payment.organizationId &&
+    order.supplierOrganizationId === payment.counterpartyOrganizationId &&
+    order.totalAmountMinor === payment.grossAmountMinor &&
+    order.currency === payment.currency
+  );
+}
+
 /** Publish rows and sum together only after verifying the entire order. */
 export async function readOrderReturnCredit(
   session: WebSession,
   orderId: string,
   requests: OrderReturnRequests,
+  payment?: Transaction,
 ): Promise<OrderReturnCredit | null> {
   if (!requests.complete || !requests.items.some((request) => request.status === 'RESOLVED'))
     return null;
@@ -301,6 +332,7 @@ export async function readOrderReturnCredit(
   if (result.kind !== 'OK') return null;
   const order = result.data;
   if (
+    (payment && !matchesOrderPayment(order, payment)) ||
     order.status !== 'COMPLETED' ||
     !order.completedAt ||
     order.buyerOrganizationId !== caller.organizationId ||

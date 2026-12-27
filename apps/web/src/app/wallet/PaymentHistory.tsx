@@ -1,6 +1,7 @@
 import type { JSX } from 'react';
 import { ContextField } from '@/app/ContextField';
-import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
+import { DemoModeNotice } from '@/app/DemoModeNotice';
+import { formatJalaliDateTime, formatMoney, IRR, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import type {
   PaymentDetail,
@@ -12,6 +13,7 @@ import type {
 import type { RefundPaymentFields } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
 import type { ReadResult, TransactionListQuery } from '@/server/wallet';
+import type { WalletRefundReview } from '@/server/wallet-return';
 import {
   Alert,
   Button,
@@ -20,6 +22,7 @@ import {
   ErrorState,
   Identifier,
   NoAccessState,
+  PageHeader,
   Section,
   TableScroll,
 } from '@/ui';
@@ -36,6 +39,67 @@ import {
 } from './transaction-navigation';
 
 const HISTORY = '/wallet#payment-history';
+
+export function OrderRefundReview({ review }: { review: WalletRefundReview | null }): JSX.Element {
+  return (
+    <>
+      <PageHeader
+        title="بررسی بازپرداخت سفارش"
+        actions={
+          <ButtonLink href="/wallet" tone="secondary" referrerPolicy="no-referrer">
+            بازگشت به کیف پول
+          </ButtonLink>
+        }
+      />
+      {review ? <DemoModeNotice mode="SIMULATED" /> : null}
+      <Section
+        headingId="payment-history"
+        title="وضعیت بازپرداخت به کیف پول"
+        description="این بررسی درخواست بازپرداخت تازه‌ای ثبت نمی‌کند."
+      >
+        {review ? (
+          <>
+            <p>
+              سفارش <Identifier>{review.orderId}</Identifier>
+            </p>
+            <p>
+              تراکنش پرداخت <Identifier>{review.transactionId}</Identifier>
+            </p>
+            <ul className="mt-4 space-y-3">
+              {review.rows.map(({ returnId, href, postedMinor }) => (
+                <li key={returnId} className="space-y-2 border-t border-border pt-3">
+                  <p>
+                    درخواست بازگشت کالا <Identifier>{returnId}</Identifier>
+                  </p>
+                  {postedMinor === null ? (
+                    <Alert>
+                      بازپرداخت در انتظار تصمیم است. مبلغ پس از تأیید سند برگشت در دفتر کل نمایش
+                      داده می‌شود.
+                    </Alert>
+                  ) : (
+                    <Alert tone="info">
+                      ثبت سند برگشت در دفتر کل تأیید شد. مبلغ{' '}
+                      <bdi>{formatMoney(postedMinor, IRR)}</bdi> به کیف پول خریدار برگشت.
+                    </Alert>
+                  )}
+                  <ButtonLink href={href} tone="secondary" referrerPolicy="no-referrer">
+                    مشاهدهٔ جزئیات بازگشت کالا
+                  </ButtonLink>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : (
+          <Alert tone="warning">
+            بازپرداختی برای این پرداخت قابل تأیید نیست. از فهرست تراکنش‌های کیف پول دوباره بررسی
+            کنید.
+          </Alert>
+        )}
+      </Section>
+    </>
+  );
+}
+
 type Progress = PaymentPage['items'][number]['progress'];
 const labels: Record<Progress, string> = {
   CREATED: 'درخواست افزایش موجودی ثبت شد',

@@ -30,7 +30,13 @@ import {
   mayReadRefundQueue,
   paymentRefundCaseLinks,
 } from '@/server/refund-reconciliation';
-import { PaymentHistory, reconcilePaymentHistory, selectedDetail } from './PaymentHistory';
+import { readWalletRefundReview, walletOrderReviews } from '@/server/wallet-return';
+import {
+  OrderRefundReview,
+  PaymentHistory,
+  reconcilePaymentHistory,
+  selectedDetail,
+} from './PaymentHistory';
 import { paymentHistoryParams, REVERSAL_VIEW } from './transaction-navigation';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
@@ -108,6 +114,17 @@ export default async function WalletPage({
     );
   }
 
+  // An order reversal is not a top-up refund. Never restore a submission or
+  // fall through to a different payment when this selection cannot be read.
+  if (params.walletRefund !== undefined) {
+    const disclosure = wallet.kind === 'OK' ? await fetchPaymentProvider(session) : null;
+    const review =
+      wallet.kind === 'OK' && disclosure?.kind === 'OK' && disclosure.data.simulated
+        ? await readWalletRefundReview(session, wallet.data, params)
+        : null;
+    return shell(<OrderRefundReview review={review} />);
+  }
+
   const [transactions, provider] = await Promise.all([
     fetchTransactions(session, query),
     fetchPaymentProvider(session),
@@ -181,6 +198,11 @@ export default async function WalletPage({
       holds={holds}
       transactions={transactions}
       paymentTransactions={paymentTransactions}
+      orderReviews={
+        scope !== 'rejected' && simulated && wallet.kind === 'OK' && transactions.kind === 'OK'
+          ? walletOrderReviews(session, wallet.data, transactions.data)
+          : undefined
+      }
       provider={provider}
       query={{ ...query, context }}
       csrfToken={session.csrfToken}

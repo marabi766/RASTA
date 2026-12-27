@@ -75,6 +75,7 @@ export interface WalletScreenProps {
   readonly holds: ReadResult<HoldsPage>;
   readonly transactions: ReadResult<TransactionPage>;
   readonly paymentTransactions?: readonly string[];
+  readonly orderReviews?: ReadonlyMap<string, string>;
   readonly provider: ReadResult<PaymentProviderDisclosure>;
   readonly scopeRejected?: boolean;
   readonly providerRetry?: {
@@ -297,14 +298,30 @@ function TransactionFilters({ query }: { query: InContext<TransactionListQuery> 
   );
 }
 
+function OrderReviewLink({ href }: { href?: string }): React.JSX.Element | null {
+  if (!href) return null;
+  return (
+    <Link
+      prefetch={false}
+      referrerPolicy="no-referrer"
+      href={href}
+      className="mt-1 block text-xs underline"
+    >
+      بررسی بازپرداخت سفارش
+    </Link>
+  );
+}
+
 function TransactionRows({
   page,
   query,
   paymentTransactions,
+  orderReviews,
 }: {
   page: TransactionPage;
   query: InContext<TransactionListQuery>;
   paymentTransactions?: readonly string[];
+  orderReviews?: ReadonlyMap<string, string>;
 }) {
   return (
     <>
@@ -350,6 +367,7 @@ function TransactionRows({
                       بررسی پرداخت و بازپرداخت
                     </Link>
                   )}
+                  <OrderReviewLink href={orderReviews?.get(transaction.id)} />
                 </td>
                 <td className="p-3">
                   {formatMoney(transaction.netAmountMinor)}
@@ -398,6 +416,7 @@ export function WalletScreen({
   holds,
   transactions,
   paymentTransactions,
+  orderReviews,
   provider,
   providerRetry,
   scopeRejected,
@@ -531,6 +550,7 @@ export function WalletScreen({
             page={transactions.data}
             query={query}
             paymentTransactions={paymentTransactions}
+            orderReviews={orderReviews}
           />
         ) : null}
       </Section>
