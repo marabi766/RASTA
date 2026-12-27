@@ -30,6 +30,8 @@ import { contextHref, type InContext } from '@/lib/page-context';
 import { isSupplierCursor, supplierDirectoryParams } from './supplier-directory';
 import { supplierRecordHref, type SupplierRecordScope } from './supplier-record-link';
 
+const HTTP_SERVER_ERROR_MIN = 500;
+
 /**
  * The supplier directory (docs/16 § ۱۶٫۶, `/suppliers`).
  *
@@ -209,11 +211,21 @@ function SuppliersBody({
   }
 
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
+    // The read adapter also reports 401 as UNAVAILABLE.
+    const canRetry = result.kind === 'MALFORMED' || result.status >= HTTP_SERVER_ERROR_MIN;
     return (
-      <ErrorState
-        description="فهرست تأمین‌کنندگان خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full"
+          description="فهرست تأمین‌کنندگان خوانده نشد."
+          correlationId={result.correlationId}
+        />
+        {canRetry ? (
+          <ButtonLink href={hrefWith(query, {})} tone="secondary" referrerPolicy="no-referrer">
+            تلاش دوباره برای دریافت فهرست تأمین‌کنندگان
+          </ButtonLink>
+        ) : null}
+      </div>
     );
   }
 
