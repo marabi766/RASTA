@@ -1997,13 +1997,65 @@ function ReceiptPairResult({
     () => undefined,
   );
   const number = (ref: string): string => toPersianDigits(String(references.indexOf(ref) + 1));
+  if (comparison.kind === 'PAIR_RETRY') {
+    return (
+      <>
+        <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
+        <Button
+          type="button"
+          tone="secondary"
+          onClick={() => startTransition(() => check(comparison.references))}
+        >
+          تلاش دوباره برای مقایسهٔ رسیدهای شمارهٔ {comparison.references.map(number).join(' و ')}
+          {policyLabel}
+        </Button>
+      </>
+    );
+  }
+  const verified =
+    comparison.kind === 'PARTIAL'
+      ? [{ receipt: comparison.receipt, reference: comparison.verified }]
+      : comparison.receipts.map((receipt, index) => ({
+          receipt,
+          reference: comparison.references[index],
+        }));
+  const saleActions = sale && (
+    <>
+      <p>
+        مقایسه با پیشنهادهای تازه، انتخاب فعلی را کنار می‌گذارد. برای شبیه‌سازی جدید باید پیشنهاد را
+        دوباره بررسی و جداگانه تأیید کنید. رسیدهای قبلی تغییر نمی‌کنند.
+      </p>
+      {verified.map(({ receipt, reference }) => {
+        if (!reference) return null;
+        const receiptNumber = number(reference);
+        return (
+          <Button
+            key={reference}
+            type="button"
+            tone="secondary"
+            onClick={() => {
+              if (findSaleReview(review, saleKey) !== sale) return;
+              void sale.refreshOffers({
+                origin: 'REVIEW',
+                previous: displayedTerms(receipt),
+                savedChoice: { references, number: receiptNumber },
+              });
+            }}
+          >
+            مقایسهٔ انتخاب رسید شمارهٔ {receiptNumber} ({samples[receipt.sample]}) با پیشنهادهای
+            تازه
+          </Button>
+        );
+      })}
+    </>
+  );
   if (comparison.kind === 'PARTIAL') {
     const [first, second] = comparison.references;
     const missing = comparison.verified === first ? second : first;
     return (
       <>
         <Alert tone="info">
-          فقط رسید شمارهٔ {number(comparison.verified)} تأیید شد. برای مقایسه، رسید شمارهٔ{' '}
+          فقط رسید شمارهٔ {number(comparison.verified)} تأیید شد. برای مقایسهٔ دو رسید، رسید شمارهٔ{' '}
           {number(missing)} را دوباره بررسی کنید.
         </Alert>
         <Button
@@ -2020,21 +2072,7 @@ function ReceiptPairResult({
           review={review}
           renewalHref={renewalHref}
         />
-      </>
-    );
-  }
-  if (comparison.kind === 'PAIR_RETRY') {
-    return (
-      <>
-        <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
-        <Button
-          type="button"
-          tone="secondary"
-          onClick={() => startTransition(() => check(comparison.references))}
-        >
-          تلاش دوباره برای مقایسهٔ رسیدهای شمارهٔ {comparison.references.map(number).join(' و ')}
-          {policyLabel}
-        </Button>
+        {saleActions}
       </>
     );
   }
@@ -2046,37 +2084,7 @@ function ReceiptPairResult({
         samples={samples}
         renewal={review.renewalPolicyId !== null}
       />
-      {sale && (
-        <>
-          <p>
-            مقایسه با پیشنهادهای تازه، انتخاب فعلی را کنار می‌گذارد. برای شبیه‌سازی جدید باید
-            پیشنهاد را دوباره بررسی و جداگانه تأیید کنید. رسیدهای قبلی تغییر نمی‌کنند.
-          </p>
-          {comparison.receipts.map((receipt, index) => {
-            const reference = comparison.references[index];
-            if (!reference) return null;
-            const receiptNumber = number(reference);
-            return (
-              <Button
-                key={reference}
-                type="button"
-                tone="secondary"
-                onClick={() => {
-                  if (findSaleReview(review, saleKey) !== sale) return;
-                  void sale.refreshOffers({
-                    origin: 'REVIEW',
-                    previous: displayedTerms(receipt),
-                    savedChoice: { references, number: receiptNumber },
-                  });
-                }}
-              >
-                مقایسهٔ انتخاب رسید شمارهٔ {receiptNumber} ({samples[receipt.sample]}) با پیشنهادهای
-                تازه
-              </Button>
-            );
-          })}
-        </>
-      )}
+      {saleActions}
       <RenewalPolicyVerification review={review} refresh={refresh} />
       <Button type="button" tone="secondary" onClick={() => startTransition(() => check(null))}>
         بستن مقایسهٔ رسیدها
