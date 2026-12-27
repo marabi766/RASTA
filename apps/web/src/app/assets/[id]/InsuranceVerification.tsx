@@ -28,6 +28,7 @@ import {
 import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
 
 type Refresh = NonNullable<InsurancePolicySummary['verificationRefresh']>;
+export type ReceiptRefresh = Refresh & { unavailableIssuance?: { comparison: string } };
 export type ReceiptScope = Pick<InsuranceReviewForm, 'assetId' | 'csrfToken' | 'renewalPolicyId'>;
 type FixtureResult = Extract<VerificationState, { kind: 'CHECKED' }>['result'];
 type State = VerificationState | { kind: 'PENDING'; previous: VerificationState | undefined };
@@ -374,7 +375,7 @@ export function RenewalPolicyVerification({
   refresh,
 }: {
   review: ReceiptScope;
-  refresh: Refresh | undefined;
+  refresh: ReceiptRefresh | undefined;
 }): ReactNode {
   if (
     !review.renewalPolicyId ||
@@ -387,28 +388,39 @@ export function RenewalPolicyVerification({
   ) {
     return null;
   }
-  return <FixtureStatus refresh={refresh} initial="اطلاعات نمونه در دسترس نیست." renewalReceipt />;
+  return (
+    <FixtureStatus
+      refresh={refresh}
+      initial={refresh.unavailableIssuance?.comparison ?? 'اطلاعات نمونه در دسترس نیست.'}
+      renewalReceipt={refresh.unavailableIssuance ? 'issuance' : 'fixture'}
+    />
+  );
 }
 
 export function FixtureStatus({
   refresh,
   initial,
   allowRetry = true,
-  renewalReceipt = false,
+  renewalReceipt,
 }: {
   allowRetry?: boolean;
-  renewalReceipt?: boolean;
+  renewalReceipt?: 'fixture' | 'issuance';
   refresh: Refresh;
   initial: string;
 }): ReactNode {
   const context = useContext(Verification);
   const state = context?.states.get(refresh.token);
   const result = fixtureResult(state);
-  const resolved = result === 'MATCH' || result === 'MISMATCH';
+  const checksIssuance = renewalReceipt === 'issuance';
+  const resolved =
+    (result === 'MATCH' || result === 'MISMATCH') &&
+    (!checksIssuance || issuanceResult('UNAVAILABLE', state) !== 'UNAVAILABLE');
   const label = resolved ? 'بررسی دوبارهٔ وضعیت نمونه' : 'بررسی دوبارهٔ نمونه';
-  const renewalLabel = resolved
-    ? 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی'
-    : 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی';
+  const renewalLabel = checksIssuance
+    ? 'بررسی دوبارهٔ صدور و نمونهٔ بیمه‌نامهٔ فعلی'
+    : resolved
+      ? 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی'
+      : 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی';
   const action = allowRetry && context && state?.kind !== 'REFUSED' && (
     <Button
       type="button"
@@ -434,7 +446,7 @@ export function FixtureStatus({
         <p className="text-content-muted">
           این مقایسه پوشش فعلی را تغییر نمی‌دهد و به معنی تأیید صدور یا تمدید بیمه‌نامه نیست.
         </p>
-        {state && (
+        {(checksIssuance || state) && (
           <div className="flex flex-col gap-2 border-t border-border pt-2">
             <p className="font-medium">مدرک صدور بیمه‌نامهٔ فعلی</p>
             <IssuanceEvidence initial="UNAVAILABLE" state={state} />
