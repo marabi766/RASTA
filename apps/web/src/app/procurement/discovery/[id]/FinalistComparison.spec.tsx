@@ -235,9 +235,15 @@ it('removes stale balances on invalid or cleared input and distinguishes zero fr
   expect(write).not.toHaveBeenCalled();
 });
 
-it.each([first, second])(
-  'opens and explicitly previews only the compared terms for $quotationId',
-  async (chosen) => {
+it.each([
+  { chosen: first, history: [] },
+  {
+    chosen: second,
+    history: [{ status: 'REJECTED', currentStepOrder: null, steps: [step], terms: null }],
+  },
+])(
+  'opens and explicitly previews only the compared terms for $chosen.quotationId',
+  async ({ chosen, history }) => {
     frozen();
     const comparison = render(await page());
     fireEvent.change(screen.getByRole('textbox', { name: ceilingLabel }), {
@@ -295,19 +301,34 @@ it.each([first, second])(
         steps: [step],
       },
     });
+    reply(rfq);
+    reply({ items: history });
     fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش مراحل تأیید' }));
     const preview = await screen.findByRole('region', { name: 'پیش‌نمایش تأیید خرید' });
     expect(preview.textContent).toContain(chosen.quotationId);
     expect(preview.textContent).toContain(chosen.supplierOrganizationId);
     expect(preview.textContent).toContain(formatMoney(chosen.unitPriceMinor));
     expect(preview.textContent).toContain(formatMoney(chosen.amountMinor));
-    expect(read.mock.calls.map(([call]) => call.path)).toEqual([...reads, ...reads, ...reads]);
+    const beforePost = [...reads, ...reads, ...reads];
+    expect(read.mock.calls.map(([call]) => call.path)).toEqual([
+      ...beforePost,
+      root,
+      root + '/purchase-order-approvals',
+    ]);
     expect(write).toHaveBeenCalledTimes(1);
-    expect(write.mock.calls[0][0]).toMatchObject({
+    const [postOrder] = write.mock.invocationCallOrder;
+    expect(postOrder).toBeGreaterThan(read.mock.invocationCallOrder[beforePost.length - 1]);
+    expect(postOrder).toBeLessThan(read.mock.invocationCallOrder[beforePost.length]);
+    const [post] = write.mock.calls[0];
+    expect(post).toMatchObject({
       method: 'POST',
       path: root + '/purchase-order/approval-preview',
       idempotencyKey: undefined,
-      body: { expectedVersion: rfq.version, quotationId: chosen.quotationId, justification },
+    });
+    expect(post.body).toEqual({
+      expectedVersion: rfq.version,
+      quotationId: chosen.quotationId,
+      justification,
     });
   },
 );
