@@ -211,7 +211,7 @@ const reservationDetailKey = Prisma.sql`d.organization_id = e.organization_id
   AND d.rule_id = rule.id`;
 
 const ulidSuffix = ULID_REGEX.source.slice(1);
-const frozenRuleIdSchema = z.string().regex(new RegExp(`^RWR_${ulidSuffix}`));
+export const frozenRuleIdSchema = z.string().regex(new RegExp(`^RWR_${ulidSuffix}`));
 
 /** One row per frozen purchase. The evaluation, reservation and grant are
  * keyed by source, so collapse verified settlements before joining them.
@@ -350,7 +350,7 @@ const orderPattern = `^${ID_PREFIXES.order}_${ulidSuffix}`;
 const settlementPattern = `^STL_${ulidSuffix}`;
 const reversalPattern = `^SRV_${ulidSuffix}`;
 const orderIdSchema = prefixedIdSchema(ID_PREFIXES.order);
-const reversalIdSchema = z.string().regex(new RegExp(reversalPattern));
+export const reversalIdSchema = z.string().regex(new RegExp(reversalPattern));
 const caseQuery = worklistQuery.extend({
   cursor: reversalIdSchema.optional(),
 });

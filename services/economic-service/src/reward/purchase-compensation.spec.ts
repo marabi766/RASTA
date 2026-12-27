@@ -1,0 +1,355 @@
+import { Test, type TestingModule } from '@nestjs/testing';
+import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { openRewardMemberApi } from '../../test/reward-member-api.fixture';
+import { LedgerService } from '../ledger/ledger.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { ENV } from '../tokens';
+import { WalletService } from '../wallet/wallet.service';
+import { RewardService } from './reward.service';
+
+const organizationId = 'ORG-TEST-BUYER';
+const userId = 'USR-TEST-BUYER';
+const principal = createSystemContext({
+  organizationId,
+  callerService: 'economic-service',
+  correlationId: 'test-compensation',
+});
+const request = { organizationId, reversalId: `SRV_${'1'.repeat(26)}` };
+const purchase = { orderId: `ORD_${'2'.repeat(26)}`, settlementId: `STL_${'3'.repeat(26)}` };
+const target = { ...purchase, reversalId: request.reversalId, status: 'APPLIED' };
+const grants = [7, 11].map((points, index) => ({
+  id: `RWD_${String(index + 4).repeat(26)}`,
+  ruleId: `RWR_${String(index + 6).repeat(26)}`,
+  userId,
+  points,
+}));
+const rules = grants.map(({ ruleId, points }) => ({ ruleId, reservedPoints: points }));
+const full = {
+  status: 'REVERSED',
+  cases: ['APPLIED', 'REJECTED'],
+  fullyReversed: true,
+  grants,
+  evaluation: { userId, rules },
+};
+const links = grants.map(({ id, points }) => ({
+  id,
+  reservedPoints: points,
+  ruleCount: rules.length,
+  compensationPoints: null,
+}));
+const levels = [
+  { id: 'low', status: 'ACTIVE', name: 'برنزی', minPoints: 1, rank: 1 },
+  { id: 'high', status: 'ACTIVE', name: 'نقره‌ای', minPoints: 20, rank: 2 },
+];
+
+describe('recovery of posted purchase points', () => {
+  const env = {
+    RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['parts', 'rewards'] },
+    MARKETPLACE_SERVICE_URL: 'https://marketplace.invalid',
+    ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+    INTERNAL_TOKEN_SECRET: 'x'.repeat(40),
+  };
+  const tx = {
+    $queryRaw: jest.fn(),
+    $executeRaw: jest.fn(),
+    rewardLevel: { findMany: jest.fn(), findFirst: jest.fn() },
+    rewardBalance: { update: jest.fn(), findUnique: jest.fn() },
+    reward: { findMany: jest.fn() },
+  };
+  const transaction = jest.fn();
+  const enqueue = jest.fn();
+  const audit = jest.fn();
+  let module: TestingModule;
+  let rewards: RewardService;
+  beforeAll(async () => {
+    module = await Test.createTestingModule({
+      providers: [
+        RewardService,
+        {
+          provide: PrismaService,
+          useValue: { transaction, client: { $transaction: transaction } },
+        },
+        { provide: LedgerService, useValue: { enqueue } },
+        { provide: WalletService, useValue: {} },
+        { provide: ENV, useValue: env },
+      ],
+    }).compile();
+    rewards = module.get(RewardService);
+  });
+  afterAll(async () => module.close());
+  beforeEach(() => {
+    jest.resetAllMocks();
+    env.ECONOMIC_PURCHASE_REWARD_MODE = 'POINTS';
+    transaction.mockImplementation((run: (client: typeof tx) => Promise<unknown>) => run(tx));
+    tx.rewardLevel.findMany.mockResolvedValue(levels);
+    tx.$executeRaw.mockResolvedValue(grants.length);
+    audit.mockResolvedValue(1);
+  });
+  function evidence(snapshot: unknown = full, matches: unknown = links, totalPoints = 23): void {
+    tx.$queryRaw
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([purchase])
+      .mockResolvedValueOnce([target])
+      .mockResolvedValueOnce([snapshot])
+      .mockResolvedValueOnce(matches)
+      .mockResolvedValueOnce([{ totalPoints, levelId: 'high' }]);
+  }
+  function reconcile(input: unknown = request): Promise<string> {
+    return runWithContext(principal, () => rewards.reconcilePurchaseReversal(input, audit));
+  }
+  function expectNoEffect(): void {
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
+    expect(tx.rewardBalance.update).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
+  }
+
+  it('offsets only the two immutable awards, preserves other points and demotes once', async () => {
+    evidence();
+    await expect(reconcile()).resolves.toBe('COMPENSATED');
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(tx.$executeRaw.mock.calls[0].slice(1)).toEqual([
+      organizationId,
+      'ORDER_COMPLETED',
+      purchase.orderId,
+      grants.map((g) => g.ruleId),
+      [7, 11],
+    ]);
+    expect(tx.rewardBalance.update).toHaveBeenCalledWith({
+      where: { organizationId_userId: { organizationId, userId } },
+      data: { totalPoints: 5, levelId: 'low', lifetimeCreditMinor: { increment: 0n } },
+    });
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        organizationId,
+        eventName: 'REWARD_LEVEL_CHANGED',
+        payload: expect.objectContaining({ userId, totalPoints: 5, from: 'نقره‌ای', to: 'برنزی' }),
+      }),
+    );
+    expect(audit).toHaveBeenCalledWith(tx, {
+      ...request,
+      ...purchase,
+      userId,
+      actor: 'economic-service',
+      correlationId: principal.correlationId,
+      grants,
+      points: 18,
+      totalPoints: 5,
+      previousLevelId: 'high',
+      levelId: 'low',
+      occurredAt: expect.any(String),
+    });
+  });
+
+  it('shows only the member’s net balance and original grants through /me after a refund', async () => {
+    const owner = { organizationId, userId };
+    const at = new Date('2026-03-01T00:00:00.000Z');
+    const balance = {
+      ...owner,
+      totalPoints: 23,
+      levelId: 'high',
+      lifetimeCreditMinor: 0n,
+      updatedAt: at,
+    };
+    const history = grants.map((grant) => ({
+      ...grant,
+      organizationId,
+      triggerEvent: 'ORDER_COMPLETED',
+      sourceReference: purchase.orderId,
+      creditAmountMinor: 0n,
+      currency: 'IRR',
+      monetised: false,
+      journalId: null,
+      grantedAt: at,
+    }));
+    function sameMember(row: typeof owner): boolean {
+      return row.organizationId === organizationId && row.userId === userId;
+    }
+    tx.rewardBalance.findUnique.mockImplementation(
+      ({ where }: { where: { organizationId_userId: typeof owner } }) =>
+        sameMember(where.organizationId_userId) ? balance : null,
+    );
+    tx.rewardLevel.findFirst.mockImplementation(({ where }: { where: { id: string } }) => ({
+      ...levels.find((level) => level.id === where.id),
+      organizationId,
+    }));
+    tx.reward.findMany.mockImplementation(({ where }: { where: typeof owner }) =>
+      sameMember(where) ? history : [],
+    );
+    tx.rewardBalance.update.mockImplementation(
+      ({ data }: { data: Pick<typeof balance, 'totalPoints' | 'levelId'> }) => {
+        balance.totalPoints = data.totalPoints;
+        balance.levelId = data.levelId;
+      },
+    );
+    const foreign = 'ORG-OTHER';
+    const api = await openRewardMemberApi(rewards, { buyer: organizationId, foreign, userId });
+    async function check(totalPoints: number, id: string): Promise<void> {
+      expect(await api.me('buyer')).toMatchObject({
+        balance: { ...owner, totalPoints, level: { id }, lifetimeCreditMinor: '0' },
+        rewards: grants,
+      });
+      expect(await api.me('foreign')).toEqual({ balance: null, rewards: [] });
+    }
+    try {
+      await expect(reconcile({ ...request, organizationId: foreign })).resolves.toBe(
+        'SOURCE_UNCONFIRMED',
+      );
+      evidence({ ...full, status: 'PARTIALLY_REVERSED', fullyReversed: false });
+      await expect(reconcile()).resolves.toBe('PARTIALLY_APPLIED');
+      expectNoEffect();
+      await check(23, 'high');
+      tx.$queryRaw.mockReset();
+      evidence();
+      await expect(reconcile()).resolves.toBe('COMPENSATED');
+      await check(5, 'low');
+      evidence(
+        full,
+        links.map((link) => ({ ...link, compensationPoints: -link.reservedPoints })),
+      );
+      await expect(reconcile()).resolves.toBe('ALREADY_COMPENSATED');
+      await check(5, 'low');
+      expect(audit).toHaveBeenCalledTimes(1);
+    } finally {
+      await api.close();
+    }
+  });
+
+  it('clears the last level and ignores an unposted reservation', async () => {
+    evidence({ ...full, grants: [grants[0]] }, [links[0]], 7);
+    tx.$executeRaw.mockResolvedValue(1);
+    await expect(reconcile()).resolves.toBe('COMPENSATED');
+    expect(tx.rewardBalance.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ totalPoints: 0, levelId: null }),
+      }),
+    );
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(audit).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({ points: 7, previousLevelId: 'high', levelId: null }),
+    );
+  });
+
+  it('applies only the remaining grant when a sibling already offset one', async () => {
+    evidence(full, [{ ...links[0], compensationPoints: -7 }, links[1]]);
+    tx.$executeRaw.mockResolvedValue(1);
+    await expect(reconcile()).resolves.toBe('COMPENSATED');
+    expect(audit).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({ grants: [grants[1]], totalPoints: 12 }),
+    );
+  });
+
+  it.each([
+    [
+      'partial coverage',
+      { ...full, status: 'PARTIALLY_REVERSED', fullyReversed: false },
+      links,
+      'PARTIALLY_APPLIED',
+    ],
+    ['reservations alone', { ...full, grants: [] }, [], 'NO_GRANTS'],
+    [
+      'duplicate or sibling case',
+      full,
+      links.map((l) => ({ ...l, compensationPoints: -l.reservedPoints })),
+      'ALREADY_COMPENSATED',
+    ],
+  ] as const)('leaves %s unchanged', async (_label, snapshot, matches, result) => {
+    evidence(snapshot, matches);
+    await expect(reconcile()).resolves.toBe(result);
+    expectNoEffect();
+  });
+
+  it.each([
+    ['pending case', { ...full, cases: ['APPLIED', 'OPEN'] }, links],
+    ['ambiguous coverage', { ...full, fullyReversed: false }, links],
+    ['unfrozen award', { ...full, evaluation: null }, links],
+    ['different member', { ...full, evaluation: { userId: 'USR-OTHER', rules } }, links],
+    ['changed award', { ...full, grants: [{ ...grants[0], points: 8 }, grants[1]] }, links],
+    ['missing detail', { ...full, evaluation: { userId, rules: [rules[0]] } }, links],
+    ['filtered non-points award', { ...full, grants: [grants[1]] }, links],
+    ['stale period', full, [{ ...links[0], reservedPoints: null }, links[1]]],
+    ['inconsistent offset', full, [{ ...links[0], compensationPoints: -1 }, links[1]]],
+  ] as const)('refuses the whole correction on %s', async (_label, snapshot, matches) => {
+    evidence(snapshot, matches);
+    await expect(reconcile()).resolves.toBe('SOURCE_UNCONFIRMED');
+    expectNoEffect();
+  });
+
+  it('refuses an absent, foreign or mismatched case and insufficient points', async () => {
+    for (const cases of [
+      [],
+      [{ ...target, status: 'OPEN' }],
+      [{ ...target, orderId: `ORD_${'8'.repeat(26)}` }],
+    ]) {
+      tx.$queryRaw
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([purchase])
+        .mockResolvedValueOnce(cases);
+      await expect(reconcile()).resolves.toBe('SOURCE_UNCONFIRMED');
+    }
+    evidence(full, links, 17);
+    await expect(reconcile()).resolves.toBe('SOURCE_UNCONFIRMED');
+    expectNoEffect();
+  });
+
+  it('requires a unique settlement for the whole order, even with an exact case', async () => {
+    tx.$queryRaw
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([purchase])
+      .mockResolvedValueOnce([target])
+      .mockResolvedValueOnce([]);
+    await expect(reconcile()).resolves.toBe('SOURCE_UNCONFIRMED');
+    const filter = tx.$queryRaw.mock.calls[3][1] as { values: unknown[] };
+    expect(filter.values).toContain(purchase.orderId);
+    expect(filter.values).not.toContain(purchase.settlementId);
+    expectNoEffect();
+  });
+
+  it('requires economic SYSTEM, a bound tenant and only an exact case key before any reads', async () => {
+    await expect(rewards.reconcilePurchaseReversal(request, audit)).resolves.toBe(
+      'SOURCE_UNCONFIRMED',
+    );
+    for (const caller of [
+      { ...principal, organizationId: 'ORG-OTHER' },
+      { ...principal, callerService: 'marketplace-service' },
+      { ...principal, roles: [] },
+      { ...principal, authType: 'USER' as const },
+    ]) {
+      await expect(
+        runWithContext(caller, () => rewards.reconcilePurchaseReversal(request, audit)),
+      ).resolves.toBe('SOURCE_UNCONFIRMED');
+    }
+    await expect(reconcile({ ...request, points: 1 })).resolves.toBe('SOURCE_UNCONFIRMED');
+    await expect(reconcile({ ...request, reversalId: purchase.orderId })).resolves.toBe(
+      'SOURCE_UNCONFIRMED',
+    );
+    env.ECONOMIC_PURCHASE_REWARD_MODE = 'DISABLED';
+    await expect(reconcile()).resolves.toBe('DISABLED');
+    expect(transaction).not.toHaveBeenCalled();
+    expectNoEffect();
+  });
+
+  it.each(['conflict', 'outbox', 'audit', 'missing audit row', 'commit'])(
+    'does not acknowledge a failed %s',
+    async (step) => {
+      evidence();
+      const failure = new Error('private upstream details');
+      if (step === 'conflict') tx.$executeRaw.mockResolvedValue(1);
+      if (step === 'outbox') enqueue.mockRejectedValue(failure);
+      if (step === 'audit') audit.mockRejectedValue(failure);
+      if (step === 'missing audit row') audit.mockResolvedValue(0);
+      if (step === 'commit')
+        transaction.mockImplementation(async (run: (client: typeof tx) => Promise<unknown>) => {
+          await run(tx);
+          throw failure;
+        });
+      await expect(reconcile()).resolves.toBe('UPSTREAM_UNAVAILABLE');
+      if (step === 'conflict') expect(tx.rewardBalance.update).not.toHaveBeenCalled();
+      if (step === 'outbox') expect(audit).not.toHaveBeenCalled();
+    },
+  );
+});

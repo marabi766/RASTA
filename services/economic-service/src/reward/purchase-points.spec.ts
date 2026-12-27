@@ -1,6 +1,12 @@
+import { Test } from '@nestjs/testing';
 import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
-import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { LedgerService } from '../ledger/ledger.service';
+import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import { SourceFactsClient } from '../provenance/source-facts.client';
+import { ENV } from '../tokens';
+import { WalletService } from '../wallet/wallet.service';
 import { decidePurchasePoints, type PurchasePointsReader } from './purchase-points';
+import { RewardService } from './reward.service';
 import { reservePurchasePoints } from './purchase-reservation';
 import { PurchaseReservationRepository } from './purchase-reservation.repository';
 import { previewPurchasePoints, previewPurchasePointsBreakdown } from './purchase-preview';
@@ -212,6 +218,7 @@ describe('purchase settlement reader and composed preview', () => {
         },
       };
       return {
+        db,
         marketplace,
         tx,
         onReserved,
@@ -222,6 +229,60 @@ describe('purchase settlement reader and composed preview', () => {
           ),
       };
     }
+
+    it('freezes a verified POINTS decision without posting, levelling up or emitting a grant', async () => {
+      const { db, tx, rollback } = reservationFixture();
+      const enqueue = jest.fn();
+      const module = await Test.createTestingModule({
+        providers: [
+          RewardService,
+          { provide: PrismaService, useValue: db },
+          { provide: LedgerService, useValue: { enqueue } },
+          { provide: WalletService, useValue: {} },
+          {
+            provide: ENV,
+            useValue: {
+              RASTA_PROVINCE_PROFILE: profile,
+              MARKETPLACE_SERVICE_URL: 'https://marketplace.invalid',
+              ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+              INTERNAL_TOKEN_SECRET: 'x'.repeat(40),
+            },
+          },
+        ],
+      }).compile();
+      const owner = jest.spyOn(SourceFactsClient.prototype, 'order').mockResolvedValue({
+        ...order,
+        status: 'COMPLETED',
+        currency: 'IRR',
+        returnClear: true,
+      });
+      try {
+        const rewards = module.get(RewardService);
+        expect(rewards.purchasePostingAvailable).toBe(false);
+        await expect(
+          runWithContext(principal, () => rewards.processOrderRewards(event)),
+        ).resolves.toMatchObject({
+          eligible: true,
+          userId: placedBy,
+          candidates: [{ ruleId: rule.id, points: 15 }],
+        });
+        expect(owner).toHaveBeenCalledWith(buyer, orderId);
+        expect(tx.$executeRaw).toHaveBeenCalledTimes(3);
+        expect(tx.$executeRaw.mock.calls[2].slice(1)).toEqual([
+          buyer,
+          event.eventName,
+          orderId,
+          [rule.id],
+          [15],
+          ['2026-03'],
+        ]);
+        expect(rollback).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+      } finally {
+        owner.mockRestore();
+        await module.close();
+      }
+    });
 
     it.each([
       [0n, 0n, 15],
