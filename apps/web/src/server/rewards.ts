@@ -974,7 +974,9 @@ export async function lookupPurchaseStatement(
     : { kind: 'missing' };
 }
 
-const historyPurpose = 'reward-personal-purchase-history';
+const historySortDir = 'desc';
+// Resuming an ascending page in reverse would repeat purchases.
+const historyPurpose = 'reward-personal-purchase-history-' + historySortDir;
 const statementPurpose = 'reward-personal-purchase-statement';
 const historyLimit = 5;
 const historyItem = statementTotals.safeExtend({ orderId: purchaseOrderId });
@@ -1087,7 +1089,7 @@ export async function readPurchaseHistory(form: FormData): Promise<PurchaseHisto
     method: 'POST',
     path: '/v1/rewards/me/purchase/history',
     idempotency: 'NONE',
-    body: cursor ? { limit: historyLimit, cursor } : { limit: historyLimit },
+    body: { limit: historyLimit, sortDir: historySortDir, ...(cursor && { cursor }) },
     schema: historyResponse,
     mapping: { paths: {}, fallback: 'دریافت سابقهٔ آزمایشی خرید انجام نشد.' },
   });
