@@ -1151,12 +1151,17 @@ function PreviousComparison({
   previous,
   samples,
   result,
+  selected,
+  onSelect,
 }: {
   previous: ComparisonSnapshot;
   samples: Labels;
   result?: ComparisonState;
+  selected?: boolean;
+  onSelect?: (id: keyof Labels) => void;
 }): ReactElement {
   const fresh = result?.kind === 'COMPARISON' ? result.quote : undefined;
+  const counterpart = fresh?.offers[previous.sample];
   const shifted = fresh && coverageDateChange(previous.window, fresh.window);
   const changedCoverage = fresh && previous.window.coverage !== fresh.window.coverage;
   const label = samples[previous.sample];
@@ -1234,10 +1239,27 @@ function PreviousComparison({
                 </p>
               ),
           )}
+          {counterpart?.status === 'AVAILABLE' && !onSelect && (
+            <p>پیشنهاد تازهٔ {label} در حال حاضر قابل انتخاب نیست.</p>
+          )}
+          {onSelect && counterpart?.status === 'AVAILABLE' && !compared && (
+            <p>
+              حق بیمهٔ تازهٔ {label} {formatMoney(counterpart.premiumMinor)}، فرانشیز تازه{' '}
+              {formatMoney(counterpart.deductibleMinor)}
+            </p>
+          )}
           <p>
             ملاک بررسی، پیشنهادهای تازهٔ همین بخش است. با دریافت پیشنهادها، مبلغی پرداخت نمی‌شود و
-            پوششی ایجاد نمی‌شود.
+            پوششی ایجاد نمی‌شود. شبیه‌سازی پس از بررسی به تأیید جداگانهٔ شما نیاز دارد.
           </p>
+          {onSelect &&
+            (selected ? (
+              <p role="status">پیشنهاد تازهٔ {label} انتخاب شده است.</p>
+            ) : (
+              <Button type="button" tone="secondary" onClick={() => onSelect(previous.sample)}>
+                انتخاب پیشنهاد تازهٔ {label} برای بررسی
+              </Button>
+            ))}
         </>
       )}
     </section>
@@ -2701,6 +2723,8 @@ function OfferReview({
             previous={refreshed.previous}
             samples={samples}
             result={refreshed.result}
+            selected={selected === refreshed.previous.sample}
+            {...(choices.includes(refreshed.previous.sample) && { onSelect: select })}
           />
         )}
         {expired && (expired.kind !== 'CHANGED' || !expired.repricing) && (
