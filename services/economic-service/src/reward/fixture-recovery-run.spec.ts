@@ -408,18 +408,81 @@ describe('bounded tenant fixture recovery', () => {
       }),
   );
 
-  it('withholds partial results on a later store refusal and safely replays from the start', () =>
+  it('advances issuances across a synchronous purchase failure and a lost compensation reply', () =>
     runWithContext(system, async () => {
       const fixture = await setup(backlog);
-      const { recovery, issuances } = fixture;
-      const readPage = issuances.reconcileTenant.bind(issuances);
-      const pages = jest
+      const { recovery, purchases, issuances } = fixture;
+      const scan = purchases.reconcileTenant.bind(purchases);
+      const reads = jest
+        .spyOn(purchases, 'reconcileTenant')
+        .mockImplementationOnce(() => {
+          throw new Error('private purchase failure');
+        })
+        .mockImplementationOnce(async (input) => {
+          await scan(input);
+          throw new Error('private purchase reply');
+        });
+      let position: unknown = { ...start, purchaseLimit: 2 };
+      for (const { award } of rows) {
+        const paused = await recovery.runTenant(position, asOf, 3);
+        expect(paused).toMatchObject({
+          stopReason: 'RETRY',
+          pages: [
+            {
+              purchases: null,
+              issuances: [{ issuanceId: award.issuanceId, addedPoints: -points }],
+            },
+          ],
+          next: {
+            organizationId,
+            purchases: { limit: 2 },
+            issuances: { cursor: award.issuanceId, limit: 1 },
+          },
+        });
+        position = paused?.next;
+      }
+      expect(reads).toHaveBeenCalledTimes(2);
+      const fresh = new RewardFixtureRecovery(purchases, issuances);
+      const restored = fresh.restore(tenant, roundTrip(recovery.checkpoint(position)));
+      const resumed = await fresh.runTenant(restored, asOf, 2);
+      expect(resumed?.stopReason).toBe('EXHAUSTED');
+      expect(resumed?.pages[0].purchases).toMatchObject(
+        rows.map(() => ({ status: 'ALREADY_COMPENSATED', compensatedGrants: 0 })),
+      );
+      expectRecovered(fixture);
+    }));
+
+  it('keeps the input recoverable when both scans fail and replays a lost issuance reply once', () =>
+    runWithContext(system, async () => {
+      const fixture = await setup(backlog);
+      const { recovery, purchases, issuances } = fixture;
+      const first = await recovery.reconcileTenant(start, asOf);
+      const saved = recovery.checkpoint(first?.next);
+      jest.spyOn(purchases, 'reconcileTenant').mockResolvedValueOnce(null);
+      const scan = issuances.reconcileTenant.bind(issuances);
+      jest
         .spyOn(issuances, 'reconcileTenant')
-        .mockImplementationOnce(readPage)
-        .mockResolvedValueOnce(null);
-      expect(await recovery.runTenant(start, asOf, 3)).toBeNull();
-      expect(pages).toHaveBeenCalledTimes(2);
-      expect((await recovery.runTenant(start, asOf, 3))?.stopReason).toBe('EXHAUSTED');
+        .mockRejectedValueOnce(new Error('private issuance failure'))
+        .mockImplementationOnce(async (input, cutoff) => {
+          await scan(input, cutoff);
+          throw new Error('private issuance reply');
+        });
+      const save = jest.fn();
+      expect(await recovery.runTenant(first?.next, asOf, 2, save)).toBeNull();
+      expect(save).not.toHaveBeenCalled();
+      expect(recovery.checkpoint(first?.next)).toStrictEqual(saved);
+      const paused = await recovery.reconcileTenant(first?.next, asOf);
+      expect(paused).toMatchObject({
+        purchases: [{ orderId: rows[1].purchase.orderId, compensatedGrants: 1 }],
+        issuances: null,
+        next: {
+          purchases: { cursor: rows[1].purchase.orderId, limit: 1 },
+          issuances: first?.next?.issuances,
+        },
+      });
+      const resumed = await recovery.runTenant(paused?.next, asOf, 2);
+      expect(resumed?.stopReason).toBe('EXHAUSTED');
+      expect(resumed?.pages[0].issuances).toMatchObject([{ status: 'REPLAY', addedPoints: 0 }]);
       expectRecovered(fixture);
     }));
 
@@ -1472,29 +1535,71 @@ describe('durable retained delivery and bounded compensation', () => {
       expectCompensatedOnce(fixture);
     }));
 
-  it('commits page one before an interrupted second page and lets only one restart finish', () =>
-    runWithContext(system, async () => {
-      const fixture = missedAwards();
-      const { batch, recovery, purchases } = fixture;
-      const journal = new RewardFixtureJournal(open(), env);
-      const reconcile = purchases.reconcileTenant.bind(purchases);
-      jest
-        .spyOn(purchases, 'reconcileTenant')
-        .mockImplementationOnce(reconcile)
-        .mockResolvedValueOnce(null);
-      expect(journal.stage(batch, asOf)).toBe(true);
-      expect(await journal.run(tenant, recovery, 2)).toBeNull();
-      expectPosition(
-        { cursor: rows[0].purchase.orderId, limit: 1 },
-        { cursor: rows[0].award.issuanceId, limit: 1 },
-      );
-      const attempts = await Promise.all([restart(fixture, 1), restart(fixture, 1)]);
-      expect(attempts.filter((attempt) => attempt?.scan?.stopReason === 'EXHAUSTED')).toHaveLength(
-        1,
-      );
-      expect(attempts).toContain(null);
-      expectCompensatedOnce(fixture);
-    }));
+  it.each(['purchases', 'issuances'] as const)(
+    'pins only the refused second page of %s and lets only one restart finish',
+    (refused) =>
+      runWithContext(system, async () => {
+        const fixture = missedAwards();
+        const { batch, recovery, purchases, issuances, histories } = fixture;
+        const journal = new RewardFixtureJournal(open(), env);
+        const orderFailed = refused === 'purchases';
+        if (orderFailed) {
+          const scan = purchases.reconcileTenant.bind(purchases);
+          jest
+            .spyOn(purchases, 'reconcileTenant')
+            .mockImplementationOnce(scan)
+            .mockResolvedValueOnce(null);
+        } else {
+          const scan = issuances.reconcileTenant.bind(issuances);
+          jest
+            .spyOn(issuances, 'reconcileTenant')
+            .mockImplementationOnce(scan)
+            .mockResolvedValueOnce(null);
+        }
+        expect(journal.stage(batch, asOf)).toBe(true);
+        const order = [{ compensatedGrants: 1 }];
+        const award = [{ addedPoints: -points }];
+        expect(await journal.run(tenant, recovery, 2)).toMatchObject({
+          delivery: {
+            purchases: rows.map(() => ({ addedPoints: points })),
+            issuances: rows.map(() => ({ status: 'SIMULATED', addedPoints: points })),
+          },
+          scan: {
+            stopReason: 'RETRY',
+            pages: [
+              { purchases: order, issuances: award },
+              { purchases: orderFailed ? null : order, issuances: orderFailed ? award : null },
+            ],
+          },
+        });
+        expectPosition(
+          orderFailed ? { cursor: rows[0].purchase.orderId, limit: 1 } : null,
+          orderFailed ? null : { cursor: rows[0].award.issuanceId, limit: 1 },
+        );
+        const posted = histories();
+        expect(posted.orders.map((item) => item.originalPoints)).toEqual(
+          rows.map(() => String(points)),
+        );
+        expect(posted.awards?.map((item) => item.originalPoints)).toEqual(rows.map(() => points));
+        const restored = reopenHistories(fixture);
+        const exhausted = orderFailed
+          ? jest.spyOn(restored.issuances, 'reconcileTenant')
+          : jest.spyOn(restored.purchases, 'reconcileTenant');
+        const attempts = await Promise.all([restart(restored, 1), restart(restored, 1)]);
+        expect(attempts).toContain(null);
+        expect(attempts.find((attempt) => attempt)).toMatchObject({
+          delivery: null,
+          scan: {
+            stopReason: 'EXHAUSTED',
+            pages: [
+              { purchases: orderFailed ? order : null, issuances: orderFailed ? null : award },
+            ],
+          },
+        });
+        expect(exhausted).not.toHaveBeenCalled();
+        expectCompensatedOnce(restored);
+      }),
+  );
 
   it('pins partial refunds across restarts without blocking or repeating revoked issuance offsets', () =>
     runWithContext(system, async () => {
