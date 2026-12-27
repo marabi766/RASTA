@@ -1,17 +1,21 @@
 import { Injectable, type OnApplicationShutdown } from '@nestjs/common';
 import type { EventEnvelope } from '@rasta/contracts';
-import type {
-  EventConsumer,
-  EventDelivery,
-  HandlerOutcome,
-  OutboxStopOptions,
+import {
+  createSystemContext,
+  runWithContext,
+  tryGetContext,
+  type EventConsumer,
+  type EventDelivery,
+  type HandlerOutcome,
+  type OutboxStopOptions,
 } from '@rasta/nest-common';
+import { SERVICE_NAME } from '../config/env';
 // Type-only: this provider is built by an explicit `useFactory` in
 // `app.module.ts`, so no constructor parameter doubles as an injection token.
 import type { NotificationRepository } from '../notification/notification.repository';
 import type { ScrubbedLogger } from '../logging/scrub';
 import { rulesForProfile, type ActiveRules } from '../rules/rules';
-import { decideIntake, PoisonEventError, type IntakeDecision } from './intake';
+import { decideIntake, POISON_REASONS, PoisonEventError, type IntakeDecision } from './intake';
 import {
   notificationContextKeysDroppedTotal,
   notificationDedupedTotal,
@@ -92,6 +96,20 @@ export class DispatcherConsumer implements OnApplicationShutdown {
     let decision: IntakeDecision;
     try {
       decision = decideIntake(envelope, delivery, this.rules);
+      if (decision.kind === 'INTENT' && decision.rule.recipientOrganizationId) {
+        const source = tryGetContext();
+        if (
+          source?.authType !== 'SERVICE' ||
+          !source.roles.includes('SYSTEM') ||
+          source.callerService !== envelope.producer ||
+          source.organizationId !== envelope.tenantId
+        ) {
+          throw new PoisonEventError(
+            POISON_REASONS.TENANT_MISMATCH,
+            `${envelope.eventName} ${envelope.eventId} source context mismatch`,
+          );
+        }
+      }
     } catch (error) {
       if (error instanceof PoisonEventError) {
         notificationPoisonEventsTotal.inc({ reason: error.reason });
@@ -113,7 +131,19 @@ export class DispatcherConsumer implements OnApplicationShutdown {
       );
     }
 
-    const outcome = await this.repository.ingest(intent, this.dedupeRetentionDays);
+    // Keep the tenant guard active for the supplier write and restore the
+    // originating consumer context as soon as the transaction returns.
+    const ingest = () => this.repository.ingest(intent, this.dedupeRetentionDays);
+    const outcome = rule.recipientOrganizationId
+      ? await runWithContext(
+          createSystemContext({
+            correlationId: intent.correlationId,
+            organizationId: intent.organizationId,
+            callerService: SERVICE_NAME,
+          }),
+          ingest,
+        )
+      : await ingest();
 
     switch (outcome.kind) {
       case 'CREATED':

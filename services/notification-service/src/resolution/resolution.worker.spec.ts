@@ -1,4 +1,5 @@
 import { offerPublished } from '../../test/offer-published';
+import { reviewSubmitted } from '../../test/review-submitted';
 import { randomBytes } from 'node:crypto';
 import { registry } from '@rasta/observability';
 import { InternalTokenService, tryGetContext } from '@rasta/nest-common';
@@ -297,15 +298,17 @@ describe('supplier notice recipients', () => {
     SUPPLIER_REINSTATED: 'تعلیق تأمین‌کننده رفع شد',
   };
 
+  const receiptEvents = { OFFER_PUBLISHED: offerPublished, REVIEW_SUBMITTED: reviewSubmitted };
+
   function setup(
-    name: (typeof supplierTransitions)[number] | 'OFFER_PUBLISHED',
+    name: (typeof supplierTransitions)[number] | keyof typeof receiptEvents,
     localRoles: string[],
     failFirst = false,
   ) {
     const decision =
-      name === 'OFFER_PUBLISHED'
+      name === 'OFFER_PUBLISHED' || name === 'REVIEW_SUBMITTED'
         ? decideIntake(
-            offerPublished(affected),
+            receiptEvents[name](affected),
             { topic: 'rasta.marketplace.v1', partition: 0 },
             RULES_BY_EVENT,
           )
@@ -342,9 +345,10 @@ describe('supplier notice recipients', () => {
     return { worker, repo, row, scopes, resolve };
   }
 
-  it('retries publication only for active sellers in the signed organization', async () => {
+  const sellerEvents = ['OFFER_PUBLISHED', 'REVIEW_SUBMITTED'] as const;
+  it.each(sellerEvents)('retries %s for active sellers in the signed tenant', async (name) => {
     const sellers = ['ORGANIZATION_ADMIN', 'SUPPLIER'];
-    const { worker, repo, row, scopes, resolve } = setup('OFFER_PUBLISHED', roles, true);
+    const { worker, repo, row, scopes, resolve } = setup(name, roles, true);
     await worker.tick();
     expect(repo.deferred).toMatchObject([{ id: row.id, errorClass: 'REFUSED' }]);
     expect(repo.dispatched).toEqual([]);
@@ -363,7 +367,12 @@ describe('supplier notice recipients', () => {
       {
         recipients: sellers.map((role) => ({ userId: role, role, email: null })),
         emailTemplate: null,
-        rendered: { actionPath: '/marketplace/offers' },
+        rendered: {
+          actionPath:
+            name === 'OFFER_PUBLISHED'
+              ? '/marketplace/offers'
+              : '/orders/' + row.sourcePartitionKey,
+        },
       },
     ]);
   });

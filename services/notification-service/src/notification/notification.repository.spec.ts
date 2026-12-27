@@ -1,7 +1,12 @@
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
-import { createSystemContext, EventConsumer, runWithContext } from '@rasta/nest-common';
+import {
+  createSystemContext,
+  EventConsumer,
+  getOrganizationId,
+  runWithContext,
+} from '@rasta/nest-common';
 import type { ConsumerRunConfig } from 'kafkajs';
 import { ulid } from 'ulid';
 import { fundsHeld, reservationNotices } from '../../test/funds-held';
@@ -10,6 +15,7 @@ import { walletOpened, walletOpeningNotice } from '../../test/wallet-opened';
 import { claimNotices } from '../../test/insurance-claim-opened';
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { offerPublished } from '../../test/offer-published';
+import { reviewSubmitted } from '../../test/review-submitted';
 import { paymentAuthorized } from '../../test/payment-authorized';
 import { policyWorker } from '../../test/policy-worker';
 import {
@@ -643,9 +649,18 @@ describe('notification dedupe window', () => {
     );
   }
 
-  it.each(supplierDecisions)('deduplicates %s retries by event and qualification', async (name) => {
+  const supplierReceipts = [...supplierDecisions, 'REVIEW_SUBMITTED'] as const;
+  it.each(supplierReceipts)('deduplicates %s retries by event and subject', async (name) => {
     const db = new DatabaseSync(':memory:');
-    const { repository, create } = dedupeRepository(db, () => start);
+    const organizationId = 'ORG_' + ulid();
+    const { repository, create } = dedupeRepository(
+      db,
+      () => start,
+      (row) => {
+        expect(getOrganizationId()).toBe(organizationId);
+        return row;
+      },
+    );
     const transport = {
       events: { CRASH: 'consumer.crash' },
       on: jest.fn(),
@@ -682,15 +697,17 @@ describe('notification dedupe window', () => {
     });
     try {
       await consumer.start();
-      const { topic, partition } = supplierDelivery;
+      const isReview = name === 'REVIEW_SUBMITTED';
+      const { topic, partition } = isReview ? marketplaceSource : supplierDelivery;
       const retry = topic + '.retry';
       for (const source of [topic, retry]) {
         expect(transport.subscribe).toHaveBeenCalledWith({ topic: source, fromBeginning: false });
       }
       const deliver = transport.run.mock.calls[0]?.[0].eachMessage;
       if (!deliver) throw new Error('Dispatcher did not register a message handler');
-      const organizationId = 'ORG_' + ulid();
-      const event = supplierTransition(name, { organizationId });
+      const event = isReview
+        ? reviewSubmitted(organizationId)
+        : supplierTransition(name, { organizationId });
       for (const [offset, record] of [event, event, { ...event, eventId: ulid() }].entries()) {
         await deliver({
           topic: offset === 0 ? topic : retry,
@@ -713,7 +730,7 @@ describe('notification dedupe window', () => {
         sourceTopic: topic,
         sourcePartitionKey: event.streamKey,
         subjectId: event.aggregateId,
-        contextData: { supplierId: event.streamKey },
+        contextData: isReview ? { orderId: event.streamKey } : { supplierId: event.streamKey },
       });
       expect(
         db
@@ -1598,11 +1615,28 @@ describe('notification dispatch transaction', () => {
     },
   );
 
-  it('writes a private in-app publication receipt only for the consenting seller', async () => {
+  const sellerReceipts = [
+    {
+      ruleKey: 'offer.published',
+      envelope: offerPublished,
+      title: 'پیشنهاد فروش شما منتشر شد',
+      body: 'برای بررسی وضعیت فعلی، فهرست پیشنهادهای فروش را ببینید.',
+    },
+    {
+      ruleKey: 'review.submitted',
+      envelope: reviewSubmitted,
+      title: 'برای سفارش شما ارزیابی ثبت شد',
+      body: 'جزئیات سفارش را در صفحه سفارش ببینید.',
+    },
+  ];
+
+  it.each(sellerReceipts)('writes a private $ruleKey receipt with consent', async (receipt) => {
     const h = fixture();
-    const event = offerPublished('ORG_' + ulid());
+    const organizationId = 'ORG_' + ulid();
+    const { ruleKey, envelope, title, body } = receipt;
+    const event = envelope(organizationId);
     const decision = decideIntake(event, marketplaceSource, financeRules);
-    if (decision.kind !== 'INTENT') throw new Error('Expected an offer publication intent');
+    if (decision.kind !== 'INTENT') throw new Error('Expected a seller receipt');
     Object.assign(h.intent, decision.intent);
     h.recipients[0]!.role = 'SUPPLIER';
     h.recipients[1]!.role = 'ORGANIZATION_ADMIN';
@@ -1612,24 +1646,25 @@ describe('notification dispatch transaction', () => {
     h.preferences.push(
       ...h.recipients.map(({ userId }) => ({ ...optIn, userId })),
       { ...optIn, userId: 'one', channel: 'EMAIL' },
-      { ...optIn, userId: 'two', scope: 'RULE', scopeKey: 'offer.published', enabled: false },
+      { ...optIn, userId: 'two', scope: 'RULE', scopeKey: ruleKey, enabled: false },
     );
     await h.run();
     expect(h.findPreferences).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { organizationId: event.tenantId, userId: { in: ['one', 'two'] } },
+        where: { organizationId, userId: { in: ['one', 'two'] } },
       }),
     );
     expect(h.inbox).toHaveBeenCalledWith({
       data: [
         expect.objectContaining({
-          organizationId: event.tenantId,
+          organizationId,
           userId: 'one',
-          ruleKey: 'offer.published',
+          ruleKey,
           subjectId: event.aggregateId,
-          title: 'پیشنهاد فروش شما منتشر شد',
-          body: 'برای بررسی وضعیت فعلی، فهرست پیشنهادهای فروش را ببینید.',
-          actionPath: '/marketplace/offers',
+          title,
+          body,
+          actionPath:
+            ruleKey === 'review.submitted' ? '/orders/' + event.streamKey : '/marketplace/offers',
         }),
       ],
     });
@@ -2327,6 +2362,7 @@ describe('provincial notification claims', () => {
         'order.receipt-confirmed',
         'order.cancelled',
         'order.completed',
+        'review.submitted',
         'order.failed',
         'order.settlement-started',
         'order.settlement-failed',
@@ -2364,6 +2400,7 @@ describe('provincial notification claims', () => {
         'order.receipt-confirmed',
         'order.cancelled',
         'order.completed',
+        'review.submitted',
         'order.failed',
         'order.settlement-started',
         'order.settlement-failed',

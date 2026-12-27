@@ -184,8 +184,8 @@ export class NotificationRepository {
   // =========================================================================
 
   /**
-   * Runs inside the tenant context the consumer established from the
-   * envelope, so every model write below is scoped by the guard and the raw
+   * Runs inside the recipient tenant context established by the dispatcher,
+   * so every model write below is scoped by the guard and the raw
    * statements name the organization explicitly.
    */
   async ingest(intent: IntentInput, dedupeRetentionDays: number): Promise<IngestOutcome> {

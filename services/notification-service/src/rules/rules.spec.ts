@@ -52,6 +52,7 @@ import {
   RETURN_REJECTED_RULE,
   RETURN_REQUESTED_RULE,
   RETURN_RESOLVED_RULE,
+  REVIEW_SUBMITTED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
@@ -147,6 +148,7 @@ const RULES = [
   RETURN_REJECTED_RULE,
   RETURN_REQUESTED_RULE,
   RETURN_RESOLVED_RULE,
+  REVIEW_SUBMITTED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
@@ -186,6 +188,7 @@ const financeEvents = [
 
 describe('rule catalogue', () => {
   it.each([
+    REVIEW_SUBMITTED_RULE,
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
     REWARD_RULE_CHANGED_RULE,
@@ -469,6 +472,7 @@ describe('rule catalogue', () => {
       'RETURN_REJECTED',
       'RETURN_REQUESTED',
       'RETURN_RESOLVED',
+      'REVIEW_SUBMITTED',
       'REWARD_GRANTED',
       'REWARD_LEVEL_CHANGED',
       'REWARD_RULE_CHANGED',
@@ -498,6 +502,7 @@ describe('rule catalogue', () => {
         'ORDER_RECEIPT_CONFIRMED',
         'ORDER_CANCELLED',
         'ORDER_COMPLETED',
+        'REVIEW_SUBMITTED',
         'ORDER_FAILED',
         'ORDER_SETTLEMENT_STARTED',
         'ORDER_SETTLEMENT_FAILED',
@@ -1131,6 +1136,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
     ['offerPublishedPayload', OFFER_PUBLISHED_RULE],
     ['orderCancelledPayload', ORDER_CANCELLED_RULE],
     ['orderCompletedPayload', ORDER_COMPLETED_RULE],
+    ['reviewSubmittedPayload', REVIEW_SUBMITTED_RULE],
     ['orderConfirmedPayload', ORDER_CONFIRMED_RULE],
     ['orderCreatedPayload', ORDER_CREATED_RULE],
     ['orderDisputedPayload', ORDER_DISPUTED_RULE],
