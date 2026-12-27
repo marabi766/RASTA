@@ -332,22 +332,32 @@ function rewardOwner(session: WebSession): {
 }
 
 const issuanceReference = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
-const issuanceStatement = z
+const positiveIssuancePoints = z
+  .string()
+  .max(String(maxGrantPoints).length, { abort: true })
+  .regex(/^[1-9][0-9]*$/, { abort: true });
+const issuanceBreakdown = z
   .strictObject({
-    originalPoints: z
-      .string()
-      .max(String(maxGrantPoints).length, { abort: true })
-      .regex(/^[1-9][0-9]*$/, { abort: true }),
+    grantPoints: positiveIssuancePoints,
+    capReductionPoints: z.string(),
+    originalPoints: positiveIssuancePoints,
     compensationPoints: z.string(),
     remainingPoints: z.string(),
   })
-  .refine(({ originalPoints, compensationPoints, remainingPoints }) => {
-    // A single award is either untouched or fully revoked. Keep the exact decimal strings.
-    if (BigInt(originalPoints) > BigInt(maxGrantPoints)) return false;
-    return compensationPoints === '0'
-      ? remainingPoints === originalPoints
-      : compensationPoints === '-' + originalPoints && remainingPoints === '0';
-  });
+  .refine(
+    ({ grantPoints, capReductionPoints, originalPoints, compensationPoints, remainingPoints }) => {
+      const grant = BigInt(grantPoints);
+      const posted = BigInt(originalPoints);
+      if (grant > BigInt(maxGrantPoints) || posted > grant) return false;
+      if (capReductionPoints !== String(grant - posted)) return false;
+      // Only the posted amount can be revoked. The cap was already applied at issuance.
+      return compensationPoints === '0'
+        ? remainingPoints === originalPoints
+        : compensationPoints === '-' + originalPoints && remainingPoints === '0';
+    },
+  );
+
+export type IssuanceBreakdown = z.infer<typeof issuanceBreakdown>;
 
 const originalPosting = z.strictObject({
   issuanceId: issuanceReference,
@@ -698,7 +708,7 @@ function issuanceRecheckRef(session: WebSession, actor: string, issuanceId: stri
 }
 
 export type IssuanceLookupResult =
-  | { kind: 'found'; points: z.infer<typeof issuanceStatement>; recheckRef: string }
+  | { kind: 'found'; points: IssuanceBreakdown; recheckRef: string }
   | { kind: 'unavailable'; retryHref: string }
   | { kind: 'invalid' | 'missing' | 'forbidden' };
 
@@ -732,12 +742,12 @@ export async function lookupIssuance(
   // Read-only POST keeps the reference out of URLs. Both owner keys come from the session.
   const result = await writeThroughGateway(session, {
     method: 'POST',
-    path: '/v1/rewards/me/issuance/statement',
+    path: issuancePath + '/breakdown',
     idempotency: 'NONE',
     body: { issuanceId },
     schema: z.strictObject({
       source: z.literal('FIXTURE'),
-      statement: issuanceStatement.nullable(),
+      statement: issuanceBreakdown.nullable(),
     }),
     mapping: { paths: {}, fallback: 'دریافت امتیاز صدور ممکن نشد.' },
   });

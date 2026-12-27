@@ -11,7 +11,7 @@ import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
 import { submitIssuanceLookup } from './actions';
 import { IssuancePoints } from './IssuancePoints';
-import { IssuanceRefreshButton } from './IssuanceRefresh';
+import { IssuanceRefreshButton, useIssuanceRefreshPending } from './IssuanceRefresh';
 
 const messages = {
   invalid: 'شناسهٔ صدور را کامل و بدون فاصله وارد کنید.',
@@ -74,10 +74,14 @@ export function IssuanceLookup({
   initialResult?: Result | undefined;
   row?: RecheckTarget & { number: string };
 }): React.JSX.Element {
-  const [result, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(
+  const [lastResult, setResult] = useState<(Result & { offsetChanged?: boolean }) | null>(
     initialResult ?? null,
   );
   const [pending, setPending] = useState(false);
+  const refreshing = useIssuanceRefreshPending();
+  // The old tree stays mounted while a new session-scoped read is in flight.
+  const result = refreshing ? null : lastResult;
+  const busy = pending || refreshing;
   // The protected reference rotates on success. Keep its baseline local across retries.
   const [target, setTarget] = useState<RecheckTarget | null>(
     row ??
@@ -90,7 +94,7 @@ export function IssuanceLookup({
   );
 
   async function lookup(form?: HTMLFormElement): Promise<void> {
-    if (pending) return;
+    if (busy) return;
     const data = new FormData(form);
     const previous = form ? null : target;
     if (form) setTarget(null);
@@ -160,7 +164,7 @@ export function IssuanceLookup({
       </>
     ) : null;
   const recheck = target && (
-    <Button type="button" tone="secondary" disabled={pending} onClick={() => void lookup()}>
+    <Button type="button" tone="secondary" disabled={busy} onClick={() => void lookup()}>
       {pending
         ? 'در حال بررسی…'
         : row
@@ -193,8 +197,8 @@ export function IssuanceLookup({
       </Label>
       <p className="text-sm text-content-muted" id="issuance-hint">
         {historyRetry && 'تا زمان دریافت سابقه، می‌توانید امتیاز هر صدور را جداگانه بررسی کنید. '}
-        برای دیدن امتیاز همین صدور و اصلاح بابت ابطال، شناسهٔ کامل را با رعایت بزرگی و کوچکی حروف
-        وارد کنید.
+        برای دیدن امتیاز پیش از اعمال سقف، میزان کاهش و اصلاح بابت ابطال، شناسهٔ کامل را با رعایت
+        بزرگی و کوچکی حروف وارد کنید.
       </p>
       <div className="flex flex-col gap-2 sm:flex-row">
         <input
@@ -207,14 +211,14 @@ export function IssuanceLookup({
           autoCapitalize="none"
           spellCheck={false}
           required
-          readOnly={pending}
+          readOnly={busy}
           onChange={() => {
             setResult(null);
             setTarget(null);
           }}
           className={controlClassName}
         />
-        <Button type="submit" disabled={pending}>
+        <Button type="submit" disabled={busy}>
           {pending && !target
             ? 'در حال جست‌وجو…'
             : canRetry(result) && result !== initialResult && !target
@@ -224,7 +228,7 @@ export function IssuanceLookup({
       </div>
       {feedback}
       {recheck}
-      {!pending && links.history && (
+      {!busy && links.history && (
         <ButtonLink href={links.history} referrerPolicy="no-referrer">
           تلاش دوباره برای همین صفحه
         </ButtonLink>

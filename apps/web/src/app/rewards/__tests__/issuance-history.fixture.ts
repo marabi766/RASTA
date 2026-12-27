@@ -1,4 +1,21 @@
-import { issuanceUrl, type issued, stubReads as stubRewardReads } from '@/test/reward-issuance';
+import {
+  issuanceUrl,
+  type issued,
+  issuedStatement,
+  reversedStatement,
+  stubReads as stubRewardReads,
+} from '@/test/reward-issuance';
+
+export const issuedBreakdown = {
+  ...issuedStatement,
+  grantPoints: '15000',
+  capReductionPoints: '2655',
+};
+export const reversedBreakdown = {
+  ...reversedStatement,
+  grantPoints: '5000',
+  capReductionPoints: '2999',
+};
 
 export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';
 

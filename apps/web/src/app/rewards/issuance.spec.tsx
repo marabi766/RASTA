@@ -18,7 +18,6 @@ import {
   issuanceUrl,
   issued,
   issuedStatement,
-  reversedStatement,
   revoked,
   summary,
   fixture,
@@ -30,7 +29,9 @@ import {
   compensatedPageUrl,
   issuancePageUrl,
   issuanceResponse,
+  issuedBreakdown,
   retainedPageUrl,
+  reversedBreakdown,
   stubReads,
 } from './__tests__/issuance-history.fixture';
 import RewardsPage from './page';
@@ -133,7 +134,7 @@ async function render(
     if (!read) throw new Error('Missing fixture reader');
     gateway.mockImplementation(async (...args) => {
       const url = String(args[0]);
-      if (responses.statement && url === issuanceUrl + '/statement') return responses.statement;
+      if (responses.statement && url === issuanceUrl + '/breakdown') return responses.statement;
       if (responses.prefix && url === issuancePageUrl) return responses.prefix;
       return read(...args);
     });
@@ -438,7 +439,7 @@ it('keeps the confirmed issuance posting visible when offset evidence is unavail
           originalPoints: revoked.originalPoints,
         },
       ],
-      summary: { originalPoints: reversedStatement.originalPoints },
+      summary: { originalPoints: reversedBreakdown.originalPoints },
     }),
   );
   expect(section).not.toContain('اصلاح بابت ابطال</dt><dd><bdi dir="ltr">۰</bdi>');
@@ -607,8 +608,25 @@ describe('issuance during a purchase history outage', () => {
 });
 
 it.each([
-  { issuanceId: issued.issuanceId, statement: issuedStatement, display: /۱۲٬۳۴۵.*>۰<.*۱۲٬۳۴۵/ },
-  { issuanceId: revoked.issuanceId, statement: reversedStatement, display: /۲٬۰۰۱.*−۲٬۰۰۱.*>۰</ },
+  {
+    issuanceId: issued.issuanceId,
+    statement: {
+      ...issuedStatement,
+      grantPoints: issuedStatement.originalPoints,
+      capReductionPoints: '0',
+    },
+    display: /۱۲٬۳۴۵.*>۰<.*۱۲٬۳۴۵.*>۰<.*۱۲٬۳۴۵/,
+  },
+  {
+    issuanceId: issued.issuanceId,
+    statement: issuedBreakdown,
+    display: /۱۵٬۰۰۰.*−۲٬۶۵۵.*۱۲٬۳۴۵.*>۰<.*۱۲٬۳۴۵/,
+  },
+  {
+    issuanceId: revoked.issuanceId,
+    statement: reversedBreakdown,
+    display: /۵٬۰۰۰.*−۲٬۹۹۹.*۲٬۰۰۱.*−۲٬۰۰۱.*>۰</,
+  },
 ])(
   'reopens only the verified statement during dual 503s (case %#)',
   async ({ issuanceId, statement, display }) => {
@@ -624,7 +642,7 @@ it.each([
     );
     gateway.mockClear();
     gateway.mockImplementation(async (url) =>
-      String(url) === issuanceUrl + '/statement'
+      String(url) === issuanceUrl + '/breakdown'
         ? Response.json({ source: 'FIXTURE', statement })
         : Response.json({}, { status: 503 }),
     );
@@ -748,7 +766,7 @@ function expectStatements(
 ): void {
   expect(calls).toHaveLength(references.length);
   calls.forEach(([url, init], index) => {
-    expect(String(url)).toBe(issuanceUrl + '/statement');
+    expect(String(url)).toBe(issuanceUrl + '/breakdown');
     expect(init).toMatchObject({
       method: 'POST',
       cache: 'no-store',
@@ -762,8 +780,12 @@ function expectStatements(
 }
 
 it.each([
-  { issuanceId: issued.issuanceId, points: issuedStatement },
-  { issuanceId: revoked.issuanceId, points: reversedStatement },
+  { issuanceId: issued.issuanceId, points: issuedBreakdown },
+  {
+    issuanceId: issued.issuanceId,
+    points: { ...issuedBreakdown, grantPoints: '1000000', capReductionPoints: '987655' },
+  },
+  { issuanceId: revoked.issuanceId, points: reversedBreakdown },
 ])(
   'returns only exact signed statement points for a personal match (case %#)',
   async ({ issuanceId, points }) => {
@@ -782,7 +804,16 @@ it.each([
       exp: expect.any(Number),
       sealed: expect.any(String),
     });
-    expectNotDisclosed(envelope, [issuanceId, 'USR-TEST', 'ORG-A', 'originalPoints']);
+    expectNotDisclosed(envelope, [
+      issuanceId,
+      'USR-TEST',
+      'ORG-A',
+      'originalPoints',
+      'grantPoints',
+      'capReductionPoints',
+      'compensationPoints',
+      'remainingPoints',
+    ]);
     expectStatements(session, [issuanceId]);
   },
 );
@@ -796,7 +827,7 @@ function recheckForm(ref: string, session = member()): FormData {
 
 async function awardReference(session = member()): Promise<string> {
   jest.mocked(currentSession).mockResolvedValue(session);
-  gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: issuedStatement }));
+  gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement: issuedBreakdown }));
   const result = await submitIssuanceLookup(lookupForm(issued.issuanceId, session));
   if (result.kind !== 'found') throw new Error('Expected issuance match');
   return result.recheckRef;
@@ -804,8 +835,8 @@ async function awardReference(session = member()): Promise<string> {
 
 it('reads the same personal award on every replay and never substitutes stale points', async () => {
   const form = recheckForm(await awardReference());
-  const reversal = { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' };
-  for (const statement of [issuedStatement, reversal, reversal]) {
+  const reversal = { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' };
+  for (const statement of [issuedBreakdown, reversal, reversal]) {
     gateway.mockResolvedValueOnce(Response.json({ source: 'FIXTURE', statement }));
     expect(await submitIssuanceLookup(form)).toStrictEqual({
       kind: 'found',
@@ -814,7 +845,7 @@ it('reads the same personal award on every replay and never substitutes stale po
     });
   }
   gateway
-    .mockResolvedValueOnce(Response.json({ source: 'LIVE', statement: issuedStatement }))
+    .mockResolvedValueOnce(Response.json({ source: 'LIVE', statement: issuedBreakdown }))
     .mockResolvedValueOnce(
       Response.json({ source: 'FIXTURE', statement: { ...reversal, remainingPoints: '1' } }),
     )
@@ -913,21 +944,35 @@ it('rejects stale forms and treats foreign and absent references identically in 
 });
 
 it.each([
-  { source: 'LIVE', statement: issuedStatement },
+  { source: 'LIVE', statement: issuedBreakdown },
   { userId: 'other', statement: null },
+  { statement: issuedStatement },
+  { statement: { ...issuedStatement, grantPoints: '15000' } },
+  { statement: { ...issuedStatement, capReductionPoints: '2655' } },
   fixture,
   {},
   ...[
     { creditMinor: '990001' },
+    { grantPoints: 15000 },
+    { grantPoints: 'invalid' },
+    { grantPoints: '015000' },
+    { grantPoints: '1000001', capReductionPoints: '987656' },
+    { grantPoints: '12344', capReductionPoints: '-1' },
+    { grantPoints: '12345', capReductionPoints: '-0' },
+    { capReductionPoints: 2655 },
+    { capReductionPoints: '02655' },
+    { capReductionPoints: '2654' },
+    { capReductionPoints: '15000', originalPoints: '0', remainingPoints: '0' },
     { originalPoints: 12345 },
     { originalPoints: 'invalid', remainingPoints: 'invalid' },
     { originalPoints: '012345', remainingPoints: '012345' },
     { originalPoints: '1000001', remainingPoints: '1000001' },
     { compensationPoints: '-1', remainingPoints: '12344' },
+    { compensationPoints: '-15000', remainingPoints: '0' },
     { compensationPoints: '12345', remainingPoints: '0' },
     { compensationPoints: '-0' },
     { remainingPoints: '0' },
-  ].map((change) => ({ statement: { ...issuedStatement, ...change } })),
+  ].map((change) => ({ statement: { ...issuedBreakdown, ...change } })),
 ])(
   'withholds invalid or disclosing statements without fetching history (case %#)',
   async (change) => {
@@ -1207,7 +1252,7 @@ describe('personal issuance pages', () => {
   });
 
   const reversedAward = { ...issued, compensationPoints: -12345, remainingPoints: 0 };
-  const reversal = { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' };
+  const reversal = { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' };
   const pageTotals = {
     originalPoints: '12370',
     compensationPoints: '-12345',
