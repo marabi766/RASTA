@@ -4233,8 +4233,119 @@ describe('fixture comparison', () => {
       const check = { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' };
       const group = { name: 'بررسی بیمه‌نامهٔ فعلی' };
       const match = 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
+      const fresh = { name: 'بررسی دوبارهٔ وضعیت نمونه' };
+      const receiptFresh = { name: 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی' };
       afterEach(() => {
         verify.mockReset();
+      });
+
+      it('shares each fresh verdict and pending read across history, ready and receipt cards', async () => {
+        const mismatch = 'مغایرت با نمونه در تاریخ پایان اعتبار';
+        let finish!: (value: VerificationState) => void;
+        action.mockResolvedValueOnce(simulated);
+        verify
+          .mockResolvedValueOnce({ kind: 'CHECKED', result: 'MATCH', message: match })
+          .mockReturnValueOnce(
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+          )
+          .mockResolvedValueOnce({ kind: 'CHECKED', result: 'MATCH', message: match });
+        render(<AssetRecords {...home} policies={ok([original, second])} />);
+        open(first);
+        const history = row(first);
+        const status = within(await history.findByRole('group', group));
+        expect(history.queryByRole('button', fresh)).toBeNull();
+        fireEvent.click(status.getByRole('button', check));
+        expect(await status.findByText(match)).toBeVisible();
+        expect(history.getAllByText(match)).toHaveLength(2);
+        expect(history.getByRole('button', receiptFresh)).toHaveAttribute('type', 'button');
+
+        showReady();
+        const ready = within(
+          readyCards().find((card) => card.dataset.policyNumber === first.policyNumber)!,
+        );
+        expect(ready.getAllByText(match)).toHaveLength(2);
+        const fromReady = ready.getByText(fresh.name);
+        const fromReceipt = ready.getByText(receiptFresh.name);
+        expect(fromReady).toHaveAccessibleName(fresh.name);
+        expect(fromReceipt).toHaveAccessibleName(receiptFresh.name);
+        expect(fromReady).toBeVisible();
+        expect(fromReceipt).toBeVisible();
+        fireEvent.click(fromReady);
+        expect(fromReady).toBeDisabled();
+        expect(fromReceipt).toBeDisabled();
+        expect(ready.queryByText(match)).toBeNull();
+        showHistory();
+        expect(history.getByRole('button', fresh)).toBeDisabled();
+        expect(history.getByRole('button', receiptFresh)).toBeDisabled();
+        expect(history.getAllByText('در حال بررسی نمونه…')).toHaveLength(2);
+        fireEvent.click(history.getByRole('button', receiptFresh));
+        expect(verify).toHaveBeenCalledTimes(2);
+        await act(async () => finish({ kind: 'CHECKED', result: 'MISMATCH', message: mismatch }));
+        expect(history.getAllByText(mismatch)).toHaveLength(2);
+        expect(history.queryByText(match)).toBeNull();
+        expect(row(second).queryByText(mismatch)).toBeNull();
+        expect(ready.getByText(mismatch)).toBeInTheDocument();
+        const mismatches = screen.getByRole('radio', { name: 'مغایرت با نمونه (۱)' });
+        fireEvent.click(mismatches);
+
+        fireEvent.click(history.getByRole('button', receiptFresh));
+        expect(mismatches).toBeChecked();
+        expect(history.getByRole('button', fresh)).toBeDisabled();
+        expect(await status.findByText(match)).toBeInTheDocument();
+        expect(screen.getByRole('radio', { name: 'مغایرت با نمونه (۰)' })).toBeVisible();
+        showHistory();
+        expect(status.getByText(match)).toBeVisible();
+        expect(history.getAllByText(match)).toHaveLength(2);
+        expect(ready.getByText(match)).toBeInTheDocument();
+        expect(screen.queryByText(mismatch)).toBeNull();
+        expect(history.getByText('تأیید نشده است')).toBeVisible();
+        expect(history.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+        expect(screen.queryByText(/صدور این بیمه‌نامه را تأیید می‌کند/)).toBeNull();
+        expect(verify).toHaveBeenCalledTimes(3);
+        for (const [assetId, policyId, token, form] of verify.mock.calls) {
+          expect([assetId, policyId, token]).toEqual([review.assetId, first.id, refresh.token]);
+          expect(Array.from(form.entries())).toEqual([[CSRF_FIELD, review.csrfToken]]);
+        }
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(sessionStorage.getItem(saved)).toBe('opaque-a');
+      });
+
+      it('clears a resolved comparison on outage, allows retry and stops all checks on refusal', async () => {
+        action.mockResolvedValueOnce(simulated);
+        const checked = { kind: 'CHECKED', result: 'MATCH', message: match } as const;
+        verify
+          .mockResolvedValueOnce(checked)
+          .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+          .mockResolvedValueOnce(checked)
+          .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+        render(<AssetRecords {...home} policies={ok([original, second])} />);
+        open(first);
+        const history = row(first);
+        const status = within(await history.findByRole('group', group));
+        fireEvent.click(status.getByRole('button', check));
+        expect(await status.findByText(match)).toBeVisible();
+        fireEvent.click(history.getByRole('button', fresh));
+        expect(await status.findByText(/دوباره تلاش کنید/)).toBeVisible();
+        expect(screen.queryByText(match)).toBeNull();
+        expect(
+          screen.getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۱)' }),
+        ).toBeVisible();
+        expect(history.queryByRole('button', receiptFresh)).toBeNull();
+        fireEvent.click(status.getByRole('button', check));
+        expect(await status.findByText(match)).toBeVisible();
+        fireEvent.click(history.getByRole('button', receiptFresh));
+        expect(await status.findByText(/صفحه را تازه کنید/)).toBeVisible();
+        expect(
+          history.getAllByText(/بررسی دوبارهٔ نمونه ممکن نشد. صفحه را تازه کنید/),
+        ).toHaveLength(2);
+        expect(screen.queryByText(match)).toBeNull();
+        expect(
+          screen.queryByRole('button', { name: /بررسی دوبارهٔ (وضعیت )?نمونه/, hidden: true }),
+        ).toBeNull();
+        expect(verify).toHaveBeenCalledTimes(4);
+        expect(action).toHaveBeenCalledTimes(1);
       });
 
       it.each(['fresh', 'reopened'])(
