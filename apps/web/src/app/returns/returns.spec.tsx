@@ -137,6 +137,7 @@ describe('buyer refund follow-up on the current page', () => {
   const below = { status: 'APPLIED', grossMinor: '150', belowReceivedValue: true } as const;
   const pending = { status: 'PENDING' } as const;
   const recheckName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
+  const recheckPageName = 'بررسی دوبارهٔ وضعیت بازپرداخت‌های این صفحه';
   const nextCursor = resolved(9).id;
 
   // Jest stubs global CSS. Compile the rendered utilities to exercise real filter visibility.
@@ -237,7 +238,7 @@ describe('buyer refund follow-up on the current page', () => {
     expect(screen.getAllByRole('listitem')).toHaveLength(2);
   });
 
-  it('isolates unverified refunds within follow-up and links only to the scoped detail recheck', async () => {
+  it('keeps the page recheck and scoped detail link visible when filtering unverified refunds', async () => {
     const items = [
       resolved(1),
       resolved(2),
@@ -295,6 +296,7 @@ describe('buyer refund follow-up on the current page', () => {
     fireEvent.click(unverifiedOnly);
     expect(screen.getAllByRole('listitem')).toEqual([rows[5]]);
     expect(recheck).toBeVisible();
+    expect(screen.getByRole('button', { name: recheckPageName })).toBeVisible();
     expect(rows[5]).not.toHaveTextContent(/اعتبار|تسویه|رد شده|انتظار تصمیم/);
     expect(screen.getByRole('link', { name: 'صفحهٔ بعد' })).toHaveAttribute(
       'href',
@@ -324,6 +326,7 @@ describe('buyer refund follow-up on the current page', () => {
     const rows = screen.getAllByRole('listitem');
     fireEvent.click(filter);
     expect(screen.getAllByRole('listitem')).toEqual([rows[0], rows[2]]);
+    expect(screen.getByRole('button', { name: recheckPageName })).toBeVisible();
     fireEvent.click(filter);
     expect(screen.getAllByRole('listitem')).toEqual(rows);
   });
@@ -340,6 +343,7 @@ describe('buyer refund follow-up on the current page', () => {
     );
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
     expect(screen.getByText(/این صفحه موردی برای پیگیری نیست/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: recheckPageName })).toBeNull();
     expect(screen.getByRole('listitem')).toHaveTextContent('هیچ انتقال بانکی واقعی');
     expect(screen.getByRole('link', { name: 'صفحهٔ بعد' })).toHaveAttribute(
       'href',
@@ -372,6 +376,7 @@ describe('buyer refund follow-up on the current page', () => {
       expect(container.querySelector('[data-below-received]')).toBeNull();
       expect(container.querySelector('[data-unverified]')).toBeNull();
       expect(screen.queryByRole('link', { name: recheckName })).toBeNull();
+      expect(screen.queryByRole('button', { name: recheckPageName })).toBeNull();
     },
   );
 });

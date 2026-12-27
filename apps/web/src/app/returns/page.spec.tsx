@@ -501,6 +501,7 @@ describe('resolved return to payer settlement', () => {
   const retryName = 'تلاش دوباره برای خواندن درخواست بازگشت';
   const retryListName = 'تلاش دوباره برای خواندن فهرست بازگشت‌ها';
   const refreshName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
+  const refreshListName = 'بررسی دوبارهٔ وضعیت بازپرداخت‌های این صفحه';
   const refreshReturnName = 'بررسی دوبارهٔ وضعیت بازگشت کالا';
   const evidence = [
     `/v1/returns/${RETURN_ID}`,
@@ -546,31 +547,34 @@ describe('resolved return to payer settlement', () => {
 
   describe('buyer return list', () => {
     const listPath = `/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED&orderId=${ORDER_ID}&cursor=${second.id}`;
+    const filters = {
+      ctx: pageContext(payer),
+      role: 'BUYER',
+      status: 'RESOLVED',
+      orderId: ORDER_ID,
+      cursor: second.id,
+    };
+
+    function submitFilteredPage(label: string): Record<string, string> {
+      // Changing the search draft must not change the page being retried.
+      screen.getByRole<HTMLInputElement>('textbox', { name: 'شناسهٔ سفارش' }).value =
+        second.orderId;
+      const url = submitGet(label, '/returns');
+      expect([...url.searchParams]).toHaveLength(Object.keys(filters).length);
+      const submitted = Object.fromEntries(url.searchParams);
+      expect(submitted).toEqual(filters);
+      return submitted;
+    }
 
     async function retryAfterListOutage(): Promise<Record<string, string>> {
       jest.mocked(callGatewayWrite).mockClear();
-      const filters = {
-        ctx: pageContext(payer),
-        role: 'BUYER',
-        status: 'RESOLVED',
-        orderId: ORDER_ID,
-        cursor: second.id,
-      };
       gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'list-unavailable'));
       await visit(payer, { ...filters, orderId: ` ${ORDER_ID} `, cursor: ` ${second.id} ` });
       expect(screen.getByRole('alert')).toHaveTextContent('list-unavailable');
       expect(screen.queryByRole('listitem')).toBeNull();
       expect(document.body).not.toHaveTextContent(/ریال/);
       expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([listPath]);
-
-      // Changing the search draft must not change the page being retried.
-      screen.getByRole<HTMLInputElement>('textbox', { name: 'شناسهٔ سفارش' }).value =
-        second.orderId;
-      const url = submitGet(retryListName, '/returns');
-      expect([...url.searchParams]).toHaveLength(Object.keys(filters).length);
-      const submitted = Object.fromEntries(url.searchParams);
-      expect(submitted).toEqual(filters);
-      return submitted;
+      return submitFilteredPage(retryListName);
     }
 
     it('retries the filtered page and opens the matching return’s verified refund with GETs', async () => {
@@ -625,6 +629,112 @@ describe('resolved return to payer settlement', () => {
       };
     }
 
+    function shipmentsFor(row: typeof request): typeof shipments {
+      return {
+        items: shipments.items.map((shipment) => ({
+          ...shipment,
+          id: row.returnShipmentId,
+          returnRequestId: row.id,
+          lines: shipment.lines.map((line) => ({ ...line, expectedQuantity: 1 })),
+        })),
+      };
+    }
+
+    it('rechecks the filtered cursor with GETs and replaces stale credit with fresh per-row evidence', async () => {
+      jest.mocked(callGatewayWrite).mockClear();
+      const items = [resolvedRow(1), resolvedRow(2), resolvedRow(3)];
+      const nextCursor = resolvedRow(4).id;
+      const page = { items, nextCursor };
+      const reads = [
+        listPath,
+        `/v1/orders/${ORDER_ID}`,
+        ...items.map((row) => `/v1/return-shipments?returnRequestId=${row.id}&limit=50`),
+        ...items.map((row) => `/v1/settlements/${settlement.id}/returns/${row.id}`),
+      ];
+      const unavailable = new GatewayRequestError(503, 'refund-unavailable');
+      respond(page, order, ...items.map(shipmentsFor));
+      gateway.mockRejectedValueOnce(unavailable).mockRejectedValueOnce(unavailable);
+      respond({ ...reversal, returnRequestId: items[2].id });
+      await visit(payer, filters);
+      expect(screen.getAllByText(/وضعیت بازپرداخت قابل تأیید نیست/)).toHaveLength(2);
+      expect(screen.getAllByRole('listitem')[2]).toHaveTextContent(credit);
+
+      const params = submitFilteredPage(refreshListName);
+      const confirmed = { ...reversal, returnRequestId: items[0].id };
+      const pending = { ...reversal, returnRequestId: items[1].id, outcome: { status: 'PENDING' } };
+      respond(page, order, ...items.map(shipmentsFor), confirmed, pending);
+      gateway.mockRejectedValueOnce(unavailable);
+      await visit(payer, params);
+      const rows = screen.getAllByRole('listitem');
+      expect(rows).toHaveLength(items.length);
+      items.forEach((row, index) => expect(rows[index]).toHaveTextContent(row.id));
+      expect(rows[0]).toHaveTextContent(credit);
+      expect(rows[0]).toHaveTextContent('هیچ انتقال بانکی واقعی');
+      expect(rows[1]).toHaveTextContent('بازپرداخت در انتظار تصمیم');
+      expect(rows[2]).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
+      for (const row of rows.slice(1)) expect(row).not.toHaveTextContent(/کیف پول|ریال/);
+      expect(
+        screen.getByRole('radio', { name: /وضعیت بازپرداخت.*قابل تأیید نیست.*۱/ }),
+      ).toBeVisible();
+      expect(link('صفحهٔ بعد')).toEqual({ ...filters, cursor: nextCursor });
+      expectNotDisclosed(document.body.innerHTML, [
+        settlement.id,
+        settlement.transactionId,
+        'refund-unavailable',
+      ]);
+
+      const retry = submitFilteredPage(refreshListName);
+      respond(page, order, ...items.map(shipmentsFor), confirmed, pending, {
+        ...pending,
+        returnRequestId: items[2].id,
+      });
+      await visit(payer, retry);
+      expect(screen.getAllByText(/بازپرداخت در انتظار تصمیم/)).toHaveLength(2);
+      expect(screen.queryByRole('button', { name: refreshListName })).toBeNull();
+      expectScopedReads(payer, [...reads, ...reads, ...reads]);
+    });
+
+    async function recheckAfterUnavailableRefund(): Promise<Record<string, string>> {
+      jest.mocked(callGatewayWrite).mockClear();
+      respond({ items: [request] }, order, shipments);
+      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'refund-unavailable'));
+      await visit(payer, filters);
+      const params = submitFilteredPage(refreshListName);
+      expectScopedReads(payer, [listPath, ...evidence.slice(1)]);
+      gateway.mockClear();
+      return params;
+    }
+
+    it('rejects a refund recheck after switching organization before making any reads', async () => {
+      const params = await recheckAfterUnavailableRefund();
+      await visit(payee, params);
+      expect(screen.getByText(/بازنشانی فیلترها/)).toBeVisible();
+      expectNotDisclosed(document.body.innerHTML, [ORDER_ID, second.id, RETURN_ID, credit]);
+      expectScopedReads(payee, []);
+    });
+
+    it('rechecks settlement access when the buyer’s roles change', async () => {
+      const params = await recheckAfterUnavailableRefund();
+      respond({ items: [request] });
+      await visit(buyer, params);
+      expect(screen.getByRole('listitem')).not.toHaveTextContent(/بازپرداخت|کیف پول|ریال/);
+      expect(screen.queryByRole('button', { name: refreshListName })).toBeNull();
+      expectScopedReads(buyer, [listPath]);
+    });
+
+    it.each([
+      { buyerOrganizationId: STRANGER, supplierOrganizationId: BUYER },
+      { buyerOrganizationId: BUYER, supplierOrganizationId: STRANGER },
+    ])('stops a recheck at an order with mismatched parties %j', async (parties) => {
+      const params = await recheckAfterUnavailableRefund();
+      respond({ items: [request] }, { ...order, ...parties });
+      await visit(payer, params);
+      const row = screen.getByRole('listitem');
+      expect(row).toHaveTextContent('وضعیت بازپرداخت قابل تأیید نیست');
+      expect(row).not.toHaveTextContent(/کیف پول|ریال/);
+      expectScopedReads(payer, [listPath, `/v1/orders/${ORDER_ID}`]);
+    });
+
     it('binds each outcome to its own row and discloses only verified simulated credit', async () => {
       const evidence = [
         reversal,
@@ -641,14 +751,7 @@ describe('resolved return to payer settlement', () => {
         [`/v1/orders/${ORDER_ID}`, order],
       ]);
       items.forEach((row, index) => {
-        responses.set(`/v1/return-shipments?returnRequestId=${row.id}&limit=50`, {
-          items: shipments.items.map((shipment) => ({
-            ...shipment,
-            id: row.returnShipmentId,
-            returnRequestId: row.id,
-            lines: shipment.lines.map((line) => ({ ...line, expectedQuantity: 1 })),
-          })),
-        });
+        responses.set(`/v1/return-shipments?returnRequestId=${row.id}&limit=50`, shipmentsFor(row));
         responses.set(`/v1/settlements/${settlement.id}/returns/${row.id}`, {
           ...evidence[index],
           returnRequestId: row.id,

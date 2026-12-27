@@ -65,6 +65,28 @@ function hrefWith(query: InContext<ReturnListQuery>, changes: Partial<ReturnList
   return withContext(query.context, `/returns?${params.toString()}`);
 }
 
+// A native GET re-reads this page even when its URL is unchanged. Submit only
+// the applied filters, current cursor and acting context, never the search draft.
+function ReloadReturnsForm({
+  query,
+  label,
+}: {
+  query: InContext<ReturnListQuery>;
+  label: string;
+}): React.JSX.Element {
+  return (
+    <form method="get" action="/returns" rel="noreferrer">
+      <ContextField context={query.context} />
+      {Array.from(listParams(query), ([name, value]) => (
+        <input key={name} type="hidden" name={name} value={value} />
+      ))}
+      <Button type="submit" tone="secondary">
+        {label}
+      </Button>
+    </form>
+  );
+}
+
 function SideTabs({ query }: { query: InContext<ReturnListQuery> }) {
   return (
     <nav aria-label="سمت درخواست بازگشت" className="flex flex-wrap gap-2">
@@ -311,15 +333,7 @@ export function ReturnsScreen({ query, result, ...props }: ReturnsScreenProps): 
             correlationId={result.correlationId}
           />
           {result.kind === 'UNAVAILABLE' && (
-            <form method="get" action="/returns" rel="noreferrer">
-              <ContextField context={query.context} />
-              {Array.from(listParams(query), ([name, value]) => (
-                <input key={name} type="hidden" name={name} value={value} />
-              ))}
-              <Button type="submit" tone="secondary">
-                تلاش دوباره برای خواندن فهرست بازگشت‌ها
-              </Button>
-            </form>
+            <ReloadReturnsForm query={query} label="تلاش دوباره برای خواندن فهرست بازگشت‌ها" />
           )}
         </div>
       )}
@@ -399,6 +413,9 @@ function ReturnsBody({
               label={`فقط بازگشت‌های این صفحه با اعتبار کمتر از ارزش کالای دریافت‌شده (${toPersianDigits(String(belowCount))})`}
               exclusive={exclusive}
             />
+          )}
+          {showUnverified && (
+            <ReloadReturnsForm query={query} label="بررسی دوبارهٔ وضعیت بازپرداخت‌های این صفحه" />
           )}
           <ul className="flex flex-col gap-3">
             {rows.map(({ request, refund }) => (
