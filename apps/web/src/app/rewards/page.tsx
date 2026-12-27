@@ -1365,6 +1365,17 @@ export default async function RewardsPage({
     lookupRead && params.issuanceRef !== undefined
       ? await lookupIssuance(session, { recheckRef: params.issuanceRef })
       : undefined;
+  const issuanceDetails = issuance && (
+    <IssuanceDetails session={session} result={issuance} navigation={navigation} />
+  );
+  const refreshHref =
+    issuance?.kind === 'OK' && issuance.data.refreshPage
+      ? pageHref(session, '/rewards#issuance', {
+          issuance: navigation.issuance,
+          issuancePage: issuance.data.refreshPage,
+          issuanceRef: issuanceDetail?.kind === 'found' ? issuanceDetail.recheckRef : undefined,
+        })
+      : undefined;
   const rule =
     (result.kind === 'OK' || result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') &&
     typeof params.rule === 'string'
@@ -1681,24 +1692,28 @@ export default async function RewardsPage({
             title="امتیازهای من از صدور بیمه‌نامه (شبیه‌سازی)"
             description="این امتیازها آزمایشی‌اند و جدا از امتیاز خرید نمایش داده می‌شوند. قابل خرج یا تبدیل به اعتبار نیستند."
           >
-            {refresh && (
+            {refresh ? (
               <IssuanceRefresh
                 key={refresh.scope}
                 readId={refresh.readId}
                 summary={refresh.summary}
-              />
+                refreshHref={refreshHref}
+              >
+                {lookupRead && (
+                  <IssuanceLookup
+                    key={lookupRead.readId}
+                    initialResult={issuanceDetail}
+                    navigation={navigation}
+                    historyRetry={historyOutage ? lookupRead.readId : undefined}
+                    csrf={session.csrfToken}
+                    submission={mintSubmissionId(session)}
+                  />
+                )}
+                {issuanceDetails}
+              </IssuanceRefresh>
+            ) : (
+              issuanceDetails
             )}
-            {lookupRead && (
-              <IssuanceLookup
-                key={lookupRead.readId}
-                initialResult={issuanceDetail}
-                navigation={navigation}
-                historyRetry={historyOutage ? lookupRead.readId : undefined}
-                csrf={session.csrfToken}
-                submission={mintSubmissionId(session)}
-              />
-            )}
-            <IssuanceDetails session={session} result={issuance} navigation={navigation} />
           </Section>
         )}
         {result.kind === 'LOOKUP' ? (

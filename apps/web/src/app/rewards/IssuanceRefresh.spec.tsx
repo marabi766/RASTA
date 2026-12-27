@@ -23,7 +23,10 @@ import { IssuanceRefresh } from './IssuanceRefresh';
 import RewardsPage from './page';
 
 const mockRefresh = jest.fn();
-jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: mockRefresh }) }));
+const mockReplace = jest.fn<void, [string, { scroll: boolean }]>();
+jest.mock('next/navigation', () => ({
+  useRouter: () => ({ refresh: mockRefresh, replace: mockReplace }),
+}));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
@@ -54,6 +57,7 @@ beforeAll(() => {
 beforeEach(() => {
   gateway.mockReset();
   mockRefresh.mockReset();
+  mockReplace.mockReset();
 });
 
 // jsdom lacks Response. Keep the real gateway's body reader and schema checks.
@@ -78,9 +82,12 @@ async function page(
   return RewardsPage({ searchParams });
 }
 
+function issuanceRegion(): HTMLElement {
+  return screen.getByRole('region', { name: /امتیازهای من از صدور بیمه‌نامه.*شبیه‌سازی/ });
+}
+
 function comparison(): HTMLElement {
-  const section = screen.getByRole('region', { name: /امتیازهای من از صدور بیمه‌نامه.*شبیه‌سازی/ });
-  return within(section).getByRole('status');
+  return within(issuanceRegion()).getByRole('status');
 }
 
 function refresh(): void {
@@ -244,6 +251,7 @@ it('rechecks equal awards by original identity after filtering and keeps later o
   expect(within(last).getByRole('status')).toHaveTextContent(
     'از آخرین بررسی موفق تغییری نکرده است',
   );
+  expect(within(last).queryByRole('button', button)).toBeNull();
   fireEvent.click(checkThird);
   expect(within(last).queryByRole('status')).toBeNull();
   const latest = await within(last).findByRole('status');
@@ -284,15 +292,134 @@ it('rechecks equal awards by original identity after filtering and keeps later o
   expect(section.innerHTML).not.toMatch(/private-|issuanceId|recheckRef|990001|۹۹۰٬۰۰۱|ریال/);
   expect(nonStandardSpelling(section.innerHTML)).toBeNull();
   expect(window.location.href).not.toMatch(/private-|issuanceId|recheckRef/);
+  fireEvent.click(within(last).getByRole('button', button));
+  expect(mockRefresh).toHaveBeenCalledTimes(1);
+  expect(mockReplace).not.toHaveBeenCalled();
 
   jest.mocked(currentSession).mockResolvedValue({ ...member(), issuedAt: member().issuedAt + 1 });
   fireEvent.click(checkThird);
   expect(await within(last).findByRole('alert')).toHaveTextContent('تأیید نشد');
   expect(within(last).queryByRole('status')).toBeNull();
+  expect(within(last).queryByRole('button', button)).toBeNull();
   expect(checkThird).not.toBeInTheDocument();
   expect(gateway.mock.calls).toHaveLength(3);
   view.rerender(await page(history, member('ORG-B')));
   expect(screen.queryByText(/نتیجهٔ بررسی دوباره/)).toBeNull();
+});
+
+it('refreshes a changed inline award on page two and retries from the same scoped history after an outage', async () => {
+  const session = member();
+  const prefix = {
+    ...fixture,
+    history: Array.from({ length: 25 }, (_, index) => ({
+      ...issued,
+      issuanceId: 'private-prefix-' + index,
+      originalPoints: 1,
+      remainingPoints: 1,
+    })),
+    nextCursor: 'private-prefix-24',
+    summary: { originalPoints: '14525', compensationPoints: '-2100', remainingPoints: '12425' },
+  };
+  // A second cancellation on the preceding page is invisible to the row lookup.
+  const updated = {
+    ...prefix,
+    history: prefix.history.map((row, index) =>
+      index === 0 ? { ...row, compensationPoints: -1, remainingPoints: 0 } : row,
+    ),
+    summary: { originalPoints: '14525', compensationPoints: '-14446', remainingPoints: '79' },
+  };
+  const last = {
+    ...mixed,
+    history: [...compensated.history, ...mixed.history.slice(2)],
+    summary: updated.summary,
+  };
+  function follow(name: string): Record<string, string> {
+    const link = within(issuanceRegion()).getByRole('link', { name });
+    if (!(link instanceof HTMLAnchorElement)) throw new Error('Missing issuance link');
+    return Object.fromEntries(new URL(link.href).searchParams);
+  }
+  async function read(
+    params: Record<string, string>,
+    data: unknown,
+    status = 200,
+    owner = session,
+  ): Promise<React.JSX.Element> {
+    jest.mocked(currentSession).mockResolvedValue(owner);
+    stubReads(gateway, owner, data, status, json);
+    const reads = gateway.getMockImplementation();
+    if (!reads) throw new Error('Missing history reads');
+    gateway.mockImplementation(async (path, init) =>
+      String(path) === issuancePageUrl ? json(updated) : reads(path, init),
+    );
+    return RewardsPage({ searchParams: Promise.resolve(params) });
+  }
+  const view = render(await page(prefix, session));
+  const pageTwo = follow('صفحهٔ بعدی سابقهٔ صدور');
+  view.rerender(await read(pageTwo, { ...mixed, summary: prefix.summary }));
+  const recheck = screen.getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۲۶' });
+  const row = recheck.closest('li');
+  if (!row) throw new Error('Missing issuance row');
+  gateway.mockResolvedValueOnce(
+    json({
+      source: 'FIXTURE',
+      statement: { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' },
+    }),
+  );
+  fireEvent.click(recheck);
+  const inline = await within(row).findByRole('button', button);
+  expect(issuanceRegion()).toHaveTextContent(/۱۴٬۵۲۵.*−۲٬۱۰۰.*۱۲٬۴۲۵.*۲ مورد انتخاب‌شده.*۱۲٬۴۰۰/);
+  expect(mockReplace).not.toHaveBeenCalled();
+  gateway.mockClear();
+  fireEvent.click(inline);
+  expect(mockReplace).toHaveBeenCalledTimes(1);
+  const href = mockReplace.mock.calls[0]?.[0];
+  if (!href) throw new Error('Missing history refresh URL');
+  expect(href).not.toMatch(/private-|issuanceId|recheckRef|ORG-A|USR-TEST/);
+  const url = new URL(href, window.location.origin);
+  expect(url.pathname + url.hash).toBe('/rewards#issuance');
+  const scoped = Object.fromEntries(url.searchParams);
+  expect(scoped).toEqual({
+    ctx: pageContext(session),
+    issuance: 'retained',
+    issuancePage: expect.any(String),
+  });
+  expect(scoped.issuancePage).not.toBe(pageTwo.issuancePage);
+
+  view.rerender(await read(scoped, {}, 503));
+  expect(issuanceRegion()).toHaveTextContent('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد');
+  expect(issuanceRegion()).not.toHaveTextContent(/صدور ۲۶|۱۴٬۵۲۵|۱۲٬۴۲۵|۱۲٬۳۴۵|آخرین دریافت موفق/);
+  expect(follow('تلاش دوباره برای همین صفحه')).toEqual({
+    ...scoped,
+    issuanceRetry: expect.any(String),
+  });
+  refresh();
+  view.rerender(await read(scoped, last));
+  expectChanges('۰', '−۱۲٬۳۴۶', '−۱۲٬۳۴۶');
+  const region = issuanceRegion();
+  expect(region).toHaveTextContent(/۱۴٬۵۲۵.*−۱۴٬۴۴۶.*۷۹.*۱ مورد انتخاب‌شده.*۵۵.*صدور ۲۸/);
+  expect(region).not.toHaveTextContent(/صدور ۲۶|صدور ۲۷|صدور ۲۹|نتیجهٔ بررسی دوباره/);
+  expect(region.innerHTML).not.toMatch(/private-|issuanceId|recheckRef|990001|۹۹۰٬۰۰۱|ریال/);
+  const reads = gateway.mock.calls.filter(([path]) => String(path).startsWith(issuanceUrl));
+  const target = issuancePageUrl + '&cursor=' + prefix.nextCursor;
+  expect(reads.map(([path]) => String(path))).toEqual([
+    issuancePageUrl,
+    target,
+    issuancePageUrl,
+    target,
+  ]);
+  for (const [, init] of reads) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+    expect(new Headers(init.headers).get('x-organization-id')).toBe(session.organizationId);
+  }
+
+  view.rerender(await read(scoped, { ...last, history: [...last.history].reverse() }));
+  expect(issuanceRegion()).not.toHaveTextContent(/صدور ۲۸|۱۴٬۵۲۵|آخرین دریافت موفق/);
+  gateway.mockClear();
+  const other = member('ORG-B');
+  view.rerender(await read({ ...scoped, ctx: pageContext(other) }, last, 200, other));
+  expect(issuanceRegion()).toHaveTextContent('پیوند این صفحه معتبر نیست');
+  expect(issuanceRegion()).not.toHaveTextContent(/صدور ۲۸|۱۴٬۵۲۵|آخرین دریافت موفق/);
+  expect(gateway.mock.calls.some(([path]) => String(path).startsWith(issuanceUrl))).toBe(false);
 });
 
 it('looks up a missing reference, award and subsequent compensation while history is offline', async () => {

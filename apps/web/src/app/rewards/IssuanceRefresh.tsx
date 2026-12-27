@@ -1,12 +1,13 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useState, useTransition } from 'react';
+import { createContext, useContext, useState, useTransition } from 'react';
 import { groupDigits, toPersianDigits } from '@/lib/format';
 import type { IssuanceHistory } from '@/server/rewards';
 import { Button } from '@/ui';
 
 type Summary = IssuanceHistory['summary'];
+const RefreshAction = createContext<{ pending: boolean; refresh: () => void } | null>(null);
 const fields = [
   ['originalPoints', 'امتیاز اولیه'],
   ['compensationPoints', 'اصلاح بابت ابطال'],
@@ -19,12 +20,32 @@ function signedPoints(change: bigint): string {
   return (change < 0n ? '−' : '+') + toPersianDigits(groupDigits(String(magnitude)));
 }
 
+export function IssuanceRefreshButton(): React.JSX.Element | null {
+  const action = useContext(RefreshAction);
+  if (!action) return null;
+  return (
+    <Button
+      type="button"
+      tone="secondary"
+      className="min-h-11"
+      disabled={action.pending}
+      onClick={action.refresh}
+    >
+      به‌روزرسانی سابقهٔ صدور
+    </Button>
+  );
+}
+
 export function IssuanceRefresh({
   readId,
   summary,
+  refreshHref,
+  children,
 }: {
   readId: string;
   summary: Summary | null;
+  refreshHref?: string | undefined;
+  children?: React.ReactNode;
 }): React.JSX.Element | null {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
@@ -55,20 +76,17 @@ export function IssuanceRefresh({
       label,
       change: BigInt(summary[field]) - BigInt(previous[field]),
     }));
-  return (
+  function refresh(): void {
+    setRead({ ...read, requested: true, previous: null });
+    startTransition(() => {
+      if (refreshHref) router.replace(refreshHref, { scroll: false });
+      else router.refresh();
+    });
+  }
+
+  const controls = (
     <div className="mb-3">
-      <Button
-        type="button"
-        tone="secondary"
-        className="min-h-11"
-        disabled={pending}
-        onClick={() => {
-          setRead({ ...read, requested: true, previous: null });
-          startTransition(() => router.refresh());
-        }}
-      >
-        به‌روزرسانی سابقهٔ صدور
-      </Button>
+      <IssuanceRefreshButton />
       <div role="status" aria-atomic="true" className="text-sm">
         {pending
           ? 'در حال دریافت سابقهٔ صدور…'
@@ -92,5 +110,11 @@ export function IssuanceRefresh({
             )}
       </div>
     </div>
+  );
+  return (
+    <RefreshAction.Provider value={{ pending, refresh }}>
+      {controls}
+      {children}
+    </RefreshAction.Provider>
   );
 }

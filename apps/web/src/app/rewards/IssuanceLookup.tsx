@@ -11,6 +11,7 @@ import { Button, ButtonLink } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
 import { submitIssuanceLookup } from './actions';
 import { IssuancePoints } from './IssuancePoints';
+import { IssuanceRefreshButton } from './IssuanceRefresh';
 
 const messages = {
   invalid: 'شناسهٔ صدور را کامل و بدون فاصله وارد کنید.',
@@ -172,6 +173,7 @@ export function IssuanceLookup({
       <div dir="rtl" className="space-y-2">
         {recheck}
         {feedback}
+        {result?.kind === 'found' && result.offsetChanged && <IssuanceRefreshButton />}
       </div>
     );
   }
