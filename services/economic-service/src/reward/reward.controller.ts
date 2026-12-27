@@ -646,6 +646,7 @@ export class RewardController {
 
   @Post('me/purchase/lookup')
   @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
   @ApiOperation({
     summary: 'Find an owned purchase grant or evaluation by order ID or evaluation reference',
@@ -693,7 +694,11 @@ export class RewardController {
         organizationId: { type: 'string' },
         userId: { type: 'string' },
         grantId: { type: 'string', nullable: true },
-        reversal: purchaseReversalSchema,
+        reversal: {
+          ...purchaseReversalSchema,
+          description:
+            'Verified settlement reversal for an owned grant or an applied reversal backed by a complete reservation before posting. Unposted points remain outside the balance. This read does not issue or deduct points.',
+        },
         evaluation: {
           type: 'string',
           enum: ['NO_RULE', 'EVALUATED'],

@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { AUDIT_EVENT_RECORDED, AUDIT_TRAIL_TOPIC } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ECONOMIC_EVENTS } from '../src/events/events';
+import type { Reward } from '../src/generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import type { OrderPurchaseFact } from '../src/provenance/source-facts.client';
 import { purchasePostingFixtureProvider } from '../src/reward/purchase-posting-simulation';
@@ -132,15 +133,17 @@ async function seedPurchase(tx: ExtendedPrismaClient): Promise<void> {
   });
 }
 
-async function seedFullRefund(tx: ExtendedPrismaClient): Promise<void> {
-  const journalId = id('JRN');
-  await tx.$executeRaw`
-    UPDATE pg_temp."transaction" SET status = 'REVERSED'
-     WHERE organization_id = ${buyer} AND id = ${transactionId}
-  `;
+async function seedRefundJournal(tx: ExtendedPrismaClient, journalId: string): Promise<void> {
   await tx.$executeRaw`
     INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
     VALUES (${journalId}, ${buyer}, ${transactionId}, 'SETTLEMENT_REVERSAL')
+  `;
+}
+
+async function seedRefundCase(tx: ExtendedPrismaClient, journalId: string): Promise<void> {
+  await tx.$executeRaw`
+    UPDATE pg_temp."transaction" SET status = 'REVERSED'
+     WHERE organization_id = ${buyer} AND id = ${transactionId}
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id,
@@ -150,9 +153,187 @@ async function seedFullRefund(tx: ExtendedPrismaClient): Promise<void> {
   `;
 }
 
+// Model a historical grant without enabling provincial issuance.
+async function seedGrant(tx: ExtendedPrismaClient): Promise<Reward> {
+  const original = await tx.reward.create({
+    data: {
+      ...member,
+      id: id('RWD'),
+      ruleId,
+      triggerEvent: completion.eventName,
+      sourceReference: orderId,
+      points,
+      periodKey: '2026-03',
+      occurredAt: at,
+      grantedAt: at,
+    },
+  });
+  expect(original).toMatchObject({ points, creditAmountMinor: 0n, monetised: false });
+  await tx.rewardBalance.update({
+    where: { organizationId_userId: member },
+    data: { totalPoints: points },
+  });
+  return original;
+}
+
+async function writes(tx: ExtendedPrismaClient): Promise<bigint> {
+  const [row] = await tx.$queryRaw<{ count: bigint }[]>`
+    SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint AS count
+    FROM pg_stat_xact_user_tables
+  `;
+  return row!.count;
+}
+
 describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
   const service = new PrismaService(ownerDatabaseUrl());
   afterAll(async () => service.stop());
+
+  it.each([
+    'missing reservation',
+    'missing journal',
+    'ambiguous settlement',
+    'orphan offset',
+    'delayed posting',
+  ])('looks up a refund before the first grant without writes – %s', async (scenario) => {
+    const rollback = new Error('rollback pre-grant refund fixture');
+    await expect(
+      runWithContext(caller(buyer), () =>
+        service.transaction(async (tx) => {
+          await seedPurchase(tx);
+          await tx.rewardBalance.create({ data: member });
+          await tx.rewardSourceEvaluation.create({
+            data: {
+              organizationId: buyer,
+              subjectUserId: member.userId,
+              triggerEvent: completion.eventName,
+              sourceReference: orderId,
+              origin: 'EVENT',
+              eventId: completion.eventId,
+              outcome: 'EVALUATED',
+              ruleIds: [ruleId],
+              occurredAt: at,
+              evaluatedAt: at,
+            },
+          });
+          if (scenario !== 'missing reservation') {
+            await tx.$executeRaw`
+              INSERT INTO reward_purchase_reservation_detail
+                (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+              VALUES (${buyer}, ${completion.eventName}, ${orderId}, ${ruleId}, ${points}, '2026-03')
+            `;
+          }
+          // All service reads must see the same uncommitted fixture and temporary evidence.
+          const scoped = new Proxy(service, {
+            get(target, key, receiver): unknown {
+              if (key !== 'client') return Reflect.get(target, key, receiver);
+              return {
+                $transaction: (read: (client: typeof tx) => Promise<unknown>) => read(tx),
+              };
+            },
+          });
+          const { rewards } = wire(scoped, {
+            ...testEnv(profile.modules),
+            MARKETPLACE_SERVICE_URL: 'http://127.0.0.1:9',
+            ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
+          });
+          const owner = { ...member, subject: 'fixture-subject' };
+          const history = await asActor(owner, () =>
+            rewards.myRewards(1, undefined, 'ORDER_COMPLETED'),
+          );
+          const pending = history.outstandingPurchases?.[0];
+          if (!pending?.evaluationRef) throw new Error('Expected pending purchase reference');
+          const reference = {
+            evaluatedAt: pending.evaluatedAt,
+            evaluationRef: pending.evaluationRef,
+          };
+          const evaluated = {
+            ...member,
+            grantId: null,
+            evaluation: 'EVALUATED',
+            outstandingRuleCount: 1,
+            ...(scenario !== 'missing reservation' && { outstandingPoints: points }),
+          };
+          const reversal = { status: 'APPLIED', hasPendingCase: false };
+          const lookup = async (expected: object): Promise<void> => {
+            const before = await writes(tx);
+            for (const input of [orderId, reference]) {
+              for (let attempt = 0; attempt < 2; attempt++) {
+                expect(await asActor(owner, () => rewards.lookupPurchase(input, true))).toEqual(
+                  expected,
+                );
+              }
+              for (const peer of [
+                { ...member, userId: 'USR-TEST-OTHER' },
+                { ...member, organizationId: foreign },
+              ]) {
+                expect(
+                  await asActor({ ...peer, subject: 'fixture-peer' }, () =>
+                    rewards.lookupPurchase(input, true),
+                  ),
+                ).toEqual({
+                  ...peer,
+                  grantId: null,
+                });
+              }
+            }
+            expect(await writes(tx)).toBe(before);
+          };
+          await lookup(evaluated);
+          const journalId = id('JRN');
+          await seedRefundCase(tx, journalId);
+          if (scenario !== 'missing journal') await seedRefundJournal(tx, journalId);
+          if (scenario === 'orphan offset') {
+            await tx.$executeRaw`
+              INSERT INTO reward_purchase_reservation_compensation_detail
+                (organization_id, trigger_event, source_reference, rule_id, reserved_points, compensation_points)
+              VALUES (${buyer}, ${completion.eventName}, ${orderId}, ${ruleId}, ${points}, ${-points})
+            `;
+          }
+          if (scenario === 'ambiguous settlement') {
+            // A second settlement must block attribution even if its amounts do not match.
+            await tx.$executeRaw`
+              INSERT INTO pg_temp.settlement (id, organization_id, transaction_id,
+                payer_organization_id, payee_organization_id, gross_amount_minor,
+                commission_amount_minor, net_amount_minor, currency)
+              VALUES (${id('STL')}, ${buyer}, ${transactionId}, ${buyer}, ${supplier},
+                ${gross + 1n}, ${commission}, ${net + 1n}, 'IRR')
+            `;
+          }
+          if (scenario !== 'delayed posting') {
+            await lookup(evaluated);
+            throw rollback;
+          }
+          await lookup({ ...evaluated, reversal });
+          const reconcile = () =>
+            rewards.reconcilePurchaseReversalInTransaction(tx, {
+              organizationId: buyer,
+              reversalId,
+            });
+          await expect(reconcile()).resolves.toBe('NO_GRANTS');
+          const grant = await seedGrant(tx);
+          await expect(reconcile()).resolves.toBe('COMPENSATED');
+          await expect(reconcile()).resolves.toBe('ALREADY_COMPENSATED');
+          await lookup({ ...member, grantId: grant.id, reversal });
+          const before = await writes(tx);
+          for (let attempt = 0; attempt < 2; attempt++) {
+            expect(await asActor(owner, () => readOwnedPurchaseByReversal(tx, reversalId))).toEqual(
+              {
+                grantId: grant.id,
+                reversal,
+                grants: [{ grantId: grant.id, points, compensationPoints: -points }],
+              },
+            );
+          }
+          expect(await writes(tx)).toBe(before);
+          expect(await tx.reward.findMany({ where: member })).toEqual([grant]);
+          expect(
+            await tx.rewardBalance.findUnique({ where: { organizationId_userId: member } }),
+          ).toMatchObject({ totalPoints: 0, lifetimeCreditMinor: 0n });
+          throw rollback;
+        }),
+      ),
+    ).rejects.toBe(rollback);
+  });
 
   it('keeps one grant and one offset across interleaved order, settlement and refund replays', async () => {
     const { rewards } = wire(service, {
@@ -203,30 +384,14 @@ describe('Fully compensated parts purchase redelivery (PostgreSQL)', () => {
           },
         ]);
 
-        // Model a historical grant without enabling provincial issuance.
-        const original = await tx.reward.create({
-          data: {
-            ...member,
-            id: id('RWD'),
-            ruleId,
-            triggerEvent: completion.eventName,
-            sourceReference: orderId,
-            points,
-            periodKey: '2026-03',
-            occurredAt: at,
-            grantedAt: at,
-          },
-        });
-        expect(original).toMatchObject({ points, creditAmountMinor: 0n, monetised: false });
-        await tx.rewardBalance.update({
-          where: { organizationId_userId: member },
-          data: { totalPoints: points },
-        });
+        const original = await seedGrant(tx);
         await expect(inspect()).resolves.toBe('ALREADY_GRANTED');
         const refund = (organizationId: string) =>
           rewards.reconcilePurchaseReversalInTransaction(tx, { organizationId, reversalId });
         await expect(refund(buyer)).resolves.toBe('SOURCE_UNCONFIRMED');
-        await seedFullRefund(tx);
+        const journalId = id('JRN');
+        await seedRefundJournal(tx, journalId);
+        await seedRefundCase(tx, journalId);
         await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
         const moneyRows = (organizationId: string) => {
           const where = { organizationId };

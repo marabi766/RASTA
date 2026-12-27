@@ -99,6 +99,7 @@ import { canAccessPurchaseReservation } from './purchase-reservation.repository'
 import {
   readOwnedPurchaseByReversal,
   readOwnedPurchaseReversal,
+  readOwnedReservationReversal,
   type OwnedReversedPurchase,
   type PurchaseReversal,
 } from './purchase-reversal';
@@ -151,6 +152,7 @@ export type PurchaseLookup = RewardOwner &
     | {
         grantId: null;
         evaluation: 'EVALUATED';
+        reversal?: OwnedReversedPurchase['reversal'];
         outstandingRuleCount?: number;
         outstandingPoints?: number;
       }
@@ -2255,7 +2257,11 @@ export class RewardService {
         if (!evaluation || (evaluation.outcome !== 'NO_RULE' && evaluation.outcome !== 'EVALUATED'))
           return missing;
         if (evaluation.outcome === 'NO_RULE') return { ...missing, evaluation: 'NO_RULE' };
-        // No grant in this snapshot, so every distinct frozen rule is outstanding.
+        // A refund can precede posting. The reservation stays unposted and
+        // cannot imply either a grant or an offset in this snapshot.
+        const reversal = rules
+          ? await readOwnedReservationReversal(tx, orderId, evaluation.ruleIds)
+          : null;
         const outstandingPoints =
           rules && includeReservedPoints
             ? outstandingReservationPoints(
@@ -2266,6 +2272,7 @@ export class RewardService {
         return {
           ...missing,
           evaluation: 'EVALUATED',
+          ...(reversal && { reversal }),
           ...(rules && { outstandingRuleCount: rules.size }),
           ...(outstandingPoints !== undefined && { outstandingPoints }),
         };
