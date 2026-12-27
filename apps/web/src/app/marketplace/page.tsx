@@ -7,15 +7,20 @@ import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { webServerEnv } from '@/server/env';
 import {
+  catalogueCursor,
   catalogueQuery,
   OFFER_SORTS,
   PRODUCT_SEARCH_LIMITS,
   searchProducts,
-  type ProductSearchQuery,
+  type ProductSearchRequest,
 } from '@/server/marketplace';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import { MAX_CATALOGUE_CATEGORY, MarketplaceScreen } from './MarketplaceScreen';
+import {
+  MAX_CATALOGUE_CATEGORY,
+  MarketplaceScreen,
+  type MarketplaceScreenProps,
+} from './MarketplaceScreen';
 import { actingOrganizationId, actingScope } from '@/server/session-organization';
 import { pageContext, pageParams, type PageParams } from '@/server/page-context';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
@@ -72,21 +77,24 @@ export default async function MarketplacePage({
       : {};
   const q = searchTerm.safeParse(nonBlank(params.q));
   const category = categoryTerm.safeParse(nonBlank(params.category));
-  const query: ProductSearchQuery = {
+  // Only an absent cursor starts a search. Never turn a malformed link into fresh results.
+  const cursor = catalogueCursor.optional().safeParse(params.cursor);
+  const query: ProductSearchRequest = {
     q: q.data,
     category: category.data,
     sort: sortOf(params.sort),
     limit: PRODUCT_SEARCH_LIMITS.find((limit) => String(limit) === params.limit),
+    cursor: cursor.data,
   };
 
   // Quantity applies to the returned offer snapshots, outside the catalogue API query.
   const quantity = requestedQuantity(params.quantity);
-  const result =
-    quantity === null
-      ? ({ kind: 'INVALID_QUANTITY' } as const)
-      : !q.success || !category.success
-        ? ({ kind: 'INVALID_FILTERS' } as const)
-        : await searchProducts(session, query);
+  let result: MarketplaceScreenProps['result'];
+  if (quantity === null) result = { kind: 'INVALID_QUANTITY' };
+  else if (!q.success || !category.success) result = { kind: 'INVALID_FILTERS' };
+  else if (!cursor.success) result = { kind: 'INVALID_CURSOR' };
+  else result = await searchProducts(session, query);
+
   const retryContext =
     result.kind === 'UNAVAILABLE' &&
     (RETRYABLE_CLIENT_STATUSES.has(result.status) ||

@@ -6,6 +6,7 @@ import type { ReactElement } from 'react';
 
 import { MarketplaceScreen } from './MarketplaceScreen';
 import MarketplacePage from './page';
+import ProductOffersPage from './[productId]/page';
 import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
@@ -16,6 +17,7 @@ import { actingAccessToken } from '@/test/session-token';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/demo-mode', () => ({ fetchDemoMode: async () => 'UNKNOWN' }));
+jest.mock('./[productId]/place-order-actions', () => ({ submitPlaceOrder: jest.fn() }));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
   callGateway: jest.fn(),
@@ -118,6 +120,192 @@ describe('ranked marketplace results', () => {
     return renderedQuery(/تلاش دوباره/, '/marketplace');
   }
 
+  function submittedSearch(): Record<string, string> {
+    const form = screen.getByRole<HTMLFormElement>('form');
+    return Object.fromEntries(
+      Array.from(new FormData(form), ([name, value]) => [name, String(value)] as const),
+    );
+  }
+
+  const cursor = `PRD_25.${'a'.repeat(64)}`;
+  const search = { ...filters, limit: '25' };
+  const applied = { ...search, quantity: '15' };
+
+  it('continues the service ranking and compares second-page offers for the same quantity', async () => {
+    // Quantity moves the first item to the bottom. Only the service knows the next anchor.
+    const items = [{ ...rankedProduct(1), offers: [] }, ...matches.slice(1, 25)];
+    const gateway = jest.mocked(callGateway);
+    gateway.mockResolvedValueOnce({ data: { items, nextCursor: cursor }, correlationId: 'first' });
+    const view = render(await results(boundQuery(buyer, { ...search, quantity: '۱۵' })));
+    expect(screen.queryByText(/تعداد نتایج را افزایش دهید/)).toBeNull();
+    const next = renderedQuery('صفحهٔ بعد', '/marketplace');
+    expect(next).toEqual(boundQuery(buyer, { ...applied, cursor }));
+
+    const ranked = rankedProduct(26);
+    const alternative = {
+      ...ranked.offers[0],
+      id: 'OFR_27',
+      supplierOrganizationId: 'ORG_8',
+      unitPriceMinor: '320000',
+    };
+    const product = { ...ranked, offers: [...ranked.offers, alternative] };
+    gateway.mockResolvedValueOnce({
+      data: { items: [product], nextCursor: null },
+      correlationId: 'second',
+    });
+    view.rerender(await results(next));
+    const [{ path, credential }] = gateway.mock.calls[1];
+    expect(path).toBe(`/v1/products?${new URLSearchParams({ ...search, cursor })}`);
+    expect(credentialHeaders(credential)['x-organization-id']).toBe(buyer.organizationId);
+    expect(screen.queryByText('شیلنگ مدل 1')).toBeNull();
+    expect(screen.queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
+    expect(renderedQuery(/صفحهٔ اول/, '/marketplace')).toEqual(boundQuery(buyer, applied));
+    const comparison = renderedQuery(product.name, '/marketplace/PRD_26');
+    expect(comparison).toEqual(boundQuery(buyer, applied));
+    expect(await axe(view.container)).toHaveNoViolations();
+
+    gateway
+      .mockResolvedValueOnce({ data: product, correlationId: 'product' })
+      .mockResolvedValueOnce({ data: { items: product.offers }, correlationId: 'offers' })
+      .mockResolvedValueOnce({
+        data: { items: [], nextCursor: null, hasMore: false },
+        correlationId: 'directory',
+      });
+    const detail = await ProductOffersPage({
+      params: Promise.resolve({ productId: product.id }),
+      searchParams: Promise.resolve(comparison),
+    });
+    view.rerender((detail.props as { children: ReactElement }).children);
+    expect(gateway.mock.calls[3][0].path).toBe('/v1/products/PRD_26/offers?sort=LEAD_TIME_ASC');
+    const comparisonTable = screen.getByRole('table', { name: /فهرست پیشنهادهای تأمین‌کنندگان/ });
+    expect(comparisonTable).toHaveTextContent(formatMoney(OFFER.unitPriceMinor));
+    expect(comparisonTable).toHaveTextContent(formatMoney(alternative.unitPriceMinor));
+    expect(screen.getByRole('form', { name: 'ترتیب پیشنهادها' })).toHaveFormValues({
+      quantity: '15',
+    });
+    expect(renderedQuery(/بازگشت به نتایج/, '/marketplace')).toEqual(boundQuery(buyer, applied));
+  });
+
+  it('starts a new ranked search when criteria change on a continued page', async () => {
+    jest.mocked(callGateway).mockResolvedValueOnce({
+      data: { items: [], nextCursor: null },
+      correlationId: 'empty',
+    });
+    const view = render(await results(boundQuery(buyer, { ...applied, cursor })));
+    expect(screen.getByText('در این صفحه نتیجه‌ای نیست')).toBeVisible();
+    expect(submittedSearch()).toEqual(boundQuery(buyer, applied));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'جست‌وجو' }), {
+      target: { value: 'واشر' },
+    });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'دسته' }), {
+      target: { value: 'یدکی' },
+    });
+    fireEvent.change(screen.getByRole('combobox', { name: 'ترتیب' }), {
+      target: { value: 'PRICE_DESC' },
+    });
+    fireEvent.change(screen.getByRole('combobox', { name: 'تعداد نتایج' }), {
+      target: { value: '50' },
+    });
+    fireEvent.change(screen.getByRole('textbox', { name: /تعداد درخواستی/ }), {
+      target: { value: '۳' },
+    });
+    view.rerender(await results(submittedSearch()));
+    const changed = { q: 'واشر', category: 'یدکی', sort: 'PRICE_DESC', limit: '50' };
+    expect(jest.mocked(callGateway).mock.calls[1][0].path).toBe(
+      `/v1/products?${new URLSearchParams(changed)}`,
+    );
+    expect(screen.queryByRole('link', { name: /صفحهٔ اول/ })).toBeNull();
+  });
+
+  it('uses the new anchor on each unfiltered page and stops on a full terminal page', async () => {
+    const nextCursor = `PRD_50.${'b'.repeat(64)}`;
+    const middle = Array.from({ length: 25 }, (_, i) => rankedProduct(26 + i));
+    const last = Array.from({ length: 25 }, (_, i) => rankedProduct(51 + i));
+    jest
+      .mocked(callGateway)
+      .mockResolvedValueOnce({ data: { items: middle, nextCursor }, correlationId: 'middle' })
+      .mockResolvedValueOnce({ data: { items: last, nextCursor: null }, correlationId: 'last' });
+    const view = render(await results(boundQuery(buyer, { cursor })));
+    const next = renderedQuery('صفحهٔ بعد', '/marketplace');
+    expect(next).toEqual(boundQuery(buyer, { cursor: nextCursor }));
+    expect(renderedQuery('شیلنگ مدل 26', '/marketplace/PRD_26')).toEqual(boundQuery(buyer, {}));
+    view.rerender(await results(next));
+    expect(screen.queryByText('شیلنگ مدل 26')).toBeNull();
+    expect(screen.getByText('شیلنگ مدل 51')).toBeVisible();
+    expect(screen.queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
+    expect(screen.queryByText(/تعداد نتایج را افزایش دهید/)).toBeNull();
+    expect(renderedQuery(/صفحهٔ اول/, '/marketplace')).toEqual({});
+  });
+
+  it.each([
+    { items: [rankedProduct(25)], nextCursor: null },
+    { items: [rankedProduct(26)] },
+    { items: [rankedProduct(26)], nextCursor: 'bad&returnTo=/orders' },
+  ])('withholds unverified continuation rows and links %#', async (data) => {
+    jest.mocked(callGateway).mockResolvedValueOnce({ data, correlationId: 'trace-page' });
+    render(await results(boundQuery(buyer, { ...applied, cursor })));
+    expect(screen.getByText(/trace-page/)).toBeVisible();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  it.each(['', 'bad&returnTo=/orders', ` ${cursor}`, [cursor, cursor]].map((value) => ({ value })))(
+    'rejects malformed or repeated continuation input %# before reading the catalogue',
+    async ({ value }) => {
+      render(await results(boundQuery(buyer, { ...applied, cursor: value })));
+      expect(callGateway).not.toHaveBeenCalled();
+      expect(screen.getByRole('alert')).toHaveTextContent(/پیوند این صفحه معتبر نیست/);
+      expect(screen.queryByRole('table')).toBeNull();
+      expect(screen.getAllByRole('link')).toHaveLength(1);
+      expect(renderedQuery(/صفحهٔ اول/, '/marketplace')).toEqual(boundQuery(buyer, applied));
+    },
+  );
+
+  it('clears stale results on a rejected cursor and lets the buyer restart explicitly', async () => {
+    const view = render(await results(boundQuery(buyer, applied)));
+    jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(400, 'trace-cursor'));
+    view.rerender(await results(boundQuery(buyer, { ...applied, cursor })));
+    expect(screen.getByText(/trace-cursor/)).toBeVisible();
+    expect(screen.getByText(/پیوند این صفحه معتبر نیست/)).toBeVisible();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.getAllByRole('link')).toHaveLength(1);
+    expect(callGateway).toHaveBeenCalledTimes(2);
+    const restart = renderedQuery(/صفحهٔ اول/, '/marketplace');
+    expect(restart).toEqual(boundQuery(buyer, applied));
+    view.rerender(await results(restart));
+    expect(jest.mocked(callGateway).mock.calls[2][0].path).toBe(
+      `/v1/products?${new URLSearchParams(search)}`,
+    );
+  });
+
+  it('retries a transient continuation failure without stale results or retry state in comparisons', async () => {
+    const gateway = jest.mocked(callGateway);
+    const view = render(await results(boundQuery(buyer, applied)));
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'trace-later'));
+    const continued = boundQuery(buyer, { ...applied, cursor });
+    view.rerender(await results(continued));
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.getAllByRole('link')).toHaveLength(1);
+    const retry = renderedRetry();
+    expect(retry).toEqual({ ...continued, retryContext: expect.any(String) });
+    expect(submittedSearch()).toEqual(boundQuery(buyer, applied));
+    gateway.mockResolvedValueOnce({
+      data: { items: matches.slice(25), nextCursor: null },
+      correlationId: 'fresh',
+    });
+    view.rerender(await results(retry));
+    expect(gateway).toHaveBeenCalledTimes(3);
+    for (const [request] of gateway.mock.calls.slice(1)) {
+      expect(request.path).toBe(`/v1/products?${new URLSearchParams({ ...search, cursor })}`);
+      expect(request.method ?? 'GET').toBe('GET');
+    }
+    expect(screen.queryByText('شیلنگ مدل 1')).toBeNull();
+    expect(screen.queryByRole('link', { name: /تلاش دوباره/ })).toBeNull();
+    expect(renderedQuery('شیلنگ مدل 26', '/marketplace/PRD_26')).toEqual(
+      boundQuery(buyer, applied),
+    );
+  });
+
   it('retries the same Persian catalogue search once by GET from the rendered link', async () => {
     jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(503, 'trace-search'));
     const search = {
@@ -202,9 +390,10 @@ describe('ranked marketplace results', () => {
   ] as const)('drops the rendered retry filters after switching %s', async (_, change) => {
     jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(504, 'trace-switch'));
     const view = render(
-      await results(boundQuery(buyer, { ...filters, limit: '100', quantity: '5' })),
+      await results(boundQuery(buyer, { ...filters, limit: '100', quantity: '5', cursor })),
     );
     const retry = renderedRetry();
+    expect(retry.cursor).toBe(cursor);
     view.unmount();
     const current = { ...buyer, ...change };
     jest.mocked(currentSession).mockResolvedValue(current);
@@ -253,10 +442,7 @@ describe('ranked marketplace results', () => {
     expect(screen.getByText(/حداکثر ۱۰۰ نتیجه/)).toBeVisible();
     expect(screen.getByText(/تعداد نتایج را افزایش دهید/)).toBeVisible();
     fireEvent.change(select, { target: { value: limit } });
-    const form = screen.getByRole<HTMLFormElement>('form');
-    const submitted = Object.fromEntries(
-      Array.from(new FormData(form), ([name, value]) => [name, String(value)] as const),
-    );
+    const submitted = submittedSearch();
     expect(submitted).toEqual({ ...initial, limit, quantity: '' });
     view.rerender(await results(submitted));
 
@@ -500,7 +686,7 @@ describe('ranked marketplace results', () => {
       accessToken: actingAccessToken('ORG_OTHER'),
     };
     jest.mocked(currentSession).mockResolvedValue(other);
-    render(await results(boundQuery(buyer, { ...filters, limit: '100', quantity: '5' })));
+    render(await results(boundQuery(buyer, { ...filters, limit: '100', quantity: '5', cursor })));
     const [{ path, credential }] = jest.mocked(callGateway).mock.calls[0];
     expect(path).toBe('/v1/products');
     expect(credentialHeaders(credential)['x-organization-id']).toBe('ORG_OTHER');

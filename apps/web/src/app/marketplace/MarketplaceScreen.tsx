@@ -21,6 +21,7 @@ import {
   type Product,
   type ProductPage,
   type ProductSearchQuery,
+  type ProductSearchRequest,
   type ReadResult,
 } from '@/server/marketplace';
 import { contextHref, type InContext } from '@/lib/page-context';
@@ -28,7 +29,9 @@ import { ContextField } from '@/app/ContextField';
 import { hasPermittedQuantity, maximumQuantity, validOfferSnapshot } from './offer-snapshot';
 
 export type CatalogueSelection = ProductSearchQuery & { readonly quantity?: string };
-type CatalogueQuery = InContext<CatalogueSelection>;
+type CatalogueQuery = InContext<CatalogueSelection & Pick<ProductSearchRequest, 'cursor'>>;
+
+const INVALID_PAGE_MESSAGE = 'پیوند این صفحه معتبر نیست. جست‌وجو را از صفحهٔ اول ادامه دهید.';
 
 /** Matches searchProductsQuerySchema in the marketplace service. */
 export const MAX_CATALOGUE_CATEGORY = 100;
@@ -50,7 +53,8 @@ export const MAX_CATALOGUE_CATEGORY = 100;
 export interface MarketplaceScreenProps {
   readonly buyerOrganizationId: string | null;
   readonly result:
-    ReadResult<ProductPage> | { readonly kind: 'INVALID_QUANTITY' | 'INVALID_FILTERS' };
+    | ReadResult<ProductPage>
+    | { readonly kind: 'INVALID_QUANTITY' | 'INVALID_FILTERS' | 'INVALID_CURSOR' };
   readonly query: CatalogueQuery;
   /** Issued by the route only for a transient catalogue read failure. */
   readonly retryContext?: string;
@@ -74,6 +78,7 @@ function Filters({
     <form
       method="get"
       action="/marketplace"
+      rel="noreferrer"
       className="flex flex-wrap items-end gap-4"
       aria-label="جست‌وجوی کالا و خدمت"
     >
@@ -222,7 +227,9 @@ export function catalogueParams({
 
 function comparisonHref(productId: string, query: CatalogueQuery): string {
   const path = `/marketplace/${encodeURIComponent(productId)}`;
-  return contextHref(query.context, path, catalogueParams(query));
+  return contextHref(query.context, path, catalogueParams(query), {
+    bindPath: query.cursor !== undefined,
+  });
 }
 
 function ProductRows({
@@ -337,9 +344,16 @@ export function MarketplaceScreen({
   const filtered = Boolean(query.q || query.category);
   const limit = query.limit ?? PRODUCT_SEARCH_LIMITS[0];
   const maximum = PRODUCT_SEARCH_LIMITS.at(-1);
+  const criteria = catalogueParams(query);
+  const continued = query.cursor !== undefined;
+  const rejectedCursor = result.kind === 'UNAVAILABLE' && result.status === 400 && continued;
+  const showFirstPage =
+    result.kind === 'INVALID_CURSOR' || rejectedCursor || (result.kind === 'OK' && continued);
+  const nextCursor = result.kind === 'OK' ? result.data.nextCursor : undefined;
   const retryHref = retryContext
     ? contextHref(query.context, '/marketplace', {
-        ...catalogueParams(query),
+        ...criteria,
+        cursor: query.cursor,
         retryContext,
       })
     : undefined;
@@ -369,7 +383,7 @@ export function MarketplaceScreen({
           </p>
         ) : null}
         <p className="mt-2 text-sm text-content-muted">
-          در هر جست‌وجو حداکثر {toPersianDigits(String(maximum))} نتیجه به ترتیب انتخابی نمایش داده
+          در هر صفحه حداکثر {toPersianDigits(String(maximum))} نتیجه به ترتیب انتخابی نمایش داده
           می‌شود.
         </p>
       </Section>
@@ -377,14 +391,22 @@ export function MarketplaceScreen({
       <Section headingId="products" title="فهرست">
         {result.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
 
+        {result.kind === 'INVALID_CURSOR' ? (
+          <p role="alert" className="text-sm">
+            {INVALID_PAGE_MESSAGE}
+          </p>
+        ) : null}
+
         {result.kind === 'UNAVAILABLE' ? (
           <div dir="rtl" className="flex flex-col items-center gap-3">
             <ErrorState
               className="w-full"
               description={
-                retryHref
-                  ? 'فهرست کالا و خدمت در دسترس نیست. کمی بعد همین جست‌وجو را تکرار کنید.'
-                  : 'درخواست دریافت فهرست کالا و خدمت پذیرفته نشد.'
+                rejectedCursor
+                  ? INVALID_PAGE_MESSAGE
+                  : retryHref
+                    ? 'فهرست کالا و خدمت در دسترس نیست. کمی بعد همین جست‌وجو را تکرار کنید.'
+                    : 'درخواست دریافت فهرست کالا و خدمت پذیرفته نشد.'
               }
               correlationId={result.correlationId}
               code={`UPSTREAM_${result.status}`}
@@ -410,7 +432,12 @@ export function MarketplaceScreen({
         ) : null}
 
         {result.kind === 'OK' && result.data.items.length === 0 ? (
-          filtered ? (
+          continued ? (
+            <EmptyState
+              title="در این صفحه نتیجه‌ای نیست"
+              description="برای دیدن نتایج به صفحهٔ اول برگردید."
+            />
+          ) : filtered ? (
             <EmptyState
               title="چیزی با این جست‌وجو پیدا نشد"
               description="واژه یا دسته را تغییر دهید."
@@ -444,7 +471,7 @@ export function MarketplaceScreen({
                 می‌شود.
               </p>
             ) : null}
-            {result.data.items.length === limit ? (
+            {nextCursor === undefined && result.data.items.length === limit ? (
               <p className="mb-2 text-sm text-content-muted">
                 {limit === maximum
                   ? 'برای یافتن نتایج دیگر، واژهٔ جست‌وجو یا دسته را دقیق‌تر کنید.'
@@ -457,6 +484,31 @@ export function MarketplaceScreen({
               buyerOrganizationId={buyerOrganizationId}
             />
           </>
+        ) : null}
+        {showFirstPage || nextCursor ? (
+          <nav dir="rtl" aria-label="صفحه‌بندی نتایج جست‌وجو" className="mt-4 flex flex-wrap gap-2">
+            {showFirstPage ? (
+              <ButtonLink
+                href={contextHref(query.context, '/marketplace', criteria)}
+                tone="secondary"
+                referrerPolicy="no-referrer"
+              >
+                بازگشت به صفحهٔ اول
+              </ButtonLink>
+            ) : null}
+            {nextCursor ? (
+              <ButtonLink
+                href={contextHref(query.context, '/marketplace', {
+                  ...criteria,
+                  cursor: nextCursor,
+                })}
+                tone="secondary"
+                referrerPolicy="no-referrer"
+              >
+                صفحهٔ بعد
+              </ButtonLink>
+            ) : null}
+          </nav>
         ) : null}
       </Section>
     </>
