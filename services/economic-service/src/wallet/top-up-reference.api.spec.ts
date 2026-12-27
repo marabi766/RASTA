@@ -1,3 +1,4 @@
+import type { Server } from 'node:http';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { Logger } from '@rasta/logging';
@@ -38,7 +39,7 @@ const reservation = {
 };
 
 describe('GET wallet top-up reference', () => {
-  let app: INestApplication;
+  let app: INestApplication<Server>;
   let roles: string[];
   let caller: string | undefined;
   const findWallet = jest.fn();
@@ -141,11 +142,23 @@ describe('GET wallet top-up reference', () => {
     expect(findWallet).not.toHaveBeenCalled();
   });
 
-  it('rejects missing and ambiguous keys without echoing them', async () => {
-    await read().expect(400);
-    const response = await read().set(header, [key, 'another-key']).expect(400);
-    expect(response.text).not.toContain(key);
+  it('rejects missing and duplicate submission headers before lookup or disclosure', async () => {
+    const missing = await read().expect(400);
+    const keys = [key, 'another-key'];
+    let received: string[] | undefined;
+    app.getHttpServer().once('request', (req) => {
+      received = req.headersDistinct[header];
+    });
+    const duplicate = await read()
+      .set({ [header]: keys })
+      .expect(400);
+    expect(received).toEqual(keys);
+    for (const value of [...keys, reservation.id, amount.toString(), 'referenceProof']) {
+      expect(missing.text).not.toContain(value);
+      expect(duplicate.text).not.toContain(value);
+    }
     expect(findWallet).not.toHaveBeenCalled();
+    expect(findIntent).not.toHaveBeenCalled();
   });
 
   it('never probes reservations for another tenant even as a platform administrator', async () => {
