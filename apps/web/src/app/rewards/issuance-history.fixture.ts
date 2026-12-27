@@ -1,0 +1,52 @@
+import { issuanceUrl, type issued, stubReads as stubRewardReads } from '@/test/reward-issuance';
+
+export const issuancePageUrl = issuanceUrl + '?limit=25&sortDir=desc';
+
+// Keep the shared fixture's tenant checks and transport doubles. Only serve
+// issuance pages to a reader that explicitly requests newest-first order.
+export function stubReads(...args: Parameters<typeof stubRewardReads>): void {
+  const [request] = args;
+  stubRewardReads(...args);
+  const read = request.getMockImplementation();
+  if (!read) throw new Error('Missing fixture reader');
+  request.mockImplementation((url, init) => {
+    const path = String(url);
+    if (path === issuanceUrl || path.startsWith(issuanceUrl + '?')) {
+      if (path !== issuancePageUrl && !path.startsWith(issuancePageUrl + '&cursor='))
+        throw new Error('Expected a descending issuance page');
+      return read(issuanceUrl, init);
+    }
+    return read(url, init);
+  });
+}
+
+// Model the service's append order, exclusive cursor and whole-history totals.
+export function issuanceResponse(postings: readonly (typeof issued)[], path: string): Response {
+  const { origin, pathname, searchParams } = new URL(path);
+  const limit = Number(searchParams.get('limit'));
+  if (
+    origin + pathname !== issuanceUrl ||
+    searchParams.get('sortDir') !== 'desc' ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 100
+  )
+    throw new Error('Invalid issuance read');
+  const rows = [...postings].reverse();
+  const cursor = searchParams.get('cursor');
+  const start = cursor === null ? 0 : rows.findIndex((row) => row.issuanceId === cursor) + 1;
+  if (cursor !== null && !start) return Response.json({}, { status: 400 });
+  const history = rows.slice(start, start + limit);
+  const total = (key: 'originalPoints' | 'remainingPoints' | 'compensationPoints'): string =>
+    String(rows.reduce((sum, row) => sum + BigInt(row[key]), 0n));
+  return Response.json({
+    source: 'FIXTURE',
+    history,
+    summary: {
+      originalPoints: total('originalPoints'),
+      remainingPoints: total('remainingPoints'),
+      compensationPoints: total('compensationPoints'),
+    },
+    ...(start + history.length < rows.length && { nextCursor: history.at(-1)?.issuanceId }),
+  });
+}
