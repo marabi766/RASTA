@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { eventEnvelopeSchema } from '@rasta/contracts';
+import { AUDIT_EVENT_RECORDED, AUDIT_TRAIL_TOPIC, eventEnvelopeSchema } from '@rasta/contracts';
 import {
   createSystemContext,
   type EventConsumer,
@@ -14,7 +14,6 @@ import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer'
 import { Prisma, PrismaClient, type SettlementReversalStatus } from '../src/generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { SourceFactsClient, type OrderPurchaseFact } from '../src/provenance/source-facts.client';
-import type { PurchaseCompensationAudit } from '../src/reward/purchase-compensation';
 import { reservePurchasePoints } from '../src/reward/purchase-reservation';
 import { PurchaseReservationRepository } from '../src/reward/purchase-reservation.repository';
 import {
@@ -616,7 +615,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
     },
   );
 
-  it('keeps partial refunds, offsets a verified full refund once and isolates /me by tenant', async () => {
+  it('reconciles journaled refunds in the caller transaction, including audit rollback and tenant isolation', async () => {
     const caller = createSystemContext({
       organizationId: buyer,
       callerService: 'economic-service',
@@ -657,6 +656,40 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             candidates: [{ ruleId, points: 15, periodKey: '2026-03' }],
           });
 
+          await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
+          const apply = (reversalId: string) =>
+            rewards.reconcilePurchaseReversalInTransaction(tx, {
+              organizationId: buyer,
+              reversalId,
+            });
+          async function appliedCase(
+            organizationId: string,
+            amount: bigint,
+            commission: bigint,
+          ): Promise<string> {
+            const journalId = id('JRN');
+            const reversalId = id('SRV');
+            await tx.$executeRaw`
+              INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
+              VALUES (${journalId}, ${organizationId}, ${transactionId}, 'SETTLEMENT_REVERSAL')
+            `;
+            await tx.$executeRaw`
+              INSERT INTO pg_temp.settlement_reversal
+                (id, organization_id, transaction_id, settlement_id, status, gross_minor, commission_minor, net_minor, journal_id)
+              VALUES (${reversalId}, ${organizationId}, ${transactionId}, ${settlementId}, 'APPLIED',
+                      ${amount}, ${commission}, ${amount - commission}, ${journalId})
+            `;
+            return reversalId;
+          }
+
+          await tx.$executeRaw`SAVEPOINT before_grant`;
+          await tx.$executeRaw`
+            UPDATE pg_temp."transaction" SET status = 'REVERSED'
+              WHERE organization_id = ${buyer} AND id = ${transactionId}
+          `;
+          await expect(apply(await appliedCase(buyer, gross, 1n))).resolves.toBe('NO_GRANTS');
+          await tx.$executeRaw`ROLLBACK TO SAVEPOINT before_grant`;
+
           // One historical credit in the migrated tables, shared by every read and reversal.
           const grantId = id('RWD');
           const member = { organizationId: buyer, userId: ITEST_ACTOR };
@@ -688,36 +721,6 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             data: { totalPoints: 15, levelId: high },
           });
 
-          await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
-          await tx.$executeRaw`CREATE TEMP TABLE test_reward_audit (
-            organization_id TEXT, reversal_id TEXT, correlation_id TEXT, total_points INTEGER
-          ) ON COMMIT DROP`;
-          const audit: PurchaseCompensationAudit = (db, entry) => db.$executeRaw`
-            INSERT INTO pg_temp.test_reward_audit VALUES
-              (${entry.organizationId}, ${entry.reversalId}, ${entry.correlationId}, ${entry.totalPoints})
-          `;
-          const apply = (reversalId: string) =>
-            rewards.reconcilePurchaseReversal({ organizationId: buyer, reversalId }, audit);
-          async function appliedCase(
-            organizationId: string,
-            amount: bigint,
-            commission: bigint,
-          ): Promise<string> {
-            const journalId = id('JRN');
-            const reversalId = id('SRV');
-            await tx.$executeRaw`
-              INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
-              VALUES (${journalId}, ${organizationId}, ${transactionId}, 'SETTLEMENT_REVERSAL')
-            `;
-            await tx.$executeRaw`
-              INSERT INTO pg_temp.settlement_reversal
-                (id, organization_id, transaction_id, settlement_id, status, gross_minor, commission_minor, net_minor, journal_id)
-              VALUES (${reversalId}, ${organizationId}, ${transactionId}, ${settlementId}, 'APPLIED',
-                      ${amount}, ${commission}, ${amount - commission}, ${journalId})
-            `;
-            return reversalId;
-          }
-
           const app = await openRewardMemberApi(rewards, { buyer, foreign, userId: ITEST_ACTOR });
           try {
             async function expectStanding(totalPoints: number, levelId: string): Promise<void> {
@@ -748,34 +751,66 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
                 WHERE organization_id = ${buyer} AND id = ${transactionId}
             `;
             const full = await appliedCase(buyer, gross - 1n, 1n);
+            const scopedOutbox = { organizationId: buyer, correlationId: event.correlationId };
+            const offsets = (): Promise<unknown[]> => tx.$queryRaw`
+              SELECT rule_id, reserved_points, compensation_points FROM reward_purchase_reservation_compensation_detail
+                WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName} AND source_reference = ${orderId}
+            `;
+            const moneyRows = (): Promise<number[]> =>
+              Promise.all([
+                tx.wallet.count({ where: { organizationId: buyer } }),
+                tx.journal.count({ where: { organizationId: buyer } }),
+                tx.ledgerEntry.count({ where: { organizationId: buyer } }),
+              ]);
+            const moneyBefore = await moneyRows();
+            await tx.$executeRaw`SAVEPOINT before_compensation`;
+            // Fail stream allocation after the points and level writes. The owner
+            // must roll back its transaction before retrying the same reversal.
+            await tx.outboxStreamSequence.create({
+              data: {
+                topic: AUDIT_TRAIL_TOPIC,
+                partitionKey: `${buyer}:${orderId}`,
+                nextSeq: BigInt(Number.MAX_SAFE_INTEGER) + 1n,
+              },
+            });
+            await expect(apply(full)).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+            await expectStanding(0, low);
+            expect(await offsets()).toHaveLength(1);
+            expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(1);
+            await tx.$executeRaw`ROLLBACK TO SAVEPOINT before_compensation`;
+            await expectStanding(15, high);
+            expect(await offsets()).toEqual([]);
+            expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(0);
+
             await expect(apply(full)).resolves.toBe('COMPENSATED');
             await expect(apply(full)).resolves.toBe('ALREADY_COMPENSATED');
             await expect(apply(partial)).resolves.toBe('ALREADY_COMPENSATED');
             await expectStanding(0, low);
-            expect(
-              await tx.$queryRaw`
-              SELECT rule_id, reserved_points, compensation_points FROM reward_purchase_reservation_compensation_detail
-                WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName} AND source_reference = ${orderId}
-            `,
-            ).toEqual([{ rule_id: ruleId, reserved_points: 15, compensation_points: -15 }]);
-            expect(
-              await tx.$queryRaw`
-              SELECT reversal_id, correlation_id, total_points FROM pg_temp.test_reward_audit
-                WHERE organization_id = ${buyer}
-            `,
-            ).toEqual([
-              { reversal_id: full, correlation_id: event.correlationId, total_points: 0 },
+            expect(await offsets()).toEqual([
+              { rule_id: ruleId, reserved_points: 15, compensation_points: -15 },
             ]);
-            expect(
-              await tx.outboxMessage.findMany({
-                where: {
-                  organizationId: buyer,
-                  correlationId: event.correlationId,
-                  eventName: { in: ['REWARD_LEVEL_CHANGED', 'REWARD_GRANTED'] },
+            expect(await moneyRows()).toEqual(moneyBefore);
+            const messages = await tx.outboxMessage.findMany({
+              where: scopedOutbox,
+              select: { eventName: true, topic: true, payload: true },
+            });
+            expect(messages.map((row) => row.eventName).sort()).toEqual([
+              AUDIT_EVENT_RECORDED,
+              'REWARD_LEVEL_CHANGED',
+            ]);
+            expect(messages.find((row) => row.topic === AUDIT_TRAIL_TOPIC)).toMatchObject({
+              eventName: AUDIT_EVENT_RECORDED,
+              payload: {
+                tenantId: buyer,
+                payload: {
+                  resourceId: full,
+                  changes: [
+                    { field: 'totalPoints', from: 15, to: 0 },
+                    { field: 'levelId', from: high, to: low },
+                  ],
                 },
-                select: { eventName: true },
-              }),
-            ).toEqual([{ eventName: 'REWARD_LEVEL_CHANGED' }]);
+              },
+            });
           } finally {
             await app.close();
           }

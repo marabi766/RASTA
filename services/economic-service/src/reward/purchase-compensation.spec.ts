@@ -1,8 +1,14 @@
 import { Test, type TestingModule } from '@nestjs/testing';
+import {
+  AUDIT_EVENT_RECORDED,
+  AUDIT_TRAIL_TOPIC,
+  auditTrailPayloadSchemaV1,
+  parseEnvelope,
+} from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { openRewardMemberApi } from '../../test/reward-member-api.fixture';
 import { LedgerService } from '../ledger/ledger.service';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { ENV } from '../tokens';
 import { WalletService } from '../wallet/wallet.service';
 import { RewardService } from './reward.service';
@@ -45,6 +51,7 @@ const levels = [
 describe('recovery of posted purchase points', () => {
   const env = {
     RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['parts', 'rewards'] },
+    SERVICE_VERSION: '0.0.0',
     MARKETPLACE_SERVICE_URL: 'https://marketplace.invalid',
     ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
     INTERNAL_TOKEN_SECRET: 'x'.repeat(40),
@@ -52,6 +59,8 @@ describe('recovery of posted purchase points', () => {
   const tx = {
     $queryRaw: jest.fn(),
     $executeRaw: jest.fn(),
+    $queryRawUnsafe: jest.fn(),
+    outboxMessage: { create: jest.fn() },
     rewardLevel: { findMany: jest.fn(), findFirst: jest.fn() },
     rewardBalance: { update: jest.fn(), findUnique: jest.fn() },
     reward: { findMany: jest.fn() },
@@ -83,6 +92,10 @@ describe('recovery of posted purchase points', () => {
     transaction.mockImplementation((run: (client: typeof tx) => Promise<unknown>) => run(tx));
     tx.rewardLevel.findMany.mockResolvedValue(levels);
     tx.$executeRaw.mockResolvedValue(grants.length);
+    tx.$queryRawUnsafe.mockResolvedValue([{ allocated: 1n }]);
+    tx.outboxMessage.create.mockImplementation(({ data }: { data: { id: string } }) => ({
+      id: data.id,
+    }));
     audit.mockResolvedValue(1);
   });
   function evidence(snapshot: unknown = full, matches: unknown = links, totalPoints = 23): void {
@@ -97,12 +110,135 @@ describe('recovery of posted purchase points', () => {
   function reconcile(input: unknown = request): Promise<string> {
     return runWithContext(principal, () => rewards.reconcilePurchaseReversal(input, audit));
   }
+  const client = tx as unknown as ExtendedPrismaClient;
+  function inTransaction(input: unknown = request): Promise<string> {
+    return runWithContext(principal, () =>
+      rewards.reconcilePurchaseReversalInTransaction(client, input),
+    );
+  }
   function expectNoEffect(): void {
+    expect(tx.$queryRawUnsafe).not.toHaveBeenCalled();
+    expect(tx.outboxMessage.create).not.toHaveBeenCalled();
     expect(tx.$executeRaw).not.toHaveBeenCalled();
     expect(tx.rewardBalance.update).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
     expect(audit).not.toHaveBeenCalled();
   }
+
+  describe('reconcilePurchaseReversalInTransaction', () => {
+    it('records a points-only audit on the supplied transaction even without a level change', async () => {
+      evidence(full, links, 50);
+      await expect(inTransaction()).resolves.toBe('COMPENSATED');
+      expect(transaction).not.toHaveBeenCalled();
+      expect(audit).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(tx.rewardBalance.update).toHaveBeenCalledWith({
+        where: { organizationId_userId: { organizationId, userId } },
+        data: { totalPoints: 32, levelId: 'high' },
+      });
+      const partitionKey = `${organizationId}:${purchase.orderId}`;
+      expect(tx.$queryRawUnsafe).toHaveBeenCalledWith(
+        expect.any(String),
+        AUDIT_TRAIL_TOPIC,
+        partitionKey,
+      );
+      expect(tx.outboxMessage.create).toHaveBeenCalledTimes(1);
+      const { data } = tx.outboxMessage.create.mock.calls[0][0] as { data: { payload: unknown } };
+      expect(data).toMatchObject({
+        organizationId,
+        topic: AUDIT_TRAIL_TOPIC,
+        partitionKey,
+        streamSeq: 1,
+      });
+      const envelope = parseEnvelope(data.payload, auditTrailPayloadSchemaV1);
+      const actor = { type: 'SERVICE', id: principal.callerService };
+      expect(envelope).toMatchObject({
+        tenantId: organizationId,
+        correlationId: principal.correlationId,
+        eventName: AUDIT_EVENT_RECORDED,
+        aggregateId: request.reversalId,
+        actor,
+        producer: principal.callerService,
+        streamSeq: 1,
+        streamKey: partitionKey,
+      });
+      expect(envelope.payload).toEqual({
+        organizationId,
+        actor: { ...actor, roles: ['SYSTEM'] },
+        action: 'reward.purchase.compensate',
+        resourceType: 'PurchaseRewardCompensation',
+        resourceId: request.reversalId,
+        outcome: 'SUCCESS',
+        occurrenceCount: 1,
+        changes: [{ field: 'totalPoints', from: 50, to: 32 }],
+      });
+    });
+
+    it('requires a transaction and rejects untrusted or ambiguous claims before reading', async () => {
+      const root = { ...tx, $transaction: transaction } as unknown as ExtendedPrismaClient;
+      await expect(
+        runWithContext(principal, () =>
+          rewards.reconcilePurchaseReversalInTransaction(root, request),
+        ),
+      ).resolves.toBe('SOURCE_UNCONFIRMED');
+      await expect(rewards.reconcilePurchaseReversalInTransaction(client, request)).resolves.toBe(
+        'SOURCE_UNCONFIRMED',
+      );
+      for (const caller of [
+        { ...principal, userId },
+        { ...principal, roles: [] },
+        { ...principal, callerService: 'marketplace-service' },
+        { ...principal, authType: 'USER' as const },
+      ]) {
+        await expect(
+          runWithContext(caller, () =>
+            rewards.reconcilePurchaseReversalInTransaction(client, request),
+          ),
+        ).resolves.toBe('SOURCE_UNCONFIRMED');
+      }
+      for (const input of [
+        null,
+        { ...request, points: 1 },
+        { ...request, organizationId: 'ORG-OTHER' },
+        { ...request, reversalId: purchase.orderId },
+        { ...request, reversalId: request.reversalId + "'" },
+      ])
+        await expect(inTransaction(input)).resolves.toBe('SOURCE_UNCONFIRMED');
+      env.ECONOMIC_PURCHASE_REWARD_MODE = 'DISABLED';
+      await expect(inTransaction()).resolves.toBe('DISABLED');
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+      expectNoEffect();
+    });
+
+    it.each(['conflict', 'balance', 'level', 'sequence', 'audit', 'mismatched receipt'])(
+      'throws a sanitized error for settlement rollback on %s failure',
+      async (step) => {
+        evidence();
+        const failure = new Error('private upstream details');
+        if (step === 'conflict') tx.$executeRaw.mockResolvedValue(1);
+        if (step === 'balance') tx.rewardBalance.update.mockRejectedValue(failure);
+        if (step === 'level') enqueue.mockRejectedValue(failure);
+        if (step === 'sequence') tx.$queryRawUnsafe.mockRejectedValue(failure);
+        if (step === 'audit') tx.outboxMessage.create.mockRejectedValue(failure);
+        if (step === 'mismatched receipt')
+          tx.outboxMessage.create.mockResolvedValue({ id: 'foreign' });
+        await expect(inTransaction()).rejects.toMatchObject({
+          code: 'UPSTREAM_UNAVAILABLE',
+          message: 'A required service is temporarily unavailable',
+        });
+        expect(transaction).not.toHaveBeenCalled();
+        if (step === 'audit' || step === 'mismatched receipt') {
+          expect(tx.rewardBalance.update).toHaveBeenCalledTimes(1);
+          expect(enqueue).toHaveBeenCalledWith(
+            tx,
+            expect.objectContaining({ eventName: 'REWARD_LEVEL_CHANGED' }),
+          );
+          expect(tx.outboxMessage.create).toHaveBeenCalledTimes(1);
+        } else expect(tx.outboxMessage.create).not.toHaveBeenCalled();
+      },
+    );
+  });
 
   it('offsets only the two immutable awards, preserves other points and demotes once', async () => {
     evidence();
@@ -117,7 +253,7 @@ describe('recovery of posted purchase points', () => {
     ]);
     expect(tx.rewardBalance.update).toHaveBeenCalledWith({
       where: { organizationId_userId: { organizationId, userId } },
-      data: { totalPoints: 5, levelId: 'low', lifetimeCreditMinor: { increment: 0n } },
+      data: { totalPoints: 5, levelId: 'low' },
     });
     expect(enqueue).toHaveBeenCalledTimes(1);
     expect(enqueue).toHaveBeenCalledWith(
@@ -236,11 +372,23 @@ describe('recovery of posted purchase points', () => {
   it('applies only the remaining grant when a sibling already offset one', async () => {
     evidence(full, [{ ...links[0], compensationPoints: -7 }, links[1]]);
     tx.$executeRaw.mockResolvedValue(1);
-    await expect(reconcile()).resolves.toBe('COMPENSATED');
-    expect(audit).toHaveBeenCalledWith(
+    await expect(inTransaction()).resolves.toBe('COMPENSATED');
+    expect(tx.$executeRaw.mock.calls[0].slice(1)).toEqual([
+      organizationId,
+      'ORDER_COMPLETED',
+      purchase.orderId,
+      [grants[1].ruleId],
+      [11],
+    ]);
+    expect(enqueue).toHaveBeenCalledWith(
       tx,
-      expect.objectContaining({ grants: [grants[1]], totalPoints: 12 }),
+      expect.objectContaining({ organizationId, eventName: 'REWARD_LEVEL_CHANGED' }),
     );
+    const { data } = tx.outboxMessage.create.mock.calls[0][0] as { data: { payload: unknown } };
+    expect(parseEnvelope(data.payload, auditTrailPayloadSchemaV1).payload.changes).toEqual([
+      { field: 'totalPoints', from: 23, to: 12 },
+      { field: 'levelId', from: 'high', to: 'low' },
+    ]);
   });
 
   it.each([
@@ -259,7 +407,7 @@ describe('recovery of posted purchase points', () => {
     ],
   ] as const)('leaves %s unchanged', async (_label, snapshot, matches, result) => {
     evidence(snapshot, matches);
-    await expect(reconcile()).resolves.toBe(result);
+    await expect(inTransaction()).resolves.toBe(result);
     expectNoEffect();
   });
 
@@ -275,7 +423,7 @@ describe('recovery of posted purchase points', () => {
     ['inconsistent offset', full, [{ ...links[0], compensationPoints: -1 }, links[1]]],
   ] as const)('refuses the whole correction on %s', async (_label, snapshot, matches) => {
     evidence(snapshot, matches);
-    await expect(reconcile()).resolves.toBe('SOURCE_UNCONFIRMED');
+    await expect(inTransaction()).resolves.toBe('SOURCE_UNCONFIRMED');
     expectNoEffect();
   });
 
@@ -289,10 +437,10 @@ describe('recovery of posted purchase points', () => {
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([purchase])
         .mockResolvedValueOnce(cases);
-      await expect(reconcile()).resolves.toBe('SOURCE_UNCONFIRMED');
+      await expect(inTransaction()).resolves.toBe('SOURCE_UNCONFIRMED');
     }
     evidence(full, links, 17);
-    await expect(reconcile()).resolves.toBe('SOURCE_UNCONFIRMED');
+    await expect(inTransaction()).resolves.toBe('SOURCE_UNCONFIRMED');
     expectNoEffect();
   });
 
@@ -302,7 +450,7 @@ describe('recovery of posted purchase points', () => {
       .mockResolvedValueOnce([purchase])
       .mockResolvedValueOnce([target])
       .mockResolvedValueOnce([]);
-    await expect(reconcile()).resolves.toBe('SOURCE_UNCONFIRMED');
+    await expect(inTransaction()).resolves.toBe('SOURCE_UNCONFIRMED');
     const filter = tx.$queryRaw.mock.calls[3][1] as { values: unknown[] };
     expect(filter.values).toContain(purchase.orderId);
     expect(filter.values).not.toContain(purchase.settlementId);
