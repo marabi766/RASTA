@@ -27,13 +27,18 @@ function catalogue(q = 'واشر') {
     client: { $queryRaw: candidates, $transaction, offer: { findMany: findOffers } },
   } as unknown as PrismaService;
   const service = new CatalogueService(prisma, {} as EventPublisher, { isEligible });
-  const asBuyer = <T>(organizationId: string, read: () => T, roles = ['PROCUREMENT_USER']) =>
+  const asBuyer = <T>(
+    organizationId: string,
+    read: () => T,
+    roles = ['PROCUREMENT_USER'],
+    userId = 'USR_BUY',
+  ) =>
     runWithContext(
       {
         correlationId: 'COR_1',
         requestId: 'REQ_1',
         organizationId,
-        userId: 'USR_BUY',
+        userId,
         roles,
         organizationIds: [organizationId],
         authType: 'USER',
@@ -41,24 +46,28 @@ function catalogue(q = 'واشر') {
       } as RequestContext,
       read,
     );
-  const search = (sort?: string, roles?: string[], buyer = 'ORG_BUYER') =>
+  const page = (query: object, buyer = 'ORG_BUYER', userId?: string, roles?: string[]) =>
     asBuyer(
       buyer,
       () =>
         service.searchProducts(
           searchProductsQuerySchema.parse({
-            sort,
             q,
             category: 'PARTS',
             limit: '2',
+            ...query,
           }),
         ),
       roles,
+      userId,
     );
+  const search = (sort?: string, roles?: string[], buyer?: string) =>
+    page({ sort }, buyer, undefined, roles);
   const offersFor = (buyer: string) => asBuyer(buyer, () => service.offersFor('A', 'PRICE_ASC'));
   return {
     candidates,
     isEligible,
+    page,
     search,
     offersFor,
     findOffers,
@@ -125,7 +134,7 @@ describe('catalogue ranking', () => {
     for (const query of [candidates, $queryRaw]) {
       const { sql, values } = query.mock.calls[0][0];
       expect(sql).toContain('p.search_text ILIKE ?');
-      expect(values[1]).toBe('%B\\_12\\%\\\\A\\_\\\\%');
+      expect(values).toContain('%B\\_12\\%\\\\A\\_\\\\%');
     }
   });
 
@@ -175,22 +184,26 @@ describe('catalogue ranking', () => {
       const field = sort === 'LEAD_TIME_ASC' ? 'lead_time_days' : 'unit_price_minor';
       const direction = sort === 'PRICE_DESC' ? 'DESC' : 'ASC';
       expect(statement).toContain(
-        `GROUP BY o.product_id ORDER BY MIN(o.${field}) FILTER ( ` +
+        `MIN(o.${field}) FILTER ( ` +
           "WHERE p.kind = 'GOOD' AND o.organization_id <> ? " +
           'AND o.minimum_quantity BETWEEN 1 AND ? ' +
           'AND o.available_quantity >= o.minimum_quantity ' +
           'AND o.unit_price_minor <= CAST(? AS BIGINT) / NULLIF(o.minimum_quantity, 0) ' +
           'AND o.organization_id = ANY(?::text[]) ' +
-          `) ${direction} NULLS LAST, o.product_id ASC LIMIT ?`,
+          ') AS "rankKey"',
+      );
+      expect(statement).toContain('GROUP BY o.product_id');
+      expect(statement).toContain(
+        `ORDER BY r."rankKey" ${direction} NULLS LAST, r."productId" ASC LIMIT ?`,
       );
       expect(values).toEqual([
-        'PARTS',
-        '%واشر%',
         'ORG_BUYER',
         1_000_000,
         MAX_AMOUNT_MINOR,
         ['ORG_A', 'ORG_B', 'ORG_OTHER'],
-        2,
+        'PARTS',
+        '%واشر%',
+        3,
       ]);
       expect(findMany).toHaveBeenCalledWith({
         where: { status: 'ACTIVE', id: { in: ['PRD_3', 'PRD_1'] } },
@@ -289,10 +302,70 @@ describe('catalogue ranking', () => {
     ]);
   });
 
+  const ranked = (...ids: string[]) => ids.map((productId) => ({ productId }));
+  const products = (...ids: string[]) =>
+    ids.map((id) => ({ ...activeProduct, id, offers: [{ ...listing, productId: id }] }));
+
+  it.each(['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC'])(
+    'seeks from the displayed row, keeping the anchor and lookahead out of details (%s)',
+    async (sort) => {
+      const { page, $queryRaw, findMany } = catalogue();
+      $queryRaw
+        .mockResolvedValueOnce(ranked('A', 'B', 'C'))
+        .mockResolvedValueOnce(ranked('B', 'C', 'D'));
+      findMany.mockResolvedValueOnce(products('A', 'B')).mockResolvedValueOnce(products('D', 'C'));
+
+      const { nextCursor: cursor } = await page({ sort });
+      expect(cursor).toMatch(/^B\.[a-f0-9]{64}$/);
+      const last = await page({ sort, cursor, q: ' واشر ' });
+      expect(last.items.map(({ id }) => id)).toEqual(['C', 'D']);
+      expect(last.nextCursor).toBeNull();
+      const { sql, values } = $queryRaw.mock.calls[1][0];
+      expect(sql).toContain('JOIN ranked a ON a."productId" = ?');
+      expect(sql).toContain(`r."rankKey" ${sort === 'PRICE_DESC' ? '<' : '>'} a."rankKey"`);
+      expect(sql).toContain('r."rankKey" IS NULL AND a."rankKey" IS NOT NULL');
+      expect(sql).toContain('r."rankKey" IS NOT DISTINCT FROM a."rankKey"');
+      expect(sql).toContain('r."productId" >= a."productId"');
+      expect(values.slice(-2)).toEqual(['B', 4]);
+      expect(findMany.mock.calls.map(([args]) => args.where.id.in)).toEqual([
+        ['A', 'B'],
+        ['C', 'D'],
+      ]);
+    },
+  );
+
+  it('refuses a different search, buyer, actor or anchor without disclosing the cursor', async () => {
+    const { page, candidates, $queryRaw, findMany } = catalogue();
+    $queryRaw.mockResolvedValueOnce(ranked('A', 'B', 'C')).mockResolvedValueOnce([]);
+    findMany.mockResolvedValueOnce(products('A', 'B'));
+    const { nextCursor: cursor } = await page({});
+    if (!cursor) throw new Error('Expected continuation');
+    const refusal = {
+      code: 'VALIDATION_FAILED',
+      details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+    };
+    for (const change of [
+      { q: 'واش' },
+      { category: undefined },
+      { sort: 'PRICE_DESC' },
+      { cursor: cursor.replace(/^B/, 'A') },
+      { cursor: cursor.slice(0, -1) + (cursor.endsWith('0') ? '1' : '0') },
+    ]) {
+      await expect(page({ cursor, ...change })).rejects.toMatchObject(refusal);
+    }
+    await expect(page({ cursor }, 'ORG_OTHER')).rejects.toMatchObject(refusal);
+    await expect(page({ cursor }, 'ORG_BUYER', 'USR_OTHER')).rejects.toMatchObject(refusal);
+    expect(candidates).toHaveBeenCalledTimes(1);
+    // A real cursor whose anchor disappeared from the filtered catalogue.
+    await expect(page({ cursor, sort: 'PRICE_ASC' })).rejects.toMatchObject(refusal);
+    expect($queryRaw).toHaveBeenCalledTimes(2);
+    expect(findMany).toHaveBeenCalledTimes(1);
+  });
+
   it('skips the detail read for an empty page', async () => {
     const { search, $queryRaw, findMany } = catalogue();
     $queryRaw.mockResolvedValue([]);
-    await expect(search()).resolves.toEqual({ items: [] });
+    await expect(search()).resolves.toEqual({ items: [], nextCursor: null });
     expect(findMany).not.toHaveBeenCalled();
   });
 
@@ -324,7 +397,7 @@ describe('catalogue ranking', () => {
     expect(discovery.sql).not.toContain('LIMIT');
     expect(discovery.values).toEqual(['PARTS', '%واشر%', 'ORG_BUYER', 1_000_000, MAX_AMOUNT_MINOR]);
     expect(isEligible.mock.calls).toEqual(sellers.map((id) => [id]));
-    expect($queryRaw.mock.calls[0][0].values.at(-2)).toEqual(['ELIGIBLE']);
+    expect($queryRaw.mock.calls[0][0].values).toContainEqual(['ELIGIBLE']);
     const expected = ['ELIGIBLE', 'SUSPENDED', 'EXPIRED', 'UNKNOWN', 'NEW'].map((id) => ({
       supplierOrganizationId: id,
       supplierQualification: id === 'ELIGIBLE' ? 'QUALIFIED' : 'UNAVAILABLE',
@@ -350,7 +423,7 @@ describe('catalogue ranking', () => {
     expect((await search()).items[0].offers?.[0].supplierQualification).toBe('QUALIFIED');
     expect((await search()).items[0].offers?.[0].supplierQualification).toBe('UNAVAILABLE');
     expect(isEligible).toHaveBeenCalledTimes(2);
-    expect($queryRaw.mock.calls[1][0].values.at(-2)).toEqual([]);
+    expect($queryRaw.mock.calls[1][0].values).toContainEqual([]);
   });
 
   it('denies auditors before ranking offers', async () => {

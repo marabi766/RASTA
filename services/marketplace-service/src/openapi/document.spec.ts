@@ -30,6 +30,44 @@ describe('enrichOpenApiDocument', () => {
   /** The default the environment schema carries, unless a test names another. */
   const OPTIONS = { idempotencyTtlHours: 24 };
 
+  it('documents buyer continuation only for product search', () => {
+    const document = emptyDocument();
+    document.paths = {
+      '/v1/products': { get: { responses: {} } },
+      '/v1/products/{id}/offers': { get: { responses: {} } },
+    };
+    const { paths } = enrichOpenApiDocument(document, OPTIONS);
+    const operation = paths['/v1/products']?.get;
+    expect(operation?.parameters).toContainEqual(
+      expect.objectContaining({
+        name: 'cursor',
+        in: 'query',
+        required: false,
+        schema: expect.objectContaining({
+          type: 'string',
+          pattern: /^[A-Za-z0-9_-]{1,64}\.[a-f0-9]{64}$/.source,
+        }),
+      }),
+    );
+    expect(paths['/v1/products/{id}/offers']?.get?.parameters).not.toContainEqual(
+      expect.objectContaining({ name: 'cursor' }),
+    );
+    expect(operation?.responses['400']).toBeDefined();
+    expect(operation?.responses['200']).toMatchObject({
+      content: {
+        'application/json': {
+          schema: {
+            required: expect.arrayContaining(['items', 'nextCursor']),
+            properties: {
+              items: { type: 'array', maxItems: 100 },
+              nextCursor: { type: 'string', nullable: true },
+            },
+          },
+        },
+      },
+    });
+  });
+
   it('documents seller offer filters, cursor, bounded limit and nullable continuation', () => {
     const document = emptyDocument();
     document.paths = { '/v1/offers': { get: { responses: {} } } };
