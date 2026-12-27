@@ -39,6 +39,17 @@ const invalid = 'Invalid province change proposal.';
 const stale = 'The proposal does not match this deployment selection.';
 const invalidBackup = 'Invalid or mismatched current province backup.';
 const invalidOriginalBackup = 'Invalid or mismatched original province backup.';
+// Keep recovery hints independent of private paths, environment values and filesystem errors.
+const BACKUP_RECOVERY = new Map([
+  [
+    invalidBackup,
+    'Point RASTA_PROVINCE_TRUSTED_MANIFESTS and RASTA_PROVINCE_DUMPS to the trusted manifests and matching dumps for the active profile. Rerun the same command to recheck the current backup.',
+  ],
+  [
+    invalidOriginalBackup,
+    'Point RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS and RASTA_PROVINCE_ORIGINAL_DUMPS to the preserved pre-upgrade manifests and dumps. Keep the dump directories separate. Rerun with RASTA_PROVINCE_CHANGE_OUTPUT=previous to recheck both backups.',
+  ],
+]);
 
 /**
  * Read a bounded manifest or stream exactly the declared dump bytes. Reject
@@ -329,6 +340,8 @@ if (import.meta.main) {
   const result = await cli().catch(() => ({ error: invalid }));
   if ('error' in result) {
     process.stderr.write(result.error + '\n');
+    const recovery = BACKUP_RECOVERY.get(result.error);
+    if (recovery) process.stderr.write(recovery + '\n');
     process.exitCode = 1;
   } else if ('profile' in result) {
     process.stdout.write(result.profile + '\n');
