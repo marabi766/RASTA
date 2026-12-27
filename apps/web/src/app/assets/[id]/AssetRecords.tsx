@@ -45,6 +45,7 @@ import {
   VerificationRow,
   FixtureStatus,
   IssuanceStatus,
+  type ReceiptRefresh,
 } from './InsuranceVerification';
 import { ownValue } from '@/lib/own-key';
 import { CompareBlocker, PolicyReceiptSlot, type PolicyCard } from './AssetRecordsPolicyLookup';
@@ -493,6 +494,22 @@ function policyRefresh(
     : undefined;
 }
 
+function receiptRefresh(
+  policy: InsurancePolicySummary | undefined,
+  assetId: string | undefined,
+): ReceiptRefresh | undefined {
+  if (!policy?.verification) return undefined;
+  const refresh = policyRefresh(policy, assetId);
+  if (!refresh) return undefined;
+  if (policy.issuance === 'UNAVAILABLE') {
+    return {
+      ...refresh,
+      unavailableIssuance: { comparison: comparisonMessage(policy.verification) },
+    };
+  }
+  return policy.verification.result === 'UNAVAILABLE' ? refresh : undefined;
+}
+
 function PolicyList({
   context,
   policies,
@@ -697,7 +714,7 @@ function PolicyList({
                 : undefined
             }
             policyNumber={policy.policyNumber}
-            refresh={unavailable ? refresh : undefined}
+            refresh={receiptRefresh(policy, verificationAssetId)}
             source={renewalSource(policy)}
             renewalHref={policyRecordHref(quoteLinks, policy.historyAnchor)}
             samples={samples}
@@ -1484,11 +1501,7 @@ export function AssetRecords({
               comparisonRetryHref={validComparison ? retryHref : undefined}
               newSale={newSale}
               overlapCandidates={overlapCandidates}
-              refresh={
-                originalPolicy?.verification?.result === 'UNAVAILABLE'
-                  ? policyRefresh(originalPolicy, verificationAssetId)
-                  : undefined
-              }
+              refresh={receiptRefresh(originalPolicy, verificationAssetId)}
               source={renewal ? renewalSource(renewal) : undefined}
               renewalHref={policyRecordHref(quoteLinks, renewal?.historyAnchor)}
               review={review}

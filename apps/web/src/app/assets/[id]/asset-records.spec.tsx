@@ -4975,6 +4975,18 @@ describe('fixture comparison', () => {
         verification: { source: 'FIXTURE', live: 'UNCONFIRMED', result: 'UNAVAILABLE' },
         verificationRefresh: refresh,
       } as const;
+      const missingEvidence = {
+        ...original,
+        verification: { ...original.verification, result: 'MATCH' },
+        issuance: 'UNAVAILABLE',
+      } as const;
+      const scoped = {
+        ...review,
+        recoveryKey: first.renewalRecoveryKey,
+        renewalPolicyId: first.id,
+        tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+        preview: { current: first, window: bothAvailable.window, offers: bothAvailable.offers },
+      };
       const terms = {
         sample: 'sampleA',
         window: bothAvailable.window,
@@ -4982,16 +4994,101 @@ describe('fixture comparison', () => {
       } as const;
       const simulated = { kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms } as const;
       const check = { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' };
+      const checkIssuance = { name: 'بررسی دوبارهٔ صدور و نمونهٔ بیمه‌نامهٔ فعلی' };
+      const unavailable = /مدرک معتبری برای بررسی صدور در دسترس نیست/;
+      const issued = /صدور این بیمه‌نامه را تأیید می‌کند/;
+      const revoked = /صدور این بیمه‌نامه لغو شده است/;
       const group = { name: 'بررسی بیمه‌نامهٔ فعلی' };
       const match = 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
+      const mismatch = 'مغایرت با نمونه در تاریخ پایان اعتبار';
       const fresh = { name: 'بررسی دوبارهٔ وضعیت نمونه' };
       const receiptFresh = { name: 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی' };
       afterEach(() => {
         verify.mockReset();
       });
 
+      it('recovers missing issuance from history without treating a fixture match or simulation as proof', async () => {
+        const checked = { kind: 'CHECKED', result: 'MATCH', message: match } as const;
+        action.mockResolvedValueOnce(simulated);
+        verify
+          .mockResolvedValueOnce(checked)
+          .mockResolvedValueOnce({ ...checked, issuance: 'REVOKED' });
+        render(<AssetRecords {...home} policies={ok([missingEvidence, second])} />);
+        open(first);
+        const history = row(first);
+        const status = within(await history.findByRole('group', group));
+        expect(status.getByText(match)).toBeVisible();
+        expect(status.queryByText('اطلاعات نمونه در دسترس نیست.')).toBeNull();
+        expect(status.getByText(unavailable)).toBeVisible();
+        expect(status.getByText(/رسید شبیه‌سازی، مدرک صدور نیست/)).toBeVisible();
+        expect(screen.queryByText(issued)).toBeNull();
+        expect(verify).not.toHaveBeenCalled();
+
+        const retry = status.getByRole('button', checkIssuance);
+        expect(retry).toHaveAttribute('type', 'button');
+        fireEvent.click(retry);
+        expect(retry).toBeDisabled();
+        expect(history.getByRole('button', { name: 'بررسی دوبارهٔ صدور و نمونه' })).toBeDisabled();
+        expect(await status.findByText(match)).toBeVisible();
+        expect(status.getByText(unavailable)).toBeVisible();
+        expect(screen.queryByText(issued)).toBeNull();
+        fireEvent.click(status.getByRole('button', checkIssuance));
+        expect(await status.findByText(revoked)).toBeVisible();
+        expect(history.getAllByText(revoked)).toHaveLength(2);
+        expect(status.getByText(match)).toBeVisible();
+        expect(status.queryByText(unavailable)).toBeNull();
+        expect(history.getByText('معتبر')).toBeInTheDocument();
+        expect(history.getByText('تأیید نشده است')).toBeInTheDocument();
+        expect(row(second).queryByText(revoked)).toBeNull();
+        expect(verify).toHaveBeenCalledTimes(2);
+        for (const [assetId, policyId, token, form] of verify.mock.calls) {
+          expect([assetId, policyId, token]).toEqual([review.assetId, first.id, refresh.token]);
+          expect(Array.from(form.entries())).toEqual([[CSRF_FIELD, review.csrfToken]]);
+        }
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(sessionStorage.getItem(saved)).toBe('opaque-a');
+      });
+
+      it('recovers missing issuance on a renewal receipt while preserving the fixture mismatch', async () => {
+        const current: InsurancePolicySummary = {
+          ...missingEvidence,
+          verification: {
+            ...original.verification,
+            result: 'MISMATCH',
+            mismatchedFields: ['validTo'],
+          },
+        };
+        action.mockResolvedValueOnce(simulated);
+        verify.mockResolvedValueOnce({
+          kind: 'CHECKED',
+          result: 'MISMATCH',
+          message: mismatch,
+          issuance: 'REVOKED',
+        });
+        render(
+          <AssetRecords
+            {...renewalProps}
+            renewal={current}
+            policies={ok([second, current])}
+            quotes={{ ...ok(bothAvailable), review: scoped }}
+          />,
+        );
+        const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+        fireEvent.click(section.getByRole('button', { name: /نمایش آخرین رسید/ }));
+        const status = within(await section.findByRole('group', group));
+        expect(status.getByText(mismatch)).toBeVisible();
+        expect(status.getByText(unavailable)).toBeVisible();
+        expect(verify).not.toHaveBeenCalled();
+        fireEvent.click(status.getByRole('button', checkIssuance));
+        expect(await status.findByText(revoked)).toBeVisible();
+        expect(status.getByText(mismatch)).toBeVisible();
+        expect(row(first).getByText(revoked)).toBeInTheDocument();
+        expect(section.getByText(/هیچ پرداختی انجام نشد.*بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+        expect(screen.queryByText(issued)).toBeNull();
+        expect(action).toHaveBeenCalledTimes(1);
+      });
+
       it('shares each fresh verdict and pending read across history, ready and receipt cards', async () => {
-        const mismatch = 'مغایرت با نمونه در تاریخ پایان اعتبار';
         let finish!: (value: VerificationState) => void;
         action.mockResolvedValueOnce(simulated);
         verify
@@ -5113,13 +5210,6 @@ describe('fixture comparison', () => {
           }
           action.mockResolvedValueOnce(simulated);
           verify.mockResolvedValueOnce({ kind: 'CHECKED', result: 'MATCH', message: match });
-          const scoped = {
-            ...review,
-            recoveryKey: first.renewalRecoveryKey,
-            renewalPolicyId: first.id,
-            tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
-            preview: { current: first, window: bothAvailable.window, offers: bothAvailable.offers },
-          };
           const page = render(
             <AssetRecords
               {...renewalProps}
@@ -5207,16 +5297,38 @@ describe('fixture comparison', () => {
         expect(sessionStorage.getItem(saved)).toBe('opaque-a');
       });
 
-      it.each([{ policyId: second.id }, { assetId: 'AST-OTHER' }, { csrfToken: 'stale' }])(
-        'withholds a mismatched refresh %o from a reopened receipt',
-        async (foreign) => {
+      it.each([undefined, 'ISSUED', 'REVOKED'] as const)(
+        'does not offer a receipt recheck for a fixture match with issuance %s',
+        async (issuance) => {
           action.mockResolvedValueOnce(simulated);
-          const invalid = { ...original, verificationRefresh: { ...refresh, ...foreign } };
-          render(<AssetRecords {...home} policies={ok([invalid, second])} />);
+          const current = { ...missingEvidence, issuance };
+          render(<AssetRecords {...home} policies={ok([current, second])} />);
           open(first);
           expect(await row(first).findByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
-          expect(screen.queryByRole('button', check)).toBeNull();
+          expect(row(first).queryByRole('group', group)).toBeNull();
           expect(verify).not.toHaveBeenCalled();
+        },
+      );
+
+      describe.each([original, missingEvidence])(
+        'fixture verdict $verification.result',
+        (policy) => {
+          it.each([
+            { policyId: second.id },
+            { assetId: 'AST-OTHER' },
+            { csrfToken: 'stale' },
+            { token: '' },
+          ])('withholds a mismatched refresh %o from a reopened receipt', async (foreign) => {
+            action.mockResolvedValueOnce(simulated);
+            const invalid = { ...policy, verificationRefresh: { ...refresh, ...foreign } };
+            render(<AssetRecords {...home} policies={ok([invalid, second])} />);
+            open(first);
+            expect(await row(first).findByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+            expect(row(first).queryByRole('group', group)).toBeNull();
+            expect(screen.queryByRole('button', check)).toBeNull();
+            expect(screen.queryByRole('button', checkIssuance)).toBeNull();
+            expect(verify).not.toHaveBeenCalled();
+          });
         },
       );
     });
