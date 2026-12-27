@@ -30,7 +30,7 @@ import {
   mayReadRefundQueue,
   paymentRefundCaseLinks,
 } from '@/server/refund-reconciliation';
-import { PaymentHistory } from './PaymentHistory';
+import { PaymentHistory, reconcilePaymentHistory } from './PaymentHistory';
 import { REVERSAL_VIEW } from './transaction-navigation';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
@@ -255,22 +255,7 @@ export default async function WalletPage({
     selection?.result.kind === 'OK' || selection?.result.kind === 'UNAVAILABLE'
       ? selection.id
       : retryPaymentId;
-  // The gateway can advance between the list and the detail read. Keep the
-  // returned row and its refund count in sync without adding an off-page item.
-  const returned =
-    review?.caseTarget && selection?.result.kind === 'OK' ? selection.result.data : undefined;
-  const history =
-    returned && payments.kind === 'OK'
-      ? {
-          ...payments,
-          data: {
-            ...payments.data,
-            items: payments.data.items.map((row) =>
-              row.id === returned.id ? { ...row, progress: returned.progress } : row,
-            ),
-          },
-        }
-      : payments;
+  const history = reconcilePaymentHistory(payments, selection);
   return shell(
     <>
       {screen(paymentTransactionLinks(postings, selection, posting))}

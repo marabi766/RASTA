@@ -43,6 +43,27 @@ function progressLabel(progress: Progress, journal?: PaymentDetail['refundJourna
   return progress === 'REFUNDED' && journal === 'POSTED' ? 'بازپرداخت تکمیل شد' : labels[progress];
 }
 
+function selectedDetail(selection?: PaymentSelection): PaymentDetail | undefined {
+  if (selection?.result.kind !== 'OK') return undefined;
+  const detail = selection.result.data;
+  return detail.id === selection.id ? detail : undefined;
+}
+
+// fetchPaymentSelection checks the later owner read against the original list.
+// Share its progress across rows, counts and case links, keeping page membership
+// and amounts from the list and journal evidence confined to the selection.
+export function reconcilePaymentHistory(
+  history: ReadResult<PaymentPage>,
+  selection?: PaymentSelection,
+): ReadResult<PaymentPage> {
+  const detail = selectedDetail(selection);
+  if (history.kind !== 'OK' || !detail) return history;
+  const items = history.data.items.map((row) =>
+    row.id === detail.id ? { ...row, progress: detail.progress } : row,
+  );
+  return { ...history, data: { ...history.data, items } };
+}
+
 function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
   function count(...states: Progress[]): number {
     return items.filter(({ progress }) => states.includes(progress)).length;
@@ -196,7 +217,7 @@ function Rows({
   selected?: PaymentSelection;
   openHref: (id: string) => string;
 }): JSX.Element {
-  const detail = selected?.result.kind === 'OK' ? selected.result.data : undefined;
+  const detail = selectedDetail(selected);
   switch (result.kind) {
     case 'FORBIDDEN':
       return <NoAccessState />;
