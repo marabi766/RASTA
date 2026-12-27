@@ -411,6 +411,7 @@ function PaymentCase({
       );
   }
   const { paymentIntentId } = result.selection.caseTarget;
+  const { refundCase } = result.selection.fields;
   return (
     <div className="space-y-4" dir="rtl">
       <PaymentDisclosure mode={mode} />
@@ -423,9 +424,11 @@ function PaymentCase({
         }
         description="این پرونده فقط برای مشاهده است."
         actions={
-          result.kind !== 'DONE' &&
-          mode === 'SIMULATED' &&
-          statusForm(result.selection.fields.refundCase, 'به‌روزرسانی وضعیت پرونده')
+          mode === 'UNKNOWN'
+            ? statusForm(refundCase, 'بررسی دوبارهٔ وضعیت شبیه‌سازی پرداخت')
+            : mode === 'SIMULATED' &&
+              result.kind !== 'DONE' &&
+              statusForm(refundCase, 'به‌روزرسانی وضعیت پرونده')
         }
       >
         {result.kind === 'DONE' ? (

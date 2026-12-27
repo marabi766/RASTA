@@ -191,7 +191,8 @@ beforeEach(() => {
     if ([PROPOSE + '/receipt', REJECT + '/receipt'].includes(url.pathname) && onReceipt)
       return onReceipt();
     if (url.pathname === REQUEUE && onRequeue) return onRequeue(init);
-    if (url.pathname === DISCLOSURE) return Response.json(disclosure);
+    if (url.pathname === DISCLOSURE)
+      return disclosure instanceof Response ? disclosure.clone() : Response.json(disclosure);
     if (evidenceReads.has(url.pathname)) {
       const evidence = evidenceReads.get(url.pathname);
       return evidence instanceof Response ? evidence : Response.json(evidence);
@@ -865,6 +866,7 @@ describe('payment from a reconciliation case', () => {
     const label = 'مشاهدهٔ پروندهٔ بازپرداخت';
     const refreshLabel = 'به‌روزرسانی وضعیت پرونده';
     const retryLabel = 'تلاش دوباره برای دریافت وضعیت پرونده';
+    const disclosureRetryLabel = 'بررسی دوبارهٔ وضعیت شبیه‌سازی پرداخت';
     const readOnly = 'این پرونده فقط برای مشاهده است.';
     const stale = 'دیگر معتبر نیست';
     const missing = 'برای این پرداخت پیدا نشد';
@@ -1864,31 +1866,122 @@ describe('payment from a reconciliation case', () => {
       },
     );
 
-    it('keeps a second resolver read-only when provider disclosure becomes unavailable', async () => {
-      actor = asResolver();
-      const target = await fromWallet();
-      disclosure = {};
-      const html = await render(target);
+    function disclosureRetry(html: string, origin: Record<string, string>): Record<string, string> {
       expect(html).toContain(readOnly);
       expect(html).toContain('وضعیت شبیه‌سازی پرداخت مشخص نیست');
-      expect(html).not.toContain('پولی جابه‌جا نمی‌شود');
+      expect(html).not.toMatch(
+        /حالت نمایشی|پولی جابه‌جا نمی‌شود|بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت/,
+      );
+      expect(html).not.toContain(refreshLabel);
       expect(toHistory(html)).toEqual({});
+      const retry = getFormFields(html, disclosureRetryLabel);
+      expect(retry).toEqual(origin);
+      expect(html.match(/<form\b/g)).toHaveLength(1);
+      return retry;
+    }
+
+    function expectRefusedCase(html: string, retry: Record<string, string>, message: string): void {
+      expect(html).toContain(message);
       expect(html).not.toContain('<form');
-      expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
-      actor = asResolver('USR-OTHER');
-      expect(await render({ ...target, ctx: pageContext(actor) })).toContain(stale);
-      expect(requests).toHaveLength(2);
+      expect(html).not.toContain(payment.id);
+      expect(html).not.toContain(retry.refundCase!);
+      expect(toHistory(html)).toEqual({});
+    }
+
+    it('restores only the selected payment after repeated disclosure failures and confirmed simulation', async () => {
+      const { origin } = await laterCase();
+      walletReads = [];
+      detailResponse = waiting;
+      disclosure = Response.json({ simulated: true }, { status: 503 });
+      const retry = disclosureRetry(await render(origin), origin);
+      detailResponse = done;
+      const closed = await render(retry);
+      expect(closed).toContain('بسته شدن پرونده به معنی تأیید تسویه نیست.');
+      const again = disclosureRetry(closed, origin);
+
+      disclosure = { simulated: true };
+      const recovered = await render(again);
+      expect(recovered).toContain('پولی جابه‌جا نمی‌شود');
+      expect(recovered).not.toContain('<form');
+      expect(recovered).not.toContain('بازپرداخت تکمیل شد');
+      const target = toHistory(recovered);
+      expect(target).toEqual(origin);
+      expect(walletReads).toEqual([]);
+      expect(requests.map(({ url }) => url.pathname)).toEqual([
+        detailPath(0),
+        DISCLOSURE,
+        detailPath(0),
+        DISCLOSURE,
+        detailPath(0),
+        DISCLOSURE,
+      ]);
+
+      paymentRows = [];
+      paymentResponse = () =>
+        Response.json({ ...refunded, refundJournal: 'UNVERIFIED', refundJournalPostedAt: null });
+      const history = await wallet(target);
+      expect(back(history)).toEqual(origin);
+      expect(history).not.toMatch(/بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت/);
+      expect(walletReads.filter(({ url }) => url.pathname === paymentPath)).toHaveLength(1);
     });
 
-    it('rejects expired links before requesting owner data', async () => {
+    it.each([true, false])(
+      'gates active case refresh and payment return on simulated=%s after a disclosure retry',
+      async (confirmed) => {
+        const origin = await fromWallet();
+        disclosure = {};
+        const retry = disclosureRetry(await render(origin), origin);
+        disclosure = { simulated: confirmed };
+        const html = await render(retry);
+        expect(html).toContain(readOnly);
+        expect(html).not.toContain(disclosureRetryLabel);
+        expect(toHistory(html)).toEqual(confirmed ? origin : {});
+        if (confirmed) expect(getFormFields(html, refreshLabel)).toEqual(origin);
+        else expect(html).not.toContain('<form');
+      },
+    );
+
+    it.each([401, 403])('stops a disclosure retry on case owner denial (%i)', async (code) => {
+      const origin = await fromWallet();
+      disclosure = {};
+      const retry = disclosureRetry(await render(origin), origin);
+      disclosure = { simulated: true };
+      detailStatus = code;
+      expectRefusedCase(await render(retry), retry, 'دسترسی ندارید');
+      expect(requests.map(({ url }) => url.pathname)).toEqual([
+        detailPath(0),
+        DISCLOSURE,
+        detailPath(0),
+      ]);
+    });
+
+    it('rechecks the resolver, role and tenant before reading a case on disclosure retry', async () => {
+      actor = asResolver();
+      const origin = await fromWallet();
+      disclosure = {};
+      const retry = disclosureRetry(await render(origin), origin);
+      disclosure = { simulated: true };
+      actor = asResolver('USR-OTHER');
+      expectRefusedCase(await render({ ...retry, ctx: pageContext(actor) }), retry, stale);
+      actor = session('ORG-A', ['ORGANIZATION_ADMIN']);
+      expectRefusedCase(await render(retry), retry, 'دسترسی ندارید');
+      actor = session('ORG-B');
+      expectRefusedCase(await render(retry), retry, stale);
+      expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
+    });
+
+    it('rejects an expired disclosure retry before requesting owner data again', async () => {
       const target = await fromWallet();
+      disclosure = {};
+      const retry = disclosureRetry(await render(target), target);
+      disclosure = { simulated: true };
       const body = Buffer.from(target.refundCase!.split('.')[0]!, 'base64url').toString('utf8');
       const { exp } = JSON.parse(body) as { exp: number };
       const afterExpiry = exp * 1000 + 1;
       const time = jest.spyOn(Date, 'now').mockReturnValue(afterExpiry);
       try {
-        expect(await render(target)).toContain(stale);
-        expect(requests).toEqual([]);
+        expectRefusedCase(await render(retry), retry, stale);
+        expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
       } finally {
         time.mockRestore();
       }
