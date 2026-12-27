@@ -1175,14 +1175,21 @@ describe('explicit review after detail refresh', () => {
       expect(gateway).not.toHaveBeenCalled();
     });
 
-    it('recovers a lost rejection with only receipt lookups, no second decision or PO issuance', async () => {
+    it.each([
+      { failure: 'an interrupted read', read: () => Promise.reject(new TypeError('interrupted')) },
+      {
+        failure: 'a missing receipt',
+        read: () => Promise.resolve(new Response(null, { status: 404 })),
+      },
+      { failure: 'a contradictory grant', read: () => Promise.resolve(Response.json(receipt)) },
+    ])('recovers a lost rejection by receipt only after $failure', async ({ read }) => {
       const { form, key, back } = await recordedForm();
       form.set('decision', 'REJECT');
       form.set('reason', '  نیاز به\r\nبازبینی  ');
       gateway.mockResolvedValueOnce(Response.json(last));
       adapter
         .mockRejectedValueOnce(new Error('lost reply'))
-        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockImplementationOnce(read)
         .mockResolvedValueOnce(Response.json({ ...receipt, decision: 'REJECTED' }));
       await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
       await expect(submitDecisionReceipt(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });

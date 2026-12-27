@@ -129,6 +129,7 @@ const steps = [
   },
 ];
 const pending = { status: 'PENDING', currentStepOrder: 1, steps, terms };
+const rejected = { ...pending, status: 'REJECTED', currentStepOrder: null };
 const issued = {
   status: 'APPROVED',
   currentStepOrder: null,
@@ -159,11 +160,14 @@ const conflict = { status: 409, data: { code: 'IDEMPOTENCY_KEY_REUSED' } };
 const versions = { PUBLISHED: 1, CLOSED: 2, EVALUATING: 3, EVALUATED: 4, AWARDED: 5 };
 type Status = keyof typeof versions;
 
-// The portal's RFQ writes still receive refusals. Only the isolated final-step
-// contract below can advance the pending projection to its archived receipt.
+// Portal writes stay closed. Only the isolated final-step contract below can
+// close a pending round. A refusal has a decision receipt but no purchase order.
 export class ProcurementHandoffs {
   private readonly sessions = new Map<string, Actor>();
   private observedKey?: string;
+  private completed?: { body: unknown; decision: 'APPROVED' | 'REJECTED' };
+  interruptNextReceipt = false;
+  interruptNextHistory = false;
   private readonly orders: (typeof issued)[] = [];
   get issuanceCount(): number {
     return this.orders.length;
@@ -181,12 +185,13 @@ export class ProcurementHandoffs {
   readonly receipt = receipt;
   readonly answer = answer;
   readonly reason = reason;
+  readonly refusalReason = 'مدارک کنترل کیفیت پیشنهاد کافی نیست.';
   readonly reads: string[] = [];
   readonly snapshot: {
     status: Status;
     submitted: boolean;
     withdrawn: boolean;
-    history: 'none' | 'pending' | 'issued' | 'substituted' | 'repriced' | 'duplicate';
+    history: 'none' | 'pending' | 'rejected' | 'issued' | 'substituted' | 'repriced' | 'duplicate';
   } = { status: 'PUBLISHED', submitted: false, withdrawn: false, history: 'none' };
 
   readonly quotation = quotation;
@@ -256,6 +261,7 @@ export class ProcurementHandoffs {
       typeof headers.authorization === 'string' ? headers.authorization : undefined;
     if (method === 'GET') {
       const data = this.read(path, org, authorization);
+      if (data === 'disconnect') return data;
       if (data === null) return { status: 204 };
       return data ? { status: 200, data } : missing;
     }
@@ -271,7 +277,7 @@ export class ProcurementHandoffs {
       // A malformed command must fail the test without logging a sealed payload.
     }
     if (method === 'POST' && path?.startsWith(stepPath + '/'))
-      return this.approve(actor, path, key, payload);
+      return this.handleApproval(actor, path, key, payload);
     const valid =
       expected &&
       isDeepStrictEqual(payload, expected.body) &&
@@ -326,7 +332,12 @@ export class ProcurementHandoffs {
     });
   }
 
-  private approve(actor: Actor | undefined, path: string, key: unknown, body: unknown): Reply {
+  private handleApproval(
+    actor: Actor | undefined,
+    path: string,
+    key: unknown,
+    body: unknown,
+  ): Reply {
     // This case has one authority and one final step. Recheck the actor even on replay.
     if (actor !== 'approver' || typeof key !== 'string' || !key) return missing;
     const { status, history, submitted, withdrawn } = this.snapshot;
@@ -340,21 +351,29 @@ export class ProcurementHandoffs {
     if (key !== this.observedKey) return missing;
     const recovery = path === stepPath + '/decision/receipt';
     if (!recovery && path !== stepPath + '/decision') return missing;
-    const completed = this.orders.length > 0;
-    if (!isDeepStrictEqual(body, { decision: 'GRANT' }))
-      return completed && !recovery ? conflict : missing;
-    if (completed)
+    if (this.completed) {
+      if (!isDeepStrictEqual(body, this.completed.body)) return recovery ? missing : conflict;
+      if (recovery && this.interruptNextReceipt) {
+        this.interruptNextReceipt = false;
+        return 'disconnect';
+      }
       return {
         status: 200,
-        data: { approvalId, stepOrder: detail.currentStepOrder, decision: 'APPROVED' },
+        data: { approvalId, stepOrder: detail.currentStepOrder, decision: this.completed.decision },
       };
+    }
     if (recovery || !active) return missing;
 
-    // Lose the first response only after both projections are visible. Never
-    // expose the buyer's PO or the sealed terms in the authority's receipt.
-    this.orders.push({ ...issued, terms: { ...pending.terms } });
-    this.snapshot.status = 'AWARDED';
-    this.snapshot.history = 'issued';
+    // Lose the first response only after the outcome is visible to both sides.
+    if (isDeepStrictEqual(body, { decision: 'REJECT', reason: this.refusalReason })) {
+      this.completed = { body, decision: 'REJECTED' };
+      this.snapshot.history = 'rejected';
+    } else if (isDeepStrictEqual(body, { decision: 'GRANT' })) {
+      this.completed = { body, decision: 'APPROVED' };
+      this.orders.push({ ...issued, terms: { ...pending.terms } });
+      this.snapshot.status = 'AWARDED';
+      this.snapshot.history = 'issued';
+    } else return missing;
     return 'disconnect';
   }
 
@@ -520,7 +539,14 @@ export class ProcurementHandoffs {
       };
     }
     if (path === rfq + '/purchase-order-approvals') {
-      if (status === 'EVALUATED') return { items: history === 'pending' ? [pending] : [] };
+      if (this.interruptNextHistory) {
+        this.interruptNextHistory = false;
+        return 'disconnect';
+      }
+      if (status === 'EVALUATED') {
+        if (history === 'rejected') return { items: [rejected] };
+        return { items: history === 'pending' ? [pending] : [] };
+      }
       const order = this.orders[0];
       if (status !== 'AWARDED' || !order) return;
       if (history === 'duplicate') return { items: [order, order] };
