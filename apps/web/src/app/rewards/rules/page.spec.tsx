@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import * as credentials from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession, missingSessionReason } from '@/server/current-session';
-import { pageContext } from '@/server/page-context';
+import { pageContext, personalNoticeHref } from '@/server/page-context';
 import {
   canReadRewardRules,
   fetchParticipationRules,
@@ -154,6 +154,51 @@ async function render(params: Record<string, string | string[]> = {}): Promise<s
   expect(nonStandardSpelling(html)).toBeNull();
   return html;
 }
+
+describe('reward rule receipt navigation', () => {
+  const memberships = {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:ORGANIZATION_ADMIN', 'ORG-B:ORGANIZATION_ADMIN'],
+  };
+  const owner = member([], memberships);
+
+  function receipt(): Record<string, string> {
+    const href = personalNoticeHref(owner, '/rewards/rules');
+    if (!href) throw new Error('Expected a personal reward rule link');
+    const query = Object.fromEntries(new URL(href, 'https://portal.test').searchParams);
+    expect(query).toEqual({ ctx: pageContext(owner), noticeOwner: expect.any(String) });
+    return query;
+  }
+
+  it.each([
+    ['a scoped receipt', receipt],
+    ['ordinary entry', () => ({})],
+  ] as const)('reads all three configurations for %s', async (_name, query) => {
+    jest.mocked(currentSession).mockResolvedValue(owner);
+    const html = await render(query());
+    expect(html).toContain('قواعد پاداش و مشارکت');
+    expect(html).toContain('با نقش فعلی فقط می‌توانید قواعد را مشاهده کنید');
+    expect(html).not.toContain('noticeOwner');
+    expect(gateway.mock.calls.map(([url]) => String(url)).sort()).toEqual(ruleUrls);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init.method).toBe('GET');
+      expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-A');
+    }
+  });
+
+  it.each([
+    ['a foreign organization', { ...owner, organizationId: 'ORG-B' }, {}],
+    ['a changed actor', member([], { ...memberships, rasta_uid: 'USR-B' }), {}],
+    ['a changed subject', { ...owner, subject: 'other-subject' }, {}],
+    ['an invalid receipt', owner, { noticeOwner: 'invalid!' }],
+    ['an invalid context', owner, { ctx: 'invalid!' }],
+  ] as const)('denies %s before any configuration request', async (_name, session, changes) => {
+    expect(canReadRewardRules(session)).toBe(true);
+    jest.mocked(currentSession).mockResolvedValue(session);
+    await expect(render({ ...receipt(), ...changes })).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+  });
+});
 
 describe('completed-order reward terms', () => {
   const now = '2026-05-01T10:00:00.000Z';

@@ -8,6 +8,7 @@ import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { rewardsEnabled } from '@/server/rewards';
 import {
+  canReadRewardRules,
   fetchParticipationRules,
   fetchRecognitionRules,
   fetchRewardRules,
@@ -305,6 +306,10 @@ export default async function RewardRulesPage({
   if (!rewardsEnabled()) notFound();
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/rewards/rules');
+  if (!canReadRewardRules(session)) notFound();
+
+  // Validate personal receipt ownership before requesting any rule configuration.
+  const params = await pageParams(session, searchParams);
   const [result, participation, recognition] = await Promise.all([
     fetchRewardRules(session),
     fetchParticipationRules(session),
@@ -317,7 +322,6 @@ export default async function RewardRulesPage({
   const creation = newRewardRuleSubmission(session, result);
   const recognitionSubmission = newRecognitionSubmission(session, result, recognition);
   const participationSubmission = newParticipationSubmission(session, result, participation);
-  const params = await pageParams(session, searchParams);
   const ordersOnly = params.trigger === orderTrigger;
   const effectiveOnly = ordersOnly && params.validity === 'EFFECTIVE';
   // An empty optional control is submitted by the GET form even for a single instant.
