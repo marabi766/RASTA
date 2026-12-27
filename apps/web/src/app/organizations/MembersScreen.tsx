@@ -5,7 +5,7 @@ import type { ReadResult } from '@/server/assets';
 
 import { MemberRolesForm } from './MemberRolesForm';
 import { RevokeMembershipForm } from './RevokeMembershipForm';
-import { withContext, type InContext } from '@/lib/page-context';
+import { contextHref, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
 
 /**
@@ -33,14 +33,10 @@ export interface MembersScreenProps {
   readonly mintSubmissionId: () => string;
 }
 
-function hrefWith(query: InContext<MemberListQuery>, changes: Partial<MemberListQuery>): string {
-  const params = new URLSearchParams();
-  const merged = { ...query, ...changes };
-  if (merged.q) params.set('q', merged.q);
-  if (merged.role) params.set('role', merged.role);
-  if (merged.cursor) params.set('cursor', merged.cursor);
-  const search = params.toString();
-  return withContext(query.context, search ? `/organizations?${search}` : '/organizations');
+const HTTP_SERVER_ERROR_MIN = 500;
+
+function membersHref(query: InContext<MemberListQuery>, cursor?: string): string {
+  return contextHref(query.context, '/organizations', { q: query.q, role: query.role, cursor });
 }
 
 const CONTROL =
@@ -48,7 +44,7 @@ const CONTROL =
   'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ' +
   'focus-visible:outline-focus';
 
-function Search({ query }: { query: InContext<MemberListQuery> }) {
+function Search({ query }: { query: InContext<MemberListQuery> }): React.JSX.Element {
   return (
     <form
       method="get"
@@ -74,6 +70,28 @@ function Search({ query }: { query: InContext<MemberListQuery> }) {
   );
 }
 
+function EmptyMembers({
+  paged,
+  filtered,
+}: {
+  paged: boolean;
+  filtered: boolean;
+}): React.JSX.Element {
+  if (paged) return <EmptyState title="در این صفحه عضوی نیست" />;
+
+  return filtered ? (
+    <EmptyState
+      title="عضوی با این جست‌وجو پیدا نشد"
+      description="عبارت دیگری را امتحان کنید یا جست‌وجو را خالی بگذارید."
+    />
+  ) : (
+    <EmptyState
+      title="هنوز عضوی ثبت نشده است"
+      description="اعضای سازمان پس از ثبت‌نام و تأیید اینجا دیده می‌شوند."
+    />
+  );
+}
+
 /**
  * One submission id per form, minted here.
  *
@@ -90,7 +108,7 @@ export function MembersScreen({
   grantableRoles,
   csrfToken,
   mintSubmissionId,
-}: MembersScreenProps) {
+}: MembersScreenProps): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="فهرست اعضای این سازمان در اختیار شما نیست." />;
   }
@@ -100,15 +118,31 @@ export function MembersScreen({
   }
 
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
+    // The adapter also reports authentication failures as UNAVAILABLE.
+    const canRetry = result.kind === 'MALFORMED' || result.status >= HTTP_SERVER_ERROR_MIN;
     return (
-      <ErrorState
-        description="فهرست اعضا خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full"
+          description="فهرست اعضا خوانده نشد."
+          correlationId={result.correlationId}
+        />
+        {canRetry ? (
+          <ButtonLink
+            href={membersHref(query, query.cursor)}
+            tone="secondary"
+            referrerPolicy="no-referrer"
+          >
+            تلاش دوباره برای دریافت فهرست اعضا
+          </ButtonLink>
+        ) : null}
+      </div>
     );
   }
 
   const page = result.data;
+  const nextCursor = page.hasMore ? page.nextCursor?.trim() : undefined;
+  const canAdvance = nextCursor && nextCursor !== query.cursor;
 
   return (
     <div className="flex flex-col gap-4">
@@ -116,13 +150,9 @@ export function MembersScreen({
         <Search query={query} />
 
         {page.items.length === 0 ? (
-          <EmptyState
-            title={query.q ? 'عضوی با این جست‌وجو پیدا نشد' : 'هنوز عضوی ثبت نشده است'}
-            description={
-              query.q
-                ? 'عبارت دیگری را امتحان کنید یا جست‌وجو را خالی بگذارید.'
-                : 'اعضای سازمان پس از ثبت‌نام و تأیید اینجا دیده می‌شوند.'
-            }
+          <EmptyMembers
+            paged={Boolean(query.cursor || canAdvance)}
+            filtered={Boolean(query.q || query.role)}
           />
         ) : (
           <ul className="mt-4 flex flex-col gap-4">
@@ -174,12 +204,23 @@ export function MembersScreen({
           </ul>
         )}
 
-        {page.hasMore && page.nextCursor ? (
-          <div className="mt-4">
-            <ButtonLink href={hrefWith(query, { cursor: page.nextCursor })} tone="secondary">
-              صفحهٔ بعد
-            </ButtonLink>
-          </div>
+        {query.cursor || canAdvance ? (
+          <nav aria-label="صفحه‌بندی اعضا" className="mt-4 flex flex-wrap gap-3">
+            {query.cursor ? (
+              <ButtonLink href={membersHref(query)} tone="secondary" referrerPolicy="no-referrer">
+                بازگشت به صفحهٔ اول
+              </ButtonLink>
+            ) : null}
+            {canAdvance ? (
+              <ButtonLink
+                href={membersHref(query, nextCursor)}
+                tone="secondary"
+                referrerPolicy="no-referrer"
+              >
+                صفحهٔ بعد
+              </ButtonLink>
+            ) : null}
+          </nav>
         ) : null}
       </Section>
     </div>
