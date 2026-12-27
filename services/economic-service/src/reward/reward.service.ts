@@ -771,6 +771,11 @@ type StatementFixtures = {
   readonly insurance: Pick<IssuancePostingSimulation, 'myStatement' | 'historyPage'> | null;
 };
 
+type FixtureStatementReaders = {
+  purchases?: ReversalReader;
+  issuances?: { owner: IssuancePostingFixtureStore['owner']; asOf: IssuanceEvaluationTime };
+};
+
 type StatementReader = {
   readonly store: PendingFixtureStore;
   readonly profile: ProvinceProfileInput;
@@ -993,6 +998,23 @@ export class RewardService {
     return organizationId;
   }
 
+  /** Explicit test-only startup for one tenant. A drained journal and a
+   * paused retry can both contain committed statements. Only the worker
+   * advances pending work, within the caller's single page budget. */
+  async startLocalFixtures(
+    store: LocalPendingFixtureStore,
+    maxPages: number,
+    readers: FixtureStatementReaders,
+  ): Promise<LocalRecoveryResult | null> {
+    const result = await this.resumePendingFixtures(store, maxPages);
+    if (
+      result?.unavailable === 0 &&
+      result.scopes.every(({ stopReason }) => stopReason !== 'FAILED')
+    )
+      this.restoreFixtureStatements(store, readers);
+    return result;
+  }
+
   /** One explicit worker pass. Keep the scope stopReason for scheduling and
    * use streams for anonymous diagnostics. RETRY identifies a pinned range
    * or delivery, PENDING a sibling paused before its scan could finish.
@@ -1034,13 +1056,7 @@ export class RewardService {
 
   /** Local fixture runner only. Another worker can commit compensation after
    * registration, so read the requested stream from the journal on each lookup. */
-  restoreFixtureStatements(
-    store: PendingFixtureStore,
-    readers: {
-      purchases?: ReversalReader;
-      issuances?: { owner: IssuancePostingFixtureStore['owner']; asOf: IssuanceEvaluationTime };
-    },
-  ): void {
+  restoreFixtureStatements(store: PendingFixtureStore, readers: FixtureStatementReaders): void {
     const worker = getContext();
     const organizationId = this.fixtureOrganizationId(worker);
     const profile = this.env.RASTA_PROVINCE_PROFILE;
