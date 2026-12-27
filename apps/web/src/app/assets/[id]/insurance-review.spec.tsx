@@ -4197,11 +4197,28 @@ describe('saved renewal simulation against its source policy', () => {
   };
 
   const withoutReference = { name: /پیگیری تمدید بدون رسید/ };
+
+  it('preserves a context-bound renewal link with a base64url policy suffix', async () => {
+    const href = renewalHref.replaceAll('policy-source', 'policy-aB_9-x');
+    jest.mocked(submitRenewalRecovery).mockResolvedValueOnce(receipt);
+    render(recoveryView(true, 'renewal', href));
+    fireEvent.click(screen.getByRole('button', withoutReference));
+    expect(await screen.findByRole('link', renewalRecord)).toHaveAttribute('href', href);
+    expect(action).not.toHaveBeenCalled();
+  });
+
   const invalidRenewalHrefs = [
     null,
     `https://example.invalid${renewalHref}`,
     renewalHref.replace(review.assetId, 'AST-OTHER'),
+    renewalHref.replace('#policy-source', ''),
     renewalHref.replace('#policy-source', '#policy-other'),
+    // Keep policyFocus and the fragment identical to isolate anchor validation.
+    renewalHref.replaceAll('policy-source', 'other-policy-source'),
+    renewalHref.replaceAll('policy-source', 'Policy-source'),
+    renewalHref.replaceAll('policy-source', 'policy_source'),
+    renewalHref.replaceAll('policy-source', 'policy-'),
+    renewalHref.replaceAll('policy-source', 'policy-source.1'),
     renewalHref.replace('&ctx=org-a', ''),
     renewalHref.replace('#', '&ctx=org-b#'),
     renewalHref.replace('#', '&reference=unexpected#'),
