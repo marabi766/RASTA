@@ -7,7 +7,6 @@ import { getContext, RastaError } from '@rasta/nest-common';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import {
-  newSaleAttemptKey,
   recheckAccess,
   unresolvedDispatch,
   type AttemptKey,
@@ -21,9 +20,12 @@ import {
   type SaleAdapters,
 } from './insurance-quote-comparison';
 import {
+  fixtureOffers,
+  fixtureSaleWindow,
   newSaleSelectionSchema,
   ownershipBindingSchema,
   type InsuranceQuoteResponse,
+  type NewSaleSelection,
 } from './insurance-quotes';
 import type { InsuranceService } from './insurance.service';
 
@@ -37,6 +39,13 @@ const newSaleCommand = fixtureCommandSchema.extend({ selection: newSaleSelection
 export const insuranceSimulationBodySchema = newSaleCommand.pick({ selection: true });
 export type InsuranceSimulationBody = z.infer<typeof insuranceSimulationBodySchema>;
 export const insuranceSimulationQuerySchema = z.strictObject({});
+export type Recovered = {
+  status: 'RECOVERED';
+  reference: Receipt['reference'];
+  selection: z.infer<typeof fixtureCommandSchema>['selection'];
+  ownershipBinding: string;
+};
+export type Recovery = Recovered | Extract<Simulation, { status: 'UNVERIFIED' }>;
 
 const replySchema = z.strictObject({
   source: z.literal('FIXTURE'),
@@ -283,9 +292,78 @@ export abstract class FixtureIssuanceAdapter<
   }
 }
 
+// Preserve the v1 request hash, including the original adapter when paired.
+function newSaleHash(
+  scope: string,
+  userId: string,
+  assetId: string,
+  selection: NewSaleSelection,
+  ownershipBinding: string,
+): string {
+  return hashRequest({ scope, userId, assetId, selection, ownershipBinding });
+}
+
 export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
   Pick<InsuranceService, 'compareQuotes' | 'newSaleStatusAccess'>
 > {
+  async recover(assetId: string): Promise<Recovery> {
+    const { organizationId, userId, authType } = getContext();
+    if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
+    const { ownershipBinding, saleBindings } = await this.insurance.newSaleStatusAccess(assetId);
+    if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
+      throw RastaError.notFound('Asset', assetId);
+    }
+
+    // The durable claim predates dispatch. Rebuild only the closed fixture
+    // terms for that UTC day and require the complete owner-bound v1 hash.
+    type Candidate = { key: string; requestHash: string; selection: NewSaleSelection };
+    const match = async (): Promise<Candidate | undefined> => {
+      let found: Candidate | undefined;
+      for (const { key, requestHash, createdAt } of await this.attempts.newSaleCandidates()) {
+        const window = fixtureSaleWindow(createdAt);
+        for (const sample of ['sampleA', 'sampleB'] as const) {
+          const selection: NewSaleSelection = {
+            kind: 'REVIEWED',
+            sample,
+            window,
+            offer: fixtureOffers[sample],
+            ...(saleBindings && { adapterBinding: saleBindings[sample] }),
+          };
+          if (newSaleHash(key, userId, assetId, selection, ownershipBinding) !== requestHash)
+            continue;
+          if (found) return undefined;
+          found = { key, requestHash, selection };
+        }
+      }
+      return found;
+    };
+    const candidate = await match();
+    if (!candidate) return unverified;
+    const { key, selection } = candidate;
+    const prepared = await this.prepareReview(
+      key,
+      userId,
+      assetId,
+      selection,
+      'lookup',
+      ownershipBinding,
+    );
+    const result = await this.runPrepared(prepared, 'lookup');
+    if (result.status !== 'SIMULATED') return result;
+
+    // Reconciliation can race another attempt or a transfer.
+    const current = await match();
+    if (current?.key !== key || current.requestHash !== candidate.requestHash) return unverified;
+    await recheckAccess(prepared.request);
+    const { kind, sample, window, offer } = selection;
+    return {
+      status: 'RECOVERED',
+      reference: result.reference,
+      selection: { kind, sample, window, offer },
+      ownershipBinding,
+    };
+  }
+
   protected async prepare(input: unknown, operation: Operation): Promise<PreparedSimulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
@@ -293,7 +371,23 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     if (!data) throw RastaError.validation([], 'Invalid new-sale selection');
     const { assetId, selection } = data;
     const key = requiredIdempotencyKey(data.idempotencyKey);
+    return this.prepareReview(
+      hashRequest({ organizationId, key }),
+      userId,
+      assetId,
+      selection,
+      operation,
+    );
+  }
 
+  private async prepareReview(
+    scope: string,
+    userId: string,
+    assetId: string,
+    selection: NewSaleSelection,
+    operation: Operation,
+    expectedOwnership?: string,
+  ): Promise<PreparedSimulation> {
     // Reconstruct the original key from the reviewed selection and live ownership
     // history. A status read must work without obtaining today's offers.
     const access = (reviewedOwnership?: string) => {
@@ -304,7 +398,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         ? this.insurance.compareQuotes(assetId, undefined, undefined, false, true)
         : this.insurance.compareQuotes(assetId, undefined, reviewedOwnership);
     };
-    const { ownershipBinding, ...initial } = await access();
+    const { ownershipBinding, ...initial } = await access(expectedOwnership);
     if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
     }
@@ -325,9 +419,13 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     return {
       ...(provider && { provider }),
       // Reconciliation checks the original adapter and owner even when current prices change.
-      request: newSaleAttemptKey(key, userId, assetId, selection, ownershipBinding, async () => {
-        await recheck();
-      }),
+      request: {
+        key: scope,
+        requestHash: newSaleHash(scope, userId, assetId, selection, ownershipBinding),
+        recheckNewSale: async () => {
+          await recheck();
+        },
+      },
       beforeClaim: () => this.assertFresh(comparison, selection),
       beforeDispatch: async () => this.assertFresh(await recheck(), selection),
     };

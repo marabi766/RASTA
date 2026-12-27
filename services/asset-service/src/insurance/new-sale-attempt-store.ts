@@ -3,13 +3,12 @@ import { z } from 'zod';
 import { getOrganizationId, RastaError } from '@rasta/nest-common';
 import { hashRequest } from '../asset/idempotency';
 import type { PrismaService } from '../prisma/prisma.service';
-import type { NewSaleSelection } from './insurance-quotes';
 
 const renewalEndpoint = 'insurance:renewal:fixture:v1';
 const newSaleEndpoint = 'insurance:new-sale:fixture:v1';
 // V1 retained only opaque hashes. Bound the work of matching a lost receipt
 // and reject an incomplete search rather than guessing which attempt to read.
-const maxRenewalCandidates = 1024;
+const maxRecoveryCandidates = 1024;
 // The generic asset sweeper deletes expired rows across endpoints. No lease
 // takeover or TTL recycling is safe after a provider may have seen a request.
 const retainUntil = new Date('9999-12-31T23:59:59.999Z');
@@ -41,24 +40,6 @@ export type AttemptKey = Readonly<
   )
 >;
 type Attempt = { token: string; outcome: Outcome | null };
-
-// Keep the v1 key stable even across ownership or adapter changes. Only the exact
-// accepted selection (including its adapter when paired) can use that claim.
-export function newSaleAttemptKey(
-  key: string,
-  userId: string,
-  assetId: string,
-  selection: NewSaleSelection,
-  ownershipBinding: string,
-  recheckNewSale: () => Promise<void>,
-): AttemptKey {
-  const scope = hashRequest({ organizationId: getOrganizationId(), key });
-  return {
-    key: scope,
-    requestHash: hashRequest({ scope, userId, assetId, selection, ownershipBinding }),
-    recheckNewSale,
-  };
-}
 
 export function recheckAccess(request: AttemptKey): Promise<void> {
   return 'recheckRenewal' in request ? request.recheckRenewal() : request.recheckNewSale();
@@ -94,9 +75,24 @@ export class NewSaleAttemptStore {
       const rows = await this.prisma.client.idempotencyKey.findMany({
         where: { organizationId: getOrganizationId(), endpoint: renewalEndpoint },
         select: { key: true, requestHash: true },
-        take: maxRenewalCandidates + 1,
+        take: maxRecoveryCandidates + 1,
       });
-      return rows.length <= maxRenewalCandidates ? rows : [];
+      return rows.length <= maxRecoveryCandidates ? rows : [];
+    } catch {
+      throw RastaError.internal('Insurance simulation store unavailable');
+    }
+  }
+
+  async newSaleCandidates(): Promise<
+    (Pick<AttemptKey, 'key' | 'requestHash'> & { createdAt: Date })[]
+  > {
+    try {
+      const rows = await this.prisma.client.idempotencyKey.findMany({
+        where: { organizationId: getOrganizationId(), endpoint: newSaleEndpoint },
+        select: { key: true, requestHash: true, createdAt: true },
+        take: maxRecoveryCandidates + 1,
+      });
+      return rows.length <= maxRecoveryCandidates ? rows : [];
     } catch {
       throw RastaError.internal('Insurance simulation store unavailable');
     }
@@ -140,6 +136,9 @@ export class NewSaleAttemptStore {
         requestHash: request.requestHash,
         claimToken: token,
         state: 'IN_PROGRESS',
+        // Use the same UTC clock as the new-sale window checks on both sides
+        // of this insert, including when the database clock crosses midnight.
+        ...('recheckNewSale' in request && { createdAt: new Date() }),
         expiresAt: retainUntil,
       },
       skipDuplicates: true,
