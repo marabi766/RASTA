@@ -42,23 +42,69 @@ const maxPeriodPoints = 10_000_000;
 // Older services may omit capabilities. Keep valid rules and decode each flag independently.
 const capability = z.boolean().optional().catch(undefined);
 
-function rulesFor(organizationId: string) {
+const ruleId = z.string().regex(/^RWR_[0-9A-HJKMNP-TV-Z]{26}$/);
+const maxRuleLabel = 200;
+const ruleWindow = {
+  points: z.int().positive().max(maxGrantPoints),
+  periodCap: z.int().positive().max(maxPeriodPoints).nullable(),
+  periodType: z.enum(['DAY', 'WEEK', 'MONTH']).nullable(),
+  validFrom: utcInstant,
+  validTo: utcInstant.nullable(),
+};
+
+// Keep identifiers, actor names and conditions out of the client form and the public list.
+function editTag(parts: unknown[]): string {
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(JSON.stringify(['rasta-web/order-rule-edit/v1', ...parts]))
+    .digest('base64url');
+}
+
+const purchaseDraft = z.object({
+  ...ruleWindow,
+  id: ruleId,
+  organizationId: z.string().min(1),
+  triggerEvent: z.literal('ORDER_COMPLETED'),
+  rewardType: z.literal('POINTS'),
+  creditPerPointMinor: z.null(),
+  condition: z.record(z.string(), z.unknown()).nullable(),
+  status: z.literal('INACTIVE'),
+  label: z.string().max(maxRuleLabel).nullable(),
+  updatedAt: utcInstant,
+  updatedBy: z.string().min(1),
+});
+
+function draftTerms(draft: z.infer<typeof purchaseDraft>): string {
+  return editTag([
+    'terms',
+    draft.id,
+    draft.organizationId,
+    draft.points,
+    draft.periodCap,
+    draft.periodType,
+    draft.validFrom,
+    draft.condition,
+  ]);
+}
+
+function rulesFor(organizationId: string, includeDrafts: boolean) {
   const rule = z
     .object({
       organizationId: z.literal(organizationId).nullable(),
       triggerEvent: z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED', 'ORDER_COMPLETED']),
       status: z.enum(['ACTIVE', 'INACTIVE']),
-      points: z.int().positive().max(maxGrantPoints),
-      periodCap: z.int().positive().max(maxPeriodPoints).nullable(),
-      periodType: z.enum(['DAY', 'WEEK', 'MONTH']).nullable(),
-      validFrom: utcInstant,
-      validTo: utcInstant.nullable(),
+      ...ruleWindow,
     })
     .refine(({ periodCap, periodType }) => (periodCap === null) === (periodType === null))
     .refine(
       ({ validFrom, validTo }) => validTo === null || Date.parse(validFrom) < Date.parse(validTo),
     )
-    .transform(({ organizationId: owner, ...fields }) => ({ ...fields, platform: owner === null }));
+    .transform(({ organizationId: owner, ...fields }) => ({ ...fields, platform: owner === null }))
+    .and(
+      z.unknown().transform((raw) => ({
+        rowId: z.object({ id: ruleId }).safeParse(raw).data?.id,
+        candidate: includeDrafts ? purchaseDraft.safeParse(raw).data : undefined,
+      })),
+    );
   return z.object({
     items: z.array(rule),
     grantsAvailable: capability,
@@ -68,12 +114,68 @@ function rulesFor(organizationId: string) {
   });
 }
 
+function ruleListView(
+  { items, ...flags }: z.infer<ReturnType<typeof rulesFor>>,
+  session: WebSession,
+  creator: ReturnType<typeof ruleCreator>,
+) {
+  // Only the purchase-draft write path rechecks inactive, non-monetary tenant scope
+  // under the service lock. A legacy or ambiguous capability stays read-only here.
+  const editable =
+    creator && flags.grantsAvailable === false && flags.orderRuleCreationAvailable === true;
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { rowId } of items) {
+    if (!rowId) continue;
+    if (seen.has(rowId)) duplicates.add(rowId);
+    seen.add(rowId);
+  }
+  return {
+    ...flags,
+    items: items.map(({ rowId, candidate, ...fields }) => {
+      if (!editable || !creator || !candidate || !rowId || duplicates.has(rowId))
+        return { ...fields, draft: undefined };
+      const { id, label, validTo, updatedAt, updatedBy } = candidate;
+      const terms = draftTerms(candidate);
+      const binding = editTag([
+        'draft',
+        session.subject,
+        session.csrfToken,
+        creator.actor,
+        creator.organizationId,
+        id,
+      ]);
+      const revision = editTag(['revision', terms, updatedAt, updatedBy, label, validTo]);
+      return {
+        ...fields,
+        draft: {
+          id,
+          binding,
+          revision,
+          terms,
+          label,
+          validTo,
+          byActor: updatedBy === creator.actor,
+        },
+      };
+    }),
+  };
+}
+
 export async function fetchRewardRules(
   session: WebSession,
-): Promise<ReadResult<z.infer<ReturnType<typeof rulesFor>>>> {
+): Promise<ReadResult<ReturnType<typeof ruleListView>>> {
   const organizationId = ruleOrganization(session);
   if (!organizationId) return { kind: 'FORBIDDEN' };
-  return readFromGateway(session, '/v1/rewards/rules', rulesFor(organizationId));
+  const creator = ruleCreator(session);
+  const rules = await readFromGateway(
+    session,
+    '/v1/rewards/rules',
+    rulesFor(organizationId, !!creator),
+  );
+  return rules.kind === 'OK'
+    ? { kind: 'OK', data: ruleListView(rules.data, session, creator) }
+    : rules;
 }
 
 const participationPath = '/v1/rewards/participation-rules';
@@ -355,7 +457,7 @@ export async function createInactiveOrderRule(
       },
     },
     schema: z.object({
-      id: z.string().regex(/^RWR_[0-9A-HJKMNP-TV-Z]{26}$/),
+      id: ruleId,
       organizationId: z.literal(body.organizationId),
       createdBy: z.literal(creator.actor),
       triggerEvent: z.literal(body.triggerEvent),
@@ -525,6 +627,225 @@ function versionOutcome(result: WriteResult<unknown, string>): RecognitionOutcom
   if (result.kind === 'UNAVAILABLE' && result.replayWindowClosed) return 'EXPIRED';
   if (result.kind === 'INVALID' && result.message === staleVersion) return 'STALE';
   return result.kind === 'FORBIDDEN' ? 'REFUSED' : 'REJECTED';
+}
+
+type PurchaseDraft = NonNullable<
+  Extract<RuleList, { kind: 'OK' }>['data']['items'][number]['draft']
+>;
+const editStamps = replayStamps('reward-rule-edit/v1');
+const editValues = z.strictObject({
+  label: purchaseDraft.shape.label,
+  validTo: purchaseDraft.shape.validTo,
+});
+const editReference = z.strictObject({
+  [CSRF_FIELD]: z.string(),
+  binding: z.string().regex(/^[\w-]{43}$/),
+});
+const editKey = {
+  revision: editReference.shape.binding,
+  [SUBMISSION_FIELD]: z.string(),
+  [REPLAY_FIELD]: z.string(),
+};
+const editInput = editReference.extend({
+  ...editKey,
+  label: z.string().max(maxRuleLabel),
+  endMode: z.enum(['KEEP', 'SET', 'CLEAR']),
+  validTo: z.string().optional(),
+});
+const reviewedEdit = z.strictObject({
+  ...editKey,
+  terms: z.string(),
+  before: editValues,
+  after: editValues,
+});
+// Allow two escaped labels, the original signed stamp and the authenticated envelope.
+const maxEditRecoveryLength = 2 * maxRecoveryLength;
+
+export type OrderRuleEdit = z.infer<typeof editValues> & {
+  binding: string;
+  revision: string;
+  submission: { id: string; replay: string };
+};
+type EditBlocked = 'REFUSED' | 'UNAVAILABLE' | 'EXPIRED' | 'INVALID' | 'STALE';
+export type OrderRuleEditReview =
+  | { kind: EditBlocked }
+  | {
+      kind: 'READY';
+      token: string;
+      before: z.infer<typeof editValues>;
+      after: z.infer<typeof editValues>;
+    };
+export type OrderRuleEditOutcome = { kind: EditBlocked | 'REJECTED' | 'UNCONFIRMED' | 'SAVED' };
+
+function editTarget(session: WebSession, binding: string, revision: string): string {
+  return editTag(['request', tokenPerson(session.accessToken)?.actorId, binding, revision]);
+}
+
+export function newOrderRuleEdit(session: WebSession, draft: PurchaseDraft): OrderRuleEdit {
+  const { binding, revision, label, validTo } = draft;
+  return {
+    binding,
+    revision,
+    label,
+    validTo,
+    submission: editStamps.mintSubmission(
+      session,
+      editTarget(session, binding, revision),
+      Date.now(),
+      rewardReplayEnv(),
+    ),
+  };
+}
+
+function proposedEdit(input: z.infer<typeof editInput>, draft: PurchaseDraft) {
+  if ((input.endMode === 'SET') !== (input.validTo !== undefined)) return null;
+  let validTo = draft.validTo;
+  if (input.endMode === 'SET') {
+    const time = rewardRuleTime(input.validTo ?? '');
+    if (!time) return null;
+    validTo = time.utc;
+  } else if (input.endMode === 'CLEAR') {
+    if (validTo === null) return null;
+    validTo = null;
+  }
+  const label =
+    input.label === draft.label
+      ? draft.label
+      : input.label.trim() || (draft.label === null ? null : '');
+  if (label === draft.label && validTo === draft.validTo) return null;
+  return {
+    [SUBMISSION_FIELD]: input[SUBMISSION_FIELD],
+    [REPLAY_FIELD]: input[REPLAY_FIELD],
+    revision: input.revision,
+    terms: draft.terms,
+    before: { label: draft.label, validTo: draft.validTo },
+    after: { label, validTo },
+  };
+}
+
+// Confirmation accepts only the encrypted review and a fresh CSRF check. Re-read the
+// tenant list on every attempt, including recovery after a lost response.
+async function checkedOrderRuleEdit(session: WebSession, form: FormData, token: string | null) {
+  const creator = ruleCreator(session);
+  if (!creator || !(form instanceof FormData) || !verifyCsrf(session, form).ok)
+    return 'REFUSED' as const;
+  const fields = Object.fromEntries(form);
+  if (Object.keys(fields).length !== Array.from(form.keys()).length) return 'INVALID' as const;
+  const input = token === null ? editInput.safeParse(fields).data : null;
+  const reference = token === null ? input : editReference.safeParse(fields).data;
+  if (!reference) return 'INVALID' as const;
+  const { binding } = reference;
+  const secret = editTag([
+    'review',
+    session.subject,
+    session.csrfToken,
+    creator.actor,
+    creator.organizationId,
+    binding,
+  ]);
+  const saved =
+    token !== null &&
+    typeof token === 'string' &&
+    token.length <= maxEditRecoveryLength &&
+    /^[\w-]+$/.test(token)
+      ? open(token, secret, reviewedEdit)
+      : null;
+  const key = input ?? saved;
+  if (!key || !isBoundSubmissionId(key[SUBMISSION_FIELD], session)) return 'REFUSED' as const;
+  const stamp = editStamps.terms(
+    session,
+    key[REPLAY_FIELD],
+    key[SUBMISSION_FIELD],
+    editTarget(session, binding, key.revision),
+    Date.now(),
+    rewardReplayEnv(),
+  );
+  if (!stamp) return 'REFUSED' as const;
+  if (Date.now() >= stamp.deadline) return 'EXPIRED' as const;
+
+  const rules = await fetchRewardRules(session);
+  if (rules.kind === 'FORBIDDEN') return 'REFUSED' as const;
+  if (rules.kind !== 'OK') return 'UNAVAILABLE' as const;
+  const row = rules.data.items.find(({ draft }) => draft?.binding === binding);
+  if (!row?.draft) return 'REFUSED' as const;
+  const draft = row.draft;
+  const now = Date.now();
+  if (now >= stamp.deadline) return 'EXPIRED' as const;
+  if (input && key.revision !== draft.revision) return 'STALE' as const;
+  const review = input ? proposedEdit(input, draft) : saved;
+  if (!review) return 'INVALID' as const;
+  const { before, after } = review;
+  // A committed PATCH may have changed the revision. Only the exact reviewed result
+  // by this actor may be replayed, and only the keyed receipt can confirm it.
+  const applied =
+    saved &&
+    draft.byActor &&
+    draft.terms === review.terms &&
+    draft.label === after.label &&
+    draft.validTo === after.validTo;
+  if (!applied && review.revision !== draft.revision) return 'STALE' as const;
+  if (
+    !applied &&
+    before.validTo !== after.validTo &&
+    ((before.validTo !== null && Date.parse(before.validTo) <= now) ||
+      (after.validTo !== null &&
+        (Date.parse(after.validTo) < now ||
+          Date.parse(after.validTo) <= Date.parse(row.validFrom))))
+  )
+    return 'INVALID' as const;
+  return { creator, draft, review, secret, deadline: stamp.deadline };
+}
+
+export async function reviewOrderRuleEdit(
+  session: WebSession,
+  form: FormData,
+  token: string | null,
+): Promise<OrderRuleEditReview> {
+  const checked = await checkedOrderRuleEdit(session, form, token);
+  if (typeof checked === 'string') return { kind: checked };
+  const { review, secret } = checked;
+  const sealed = token ?? seal(review, secret);
+  if (sealed.length > maxEditRecoveryLength) return { kind: 'INVALID' };
+  return {
+    kind: 'READY',
+    token: sealed,
+    before: review.before,
+    after: review.after,
+  };
+}
+
+export async function saveOrderRuleEdit(
+  session: WebSession,
+  form: FormData,
+  token: string,
+): Promise<OrderRuleEditOutcome> {
+  if (typeof token !== 'string') return { kind: 'REFUSED' };
+  const checked = await checkedOrderRuleEdit(session, form, token);
+  if (typeof checked === 'string') return { kind: checked };
+  const { creator, draft, review, deadline } = checked;
+  const { before, after } = review;
+  const result = await writeThroughGateway(session, {
+    method: 'PATCH',
+    path: `/v1/rewards/rules/${draft.id}`,
+    body: {
+      ...(before.label !== after.label && { label: after.label }),
+      ...(before.validTo !== after.validTo && { validTo: after.validTo }),
+    },
+    submissionId: review[SUBMISSION_FIELD],
+    replayDeadline: deadline,
+    mapping: { paths: {} },
+    schema: purchaseDraft.refine(
+      (receipt) =>
+        receipt.organizationId === creator.organizationId &&
+        receipt.id === draft.id &&
+        receipt.updatedBy === creator.actor &&
+        draftTerms(receipt) === review.terms &&
+        receipt.label === after.label &&
+        receipt.validTo === after.validTo,
+    ),
+  });
+  const outcome = versionOutcome(result);
+  return { kind: outcome === 'CREATED' ? 'SAVED' : outcome };
 }
 
 export async function createRecognitionRule(
