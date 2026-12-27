@@ -33,6 +33,7 @@ import {
 import { FakeSourceFacts } from './source-facts.fake';
 import {
   asOf,
+  backlog,
   detail,
   fixtureEnv,
   missedAwards,
@@ -164,6 +165,156 @@ describe('purchase checkpoint recovery', () => {
       }
     }),
   );
+
+  it('blocks a scan during the initial save and invalidates a refused cursor', () =>
+    runWithContext(system, async () => {
+      const { batch, recovery, query } = missedAwards();
+      let proposed: unknown;
+      let early: ReturnType<RewardFixtureRecovery['reconcileTenant']> | undefined;
+      const result = await recovery.runRetained(batch, asOf, 1, fixtureEnv, (next) => {
+        proposed = next;
+        early = recovery.reconcileTenant(next, asOf);
+        return false;
+      });
+      expect(result).toBeNull();
+      expect(proposed).toMatchObject({ purchases: { limit: 1 } });
+      expect(await early).toBeNull();
+      expect(recovery.checkpoint(proposed)).toBeNull();
+      expect(await recovery.runTenant(proposed, asOf, 1)).toBeNull();
+      expect(query).not.toHaveBeenCalled();
+    }));
+
+  it('resumes after a durable second offset loses its cursor and rejects a conflicting replay', () =>
+    runWithContext(system, async () => {
+      const worker = () => missedAwards(new Set(), backlog);
+      const initial = worker();
+      const [first, second, last] = backlog.map(({ purchase }) => purchase);
+      const scope = { organizationId };
+      const store = open();
+      const journal = new RewardFixtureJournal(store, fixtureEnv);
+      expect(journal.stage({ ...initial.batch, issuances: [] }, asOf)).toBe(true);
+      const saved = await journal.run(scope, initial.recovery, 1);
+      expect(saved?.scan).toMatchObject({
+        stopReason: 'BUDGET_EXHAUSTED',
+        pages: [{ purchases: [{ orderId: first.orderId, compensatedGrants: 1 }] }],
+        next: { purchases: { cursor: first.orderId, limit: 1 }, issuances: null },
+      });
+      const pending = store.read(organizationId);
+      expect(pending).toEqual(expect.any(String));
+
+      // Lose the worker after writing the second offset, with the cursor still on page one.
+      const checkpoint = jest.spyOn(initial.recovery, 'checkpoint');
+      const interrupted = new RewardFixtureJournal(
+        {
+          ...store,
+          savePostings(id, expected, { purchases, issuances, replacePending }) {
+            if (!replacePending || !store.savePostings(id, expected, { purchases, issuances }))
+              return false;
+            throw new Error('Interrupted before saving progress');
+          },
+        },
+        fixtureEnv,
+      );
+      expect(await initial.recovery.runJournal(interrupted, organizationId, 2)).toBe('FAILED');
+      expect(open().read(organizationId)).toBe(pending);
+      const proposed = checkpoint.mock.calls[0][0];
+      checkpoint.mockRestore();
+      expect(proposed).toMatchObject({ purchases: { cursor: second.orderId, limit: 1 } });
+      expect(initial.recovery.checkpoint(saved?.scan?.next)).not.toBeNull();
+      expect(initial.recovery.checkpoint(proposed)).toBeNull();
+      expect(await initial.recovery.runTenant(proposed, asOf, 1)).toBeNull();
+
+      const reopen = () => {
+        const fixture = worker();
+        const journal = new RewardFixtureJournal(open(), fixtureEnv);
+        const postings = fixture.reopenPurchases(journal);
+        const recovery = new RewardFixtureRecovery(fixture.purchases, fixture.issuances);
+        return {
+          fixture,
+          postings,
+          records: () => backlog.map(({ purchase }) => postings.checkpoint(purchase)),
+          resume: () => journal.run(scope, recovery, 2),
+        };
+      };
+      const restarted = reopen();
+      const { fixture: fresh } = restarted;
+      const before = restarted.records();
+      expect(before.map((record) => record?.offsets.length)).toEqual([1, 1, 0]);
+      const settled = fresh.batch.purchases[1].payload;
+      expect(
+        await fresh.purchases.deliver({
+          ...settled,
+          payload: { ...settled.payload, commissionAmountMinor: '2', netAmountMinor: '98' },
+        }),
+      ).toBeNull();
+      expect(fresh.resolveSettlement).toHaveBeenCalledWith(organizationId, second.settlementId);
+      expect(restarted.records()).toStrictEqual(before);
+
+      // Even a durable offset must be rechecked. A reversal for another order
+      // cannot acknowledge this page or let the last purchase run ahead.
+      const { reversalId } = backlog[1];
+      fresh.query.mockResolvedValueOnce([{ reversalId, grossMinor: 100n }]).mockResolvedValueOnce([
+        {
+          reversalId,
+          orderId: last.orderId,
+          settlementId: second.settlementId,
+          status: 'APPLIED',
+        },
+      ]);
+      expect((await restarted.resume())?.scan).toMatchObject({
+        stopReason: 'RETRY',
+        pages: [{ purchases: [{ orderId: second.orderId, status: 'UNRESOLVED' }] }],
+        next: { purchases: { cursor: first.orderId, limit: 1 } },
+      });
+      expect(fresh.db.$executeRaw).not.toHaveBeenCalled();
+
+      const retry = reopen();
+      expect(retry.records()).toStrictEqual(before);
+      const completed = await retry.resume();
+      expect(completed?.delivery).toBeNull();
+      expect(completed?.scan).toStrictEqual({
+        stopReason: 'EXHAUSTED',
+        next: null,
+        pages: [
+          {
+            purchases: [
+              { orderId: second.orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 },
+            ],
+            issuances: null,
+          },
+          {
+            purchases: [{ orderId: last.orderId, status: 'COMPENSATED', compensatedGrants: 1 }],
+            issuances: null,
+          },
+        ],
+      });
+      expect(open().read(organizationId)).toBeNull();
+      expect(retry.fixture.db.$executeRaw).not.toHaveBeenCalled();
+
+      const { fixture: reader, postings: final } = reopen();
+      const totals = {
+        originalPoints: String(points),
+        compensationPoints: String(-points),
+        netPoints: '0',
+      };
+      for (const [index, { purchase }] of backlog.entries()) {
+        expect(final.checkpoint(purchase)).toStrictEqual({
+          ...before[index],
+          offsets: [{ grantId: before[index]?.grants[0].id, points: String(-points) }],
+        });
+        const statement = () => reader.purchases.myStatement(purchase.orderId);
+        expect(runWithContext(owner, statement)).toStrictEqual(totals);
+        expect(runWithContext({ ...owner, userId: 'USR-OTHER' }, statement)).toBeNull();
+        expect(runWithContext({ ...owner, organizationId: 'ORG-OTHER' }, statement)).toBeNull();
+      }
+      expect(reader.histories().orders).toStrictEqual(
+        backlog.map(({ purchase: { orderId } }) => ({ orderId, ...totals })),
+      );
+      const { ruleId, periodKey } = reader.detail;
+      expect(final.usedPoints({ organizationId, userId, ruleId, periodKey })).toBe(
+        BigInt(points * backlog.length),
+      );
+    }));
 
   it.each(['early', 'late'])('offsets only committed grants for %s full refunds', (timing) =>
     runWithContext(system, async () => {
