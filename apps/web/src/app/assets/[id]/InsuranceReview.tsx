@@ -240,8 +240,39 @@ type ComparisonSnapshot = PreviousTerms & { history?: OfferPair | { updated: Off
 // but only the receipt needs its own recovery controls when the read fails.
 type RefreshRequest =
   | { origin: 'PARTIAL' | 'RECEIPT'; previous?: never }
-  | { origin: 'REVIEW'; previous: ComparisonSnapshot };
+  | { origin: 'REVIEW'; previous: ComparisonSnapshot; savedChoice?: SavedChoice };
 type RefreshedComparison = RefreshRequest & { result: ComparisonState };
+type SavedChoice = { references: string[]; number: string };
+
+// History and the purchase form mount separately. Only the matching live form can
+// accept a comparison. No receipt data or choice tokens travel through storage or URLs.
+type SaleReviewTarget = {
+  assetId: string;
+  csrfToken: string;
+  recoveryKey: string;
+  refreshOffers: (request: RefreshRequest) => Promise<void>;
+};
+const saleReviews = new Set<SaleReviewTarget>();
+const saleReviewListeners = new Set<() => void>();
+
+function subscribeToSaleReviews(notify: () => void): () => void {
+  saleReviewListeners.add(notify);
+  return () => saleReviewListeners.delete(notify);
+}
+
+function findSaleReview(
+  scope: ReceiptScope,
+  key: string | undefined,
+): SaleReviewTarget | undefined {
+  if (!key || scope.renewalPolicyId !== null) return;
+  const matches = [...saleReviews].filter(
+    (target) =>
+      target.recoveryKey === key &&
+      target.assetId === scope.assetId &&
+      target.csrfToken === scope.csrfToken,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
 
 function displayedTerms({ sample, window, offer }: PreviousTerms): PreviousTerms {
   return { sample, window, offer };
@@ -676,14 +707,30 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
     recoveryKey,
     assetId,
     renewalPolicyId,
+    props.review.csrfToken,
     props.canRecoverWithoutQuotes,
   ]);
   return <ScopedReview key={scope} {...props} />;
 }
 
 function ScopedReview(props: ReviewProps): ReactElement {
-  const [refreshed, setRefreshed] = useState<RefreshedComparison>();
-  const [loading, setLoading] = useState<RefreshRequest>();
+  const [read, setRead] = useState<RefreshRequest | RefreshedComparison>();
+  const refreshed = read && 'result' in read ? read : undefined;
+  const loading = refreshed ? undefined : read;
+  const savedChoice = read?.origin === 'REVIEW' ? read.savedChoice : undefined;
+  const historyCurrent = useSyncExternalStore(
+    savedChoice ? subscribeToReceipts : subscribe,
+    () =>
+      !savedChoice ||
+      (!!props.review.recoveryKey &&
+        matchesReceiptList(recoverySlot(props.review.recoveryKey), savedChoice.references)),
+    () => true,
+  );
+  // Retire the historical amounts if the tab's receipts change, including while
+  // waiting for offers. Keep an independent review/confirmation in flight mounted.
+  if (!historyCurrent) {
+    setRead({ origin: 'PARTIAL', result: refreshed?.result ?? { kind: 'UNAVAILABLE' } });
+  }
   // Remount the action even when discarding a default offer with no explicit selection.
   const [selection, select] = useReducer(
     (current: Selection, change: SelectionChange): Selection => {
@@ -712,28 +759,53 @@ function ScopedReview(props: ReviewProps): ReactElement {
   async function refreshOffers(request: RefreshRequest): Promise<void> {
     const { assetId, renewalPolicyId, csrfToken, recoveryKey } = props.review;
     if (!isReference(recoveryKey) || loading) return;
+    if (
+      request.origin === 'REVIEW' &&
+      request.savedChoice &&
+      !matchesReceiptList(recoverySlot(recoveryKey), request.savedChoice.references)
+    )
+      return;
     // Remount for a status check if a request appeared since the review opened.
     select(undefined);
     const existing = restore(recoverySlot(recoveryKey));
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
-    setLoading(request);
+    setRead(request);
     const form = new FormData();
     form.set(CSRF_FIELD, csrfToken);
+    let result: ComparisonState;
     try {
-      const result = await refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
-      const next =
-        request.origin === 'REVIEW' && result.kind === 'COMPARISON'
-          ? { ...request, previous: displayedTerms(request.previous) }
-          : request;
-      setRefreshed({ ...next, result });
+      result = await refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
     } catch {
-      setRefreshed({ ...request, result: { kind: 'UNAVAILABLE' } });
-    } finally {
-      setLoading(undefined);
+      result = { kind: 'UNAVAILABLE' };
     }
+    const next =
+      request.origin === 'REVIEW' && result.kind === 'COMPARISON'
+        ? { ...request, previous: displayedTerms(request.previous) }
+        : request;
+    setRead((current) => (current === request ? { ...next, result } : current));
   }
 
   const fresh = refreshed?.result.kind === 'COMPARISON' ? refreshed.result : undefined;
+  if (savedChoice && refreshed?.result.kind === 'REFUSED') {
+    return (
+      <div dir="rtl" role="status">
+        <FreshOfferDetails result={refreshed.result} samples={props.samples} />
+      </div>
+    );
+  }
+  if (loading)
+    return (
+      <div dir="rtl" className="flex flex-col gap-3">
+        <p role="status">در حال دریافت پیشنهادهای تازه…</p>
+        {loading.previous && (
+          <PreviousComparison
+            previous={loading.previous}
+            receiptNumber={savedChoice?.number}
+            samples={props.samples}
+          />
+        )}
+      </div>
+    );
   const source = refreshed ? fresh?.current : props.source;
   // Invalidate a copied ceiling without remounting a pending review or a recovered receipt.
   const { limits } = selection;
@@ -743,15 +815,6 @@ function ScopedReview(props: ReviewProps): ReactElement {
   if (limits?.fromPolicy && (!refreshed || fresh) && limits.premium !== recordedPremium) {
     select({ premium: '', deductible: limits.deductible });
   }
-  if (loading)
-    return (
-      <div dir="rtl" className="flex flex-col gap-3">
-        <p role="status">در حال دریافت پیشنهادهای تازه…</p>
-        {loading.previous && (
-          <PreviousComparison previous={loading.previous} samples={props.samples} />
-        )}
-      </div>
-    );
   // Replace the entire set, including unavailable offers. Never reuse an old
   // selection token or fall back to the page's original preview after a failure.
   const review: InsuranceReviewForm = refreshed
@@ -767,6 +830,12 @@ function ScopedReview(props: ReviewProps): ReactElement {
   return (
     <OfferReview
       key={selection.revision}
+      canCompareSale={
+        props.review.renewalPolicyId === null &&
+        SAMPLES.some(
+          (id) => props.newSale?.offers[id].status === 'AVAILABLE' && props.review.tokens[id],
+        )
+      }
       recordedPremium={recordedPremium}
       {...props}
       review={review}
@@ -1242,17 +1311,23 @@ function PartialComparisonRetry({
   );
 }
 
+function focusReceiptComparison(section: HTMLElement | null): void {
+  section?.focus();
+}
+
 function PreviousComparison({
   previous,
+  receiptNumber,
   samples,
   result,
   selected,
   onSelect,
 }: {
   previous: ComparisonSnapshot;
+  receiptNumber?: string | undefined;
   samples: Labels;
   result?: ComparisonState;
-  selected?: boolean;
+  selected?: keyof Labels | undefined;
   onSelect?: (id: keyof Labels) => void;
 }): ReactElement {
   const fresh = result?.kind === 'COMPARISON' ? result.quote : undefined;
@@ -1265,9 +1340,20 @@ function PreviousComparison({
   return (
     <section
       aria-label="مقایسه با انتخاب قبلی"
+      tabIndex={receiptNumber ? -1 : undefined}
+      ref={receiptNumber && !selected ? focusReceiptComparison : null}
       className="flex flex-col gap-2 rounded-lg border border-border p-3 text-sm"
     >
-      <h4 className="font-medium">انتخاب قبلی شما از {label}، فقط برای مقایسه</h4>
+      <h4 className="font-medium">
+        {receiptNumber ? `انتخاب رسید شمارهٔ ${receiptNumber}` : 'انتخاب قبلی شما'} از {label}، فقط
+        برای مقایسه
+      </h4>
+      {receiptNumber && fresh && compared && !sameAmounts(compared, previous.offer) && (
+        <Alert tone="warning">
+          مبالغ پیشنهاد تازه با رسید تفاوت دارند. پیش از تأیید شبیه‌سازی، حق بیمه و فرانشیز تازه را
+          بررسی کنید.
+        </Alert>
+      )}
       {stale && (
         <Alert tone="warning">
           این مقایسه به‌روز نیست. برای تأیید شبیه‌سازی، پیشنهادهای تازه را دریافت کنید و پیشنهاد
@@ -1317,7 +1403,7 @@ function PreviousComparison({
             </p>
           )}
           {onSelect &&
-            (selected ? (
+            (selected === previous.sample ? (
               <p role="status">پیشنهاد تازهٔ {label} انتخاب شده است.</p>
             ) : (
               <Button type="button" tone="secondary" onClick={() => onSelect(previous.sample)}>
@@ -1890,6 +1976,7 @@ function ReadOnlyReceipt({
 
 function ReceiptPairResult({
   comparison,
+  saleKey,
   references,
   samples,
   review,
@@ -1899,10 +1986,16 @@ function ReceiptPairResult({
   check,
 }: ReceiptViewProps & {
   comparison: Exclude<ReceiptLookup, { kind: 'SINGLE' }>;
+  saleKey?: string | undefined;
   references: string[];
   policyLabel: string;
   check: (selection: ReceiptSelection) => void;
 }): ReactElement {
+  const sale = useSyncExternalStore(
+    saleKey ? subscribeToSaleReviews : subscribe,
+    () => findSaleReview(review, saleKey),
+    () => undefined,
+  );
   const number = (ref: string): string => toPersianDigits(String(references.indexOf(ref) + 1));
   if (comparison.kind === 'PARTIAL') {
     const [first, second] = comparison.references;
@@ -1953,6 +2046,37 @@ function ReceiptPairResult({
         samples={samples}
         renewal={review.renewalPolicyId !== null}
       />
+      {sale && (
+        <>
+          <p>
+            مقایسه با پیشنهادهای تازه، انتخاب فعلی را کنار می‌گذارد. برای شبیه‌سازی جدید باید
+            پیشنهاد را دوباره بررسی و جداگانه تأیید کنید. رسیدهای قبلی تغییر نمی‌کنند.
+          </p>
+          {comparison.receipts.map((receipt, index) => {
+            const reference = comparison.references[index];
+            if (!reference) return null;
+            const receiptNumber = number(reference);
+            return (
+              <Button
+                key={reference}
+                type="button"
+                tone="secondary"
+                onClick={() => {
+                  if (findSaleReview(review, saleKey) !== sale) return;
+                  void sale.refreshOffers({
+                    origin: 'REVIEW',
+                    previous: displayedTerms(receipt),
+                    savedChoice: { references, number: receiptNumber },
+                  });
+                }}
+              >
+                مقایسهٔ انتخاب رسید شمارهٔ {receiptNumber} ({samples[receipt.sample]}) با پیشنهادهای
+                تازه
+              </Button>
+            );
+          })}
+        </>
+      )}
       <RenewalPolicyVerification review={review} refresh={refresh} />
       <Button type="button" tone="secondary" onClick={() => startTransition(() => check(null))}>
         بستن مقایسهٔ رسیدها
@@ -2558,6 +2682,7 @@ function ReceiptHistory({
       {comparison && (
         <ReceiptPairResult
           comparison={comparison}
+          saleKey={!renewal && newSale ? recoveryKey : undefined}
           references={references}
           review={review}
           refresh={refresh}
@@ -2777,6 +2902,7 @@ function focusOfferControl(control: HTMLInputElement | HTMLFormElement | null): 
 
 function OfferReview({
   review,
+  canCompareSale,
   refreshed,
   refreshOffers,
   canRecoverWithoutQuotes,
@@ -2797,6 +2923,7 @@ function OfferReview({
   select,
 }: ReviewProps &
   Selection & {
+    canCompareSale: boolean;
     refreshed: RefreshedComparison | undefined;
     refreshOffers: (request: RefreshRequest) => Promise<void>;
     recordedPremium: string | null;
@@ -2816,6 +2943,31 @@ function OfferReview({
   const groupId = useId();
   // Once superseded, even a reference that returns to the front needs a fresh status check.
   const [invalidated, setInvalidated] = useState(false);
+  const { assetId, csrfToken, recoveryKey } = review;
+  const canStartComparison =
+    canCompareSale &&
+    !pending &&
+    !recovering &&
+    !invalidated &&
+    refreshed?.result.kind !== 'REFUSED' &&
+    (state.kind === 'IDLE' ||
+      state.kind === 'SAVED_RECEIPT' ||
+      state.kind === 'RECEIPT_RETRY' ||
+      state.kind === 'REVIEWED' ||
+      state.kind === 'REVIEW_RETRY' ||
+      state.kind === 'SIMULATED' ||
+      state.kind === 'CHANGED' ||
+      state.kind === 'UNAVAILABLE');
+  useLayoutEffect(() => {
+    if (!canStartComparison || !isReference(recoveryKey)) return;
+    const target = { assetId, csrfToken, recoveryKey, refreshOffers };
+    saleReviews.add(target);
+    saleReviewListeners.forEach((notify) => notify());
+    return () => {
+      saleReviews.delete(target);
+      saleReviewListeners.forEach((notify) => notify());
+    };
+  }, [assetId, csrfToken, recoveryKey, canStartComparison, refreshOffers]);
   if (
     invalidated ||
     (state.kind === 'RENEWAL_CHANGED' && state.reference !== saved[0]) ||
@@ -2901,7 +3053,8 @@ function OfferReview({
   // The page comparison still contains the original prices after an in-place restart.
   const restarted = state.kind === 'REVIEWED' && state.restarted;
   const showRadios = chooseOffer && (choices.length > 1 || explicit);
-  const focusOffer = focus === 'first' ? choices[0] : focus;
+  const savedChoice = refreshed?.origin === 'REVIEW' ? refreshed.savedChoice : undefined;
+  const focusOffer = focus === 'first' && !savedChoice ? choices[0] : focus;
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
   // A verified status receipt can arrive before this page has any fresh offers.
   const restored = initial.kind === 'RETRY' || reopened;
@@ -2995,9 +3148,10 @@ function OfferReview({
         {(choosing || reviewed) && refreshed?.previous && (
           <PreviousComparison
             previous={refreshed.previous}
+            receiptNumber={savedChoice?.number}
             samples={samples}
             result={refreshed.result}
-            selected={selected === refreshed.previous.sample}
+            selected={selected}
             {...(choices.includes(refreshed.previous.sample) && { onSelect: select })}
           />
         )}
@@ -3037,7 +3191,13 @@ function OfferReview({
         <Button
           type="button"
           tone="secondary"
-          onClick={() => refreshOffers({ origin: 'REVIEW', previous: snapshot(previous) })}
+          onClick={() =>
+            refreshOffers({
+              origin: 'REVIEW',
+              previous: snapshot(previous),
+              ...(savedChoice && previous === refreshed?.previous && { savedChoice }),
+            })
+          }
         >
           دریافت پیشنهادهای تازه برای مقایسه
         </Button>
