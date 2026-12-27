@@ -294,7 +294,7 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
         organizationId,
         (row) => {
           if (!pending || row.pending === pending || (!row.pending && !row.issuances)) return null;
-          const merged = reconcile(row.issuances, row.pending);
+          const merged = reconcile(row, row.pending);
           if (!merged || (!row.pending && merged.replacePending)) return null;
           return {
             ...row,

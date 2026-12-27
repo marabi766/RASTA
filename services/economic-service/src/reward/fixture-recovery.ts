@@ -526,6 +526,7 @@ export class RewardFixtureRecovery {
     latest: unknown,
     asOf: Date,
     scan?: RecoveryCheckpoint,
+    purchaseCheckpoint?: unknown,
   ): {
     issuances: NonNullable<ReturnType<IssuancePostingSimulation['checkpointTenant']>>;
     scan?: RecoveryCheckpoint;
@@ -536,11 +537,20 @@ export class RewardFixtureRecovery {
     if (!scan) return { issuances: merged.checkpoint };
     // Offsets on consumed rows participate in the digest. Verify the winner
     // before rebinding the same cursors and counts to the compensated history.
-    const before = new RewardFixtureRecovery(this.purchases, merged.before);
+    // The competing worker may have observed different settlement reversals.
+    // Both checks must use its committed purchase history, never our pending offsets.
+    const purchases =
+      purchaseCheckpoint === undefined
+        ? this.purchases
+        : this.purchases instanceof PurchasePostingSimulation
+          ? this.purchases.restoreForEvidence(scope, purchaseCheckpoint)
+          : null;
+    if (!purchases) return null;
+    const before = new RewardFixtureRecovery(purchases, merged.before);
     const verified = before.#verifyScan(scope, scan, 'resume');
     if (!verified) return null;
     const { saved, streams } = verified;
-    const after = new RewardFixtureRecovery(this.purchases, merged.after);
+    const after = new RewardFixtureRecovery(purchases, merged.after);
     const evidence = after.#evidence(
       { position: saved, cutoff: saved.cutoff, streams },
       saved.evidence,

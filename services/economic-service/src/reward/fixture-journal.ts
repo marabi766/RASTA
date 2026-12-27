@@ -30,7 +30,7 @@ export type IssuanceEvaluationTime = Date | (() => Date);
 
 type PostingChange = { expected: string | null; record: string | null };
 type ReconcileRevocations = (
-  latest: string | null,
+  snapshot: PostingSnapshot,
   head: string | null,
 ) => { issuances: string; replacePending?: string } | null;
 type PendingChange =
@@ -318,17 +318,14 @@ export class RewardFixtureJournal {
       encode(JSON.stringify({ version, provinceId, checkpoint }));
     const reconcile =
       (claim: string): ReconcileRevocations =>
-      (latest, head) => {
-        const winner =
-          latest === null
-            ? { provinceId, checkpoint: { organizationId, awards: [], retained: [] } }
-            : completedIssuances.safeParse(decode(latest)).data;
-        if (!winner || winner.provinceId !== provinceId) return null;
+      (snapshot, head) => {
+        const winner = this.#postingHistories(organizationId, provinceId, snapshot);
+        if (!winner?.insurance) return null;
         const current = head && this.#parse(organizationId, head);
         if (head && !current) return null;
         // An arrival can replace the revision without consuming the page.
         // Leave both histories together for that same scan to retry.
-        if (current && 'checkpoint' in current && latest === expectedIssuances) {
+        if (current && 'checkpoint' in current && winner.issuanceBytes === expectedIssuances) {
           const prior = this.#parse(organizationId, claim);
           if (
             prior &&
@@ -342,9 +339,10 @@ export class RewardFixtureJournal {
           scope,
           provinceId,
           previousIssuances,
-          winner.checkpoint,
+          winner.issuances?.checkpoint ?? { organizationId, awards: [], retained: [] },
           new Date('batch' in saved ? saved.cutoff : saved.checkpoint.cutoff),
           current && 'checkpoint' in current ? current.checkpoint : undefined,
+          winner.purchases?.checkpoint,
         );
         if (!merged) return null;
         const issuances = serialize(merged.issuances);

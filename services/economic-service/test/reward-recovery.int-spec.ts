@@ -45,6 +45,26 @@ import {
   userId,
 } from './reward-fixture-recovery.fixture';
 
+function settledPurchases(): ReturnType<typeof missedAwards> {
+  const fixture = missedAwards();
+  // Reconciliation requires both an empty reversal list and a confirmed settlement.
+  for (const { purchase } of rows) {
+    fixture.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      {
+        id: purchase.settlementId,
+        organizationId,
+        payerOrganizationId: organizationId,
+        sourceType: 'ORDER',
+        sourceReference: purchase.orderId,
+        transactionType: 'MARKETPLACE_ORDER',
+        businessLine: 'PARTS',
+        status: 'SETTLED',
+      },
+    ]);
+  }
+  return fixture;
+}
+
 describe('purchase checkpoint recovery', () => {
   let directory: string;
   const open = () => openPendingFixtureStore(directory);
@@ -57,26 +77,6 @@ describe('purchase checkpoint recovery', () => {
     directory = createPendingFixtureDirectory();
   });
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
-
-  function settledPurchases(): ReturnType<typeof missedAwards> {
-    const fixture = missedAwards();
-    // Reconciliation requires both an empty reversal list and a confirmed settlement.
-    for (const { purchase } of rows) {
-      fixture.query.mockResolvedValueOnce([]).mockResolvedValueOnce([
-        {
-          id: purchase.settlementId,
-          organizationId,
-          payerOrganizationId: organizationId,
-          sourceType: 'ORDER',
-          sourceReference: purchase.orderId,
-          transactionType: 'MARKETPLACE_ORDER',
-          businessLine: 'PARTS',
-          status: 'SETTLED',
-        },
-      ]);
-    }
-    return fixture;
-  }
 
   const interruptions = ['after checkpoint', 'before removal', 'after removal'] as const;
 
@@ -349,7 +349,12 @@ describe('issuance checkpoint recovery', () => {
   });
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
-  function worker(journal: RewardFixtureJournal, id: string, read: Reader): RewardFixtureRecovery {
+  function worker(
+    journal: RewardFixtureJournal,
+    id: string,
+    read: Reader,
+    purchases = missedAwards().purchases,
+  ): RewardFixtureRecovery {
     const resolve = () => ({
       rule: {
         organizationId: id,
@@ -374,10 +379,7 @@ describe('issuance checkpoint recovery', () => {
     const store =
       journal.restoreIssuances({ organizationId: id }, source(read), asOf, resolve) ??
       new IssuancePostingFixtureStore(source(read), resolve);
-    return new RewardFixtureRecovery(
-      missedAwards().purchases,
-      new IssuancePostingSimulation(store),
-    );
+    return new RewardFixtureRecovery(purchases, new IssuancePostingSimulation(store));
   }
 
   function stage(id: string, count = 1): RewardFixtureJournal {
@@ -407,19 +409,26 @@ describe('issuance checkpoint recovery', () => {
     });
   }
 
-  function recover(read: Reader): ReturnType<typeof recoverPendingFixtures> {
+  function recover(
+    read: Reader,
+    fixture?: ReturnType<typeof missedAwards>,
+  ): ReturnType<typeof recoverPendingFixtures> {
     return recoverPendingFixtures(open(), {
       permitted: [{ organizationId, env: fixtureEnv }],
       maxPagesPerScope: 1,
       scan: { purchaseLimit: 1, issuanceLimit: 1, asOf },
       inScope: (_id, operation) => operation(),
-      restore: (id, journal) => worker(journal, id, read),
+      restore: (id, journal) => {
+        fixture?.reopenPurchases(journal);
+        return worker(journal, id, read, fixture?.purchases);
+      },
     });
   }
 
   async function whileReading<T>(
     last: Awaited<ReturnType<Reader>>,
     run: () => Promise<T>,
+    fixture?: ReturnType<typeof missedAwards>,
   ): Promise<T> {
     // Independent handles and simulations start from the same durable head.
     let entered!: () => void;
@@ -435,13 +444,49 @@ describe('issuance checkpoint recovery', () => {
       await held;
       return last;
     });
-    const pending = recover(slow);
+    const pending = recover(slow, fixture);
     await Promise.race([reading, pending]);
     expect(slow).toHaveBeenCalledWith(organizationId, issuanceId);
     const result = await run().finally(release);
     expect((await pending)?.scopes[0].stopReason).toBe('FAILED');
     return result;
   }
+
+  it('uses the committed purchase offsets when binding a revocation to a mixed page', () =>
+    runWithContext(system, async () => {
+      const fixture = settledPurchases();
+      fixture.readIssuance.mockImplementation(async (id: string, ref: string) => ({
+        ...active,
+        organizationId: id,
+        issuanceId: ref,
+      }));
+      const journal = new RewardFixtureJournal(open(), fixtureEnv);
+      expect(journal.stage(fixture.batch, asOf)).toBe(true);
+      expect(await fixture.recovery.runJournal(journal, organizationId, rows.length)).toBe(
+        'EXHAUSTED',
+      );
+      const original = open().readPurchases(organizationId);
+      const committed = await whileReading(
+        revoked,
+        async () => {
+          const winner = await recover(async () => active, missedAwards());
+          expect(winner?.scopes[0].stopReason).toBe('BUDGET_EXHAUSTED');
+          return open().readPurchases(organizationId);
+        },
+        settledPurchases(),
+      );
+      expect(committed).not.toBe(original);
+      expect(open().readPurchases(organizationId)).toBe(committed);
+      const saved = journal.restoreIssuances(tenant, source(jest.fn()), asOf);
+      expect(saved?.reversal(award)?.balance(award)).toEqual({
+        netPoints: 0,
+        offsets: [expect.objectContaining({ points: -points })],
+      });
+      const next = jest.fn(async () => ({ ...active, ...rows[1].award }));
+      expect((await recover(next, missedAwards()))?.scopes[0].stopReason).toBe('EXHAUSTED');
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(next).toHaveBeenCalledWith(organizationId, rows[1].award.issuanceId);
+    }));
 
   it('leaves a conflicting beneficiary’s grant untouched during the first delivery', () =>
     runWithContext(system, async () => {
