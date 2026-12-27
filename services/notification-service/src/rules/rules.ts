@@ -735,31 +735,25 @@ const orderCompletedPayload = orderWithAmount
     path: ['supplierOrganizationId'],
   });
 
-// The supplier stream spans episodes. Bind each transition to its suspension
-// and project only the supplier reference into the inbox.
-const SUSPENSION_PREFIX = 'SSP_';
-const supplierSuspension = z.object({
+// The supplier stream spans multiple qualifications and suspensions. Bind
+// each notice to its own aggregate and link only to the supplier record.
+function supplierAggregateId(prefix: string): z.ZodString {
+  return z
+    .string()
+    .startsWith(prefix)
+    .refine((id) => ULID_REGEX.test(id.slice(prefix.length)));
+}
+
+const supplierReference = z.object({
   supplierId: prefixedIdSchema(ID_PREFIXES.supplier),
   organizationId: organizationIdSchema,
-  suspensionId: z
-    .string()
-    .startsWith(SUSPENSION_PREFIX)
-    .refine((id) => ULID_REGEX.test(id.slice(SUSPENSION_PREFIX.length))),
 });
-type SupplierSuspension = z.infer<typeof supplierSuspension>;
 
 const supplierRule = {
   eventVersion: 1,
   topic: SOURCE_TOPICS.supplier,
   subjectProducer: 'supplier-service',
-  sourceIdentity: (payload: SupplierSuspension) => ({
-    aggregateId: payload.suspensionId,
-    streamKey: payload.supplierId,
-    requireSequence: true,
-  }),
-  organizationId: (payload: SupplierSuspension) => payload.organizationId,
-  subjectType: 'Suspension',
-  subjectId: (payload: SupplierSuspension) => payload.suspensionId,
+  organizationId: (payload: z.infer<typeof supplierReference>) => payload.organizationId,
   contextAllowlist: ['supplierId'],
   classification: 'ROUTINE',
   category: 'SUPPLIERS',
@@ -777,8 +771,92 @@ const supplierTemplate = {
   body: 'برای بررسی وضعیت فعلی، پروندهٔ تأمین‌کننده را ببینید.',
 } as const;
 
-export const SUPPLIER_SUSPENDED_RULE: NotificationRule<SupplierSuspension> = {
+const supplierQualification = supplierReference.extend({
+  qualificationId: supplierAggregateId('QLF_'),
+});
+type SupplierQualification = z.infer<typeof supplierQualification>;
+
+// Validate the decision variant, then discard the reviewer, capabilities and
+// rejection reason before the intent (including its context) is constructed.
+const supplierDecision = supplierQualification.extend({
+  decidedBy: referenceId().min(1).max(64),
+  decidedAt: z.iso.datetime(),
+});
+const decidedCapabilities = z
+  .array(z.enum(['GOODS_SUPPLY', 'WORKSHOP_SERVICE', 'CONTRACTING']))
+  .min(1);
+
+function qualificationReference({
+  supplierId,
+  organizationId,
+  qualificationId,
+}: SupplierQualification): SupplierQualification {
+  return { supplierId, organizationId, qualificationId };
+}
+
+const supplierQualificationRule = {
   ...supplierRule,
+  subjectType: 'Qualification',
+  subjectId: (payload: SupplierQualification) => payload.qualificationId,
+  sourceIdentity: (payload: SupplierQualification) => ({
+    aggregateId: payload.qualificationId,
+    streamKey: payload.supplierId,
+    requireSequence: true,
+  }),
+} as const;
+
+export const SUPPLIER_QUALIFIED_RULE: NotificationRule<SupplierQualification> = {
+  ...supplierQualificationRule,
+  ruleKey: 'supplier.qualified',
+  eventName: 'SUPPLIER_QUALIFIED',
+  payloadSchema: supplierDecision
+    .extend({ qualifiedFor: decidedCapabilities })
+    .transform(qualificationReference)
+    .pipe(supplierQualification),
+  severity: 'INFO',
+  dedupeBucket: () => 'qualified',
+  template: {
+    ...supplierTemplate,
+    key: 'supplier.qualified.in-app',
+    title: 'درخواست احراز صلاحیت تأمین‌کننده تأیید شد',
+  },
+};
+
+export const SUPPLIER_REJECTED_RULE: NotificationRule<SupplierQualification> = {
+  ...supplierQualificationRule,
+  ruleKey: 'supplier.rejected',
+  eventName: 'SUPPLIER_REJECTED',
+  payloadSchema: supplierDecision
+    .extend({ rejectedFor: decidedCapabilities, reason: z.string().min(1).max(500) })
+    .transform(qualificationReference)
+    .pipe(supplierQualification),
+  severity: 'WARNING',
+  dedupeBucket: () => 'rejected',
+  template: {
+    ...supplierTemplate,
+    key: 'supplier.rejected.in-app',
+    title: 'درخواست احراز صلاحیت تأمین‌کننده رد شد',
+  },
+};
+
+const supplierSuspension = supplierReference.extend({
+  suspensionId: supplierAggregateId('SSP_'),
+});
+type SupplierSuspension = z.infer<typeof supplierSuspension>;
+
+const supplierSuspensionRule = {
+  ...supplierRule,
+  subjectType: 'Suspension',
+  subjectId: (payload: SupplierSuspension) => payload.suspensionId,
+  sourceIdentity: (payload: SupplierSuspension) => ({
+    aggregateId: payload.suspensionId,
+    streamKey: payload.supplierId,
+    requireSequence: true,
+  }),
+} as const;
+
+export const SUPPLIER_SUSPENDED_RULE: NotificationRule<SupplierSuspension> = {
+  ...supplierSuspensionRule,
   ruleKey: 'supplier.suspended',
   eventName: 'SUPPLIER_SUSPENDED',
   payloadSchema: supplierSuspension.extend({ until: z.null(), suspendedAt: z.iso.datetime() }),
@@ -792,7 +870,7 @@ export const SUPPLIER_SUSPENDED_RULE: NotificationRule<SupplierSuspension> = {
 };
 
 export const SUPPLIER_REINSTATED_RULE: NotificationRule<SupplierSuspension> = {
-  ...supplierRule,
+  ...supplierSuspensionRule,
   ruleKey: 'supplier.reinstated',
   eventName: 'SUPPLIER_REINSTATED',
   payloadSchema: supplierSuspension.extend({ reinstatedAt: z.iso.datetime() }),
@@ -2164,6 +2242,8 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [RETURN_RECEIVED_RULE.eventName, RETURN_RECEIVED_RULE as NotificationRule],
   [RETURN_INSPECTED_RULE.eventName, RETURN_INSPECTED_RULE as NotificationRule],
   [RETURN_RESOLVED_RULE.eventName, RETURN_RESOLVED_RULE as NotificationRule],
+  [SUPPLIER_QUALIFIED_RULE.eventName, SUPPLIER_QUALIFIED_RULE as NotificationRule],
+  [SUPPLIER_REJECTED_RULE.eventName, SUPPLIER_REJECTED_RULE as NotificationRule],
   [SUPPLIER_SUSPENDED_RULE.eventName, SUPPLIER_SUSPENDED_RULE as NotificationRule],
   [SUPPLIER_REINSTATED_RULE.eventName, SUPPLIER_REINSTATED_RULE as NotificationRule],
 ]);
