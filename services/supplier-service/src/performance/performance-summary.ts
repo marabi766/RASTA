@@ -3,6 +3,7 @@ import { RastaError } from '@rasta/nest-common';
 import { z } from 'zod';
 import { PERFORMANCE_COMPONENTS, SCORE_CENTIS_MAX, WEIGHT_TOTAL_BP } from './components';
 import type { OwnPerformance } from './performance-read.service';
+import { effectiveWeightBp } from './score-snapshot';
 
 export const performanceSupplierIdSchema = referenceId().min(1).max(64);
 const identity = {
@@ -18,7 +19,7 @@ const componentSchema = z.strictObject({
   sampleCount: z.number().int().min(0),
 });
 
-export const performanceSummarySchema = z.union([
+const summaryShape = z.union([
   z.strictObject({
     ...identity,
     status: z.enum(['UNAVAILABLE']),
@@ -38,13 +39,53 @@ export const performanceSummarySchema = z.union([
     windowStart: z.iso.datetime(),
     windowEnd: z.iso.datetime(),
     calculatedAt: z.iso.datetime(),
-    eligibleSampleCount: z.number().int().min(0),
-    coverageBp: basisPoints,
+    eligibleSampleCount: z.number().int().min(1),
+    coverageBp: basisPoints.min(1),
     components: z.array(componentSchema).min(1).max(PERFORMANCE_COMPONENTS.length),
   }),
 ]);
 
+export const performanceSummarySchema = summaryShape.refine((row) => {
+  if (row.status === 'UNAVAILABLE') return true;
+  const end = Date.parse(row.windowEnd);
+  if (
+    row.coverageBp <= 0 ||
+    !(Date.parse(row.windowStart) < end && end <= Date.parse(row.calculatedAt))
+  )
+    return false;
+
+  // ADR-052. Each concluded order contributes at most once to each component.
+  const seen = new Set<string>();
+  let configured = 0;
+  let covered = 0;
+  for (const part of row.components) {
+    if (seen.has(part.component) || part.sampleCount > row.eligibleSampleCount) return false;
+    seen.add(part.component);
+    configured += part.configuredWeightBp;
+    if (part.sampleCount === 0) {
+      if (part.componentScoreCentis !== null || part.effectiveWeightBp !== null) return false;
+      continue;
+    }
+    if (
+      part.componentScoreCentis === null ||
+      part.effectiveWeightBp !== effectiveWeightBp(part.configuredWeightBp, row.coverageBp)
+    )
+      return false;
+    covered += part.configuredWeightBp;
+  }
+  return configured === WEIGHT_TOTAL_BP && covered === row.coverageBp;
+});
+
 export type PerformanceSummary = z.infer<typeof performanceSummarySchema>;
+
+function invalidSummary(): RastaError {
+  return RastaError.internal('Invalid supplier performance summary');
+}
+
+function utcInstant(date: Date): string {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) throw invalidSummary();
+  return date.toISOString();
+}
 
 /** ADR-052. Even an unavailable replay may contain private evidence identifiers. */
 export function performanceSummary(
@@ -52,6 +93,11 @@ export function performanceSummary(
   organizationId: string,
   result: OwnPerformance,
 ): PerformanceSummary {
+  if (
+    (result.status === 'MEASURED' || 'provenance' in result) &&
+    result.provenance?.organizationId !== organizationId
+  )
+    throw invalidSummary();
   const subject = { supplierId, organizationId };
   const summary: PerformanceSummary =
     result.status === 'UNAVAILABLE'
@@ -61,9 +107,9 @@ export function performanceSummary(
           status: result.status,
           score: result.score,
           formulaVersion: result.formulaVersion,
-          windowStart: result.windowStart.toISOString(),
-          windowEnd: result.windowEnd.toISOString(),
-          calculatedAt: result.calculatedAt.toISOString(),
+          windowStart: utcInstant(result.windowStart),
+          windowEnd: utcInstant(result.windowEnd),
+          calculatedAt: utcInstant(result.calculatedAt),
           eligibleSampleCount: result.eligibleSampleCount,
           coverageBp: result.coverageBp,
           components: result.components.map((row) => ({
@@ -75,6 +121,6 @@ export function performanceSummary(
           })),
         };
   const parsed = performanceSummarySchema.safeParse(summary);
-  if (!parsed.success) throw RastaError.internal('Invalid supplier performance summary');
+  if (!parsed.success) throw invalidSummary();
   return parsed.data;
 }

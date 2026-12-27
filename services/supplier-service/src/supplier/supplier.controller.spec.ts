@@ -2,7 +2,7 @@ import type {
   OwnPerformance,
   PerformanceReadService,
 } from '../performance/performance-read.service';
-import { asOwner, SUPPLIER_ORG } from './service-fakes';
+import { asOwner, OTHER_ORG, SUPPLIER_ORG } from './service-fakes';
 import { SupplierController } from './supplier.controller';
 import type { SupplierService } from './supplier.service';
 import type { QualificationService } from './qualification.service';
@@ -214,6 +214,22 @@ describe('private performance projection', () => {
     expect(readOwn).toHaveBeenCalledWith(subject.supplierId);
   });
 
+  it('refuses another organization’s evidence even when the score is unavailable', async () => {
+    const { controller, readOwn } = harness();
+    readOwn.mockResolvedValue({
+      ...evidence,
+      status: 'UNAVAILABLE',
+      reason: 'INSUFFICIENT_DATA',
+      provenance: { ...evidence.provenance, organizationId: OTHER_ORG },
+    });
+    await expect(
+      asOwner(() => controller.getPerformance(subject.supplierId)),
+    ).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Invalid supplier performance summary',
+    });
+  });
+
   it('preserves configured rows and nulls, strips private fields and emits UTC', async () => {
     const { controller, readOwn } = harness();
     readOwn.mockResolvedValue({
@@ -248,4 +264,41 @@ describe('private performance projection', () => {
       );
     },
   );
+
+  const [absent, sampled] = components;
+  it.each([
+    { eligibleSampleCount: 0 },
+    { coverageBp: 0 },
+    { coverageBp: 0, components: [{ ...absent, configuredWeightBp: 10000 }] },
+    // The effective weight matches the claimed coverage, but only 7500 bp were sampled.
+    { coverageBp: 10000, components: [absent, { ...sampled, effectiveWeightBp: 7500 }] },
+    { components: [{ ...absent, component: sampled.component }, sampled] },
+    { components: [{ ...absent, configuredWeightBp: 2499 }, sampled] },
+    { components: [{ ...absent, componentScoreCentis: 0 }, sampled] },
+    { components: [{ ...absent, effectiveWeightBp: 0 }, sampled] },
+    { components: [absent, { ...sampled, sampleCount: 3 }] },
+    { components: [absent, { ...sampled, componentScoreCentis: null }] },
+    { components: [absent, { ...sampled, effectiveWeightBp: null }] },
+    { components: [absent, { ...sampled, effectiveWeightBp: 9999 }] },
+    { windowStart: evidence.windowEnd },
+    { windowStart: evidence.calculatedAt },
+    { calculatedAt: evidence.windowStart },
+    { windowEnd: new Date(NaN) },
+    { provenance: { ...evidence.provenance, organizationId: OTHER_ORG } },
+  ])('refuses inconsistent measured evidence %# without disclosing it', async (patch) => {
+    const { controller, readOwn } = harness();
+    readOwn.mockResolvedValue({
+      ...evidence,
+      status: 'MEASURED',
+      score: '50.00',
+      components,
+      ...patch,
+    });
+    await expect(
+      asOwner(() => controller.getPerformance(subject.supplierId)),
+    ).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Invalid supplier performance summary',
+    });
+  });
 });
