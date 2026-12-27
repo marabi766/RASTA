@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import {
@@ -8,10 +8,12 @@ import {
   INVENTORY_SHIPMENT_FINISHED_NOTE,
 } from '@/lib/inventory-commands';
 import type { ReadResult, ShipmentSummary, ShipmentTracking } from '@/server/inventory';
-
-import { ShipmentScreen, type ShipmentScreenProps } from './ShipmentScreen';
-import { bindingOf } from '@/test/unresolved-binding';
 import { TEST_CONTEXT } from '@/test/page-context';
+import { bindingOf } from '@/test/unresolved-binding';
+
+import { submitInventoryCommand } from '../../inventory-actions';
+import { shipmentPosition } from '../../shipment-navigation';
+import { ShipmentScreen, type ShipmentScreenProps } from './ShipmentScreen';
 
 /**
  * `/inventory/shipments/[id]`: the shipment, its legs and its tracking, with
@@ -221,21 +223,73 @@ describe('what cannot be shown', () => {
     },
   );
 
-  it('a tracking that fails does not take the shipment with it', async () => {
-    const { rerender } = render(<ShipmentScreen {...props({ tracking: UNAVAILABLE })} />);
-    expect(screen.getByText(/پیگیری محموله خوانده نشد/)).toBeInTheDocument();
-    expect(await screen.findByRole('form', { name: 'ثبت ارسال محموله' })).toBeInTheDocument();
-    rerender(<ShipmentScreen {...props({ tracking: { kind: 'FORBIDDEN' } })} />);
-    expect(screen.getByText('پیگیری این محموله در اختیار شما نیست.')).toBeInTheDocument();
-    rerender(<ShipmentScreen {...props({ tracking: { kind: 'NOT_FOUND' } })} />);
-    expect(screen.getByText('پیگیری یافت نشد')).toBeInTheDocument();
-    rerender(<ShipmentScreen {...props({ tracking: ok({ ...TRACKING, events: [] }) })} />);
-    expect(screen.getByText('رویدادی ثبت نشده')).toBeInTheDocument();
-  });
-
   it('a shipment with no legs says so', () => {
     render(<ShipmentScreen {...props({ shipment: ok({ ...CREATED, legs: [] }), offered: [] })} />);
     expect(screen.getByText('مرحله‌ای ثبت نشده')).toBeInTheDocument();
+  });
+});
+
+describe('tracking recovery', () => {
+  const trackingRegion = () => within(screen.getByRole('region', { name: 'پیگیری محموله' }));
+  const cursor = 'SHP_01J00000000000000000000009';
+
+  it.each(['origin', 'consignee'] as const)(
+    'retries on the same %s inventory page without submitting a shipment command',
+    async (side) => {
+      const state = props({
+        position: shipmentPosition(side, cursor),
+        ...(side === 'consignee' ? { offered: [], canOperate: false, consigneeOnly: true } : {}),
+      });
+      const { rerender } = render(<ShipmentScreen {...state} tracking={UNAVAILABLE} />);
+      expect(screen.getByRole('region', { name: 'وضعیت محموله' })).toHaveTextContent(SHIPMENT_ID);
+      if (side === 'origin') {
+        expect(await screen.findByRole('form', { name: 'ثبت ارسال محموله' })).toBeVisible();
+      } else {
+        expect(screen.queryByRole('form')).toBeNull();
+      }
+
+      const unavailable = trackingRegion();
+      expect(unavailable.getByRole('alert')).toHaveTextContent('پیگیری محموله خوانده نشد');
+      expect(unavailable.queryByRole('list')).toBeNull();
+      const retry = unavailable.getByRole('link', { name: 'تلاش دوباره برای پیگیری محموله' });
+      expect(retry).toHaveAttribute(
+        'href',
+        `${state.pageHref}?from=inventory&side=${side}&scursor=${cursor}&ctx=${TEST_CONTEXT}`,
+      );
+      expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+      expect(retry.closest('form')).toBeNull();
+      // Let React handle the click, stopping only jsdom's document navigation.
+      document.addEventListener('click', (event) => event.preventDefault(), { once: true });
+      fireEvent.click(retry);
+      expect(submitInventoryCommand).not.toHaveBeenCalled();
+
+      rerender(<ShipmentScreen {...state} />);
+      const recovered = trackingRegion();
+      expect(recovered.queryByRole('alert')).toBeNull();
+      expect(recovered.queryByRole('link')).toBeNull();
+      expect(recovered.getByRole('listitem')).toHaveTextContent('ایجادشده');
+      expect(screen.queryByText(INVENTORY_DONE_MESSAGES.DISPATCH_SHIPMENT)).toBeNull();
+    },
+  );
+
+  it.each([
+    ['denied', { kind: 'FORBIDDEN' }, 'پیگیری این محموله در اختیار شما نیست.'],
+    ['missing', { kind: 'NOT_FOUND' }, 'پیگیری یافت نشد'],
+    ['malformed', MALFORMED, 'پیگیری محموله خوانده نشد'],
+    [
+      'empty',
+      ok<ShipmentTracking>({ ...TRACKING, status: 'CREATED', events: [] }),
+      'رویدادی ثبت نشده',
+    ],
+  ] as const)('offers no retry for %s tracking', (_, tracking, message) => {
+    const state = props({ position: shipmentPosition('origin', cursor) });
+    const { rerender } = render(<ShipmentScreen {...state} tracking={UNAVAILABLE} />);
+    rerender(<ShipmentScreen {...state} tracking={tracking} />);
+    const section = trackingRegion();
+    expect(section.getByText(message, { exact: false })).toBeVisible();
+    expect(section.queryByRole('link')).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.queryByRole('list')).toBeNull();
   });
 });
 
