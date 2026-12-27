@@ -9,10 +9,19 @@ import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { mintSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
-import { purchaseHistoryAction, submitPurchaseStatementRefresh } from './actions';
+import {
+  purchaseHistoryAction,
+  submitHistoryPurchaseLookup,
+  submitPurchaseStatementRefresh,
+} from './actions';
 import RewardsPage from './page';
 import { PurchaseHistory } from './PurchaseHistory';
 
+const mockPush = jest.fn<void, [string]>();
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual<typeof import('next/navigation')>('next/navigation'),
+  useRouter: () => ({ push: mockPush }),
+}));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('@/server/current-session', () => ({
@@ -113,6 +122,8 @@ beforeEach(() => {
     modules: ['rewards', 'parts'],
   });
   gateway.mockReset();
+  jest.mocked(callGateway).mockReset();
+  mockPush.mockReset();
   session.mockReset().mockResolvedValue(member());
 });
 afterEach(() => {
@@ -325,6 +336,7 @@ it.each([
 });
 
 const refresh = 'به‌روزرسانی صورت‌حساب';
+const awards = 'مشاهدهٔ جزئیات پاداش';
 const comparison = 'تغییر امتیازها از آخرین دریافت موفق';
 const otherId = 'ORD_' + '2'.repeat(20) + orderId.slice(-6);
 const sameSuffix = {
@@ -335,6 +347,166 @@ const sameSuffix = {
   ],
   nextCursor: otherId,
 };
+
+const owner = { organizationId: 'ORG-A', userId: 'USR-A' };
+const grantId = 'RWD_' + '1'.repeat(26);
+const lookupPath = '/v1/rewards/me/purchase/lookup?includeReservedPoints=true';
+
+it('retries only the selected purchase despite identical suffixes and opens its signed breakdown', async () => {
+  await showFirst(sameSuffix);
+  const row = within(screen.getAllByRole('listitem')[1]!);
+  const selected = row.getByRole('button', { name: awards + ' برای سفارش ردیف ۲' });
+  gateway.mockRejectedValueOnce(
+    new GatewayRequestError(503, 'test', { code: 'UNAVAILABLE', message: otherId }),
+  );
+  fireEvent.click(selected);
+  expect(selected).toBeDisabled();
+  expect(screen.getByText(more)).toBeDisabled();
+  fireEvent.click(selected);
+  expect(await row.findByRole('alert')).toHaveTextContent(
+    'دریافت جزئیات پاداش این سفارش انجام نشد.',
+  );
+  expect(row.getByText('۴۹')).toBeInTheDocument();
+  expect(screen.getByText(more)).toBeEnabled();
+  expect(document.body.innerHTML).not.toContain(otherId);
+  expect(mockPush).not.toHaveBeenCalled();
+
+  reply({ ...owner, grantId });
+  fireEvent.click(row.getByText('تلاش دوباره برای جزئیات پاداش'));
+  await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1));
+  expect(gateway).toHaveBeenCalledTimes(3);
+  expectFirstPageRequest(gateway.mock.calls[0]![0]);
+  for (const [call] of gateway.mock.calls.slice(1)) {
+    expect(call.path).toBe(lookupPath);
+    expect(call.method).toBe('POST');
+    expect(call.body).toEqual({ orderId: otherId });
+    expect(call.idempotencyKey).toBeUndefined();
+    expect(credentialHeaders(call.credential)).toEqual({
+      authorization: 'Bearer ' + member().accessToken,
+      'x-organization-id': owner.organizationId,
+    });
+  }
+  const url = new URL(mockPush.mock.calls[0]![0], 'https://test.invalid');
+  expect(url.pathname).toBe('/rewards');
+  expect(url.hash).toBe('#recent-grants');
+  const params = Object.fromEntries(url.searchParams);
+  expect(params).toEqual({
+    ctx: pageContext(member()),
+    history: 'purchases',
+    detail: expect.any(String),
+  });
+  expect(Buffer.from(params.detail!.split('.')[0]!, 'base64url').toString()).not.toContain(otherId);
+  for (const id of [orderId, otherId, grantId]) {
+    expect(url.href).not.toContain(id);
+    expect(document.body.innerHTML).not.toContain(id);
+  }
+
+  const read = jest.mocked(callGateway);
+  read.mockRejectedValue(new GatewayRequestError(503, 'test'));
+  const view = render(await RewardsPage({ searchParams: Promise.resolve(params) }));
+  expect(screen.getByText('دریافت امتیازها ممکن نشد')).toBeInTheDocument();
+  const retry = within(document.getElementById('recent-grants')!).getByRole('link', {
+    name: 'تلاش دوباره',
+  });
+  const retryUrl = new URL(retry.getAttribute('href')!, url);
+  expect(retryUrl.searchParams.get('detail')).toBe(params.detail);
+  const grant = {
+    ...owner,
+    grantedAt: '2026-04-04T10:00:00.000Z',
+    triggerEvent: 'ORDER_COMPLETED',
+  };
+  const grants = [
+    { ...grant, id: grantId, points: 1 },
+    { ...grant, id: 'RWD_' + '2'.repeat(26), points: 47 },
+  ];
+  read.mockImplementation(async ({ path }) => {
+    if (path !== '/v1/rewards/me/purchase?grantId=' + grantId + '&includeReservedPoints=true')
+      throw new GatewayRequestError(503, 'test');
+    return {
+      correlationId: 'test',
+      data: { ...owner, totalPoints: 1234, grossPoints: 48, grants },
+    };
+  });
+  view.rerender(
+    await RewardsPage({ searchParams: Promise.resolve(Object.fromEntries(retryUrl.searchParams)) }),
+  );
+  expect(screen.getByRole('region', { name: 'جزئیات امتیازهای خرید' })).toHaveTextContent(
+    /جمع ناخالص امتیازهای این خرید.*۴۸ امتیاز.*۱ امتیاز.*۴۷ امتیاز/,
+  );
+  expect(document.body.innerHTML).not.toContain(otherId);
+  expect(document.body.innerHTML).not.toContain(grantId);
+  expect(gateway).toHaveBeenCalledTimes(3);
+});
+
+it('keeps the statement without inventing a grant on a private miss', async () => {
+  await showFirst();
+  reply({ ...owner, grantId: null });
+  fireEvent.click(screen.getByText(awards));
+  await screen.findByText('پاداشی برای این سفارش پیدا نشد.');
+  expect(screen.getByText('امتیاز خالص')).toBeInTheDocument();
+  expect(mockPush).not.toHaveBeenCalled();
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+it('opens a pending evaluation without exposing reserved points or claiming an award', async () => {
+  await showFirst();
+  reply({
+    ...owner,
+    grantId: null,
+    evaluation: 'EVALUATED',
+    outstandingRuleCount: 2,
+    outstandingPoints: 20,
+  });
+  fireEvent.click(screen.getByText(awards));
+  await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1));
+  const url = new URL(mockPush.mock.calls[0]![0], 'https://test.invalid');
+  const params = Object.fromEntries(url.searchParams);
+  expect(params).toEqual({
+    ctx: pageContext(member()),
+    history: 'purchases',
+    evaluation: expect.any(String),
+  });
+  expect(
+    JSON.parse(Buffer.from(params.evaluation!.split('.')[0]!, 'base64url').toString()),
+  ).toEqual({
+    evaluation: 'EVALUATED',
+    outstandingRuleCount: 2,
+    sealedPoints: expect.any(String),
+    exp: expect.any(Number),
+  });
+  expect(gateway).toHaveBeenCalledTimes(2);
+  expect(gateway.mock.calls[1]![0].path).toBe(lookupPath);
+});
+
+it.each([
+  { ...owner, organizationId: 'ORG-B' },
+  { ...owner, userId: 'USR-B' },
+])('never opens a mismatched purchase lookup reply (#%#)', async (foreign) => {
+  await showFirst();
+  reply({ ...foreign, grantId });
+  fireEvent.click(screen.getByText(awards));
+  await screen.findByText('تلاش دوباره برای جزئیات پاداش');
+  expect(mockPush).not.toHaveBeenCalled();
+  expect(document.body.innerHTML).not.toContain(grantId);
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  [401, 'UNAUTHENTICATED'],
+  [403, 'FORBIDDEN'],
+  [404, 'NOT_FOUND'],
+] as const)('clears private rows when lookup is denied (%i)', async (status, code) => {
+  await showFirst();
+  gateway.mockRejectedValueOnce(
+    new GatewayRequestError(status, 'test', { code, message: orderId }),
+  );
+  fireEvent.click(screen.getByText(awards));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/دسترسی/);
+  expect(screen.queryByRole('listitem')).toBeNull();
+  expect(document.body.innerHTML).not.toContain(orderId);
+  expect(mockPush).not.toHaveBeenCalled();
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
 
 it('refreshes every first-page total in one authenticated read despite identical suffixes', async () => {
   await showFirst(sameSuffix);
@@ -469,7 +641,9 @@ it('checks only the loaded signed rows in sequence and links late corrections de
   const check = screen.getByRole('button', { name: checkPage });
   fireEvent.click(check);
   expect(check).toBeDisabled();
-  for (const row of rows) expect(within(row).getByRole('button')).toBeDisabled();
+  for (const row of rows) {
+    for (const button of within(row).getAllByRole('button')) expect(button).toBeDisabled();
+  }
   fireEvent.click(check);
   await waitFor(() => expect(gateway).toHaveBeenCalledTimes(2));
   expect(screen.getByText(/۲ صورت‌حساب باقی مانده است/)).toBeInTheDocument();
@@ -777,10 +951,10 @@ it.each([
   );
 });
 
-it('removes expired history without dispatching a statement read', async () => {
+it.each([refresh, awards])('removes expired history without dispatching %s', async (label) => {
   await showFirst();
   jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
-  fireEvent.click(screen.getByText(refresh));
+  fireEvent.click(screen.getByText(label));
   expect(await screen.findByRole('alert')).toHaveTextContent(/معتبر نیست/);
   expect(screen.queryByRole('listitem')).toBeNull();
   expect(screen.getByText('نمایش از ابتدا')).toBeEnabled();
@@ -817,10 +991,12 @@ it('keeps the order sealed and rejects swapped, repeated, tampered or unbound fi
   expect(await readPurchaseHistory(request(member(), ref))).toEqual({ kind: 'stale' });
   for (const token of [orderId, next, ref + 'x']) {
     expect(await submitPurchaseStatementRefresh(refreshForm(token))).toEqual({ kind: 'invalid' });
+    expect(await submitHistoryPurchaseLookup(refreshForm(token))).toEqual({ kind: 'invalid' });
   }
   const repeated = refreshForm(ref);
   repeated.append('refreshRef', ref);
   expect(await submitPurchaseStatementRefresh(repeated)).toEqual({ kind: 'invalid' });
+  expect(await submitHistoryPurchaseLookup(repeated)).toEqual({ kind: 'invalid' });
   for (const field of [
     CSRF_FIELD,
     SUBMISSION_FIELD,
@@ -832,6 +1008,7 @@ it('keeps the order sealed and rejects swapped, repeated, tampered or unbound fi
     const form = refreshForm(ref);
     form.set(field, orderId);
     expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
+    expect(await submitHistoryPurchaseLookup(form)).toEqual({ kind: 'forbidden' });
   }
   expect(gateway).toHaveBeenCalledTimes(1);
 });
@@ -846,29 +1023,38 @@ it.each([
   expect(await submitPurchaseStatementRefresh(refreshForm(ref, other))).toEqual({
     kind: 'invalid',
   });
+  expect(await submitHistoryPurchaseLookup(refreshForm(ref, other))).toEqual({ kind: 'invalid' });
   expect(gateway).toHaveBeenCalledTimes(1);
 });
 
-it.each(['NO_SESSION', 'SESSION_UNAVAILABLE'] as const)('clears history on %s', async (reason) => {
+it.each([
+  ['NO_SESSION', refresh],
+  ['SESSION_UNAVAILABLE', refresh],
+  ['NO_SESSION', awards],
+  ['SESSION_UNAVAILABLE', awards],
+] as const)('clears history on %s during %s', async (reason, label) => {
   await showSecond();
   session.mockResolvedValueOnce(null);
   jest.mocked(missingSessionReason).mockResolvedValueOnce(reason);
-  fireEvent.click(screen.getByText(refresh));
+  fireEvent.click(screen.getByText(label));
   expect(await screen.findByRole('alert')).toHaveTextContent(SESSION_REFUSAL_MESSAGES[reason]);
   expect(screen.queryByText('امتیاز خالص')).toBeNull();
   expect(screen.queryByText(back)).toBeNull();
   expect(screen.queryByText(more)).toBeNull();
   expect(screen.queryByText('تلاش دوباره')).toBeNull();
+  expect(mockPush).not.toHaveBeenCalled();
   expect(gateway).toHaveBeenCalledTimes(2);
 });
 
-it('rechecks the fixture and current role on refresh', async () => {
+it('rechecks the fixture and current role for both row reads', async () => {
   const { ref } = await historyLinks();
   const form = refreshForm(ref);
   delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
   expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
+  expect(await submitHistoryPurchaseLookup(form)).toEqual({ kind: 'forbidden' });
   process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE = 'true';
-  session.mockResolvedValueOnce(member('ORG-A', ['DRIVER', 'AUDITOR']));
+  session.mockResolvedValue(member('ORG-A', ['DRIVER', 'AUDITOR']));
   expect(await submitPurchaseStatementRefresh(form)).toEqual({ kind: 'forbidden' });
+  expect(await submitHistoryPurchaseLookup(form)).toEqual({ kind: 'forbidden' });
   expect(gateway).toHaveBeenCalledTimes(1);
 });

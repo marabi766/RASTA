@@ -1,13 +1,13 @@
 'use client';
 
-import { unstable_rethrow } from 'next/navigation';
-import { useEffect, useId, useRef, useState } from 'react';
+import { unstable_rethrow, useRouter } from 'next/navigation';
+import { startTransition, useEffect, useId, useRef, useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
 import type { PurchaseHistoryResult, PurchaseStatementResult } from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
-import { submitPurchaseStatementRefresh } from './actions';
+import { submitHistoryPurchaseLookup, submitPurchaseStatementRefresh } from './actions';
 
 const messages = {
   ...SESSION_REFUSAL_MESSAGES,
@@ -28,10 +28,12 @@ type HistoryItem = Pick<HistoryPage['items'][number], 'suffix' | 'refreshRef'> &
   statement: PurchaseStatementResult | 'loading';
   previous: Totals | null;
 };
+type LookupStatus = 'loading' | 'missing' | 'unavailable';
 type LoadedPage = Omit<HistoryPage, 'items'> & {
   items: HistoryItem[];
   trail: readonly string[];
   checking?: 'row' | 'page';
+  lookup?: { ref: string; status: LookupStatus } | null;
 };
 type HistoryState =
   | LoadedPage
@@ -123,13 +125,20 @@ function HistoryRow({
   position,
   busy,
   refresh,
+  lookup,
+  openAwards,
 }: {
   item: HistoryItem;
   position: number;
   busy: boolean;
   refresh: () => void;
+  lookup: LookupStatus | undefined;
+  openAwards: () => void;
 }): React.JSX.Element {
   const { statement, previous } = item;
+  const row = ' برای سفارش ردیف ' + toPersianDigits(String(position));
+  const awardsLabel =
+    lookup === 'unavailable' ? 'تلاش دوباره برای جزئیات پاداش' : 'مشاهدهٔ جزئیات پاداش';
   const label =
     statement !== 'loading' && statement.kind === 'unavailable'
       ? 'تلاش دوباره'
@@ -151,16 +160,31 @@ function HistoryRow({
           'دریافت صورت‌حساب انجام نشد.'
         )}
       </div>
-      <Button
-        type="button"
-        tone="secondary"
-        className="min-h-11"
-        disabled={busy}
-        aria-label={label + ' برای سفارش ردیف ' + toPersianDigits(String(position))}
-        onClick={refresh}
-      >
-        {label}
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="button"
+          tone="secondary"
+          className="min-h-11"
+          disabled={busy}
+          aria-label={label + row}
+          onClick={refresh}
+        >
+          {label}
+        </Button>
+        <Button
+          type="button"
+          tone="secondary"
+          className="min-h-11"
+          disabled={busy}
+          aria-label={awardsLabel + row}
+          onClick={openAwards}
+        >
+          {awardsLabel}
+        </Button>
+      </div>
+      {lookup === 'loading' && <p role="status">در حال دریافت جزئیات پاداش…</p>}
+      {lookup === 'missing' && <p role="status">پاداشی برای این سفارش پیدا نشد.</p>}
+      {lookup === 'unavailable' && <p role="alert">دریافت جزئیات پاداش این سفارش انجام نشد.</p>}
     </li>
   );
 }
@@ -174,6 +198,7 @@ export function PurchaseHistory({
   submission: string;
   loadAction: (form: FormData) => Promise<PurchaseHistoryResult>;
 }): React.JSX.Element {
+  const router = useRouter();
   const [result, setResult] = useState<HistoryState | null>(null);
   const active = useRef<symbol | null>(null);
   useEffect(
@@ -192,16 +217,38 @@ export function PurchaseHistory({
     return form;
   }
 
-  async function refresh(
+  async function readRow<T>(
     ref: string,
-  ): Promise<Awaited<ReturnType<typeof submitPurchaseStatementRefresh>>> {
+    action: (form: FormData) => Promise<T>,
+  ): Promise<T | { kind: 'unavailable' }> {
     const form = historyForm();
     form.set('refreshRef', ref);
     try {
-      return await submitPurchaseStatementRefresh(form);
+      return await action(form);
     } catch (error) {
       unstable_rethrow(error);
       return { kind: 'unavailable' };
+    }
+  }
+
+  async function openAwards(ref: string): Promise<void> {
+    if (!page || active.current) return;
+    const operation = Symbol();
+    active.current = operation;
+    setResult({ ...page, checking: 'row', lookup: { ref, status: 'loading' } });
+    const response = await readRow(ref, submitHistoryPurchaseLookup);
+    if (active.current !== operation) return;
+    active.current = null;
+    if (response.kind === 'found') {
+      startTransition(() => {
+        setResult({ ...page, lookup: null });
+        router.push(response.href);
+      });
+    } else if (response.kind === 'missing' || response.kind === 'unavailable') {
+      setResult({ ...page, lookup: { ref, status: response.kind } });
+    } else {
+      const reason = response.kind === 'REFUSED' ? response.reason : response.kind;
+      setResult({ kind: reason === 'invalid' ? 'stale' : reason });
     }
   }
 
@@ -221,8 +268,8 @@ export function PurchaseHistory({
     });
     // The server caps one page at five signed rows. Never follow a continuation here.
     for (const target of targets) {
-      setResult({ ...page, items, checking });
-      const statement = await refresh(target.refreshRef);
+      setResult({ ...page, items, checking, lookup: null });
+      const statement = await readRow(target.refreshRef, submitPurchaseStatementRefresh);
       if (active.current !== operation) return;
       if (
         statement.kind === 'REFUSED' ||
@@ -239,7 +286,7 @@ export function PurchaseHistory({
       );
     }
     active.current = null;
-    setResult({ ...page, items });
+    setResult({ ...page, items, lookup: null });
   }
 
   // Each step holds only the opaque continuation into that page. Page one has no steps.
@@ -292,7 +339,8 @@ export function PurchaseHistory({
       <h3 className="font-bold">سابقهٔ آزمایشی خریدهای من</h3>
       <p>
         سفارش‌های آزمایشی شما به ترتیب ثبت و بدون فیلترهای بالا نمایش داده می‌شوند. این امتیازها به
-        موجودی پاداش شما اضافه نمی‌شوند و قابل خرج کردن نیستند.
+        موجودی پاداش شما اضافه نمی‌شوند و قابل خرج کردن نیستند. مشاهدهٔ جزئیات پاداش فقط سوابق
+        ثبت‌شده را می‌خواند.
       </p>
 
       {result?.kind === 'loading' && <p role="status">در حال دریافت سابقهٔ خرید…</p>}
@@ -340,6 +388,8 @@ export function PurchaseHistory({
                 position={index + 1}
                 busy={!!page.checking}
                 refresh={() => void recheck([item], 'row')}
+                lookup={page.lookup?.ref === item.refreshRef ? page.lookup.status : undefined}
+                openAwards={() => void openAwards(item.refreshRef)}
               />
             ))}
           </ol>
