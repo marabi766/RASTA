@@ -58,7 +58,7 @@ import {
 } from '@/ui';
 import { IssuanceLookup } from './IssuanceLookup';
 import { IssuancePoints, IssuanceSubtotal } from './IssuancePoints';
-import { IssuanceRefresh } from './IssuanceRefresh';
+import { IssuanceRefresh, IssuanceRowAction } from './IssuanceRefresh';
 import { ReviewedPurchases } from './ReviewedPurchases';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
@@ -899,14 +899,33 @@ function isHistoryOutage(status: number): boolean {
   return status >= firstServerError || retryableHistoryClientErrors.has(status);
 }
 
+type IssuanceDisplayRow = {
+  row: IssuanceHistory['history'][number];
+  number: number;
+  visible: boolean;
+};
+
+function issuanceRows(
+  { history, offset = 0 }: IssuanceHistory,
+  filter: IssuanceNavigation['issuance'],
+): IssuanceDisplayRow[] {
+  return history.map((row, index) => {
+    // The reader accepts only intact awards or a single full offset.
+    const status = row.compensationPoints === 0 ? 'retained' : 'compensated';
+    return { row, number: offset + index + 1, visible: !filter || filter === status };
+  });
+}
+
 function IssuanceDetails({
   session,
   result,
   navigation,
+  rows,
 }: {
   session: WebSession;
   result: NonNullable<Awaited<ReturnType<typeof fetchMyIssuance>>>;
   navigation: IssuanceNavigation;
+  rows: readonly IssuanceDisplayRow[];
 }): React.JSX.Element {
   const { issuance: filter, issuancePage: page } = navigation;
   const href = (issuance?: IssuanceNavigation['issuance'], issuancePage?: string): string =>
@@ -947,20 +966,17 @@ function IssuanceDetails({
     );
   const { history, summary, offset = 0, previousPage, nextPage } = result.data;
   if (!history.length) return <p>هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است.</p>;
-  const matches: { number: number; row: IssuanceHistory['history'][number] }[] = [];
-  const counts = { retained: 0, compensated: 0 };
+  const matches = rows.filter(({ visible }) => visible);
+  const retained = rows.filter(({ row }) => row.compensationPoints === 0).length;
   const paged = offset > 0 || !!nextPage;
-  // The reader accepts only intact awards or a single full offset.
-  for (const [index, row] of history.entries()) {
-    const status = row.compensationPoints === 0 ? 'retained' : 'compensated';
-    counts[status]++;
-    if (filter && filter !== status) continue;
-    matches.push({ number: offset + index + 1, row });
-  }
   const options = [
     { value: undefined, label: 'همه', count: history.length },
-    { value: 'retained', label: 'با امتیاز باقی‌مانده', count: counts.retained },
-    { value: 'compensated', label: 'باطل‌شده با کسر کامل امتیاز', count: counts.compensated },
+    { value: 'retained', label: 'با امتیاز باقی‌مانده', count: retained },
+    {
+      value: 'compensated',
+      label: 'باطل‌شده با کسر کامل امتیاز',
+      count: history.length - retained,
+    },
   ] as const;
   return (
     <>
@@ -993,23 +1009,13 @@ function IssuanceDetails({
           <summary className="cursor-pointer">جزئیات {points(matches.length)} مورد صدور</summary>
           <ol className="divide-y divide-border">
             {matches.map(({ row, number }) => (
-              <li key={number} value={number} className="space-y-2 py-3">
+              <li key={row.matchKey} value={number} className="space-y-2 py-3">
                 <h4 className="font-medium">
                   صدور {points(number)}
                   {row.compensationPoints < 0 && ' (باطل‌شده)'}
                 </h4>
                 <IssuancePoints values={row} />
-                <IssuanceLookup
-                  key={row.recheckRef}
-                  navigation={navigation}
-                  csrf={session.csrfToken}
-                  submission={mintSubmissionId(session)}
-                  row={{
-                    number: points(number),
-                    recheckRef: row.recheckRef,
-                    compensationPoints: String(row.compensationPoints),
-                  }}
-                />
+                <IssuanceRowAction matchKey={row.matchKey} />
               </li>
             ))}
           </ol>
@@ -1359,6 +1365,7 @@ export default async function RewardsPage({
       : null;
   const refresh = issuance && issuanceRefresh(session, issuance);
   const navigation = issuanceNavigation(session, issuance, params);
+  const awards = issuance?.kind === 'OK' ? issuanceRows(issuance.data, navigation.issuance) : [];
   // The statement authenticates separately. A failed history read is never proof of access.
   const lookupRead = issuance?.kind === 'OK' || historyOutage ? refresh : null;
   const issuanceDetail =
@@ -1366,7 +1373,7 @@ export default async function RewardsPage({
       ? await lookupIssuance(session, { recheckRef: params.issuanceRef })
       : undefined;
   const issuanceDetails = issuance && (
-    <IssuanceDetails session={session} result={issuance} navigation={navigation} />
+    <IssuanceDetails session={session} result={issuance} navigation={navigation} rows={awards} />
   );
   const refreshHref =
     issuance?.kind === 'OK' && issuance.data.refreshPage
@@ -1697,6 +1704,25 @@ export default async function RewardsPage({
                 key={refresh.scope}
                 readId={refresh.readId}
                 summary={refresh.summary}
+                rows={awards.map(({ row, number, visible }) => ({
+                  matchKey: row.matchKey,
+                  number: points(number),
+                  compensationPoints: row.compensationPoints,
+                  visible,
+                  action: (
+                    <IssuanceLookup
+                      key={row.recheckRef}
+                      navigation={navigation}
+                      csrf={session.csrfToken}
+                      submission={mintSubmissionId(session)}
+                      row={{
+                        number: points(number),
+                        recheckRef: row.recheckRef,
+                        compensationPoints: String(row.compensationPoints),
+                      }}
+                    />
+                  ),
+                }))}
                 refreshHref={refreshHref}
               >
                 {lookupRead && (

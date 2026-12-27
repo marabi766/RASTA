@@ -426,7 +426,10 @@ type IssuancePage = IssuancePosition | z.infer<typeof issuanceReturn>;
 type IssuanceResponse = z.infer<typeof issuanceHistory>;
 export interface IssuanceHistory {
   summary: IssuanceResponse['summary'];
-  history: (Omit<IssuanceResponse['history'][number], 'issuanceId'> & { recheckRef: string })[];
+  history: (Omit<IssuanceResponse['history'][number], 'issuanceId'> & {
+    matchKey: string;
+    recheckRef: string;
+  })[];
   offset?: number;
   previousPage?: string;
   nextPage?: string;
@@ -566,11 +569,29 @@ type IssuanceRead =
   | { readonly kind: 'STALE' }
   | { readonly kind: 'ORIGINAL_ONLY'; readonly history: readonly { originalPoints: number }[] };
 
-function issuanceActor(session: WebSession): string | null {
+function issuanceOwner(session: WebSession): ReturnType<typeof rewardOwner> {
   const owner = rewardOwner(session);
   if (!owner || !moduleEnabled('insurance') || !tokenPerson(session.accessToken)?.platformUser)
     return null;
-  return owner.userId.value;
+  return owner;
+}
+
+function issuanceScope(
+  session: WebSession,
+  owner: NonNullable<ReturnType<typeof rewardOwner>>,
+): string {
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        'rasta-web/issuance-refresh/v1',
+        session.subject,
+        session.csrfToken,
+        session.issuedAt,
+        owner.organizationId.value,
+        owner.userId.value,
+      ]),
+    )
+    .digest('base64url');
 }
 
 function personalReadDenied(result: ReadResult<unknown> | WriteResult<unknown, string>): boolean {
@@ -602,7 +623,7 @@ export async function lookupIssuance(
   session: WebSession,
   request: { reference: unknown } | { recheckRef: unknown },
 ): Promise<IssuanceLookupResult> {
-  const actor = issuanceActor(session);
+  const actor = issuanceOwner(session)?.userId.value;
   if (!actor) return { kind: 'forbidden' };
   let issuanceId: string;
   if ('recheckRef' in request) {
@@ -660,8 +681,9 @@ export async function fetchMyIssuance(
   session: WebSession,
   page?: string | string[],
 ): Promise<IssuanceRead | null> {
-  const actor = issuanceActor(session);
-  if (!actor) return null;
+  const owner = issuanceOwner(session);
+  if (!owner) return null;
+  const actor = owner.userId.value;
   const secret = webServerEnv().WEB_SESSION_SECRET;
   const query = new URLSearchParams({ limit: String(issuanceLimit) });
   let previous: IssuancePosition | undefined;
@@ -669,13 +691,13 @@ export async function fetchMyIssuance(
   let throughPage: string | undefined;
   if (page !== undefined) {
     const link = verifyPayload(session, issuancePagePurpose, page, comparisonReference);
-    const owner = { actor: z.literal(actor), issuedAt: z.literal(session.issuedAt) };
+    const binding = { actor: z.literal(actor), issuedAt: z.literal(session.issuedAt) };
     const position =
       link &&
       open(
         link.sealed,
         secret,
-        z.union([issuancePosition.extend(owner), issuanceReturn.extend(owner)]),
+        z.union([issuancePosition.extend(binding), issuanceReturn.extend(binding)]),
       );
     if (!position) return { kind: 'STALE' };
     const prior = await priorIssuances(session, position);
@@ -741,12 +763,16 @@ export async function fetchMyIssuance(
     previous && !throughPage
       ? pageRef({ offset: previous.offset, throughPage: pageFingerprint(result.data, next) })
       : undefined;
-  // Bind before filtering. Equal points and display positions cannot identify an issuance.
+  // Stable within this login as seals rotate. Rechecks still require the sealed reference.
+  const scope = issuanceScope(session, owner);
   const history = result.data.history.map(
     ({ issuanceId, originalPoints, compensationPoints, remainingPoints }) => ({
       originalPoints,
       compensationPoints,
       remainingPoints,
+      matchKey: createHmac('sha256', secret)
+        .update(JSON.stringify(['rasta-web/issuance-match/v1', scope, issuanceId]))
+        .digest('base64url'),
       recheckRef: issuanceRecheckRef(session, actor, issuanceId),
     }),
   );
@@ -800,21 +826,9 @@ export function issuanceRefresh(
   const owner = rewardOwner(session);
   if (!owner || !moduleEnabled('insurance') || personalReadDenied(result)) return null;
 
-  const scope = createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
-    .update(
-      JSON.stringify([
-        'rasta-web/issuance-refresh/v1',
-        session.subject,
-        session.csrfToken,
-        session.issuedAt,
-        owner.organizationId.value,
-        owner.userId.value,
-      ]),
-    )
-    .digest('base64url');
   // An unchanged response is still a new read. No totals go into the key or URL.
   return {
-    scope,
+    scope: issuanceScope(session, owner),
     readId: randomUUID(),
     summary: result.kind === 'OK' ? result.data.summary : null,
   };

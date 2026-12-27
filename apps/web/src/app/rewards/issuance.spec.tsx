@@ -6,7 +6,7 @@ import type * as Transport from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
-import { fetchMyIssuance } from '@/server/rewards';
+import { fetchMyIssuance, type IssuanceHistory } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { mintSubmissionId } from '@/server/submission';
 import { nonStandardSpelling } from '@/test/orthography';
@@ -194,12 +194,14 @@ it('keeps exact signed simulation totals and revoked rows separate from the rewa
           originalPoints: 12345,
           compensationPoints: 0,
           remainingPoints: 12345,
+          matchKey: expect.any(String),
           recheckRef: expect.any(String),
         },
         {
           originalPoints: 2001,
           compensationPoints: -2001,
           remainingPoints: 0,
+          matchKey: expect.any(String),
           recheckRef: expect.any(String),
         },
       ],
@@ -220,6 +222,49 @@ it('keeps exact signed simulation totals and revoked rows separate from the rewa
       'originalPoints',
     ]);
   }
+});
+
+it('matches renewed seals only within one login and never accepts a match key as a detail proof', async () => {
+  async function rows(session: WebSession): Promise<IssuanceHistory['history']> {
+    stubReads(gateway, session, fixture, 200);
+    const result = await fetchMyIssuance(session);
+    if (result?.kind !== 'OK') throw new Error('Expected issuance history');
+    return result.data.history;
+  }
+  const session = member();
+  const history = await rows(session);
+  const first = history[0]!;
+  const renewed = (await rows(session))[0]!;
+  expect(renewed.recheckRef).not.toBe(first.recheckRef);
+  expect(renewed.matchKey).toBe(first.matchKey);
+  expect(first.matchKey).not.toBe(history[1]!.matchKey);
+  expectNotDisclosed(first.matchKey, [
+    issued.issuanceId,
+    session.subject,
+    session.csrfToken,
+    'USR-TEST',
+    'ORG-A',
+  ]);
+  for (const other of [
+    member('ORG-B'),
+    { ...session, csrfToken: 'new-login' },
+    { ...session, issuedAt: session.issuedAt + 1 },
+    {
+      ...session,
+      accessToken: actingAccessToken('ORG-A', ['DRIVER'], {
+        sub: 'subject',
+        rasta_uid: 'USR-OTHER',
+      }),
+    },
+  ]) {
+    expect((await rows(other))[0]!.matchKey).not.toBe(first.matchKey);
+  }
+  gateway.mockClear();
+  jest.mocked(currentSession).mockResolvedValue(session);
+  expect(await submitIssuanceLookup(recheckForm(first.matchKey, session))).toEqual({
+    kind: 'forbidden',
+  });
+  expect(gateway).not.toHaveBeenCalled();
 });
 
 it('filters mixed awards locally with independent totals and original positions', async () => {

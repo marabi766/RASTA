@@ -75,10 +75,14 @@ async function page(
   data: unknown,
   session: WebSession = member(),
   status = 200,
+  filter: 'retained' | 'all' = 'retained',
 ): Promise<React.JSX.Element> {
   jest.mocked(currentSession).mockResolvedValue(session);
   stubReads(gateway, session, data, status, json);
-  const searchParams = Promise.resolve({ ctx: pageContext(session), issuance: 'retained' });
+  const searchParams = Promise.resolve({
+    ctx: pageContext(session),
+    ...(filter === 'retained' && { issuance: filter }),
+  });
   return RewardsPage({ searchParams });
 }
 
@@ -88,6 +92,14 @@ function issuanceRegion(): HTMLElement {
 
 function comparison(): HTMLElement {
   return within(issuanceRegion()).getByRole('status');
+}
+
+function changedAwards(): HTMLElement | null {
+  return screen.queryByRole('list', { name: 'تغییر امتیاز صدورها بابت ابطال' });
+}
+
+function offset(row: typeof issued): typeof issued {
+  return { ...row, compensationPoints: -row.originalPoints, remainingPoints: 0 };
 }
 
 function refresh(): void {
@@ -112,14 +124,19 @@ it('compares the whole fixture even under a filter, advancing the baseline on re
   refresh();
   view.rerender(await page(fixture));
   expectChanges('۰', '۰', '۰');
+  expect(changedAwards()).toBeNull();
   expect(comparison()).toHaveTextContent('تغییری نکرده است');
   refresh();
   view.rerender(await page(compensated));
   expectChanges('۰', '−۱۲٬۳۴۵', '−۱۲٬۳۴۵');
   expect(comparison()).not.toHaveTextContent('تغییری نکرده است');
+  expect(changedAwards()).toHaveTextContent(/صدور ۱.*از ۰ به −۱۲٬۳۴۵/);
+  expect(issuanceRegion()).toHaveTextContent('موردی با این فیلتر پیدا نشد');
   refresh();
+  expect(changedAwards()).toBeNull();
   view.rerender(await page(compensated));
   expectChanges('۰', '۰', '۰');
+  expect(changedAwards()).toBeNull();
   const reads = gateway.mock.calls.filter(([url]) => String(url) === issuancePageUrl);
   expect(reads).toHaveLength(4);
   for (const [, init] of reads) {
@@ -128,6 +145,97 @@ it('compares the whole fixture even under a filter, advancing the baseline on re
   expect(view.container.innerHTML).not.toMatch(
     /private-active|private-revoked|issuanceId|990001|۹۹۰٬۰۰۱/,
   );
+});
+
+it('matches only previously visible awards despite new seals, equal points, reordering and unchanged totals', async () => {
+  const second = { ...issued, issuanceId: 'private-second' };
+  const hidden = { ...issued, issuanceId: 'private-hidden' };
+  const before = {
+    source: 'FIXTURE',
+    history: [issued, second, offset(hidden)],
+    summary: { originalPoints: '37035', compensationPoints: '-12345', remainingPoints: '24690' },
+  };
+  // The old one-hour seals must already be expired when the detail action runs.
+  const priorRead = Date.now() - 61 * 60 * 1000;
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(priorRead);
+  const initial = await page(before).finally(() => clock.mockRestore());
+  const view = render(initial);
+  refresh();
+  view.rerender(await page({ ...before, history: [hidden, issued, offset(second)] }));
+  expectChanges('۰', '۰', '۰');
+  const changes = changedAwards();
+  if (!changes) throw new Error('Missing compensation change');
+  expect(within(changes).getAllByRole('listitem')).toHaveLength(1);
+  expect(changes).toHaveTextContent(/صدور ۳.*از ۰ به −۱۲٬۳۴۵.*فیلتر/);
+  expect(changes).toHaveTextContent('شماره در نمایش قبلی ۲');
+  expect(nonStandardSpelling(changes.innerHTML)).toBeNull();
+  expect(issuanceRegion().querySelector('details')).not.toHaveTextContent('صدور ۳');
+  expect(gateway.mock.calls.some(([, init]) => init.method === 'POST')).toBe(false);
+
+  gateway.mockClear();
+  gateway.mockResolvedValueOnce(
+    json({
+      source: 'FIXTURE',
+      statement: { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' },
+    }),
+  );
+  fireEvent.click(within(changes).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۳' }));
+  expect(await within(changes).findByRole('status')).toHaveTextContent(
+    'از آخرین بررسی موفق تغییری نکرده است',
+  );
+  expect(gateway).toHaveBeenCalledTimes(1);
+  const [url, init] = gateway.mock.calls[0]!;
+  expect(String(url)).toBe(issuanceUrl + '/statement');
+  expect(init).toMatchObject({
+    method: 'POST',
+    cache: 'no-store',
+    body: JSON.stringify({ issuanceId: second.issuanceId }),
+  });
+  expect(new Headers(init.headers).get('x-organization-id')).toBe(member().organizationId);
+  expect(issuanceRegion().innerHTML).not.toMatch(
+    /private-|issuanceId|recheckRef|matchKey|USR-TEST|ORG-A|ریال/,
+  );
+});
+
+it('lists every confirmed change but skips a replacement with the same position and points', async () => {
+  const second = { ...issued, issuanceId: 'private-second' };
+  const third = { ...issued, issuanceId: 'private-third' };
+  const before = {
+    source: 'FIXTURE',
+    history: [issued, second, third],
+    summary: { originalPoints: '37035', compensationPoints: '0', remainingPoints: '37035' },
+  };
+  const view = render(await page(before));
+  refresh();
+  view.rerender(
+    await page({
+      ...before,
+      history: [offset({ ...issued, issuanceId: 'private-new' }), offset(second), offset(third)],
+      summary: { originalPoints: '37035', compensationPoints: '-37035', remainingPoints: '0' },
+    }),
+  );
+  expectChanges('۰', '−۳۷٬۰۳۵', '−۳۷٬۰۳۵');
+  expect(comparison()).toHaveTextContent('در ۲ صدور از فهرست قبلی');
+  const changes = changedAwards();
+  if (!changes) throw new Error('Missing matched awards');
+  expect(
+    within(changes)
+      .getAllByRole('button')
+      .map((action) => action.textContent),
+  ).toEqual(['بررسی دوبارهٔ امتیاز صدور ۲', 'بررسی دوبارهٔ امتیاز صدور ۳']);
+  expect(changes).not.toHaveTextContent('صدور ۱');
+});
+
+it('offers a single detail action per changed award even when all rows remain in the list', async () => {
+  const view = render(await page(fixture, member(), 200, 'all'));
+  refresh();
+  view.rerender(await page(compensated, member(), 200, 'all'));
+  const action = within(issuanceRegion()).getByRole('button', {
+    name: 'بررسی دوبارهٔ امتیاز صدور ۱',
+  });
+  expect(changedAwards()).toContainElement(action);
+  expect(changedAwards()).not.toHaveTextContent(/صدور ۲|فیلتر/);
+  expect(issuanceRegion().querySelector('details')).toHaveTextContent('صدور ۱ (باطل‌شده)');
 });
 
 it('preserves one-point changes above the safe integer range across refreshes and replay', () => {
@@ -141,6 +249,7 @@ it('preserves one-point changes above the safe integer range across refreshes an
       <section aria-label="امتیازهای من از صدور بیمه‌نامه (شبیه‌سازی)">
         <IssuanceRefresh
           readId={readId}
+          rows={[]}
           summary={{ originalPoints, compensationPoints, remainingPoints }}
         />
       </section>
@@ -175,6 +284,14 @@ it('uses a fresh navigation as the baseline without announcing an unsolicited ch
   refresh();
   view.rerender(await page(mixed));
   expectChanges('+۱۵۴', '−۹۹', '+۵۵');
+  expect(changedAwards()).toBeNull();
+  view.rerender(await page(compensated, member(), 200, 'all'));
+  expect(changedAwards()).toBeNull();
+  view.rerender(await page(compensated));
+  refresh();
+  view.rerender(await page(fixture));
+  expectChanges('۰', '+۱۲٬۳۴۵', '+۱۲٬۳۴۵');
+  expect(changedAwards()).toBeNull();
 });
 
 it.each([503, 200])(
@@ -187,10 +304,15 @@ it.each([503, 200])(
     refresh();
     view.rerender(await page({ ...mixed, summary: empty.summary }, member(), status));
     expect(comparison()).toBeEmptyDOMElement();
+    expect(changedAwards()).toBeNull();
+    expect(
+      within(issuanceRegion()).queryByRole('button', { name: /بررسی دوبارهٔ امتیاز صدور/ }),
+    ).toBeNull();
     expect(screen.getByText('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد')).toBeInTheDocument();
     refresh();
-    view.rerender(await page(mixed));
-    expectChanges('+۱۵۴', '−۹۹', '+۵۵');
+    view.rerender(await page(compensated));
+    expectChanges('۰', '−۱۲٬۳۴۵', '−۱۲٬۳۴۵');
+    expect(changedAwards()).toHaveTextContent('صدور ۱');
   },
 );
 
@@ -200,30 +322,35 @@ it.each([
 ] as const)('discards an in-flight comparison on a different %s', async (_, next) => {
   const view = render(await page(fixture));
   refresh();
-  view.rerender(await page(empty, next));
+  view.rerender(await page(compensated, next));
   expect(comparison()).toBeEmptyDOMElement();
-  expect(view.container).not.toHaveTextContent('۱۴٬۳۴۶');
+  expect(changedAwards()).toBeNull();
+  expect(view.container).not.toHaveTextContent('۱۲٬۳۴۵');
   refresh();
   view.rerender(await page(mixed, next));
-  expectChanges('+۱۴٬۵۰۰', '−۲٬۱۰۰', '+۱۲٬۴۰۰');
+  expectChanges('+۱۵۴', '+۱۲٬۲۴۶', '+۱۲٬۴۰۰');
+  expect(changedAwards()).toBeNull();
 });
 
 it.each([401, 403, 404])(
   'clears comparisons and the baseline on access loss (%i)',
   async (status) => {
-    const view = render(await page(fixture));
+    const view = render(await page(fixture, member(), 200, 'all'));
     refresh();
-    view.rerender(await page(mixed));
-    expectChanges('+۱۵۴', '−۹۹', '+۵۵');
+    view.rerender(await page(compensated, member(), 200, 'all'));
+    expectChanges('۰', '−۱۲٬۳۴۵', '−۱۲٬۳۴۵');
+    expect(changedAwards()).toHaveTextContent('صدور ۱');
     refresh();
     view.rerender(await page(fixture, member(), status));
+    expect(changedAwards()).toBeNull();
     expect(screen.queryByRole('button', button)).toBeNull();
     expect(screen.queryByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' })).toBeNull();
     expect(view.container).not.toHaveTextContent(/آخرین دریافت موفق|۱۴٬۵۰۰|۱۴٬۳۴۶/);
     view.rerender(await page(fixture, member(), 503));
     refresh();
-    view.rerender(await page(empty));
+    view.rerender(await page(fixture));
     expect(comparison()).toBeEmptyDOMElement();
+    expect(changedAwards()).toBeNull();
   },
 );
 
@@ -397,7 +524,15 @@ it('refreshes a changed inline award on page two and retries from the same scope
   expectChanges('۰', '−۱۲٬۳۴۶', '−۱۲٬۳۴۶');
   const region = issuanceRegion();
   expect(region).toHaveTextContent(/۱۴٬۵۲۵.*−۱۴٬۴۴۶.*۷۹.*۱ مورد انتخاب‌شده.*۵۵.*صدور ۲۸/);
-  expect(region).not.toHaveTextContent(/صدور ۲۶|صدور ۲۷|صدور ۲۹|نتیجهٔ بررسی دوباره/);
+  expect(region.querySelector('details')).not.toHaveTextContent('صدور ۲۶');
+  expect(region).not.toHaveTextContent(/صدور ۲۷|صدور ۲۹|نتیجهٔ بررسی دوباره/);
+  const changes = changedAwards();
+  if (!changes) throw new Error('Missing change on page two');
+  expect(within(changes).getAllByRole('listitem')).toHaveLength(1);
+  expect(changes).toHaveTextContent(/صدور ۲۶.*از ۰ به −۱۲٬۳۴۵/);
+  expect(
+    within(changes).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۲۶' }),
+  ).toBeVisible();
   expect(region.innerHTML).not.toMatch(/private-|issuanceId|recheckRef|990001|۹۹۰٬۰۰۱|ریال/);
   const reads = gateway.mock.calls.filter(([path]) => String(path).startsWith(issuanceUrl));
   const target = issuancePageUrl + '&cursor=' + prefix.nextCursor;
