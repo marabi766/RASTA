@@ -27,7 +27,8 @@ import { contextHref, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
 import { hasPermittedQuantity, maximumQuantity, validOfferSnapshot } from './offer-snapshot';
 
-type CatalogueQuery = InContext<ProductSearchQuery & { readonly quantity?: string }>;
+export type CatalogueSelection = ProductSearchQuery & { readonly quantity?: string };
+type CatalogueQuery = InContext<CatalogueSelection>;
 
 /** Matches searchProductsQuerySchema in the marketplace service. */
 export const MAX_CATALOGUE_CATEGORY = 100;
@@ -208,9 +209,20 @@ function OfferSummary({ terms }: { terms: Terms }): ReactElement {
   );
 }
 
-function comparisonHref(productId: string, { context, sort, quantity }: CatalogueQuery): string {
+/** Only the applied search belongs on both legs of a comparison. */
+export function catalogueParams({
+  q,
+  category,
+  sort,
+  quantity,
+  limit,
+}: CatalogueSelection): Record<keyof CatalogueSelection, string | undefined> {
+  return { q, category, sort, quantity, limit: limit?.toString() };
+}
+
+function comparisonHref(productId: string, query: CatalogueQuery): string {
   const path = `/marketplace/${encodeURIComponent(productId)}`;
-  return sort || quantity ? contextHref(context, path, { sort, quantity }) : path;
+  return contextHref(query.context, path, catalogueParams(query));
 }
 
 function ProductRows({
@@ -286,6 +298,7 @@ function ProductRows({
                 <td className="p-3">
                   <a
                     href={comparisonHref(product.id, query)}
+                    referrerPolicy="no-referrer"
                     className="text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                   >
                     {product.name}
@@ -326,11 +339,7 @@ export function MarketplaceScreen({
   const maximum = PRODUCT_SEARCH_LIMITS.at(-1);
   const retryHref = retryContext
     ? contextHref(query.context, '/marketplace', {
-        q: query.q,
-        category: query.category,
-        sort: query.sort,
-        quantity: query.quantity,
-        limit: query.limit?.toString(),
+        ...catalogueParams(query),
         retryContext,
       })
     : undefined;

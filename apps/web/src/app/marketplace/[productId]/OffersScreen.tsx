@@ -42,6 +42,7 @@ import {
   SupplierComparisonLink,
 } from './PlaceOrderForm';
 import { hasPermittedQuantity, minimumAmountIssue, validOfferSnapshot } from '../offer-snapshot';
+import { catalogueParams, type CatalogueSelection } from '../MarketplaceScreen';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
 
@@ -78,7 +79,8 @@ export interface OffersScreenProps {
   readonly suppliers?: ReadonlyMap<string, SupplierSummary>;
   readonly supplierScope?: SupplierRecordScope;
   readonly productId: string;
-  readonly sort?: string;
+  readonly sort?: CatalogueSelection['sort'];
+  readonly catalogue?: Omit<CatalogueSelection, 'sort'>;
   /** The pilot only offers order placement on a confirmed simulated provider. */
   readonly demoMode: DemoMode;
   /**
@@ -110,21 +112,25 @@ function SortControl({
   action,
   sort,
   context,
+  filters,
   preservedQuantity,
 }: {
   action: string;
   sort?: string;
   context: string;
+  filters: React.JSX.Element;
   preservedQuantity?: string;
-}) {
+}): React.JSX.Element {
   return (
     <form
       method="get"
       action={action}
+      rel="noreferrer"
       className="flex flex-wrap items-end gap-4"
       aria-label="ترتیب پیشنهادها"
     >
       <ContextField context={context} />
+      {filters}
       {preservedQuantity ? (
         <input type="hidden" name="quantity" value={preservedQuantity} />
       ) : (
@@ -359,17 +365,35 @@ export function OffersScreen({
   supplierScope,
   productId,
   sort,
+  catalogue = {},
   ordering,
   demoMode,
-}: OffersScreenProps) {
-  const quantity = ordering?.initialQuantity;
+}: OffersScreenProps): React.JSX.Element {
+  const { q, category, limit, quantity = ordering?.initialQuantity } = catalogue;
+  const selection = catalogueParams({ q, category, limit, sort, quantity });
+  const filters = (
+    <>
+      {q && <input type="hidden" name="q" value={q} />}
+      {category && <input type="hidden" name="category" value={category} />}
+      {limit && <input type="hidden" name="limit" value={limit} />}
+    </>
+  );
+  const backToResults = (
+    <ButtonLink
+      href={contextHref(context, '/marketplace', selection)}
+      tone="quiet"
+      referrerPolicy="no-referrer"
+    >
+      بازگشت به نتایج جست‌وجو
+    </ButtonLink>
+  );
   const comparisonPath = `/marketplace/${encodeURIComponent(productId)}`;
   const retryLink = (label: string): React.JSX.Element => (
     <ButtonLink
       href={contextHref(
         context,
         comparisonPath,
-        sort || quantity ? { sort, quantity } : OFFERS_NAVIGATION,
+        q || category || limit || sort || quantity ? selection : OFFERS_NAVIGATION,
       )}
       tone="secondary"
       referrerPolicy="no-referrer"
@@ -387,6 +411,7 @@ export function OffersScreen({
     return (
       <>
         <PageHeader title="مقایسهٔ پیشنهادها" />
+        {backToResults}
         <DemoModeNotice mode={demoMode} />
         <Alert tone="warning">اطلاعات پیشنهادها معتبر نیست. صفحه را تازه کنید.</Alert>
         {retry}
@@ -438,6 +463,7 @@ export function OffersScreen({
         }
       />
 
+      {backToResults}
       <DemoModeNotice mode={demoMode} />
 
       {product.kind === 'NOT_FOUND' ? (
@@ -468,7 +494,8 @@ export function OffersScreen({
             action={comparisonPath}
             sort={sort}
             context={context}
-            preservedQuantity={unknownStanding && orderable.length === 0 ? quantity : undefined}
+            filters={filters}
+            preservedQuantity={orderable.length === 0 ? quantity : undefined}
           />
           {orderable.length > 0 && <ComparisonQuantity />}
 
@@ -485,6 +512,7 @@ export function OffersScreen({
                     aria-label={RETRY_STANDING}
                   >
                     <ContextField context={context} />
+                    {filters}
                     {sort && <input type="hidden" name="sort" value={sort} />}
                     <SortQuantity />
                     <Button type="submit" tone="secondary">
@@ -520,7 +548,11 @@ export function OffersScreen({
           {offers.kind === 'OK' ? (
             <OfferRows
               context={context}
-              comparison={supplierComparison({ fromProduct: productId, sort, quantity })}
+              comparison={supplierComparison({
+                fromProduct: productId,
+                sort,
+                quantity: ordering?.initialQuantity,
+              })}
               offers={offers.data}
               orderable={new Set(orderable)}
               productKind={product.data.kind}

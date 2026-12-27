@@ -6,9 +6,13 @@ import { axe } from 'jest-axe';
 import { OffersScreen } from './OffersScreen';
 import { submitPlaceOrder } from './place-order-actions';
 import ProductOffersPage from './page';
+import MarketplacePage from '../page';
 import SupplierPage from '@/app/suppliers/[id]/page';
 import { formatMoney } from '@/lib/format';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
+import { drawnOffer } from '@/server/offer-stamp';
 import type { WebSession } from '@/server/session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
@@ -219,6 +223,8 @@ const CATALOGUE_OFFER: Offer = {
   supplierQualification: 'QUALIFIED',
 };
 
+const FILTERS = { q: 'شیلنگ + مهره & واشر #۱', category: 'قطعات یدکی', limit: '50' };
+
 function mockReads(
   failure?: { read: 'product' | 'offers' | 'directory'; status: number },
   {
@@ -274,6 +280,19 @@ function retryUrl(view: ReturnType<typeof render>): URL {
   return new URL(retry.href);
 }
 
+function resultsQuery(view: ReturnType<typeof render>): Record<string, string> {
+  const link = view.getByRole('link', { name: /بازگشت به نتایج/ });
+  if (!(link instanceof HTMLAnchorElement)) throw new Error('Expected a results anchor');
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  const url = new URL(link.href);
+  expect(url.origin).toBe(window.location.origin);
+  expect(url.pathname).toBe('/marketplace');
+  expect(url.hash).toBe('');
+  const params = Object.fromEntries(url.searchParams);
+  expect([...url.searchParams]).toHaveLength(Object.keys(params).length);
+  return params;
+}
+
 function comparisonForm(view: ReturnType<typeof render>, name: string | RegExp): HTMLFormElement {
   const form = view.getByRole('form', { name });
   if (!(form instanceof HTMLFormElement)) throw new Error('Expected a comparison form');
@@ -299,6 +318,110 @@ describe('reading the offers page', () => {
     jest.restoreAllMocks();
   });
 
+  it('re-sorts offers and returns to the same catalogue search without changing order inputs', async () => {
+    const buyer = buyerSession();
+    const initial = boundQuery(buyer, { ...FILTERS, sort: 'PRICE_DESC', quantity: '3' });
+    mockReads();
+    const view = await readPage(buyer, PRODUCT.id, {
+      ...initial,
+      retryContext: 'discard',
+      returnTo: '//outside.test',
+      offerId: OFFER.id,
+      csrfToken: 'untrusted',
+      idempotencyKey: 'ignored',
+    });
+    expect(resultsQuery(view)).toEqual(initial);
+    const checkout = comparisonForm(view, 'ثبت سفارش');
+    expect(within(checkout).getByRole('combobox')).toHaveValue('');
+    fireEvent.click(view.getByRole('button', { name: /انتخاب پیشنهاد/ }));
+    const order = new FormData(checkout);
+    const stampField = offerStampField(CATALOGUE_OFFER.id);
+    expect([...order.keys()].sort()).toEqual(
+      [CSRF_FIELD, SUBMISSION_FIELD, stampField, 'offerId', 'quantity'].sort(),
+    );
+    expect(order.get(CSRF_FIELD)).toBe(buyer.csrfToken);
+    expect(order.get('offerId')).toBe(CATALOGUE_OFFER.id);
+    expect(order.get('quantity')).toBe('3');
+    expect(drawnOffer(buyer, order.get(stampField), CATALOGUE_OFFER.id)).toMatchObject({
+      version: CATALOGUE_OFFER.version,
+    });
+    fireEvent.change(view.getByRole('textbox', { name: /تعداد برای مقایسه/ }), {
+      target: { value: '۰۰۷' },
+    });
+    const sort = 'LEAD_TIME_ASC';
+    fireEvent.change(view.getByRole('combobox', { name: 'ترتیب' }), { target: { value: sort } });
+    const form = comparisonForm(view, 'ترتیب پیشنهادها');
+    expect(form).toHaveAttribute('rel', 'noreferrer');
+    const submitted = Object.fromEntries(
+      Array.from(new FormData(form), ([key, value]) => [key, String(value)] as const),
+    );
+    expect(submitted).toEqual({ ...initial, sort, quantity: '7' });
+    view.unmount();
+
+    mockReads();
+    const sorted = await readPage(buyer, PRODUCT.id, submitted);
+    const back = resultsQuery(sorted);
+    expect(back).toEqual(submitted);
+    sorted.unmount();
+
+    jest.mocked(currentSession).mockResolvedValueOnce(buyer);
+    jest
+      .mocked(callGateway)
+      .mockResolvedValueOnce({ data: { items: [PRODUCT] }, correlationId: 'catalogue' })
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+    const page = await MarketplacePage({ searchParams: Promise.resolve(back) });
+    const results = render(<>{(page.props as { children: ReactNode }).children}</>);
+    expect(results.getByRole('searchbox', { name: 'جست‌وجو' })).toHaveValue(FILTERS.q);
+    expect(results.getByRole('searchbox', { name: 'دسته' })).toHaveValue(FILTERS.category);
+    expect(results.getByRole('combobox', { name: 'تعداد نتایج' })).toHaveValue(FILTERS.limit);
+    expect(results.getByRole('combobox', { name: 'ترتیب' })).toHaveValue(sort);
+    expect(results.getByRole('textbox', { name: /تعداد درخواستی/ })).toHaveValue('7');
+    const product = results.getByRole('link', { name: PRODUCT.name });
+    if (!(product instanceof HTMLAnchorElement)) throw new Error('Expected a product anchor');
+    expect(Object.fromEntries(new URL(product.href).searchParams)).toEqual(submitted);
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it('keeps the search and quantity for comparison without permission to order', async () => {
+    const reader = { ...buyerSession(), accessToken: actingAccessToken('ORG-BUYER', ['OPERATOR']) };
+    const query = boundQuery(reader, { ...FILTERS, sort: 'PRICE_DESC', quantity: '4' });
+    mockReads();
+    const view = await readPage(reader, PRODUCT.id, query);
+    expect(resultsQuery(view)).toEqual(query);
+    expect(Object.fromEntries(new FormData(comparisonForm(view, 'ترتیب پیشنهادها')))).toEqual(
+      query,
+    );
+    expect(view.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { q: ['one', 'two'], category: '  قطعات  ', limit: '050', kept: { category: 'قطعات' } },
+    { q: '  واشر  ', category: ['A', 'B'], limit: ['50'], kept: { q: 'واشر' } },
+    { q: 'x'.repeat(201), category: 'y'.repeat(101), limit: '100', kept: { limit: '100' } },
+    { q: 'A\nB', category: 'C\u202eD', limit: '0', kept: {} },
+    { q: ' ', category: '', limit: '10', kept: {} },
+  ])(
+    'drops malformed filters independently on return, retry and sort (#$#)',
+    async ({ q, category, limit, kept }) => {
+      const buyer = buyerSession();
+      const sort = 'PRICE_DESC';
+      const expected = boundQuery(buyer, { ...kept, sort });
+      mockReads({ read: 'directory', status: 503 });
+      const view = await readPage(
+        buyer,
+        PRODUCT.id,
+        boundQuery(buyer, { q, category, limit, sort }),
+      );
+      expect(resultsQuery(view)).toEqual(expected);
+      expect(Object.fromEntries(retryUrl(view).searchParams)).toEqual(expected);
+      expect(Object.fromEntries(new FormData(comparisonForm(view, 'ترتیب پیشنهادها')))).toEqual(
+        expected,
+      );
+    },
+  );
+
   it('returns from a supplier to fresh offers with the live quantity and sort but no checkout selection', async () => {
     const buyer = {
       ...buyerSession(),
@@ -306,7 +429,11 @@ describe('reading the offers page', () => {
     };
     const sort = 'LEAD_TIME_ASC';
     mockReads();
-    const view = await readPage(buyer, PRODUCT.id, boundQuery(buyer, { sort, quantity: '3' }));
+    const view = await readPage(
+      buyer,
+      PRODUCT.id,
+      boundQuery(buyer, { ...FILTERS, sort, quantity: '3' }),
+    );
     const quantity = view.getByRole('textbox', { name: /تعداد برای مقایسه/ });
     const supplier = view.getByRole('link', { name: SELLER.displayName });
     if (!(supplier instanceof HTMLAnchorElement)) throw new Error('Expected a supplier anchor');
@@ -380,7 +507,7 @@ describe('reading the offers page', () => {
     async (read) => {
       const buyer = buyerSession();
       const sort = 'LEAD_TIME_ASC';
-      const query = boundQuery(buyer, { sort, quantity: '5' });
+      const query = boundQuery(buyer, { ...FILTERS, sort, quantity: '5' });
       mockReads({ read, status: 503 });
       const failed = await readPage(buyer, PRODUCT.id, { ...query, extra: 'discard' });
       if (read === 'directory') {
@@ -401,7 +528,8 @@ describe('reading the offers page', () => {
       const url = retryUrl(failed);
       expect(url.origin).toBe(window.location.origin);
       expect(url.pathname).toBe('/marketplace/' + PRODUCT.id);
-      expect([...url.searchParams]).toHaveLength(3);
+      expect([...url.searchParams]).toHaveLength(Object.keys(query).length);
+      expect(resultsQuery(failed)).toEqual(query);
       const params = Object.fromEntries(url.searchParams);
       expect(params).toEqual(query);
       failed.unmount();
@@ -477,9 +605,9 @@ describe('reading the offers page', () => {
     },
   );
 
-  it('reloads mixed standing with only the applied sort, context and live valid quantity', async () => {
+  it('reloads mixed standing with the applied search, context, sort and live valid quantity', async () => {
     const buyer = buyerSession();
-    const query = boundQuery(buyer, { sort: 'PRICE_DESC', quantity: '5' });
+    const query = boundQuery(buyer, { ...FILTERS, sort: 'PRICE_DESC', quantity: '5' });
     mockReads(undefined, {
       offers: [
         CATALOGUE_OFFER,
@@ -533,6 +661,7 @@ describe('reading the offers page', () => {
     { name: 'sorted', filters: { sort: 'PRICE_DESC' } },
     { name: 'quantity-only', filters: { quantity: '7' } },
     { name: 'sorted with quantity', filters: { sort: 'LEAD_TIME_ASC', quantity: '5' } },
+    { name: 'catalogue', filters: FILTERS },
     { name: 'unknown standing', filters: null, directory: true },
   ])('rejects a stale $name retry before any reads or orders', async ({ filters, directory }) => {
     const buyer = buyerSession();
