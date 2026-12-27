@@ -49,6 +49,7 @@ import type {
 
 import type { AdjustableItem } from './InventoryCommandForm';
 import { InventoryCommands, type OfferedInventoryCommand } from './InventoryCommands';
+import { shipmentPosition } from './shipment-navigation';
 
 /**
  * Warehouses, their stock levels, the ledger and the shipments (docs/16
@@ -680,6 +681,7 @@ function ShipmentsSection({
 
 function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<InventoryQuery> }) {
   const statusLabels = page.items.map((shipment) => shipmentStatusLabel(shipment.status));
+  const position = shipmentPosition(query.shipmentSide, query.shipmentCursor);
 
   return (
     <>
@@ -716,7 +718,8 @@ function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<In
                   href={contextHref(
                     query.context,
                     `/inventory/shipments/${encodeURIComponent(shipment.id)}`,
-                    { from: 'inventory' },
+                    position,
+                    { bindPath: true },
                   )}
                   referrerPolicy="no-referrer"
                   className="font-medium underline"

@@ -509,11 +509,13 @@ describe('/inventory/shipments/[id]', () => {
     jest.restoreAllMocks();
   });
 
-  it('sends the person to sign in when there is no session', async () => {
+  it('drops the list position on the way to login after the session expires', async () => {
+    const previous = inContext({ from: 'inventory', side: 'origin', scursor: SHIPMENT_ID });
     mockSession.current = null;
-    await expect(shipment()).rejects.toThrow(
+    await expect(shipment(previous)).rejects.toThrow(
       `NEXT_REDIRECT:/login?returnTo=${encodeURIComponent(`/inventory/shipments/${SHIPMENT_ID}`)}`,
     );
+    expect(mockFetched).toEqual([]);
   });
 
   it.each([
@@ -608,7 +610,9 @@ describe('/inventory/shipments/[id]', () => {
 
   it('offers the dispatch of a created shipment, its stamp bound to the version the page read', async () => {
     mockAnswers.fetchShipment = ok({ ...SHIPMENT, version: 1 });
-    const props = await shipment();
+    const props = await shipment({ from: 'inventory', side: 'origin', scursor: SHIPMENT_ID });
+    expect(props.position).toEqual({ from: 'inventory', side: 'origin', scursor: SHIPMENT_ID });
+    expect(props.pageHref).toBe(`/inventory/shipments/${SHIPMENT_ID}`);
     expect(props.offered.map((form) => form.command)).toEqual(['DISPATCH_SHIPMENT']);
     const form = props.offered[0]!;
     expect(
