@@ -3,16 +3,19 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type * as Transport from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
-import { purchaseStatementsEnabled } from '@/server/rewards';
+import { purchaseReversalLookupEnabled, purchaseStatementsEnabled } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { mintSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
-import { findPurchasePoints } from './actions';
+import { findPurchasePoints, submitPurchaseReversalLookup } from './actions';
 import RewardsPage from './page';
 
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -84,6 +87,14 @@ const admin = member('ORG-A', ['ORGANIZATION_ADMIN']);
 const owner = { organizationId: admin.organizationId, userId: 'USR-A' };
 const statementLabel = 'صورت‌حساب امتیاز آزمایشی';
 const breakdownLabel = 'ریز پاداش‌های آزمایشی';
+const reversalId = 'SRV_' + '2'.repeat(26);
+
+function reversalForm(session = member(), reference = reversalId): FormData {
+  const form = submission(session);
+  form.delete('orderId');
+  form.set('reversalId', reference);
+  return form;
+}
 
 async function purchasesPage(): Promise<string> {
   jest.mocked(currentSession).mockResolvedValue(admin);
@@ -106,6 +117,8 @@ async function purchasesPage(): Promise<string> {
   const searchParams = Promise.resolve({ ctx: pageContext(admin), history: 'purchases' });
   const html = renderToStaticMarkup(await RewardsPage({ searchParams }));
   expect(html).toContain('جست‌وجوی امتیاز خرید');
+  expect(html).toContain('name="reversalId"');
+  expect(gateway.mock.calls.some(([url]) => String(url).includes('/reversals/lookup'))).toBe(false);
   expect(gateway.mock.calls.some(([url]) => String(url).includes('/purchase/statement'))).toBe(
     false,
   );
@@ -156,21 +169,33 @@ it('offers the fixture to an authorized admin and rechecks availability on submi
   expect(gateway).toHaveBeenCalledTimes(1);
 });
 
-it('cannot enable statements without parts even with the fixture', async () => {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
-  await jest.isolateModulesAsync(async () => {
-    const rewards = await import('@/server/rewards');
-    expect(rewards.purchaseStatementsEnabled(admin)).toBe(false);
-  });
-});
+it.each(['rewards', 'parts'])(
+  'disables statements and reversal lookup with only %s even with the fixture',
+  async (enabled) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: [enabled] });
+    await jest.isolateModulesAsync(async () => {
+      const rewards = await import('@/server/rewards');
+      expect(rewards.purchaseStatementsEnabled(admin)).toBe(false);
+      expect(rewards.purchaseReversalLookupEnabled(admin)).toBe(false);
+      await expect(rewards.lookupPurchaseReversal(admin, reversalId)).resolves.toEqual({
+        kind: 'forbidden',
+      });
+    });
+  },
+);
 
 it.each([
   member('ORG-A', ['SUPPLIER']),
+  member('ORG-A', ['SUPPLIER', 'SYSTEM_ADMIN']),
   member('ORG-A', ['AUDITOR', 'ORGANIZATION_ADMIN']),
   { ...admin, accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], { sub: 'subject' }) },
-])('withholds fixture access from an ineligible caller %#', async (session) => {
+])('withholds personal statements and reversals from an ineligible caller %#', async (session) => {
   jest.mocked(currentSession).mockResolvedValue(session);
   expect(purchaseStatementsEnabled(session)).toBe(false);
+  expect(purchaseReversalLookupEnabled(session)).toBe(false);
+  await expect(submitPurchaseReversalLookup(reversalForm(session))).resolves.toEqual({
+    kind: 'forbidden',
+  });
   await expect(findPurchasePoints(submission(session), 'statement')).resolves.toEqual({
     kind: 'forbidden',
   });
@@ -384,4 +409,209 @@ it('cannot replay a successful breakdown after switching tenant, user, or login'
   jest.mocked(currentSession).mockResolvedValue(null);
   await expect(findPurchasePoints(form, 'breakdown')).rejects.toThrow('/login?returnTo=/rewards');
   expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+describe('personal purchase reversal lookup', () => {
+  const grant = { grantId: 'RWD_' + '3'.repeat(26), points: 5, compensationPoints: -5 };
+  const sibling = { grantId: 'RWD_' + '4'.repeat(26), points: 11, compensationPoints: -2 };
+  const reversal = { status: 'PARTIALLY_APPLIED', hasPendingCase: true };
+  const match = { ...owner, grantId: grant.grantId, reversal, grants: [grant, sibling] };
+
+  it('requires a current session and one valid CSRF and submission proof from this tenant', async () => {
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+    await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'NO_SESSION',
+    });
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD]) {
+      const form = reversalForm();
+      form.append(field, String(form.get(field)));
+      await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({ kind: 'forbidden' });
+      form.set(field, 'wrong');
+      await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({ kind: 'forbidden' });
+      form.delete(field);
+      await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({ kind: 'forbidden' });
+    }
+    for (const other of [
+      member('ORG-B'),
+      { ...member(), subject: 'another-subject' },
+      { ...member(), csrfToken: 'another-login' },
+    ]) {
+      const stale = reversalForm(other);
+      stale.set(CSRF_FIELD, member().csrfToken);
+      await expect(submitPurchaseReversalLookup(stale)).resolves.toEqual({ kind: 'forbidden' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'SYSTEM_ADMIN',
+    'UNION_ADMIN',
+    'ORGANIZATION_ADMIN',
+    'FLEET_MANAGER',
+    'OPERATOR',
+    'DRIVER',
+  ])('allows %s to look up their own reversal', async (role) => {
+    const session =
+      role === 'SYSTEM_ADMIN'
+        ? {
+            ...member(),
+            accessToken: actingAccessToken('ORG-A', ['SUPPLIER'], {
+              sub: 'subject',
+              rasta_uid: owner.userId,
+              realm_access: { roles: [role] },
+            }),
+          }
+        : member('ORG-A', [role]);
+    jest.mocked(currentSession).mockResolvedValueOnce(session);
+    gateway.mockResolvedValueOnce(Response.json(match));
+    expect(purchaseReversalLookupEnabled(session)).toBe(true);
+    await expect(submitPurchaseReversalLookup(reversalForm(session))).resolves.toMatchObject({
+      kind: 'found',
+      totals: breakdownTotals,
+    });
+  });
+
+  it('rejects ambiguous forms, invalid IDs and attempts to supply ownership or compensation', async () => {
+    for (const reference of [
+      '',
+      orderId,
+      reversalId.toLowerCase(),
+      reversalId + '0',
+      ' ' + reversalId,
+      'SRV_' + 'I'.repeat(26),
+    ]) {
+      await expect(
+        submitPurchaseReversalLookup(reversalForm(member(), reference)),
+      ).resolves.toEqual({
+        kind: 'invalid',
+      });
+    }
+    for (const field of ['reversalId', 'userId', 'organizationId', 'compensationPoints']) {
+      const form = reversalForm();
+      form.append(field, reversalId);
+      await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({ kind: 'invalid' });
+    }
+    const form = reversalForm();
+    form.delete('reversalId');
+    await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({ kind: 'invalid' });
+    form.set('reversalId', new Blob([reversalId]));
+    await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({ kind: 'invalid' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('retries the authenticated private POST and returns one snapshot for either sibling case', async () => {
+    delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
+    const session = member();
+    const form = reversalForm(session);
+    const otherReference = 'SRV_' + '5'.repeat(26);
+    gateway
+      .mockResolvedValueOnce(Response.json({ reversalId }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(match))
+      .mockResolvedValueOnce(Response.json(match));
+    await expect(submitPurchaseReversalLookup(form)).resolves.toEqual({ kind: 'unavailable' });
+    const expected = { kind: 'found', reversal, totals: breakdownTotals, lines: [totals, partial] };
+    await expect(submitPurchaseReversalLookup(form)).resolves.toEqual(expected);
+    await expect(
+      submitPurchaseReversalLookup(reversalForm(session, otherReference)),
+    ).resolves.toEqual(expected);
+    expect(gateway).toHaveBeenCalledTimes(3);
+    const references = [reversalId, reversalId, otherReference];
+    for (const [index, [url, init]] of gateway.mock.calls.entries()) {
+      expect(String(url)).toBe('http://gateway.test:3000/v1/rewards/me/purchase/reversals/lookup');
+      expect(init?.method).toBe('POST');
+      expect(init?.cache).toBe('no-store');
+      expect(JSON.parse(String(init?.body))).toEqual({ reversalId: references[index] });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+  });
+
+  it('counts equal deductions on distinct grants once per grant', async () => {
+    const equal = { ...grant, grantId: sibling.grantId };
+    gateway.mockResolvedValueOnce(Response.json({ ...match, grants: [grant, equal] }));
+    await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
+      kind: 'found',
+      reversal,
+      totals: { originalPoints: '10', compensationPoints: '-10', netPoints: '0' },
+      lines: [totals, totals],
+    });
+  });
+
+  it('never infers an offset from full settlement coverage, including alongside a recorded offset', async () => {
+    const noOffset = { ...grant, compensationPoints: null };
+    const unchanged = { originalPoints: '5', compensationPoints: null, netPoints: '5' };
+    const applied = { status: 'APPLIED', hasPendingCase: false };
+    gateway
+      .mockResolvedValueOnce(Response.json({ ...match, reversal: applied, grants: [noOffset] }))
+      .mockResolvedValueOnce(
+        Response.json({ ...match, reversal: applied, grants: [noOffset, sibling] }),
+      );
+    await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
+      kind: 'found',
+      reversal: applied,
+      totals: unchanged,
+      lines: [unchanged],
+    });
+    await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
+      kind: 'found',
+      reversal: applied,
+      totals: { originalPoints: '16', compensationPoints: '-2', netPoints: '14' },
+      lines: [unchanged, partial],
+    });
+  });
+
+  it('treats a foreign or unverified reference as absent and keeps denials private', async () => {
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null }));
+    await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
+      kind: 'missing',
+    });
+    for (const [status, code] of [
+      [401, 'UNAUTHENTICATED'],
+      [403, 'FORBIDDEN'],
+      [404, 'NOT_FOUND'],
+    ] as const) {
+      gateway.mockResolvedValueOnce(Response.json({ code, message: reversalId }, { status }));
+      await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
+        kind: 'forbidden',
+      });
+      gateway.mockResolvedValueOnce(Response.json({ ...match, reversalId }, { status }));
+      await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
+        kind: 'unavailable',
+      });
+    }
+  });
+
+  it.each([
+    { organizationId: 'ORG-B' },
+    { userId: 'USR-B' },
+    { grantId: null },
+    { grantId: sibling.grantId },
+    { reversalId },
+    { reversal: { ...reversal, status: 'PENDING' } },
+    { reversal: { ...reversal, hasPendingCase: null } },
+    { grants: [] },
+    { grants: [grant, grant] },
+    { grants: [grant, { ...sibling, grantId: 'wrong' }] },
+    ...[
+      { points: 0 },
+      { points: 1_000_001 },
+      { points: 1.5 },
+      { compensationPoints: undefined },
+      { compensationPoints: -6 },
+      { compensationPoints: 0 },
+      { compensationPoints: 1 },
+      { compensationPoints: -0.5 },
+      { compensationPoints: '-3' },
+      { organizationId: 'ORG-B' },
+    ].map((fields) => ({ grants: [{ ...grant, ...fields }, sibling] })),
+  ])('withholds the entire result on inconsistent or foreign evidence %#', async (invalid) => {
+    gateway.mockResolvedValueOnce(Response.json({ ...match, ...invalid }));
+    await expect(submitPurchaseReversalLookup(reversalForm())).resolves.toEqual({
+      kind: 'unavailable',
+    });
+  });
 });

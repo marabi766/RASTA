@@ -6,7 +6,11 @@ import { useState, type ReactNode } from 'react';
 import { useFormStatus } from 'react-dom';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
-import type { PurchaseStatementIntent, PurchaseStatementResult } from '@/server/rewards';
+import type {
+  PurchasePoints,
+  PurchaseStatementIntent,
+  PurchaseStatementResult,
+} from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
 import { findPurchasePoints } from './actions';
@@ -56,11 +60,11 @@ function comparison(previous: Totals, current: Totals): string {
   return 'صورت‌حساب این سفارش از آخرین بررسی موفق تغییر کرده است.';
 }
 
-function PointTotals({
+export function PointTotals({
   totals,
   perGrant = false,
 }: {
-  totals: Totals;
+  totals: PurchasePoints;
   perGrant?: boolean;
 }): React.JSX.Element {
   return (
@@ -74,7 +78,11 @@ function PointTotals({
       <div>
         <dt>{perGrant ? 'امتیاز کسرشده' : 'اصلاح امتیاز'}</dt>
         <dd>
-          <bdi dir="ltr">{points(totals.compensationPoints)}</bdi>
+          {totals.compensationPoints === null ? (
+            'کسری ثبت نشده است'
+          ) : (
+            <bdi dir="ltr">{points(totals.compensationPoints)}</bdi>
+          )}
         </dd>
       </div>
       <div>
