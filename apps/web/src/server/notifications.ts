@@ -10,6 +10,7 @@ import { z } from 'zod';
 
 import { webServerEnv } from './env';
 import { callGateway } from './gateway';
+import { paymentId } from './payment-intents';
 import { RETURN_ORDER_ID_PATTERN } from './returns';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
@@ -35,8 +36,27 @@ const CLAIM_PATH = /^\/assets\/([^/#]+)#insurance-claims$/;
 const POLICY_PATH = /^\/assets\/([^/?#]+)$/;
 const expiringPolicyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 const expiredPolicyId = prefixedIdSchema(ID_PREFIXES.insurancePolicy);
-const rewardSubject = z.string().regex(/^[a-f0-9]{64}$/);
+const subjectDigest = z.string().regex(/^[a-f0-9]{64}$/);
+const paymentSubject = z.discriminatedUnion('ruleKey', [
+  z.object({
+    ruleKey: z.enum(['payment.authorized', 'payment.completed']),
+    subjectId: subjectDigest,
+  }),
+  z.object({
+    ruleKey: z.enum([
+      'payment.failed',
+      'payment.capture-unreconciled',
+      'payment.refund-unreconciled',
+      'payment.refunded',
+      'payment.refund-failed',
+      'payment.reconciliation-escalated',
+      'payment.reconciliation-resolved',
+    ]),
+    subjectId: paymentId,
+  }),
+]);
 type InboxItem = z.infer<typeof message> & {
+  paymentHistory?: true;
   reward?: true;
   orderId?: string;
   returnId?: string;
@@ -51,12 +71,20 @@ function inboxItem({
   actionPath,
   ...item
 }: z.infer<typeof notification>): InboxItem {
+  if (typeof ruleKey === 'string' && ruleKey.startsWith('payment.')) {
+    // Both digests and intent IDs stay private. The destination is always unfiltered.
+    return subjectType === 'PaymentIntent' &&
+      actionPath === '/wallet' &&
+      paymentSubject.safeParse({ ruleKey, subjectId }).success
+      ? { ...item, paymentHistory: true }
+      : item;
+  }
   if (ruleKey === 'reward.granted' || ruleKey === 'reward.level-changed') {
     const expected = ruleKey === 'reward.granted' ? 'Reward' : 'RewardBalance';
     // The subject is a private recipient digest. Only the destination flag reaches the UI.
     return subjectType === expected &&
       actionPath === '/rewards' &&
-      rewardSubject.safeParse(subjectId).success
+      subjectDigest.safeParse(subjectId).success
       ? { ...item, reward: true }
       : item;
   }

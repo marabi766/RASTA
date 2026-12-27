@@ -6,6 +6,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { Presentation } from '@/app/Presentation';
 import { PURCHASE_REWARDS } from '@/app/nav';
 import { returnDetailHref } from '@/app/returns/ReturnsScreen';
+import { walletReviewHref } from '@/app/wallet/transaction-navigation';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits, withoutBidiControls } from '@/lib/format';
 import { formatJalaliDate, formatJalaliDateTime } from '@/lib/format/datetime';
@@ -13,6 +14,7 @@ import { currentJalaliDate } from '@/lib/format/jalali-input';
 import { contextHref } from '@/lib/page-context';
 import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
 import { canRecordAssetCompliance } from '@/server/asset-records';
+import { financialReader } from '@/server/financial-read';
 import { personalInbox } from '@/server/notifications';
 import { pageContext, personalNoticeHref } from '@/server/page-context';
 import { canReadPlatformOrganizations } from '@/server/platform-organizations';
@@ -64,8 +66,10 @@ export async function Center({
   const unreadOnly = requestedUnread && !check;
   const inbox = personal ? await personalInbox(session, unreadOnly) : null;
   const hasInsurance = inbox?.items.some(({ insurance }) => insurance);
+  const hasPayment = inbox?.items.some(({ paymentHistory }) => paymentHistory);
   const navigation =
     hasInsurance ||
+    hasPayment ||
     inbox?.items.some(({ orderId, returnId, reward }) => orderId || returnId || reward)
       ? visiblePortalNavigation(session)
       : [];
@@ -75,6 +79,10 @@ export async function Center({
   const rewardsHref = navigation.some(({ destination }) => destination === PURCHASE_REWARDS)
     ? personalNoticeHref(session, PURCHASE_REWARDS)
     : undefined;
+  const paymentHistoryHref =
+    hasPayment && navigation.some(({ href }) => href === '/wallet') && financialReader(session)
+      ? personalNoticeHref(session, walletReviewHref(context))
+      : undefined;
   const canOpenInsurance =
     hasInsurance &&
     navigation.some(({ href }) => href === '/assets') &&
@@ -95,6 +103,14 @@ export async function Center({
         stamp: formatJalaliDateTime(message.createdAt),
         unread: message.state === 'UNREAD',
         priority: message.severity !== 'INFO',
+        ...(paymentHistoryHref && message.paymentHistory
+          ? {
+              detail: {
+                href: paymentHistoryHref,
+                label: 'مشاهدهٔ سوابق پرداخت‌های شبیه‌سازی‌شده',
+              },
+            }
+          : {}),
         ...(rewardsHref && message.reward
           ? { detail: { href: rewardsHref, label: 'مشاهدهٔ پاداش‌ها' } }
           : {}),

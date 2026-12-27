@@ -5,6 +5,7 @@ import CalendarPage from '@/app/calendar/page';
 import OrderPage from '@/app/orders/[id]/page';
 import ReturnPage from '@/app/returns/[id]/page';
 import RewardsPage from '@/app/rewards/page';
+import WalletPage from '@/app/wallet/page';
 import { currentSession } from '@/server/current-session';
 import {
   callGateway,
@@ -17,6 +18,8 @@ import { pageContext } from '@/server/page-context';
 import { registrationAgenda } from '@/server/province-overview';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
+import { useUnresolvedStore } from '@/server/unresolved-request';
+import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { actingAccessToken } from '@/test/session-token';
 
 import { markNotificationRead } from './actions';
@@ -31,6 +34,7 @@ let mockPartsEnabled = true;
 let mockAssetsEnabled = true;
 let mockInsuranceEnabled = true;
 let mockRewardsEnabled = true;
+let mockWalletEnabled = true;
 jest.mock('@/server/province', () => {
   const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
   return {
@@ -41,6 +45,7 @@ jest.mock('@/server/province', () => {
     },
     provincePageEnabled: (href: string) => {
       if (href === '/assets') return mockAssetsEnabled;
+      if (href === '/wallet') return mockWalletEnabled;
       if (href.startsWith('/rewards?')) return true;
       if (href === '/orders' || href === '/returns') return mockPartsEnabled;
       return actual.provincePageEnabled(href);
@@ -201,6 +206,7 @@ beforeEach(() => {
   mockAssetsEnabled = true;
   mockInsuranceEnabled = true;
   mockRewardsEnabled = true;
+  mockWalletEnabled = true;
   current.mockResolvedValue(session);
   gateway.mockImplementation(async ({ path }) => {
     const params = new URL(path, 'https://gateway.test').searchParams;
@@ -350,6 +356,229 @@ it.each([
   expect(screen.getAllByText(unread.title)).toHaveLength(2);
   expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
   expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+describe('simulated payment notices', () => {
+  const openHistory = 'مشاهدهٔ سوابق پرداخت‌های شبیه‌سازی‌شده';
+  const digestNotice = {
+    ...unread,
+    ruleKey: 'payment.authorized',
+    subjectType: 'PaymentIntent',
+    subjectId: 'cd'.repeat(32),
+    actionPath: '/wallet',
+  };
+  const intentNotice = {
+    ...digestNotice,
+    ruleKey: 'payment.failed',
+    subjectId: 'PAY_01JBY5QPC4H7C82R59HFN2KJD0',
+  };
+
+  function paymentSession(roles = ['ORGANIZATION_ADMIN'], actor = member.userId): WebSession {
+    return {
+      ...session,
+      accessToken: actingAccessToken('ORG-TEST-A', [], {
+        org_ids: organizations,
+        org_roles: ['ORG-TEST-A:ORGANIZATION_ADMIN', ...roles.map((role) => 'ORG-TEST-B:' + role)],
+        rasta_uid: actor,
+      }),
+    };
+  }
+
+  const owner = paymentSession();
+  const economicNavigation = process.env.WEB_ECONOMIC_NAV_AVAILABLE;
+  beforeEach(() => {
+    process.env.WEB_ECONOMIC_NAV_AVAILABLE = 'true';
+    current.mockResolvedValue(owner);
+  });
+  afterEach(() => {
+    if (economicNavigation === undefined) delete process.env.WEB_ECONOMIC_NAV_AVAILABLE;
+    else process.env.WEB_ECONOMIC_NAV_AVAILABLE = economicNavigation;
+  });
+
+  it('keeps every eligible subject private and opens the same history from the calendar', async () => {
+    const notices = [
+      digestNotice,
+      { ...digestNotice, ruleKey: 'payment.completed' },
+      intentNotice,
+      ...[
+        'payment.capture-unreconciled',
+        'payment.refund-unreconciled',
+        'payment.refunded',
+        'payment.refund-failed',
+        'payment.reconciliation-escalated',
+        'payment.reconciliation-resolved',
+      ].map((ruleKey) => ({ ...intentNotice, ruleKey })),
+    ].map((notice, index) => ({ ...notice, id: 'NTF_payment_' + index }));
+    deliverNotices(...notices);
+    const view = render(await calendarPage({ ctx: pageContext(owner), date: '1403-01-01' }));
+    await expect(jest.mocked(personalInbox).mock.results[0]?.value).resolves.toEqual({
+      items: notices.map(({ id }) => ({ ...unread, id, paymentHistory: true })),
+      hasMore: false,
+    });
+    const links = screen.getAllByRole<HTMLAnchorElement>('link', { name: openHistory });
+    expect(links).toHaveLength(notices.length);
+    expect(new Set(links.map((link) => link.href)).size).toBe(1);
+    for (const { subjectId } of notices) expect(view.container.innerHTML).not.toContain(subjectId);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('opens only the owner’s unfiltered history and rejects a foreign session before reads', async () => {
+    deliverNotices(digestNotice);
+    const view = render(await inboxPage());
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name: openHistory });
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(link.href);
+    expect(url.pathname + url.hash).toBe('/wallet#payment-history');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ctx: pageContext(owner),
+      noticeOwner: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    expect(link.href).not.toMatch(/ORG-TEST|USR-TEST|test-reader|NTF_/);
+    expect(view.container.innerHTML).not.toContain(digestNotice.subjectId);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const follow = (): ReturnType<typeof WalletPage> =>
+      WalletPage({ searchParams: Promise.resolve(Object.fromEntries(url.searchParams)) });
+    const responses = new Map<string, unknown>([
+      [
+        '/v1/wallets/me',
+        {
+          id: 'WLT-B',
+          organizationId: member.organizationId,
+          currency: 'IRR',
+          status: 'ACTIVE',
+          ledgerBalanceMinor: '0',
+          pendingBalanceMinor: '0',
+          availableBalanceMinor: '0',
+          createdAt: unread.createdAt,
+          updatedAt: unread.createdAt,
+        },
+      ],
+      ['/v1/wallets/WLT-B/holds', { items: [] }],
+      ['/v1/wallets/provider', { provider: 'mock', simulated: true }],
+      ['/v1/transactions', { items: [], nextCursor: null, hasMore: false }],
+      ['/v1/payment-intents', { items: [] }],
+    ]);
+    gateway.mockImplementation(async ({ path }) => {
+      const data = responses.get(new URL(path, 'https://gateway.test').pathname);
+      if (!data) throw new Error('unexpected gateway path');
+      return { correlationId: 'test', data };
+    });
+    useUnresolvedStore(memoryUnresolvedStore());
+    try {
+      view.rerender(await follow());
+    } finally {
+      useUnresolvedStore();
+    }
+    expect(document.getElementById('payment-history')).toHaveTextContent(
+      'سوابق افزایش موجودی و بازپرداخت',
+    );
+    expect(
+      gateway.mock.calls
+        .map(([request]) => request.path)
+        .filter((path) => path.startsWith('/v1/payment-intents')),
+    ).toEqual(['/v1/payment-intents?limit=11']);
+    for (const [request] of gateway.mock.calls) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(request.credential)['x-organization-id']).toBe(
+        member.organizationId,
+      );
+    }
+    gateway.mockClear();
+    for (const foreign of [
+      { ...owner, organizationId: 'ORG-TEST-A' },
+      paymentSession(undefined, 'USR-OTHER'),
+      { ...owner, subject: 'other-reader' },
+      orderSession('ORGANIZATION_ADMIN'),
+    ]) {
+      current.mockResolvedValue(foreign);
+      await expect(follow()).rejects.toThrow('not found');
+    }
+    current.mockResolvedValue(null);
+    await expect(follow()).rejects.toThrow('/login?returnTo=/wallet');
+    current.mockResolvedValue(owner);
+    url.searchParams.delete('ctx');
+    await expect(follow()).rejects.toThrow('not found');
+    url.searchParams.set('ctx', pageContext(owner));
+    url.searchParams.set('noticeOwner', 'a'.repeat(43));
+    await expect(follow()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['disabled finance', owner, false, true],
+    ['hidden economic navigation', owner, true, false],
+    ['financial reader only in the other organization', paymentSession(['OPERATOR']), true, true],
+    ['auditor with a reader role', paymentSession(['ORGANIZATION_ADMIN', 'AUDITOR']), true, true],
+    ['missing actor', orderSession('ORGANIZATION_ADMIN'), true, true],
+  ] as const)(
+    'leaves the notice readable without a link for %s',
+    async (_label, viewer, enabled, navigationVisible) => {
+      current.mockResolvedValue(viewer);
+      mockWalletEnabled = enabled;
+      process.env.WEB_ECONOMIC_NAV_AVAILABLE = String(navigationVisible);
+      deliverNotices(digestNotice, { ...intentNotice, id: 'NTF_failed' });
+      render(await inboxPage());
+      expect(screen.getAllByText(unread.title)).toHaveLength(2);
+      expect(screen.queryByRole('link', { name: openHistory })).toBeNull();
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
+
+  it('links only the eligible read notice in a mixed inbox', async () => {
+    const title = 'اعلان پرداخت خوانده‌شده';
+    const subjectId = 'PAY-TEST';
+    deliverNotices(
+      { ...digestNotice, subjectId },
+      { ...intentNotice, id: 'NTF_valid', state: 'READ', title, subjectId },
+      { ...unread, id: 'NTF_unrelated' },
+    );
+    const view = render(await inboxPage());
+    const link = screen.getByRole('link', { name: openHistory });
+    expect(link.closest('article')).toHaveTextContent(title);
+    expect(view.container.innerHTML).not.toContain(subjectId);
+    expect(screen.getAllByRole('button', { name: /علامت‌گذاری/ })).toHaveLength(2);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('keeps malformed and unrelated payment destinations inert without losing read actions', async () => {
+    current.mockResolvedValue(paymentSession(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']));
+    const invalid = [
+      { subjectId: intentNotice.subjectId },
+      { ruleKey: 'payment.completed', subjectId: digestNotice.subjectId.toUpperCase() },
+      { subjectId: digestNotice.subjectId.slice(1) },
+      { subjectId: null },
+      { ruleKey: 'payment.failed' },
+      { ...intentNotice, subjectId: 'PAY_../other' },
+      { subjectType: 'Payment' },
+      { ruleKey: 'payment.unrecognized' },
+      { ruleKey: undefined },
+      { actionPath: '/wallet?paymentId=PAY-A' },
+      { actionPath: '/wallet#payment-history' },
+      { actionPath: 'https://external.test/wallet' },
+      orderNotice,
+    ].map((fields, index) => ({
+      ...digestNotice,
+      ...fields,
+      paymentHistory: true,
+      id: 'NTF_bad_' + index,
+    }));
+    deliverNotices(...invalid);
+    render(await inboxPage());
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش بیشتر' }));
+    await expect(jest.mocked(personalInbox).mock.results[0]?.value).resolves.toEqual({
+      items: invalid.map(({ id }) => ({ ...unread, id })),
+      hasMore: false,
+    });
+    expect(screen.queryByRole('link', { name: openHistory })).toBeNull();
+    expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
+    expect(screen.getAllByRole('button', { name: /علامت‌گذاری/ })).toHaveLength(invalid.length);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
 });
 
 it('opens the notified order only in the signed organization even when both are parties', async () => {
