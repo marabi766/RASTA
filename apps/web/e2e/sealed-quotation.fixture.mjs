@@ -48,6 +48,8 @@ function matches(row, where) {
 }
 
 const suppliers = ['ORG-B', 'ORG-D', 'ORG-E'];
+const approvedSuppliers = new Set(suppliers);
+const approvalChecks = [];
 const buyers = ['USR-APITEST-12345680', 'USR-APITEST-12345683'];
 const putStatuses = [];
 
@@ -361,7 +363,7 @@ async function storage(database, advanceClock) {
       throw new Error('Unsupported fixture query ' + sql.slice(0, 90));
     },
   };
-  function audited(action, organizationId) {
+  function audited(action, organizationId, outcome = 'READ') {
     return rows.IdempotencyKey.some(
       (row) =>
         row.organizationId === scope.organizationId &&
@@ -369,7 +371,7 @@ async function storage(database, advanceClock) {
         row.state === 'COMPLETED' &&
         row.responseBody.accessorOrganizationId === organizationId &&
         row.responseBody.action === action &&
-        row.responseBody.outcome === 'READ' &&
+        row.responseBody.outcome === outcome &&
         Boolean(row.responseBody.correlationId),
     );
   }
@@ -380,7 +382,44 @@ async function storage(database, advanceClock) {
         row.aggregateId === scope.rfqId &&
         names.includes(row.eventName),
     );
+  const supplierWrites = () =>
+    rows.IdempotencyKey.filter(
+      (row) =>
+        row.organizationId === suppliers[0] && row.endpoint === 'PUT /v1/rfqs/{id}/quotations/mine',
+    );
+  // Compare the entire sealed row in the child. Never send ciphertext or keys over IPC.
+  function sealedState() {
+    return globalThis.structuredClone({
+      quotations: rows.Quotation.filter((row) => matches(row, scope)),
+      receipts: rows.QuotationReceipt.filter((row) => matches(row, scope)),
+      writes: supplierWrites(),
+      events: events('QUOTATION_SUBMITTED', 'QUOTATION_REVISED', 'QUOTATION_WITHDRAWN'),
+    });
+  }
+  let original;
   process.on('message', (command) => {
+    if (command === 'rememberOriginal') {
+      original = sealedState();
+      report({
+        quotations: original.quotations.length,
+        receipts: original.receipts.length,
+        writes: original.writes.length,
+        events: original.events.length,
+      });
+    }
+    if (command === 'amendmentEvidence') {
+      report({
+        originalIntact: isDeepStrictEqual(original, sealedState()),
+        receiptDenied: audited('READ_OWN_RECEIPT', suppliers[0], 'DENIED'),
+        approvalChecks,
+        putStatuses,
+      });
+    }
+    if (command === 'withdrawApproval' || command === 'restoreApproval') {
+      if (command === 'withdrawApproval') approvedSuppliers.delete(suppliers[0]);
+      else approvedSuppliers.add(suppliers[0]);
+      report(approvedSuppliers.has(suppliers[0]));
+    }
     if (command === 'deadline') {
       advanceClock(published.quotationClosingAt);
       report('deadline');
@@ -396,12 +435,7 @@ async function storage(database, advanceClock) {
         history: rows.QuotationReceipt.filter((link) =>
           matches(link, { ...scope, quotationId: current?.id }),
         ).map((link) => columns(link, ['quotationId', 'revision', 'receipt', 'previousReceipt'])),
-        completed: rows.IdempotencyKey.filter(
-          (row) =>
-            row.state === 'COMPLETED' &&
-            row.organizationId === suppliers[0] &&
-            row.endpoint === 'PUT /v1/rfqs/{id}/quotations/mine',
-        ).length,
+        completed: supplierWrites().filter((row) => row.state === 'COMPLETED').length,
         supplierRead: audited('READ_OWN_RECEIPT', suppliers[0]),
         buyerRead: audited('READ_BUYER_QUOTATIONS', scope.organizationId),
         putStatuses,
@@ -513,10 +547,12 @@ async function services() {
         if (!suppliers.includes(organizationId))
           throw new Error('Unexpected supplier standing lookup');
         const now = clock.now();
+        const approved = approvedSuppliers.has(organizationId);
+        if (organizationId === suppliers[0]) approvalChecks.push(approved);
         return {
           organizationId,
           contractingApprovedAt: null,
-          goodsSupplyApprovedAt: now.toISOString(),
+          goodsSupplyApprovedAt: approved ? now.toISOString() : null,
           suspensions: [],
           asOf: now.toISOString(),
         };
