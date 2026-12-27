@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readUrl, refusedBeforeSending } from '@rasta/config';
+import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import { readBoundedJson } from './bounded-body';
@@ -308,7 +309,7 @@ function snapshotRequest(input: GatewayCall, write: boolean): GatewayCall {
   for (const [key, type] of FIELD_TYPES)
     if (snapshot[key] !== undefined && typeof snapshot[key] !== type)
       throw new Error(`gateway request ${key} must be a ${type}`);
-  const method = snapshot.method ?? 'GET';
+  const method = snapshot.method === undefined ? 'GET' : snapshot.method;
   if (write ? !WRITE_METHODS.has(method as string) : method !== 'GET')
     throw new Error(write ? 'gateway write needs a write method' : 'gateway read sends only GET');
   if (!write && WRITE_PROPERTIES.some((key) => Object.hasOwn(snapshot, key)))
@@ -317,8 +318,33 @@ function snapshotRequest(input: GatewayCall, write: boolean): GatewayCall {
   return Object.freeze(snapshot) as unknown as GatewayCall;
 }
 
+type TopUpReference = { readonly topUpSubmissionId: string };
+const TOP_UP_SUBMISSION = /^sub_[A-Za-z0-9_-]{38}$/;
+const TOP_UP_REFERENCE = /^\/v1\/wallets\/([^/]+)\/top-up\/reference$/;
+const walletIdSchema = seedIdSchema(ID_PREFIXES.wallet);
+
+/** Snapshot exactly one own data property. Never merge caller options into fetch headers. */
+function snapshotTopUpSubmission(reference: TopUpReference): string {
+  if (typeof reference !== 'object' || reference === null)
+    throw new Error('invalid top-up submission');
+  const descriptors = Object.getOwnPropertyDescriptors(reference);
+  const field = descriptors.topUpSubmissionId;
+  if (
+    Reflect.ownKeys(descriptors).length !== 1 ||
+    !Object.hasOwn(descriptors, 'topUpSubmissionId') ||
+    !Object.hasOwn(field, 'value') ||
+    typeof field.value !== 'string' ||
+    !TOP_UP_SUBMISSION.test(field.value)
+  )
+    throw new Error('invalid top-up submission');
+  return field.value;
+}
+
 /**
  * One authenticated call, with the correlation id the platform follows.
+ *
+ * Only the wallet top-up reference GET accepts a second argument. The wallet reader
+ * verifies the submission binding. The transport checks its wire format and destination.
  *
  * `cache: 'no-store'`, always. A tenant's data cached by a framework between
  * two people's requests is the worst bug this file could have, and opting out
@@ -328,8 +354,12 @@ export async function callGateway<T>(
   input: Omit<GatewayCall, 'method' | 'body' | 'idempotencyKey' | 'replayDeadline'> & {
     readonly method?: 'GET';
   },
+  reference?: TopUpReference,
 ): Promise<GatewayResponse<T>> {
-  return exchangeGateway<T>(snapshotRequest(input, false));
+  return exchangeGateway<T>(
+    snapshotRequest(input, false),
+    reference === undefined ? undefined : snapshotTopUpSubmission(reference),
+  );
 }
 
 /**
@@ -338,10 +368,14 @@ export async function callGateway<T>(
  * identity for its importer, so a run-time check could prove only that one module holds it.
  */
 export async function callGatewayWrite<T>(input: GatewayCall): Promise<GatewayResponse<T>> {
+  if (arguments.length > 1) throw new Error('gateway write refuses read options');
   return exchangeGateway<T>(snapshotRequest(input, true));
 }
 
-async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>> {
+async function exchangeGateway<T>(
+  call: GatewayCall,
+  topUpSubmissionId?: string,
+): Promise<GatewayResponse<T>> {
   // Decide from the snapshot before URL coercion, credential checks or body serialization.
   const method = call.method;
   const { url, pathname, apiPath, search } = resolveGatewayTarget(call.baseUrl, call.path);
@@ -376,6 +410,17 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
       message: 'This operation is disabled for this deployment',
     });
   }
+  if (topUpSubmissionId !== undefined) {
+    // Require an exact route both before and after URL resolution. A dot segment,
+    // query, fragment or encoded alias must never carry a submission to another target.
+    if (
+      method !== 'GET' ||
+      search !== '' ||
+      (call.path !== apiPath && call.path !== apiPath.slice(1) && call.path !== pathname) ||
+      !walletIdSchema.safeParse(TOP_UP_REFERENCE.exec(apiPath)?.[1]).success
+    )
+      throw new Error('submission requires a wallet top-up reference GET');
+  }
   // Absent: credentialFetch's own fetch, the only raw one (Q-155 boundary).
   const fetchImpl = call.fetchImpl;
 
@@ -397,6 +442,7 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
           accept: 'application/json',
           ...identity,
           'x-correlation-id': correlationId,
+          ...(topUpSubmissionId === undefined ? {} : { 'x-top-up-submission': topUpSubmissionId }),
           ...(call.body === undefined ? {} : { 'content-type': 'application/json' }),
           ...(call.idempotencyKey === undefined ? {} : { 'idempotency-key': call.idempotencyKey }),
           ...(call.replayDeadline === undefined
