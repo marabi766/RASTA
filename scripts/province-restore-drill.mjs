@@ -142,6 +142,9 @@ const MARKETPLACE = 'rasta_marketplace';
 const PROCUREMENT = 'rasta_procurement';
 const ECONOMIC = 'rasta_economic';
 const ASSET = 'rasta_asset';
+// In the synthetic parts snapshot each resolved return has a refund case.
+// The owners independently hash the same ordered references in their last
+// column. No customer fields or individual references leave either database.
 const MARKETPLACE_SQL = `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -150,7 +153,54 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
      FROM public."order" t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
-     FROM public.order_line t WHERE t.organization_id = tenant)
+     FROM public.order_line t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public."order" o
+       WHERE o.organization_id = t.organization_id AND o.id = t.order_id
+         AND o.supplier_organization_id = t.supplier_organization_id AND o.status = 'COMPLETED'
+         AND o.economic_transaction_id IS NOT NULL AND o.economic_settlement_id IS NOT NULL
+         AND o.completed_at IS NOT NULL AND o.currency = 'IRR'
+         AND o.total_amount_minor = (
+           SELECT sum(p.line_total_minor) FROM public.order_line p
+           WHERE p.organization_id = o.organization_id AND p.order_id = o.id
+           HAVING bool_and(p.quantity > 0 AND p.currency = o.currency AND p.unit_price_minor >= 0
+                           AND p.unit_price_minor::numeric * p.quantity = p.line_total_minor)
+         )
+     ) AND EXISTS (
+       SELECT 1 FROM public.return_line l
+       WHERE l.organization_id = t.organization_id AND l.return_request_id = t.id
+     ) AND EXISTS (
+       SELECT 1 FROM public.return_status_history h
+       WHERE h.organization_id = t.organization_id AND h.return_request_id = t.id
+         AND h.version = t.version AND h.to_status = t.status
+     ) AND (t.status <> 'RESOLVED' OR (t.resolved_at IS NOT NULL AND t.return_shipment_id IS NOT NULL)))
+     THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.return_request t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.return_request r
+       JOIN public.order_line l ON l.organization_id = r.organization_id AND l.order_id = r.order_id
+       WHERE r.organization_id = t.organization_id AND r.id = t.return_request_id
+         AND l.id = t.order_line_id AND l.product_id = t.product_id
+         AND t.quantity > 0 AND t.quantity <= l.quantity
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.return_line t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.return_request r
+       WHERE r.organization_id = t.organization_id AND r.id = t.return_request_id
+         AND t.version BETWEEN 1 AND r.version
+     ) AND ((t.version = 1 AND t.from_status IS NULL AND t.to_status = 'REQUESTED') OR EXISTS (
+       SELECT 1 FROM public.return_status_history h
+       WHERE h.organization_id = t.organization_id AND h.return_request_id = t.return_request_id
+         AND h.version = t.version - 1 AND h.to_status = t.from_status
+     ))) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.return_status_history t WHERE t.organization_id = tenant),
+  (SELECT encode(sha256(convert_to(jsonb_agg(jsonb_build_array(
+       r.organization_id, r.id, r.order_id, r.supplier_organization_id,
+       o.economic_transaction_id, o.economic_settlement_id, o.currency, o.total_amount_minor::text
+     ) ORDER BY r.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.return_request r
+     JOIN public."order" o ON o.organization_id = r.organization_id AND o.id = r.order_id
+     WHERE r.organization_id = tenant AND r.status = 'RESOLVED')
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 // One immutable line per issued PO. Check the buyer, winning bid and exact
@@ -216,12 +266,39 @@ const PURCHASE_REWARD_SQL = `,
      ) IS TRUE) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.source_reference COLLATE "C", t.rule_id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.reward_purchase_reservation_detail t WHERE t.organization_id = tenant)`;
 
+// Retain the complete case and its settlement and transaction, including
+// pending cases without a journal. LEFT JOIN keeps detached references in
+// the aggregate so even one missing owner invalidates the tenant's evidence.
+const RETURN_REFUND_SQL = `
+CROSS JOIN LATERAL (
+  SELECT encode(sha256(convert_to(jsonb_agg(jsonb_build_array(to_jsonb(r), to_jsonb(s), to_jsonb(x))
+           ORDER BY r.id COLLATE "C")::text, 'UTF8')), 'hex') AS records,
+         CASE WHEN bool_and(x.id IS NOT NULL) THEN encode(sha256(convert_to(jsonb_agg(jsonb_build_array(
+           r.organization_id, r.source_reference, x.source_reference, s.payee_organization_id,
+           r.transaction_id, r.settlement_id, s.currency, s.gross_amount_minor::text
+         ) ORDER BY r.source_reference COLLATE "C")::text, 'UTF8')), 'hex') END AS links
+  FROM public.settlement_reversal r
+  LEFT JOIN public.settlement s
+    ON s.organization_id = r.organization_id AND s.id = r.settlement_id
+    AND s.transaction_id = r.transaction_id AND s.payer_organization_id = r.organization_id
+    AND s.currency = 'IRR' AND s.gross_amount_minor > 0
+    AND s.gross_amount_minor = s.commission_amount_minor::numeric + s.net_amount_minor
+  LEFT JOIN public."transaction" x
+    ON x.organization_id = s.organization_id AND x.id = s.transaction_id
+    AND x.counterparty_organization_id = s.payee_organization_id
+    AND x.transaction_type = 'MARKETPLACE_ORDER' AND x.source_type = 'ORDER'
+    AND x.status IN ('SETTLED', 'PARTIALLY_REVERSED', 'REVERSED')
+    AND x.currency = s.currency AND x.gross_amount_minor = s.gross_amount_minor
+    AND x.commission_amount_minor = s.commission_amount_minor AND x.net_amount_minor = s.net_amount_minor
+  WHERE r.organization_id = tenant AND r.source_type = 'RETURN_REQUEST'
+) AS refund`;
+
 // Each ledger leg belongs to its own organization, even in a shared journal.
 // Empty aggregates stay NULL so absent payment evidence cannot pass preflight.
 // Check every link inside the aggregate. Filtering out a detached row could
 // leave a matching digest for the remaining rows.
-/** @param {boolean} purchaseRewards @returns {string} */
-function economicSql(purchaseRewards) {
+/** @param {{purchaseRewards?: boolean, returnRefunds?: boolean}} [options] @returns {string} */
+function economicSql({ purchaseRewards = false, returnRefunds = false } = {}) {
   return `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -242,9 +319,9 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
      )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.payment_reconciliation_resolution t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
-     FROM public.ledger_entry t WHERE t.organization_id = tenant)${purchaseRewards ? PURCHASE_REWARD_SQL : ''}
+     FROM public.ledger_entry t WHERE t.organization_id = tenant)${purchaseRewards ? PURCHASE_REWARD_SQL : ''}${returnRefunds ? ', refund.records, refund.links' : ''}
 ) ORDER BY tenant COLLATE "C"))
-FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant)${returnRefunds ? RETURN_REFUND_SQL : ''};`;
 }
 
 // A policy ID alone does not establish tenant or asset ownership. Invalidate
@@ -266,12 +343,12 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 
 // The isolated source runner saves the second element of each result under
 // transactions[database] before export. Only digests leave PostgreSQL.
-// One non-null digest per table and tenant, in the order shown below.
-/** @type {ReadonlyMap<string, {columns: number, sql: string, purchaseRewards?: boolean}>} */
+// Require non-null digests for every selected check and both tenants.
+/** @type {ReadonlyMap<string, {columns: number, sql: string, purchaseRewards?: boolean, returnRefunds?: boolean}>} */
 export const TRANSACTION_CHECKS = new Map([
-  [MARKETPLACE, { columns: 2, sql: MARKETPLACE_SQL }],
+  [MARKETPLACE, { columns: 6, sql: MARKETPLACE_SQL }],
   [PROCUREMENT, { columns: 6, sql: PROCUREMENT_SQL }],
-  [ECONOMIC, { columns: 4, sql: economicSql(false) }],
+  [ECONOMIC, { columns: 4, sql: economicSql() }],
   [ASSET, { columns: 2, sql: INSURANCE_SQL }],
 ]);
 
@@ -282,8 +359,15 @@ export function transactionChecksFor({ modules, services }) {
   const owners = new Set(services.map((service) => 'rasta_' + service.replaceAll('-', '_')));
   if (!modules.includes('insurance')) owners.delete(ASSET);
   const checks = new Map([...TRANSACTION_CHECKS].filter(([database]) => owners.has(database)));
-  if (checks.has(ECONOMIC) && modules.includes('parts') && modules.includes('rewards'))
-    checks.set(ECONOMIC, { columns: 6, sql: economicSql(true), purchaseRewards: true });
+  if (modules.includes('parts')) {
+    if (!checks.has(MARKETPLACE) || !checks.has(ECONOMIC)) throw new Error();
+    const options = { purchaseRewards: modules.includes('rewards'), returnRefunds: true };
+    checks.set(ECONOMIC, {
+      columns: options.purchaseRewards ? 8 : 6,
+      sql: economicSql(options),
+      ...options,
+    });
+  }
   return checks;
 }
 
@@ -621,6 +705,19 @@ export async function restoreProvinceFixtures(
     if (source) {
       if (!checks.size || Object.keys(source.transactions).length !== checks.size)
         throw new Error();
+      // Check the pinned source before creating a destination. Each readback
+      // must then independently reproduce both of these exact tenant digests.
+      if (checks.get(ECONOMIC)?.returnRefunds) {
+        for (const index of TENANTS.keys()) {
+          if (
+            source.transactions[MARKETPLACE][index].at(-1) !==
+            source.transactions[ECONOMIC][index].at(-1)
+          ) {
+            checking(TRANSACTION_CHECK, ECONOMIC);
+            throw new Error();
+          }
+        }
+      }
       restoreManifest = source.restoreManifest;
     }
     const targets = await verify(
