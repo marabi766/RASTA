@@ -571,10 +571,11 @@ it.each([
       inventory = await followShipmentList(link);
       expect(inventoryReads().at(-1)?.path).toBe(`${list}&cursor=${cursor}`);
     }
+    const position = `side=${side}&scursor=${cursors.at(-1)}&${CONTEXT_PARAM}=${context}`;
     const detail = inventory.getByRole<HTMLAnchorElement>('link', { name: delivered.id });
     expect(detail).toHaveAttribute(
       'href',
-      `/inventory/shipments/${delivered.id}?from=inventory&${CONTEXT_PARAM}=${context}`,
+      `/inventory/shipments/${delivered.id}?from=inventory&${position}`,
     );
     const url = new URL(detail.href);
     const result = await ShipmentPage({
@@ -583,6 +584,10 @@ it.each([
     });
     const { children } = result.props as { children: ReactNode };
     const view = within(render(<>{children}</>).container);
+    expect(view.getByRole('link', { name: 'بازگشت به فهرست محموله‌ها' })).toHaveAttribute(
+      'href',
+      `/inventory?${position}#shipments`,
+    );
     expect(view.getByRole('link', { name: 'مشاهدهٔ سفارش' })).toHaveAttribute(
       'href',
       `/orders/${ORDER_ID}?role=${role}&${CONTEXT_PARAM}=${context}`,

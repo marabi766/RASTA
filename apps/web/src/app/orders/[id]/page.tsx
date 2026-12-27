@@ -2,7 +2,7 @@ import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
-import { isOrderCommand, ORDER_COMMANDS, ORDER_PLACED } from '@/lib/order-fields';
+import { isOrderCommand, ORDER_COMMANDS, ORDER_LIST_ROLES, ORDER_PLACED } from '@/lib/order-fields';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
 import { currentSession } from '@/server/current-session';
@@ -68,6 +68,17 @@ export default async function OrderPage({
   const placed = confirmed === ORDER_PLACED;
 
   const result = await fetchOrder(session, id);
+
+  let retry: OrderDetailScreenProps['retry'];
+  if (result.kind === 'UNAVAILABLE') {
+    // The requested role is only a navigation hint. A fresh read must establish the party below.
+    const role = ORDER_LIST_ROLES.find((candidate) => candidate === query.role);
+    retry = {
+      id,
+      context: pageContext(session),
+      queue: role ? orderQueueParams(query, role) : null,
+    };
+  }
 
   // Returns (EXP-003): this order's requests on the viewer's side, and the
   // request form where `canRequestReturn` — a copy of marketplace-service's
@@ -153,7 +164,7 @@ export default async function OrderPage({
     session,
     <OrderDetailScreen
       result={result}
-      retry={result.kind === 'UNAVAILABLE' ? { id, context: pageContext(session) } : undefined}
+      retry={retry}
       isBuyer={isBuyer}
       finance={finance}
       shipments={shipments}
