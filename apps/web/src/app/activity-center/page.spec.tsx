@@ -7,6 +7,7 @@ import OrderPage from '@/app/orders/[id]/page';
 import ReturnPage from '@/app/returns/[id]/page';
 import RewardsPage from '@/app/rewards/page';
 import RewardRulesPage from '@/app/rewards/rules/page';
+import SupplierPage from '@/app/suppliers/[id]/page';
 import WalletPage from '@/app/wallet/page';
 import { currentSession } from '@/server/current-session';
 import {
@@ -33,6 +34,7 @@ jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
 }));
 let mockPartsEnabled = true;
+let mockSuppliersEnabled = true;
 let mockAssetsEnabled = true;
 let mockInsuranceEnabled = true;
 let mockRewardsEnabled = true;
@@ -47,6 +49,7 @@ jest.mock('@/server/province', () => {
     },
     provincePageEnabled: (href: string) => {
       if (href === '/assets') return mockAssetsEnabled;
+      if (href === '/suppliers') return mockSuppliersEnabled;
       if (href === '/wallet') return mockWalletEnabled;
       if (href.startsWith('/rewards?')) return true;
       if (href === '/orders' || href === '/returns') return mockPartsEnabled;
@@ -204,7 +207,9 @@ function calendarQuery(name: string): Record<string, string> {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  gateway.mockReset();
   mockPartsEnabled = true;
+  mockSuppliersEnabled = true;
   mockAssetsEnabled = true;
   mockInsuranceEnabled = true;
   mockRewardsEnabled = true;
@@ -747,6 +752,204 @@ describe('simulated payment notices', () => {
       hasMore: false,
     });
     expect(screen.queryByRole('link', { name: openHistory })).toBeNull();
+    expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
+    expect(screen.getAllByRole('button', { name: /علامت‌گذاری/ })).toHaveLength(invalid.length);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+});
+
+describe('supplier qualification decisions', () => {
+  const openSupplier = 'مشاهدهٔ پروندهٔ تأمین‌کننده';
+  const supplierId = 'SUP_' + '1'.repeat(26);
+  const notice = {
+    ...unread,
+    ruleKey: 'supplier.qualified',
+    subjectType: 'Qualification',
+    subjectId: 'QLF_' + '2'.repeat(26),
+    actionPath: '/suppliers/' + supplierId,
+  };
+
+  function supplierSession(roles: string[], claims: Record<string, unknown> = {}): WebSession {
+    return {
+      ...session,
+      accessToken: actingAccessToken('ORG-TEST-A', [], {
+        org_ids: organizations,
+        org_roles: ['ORG-TEST-A:SUPPLIER', ...roles.map((role) => 'ORG-TEST-B:' + role)],
+        rasta_uid: member.userId,
+        ...claims,
+      }),
+    };
+  }
+
+  it.each([
+    ['supplier.qualified', 'SUPPLIER'],
+    ['supplier.rejected', 'WORKSHOP'],
+    ['supplier.qualified', 'CONTRACTOR'],
+    ['supplier.rejected', 'ORGANIZATION_ADMIN'],
+  ])('opens %s for the notified %s in the pinned organization', async (ruleKey, role) => {
+    const owner = supplierSession([role]);
+    current.mockResolvedValue(owner);
+    deliverNotices({ ...notice, ruleKey });
+    const view = render(await inboxPage());
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name: openSupplier });
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(link.href);
+    expect(url.pathname).toBe(notice.actionPath);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ctx: pageContext(owner),
+      noticeOwner: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    expect(view.container.innerHTML).not.toContain(notice.subjectId);
+    expect(link.href).not.toMatch(/ORG-TEST|USR-TEST|test-reader|NTF_/);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const follow = (): ReturnType<typeof SupplierPage> =>
+      SupplierPage({
+        params: Promise.resolve({ id: url.pathname.slice('/suppliers/'.length) }),
+        searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+      });
+    const organizationId = member.organizationId;
+    const displayName = 'تأمین‌کنندهٔ آزمایشی';
+    const approved = ruleKey === 'supplier.qualified';
+    gateway
+      .mockResolvedValueOnce({
+        correlationId: 'detail',
+        data: {
+          id: supplierId,
+          organizationId,
+          displayName,
+          status: 'ACTIVE',
+          capabilities: ['GOODS_SUPPLY'],
+          qualifiedFor: approved ? ['GOODS_SUPPLY'] : [],
+          registeredAt: unread.createdAt,
+          qualifications: [
+            {
+              id: notice.subjectId,
+              capability: 'GOODS_SUPPLY',
+              state: approved ? 'APPROVED' : 'REJECTED',
+              statement: null,
+              submittedAt: unread.createdAt,
+              decidedAt: unread.createdAt,
+              rejectionReason: approved ? null : 'نقص مدارک آزمایشی',
+              evidence: [],
+              current: approved,
+            },
+          ],
+          suspensions: [],
+        },
+      })
+      .mockResolvedValueOnce({
+        correlationId: 'performance',
+        data: { supplierId, organizationId, status: 'UNAVAILABLE', reason: 'INSUFFICIENT_DATA' },
+      });
+    useUnresolvedStore(memoryUnresolvedStore());
+    try {
+      view.rerender(await follow());
+    } finally {
+      useUnresolvedStore();
+    }
+    expect(screen.getByText(displayName)).toBeVisible();
+    expect(screen.getByText(approved ? 'تأییدشده' : 'ردشده')).toBeVisible();
+    expect(gateway.mock.calls[1]![0].path).toBe('/v1/suppliers/' + supplierId);
+    for (const [request] of gateway.mock.calls) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(request.credential)['x-organization-id']).toBe(organizationId);
+    }
+    gateway.mockClear();
+    for (const foreign of [
+      { ...owner, organizationId: 'ORG-TEST-A' },
+      { ...owner, subject: 'another-reader' },
+      supplierSession([role], { rasta_uid: 'USR-OTHER' }),
+    ]) {
+      current.mockResolvedValue(foreign);
+      await expect(follow()).rejects.toThrow('not found');
+    }
+    current.mockResolvedValue(owner);
+    url.searchParams.delete('ctx');
+    await expect(follow()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('keeps distinct decisions on the calendar without exposing their subjects or read actions', async () => {
+    const owner = supplierSession(['SUPPLIER']);
+    current.mockResolvedValue(owner);
+    const rejected = {
+      ...notice,
+      id: 'NTF_rejected',
+      state: 'READ',
+      ruleKey: 'supplier.rejected',
+      subjectId: 'QLF_' + '3'.repeat(26),
+      actionPath: '/suppliers/SUP_' + '4'.repeat(26),
+    };
+    deliverNotices(notice, rejected, { ...notice, id: 'NTF_other', subjectType: 'Supplier' });
+    const view = render(await calendarPage({ ctx: pageContext(owner), date: '1403-01-01' }));
+    const links = screen.getAllByRole<HTMLAnchorElement>('link', { name: openSupplier });
+    expect(links.map((link) => new URL(link.href).pathname).sort()).toEqual([
+      notice.actionPath,
+      rejected.actionPath,
+    ]);
+    expect(view.container.innerHTML).not.toContain('QLF_');
+    expect(screen.queryByRole('button', { name: /علامت‌گذاری/ })).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['disabled supplier service', supplierSession(['SUPPLIER']), false],
+    ['supplier in another organization only', supplierSession(['OPERATOR']), true],
+    ['buyer with directory access', supplierSession(['PROCUREMENT_USER']), true],
+    [
+      'platform reader',
+      supplierSession(['OPERATOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+      true,
+    ],
+    ['auditor with a supplier role', supplierSession(['AUDITOR', 'SUPPLIER']), true],
+    ['missing recipient identity', supplierSession(['SUPPLIER'], { rasta_uid: undefined }), true],
+  ] as const)('keeps the message without a destination for %s', async (_label, viewer, enabled) => {
+    mockSuppliersEnabled = enabled;
+    current.mockResolvedValue(viewer);
+    deliverNotices(notice);
+    const view = render(await inboxPage());
+    expect(screen.getByText(notice.title)).toBeVisible();
+    expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
+    expect(screen.queryByRole('link', { name: openSupplier })).toBeNull();
+    expect(view.container.innerHTML).not.toContain(supplierId);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('discards malformed or unrelated targets while keeping every read action', async () => {
+    current.mockResolvedValue(supplierSession(['SUPPLIER', 'PROCUREMENT_USER']));
+    const invalid = [
+      { ruleKey: undefined },
+      { ruleKey: 'order.delivered' },
+      { ruleKey: 'supplier.suspended' },
+      { subjectType: 'Supplier' },
+      { subjectId: supplierId },
+      { subjectId: notice.subjectId.slice(0, -1) },
+      { subjectId: 'QLF_' + 'I'.repeat(26) },
+      { subjectId: [notice.subjectId] },
+      { actionPath: null },
+      { actionPath: '/suppliers/' + notice.subjectId },
+      { actionPath: '/suppliers/SUP-SEED' },
+      { actionPath: '/suppliers/SUP_' + 'O'.repeat(26) },
+      { actionPath: notice.actionPath.replace('SUP_', 'SUP%5F') },
+      { actionPath: notice.actionPath.slice(0, -1) },
+      { actionPath: notice.actionPath + '?ctx=other' },
+      { actionPath: notice.actionPath + '#review' },
+      { actionPath: notice.actionPath + '/../../wallet' },
+      { actionPath: 'https://external.test' + notice.actionPath },
+      { ...orderNotice, ruleKey: 'supplier.rejected' },
+    ].map((fields, index) => ({ ...notice, ...fields, supplierId, id: 'NTF_invalid_' + index }));
+    deliverNotices(...invalid);
+    render(await inboxPage());
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش بیشتر' }));
+    await expect(jest.mocked(personalInbox).mock.results[0]?.value).resolves.toEqual({
+      items: invalid.map(({ id }) => ({ ...unread, id })),
+      hasMore: false,
+    });
+    expect(screen.queryByRole('link', { name: openSupplier })).toBeNull();
     expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
     expect(screen.getAllByRole('button', { name: /علامت‌گذاری/ })).toHaveLength(invalid.length);
     expect(gateway).toHaveBeenCalledTimes(1);

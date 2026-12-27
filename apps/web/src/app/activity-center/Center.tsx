@@ -29,6 +29,7 @@ import {
 } from '@/server/session-organization';
 import { verifyPayload } from '@/server/signed-payload';
 import { mintSubmissionId } from '@/server/submission';
+import { canActAsSupplier, supplierActor } from '@/server/supplier-commands';
 import { NO_ORGANIZATION_PATH } from '@/server/tenant-gate';
 import { requestDigest } from '@/server/unresolved-request';
 import { Alert, AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
@@ -38,6 +39,11 @@ import { Agenda, type AgendaItem, type JalaliDay } from './Agenda';
 
 const READ_CHECK_PURPOSE = 'notification-read-recheck';
 const readCheckSchema = z.object({ tag: z.string().min(1) });
+
+function supplierDetail(session: WebSession, supplierId: string): Pick<AgendaItem, 'detail'> {
+  const href = personalNoticeHref(session, `/suppliers/${encodeURIComponent(supplierId)}`);
+  return href ? { detail: { href, label: 'مشاهدهٔ پروندهٔ تأمین‌کننده' } } : {};
+}
 
 export async function Center({
   session,
@@ -69,15 +75,23 @@ export async function Center({
   const hasInsurance = inbox?.items.some(({ insurance }) => insurance);
   const hasPayment = inbox?.items.some(({ paymentHistory }) => paymentHistory);
   const hasRewardRules = inbox?.items.some(({ rewardRules }) => rewardRules);
+  const hasSupplier = inbox?.items.some(({ supplierId }) => supplierId);
   const navigation =
     hasInsurance ||
     hasPayment ||
     hasRewardRules ||
+    hasSupplier ||
     inbox?.items.some(({ orderId, returnId, reward }) => orderId || returnId || reward)
       ? visiblePortalNavigation(session)
       : [];
   const canOpenOrders = navigation.some(({ href }) => href === '/orders');
   const canOpenReturns = navigation.some(({ href }) => href === '/returns');
+  // Directory readers include buyers. Decisions belong to supplier-side recipients only.
+  const actor =
+    hasSupplier && navigation.some(({ href }) => href === '/suppliers')
+      ? supplierActor(session)
+      : null;
+  const canOpenSupplier = actor && organizationId && canActAsSupplier(actor, organizationId);
   const canOpenRewards = navigation.some(({ destination }) => destination === PURCHASE_REWARDS);
   // Grants and levels cover any activity. Rule receipts require separate read access.
   const rewardsHref = canOpenRewards ? personalNoticeHref(session, PURCHASE_REWARDS) : undefined;
@@ -125,6 +139,9 @@ export async function Center({
           : {}),
         ...(canOpenOrders && message.orderId
           ? { detail: { href: disputeOrderHref(context, message.orderId), label: 'مشاهدهٔ سفارش' } }
+          : {}),
+        ...(canOpenSupplier && message.supplierId
+          ? supplierDetail(session, message.supplierId)
           : {}),
         ...(canOpenReturns && message.returnId
           ? {
