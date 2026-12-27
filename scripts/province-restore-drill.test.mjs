@@ -754,6 +754,76 @@ for (const fault of [
   });
 }
 
+test('restored reward statements through the customer API', async (t) => {
+  const { compensatedRewards, statementApi } =
+    await import('./__tests__/province-reward-restore.mjs');
+  const fixture = await compensatedRewards(t);
+  const statements = [
+    {
+      stream: 'purchase',
+      owner: 'buyer',
+      peer: 'owner',
+      module: 'parts',
+      body: { orderId: fixture.orderId },
+      expected: { originalPoints: '5', compensationPoints: '-5', netPoints: '0' },
+    },
+    {
+      stream: 'issuance',
+      owner: 'owner',
+      peer: 'buyer',
+      module: 'insurance',
+      body: { issuanceId: fixture.issuanceId },
+      expected: { originalPoints: '30', compensationPoints: '-30', remainingPoints: '0' },
+    },
+  ];
+
+  for (const replay of [false, true]) {
+    const phase = replay ? 'after replay and restart' : 'after restore';
+    await t.test('only the owner can read each compensation ' + phase, async (child) => {
+      if (replay) await fixture.replay();
+      const read = await statementApi(child, fixture.reopen());
+      for (const { stream, owner, peer, body, expected } of statements) {
+        await read(stream, owner, body)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, { source: 'FIXTURE', statement: expected });
+        await read(stream, peer, body)
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, { source: 'FIXTURE', statement: null });
+        await read(stream, 'foreign-' + owner, body).expect(403);
+        await read(stream, 'auditor', body).expect(403);
+        await read(stream, null, body).expect(401);
+        await read(stream, owner, { ...body, organizationId: 'ORG-BETA' }).expect(400);
+      }
+    });
+  }
+
+  for (const disabled of ['parts', 'insurance', 'rewards']) {
+    await t.test('disabling ' + disabled + ' closes its statements', async (child) => {
+      const read = await statementApi(child, fixture.reopen(), { disabled });
+      for (const { stream, owner, module, body, expected } of statements) {
+        const result = read(stream, owner, body);
+        if (disabled === 'rewards' || disabled === module) await result.expect(403);
+        else await result.expect(200, { source: 'FIXTURE', statement: expected });
+      }
+    });
+  }
+
+  for (const { stream: missing } of statements) {
+    await t.test(
+      'missing ' + missing + ' history blocks recovery and its statement',
+      async (child) => {
+        const reopen = await fixture.withoutHistory(missing);
+        const read = await statementApi(child, reopen(), { missing });
+        for (const { stream, owner, body, expected } of statements) {
+          const result = read(stream, owner, body);
+          if (stream === missing) await result.expect(403);
+          else await result.expect(200, { source: 'FIXTURE', statement: expected });
+        }
+      },
+    );
+  }
+});
+
 test('round-trips both tenants for the selected owners using pinned binary stdin', async (t) => {
   const { bundle, drill, state } = fixture(t);
   state.replaceAfterCheck = true;
