@@ -1506,6 +1506,7 @@ it.each([
 describe.each([null, policyId])('current offer comparison (policy %s)', (renewalPolicyId) => {
   const toggle = currentComparisonToggle;
   const comparison = { name: 'حق بیمه و فرانشیز دو پیشنهاد در همین دورهٔ پوشش' };
+  const stalePair = { name: 'حق بیمه و فرانشیز دو پیشنهاد در مقایسهٔ قبلی' };
   const high = '9223372036854775807';
   const lower = '9223372036854775806';
   const pair = {
@@ -1600,7 +1601,7 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
   );
 
   it.each(['CHANGED', 'UNAVAILABLE'] as const)(
-    'discards the comparison after %s and a failed refresh, then reviews only fresh terms',
+    'keeps only a stale comparison after %s and a failed refresh, then reviews only fresh terms',
     async (kind) => {
       action.mockResolvedValueOnce({ kind }).mockResolvedValueOnce(freshSecond);
       refreshOffers.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
@@ -1617,6 +1618,12 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
       expect(screen.queryByRole('button', confirm)).toBeNull();
       fireEvent.click(refresh);
       expect(await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/)).toBeVisible();
+      expect(screen.getByText(/این مقایسه به‌روز نیست/)).toBeVisible();
+      const history = screen.getByRole('table', stalePair);
+      expect(history).toHaveTextContent('۵۰۰٬۰۰۰ ریال');
+      expect(history).toHaveTextContent('۵۱۰٬۰۰۰ ریال');
+      expect(history).toHaveTextContent('۱۰٬۰۰۰ ریال کمتر');
+      expect(screen.queryByRole('button', { name: /^انتخاب پیشنهاد/ })).toBeNull();
       expect(screen.queryByText(toggle)).toBeNull();
       expect(screen.queryByRole('radio')).toBeNull();
       expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
@@ -1624,6 +1631,8 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
 
       fireEvent.click(screen.getByRole('button', refreshComparison));
       await screen.findByText(toggle);
+      expect(screen.queryByRole('table', stalePair)).toBeNull();
+      expect(screen.queryByText(/این مقایسه به‌روز نیست/)).toBeNull();
       expect(screen.queryByRole('radio', { checked: true })).toBeNull();
       await chooseFromComparison('sampleB');
       expect(screen.queryByRole('button', confirm)).toBeNull();
@@ -1638,6 +1647,120 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
       expect(sessionStorage).toHaveLength(0);
     },
   );
+
+  it('keeps changed prices and buyer ceilings through refusal, then requires matching fresh terms', async () => {
+    const changed = { ...offer, premiumMinor: '510001', deductibleMinor: '35001' };
+    const latest = { ...offer, premiumMinor: '510002', deductibleMinor: '35002' };
+    function comparisonFor(
+      sampleB: typeof changed,
+      token: string,
+    ): InsuranceActions.ComparisonState {
+      return {
+        kind: 'COMPARISON',
+        quote: {
+          source: 'FIXTURE',
+          window: coverageWindow,
+          offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB },
+        },
+        tokens: { sampleB: token },
+        ...(renewalPolicyId && { current: preview.current }),
+      };
+    }
+    action
+      .mockResolvedValueOnce(freshSecond)
+      .mockResolvedValueOnce({ ...freshSecond, offer: changed })
+      .mockResolvedValueOnce({ ...freshSecond, offer: latest, confirmation: 'latest-confirm' });
+    refreshOffers
+      .mockResolvedValueOnce(comparisonFor(changed, 'changed-b'))
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' })
+      .mockRejectedValueOnce(new Error('private refresh error'))
+      .mockResolvedValueOnce(comparisonFor(latest, 'new-b'))
+      .mockResolvedValueOnce(comparisonFor(latest, 'latest-b'));
+    const { container } = render(page(preview.offers));
+    const submission = (): Element | null =>
+      container.querySelector(`input[name="${SUBMISSION_FIELD}"]`);
+    const noMatch = /هیچ‌یک از پیشنهادهای موجود با سقف‌های واردشده/;
+    setCeiling(premiumLabel, '510000');
+    setCeiling(deductibleLabel, '35000');
+    await chooseFromComparison('sampleB');
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    expect(await screen.findByRole('button', confirm)).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', refreshComparison));
+    expect(await screen.findByText(noMatch)).toBeVisible();
+    expect(submission()).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', refreshComparison));
+    expect(await screen.findByText(/فرم معتبر نیست/)).toBeVisible();
+    expect(screen.getByText(/این مقایسه به‌روز نیست/)).toBeVisible();
+    const history = { name: /تغییر مبالغ در مقایسهٔ قبلی/ };
+    const stale = screen.getByRole('table', history);
+    expect(
+      within(stale)
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual([
+      '۵۱۰٬۰۰۰ ریال',
+      '۵۱۰٬۰۰۱ ریال',
+      '۱ ریال افزایش',
+      '۳۵٬۰۰۰ ریال',
+      '۳۵٬۰۰۱ ریال',
+      '۱ ریال افزایش',
+    ]);
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue('510000');
+    expect(screen.getByRole('textbox', { name: deductibleLabel })).toHaveValue('35000');
+    expect(screen.queryByText(noMatch)).toBeNull();
+    expect(screen.queryByRole('button', usePremium)).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(submission()).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', refreshComparison));
+    expect(await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/)).toBeVisible();
+    expect(screen.queryByText(/private refresh error/)).toBeNull();
+    expect(screen.getByRole('table', history)).toHaveTextContent('۵۱۰٬۰۰۱ ریال');
+    expect(submission()).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', refreshComparison));
+    expect(await screen.findByText(noMatch)).toBeVisible();
+    expect(screen.queryByRole('table', history)).toBeNull();
+    expect(screen.queryByText(/این مقایسه به‌روز نیست/)).toBeNull();
+    if (renewalPolicyId) expect(screen.getByRole('button', usePremium)).toBeEnabled();
+    expect(screen.queryByText(/فرم معتبر نیست/)).toBeNull();
+    setCeiling(premiumLabel, latest.premiumMinor);
+    expect(screen.queryByRole('radio')).toBeNull();
+    setCeiling(deductibleLabel, latest.deductibleMinor);
+    async function selectAndReview(): Promise<void> {
+      const radio = await screen.findByRole('radio', { name: samples.sampleB });
+      expect(radio).not.toBeChecked();
+      fireEvent.click(radio);
+      expect(submission()).toBeNull();
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    }
+    await selectAndReview();
+    expect(await screen.findByText(/اطلاعات بیمه‌نامه یا شرایط پیشنهاد تغییر کرده/)).toBeVisible();
+    expect(submission()).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(screen.getByRole('button', refreshComparison));
+    await selectAndReview();
+    expect(await screen.findByRole('button', confirm)).toBeEnabled();
+    expect(submission()).toHaveValue('latest-confirm');
+    expect(action.mock.calls.slice(1).map((call) => [...call[3]])).toEqual(
+      ['new-b', 'latest-b'].map((token) => [
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, token],
+      ]),
+    );
+    expect(refreshOffers).toHaveBeenCalledTimes(5);
+    for (const [asset, policy, scope, form] of refreshOffers.mock.calls) {
+      expect([asset, policy, scope]).toEqual([review.assetId, renewalPolicyId, 'buyer-org-a']);
+      expect([...form]).toEqual([[CSRF_FIELD, review.csrfToken]]);
+    }
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(sessionStorage).toHaveLength(0);
+  });
 
   it('recovers a request that became pending while comparing instead of starting another review', async () => {
     render(page(preview.offers));
@@ -2048,7 +2171,7 @@ it('keeps expired terms through a failed read and requires a new choice for a sh
 
 it('drops the previous selection and a late comparison when the buyer scope changes', async () => {
   let resolve!: (value: InsuranceActions.ComparisonState) => void;
-  refreshOffers.mockImplementationOnce(
+  refreshOffers.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockImplementationOnce(
     () =>
       new Promise((done) => {
         resolve = done;
@@ -2064,6 +2187,8 @@ it('drops the previous selection and a late comparison when the buyer scope chan
   );
   fireEvent.click(screen.getByRole('button', reviewSecond));
   fireEvent.click(await screen.findByRole('button', refreshComparison));
+  expect(await screen.findByText(/این مقایسه به‌روز نیست/)).toBeVisible();
+  fireEvent.click(screen.getByRole('button', refreshComparison));
   expect(screen.getByRole('status')).toHaveTextContent(/در حال دریافت پیشنهادهای تازه/);
   expect(screen.getByRole('region', { name: 'مقایسه با انتخاب قبلی' })).toHaveTextContent(
     formatMoney(freshSecond.offer.premiumMinor),
@@ -2149,7 +2274,7 @@ it.each(['before', 'during'])(
 it('compares the reviewed renewal fixture at confirmation and requires fresh selection', async () => {
   const comparisonHref = '/assets/AST-TEST?renewalPolicyId=INS-TEST#insurance-quotes';
   const updated = { ...offer, premiumMinor: '510002', deductibleMinor: '0' };
-  refreshOffers.mockResolvedValueOnce({
+  refreshOffers.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce({
     kind: 'COMPARISON',
     quote: {
       source: 'FIXTURE',
@@ -2200,9 +2325,17 @@ it('compares the reviewed renewal fixture at confirmation and requires fresh sel
   expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
   expect(sessionStorage.length).toBe(0);
   fireEvent.click(screen.getByRole('button', refreshComparison));
+  const retained = await screen.findByRole('table', { name: /تغییر مبالغ در مقایسهٔ قبلی/ });
+  expect(screen.getByText(/این مقایسه به‌روز نیست/)).toBeVisible();
+  expect(retained).toHaveTextContent('۵۱۰٬۰۰۱ ریال');
+  expect(retained).toHaveTextContent('۳۵٬۰۰۰ ریال کاهش');
+  expect(screen.queryByRole('button', confirm)).toBeNull();
+  expect(screen.queryByRole('radio')).toBeNull();
+  fireEvent.click(screen.getByRole('button', refreshComparison));
   const freshTable = await screen.findByRole('table', {
     name: /مقایسهٔ انتخاب قبلی با پیشنهاد تازهٔ/,
   });
+  expect(retained).not.toBeInTheDocument();
   expect(freshTable).toHaveTextContent('۵۱۰٬۰۰۰ ریال');
   expect(freshTable).toHaveTextContent('۵۱۰٬۰۰۲ ریال');
   expect(freshTable).toHaveTextContent('۲ ریال افزایش');
