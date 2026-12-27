@@ -44,7 +44,7 @@ export const holdNotices = (['RELEASED', 'REFUNDED'] as const).map((resolution) 
   title:
     resolution === 'RELEASED'
       ? 'وجه رزروشدهٔ کیف پول آزاد شد'
-      : 'وجه رزروشده به موجودی کیف پول بازگشت',
+      : 'رزرو وجه در کیف پول سازمان پایان یافت',
   body: 'جزئیات را در کیف پول سازمان ببینید. این اعلان تسویهٔ بانکی را تأیید نمی‌کند.',
   actionPath: '/wallet',
 }));

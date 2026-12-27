@@ -48,6 +48,7 @@ import { decideIntake, type IntentInput } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import type { PrismaService } from '../prisma/prisma.service';
 import { ResolutionWorker } from '../resolution/resolution.worker';
+import { renderInApp } from '../rules/render';
 import { INSPECTION_EXPIRING_RULE, rulesForProfile, subscribedTopics } from '../rules/rules';
 import { LeaseLostError, NotificationRepository } from './notification.repository';
 
@@ -338,6 +339,53 @@ describe('notification dedupe window', () => {
       db.close();
     }
   });
+
+  it.each([
+    ['refunded', 'بازپرداخت شبیه‌سازی‌شده انجام شد'],
+    ['declined', 'بازپرداخت شبیه‌سازی‌شده ناموفق بود'],
+  ] as const)(
+    'keeps the PAY_ hold notice neutral and separate from the %s outcome on replay',
+    async (outcome, paymentTitle) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        const { repository, create } = dedupeRepository(db, () => start);
+        const organizationId = 'ORG-ONE';
+        const notice = holdNotices.find(({ resolution }) => resolution === 'REFUNDED')!;
+        const hold = notice.createEvent(organizationId);
+        expect(hold.payload.reference).toMatch(/^PAY_/);
+        const payment = refundEvents(organizationId, hold.payload.reference!)[outcome];
+        payment.payload.walletId = hold.payload.walletId;
+        payment.payload.amountMinor = hold.payload.amountMinor;
+        const notices = [
+          { event: hold, title: notice.title, context: { resolution: 'REFUNDED' } },
+          { event: payment, title: paymentTitle, context: {} },
+        ];
+        // The payment and wallet hold travel on different streams.
+        if (outcome === 'declined') notices.reverse();
+        for (const { event, title, context } of notices) {
+          await expect(
+            ingestFinance(repository, { ...event, tenantId: 'ORG-TWO' }),
+          ).rejects.toMatchObject({
+            reason: 'TENANT_MISMATCH',
+          });
+          const decision = decideIntake(event, economicSource, financeRules);
+          if (decision.kind !== 'INTENT') throw new Error('Expected a finance intent');
+          expect(decision.intent.contextData).toEqual(context);
+          const rendered = renderInApp(decision.rule.template, decision.intent.contextData);
+          expect(rendered).toMatchObject({ title, actionPath: '/wallet' });
+          expectPrivateFinanceNotice(rendered, hold);
+          expect((await repository.ingest(decision.intent, 1)).kind).toBe('CREATED');
+        }
+        for (const { event } of notices) {
+          expect(await ingestFinance(repository, event)).toBe('DUPLICATE_EVENT');
+          expect(await ingestFinance(repository, { ...event, eventId: ulid() })).toBe('DEDUPED');
+        }
+        expect(create).toHaveBeenCalledTimes(2);
+      } finally {
+        db.close();
+      }
+    },
+  );
 
   it('discards a late reservation only for the hold that was already released', async () => {
     const db = new DatabaseSync(':memory:');
