@@ -62,6 +62,7 @@ import {
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
   type PersonalPurchaseHistory,
+  type PersonalPurchaseHistoryRequest,
   type PersonalPurchaseStatement,
   PurchasePostingSimulation,
   purchaseStatementRoles,
@@ -1199,7 +1200,7 @@ export class RewardService {
     return this.personalFixture('parts').myStatement(orderId);
   }
 
-  myPurchaseHistory(request: unknown): PersonalPurchaseHistory {
+  myPurchaseHistory(request: PersonalPurchaseHistoryRequest): PersonalPurchaseHistory {
     return this.personalFixture('parts').myHistory(request);
   }
 

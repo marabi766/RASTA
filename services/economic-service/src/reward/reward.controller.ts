@@ -438,6 +438,12 @@ export class RewardController {
       additionalProperties: false,
       properties: {
         cursor: { type: 'string', description: 'Last order ID from this buyer’s page (ORD_…)' },
+        compensatedOnly: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Only include purchases with a verified negative points offset, in original posting order. Keep this filter when following nextCursor. The cursor must belong to the selected history.',
+        },
         sortDir: {
           type: 'string',
           enum: personalPurchaseHistoryRequest.shape.sortDir.unwrap().options,
