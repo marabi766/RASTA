@@ -29,6 +29,7 @@ import {
   submitInsuranceReview,
   submitPolicyVerification,
   submitPolicyVerifications,
+  submitReceiptPolicies,
   type ComparisonState,
   type VerificationResults,
   type VerificationState,
@@ -46,6 +47,7 @@ jest.mock('./insurance-actions', () => ({
   submitInsuranceReview: jest.fn(),
   submitPolicyVerification: jest.fn(),
   submitPolicyVerifications: jest.fn(),
+  submitReceiptPolicies: jest.fn(),
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/demo-mode', () => ({ fetchDemoMode: async () => false }));
@@ -4351,8 +4353,31 @@ describe('fixture comparison', () => {
   });
 
   it.each([null, renewal.id])(
-    'clears a directly verified receipt when switching offers (policy %s)',
+    'follows a verified receipt to independent policy records and clears them on offer change (policy %s)',
     async (renewalPolicyId) => {
+      const read = jest
+        .mocked(submitReceiptPolicies)
+        .mockReset()
+        .mockResolvedValueOnce({
+          kind: 'POLICIES',
+          historyHref: '/assets/current?ctx=buyer#policies',
+          policies: [
+            {
+              insurerName: 'بیمهٔ نخست',
+              policyNumber: 'NEW-15',
+              href: '/assets/current?ctx=buyer&policyFocus=policy-abc#policy-abc',
+              status: 'ACTIVE',
+              issuance: 'ISSUED',
+            },
+            {
+              insurerName: 'بیمهٔ دوم',
+              policyNumber: 'NEW-16',
+              href: '/assets/current?ctx=buyer&policyFocus=policy-def#policy-def',
+              status: 'CANCELLED',
+              issuance: 'REVOKED',
+            },
+          ],
+        });
       const terms = {
         sample: 'sampleA',
         window: bothAvailable.window,
@@ -4390,13 +4415,50 @@ describe('fixture comparison', () => {
       );
       fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
       fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
-      fireEvent.click(await section.findByRole('button', { name: /تأیید شبیه‌سازی/ }));
+      const confirm = await section.findByRole('button', { name: /تأیید شبیه‌سازی/ });
+      const lookup = { name: 'بررسی سوابق و مدرک صدور' };
+      expect(section.queryByRole('button', lookup)).toBeNull();
+      fireEvent.click(confirm);
       expect(
         await section.findByRole('heading', { name: 'رسید شبیه‌سازی بیمه‌گر نمونهٔ الف' }),
       ).toBeVisible();
-      expect(section.queryByRole('button')).toBeNull();
+      const button = section.getByRole('button', lookup);
+      expect(section.getAllByRole('button')).toEqual([button]);
+      expect(read).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      const first = await section.findByRole('link', { name: /NEW-15/ });
+      expect(first).toHaveAttribute(
+        'href',
+        '/assets/current?ctx=buyer&policyFocus=policy-abc#policy-abc',
+      );
+      expect(first.closest('li')).toHaveTextContent(
+        'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.',
+      );
+      const second = section.getByRole('link', { name: /NEW-16/ });
+      expect(second).toHaveAttribute(
+        'href',
+        '/assets/current?ctx=buyer&policyFocus=policy-def#policy-def',
+      );
+      expect(second.closest('li')).toHaveTextContent('لغوشده');
+      expect(second.closest('li')).toHaveTextContent(
+        'طبق مدرک آفلاین، صدور این بیمه‌نامه لغو شده است.',
+      );
+      expect(section.getByText(/اعتبار فعلی پوشش را ثابت نمی‌کند/)).toBeVisible();
+      expect(section.getByText(/هیچ پرداختی انجام نشد/)).toBeVisible();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledWith(
+        review.assetId,
+        renewalPolicyId,
+        'verified-lookup',
+        expect.any(FormData),
+      );
+      expect(Array.from(read.mock.calls[0]![3].entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+      ]);
       fireEvent.click(section.getByRole('radio', { checked: false }));
       expect(section.queryByText(/^رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
+      expect(section.queryByRole('button', lookup)).toBeNull();
+      expect(section.queryByRole('link', { name: /NEW-15|NEW-16/ })).toBeNull();
       expect(action).toHaveBeenCalledTimes(2);
     },
   );
@@ -4455,7 +4517,9 @@ describe('fixture comparison', () => {
         const heading = await section.findByRole('heading', { name: `رسید شبیه‌سازی ${label}` });
         expect(heading).toBeVisible();
         const receipt = within(heading.parentElement!);
-        expect(receipt.queryByRole('button')).toBeNull();
+        expect(receipt.getAllByRole('button')).toEqual([
+          receipt.getByRole('button', { name: 'بررسی سوابق و مدرک صدور' }),
+        ]);
         expect(section.getByText(disclaimer)).toBeVisible();
         expect(section.getByText(/پوشش پیشنهادی .*شخص ثالث/)).toBeVisible();
         expect(receipt.getByText(formatJalaliDateTime(terms.window.validFrom))).toBeVisible();
@@ -4474,7 +4538,10 @@ describe('fixture comparison', () => {
         expect(section.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' })).toBeVisible();
       } else {
         const back = section.getByRole('button', { name: 'بازگشت به انتخاب پیشنهاد' });
-        expect(section.getAllByRole('button')).toEqual([back]);
+        expect(section.getAllByRole('button')).toEqual([
+          section.getByRole('button', { name: 'بررسی سوابق و مدرک صدور' }),
+          back,
+        ]);
         fireEvent.click(back);
         const other = sample === 'sampleA' ? 'بیمه‌گر نمونهٔ ب' : 'بیمه‌گر نمونهٔ الف';
         fireEvent.click(section.getByRole('radio', { checked: false, name: other }));
@@ -5767,9 +5834,12 @@ describe('fixture comparison', () => {
     });
     expect(heading).toBeInTheDocument();
     expect(section.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeInTheDocument();
-    expect(within(heading.parentElement!).queryByRole('button')).toBeNull();
+    const receipt = within(heading.parentElement!);
+    const lookup = receipt.getByRole('button', { name: 'بررسی سوابق و مدرک صدور' });
+    expect(receipt.getAllByRole('button')).toEqual([lookup]);
     const back = section.getByRole('button', { name: 'بازگشت به انتخاب پیشنهاد' });
     expect(section.getAllByRole('button')).toEqual([
+      lookup,
       section.getByRole('button', { name: 'استفاده از حق بیمهٔ فعلی به‌عنوان سقف' }),
       section.getByRole('button', { name: 'پاک کردن سقف حق بیمه' }),
       back,

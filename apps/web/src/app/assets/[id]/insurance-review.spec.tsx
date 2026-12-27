@@ -21,6 +21,7 @@ import {
   submitInsuranceReview,
   submitNewSaleRecovery,
   submitPolicyVerification,
+  submitReceiptPolicies,
   submitRenewalRecovery,
 } from './insurance-actions';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
@@ -30,6 +31,7 @@ jest.mock('./insurance-actions', () => ({
   submitInsuranceReview: jest.fn(),
   submitNewSaleRecovery: jest.fn(),
   submitPolicyVerification: jest.fn(),
+  submitReceiptPolicies: jest.fn(),
   submitRenewalRecovery: jest.fn(),
 }));
 jest.mock('@/server/asset-records', () => ({
@@ -46,6 +48,9 @@ jest.mock('@/server/csrf', () => ({ verifyCsrf: jest.fn() }));
 jest.mock('@/server/page-context', () => ({ pageContext: jest.fn() }));
 
 const action = jest.mocked(submitInsuranceReview);
+const readPolicies = jest.mocked(submitReceiptPolicies);
+const policyLookup = { name: 'بررسی سوابق و مدرک صدور' };
+const policyHistory = { name: 'مشاهدهٔ همهٔ سوابق بیمهٔ این دارایی' };
 const refreshOffers = jest.mocked(refreshInsuranceComparison);
 const refreshComparison = { name: 'دریافت پیشنهادهای تازه برای مقایسه' };
 function reviewCall(index: number): Parameters<typeof submitInsuranceReview> {
@@ -115,6 +120,7 @@ function setCeiling(name: string, value: string): void {
   fireEvent.change(screen.getByRole('textbox', { name }), { target: { value } });
 }
 function expectNoReceipt(renewalPolicyId: string | null): void {
+  expect(screen.queryByRole('button', policyLookup)).toBeNull();
   expect(screen.queryByRole('group', proposedPeriods)).toBeNull();
   expect(screen.queryByRole('group', renewalComparison)).toBeNull();
   expect(screen.queryByRole('table', receiptComparison)).toBeNull();
@@ -187,6 +193,7 @@ beforeEach(() => {
   action.mockReset();
   refreshOffers.mockReset();
   verifyPolicy.mockReset();
+  readPolicies.mockReset();
   jest.mocked(submitNewSaleRecovery).mockReset();
   jest.mocked(submitRenewalRecovery).mockReset();
   sessionStorage.clear();
@@ -205,6 +212,58 @@ describe('new sale after losing the tab receipt', () => {
     offer: { ...offer, premiumMinor: '9223372036854775806' },
   } as const;
   const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
+
+  it('rechecks independent evidence from a recovered receipt without keeping stale links or dispatching', async () => {
+    recovery.mockResolvedValueOnce(receipt);
+    let finish!: (value: InsuranceActions.ReceiptPoliciesState) => void;
+    readPolicies
+      .mockResolvedValueOnce({
+        kind: 'POLICIES',
+        historyHref: '/assets/current?ctx=buyer#policies',
+        policies: [
+          {
+            insurerName: 'بیمهٔ نمونه',
+            policyNumber: 'HISTORY-17',
+            status: 'EXPIRED',
+            issuance: 'UNAVAILABLE',
+            href: '/assets/current?ctx=buyer#policy-match',
+          },
+        ],
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new Error('private upstream details'));
+    render(salePage(preview.offers, false));
+    fireEvent.click(screen.getByText('رسید خرید قبلی بیمه را ندارم'));
+    fireEvent.click(await screen.findByRole('button', lookup));
+    const check = await screen.findByRole('button', policyLookup);
+    expect(readPolicies).not.toHaveBeenCalled();
+    fireEvent.click(check);
+    const link = await screen.findByRole('link', { name: /HISTORY-17/ });
+    expect(link.closest('li')).toHaveTextContent('منقضی');
+    expect(link.closest('li')).toHaveTextContent('مدرک معتبری برای بررسی صدور در دسترس نیست.');
+    expect(screen.getByRole('link', policyHistory)).toBeVisible();
+    expect(sessionStorage.length).toBe(0);
+    fireEvent.click(check);
+    expect(check).toBeDisabled();
+    expect(check).toHaveAttribute('aria-busy', 'true');
+    expect(screen.queryByRole('link', policyHistory)).toBeNull();
+    expect(screen.queryByText('HISTORY-17')).toBeNull();
+    await act(async () => finish({ kind: 'REFUSED', reason: 'CSRF' }));
+    expect(screen.getByText('فرم معتبر نیست. صفحه را تازه کنید.')).toBeVisible();
+    fireEvent.click(check);
+    expect(await screen.findByText(/بررسی سوابق ممکن نشد/)).toBeVisible();
+    expect(screen.queryByText(/private upstream details|HISTORY-17|verified-lookup/)).toBeNull();
+    expect(screen.queryByRole('link', policyHistory)).toBeNull();
+    expect(screen.getByRole('heading', heading)).toBeVisible();
+    expect(readPolicies).toHaveBeenCalledTimes(3);
+    expect(recovery).toHaveBeenCalledTimes(1);
+    expect(action).not.toHaveBeenCalled();
+  });
 
   it('keeps recovery separate from the direct offer and only looks up after explicit consent', async () => {
     recovery.mockResolvedValueOnce(receipt);
@@ -3651,6 +3710,24 @@ it.each([
     expect(screen.getByText(/حق بیمهٔ نمونه ۵۱۰٬۰۰۰ ریال/)).toBeVisible();
     expect(sessionStorage.getItem(slot)).toBeNull();
     expectReceiptRecord(renewalPolicyId);
+    readPolicies.mockResolvedValueOnce({
+      kind: 'POLICIES',
+      historyHref: '/assets/current?ctx=buyer#policies',
+      policies: [],
+    });
+    fireEvent.click(screen.getByRole('button', policyLookup));
+    expect(await screen.findByRole('link', policyHistory)).toHaveAttribute(
+      'href',
+      '/assets/current?ctx=buyer#policies',
+    );
+    expect(screen.getByText(/بیمه‌نامه‌ای با نوع پوشش و دورهٔ روی رسید پیدا نشد/)).toBeVisible();
+    expect(readPolicies).toHaveBeenCalledTimes(1);
+    expect(readPolicies).toHaveBeenCalledWith(
+      review.assetId,
+      renewalPolicyId,
+      'verified-lookup',
+      expect.any(FormData),
+    );
     expect(action).toHaveBeenCalledTimes(4);
     expect(action.mock.calls[1]?.[3].get(SUBMISSION_FIELD)).toBe('dispatch');
     expect(Array.from(reviewCall(1)[3].entries())).toEqual([
@@ -3672,6 +3749,8 @@ it.each([
       />,
     );
     expect(screen.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+    expect(screen.queryByRole('link', policyHistory)).toBeNull();
+    expect(screen.queryByRole('button', policyLookup)).toBeNull();
   },
 );
 
@@ -4168,10 +4247,29 @@ describe('saved renewal simulation against its source policy', () => {
       'هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد. بیمه‌نامهٔ فعلی تمدید نشد.',
     );
     expect(recovery).toHaveBeenCalledWith(review.assetId, source.id, expect.any(FormData));
-    expect(comparison.getAllByRole('button')).toEqual([comparison.getByRole('button', lookup)]);
+    const check = comparison.getByRole('button', policyLookup);
+    expect(comparison.getAllByRole('button')).toEqual([
+      comparison.getByRole('button', lookup),
+      check,
+    ]);
+    readPolicies.mockResolvedValueOnce({
+      kind: 'POLICIES',
+      historyHref: '/assets/current?ctx=buyer#policies',
+      policies: [],
+    });
+    fireEvent.click(check);
+    expect(await comparison.findByRole('link', policyHistory)).toBeVisible();
+    expect(readPolicies).toHaveBeenCalledTimes(1);
+    expect(readPolicies).toHaveBeenCalledWith(
+      review.assetId,
+      source.id,
+      receipt.policyLookup,
+      expect.any(FormData),
+    );
     view.rerender(page(source.validTo, '1000', false, 'new-scope'));
     expect(comparison.queryByText(/رسید شبیه‌سازی/)).toBeNull();
     expect(comparison.queryByRole('link', renewalRecord)).toBeNull();
+    expect(comparison.queryByRole('link', policyHistory)).toBeNull();
     expect(recovery).toHaveBeenCalledTimes(1);
     expect(sessionStorage).toHaveLength(0);
     expect(action).not.toHaveBeenCalled();
