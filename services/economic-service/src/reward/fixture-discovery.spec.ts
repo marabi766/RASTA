@@ -22,6 +22,7 @@ import { WalletService } from '../wallet/wallet.service';
 import { RewardFixtureJournal } from './fixture-journal';
 import {
   type FixtureEnv,
+  type FixtureHistoryScan,
   type LocalRecoveryResult,
   recoverPendingFixtures,
   RewardFixtureRecovery,
@@ -327,9 +328,10 @@ describe('bounded local reward recovery after restart', () => {
     function expectStatements(
       service: RewardService,
       net: { purchase: number; issuance: number },
+      sources = rows,
     ): void {
       runWithContext(owner, () => {
-        for (const { purchase, award } of rows) {
+        for (const { purchase, award } of sources) {
           expect(service.myPurchaseStatement(purchase.orderId)).toStrictEqual({
             originalPoints: String(points),
             compensationPoints: String(net.purchase - points),
@@ -352,6 +354,20 @@ describe('bounded local reward recovery after restart', () => {
       expect(() => service.myIssuanceHistory({})).toThrow(forbidden);
     }
 
+    function expectPrivateReads(service: RewardService): void {
+      runWithContext(owner, () => {
+        expect(service.myPurchaseHistory({}).items).toHaveLength(rows.length);
+        expect(service.myIssuanceHistory({}).history).toHaveLength(rows.length);
+      });
+      runWithContext({ ...owner, userId: 'USR-TEST-PEER' }, () => {
+        expect(service.myPurchaseStatement(rows[0].purchase.orderId)).toBeNull();
+        expect(service.myIssuanceStatement(rows[0].award.issuanceId)).toBeNull();
+        expect(service.myPurchaseHistory({}).items).toEqual([]);
+        expect(service.myIssuanceHistory({}).history).toEqual([]);
+      });
+      runWithContext({ ...owner, organizationId: other }, () => expectDenied(service));
+    }
+
     it('opens drained statements on a fresh service without scanning or sharing them', async () => {
       const delivered = await deliver();
       const before = saved();
@@ -364,17 +380,7 @@ describe('bounded local reward recovery after restart', () => {
       );
       expect(result).toStrictEqual(idle);
       expectStatements(service, { purchase: points, issuance: points });
-      runWithContext(owner, () => {
-        expect(service.myPurchaseHistory({}).items).toHaveLength(rows.length);
-        expect(service.myIssuanceHistory({}).history).toHaveLength(rows.length);
-      });
-      runWithContext({ ...owner, userId: 'USR-TEST-PEER' }, () => {
-        expect(service.myPurchaseStatement(rows[0].purchase.orderId)).toBeNull();
-        expect(service.myIssuanceStatement(rows[0].award.issuanceId)).toBeNull();
-        expect(service.myPurchaseHistory({}).items).toEqual([]);
-        expect(service.myIssuanceHistory({}).history).toEqual([]);
-      });
-      runWithContext({ ...owner, organizationId: other }, () => expectDenied(service));
+      expectPrivateReads(service);
       expect(saved()).toEqual(before);
       expect(discover).toHaveBeenCalledTimes(1);
       expect(fresh.query).not.toHaveBeenCalled();
@@ -392,13 +398,66 @@ describe('bounded local reward recovery after restart', () => {
       expectReversedOnce(delivered);
     });
 
-    it('does not install readers after invalid, unavailable or failed startup', async () => {
+    it('restarts from drained postings and exposes only committed offline reversals across pages', async () => {
+      const fixture = await deliver();
+      expect(saved().pending).toBeNull();
+      const restart = async (request: FixtureHistoryScan) => {
+        const store = open();
+        const recovery = runWithContext(system, () =>
+          reopen(fixture, new RewardFixtureJournal(store, env)),
+        );
+        if (!recovery) throw new Error('Missing fixture recovery');
+        const service = await worker(recovery);
+        const discover = jest.spyOn(store, 'recoveryCandidate');
+        const result = await runWithContext(system, () =>
+          service.restartLocalFixtures(store, 1, request, readersFor(fixture)),
+        );
+        return { service, result, discover };
+      };
+
+      const first = await restart(scan);
+      expect(first.result).toStrictEqual(stopped('BUDGET_EXHAUSTED'));
+      const paused = saved();
+      expect(paused.pending).toEqual(expect.any(String));
+      const queries = fixture.query.mock.calls.length;
+      expectStatements(first.service, { purchase: 0, issuance: 0 }, rows.slice(0, 1));
+      expectStatements(first.service, { purchase: points, issuance: points }, rows.slice(1));
+      expectPrivateReads(first.service);
+      expect(first.discover).toHaveBeenCalledTimes(1);
+      expect(fixture.query).toHaveBeenCalledTimes(queries);
+      expect(fixture.readIssuance.mock.calls).toEqual([[organizationId, rows[0].award.issuanceId]]);
+      expect(saved()).toEqual(paused);
+
+      // The persisted scan must finish at its original cutoff, even on a new worker.
+      const second = await restart({ asOf: beforeReversal });
+      expect(second.result).toStrictEqual(stopped('EXHAUSTED'));
+      const finished = saved();
+      expect(finished.pending).toBeNull();
+      expectStatements(second.service, { purchase: 0, issuance: 0 });
+      expectStatements(first.service, { purchase: 0, issuance: 0 });
+      expectPrivateReads(second.service);
+      expect(second.discover).toHaveBeenCalledTimes(1);
+      expect(fixture.readIssuance.mock.calls).toEqual(
+        rows.map(({ award }) => [organizationId, award.issuanceId]),
+      );
+
+      const repeated = await restart({ asOf });
+      expect(repeated.result).toStrictEqual(stopped('EXHAUSTED'));
+      expectStatements(repeated.service, { purchase: 0, issuance: 0 });
+      expect(saved()).toEqual(finished);
+      expect(fixture.resolveSettlement).toHaveBeenCalledTimes(rows.length);
+      expectReversedOnce(fixture);
+    });
+
+    it.each(['startup', 'restart'])('keeps readers closed on failed %s', async (operation) => {
       const fixture = await deliver();
       const service = await worker(fixture.recovery);
       const store = open();
       const startup = (budget: number) =>
         runWithContext(system, () =>
-          service.startLocalFixtures(store, budget, readersFor(fixture)),
+          operation === 'restart'
+            ? service.restartLocalFixtures(store, budget, scan, readersFor(fixture))
+            : service.startLocalFixtures(store, budget, readersFor(fixture)),
         );
       runWithContext(system, () => {
         const journal = new RewardFixtureJournal(store, env);
@@ -527,9 +586,14 @@ describe('bounded local reward recovery after restart', () => {
       expectReversedOnce(fixture);
     });
 
-    it.each(['purchase', 'issuance'])(
-      'resumes only the interrupted %s history after the local worker restarts',
-      async (stream) => {
+    it.each([
+      ['purchase', 'startup'],
+      ['issuance', 'startup'],
+      ['purchase', 'restart'],
+      ['issuance', 'restart'],
+    ])(
+      'resumes only the interrupted %s history at its saved cutoff on local %s',
+      async (stream, operation) => {
         const fixture = await deliver();
         const service = await worker(fixture.recovery);
         const store = open();
@@ -549,9 +613,12 @@ describe('bounded local reward recovery after restart', () => {
           const recovery = reopen(fixture, new RewardFixtureJournal(reopened, env));
           if (!recovery) throw new Error('Missing fixture recovery');
           const restarted = await worker(recovery);
-          expect(
-            await restarted.startLocalFixtures(reopened, 1, readersFor(fixture)),
-          ).toStrictEqual(stopped('EXHAUSTED'));
+          const readers = readersFor(fixture);
+          const result =
+            operation === 'restart'
+              ? await restarted.restartLocalFixtures(reopened, 1, { asOf: beforeReversal }, readers)
+              : await restarted.startLocalFixtures(reopened, 1, readers);
+          expect(result).toStrictEqual(stopped('EXHAUSTED'));
           expect(await restarted.resumePendingFixtures(reopened, 1)).toStrictEqual(idle);
           expectStatements(restarted, { purchase: 0, issuance: 0 });
           expect(sibling).not.toHaveBeenCalled();
@@ -787,15 +854,19 @@ describe('bounded local reward recovery after restart', () => {
     });
 
     it('rejects invalid scan inputs before discovering even a pending delivery', async () => {
-      const { batch, recovery } = missedAwards();
+      const fixture = missedAwards();
+      const { batch, recovery } = fixture;
       const service = await worker(recovery);
       const store = open();
+      const readers = readersFor(fixture);
       const discover = jest.spyOn(store, 'recoveryCandidate');
       await inScope(organizationId, async () => {
         expect(new RewardFixtureJournal(store, env).stage(batch, asOf)).toBe(true);
         const before = saved();
         // @ts-expect-error A JavaScript caller may omit the required scan.
         expect(await service.reconcilePostedFixtures(store, 1)).toBeNull();
+        // @ts-expect-error A missing scan must not fall back to ordinary startup.
+        expect(await service.restartLocalFixtures(store, 1, undefined, readers)).toBeNull();
         for (const invalid of [
           { asOf: new Date(NaN) },
           { ...scan, purchaseLimit: 0 },
@@ -803,14 +874,17 @@ describe('bounded local reward recovery after restart', () => {
           { ...scan, organizationId: other },
         ]) {
           expect(await service.reconcilePostedFixtures(store, 1, invalid)).toBeNull();
+          expect(await service.restartLocalFixtures(store, 1, invalid, readers)).toBeNull();
         }
         expect(await service.reconcilePostedFixtures(store, 11, scan)).toBeNull();
+        expect(await service.restartLocalFixtures(store, 11, scan, readers)).toBeNull();
         expect(discover).not.toHaveBeenCalled();
+        runWithContext(owner, () => expectDenied(service));
         expect(saved()).toEqual(before);
       });
     });
 
-    it.each(['startup', 'resume', 'reconcile'])(
+    it.each(['startup', 'restart', 'resume', 'reconcile'])(
       'refuses production, missing providers and unauthorized workers before %s',
       async (operation) => {
         const fixture = missedAwards();
@@ -819,6 +893,8 @@ describe('bounded local reward recovery after restart', () => {
         const pass = (service: RewardService, maxPages = 1) => {
           if (operation === 'startup')
             return service.startLocalFixtures(store, maxPages, readersFor(fixture));
+          if (operation === 'restart')
+            return service.restartLocalFixtures(store, maxPages, scan, readersFor(fixture));
           return operation === 'resume'
             ? service.resumePendingFixtures(store, maxPages)
             : service.reconcilePostedFixtures(store, maxPages, scan);
