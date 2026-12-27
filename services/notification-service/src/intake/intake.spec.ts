@@ -3,6 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import {
   participationRuleChanged,
+  recognitionRuleChanged,
   rewardGranted,
   rewardLevelChanged,
   rewardRuleChanged,
@@ -459,18 +460,32 @@ describe('reward rule receipts', () => {
   });
 });
 
-describe('participation rule receipts', () => {
+describe.each([
+  {
+    event: participationRuleChanged('ORG-ONE', 'USR-ONE', 2),
+    prefix: 'PRL_',
+    ruleKey: 'reward.participation-rule-changed',
+    title: 'رسید ثبت قاعدهٔ مشارکت',
+    body: 'نسخهٔ جدید قاعدهٔ امتیاز مشارکت ثبت شد.',
+  },
+  {
+    event: recognitionRuleChanged('ORG-ONE', 'USR-ONE', 2),
+    prefix: 'RCR_',
+    ruleKey: 'reward.recognition-rule-changed',
+    title: 'رسید ثبت قاعدهٔ سطح و نشان‌ها',
+    body: 'نسخهٔ جدید قاعدهٔ سطح و نشان‌ها ثبت شد.',
+  },
+])('$event.eventName receipts', ({ event, prefix, ruleKey, title, body }) => {
   const rules = rulesForProfile(
     parseProvinceProfile({ provinceId: 'example', modules: ['rewards'] }),
   );
   const source = { topic: 'rasta.economic.v1', partition: 0 };
-  const event = participationRuleChanged('ORG-ONE', 'USR-ONE', 2);
   const { payload } = event;
   const { after } = payload;
 
   it('keeps only the acting tenant, rule and actor for a static private receipt', () => {
     const decision = decideIntake(event, source, rules);
-    if (decision.kind !== 'INTENT') throw new Error('Expected a participation receipt');
+    if (decision.kind !== 'INTENT') throw new Error('Expected a rule receipt');
     const { intent, rule } = decision;
     expect(rule.payloadSchema.parse(event)).toEqual({
       organizationId: 'ORG-ONE',
@@ -479,14 +494,15 @@ describe('participation rule receipts', () => {
     });
     expect(intent).toMatchObject({
       organizationId: 'ORG-ONE',
-      ruleKey: 'reward.participation-rule-changed',
+      ruleKey,
+      subjectType: event.aggregateType,
       sourcePartitionKey: payload.ruleId,
       subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
     expect(intent.contextData).toEqual({});
     expect(renderInApp(rule.template, intent.contextData)).toEqual({
-      title: 'رسید ثبت قاعدهٔ مشارکت',
-      body: 'نسخهٔ جدید قاعدهٔ امتیاز مشارکت ثبت شد.',
+      title,
+      body,
       actionPath: '/rewards/rules',
     });
     const matches = rule.matchesRecipient!;
@@ -496,7 +512,7 @@ describe('participation rule receipts', () => {
       false,
     );
     expect(
-      matches({ ...intent, sourcePartitionKey: 'PRL_' + ulid() }, 'USR-ONE', ['SYSTEM_ADMIN']),
+      matches({ ...intent, sourcePartitionKey: prefix + ulid() }, 'USR-ONE', ['SYSTEM_ADMIN']),
     ).toBe(false);
   });
 
@@ -510,8 +526,8 @@ describe('participation rule receipts', () => {
     { producer: 'other-service' },
     { eventVersion: 2 },
     { aggregateType: 'RewardRule' },
-    { aggregateId: 'PRL_' + ulid() },
-    { streamKey: 'PRL_' + ulid() },
+    { aggregateId: prefix + ulid() },
+    { streamKey: prefix + ulid() },
     { streamSeq: undefined },
     { streamSeq: 0 },
   ] as const)('rejects missing or inconsistent provenance %#', (overrides) => {
@@ -527,22 +543,53 @@ describe('participation rule receipts', () => {
   it.each([
     { organizationId: 'ORG-TWO' },
     { after: { ...after, organizationId: 'ORG-TWO' } },
+    { before: { ...payload.before, organizationId: 'ORG-TWO' } },
+    { changedBy: undefined },
     { changedBy: 'USR-TWO' },
     { changedAt: 'private-date' },
-    { ruleId: 'PRL_private-rule' },
+    { ruleId: prefix + 'private-rule' },
     { change: 'UPDATED' },
     { before: null },
     { before: after },
-    { after: { ...after, windowDays: 0 } },
-    { after: { ...after, contributions: [] } },
-    { after: { ...after, contributions: [{ ...after.contributions[0], weight: -98765 }] } },
+    ...('contributions' in after
+      ? [
+          { after: { ...after, windowDays: 0 } },
+          { after: { ...after, contributions: [] } },
+          { after: { ...after, contributions: [{ ...after.contributions[0], weight: -98765 }] } },
+        ]
+      : [
+          { after: { ...after, basis: 'private-basis' } },
+          { after: { ...after, levels: [], badges: [] } },
+          { after: { ...after, levels: [{ ...after.levels[0], rank: 0 }] } },
+          { after: { ...after, badges: [{ ...after.badges[0], threshold: -76543 }] } },
+          { after: { ...after, levels: [{ ...after.levels[0], organizationId: 'ORG-TWO' }] } },
+        ]),
   ])('refuses substituted or malformed snapshots without disclosing terms %#', (fields) => {
     const decide = (): unknown =>
       decideIntake({ ...event, payload: { ...payload, ...fields } }, source, rules);
     expect(decide).toThrow(POISON_REASONS.PAYLOAD_INVALID);
-    expect(decide).not.toThrow(/private-|98765|76543|ORDER_COMPLETED|USR-ONE|USR-TWO|ORG-TWO/);
+    expect(decide).not.toThrow(
+      /private-|98765|76543|ORDER_COMPLETED|PRIVATE_BADGE|USR-ONE|USR-TWO|ORG-TWO/,
+    );
   });
 });
+
+it.each(['levels', 'badges'] as const)(
+  'accepts the first unlabelled recognition version without %s',
+  (empty) => {
+    const event = recognitionRuleChanged('ORG-ONE', 'USR-ONE', 1);
+    const after = { ...event.payload.after, [empty]: [], label: null };
+    const decision = decideIntake(
+      { ...event, payload: { ...event.payload, after } },
+      { topic: 'rasta.economic.v1', partition: 0 },
+      rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['rewards'] })),
+    );
+    expect(decision).toMatchObject({
+      kind: 'INTENT',
+      intent: { ruleKey: 'reward.recognition-rule-changed', organizationId: 'ORG-ONE' },
+    });
+  },
+);
 
 describe('reward level intake', () => {
   const rules = rulesForProfile(

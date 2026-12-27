@@ -123,29 +123,88 @@ interface ParticipationTerms {
   label: string | null;
 }
 
-export function participationRuleChanged(
-  organizationId: string,
-  changedBy: string,
-  version: number,
-): EventEnvelope<{
+interface RecognitionTerms {
+  version: number;
+  basis: 'REWARD_POINTS_CUMULATIVE' | 'PARTICIPATION_SCORE';
+  levels: { rank: number; name: string; threshold: number }[];
+  badges: { code: string; name: string; threshold: number }[];
+  label: string | null;
+}
+
+type VersionedRuleChanged<T> = EventEnvelope<{
   ruleId: string;
   change: 'CREATED';
   changedBy: string;
   changedAt: string;
-  before: ParticipationTerms | null;
-  after: ParticipationTerms;
-}> {
-  const ruleId = 'PRL_' + ulid();
-  const changedAt = '2026-09-17T06:00:00.000Z';
-  const terms = (revision: number): ParticipationTerms => ({
-    version: revision,
-    windowDays: 30,
-    contributions: [{ triggerEvent: 'ORDER_COMPLETED', weight: 98765, maxPerWindow: 76543 }],
-    label: 'private-label-' + revision,
+  before: T | null;
+  after: T;
+}>;
+
+export function participationRuleChanged(
+  organizationId: string,
+  changedBy: string,
+  version: number,
+): VersionedRuleChanged<ParticipationTerms> {
+  return versionedRuleChanged(organizationId, changedBy, version, {
+    ruleId: 'PRL_' + ulid(),
+    eventName: 'PARTICIPATION_RULE_CHANGED',
+    aggregateType: 'ParticipationRule',
+    terms: (revision): ParticipationTerms => ({
+      version: revision,
+      windowDays: 30,
+      contributions: [{ triggerEvent: 'ORDER_COMPLETED', weight: 98765, maxPerWindow: 76543 }],
+      label: 'private-label-' + revision,
+    }),
   });
+}
+
+export const privateRecognitionTerms = [
+  'REWARD_POINTS_CUMULATIVE',
+  'PARTICIPATION_SCORE',
+  'private-level',
+  'private-badge',
+  'PRIVATE_BADGE',
+];
+
+export function recognitionRuleChanged(
+  organizationId: string,
+  changedBy: string,
+  version: number,
+): VersionedRuleChanged<RecognitionTerms> {
+  return versionedRuleChanged(organizationId, changedBy, version, {
+    ruleId: 'RCR_' + ulid(),
+    eventName: 'RECOGNITION_RULE_CHANGED',
+    aggregateType: 'RecognitionRule',
+    terms: (revision): RecognitionTerms => ({
+      version: revision,
+      basis: revision === 1 ? 'REWARD_POINTS_CUMULATIVE' : 'PARTICIPATION_SCORE',
+      levels: [{ rank: 1, name: 'private-level-' + revision, threshold: 98765 }],
+      badges: [{ code: 'PRIVATE_BADGE', name: 'private-badge-' + revision, threshold: 76543 }],
+      label: 'private-label-' + revision,
+    }),
+  });
+}
+
+function versionedRuleChanged<T>(
+  organizationId: string,
+  changedBy: string,
+  version: number,
+  {
+    ruleId,
+    eventName,
+    aggregateType,
+    terms,
+  }: {
+    ruleId: string;
+    eventName: string;
+    aggregateType: string;
+    terms: (revision: number) => T;
+  },
+): VersionedRuleChanged<T> {
+  const changedAt = '2026-09-17T06:00:00.000Z';
   return {
     eventId: ulid(),
-    eventName: 'PARTICIPATION_RULE_CHANGED',
+    eventName,
     eventVersion: 1,
     occurredAt: changedAt,
     producer: 'economic-service',
@@ -153,7 +212,7 @@ export function participationRuleChanged(
     tenantId: organizationId,
     actor: { type: 'USER', id: changedBy },
     correlationId: 'COR_' + ulid(),
-    aggregateType: 'ParticipationRule',
+    aggregateType,
     aggregateId: ruleId,
     streamKey: ruleId,
     streamSeq: 1,

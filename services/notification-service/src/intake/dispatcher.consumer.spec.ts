@@ -21,7 +21,11 @@ import {
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
 import { insuranceExpired } from '../../test/insurance-expired';
-import { participationRuleChanged } from '../../test/reward-granted';
+import {
+  participationRuleChanged,
+  privateRecognitionTerms,
+  recognitionRuleChanged,
+} from '../../test/reward-granted';
 import { expectPrivateAuthorization, paymentAuthorized } from '../../test/payment-authorized';
 import { returnDecisions } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
@@ -163,22 +167,29 @@ describe('DispatcherConsumer.handle', () => {
     };
   }
 
-  describe('participation rule receipts', () => {
+  describe.each([
+    { event: participationRuleChanged('ORG-ONE', 'USR-ONE', 2), terms: ['ORDER_COMPLETED'] },
+    { event: recognitionRuleChanged('ORG-ONE', 'USR-ONE', 2), terms: privateRecognitionTerms },
+  ])('$event.eventName receipts', ({ event, terms }) => {
     const economic = { topic: 'rasta.economic.v1', partition: 0 };
     const retry = { ...economic, topic: economic.topic + '.retry' };
-    const event = participationRuleChanged('ORG-ONE', 'USR-ONE', 2);
 
     it('never persists or logs the actor or rule terms, including on refusal', async () => {
       const { consumer, ingest, logger } = setup('rewards');
       await consumer.handle(event, economic);
       const mismatch = { ...event, payload: { ...event.payload, changedBy: 'USR-TWO' } };
+      const foreign = { ...event, payload: { ...event.payload, organizationId: 'ORG-TWO' } };
       await expect(consumer.handle(mismatch, retry)).rejects.toBeInstanceOf(PoisonEventError);
+      await expect(consumer.handle(foreign, economic)).rejects.toBeInstanceOf(PoisonEventError);
+      await expect(consumer.handle({ ...event, actor: undefined }, retry)).rejects.toBeInstanceOf(
+        PoisonEventError,
+      );
       expect(ingest).toHaveBeenCalledTimes(1);
       const [intent] = ingest.mock.calls[0]!;
       expectNotDisclosed(
         [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, logger.lines],
-        ['USR-ONE', 'USR-TWO', 'private-label', 'ORDER_COMPLETED', /\b98765\b/, /\b76543\b/],
-        { input: mismatch },
+        ['USR-ONE', 'USR-TWO', 'ORG-TWO', 'private-label', ...terms, /\b98765\b/, /\b76543\b/],
+        { input: [mismatch, foreign] },
       );
     });
 

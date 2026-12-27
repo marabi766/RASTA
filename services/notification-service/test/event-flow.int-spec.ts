@@ -19,6 +19,8 @@ import { insuranceRecorded } from './insurance-recorded';
 import { policyWorker } from './policy-worker';
 import {
   participationRuleChanged,
+  privateRecognitionTerms,
+  recognitionRuleChanged,
   rewardGranted,
   rewardLevelChanged,
   rewardRuleChanged,
@@ -569,9 +571,25 @@ describeWithKafka('event flow over Kafka', () => {
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
-  it.each(['reward.rule-changed', 'reward.participation-rule-changed'])(
-    'delivers one private in-app receipt per %s change across broker replays',
-    async (ruleKey) => {
+  it.each([
+    {
+      ruleKey: 'reward.rule-changed',
+      createVersion: undefined,
+      terms: ['ORDER_COMPLETED', 'private-value'],
+    },
+    {
+      ruleKey: 'reward.participation-rule-changed',
+      createVersion: participationRuleChanged,
+      terms: ['ORDER_COMPLETED'],
+    },
+    {
+      ruleKey: 'reward.recognition-rule-changed',
+      createVersion: recognitionRuleChanged,
+      terms: privateRecognitionTerms,
+    },
+  ])(
+    'delivers one private in-app receipt per $ruleKey change across broker replays',
+    async ({ ruleKey, createVersion, terms }) => {
       const organizationId = 'ORG_' + ulid();
       organizations.push(organizationId);
       const userId = newUserId();
@@ -583,9 +601,8 @@ describeWithKafka('event flow over Kafka', () => {
       await optIntoRule(organizationId, userId, ruleKey);
       await optIntoRule(organizationId, other, ruleKey);
       const ruleId = 'RWR_' + ulid();
-      const participation = ruleKey === 'reward.participation-rule-changed';
-      const changes = participation
-        ? [1, 2].map((version) => participationRuleChanged(organizationId, userId, version))
+      const changes = createVersion
+        ? [1, 2].map((version) => createVersion(organizationId, userId, version))
         : [1, 2, 3].map((seq) => rewardRuleChanged(organizationId, userId, ruleId, seq));
       for (const event of changes) {
         await publish(SOURCE_TOPICS.economic, event);
@@ -608,7 +625,7 @@ describeWithKafka('event flow over Kafka', () => {
       for (const event of changes) {
         const intent = rows.intents.find((row) => row.sourceEventId === event.eventId);
         expect(intent?.contextData).toEqual(
-          participation ? {} : { notice: 'DRAFT_' + event.payload.change },
+          createVersion ? {} : { notice: 'DRAFT_' + event.payload.change },
         );
         const recipient = { userId, intentId: intent!.id };
         expect(rows.resolutions).toContainEqual(
@@ -629,10 +646,9 @@ describeWithKafka('event flow over Kafka', () => {
           userId,
           ...new Set(changes.map(({ payload }) => payload.ruleId)),
           'private-label',
-          'ORDER_COMPLETED',
+          ...terms,
           /\b98765\b/,
           /\b76543\b/,
-          ...(participation ? [] : ['private-value']),
         ],
         {
           input: changes,
