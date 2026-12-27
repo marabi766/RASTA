@@ -242,6 +242,7 @@ type LocalState =
       failedSample?: keyof Labels;
     })
   | { kind: 'REVIEW_RETRY'; sample: keyof Labels }
+  | { kind: 'STATUS_UNAVAILABLE'; confirmation: string }
   | { kind: 'STATUS_REFUSED'; confirmation: string; reason: RefusalReason }
   | { kind: 'SAVED_RECEIPT' | 'RECEIPT_RETRY'; reference: string; statusRetry?: boolean }
   | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' | 'RECEIPT_UNAVAILABLE' };
@@ -260,6 +261,8 @@ function reviewMessage(state: LocalState): string | null {
       return 'ذخیرهٔ شناسهٔ پیگیری در این زبانه ممکن نیست. دسترسی مرورگر به حافظهٔ نشست را بررسی و صفحه را تازه کنید. سپس پیشنهاد را دوباره بررسی کنید.';
     case 'RECOVERY_FAILED':
       return 'شناسهٔ پیگیری معتبر نیست یا مهلت پیگیری پایان یافته است. نتیجهٔ شبیه‌سازی قبلی مشخص نیست.';
+    case 'STATUS_UNAVAILABLE':
+      return 'بررسی وضعیت فعلاً در دسترس نیست. نتیجهٔ شبیه‌سازی مشخص نیست. با همان حساب و در همان سازمان وضعیت همین درخواست را دوباره بررسی کنید.';
     case 'STATUS_REFUSED':
       return `نتیجهٔ شبیه‌سازی مشخص نیست. ${STATUS_GUIDANCE[state.reason]} سپس وضعیت همین درخواست را بررسی کنید.`;
     case 'UNCONFIRMED':
@@ -837,6 +840,11 @@ function pendingSnapshot(slot: string | undefined): string | null {
   if (!slot) return null;
   const state = restore(slot);
   return state.kind === 'RETRY' && isReference(state.confirmation) ? state.confirmation : null;
+}
+
+function changedPending(slot: string, reference: string): LocalState | undefined {
+  const current = restore(slot);
+  return current.kind === 'RETRY' && current.confirmation === reference ? undefined : current;
 }
 
 function finishPending(slot: string, reference: string, save: boolean): boolean {
@@ -2015,12 +2023,22 @@ async function submitWithRecovery(
     } catch {
       return { kind: 'STORAGE_FAILED' };
     }
+  } else {
+    const replacement = changedPending(slot, reference);
+    if (replacement) return replacement;
   }
   let result: InsuranceReviewState;
   try {
     result = await submit();
   } catch {
     return { kind: 'RETRY', confirmation: reference, statusRetry: !sending };
+  }
+  // Lost access can make a lookup unavailable without settling the original request.
+  if (!sending && result.kind === 'UNAVAILABLE') {
+    if (!isActive()) return previous;
+    const replacement = changedPending(slot, reference);
+    if (replacement) return replacement;
+    if (isReference(reference)) return { kind: 'STATUS_UNAVAILABLE', confirmation: reference };
   }
   // Only a refused confirmation proves dispatch never started. A refused lookup
   // leaves the original request unresolved and must keep its status reference.
@@ -2041,8 +2059,7 @@ async function submitWithRecovery(
   // A pending reference discovered at confirmation may belong to a different offer.
   if (!sending && result.kind === 'SIMULATED')
     return { ...result, reopened: true, recoveryReference: reference };
-  if (!sending && result.kind === 'UNAVAILABLE' && !result.comparisonHref)
-    return { kind: 'RECOVERY_FAILED' };
+  if (!sending && result.kind === 'UNAVAILABLE') return { kind: 'RECOVERY_FAILED' };
   const previousTerms =
     previous.kind === 'REVIEWED'
       ? displayedTerms(previous)
@@ -2160,6 +2177,7 @@ function OfferReview({
     (restored || choices.includes(state.sample)) &&
     (!chooseOffer || state.sample === selected);
   const checking =
+    state.kind === 'STATUS_UNAVAILABLE' ||
     state.kind === 'STATUS_REFUSED' ||
     state.kind === 'STATUS_TERMS_CHANGED' ||
     state.kind === 'UNVERIFIED' ||

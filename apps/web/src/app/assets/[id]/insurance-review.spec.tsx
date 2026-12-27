@@ -2406,6 +2406,163 @@ it.each([
   },
 );
 
+describe('pending insurance status availability', () => {
+  afterEach(() => {
+    jest.mocked(verifyCsrf).mockReset();
+    jest.mocked(confirmInsuranceSimulation).mockReset();
+  });
+
+  it.each([
+    [null, NEW_SALE_STATUS_FIELD, 'NEW_SALE_STATUS'],
+    [policyId, RENEWAL_STATUS_FIELD, 'RENEWAL_STATUS'],
+  ] as const)(
+    'keeps an unavailable status read-only across reload and restored access (policy %s)',
+    async (renewalPolicyId, field, operation) => {
+      const recoveryKey = 'buyer-scope';
+      const slot = 'rasta:insurance:' + recoveryKey;
+      const { recoveryReference, confirmation, sample, window, offer } = freshSecond;
+      const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+      const renewedCsrf = 'rotated-csrf';
+      const statusTokens = [review.csrfToken, review.csrfToken, renewedCsrf, renewedCsrf];
+      const page = (csrfToken: string) => (
+        <InsuranceReview
+          {...receiptProps}
+          requireSelection
+          review={{
+            ...review,
+            recoveryKey,
+            renewalPolicyId,
+            csrfToken,
+            ...(renewalPolicyId && { preview }),
+          }}
+        />
+      );
+      const { submitInsuranceReview: submit } =
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+      action.mockResolvedValueOnce(freshSecond).mockImplementation(submit);
+      let activeCsrf = review.csrfToken;
+      const csrf = jest
+        .mocked(verifyCsrf)
+        .mockReset()
+        .mockImplementation((_, form) =>
+          form.get(CSRF_FIELD) === activeCsrf ? { ok: true } : { ok: false, reason: 'MISMATCH' },
+        );
+      const check = jest.mocked(confirmInsuranceSimulation).mockReset();
+      check
+        .mockRejectedValueOnce(new Error('interrupted confirmation'))
+        .mockRejectedValueOnce(new Error('interrupted status lookup'))
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockResolvedValueOnce({ kind: 'SIMULATED', sample, window, offer });
+      const first = render(page(review.csrfToken));
+      fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      fireEvent.click(await screen.findByRole('button', confirm));
+
+      const expectPending = (): void => {
+        expect({ ...sessionStorage }).toEqual({ [slot]: recoveryReference });
+        expect(screen.getAllByRole('button')).toEqual([screen.getByRole('button', status)]);
+        expect(screen.queryByRole('radio')).toBeNull();
+        expect(screen.queryByRole('link')).toBeNull();
+        expect(document.body).not.toHaveTextContent(
+          /ریال|رسید شبیه‌سازی|صادر شد|تمدید شد|پوشش ایجاد شد/,
+        );
+        expect(document.body).not.toHaveTextContent(recoveryReference);
+        expect(document.body).not.toHaveTextContent(confirmation);
+        expect(screen.getByText(/درخواست شبیه‌سازی دوباره ارسال نمی‌شود/)).toBeVisible();
+      };
+      fireEvent.click(await screen.findByRole('button', status));
+      expect(await screen.findByRole('button', status)).toBeVisible();
+      expectPending();
+      fireEvent.click(screen.getByRole('button', status));
+      expect(await screen.findByText(/بررسی وضعیت فعلاً در دسترس نیست/)).toBeVisible();
+      expectPending();
+      first.unmount();
+
+      activeCsrf = renewedCsrf;
+      render(page(renewedCsrf));
+      expect(action).toHaveBeenCalledTimes(4);
+      expectPending();
+      fireEvent.click(screen.getByRole('button', status));
+      expect(await screen.findByText(/بررسی وضعیت فعلاً در دسترس نیست/)).toBeVisible();
+      expectPending();
+      fireEvent.click(screen.getByRole('button', status));
+      expect(
+        await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB }),
+      ).toBeVisible();
+      expect(
+        screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+      ).toBeVisible();
+      if (renewalPolicyId) expect(screen.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeVisible();
+      expect({ ...sessionStorage }).toEqual({
+        [slot + ':receipt']: JSON.stringify([recoveryReference]),
+      });
+      expect(check.mock.calls.map(([, ...args]) => args)).toEqual([
+        [review.assetId, renewalPolicyId, confirmation, 'CONFIRM'],
+        ...statusTokens.map(() => [review.assetId, renewalPolicyId, recoveryReference, operation]),
+      ]);
+      expect(action).toHaveBeenCalledTimes(6);
+      expect(csrf).toHaveBeenCalledTimes(5);
+      for (const [index, token] of statusTokens.entries()) {
+        expect(Array.from(reviewCall(index + 2)[3].entries())).toEqual([
+          [CSRF_FIELD, token],
+          [field, recoveryReference],
+        ]);
+      }
+    },
+  );
+
+  it('ignores an unavailable status after changing scope or replacing the pending request', async () => {
+    const slot = 'rasta:insurance:scope';
+    const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+    const page = (recoveryKey: string, assetId: string) => (
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection
+        review={{ ...review, assetId, recoveryKey, renewalPolicyId: null }}
+      />
+    );
+    const original = page('scope', review.assetId);
+    sessionStorage.setItem(slot, 'original-status');
+    const view = render(original);
+    const startCheck = (): (() => void) => {
+      let complete!: () => void;
+      action.mockReturnValueOnce(
+        new Promise((resolve) => {
+          complete = () => resolve({ kind: 'UNAVAILABLE' });
+        }),
+      );
+      fireEvent.click(screen.getByRole('button', status));
+      return complete;
+    };
+    const finishOriginal = startCheck();
+    view.rerender(page('other-org', 'AST-OTHER'));
+    await act(async () => finishOriginal());
+    expect(screen.queryByRole('button', status)).toBeNull();
+    expect(view.container).not.toHaveTextContent(/original-status|رسید شبیه‌سازی/);
+    expect({ ...sessionStorage }).toEqual({ [slot]: 'original-status' });
+    view.rerender(original);
+    const finishSuperseded = startCheck();
+    sessionStorage.setItem(slot, 'newer-status');
+    await act(async () => finishSuperseded());
+    expect(screen.getByRole('button', status).closest('form')).toHaveFormValues({
+      [NEW_SALE_STATUS_FIELD]: 'newer-status',
+    });
+    expect({ ...sessionStorage }).toEqual({ [slot]: 'newer-status' });
+    sessionStorage.setItem(slot, 'latest-status');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', status));
+    });
+    expect(screen.getByRole('button', status).closest('form')).toHaveFormValues({
+      [NEW_SALE_STATUS_FIELD]: 'latest-status',
+    });
+    expect({ ...sessionStorage }).toEqual({ [slot]: 'latest-status' });
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.queryByText(/رسید شبیه‌سازی|ریال/)).toBeNull();
+  });
+});
+
 describe.each([null, policyId])('refused insurance confirmation (policy %s)', (renewalPolicyId) => {
   const recoveryKey = 'test-refusal';
   const slot = 'rasta:insurance:' + recoveryKey;
@@ -4751,10 +4908,10 @@ it.each([
   expect({ ...sessionStorage }).toEqual({ 'rasta:insurance:scope:receipt': 'reference' });
 });
 
-it('clears a rejected recovery reference without suggesting success or resubmitting', async () => {
+it('clears a rejected malformed recovery reference without suggesting success or resubmitting', async () => {
   const recoveryKey = 'stale-slot';
   const slot = 'rasta:insurance:' + recoveryKey;
-  sessionStorage.setItem(slot, 'expired');
+  sessionStorage.setItem(slot, 'invalid reference');
   action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
   render(
     <InsuranceReview
