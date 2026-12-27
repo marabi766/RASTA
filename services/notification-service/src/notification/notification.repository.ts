@@ -8,7 +8,7 @@ import {
   INGEST_TRANSACTION_TIMEOUT_MS,
 } from '../config/operation-budgets';
 import { newId, type IntentInput } from '../intake/intake';
-import { rulesForProfile, type ActiveRules } from '../rules/rules';
+import { rulesByKey, rulesForProfile, type ActiveRules } from '../rules/rules';
 import type { RenderedInApp } from '../rules/render';
 import { applyQuietHours } from '../channels/quiet-hours';
 import { DISCARD_REASONS, SUPPRESSION_REASONS } from '../observability/metrics';
@@ -176,7 +176,7 @@ export class NotificationRepository {
     rules: ActiveRules = rulesForProfile(),
   ) {
     // Filter both queues before LIMIT so paused work cannot starve enabled rules.
-    this.activeRuleKeys = Array.from(rules.values(), (rule) => rule.ruleKey);
+    this.activeRuleKeys = [...rulesByKey(rules).keys()];
   }
 
   // =========================================================================

@@ -656,15 +656,16 @@ describe('notification dedupe window', () => {
     );
   }
 
-  const supplierReceipts = [...supplierDecisions, 'REVIEW_SUBMITTED'] as const;
+  const supplierReceipts = [...supplierDecisions, 'REVIEW_SUBMITTED', 'ORDER_CREATED'] as const;
   it.each(supplierReceipts)('deduplicates %s retries by event and subject', async (name) => {
     const db = new DatabaseSync(':memory:');
     const organizationId = 'ORG_' + ulid();
+    const buyer = 'ORG_' + ulid();
     const { repository, create } = dedupeRepository(
       db,
       () => start,
       (row) => {
-        expect(getOrganizationId()).toBe(organizationId);
+        expect(getOrganizationId()).toBe(row.organizationId);
         return row;
       },
     );
@@ -704,17 +705,20 @@ describe('notification dedupe window', () => {
     });
     try {
       await consumer.start();
-      const isReview = name === 'REVIEW_SUBMITTED';
-      const { topic, partition } = isReview ? marketplaceSource : supplierDelivery;
+      const isOrder = name === 'ORDER_CREATED';
+      const marketplace = isOrder || name === 'REVIEW_SUBMITTED';
+      const { topic, partition } = marketplace ? marketplaceSource : supplierDelivery;
       const retry = topic + '.retry';
       for (const source of [topic, retry]) {
         expect(transport.subscribe).toHaveBeenCalledWith({ topic: source, fromBeginning: false });
       }
       const deliver = transport.run.mock.calls[0]?.[0].eachMessage;
       if (!deliver) throw new Error('Dispatcher did not register a message handler');
-      const event = isReview
-        ? reviewSubmitted(organizationId)
-        : supplierTransition(name, { organizationId });
+      const event = isOrder
+        ? orderCreated(buyer, organizationId)
+        : name === 'REVIEW_SUBMITTED'
+          ? reviewSubmitted(organizationId)
+          : supplierTransition(name, { organizationId });
       for (const [offset, record] of [event, event, { ...event, eventId: ulid() }].entries()) {
         await deliver({
           topic: offset === 0 ? topic : retry,
@@ -731,13 +735,30 @@ describe('notification dedupe window', () => {
           pause: () => () => undefined,
         });
       }
-      expect(create).toHaveBeenCalledTimes(1);
-      expect(create.mock.calls[0]![0].data).toMatchObject({
+      expect(create).toHaveBeenCalledTimes(isOrder ? 2 : 1);
+      if (isOrder) {
+        expect(create.mock.calls[0]![0].data).toMatchObject({
+          organizationId: buyer,
+          sourceEventId: event.eventId,
+          ruleKey: 'order.created',
+          subjectId: event.aggregateId,
+        });
+        expect(create.mock.calls[1]![0].data).toMatchObject({
+          sourceEventId: event.eventId + ':order.created-supplier',
+          ruleKey: 'order.created-supplier',
+        });
+        expect(
+          db
+            .prepare('SELECT seen_count FROM notification_dedupe WHERE organization_id = ?')
+            .all(buyer),
+        ).toEqual([{ seen_count: 2 }]);
+      }
+      expect(create.mock.calls[isOrder ? 1 : 0]![0].data).toMatchObject({
         organizationId,
         sourceTopic: topic,
         sourcePartitionKey: event.streamKey,
         subjectId: event.aggregateId,
-        contextData: isReview ? { orderId: event.streamKey } : { supplierId: event.streamKey },
+        contextData: marketplace ? { orderId: event.streamKey } : { supplierId: event.streamKey },
       });
       expect(
         db
@@ -1661,6 +1682,12 @@ describe('notification dispatch transaction', () => {
 
   const sellerReceipts = [
     {
+      ruleKey: 'order.created-supplier',
+      envelope: (supplier: string) => orderCreated('ORG-BUYER', supplier),
+      title: 'سفارش جدید قطعات دریافت شد',
+      body: 'برای بررسی سفارش، جزئیات آن را ببینید.',
+    },
+    {
       ruleKey: 'offer.published',
       envelope: offerPublished,
       title: 'پیشنهاد فروش شما منتشر شد',
@@ -1681,7 +1708,9 @@ describe('notification dispatch transaction', () => {
     const event = envelope(organizationId);
     const decision = decideIntake(event, marketplaceSource, financeRules);
     if (decision.kind !== 'INTENT') throw new Error('Expected a seller receipt');
-    Object.assign(h.intent, decision.intent);
+    const seller = ruleKey === 'order.created-supplier' ? decision.additional : decision;
+    if (!seller) throw new Error('Missing supplier receipt');
+    Object.assign(h.intent, seller.intent);
     h.recipients[0]!.role = 'SUPPLIER';
     h.recipients[1]!.role = 'ORGANIZATION_ADMIN';
     h.recipients[2]!.role = 'PROCUREMENT_USER';
@@ -1708,7 +1737,7 @@ describe('notification dispatch transaction', () => {
           title,
           body,
           actionPath:
-            ruleKey === 'review.submitted' ? '/orders/' + event.streamKey : '/marketplace/offers',
+            ruleKey === 'offer.published' ? '/marketplace/offers' : '/orders/' + event.streamKey,
         }),
       ],
     });
@@ -2400,6 +2429,7 @@ describe('provincial notification claims', () => {
         ...financeKeys,
         'offer.published',
         'order.created',
+        'order.created-supplier',
         'order.funds-held',
         'order.confirmed',
         'order.fulfilled',
@@ -2438,6 +2468,7 @@ describe('provincial notification claims', () => {
         ...financeKeys,
         'offer.published',
         'order.created',
+        'order.created-supplier',
         'order.funds-held',
         'order.confirmed',
         'order.fulfilled',

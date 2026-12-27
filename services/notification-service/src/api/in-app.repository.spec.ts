@@ -92,6 +92,7 @@ describe('in-app deployment scope', () => {
         'payment.reconciliation-escalated',
         'offer.published',
         'order.created',
+        'order.created-supplier',
         'order.funds-held',
         'order.confirmed',
         'order.fulfilled',

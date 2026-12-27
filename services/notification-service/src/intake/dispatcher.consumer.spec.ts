@@ -46,6 +46,7 @@ import {
   ORDER_COMPLETED_RULE,
   ORDER_CONFIRMED_RULE,
   ORDER_CREATED_RULE,
+  ORDER_CREATED_SUPPLIER_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
@@ -546,6 +547,11 @@ describe('DispatcherConsumer.handle', () => {
     const settlement = { ...failure, eventName: 'ORDER_SETTLEMENT_FAILED' };
     const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
     const retry = { ...marketplace, topic: marketplace.topic + '.retry' };
+    const placementSource = createSystemContext({
+      organizationId: buyer,
+      callerService: 'marketplace-service',
+      correlationId: ulid(),
+    });
 
     it.each(orderFundsHolds)(
       'renders $scenario privately for the buyer',
@@ -956,7 +962,9 @@ describe('DispatcherConsumer.handle', () => {
       const placed = orderCreated(buyer, supplier);
       const orderId = placed.aggregateId;
       const payload = { ...placed.payload, quotationAmount: '123456789', note: 'PRIVATE-NOTE' };
-      await consumer.handle({ ...placed, payload }, marketplace);
+      await runWithContext(placementSource, () =>
+        consumer.handle({ ...placed, payload }, marketplace),
+      );
       await consumer.handle(
         {
           ...confirmation,
@@ -968,16 +976,36 @@ describe('DispatcherConsumer.handle', () => {
         marketplace,
       );
       const intent = ingest.mock.calls[0]![0];
-      const accepted = ingest.mock.calls[1]![0];
+      const received = ingest.mock.calls[1]![0];
+      const accepted = ingest.mock.calls[2]![0];
       expect(intent).toMatchObject({
         organizationId: buyer,
         ruleKey: 'order.created',
+        sourceEventId: placed.eventId,
         subjectType: 'Order',
         subjectId: orderId,
         classification: 'ROUTINE',
         severity: 'INFO',
       });
       expect(accepted.ruleKey).toBe('order.confirmed');
+      expect(received).toMatchObject({
+        organizationId: supplier,
+        ruleKey: 'order.created-supplier',
+        sourceEventId: placed.eventId + ':order.created-supplier',
+        subjectType: 'Order',
+        subjectId: orderId,
+        classification: 'ROUTINE',
+        severity: 'INFO',
+      });
+      expect(received.contextData).toEqual({ orderId });
+      expect(received.dedupeKey).not.toBe(intent.dedupeKey);
+      expect(emailTemplateForRule(received.ruleKey)).toBeUndefined();
+      const sellerNotice = renderInApp(ORDER_CREATED_SUPPLIER_RULE.template, received.contextData);
+      expect(sellerNotice).toEqual({
+        title: 'سفارش جدید قطعات دریافت شد',
+        body: 'برای بررسی سفارش، جزئیات آن را ببینید.',
+        actionPath: '/orders/' + orderId,
+      });
       expect(intent.dedupeKey).not.toBe(accepted.dedupeKey);
       expect(intent.contextData).toEqual({
         orderId,
@@ -991,7 +1019,13 @@ describe('DispatcherConsumer.handle', () => {
         actionPath: '/orders/' + orderId,
       });
       expectNotDisclosed(
-        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
+        [
+          { ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() },
+          notice,
+          sellerNotice,
+          received.contextData,
+          logger.lines,
+        ],
         [
           supplier,
           'PRIVATE-OFFER',
@@ -1010,17 +1044,20 @@ describe('DispatcherConsumer.handle', () => {
       const placed = orderCreated(buyer, supplier);
       const payload = { ...placed.payload };
       delete payload.promisedDeliveryAt;
-      await consumer.handle({ ...placed, payload }, marketplace);
-      await consumer.handle(
-        {
-          ...placed,
-          eventId: ulid(),
-          payload: { ...payload, promisedDeliveryAt: placed.occurredAt },
-        },
-        retry,
-      );
+      await runWithContext(placementSource, async () => {
+        await consumer.handle({ ...placed, payload }, marketplace);
+        await consumer.handle(
+          {
+            ...placed,
+            eventId: ulid(),
+            payload: { ...payload, promisedDeliveryAt: placed.occurredAt },
+          },
+          retry,
+        );
+      });
       const legacy = ingest.mock.calls[0]![0];
-      const replay = ingest.mock.calls[1]![0];
+      const replay = ingest.mock.calls[2]![0];
+      expect(ingest.mock.calls[3]![0].dedupeKey).toBe(ingest.mock.calls[1]![0].dedupeKey);
       expect(legacy.contextData).toEqual({ orderId: placed.aggregateId });
       expect(renderInApp(ORDER_CREATED_RULE.template, legacy.contextData).body).toBe(
         `شمارهٔ سفارش شما ${placed.aggregateId} است.`,
@@ -1029,11 +1066,75 @@ describe('DispatcherConsumer.handle', () => {
       expect(replay.dedupeKey).toBe(legacy.dedupeKey);
     });
 
+    it('finishes a failed supplier write on replay under its own tenant and restores buyer scope', async () => {
+      const { consumer, ingest } = setup();
+      const placed = orderCreated(buyer, supplier);
+      const scopes: string[] = [];
+      ingest.mockImplementation(async () => {
+        scopes.push(getOrganizationId());
+        if (scopes.length === 2) throw new Error('Supplier write unavailable');
+        return { kind: scopes.length === 1 || scopes.length === 4 ? 'CREATED' : 'DUPLICATE_EVENT' };
+      });
+      await runWithContext(placementSource, async () => {
+        await expect(consumer.handle(placed, marketplace)).rejects.toThrow(
+          'Supplier write unavailable',
+        );
+        expect(getOrganizationId()).toBe(buyer);
+        await expect(consumer.handle(placed, retry)).resolves.toBeUndefined();
+        await expect(consumer.handle(placed, retry)).resolves.toBe('SKIPPED');
+        expect(getOrganizationId()).toBe(buyer);
+      });
+      expect(scopes).toEqual([buyer, supplier, buyer, supplier, buyer, supplier]);
+      expect(ingest.mock.calls.map(([row]) => row.sourceEventId)).toEqual(
+        Array(3)
+          .fill([placed.eventId, placed.eventId + ':order.created-supplier'])
+          .flat(),
+      );
+    });
+
+    it('rejects placements outside the marketplace buyer context before either write', async () => {
+      const { consumer, ingest } = setup();
+      const placed = orderCreated(buyer, supplier);
+      await expect(consumer.handle(placed, marketplace)).rejects.toBeInstanceOf(PoisonEventError);
+      for (const context of [
+        { ...placementSource, organizationId: supplier },
+        { ...placementSource, callerService: 'economic-service' },
+        { ...placementSource, roles: [] },
+      ]) {
+        await expect(
+          runWithContext(context, () => consumer.handle(placed, marketplace)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      await runWithContext(placementSource, async () => {
+        await expect(
+          consumer.handle(placed, { ...marketplace, key: 'ORD_' + ulid() }),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+        await expect(consumer.handle(placed, { ...marketplace, key: null })).rejects.toBeInstanceOf(
+          PoisonEventError,
+        );
+      });
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
+    it('ignores both sides of placement when parts is disabled', async () => {
+      const { consumer, ingest } = setup('procurement');
+      await expect(
+        runWithContext(placementSource, () =>
+          consumer.handle(orderCreated(buyer, supplier), marketplace),
+        ),
+      ).resolves.toBe('SKIPPED');
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
     it('refuses foreign, mismatched and malformed placements before ingest', async () => {
       const { consumer, ingest, logger } = setup();
       const placed = orderCreated(buyer, supplier);
       const { payload } = placed;
       for (const override of [
+        { eventId: placed.eventId + ':order.created-supplier' },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { streamSeq: 1.5 },
         { tenantId: supplier },
         { tenantId: 'ORG-FOREIGN' },
         { producer: 'economic-service' },
@@ -1042,6 +1143,8 @@ describe('DispatcherConsumer.handle', () => {
         { aggregateId: 'ORD_' + ulid() },
         { streamKey: 'ORD_' + ulid() },
         { payload: { ...payload, supplierOrganizationId: buyer } },
+        { payload: { ...payload, supplierOrganizationId: '../unauthorized' } },
+        { payload: { ...payload, supplierOrganizationId: undefined } },
         { payload: { ...payload, buyerOrganizationId: 'ORG-FOREIGN' } },
         { payload: { ...payload, orderId: '../offers' } },
         { payload: { ...payload, createdAt: undefined } },
@@ -1049,11 +1152,13 @@ describe('DispatcherConsumer.handle', () => {
           (promisedDeliveryAt) => ({ payload: { ...payload, promisedDeliveryAt } }),
         ),
       ]) {
-        await expect(consumer.handle({ ...placed, ...override }, retry)).rejects.toBeInstanceOf(
-          PoisonEventError,
-        );
+        await expect(
+          runWithContext(placementSource, () => consumer.handle({ ...placed, ...override }, retry)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
       }
-      await expect(consumer.handle(placed, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      await expect(
+        runWithContext(placementSource, () => consumer.handle(placed, delivery)),
+      ).rejects.toBeInstanceOf(PoisonEventError);
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(logger.lines, [supplier, 'PRIVATE-DATE', 'PRIVATE-OFFER', '459136823'], {
         input: { ...payload, promisedDeliveryAt: 'PRIVATE-DATE' },

@@ -15,7 +15,13 @@ import { SERVICE_NAME } from '../config/env';
 import type { NotificationRepository } from '../notification/notification.repository';
 import type { ScrubbedLogger } from '../logging/scrub';
 import { rulesForProfile, type ActiveRules } from '../rules/rules';
-import { decideIntake, POISON_REASONS, PoisonEventError, type IntakeDecision } from './intake';
+import {
+  decideIntake,
+  POISON_REASONS,
+  PoisonEventError,
+  type IntakeDecision,
+  type RoutedIntent,
+} from './intake';
 import {
   notificationContextKeysDroppedTotal,
   notificationDedupedTotal,
@@ -50,7 +56,8 @@ export type ConsumerFactory = (
  *   POISON      thrown. The shared consumer retries three times and then
  *               dead-letters, which for a deterministic refusal is 1.5 s of
  *               wasted patience and the correct destination.
- *   database    thrown, so nothing is marked processed — the retry is real.
+ *   database    thrown. A retry can finish an outstanding receipt even if
+ *               another tenant's transaction has already committed.
  */
 @Injectable()
 export class DispatcherConsumer implements OnApplicationShutdown {
@@ -96,7 +103,10 @@ export class DispatcherConsumer implements OnApplicationShutdown {
     let decision: IntakeDecision;
     try {
       decision = decideIntake(envelope, delivery, this.rules);
-      if (decision.kind === 'INTENT' && decision.rule.recipientOrganizationId) {
+      if (
+        decision.kind === 'INTENT' &&
+        (decision.rule.recipientOrganizationId || decision.additional)
+      ) {
         const source = tryGetContext();
         if (
           source?.authType !== 'SERVICE' ||
@@ -123,7 +133,18 @@ export class DispatcherConsumer implements OnApplicationShutdown {
 
     if (decision.kind === 'IGNORED') return 'SKIPPED';
 
-    const { intent, rule } = decision;
+    const primary = await this.ingest(envelope, decision);
+    if (!decision.additional) return primary;
+
+    // A previous attempt may have committed only the buyer's receipt.
+    const additional = await this.ingest(envelope, decision.additional);
+    return primary === 'SKIPPED' && additional === 'SKIPPED' ? 'SKIPPED' : undefined;
+  }
+
+  private async ingest(
+    envelope: EventEnvelope,
+    { intent, rule }: RoutedIntent,
+  ): Promise<HandlerOutcome> {
     if (intent.droppedContextKeys.length > 0) {
       notificationContextKeysDroppedTotal.inc(
         { rule_key: rule.ruleKey },

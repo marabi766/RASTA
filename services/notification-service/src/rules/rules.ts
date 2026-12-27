@@ -121,6 +121,8 @@ export interface NotificationRule<TPayload = unknown> {
   organizationId(payload: TPayload): string | null;
   /** Only a strictly identified source can address a different party to the order. */
   recipientOrganizationId?(payload: TPayload): string;
+  /** A second receipt based on the same validated payload and source identity. */
+  readonly additionalRecipient?: AdditionalRecipient<TPayload>;
   readonly subjectType: string;
   subjectId(payload: TPayload): string;
   /** Personal notices bind the intended reader to the opaque inbox subject. */
@@ -1122,15 +1124,44 @@ export const RETURN_RESOLVED_RULE: NotificationRule<ReturnResolvedPayload> = {
   },
 };
 
+interface AdditionalRecipient<TPayload> extends NotificationRule<TPayload> {
+  recipientOrganizationId(payload: TPayload): string;
+  readonly additionalRecipient?: never;
+}
+
 const placementBody = 'شمارهٔ سفارش شما {{orderId}} است.';
 
-export const ORDER_CREATED_RULE: NotificationRule<z.infer<typeof orderCreatedPayload>> = {
+const orderPlacement = {
   ...buyerOrderRule,
-  ruleKey: 'order.created',
   eventName: 'ORDER_CREATED',
   eventVersion: 1,
   payloadSchema: orderCreatedPayload,
+  sourceIdentity: ({ orderId }: z.infer<typeof orderCreatedPayload>) => ({
+    aggregateId: orderId,
+    streamKey: orderId,
+    requireSequence: true,
+  }),
   dedupeBucket: () => 'created',
+} as const;
+
+export const ORDER_CREATED_SUPPLIER_RULE: AdditionalRecipient<z.infer<typeof orderCreatedPayload>> =
+  {
+    ...orderPlacement,
+    ...supplierReceipt,
+    ruleKey: 'order.created-supplier',
+    recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+    template: {
+      ...orderTemplate,
+      key: 'order.created-supplier.in-app',
+      title: 'سفارش جدید قطعات دریافت شد',
+      body: 'برای بررسی سفارش، جزئیات آن را ببینید.',
+    },
+  };
+
+export const ORDER_CREATED_RULE: NotificationRule<z.infer<typeof orderCreatedPayload>> = {
+  ...orderPlacement,
+  ruleKey: 'order.created',
+  additionalRecipient: ORDER_CREATED_SUPPLIER_RULE,
   contextAllowlist: ['orderId', 'promisedDeliveryAt'],
   template: {
     ...orderTemplate,
@@ -2434,9 +2465,19 @@ export function subscribedTopics(rules: ActiveRules): SourceTopic[] {
   return [...new Set(Array.from(rules.values(), (rule) => rule.topic))];
 }
 
-export const RULES_BY_KEY: ReadonlyMap<string, NotificationRule> = new Map(
-  [...RULES_BY_EVENT.values()].map((rule) => [rule.ruleKey, rule]),
-);
+/** Keep inbox, claims and preference keys scoped to the enabled source events. */
+export function rulesByKey(rules: ActiveRules): ReadonlyMap<string, NotificationRule> {
+  const byKey = new Map<string, NotificationRule>();
+  for (const rule of rules.values()) {
+    byKey.set(rule.ruleKey, rule);
+    if (rule.additionalRecipient) {
+      byKey.set(rule.additionalRecipient.ruleKey, rule.additionalRecipient);
+    }
+  }
+  return byKey;
+}
+
+export const RULES_BY_KEY = rulesByKey(RULES_BY_EVENT);
 
 export function ruleForEvent(
   eventName: string,
