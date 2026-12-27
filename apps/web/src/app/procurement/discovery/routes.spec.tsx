@@ -330,6 +330,75 @@ it('preserves a tagged list view on login and discards another organization’s 
   expect(String(gateway.mock.calls[1]?.[0])).toMatch(/aggregations\?limit=20$/);
 });
 
+describe('supplier quotation status links', () => {
+  const selection = { side: 'SUPPLIER', quotation: 'status' };
+
+  it('keeps a tagged status link read-only through login during an open quotation window', async () => {
+    const target = pageHref(supplier, '/procurement/discovery/RFQ-1', selection);
+    const query = Object.fromEntries(new URL(target, 'http://web.test').searchParams);
+    session.mockResolvedValueOnce(null).mockResolvedValue(supplier);
+    await expect(detail({ ...query, cursor: 'old', status: 'PUBLISHED' })).rejects.toThrow(
+      '/login?returnTo=' + encodeURIComponent(target),
+    );
+    expect(gateway).not.toHaveBeenCalled();
+
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse(rfq.issuedAt));
+    try {
+      answer(rfq);
+      answerNoQuotation();
+      const status = await detail(query);
+      expectSupplierDetailReads(0);
+      expect(status).toContain('این بخش فقط برای پیگیری است');
+      expect(status).toContain('هنوز رسیدی برای سازمان شما یافت نشد');
+      expect(status).not.toMatch(
+        /name="(?:operation|unitPriceMinor|baseline|answer\.QUALITY)"|sealed-marker/,
+      );
+
+      answer(rfq);
+      answerNoQuotation();
+      const invitation = await detail({ side: 'SUPPLIER', ctx: query.ctx });
+      expectSupplierDetailReads(2);
+      expect(invitation).toContain('name="unitPriceMinor"');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('never downgrades missing, duplicate or mixed status parameters to a login for an invitation', async () => {
+    session.mockResolvedValue(null);
+    const ctx = pageContext(supplier);
+    for (const change of [
+      { ctx: undefined },
+      { ctx: [ctx, ctx] },
+      { side: 'BUYER' },
+      { quotation: ['status', 'status'] },
+      { review: '1' },
+    ]) {
+      await expect(detail({ ...selection, ctx, ...change })).rejects.toThrow('not found');
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('refuses lost or foreign context before reads and checks a new supplier’s own invitation', async () => {
+    const foreign = member('ORG-C', 'SUPPLIER');
+    session.mockResolvedValue(foreign);
+    const ctx = pageContext(supplier);
+    for (const tag of [undefined, ctx, [ctx, pageContext(foreign)]]) {
+      await expect(detail({ ...selection, ctx: tag })).rejects.toThrow('not found');
+    }
+    expect(gateway).not.toHaveBeenCalled();
+
+    answer({ code: 'FORBIDDEN', message: 'private-denial', correlationId: 'COR-1' }, 403);
+    const denied = await detail({ ...selection, ctx: pageContext(foreign) });
+    expect(denied).toContain('این استعلام برای نقش شما در دسترس نیست');
+    expect(denied).not.toMatch(/product-marker|private-denial|sealed-marker|rfq-quotation/);
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      'http://gateway.test:3000/v1/rfqs/RFQ-1',
+    ]);
+    expectScopedReads(gateway.mock.calls, foreign);
+  });
+});
+
 it('rechecks the invitation grant after login even when the organization is unchanged', async () => {
   const ctx = pageContext(supplier);
   const query = { ctx, side: 'SUPPLIER' };

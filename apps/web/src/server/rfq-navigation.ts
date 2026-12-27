@@ -26,6 +26,8 @@ export async function requirePermittedTarget(
   field: 'view' | 'side',
 ): Promise<void> {
   const raw = await props.searchParams;
+  // A status link stripped by page context must never open an editable invitation.
+  if (field === 'side' && raw.quotation !== undefined && params.quotation === undefined) notFound();
   const target = raw.ctx === undefined ? raw[field] : params[field];
   if (target === undefined) return;
   const view = field === 'view' ? discoveryView(target) : rfqSide(target)?.toLowerCase();
@@ -45,6 +47,16 @@ export function discoveryCursor(value: unknown): string | undefined {
 }
 
 const rfqStatus = z.enum(RFQ_STATES).optional();
+export const rfqListStateSchema = z.object({
+  from: z.undefined().optional(),
+  status: rfqStatus,
+  cursor: discoveryCursorSchema.optional(),
+});
+export const quotationStatusQuery = z.strictObject({
+  ...rfqListStateSchema.shape,
+  side: z.literal('SUPPLIER'),
+  quotation: z.literal('status'),
+});
 const windowStatus = z.literal('OPEN').optional();
 type DiscoveryFilter =
   | { view: 'aggregations'; status: z.infer<typeof windowStatus> }
@@ -66,6 +78,8 @@ export function discoveryFilter(view: DiscoveryView | undefined, value: unknown)
 // existing tag and navigation fields. After login pageParams verifies the tag
 // against the new pin before any query field can influence a read.
 const CONTEXT_TAG = /^[A-Za-z0-9_-]{16}$/u;
+const quotationLoginQuery = quotationStatusQuery.extend({ ctx: z.string().regex(CONTEXT_TAG) });
+
 export async function discoveryLogin(
   props: { searchParams: Promise<PageParams> },
   id?: string,
@@ -78,6 +92,13 @@ export async function discoveryLogin(
     id === undefined
       ? '/procurement/discovery'
       : `/procurement/discovery/${encodeURIComponent(id)}`;
+  if (id !== undefined && query.quotation !== undefined) {
+    const status = quotationLoginQuery.safeParse(query);
+    if (!status.success) notFound();
+    const { ctx, side, quotation } = status.data;
+    const target = contextHref(ctx, path, { side, quotation });
+    redirect(`/login?returnTo=${encodeURIComponent(target)}`);
+  }
   const target =
     typeof query.ctx === 'string' && CONTEXT_TAG.test(query.ctx)
       ? contextHref(

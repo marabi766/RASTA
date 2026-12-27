@@ -1,10 +1,11 @@
-import { RFQ_STATES } from '@rasta/contracts';
 import { notFound } from 'next/navigation';
 import { z } from 'zod';
 import { discoveryCursorSchema } from '@/server/rfq-links';
 import { canAccessQuotation, canIssueRfq, rfqEnabled } from '@/server/rfq-capability';
 import {
   discoveryLogin,
+  quotationStatusQuery,
+  rfqListStateSchema,
   rfqSide,
   discoveryViews,
   requirePermittedTarget,
@@ -122,22 +123,12 @@ function approvalReturnScope(rfq: RfqDetail): string {
   return `rfq-approval-return/v1/${rfq.id}/${rfq.version}`;
 }
 
-const listStateSchema = z.object({
-  from: z.undefined().optional(),
-  status: z.enum(RFQ_STATES).optional(),
-  cursor: discoveryCursorSchema.optional(),
-});
 const aggregationListStateSchema = z.object({
   from: z.literal('aggregations'),
   status: z.literal('OPEN').optional(),
   cursor: discoveryCursorSchema.optional(),
 });
-const buyerListStateSchema = listStateSchema.or(aggregationListStateSchema);
-const quotationStatusQuery = z.strictObject({
-  ...listStateSchema.shape,
-  side: z.literal('SUPPLIER'),
-  quotation: z.literal('status'),
-});
+const buyerListStateSchema = rfqListStateSchema.or(aggregationListStateSchema);
 const openingQuery = z.strictObject({ side: z.literal('BUYER'), opening: z.literal('1') });
 type BuyerPanelHref = (
   panel:
@@ -161,8 +152,8 @@ export default async function RfqPage(props: {
   if (!buyer && !supplier) notFound();
   const { searchParams } = props;
   const { params: query, kind: contextKind } = await pageParamsWithContext(session, searchParams);
-  // A stale or untagged status link must never fall back to an editable invitation.
-  const quotationStatusOnly = (await searchParams).quotation !== undefined;
+  await requirePermittedTarget(props, query, views, 'side');
+  const quotationStatusOnly = query.quotation !== undefined;
   if (
     quotationStatusOnly &&
     (!quotationStatusQuery.safeParse(query).success || !canAccessQuotation(session))
@@ -171,7 +162,6 @@ export default async function RfqPage(props: {
   const resumeOpening = query.opening !== undefined;
   if (resumeOpening && (!openingQuery.safeParse(query).success || !canIssueRfq(session)))
     notFound();
-  await requirePermittedTarget(props, query, views, 'side');
   const hint =
     rfqSide(query.side) ?? (buyer && supplier ? undefined : buyer ? 'BUYER' : 'SUPPLIER');
   const result = await fetchRfq(session, id, hint);
@@ -199,7 +189,7 @@ export default async function RfqPage(props: {
   const originSchema =
     buyer && side === 'BUYER' && views.includes('aggregations')
       ? buyerListStateSchema
-      : listStateSchema;
+      : rfqListStateSchema;
   const origin = query.side === side ? originSchema.safeParse(query).data : undefined;
   const fromAggregations = origin?.from === 'aggregations';
   const backHref = discoveryHref(
