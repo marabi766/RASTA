@@ -8,16 +8,52 @@ import { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
 import { expectNotDisclosed } from '@rasta/testing';
 
+import { toJalaliInput } from '../src/lib/format/jalali-input';
 import { procurementProfile, rfqProfile } from '../src/test/procurement/profiles';
 import { BUYER } from '../src/test/return-fixtures';
-import { expect, test, type BrowserContext, type Locator, type Page } from './expect';
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from './expect';
 import { ProcurementHandoffs, replayFinalization } from './fixtures/procurement-handoffs';
+import { ProcurementIssuance } from './fixtures/procurement-issuance';
 import { buyer, currentMember, supplier } from './fixtures/procurement-session';
 import { isFixtureSession, signInMember } from './fixtures/settlement-session';
 import { installLiveSession } from './live-session';
 
 function fact(region: Locator, label: string): Locator {
   return region.getByText(label, { exact: true }).locator('..').locator('dd');
+}
+
+async function followQualifyingDemand(
+  page: Page,
+  productId: string,
+  windowUrl: URL,
+): Promise<void> {
+  const main = page.getByRole('main');
+  const demand = main.getByRole('region', { name: 'نیاز', exact: true });
+  const aggregation = main.getByRole('region', { name: 'پنجره تجمیع', exact: true });
+  const link = aggregation.getByRole('link', { name: /پنجره تجمیع/ });
+  const issue = main.getByRole('region', { name: 'صدور استعلام محرمانه', exact: true });
+  const receipt = main.getByRole('link', { name: /مشاهده استعلام/ });
+  const windowId = windowUrl.pathname.slice(windowUrl.pathname.lastIndexOf('/') + 1);
+  await expect(fact(demand, 'کالا')).toHaveText(productId);
+  await expect(fact(demand, 'مقدار درخواستی شما')).toHaveText('۳ واحد پایه کالا');
+  await expect(link).toHaveAttribute('href', windowUrl.pathname);
+  await expect(receipt).toHaveCount(0);
+  await expect(issue).toHaveCount(0);
+  await link.click();
+  await expect(page).toHaveURL(windowUrl.href);
+  await expect(fact(aggregation, 'وضعیت')).toHaveText('پنجره باز');
+  await expect(receipt).toHaveCount(0);
+  await expect(issue).toHaveCount(0);
+  await page.reload();
+  await expect(page).toHaveURL(windowUrl.href);
+  await expect(fact(aggregation, 'شناسه')).toHaveText(windowId);
+  await expect(fact(aggregation, 'کالا')).toHaveText(productId);
+  await expect(fact(aggregation, 'شمار نیازهای زنده')).toHaveText('۲');
+  await expect(fact(aggregation, 'جمع مقدار نیازهای زنده')).toHaveText('۵');
+  await expect(fact(aggregation, 'مقدار باقی‌مانده تا آستانه')).toHaveText('۰');
+  await expect(fact(aggregation, 'وضعیت')).toHaveText('پنجره باز');
+  await expect(receipt).toHaveCount(0);
+  await expect(issue).toHaveCount(0);
 }
 
 test('تکمیل آستانه تجمیع با ثبت صریح نیاز دوم و بدون صدور خودکار استعلام', async ({
@@ -53,7 +89,7 @@ test('تکمیل آستانه تجمیع با ثبت صریح نیاز دوم و
   await expect(page).toHaveURL(demandUrl);
   const firstDemand = new URL(page.url()).pathname;
   await expect(fact(demand, 'کالا')).toHaveText(productId);
-  await expect(fact(demand, 'مقدار')).toHaveText('۲');
+  await expect(fact(demand, 'مقدار درخواستی شما')).toHaveText('۲ واحد پایه کالا');
   await expect(fact(demand, 'یادداشت')).toHaveText(note);
   await link.click();
   await expect(page).toHaveURL(/\/procurement\/discovery\/aggregations\/AGG_/);
@@ -65,6 +101,9 @@ test('تکمیل آستانه تجمیع با ثبت صریح نیاز دوم و
   await expect(fact(aggregation, 'جمع مقدار نیازهای زنده')).toHaveText('۲');
   await expect(fact(aggregation, 'آستانه')).toHaveText('۵');
   await expect(fact(aggregation, 'مقدار باقی‌مانده تا آستانه')).toHaveText('۳');
+  await expect(main.getByRole('region', { name: 'صدور استعلام محرمانه', exact: true })).toHaveCount(
+    0,
+  );
 
   await main.getByRole('link', { name: 'ثبت نیاز برای همین کالا', exact: true }).click();
   await expect(page).toHaveURL((url) => url.searchParams.get('fromAggregation') === windowId);
@@ -83,21 +122,8 @@ test('تکمیل آستانه تجمیع با ثبت صریح نیاز دوم و
   await submit.click();
   await expect(page).toHaveURL(demandUrl);
   expect(new URL(page.url()).pathname).not.toBe(firstDemand);
-  await expect(fact(demand, 'کالا')).toHaveText(productId);
-  await expect(fact(demand, 'مقدار')).toHaveText('۳');
-  await expect(link).toHaveAttribute('href', windowUrl.pathname);
   expect(writes).toEqual(['POST', 'POST']);
-  await link.click();
-  await expect(page).toHaveURL(windowUrl.href);
-  await page.reload();
-  await expect(page).toHaveURL(windowUrl.href);
-  await expect(fact(aggregation, 'شناسه')).toHaveText(windowId);
-  await expect(fact(aggregation, 'کالا')).toHaveText(productId);
-  await expect(fact(aggregation, 'شمار نیازهای زنده')).toHaveText('۲');
-  await expect(fact(aggregation, 'جمع مقدار نیازهای زنده')).toHaveText('۵');
-  await expect(fact(aggregation, 'مقدار باقی‌مانده تا آستانه')).toHaveText('۰');
-  await expect(fact(aggregation, 'وضعیت')).toHaveText('پنجره باز');
-  await expect(aggregation.getByRole('link', { name: /مشاهده استعلام/ })).toHaveCount(0);
+  await followQualifyingDemand(page, productId, windowUrl);
   expect(writes).toEqual(['POST', 'POST']);
 });
 
@@ -300,18 +326,18 @@ test('evaluated buyer RFQs open read-only and reject supplier and disabled-profi
   }
 });
 
-// ADR-070 keeps approval commands disconnected in the portal. Exercise the
-// final-step protocol on loopback and follow both read models in the real UI.
-test('grouped RFQ handoffs protect sealed and awarded terms across roles', async ({ browser }) => {
-  test.setTimeout(60_000);
-  const fixture = new ProcurementHandoffs();
-  const { snapshot, terms, approvalId, purchaseOrderId, alternative, repriced } = fixture;
-  const { rfqId, quotationId, supplierOrganizationId } = terms;
-  const rfq = '/v1/rfqs/' + rfqId;
-  const { quotation, withdrawal, revision, openingRequest, finalize, writes, keys } = fixture;
-  const { withdrawingBid, withdrawingReceipt } = fixture;
-  const beforeOpening = [quotation, withdrawal, revision];
-  const throughOpening = [...beforeOpening, openingRequest];
+async function withRfqPortal<Actor extends string>(
+  browser: Browser,
+  fixture: Pick<ProcurementHandoffs, 'reply'> & {
+    member(actor: Actor): ReturnType<ProcurementHandoffs['member']>;
+  },
+  run: (
+    visit: (actor: Actor) => Promise<Page>,
+    origin: string,
+    port: number,
+    secret: string,
+  ) => Promise<void>,
+): Promise<void> {
   const gateway = createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -336,6 +362,180 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
   const secret = randomBytes(32).toString('hex');
   const children: ChildProcess[] = [];
   const contexts: BrowserContext[] = [];
+  try {
+    gateway.listen(0, '127.0.0.1');
+    await once(gateway, 'listening');
+    const address = gateway.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture address');
+    const api = 'http://127.0.0.1:' + address.port;
+    const origin = await startPortal(rfqProfile, api, secret, children);
+    async function visit(actor: Actor): Promise<Page> {
+      const context = await browser.newContext({
+        baseURL: origin,
+        locale: 'fa-IR',
+        timezoneId: 'Asia/Tehran',
+        reducedMotion: 'reduce',
+      });
+      context.setDefaultTimeout(6500);
+      contexts.push(context);
+      await signInMember(context, origin, secret, fixture.member(actor));
+      return context.newPage();
+    }
+
+    await run(visit, origin, address.port, secret);
+  } finally {
+    await Promise.all(contexts.map((context) => context.close()));
+    for (const child of children) if (child.connected) child.disconnect();
+    gateway.close();
+    gateway.closeAllConnections();
+  }
+}
+
+test('grouped RFQ issuance requires explicit review, replays a lost receipt and excludes another buyer', async ({
+  browser,
+}) => {
+  test.setTimeout(60_000);
+  const fixture = new ProcurementIssuance();
+  const { demands, productId, aggregationId, rfqId, writes } = fixture;
+  const windowPath = '/procurement/discovery/aggregations/' + aggregationId;
+  const confidential = [productId, ...demands.map(({ id }) => id), 'کیفیت کالا', 'ORG-B'];
+
+  await withRfqPortal(browser, fixture, async (visit, origin) => {
+    const requester = await visit('requester');
+    const outsider = await visit('foreignBuyer');
+    const main = requester.getByRole('main');
+    const issue = main.getByRole('region', { name: 'صدور استعلام محرمانه', exact: true });
+    const posts: string[] = [];
+    requester.on('request', (request) => {
+      if (request.method() === 'POST') posts.push(new URL(request.url()).pathname);
+    });
+
+    async function denied(
+      path: string,
+      title: string,
+      apiPath: string,
+      hidden: string,
+    ): Promise<void> {
+      const start = fixture.foreignReads.length;
+      const response = await outsider.goto(path);
+      if (!response) throw new Error('Missing buyer denial response');
+      const content = outsider.getByRole('main');
+      await expect(content).toContainText(title);
+      expect(response.headers()['cache-control']).toContain('no-store');
+      // A refused parent must not trigger a contributions or quotations request.
+      const ownOrganization = '/v1/organizations/' + fixture.member('foreignBuyer').organizationId;
+      expect(fixture.foreignReads.slice(start).filter((read) => read !== ownOrganization)).toEqual([
+        apiPath,
+      ]);
+      await expect(
+        content.getByRole('region', { name: 'صدور استعلام محرمانه', exact: true }),
+      ).toHaveCount(0);
+      expectNotDisclosed(await response.text(), [...confidential, hidden]);
+      expectNotDisclosed(await outsider.content(), [...confidential, hidden]);
+    }
+
+    await test.step('the second receipt reaches the threshold without issuing', async () => {
+      await requester.goto('/procurement/demands/' + demands[1].id);
+      await expect(requester.locator('html')).toHaveAttribute('dir', 'rtl');
+      await followQualifyingDemand(requester, productId, new URL(windowPath, origin));
+      expect(posts).toEqual([]);
+      expect(writes).toEqual([]);
+    });
+
+    await test.step('only the owner can review the closed group and its two contributions', async () => {
+      fixture.closeWindow();
+      await requester.reload();
+      await expect(issue).toBeVisible();
+      await denied(
+        windowPath + '?contributions=1',
+        'پنجره تجمیع یافت نشد',
+        fixture.aggregationPath,
+        rfqId,
+      );
+      await main.getByRole('link', { name: 'مشاهده نیازهای این تجمیع' }).click();
+      const contributions = main.getByRole('region', { name: 'نیازهای این تجمیع', exact: true });
+      await expect(contributions.getByRole('listitem')).toHaveCount(2);
+      for (const { id } of demands)
+        await expect(contributions.getByText(id, { exact: true })).toBeVisible();
+      await issue.getByLabel(/ماهیت خرید/).selectOption('INQUIRY');
+      const deadline = toJalaliInput(fixture.day + 'T15:30');
+      await issue.getByLabel(/مهلت دریافت پیشنهادها/).fill(deadline);
+      await issue.getByLabel(/شناسه سازمان‌های دعوت/).fill('ORG-B');
+      await issue.getByLabel(/کد معیار/).fill('QUALITY');
+      await issue.getByLabel(/عنوان معیار/).fill('کیفیت کالا');
+      await issue.getByLabel(/روش امتیازدهی/).selectOption('MANUAL_SCORE');
+      await issue.getByLabel(/حداکثر امتیاز/).fill('۱۰');
+      await issue.getByLabel(/وزن به واحد پایه/).fill('۱۰۰۰۰');
+      await issue.getByRole('button', { name: 'بازبینی استعلام محرمانه' }).click();
+      const review = issue.getByRole('region', { name: 'بازبینی استعلام محرمانه' });
+      await expect(fact(review, 'شناسه تجمیع')).toHaveText(aggregationId);
+      await expect(fact(review, 'کالا')).toHaveText(productId);
+      await expect(fact(review, 'شمار نیازهای زنده')).toHaveText('۲');
+      await expect(fact(review, 'جمع مقدار نیازهای زنده')).toHaveText('۵');
+      await expect(review).toContainText(deadline);
+      await expect(review).toContainText('ORG-B');
+      await expect(review).toContainText('کیفیت کالا');
+      await expect(main.getByRole('link', { name: /مشاهده استعلام/ })).toHaveCount(0);
+      expect(posts).toEqual([]);
+      expect(writes).toEqual([]);
+    });
+
+    await test.step('an explicit retry recovers the original issuance after the response is lost', async () => {
+      await issue.getByRole('button', { name: 'تأیید و صدور استعلام محرمانه' }).click();
+      await expect(issue).toContainText('نتیجه صدور هنوز تأیید نشده است');
+      await expect(issue.getByRole('link', { name: /مشاهده استعلام/ })).toHaveCount(0);
+      expect(posts).toEqual([windowPath]);
+      expect(writes).toEqual([
+        {
+          actor: 'requester',
+          method: 'POST',
+          path: fixture.aggregationPath + '/rfq',
+          key: expect.stringMatching(/^\S+$/),
+          deadline: expect.stringMatching(/^\d+$/),
+          body: fixture.command,
+        },
+      ]);
+      await issue.getByRole('button', { name: 'ارسال دوباره همین درخواست' }).click();
+      await expect(issue).toContainText('صدور استعلام تأیید شد.');
+      expect(writes).toHaveLength(2);
+      expect(writes[1]).toEqual(writes[0]);
+      await issue.getByRole('link', { name: 'مشاهده استعلام' }).click();
+      await expect(fact(main, 'شناسه استعلام')).toHaveText(rfqId);
+      await expect(fact(main, 'کالا')).toHaveText(productId);
+      await expect(fact(main, 'مقدار هنگام انتشار')).toHaveText('۵');
+      await requester.reload();
+      await expect(fact(main, 'شناسه استعلام')).toHaveText(rfqId);
+      await denied(requester.url(), 'استعلام یافت نشد', fixture.rfqPath, aggregationId);
+    });
+
+    await test.step('both demands and the group resolve to one RFQ without another write', async () => {
+      for (const path of [windowPath, ...demands.map(({ id }) => '/procurement/demands/' + id)]) {
+        await requester.goto(path);
+        const link = main.getByRole('link', { name: /مشاهده استعلام/ });
+        await expect(link).toHaveCount(1);
+        await expect(link).toContainText(rfqId);
+        await expect(issue).toHaveCount(0);
+        await link.click();
+        await expect(fact(main, 'شناسه استعلام')).toHaveText(rfqId);
+      }
+      expect(posts).toEqual([windowPath, windowPath]);
+      expect(writes).toHaveLength(2);
+    });
+  });
+});
+
+// ADR-070 keeps approval commands disconnected in the portal. Exercise the
+// final-step protocol on loopback and follow both read models in the real UI.
+test('grouped RFQ handoffs protect sealed and awarded terms across roles', async ({ browser }) => {
+  test.setTimeout(60_000);
+  const fixture = new ProcurementHandoffs();
+  const { snapshot, terms, approvalId, purchaseOrderId, alternative, repriced } = fixture;
+  const { rfqId, quotationId, supplierOrganizationId } = terms;
+  const rfq = '/v1/rfqs/' + rfqId;
+  const { quotation, withdrawal, revision, openingRequest, finalize, writes, keys } = fixture;
+  const { withdrawingBid, withdrawingReceipt } = fixture;
+  const beforeOpening = [quotation, withdrawal, revision];
+  const throughOpening = [...beforeOpening, openingRequest];
   const detail = '/procurement/discovery/' + rfqId;
   const unitPrice = '۳٬۰۰۲٬۳۹۹٬۷۵۱٬۵۸۰٬۳۳۱';
   const amount = '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳';
@@ -385,26 +585,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     await assertAmounts(region);
   }
 
-  try {
-    gateway.listen(0, '127.0.0.1');
-    await once(gateway, 'listening');
-    const address = gateway.address();
-    if (!address || typeof address === 'string') throw new Error('Missing fixture address');
-    const api = 'http://127.0.0.1:' + address.port;
-    const origin = await startPortal(rfqProfile, api, secret, children);
-    async function visit(actor: Parameters<typeof fixture.member>[0]): Promise<Page> {
-      const context = await browser.newContext({
-        baseURL: origin,
-        locale: 'fa-IR',
-        timezoneId: 'Asia/Tehran',
-        reducedMotion: 'reduce',
-      });
-      context.setDefaultTimeout(6500);
-      contexts.push(context);
-      await signInMember(context, origin, secret, fixture.member(actor));
-      return context.newPage();
-    }
-
+  await withRfqPortal(browser, fixture, async (visit, origin, port, secret) => {
     const requester = await visit('requester');
     const main = requester.getByRole('main');
     const invited = await visit('invited');
@@ -412,7 +593,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     const foreignApprover = await visit('foreignApprover');
     const foreignBuyer = await visit('foreignBuyer');
     const restrictedBuyer = await visit('restrictedBuyer');
-    const request = fixture.fetchAs.bind(fixture, address.port);
+    const request = fixture.fetchAs.bind(fixture, port);
     const step = '/v1/purchase-order-approvals/' + approvalId;
     const decisionPath = step + '/decision';
     const recoveryPath = decisionPath + '/receipt';
@@ -873,10 +1054,5 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       }
     });
     expect(writes).toEqual([...throughOpening, finalize, finalize, finalize]);
-  } finally {
-    await Promise.all(contexts.map((context) => context.close()));
-    for (const child of children) if (child.connected) child.disconnect();
-    gateway.close();
-    gateway.closeAllConnections();
-  }
+  });
 });
