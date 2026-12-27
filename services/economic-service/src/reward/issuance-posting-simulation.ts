@@ -103,6 +103,10 @@ export const issuanceHistoryRequest = z.strictObject({
   limit: pageSize.optional(),
   cursor: issuanceReversalScope.shape.issuanceId.optional(),
 });
+// Reconciliation and persisted recovery cursors always advance in posting order.
+export const personalIssuanceHistoryRequest = issuanceHistoryRequest.extend({
+  sortDir: z.enum(['asc', 'desc']).optional(),
+});
 const reconciliationPage = historyScope.extend({
   ...issuanceHistoryRequest.shape,
   limit: pageSize.prefault(issuanceHistoryDefaultLimit),
@@ -438,12 +442,16 @@ export class IssuancePostingFixtureStore {
   historyPage(input: unknown, request: unknown): IssuanceHistoryPage | null {
     const scope = historyScope.safeParse(input).data;
     if (!scope || !canReadIssuanceHistory(this.owner, scope)) return null;
-    const page = issuanceHistoryRequest.safeParse(request).data;
+    const page = personalIssuanceHistoryRequest.safeParse(request).data;
     if (!page) return null;
 
     const ids = this.issuanceIdsByBeneficiary.get(beneficiaryKey(scope)) ?? [];
     const awards = this.awardsByOrganization.get(scope.organizationId);
-    const { cursor, limit } = page;
+    const { cursor, limit, sortDir } = page;
+    // Mirroring converts between the stable posting position and the traversal
+    // position in either direction, even after new awards have been appended.
+    const indexInOrder = (position: number): number =>
+      sortDir === 'desc' ? ids.length - 1 - position : position;
     let start = 0;
     if (cursor !== undefined) {
       const anchor = awards?.get(cursor);
@@ -452,14 +460,15 @@ export class IssuancePostingFixtureStore {
         ids[anchor.beneficiaryPosition] !== cursor
       )
         throw invalidCursor();
-      start = anchor.beneficiaryPosition + 1;
+      start = indexInOrder(anchor.beneficiaryPosition) + 1;
     }
     const size = limit ?? (cursor === undefined ? ids.length : issuanceHistoryDefaultLimit);
     const end = start + size;
     const history: IssuanceHistoryEntry[] = [];
     let originalPoints = 0n;
     let compensationPoints = 0n;
-    for (const [position, issuanceId] of ids.entries()) {
+    for (let position = 0; position < ids.length; position += 1) {
+      const issuanceId = ids[indexInOrder(position)];
       const award = awards?.get(issuanceId);
       if (!award || award.beneficiaryUserId !== scope.beneficiaryUserId) return null;
       const offset = award.reversal.compensationPoints({ ...scope, issuanceId });

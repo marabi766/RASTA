@@ -1400,7 +1400,7 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     }
   });
 
-  it('keeps the cursor stable and refreshes full totals after duplicate revocation', async () => {
+  it('keeps both directions stable and refreshes full totals after duplicate revocation', async () => {
     harness = await start(enabled, RewardService, provider);
     const simulation = harness.app.get(IssuancePostingSimulation);
     await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
@@ -1431,6 +1431,17 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
       nextCursor: first.issuanceId,
       summary: { originalPoints: '80', compensationPoints: '0', remainingPoints: '80' },
     });
+    const latest = await buyer
+      .get(path)
+      .query({ sortDir: 'desc', limit: 1 })
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200);
+    expect(latest.body).toStrictEqual({
+      source: 'FIXTURE',
+      history: [second],
+      nextCursor: second.issuanceId,
+      summary: head.body.summary,
+    });
     await buyer
       .get(path)
       .expect('Cache-Control', 'private, no-store')
@@ -1451,15 +1462,28 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
       await expect(revoke()).resolves.toStrictEqual({ status: 'SIMULATED', addedPoints: -50 });
       await expect(revoke()).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
     });
-    await buyer.get(path).expect(200, {
-      source: 'FIXTURE',
-      history: [{ ...first, compensationPoints: -50, remainingPoints: 0 }, second],
-      summary: { originalPoints: '80', compensationPoints: '-50', remainingPoints: '30' },
-    });
     const summary = { originalPoints: '80', compensationPoints: '-50', remainingPoints: '30' };
+    const compensated = { ...first, compensationPoints: -50, remainingPoints: 0 };
     await buyer
       .get(path)
-      .query({ cursor: head.body.nextCursor, limit: 1 })
+      .query({ sortDir: 'desc', cursor: latest.body.nextCursor })
+      .expect(200, { source: 'FIXTURE', history: [compensated], summary });
+    await buyer
+      .get(path)
+      .query({ sortDir: 'desc' })
+      .expect(200, {
+        source: 'FIXTURE',
+        history: [second, compensated],
+        summary,
+      });
+    await buyer.get(path).expect(200, {
+      source: 'FIXTURE',
+      history: [compensated, second],
+      summary,
+    });
+    await buyer
+      .get(path)
+      .query({ sortDir: 'asc', cursor: head.body.nextCursor, limit: 1 })
       .expect(200, {
         source: 'FIXTURE',
         history: [second],
@@ -1475,23 +1499,30 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
-  it('gives peer, foreign and missing anchors the same non-disclosing refusal', async () => {
-    harness = await start(enabled, RewardService, provider);
-    await award(scope);
-    await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
-    await award({ ...scope, organizationId: tenantB, issuanceId: 'test-foreign' });
-    for (const cursor of ['test-peer', 'test-foreign', 'test-missing']) {
-      const response = await harness.api('buyer').get(path).query({ cursor, limit: 1 }).expect(400);
-      expect(response.body).toMatchObject({
-        code: 'VALIDATION_FAILED',
-        details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
-      });
-      expect(response.text).not.toContain(cursor);
-      expect(response.body).not.toHaveProperty('summary');
-      expect(response.body).not.toHaveProperty('history');
-    }
-    expect(readIssuance).toHaveBeenCalledTimes(3);
-  });
+  it.each([{}, { sortDir: 'desc' }])(
+    'gives peer, foreign and missing anchors the same non-disclosing refusal with %j',
+    async (order) => {
+      harness = await start(enabled, RewardService, provider);
+      await award(scope);
+      await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
+      await award({ ...scope, organizationId: tenantB, issuanceId: 'test-foreign' });
+      for (const cursor of ['test-peer', 'test-foreign', 'test-missing']) {
+        const response = await harness
+          .api('buyer')
+          .get(path)
+          .query({ ...order, cursor, limit: 1 })
+          .expect(400);
+        expect(response.body).toMatchObject({
+          code: 'VALIDATION_FAILED',
+          details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+        });
+        expect(response.text).not.toContain(cursor);
+        expect(response.body).not.toHaveProperty('summary');
+        expect(response.body).not.toHaveProperty('history');
+      }
+      expect(readIssuance).toHaveBeenCalledTimes(3);
+    },
+  );
 
   it('rejects unauthorized callers, scope overrides and malformed pages before the adapter', async () => {
     harness = await start(enabled, RewardService, provider);
@@ -1500,12 +1531,18 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     for (const actor of ['supplier', 'auditor', 'no-id']) {
       await harness.api(actor).get(path).expect(403);
       await harness.api(actor).get(path).query({ limit: 1, cursor: scope.issuanceId }).expect(403);
+      await harness.api(actor).get(path).query({ sortDir: 'desc' }).expect(403);
     }
     for (const query of [
       { organizationId: tenantB },
       { beneficiaryUserId: 'USR-PEER' },
       { issuanceId: 'other' },
       { limit: 1, beneficiaryUserId: 'USR-PEER' },
+      { sortDir: 'desc', organizationId: tenantB },
+      { sortDir: 'desc', beneficiaryUserId: 'USR-PEER' },
+      { sortDir: ['asc', 'desc'] },
+      { sortDir: 'DESC' },
+      { sortDir: '' },
       { limit: [1, 2] },
       { cursor: ['first', 'second'] },
       ...['', '0', '-1', '1.5', '01', '1e1', ' 2', '101'].map((limit) => ({ limit })),

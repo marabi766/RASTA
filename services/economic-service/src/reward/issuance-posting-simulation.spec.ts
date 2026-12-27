@@ -170,6 +170,84 @@ describe('SYSTEM issuance store recovery', () => {
     expect(fresh.readIssuance).not.toHaveBeenCalled();
   });
 
+  it('resumes latest first after append, compensation and restart without repeating sources', async () => {
+    const { store, simulate, readIssuance } = setup();
+    const reader = {
+      ...principal(),
+      authType: 'USER' as const,
+      roles: ['DRIVER'],
+      platformUserId: true,
+      userId: beneficiaryUserId,
+    };
+    const terms = { rule: { ...rule, points: 1 }, usage };
+    const peer = { ...request, issuanceId: 'peer-award', beneficiaryUserId: otherUser };
+    readIssuance.mockResolvedValueOnce({ ...issued, ...peer });
+    await expect(
+      simulate(peer, { ...terms, usage: { ...usage, beneficiaryUserId: otherUser } }),
+    ).resolves.toMatchObject({ status: 'SIMULATED', addedPoints: 1 });
+
+    const ids = Array.from({ length: 28 }, (_, index) => 'award-' + index);
+    const post = (id: string) => simulate({ ...request, issuanceId: id }, terms);
+    for (const id of ids) await expect(post(id)).resolves.toMatchObject({ status: 'SIMULATED' });
+    const order = { sortDir: 'desc' };
+    const head = runWithContext(reader, () =>
+      store.historyPage(historyScope, { ...order, limit: 2 }),
+    );
+    expect(head?.history.map((row) => row.issuanceId)).toStrictEqual([ids[27], ids[26]]);
+    expect(head?.nextCursor).toBe(ids[26]);
+    expect(head?.summary).toStrictEqual({
+      originalPoints: 28n,
+      compensationPoints: 0n,
+      remainingPoints: 28n,
+    });
+
+    await expect(post('intervening')).resolves.toMatchObject({ status: 'SIMULATED' });
+    await expect(post(ids[26])).resolves.toMatchObject({ status: 'REPLAY', addedPoints: 0 });
+    const fresh = setup();
+    const restored = await runWithContext(principal(), async () => {
+      const anchor = { ...tenant, issuanceId: ids[26] };
+      readIssuance.mockResolvedValue({ ...revoked, ...anchor });
+      await expect(store.deliverRevocation(anchor, asOf)).resolves.toStrictEqual({
+        status: 'SIMULATED',
+        addedPoints: -1,
+      });
+      await expect(store.deliverRevocation(anchor, asOf)).resolves.toStrictEqual(duplicate);
+      const saved: unknown = JSON.parse(JSON.stringify(store.checkpoint(tenant)));
+      return IssuancePostingFixtureStore.restore(fresh.store.owner, tenant, saved, asOf);
+    });
+    if (!restored) throw new Error('restore failed');
+    const summary = { originalPoints: 29n, compensationPoints: -1n, remainingPoints: 28n };
+    const latestFirst = [...ids].reverse();
+    runWithContext(reader, () => {
+      const middle = restored.historyPage(historyScope, { ...order, cursor: head?.nextCursor });
+      expect(middle?.history).toHaveLength(25);
+      expect(middle?.summary).toStrictEqual(summary);
+      expect(middle?.nextCursor).toBe(ids[1]);
+      const tail = restored.historyPage(historyScope, {
+        ...order,
+        cursor: middle?.nextCursor,
+        limit: 1,
+      });
+      expect(tail?.summary).toStrictEqual(summary);
+      expect(tail).not.toHaveProperty('nextCursor');
+      expect(
+        [head, middle, tail].flatMap((page) => page?.history.map((row) => row.issuanceId)),
+      ).toStrictEqual(latestFirst);
+      expect(restored.historyPage(historyScope, { ...order, cursor: ids[0] })).toStrictEqual({
+        history: [],
+        summary,
+      });
+      expect(
+        restored.historyPage(historyScope, order)?.history.map((row) => row.issuanceId),
+      ).toStrictEqual(['intervening', ...latestFirst]);
+      expect(restored.history(historyScope)?.map((row) => row.issuanceId)).toStrictEqual([
+        ...ids,
+        'intervening',
+      ]);
+    });
+    expect(fresh.readIssuance).not.toHaveBeenCalled();
+  });
+
   it('rejects foreign signals before dispatch and rejects swapped evidence on revocation retry', () =>
     runWithContext(principal(), async () => {
       const { simulation, store, readIssuance } = setup(undefined, () => fixture);
@@ -1533,6 +1611,7 @@ describe('beneficiary issuance reconciliation', () => {
         { limit: 101 },
         { limit: 1.5 },
         { cursor: 'unknown' },
+        { sortDir: 'desc' },
         { frozenPoints: 1 },
       ])
         await expect(simulation.reconcile({ ...historyScope, ...extra }, asOf)).resolves.toBeNull();
