@@ -474,7 +474,10 @@ test('matching planner outputs cannot omit a database required by the packaged s
         started = true;
       },
     }),
-    { message: 'Province rollback drill failed during restore.' },
+    {
+      message: 'Province rollback drill failed during restore.',
+      provinceFailure: provinceRestoreFailure({ phase: 'preflight' }),
+    },
   );
   assert.equal(started, false);
   assert.equal(state.calls, 0);
@@ -896,6 +899,35 @@ test('valid archives with cross-tenant marker swaps fail closed on readback', as
   assert.deepEqual(state.restores, [first]);
 });
 
+test('a failed transaction recheck identifies the database without exposing quotation details', async (t) => {
+  const source = fixture(t, 'clean', profile, true);
+  const restored = await disposable(source).restore({
+    binding: {
+      revision,
+      pin: 'a'.repeat(64),
+      profileDigest: JSON.parse(source.bundle.dumpManifest).profileDigest,
+    },
+    requiredRestores,
+  });
+  const database = 'rasta_procurement';
+  const file = join(source.root, database);
+  const data = JSON.parse(readFileSync(file, 'utf8'));
+  data.records[0][3].amountRial = (firstQuoteRial - 1n).toString();
+  writeFileSync(file, JSON.stringify(data));
+  await assert.rejects(restored.recheck(), {
+    message: 'Province restore drill failed during transaction check.',
+    provinceFailure: provinceRestoreFailure({ phase: 'transaction check', database }),
+  });
+});
+
+test('rollback, recovery and cleanup checklists discard even a known stale database', () => {
+  for (const phase of ['rollback verification', 'recovery verification', 'cleanup']) {
+    const failure = provinceRestoreFailure({ phase, database: last });
+    assert.equal(failure.phase, phase);
+    assert.ok(!Object.hasOwn(failure, 'database'));
+  }
+});
+
 test('failed command stops the drill and keeps diagnostics private', async (t) => {
   const { bundle, drill, state } = fixture(t);
   state.failRestore = true;
@@ -933,7 +965,9 @@ child.spawnSync = (command, args, options) => {
   if (args[0] !== 'start.mjs' || !options.env?.DRILL_DATA) return result;
   const root = dirname(options.env.DRILL_DATA);
   const { slot, pin } = JSON.parse(fs.readFileSync(join(root, 'active.json'), 'utf8'));
-  if (slot === 'candidate' && fs.existsSync('change-build')) {
+  const restored = slot === 'previous' && fs.existsSync('boots');
+  if ((slot === 'candidate' && fs.existsSync('change-build')) ||
+      (restored && fs.existsSync('change-restored-build'))) {
     fs.appendFileSync(join(root, 'previous/runtime/api-gateway/dist/main.js'), '\\n// changed');
   }
   if (slot === 'candidate' && fs.existsSync('lose-marker')) {
@@ -958,7 +992,6 @@ child.spawnSync = (command, args, options) => {
   const [[, status]] = responses;
   if (options.env.DRILL_CANDIDATE === 'exposed') {
     const marker = responses.find(([path]) => path === '/v1/orders')[2];
-    const restored = slot === 'previous' && fs.existsSync('boots');
     // Negative controls change one observed response, leaving health and the build intact.
     const deniedWithBody = restored && fs.existsSync('restored-body');
     let leak;
@@ -1252,6 +1285,13 @@ function verifySnapshotRollback(t, fault, attempt = guardedFixture(t, 'clean', t
     '/v1/rfqs',
     '/v1/rfqs/R1/quotations/mine',
   ]);
+  verifyReadbacks(operations, 2);
+  t.diagnostic(JSON.stringify(recovery));
+  return report;
+}
+
+/** @param {string[]} operations @param {1 | 2} passes */
+function verifyReadbacks(operations, passes) {
   assert.deepEqual(
     operations.filter((op) => op.startsWith('restore ')),
     databases.map((db) => 'restore ' + db),
@@ -1263,15 +1303,35 @@ function verifySnapshotRollback(t, fault, attempt = guardedFixture(t, 'clean', t
   ];
   assert.deepEqual(
     operations.filter((op) => op.startsWith('transactions ')),
-    [...owners, ...owners],
+    Array(passes).fill(owners).flat(),
   );
   const checks = restored.filter((op) => op.startsWith('marker ')).map((op) => op + '/' + revision);
   assert.deepEqual(
     operations.filter((op) => op.startsWith('marker ')),
-    [...checks, ...checks],
+    Array(passes).fill(checks).flat(),
   );
-  t.diagnostic(JSON.stringify(recovery));
-  return report;
+}
+
+/**
+ * @param {ReturnType<ReturnType<typeof guardedAttempt>['execute']>} result
+ * @param {string} phase
+ * @param {string} [database]
+ * @returns {string}
+ */
+function verifySnapshotFailure({ report, status, stdout }, phase, database) {
+  assert.equal(status, 1);
+  assert.equal(report.passed, false);
+  assert.equal(report.province, undefined);
+  assert.deepEqual(JSON.parse(stdout).provinceFailure, report.provinceFailure);
+  assert.equal(report.provinceFailure.phase, phase);
+  assert.equal(report.provinceFailure.database, database);
+  const steps = report.provinceFailure.steps.join('\n');
+  assert.match(steps, /Preserve the source archives and trusted manifests unchanged/);
+  assert.match(steps, /retry all databases on a fresh empty isolated target/);
+  if (report.cleanup.passed) assert.doesNotMatch(steps, /--cleanup-from/);
+  else
+    assert.match(steps, /verify ownership and use --cleanup-from with its original private report/);
+  return steps;
 }
 
 test('guarded snapshot CLI verifies all transaction owners and both tenants again after route rollback', (t) => {
@@ -1292,18 +1352,10 @@ test('interrupted import and final tenant mismatch require a fresh, fully verifi
   /** @param {typeof interrupted} attempt @param {string} damage @param {string} phase @param {string} database */
   function failedAttempt(attempt, damage, phase, database) {
     writeFileSync(join(attempt.root, damage), '');
-    const { report, status, stdout, operations } = attempt.execute();
-    assert.equal(status, 1);
-    assert.equal(report.passed, false);
+    const result = attempt.execute();
+    const { report, operations } = result;
     assert.equal(report.cleanup.passed, true);
-    assert.equal(report.province, undefined);
-    assert.deepEqual(JSON.parse(stdout).provinceFailure, report.provinceFailure);
-    assert.equal(report.provinceFailure.phase, phase);
-    assert.equal(report.provinceFailure.database, database);
-    const steps = report.provinceFailure.steps.join('\n');
-    assert.match(steps, /Preserve the source archives and trusted manifests unchanged/);
-    assert.match(steps, /retry all databases on a fresh empty isolated target/);
-    assert.doesNotMatch(steps, /--cleanup-from/);
+    const steps = verifySnapshotFailure(result, phase, database);
     assert.deepEqual(snapshot(), original);
     return { project: report.project, operations, steps };
   }
@@ -1333,6 +1385,17 @@ test('interrupted import and final tenant mismatch require a fresh, fully verifi
   assert.deepEqual(readFileSync(join(mismatch.root, 'report.json')), secondReport);
 });
 
+test('guarded snapshot CLI reports recovery verification when the restored build changes after boot', (t) => {
+  const { root, execute } = guardedFixture(t, 'clean', true);
+  writeFileSync(join(root, 'change-restored-build'), '');
+  writeFileSync(join(root, 'leftover'), '');
+  const result = execute();
+  verifyReadbacks(result.operations, 2);
+  assert.deepEqual(result.report.cleanup.leftovers, ['volume']);
+  const steps = verifySnapshotFailure(result, 'recovery verification');
+  assert.match(steps, /final recovery evidence/);
+});
+
 for (const fault of /** @type {const} */ (['misrouted', 'exposed', '503'])) {
   test(`guarded snapshot CLI binds ${fault} recovery to the restored databases and both builds`, (t) => {
     verifySnapshotRollback(t, fault);
@@ -1342,10 +1405,8 @@ for (const fault of /** @type {const} */ (['misrouted', 'exposed', '503'])) {
     test(`guarded snapshot CLI rejects ${fault} recovery after ${damage}`, (t) => {
       const { execute, root } = guardedFixture(t, 'clean', true);
       writeFileSync(join(root, damage), '');
-      const { report, operations, status } = execute(undefined, ['--province-fault', fault]);
-      assert.equal(status, 1);
-      assert.equal(report.passed, false);
-      assert.equal(report.province, undefined);
+      const result = execute(undefined, ['--province-fault', fault]);
+      const { report, operations } = result;
       assert.equal(report.cleanup.passed, true);
       const boots = readFileSync(join(root, 'boots'), 'utf8').trim().split('\n');
       assert.equal(boots[1]?.split(' ')[2], fault === '503' ? '503' : '200');
@@ -1355,10 +1416,22 @@ for (const fault of /** @type {const} */ (['misrouted', 'exposed', '503'])) {
           ? ['previous', 'candidate']
           : ['previous', 'candidate', 'previous'],
       );
-      if (damage === 'lose-marker')
+      if (damage === 'change-build') {
+        verifyReadbacks(operations, 1);
+        const steps = verifySnapshotFailure(result, 'rollback verification');
+        assert.match(
+          steps,
+          /previous build pin, service database bindings and allowed and denied routes/,
+        );
+      } else if (damage === 'lose-marker') {
+        const steps = verifySnapshotFailure(result, 'tenant marker check', first);
+        assert.match(steps, /both tenant markers/);
         assert.equal(operations.at(-1), 'marker ' + first + '/ORG-DRILL-B/' + revision);
-      if (damage === 'change-quote')
+      } else {
+        const steps = verifySnapshotFailure(result, 'transaction check', 'rasta_procurement');
+        assert.match(steps, /transaction fingerprints with the pinned snapshot/);
         assert.equal(operations.at(-1), 'transactions rasta_procurement');
+      }
     });
   }
 }
@@ -1534,6 +1607,11 @@ for (const fault of [undefined, 'exposed']) {
     assert.equal(status, 1);
     assert.equal(report.passed, false);
     assert.deepEqual(report.cleanup.leftovers, ['volume']);
+    assert.equal(report.provinceFailure.phase, 'cleanup');
+    assert.match(
+      report.provinceFailure.steps.join('\n'),
+      /verify ownership and use --cleanup-from/,
+    );
     assert.deepEqual(report.province.recovery.databases, databases);
     assert.equal(report.province.restartRecommendation, undefined);
     if (fault === 'exposed') verifyExposureProbes(root);

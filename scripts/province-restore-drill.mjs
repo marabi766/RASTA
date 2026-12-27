@@ -40,7 +40,9 @@ const DRILL_PROJECT = /^restore-drill-[a-f0-9]{16}$/;
 // Only these descriptions and registry names can reach the public recovery checklist.
 // In particular, never replay instructions or diagnostics read from a private report.
 const DATABASE_NAMES = summaryRegistry(servicesFromLibrary()).databases;
-const RECOVERY_CHECKS = new Map([
+const ROLLBACK_VERIFICATION = 'rollback verification';
+const RECOVERY_VERIFICATION = 'recovery verification';
+const DATABASE_CHECKS = new Map([
   [
     'preflight',
     'Verify the pinned profile, revision and archive digests against the independently trusted manifests.',
@@ -65,9 +67,15 @@ const RECOVERY_CHECKS = new Map([
     'transaction check',
     'Compare both tenants’ transaction fingerprints with the pinned snapshot. Never edit restored transactions to force a match.',
   ],
+]);
+const RECOVERY_CHECKS = new Map([
   [
-    'rollback verification',
-    'Recheck the previous build pin, service database bindings and allowed and denied routes.',
+    ROLLBACK_VERIFICATION,
+    'After the initial database readback, recheck the previous build pin, service database bindings and allowed and denied routes.',
+  ],
+  [
+    RECOVERY_VERIFICATION,
+    'After the final database readback, verify the restored build pin and final recovery evidence against the trusted manifests.',
   ],
   [
     'cleanup',
@@ -77,10 +85,11 @@ const RECOVERY_CHECKS = new Map([
 
 /** @param {RestoreCheck} check @param {boolean} [cleaned] @returns {RestoreCheck & {steps: string[]}} */
 export function provinceRestoreFailure({ phase, database }, cleaned = false) {
-  const action = RECOVERY_CHECKS.get(phase);
+  const databaseAction = DATABASE_CHECKS.get(phase);
+  const action = databaseAction ?? RECOVERY_CHECKS.get(phase);
   return {
     phase: action ? phase : 'incomplete run',
-    ...(action && database && DATABASE_NAMES.has(database) ? { database } : {}),
+    ...(databaseAction && database && DATABASE_NAMES.has(database) ? { database } : {}),
     steps: [
       'Keep the isolated target offline. Preserve the source archives and trusted manifests unchanged.',
       action ?? 'Inspect the original private report and confirm where verification stopped.',
@@ -93,6 +102,17 @@ export function provinceRestoreFailure({ phase, database }, cleaned = false) {
       'Require a fresh final report confirming both tenants in every database, all applicable transaction fingerprints, rollback checks and cleanup before considering any rehearsal restart.',
     ],
   };
+}
+
+/** @param {RestoreCheck} check @returns {Error & {provinceFailure: ReturnType<typeof provinceRestoreFailure>}} */
+function restoreError(check) {
+  const provinceFailure = provinceRestoreFailure(check);
+  return Object.assign(
+    new Error(`Province restore drill failed during ${provinceFailure.phase}.`),
+    {
+      provinceFailure,
+    },
+  );
 }
 
 export const EMPTY_SQL = `SELECT json_build_array(current_database(), NOT EXISTS (
@@ -403,9 +423,7 @@ export async function restoreProvinceDrill(bundle, drill, fault) {
     if (fault !== undefined && (!versioned || !['misrouted', 'exposed', '503'].includes(fault)))
       throw new Error();
   } catch {
-    throw Object.assign(new Error('Province restore drill failed during preflight.'), {
-      provinceFailure: provinceRestoreFailure(current),
-    });
+    throw restoreError(current);
   }
   if (versioned) {
     const { rollbackProvinceDrill } = await import('./province-rollback-drill.mjs');
@@ -419,14 +437,22 @@ export async function restoreProvinceDrill(bundle, drill, fault) {
         drill.onCheck?.(check);
       },
     };
-    const report = await rollbackProvinceDrill(undefined, fault ?? 'misrouted', {
-      restore: (plan) => restoreProvinceFixtures(bundle, observed, plan),
-    }).catch((error) => {
+    try {
+      const report = await rollbackProvinceDrill(undefined, fault ?? 'misrouted', {
+        restore: (plan) => restoreProvinceFixtures(bundle, observed, plan),
+      });
+      if (
+        current.phase !== RECOVERY_VERIFICATION ||
+        !report.recovery ||
+        !report.restartRecommendation
+      )
+        throw new Error('Missing recovery evidence.');
+      return { databases: report.recovery.databases, ...report };
+    } catch (error) {
+      // Preserve rollback's closed errors, including any stop and manual recovery instructions.
+      if (!(error instanceof Error)) throw restoreError(current);
       throw Object.assign(error, { provinceFailure: provinceRestoreFailure(current) });
-    });
-    if (!report.recovery || !report.restartRecommendation)
-      throw new Error('Missing recovery evidence.');
-    return { databases: report.recovery.databases, ...report };
+    }
   }
   const { databases } = await restoreProvinceFixtures(bundle, drill);
   return { databases };
@@ -603,7 +629,8 @@ export async function restoreProvinceFixtures(
       );
       markers.push(await readMarkers(database));
     }
-    if (plan) checking('rollback verification');
+    // Drop the database name only once every marker and transaction check has passed.
+    if (plan) checking(ROLLBACK_VERIFICATION);
     return {
       databases: targets.map(({ database }) => database),
       dumpManifestSha256: createHash('sha256').update(dumpManifest).digest('hex'),
@@ -615,22 +642,15 @@ export async function restoreProvinceFixtures(
           checking('destination check');
           await checkInventory();
           for (const { database } of targets) await readMarkers(database);
-          checking('rollback verification');
+          checking(RECOVERY_VERIFICATION);
         } catch {
-          throw Object.assign(
-            new Error('Province restore drill failed during tenant marker recheck.'),
-            {
-              provinceFailure: provinceRestoreFailure(current),
-            },
-          );
+          throw restoreError(current);
         }
       },
     };
   } catch {
     // Child output, paths, marker values and manifest contents stay private.
-    throw Object.assign(new Error(`Province restore drill failed during ${current.phase}.`), {
-      provinceFailure: provinceRestoreFailure(current),
-    });
+    throw restoreError(current);
   }
 }
 
