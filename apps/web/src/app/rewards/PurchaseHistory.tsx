@@ -2,11 +2,15 @@
 
 import { Label } from '@radix-ui/react-label';
 import { unstable_rethrow, useRouter } from 'next/navigation';
-import { startTransition, useEffect, useId, useRef, useState } from 'react';
+import { startTransition, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
-import type { PurchaseHistoryResult, PurchaseStatementResult } from '@/server/rewards';
+import type {
+  PurchaseHistoryResult,
+  PurchaseHistoryResume,
+  PurchaseStatementResult,
+} from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
 import { submitHistoryPurchaseLookup, submitPurchaseStatementRefresh } from './actions';
 
@@ -30,15 +34,18 @@ type HistoryItem = Pick<HistoryPage['items'][number], 'suffix' | 'refreshRef'> &
   previous: Totals | null;
 };
 type LookupStatus = 'loading' | 'missing' | 'unavailable';
+// Page one has an empty trail. A null before a deep link marks a missing
+// predecessor, even after moving forward and back again.
+type HistoryTrail = readonly (string | null)[];
 type LoadedPage = Omit<HistoryPage, 'items'> & {
   items: HistoryItem[];
-  trail: readonly string[];
+  trail: HistoryTrail;
   checking?: 'row' | 'page';
   lookup?: { ref: string; status: LookupStatus } | null;
 };
 type HistoryState =
   | LoadedPage
-  | { kind: 'unavailable'; trail: readonly string[] }
+  | { kind: 'unavailable'; trail: HistoryTrail; continuation?: string }
   | { kind: 'loading' | 'stale' | 'forbidden' | SessionRefusal };
 
 function checkStatus({ checking, items }: LoadedPage): string {
@@ -190,38 +197,48 @@ function HistoryRow({
   );
 }
 
+// Keep earlier hops for a same-tab round trip without growing the URL. Only
+// opaque continuations are retained, never rows, totals or an authorization.
+let lastAwardTrail: HistoryTrail = [];
+
+function returnTrail(resume: PurchaseHistoryResume): HistoryTrail {
+  const saved = lastAwardTrail;
+  lastAwardTrail = [];
+  if (resume.page === 'first') return [];
+  if (resume.page === 'second') return [resume.token];
+  return saved.at(-1) === resume.token ? saved : [null, resume.token];
+}
+
 export function PurchaseHistory({
   csrf,
   submission,
   loadAction,
+  resume,
   filterHint,
 }: {
   csrf: string;
   submission: string;
   loadAction: (form: FormData) => Promise<PurchaseHistoryResult>;
+  resume?: PurchaseHistoryResume | null;
   filterHint?: string;
 }): React.JSX.Element {
   const router = useRouter();
   const labelId = useId();
   const hintId = useId();
-  const [compensatedOnly, setCompensatedOnly] = useState(false);
-  const [result, setResult] = useState<HistoryState | null>(null);
-  const active = useRef<symbol | null>(null);
-  useEffect(
-    () => () => {
-      active.current = null;
-    },
-    [],
+  const [compensatedOnly, setCompensatedOnly] = useState(resume?.compensatedOnly ?? false);
+  const [result, setResult] = useState<HistoryState | null>(
+    resume === null ? { kind: 'stale' } : resume ? { kind: 'loading' } : null,
   );
+  const active = useRef<symbol | null>(null);
 
   const page = result?.kind === 'page' ? result : null;
 
-  function historyForm(): FormData {
+  const historyForm = useCallback((): FormData => {
     const form = new FormData();
     form.set(CSRF_FIELD, csrf);
     form.set(SUBMISSION_FIELD, submission);
     return form;
-  }
+  }, [csrf, submission]);
 
   async function readRow<T>(
     ref: string,
@@ -246,6 +263,7 @@ export function PurchaseHistory({
     if (active.current !== operation) return;
     active.current = null;
     if (response.kind === 'found') {
+      lastAwardTrail = page.trail.length > 1 ? page.trail : [];
       startTransition(() => {
         setResult({ ...page, lookup: null });
         router.push(response.href);
@@ -295,41 +313,62 @@ export function PurchaseHistory({
     setResult({ ...page, items, lookup: null });
   }
 
-  // Each step holds only the opaque continuation into that page. Page one has no steps.
-  async function load(
-    trail: readonly string[] = [],
-    onlyDeductions = compensatedOnly,
-  ): Promise<void> {
-    // Navigating or reloading supersedes any remaining reads for the old page.
-    const operation = Symbol();
-    active.current = operation;
-    setResult({ kind: 'loading' });
-    const continuation = trail.at(-1);
-    const form = historyForm();
-    if (onlyDeductions) form.set('compensatedOnly', 'true');
-    if (continuation) form.set('continuation', continuation);
-    let response: PurchaseHistoryResult;
-    try {
-      response = await loadAction(form);
-    } catch (error) {
-      unstable_rethrow(error);
-      response = { kind: 'unavailable' };
-    }
-    if (active.current !== operation) return;
-    active.current = null;
-    if (response.kind === 'page') {
-      setResult({
-        ...response,
-        trail,
-        items: response.items.map(({ suffix, refreshRef, ...totals }) => ({
-          suffix,
-          refreshRef,
-          statement: { kind: 'found', totals },
-          previous: null,
-        })),
+  const loadPage = useCallback(
+    async (
+      trail: HistoryTrail,
+      onlyDeductions: boolean,
+      continuation = trail.at(-1) ?? undefined,
+    ): Promise<void> => {
+      // Navigating or reloading supersedes any remaining reads for the old page.
+      const operation = Symbol();
+      active.current = operation;
+      setResult({ kind: 'loading' });
+      const form = historyForm();
+      if (onlyDeductions) form.set('compensatedOnly', 'true');
+      if (continuation) form.set('continuation', continuation);
+      let response: PurchaseHistoryResult;
+      try {
+        response = await loadAction(form);
+      } catch (error) {
+        unstable_rethrow(error);
+        response = { kind: 'unavailable' };
+      }
+      if (active.current !== operation) return;
+      active.current = null;
+      if (response.kind === 'page') {
+        setResult({
+          ...response,
+          trail,
+          items: response.items.map(({ suffix, refreshRef, ...totals }) => ({
+            suffix,
+            refreshRef,
+            statement: { kind: 'found', totals },
+            previous: null,
+          })),
+        });
+      } else if (response.kind === 'unavailable') {
+        setResult({ kind: 'unavailable', trail, continuation });
+      } else setResult({ kind: response.kind });
+    },
+    [historyForm, loadAction],
+  );
+
+  useEffect(() => {
+    let mounted = true;
+    if (resume) {
+      // Defer dispatch until mount is confirmed, including Strict Mode's remount.
+      queueMicrotask(() => {
+        if (mounted) void loadPage(returnTrail(resume), resume.compensatedOnly, resume.token);
       });
-    } else if (response.kind === 'unavailable') setResult({ kind: 'unavailable', trail });
-    else setResult({ kind: response.kind });
+    } else lastAwardTrail = [];
+    return () => {
+      mounted = false;
+      active.current = null;
+    };
+  }, [loadPage, resume]);
+
+  function load(trail: HistoryTrail = [], onlyDeductions = compensatedOnly): Promise<void> {
+    return loadPage(trail, onlyDeductions);
   }
 
   const navigationLocked = page?.checking === 'row';
@@ -439,7 +478,7 @@ export function PurchaseHistory({
       )}
       {result?.kind !== 'loading' && canRead && (
         <div className="flex flex-wrap gap-2">
-          {page && page.trail.length > 0 && (
+          {page && page.trail.length > 0 && page.trail.at(-2) !== null && (
             <Button
               type="button"
               tone="secondary"
@@ -466,7 +505,13 @@ export function PurchaseHistory({
               tone={page ? 'secondary' : 'primary'}
               className="min-h-11"
               disabled={navigationLocked}
-              onClick={() => void load(currentTrail)}
+              onClick={() =>
+                void loadPage(
+                  currentTrail,
+                  compensatedOnly,
+                  result?.kind === 'unavailable' ? result.continuation : undefined,
+                )
+              }
             >
               {page ? 'به‌روزرسانی خریدهای این صفحه' : 'تلاش دوباره'}
             </Button>

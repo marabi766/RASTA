@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { z } from 'zod';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
@@ -95,9 +96,9 @@ function reply(data: unknown): void {
   gateway.mockResolvedValueOnce({ correlationId: 'test', data });
 }
 
-async function openHistory(): Promise<void> {
+async function openHistory(): Promise<ReturnType<typeof render>> {
   const owner = member();
-  render(
+  const view = render(
     <PurchaseHistory
       csrf={owner.csrfToken}
       submission={mintSubmissionId(owner)}
@@ -107,6 +108,7 @@ async function openHistory(): Promise<void> {
   expect(gateway).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText(start));
   await screen.findByText(more);
+  return view;
 }
 
 async function showFirst(data = first): Promise<void> {
@@ -595,7 +597,7 @@ it('retries only the selected purchase despite identical suffixes and opens its 
   expect(gateway).toHaveBeenCalledTimes(3);
 });
 
-async function expectSignedBreakdownAfterOutage(): Promise<void> {
+async function expectSignedBreakdownAfterOutage(): Promise<Record<string, string>> {
   const url = new URL(mockPush.mock.calls[0]![0], 'https://test.invalid');
   expect(url.pathname).toBe('/rewards');
   expect(url.hash).toBe('#recent-grants');
@@ -604,6 +606,7 @@ async function expectSignedBreakdownAfterOutage(): Promise<void> {
     ctx: pageContext(member()),
     history: 'purchases',
     detail: expect.any(String),
+    purchaseReturn: expect.any(String),
   });
   expect(Buffer.from(params.detail!.split('.')[0]!, 'base64url').toString()).not.toContain(otherId);
   for (const id of [orderId, otherId, grantId]) {
@@ -620,6 +623,7 @@ async function expectSignedBreakdownAfterOutage(): Promise<void> {
   });
   const retryUrl = new URL(retry.getAttribute('href')!, url);
   expect(retryUrl.searchParams.get('detail')).toBe(params.detail);
+  expect(retryUrl.searchParams.get('purchaseReturn')).toBe(params.purchaseReturn);
   const grant = {
     ...owner,
     grantedAt: '2026-04-04T10:00:00.000Z',
@@ -640,11 +644,29 @@ async function expectSignedBreakdownAfterOutage(): Promise<void> {
   view.rerender(
     await RewardsPage({ searchParams: Promise.resolve(Object.fromEntries(retryUrl.searchParams)) }),
   );
-  expect(screen.getByRole('region', { name: 'جزئیات امتیازهای خرید' })).toHaveTextContent(
-    /جمع ناخالص امتیازهای این خرید.*۴۸ امتیاز.*۱ امتیاز.*۴۷ امتیاز/,
-  );
+  const detail = screen.getByRole('region', { name: 'جزئیات امتیازهای خرید' });
+  expect(detail).toHaveTextContent(/جمع ناخالص امتیازهای این خرید.*۴۸ امتیاز.*۱ امتیاز.*۴۷ امتیاز/);
   expect(document.body.innerHTML).not.toContain(otherId);
   expect(document.body.innerHTML).not.toContain(grantId);
+  const link = within(detail).getByRole('link', { name: 'بازگشت به سابقهٔ خریدها' });
+  const back = new URL(link.getAttribute('href')!, url);
+  const destination = Object.fromEntries(back.searchParams);
+  expect(destination).toEqual({
+    ctx: pageContext(member()),
+    history: 'purchases',
+    personalPage: expect.any(String),
+  });
+  expect(
+    JSON.parse(Buffer.from(destination.personalPage!.split('.')[0]!, 'base64url').toString()),
+  ).toEqual({ sealed: expect.any(String), exp: expect.any(Number) });
+  for (const id of [orderId, otherId, secondOrder.orderId, grantId]) {
+    expect(back.href).not.toContain(id);
+    expect(
+      Buffer.from(params.purchaseReturn!.split('.')[0]!, 'base64url').toString(),
+    ).not.toContain(id);
+  }
+  view.unmount();
+  return destination;
 }
 
 it('keeps the statement without inventing a grant on a private miss', async () => {
@@ -829,13 +851,176 @@ const reversed = {
   netPoints: '0',
 };
 
+it('returns from a retried award to fresh filtered page two and can still navigate back', async () => {
+  const view = render(
+    <PurchaseHistory
+      csrf={member().csrfToken}
+      submission={mintSubmissionId(member())}
+      loadAction={purchaseHistoryAction}
+    />,
+  );
+  fireEvent.click(screen.getByRole('checkbox', { name: deductions }));
+  reply(first);
+  fireEvent.click(screen.getByText(start));
+  reply({ ...second, items: [{ ...secondOrder, ...corrected }] });
+  fireEvent.click(await screen.findByText(more));
+  await screen.findByText('۴۰');
+  reply({ ...owner, grantId });
+  fireEvent.click(screen.getByText(awards));
+  await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1));
+  view.unmount();
+  const params = await expectSignedBreakdownAfterOutage();
+
+  const finish = holdHistory();
+  const returned = await RewardsPage({ searchParams: Promise.resolve(params) });
+  render(<StrictMode>{returned}</StrictMode>);
+  const history = within(screen.getByRole('region', { name: 'سابقهٔ آزمایشی خریدهای من' }));
+  await waitFor(() => expect(gateway).toHaveBeenCalledTimes(4));
+  expect(history.getByRole('checkbox', { name: deductions })).toBeChecked();
+  expect(history.queryByRole('listitem')).toBeNull();
+  await act(async () => finish({ ...second, items: [{ ...secondOrder, ...reversed }] }));
+  expect(history.getByText('222222')).toBeInTheDocument();
+  expect(history.getByText('۰')).toBeInTheDocument();
+  expect(history.queryByText('۴۰')).toBeNull();
+  expect(history.queryByLabelText(comparison)).toBeNull();
+  reply(first);
+  fireEvent.click(history.getByText(back));
+  await history.findByText('111111');
+  expect(history.getByRole('checkbox', { name: deductions })).toBeChecked();
+  expect(history.queryByText(back)).toBeNull();
+  expect(gateway.mock.calls.map(([call]) => call.body)).toEqual([
+    compensatedRequest,
+    { ...compensatedRequest, cursor: orderId },
+    { orderId: secondOrder.orderId },
+    { ...compensatedRequest, cursor: orderId },
+    compensatedRequest,
+  ]);
+});
+
+it('retains the previous hop on a deep return and never mistakes a missing hop for page one', async () => {
+  const third = { source: 'FIXTURE', items: [purchase('3')] };
+  reply(first);
+  const view = await openHistory();
+  reply(second);
+  fireEvent.click(screen.getByText(more));
+  await screen.findByText('222222');
+  reply(third);
+  fireEvent.click(screen.getByText(more));
+  await screen.findByText('333333');
+  reply({ ...owner, grantId });
+  fireEvent.click(screen.getByText(awards));
+  await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1));
+  view.unmount();
+  const params = await expectSignedBreakdownAfterOutage();
+
+  reply(third);
+  const returned = render(await resumePage(params.personalPage!));
+  await screen.findByText('333333');
+  reply(second);
+  fireEvent.click(screen.getByText(back));
+  await screen.findByText('222222');
+  expect(gateway.mock.calls.slice(-2).map(([call]) => call.body)).toEqual([
+    { ...historyRequest, cursor: secondOrder.orderId },
+    { ...historyRequest, cursor: orderId },
+  ]);
+  returned.unmount();
+  reply(third);
+  render(await resumePage(params.personalPage!));
+  await screen.findByText('333333');
+  expect(screen.queryByText(back)).toBeNull();
+  expect(screen.getByText(restart)).toBeEnabled();
+});
+
+function holdHistory(): (data: unknown) => void {
+  let finish!: (data: unknown) => void;
+  gateway.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = (data) => resolve({ correlationId: 'test', data });
+    }),
+  );
+  return finish;
+}
+
+async function resumePage(
+  personalPage: string | string[],
+  user = member(),
+): Promise<React.JSX.Element> {
+  jest.mocked(callGateway).mockRejectedValue(new GatewayRequestError(503, 'test'));
+  return RewardsPage({
+    searchParams: Promise.resolve({ ctx: pageContext(user), history: 'purchases', personalPage }),
+  });
+}
+
+it('drops an expired return between rendering and dispatch and restarts without its cursor', async () => {
+  const { next } = await historyLinks();
+  const page = await resumePage(next);
+  jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
+  render(page);
+  const history = within(screen.getByRole('region', { name: 'سابقهٔ آزمایشی خریدهای من' }));
+  expect(await history.findByRole('alert')).toHaveTextContent(/معتبر نیست/);
+  expect(history.queryByRole('listitem')).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(1);
+  reply(first);
+  fireEvent.click(history.getByText(restart));
+  await history.findByText('111111');
+  expect(gateway.mock.calls[1]![0].body).toEqual(historyRequest);
+});
+
+it.each([member('ORG-A', ['DRIVER'], 'USR-B'), member('ORG-A', ['DRIVER', 'AUDITOR'])])(
+  'rechecks the actor and permissions after rendering the return link (#%#)',
+  async (other) => {
+    const { next } = await historyLinks();
+    const page = await resumePage(next);
+    session.mockResolvedValue(other);
+    render(page);
+    const history = within(screen.getByRole('region', { name: 'سابقهٔ آزمایشی خریدهای من' }));
+    expect(await history.findByRole('alert')).toHaveTextContent(/دسترسی|معتبر نیست/);
+    expect(history.queryByRole('listitem')).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('never resumes duplicate, forged, wrong-purpose or expired page links', async () => {
+  const { next, ref } = await historyLinks();
+  const later = Date.now() + 2 * 60 * 60 * 1000;
+  for (const token of [[next, next], next + 'x', ref, next]) {
+    if (token === next) jest.spyOn(Date, 'now').mockReturnValue(later);
+    const view = render(await resumePage(token));
+    expect(await screen.findByText(/این سابقه دیگر معتبر نیست/)).toBeInTheDocument();
+    expect(screen.queryByText(more)).toBeNull();
+    view.unmount();
+  }
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  member('ORG-B'),
+  member('ORG-A', ['DRIVER'], 'USR-B'),
+  { ...member(), csrfToken: 'new-login' },
+])('discards a late return after a change of tenant, actor or login (#%#)', async (other) => {
+  reply(first);
+  const page = await readPurchaseHistory(request(member(), undefined, true));
+  if (page.kind !== 'page' || !page.next) throw new Error('Expected a filtered continuation');
+  const finish = holdHistory();
+  const view = render(await resumePage(page.next));
+  await waitFor(() => expect(gateway).toHaveBeenCalledTimes(2));
+  session.mockResolvedValue(other);
+  view.rerender(await resumePage(page.next, other));
+  await act(async () => finish({ ...second, items: [{ ...secondOrder, ...corrected }] }));
+  const history = within(screen.getByRole('region', { name: 'سابقهٔ آزمایشی خریدهای من' }));
+  expect(history.getByRole('alert')).toHaveTextContent(/معتبر نیست/);
+  expect(history.queryByRole('listitem')).toBeNull();
+  expect(history.getByRole('checkbox', { name: deductions })).not.toBeChecked();
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
+
 it('finds an older reversal beyond page one and opens its own signed source through a detail outage', async () => {
   mockPostingHistory([
     { orderId: otherId, ...reversed },
     item,
     ...['3', '4', '5', '6', '7'].map(purchase),
   ]);
-  await openHistory();
+  const view = await openHistory();
   expect(screen.getAllByRole('listitem')).toHaveLength(historyRequest.limit);
   expect(screen.queryByText('111111')).toBeNull();
   fireEvent.click(screen.getByRole('checkbox', { name: deductions }));
@@ -858,8 +1043,20 @@ it('finds an older reversal beyond page one and opens its own signed source thro
     path: lookupPath,
     body: { orderId: otherId },
   });
-  await expectSignedBreakdownAfterOutage();
-  expect(gateway).toHaveBeenCalledTimes(3);
+  view.unmount();
+  const params = await expectSignedBreakdownAfterOutage();
+  gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
+  render(await resumePage(params.personalPage!));
+  const history = within(screen.getByRole('region', { name: 'سابقهٔ آزمایشی خریدهای من' }));
+  expect(await history.findByRole('alert')).toHaveTextContent(/دریافت این صفحه/);
+  expect(history.getByRole('checkbox', { name: deductions })).toBeChecked();
+  expect(history.queryByRole('listitem')).toBeNull();
+  expect(gateway.mock.calls[3]![0].body).toEqual(compensatedRequest);
+  jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
+  fireEvent.click(history.getByText('تلاش دوباره'));
+  expect(await history.findByRole('alert')).toHaveTextContent(/معتبر نیست/);
+  expect(history.queryByRole('listitem')).toBeNull();
+  expect(gateway).toHaveBeenCalledTimes(4);
 });
 
 function holdStatement(): (statement: unknown) => void {
