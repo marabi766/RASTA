@@ -2823,6 +2823,35 @@ describe('pending insurance status availability', () => {
   });
 
   it.each([
+    [null, RENEWAL_STATUS_FIELD, 'saved-reference', undefined],
+    [policyId, NEW_SALE_STATUS_FIELD, 'saved-reference', undefined],
+    [policyId, RENEWAL_STATUS_FIELD, 'saved-reference', 'extra'],
+    [policyId, RENEWAL_STATUS_FIELD, 'saved-reference', SUBMISSION_FIELD],
+    [policyId, RENEWAL_STATUS_FIELD, 'saved-reference', RENEWAL_STATUS_FIELD],
+    [null, NEW_SALE_STATUS_FIELD, 'saved-reference', BASELINE_FIELD],
+    [null, NEW_SALE_STATUS_FIELD, '', undefined],
+    [policyId, RENEWAL_STATUS_FIELD, new File([], 'receipt'), undefined],
+  ] as const)(
+    'rejects a malformed or out-of-scope receipt lookup (%s, %s, %s, %s)',
+    async (policy, field, input, extra) => {
+      const { submitInsuranceReview: submit } =
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+      const check = jest.mocked(confirmInsuranceSimulation).mockReset();
+      const quote = jest.mocked(reviewInsuranceQuote).mockClear();
+      jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: true });
+      const form = new FormData();
+      form.set(CSRF_FIELD, review.csrfToken);
+      form.set(field, input);
+      if (extra) form.append(extra, 'other-reference');
+      await expect(submit(review.assetId, policy, { kind: 'IDLE' }, form)).resolves.toEqual({
+        kind: 'UNAVAILABLE',
+      });
+      expect(check).not.toHaveBeenCalled();
+      expect(quote).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
     [null, NEW_SALE_STATUS_FIELD, 'NEW_SALE_STATUS'],
     [policyId, RENEWAL_STATUS_FIELD, 'RENEWAL_STATUS'],
   ] as const)(

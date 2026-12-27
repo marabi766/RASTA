@@ -190,6 +190,17 @@ async function attemptReview(
   const renewalChecks = form.getAll(RENEWAL_STATUS_FIELD);
   if (selections.length + confirmations.length + saleChecks.length + renewalChecks.length !== 1)
     return { kind: 'UNAVAILABLE' };
+  if (saleChecks.length || renewalChecks.length) {
+    // A receipt lookup accepts one reference for this operation, never issuance inputs.
+    const field = renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD;
+    const reference = form.get(field);
+    if (
+      typeof reference !== 'string' ||
+      !reference ||
+      Array.from(form.keys()).some((key) => key !== CSRF_FIELD && key !== field)
+    )
+      return { kind: 'UNAVAILABLE' };
+  }
   const result = selections.length
     ? await reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0])
     : await confirmInsuranceSimulation(
