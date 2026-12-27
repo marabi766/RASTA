@@ -1,9 +1,15 @@
+import { hostname } from 'node:os';
 import { ulid } from 'ulid';
 import type { OperationBudget } from '@rasta/config';
 import {
+  AUDIT_TRAIL_TOPIC,
   EVENT_HEADERS,
+  PURCHASE_COMPENSATION_AUDIT,
   assertSafeStreamSeq,
+  auditTrailPayloadSchemaV1,
+  claimsPurchaseCompensation,
   formatStreamSeq,
+  purchaseCompensationOutboxSchema,
   type EventEnvelope,
 } from '@rasta/contracts';
 import { tryGetContext, type RequestContext } from '../context/request-context';
@@ -234,6 +240,11 @@ function buildRow<TPayload>(
   provenanceFor: (eventId: string) => { actor: OutboxActor | null; correlationId: string },
 ): Omit<OutboxRow, 'publishedAt' | 'attempts' | 'lastError'> {
   const partitionKey = input.partitionKey ?? input.aggregateId;
+  const compensation = claimsPurchaseCompensation(input);
+  // Reject before the general stream diagnostics can include a supplied key.
+  if (compensation && (input.streamSeq === undefined || input.streamKey !== partitionKey)) {
+    throw new Error('Invalid purchase compensation audit source');
+  }
 
   // Both stream fields travel together or not at all. A sequence without the
   // key it was allocated against is unusable to a consumer, and a key without
@@ -271,7 +282,7 @@ function buildRow<TPayload>(
       ? null
       : (input.organizationId ?? context?.organizationId ?? null);
 
-  const envelope: EventEnvelope<TPayload> = {
+  const envelope: EventEnvelope = {
     eventId,
     eventName: input.eventName,
     eventVersion: input.eventVersion ?? 1,
@@ -297,6 +308,26 @@ function buildRow<TPayload>(
     payload: input.payload,
   };
 
+  if (compensation) {
+    // Only the authenticated system call can originate this evidence. A restored
+    // actor, a payload assertion or a service acting for a user is insufficient.
+    const audit = auditTrailPayloadSchemaV1.safeParse(envelope.payload);
+    if (
+      context?.authType !== 'SERVICE' ||
+      context.callerService !== PURCHASE_COMPENSATION_AUDIT.producer ||
+      context.userId !== undefined ||
+      !context.roles.includes('SYSTEM') ||
+      context.organizationId !== organizationId ||
+      input.topic !== AUDIT_TRAIL_TOPIC ||
+      !audit.success ||
+      !purchaseCompensationOutboxSchema.safeParse({ ...envelope, payload: audit.data }).success
+    ) {
+      throw new Error('Invalid purchase compensation audit source');
+    }
+    // Persist the validated occurrence count even if the caller used its default.
+    envelope.payload = audit.data;
+  }
+
   return {
     id: eventId,
     aggregateType: input.aggregateType,
@@ -314,6 +345,37 @@ function buildRow<TPayload>(
     // both read the same input, so the row and the wire cannot disagree.
     streamSeq: input.streamSeq ?? null,
   };
+}
+
+/**
+ * ADR-053 path A. The existing economic outbox allocates a logical trail
+ * sequence. Give that stream a disjoint key on the single-writer economic
+ * topic and retain the original event id across retries. The stored row and
+ * the relay's ordering, acknowledgement and failure bookkeeping stay intact.
+ */
+function forBroker(row: OutboxRow): OutboxRow {
+  if (!claimsPurchaseCompensation(row) && !claimsPurchaseCompensation(row.payload)) return row;
+  const parsed = purchaseCompensationOutboxSchema.safeParse(row.payload);
+  if (
+    !parsed.success ||
+    row.topic !== AUDIT_TRAIL_TOPIC ||
+    row.id !== parsed.data.eventId ||
+    row.eventName !== parsed.data.eventName ||
+    row.eventVersion !== parsed.data.eventVersion ||
+    row.aggregateType !== parsed.data.aggregateType ||
+    row.aggregateId !== parsed.data.aggregateId ||
+    row.organizationId !== parsed.data.tenantId ||
+    row.partitionKey !== parsed.data.streamKey ||
+    row.streamSeq !== parsed.data.streamSeq ||
+    row.correlationId !== parsed.data.correlationId
+  ) {
+    throw new Error('Invalid purchase compensation audit row');
+  }
+
+  const { eventName, topic, streamPrefix } = PURCHASE_COMPENSATION_AUDIT;
+  const partitionKey = streamPrefix + row.partitionKey;
+  const payload = { ...parsed.data, eventName, streamKey: partitionKey };
+  return { ...row, eventName, topic, partitionKey, payload, headers: buildHeaders(payload) };
 }
 
 /**
@@ -872,7 +934,7 @@ export class OutboxRelay {
     for (const id of ids) this.state.set(id, 'IN_FLIGHT');
 
     try {
-      await this.options.publisher.publish(rows);
+      await this.options.publisher.publish(rows.map(forBroker));
     } catch (error) {
       if (this.endedDuringPublish(run, ids.length)) return 0;
       for (const id of ids) this.state.set(id, 'NOT_SENT');
@@ -931,7 +993,7 @@ export class OutboxRelay {
 
       this.state.set(row.id, 'IN_FLIGHT');
       try {
-        await this.options.publisher.publish([row]);
+        await this.options.publisher.publish([forBroker(row)]);
         if (this.endedDuringPublish(run, published.length + 1)) return 0;
         this.state.set(row.id, 'PUBLISHED');
         published.push(row.id);
@@ -1162,8 +1224,7 @@ export async function withinDeadline(
 
 function hostLabel(): string {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return (require('node:os') as typeof import('node:os')).hostname();
+    return hostname();
   } catch {
     return 'unknown-host';
   }

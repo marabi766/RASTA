@@ -18,6 +18,7 @@ import {
   DLQ_REASONS,
   EVENT_HEADERS,
   OPS_REPLAY_TOPIC,
+  PURCHASE_COMPENSATION_AUDIT,
   brokerTopics,
   REPLAY_EXECUTED,
   ERROR_CODES,
@@ -25,7 +26,7 @@ import {
   type DlqReason,
   type EventEnvelope,
 } from '@rasta/contracts';
-import { PrismaService } from '../src/prisma/prisma.service';
+import type { PrismaService } from '../src/prisma/prisma.service';
 import { AuditRepository } from '../src/audit/audit.repository';
 import { DomainProjectorConsumer } from '../src/consumers/domain-projector.consumer';
 import { AuditTrailConsumer } from '../src/consumers/audit-trail.consumer';
@@ -40,6 +41,7 @@ import { OPS_REPLAY_CONSUMER } from '../src/audit/ops-replay.mapper';
 import {
   brokers,
   cleanupRun,
+  compensationEvent,
   id,
   instantIn,
   newMigratorPrisma,
@@ -339,6 +341,35 @@ describeWithKafka('domain projector over Kafka', () => {
     expect(row.outcome).toBe('SUCCESS');
   }, 120_000);
 
+  it('records compensation from the economic principal with the original order stream', async () => {
+    const { topic } = PURCHASE_COMPENSATION_AUDIT;
+    const source = compensationEvent();
+    const producer = await producerFor(topic);
+    await producer.send({
+      topic,
+      messages: [{ key: source.streamKey, value: JSON.stringify(source) }],
+    });
+
+    const row = await waitFor('economic compensation evidence', () =>
+      prisma.client.auditEvent.findFirst({
+        where: { organizationId: source.tenantId, sourceEventId: source.eventId },
+      }),
+    );
+    expect(row).toMatchObject({
+      sourceTopic: topic,
+      sourceService: source.producer,
+      sourceEventName: source.eventName,
+      sourceStreamSeq: 1n,
+      actorId: source.actor.id,
+      actorType: source.actor.type,
+      actorRoles: [],
+      action: source.payload.action,
+      resourceId: source.aggregateId,
+      changes: source.payload.changes,
+      outcome: 'SUCCESS',
+    });
+  }, 120_000);
+
   it('writes one row for a message delivered twice', async () => {
     const source = envelope({ producer: ownerOf('rasta.fleet.v1') });
 
@@ -530,6 +561,38 @@ describeWithKafka('domain projector over Kafka', () => {
       );
       expect(refused.reason).toBe('PRODUCER_NOT_ALLOWED');
       expect(refused.originalTopic).toBe('rasta.document.v1');
+
+      // The authorized writer and a matching order key cannot legitimize
+      // an invented service actor, even if both actor claims agree.
+      const evidence = compensationEvent();
+      const economicTopic = PURCHASE_COMPENSATION_AUDIT.topic;
+      const economic = await producerFor(economicTopic);
+      const actor = { ...evidence.actor, id: `invented-${RUN_TAG}` };
+      const invented = {
+        ...evidence,
+        actor,
+        payload: { ...evidence.payload, actor: { ...evidence.payload.actor, ...actor } },
+      };
+      await economic.send({
+        topic: economicTopic,
+        messages: [{ key: evidence.streamKey, value: JSON.stringify(invented) }],
+      });
+      const rejected = await waitFor(
+        'the invented compensation actor on the dlq',
+        async () => dlqMessages.find((message) => message.body.includes(evidence.eventId)),
+        DELIVERY_TIMEOUT_MS,
+      );
+      expect(rejected.reason).toBe(DLQ_REASONS.VALIDATION_FAILED);
+      expect(rejected.originalTopic).toBe(economicTopic);
+      expect(rejected.error).not.toContain(actor.id);
+      expect(
+        await prisma.client.auditEvent.count({
+          where: { organizationId: evidence.tenantId, sourceEventId: evidence.eventId },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.client.processedEvent.count({ where: { eventId: evidence.eventId } }),
+      ).toBe(0);
 
       // A valid message on the same topic afterwards still lands, which is the
       // real assertion: one bad message must not stop the partition.
@@ -1533,10 +1596,21 @@ describeWithKafka('audit-trail consumer over Kafka', () => {
       const mismatched = trailMessage({
         payload: { organizationId: id('ORG'), reason: secret('tenant') },
       });
+      // 4. A valid path-B writer cannot claim the reserved economic action.
+      const evidence = compensationEvent();
+      const identity = { type: 'SERVICE', id: 'identity-service' };
+      const reserved = {
+        ...evidence,
+        producer: identity.id,
+        eventName: AUDIT_EVENT_RECORDED,
+        actor: identity,
+        payload: { ...evidence.payload, actor: { ...evidence.payload.actor, ...identity } },
+      };
 
       await publish(unparseable);
       await publish(malformed);
       await publish(mismatched);
+      await publish(reserved);
 
       const deadFor = (label: string) =>
         waitFor(
@@ -1564,7 +1638,24 @@ describeWithKafka('audit-trail consumer over Kafka', () => {
       expect(deadTenant.error).not.toContain(secret('tenant'));
       expect(deadTenant.error).not.toContain(mismatched.tenantId as string);
 
-      // Neither refused message left evidence or a marker behind.
+      const deadReserved = await waitFor(
+        'the unauthorized compensation claim on the dlq',
+        async () => dlqMessages.find((message) => message.body.includes(reserved.eventId)),
+        DELIVERY_TIMEOUT_MS,
+      );
+      expect(deadReserved.reason).toBe(DLQ_REASONS.MAX_RETRIES_EXCEEDED);
+      expect(deadReserved.originalTopic).toBe(AUDIT_TRAIL_TOPIC);
+      expect(deadReserved.error).toContain('reserved economic audit subject');
+      expect(
+        await prisma.client.auditEvent.count({
+          where: { organizationId: reserved.tenantId, sourceEventId: reserved.eventId },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.client.processedEvent.count({ where: { eventId: reserved.eventId } }),
+      ).toBe(0);
+
+      // None of the refused messages left evidence or a marker behind.
       for (const refused of [malformed, mismatched]) {
         expect(
           await prisma.client.auditEvent.count({ where: { sourceEventId: refused.eventId } }),

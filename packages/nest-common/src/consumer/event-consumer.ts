@@ -20,6 +20,8 @@ import {
   isDeclaredTopic,
   isLegacyRefusal,
   legacyParse,
+  PURCHASE_COMPENSATION_AUDIT,
+  purchaseCompensationEventSchema,
   RETRY_TOPIC_SUFFIX,
   TOPIC_CONSUMERS,
   type DlqReason,
@@ -663,7 +665,7 @@ export class EventConsumer {
     run: ConsumerRun = this.run,
   ): Promise<void> {
     const beat = heartbeat === undefined ? undefined : () => this.beat(heartbeat);
-    const read = readEnvelope(value);
+    const read = readEnvelope(value, topic);
     if (!read.ok) {
       // Unprocessable by construction — no number of retries changes the bytes.
       //
@@ -1346,11 +1348,25 @@ export function handlerMessage(error: unknown): string {
  */
 function readEnvelope(
   value: Buffer | null,
+  topic: string,
 ): { ok: true; envelope: EventEnvelope } | { ok: false; failure: unknown } {
   try {
     if (!value) throw new Error('Message has no body');
-    const parsed = legacyParse(eventEnvelopeSchema, JSON.parse(value.toString('utf8')));
+    const raw: unknown = JSON.parse(value.toString('utf8'));
+    const parsed = legacyParse(eventEnvelopeSchema, raw);
     if (!parsed.success) return { ok: false, failure: parsed.refusal };
+    // The general envelope drops unknown actor fields and supplies defaults.
+    // Check this evidence against the actual bytes and the physical topic
+    // before retry normalization. Economic evidence cannot be replayed there.
+    // A foreign producer still goes through the normal ADR-061 refusal.
+    if (
+      parsed.data.eventName === PURCHASE_COMPENSATION_AUDIT.eventName &&
+      parsed.data.producer === PURCHASE_COMPENSATION_AUDIT.producer &&
+      (topic !== PURCHASE_COMPENSATION_AUDIT.topic ||
+        !purchaseCompensationEventSchema.safeParse(raw).success)
+    ) {
+      return { ok: false, failure: new Error('Invalid economic audit evidence') };
+    }
     // `payload` is `unknown` in the schema, which zod infers as optional.
     // Restating it makes it a present key again — the handler is entitled to
     // find the property there even when its value is undefined.

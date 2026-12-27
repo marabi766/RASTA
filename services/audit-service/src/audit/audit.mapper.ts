@@ -1,7 +1,15 @@
 import { ulid } from 'ulid';
 import { SENSITIVE_KEYS } from '@rasta/logging';
-import type { AuditChange, EventEnvelope } from '@rasta/contracts';
-import type { EventDelivery } from '@rasta/nest-common';
+import {
+  AUDIT_EVENT_RECORDED,
+  DLQ_REASONS,
+  PURCHASE_COMPENSATION_AUDIT,
+  claimsPurchaseCompensation,
+  purchaseCompensationEventSchema,
+  type AuditChange,
+  type EventEnvelope,
+} from '@rasta/contracts';
+import { UnprocessableEventError, type EventDelivery } from '@rasta/nest-common';
 import { toContractRefusalProjection } from './contract-refusal-projection';
 import { toMeterReconcileChanges } from './meter-reconcile-projection';
 import { toCommissionRuleChanges } from './commission-rule-change-projection';
@@ -14,10 +22,8 @@ import { AUDIT_DOMAIN_TOPIC_OWNERS, type AuditDomainTopic } from './audit-produc
  * Path A of ADR-053 § 1: every envelope on the ten domain topics becomes one
  * `audit_event`, without asking any of the nine producing services to change.
  *
- * The mapper is deliberately total — there is no envelope it refuses. An audit
- * store that drops evidence because it did not recognise an event name is not
- * an audit store, so an unknown name is stored under its own name rather than
- * discarded (§ 12).
+ * Unknown events retain their own name (§ 12). Reserved projections fail
+ * closed so malformed evidence cannot fall through as a generic success.
  */
 
 /** The domain-projector consumer group. Also the `processed_event` key. */
@@ -82,11 +88,9 @@ export interface AuditEventRecord {
   sourceStreamSeq: bigint | null;
 
   // Path B (AUD-004 Phase B, `audit-trail.mapper.ts`). A path-A record carries
-  // none of these keys — a domain envelope has nothing to put in them — with
-  // three allow-listed exceptions, each its own projection: a contract refusal's
-  // `reason`, a commission rule change's `changes`
-  // (`commission-rule-change-projection.ts`), and a refused settlement's
-  // `reason` and `changes` (`settlement-refusal-projection.ts`). The repository writes an absent
+  // none of these keys outside the explicit projections below. They allow only
+  // closed refusal reasons and bounded changes, including the points and
+  // level changes from a purchase compensation. The repository writes an absent
   // key as SQL NULL, and the record hash already covers all six
   // (`CANONICAL_FIELDS`), so every other path-A row hashes exactly as before.
 
@@ -161,21 +165,9 @@ export function isSensitiveKey(key: string): boolean {
   return SENSITIVE.has(key.toLowerCase());
 }
 
-// How AUD-001 represents a payload: it does not.
-//
-// ADR-053 § 5 allows only a bounded, redacted, structured delta in `changes`,
-// and path A cannot build one — a domain envelope carries the new state, not
-// before/after pairs. The honest options were a raw dump or nothing, and a raw
-// dump is the failure the ADR spends a section refusing: it would put bid
-// amounts, sealed payloads and national identifiers into the one table nobody
-// is allowed to delete from.
-//
-// So `changes` stays null in AUD-001 and the payload is never persisted — except
-// for the one event that *is* a before/after pair: `COMMISSION_RULE_CHANGED`,
-// whose allow-listed, validated delta `commission-rule-change-projection.ts`
-// builds (docs/23 D-057). A diagnostic does not describe the payload either,
-// not even by its key names, which a producer chooses (`refusal-diagnostics.ts`,
-// PR #378 r1 F3).
+// ADR-053 § 5 permits bounded, redacted deltas from explicit projections.
+// The raw payload stays out of the store and producer-chosen keys stay out
+// of diagnostics (refusal-diagnostics.ts, PR #378 r1 F3).
 
 /** The columns a record takes from its envelope and delivery, on either path. */
 export type AuditEnvelopeProvenance = Pick<
@@ -232,11 +224,36 @@ export function toEnvelopeProvenance(
   };
 }
 
+/** A reserved subject must never fall back to a generic SUCCESS projection. */
+function toPurchaseCompensationProjection(
+  envelope: EventEnvelope,
+  delivery: EventDelivery,
+): { action: string; changes: AuditChange[] } | null {
+  if (!claimsPurchaseCompensation(envelope) && envelope.eventName !== AUDIT_EVENT_RECORDED) {
+    return null;
+  }
+  const parsed = purchaseCompensationEventSchema.safeParse(envelope);
+  if (
+    !parsed.success ||
+    delivery.topic !== PURCHASE_COMPENSATION_AUDIT.topic ||
+    delivery.key !== parsed.data.streamKey ||
+    parsed.data.payload.changes.some((change) => isSensitiveKey(change.field))
+  ) {
+    throw new UnprocessableEventError(
+      DLQ_REASONS.VALIDATION_FAILED,
+      'Invalid economic audit evidence',
+    );
+  }
+  const { action, changes } = parsed.data.payload;
+  return { action, changes };
+}
+
 /** Maps one envelope and its delivery into a record. */
 export function toAuditEventRecord(
   envelope: EventEnvelope,
   delivery: EventDelivery,
 ): AuditEventRecord {
+  const compensation = toPurchaseCompensationProjection(envelope, delivery);
   // ADR § 5: actor is assigned explicitly, never left blank. An envelope with
   // an actor keeps it. One that says its request was unauthenticated
   // (`anonymous`, PR #483 r3 F1) is ANONYMOUS with no id — never the producer,
@@ -272,14 +289,17 @@ export function toAuditEventRecord(
 
     actorType: actorId === null && !envelope.actor ? 'ANONYMOUS' : actorType,
     actorId,
-    // Path A never knows roles. An empty array, never null: null would mean
-    // "unknown", and this is "known to be unavailable" (ADR § 5).
+    // ADR-053 § 5 reserves stored roles for path B. The fixed SYSTEM claim
+    // on compensation evidence is checked at ingress only.
     actorRoles: [],
 
     organizationId: boundOptional(envelope.tenantId, LIMITS.organizationId),
 
     action: bound(
-      refusal?.action ?? ACTION_BY_EVENT_NAME[envelope.eventName] ?? envelope.eventName,
+      compensation?.action ??
+        refusal?.action ??
+        ACTION_BY_EVENT_NAME[envelope.eventName] ??
+        envelope.eventName,
       LIMITS.action,
     ),
     resourceType: bound(envelope.aggregateType, LIMITS.resourceType),
@@ -296,5 +316,6 @@ export function toAuditEventRecord(
       : {}),
     ...(meterChanges ? { changes: meterChanges } : {}),
     ...(ruleChanges ? { changes: ruleChanges } : {}),
+    ...(compensation ? { changes: compensation.changes } : {}),
   };
 }

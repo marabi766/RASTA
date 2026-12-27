@@ -302,6 +302,8 @@ export const DLQ_REASONS = {
 
 export type DlqReason = (typeof DLQ_REASONS)[keyof typeof DLQ_REASONS];
 
+export const PURCHASE_REWARD_COMPENSATED = 'PURCHASE_REWARD_COMPENSATED';
+
 /**
  * Whether a dead-lettered message may be replayed automatically.
  *
@@ -333,6 +335,7 @@ export const NEVER_AUTO_REPLAY = new Set([
   'COMMISSION_APPLIED',
   'REWARD_GRANTED',
   'REWARD_LEVEL_CHANGED',
+  PURCHASE_REWARD_COMPENSATED,
   'SETTLEMENT_COMPLETED',
   'SETTLEMENT_REFUSED',
   'JOURNAL_POSTED',

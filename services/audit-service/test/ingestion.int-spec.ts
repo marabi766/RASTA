@@ -1,5 +1,6 @@
 import {
   eventEnvelopeSchema,
+  PURCHASE_COMPENSATION_AUDIT,
   returnDispatchReleasedPayloadSchema,
   returnDispatchWithdrawnPayloadSchema,
   type EventEnvelope,
@@ -13,6 +14,7 @@ import type { OrganizationProjection } from '../src/audit/organization-projectio
 import { CHAIN_HASH_BYTES, computeRecordHash, hashesEqual } from '../src/audit/audit.chain';
 import {
   cleanupRun,
+  compensationEvent,
   id,
   instantIn,
   newMigratorPrisma,
@@ -236,6 +238,24 @@ describe('domain-event ingestion (real PostgreSQL)', () => {
         { field: 'certificateDigest', from: null, to: 'a'.repeat(64) },
       ]),
     );
+  });
+
+  it('chains compensation evidence once across redelivery of the economic event', async () => {
+    const source = compensationEvent();
+    const { tenantId: organizationId, streamKey: key } = source;
+    const origin = { topic: PURCHASE_COMPENSATION_AUDIT.topic, partition: 0, key };
+    const ingest = () =>
+      repository.ingest(toAuditEventRecord(source, origin), DOMAIN_PROJECTOR_CONSUMER);
+    expect(await ingest()).toBe('WRITTEN');
+    expect(await ingest()).toBe('DUPLICATE');
+    const row = await prisma.client.auditEvent.findFirstOrThrow({
+      where: { organizationId, sourceEventId: source.eventId },
+    });
+    expect(row.changes).toEqual(source.payload.changes);
+    expect(hashesEqual(computeRecordHash(row, null), row.recordHash)).toBe(true);
+    const head = await headOf(organizationId, '2026-11-01');
+    expect(head.chain_length).toBe(1n);
+    expect(hashesEqual(head.head_hash, row.recordHash)).toBe(true);
   });
 
   it('stores the mapped record with database-generated recorded_at', async () => {
