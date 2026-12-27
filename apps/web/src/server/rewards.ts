@@ -456,18 +456,30 @@ const issuanceReadLimit = 100; // Economic service's maximum history page size.
 const issuancePath = '/v1/rewards/me/issuance';
 type IssuancePageRead<T> = ReadResult<T> | { readonly kind: 'STALE' };
 
-// The original retained view compares a mixed page before and after refresh.
-// The two whole-history views use mutually exclusive filters at the owner.
+type IssuanceQuery = {
+  cappedOnly?: true;
+  status?: 'retainedOnly' | 'compensatedOnly';
+};
+
+// Each combination has its own signed page purpose. The original retained
+// view still compares a mixed page locally before and after refresh.
 const issuanceQueries = {
   retained: undefined,
-  retainedOnly: 'retainedOnly',
-  compensated: 'compensatedOnly',
-} as const;
-type IssuanceQuery = (typeof issuanceQueries)[keyof typeof issuanceQueries];
+  retainedOnly: { status: 'retainedOnly' },
+  compensated: { status: 'compensatedOnly' },
+  cappedOnly: { cappedOnly: true },
+  cappedRetained: { cappedOnly: true, status: 'retainedOnly' },
+  cappedCompensated: { cappedOnly: true, status: 'compensatedOnly' },
+} as const satisfies Record<string, IssuanceQuery | undefined>;
 
-function matchesIssuanceQuery(query: IssuanceQuery, compensationPoints: number): boolean {
-  if (query === 'retainedOnly') return compensationPoints === 0;
-  if (query === 'compensatedOnly') return compensationPoints < 0;
+function matchesIssuanceQuery(
+  query: IssuanceQuery | undefined,
+  { originalPoints, compensationPoints }: IssuanceResponse['history'][number],
+): boolean {
+  // Only the owner knows the grant, but a positive reduction cannot leave the maximum.
+  if (query?.cappedOnly && originalPoints >= maxGrantPoints) return false;
+  if (query?.status === 'retainedOnly') return compensationPoints === 0;
+  if (query?.status === 'compensatedOnly') return compensationPoints < 0;
   return true;
 }
 
@@ -475,11 +487,12 @@ async function readIssuancePage<S extends z.ZodType>(
   session: WebSession,
   limit: number,
   cursor: string | undefined,
-  filter: IssuanceQuery,
+  filter: IssuanceQuery | undefined,
   schema: S,
 ): Promise<IssuancePageRead<z.infer<S>>> {
   const query = new URLSearchParams({ limit: String(limit), sortDir: issuanceOrder });
-  if (filter) query.set(filter, 'true');
+  if (filter?.cappedOnly) query.set('cappedOnly', 'true');
+  if (filter?.status) query.set(filter.status, 'true');
   if (cursor) query.set('cursor', cursor);
   const result = await readFromGateway(session, issuancePath + '?' + query.toString(), schema);
   if (cursor && result.kind === 'UNAVAILABLE' && result.status === 400) return { kind: 'STALE' };
@@ -522,7 +535,7 @@ interface IssuancePrefix {
 async function priorIssuances(
   session: WebSession,
   page: IssuancePage,
-  filter: IssuanceQuery,
+  filter: IssuanceQuery | undefined,
   target?: IssuanceResponse,
 ): Promise<IssuancePageRead<IssuancePrefix>> {
   const forward = 'seen' in page ? page : undefined;
@@ -553,8 +566,7 @@ async function priorIssuances(
         )
           return false;
         for (const row of history) {
-          if (!matchesIssuanceQuery(filter, row.compensationPoints) || seen.has(row.issuanceId))
-            return false;
+          if (!matchesIssuanceQuery(filter, row) || seen.has(row.issuanceId)) return false;
           seen.add(row.issuanceId);
           if (addedRetained + addedRevoked < increase) {
             added.add(row.issuanceId);
@@ -609,7 +621,7 @@ async function priorIssuances(
 // refresh or return can rebuild its compensation evidence.
 function reconcileIssuance(
   { history, summary, nextCursor }: IssuanceResponse,
-  filter: IssuanceQuery,
+  filter: IssuanceQuery | undefined,
   prior?: IssuancePrefix,
 ): IssuancePosition | null | false {
   const previous = prior?.previous;
@@ -629,19 +641,21 @@ function reconcileIssuance(
   let unseenRetained = previous ? BigInt(previous.unseenRetained) : retained;
   let unseenRevoked = previous ? BigInt(previous.unseenRevoked) : revoked;
   const seen = new Set(prior?.ids);
-  for (const { issuanceId, compensationPoints, remainingPoints } of history) {
-    if (!matchesIssuanceQuery(filter, compensationPoints)) return false;
+  for (const row of history) {
+    if (!matchesIssuanceQuery(filter, row)) return false;
+    const { issuanceId, compensationPoints, remainingPoints } = row;
     if (seen.has(issuanceId) || prior?.verified?.added.has(issuanceId)) return false;
     seen.add(issuanceId);
     unseenRetained -= BigInt(remainingPoints);
     unseenRevoked += BigInt(compensationPoints);
   }
   if (unseenRetained < 0n || unseenRevoked < 0n) return false;
-  // Totals cover all awards. Only the selected points must be exhausted on the last page.
+  // Totals cover all awards. A capped traversal may leave uncapped awards
+  // in either balance, even after its last page.
   const outstanding =
-    (filter === 'compensatedOnly' ? 0n : unseenRetained) +
-    (filter === 'retainedOnly' ? 0n : unseenRevoked);
-  if (!nextCursor) return outstanding === 0n ? null : false;
+    (filter?.status === 'compensatedOnly' ? 0n : unseenRetained) +
+    (filter?.status === 'retainedOnly' ? 0n : unseenRevoked);
+  if (!nextCursor) return filter?.cappedOnly || outstanding === 0n ? null : false;
   if (
     history.length !== issuanceLimit ||
     history.at(-1)?.issuanceId !== nextCursor ||
@@ -770,10 +784,8 @@ export async function lookupIssuance(
   };
 }
 
-function issuanceFilter(value: PageParams['issuance']): IssuanceNavigation['issuance'] {
-  return value === 'retained' || value === 'retainedOnly' || value === 'compensated'
-    ? value
-    : undefined;
+function isIssuanceFilter(value: PageParams['issuance']): value is keyof typeof issuanceQueries {
+  return typeof value === 'string' && Object.hasOwn(issuanceQueries, value);
 }
 
 export async function fetchMyIssuance(
@@ -785,8 +797,8 @@ export async function fetchMyIssuance(
   if (!owner) return null;
   const actor = owner.userId.value;
   const secret = webServerEnv().WEB_SESSION_SECRET;
-  const filter = issuanceFilter(selection);
-  const query = filter && issuanceQueries[filter];
+  const filter = isIssuanceFilter(selection) ? selection : undefined;
+  const query: IssuanceQuery | undefined = filter && issuanceQueries[filter];
   const purpose = issuancePagePurpose + '-' + (filter ?? 'all');
   let prior: IssuancePrefix | undefined;
   let throughPage: string | undefined;
@@ -834,8 +846,10 @@ export async function fetchMyIssuance(
     issuanceLimit,
     previous?.cursor,
     query,
-    // Older responses without reversal evidence cannot establish retained membership.
-    previous || query === 'retainedOnly' ? full : z.union([full, originalOnlyIssuance]),
+    // Older responses cannot establish retained or capped membership.
+    previous || query?.cappedOnly || query?.status === 'retainedOnly'
+      ? full
+      : z.union([full, originalOnlyIssuance]),
   );
   if (result.kind !== 'OK') return result;
   if (!('next' in result.data)) {
@@ -909,6 +923,7 @@ export type IssuanceNavigation = {
   context: string;
   issuance: keyof typeof issuanceQueries | undefined;
   issuancePage: string | undefined;
+  cappedOnly: boolean;
 };
 
 export function issuanceNavigation(
@@ -916,12 +931,15 @@ export function issuanceNavigation(
   result: IssuanceRead | null,
   params: PageParams,
 ): IssuanceNavigation {
+  const filter = isIssuanceFilter(params.issuance) ? params.issuance : undefined;
+  const query: IssuanceQuery | undefined = filter && issuanceQueries[filter];
   // Invalid page credentials yield STALE before any owner read. Even a malformed
   // owner response needs the page position to offer a restart on page one.
   // Only the latest statement response may supply the separate issuance reference.
   return {
     context: pageContext(session),
-    issuance: issuanceFilter(params.issuance),
+    issuance: filter,
+    cappedOnly: !!query?.cappedOnly,
     issuancePage:
       result && result.kind !== 'STALE' && typeof params.issuancePage === 'string'
         ? params.issuancePage

@@ -26,6 +26,9 @@ import {
   member,
 } from '@/test/reward-issuance';
 import {
+  cappedCompensatedPageUrl,
+  cappedPageUrl,
+  cappedRetainedPageUrl,
   compensatedPageUrl,
   issuancePageUrl,
   issuanceResponse,
@@ -1327,6 +1330,170 @@ describe('personal issuance pages', () => {
     expect(recovered).not.toContain('امتیاز آزمایشی این صدور');
     expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
   });
+
+  it.each([
+    [
+      'cappedOnly',
+      'کاهش‌یافته بابت سقف',
+      cappedPageUrl,
+      /۲ مورد انتخاب‌شده.*۱۴٬۳۴۶.*−۲٬۰۰۱.*۱۲٬۳۴۵.*صدور ۱ \(باطل‌شده\).*صدور ۲</,
+    ],
+    [
+      'cappedRetained',
+      'مشمول سقف با امتیاز باقی‌مانده',
+      cappedRetainedPageUrl,
+      /۱ مورد انتخاب‌شده.*۱۲٬۳۴۵.*>۰<.*۱۲٬۳۴۵.*صدور ۱</,
+    ],
+    [
+      'cappedCompensated',
+      'مشمول سقف با کسر کامل امتیاز',
+      cappedCompensatedPageUrl,
+      /۱ مورد انتخاب‌شده.*۲٬۰۰۱.*−۲٬۰۰۱.*>۰<.*صدور ۱ \(باطل‌شده\)/,
+    ],
+  ] as const)(
+    'finds %s behind 50 uncapped awards with separate global and selected totals',
+    async (issuance, label, url, selected) => {
+      const postings = [
+        issued,
+        revoked,
+        ...first.history,
+        ...second.history.map((row) => ({
+          ...row,
+          compensationPoints: -1,
+          remainingPoints: 0,
+        })),
+      ];
+      const capped = new Set([issued.issuanceId, revoked.issuanceId]);
+      const start = await show(await issuanceResponse(postings, issuancePageUrl, capped).json());
+      expect(start).toContain(next);
+      const query = follow(start, label);
+      expect(query).toEqual({ ...filter, issuance });
+      const result = await show(await issuanceResponse(postings, url, capped).json(), query);
+      expect(result).toMatch(/کل سابقه.*۱۴٬۳۹۶.*−۲٬۰۲۶.*۱۲٬۳۷۰/);
+      expect(result).toMatch(selected);
+      expect(result).toContain('جزئیات سقف و اصلاح صدور ۱');
+      expect(result).not.toMatch(/private-|undefined|همه \(|صفحهٔ بعدی سابقهٔ صدور/);
+      expect(follow(result, 'همه')).toEqual({});
+      expect(
+        gateway.mock.calls
+          .map(([path]) => String(path))
+          .filter((path) => path.startsWith(issuanceUrl)),
+      ).toEqual([issuancePageUrl, url]);
+    },
+  );
+
+  it.each([
+    ['cappedRetained', cappedRetainedPageUrl, issued],
+    ['cappedCompensated', cappedCompensatedPageUrl, revoked],
+  ] as const)(
+    'keeps %s on forward, return and refresh reads without accepting a foreign cursor',
+    async (mode, url, older) => {
+      const matches = [...first.history, ...second.history].map((row) =>
+        older === issued ? row : { ...row, compensationPoints: -1, remainingPoints: 0 },
+      );
+      const postings = [older, ...matches, ...batch('private-uncapped').history];
+      const capped = new Set([older, ...matches].map((row) => row.issuanceId));
+      gateway.mockImplementation(async (path) => issuanceResponse(postings, String(path), capped));
+      async function read(page?: string): Promise<IssuanceHistory> {
+        const result = await fetchMyIssuance(member(), page, mode);
+        if (result?.kind !== 'OK') throw new Error('Rejected capped page ' + result?.kind);
+        return result.data;
+      }
+      const start = await read();
+      expect(start.history).toHaveLength(size);
+      const middle = await read(start.nextPage);
+      expect(middle.offset).toBe(size);
+      const end = await read(middle.nextPage);
+      expect(end.history).toMatchObject([{ originalPoints: older.originalPoints }]);
+      expect(end.offset).toBe(2 * size);
+      expect(end.nextPage).toBeUndefined();
+      expect(end.previousPage).toEqual(expect.any(String));
+      const back = await read(end.previousPage);
+      expect(back.history).toHaveLength(size);
+      expect(back.offset).toBe(size);
+      expect((await read(end.refreshPage)).offset).toBe(2 * size);
+      const middleUrl = url + '&cursor=' + matches[size]?.issuanceId;
+      const lastUrl = url + '&cursor=' + matches[0]?.issuanceId;
+      expect(gateway.mock.calls.map(([path]) => String(path))).toEqual([
+        url,
+        middleUrl,
+        lastUrl,
+        url,
+        middleUrl,
+        url.replace('limit=25', 'limit=50'),
+        lastUrl,
+      ]);
+      gateway.mockClear();
+      for (const other of [
+        'cappedOnly',
+        mode === 'cappedRetained' ? 'cappedCompensated' : 'cappedRetained',
+        'retainedOnly',
+        'compensated',
+        'constructor',
+        ['cappedOnly'],
+      ]) {
+        expect(await fetchMyIssuance(member(), start.nextPage, other)).toEqual({ kind: 'STALE' });
+        expect(await fetchMyIssuance(member(), end.previousPage, other)).toEqual({ kind: 'STALE' });
+      }
+      expect(await fetchMyIssuance(member('ORG-B'), start.nextPage, mode)).toEqual({
+        kind: 'STALE',
+      });
+      expect(gateway).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps both criteria on a history retry and clears the cursor on a filter change', async () => {
+    const selection = { ...filter, issuance: 'cappedRetained' };
+    const query = follow(await show(first, selection), next);
+    const outage = await show(second, query, 503);
+    const retryQuery = follow(outage, retry);
+    expect(retryQuery).toEqual({ ...query, issuanceRetry: expect.any(String) });
+    const end = await show({ ...second, nextCursor: undefined }, retryQuery);
+    expect(end).toContain('صدور ۲۶');
+    expect(follow(end, 'کاهش‌یافته بابت سقف')).toEqual({ ...filter, issuance: 'cappedOnly' });
+    expect(follow(end, reset)).toEqual(selection);
+    expect(follow(end, retainedLabel)).toEqual(retainedOnly);
+  });
+
+  it('distinguishes no capped awards from no postings, without inventing cap counts', async () => {
+    const start = await show(fixture);
+    expect(start).toContain('همه (۲)');
+    expect(start).not.toMatch(/بابت سقف \(|undefined/);
+    const result = await show({ ...fixture, history: [] }, follow(start, 'کاهش‌یافته بابت سقف'));
+    expect(result).toMatch(
+      /۱۴٬۳۴۶.*−۲٬۰۰۱.*۱۲٬۳۴۵.*۰ مورد انتخاب‌شده.*موردی با این فیلتر پیدا نشد/,
+    );
+    expect(result).not.toContain('جزئیات سقف و اصلاح');
+  });
+
+  it.each([
+    ['cappedOnly', originalOnly],
+    ['cappedRetained', fixture],
+    ['cappedCompensated', fixture],
+    ['cappedOnly', { ...fixture, summary: totals }],
+    [
+      'cappedRetained',
+      {
+        ...first,
+        summary: { originalPoints: '26', remainingPoints: '25', compensationPoints: '-1' },
+      },
+    ],
+    [
+      'cappedOnly',
+      {
+        ...fixture,
+        history: [{ ...issued, originalPoints: 1_000_000, remainingPoints: 1_000_000 }],
+        summary: { originalPoints: '1000000', remainingPoints: '1000000', compensationPoints: '0' },
+      },
+    ],
+  ] as const)(
+    'rejects inconsistent %s history %# before showing totals or actions',
+    async (issuance, data) => {
+      const section = await show(data, { ...filter, issuance });
+      expect(section).toContain('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد');
+      expect(section).not.toMatch(/جمع امتیاز|فیلتر سابقه|جزئیات سقف و اصلاح|private-/);
+    },
+  );
 
   it('finds a retained award behind 50 newer compensated postings in one filtered read', async () => {
     const postings = [

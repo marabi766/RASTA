@@ -1674,6 +1674,7 @@ export default async function RewardsPage({
                 key={refresh.scope}
                 readId={refresh.readId}
                 summary={refresh.summary}
+                cappedOnly={navigation.cappedOnly}
                 rows={awards.map(({ row, number, visible }) => ({
                   matchKey: row.matchKey,
                   number: points(number),

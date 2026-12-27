@@ -15,7 +15,8 @@ export function IssuanceFilters({
   paged: boolean;
   href: (issuance?: IssuanceFilter, issuancePage?: string) => string;
 }): React.JSX.Element {
-  // Only an unfiltered, complete response can supply counts for every mode.
+  // Only a complete, unfiltered response can supply status counts. History
+  // rows do not carry the original grant needed to count capped awards.
   const showCounts = !paged && (!filter || filter === 'retained');
   const retained = history.filter((row) => row.compensationPoints === 0).length;
   const options = [
@@ -27,6 +28,9 @@ export function IssuanceFilters({
       count: history.length - retained,
     },
     { value: 'retained', label: 'با امتیاز باقی‌مانده', count: retained },
+    { value: 'cappedOnly', label: 'کاهش‌یافته بابت سقف', count: undefined },
+    { value: 'cappedRetained', label: 'مشمول سقف با امتیاز باقی‌مانده', count: undefined },
+    { value: 'cappedCompensated', label: 'مشمول سقف با کسر کامل امتیاز', count: undefined },
   ] as const;
   return (
     <nav aria-label="فیلتر سابقهٔ صدور" className="flex flex-wrap gap-2">
@@ -38,7 +42,7 @@ export function IssuanceFilters({
           aria-current={filter === value ? 'true' : undefined}
         >
           {label}
-          {showCounts && ' (' + toPersianDigits(String(count)) + ')'}
+          {showCounts && count !== undefined && ' (' + toPersianDigits(String(count)) + ')'}
           {value === 'retained' && ' — بررسی صفحه‌به‌صفحه'}
         </ButtonLink>
       ))}

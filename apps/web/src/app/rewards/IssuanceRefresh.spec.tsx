@@ -5,6 +5,7 @@ import type * as Transport from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
+import type { IssuanceNavigation } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { nonStandardSpelling } from '@/test/orthography';
 import {
@@ -17,6 +18,8 @@ import {
   revoked,
 } from '@/test/reward-issuance';
 import {
+  cappedCompensatedPageUrl,
+  cappedRetainedPageUrl,
   issuancePageUrl,
   issuedBreakdown,
   retainedPageUrl,
@@ -79,7 +82,7 @@ async function page(
   data: unknown,
   session: WebSession = member(),
   status = 200,
-  filter: 'retained' | 'retainedOnly' | 'all' = 'retained',
+  filter: NonNullable<IssuanceNavigation['issuance']> | 'all' = 'retained',
 ): Promise<React.JSX.Element> {
   jest.mocked(currentSession).mockResolvedValue(session);
   stubReads(gateway, session, data, status, json);
@@ -151,20 +154,26 @@ it('compares the whole fixture even under a filter, advancing the baseline on re
   );
 });
 
-it('refreshes retained history without attributing a global reversal to a missing award', async () => {
-  const session = member();
-  const view = render(await page({ ...fixture, history: [issued] }, session, 200, 'retainedOnly'));
-  expect(issuanceRegion()).toHaveTextContent('صدور ۱');
-  refresh();
-  view.rerender(await page({ ...compensated, history: [] }, session, 200, 'retainedOnly'));
-  expectChanges('۰', '−۱۲٬۳۴۵', '−۱۲٬۳۴۵');
-  expect(changedAwards()).toBeNull();
-  expect(issuanceRegion()).toHaveTextContent('موردی با این فیلتر پیدا نشد');
-  expect(issuanceRegion()).not.toHaveTextContent('صدور ۱');
-  expect(
-    gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith(issuanceUrl)),
-  ).toEqual([retainedPageUrl, retainedPageUrl]);
-});
+it.each([
+  ['retainedOnly', retainedPageUrl],
+  ['cappedRetained', cappedRetainedPageUrl],
+] as const)(
+  'refreshes %s history without attributing a global reversal to a missing award',
+  async (filter, url) => {
+    const session = member();
+    const view = render(await page({ ...fixture, history: [issued] }, session, 200, filter));
+    expect(issuanceRegion()).toHaveTextContent('صدور ۱');
+    refresh();
+    view.rerender(await page({ ...compensated, history: [] }, session, 200, filter));
+    expectChanges('۰', '−۱۲٬۳۴۵', '−۱۲٬۳۴۵');
+    expect(changedAwards()).toBeNull();
+    expect(issuanceRegion()).toHaveTextContent('موردی با این فیلتر پیدا نشد');
+    expect(issuanceRegion()).not.toHaveTextContent('صدور ۱');
+    expect(
+      gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith(issuanceUrl)),
+    ).toEqual([url, url]);
+  },
+);
 
 it('matches only previously visible awards despite new seals, equal points, reordering and unchanged totals', async () => {
   const second = { ...issued, issuanceId: 'private-second' };
@@ -657,6 +666,66 @@ it('looks up a missing reference, award and subsequent compensation while histor
 });
 
 const retryDetail = { name: 'دریافت دوبارهٔ جزئیات این صدور' };
+
+it.each(['denial', 'organization change'])(
+  'opens a capped reversal and clears its receipt on %s',
+  async (reason) => {
+    const session = member();
+    const history = { ...fixture, history: [revoked] };
+    const view = render(await page(history, session, 200, 'cappedCompensated'));
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(cappedCompensatedPageUrl);
+    const row = within(within(issuanceRegion()).getByRole('listitem'));
+    const action = { name: 'جزئیات سقف و اصلاح صدور ۱' };
+    const details = row.getByRole('button', action);
+    gateway.mockClear();
+    gateway
+      .mockResolvedValueOnce(json({}, { status: 503 }))
+      .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedBreakdown }));
+    fireEvent.click(details);
+    const link = await row.findByRole('link', retryDetail);
+    const retry = new URL(link.getAttribute('href') ?? '', window.location.origin);
+    expect(Object.fromEntries(retry.searchParams)).toEqual({
+      ctx: pageContext(session),
+      issuance: 'cappedCompensated',
+      issuanceRef: expect.any(String),
+    });
+    expect(retry.href).not.toContain(revoked.issuanceId);
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    fireEvent.click(details);
+    const receipt = await row.findByRole('status');
+    expect(receipt).toHaveTextContent(/۵٬۰۰۰.*−۲٬۹۹۹.*۲٬۰۰۱.*−۲٬۰۰۱.*۰/);
+    expect(row.queryByRole('link', retryDetail)).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(2);
+    for (const [path, init] of gateway.mock.calls) {
+      expect(String(path)).toBe(issuanceUrl + '/breakdown');
+      expect(init).toMatchObject({
+        method: 'POST',
+        cache: 'no-store',
+        body: JSON.stringify({ issuanceId: revoked.issuanceId }),
+      });
+      expect(new Headers(init.headers).get('x-organization-id')).toBe(session.organizationId);
+    }
+    if (reason === 'denial') {
+      view.rerender(await page(history, session, 403, 'cappedCompensated'));
+      expect(screen.queryByRole('button', action)).toBeNull();
+    } else {
+      // The next organization also has a capped reversal in the same list position.
+      const other = {
+        ...fixture,
+        history: [offset(issued)],
+        summary: { originalPoints: '12345', compensationPoints: '-12345', remainingPoints: '0' },
+      };
+      view.rerender(await page(other, member('ORG-B'), 200, 'cappedCompensated'));
+      expect(screen.getByRole('button', action)).toBeEnabled();
+      expect(issuanceRegion()).toHaveTextContent('−۱۲٬۳۴۵');
+    }
+    expect(receipt).not.toBeInTheDocument();
+    expect(view.container.innerHTML).not.toMatch(
+      /۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱|private-revoked|نتیجهٔ بررسی دوباره/,
+    );
+    expect(screen.queryByRole('link', retryDetail)).toBeNull();
+  },
+);
 
 it('clears a mismatched cap, rechecks the same receipt and drops all evidence on a missing match', async () => {
   const view = render(await page(empty));
