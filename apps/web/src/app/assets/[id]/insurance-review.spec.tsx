@@ -3667,6 +3667,157 @@ describe('saved renewal simulation against its source policy', () => {
   const otherReceipt = { ...receipt, sample: 'sampleA', offer } as const;
   const retryMissing = { name: /^تلاش دوباره برای بررسی رسید شمارهٔ/ };
 
+  describe('known renewal reference in history', () => {
+    const saved = JSON.stringify([reference, otherReference]);
+    const missing = 'opaque-missing.renewal';
+    const enter = { name: 'پیگیری رسید تمدید با شناسه برای بیمه‌نامهٔ ' + source.policyNumber };
+    const lookup = { name: 'بررسی وضعیت رسید' };
+    const field = 'شناسهٔ پیگیری تمدید';
+    const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
+
+    beforeEach(() => {
+      sessionStorage.setItem(slot, saved);
+    });
+
+    function findReceipt(value: string): void {
+      fireEvent.click(screen.getByRole('button', enter));
+      const input = screen.getByLabelText(field);
+      expect(input).toHaveAttribute('type', 'password');
+      expect(input).not.toHaveAttribute('name');
+      fireEvent.change(input, { target: { value } });
+      fireEvent.click(screen.getByRole('button', lookup));
+    }
+
+    function expectOnlyStatus(...references: string[]): void {
+      expect(
+        action.mock.calls.map(([asset, policy, previous, form]) => [
+          asset,
+          policy,
+          previous,
+          ...form.entries(),
+        ]),
+      ).toEqual(
+        references.map((ref) => [
+          review.assetId,
+          source.id,
+          { kind: 'IDLE' },
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, ref],
+        ]),
+      );
+      expect(submitRenewalRecovery).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(slot)).toBe(saved);
+    }
+
+    it('recovers the absent receipt read-only and returns to the saved list', async () => {
+      action.mockResolvedValueOnce(receipt);
+      const { container } = render(page(source.validTo, null, true));
+      findReceipt(missing);
+      expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expect(container).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      expect(container).toHaveTextContent(
+        /هیچ پرداختی انجام نشد.*بیمه‌نامه‌ای صادر نشد.*بیمه‌نامهٔ فعلی تمدید نشد/,
+      );
+      expect(container.innerHTML).not.toContain(missing);
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.queryByLabelText(field)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'بازگشت به رسیدهای ذخیره‌شده' }));
+      expect(screen.getAllByRole('button', { name: /^نمایش رسید شبیه‌سازی تمدید/ })).toHaveLength(
+        2,
+      );
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expectOnlyStatus(missing);
+      expect(sessionStorage).toHaveLength(1);
+    });
+
+    it('retries the same status after an unavailable lookup without exposing the reference', async () => {
+      action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce(receipt);
+      const { container } = render(recoveryView(true));
+      findReceipt(missing);
+      expect(await screen.findByText(/رسید در دسترس نیست/)).toBeVisible();
+      expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
+      expect(container.innerHTML).not.toContain(missing);
+      expectOnlyStatus(missing);
+      fireEvent.click(screen.getByRole('button', lookup));
+      expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expectOnlyStatus(missing, missing);
+    });
+
+    it.each(['', 'invalid reference', 'x'.repeat(2049)])(
+      'rejects malformed or oversized input before the status action (case %#)',
+      async (value) => {
+        render(recoveryView(true));
+        findReceipt(value);
+        expect(await screen.findByText('شناسهٔ پیگیری تمدید معتبر نیست.')).toBeVisible();
+        expectOnlyStatus();
+      },
+    );
+
+    it('refuses another policy’s reference through the scoped status action', async () => {
+      const foreign = 'other-policy-reference';
+      const otherSlot = 'rasta:insurance:other:receipt';
+      sessionStorage.setItem(otherSlot, foreign);
+      action.mockImplementation(
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions').submitInsuranceReview,
+      );
+      const csrf = jest.mocked(verifyCsrf).mockClear().mockReturnValueOnce({ ok: true });
+      const check = jest
+        .mocked(confirmInsuranceSimulation)
+        .mockClear()
+        .mockResolvedValueOnce(undefined);
+      const { container } = render(recoveryView(true));
+      findReceipt(foreign);
+      expect(await screen.findByText(/رسید در دسترس نیست/)).toBeVisible();
+      expect(csrf).toHaveBeenCalledTimes(1);
+      expect(check.mock.calls.map(([, ...args]) => args)).toEqual([
+        [review.assetId, source.id, foreign, 'RENEWAL_STATUS'],
+      ]);
+      expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
+      expect(container.innerHTML).not.toContain(foreign);
+      expect(sessionStorage.getItem(otherSlot)).toBe(foreign);
+      expectOnlyStatus(foreign);
+    });
+
+    function delayReceipt(): () => void {
+      let finish!: (value: typeof receipt) => void;
+      action.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      return () => finish(receipt);
+    }
+
+    it('discards a late receipt and protects a pending renewal in the same scope', async () => {
+      const finish = delayReceipt();
+      const { container } = render(recoveryView(true));
+      findReceipt(missing);
+      sessionStorage.setItem(pendingSlot, pending);
+      await act(async () => finish());
+      expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
+      fireEvent(window, new Event('pageshow'));
+      expect(screen.getByRole('button', { name: /پیگیری وضعیت شبیه‌سازی تمدید/ })).toBeVisible();
+      expect(screen.queryByRole('button', enter)).toBeNull();
+      expect(sessionStorage.getItem(pendingSlot)).toBe(pending);
+      expectOnlyStatus(missing);
+    });
+
+    it('never carries an in-flight lookup into a different recovery scope', async () => {
+      const finish = delayReceipt();
+      sessionStorage.setItem('rasta:insurance:changed:receipt', saved);
+      const { container, rerender } = render(recoveryView(true));
+      findReceipt(missing);
+      expect(await screen.findByRole('button', { name: 'در حال بررسی وضعیت…' })).toBeDisabled();
+      rerender(recoveryView(true, 'changed'));
+      await act(async () => finish());
+      expect(screen.getByRole('button', enter)).toBeVisible();
+      expect(screen.queryByLabelText(field)).toBeNull();
+      expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
+      expectOnlyStatus(missing);
+    });
+  });
+
   async function compareEarlier(
     history: boolean,
     failed: 'first' | 'second',
