@@ -856,6 +856,7 @@ function originalCredit(payment: typeof postedPayment) {
 describe('payment from a reconciliation case', () => {
   const payment = postedPayment;
   const recheckCredit = 'بررسی دوبارهٔ ثبت در دفتر کل';
+  const recheckRefund = 'بررسی دوبارهٔ ثبت سند برگشت در دفتر کل';
   let walletReads: typeof requests;
   let walletId: string;
   let paymentRows: unknown[];
@@ -1504,9 +1505,10 @@ describe('payment from a reconciliation case', () => {
       const history = await wallet(selected);
       expect(history).toContain('بازپرداخت در سامانه گزارش شده است');
       expect(history).not.toMatch(/بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت|private-/);
-      expect(getFormFields(history, recheckCredit, '/wallet#payment-history')).toEqual({
+      expect(getFormFields(history, recheckRefund, '/wallet#payment-history')).toEqual({
         ...selected,
         paymentRefresh: 'true',
+        paymentView: 'reversal',
       });
       const target = follow(
         history,
@@ -1728,23 +1730,21 @@ describe('payment from a reconciliation case', () => {
       expect(html).toContain('بازپرداخت در سامانه گزارش شده است');
       expect(html).toContain('ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.');
       expect(html).not.toMatch(/بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت/);
-      const fields = getFormFields(html, 'به‌روزرسانی وضعیت', '/wallet#payment-history');
-      expect(fields).toEqual({ ...origin, paymentRefresh: 'true' });
+      const fields = getFormFields(html, recheckRefund, '/wallet#payment-history');
+      expect(fields).toEqual({ ...origin, paymentRefresh: 'true', paymentView: 'reversal' });
 
       paymentResponse = () => Response.json(refunded);
-      const refreshed = await wallet(fields);
-      expect(refreshed).toContain('بازپرداخت تکمیل شد');
-      const link = follow(refreshed, 'مشاهدهٔ سند برگشت', '/wallet#payment-reversal');
-      expect(link).toEqual({ ...origin, paymentView: 'reversal' });
-      const opened = await wallet(link);
+      const opened = await wallet(fields);
+      expect(opened).toContain('بازپرداخت تکمیل شد');
       expect(opened).toContain('id="payment-reversal"');
       expect(back(opened)).toEqual(origin);
 
       creditResponse = () =>
         Response.json({ ...originalCredit(refunded), sourceReference: 'PAY-OTHER' });
-      const unverified = await wallet(link);
+      const unverified = await wallet(fields);
       expect(unverified).toContain('ثبت سند برگشت این پرداخت در دفتر کل قابل تأیید نیست.');
       expect(unverified).not.toMatch(/بازپرداخت تکمیل شد|id="payment-reversal"|PAY-OTHER|private-/);
+      expect(back(unverified)).toEqual(origin);
     });
 
     it('rechecks the case owner before reading the payment on return', async () => {
@@ -2124,7 +2124,7 @@ describe('payment from a reconciliation case', () => {
     return follow(html, 'بازگشت به پروندهٔ بازپرداخت', '/wallet/reconciliation#refund-detail');
   }
 
-  function refreshFields(html: string, label = recheckCredit): Record<string, string> {
+  function refreshFields(html: string, label = recheckRefund): Record<string, string> {
     const fields = getFormFields(html, label, '/wallet#payment-history');
     expect(fields).not.toHaveProperty('paymentId');
     expect(fields.refundSelection).toBeDefined();
@@ -2147,9 +2147,16 @@ describe('payment from a reconciliation case', () => {
     );
     expect(walletReads.slice(-2).map(({ url }) => url.pathname)).toEqual([paymentPath, creditPath]);
     expect(back(html)).toEqual(origin);
-    const refreshed = await wallet(refreshFields(html));
+    const fields = refreshFields(html);
+    expect(fields).toEqual({ ...target, paymentRefresh: 'true', paymentView: 'reversal' });
+    const refreshed = await wallet(fields);
+    expect(refreshed).not.toContain('id="payment-reversal"');
     expect(refreshed).toContain(payment.id);
     expect(back(refreshed)).toEqual(origin);
+    creditResponse = () => Response.json(originalCredit(payment));
+    const opened = await wallet(refreshFields(refreshed));
+    expect(opened).toContain('id="payment-reversal"');
+    expect(back(opened)).toEqual(origin);
     expect(await render(back(refreshed), true)).toContain('پیشنهاد در انتظار تأیید برای پرداخت');
   });
 
@@ -2213,7 +2220,7 @@ describe('payment from a reconciliation case', () => {
     actor = session('ORG-A', ['ORGANIZATION_ADMIN']);
     const refreshed = await wallet(fields);
     expect(refreshed).toContain('اطلاعات پرداخت این پرونده در دسترس نیست.');
-    expect(refreshed).not.toMatch(/PAY-|TXN-|private-|بازگشت به پرونده/);
+    expect(refreshed).not.toMatch(/PAY-|TXN-|private-|بازگشت به پرونده|id="payment-reversal"/);
     expect(walletReads.some(({ url }) => url.pathname.startsWith('/v1/payment-intents'))).toBe(
       false,
     );
