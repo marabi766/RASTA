@@ -17,7 +17,7 @@ import {
   reversedStatement,
   revoked,
 } from '@/test/reward-issuance';
-import { issuancePageUrl, stubReads } from './issuance-history.fixture';
+import { issuancePageUrl, stubReads } from './__tests__/issuance-history.fixture';
 import { IssuanceRefresh } from './IssuanceRefresh';
 import RewardsPage from './page';
 
