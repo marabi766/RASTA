@@ -10,15 +10,14 @@ import {
   empty,
   fixture,
   issuanceUrl,
-  issuancePageUrl,
   issued,
   issuedStatement,
   member,
   mixed,
   reversedStatement,
   revoked,
-  stubReads,
 } from '@/test/reward-issuance';
+import { issuancePageUrl, stubReads } from './issuance-history.fixture';
 import { IssuanceRefresh } from './IssuanceRefresh';
 import RewardsPage from './page';
 
@@ -275,6 +274,21 @@ it('preserves one-point changes above the safe integer range across refreshes an
   view.rerender(read('replay', '9007199254740994', '-1', '9007199254740993'));
   expectChanges('۰', '۰', '۰');
   expect(comparison()).toHaveTextContent('تغییری نکرده است');
+});
+
+it('shows newly posted awards first on refresh and keeps their compensation visible', async () => {
+  const view = render(await page(fixture, member(), 200, 'all'));
+  refresh();
+  const updated = { ...mixed, history: [...mixed.history.slice(2), ...fixture.history] };
+  view.rerender(await page(updated, member(), 200, 'all'));
+  expectChanges('+۱۵۴', '−۹۹', '+۵۵');
+  const rows = issuanceRegion().querySelectorAll('li[value]');
+  expect(rows).toHaveLength(4);
+  expect(rows[0]).toHaveTextContent(/صدور ۱.*۵۵/);
+  expect(rows[1]).toHaveTextContent(/صدور ۲ \(باطل‌شده\).*−۹۹/);
+  expect(rows[2]).toHaveTextContent(/صدور ۳.*۱۲٬۳۴۵/);
+  expect(rows[3]).toHaveTextContent(/صدور ۴ \(باطل‌شده\).*−۲٬۰۰۱/);
+  expect(changedAwards()).toBeNull();
 });
 
 it('uses a fresh navigation as the baseline without announcing an unsolicited change', async () => {

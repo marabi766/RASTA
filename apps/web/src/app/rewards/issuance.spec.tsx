@@ -8,6 +8,7 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import { fetchMyIssuance, type IssuanceHistory } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
+import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId } from '@/server/submission';
 import { nonStandardSpelling } from '@/test/orthography';
 import { actingAccessToken } from '@/test/session-token';
@@ -15,7 +16,6 @@ import { submitIssuanceLookup } from './actions';
 import {
   rewardsUrl,
   issuanceUrl,
-  issuancePageUrl,
   issued,
   issuedStatement,
   reversedStatement,
@@ -25,8 +25,8 @@ import {
   mixed,
   empty,
   member,
-  stubReads,
 } from '@/test/reward-issuance';
+import { issuancePageUrl, issuanceResponse, stubReads } from './issuance-history.fixture';
 import RewardsPage from './page';
 
 jest.mock('@/server/current-session', () => ({
@@ -74,7 +74,7 @@ describe('tenant scope of the rewards fixtures', () => {
   it('serves issuance, balance and purchases for the validated organization', async () => {
     const organizationId = 'ORG-B';
     stubReads(gateway, member(organizationId), fixture, 200);
-    const issuance = await gateway(issuanceUrl, {});
+    const issuance = await gateway(issuancePageUrl, {});
     const rewards = await gateway(rewardsUrl, {});
     expect(issuance.status).toBe(200);
     expect(await issuance.json()).toEqual(fixture);
@@ -90,7 +90,7 @@ describe('tenant scope of the rewards fixtures', () => {
     ['a lost tenant grant', { ...member(), organizationId: 'ORG-B' }],
   ])('withholds all rewards for %s', async (_reason, session) => {
     stubReads(gateway, session, fixture, 200);
-    for (const url of [issuanceUrl, rewardsUrl]) {
+    for (const url of [issuancePageUrl, rewardsUrl]) {
       const response = await gateway(url, {});
       expect(response.status).toBe(403);
       expect(await response.text()).toBe('{}');
@@ -1393,6 +1393,31 @@ describe('personal issuance pages', () => {
     expect(gateway.mock.calls.some(([url]) => String(url).startsWith(issuanceUrl))).toBe(false);
   });
 
+  it('drops ascending links and offers a clean restart for a rejected cursor', async () => {
+    const query = follow(await show(first), next);
+    const token = query.issuancePage;
+    if (!token) throw new Error('Missing continuation');
+    const { sealed } = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString());
+    const legacy = signPayload(member(), 'reward-personal-issuance-page', { sealed }, 60);
+    gateway.mockClear();
+    const stale = await show(first, { ...query, issuancePage: legacy });
+    expect(stale).toContain('پیوند این صفحه معتبر نیست');
+    expect(stale).not.toContain(legacy);
+    expect(follow(stale, reset)).toEqual(filter);
+    expect(gateway.mock.calls.some(([url]) => String(url).startsWith(issuanceUrl))).toBe(false);
+
+    const rejected = await show({ ...fixture, owner: 'private-other' }, query, 400);
+    expect(rejected).toContain('پیوند این صفحه معتبر نیست');
+    expect(rejected).not.toContain('private-other');
+    expect(rejected).not.toContain(token);
+    const restart = follow(rejected, reset);
+    expect(restart).toEqual(filter);
+    expect(await show(fixture, restart)).toContain('صدور ۲ (باطل‌شده)');
+    expect(
+      gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith(issuanceUrl)),
+    ).toEqual([pageUrl, issuancePageUrl]);
+  });
+
   it('resets stale organization context and rejects replay even with a fresh context', async () => {
     const query = follow(await show(first), next);
     const page = query.issuancePage;
@@ -1449,6 +1474,117 @@ describe('personal issuance pages', () => {
     const end = await show({ ...terminal, history: [distinct] }, query);
     expect(end).toContain(pages === 1 ? 'صدور ۲۶<' : 'صدور ۵۱<');
     expect(end).not.toContain(next);
+  });
+
+  it.each([16, 110])(
+    'keeps the original descending traversal when awards arrive between reads (ID width %i)',
+    async (width) => {
+      const postings = Array.from({ length: 2 * size + 1 }, (_, index) => ({
+        issuanceId: ('private-' + index).padEnd(width, 'x'),
+        originalPoints: index + 1,
+        remainingPoints: index === size - 1 ? 0 : index + 1,
+        compensationPoints: index === size - 1 ? -size : 0,
+      }));
+      const expected = postings.map((row) => row.originalPoints).reverse();
+      gateway.mockImplementation(async (url) => issuanceResponse(postings, String(url)));
+      async function read(page?: string): Promise<IssuanceHistory> {
+        const result = await fetchMyIssuance(member(), page);
+        if (result?.kind !== 'OK') throw new Error('Unexpected issuance read ' + result?.kind);
+        expect(JSON.stringify(result.data)).not.toContain('private-');
+        return result.data;
+      }
+
+      const newest = await read();
+      expect(newest.history[0]?.originalPoints).toBe(expected[0]);
+      postings.push(issued, revoked);
+      const middle = await read(newest.nextPage);
+      expect(middle.history[1]).toMatchObject({ compensationPoints: -size, remainingPoints: 0 });
+      expect(middle.summary).toEqual({
+        originalPoints: '15672',
+        remainingPoints: '13646',
+        compensationPoints: '-2026',
+      });
+      postings.push({
+        ...issued,
+        issuanceId: 'private-latest',
+        originalPoints: 7,
+        remainingPoints: 7,
+      });
+      const oldest = await read(middle.nextPage);
+      const traversal = [...newest.history, ...middle.history, ...oldest.history];
+      expect(traversal.map((row) => row.originalPoints)).toEqual(expected);
+      expect(new Set(traversal.map((row) => row.matchKey)).size).toBe(expected.length);
+      expect(oldest.nextPage).toBeUndefined();
+
+      const changed = postings[size];
+      if (!changed) throw new Error('Missing posting');
+      changed.compensationPoints = -changed.originalPoints;
+      changed.remainingPoints = 0;
+      for (const link of [middle.refreshPage, oldest.previousPage]) {
+        const current = await read(link);
+        expect(current.history.map((row) => row.matchKey)).toEqual(
+          middle.history.map((row) => row.matchKey),
+        );
+        expect(current.history[0]).toMatchObject({ compensationPoints: -26, remainingPoints: 0 });
+        expect(current.summary.compensationPoints).toBe('-2052');
+        expect((await read(current.nextPage)).history[0]?.matchKey).toBe(
+          oldest.history[0]?.matchKey,
+        );
+      }
+      const refreshed = await read();
+      expect(refreshed.history.slice(0, 4).map((row) => row.originalPoints)).toEqual([
+        7, 2001, 12345, 51,
+      ]);
+      expect(refreshed.history[1]?.compensationPoints).toBe(-2001);
+      gateway.mockClear();
+      for (const link of [middle.nextPage, middle.refreshPage, oldest.previousPage])
+        expect(await fetchMyIssuance(member('ORG-B'), link)).toEqual({ kind: 'STALE' });
+      expect(gateway).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects overlaps, changed awards and reversals disguised by growth in live totals', async () => {
+    const page = follow(await show(first), next).issuancePage;
+    const added = { ...issued, issuanceId: 'private-fresh' };
+    const replaced = first.history.map((row, i) =>
+      i === 0 ? { ...row, issuanceId: 'private-replaced' } : row,
+    );
+    const reversed = first.history.map((row, i) =>
+      i === 0 ? { ...row, compensationPoints: -1, remainingPoints: 0 } : row,
+    );
+    for (const [prefix, latest] of [
+      [first.history, { ...added, issuanceId: 'private-second-0' }],
+      [replaced, added],
+      [reversed, added],
+    ] as const) {
+      const postings = [...prefix, ...second.history, revoked].reverse();
+      postings.push(latest);
+      gateway.mockImplementation(async (url) => issuanceResponse(postings, String(url)));
+      expect(await fetchMyIssuance(member(), page)).toMatchObject({ kind: 'MALFORMED' });
+    }
+  });
+
+  it('limits recovery reads and resets when the descending prefix can no longer be followed', async () => {
+    const page = follow(await show(first), next).issuancePage;
+    const postings = [...first.history, ...second.history, revoked].reverse();
+    const limit = 100;
+    for (let i = 0; i < limit; i++) postings.push({ ...issued, issuanceId: 'private-extra-' + i });
+    gateway.mockImplementation(async (url) => issuanceResponse(postings, String(url)));
+    expect(await fetchMyIssuance(member(), page)).toMatchObject({
+      kind: 'OK',
+      data: { offset: size },
+    });
+    gateway.mockImplementation(async (url) =>
+      String(url).includes('cursor=private-extra-')
+        ? Response.json({}, { status: 400 })
+        : issuanceResponse(postings, String(url)),
+    );
+    expect(await fetchMyIssuance(member(), page)).toEqual({ kind: 'STALE' });
+    postings.push(issued);
+    gateway.mockClear();
+    gateway.mockImplementation(async (url) => issuanceResponse(postings, String(url)));
+    expect(await fetchMyIssuance(member(), page)).toEqual({ kind: 'STALE' });
+    expect(gateway).toHaveBeenCalledTimes(2 + limit / size);
   });
 
   it('verifies a long sealed history across bounded reads before accepting another award', async () => {
@@ -1508,7 +1644,7 @@ describe('personal issuance pages', () => {
       const result = await fetchMyIssuance(member(), page);
       expect(result?.kind).toBe(index === count ? 'OK' : 'MALFORMED');
       expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
-        issuanceUrl + '?limit=100',
+        issuanceUrl + '?limit=100&sortDir=desc',
         issuancePageUrl + '&cursor=' + rows[99]?.issuanceId,
         issuancePageUrl + '&cursor=' + rows[count - 1]?.issuanceId,
       ]);
@@ -1528,7 +1664,7 @@ describe('personal issuance pages', () => {
         data: { offset, previousPage: expect.any(String), nextPage: expect.any(String) },
       });
       expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
-        issuanceUrl + '?limit=' + offset,
+        issuanceUrl + '?limit=' + offset + '&sortDir=desc',
         issuancePageUrl + '&cursor=' + rows[offset - 1]?.issuanceId,
       ]);
       if (result?.kind === 'OK') back = result.data.previousPage;
