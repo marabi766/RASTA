@@ -223,7 +223,8 @@ const component = z.strictObject({
 });
 const performanceIdentity = { supplierId: z.string().min(1), organizationId: z.string().min(1) };
 const performanceSummary = z
-  .discriminatedUnion('status', [
+  .union([
+    // Older supplier services send only a reason. Never infer observations from it.
     z.strictObject({
       ...performanceIdentity,
       status: z.literal('UNAVAILABLE'),
@@ -234,6 +235,15 @@ const performanceSummary = z
         'INSUFFICIENT_DATA',
         'INSUFFICIENT_COVERAGE',
       ]),
+    }),
+    z.strictObject({
+      ...performanceIdentity,
+      status: z.literal('UNAVAILABLE'),
+      reason: z.enum(['INSUFFICIENT_DATA', 'INSUFFICIENT_COVERAGE']),
+      eligibleSampleCount: z.int().nonnegative(),
+      minSampleCount: z.int().positive(),
+      coverageBp: bp,
+      minCoverageBp: bp,
     }),
     z.strictObject({
       ...performanceIdentity,
@@ -249,7 +259,15 @@ const performanceSummary = z
     }),
   ])
   .refine((row) => {
-    if (row.status === 'UNAVAILABLE') return true;
+    if (row.status === 'UNAVAILABLE') {
+      if (!('eligibleSampleCount' in row)) return true;
+      if (row.eligibleSampleCount === 0 && row.coverageBp !== 0) return false;
+      if (row.reason === 'INSUFFICIENT_DATA') return row.eligibleSampleCount < row.minSampleCount;
+      return (
+        row.eligibleSampleCount >= row.minSampleCount &&
+        (row.coverageBp === 0 || row.coverageBp < row.minCoverageBp)
+      );
+    }
     const parts = row.components;
     if (
       Date.parse(row.windowStart) >= Date.parse(row.windowEnd) ||

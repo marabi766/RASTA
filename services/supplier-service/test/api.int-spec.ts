@@ -555,16 +555,23 @@ describe('supplier HTTP API', () => {
       http().get(`/v1/suppliers/${id}/performance`).set('authorization', `Bearer ${token}`);
 
     it.each(['SUPPLIER', 'ORGANIZATION_ADMIN', 'CONTRACTOR', 'WORKSHOP'])(
-      'returns only a private unavailable reason for an owner with no samples (%s)',
+      'returns a private unavailable summary for an owner with no samples (%s)',
       async (role) => {
         const response = await getSummary(supplierId, actor(supplierOrg, [role]))
           .expect('Cache-Control', 'private, no-store')
           .expect(200);
+        const identity = { supplierId, organizationId: supplierOrg, status: 'UNAVAILABLE' };
+        if (response.body.reason === 'NO_ACTIVE_FORMULA') {
+          expect(response.body).toStrictEqual({ ...identity, reason: 'NO_ACTIVE_FORMULA' });
+          return;
+        }
         expect(response.body).toStrictEqual({
-          supplierId,
-          organizationId: supplierOrg,
-          status: 'UNAVAILABLE',
-          reason: expect.stringMatching(/^(NO_ACTIVE_FORMULA|INSUFFICIENT_DATA)$/),
+          ...identity,
+          reason: 'INSUFFICIENT_DATA',
+          eligibleSampleCount: 0,
+          minSampleCount: expect.any(Number),
+          coverageBp: 0,
+          minCoverageBp: expect.any(Number),
         });
       },
     );
@@ -575,6 +582,10 @@ describe('supplier HTTP API', () => {
         const response = await getSummary(id, owner).expect(404);
         expect(JSON.stringify(response.body)).not.toContain(otherSupplierOrg);
         expect(response.body).not.toHaveProperty('score');
+        expect(response.body).not.toHaveProperty('eligibleSampleCount');
+        expect(response.body).not.toHaveProperty('minSampleCount');
+        expect(response.body).not.toHaveProperty('coverageBp');
+        expect(response.body).not.toHaveProperty('minCoverageBp');
       }
     });
 

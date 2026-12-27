@@ -324,18 +324,29 @@ describe('route ordering in the controller', () => {
     expect(byId).toBeGreaterThan(snapshot);
   });
 
-  it('documents only the two closed owner summaries, including the component allowlist', () => {
+  it('documents closed owner summaries with thresholds only for genuine shortfalls', () => {
     const path = '/v1/suppliers/{id}/performance';
     const document = enrichOpenApiDocument(withPaths({ [path]: { get: {} } }));
     const response = op(document, path, 'get').responses['200'];
     expect(response.headers['Cache-Control'].schema.enum).toEqual(['private, no-store']);
     const variants = response.content['application/json'].schema.anyOf;
-    expect(variants).toHaveLength(2);
-    const [unavailable, measured] = variants;
+    expect(variants).toHaveLength(3);
+    const [unavailable, shortfall, measured] = variants;
     const common = ['supplierId', 'organizationId', 'status'];
     const component = measured.properties.components.items;
     for (const [shape, fields] of [
       [unavailable, [...common, 'reason']],
+      [
+        shortfall,
+        [
+          ...common,
+          'reason',
+          'eligibleSampleCount',
+          'minSampleCount',
+          'coverageBp',
+          'minCoverageBp',
+        ],
+      ],
       [
         measured,
         [
@@ -370,9 +381,21 @@ describe('route ordering in the controller', () => {
       'NO_ACTIVE_FORMULA',
       'INCOMPATIBLE_FORMULA',
       'INCOMPATIBLE_EVIDENCE',
+    ]);
+    expect(shortfall.properties.status.enum).toEqual(['UNAVAILABLE']);
+    expect(shortfall.properties.reason.enum).toEqual([
       'INSUFFICIENT_DATA',
       'INSUFFICIENT_COVERAGE',
     ]);
+    expect(shortfall.properties.eligibleSampleCount.minimum).toBe(0);
+    expect(shortfall.properties.minSampleCount.minimum).toBe(1);
+    for (const field of ['coverageBp', 'minCoverageBp']) {
+      expect(shortfall.properties[field]).toMatchObject({
+        type: 'integer',
+        minimum: 0,
+        maximum: 10000,
+      });
+    }
     expect(measured.properties.status.enum).toEqual(['MEASURED']);
     expect(measured.properties.score.type).toBe('string');
     expect(measured.properties.eligibleSampleCount.minimum).toBe(1);

@@ -83,27 +83,23 @@ function respond(data: unknown, status = 200) {
       }),
   );
 }
-it('accepts the exact private replay projection, including rounded thirds and zero scores', async () => {
-  const replaySummary: unknown = JSON.parse(
-    readSource(
-      'services',
-      'supplier-service',
-      'src',
-      'performance',
-      '__fixtures__',
-      'performance-summary.json',
-    ),
-  );
-  const supplierId = 'SUP_OWN';
-  const organizationId = 'ORG-SUPPLIER';
-  const session = viewer(['SUPPLIER'], organizationId);
-  const data = { ...detail, id: supplierId, organizationId };
-  respond(replaySummary);
-  expect(await fetchOwnPerformance(session, supplierId, { kind: 'OK', data })).toStrictEqual({
-    kind: 'OK',
-    data: replaySummary,
-  });
-});
+it.each(['performance-summary.json', 'performance-shortfall.json'])(
+  'accepts the exact private replay projection from %s',
+  async (fixture) => {
+    const replaySummary: unknown = JSON.parse(
+      readSource('services', 'supplier-service', 'src', 'performance', '__fixtures__', fixture),
+    );
+    const supplierId = 'SUP_OWN';
+    const organizationId = 'ORG-SUPPLIER';
+    const session = viewer(['SUPPLIER'], organizationId);
+    const data = { ...detail, id: supplierId, organizationId };
+    respond(replaySummary);
+    expect(await fetchOwnPerformance(session, supplierId, { kind: 'OK', data })).toStrictEqual({
+      kind: 'OK',
+      data: replaySummary,
+    });
+  },
+);
 it.each(['SUPPLIER', 'ORGANIZATION_ADMIN', 'WORKSHOP', 'CONTRACTOR'])(
   'reads only the owner summary without dropping zero for %s',
   async (role) => {
@@ -172,11 +168,53 @@ it.each([
   'INCOMPATIBLE_EVIDENCE',
   'INSUFFICIENT_DATA',
   'INSUFFICIENT_COVERAGE',
-])('retains only the unavailable reason %s', async (reason) => {
+])('keeps reason-only responses for %s without inventing evidence', async (reason) => {
   const data = { ...identity, status: 'UNAVAILABLE', reason };
   respond(data);
   expect(await fetchOwnPerformance(owner, 'SUP_1', record)).toEqual({ kind: 'OK', data });
   respond({ ...data, score: '0.00' });
+  expect((await fetchOwnPerformance(owner, 'SUP_1', record))?.kind).toBe('MALFORMED');
+});
+const belowCoverage = {
+  ...identity,
+  status: 'UNAVAILABLE',
+  reason: 'INSUFFICIENT_COVERAGE',
+  eligibleSampleCount: 2,
+  minSampleCount: 2,
+  coverageBp: 7499,
+  minCoverageBp: 7500,
+};
+it.each([
+  belowCoverage,
+  { ...belowCoverage, coverageBp: 0, minCoverageBp: 0 },
+  { ...belowCoverage, reason: 'INSUFFICIENT_DATA', eligibleSampleCount: 0, coverageBp: 0 },
+  { ...belowCoverage, reason: 'INSUFFICIENT_DATA', eligibleSampleCount: 1, coverageBp: 10000 },
+])('preserves actual shortfall values and unavailable status %#', async (data) => {
+  respond(data);
+  expect(await fetchOwnPerformance(owner, 'SUP_1', record)).toStrictEqual({ kind: 'OK', data });
+});
+it.each([
+  { supplierId: 'SUP_OTHER' },
+  { organizationId: 'ORG_OTHER' },
+  { reason: 'NO_ACTIVE_FORMULA' },
+  { reason: 'INCOMPATIBLE_FORMULA' },
+  { reason: 'INCOMPATIBLE_EVIDENCE' },
+  { reason: 'INSUFFICIENT_DATA' },
+  { eligibleSampleCount: 1 },
+  { reason: 'INSUFFICIENT_DATA', eligibleSampleCount: 0 },
+  { eligibleSampleCount: 2.5 },
+  { minSampleCount: 0 },
+  { minSampleCount: undefined },
+  { coverageBp: 7500 },
+  { coverageBp: -1 },
+  { minCoverageBp: 10001 },
+  { minCoverageBp: '7500' },
+  { score: '0.00' },
+  { components: [] },
+  { sourceEventIds: ['private'] },
+  { provenance: { organizationId: identity.organizationId } },
+])('rejects foreign, incomplete or inconsistent shortfall evidence %#', async (patch) => {
+  respond({ ...belowCoverage, ...patch });
   expect((await fetchOwnPerformance(owner, 'SUP_1', record))?.kind).toBe('MALFORMED');
 });
 it('rejects unknown reasons and private evidence even for unavailable summaries', async () => {

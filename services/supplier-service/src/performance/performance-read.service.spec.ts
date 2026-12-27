@@ -7,6 +7,7 @@ import {
   PARTS_ENV,
   SUPPLIER_ORG,
 } from '../supplier/service-fakes';
+import shortfallSummary from './__fixtures__/performance-shortfall.json';
 import replaySummary from './__fixtures__/performance-summary.json';
 import type { ConcludedOutcomeInput } from './concluded-outcome';
 import { ConcludedOutcomeRepository } from './concluded-outcome.repository';
@@ -150,15 +151,6 @@ describe('private supplier performance replay', () => {
     ['NO_ACTIVE_FORMULA', harness([], [], null)],
     ['INCOMPATIBLE_FORMULA', harness([], [], { ...active, minSampleCount: 0 })],
     ['INCOMPATIBLE_EVIDENCE', harness([completion('a'), completion('a')])],
-    ['INSUFFICIENT_DATA', harness()],
-    [
-      'INSUFFICIENT_COVERAGE',
-      harness([completion('a')], [], {
-        ...active,
-        minCoverageBp: 0,
-        weights: [{ component: 'ON_TIME', weightBp: 10000 }],
-      }),
-    ],
   ] as const)('projects only identity and reason for %s', async (reason, h) => {
     const result = await asOwner(h.read);
     expect(performanceSummary(id, SUPPLIER_ORG, result)).toStrictEqual({
@@ -197,6 +189,16 @@ describe('private supplier performance replay', () => {
         },
       });
       expect(result).not.toHaveProperty('score');
+      expect(performanceSummary(id, SUPPLIER_ORG, result)).toStrictEqual({
+        supplierId: id,
+        organizationId: SUPPLIER_ORG,
+        status: 'UNAVAILABLE',
+        reason: 'INSUFFICIENT_DATA',
+        eligibleSampleCount: 0,
+        minSampleCount: active.minSampleCount,
+        coverageBp: 0,
+        minCoverageBp: active.minCoverageBp,
+      });
     },
   );
 
@@ -225,6 +227,8 @@ describe('private supplier performance replay', () => {
       code: 'NOT_FOUND',
     });
     expect(h.versions).not.toHaveBeenCalled();
+    expect(h.outcomes).not.toHaveBeenCalled();
+    expect(h.facts).not.toHaveBeenCalled();
   });
 
   it('never returns foreign evidence even if a repository violates its scope', async () => {
@@ -310,20 +314,56 @@ describe('private supplier performance replay', () => {
       minSampleCount: 2,
       minCoverageBp: 6000,
     });
-    expect(await asOwner(h.read)).toMatchObject({
-      reason: 'INSUFFICIENT_DATA',
+    expect(performanceSummary(id, SUPPLIER_ORG, await asOwner(h.read))).toStrictEqual(
+      shortfallSummary,
+    );
+    expect(h.versions).toHaveBeenCalledTimes(1);
+  });
+
+  it('measures at both exact thresholds without changing the measured contract', async () => {
+    const h = harness([completion('a')], timed('a'));
+    const summary = performanceSummary(id, SUPPLIER_ORG, await asOwner(h.read));
+    expect(summary).toMatchObject({
+      status: 'MEASURED',
+      score: '100.00',
+      eligibleSampleCount: active.minSampleCount,
+      coverageBp: active.minCoverageBp,
+    });
+    expect(summary).not.toHaveProperty('minSampleCount');
+    expect(summary).not.toHaveProperty('minCoverageBp');
+  });
+
+  it('reports zero covered weight even when the configured minimum is zero', async () => {
+    const h = harness([completion('a')], [], {
+      ...active,
+      minCoverageBp: 0,
+      weights: [{ component: 'ON_TIME', weightBp: 10000 }],
+    });
+    expect(performanceSummary(id, SUPPLIER_ORG, await asOwner(h.read))).toStrictEqual({
+      supplierId: id,
+      organizationId: SUPPLIER_ORG,
+      status: 'UNAVAILABLE',
+      reason: 'INSUFFICIENT_COVERAGE',
       eligibleSampleCount: 1,
-      coverageBp: 5000,
+      minSampleCount: 1,
+      coverageBp: 0,
+      minCoverageBp: 0,
     });
   });
 
   it('leaves unpaired promises and missing quality out of coverage', async () => {
     const h = harness([completion('a')], timed('a').slice(0, 1));
     const result = await asOwner(h.read);
-    expect(result).toMatchObject({
+    expect(result).toMatchObject({ sourceEventIds: ['done-a'] });
+    expect(performanceSummary(id, SUPPLIER_ORG, result)).toStrictEqual({
+      supplierId: id,
+      organizationId: SUPPLIER_ORG,
+      status: 'UNAVAILABLE',
       reason: 'INSUFFICIENT_COVERAGE',
+      eligibleSampleCount: 1,
+      minSampleCount: 1,
       coverageBp: 2500,
-      sourceEventIds: ['done-a'],
+      minCoverageBp: 5000,
     });
     expect(result).not.toHaveProperty('score');
   });
