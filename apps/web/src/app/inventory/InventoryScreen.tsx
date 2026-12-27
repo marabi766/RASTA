@@ -1,6 +1,7 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
 import { readStockFocus } from '@/app/marketplace/offers/stock-focus';
 import { SELLER_OFFERS } from '@/app/nav';
+import { cursorPaginationSchema } from '@rasta/contracts';
 import Link from 'next/link';
 import type { ReactElement } from 'react';
 
@@ -78,6 +79,8 @@ export interface InventoryQuery {
   readonly cursor?: string;
   /** Paging of the ledger of the chosen warehouse. */
   readonly movementCursor?: string;
+  /** Previous ledger positions, oldest visit first. Never sent to inventory-service. */
+  readonly movementHistory?: readonly string[];
   /** Omit to show all shipments visible to this viewer. */
   readonly shipmentSide?: ShipmentSide;
   /** Local shipment history for the selected direction, never sent to the service. */
@@ -121,6 +124,50 @@ export interface InventoryScreenProps {
   readonly write?: InventoryWriteView;
 }
 
+const MAX_MOVEMENT_HISTORY = 16;
+const MAX_MOVEMENT_HISTORY_LENGTH = 1024;
+const movementCursorSchema = cursorPaginationSchema.shape.cursor.unwrap().regex(/^[!-~]+$/);
+const movementHistorySchema = movementCursorSchema
+  .array()
+  .min(2)
+  .max(MAX_MOVEMENT_HISTORY + 1);
+
+/** Keep legacy single cursors opaque. Reject a broken or foreign history as a unit. */
+export function movementPosition(
+  warehouse: string | undefined,
+  cursor: unknown,
+  history: unknown,
+): Pick<InventoryQuery, 'movementCursor' | 'movementHistory'> {
+  const current = movementCursorSchema.safeParse(cursor);
+  if (!warehouse || !current.success) return {};
+  if (history === undefined) return { movementCursor: current.data };
+  if (typeof history !== 'string' || history.length > MAX_MOVEMENT_HISTORY_LENGTH) return {};
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(history);
+  } catch {
+    return {};
+  }
+  const parsed = movementHistorySchema.safeParse(decoded);
+  if (!parsed.success) return {};
+  const [owner, ...previous] = parsed.data;
+  if (owner !== warehouse || new Set([...previous, current.data]).size !== previous.length + 1) {
+    return {};
+  }
+  return { movementCursor: current.data, movementHistory: previous };
+}
+
+function movementHistoryParam(warehouse: string, previous: readonly string[]): string | undefined {
+  // Keep the most recent visits even when opaque cursors use most of the URL budget.
+  const recent = previous.slice(-MAX_MOVEMENT_HISTORY);
+  while (recent.length) {
+    const history = JSON.stringify([warehouse, ...recent]);
+    if (history.length <= MAX_MOVEMENT_HISTORY_LENGTH) return history;
+    recent.shift();
+  }
+  return undefined;
+}
+
 export function inventoryHref(
   query: InContext<InventoryQuery>,
   changes: Partial<InventoryQuery>,
@@ -131,6 +178,7 @@ export function inventoryHref(
   if ('warehouse' in changes && changes.warehouse !== query.warehouse) {
     merged.cursor = changes.cursor;
     merged.movementCursor = changes.movementCursor;
+    merged.movementHistory = undefined;
   }
   if (merged.shipmentSide !== query.shipmentSide) merged.shipmentCursor = undefined;
   const params = new URLSearchParams();
@@ -141,7 +189,13 @@ export function inventoryHref(
   }
   if (merged.warehouseCursor) params.set('wcursor', merged.warehouseCursor);
   if (merged.cursor && !merged.productId && !query.productId) params.set('cursor', merged.cursor);
-  if (merged.movementCursor) params.set('mcursor', merged.movementCursor);
+  if (merged.movementCursor) {
+    params.set('mcursor', merged.movementCursor);
+    if (merged.warehouse && merged.movementHistory) {
+      const history = movementHistoryParam(merged.warehouse, merged.movementHistory);
+      if (history) params.set('mhistory', history);
+    }
+  }
   if (merged.shipmentSide) params.set('side', merged.shipmentSide);
   if (merged.shipmentCursor) params.set('scursor', merged.shipmentCursor);
   const text = params.toString();
@@ -533,6 +587,47 @@ function CommandsOrNote({
   );
 }
 
+function MovementPagination({
+  query,
+  nextCursor,
+}: {
+  query: InContext<InventoryQuery>;
+  nextCursor?: string | null;
+}): ReactElement | null {
+  const { movementCursor, movementHistory = [] } = query;
+  const visited = movementCursor ? [...movementHistory, movementCursor] : [];
+  const next = movementCursorSchema.safeParse(nextCursor);
+  const canAdvance = next.success && !visited.includes(next.data);
+  if (!movementCursor && !canAdvance) return null;
+  const previous = movementHistory.at(-1);
+  return (
+    <nav dir="rtl" aria-label="صفحه‌های دفتر حرکت موجودی" className="mt-4 flex flex-wrap gap-2">
+      {movementCursor ? (
+        <ButtonLink
+          href={`${inventoryHref(query, {
+            movementCursor: previous,
+            movementHistory: movementHistory.slice(0, -1),
+          })}#movements`}
+          title={previous ? undefined : 'بازگشت به نخستین صفحهٔ دفتر حرکت موجودی'}
+          referrerPolicy="no-referrer"
+          tone="secondary"
+        >
+          حرکت‌های جدیدتر
+        </ButtonLink>
+      ) : null}
+      {canAdvance ? (
+        <ButtonLink
+          href={inventoryHref(query, { movementCursor: next.data, movementHistory: visited })}
+          referrerPolicy="no-referrer"
+          tone="secondary"
+        >
+          حرکت‌های قدیمی‌تر
+        </ButtonLink>
+      ) : null}
+    </nav>
+  );
+}
+
 function MovementsSection({
   result,
   query,
@@ -540,7 +635,10 @@ function MovementsSection({
   result: ReadResult<MovementPage>;
   query: InContext<InventoryQuery>;
 }) {
-  if (result.kind === 'FORBIDDEN') {
+  if (
+    result.kind === 'FORBIDDEN' ||
+    (result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED)
+  ) {
     return (
       <Section headingId="movements" title="دفتر حرکت موجودی">
         <NoAccessState description="دفتر حرکت موجودی این انبار در اختیار شما نیست." />
@@ -565,6 +663,7 @@ function MovementsSection({
             تلاش دوباره برای خواندن دفتر حرکت موجودی
           </ButtonLink>
         </div>
+        <MovementPagination query={query} />
       </Section>
     );
   }
@@ -573,7 +672,17 @@ function MovementsSection({
   return (
     <Section headingId="movements" title="دفتر حرکت موجودی">
       {page.items.length === 0 ? (
-        <EmptyState title="حرکتی ثبت نشده" description="هنوز موجودی این انبار تغییری نکرده است." />
+        query.movementCursor || page.hasMore || page.nextCursor ? (
+          <EmptyState
+            title="در این صفحه حرکتی پیدا نشد"
+            description="این نتیجه فقط به صفحهٔ فعلی دفتر حرکت موجودی مربوط است."
+          />
+        ) : (
+          <EmptyState
+            title="حرکتی ثبت نشده"
+            description="هنوز موجودی این انبار تغییری نکرده است."
+          />
+        )
       ) : (
         <>
           <p className="mb-3 text-sm text-content-muted">
@@ -636,16 +745,7 @@ function MovementsSection({
           </TableScroll>
         </>
       )}
-      {page.nextCursor ? (
-        <div className="mt-4">
-          <ButtonLink
-            href={inventoryHref(query, { movementCursor: page.nextCursor })}
-            tone="secondary"
-          >
-            حرکت‌های قدیمی‌تر
-          </ButtonLink>
-        </div>
-      ) : null}
+      <MovementPagination query={query} nextCursor={page.nextCursor} />
     </Section>
   );
 }
