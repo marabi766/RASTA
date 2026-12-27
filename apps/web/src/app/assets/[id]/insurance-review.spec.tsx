@@ -1969,7 +1969,121 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
     expect(sessionStorage).toHaveLength(0);
   });
 
-  it('withdraws the comparison when an offer is unavailable, unsigned or outside the ceilings', async () => {
+  it('keeps both prices visible as limits change and clears the previous choice without submitting', async () => {
+    const { container } = render(page(pair));
+    await chooseFromComparison('sampleB');
+    expect(screen.getByRole('button', reviewSecond)).toBeEnabled();
+    fireEvent.click(screen.getByText(toggle));
+    const table = await screen.findByRole('table', comparison);
+
+    setCeiling(premiumLabel, lower);
+    expect(table).toBeVisible();
+    expect(
+      within(table)
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual([
+      formatMoney(lower),
+      formatMoney(high),
+      '۱ ریال کمتر',
+      formatMoney(high),
+      formatMoney(lower),
+      '۱ ریال بیشتر',
+    ]);
+    expect(screen.getByText(`پیشنهاد ${samples.sampleB} قابل انتخاب نیست.`)).toBeVisible();
+    expect(screen.getByText(/^مازاد بر سقف/)).toHaveTextContent('مازاد بر سقف حق بیمه ۱ ریال');
+    expect(screen.getByRole('radio')).not.toBeChecked();
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    expect(container.querySelector(`input[name="${BASELINE_FIELD}"]`)).toBeNull();
+    const choose = screen.getByRole('button', { name: /^انتخاب پیشنهاد/ });
+    expect(choose).toHaveAccessibleName(`انتخاب پیشنهاد ${samples.sampleA} برای بررسی`);
+    fireEvent.click(choose);
+    expect(screen.getByRole('radio', { name: samples.sampleA })).toBeChecked();
+    expect(container.querySelector(`input[name="${BASELINE_FIELD}"]`)).toHaveValue(
+      review.tokens.sampleA,
+    );
+
+    setCeiling(premiumLabel, '');
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    setCeiling(deductibleLabel, lower);
+    fireEvent.click(screen.getByText(toggle));
+    expect(await screen.findByRole('table', comparison)).toBeVisible();
+    expect(screen.getByText(`پیشنهاد ${samples.sampleA} قابل انتخاب نیست.`)).toBeVisible();
+    expect(screen.getByText(/^مازاد بر سقف/)).toHaveTextContent('مازاد بر سقف فرانشیز ۱ ریال');
+    expect(screen.getByRole('button', { name: /^انتخاب پیشنهاد/ })).toHaveAccessibleName(
+      `انتخاب پیشنهاد ${samples.sampleB} برای بررسی`,
+    );
+    expect(screen.getByRole('radio', { name: samples.sampleB })).not.toBeChecked();
+    expect(container.querySelector(`input[name="${BASELINE_FIELD}"]`)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+  });
+
+  it('explains both excesses and requires a fresh signed review when the only choice expires', async () => {
+    const { submitInsuranceReview: submit } =
+      jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+    action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockImplementation(submit);
+    const over = { ...preview.offers.sampleB, deductibleMinor: '37500' };
+    refreshOffers.mockResolvedValueOnce({
+      kind: 'COMPARISON',
+      quote: {
+        source: 'FIXTURE',
+        window: coverageWindow,
+        offers: { sampleA: over, sampleB: offer },
+      },
+      tokens: { sampleA: 'replacement-a', sampleB: 'replacement-b' },
+      ...(renewalPolicyId && { current: preview.current }),
+    });
+    render(page({ sampleA: offer, sampleB: over }));
+    setCeiling(premiumLabel, '۵۰۰٬۰۰۰');
+    setCeiling(deductibleLabel, '۳۵٬۰۰۰');
+    fireEvent.click(screen.getByText(toggle));
+    expect(await screen.findByRole('table', comparison)).toHaveTextContent('۳۷٬۵۰۰ ریال');
+    expect(screen.getByText('مازاد بر سقف حق بیمه ۱۰٬۰۰۰ ریال')).toBeVisible();
+    expect(screen.getByText('مازاد بر سقف فرانشیز ۲٬۵۰۰ ریال')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: /^انتخاب پیشنهاد/ }));
+    expect(action).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: `بررسی پیشنهاد ${samples.sampleA}` }));
+    const refresh = await screen.findByRole('button', refreshComparison);
+    expect([...reviewCall(0)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, review.tokens.sampleA],
+    ]);
+    expect(screen.queryByText(toggle)).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+
+    fireEvent.click(refresh);
+    await screen.findByText(toggle);
+    expect(screen.getByRole('radio', { name: samples.sampleB })).not.toBeChecked();
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    await chooseFromComparison('sampleB');
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: true });
+    jest.mocked(reviewInsuranceQuote).mockResolvedValueOnce({ ...freshSecond, offer });
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    expect(await screen.findByRole('button', confirm)).toBeEnabled();
+    expect([...reviewCall(1)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, 'replacement-b'],
+    ]);
+    expect(reviewInsuranceQuote).toHaveBeenCalledWith(
+      {},
+      review.assetId,
+      renewalPolicyId,
+      'replacement-b',
+    );
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(confirmInsuranceSimulation).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+  });
+
+  it('withdraws the comparison when an offer is unavailable, unsigned or neither fits the ceilings', async () => {
     const { rerender } = render(page(pair));
     fireEvent.click(screen.getByText(toggle));
     expect(await screen.findByRole('table', comparison)).toBeVisible();
@@ -1978,8 +2092,17 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
     expect(screen.queryByRole('table', comparison)).toBeNull();
     rerender(page(pair, 'buyer-org-a', { sampleA: review.tokens.sampleA }));
     expect(screen.queryByText(toggle)).toBeNull();
-    rerender(page(pair));
     setCeiling(premiumLabel, lower);
+    expect(screen.queryByText(toggle)).toBeNull();
+    rerender(page(pair, 'buyer-org-a', { sampleB: review.tokens.sampleB }));
+    expect(screen.queryByText(toggle)).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^بررسی پیشنهاد/ })).toBeNull();
+    rerender(page(pair));
+    setCeiling(premiumLabel, 'invalid');
+    expect(screen.queryByText(toggle)).toBeNull();
+    setCeiling(premiumLabel, lower);
+    setCeiling(deductibleLabel, lower);
     expect(screen.queryByText(toggle)).toBeNull();
     expect(action).not.toHaveBeenCalled();
   });
