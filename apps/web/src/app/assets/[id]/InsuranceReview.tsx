@@ -1058,7 +1058,11 @@ function RenewalReceiptComparison({
   );
 }
 
-function CoveragePeriod({ period }: { period: Quote['window'] }): ReactElement {
+function CoveragePeriod({
+  period,
+}: {
+  period: Pick<Quote['window'], 'validFrom' | 'validTo'>;
+}): ReactElement {
   return (
     <>
       از <Identifier>{formatJalaliDateTime(period.validFrom)}</Identifier> تا{' '}
@@ -1573,11 +1577,11 @@ function ReceiptPolicyLookup({
       ) : result?.kind === 'POLICIES' ? (
         <>
           {result.policies.length === 0 ? (
-            <p>برای مالک فعلی، بیمه‌نامه‌ای با نوع پوشش و دورهٔ روی رسید پیدا نشد.</p>
+            <p>برای مالک فعلی، بیمه‌نامه‌ای با نوع پوشش و تاریخ‌های روی رسید پیدا نشد.</p>
           ) : (
             <>
               <p>
-                این سوابق مالک فعلی فقط از نظر نوع پوشش و دوره با رسید یکسان‌اند. مدرک صدور هر
+                این سوابق مالک فعلی بر اساس نوع پوشش و تاریخ شروع و پایان پیدا شده‌اند. مدرک صدور هر
                 بیمه‌نامه مستقل است و ارتباط آن با شبیه‌سازی، پرداخت یا اعتبار فعلی پوشش را ثابت
                 نمی‌کند.
               </p>
@@ -1588,6 +1592,14 @@ function ReceiptPolicyLookup({
                       مشاهدهٔ بیمه‌نامهٔ <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
                       <Identifier>{policy.policyNumber}</Identifier>
                     </a>
+                    {policy.period.kind === 'EXACT' ? (
+                      <p>زمان شروع و پایان با رسید یکسان است.</p>
+                    ) : (
+                      <p>
+                        روزهای شروع و پایان یکسان‌اند، اما ساعت‌ها با رسید فرق دارند. دورهٔ ثبت‌شده{' '}
+                        <CoveragePeriod period={policy.period} />
+                      </p>
+                    )}
                     <p>وضعیت ثبت‌شده در سامانه «{recordStatus[policy.status]}»</p>
                     <p>{issuanceText[policy.issuance]}</p>
                   </li>

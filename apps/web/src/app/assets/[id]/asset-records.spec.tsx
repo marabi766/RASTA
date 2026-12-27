@@ -4355,6 +4355,11 @@ describe('fixture comparison', () => {
   it.each([null, renewal.id])(
     'follows a verified receipt to independent policy records and clears them on offer change (policy %s)',
     async (renewalPolicyId) => {
+      const localPeriod = {
+        kind: 'FORM_DATES',
+        validFrom: '2027-01-10T20:30:00.000Z',
+        validTo: '2028-01-10T20:30:00.000Z',
+      } as const;
       const read = jest
         .mocked(submitReceiptPolicies)
         .mockReset()
@@ -4365,6 +4370,7 @@ describe('fixture comparison', () => {
             {
               insurerName: 'بیمهٔ نخست',
               policyNumber: 'NEW-15',
+              period: { kind: 'EXACT' },
               href: '/assets/current?ctx=buyer&policyFocus=policy-abc#policy-abc',
               status: 'ACTIVE',
               issuance: 'ISSUED',
@@ -4372,6 +4378,7 @@ describe('fixture comparison', () => {
             {
               insurerName: 'بیمهٔ دوم',
               policyNumber: 'NEW-16',
+              period: localPeriod,
               href: '/assets/current?ctx=buyer&policyFocus=policy-def#policy-def',
               status: 'CANCELLED',
               issuance: 'REVOKED',
@@ -4434,12 +4441,17 @@ describe('fixture comparison', () => {
       expect(first.closest('li')).toHaveTextContent(
         'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.',
       );
+      expect(first.closest('li')).toHaveTextContent('زمان شروع و پایان با رسید یکسان است.');
       const second = section.getByRole('link', { name: /NEW-16/ });
       expect(second).toHaveAttribute(
         'href',
         '/assets/current?ctx=buyer&policyFocus=policy-def#policy-def',
       );
       expect(second.closest('li')).toHaveTextContent('لغوشده');
+      expect(second.closest('li')).toHaveTextContent('ساعت‌ها با رسید فرق دارند');
+      expect(second.closest('li')).toHaveTextContent(
+        `از ${formatJalaliDateTime(localPeriod.validFrom)} تا ${formatJalaliDateTime(localPeriod.validTo)} به وقت تهران`,
+      );
       expect(second.closest('li')).toHaveTextContent(
         'طبق مدرک آفلاین، صدور این بیمه‌نامه لغو شده است.',
       );

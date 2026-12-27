@@ -1862,6 +1862,7 @@ describe('reading', () => {
                   policyNumber: 'NEW-07',
                   status: 'ACTIVE',
                   issuance: 'ISSUED',
+                  period: { kind: 'EXACT' },
                   href: expect.any(String),
                 },
                 {
@@ -1869,6 +1870,7 @@ describe('reading', () => {
                   policyNumber: 'OLD-06',
                   status: 'CANCELLED',
                   issuance: 'REVOKED',
+                  period: { kind: 'EXACT' },
                   href: expect.any(String),
                 },
               ]);
@@ -1888,6 +1890,56 @@ describe('reading', () => {
               }
               expect(result.policies[0]?.href).not.toBe(result.policies[1]?.href);
               expect(result.historyHref).toContain('#policies');
+            },
+          );
+
+          it.each([null, renewal.id])(
+            'distinguishes records entered on the same Tehran dates from the exact %s window',
+            async (source) => {
+              const token = await lookupFor(source);
+              const period = source ? renewing.window : both.window;
+              const parsed = parseRecordPolicyForm({
+                ...POLICY_FORM,
+                coverage: 'THIRD_PARTY',
+                validFrom: localDateFromIso(period.validFrom),
+                validTo: localDateFromIso(period.validTo),
+              });
+              if (!parsed.ok) throw new Error('Invalid policy dates');
+              const { validFrom, validTo } = parsed.body;
+              expect(Date.parse(validFrom)).toBeLessThan(Date.parse(period.validFrom));
+              expect(Date.parse(validTo)).toBeLessThan(Date.parse(period.validTo));
+              const local = { ...candidate, ...parsed.body, issuance: undefined };
+              const get = jest.fn(
+                answering([
+                  ...(source ? [renewal] : []),
+                  local,
+                  { ...local, id: 'INS_01J00000000000000000000003', validFrom: period.validFrom },
+                  { ...local, id: 'INS_01J00000000000000000000004', validTo: period.validTo },
+                  {
+                    ...local,
+                    id: 'INS_01J00000000000000000000005',
+                    validFrom: validFrom.replace('.000Z', '.001Z'),
+                  },
+                  { ...local, id: 'INS_01J00000000000000000000006', verification: undefined },
+                ]).impl,
+              );
+              const result = await withFetch(get, () =>
+                submitReceiptPolicies(ASSET, source, token, csrf()),
+              );
+              expect(get).toHaveBeenCalledTimes(1);
+              expect(result).toMatchObject({
+                kind: 'POLICIES',
+                policies: [
+                  {
+                    policyNumber: parsed.body.policyNumber,
+                    issuance: 'UNAVAILABLE',
+                    period: { kind: 'FORM_DATES', validFrom, validTo },
+                    href: expect.stringContaining(
+                      '#' + policyHistoryAnchor(manager, ASSET, local.id),
+                    ),
+                  },
+                ],
+              });
             },
           );
 

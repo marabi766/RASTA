@@ -224,6 +224,7 @@ describe('new sale after losing the tab receipt', () => {
           {
             insurerName: 'بیمهٔ نمونه',
             policyNumber: 'HISTORY-17',
+            period: { kind: 'EXACT' },
             status: 'EXPIRED',
             issuance: 'UNAVAILABLE',
             href: '/assets/current?ctx=buyer#policy-match',
@@ -3720,7 +3721,9 @@ it.each([
       'href',
       '/assets/current?ctx=buyer#policies',
     );
-    expect(screen.getByText(/بیمه‌نامه‌ای با نوع پوشش و دورهٔ روی رسید پیدا نشد/)).toBeVisible();
+    expect(
+      screen.getByText(/بیمه‌نامه‌ای با نوع پوشش و تاریخ‌های روی رسید پیدا نشد/),
+    ).toBeVisible();
     expect(readPolicies).toHaveBeenCalledTimes(1);
     expect(readPolicies).toHaveBeenCalledWith(
       review.assetId,

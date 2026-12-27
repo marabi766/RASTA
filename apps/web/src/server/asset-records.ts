@@ -53,7 +53,7 @@ import {
   type AssetDocumentSummary,
   type ReadResult,
 } from './assets';
-import { BIDI_CONTROL, localDateToIso } from './drivers';
+import { BIDI_CONTROL, localDateFromIso, localDateToIso } from './drivers';
 import { webServerEnv } from './env';
 import { moduleEnabled } from './province';
 import { renderableDate, utcInstant } from './instant';
@@ -1502,12 +1502,21 @@ export type ReceiptPolicies = {
     Pick<InsurancePolicySummary, 'insurerName' | 'policyNumber' | 'status'> & {
       href: string;
       issuance: PolicyIssuanceStatus;
+      period: { kind: 'EXACT' } | ({ kind: 'FORM_DATES' } & z.infer<typeof policyCoveragePeriod>);
     }
   >;
 };
 
-// The service has no simulation-to-policy relation. Discover every independent
-// record for the same coverage period, never infer issuance from a date or price.
+// The date-only record form saves Tehran midnight. Quote windows use UTC
+// midnight. Reproduce the form conversion for discovery only, never for a
+// coverage check or an assertion that the two intervals are identical.
+function policyFormMidnight(instant: string): number | undefined {
+  const midnight = localDateToIso(localDateFromIso(instant));
+  return midnight ? Date.parse(midnight) : undefined;
+}
+
+// The service has no simulation-to-policy relation. Discover independent
+// records without inferring issuance from a date or price.
 export async function fetchReceiptPolicies(
   session: WebSession,
   assetId: string,
@@ -1530,6 +1539,8 @@ export async function fetchReceiptPolicies(
   const { coverage, validFrom, validTo } = selection.window;
   const start = Date.parse(validFrom);
   const end = Date.parse(validTo);
+  const formStart = policyFormMidnight(validFrom);
+  const formEnd = policyFormMidnight(validTo);
   if (renewalPolicyId !== null) {
     const source = uniquePolicy(result, renewalPolicyId);
     if (!source || !canRecoverRenewal(source, new Date()) || renewalStart(source.validTo) !== start)
@@ -1541,19 +1552,20 @@ export async function fetchReceiptPolicies(
   return {
     kind: 'POLICIES',
     historyHref: pageHref(session, `${path}#policies`, { policyRetry }),
-    policies: result.data.flatMap((row) => {
+    policies: result.data.flatMap((row): ReceiptPolicies['policies'] => {
       // Only current ownership generations receive verification from the asset service.
       if (
         !row.verification ||
         row.id === renewalPolicyId ||
         !policyId.safeParse(row.id).success ||
         row.coverage !== coverage ||
-        !policyCoveragePeriod.safeParse({ validFrom: row.validFrom, validTo: row.validTo })
-          .success ||
-        Date.parse(row.validFrom) !== start ||
-        Date.parse(row.validTo) !== end
+        !policyCoveragePeriod.safeParse({ validFrom: row.validFrom, validTo: row.validTo }).success
       )
         return [];
+      const from = Date.parse(row.validFrom);
+      const to = Date.parse(row.validTo);
+      const exact = from === start && to === end;
+      if (!exact && (from !== formStart || to !== formEnd)) return [];
       const anchor = policyHistoryAnchor(session, assetId, row.id);
       return [
         {
@@ -1561,6 +1573,9 @@ export async function fetchReceiptPolicies(
           policyNumber: row.policyNumber,
           status: row.status,
           issuance: row.issuance ?? 'UNAVAILABLE',
+          period: exact
+            ? { kind: 'EXACT' }
+            : { kind: 'FORM_DATES', validFrom: row.validFrom, validTo: row.validTo },
           href: pageHref(session, `${path}#${anchor}`, { policyRetry, policyFocus: anchor }),
         },
       ];
