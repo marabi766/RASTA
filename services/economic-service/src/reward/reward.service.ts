@@ -96,7 +96,12 @@ import type { PurchasePointsDecision } from './purchase-points';
 import { previewPurchasePointsBreakdown } from './purchase-preview';
 import { reservePurchasePoints } from './purchase-reservation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
-import { readOwnedPurchaseReversal, type PurchaseReversal } from './purchase-reversal';
+import {
+  readOwnedPurchaseByReversal,
+  readOwnedPurchaseReversal,
+  type OwnedReversedPurchase,
+  type PurchaseReversal,
+} from './purchase-reversal';
 import type { ReversalReader } from './purchase-reversal-simulation';
 import {
   createRewardRuleSchema,
@@ -138,6 +143,7 @@ export interface OutstandingPurchase extends RewardOwner {
 export interface PurchaseReversals extends RewardOwner {
   items: { grantId: string; reversal?: PurchaseReversal }[];
 }
+export type PurchaseReversalLookup = RewardOwner & (OwnedReversedPurchase | { grantId: null });
 export type PurchaseLookup = RewardOwner &
   (
     | { grantId: string; reversal?: PurchaseReversal }
@@ -2266,6 +2272,16 @@ export class RewardService {
       },
       { isolationLevel: 'RepeatableRead' },
     );
+  }
+
+  async lookupPurchaseReversal(reversalId: string): Promise<PurchaseReversalLookup> {
+    assertNotAuditor();
+    const scope = this.standingReader();
+    const caller = getContext();
+    if (caller.authType !== 'USER' || caller.platformUserId !== true) throw RastaError.forbidden();
+    assertRolesAdmitted(caller.roles, { required: purchaseStatementRoles });
+    const purchase = await readOwnedPurchaseByReversal(this.prisma.client, reversalId);
+    return { ...scope, ...(purchase ?? { grantId: null }) };
   }
 
   async myPurchaseReversals(grantIds: string[]): Promise<PurchaseReversals> {

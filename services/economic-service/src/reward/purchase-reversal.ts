@@ -6,6 +6,7 @@ import { SERVICE_NAME } from '../config/env';
 import { Prisma, type SettlementReversalStatus, type TransactionStatus } from '../generated/prisma';
 import { settlementIdSchema } from '../settlement/dto';
 import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
+import { createRewardRuleSchema } from './dto';
 
 type PurchaseReview =
   { status: 'PENDING' | 'APPLIED'; rewardIds: string[] } | { status: 'REJECTED'; rewardIds: [] };
@@ -602,6 +603,117 @@ function verifiedPurchases(
         AND evidence.commission <= t.commission_amount_minor
     )
   `;
+}
+
+const ownedReversalGrant = z.object({
+  organizationId: z.string(),
+  userId: z.string(),
+  reversalId: reversalIdSchema,
+  fullyReversed: z.boolean(),
+  hasPendingCase: z.boolean(),
+  grantCount: z.int().positive(),
+  grantId: grantIdSchema,
+  ruleId: frozenRuleIdSchema,
+  points: createRewardRuleSchema.shape.points,
+  compensationPoints: z.int().negative().nullable(),
+});
+
+export interface OwnedReversedPurchase {
+  grantId: string;
+  reversal: Pick<PurchaseReversal, 'hasPendingCase'> & { status: 'APPLIED' | 'PARTIALLY_APPLIED' };
+  grants: { grantId: string; points: number; compensationPoints: number | null }[];
+}
+
+/** The reference identifies one applied case. Offsets belong to the purchase
+ * and frozen rule, so sibling cases must resolve to the same stored evidence.
+ * Read the journals, owner and every posted grant in one statement snapshot. */
+export async function readOwnedPurchaseByReversal(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  reversalId: string,
+): Promise<OwnedReversedPurchase | null> {
+  const caller = tryGetContext();
+  if (
+    caller?.authType !== 'USER' ||
+    caller.platformUserId !== true ||
+    !caller.organizationId?.trim() ||
+    !caller.userId?.trim() ||
+    !reversalIdSchema.safeParse(reversalId).success
+  )
+    return null;
+
+  const { organizationId, userId } = caller;
+  const rows = await db.$queryRaw<unknown[]>(Prisma.sql`
+    ${verifiedPurchases(organizationId, { reversalId })}
+    SELECT t.reversal_id AS "reversalId", t."fullyReversed", ${hasPendingSibling} AS "hasPendingCase",
+           g.organization_id AS "organizationId", g.user_id AS "userId", g.id AS "grantId",
+           g.rule_id AS "ruleId", g.points, g.grant_count AS "grantCount",
+           c.compensation_points AS "compensationPoints"
+    FROM (SELECT * FROM verified WHERE case_status = 'APPLIED' AND ${appliedCoverage}) t
+    JOIN reward_source_evaluation e ON ${purchaseEvaluation(organizationId)}
+      AND e.subject_user_id = ${userId}
+    -- Count all posted grants before the joins can hide a mismatched sibling.
+    JOIN LATERAL (
+      SELECT posted.*, count(*) OVER ()::int AS grant_count
+      FROM reward posted
+      WHERE posted.organization_id = ${organizationId} AND posted.trigger_event = e.trigger_event
+        AND posted.source_reference = t.source_reference
+    ) g ON ${purchaseGrant(organizationId)}
+      AND g.user_id = e.subject_user_id AND g.rule_id = ANY(e.rule_ids) AND g.occurred_at = e.occurred_at
+    JOIN reward_rule rule ON ${purchaseGrantRule(organizationId)}
+    JOIN reward_purchase_reservation_detail d ON ${reservationDetailKey}
+      AND d.period_key = g.period_key AND btrim(d.period_key) <> '' AND d.points = g.points
+    LEFT JOIN reward_purchase_reservation_compensation_detail c
+      ON c.organization_id = d.organization_id AND c.trigger_event = d.trigger_event
+      AND c.source_reference = d.source_reference AND c.rule_id = d.rule_id
+    WHERE (c.rule_id IS NULL OR (c.reserved_points = d.points AND c.compensation_points < 0))
+      AND (SELECT count(*) = cardinality(e.rule_ids)
+                  AND count(DISTINCT sibling.rule_id) = cardinality(e.rule_ids)
+                  AND bool_and((sibling.rule_id = ANY(e.rule_ids)) IS TRUE)
+           FROM reward_purchase_reservation_detail sibling
+           WHERE sibling.organization_id = e.organization_id AND sibling.trigger_event = e.trigger_event
+             AND sibling.source_reference = e.source_reference)
+      -- A grant identifies an order, so a second settlement makes its link ambiguous.
+      AND NOT EXISTS (
+        SELECT 1 FROM "transaction" other
+        JOIN settlement s ON s.organization_id = ${organizationId} AND s.transaction_id = other.id
+        WHERE other.organization_id = ${organizationId} AND other.source_type = ${ORDER_SOURCE_TYPE}
+          AND other.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
+          AND other.source_reference = t.source_reference AND other.business_line = 'PARTS'
+          AND (other.id <> t.id OR s.id <> t.settlement_id)
+      )
+    ORDER BY g.granted_at DESC, g.id DESC
+  `);
+  const parsed = z.array(ownedReversalGrant).safeParse(rows);
+  if (!parsed.success) return null;
+  const first = parsed.data[0];
+  if (
+    !first ||
+    new Set(parsed.data.map((g) => g.grantId)).size !== rows.length ||
+    new Set(parsed.data.map((g) => g.ruleId)).size !== rows.length ||
+    parsed.data.some(
+      (g) =>
+        g.organizationId !== organizationId ||
+        g.userId !== userId ||
+        g.reversalId !== reversalId ||
+        g.grantCount !== rows.length ||
+        g.fullyReversed !== first.fullyReversed ||
+        g.hasPendingCase !== first.hasPendingCase ||
+        (g.compensationPoints !== null && g.compensationPoints < -g.points),
+    )
+  )
+    return null;
+  return {
+    grantId: first.grantId,
+    reversal: {
+      status: first.fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED',
+      hasPendingCase: first.hasPendingCase,
+    },
+    grants: parsed.data.map(({ grantId, points, compensationPoints }) => ({
+      grantId,
+      points,
+      compensationPoints,
+    })),
+  };
 }
 
 /** Only the buyer's own frozen grant can disclose settlement status. */
