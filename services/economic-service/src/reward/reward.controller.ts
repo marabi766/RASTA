@@ -107,6 +107,7 @@ const issuanceFilter = z
 const issuanceQuery = z
   .strictObject({
     ...personalIssuanceHistoryRequest.shape,
+    cappedOnly: issuanceFilter,
     compensatedOnly: issuanceFilter,
     retainedOnly: issuanceFilter,
     limit: z
@@ -299,6 +300,13 @@ export class RewardController {
   @Roles(...issuanceReaderRoles)
   @RequirePlatformUserId()
   @Header('Cache-Control', 'private, no-store')
+  @ApiQuery({
+    name: 'cappedOnly',
+    required: false,
+    schema: { type: 'boolean', default: false },
+    description:
+      'Only include awards with a positive capReductionPoints at posting, even if later compensated. Can be combined with compensatedOnly or retainedOnly. Totals still cover all awards. Keep this filter when following nextCursor.',
+  })
   @ApiQuery({
     name: 'compensatedOnly',
     required: false,

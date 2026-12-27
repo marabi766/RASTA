@@ -106,6 +106,7 @@ export const issuanceHistoryRequest = z.strictObject({
 // Reconciliation and persisted recovery cursors always advance in posting order.
 export const personalIssuanceHistoryRequest = issuanceHistoryRequest
   .extend({
+    cappedOnly: z.boolean().optional(),
     compensatedOnly: z.boolean().optional(),
     retainedOnly: z.boolean().optional(),
     sortDir: z.enum(['asc', 'desc']).optional(),
@@ -160,10 +161,31 @@ export type PersonalIssuanceBreakdown = PersonalIssuanceStatement & {
   capReductionPoints: string;
 };
 
-interface IssuanceHistoryPage {
+export interface IssuanceHistoryPage {
   readonly history: readonly IssuanceHistoryEntry[];
   readonly summary: IssuanceSummary;
   readonly nextCursor?: string;
+}
+
+/** A cap reduces the posted award. A later offset never changes that reduction. */
+function frozenAwardPoints(
+  award: Award,
+  scope: z.infer<typeof issuanceReversalScope>,
+): { capReductionPoints: number; offset: number } | null {
+  const { grant, frozenPoints } = award;
+  if (
+    grant?.organizationId !== scope.organizationId ||
+    grant.beneficiaryUserId !== scope.beneficiaryUserId ||
+    grant.issuanceId !== scope.issuanceId ||
+    !fields.points.safeParse(grant.points).success ||
+    !Number.isSafeInteger(frozenPoints) ||
+    frozenPoints <= 0 ||
+    frozenPoints > grant.points
+  )
+    return null;
+  const offset = award.reversal.compensationPoints(scope, frozenPoints);
+  if (offset !== 0 && offset !== -frozenPoints) return null;
+  return { capReductionPoints: grant.points - frozenPoints, offset };
 }
 
 const conflict = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
@@ -439,14 +461,14 @@ export class IssuancePostingFixtureStore {
 
     const award = this.awardsByOrganization.get(scope.organizationId)?.get(scope.issuanceId);
     if (!award || award.beneficiaryUserId !== scope.beneficiaryUserId) return null;
-    const offset = award.reversal.compensationPoints(scope);
-    if (offset === null) throw RastaError.forbidden();
+    const points = frozenAwardPoints(award, scope);
+    if (!points) throw RastaError.forbidden();
     return {
       grantPoints: award.grant.points.toString(),
-      capReductionPoints: (award.grant.points - award.frozenPoints).toString(),
+      capReductionPoints: points.capReductionPoints.toString(),
       originalPoints: award.frozenPoints.toString(),
-      compensationPoints: offset.toString(),
-      remainingPoints: (award.frozenPoints + offset).toString(),
+      compensationPoints: points.offset.toString(),
+      remainingPoints: (award.frozenPoints + points.offset).toString(),
     };
   }
 
@@ -470,7 +492,7 @@ export class IssuancePostingFixtureStore {
 
     const ids = this.issuanceIdsByBeneficiary.get(beneficiaryKey(scope)) ?? [];
     const awards = this.awardsByOrganization.get(scope.organizationId);
-    const { cursor, limit, sortDir, compensatedOnly, retainedOnly } = page;
+    const { cursor, limit, sortDir, cappedOnly, compensatedOnly, retainedOnly } = page;
     // Mirroring converts between the stable posting position and the traversal
     // position in either direction, even after new awards have been appended.
     const indexInOrder = (position: number): number =>
@@ -494,12 +516,17 @@ export class IssuancePostingFixtureStore {
       const issuanceId = ids[indexInOrder(position)];
       const award = awards?.get(issuanceId);
       if (!award || award.beneficiaryUserId !== scope.beneficiaryUserId) return null;
-      const offset = award.reversal.compensationPoints({ ...scope, issuanceId });
-      if (offset === null) return null;
+      const points = frozenAwardPoints(award, { ...scope, issuanceId });
+      if (!points) return null;
+      const { offset, capReductionPoints } = points;
       originalPoints += BigInt(award.frozenPoints);
       compensationPoints += BigInt(offset);
       // Totals cover all awards. Only matching rows can anchor or fill a page.
-      if ((compensatedOnly && offset >= 0) || (retainedOnly && offset !== 0)) {
+      if (
+        (cappedOnly && capReductionPoints === 0) ||
+        (compensatedOnly && offset >= 0) ||
+        (retainedOnly && offset !== 0)
+      ) {
         if (issuanceId === cursor) throw invalidCursor();
         continue;
       }
