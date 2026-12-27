@@ -16,12 +16,11 @@ import { actingOrganizationId } from '@/server/session-organization';
 import { signPayload, verifyPayload } from '@/server/signed-payload';
 import type { ReadResult, Transaction } from '@/server/transactions';
 import { requestDigest } from '@/server/unresolved-request';
-import type { TransactionListQuery } from '@/server/wallet';
+import type { WalletTransactionQuery } from '@/server/wallet';
 
 export const REVERSAL_VIEW = 'reversal';
 
-type History = Pick<TransactionListQuery, 'status' | 'transactionType' | 'cursor'> &
-  PaymentHistoryFields;
+type History = WalletTransactionQuery & PaymentHistoryFields;
 
 export function paymentHistoryParams(
   mode: PaymentHistoryFilter,
@@ -37,6 +36,8 @@ export function paymentHistoryParams(
 
 export type PaymentSource =
   { paymentId: string } | { paymentTransactionId: string } | RefundPaymentFields;
+export type PaymentContext = PaymentHistoryFields &
+  Partial<PaymentSource> & { paymentView?: typeof REVERSAL_VIEW };
 export type PostedPayment = Extract<PaymentDetail, { originalCredit: 'POSTED' }>;
 
 const PAYMENT_HISTORY = '/wallet#payment-history';
@@ -85,13 +86,21 @@ export function walletFilters(query: {
   };
 }
 
+// Only the wallet adapter's verified position can carry a trail between
+// panels. Transaction-detail return links also accept raw query parameters.
+export function walletListFields(
+  query: WalletTransactionQuery,
+): Record<string, string | undefined> {
+  return { ...walletFilters(query), transactionTrail: query.transactionTrail };
+}
+
 // Resolve the payment reference again from the scoped transaction list.
 export function walletPaymentHref(
-  query: InContext<TransactionListQuery>,
+  query: InContext<WalletTransactionQuery>,
   transactionId: string,
 ): string {
   return contextHref(query.context, PAYMENT_HISTORY, {
-    ...walletFilters(query),
+    ...walletListFields(query),
     paymentTransactionId: transactionId,
   });
 }
@@ -217,7 +226,7 @@ export function walletReversalHref(
   selection: PaymentSource,
 ): string {
   return contextHref(context, '/wallet#payment-reversal', {
-    ...walletFilters(history),
+    ...walletListFields(history),
     unresolved: history.unresolved,
     pendingRefund: history.pendingRefund,
     paymentCursor: history.paymentCursor,

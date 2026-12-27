@@ -6,11 +6,9 @@ import {
   fetchHolds,
   fetchPaymentProvider,
   fetchTopUpReference,
-  fetchTransactions,
+  fetchWalletTransactions,
   fetchUnresolvedPaymentIntents,
   fetchWallet,
-  walletPaymentPostings,
-  type TransactionListQuery,
 } from '@/server/wallet';
 import { readReleaseFeedback } from '@/server/release-feedback';
 import { restoreTopUp } from '@/server/top-up-request';
@@ -24,6 +22,7 @@ import {
   paymentHistoryFilter,
   paymentHistoryNavigation,
   paymentId,
+  type PaymentPosting,
 } from '@/server/payment-intents';
 import {
   fetchRefundPaymentTarget,
@@ -37,7 +36,12 @@ import {
   reconcilePaymentHistory,
   selectedDetail,
 } from './PaymentHistory';
-import { paymentHistoryParams, REVERSAL_VIEW } from './transaction-navigation';
+import {
+  paymentHistoryParams,
+  paymentSelectionHistory,
+  REVERSAL_VIEW,
+  type PaymentContext,
+} from './transaction-navigation';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
@@ -74,12 +78,6 @@ export default async function WalletPage({
 
   const page = await pageParamsWithContext(session, searchParams);
   const { kind: scope, params } = page;
-  const query: TransactionListQuery = {
-    status: one(params.status),
-    transactionType: one(params.transactionType),
-    cursor: one(params.cursor),
-  };
-
   const wallet = await fetchWallet(session);
   const holds =
     wallet.kind === 'OK'
@@ -125,10 +123,16 @@ export default async function WalletPage({
     return shell(<OrderRefundReview review={review} />);
   }
 
-  const [transactions, provider] = await Promise.all([
-    fetchTransactions(session, query),
+  const [transactionList, provider] = await Promise.all([
+    fetchWalletTransactions(session, wallet, {
+      status: one(params.status),
+      transactionType: one(params.transactionType),
+      cursor: params.cursor,
+      transactionTrail: params.transactionTrail,
+    }),
     fetchPaymentProvider(session),
   ]);
+  const { query, transactions } = transactionList;
   const requestedFilter = paymentHistoryFilter.safeParse(params);
   const simulated = provider.kind === 'OK' && provider.data.simulated;
   const fromPosting = params.paymentTransactionId !== undefined;
@@ -186,6 +190,8 @@ export default async function WalletPage({
   const screen = (
     paymentTransactions?: readonly string[],
     paymentIntentId?: string,
+    paymentContext?: PaymentContext,
+    selectedPosting?: PaymentPosting,
   ): JSX.Element => (
     <WalletScreen
       scopeRejected={scope === 'rejected'}
@@ -195,6 +201,8 @@ export default async function WalletPage({
       wallet={wallet}
       holds={holds}
       transactions={transactions}
+      transactionNavigation={transactionList.navigation(selectedPosting)}
+      paymentContext={paymentContext}
       paymentTransactions={paymentTransactions}
       orderReviews={
         scope !== 'rejected' && simulated && wallet.kind === 'OK' && transactions.kind === 'OK'
@@ -254,15 +262,15 @@ export default async function WalletPage({
     filter === 'unresolved'
       ? await fetchUnresolvedPaymentIntents(session, wallet.data, cursor)
       : await fetchPaymentIntents(session, wallet.data, cursor, filter);
-  const postings =
-    scope === 'rejected' || !paymentCursor.success
-      ? undefined
-      : walletPaymentPostings(wallet.data, transactions, payments, filter);
-  // Only accept one selector and an exact ID from the freshly scoped page.
-  const posting =
+  // Only accept one selector and an exact ID from a freshly scoped page.
+  const postingId =
     typeof params.paymentTransactionId === 'string' && params.paymentId === undefined && !fromReview
-      ? postings?.get(params.paymentTransactionId)
+      ? params.paymentTransactionId
       : undefined;
+  const { postings, posting } =
+    scope === 'rejected' || !paymentCursor.success
+      ? {}
+      : await transactionList.paymentPostings(payments, filter, postingId);
   const selection = await fetchPaymentSelection(
     session,
     wallet.data,
@@ -277,7 +285,7 @@ export default async function WalletPage({
     (payments.status === REQUEST_TIMEOUT || payments.status === TOO_MANY_REQUESTS)
       ? selected
       : undefined;
-  // Only the history panel's own refresh may reopen the user's selection.
+  // Only the history panel's own refresh may retry an unconfirmed selection.
   const refreshPaymentId =
     selection?.result.kind === 'OK' || selection?.result.kind === 'UNAVAILABLE'
       ? selection.id
@@ -320,7 +328,17 @@ export default async function WalletPage({
       : undefined;
   // A callback or lookup may select a payment outside this page. Only its
   // verified detail can supply a case target. Keep the list and counts intact.
-  const direct = !fromPosting && !fromReview ? selectedDetail(selection) : undefined;
+  const detail = selectedDetail(selection);
+  const direct = !fromPosting && !fromReview ? detail : undefined;
+  const source = detail ? refreshSelection : undefined;
+  const paymentContext: PaymentContext = {
+    ...paymentSelectionHistory(paymentHistoryParams(filter, navigation.current), source),
+    ...source,
+    paymentView:
+      detail?.refundJournal === 'POSTED' && params.paymentView === REVERSAL_VIEW
+        ? REVERSAL_VIEW
+        : undefined,
+  };
   const offPage =
     direct && caseRows && !caseRows.some(({ id }) => id === direct.id) ? direct : undefined;
   const caseLinks =
@@ -332,7 +350,12 @@ export default async function WalletPage({
     );
   return shell(
     <>
-      {screen(paymentTransactionLinks(postings, selection, posting), heldPaymentId)}
+      {screen(
+        paymentTransactionLinks(postings, selection, posting),
+        heldPaymentId,
+        paymentContext,
+        detail ? posting : undefined,
+      )}
       <PaymentHistory
         session={session}
         result={history}

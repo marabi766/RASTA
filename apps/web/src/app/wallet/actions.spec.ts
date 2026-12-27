@@ -72,7 +72,12 @@ jest.mock('@/server/wallet', () => {
     topUpWallet: (...args: unknown[]) => topUpWallet(...args),
     fetchWallet: async () => ({ kind: 'OK', data: { id: 'WLT_1' } }),
     fetchHolds: async () => ({ kind: 'OK', data: {} }),
-    fetchTransactions: async () => ({ kind: 'OK', data: {} }),
+    fetchWalletTransactions: async () => ({
+      query: {},
+      transactions: { kind: 'OK', data: { items: [], nextCursor: null, hasMore: false } },
+      navigation: () => ({ restarted: false }),
+      paymentPostings: async () => ({}),
+    }),
     fetchPaymentProvider: async () => ({ kind: 'OK', data: {} }),
   };
 });

@@ -12,7 +12,7 @@ import type {
 } from '@/server/payment-intents';
 import type { RefundPaymentFields } from '@/server/refund-reconciliation';
 import type { WebSession } from '@/server/session';
-import type { ReadResult, TransactionListQuery } from '@/server/wallet';
+import type { ReadResult, WalletTransactionQuery } from '@/server/wallet';
 import type { WalletRefundReview } from '@/server/wallet-return';
 import {
   Alert,
@@ -32,7 +32,7 @@ import {
   paymentHistoryParams,
   paymentSelectionHistory,
   paymentTransactionHref,
-  walletFilters,
+  walletListFields,
   walletReversalHref,
   type PaymentSource,
   type PostedPayment,
@@ -421,7 +421,7 @@ export function PaymentHistory({
   review?: { paymentId: string; fields: RefundPaymentFields; returnHref: string };
   refreshSelection?: PaymentSource;
   navigation: PaymentHistoryNavigation;
-  transactions: TransactionListQuery;
+  transactions: WalletTransactionQuery;
   context: string;
   mode: PaymentHistoryFilter;
   restarted: boolean;
@@ -429,7 +429,7 @@ export function PaymentHistory({
   showReversal: boolean;
 }): JSX.Element {
   const page = result.kind === 'OK' ? result.data : undefined;
-  const filters = walletFilters(transactions);
+  const filters = walletListFields(transactions);
   const unresolved = mode === 'unresolved';
   const pendingRefund = mode === 'pendingRefund';
   const filter = { ...filters, ...paymentHistoryParams(mode) };
