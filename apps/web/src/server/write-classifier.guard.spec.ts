@@ -62,6 +62,8 @@ const REWARDS_RULES = 'src/server/rewards-rules.ts';
 const MIDDLEWARE = 'src/middleware.ts';
 const URL_READER = 'pkg:@rasta/config/dist/url-reader';
 const NODE_UTIL = 'node:util';
+const REPORT_FILE = 'src/server/presentation-view.ts';
+const FILE_READER = 'node:fs/promises';
 const REACT_DOM = 'pkg:react-dom';
 const POLICY_LOOKUP = 'src/app/assets/[id]/AssetRecordsPolicyLookup.tsx';
 const PURCHASE_LOOKUP = 'src/app/rewards/PurchaseLookup.tsx';
@@ -143,6 +145,9 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
   },
   [URL_READER]: {
     [MIDDLEWARE]: 'parses redirect URLs with redacted errors without the Node config barrel',
+  },
+  [FILE_READER]: {
+    [REPORT_FILE]: 'reads only the fixed deployment report for the authenticated presenter',
   },
   'node:fs': {
     'discovery-pages.cjs': 'checks only the two fixed discovery page paths at build time',
@@ -239,8 +244,8 @@ function findingsIn(graph: Graph): string[] {
         const allowed = PACKAGES[edge.to];
         if (allowed === undefined || (allowed !== NO_NETWORK && !Object.hasOwn(allowed, id)))
           findings.push(`${at} uses ${edge.to}, not reviewed for this module`);
-        else if (edge.to === URL_READER || edge.to === NODE_UTIL) {
-          const reviewed = edge.to === URL_READER ? 'readUrl' : 'isDeepStrictEqual';
+        else if (edge.to === URL_READER || edge.to === NODE_UTIL || edge.to === FILE_READER) {
+          const reviewed = edge.to === FILE_READER ? 'readFile' : edge.to === URL_READER ? 'readUrl' : 'isDeepStrictEqual';
           if (
             edge.how !== 'import' ||
             edge.whole ||
@@ -415,6 +420,17 @@ it('reads every executable file of the portal, the writer and the gateway among 
 
 it('sends every gateway write through the writer, over every permitted edge', () => {
   expect(findingsIn(GRAPH)).toEqual([]);
+});
+
+it('restricts presentation I/O to reading the approved snapshot after authorization', () => {
+  expect(GRAPH.checked).toContain(REPORT_FILE);
+  const imports = GRAPH.facts.get(REPORT_FILE)?.edges
+    .filter((edge) => edge.to === FILE_READER && !edge.typeOnly)
+    .flatMap((edge) => edge.names.map((name) => name.imported));
+  expect(imports).toEqual(['readFile']);
+  const code = readFileSync(join(__dirname, 'presentation-view.ts'), 'utf8');
+  expect(code.match(/\breadFile\b/g)).toHaveLength(2);
+  expect(code).toMatch(/if \(!canPresent\(session\)\) return null;[\s\S]+?await readFile\('\/var\/lib\/rasta-present\/view\.json',\s*'utf8'\)/);
 });
 
 it('checks the actual RFQ decision module and its local review proof imports', () => {

@@ -335,8 +335,9 @@ test.describe('the theme across an account change in a retained document', () =>
     expect(href).toMatch(/^\/orders\?/);
     // Wait for this exact client navigation, including the order role and context.
     const destination = new URL(href!, page.url()).href;
-    await Promise.all([page.waitForURL(destination, { timeout: 15000 }), link.click()]);
-    await expect(page).toHaveURL(destination);
+    // The client router may commit a same-document URL before a load event is seen.
+    await link.click();
+    await expect(page).toHaveURL(destination, { timeout: 15000 });
     // Still the document that was there before: nothing was reloaded.
     expect(await page.evaluate(() => (window as unknown as { __doc?: string }).__doc)).toBe(
       'same-document',

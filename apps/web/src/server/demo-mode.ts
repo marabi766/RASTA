@@ -24,6 +24,10 @@ export type { DemoMode } from '@/lib/demo-mode';
  * show the money as if it were real.
  */
 export async function fetchDemoMode(session: WebSession): Promise<DemoMode> {
+  // An installation with no economic service must never advertise real or
+  // simulated payment capability. Preserve the same fail-closed outcome as an
+  // unreachable provider, without generating an upstream error on every read.
+  if (process.env.WEB_PAYMENT_DISCLOSURE_DISABLED === 'true') return 'UNKNOWN';
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,

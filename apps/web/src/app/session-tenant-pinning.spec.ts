@@ -799,10 +799,13 @@ describe('a form drawn for A, after the session acts for another organization (a
 
   it('a URL drawn for A — its cursor — is not read for B (addendum G)', async () => {
     const inA = signedInForA({ accessTokenExpiresAt: now() + 900 });
-    const query = { cursor: 'CURSOR_OF_A', [CONTEXT_PARAM]: pageContext(inA) };
+    // A malformed cursor restarts the walk before any tenant-bound read.
+    // Use a contract-valid transaction so the positive control actually pages.
+    const cursor = 'TXN_00000000000000000000000003';
+    const query = { cursor, [CONTEXT_PARAM]: pageContext(inA) };
     jar.cookie = sealSession(inA, SECRET);
     await wallet(query);
-    expect(sent.find(({ path }) => path === '/v1/transactions')?.search).toContain('CURSOR_OF_A');
+    expect(sent.find(({ path }) => path === '/v1/transactions')?.search).toContain('cursor=' + cursor);
     sent = [];
     jar.cookie = sealSession(
       { ...inA, organizationId: B, accessToken: token(B, { [B]: [ADMIN] }) },
@@ -817,7 +820,7 @@ describe('a form drawn for A, after the session acts for another organization (a
     });
     expect(sent.every(({ header, actedFor }) => header === B && actedFor === B)).toBe(true);
     const read = sent.find(({ path }) => path === '/v1/transactions');
-    expect(read?.search ?? '').not.toContain('CURSOR_OF_A');
+    expect(read?.search ?? '').not.toContain(cursor);
     expect(read?.header).toBe(B);
   });
 });

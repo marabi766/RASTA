@@ -1,3 +1,4 @@
+import { canPresent } from '@/server/presentation-view';
 import { Sidebar } from '@/ui';
 import { canReadFleetInsights } from '@/server/fleet-insights';
 import { hasSellerRole, portalNavForSession } from '@/server/portal-nav';
@@ -61,6 +62,10 @@ export function visiblePortalNavigation(
 
   return [
     ...scopedItems,
+    ...(provincePageEnabled('/fleet-insights') && canPresent(session) && provincePageEnabled('/procurement/demands')
+      ? [{ href: '/presentation', label: 'نقشه و گزارش استان' }] : []),
+    ...(provincePageEnabled('/fleet-insights') && hasOrganization && scopedItems.some(i => (i.destination ?? i.href) === '/procurement/demands')
+      ? [{ href: '/procurement/insights', label: 'تحلیل خرید تجمیعی' }] : []),
     ...(hasOrganization || isSystemAdmin ? ACTIVITY_NAV_ITEMS : []),
     { href: '/my-forms', label: 'فرم‌های من' },
     PORTAL_HELP_NAV_ITEM,

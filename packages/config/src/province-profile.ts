@@ -37,7 +37,15 @@ const profileSchema = z.strictObject({
   modules: z.array(moduleSchema).min(1),
 });
 
+// Only a validated startup setting can select this companion installation.
+// The marker is not part of the JSON shared with plans or portal clients.
+const existingOperations = Symbol('installed-operations');
+const operations: readonly ProvinceService[] = [
+  'fleet', 'maintenance', 'analytics', 'construction', 'contract',
+];
+
 export interface ProvinceProfile {
+  readonly [existingOperations]?: true;
   readonly provinceId: string;
   readonly modules: readonly ProvinceModule[];
 }
@@ -85,7 +93,11 @@ const MODULE_SERVICES: Record<ProvinceModule, readonly ProvinceService[]> = {
 };
 
 export function provinceServices(profile: ProvinceProfile): ReadonlySet<ProvinceService> {
-  return new Set([...SHARED_SERVICES, ...profile.modules.flatMap((m) => MODULE_SERVICES[m])]);
+  return new Set([
+    ...SHARED_SERVICES,
+    ...profile.modules.flatMap((m) => MODULE_SERVICES[m]),
+    ...(profile[existingOperations] === true ? operations : []),
+  ]);
 }
 
 /** Asset is shared, but only insurance notifications need the direct ownership lookup. */
@@ -173,7 +185,22 @@ export function loadProvinceProfile(
       { path: 'RASTA_PROVINCE_PROFILE', message: 'Duplicate province profile field' },
     ]);
   }
-  return parseProvinceProfile(input);
+  const profile = parseProvinceProfile(input);
+  const installedFor = source.RASTA_INSTALLED_OPERATIONS_FOR;
+  if (installedFor === undefined) return profile;
+  // Do not infer installation from URLs. Bind to the exact province and require
+  // the existing procurement + stock paths on which these companion pages rely.
+  if (
+    installedFor !== profile.provinceId ||
+    !profile.modules.includes('parts') ||
+    !profile.modules.includes('rfq') ||
+    !profile.modules.includes('inventory')
+  ) {
+    throw new EnvValidationError([
+      { path: 'RASTA_INSTALLED_OPERATIONS_FOR', message: 'Incompatible companion deployment' },
+    ]);
+  }
+  return Object.freeze({ ...profile, [existingOperations]: true as const });
 }
 
 /** Classify a v1 pathname before either proxy sends a request. Queries carry no authority. */

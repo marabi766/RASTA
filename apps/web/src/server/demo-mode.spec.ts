@@ -62,6 +62,18 @@ const withAnswer = (body: unknown, status: number) =>
   );
 
 describe('fetchDemoMode', () => {
+  it('keeps payment actions closed without calling an explicitly absent provider', async () => {
+    const original = process.env.WEB_PAYMENT_DISCLOSURE_DISABLED;
+    try {
+      process.env.WEB_PAYMENT_DISCLOSURE_DISABLED = 'true';
+      await expect(withAnswer({ simulated: false }, 200)).resolves.toBe('UNKNOWN');
+      expect(asked).toHaveLength(0);
+    } finally {
+      if (original === undefined) delete process.env.WEB_PAYMENT_DISCLOSURE_DISABLED;
+      else process.env.WEB_PAYMENT_DISCLOSURE_DISABLED = original;
+    }
+  });
+
   it('is SIMULATED when the provider says it is simulated', async () => {
     await expect(withAnswer({ simulated: true }, 200)).resolves.toBe('SIMULATED');
   });

@@ -1,3 +1,4 @@
+import { CatalogueLimitField, CatalogueSearchField } from '@/app/CatalogueSearchFields';
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 import { ContextField } from '@/app/ContextField';
@@ -38,10 +39,8 @@ import {
   Alert,
   Button,
   ButtonLink,
-  controlClassName,
   EmptyState,
   ErrorState,
-  Field,
   Identifier,
   NoAccessState,
   Section,
@@ -138,38 +137,14 @@ async function newOffer(
         {status && <input type="hidden" name="status" value={status} />}
         {offerQ && <input type="hidden" name="offerQ" value={offerQ} />}
         {productId && <input type="hidden" name="productId" value={productId} />}
-        <Field label="نام یا کد کالا یا خدمت" required>
-          {(control) => (
-            <input
-              {...control}
-              key={searchText}
-              type="search"
-              dir="auto"
-              name="q"
-              required
-              maxLength={MAX_CATALOGUE_QUERY}
-              defaultValue={searchText}
-              className={controlClassName}
-            />
-          )}
-        </Field>
-        <Field label="تعداد نتایج">
-          {(control) => (
-            <select
-              {...control}
-              key={selectedLimit}
-              name="limit"
-              defaultValue={selectedLimit}
-              className={controlClassName}
-            >
-              {PRODUCT_SEARCH_LIMITS.map((value) => (
-                <option key={value} value={value}>
-                  {toPersianDigits(String(value))}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
+        <CatalogueSearchField
+          name="q"
+          label="نام یا کد کالا یا خدمت"
+          value={searchText}
+          maxLength={MAX_CATALOGUE_QUERY}
+          required
+        />
+        <CatalogueLimitField options={PRODUCT_SEARCH_LIMITS} selected={selectedLimit} />
         <Button type="submit">جست‌وجو در فهرست</Button>
       </form>
       {invalidLimit && (
@@ -397,20 +372,12 @@ export default async function SellerOffersPage({
               <input type="hidden" name="returnLimit" value={origin.returnLimit} />
             )}
             <div className="min-w-0 grow">
-              <Field label="نام یا کد کالا یا خدمت، یا شناسهٔ کامل پیشنهاد">
-                {(control) => (
-                  <input
-                    {...control}
-                    key={offerQ ?? ''}
-                    type="search"
-                    dir="auto"
-                    name="offerQ"
-                    maxLength={MAX_CATALOGUE_QUERY}
-                    defaultValue={offerQ ?? ''}
-                    className={controlClassName}
-                  />
-                )}
-              </Field>
+              <CatalogueSearchField
+                name="offerQ"
+                label="نام یا کد کالا یا خدمت، یا شناسهٔ کامل پیشنهاد"
+                value={offerQ ?? ''}
+                maxLength={MAX_CATALOGUE_QUERY}
+              />
             </div>
             <Button type="submit">جست‌وجو در پیشنهادها</Button>
             {offerQ && (
