@@ -25,9 +25,11 @@ import { AssetRecords, type AssetRecordsProps } from './AssetRecords';
 import { HistoryDateField } from './AssetRecordsPolicyLookup';
 import AssetDossierPage from './page';
 import {
+  refreshInsuranceComparison,
   submitInsuranceReview,
   submitPolicyVerification,
   submitPolicyVerifications,
+  type ComparisonState,
   type VerificationResults,
   type VerificationState,
 } from './insurance-actions';
@@ -40,6 +42,7 @@ import {
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 
 jest.mock('./insurance-actions', () => ({
+  refreshInsuranceComparison: jest.fn(),
   submitInsuranceReview: jest.fn(),
   submitPolicyVerification: jest.fn(),
   submitPolicyVerifications: jest.fn(),
@@ -3570,6 +3573,226 @@ describe('fixture comparison', () => {
         }
       },
     );
+
+    describe('new-sale provider retry with manual ceilings', () => {
+      const refresh = jest.mocked(refreshInsuranceComparison);
+      const review = { ...selectable.review, recoveryKey: 'sale-retry' };
+      const available = { ...comparison.offers.sampleA, premiumMinor: '9007199254740991' };
+      const unavailable = comparison.offers.sampleB;
+      const quote = { ...comparison, offers: { sampleA: available, sampleB: unavailable } };
+      const sale = { ...props, quotes: { ...ok(quote), review } };
+      const premium = { name: 'سقف حق بیمه (ریال)' };
+      const deductible = { name: 'سقف فرانشیز (ریال)' };
+      const first = { name: 'بیمه‌گر نمونهٔ الف' };
+      const secondProvider = { name: 'بیمه‌گر نمونهٔ ب' };
+      const provider = { name: /بیمه‌گر نمونهٔ/ };
+      const checkOffer = { name: /بررسی پیشنهاد بیمه‌گر/ };
+      const baseline = (): FormDataEntryValue | null =>
+        new FormData(screen.getByRole('button', checkOffer).closest('form')!).get(BASELINE_FIELD);
+
+      function deferRefresh(): (value: ComparisonState) => void {
+        let finish!: (value: ComparisonState) => void;
+        refresh.mockReturnValueOnce(
+          new Promise<ComparisonState>((resolve) => {
+            finish = resolve;
+          }),
+        );
+        return finish;
+      }
+
+      beforeEach(() => {
+        refresh.mockReset();
+        jest.mocked(submitInsuranceReview).mockClear();
+      });
+
+      it('recomputes each excess to the rial and requires a fresh selection even for one match', async () => {
+        const finish = deferRefresh();
+        const { container } = render(<AssetRecords {...sale} />);
+        expect(screen.getByRole('link', retryProviders)).toBeVisible();
+        const premiumLimit = '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۲';
+        const deductibleLimit = '۳۵٬۰۰۰';
+        fireEvent.change(screen.getByRole('textbox', premium), { target: { value: premiumLimit } });
+        fireEvent.change(screen.getByRole('textbox', deductible), {
+          target: { value: deductibleLimit },
+        });
+        expect(baseline()).toBe('selection');
+        expect(screen.queryByRole('link', retryProviders)).toBeNull();
+        fireEvent.click(screen.getByRole('button', retryProviders));
+        expect(screen.getByText('در حال دریافت پیشنهادهای تازه…')).toBeVisible();
+        expect(screen.queryByRole('button', retryProviders)).toBeNull();
+        expect(container.querySelector(`input[name="${BASELINE_FIELD}"]`)).toBeNull();
+        expect(refresh).toHaveBeenCalledTimes(1);
+        const [assetId, renewalId, key, form] = refresh.mock.calls[0]!;
+        expect([assetId, renewalId, key]).toEqual([quoteLinks.assetId, null, review.recoveryKey]);
+        expect(Array.from(form.entries())).toEqual([[CSRF_FIELD, review.csrfToken]]);
+
+        const sampleA = { ...available, premiumMinor: '9007199254740993' };
+        const sampleB = {
+          ...available,
+          premiumMinor: '9007199254740992',
+          deductibleMinor: '35001',
+        };
+        await act(async () =>
+          finish({
+            kind: 'COMPARISON',
+            quote: { ...quote, offers: { sampleA, sampleB } },
+            tokens: { sampleA: 'fresh-a', sampleB: 'fresh-b' },
+          }),
+        );
+        expect(screen.getByRole('textbox', premium)).toHaveValue(premiumLimit);
+        expect(screen.getByRole('textbox', deductible)).toHaveValue(deductibleLimit);
+        expect(screen.getByText(/پیشنهادهای بالای صفحه مربوط به مقایسهٔ قبلی‌اند/)).toBeVisible();
+        expect(screen.queryByRole('button', retryProviders)).toBeNull();
+        expect(screen.queryByRole('radio', provider)).toBeNull();
+        expect(screen.queryByRole('button', checkOffer)).toBeNull();
+        const excesses = within(
+          screen.getByRole('table', { name: 'مبلغ مازاد بر سقف‌ها برای هر پیشنهاد' }),
+        );
+        expect(excesses.getAllByRole('cell').map((cell) => cell.textContent)).toEqual(
+          ['1', '0', '0', '1'].map((value) => formatMoney(value)),
+        );
+        fireEvent.change(screen.getByRole('textbox', deductible), { target: { value: '۳۵٬۰۰۱' } });
+        expect(screen.queryByRole('radio', first)).toBeNull();
+        const choice = screen.getByRole('radio', secondProvider);
+        expect(choice).not.toBeChecked();
+        expect(choice).toHaveAccessibleDescription(
+          `حق بیمه ${formatMoney(sampleB.premiumMinor)} فرانشیز ${formatMoney(sampleB.deductibleMinor)}`,
+        );
+        expect(screen.queryByRole('button', checkOffer)).toBeNull();
+        fireEvent.click(choice);
+        expect(baseline()).toBe('fresh-b');
+        expect(
+          screen.getByText(/هیچ پرداختی انجام نمی‌شود.*بیمه‌نامه‌ای صادر یا تمدید نمی‌شود/),
+        ).toBeVisible();
+        expect(jest.mocked(submitInsuranceReview)).not.toHaveBeenCalled();
+      });
+
+      it('drops the selected token on every retry, including when all providers become unavailable', async () => {
+        const changed = { ...available, premiumMinor: '9007199254740994' };
+        refresh
+          .mockResolvedValueOnce({
+            kind: 'COMPARISON',
+            quote: { ...quote, offers: { sampleA: changed, sampleB: unavailable } },
+            tokens: { sampleA: 'repriced-a' },
+          })
+          .mockResolvedValueOnce({
+            kind: 'COMPARISON',
+            quote: { ...quote, offers: { sampleA: unavailable, sampleB: unavailable } },
+            tokens: {},
+          });
+        render(<AssetRecords {...sale} policies={ok([second])} quoteLinks={selectedLinks} />);
+        fireEvent.change(screen.getByRole('textbox', deductible), { target: { value: '۰' } });
+        fireEvent.click(screen.getByRole('radio', first));
+        expect(baseline()).toBe('selection');
+        fireEvent.click(screen.getByRole('button', retryProviders));
+        expect(
+          await screen.findByText(/پیشنهاد تازهٔ بیمه‌گر نمونهٔ ب در دسترس نیست/),
+        ).toBeVisible();
+        expect(screen.getByRole('textbox', deductible)).toHaveValue('۰');
+        expect(screen.queryByRole('radio', secondProvider)).toBeNull();
+        expect(screen.getByRole('radio', first)).not.toBeChecked();
+        expect(screen.queryByRole('button', checkOffer)).toBeNull();
+        fireEvent.click(screen.getByRole('radio', first));
+        expect(baseline()).toBe('repriced-a');
+        fireEvent.click(screen.getByRole('button', retryProviders));
+        expect(
+          await screen.findByText(/پیشنهاد تازهٔ بیمه‌گر نمونهٔ الف در دسترس نیست/),
+        ).toBeVisible();
+        expect(screen.getByRole('textbox', deductible)).toHaveValue('۰');
+        expect(screen.queryByText(/هیچ‌یک از پیشنهادهای موجود/)).toBeNull();
+        expect(screen.queryByRole('radio', provider)).toBeNull();
+        expect(screen.queryByRole('button', checkOffer)).toBeNull();
+        expect(screen.getByRole('button', retryProviders)).toBeEnabled();
+        expect(submitInsuranceReview).not.toHaveBeenCalled();
+      });
+
+      it('keeps the input after a failed read without reviving old offers or retrying a refusal', async () => {
+        refresh.mockRejectedValueOnce(new Error('private error')).mockResolvedValueOnce({
+          kind: 'REFUSED',
+          reason: 'CSRF',
+        });
+        render(<AssetRecords {...sale} />);
+        fireEvent.change(screen.getByRole('textbox', premium), {
+          target: { value: '9007199254740991' },
+        });
+        expect(baseline()).toBe('selection');
+        fireEvent.click(screen.getByRole('button', retryProviders));
+        expect(await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/)).toBeVisible();
+        expect(screen.queryByText(/private error/)).toBeNull();
+        expect(screen.getByRole('textbox', premium)).toHaveValue('9007199254740991');
+        expect(screen.queryByRole('radio', provider)).toBeNull();
+        expect(screen.queryByRole('button', checkOffer)).toBeNull();
+        fireEvent.click(screen.getByRole('button', retryProviders));
+        expect(await screen.findByText('فرم معتبر نیست. صفحه را تازه کنید.')).toBeVisible();
+        expect(screen.queryByRole('button', retryProviders)).toBeNull();
+        expect(screen.queryByRole('link', retryProviders)).toBeNull();
+        expect(screen.queryByRole('button', checkOffer)).toBeNull();
+        expect(submitInsuranceReview).not.toHaveBeenCalled();
+      });
+
+      it('keeps invalid input blocked across an outage and offers only the recovered alternative', async () => {
+        refresh.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce({
+          kind: 'COMPARISON',
+          quote: { ...quote, offers: { sampleA: unavailable, sampleB: available } },
+          tokens: { sampleB: 'recovered-b' },
+        });
+        render(<AssetRecords {...sale} />);
+        fireEvent.change(screen.getByRole('textbox', premium), { target: { value: '۱٫۵' } });
+        fireEvent.click(screen.getByRole('button', retryProviders));
+        expect(await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/)).toBeVisible();
+        expect(screen.getByRole('textbox', premium)).toHaveValue('۱٫۵');
+        expect(screen.queryByRole('button', checkOffer)).toBeNull();
+        fireEvent.click(screen.getByRole('button', retryProviders));
+        expect(
+          await screen.findByText(/پیشنهاد تازهٔ بیمه‌گر نمونهٔ الف در دسترس نیست/),
+        ).toBeVisible();
+        expect(screen.getByRole('textbox', premium)).toBeInvalid();
+        expect(screen.queryByRole('radio', provider)).toBeNull();
+        fireEvent.change(screen.getByRole('textbox', premium), {
+          target: { value: available.premiumMinor },
+        });
+        expect(screen.queryByRole('radio', first)).toBeNull();
+        expect(screen.queryByRole('button', checkOffer)).toBeNull();
+        fireEvent.click(screen.getByRole('radio', secondProvider));
+        expect(baseline()).toBe('recovered-b');
+        expect(refresh).toHaveBeenCalledTimes(2);
+        expect(submitInsuranceReview).not.toHaveBeenCalled();
+      });
+
+      it('isolates ceilings and late results when the review scope changes mid-retry', async () => {
+        const finish = deferRefresh();
+        const { rerender } = render(<AssetRecords {...sale} />);
+        fireEvent.change(screen.getByRole('textbox', deductible), { target: { value: '۰' } });
+        fireEvent.click(screen.getByRole('button', retryProviders));
+        expect(refresh).toHaveBeenCalledTimes(1);
+        const next = { ...review, recoveryKey: 'other-scope' };
+        rerender(<AssetRecords {...sale} quotes={{ ...ok(quote), review: next }} />);
+        await act(async () =>
+          finish({
+            kind: 'COMPARISON',
+            quote: { ...quote, offers: { sampleA: unavailable, sampleB: available } },
+            tokens: { sampleB: 'late-b' },
+          }),
+        );
+        expect(screen.getByRole('textbox', deductible)).toHaveValue('');
+        expect(screen.getByRole('link', retryProviders)).toBeVisible();
+        expect(screen.queryByRole('radio', secondProvider)).toBeNull();
+        expect(baseline()).toBe(next.tokens.sampleA);
+        expect(submitInsuranceReview).not.toHaveBeenCalled();
+      });
+
+      it('requires page authorization and a scoped recovery key for in-place reads', () => {
+        const { rerender } = render(<AssetRecords {...sale} policies={{ kind: 'FORBIDDEN' }} />);
+        fireEvent.change(screen.getByRole('textbox', deductible), { target: { value: '۰' } });
+        expect(screen.queryByRole('button', retryProviders)).toBeNull();
+        expect(screen.queryByRole('link', retryProviders)).toBeNull();
+        rerender(<AssetRecords {...props} quotes={selectable} />);
+        fireEvent.change(screen.getByRole('textbox', deductible), { target: { value: '۰' } });
+        expect(screen.queryByRole('button', retryProviders)).toBeNull();
+        expect(screen.getByRole('link', retryProviders)).toBeVisible();
+        expect(refresh).not.toHaveBeenCalled();
+      });
+    });
 
     it('allows retry with no usable offers only for an authorized, matching comparison', () => {
       const unavailable = comparison.offers.sampleB;

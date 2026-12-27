@@ -230,7 +230,7 @@ type PreviousTerms = Pick<
 type OfferPair = Record<keyof Labels, OfferAmounts>;
 // Only display data survives a failed read. A snapshot can never authorize a review.
 type ComparisonSnapshot = PreviousTerms & { history?: OfferPair | { updated: OfferAmounts } };
-// A changed receipt provides no verified terms to display alongside fresh offers.
+// A provider retry or changed receipt has no verified selection to compare.
 type RefreshedComparison = { previous: ComparisonSnapshot | undefined; result: ComparisonState };
 
 function displayedTerms({ sample, window, offer }: PreviousTerms): PreviousTerms {
@@ -760,7 +760,6 @@ function ScopedReview(props: ReviewProps): ReactElement {
       source={source}
       newSale={refreshed ? (fresh?.current ? undefined : fresh?.quote) : props.newSale}
       requireSelection={!!refreshed || props.requireSelection}
-      comparisonRetryHref={refreshed ? undefined : props.comparisonRetryHref}
       refreshed={refreshed}
       refreshOffers={refreshOffers}
       {...selection}
@@ -1148,6 +1147,86 @@ function offerPair(quote: Quote, reviewed?: PreviousTerms): OfferPair | undefine
   return { sampleA, sampleB };
 }
 
+function FreshOfferDetails({
+  result,
+  samples,
+  previousWindow,
+}: {
+  result: ComparisonState;
+  samples: Labels;
+  previousWindow?: Quote['window'];
+}): ReactElement {
+  if (result.kind === 'REFUSED') return <Alert tone="info">{STATUS_GUIDANCE[result.reason]}</Alert>;
+  if (result.kind === 'UNAVAILABLE')
+    return <Alert tone="info">دریافت پیشنهادهای تازه ممکن نشد. دوباره تلاش کنید.</Alert>;
+  const { quote } = result;
+  const shifted = previousWindow && coverageDateChange(previousWindow, quote.window);
+  const changedCoverage = previousWindow && previousWindow.coverage !== quote.window.coverage;
+  return (
+    <>
+      <p>
+        پوشش تازهٔ پیشنهادی {policyCoverageLabel(quote.window.coverage)}{' '}
+        <CoveragePeriod period={quote.window} />
+      </p>
+      {(shifted || changedCoverage) && (
+        <Alert tone="info">
+          {changedCoverage && 'نوع پوشش تغییر کرده است. '}
+          {shifted && DATE_CHANGE_LABEL[shifted]} مبالغ این دو پوشش را نمی‌توان مستقیم مقایسه کرد.
+        </Alert>
+      )}
+      {quote.coverageOverlap && (
+        <Alert tone="info">
+          دورهٔ تازه با بیمه‌نامهٔ فعال هم‌پوشانی دارد. پیش از انتخاب، دوره‌ها را بررسی کنید.
+        </Alert>
+      )}
+      {SAMPLES.map(
+        (id) =>
+          quote.offers[id].status !== 'AVAILABLE' && (
+            <p key={id}>پیشنهاد تازهٔ {samples[id]} در دسترس نیست. می‌توانید دوباره تلاش کنید.</p>
+          ),
+      )}
+      <p>
+        ملاک بررسی، پیشنهادهای تازهٔ همین بخش است. با دریافت پیشنهادها، مبلغی پرداخت نمی‌شود و پوششی
+        ایجاد نمی‌شود. شبیه‌سازی پس از بررسی به تأیید جداگانهٔ شما نیاز دارد.
+      </p>
+    </>
+  );
+}
+
+function NewSaleRetry({
+  result,
+  samples,
+  onRetry,
+}: {
+  result: ComparisonState | undefined;
+  samples: Labels;
+  onRetry: () => void;
+}): ReactElement {
+  const canRetry =
+    !result ||
+    result.kind === 'UNAVAILABLE' ||
+    (result.kind === 'COMPARISON' &&
+      SAMPLES.some((id) => result.quote.offers[id].status === 'UNAVAILABLE'));
+  return (
+    <div dir="rtl" aria-live="polite" className="flex flex-col gap-2 text-sm text-content">
+      {result && (
+        <>
+          <p>پیشنهادهای بالای صفحه مربوط به مقایسهٔ قبلی‌اند و دیگر قابل انتخاب نیستند.</p>
+          <FreshOfferDetails result={result} samples={samples} />
+        </>
+      )}
+      {canRetry && (
+        <>
+          <p>با دریافت دوباره، سقف‌های واردشده حفظ می‌شوند و باید پیشنهاد را دوباره انتخاب کنید.</p>
+          <Button type="button" tone="secondary" onClick={onRetry}>
+            دریافت دوبارهٔ پیشنهادهای بیمه
+          </Button>
+        </>
+      )}
+    </div>
+  );
+}
+
 function PreviousComparison({
   previous,
   samples,
@@ -1163,8 +1242,6 @@ function PreviousComparison({
 }): ReactElement {
   const fresh = result?.kind === 'COMPARISON' ? result.quote : undefined;
   const counterpart = fresh?.offers[previous.sample];
-  const shifted = fresh && coverageDateChange(previous.window, fresh.window);
-  const changedCoverage = fresh && previous.window.coverage !== fresh.window.coverage;
   const label = samples[previous.sample];
   const { history } = previous;
   const updated = history && 'updated' in history ? history.updated : undefined;
@@ -1210,36 +1287,11 @@ function PreviousComparison({
           {formatMoney(previous.offer.deductibleMinor)}
         </p>
       )}
-      {result?.kind === 'REFUSED' && <Alert tone="info">{STATUS_GUIDANCE[result.reason]}</Alert>}
-      {result?.kind === 'UNAVAILABLE' && (
-        <Alert tone="info">دریافت پیشنهادهای تازه ممکن نشد. دوباره تلاش کنید.</Alert>
+      {result && (
+        <FreshOfferDetails result={result} samples={samples} previousWindow={previous.window} />
       )}
       {fresh && (
         <>
-          <p>
-            پوشش تازهٔ پیشنهادی {policyCoverageLabel(fresh.window.coverage)}{' '}
-            <CoveragePeriod period={fresh.window} />
-          </p>
-          {(shifted || changedCoverage) && (
-            <Alert tone="info">
-              {changedCoverage && 'نوع پوشش تغییر کرده است. '}
-              {shifted && DATE_CHANGE_LABEL[shifted]} مبالغ این دو پوشش را نمی‌توان مستقیم مقایسه
-              کرد.
-            </Alert>
-          )}
-          {fresh.coverageOverlap && (
-            <Alert tone="info">
-              دورهٔ تازه با بیمه‌نامهٔ فعال هم‌پوشانی دارد. پیش از انتخاب، دوره‌ها را بررسی کنید.
-            </Alert>
-          )}
-          {SAMPLES.map(
-            (id) =>
-              fresh.offers[id].status !== 'AVAILABLE' && (
-                <p key={id}>
-                  پیشنهاد تازهٔ {samples[id]} در دسترس نیست. می‌توانید دوباره تلاش کنید.
-                </p>
-              ),
-          )}
           {counterpart?.status === 'AVAILABLE' && !onSelect && (
             <p>پیشنهاد تازهٔ {label} در حال حاضر قابل انتخاب نیست.</p>
           )}
@@ -1249,10 +1301,6 @@ function PreviousComparison({
               {formatMoney(counterpart.deductibleMinor)}
             </p>
           )}
-          <p>
-            ملاک بررسی، پیشنهادهای تازهٔ همین بخش است. با دریافت پیشنهادها، مبلغی پرداخت نمی‌شود و
-            پوششی ایجاد نمی‌شود. شبیه‌سازی پس از بررسی به تأیید جداگانهٔ شما نیاز دارد.
-          </p>
           {onSelect &&
             (selected ? (
               <p role="status">پیشنهاد تازهٔ {label} انتخاب شده است.</p>
@@ -2845,14 +2893,21 @@ function OfferReview({
         </Button>
       </div>
     ) : null;
+  // Only retry a partial comparison authorized by the page. A retry before review has
+  // no previously reviewed terms and must keep the buyer's limits local to this scope.
+  const retryHref =
+    !pending && !recovering && state.kind === 'IDLE' ? comparisonRetryHref : undefined;
   const retry =
-    comparisonRetryHref && !pending && state.kind === 'IDLE' ? (
+    retryHref &&
+    !renewal &&
+    slot &&
+    !refreshed?.previous &&
+    (refreshed || (newSale && comparison.active)) ? (
+      <NewSaleRetry result={refreshed?.result} samples={samples} onRetry={() => refreshOffers()} />
+    ) : retryHref && !refreshed ? (
       <p dir="rtl" className="text-sm text-content">
         با تلاش دوباره، همهٔ پیشنهادها به‌روز می‌شوند و باید پیشنهاد را دوباره انتخاب کنید.
-        <a
-          className="mt-2 block font-medium underline underline-offset-4"
-          href={comparisonRetryHref}
-        >
+        <a className="mt-2 block font-medium underline underline-offset-4" href={retryHref}>
           دریافت دوبارهٔ پیشنهادهای بیمه
         </a>
       </p>
