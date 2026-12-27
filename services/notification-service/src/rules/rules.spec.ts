@@ -30,6 +30,7 @@ import {
   ORDER_CREATED_RULE,
   ORDER_CREATED_SUPPLIER_RULE,
   ORDER_DISPUTED_RULE,
+  ORDER_DISPUTED_SUPPLIER_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
@@ -130,6 +131,7 @@ const RULES = [
   ORDER_CREATED_RULE,
   ORDER_CREATED_SUPPLIER_RULE,
   ORDER_DISPUTED_RULE,
+  ORDER_DISPUTED_SUPPLIER_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
   ORDER_FULFILLED_RULE,
@@ -197,6 +199,7 @@ describe('rule catalogue', () => {
   it.each([
     ORDER_CANCELLED_SUPPLIER_RULE,
     ORDER_CREATED_SUPPLIER_RULE,
+    ORDER_DISPUTED_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
@@ -564,6 +567,9 @@ describe('rule catalogue', () => {
       modules.includes('parts'),
     );
     expect(rulesByKey(rules).has(ORDER_CANCELLED_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
+    expect(rulesByKey(rules).has(ORDER_DISPUTED_SUPPLIER_RULE.ruleKey)).toBe(
       modules.includes('parts'),
     );
     const topics = ['rasta.insurance.v1'];

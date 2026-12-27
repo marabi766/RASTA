@@ -105,6 +105,7 @@ describe('in-app deployment scope', () => {
         'order.settlement-started',
         'order.settlement-failed',
         'order.disputed',
+        'order.disputed-supplier',
         'order.dispute-resolved',
         'return.requested',
         'return.authorized',
@@ -163,8 +164,11 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'order.settlement-failed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.disputed' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.disputed' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'order.disputed-supplier' },
+      { ...actor, userId: 'USR_B', ruleKey: 'order.disputed-supplier' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.dispute-resolved' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved' },
+      { ...actor, id: 'NTN_19', ruleKey: 'order.disputed-supplier' },
       { ...actor, id: 'NTN_18', ruleKey: 'review.submitted' },
       { ...actor, id: 'NTN_17', ruleKey: 'offer.published' },
       { ...actor, id: 'NTN_16', ruleKey: 'wallet.opened' },
@@ -193,7 +197,7 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    const visibleCount = 18;
+    const visibleCount = 19;
     expect(await listPage({ actor, now, limit: visibleCount })).toEqual({
       rows: rows.slice(-visibleCount),
       hasMore: false,
@@ -231,6 +235,10 @@ describe('in-app deployment scope', () => {
     });
     expect(await listPage({ actor, now, limit: 1, ruleKey: 'review.submitted' })).toEqual({
       rows: [{ ...actor, id: 'NTN_18', ruleKey: 'review.submitted' }],
+      hasMore: false,
+    });
+    expect(await listPage({ actor, now, limit: 1, ruleKey: 'order.disputed-supplier' })).toEqual({
+      rows: [{ ...actor, id: 'NTN_19', ruleKey: 'order.disputed-supplier' }],
       hasMore: false,
     });
     expect(await unreadCount(actor, visibleCount + 1)).toBe(visibleCount);

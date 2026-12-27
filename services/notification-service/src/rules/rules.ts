@@ -1327,20 +1327,39 @@ export const REVIEW_SUBMITTED_RULE: NotificationRule<z.infer<typeof reviewSubmit
   },
 };
 
-export const ORDER_DISPUTED_RULE: NotificationRule<z.infer<typeof orderDisputedPayload>> = {
+const orderDispute = {
   ...buyerOrderRule,
-  ruleKey: 'order.disputed',
   eventName: 'ORDER_DISPUTED',
+  eventVersion: 1,
   payloadSchema: orderDisputedPayload,
-  severity: 'WARNING',
+  sourceIdentity: orderSourceIdentity,
   // Marketplace assigns a fresh dispute ID even when the order has been disputed before.
-  dedupeBucket: ({ disputeId }) => disputeId,
-  template: {
-    ...orderTemplate,
-    key: 'order.disputed.in-app',
-    title: 'برای سفارش قطعات اختلاف ثبت شد',
-    body: 'برای بررسی وضعیت اختلاف، جزئیات سفارش را ببینید.',
-  },
+  dedupeBucket: ({ disputeId }: z.infer<typeof orderDisputedPayload>) => disputeId,
+} as const;
+
+const orderDisputeTemplate = {
+  ...orderTemplate,
+  title: 'برای سفارش قطعات اختلاف ثبت شد',
+  body: 'برای بررسی وضعیت اختلاف، جزئیات سفارش را ببینید.',
+} as const;
+
+export const ORDER_DISPUTED_SUPPLIER_RULE: AdditionalRecipient<
+  z.infer<typeof orderDisputedPayload>
+> = {
+  ...orderDispute,
+  ...supplierReceipt,
+  ruleKey: 'order.disputed-supplier',
+  severity: 'WARNING',
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  template: { ...orderDisputeTemplate, key: 'order.disputed-supplier.in-app' },
+};
+
+export const ORDER_DISPUTED_RULE: NotificationRule<z.infer<typeof orderDisputedPayload>> = {
+  ...orderDispute,
+  ruleKey: 'order.disputed',
+  additionalRecipient: ORDER_DISPUTED_SUPPLIER_RULE,
+  severity: 'WARNING',
+  template: { ...orderDisputeTemplate, key: 'order.disputed.in-app' },
 };
 
 export const ORDER_DISPUTE_RESOLVED_RULE: NotificationRule<

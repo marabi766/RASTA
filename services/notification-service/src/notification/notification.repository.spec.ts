@@ -656,6 +656,89 @@ describe('notification dedupe window', () => {
     );
   }
 
+  it.each(orderDisputes)(
+    'delivers once per party and dispute on replay for $scenario',
+    async ({ makeEvent, ruleKey }) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        const buyer = 'ORG_' + ulid();
+        const supplier = 'ORG_' + ulid();
+        const intents: Prisma.NotificationIntentCreateInput[] = [];
+        const { repository } = dedupeRepository(
+          db,
+          () => start,
+          (row) => {
+            expect(getOrganizationId()).toBe(row.organizationId);
+            intents.push(row);
+            return row;
+          },
+        );
+        const consumer = partsConsumer(repository);
+        const first = makeEvent(buyer, supplier);
+        const next = {
+          ...first,
+          eventId: ulid(),
+          streamSeq: 3,
+          payload: { ...first.payload, disputeId: 'DSP_' + ulid() },
+        };
+        const context = createSystemContext({
+          organizationId: buyer,
+          callerService: first.producer,
+          correlationId: first.correlationId,
+        });
+        const source = { ...marketplaceSource, key: first.aggregateId };
+        const retry = { ...source, topic: source.topic + '.retry' };
+        const supplierRule = ruleKey + '-supplier';
+        const h = dispatchFixtures().sellerFixture(supplierRule);
+        for (const event of [first, next]) {
+          await runWithContext(context, async () => {
+            await expect(consumer.handle(event, source)).resolves.toBeUndefined();
+            await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
+            await expect(
+              consumer.handle(
+                { ...event, eventId: ulid(), streamSeq: (event.streamSeq ?? 0) + 1 },
+                retry,
+              ),
+            ).resolves.toBe('SKIPPED');
+            expect(getOrganizationId()).toBe(buyer);
+          });
+          expect(intents).toMatchObject([
+            { organizationId: buyer, ruleKey, sourceEventId: event.eventId },
+            {
+              organizationId: supplier,
+              ruleKey: supplierRule,
+              sourceEventId: event.eventId + ':' + supplierRule,
+            },
+          ]);
+          Object.assign(h.intent, intents[1]);
+          await h.run();
+          expect(h.commit).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+              inApp: 1,
+              emailQueued: 0,
+              emailDeferred: 0,
+              emailSuppressed: 2,
+            }),
+          );
+          intents.length = 0;
+        }
+        expect(h.inbox).toHaveBeenCalledTimes(2);
+        for (const [{ data }] of h.inbox.mock.calls) {
+          expect(data).toMatchObject([
+            {
+              organizationId: supplier,
+              userId: 'one',
+              ruleKey: supplierRule,
+              subjectId: first.aggregateId,
+            },
+          ]);
+        }
+      } finally {
+        db.close();
+      }
+    },
+  );
+
   const supplierReceipts = [
     ...supplierDecisions,
     'REVIEW_SUBMITTED',
@@ -1755,6 +1838,12 @@ describe('notification dispatch transaction', () => {
       body: 'برای بررسی سفارش، جزئیات آن را ببینید.',
     },
     {
+      ruleKey: 'order.disputed-supplier',
+      envelope: (supplier: string) => orderDisputes[0]!.makeEvent('ORG-BUYER', supplier),
+      title: 'برای سفارش قطعات اختلاف ثبت شد',
+      body: 'برای بررسی وضعیت اختلاف، جزئیات سفارش را ببینید.',
+    },
+    {
       ruleKey: 'offer.published',
       envelope: offerPublished,
       title: 'پیشنهاد فروش شما منتشر شد',
@@ -2507,6 +2596,7 @@ describe('provincial notification claims', () => {
         'order.settlement-started',
         'order.settlement-failed',
         'order.disputed',
+        'order.disputed-supplier',
         'order.dispute-resolved',
         'return.requested',
         'return.authorized',
@@ -2547,6 +2637,7 @@ describe('provincial notification claims', () => {
         'order.settlement-started',
         'order.settlement-failed',
         'order.disputed',
+        'order.disputed-supplier',
         'order.dispute-resolved',
         'return.requested',
         'return.authorized',

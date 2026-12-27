@@ -199,7 +199,11 @@ describe('parts-only preferences', () => {
   );
 });
 
-const supplierOrders = ['order.created-supplier', 'order.cancelled-supplier'];
+const supplierOrders = [
+  'order.created-supplier',
+  'order.cancelled-supplier',
+  'order.disputed-supplier',
+];
 it.each(supplierOrders)('keeps %s consent separate and in-app only', async (ruleKey) => {
   const repository = { listOwn: jest.fn().mockResolvedValue([]), replaceOwn: jest.fn() };
   const service = new PreferencesService(
