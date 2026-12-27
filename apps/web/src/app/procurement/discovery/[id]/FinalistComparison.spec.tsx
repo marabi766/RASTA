@@ -28,6 +28,14 @@ const buyer: WebSession = {
   csrfToken: 'test-csrf',
   issuedAt: 1900000000,
 };
+const reader: WebSession = {
+  ...buyer,
+  accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], { rasta_uid: 'USR-test' }),
+};
+const otherIssuer: WebSession = {
+  ...buyer,
+  accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], { rasta_uid: 'USR-other' }),
+};
 const rfq: RfqDetail = {
   id: 'RFQ_01J00000000000000000000000',
   version: 4,
@@ -179,6 +187,23 @@ function cells(name: RegExp): string[] {
     .map((cell) => cell.textContent);
 }
 
+function preparePreview(chosen: typeof first, history: readonly unknown[]): void {
+  frozen();
+  write.mockResolvedValueOnce({
+    correlationId: 'COR-test',
+    data: {
+      rfqId: rfq.id,
+      rfqVersion: rfq.version,
+      revision: 2,
+      quantity: rfq.totalQuantity,
+      ...chosen,
+      steps: [step],
+    },
+  });
+  reply(rfq);
+  reply({ items: history });
+}
+
 it('compares audited full lots exactly against a Persian ceiling without reordering ranks', async () => {
   frozen();
   render(await page());
@@ -289,20 +314,7 @@ it.each([
     expect(read.mock.calls.map(([call]) => call.path)).toEqual([...reads, ...reads]);
     expect(write).not.toHaveBeenCalled();
 
-    frozen();
-    write.mockResolvedValueOnce({
-      correlationId: 'COR-test',
-      data: {
-        rfqId: rfq.id,
-        rfqVersion: rfq.version,
-        revision: 2,
-        quantity: rfq.totalQuantity,
-        ...chosen,
-        steps: [step],
-      },
-    });
-    reply(rfq);
-    reply({ items: history });
+    preparePreview(chosen, history);
     fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش مراحل تأیید' }));
     const preview = await screen.findByRole('region', { name: 'پیش‌نمایش تأیید خرید' });
     expect(preview.textContent).toContain(chosen.quotationId);
@@ -418,27 +430,112 @@ it.each([first, second])(
   },
 );
 
-it('withholds the draft and preview from a buyer reader even with an issuer link', async () => {
-  jest.mocked(currentSession).mockResolvedValue({
-    ...buyer,
-    accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], { rasta_uid: 'USR-test' }),
+describe('same-organization changes on a frozen RFQ', () => {
+  const changes = [
+    { change: 'a reader', session: reader, canDraft: false },
+    { change: 'another issuer', session: otherIssuer, canDraft: true },
+    { change: 'another subject', session: { ...buyer, subject: 'test-other' }, canDraft: true },
+    { change: 'a new login', session: { ...buyer, csrfToken: 'test-new-csrf' }, canDraft: true },
+  ];
+
+  it.each(changes)(
+    'clears comparison inputs when switching to $change and back',
+    async ({ session, canDraft }) => {
+      const ceiling = (): HTMLInputElement => screen.getByRole('textbox', { name: ceilingLabel });
+      const filter = (): HTMLInputElement => screen.getByRole('checkbox', { name: filterLabel });
+      frozen([first, second]);
+      const { rerender } = render(await page());
+      expect(screen.getAllByRole('link', { name: review })).toHaveLength(2);
+      fireEvent.click(filter());
+      fireEvent.change(ceiling(), { target: { value: '۹۰۰' } });
+      expect(cells(ceilingRow)[1]).toContain('۷۲۰');
+
+      jest.mocked(currentSession).mockResolvedValue(session);
+      frozen([first, second]);
+      rerender(await page());
+      expect(ceiling().value).toBe('');
+      expect(filter().checked).toBe(false);
+      expect(screen.queryByRole('row', { name: ceilingRow })).toBeNull();
+      expect(screen.queryAllByText(review)).toHaveLength(canDraft ? 2 : 0);
+      expect(screen.getByRole('table', { name: 'مقایسه پیشنهادهای رتبه‌دار' })).toBeInTheDocument();
+      expect(cells(/QUALITY/)).toEqual(answers.slice(0, 2));
+      expect(cells(/مبلغ کل برای مقدار درخواستی/)).toEqual([
+        formatMoney(first.amountMinor),
+        formatMoney(second.amountMinor),
+      ]);
+      fireEvent.click(filter());
+      fireEvent.change(ceiling(), { target: { value: '۱۸۰' } });
+      expect(cells(ceilingRow)[1]).toBe('برابر با سقف');
+
+      jest.mocked(currentSession).mockResolvedValue(buyer);
+      frozen([first, second]);
+      rerender(await page());
+      expect(ceiling().value).toBe('');
+      expect(filter().checked).toBe(false);
+      expect(screen.queryByRole('row', { name: ceilingRow })).toBeNull();
+      expect(screen.getAllByRole('link', { name: review })).toHaveLength(2);
+      expect(read.mock.calls.map(([call]) => call.path)).toEqual([...reads, ...reads, ...reads]);
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(changes)(
+    'discards the reason and approval preview when switching to $change and back',
+    async ({ session, canDraft }) => {
+      const query = selection(second);
+      const reason = 'تحویل زودتر قطعات';
+      const preview = 'پیش‌نمایش تأیید خرید';
+      const send = 'ارسال درخواست تأیید خرید';
+      frozen();
+      const { container, rerender } = render(await page(query));
+      fireEvent.change(screen.getByRole('textbox', { name: draft }), { target: { value: reason } });
+      fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش دلیل' }));
+      preparePreview(second, []);
+      fireEvent.click(screen.getByRole('button', { name: 'پیش‌نمایش مراحل تأیید' }));
+      expect(await screen.findByRole('region', { name: preview })).toBeTruthy();
+      expect(container.textContent).toContain(reason);
+      expect(screen.getByRole('button', { name: send })).toBeDisabled();
+
+      for (const current of [session, buyer]) {
+        jest.mocked(currentSession).mockResolvedValue(current);
+        frozen();
+        rerender(await page(query));
+        expect(container.textContent).toContain(formatMoney(second.amountMinor));
+        expect(container.textContent).not.toContain(reason);
+        expect(screen.queryByRole('region', { name: preview })).toBeNull();
+        expect(screen.queryByRole('button', { name: send })).toBeNull();
+        expect(screen.queryByRole('button', { name: 'پیش‌نمایش مراحل تأیید' })).toBeNull();
+        if (current === buyer || canDraft) {
+          expect(screen.getByRole('textbox', { name: draft })).toHaveValue('');
+        } else {
+          expect(container.textContent).not.toContain(answers[1]);
+          expect(screen.queryByRole('textbox', { name: draft })).toBeNull();
+        }
+      }
+      expect(write.mock.calls.map(([call]) => call.path)).toEqual([
+        root + '/purchase-order/approval-preview',
+      ]);
+    },
+  );
+
+  it('keeps a ceiling on token refresh for the same actor and authority', async () => {
+    frozen();
+    const { rerender } = render(await page());
+    fireEvent.change(screen.getByRole('textbox', { name: ceilingLabel }), {
+      target: { value: '۲۲۵' },
+    });
+    jest.mocked(currentSession).mockResolvedValue({
+      ...buyer,
+      accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], {
+        rasta_uid: 'USR-test',
+        iat: buyer.issuedAt,
+      }),
+    });
+    frozen();
+    rerender(await page());
+    expect(cells(ceilingRow)[2]).toBe('برابر با سقف');
+    expect(write).not.toHaveBeenCalled();
   });
-  frozen([first, second]);
-  const comparison = render(await page());
-  expect(screen.getByRole('table', { name: 'مقایسه پیشنهادهای رتبه‌دار' })).toBeTruthy();
-  fireEvent.click(screen.getByRole('checkbox', { name: filterLabel }));
-  fireEvent.change(screen.getByRole('textbox', { name: ceilingLabel }), {
-    target: { value: '۱۸۰' },
-  });
-  expect(cells(ceilingRow)[1]).toBe('برابر با سقف');
-  expect(screen.queryByRole('link', { name: review })).toBeNull();
-  comparison.unmount();
-  frozen([first, second]);
-  const { container } = render(await page(selection(second)));
-  expect(container.textContent).toContain(formatMoney(second.amountMinor));
-  expect(container.textContent).not.toContain(answers[1]);
-  expect(screen.queryByRole('textbox', { name: draft })).toBeNull();
-  expect(write).not.toHaveBeenCalled();
 });
 
 it('drops the issuer link on an organization switch before reading any ranks or prices', async () => {

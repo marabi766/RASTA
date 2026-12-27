@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { notFound } from 'next/navigation';
 import { z } from 'zod';
 import { discoveryCursorSchema } from '@/server/rfq-links';
@@ -53,6 +54,7 @@ import {
   type RfqDetail,
 } from '@/server/rfqs';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
+import { tokenPerson } from '@/server/realm-roles';
 import { actingScope, actingOrganizationId } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
@@ -736,6 +738,27 @@ function SelectedAnswers({
   );
 }
 
+// The URL context is shared within an organization. React keys can also reach
+// the browser, so bind private drafts to the actor and login with an opaque tag.
+function selectionDraftKey(session: WebSession, rfq: RfqDetail, canDraft: boolean): string {
+  const person = tokenPerson(session.accessToken);
+  return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
+    .update(
+      JSON.stringify([
+        'rasta-web/rfq-draft/v1',
+        actingOrganizationId(session),
+        rfq.id,
+        rfq.version,
+        session.subject,
+        person?.actorId,
+        person?.platformUser,
+        session.csrfToken,
+        canDraft,
+      ]),
+    )
+    .digest('base64url');
+}
+
 async function evaluationView({
   buyerPanelHref,
   approvalPanelHref,
@@ -802,6 +825,7 @@ async function evaluationView({
         )
       : undefined;
   const canDraft = frozen && canIssueRfq(session);
+  const draftKey = selectionDraftKey(session, rfq, canDraft);
   const details = canDraft
     ? 'تأمین‌کننده، قیمت واحد، مبلغ کل و پاسخ‌ها'
     : 'تأمین‌کننده، قیمت واحد و مبلغ کل';
@@ -861,7 +885,7 @@ async function evaluationView({
                   </p>
                   {compare === COMPARE_ANSWERS && (
                     <FinalistComparison
-                      key={`${pageContext(session)}:${rfq.id}:${rfq.version}`}
+                      key={draftKey}
                       criteria={rfq.criteria.map(({ code, label }) => ({ code, label }))}
                       finalists={Array.from(comparison.data.values(), (column) => ({
                         quotationId: column.quotationId,
@@ -959,6 +983,7 @@ async function evaluationView({
                     <div className="my-3 grid gap-4 lg:grid-cols-2" dir="rtl">
                       <SelectedAnswers criteria={rfq.criteria} answers={bid.answers} />
                       <RfqSelectionDraft
+                        key={draftKey}
                         approvalHref={approvalHref ?? null}
                         recoveryHref={approvalPanelHref?.(APPROVAL_HISTORY) ?? null}
                         context={pageContext(session)}
