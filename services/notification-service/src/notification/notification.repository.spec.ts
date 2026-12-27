@@ -27,6 +27,7 @@ import {
   orderFailed,
   orderFulfilled,
   orderFundsHolds,
+  orderReceiptConfirmed,
   orderSettlementFailed,
   orderSettlementStarted,
 } from '../../test/order-fulfilled';
@@ -744,6 +745,7 @@ describe('notification dedupe window', () => {
     'REVIEW_SUBMITTED',
     'ORDER_CREATED',
     'ORDER_CANCELLED',
+    'ORDER_RECEIPT_CONFIRMED',
   ] as const;
 
   function supplierEvent(
@@ -751,6 +753,8 @@ describe('notification dedupe window', () => {
     buyer: string,
     supplier: string,
   ): EventEnvelope {
+    if (name === 'ORDER_RECEIPT_CONFIRMED')
+      return orderReceiptConfirmed(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CANCELLED') return orderCancelled(orderFulfilled(buyer, supplier));
     if (name === 'ORDER_CREATED') return orderCreated(buyer, supplier);
     if (name === 'REVIEW_SUBMITTED') return reviewSubmitted(supplier);
@@ -807,7 +811,10 @@ describe('notification dedupe window', () => {
     });
     try {
       await consumer.start();
-      const isOrder = name === 'ORDER_CREATED' || name === 'ORDER_CANCELLED';
+      const isOrder =
+        name === 'ORDER_CREATED' ||
+        name === 'ORDER_CANCELLED' ||
+        name === 'ORDER_RECEIPT_CONFIRMED';
       const marketplace = isOrder || name === 'REVIEW_SUBMITTED';
       const { topic, partition } = marketplace ? marketplaceSource : supplierDelivery;
       const retry = topic + '.retry';
@@ -835,7 +842,11 @@ describe('notification dedupe window', () => {
       }
       expect(create).toHaveBeenCalledTimes(isOrder ? 2 : 1);
       if (isOrder) {
-        const ruleKey = name === 'ORDER_CREATED' ? 'order.created' : 'order.cancelled';
+        const ruleKey = {
+          ORDER_CREATED: 'order.created',
+          ORDER_CANCELLED: 'order.cancelled',
+          ORDER_RECEIPT_CONFIRMED: 'order.receipt-confirmed',
+        }[name];
         expect(create.mock.calls[0]![0].data).toMatchObject({
           organizationId: buyer,
           sourceEventId: event.eventId,
@@ -869,6 +880,14 @@ describe('notification dedupe window', () => {
           ],
         });
         expect(h.writes.deliveryAttempt).toBe(1);
+        expect(h.commit).toHaveBeenCalledWith(
+          expect.objectContaining({
+            inApp: 1,
+            emailQueued: 0,
+            emailDeferred: 0,
+            emailSuppressed: 2,
+          }),
+        );
         expect(h.deliveries).toHaveBeenCalledWith({
           data: expect.arrayContaining([
             expect.objectContaining({ channel: 'EMAIL', status: 'SUPPRESSED', attemptCount: 0 }),
@@ -1844,6 +1863,12 @@ describe('notification dispatch transaction', () => {
       body: 'برای بررسی وضعیت اختلاف، جزئیات سفارش را ببینید.',
     },
     {
+      ruleKey: 'order.receipt-confirmed-supplier',
+      envelope: (supplier: string) => orderReceiptConfirmed(orderFulfilled('ORG-BUYER', supplier)),
+      title: 'خریدار دریافت سفارش قطعات را تأیید کرد',
+      body: 'برای بررسی جزئیات، صفحهٔ سفارش را ببینید.',
+    },
+    {
       ruleKey: 'offer.published',
       envelope: offerPublished,
       title: 'پیشنهاد فروش شما منتشر شد',
@@ -2588,6 +2613,7 @@ describe('provincial notification claims', () => {
         'order.confirmed',
         'order.fulfilled',
         'order.receipt-confirmed',
+        'order.receipt-confirmed-supplier',
         'order.cancelled',
         'order.cancelled-supplier',
         'order.completed',
@@ -2629,6 +2655,7 @@ describe('provincial notification claims', () => {
         'order.confirmed',
         'order.fulfilled',
         'order.receipt-confirmed',
+        'order.receipt-confirmed-supplier',
         'order.cancelled',
         'order.cancelled-supplier',
         'order.completed',

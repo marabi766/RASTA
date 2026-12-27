@@ -203,6 +203,7 @@ const supplierOrders = [
   'order.created-supplier',
   'order.cancelled-supplier',
   'order.disputed-supplier',
+  'order.receipt-confirmed-supplier',
 ];
 it.each(supplierOrders)('keeps %s consent separate and in-app only', async (ruleKey) => {
   const repository = { listOwn: jest.fn().mockResolvedValue([]), replaceOwn: jest.fn() };
