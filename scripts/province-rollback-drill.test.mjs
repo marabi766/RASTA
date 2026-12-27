@@ -31,6 +31,7 @@ const INSURANCE = '/v1/insurance-policies';
 const DISABLED = ['/v1/warehouses', INSURANCE];
 const OFFLINE = '--offline-recovery';
 const ROLLBACK = '--offline-rollback';
+const PAYMENT = '--offline-payment-reconciliation';
 const GUIDED = '--offline-health-recheck';
 const GUIDED_INSURANCE = '--offline-insurance-health-recheck';
 const STOPPED = 'STOPPED — راه‌اندازی و اعمال مجدد تغییرات ممنوع است. ';
@@ -95,6 +96,7 @@ function assertStopped(run, phase, prefix = '') {
 /** @param {string} flag @param {ReturnType<typeof runCLI>} [run] @returns {void} */
 function checkOfflineReport(flag, run = runCLI([flag])) {
   const planned = flag === ROLLBACK;
+  const payment = flag === PAYMENT;
   const insurance = flag === GUIDED_INSURANCE;
   const { status, stdout, stderr } = run;
   const failure = insurance ? POLICY_FAILURE : ROUTE_FAILURE;
@@ -108,10 +110,21 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
       status: 200,
     });
   else assert.equal(Object.hasOwn(result, 'healthRecheck'), false);
-  assert.equal(result.scenario, planned ? 'good' : 'misrouted');
+  assert.equal(
+    result.scenario,
+    planned ? 'good' : payment ? 'payment-reconciliation' : 'misrouted',
+  );
   assert.equal(result.candidateStatus, 200);
-  if (planned) assert.equal(Object.hasOwn(result, 'failedRoute'), false);
+  if (planned || payment) assert.equal(Object.hasOwn(result, 'failedRoute'), false);
   else assert.equal(result.failedRoute, REWARDS);
+  if (payment) {
+    assert.equal(result.failedCheck, 'payment-reconciliation');
+    assert.deepEqual(result.verifiedReferences, ['payment-reconciliation', 'return-refund']);
+    assert.equal(Object.hasOwn(result, 'rewardJournal'), false);
+  } else {
+    assert.equal(Object.hasOwn(result, 'failedCheck'), false);
+    assert.equal(Object.hasOwn(result, 'verifiedReferences'), false);
+  }
   assert.equal(result.restored, 'previous');
   assert.equal(result.recheckedTenants, 2);
   assert.deepEqual(result.enabled, insurance ? [...ENABLED, INSURANCE] : ENABLED);
@@ -158,6 +171,10 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
   assert.doesNotMatch(stdout, /ORG-DRILL|90071992547|quote-|amountMinor|ready|\.province-/i);
   assert.doesNotMatch(
     stdout,
+    /(?:intent|task|resolution|journal|return|reversal|transaction|settlement)-[01]|paymentIntentId|taskId|sourceReference|transactionId|settlementId|debitMinor|creditMinor/i,
+  );
+  assert.doesNotMatch(
+    stdout,
     /policy-[01]|claim-[01]|asset-[01]|policyId|assetId|premiumMinor|claimedAmountMinor/i,
   );
   assert.doesNotMatch(
@@ -183,6 +200,7 @@ test('reward journal requires test mode and one explicit offline rollback or rec
     ['test', []],
     ['test', [OFFLINE, 'private.sqlite']],
     ['test', [OFFLINE, ROLLBACK]],
+    ['test', [PAYMENT]],
     ['test', [GUIDED]],
     ['test', [GUIDED_INSURANCE]],
   ])) {
@@ -525,6 +543,9 @@ test('CLI forbids paths, unknown switches and extra arguments without echo or fa
     [OFFLINE, OFFLINE],
     [ROLLBACK, 'private.dump'],
     [ROLLBACK, ROLLBACK],
+    [PAYMENT, 'private.dump'],
+    [PAYMENT, ROLLBACK],
+    [PAYMENT, GUIDED],
     [OFFLINE, ROLLBACK],
     [GUIDED, 'private.dump'],
     [GUIDED, ROLLBACK],
@@ -552,6 +573,7 @@ function traceCLI(flag, fault, phase, input) {
     import { PassThrough } from 'node:stream';
     const fault = ${JSON.stringify(fault)};
     const phase = ${JSON.stringify(phase)};
+    const payment = ${flag === PAYMENT};
     const policy = ${JSON.stringify(INSURANCE)};
     if (phase === 'timeout' || phase === 'interrupt') {
       // Keep input open until the real prompt registers its deadline and interrupt handler.
@@ -562,14 +584,16 @@ function traceCLI(flag, fault, phase, input) {
           ? schedule(phase === 'interrupt' ? () => process.emit('SIGINT') : fn, 1)
           : schedule(fn, delay, ...args);
     }
-    const owner = { order: 'marketplace', journal: 'economic', premium: 'asset', claim: 'asset' }[fault] ?? 'procurement';
+    const owner = payment ? (fault === 'marketplace return' ? 'marketplace' : 'economic') :
+      { order: 'marketplace', journal: 'economic', premium: 'asset', claim: 'asset' }[fault] ?? 'procurement';
     const trace = (value) => fs.writeSync(3, value + '\\n');
     const { writeFileSync, renameSync } = fs;
     fs.renameSync = (from, to) => {
       renameSync(from, to);
       if (basename(to) === 'active.json') trace('select ' + JSON.parse(fs.readFileSync(to)).slot);
     };
-    let restored, archive;
+    let restored, archive, originalChecks, originalInput;
+    const originals = new Map();
     fs.writeFileSync = (file, data, options) => {
       if (file.endsWith('/rasta_procurement.dump')) {
         archive = file;
@@ -580,6 +604,10 @@ function traceCLI(flag, fault, phase, input) {
         restored = file;
         trace('restore');
         if (fault === 'restore') throw new Error('private fixture failure');
+      }
+      if (payment && (file.endsWith('/rasta_economic/rows.json') || file.endsWith('/rasta_marketplace/rows.json'))) {
+        if (originals.has(file)) trace('replayed write');
+        originals.set(file, Buffer.from(data));
       }
       return writeFileSync(file, data, options);
     };
@@ -598,6 +626,37 @@ function traceCLI(flag, fault, phase, input) {
       if (probe && fault === 'missing outage') delete options.env.DRILL_RESTORED_ROUTE;
       const result = spawnSync(command, args, options);
       trace(slot + (args[1] || ''));
+      if (payment && !check && !['misrouted', '503'].includes(fault)) {
+        const rows = JSON.parse(result.stdout);
+        const links = rows.slice(-2);
+        if (/ORG-DRILL|intent-|task-|resolution-|amountMinor|90071992547|transaction-|settlement-|reversal-/.test(options.input))
+          trace('unsafe projection');
+        if (originalInput && originalInput !== options.input) trace('changed gateway input');
+        if (slot === 'candidate') {
+          if (fault === 'wrong tenant') links.reverse();
+          if (fault === 'missing fault') links.splice(0, 2, ...originalChecks);
+          if (fault === 'open candidate gate') rows.find(([path]) => path === policy)[1] = 200;
+          if (['wrong tenant', 'missing fault', 'open candidate gate'].includes(fault))
+            result.stdout = JSON.stringify([...rows.slice(0, -2), ...links]);
+          if (!fault) {
+            const intact = JSON.stringify(links[0]) === JSON.stringify(originalChecks[0]);
+            const broken = ['payment-reconciliation', originalChecks[1][1], '', ''];
+            if (result.status === 0 && rows[0][1] === 200 && intact && JSON.stringify(links[1]) === JSON.stringify(broken))
+              trace('healthy boot lost one task link');
+          }
+        } else if (probe) {
+          if (fault === 'stale read') {
+            links[1][2] = '';
+            result.stdout = JSON.stringify(rows);
+          }
+          if (!fault && JSON.stringify(links) === JSON.stringify(originalChecks) &&
+              originals.size === 2 && [...originals].every(([file, bytes]) => fs.readFileSync(file).equals(bytes)))
+            trace('original links and both stores unchanged');
+        } else {
+          originalChecks = links;
+          originalInput = options.input;
+        }
+      }
       if (probe && phase === 'policy trace') {
         const row = JSON.parse(result.stdout).find(([path]) => path === policy);
         trace('policy ' + row[1]);
@@ -632,7 +691,7 @@ function traceCLI(flag, fault, phase, input) {
       const damage = phase === 'rollback preflight' ? slot === 'candidate'
         : phase === 'second check' ? checks === 2 && check
         : probe && checks === ${guided && phase === 'recovery verification' ? 2 : 1};
-      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim'].includes(fault)) {
+      if (damage && restored && ['retained backup', 'order', 'group', 'quotation', 'PO quantity', 'PO unit price', 'journal', 'tenant', 'premium', 'claim', 'intent', 'task', 'resolution', 'refund', 'transaction', 'settlement', 'marketplace return'].includes(fault)) {
         if (fault === 'retained backup') {
           const bytes = fs.readFileSync(archive);
           bytes[0] ^= 1;
@@ -648,6 +707,13 @@ function traceCLI(flag, fault, phase, input) {
             line.unitPriceMinor = (BigInt(line.unitPriceMinor) - 1n).toString();
           }
           if (fault === 'journal') data.records[1][3].debitMinor = data.records[0][3].debitMinor;
+          if (fault === 'intent') data.records[1][0].amountMinor = data.records[0][0].amountMinor;
+          if (fault === 'task') data.records[1][1].paymentIntentId = data.records[0][0].id;
+          if (fault === 'resolution') data.records[1][2].taskId = data.records[0][1].id;
+          if (fault === 'refund') data.records[1].at(-1).sourceReference = data.records[0].at(-1).sourceReference;
+          if (fault === 'transaction') data.records[1].at(-1).transactionId = data.records[0].at(-1).transactionId;
+          if (fault === 'settlement') data.records[1].at(-1).settlementId = data.records[0].at(-1).settlementId;
+          if (fault === 'marketplace return') data.records[1][2].orderId = data.records[0][0].id;
           if (fault === 'premium') {
             const policy = data.records[1][0];
             policy.premiumMinor = (BigInt(policy.premiumMinor) + 1n).toString();
@@ -725,6 +791,56 @@ const STOPPED_STEPS = [
   'previous--check',
   'previous',
 ];
+
+test('a healthy candidate losing one restored payment link rolls back without replaying financial writes', () => {
+  const { run, steps } = traceCLI(PAYMENT, '', '');
+  checkOfflineReport(PAYMENT, run);
+  assert.deepEqual(steps, [
+    ...STOPPED_STEPS.slice(0, 5),
+    'healthy boot lost one task link',
+    ...STOPPED_STEPS.slice(5),
+    'original links and both stores unchanged',
+  ]);
+});
+
+for (const fault of ['503', 'misrouted', 'open candidate gate', 'wrong tenant', 'missing fault']) {
+  test(`payment rehearsal withholds recovery evidence on ${fault}`, () => {
+    const { run, steps } = traceCLI(PAYMENT, fault, '');
+    assert.equal(run.status, 1);
+    assert.equal(run.stdout, '');
+    assert.equal(run.stderr, 'Province rollback drill failed during candidate startup.\n');
+    assert.deepEqual(steps, fault === 'missing fault' ? STOPPED_STEPS.slice(0, 5) : STOPPED_STEPS);
+  });
+}
+
+test('the restored gateway must reproduce both original payment readbacks', () => {
+  const { run, steps } = traceCLI(PAYMENT, 'stale read', '');
+  assertStopped(run, 'rollback');
+  assert.deepEqual(steps, STOPPED_STEPS);
+});
+
+test('changed refund evidence during the candidate read cannot qualify as a read-only fault', () => {
+  const { run, steps } = traceCLI(PAYMENT, 'refund', 'rollback preflight');
+  assertStopped(run, 'recovery verification');
+  assert.deepEqual(steps, [...STOPPED_STEPS.slice(0, 5), 'altered', ...STOPPED_STEPS.slice(5)]);
+});
+
+for (const fault of [
+  'intent',
+  'task',
+  'resolution',
+  'journal',
+  'refund',
+  'transaction',
+  'settlement',
+  'marketplace return',
+]) {
+  test(`payment rollback stops if the original ${fault} changes after the restored probe`, () => {
+    const { run, steps } = traceCLI(PAYMENT, fault, 'recovery verification');
+    assertStopped(run, 'recovery verification');
+    assert.deepEqual(steps, [...STOPPED_STEPS, 'altered']);
+  });
+}
 
 test('rollback stops on a private launcher error before the restored probe or prompt', () => {
   const { run, steps } = traceCLI(GUIDED, 'launcher', 'rollback', 'recheck\n');
