@@ -389,7 +389,11 @@ async function outstandingBoundary(
 // Deduplicate by frozen rule before summing. Different rules may reserve
 // the same amount. Only missing evidence on an unposted rule matters.
 function outstandingEvaluations(owner: RewardOwner, withPoints: boolean): Prisma.Sql {
-  const amounts = Prisma.sql`, CASE WHEN bool_and(d.points IS NOT NULL AND d.points BETWEEN 1 AND ${createRewardRuleSchema.shape.points.maxValue})
+  // Match lookupPurchase's newest frozen grant. A reversal belongs to that
+  // specific grant, even when several grants share the same order.
+  const anchor = Prisma.sql`(array_agg(r.id ORDER BY r.granted_at DESC, r.id DESC)
+                             FILTER (WHERE r.id IS NOT NULL))[1] AS anchor`;
+  const amounts = Prisma.sql`CASE WHEN bool_and(d.points IS NOT NULL AND d.points BETWEEN 1 AND ${createRewardRuleSchema.shape.points.maxValue})
                            FILTER (WHERE r.id IS NULL)
                        THEN SUM(d.points) FILTER (WHERE r.id IS NULL) END AS points`;
   const details = Prisma.sql`LEFT JOIN reward_purchase_reservation_detail d
@@ -399,7 +403,7 @@ function outstandingEvaluations(owner: RewardOwner, withPoints: boolean): Prisma
     FROM reward_source_evaluation e
     CROSS JOIN LATERAL (
       SELECT (COUNT(*) FILTER (WHERE r.id IS NULL))::int AS remaining,
-             MIN(r.id) AS anchor ${withPoints ? amounts : Prisma.empty}
+             ${withPoints ? amounts : anchor}
       FROM (SELECT DISTINCT rule_id FROM unnest(e.rule_ids) AS ids(rule_id)) f
       LEFT JOIN reward r ON r.organization_id = e.organization_id AND r.user_id = e.subject_user_id
            AND r.trigger_event = e.trigger_event AND r.source_reference = e.source_reference
@@ -706,6 +710,9 @@ export function assertOwnRewardStanding(
   if (triggerEvent === PURCHASE_TRIGGER) {
     if (purchaseSummary?.triggerEvent !== PURCHASE_TRIGGER) throw RastaError.forbidden();
     assertOwnRewardRows([purchaseSummary]);
+    // The total covers every page in this snapshot. A posted grant rules out an empty statement.
+    if (rewards.length > 0 && (purchaseSummary.orderCount < 1 || purchaseSummary.grossPoints < 1))
+      throw RastaError.forbidden();
     if (outstandingPurchases !== undefined) {
       assertOwnRewardRows(outstandingPurchases);
       if (
