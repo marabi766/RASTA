@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { z } from 'zod';
 
 import {
   Alert,
@@ -120,21 +121,98 @@ function statusFilterHref(
   return hrefWith(query, { status, cursor: undefined });
 }
 
-// Marketplace pages by the preceding order ID. Never carry a URL, a second
-// query, or a cursor detached from the side and filter that produced it.
-const ORDER_CURSOR = /^[A-Za-z0-9_-]{1,64}$/;
+// Marketplace pages by the preceding order ID. A single ID keeps its old URL.
+// Longer positions carry only bounded, distinct IDs, oldest first, in this queue.
+const MAX_CURSOR_LENGTH = 64;
+const MAX_QUEUE_CURSORS = 16;
+const TRUNCATED_HISTORY = '~';
+const orderCursor = z
+  .string()
+  .max(MAX_CURSOR_LENGTH)
+  .regex(/^[A-Za-z0-9_-]+$/);
+const cursorHistory = z
+  .array(orderCursor)
+  .min(1)
+  .max(MAX_QUEUE_CURSORS)
+  .refine((ids) => new Set(ids).size === ids.length);
 
-export function orderQueueParams(
+interface OrderQueuePosition {
+  readonly query: OrderListQuery;
+  readonly cursors: readonly string[];
+  readonly truncated: boolean;
+}
+
+function queuePrefix({ role, status }: OrderListQuery): string {
+  return `${role}.${status ?? 'all'}.`;
+}
+
+export function orderQueuePosition(
   { role, status, cursor }: PageParams | OrderListQuery,
   side: OrderListRole,
-): OrderListQuery | null {
+): OrderQueuePosition | null {
   if (role !== side) return null;
   const filter = STATUS_FILTERS.find((known) => known === status);
   if (filter !== status) return null;
-  if (cursor !== undefined && (typeof cursor !== 'string' || !ORDER_CURSOR.test(cursor))) {
-    return null;
+  if (cursor !== undefined && typeof cursor !== 'string') return null;
+  const query = { role, status: filter, cursor };
+  if (cursor === undefined) return { query, cursors: [], truncated: false };
+  const prefix = queuePrefix(query);
+  if (cursor.length > prefix.length + MAX_QUEUE_CURSORS * (MAX_CURSOR_LENGTH + 1)) return null;
+  if (orderCursor.safeParse(cursor).success) return { query, cursors: [cursor], truncated: false };
+  if (!cursor.startsWith(prefix)) return null;
+  const truncated = cursor.startsWith(TRUNCATED_HISTORY, prefix.length);
+  const ids = cursor.slice(prefix.length + (truncated ? TRUNCATED_HISTORY.length : 0));
+  const history = cursorHistory.safeParse(ids.split('.', MAX_QUEUE_CURSORS + 1));
+  if (!history.success || (!truncated && history.data.length === 1)) return null;
+  return { query, cursors: history.data, truncated };
+}
+
+export function orderQueueParams(
+  params: PageParams | OrderListQuery,
+  side: OrderListRole,
+): OrderListQuery | null {
+  return orderQueuePosition(params, side)?.query ?? null;
+}
+
+function OrderPagination({
+  query,
+  position: { cursors, truncated },
+  page: { items, nextCursor },
+}: {
+  query: OrdersScreenProps['query'];
+  position: OrderQueuePosition;
+  page: OrderPage;
+}): React.JSX.Element | null {
+  function pageHref(ids: readonly string[]): string {
+    if (!ids.length || (ids.length === 1 && !truncated)) return hrefWith(query, { cursor: ids[0] });
+    const marker = truncated || ids.length > MAX_QUEUE_CURSORS ? TRUNCATED_HISTORY : '';
+    const cursor = queuePrefix(query) + marker + ids.slice(-MAX_QUEUE_CURSORS).join('.');
+    return hrefWith(query, { cursor });
   }
-  return { role, status: filter, cursor };
+
+  // At the oldest retained page only the first page is known. EmptyOrders already links there.
+  const firstOnly = truncated && cursors.length === 1;
+  const previous =
+    cursors.length && (!firstOnly || items.length) ? pageHref(cursors.slice(0, -1)) : undefined;
+  const next =
+    nextCursor && orderCursor.safeParse(nextCursor).success && !cursors.includes(nextCursor)
+      ? pageHref([...cursors, nextCursor])
+      : undefined;
+  if (!previous && !next) return null;
+  return (
+    <nav aria-label="صفحه‌بندی سفارش‌ها" dir="rtl" className="mt-4 flex flex-wrap gap-2">
+      {previous ? (
+        <ButtonLink href={previous} tone="secondary">
+          {firstOnly ? 'بازگشت به صفحهٔ اول' : 'صفحهٔ قبل'}
+        </ButtonLink>
+      ) : null}
+      {next ? (
+        <ButtonLink href={next} tone="secondary">
+          صفحهٔ بعد
+        </ButtonLink>
+      ) : null}
+    </nav>
+  );
 }
 
 function filterLabel(status: (typeof STATUS_FILTERS)[number]): string {
@@ -656,8 +734,9 @@ function OrdersBody({
     return <EmptyState title="سفارشی یافت نشد" description="این نشست سازمان فعالی ندارد." />;
   }
 
+  const position = orderQueuePosition(query, query.role);
   const detailQuery = {
-    ...(orderQueueParams(query, query.role) ?? { role: query.role }),
+    ...(position?.query ?? { role: query.role }),
     context: query.context,
   };
   const lookup = <OrderLookup key={query.context} query={detailQuery} />;
@@ -713,13 +792,7 @@ function OrdersBody({
         </ul>
       )}
 
-      {page.nextCursor ? (
-        <div className="mt-4">
-          <ButtonLink href={hrefWith(query, { cursor: page.nextCursor })} tone="secondary">
-            صفحهٔ بعد
-          </ButtonLink>
-        </div>
-      ) : null}
+      {position ? <OrderPagination query={query} position={position} page={page} /> : null}
     </Section>
   );
 }

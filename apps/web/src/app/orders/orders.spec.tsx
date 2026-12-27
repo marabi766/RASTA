@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import type { DemoMode } from '@/lib/demo-mode';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatMoney } from '@/lib/format';
-import { EMPTY_ORDER_COMMAND_FORM } from '@/lib/order-fields';
+import { EMPTY_ORDER_COMMAND_FORM, ORDER_LIST_ROLE_LABELS } from '@/lib/order-fields';
 import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
@@ -17,6 +17,7 @@ import { credentialHeaders } from '@/server/session-organization';
 import { isBoundSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
 import {
+  ORDERS_PER_PAGE,
   ORDER_COMMAND_FIELD_MAPPING,
   RECEIPT_NOTE_REFUSAL,
   issueOrderCommand,
@@ -30,6 +31,7 @@ import ProductOffersPage from '../marketplace/[productId]/page';
 import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
 import { provincePageEnabled } from '@/server/province';
 import { OrdersScreen, formatOrderAmount, ordersView } from './OrdersScreen';
+import OrdersPage from './page';
 import { OrderDetailScreen } from './[id]/OrderDetailScreen';
 import { submitOrderCommand } from './[id]/actions';
 import OrderDetailPage from './[id]/page';
@@ -1116,6 +1118,195 @@ describe('the list', () => {
         });
       }
     }
+
+    function href(name: string): string {
+      return screen.getByRole('link', { name }).getAttribute('href') ?? '';
+    }
+
+    async function visitQueue(
+      session: WebSession,
+      href: string,
+      expected: string,
+      items: Order[],
+      nextCursor: string | null = null,
+    ): Promise<void> {
+      const target = new URL(href, 'http://portal.test');
+      expect(target.pathname).toBe('/orders');
+      jest.mocked(currentSession).mockResolvedValueOnce(session);
+      gateway
+        .mockClear()
+        .mockResolvedValueOnce({ data: { items, nextCursor }, correlationId: 'orders-test' })
+        .mockResolvedValueOnce(disclosure);
+      const route = await OrdersPage({
+        searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+      });
+      expect(gateway).toHaveBeenCalledTimes(2);
+      expect(gateway.mock.calls[0][0].path).toBe(`/v1/orders?${expected}`);
+      expect(gateway.mock.calls[1][0].path).toBe('/v1/wallets/provider/disclosure');
+      expectTenantReads(session);
+      const { children } = route.props as { children: ReactNode };
+      cleanup();
+      render(<>{children}</>);
+    }
+
+    it.each([
+      { session: buyer, role: 'BUYER', status: ORDER.status },
+      { session: supplier, role: 'SUPPLIER', status: undefined },
+    ] as const)(
+      'walks three $role pages, opens an order, then walks back from the now empty last page',
+      async ({ session, role, status }) => {
+        const first = { ...ORDER, id: 'ORD_01K0123456789ABCDEFGHJKMNA' };
+        const second = { ...ORDER, id: 'ORD_01K0123456789ABCDEFGHJKMNB' };
+        const third = { ...ORDER, id };
+        const start = pageHref(session, '/orders', { role, status });
+        const list = `role=${role}&limit=${ORDERS_PER_PAGE}${status ? `&status=${status}` : ''}`;
+        await visitQueue(session, start, list, [first], first.id);
+        expect(screen.queryByRole('link', { name: 'صفحهٔ قبل' })).toBeNull();
+        const middle = href('صفحهٔ بعد');
+        expect(middle).toBe(pageHref(session, '/orders', { role, status, cursor: first.id }));
+        await visitQueue(session, middle, `${list}&cursor=${first.id}`, [second], second.id);
+        expect(href('صفحهٔ قبل')).toBe(start);
+        const last = href('صفحهٔ بعد');
+        await visitQueue(session, last, `${list}&cursor=${second.id}`, [third]);
+        expect(href('صفحهٔ قبل')).toBe(middle);
+        expect(screen.queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
+        const other = role === 'BUYER' ? 'SUPPLIER' : 'BUYER';
+        expect(href(ORDER_LIST_ROLE_LABELS[other])).toBe(
+          pageHref(session, '/orders', { role: other }),
+        );
+        const filters = within(screen.getByRole('navigation', { name: 'فیلتر وضعیت سفارش' }));
+        expect(filters.getByRole('link', { name: 'تکمیل‌شده' })).toHaveAttribute(
+          'href',
+          pageHref(session, '/orders', { role, status: 'COMPLETED' }),
+        );
+
+        gateway
+          .mockClear()
+          .mockResolvedValueOnce({ data: third, correlationId: 'order-test' })
+          .mockResolvedValueOnce({
+            data: { items: [], nextCursor: null },
+            correlationId: 'returns-test',
+          })
+          .mockResolvedValueOnce(disclosure);
+        const detail = await followDetail(
+          session,
+          screen.getByRole('link', { name: `سفارش ${id}` }),
+        );
+        cleanup();
+        render(<>{detail}</>);
+        expect(formsOffered()).toEqual([]);
+        const back = href('بازگشت به فهرست سفارش‌ها');
+        expect(back).toBe(last);
+        await visitQueue(session, back, `${list}&cursor=${second.id}`, []);
+        expect(screen.getByText('در این صفحه سفارشی نیست')).toBeVisible();
+        expect(href('بازگشت به صفحهٔ اول')).toBe(start);
+        expect(screen.queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
+        await visitQueue(
+          session,
+          href('صفحهٔ قبل'),
+          `${list}&cursor=${first.id}`,
+          [second],
+          second.id,
+        );
+        expect(screen.getByText(second.id)).toBeVisible();
+        expect(href('صفحهٔ بعد')).toBe(last);
+        await visitQueue(session, href('صفحهٔ قبل'), list, [first], first.id);
+        expect(screen.getByText(first.id)).toBeVisible();
+        expect(screen.queryByRole('link', { name: 'صفحهٔ قبل' })).toBeNull();
+      },
+    );
+
+    const filteredQueue = { role: 'BUYER', status: 'CONFIRMED' } as const;
+    const position = 'BUYER.CONFIRMED.ORD_A.ORD_B';
+
+    it('keeps the latest 16 cursors and labels a jump beyond them as a return to the first page', async () => {
+      const ids = Array.from({ length: 17 }, (_, i) => `ORD_${i}`);
+      const list = `role=BUYER&limit=${ORDERS_PER_PAGE}&status=CONFIRMED`;
+      const cursor = `BUYER.CONFIRMED.${ids.slice(0, -1).join('.')}`;
+      const order = { ...ORDER, id, status: 'CONFIRMED', fulfilledAt: null };
+      await visitQueue(
+        buyer,
+        pageHref(buyer, '/orders', { ...filteredQueue, cursor }),
+        `${list}&cursor=ORD_15`,
+        [order],
+        'ORD_16',
+      );
+      let target = href('صفحهٔ بعد');
+      expect(target).not.toContain('ORD_0');
+      for (let i = ids.length - 1; i > 0; i--) {
+        await visitQueue(buyer, target, `${list}&cursor=${ids[i]}`, [order]);
+        if (i > 1) target = href('صفحهٔ قبل');
+      }
+      expect(screen.queryByRole('link', { name: 'صفحهٔ قبل' })).toBeNull();
+      expect(href('بازگشت به صفحهٔ اول')).toBe(pageHref(buyer, '/orders', filteredQueue));
+      await visitQueue(buyer, target, `${list}&cursor=ORD_1`, []);
+      expect(screen.queryByRole('link', { name: 'صفحهٔ قبل' })).toBeNull();
+      expect(href('بازگشت به صفحهٔ اول')).toBe(pageHref(buyer, '/orders', filteredQueue));
+    });
+
+    it.each([
+      ['different side', 'SUPPLIER.CONFIRMED.ORD_A.ORD_B'],
+      ['different filter', 'BUYER.all.ORD_A.ORD_B'],
+      ['missing hop', 'BUYER.CONFIRMED.ORD_A..ORD_B'],
+      ['repeated truncation marker', 'BUYER.CONFIRMED.~~ORD_A.ORD_B'],
+      ['duplicate', 'BUYER.CONFIRMED.ORD_A.ORD_A'],
+      ['extra query', `${position}&role=SUPPLIER`],
+      ['oversized hop', `${position}.${'a'.repeat(65)}`],
+      [
+        'too many hops',
+        `BUYER.CONFIRMED.${Array.from({ length: 17 }, (_, i) => `ORD_${i}`).join('.')}`,
+      ],
+    ])(
+      'discards the entire queue history on a %s before listing or opening an order',
+      async (_, cursor) => {
+        await visitQueue(
+          buyer,
+          pageHref(buyer, '/orders', { ...filteredQueue, cursor }),
+          `role=BUYER&limit=${ORDERS_PER_PAGE}&status=CONFIRMED`,
+          [{ ...ORDER, id, status: 'CONFIRMED', fulfilledAt: null }],
+        );
+        expect(screen.queryByRole('navigation', { name: 'صفحه‌بندی سفارش‌ها' })).toBeNull();
+        expect(screen.getByRole('link', { name: `سفارش ${id}` })).toHaveAttribute(
+          'href',
+          pageHref(buyer, `/orders/${id}`, filteredQueue),
+        );
+      },
+    );
+
+    it.each(['ORD_A', 'ORD_B', 'ORD_C&status=FAILED', '//other.test'])(
+      'keeps the previous page when the service offers an unsafe or cyclic next cursor %s',
+      async (nextCursor) => {
+        await visitQueue(
+          buyer,
+          pageHref(buyer, '/orders', { ...filteredQueue, cursor: position }),
+          `role=BUYER&limit=${ORDERS_PER_PAGE}&status=CONFIRMED&cursor=ORD_B`,
+          [],
+          nextCursor,
+        );
+        expect(screen.getByRole('link', { name: 'صفحهٔ قبل' })).toHaveAttribute(
+          'href',
+          pageHref(buyer, '/orders', { ...filteredQueue, cursor: 'ORD_A' }),
+        );
+        expect(screen.queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
+      },
+    );
+
+    it('refuses another organization’s queue history before any read', async () => {
+      const target = pageHref(buyer, '/orders', { ...filteredQueue, cursor: position });
+      jest.mocked(currentSession).mockResolvedValueOnce(supplier);
+      const { searchParams } = new URL(target, 'http://portal.test');
+      const route = await OrdersPage({
+        searchParams: Promise.resolve(Object.fromEntries(searchParams)),
+      });
+      expect(gateway).not.toHaveBeenCalled();
+      const { children } = route.props as { children: ReactNode };
+      render(<>{children}</>);
+      expect(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' })).toHaveAttribute(
+        'href',
+        '/orders',
+      );
+      expect(screen.queryByRole('navigation', { name: 'صفحه‌بندی سفارش‌ها' })).toBeNull();
+    });
 
     it('waits for cancellation, then compares each line at current prices without replaying checkout', async () => {
       const first = ORDER.lines[0];
