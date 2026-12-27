@@ -18,7 +18,7 @@ import {
   IRR,
   toPersianDigits,
 } from '@/lib/format';
-import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
+import { contextHref } from '@/lib/page-context';
 import { contextTagFor } from '@/server/context-tag';
 import { webServerEnv } from '@/server/env';
 import { utcInstant } from '@/server/instant';
@@ -40,7 +40,13 @@ import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
 import { inventoryCallerOf, mayOperateInventory } from '@/server/inventory-commands';
 import { moduleEnabled, provincePageEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
-import { fetchOrder, type Order, type OrderDetail, type ReadResult } from '@/server/orders';
+import {
+  fetchOrder,
+  type Order,
+  type OrderDetail,
+  type OrderListQuery,
+  type ReadResult,
+} from '@/server/orders';
 
 import { OrderAmountNotice, formatOrderAmount } from '../OrdersScreen';
 import { OrderCommandForm } from './OrderCommandForm';
@@ -132,7 +138,11 @@ export async function ReturnCreditCoverage({
 
 export interface OrderDetailScreenProps {
   readonly result: ReadResult<OrderDetail>;
-  readonly retry?: { readonly id: string; readonly context: string };
+  readonly retry?: {
+    readonly id: string;
+    readonly context: string;
+    readonly queue: OrderListQuery | null;
+  };
   /** The active organization is the buyer. Selects buyer information and links only. */
   readonly isBuyer?: boolean;
   readonly finance?: OrderFinance | null;
@@ -520,10 +530,9 @@ export function OrderDetailScreen({
   }
 
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
-    // Until the party is verified, carry only the organization tag, never queue or flash data.
     const retryHref =
       result.kind === 'UNAVAILABLE' && retry && RETURN_ORDER_ID_PATTERN.test(retry.id)
-        ? `/orders/${retry.id}?${new URLSearchParams({ [CONTEXT_PARAM]: retry.context })}`
+        ? contextHref(retry.context, `/orders/${retry.id}`, { ...retry.queue }, { bindPath: true })
         : null;
     return (
       <div dir="rtl" className="flex flex-col items-center gap-3">

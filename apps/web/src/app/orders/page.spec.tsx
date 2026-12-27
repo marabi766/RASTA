@@ -10,7 +10,7 @@ import { offerStampField } from '@/lib/place-order-fields';
 import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
 import { currentSession } from '@/server/current-session';
 import { flashHref } from '@/server/flash';
-import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import type { Offer } from '@/server/marketplace';
 import { drawnOffer, matchesPlacementTerms } from '@/server/offer-stamp';
 import { issueOrderCommand, ORDERS_PER_PAGE } from '@/server/orders';
@@ -20,6 +20,7 @@ import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
 import { landing as readLanding } from '@/test/landing';
+import { ORDER_ID } from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
 import ProductOffersPage from '../marketplace/[productId]/page';
 import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
@@ -52,7 +53,11 @@ jest.mock('@/app/PortalTenantName', () => ({
 jest.mock('../marketplace/[productId]/place-order-actions', () => ({
   submitPlaceOrder: jest.fn(),
 }));
-jest.mock('@/server/gateway', () => ({ callGateway: jest.fn(), callGatewayWrite: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
@@ -473,12 +478,14 @@ it.each([
 describe('order detail organization context', () => {
   const order = {
     ...row('SUPPLIER', 'CONFIRMED'),
+    id: ORDER_ID,
     buyerOrganizationId: 'ORG_B',
     availableActions: ['FULFILL' as const],
   };
   const path = `/orders/${order.id}`;
   const buyer = { ...session, organizationId: 'ORG_B' };
   const queue = { role: 'SUPPLIER', status: 'CONFIRMED', cursor: 'ORD_PREV' };
+  const source = pageHref(session, path, queue);
 
   afterEach(() => {
     jest.mocked(callGateway).mockReset();
@@ -506,8 +513,108 @@ describe('order detail organization context', () => {
     expect(document.getElementsByName(SUBMISSION_FIELD)).toHaveLength(0);
   }
 
-  it('rejects a paginated queue after switching organizations', async () => {
-    await expectRejected({ ...queue, [CONTEXT_PARAM]: pageContext(session) });
+  async function retryAfterOutage(
+    url: string,
+    overrides: Record<string, string | string[] | undefined> = {},
+  ): Promise<string> {
+    const target = new URL(url, 'http://portal.test');
+    expect(target.pathname).toBe(path);
+    jest.mocked(currentSession).mockResolvedValue(session);
+    jest.mocked(callGatewayWrite).mockClear();
+    const gateway = jest
+      .mocked(callGateway)
+      .mockReset()
+      .mockRejectedValueOnce(new GatewayRequestError(503, 'test-outage'))
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure-test' });
+    const page = await OrderPage({
+      params: Promise.resolve({ id: ORDER_ID }),
+      searchParams: Promise.resolve({ ...Object.fromEntries(target.searchParams), ...overrides }),
+    });
+    const { children } = page.props as { children: ReactNode };
+    cleanup();
+    render(<>{children}</>);
+    expect(gateway.mock.calls.map(([request]) => [request.method ?? 'GET', request.path])).toEqual([
+      ['GET', `/v1/orders/${ORDER_ID}`],
+      ['GET', '/v1/wallets/provider/disclosure'],
+    ]);
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+    expect(issueOrderCommand).not.toHaveBeenCalled();
+    expect(document.querySelector('form, [id^="command-"], [name="orderQueue"]')).toBeNull();
+    expect(document.body).not.toHaveTextContent(ORDER_ID);
+    expect(document.body).not.toHaveTextContent(order.lines[0].productName);
+    expect(document.body).not.toHaveTextContent(formatMoney(order.totalAmountMinor));
+    expect(document.body).not.toHaveTextContent('سفارش پذیرفته شد.');
+    expect(backToQueue()).toBe('/orders');
+    return href(screen.getByRole('link', { name: 'تلاش دوباره برای مشاهدهٔ سفارش' }));
+  }
+
+  it.each([
+    ['SUPPLIER', 'CONFIRMED', 'FULFILL', 'ثبت تحویل'],
+    ['BUYER', 'AWAITING_RECEIPT_CONFIRMATION', 'CONFIRM_RECEIPT', 'تأیید دریافت'],
+  ] as const)(
+    'recovers the filtered %s queue through a detail outage',
+    async (role, status, command, name) => {
+      const current = { ...row(role, status), id: ORDER_ID, availableActions: [command] };
+      const cursor = row(role, status).id;
+      const original = pageHref(session, '/orders', { role, status, cursor });
+      const expected = `role=${role}&limit=${ORDERS_PER_PAGE}&status=${status}&cursor=${cursor}`;
+      await visit(original, expected, [current]);
+      const detail = href(screen.getByRole('link', { name: `سفارش ${ORDER_ID}` }));
+      const retry = await retryAfterOutage(href(screen.getByRole('link', { name })));
+      expect(retry).toBe(detail);
+      await followShortcut(retry, current);
+      const form = screen.getByRole<HTMLFormElement>('form', { name });
+      expect(new FormData(form).get('orderQueue')).toBeTruthy();
+      expect(backToQueue()).toBe(original);
+      await visit(backToQueue(), expected, [current]);
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+      expect(issueOrderCommand).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects the retry before reading a shared order after switching organizations', async () => {
+    const retry = await retryAfterOutage(source);
+    await expectRejected(Object.fromEntries(new URL(retry, 'http://portal.test').searchParams));
+  });
+
+  it.each([
+    { [CONTEXT_PARAM]: undefined },
+    { role: undefined },
+    { role: 'PLATFORM' },
+    { role: ['SUPPLIER', 'BUYER'] },
+    { status: 'UNKNOWN' },
+    { status: ['CONFIRMED', 'COMPLETED'] },
+    { cursor: ['ORD_PREV', 'ORD_OTHER'] },
+    { cursor: 'ORD_1&role=BUYER' },
+    { cursor: 'a'.repeat(65) },
+  ])('keeps only the organization tag for an invalid retry queue (%#)', async (invalid) => {
+    expect(await retryAfterOutage(source, invalid)).toBe(`${path}?ctx=${pageContext(session)}`);
+  });
+
+  it('drops flash, replay fields and arbitrary destinations even with a valid queue', async () => {
+    const url = flashHref(session, path, ORDER_ID, 'CONFIRM', {
+      ...queue,
+      [SUBMISSION_FIELD]: mintSubmissionId(session),
+      orderQueue: 'untrusted',
+      returnTo: '//foreign.test',
+    });
+    const retry = await retryAfterOutage(url);
+    expect(retry).toBe(source);
+    await followShortcut(retry, { ...order, availableActions: [] });
+    expect(document.body).not.toHaveTextContent('سفارش پذیرفته شد.');
+    expect(document.querySelector('[id^="command-"]')).toBeNull();
+    expect(backToQueue()).toBe(pageHref(session, '/orders', queue));
+  });
+
+  it('uses the verified supplier side and discards a buyer queue after retry', async () => {
+    const wrongSide = pageHref(session, path, { ...queue, role: 'BUYER' });
+    const retry = await retryAfterOutage(wrongSide);
+    expect(retry).toBe(wrongSide);
+    await followShortcut(retry, order);
+    expect(jest.mocked(callGateway).mock.calls[1][0].path).toContain('role=SUPPLIER');
+    expect(screen.getByRole('form', { name: 'ثبت تحویل' })).toBeVisible();
+    expect(backToQueue()).toBe('/orders');
+    expect(document.getElementsByName('orderQueue')).toHaveLength(0);
   });
 
   it.each([
@@ -533,8 +640,6 @@ describe('order detail organization context', () => {
     expect(backToQueue()).toBe('/orders');
     expect(screen.queryByText('سفارش پذیرفته شد.')).toBeNull();
   });
-
-  const source = pageHref(session, path, queue);
 
   it('keeps the queue through a same-key retry without confirming a refused or uncertain send', async () => {
     jest.mocked(currentSession).mockResolvedValue(session);
