@@ -53,12 +53,26 @@ function rankings(session: WebSession, id: string): string {
 
 type Check = UnconfirmedWriteState & { status?: 'PENDING' | 'UNAVAILABLE' };
 
+// Hydrated React forms can include the server-rendered action reference. Keep it
+// out of the signed-field checks and retry fingerprint, preserving duplicates.
+function evaluationFields(form: FormData): FormData {
+  const fields = new FormData();
+  for (const [name, value] of form) {
+    if (!/^\$ACTION_(?:KEY|REF_\d+|\d+:\d+)$/.test(name)) fields.append(name, value);
+  }
+  return fields;
+}
+
 export async function checkFinalization(previous: Check, form: FormData): Promise<Check> {
   // A read that cannot confirm rankings leaves the first send unresolved.
   // Browser state supplies display text only, never the authority or the outcome.
   const id = previous?.correlationId;
   const correlationId = typeof id === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(id) ? id : '-';
-  return { kind: 'UNCONFIRMED', correlationId, status: await readFinalization(form) };
+  return {
+    kind: 'UNCONFIRMED',
+    correlationId,
+    status: await readFinalization(evaluationFields(form)),
+  };
 }
 
 async function readFinalization(form: FormData): Promise<'PENDING' | 'UNAVAILABLE'> {
@@ -95,7 +109,7 @@ async function readFinalization(form: FormData): Promise<'PENDING' | 'UNAVAILABL
 export async function checkEvaluation(form: FormData): Promise<EvaluationCheck> {
   try {
     const session = await currentSession();
-    if (session) return await readEvaluationStatus(session, form);
+    if (session) return await readEvaluationStatus(session, evaluationFields(form));
   } catch {
     // Keep an uncertain submission unresolved even when the audited read fails.
   }
@@ -103,11 +117,11 @@ export async function checkEvaluation(form: FormData): Promise<EvaluationCheck> 
 }
 
 export async function submitEvaluation(previous: State | null, form: FormData): Promise<State> {
-  return submit(previous, form, false);
+  return submit(previous, evaluationFields(form), false);
 }
 
 export async function submitFinalization(previous: State | null, form: FormData): Promise<State> {
-  return submit(previous, form, true);
+  return submit(previous, evaluationFields(form), true);
 }
 
 async function submit(previous: State | null, form: FormData, finalize: boolean): Promise<State> {

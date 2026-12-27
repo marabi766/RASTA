@@ -422,19 +422,49 @@ describe('ApprovalCommand', () => {
     expect(h.state.receipts.get(key)?.body).toEqual(receipt);
   });
 
-  it('serializes competing final grants and replays only the winner', async () => {
+  it('refuses self-approval, serializes competing final grants and replays only the winner', async () => {
     const h = new Harness();
     await h.execute();
     const final = { ...target, currentStepOrder: 2 };
-    const decide = () => h.execute(grant, second, 'final-key', final);
+    const finalKey = 'final-key';
+    const selfApprove = () => h.execute(grant, requester, finalKey, final);
+    const before = h.state;
+    await expect(selfApprove()).rejects.toMatchObject({ status: 403 });
+    expect(h.refused).toHaveBeenCalledTimes(1);
+    expect(h.state).toBe(before);
+    expect(h.state.receipts.has(finalKey)).toBe(false);
+    expect(h.persist).not.toHaveBeenCalled();
+
+    const decide = () => h.execute(grant, second, finalKey, final);
     const [winner, other] = await Promise.allSettled([
       decide(),
       h.execute(grant, person('other'), 'other-key', final),
     ]);
-    expect(winner).toMatchObject({ status: 'fulfilled' });
+    const receipt = { approvalId: pending.id, stepOrder: 2, decision: 'APPROVED' };
+    expect(winner).toStrictEqual({ status: 'fulfilled', value: receipt });
     expect(other).toMatchObject({ status: 'rejected', reason: stale });
-    expect(await decide()).toEqual({ approvalId: pending.id, stepOrder: 2, decision: 'APPROVED' });
+    const committed = h.state;
+    await expect(selfApprove()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    expect(await decide()).toStrictEqual(receipt);
+    expect(h.state).toEqual(committed);
+    expect(h.state.round.status).toBe('CONSUMED');
+    const issued = h.state.audits.filter((row) => row.eventName === 'PURCHASE_ORDER_ISSUED');
+    expect(issued).toHaveLength(1);
     expect(h.persist).toHaveBeenCalledTimes(1);
+    expect(h.persist.mock.calls[0]).toEqual(
+      expect.arrayContaining([
+        issued[0]!.partitionKey,
+        buyer,
+        pending.id,
+        identity.rfqId,
+        identity.quotationId,
+        supplier,
+        selection.quantity,
+        BigInt(opened.content.unitPriceMinor),
+        BigInt(threshold),
+        second.userId,
+      ]),
+    );
     expect(h.state.receipts.size).toBe(2);
     expect(h.state.audits).toHaveLength(3);
   });

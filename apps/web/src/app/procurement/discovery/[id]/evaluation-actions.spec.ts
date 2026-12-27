@@ -163,6 +163,7 @@ describe('audited evaluation after a lost response', () => {
     const fields = forms?.get(quotationId);
     if (!fields) throw new Error('Expected signed evaluator form');
     const write = new FormData();
+    addActionReference(write);
     write.set('csrf', fields.csrfToken);
     write.set('baseline', fields.baseline);
     write.set('decision', decision);
@@ -195,6 +196,7 @@ describe('audited evaluation after a lost response', () => {
     'reports only own revision from %i to %i without attributing another edit',
     async (before, revision, status) => {
       const { data } = await lostDecision('SCORED', before);
+      addActionReference(data);
       answer(target);
       answer(snapshot(revision));
       expect(await checkEvaluation(data)).toEqual({ status, revision });
@@ -373,6 +375,13 @@ describe('audited evaluation after a lost response', () => {
   });
 });
 
+function addActionReference(data: FormData): void {
+  data.append('$ACTION_REF_3', '');
+  data.append('$ACTION_3:0', 'reference');
+  data.append('$ACTION_3:1', 'arguments');
+  data.append('$ACTION_KEY', 'action');
+}
+
 function form(): FormData {
   const fields = mintFinalization(buyer, rfq, matrix)!;
   const data = new FormData();
@@ -381,8 +390,33 @@ function form(): FormData {
   return data;
 }
 
+it('keeps strict application fields on hydrated finalization forms', async () => {
+  for (const [field, value] of [
+    ['csrf', 'bad'],
+    ['baseline', 'forged'],
+    ['confirm', 'no'],
+    ['quotationId', 'extra'],
+    ['$ACTION_unknown', 'extra'],
+  ] as const) {
+    const data = form();
+    addActionReference(data);
+    data.set('confirm', 'freeze');
+    data.set(field, value);
+    expect(await submitFinalization(null, data)).toEqual({ kind: 'RELOAD' });
+  }
+  for (const field of ['csrf', 'baseline', 'confirm']) {
+    const data = form();
+    addActionReference(data);
+    data.set('confirm', 'freeze');
+    data.append(field, data.get(field)!);
+    expect(await submitFinalization(null, data)).toEqual({ kind: 'RELOAD' });
+  }
+  expect(gateway).not.toHaveBeenCalled();
+});
+
 it('recovers a lost reply through buyer reads alone, even after pending and an outage', async () => {
   const data = form();
+  addActionReference(data);
   data.set('confirm', 'freeze');
   gateway.mockRejectedValueOnce(new Error('lost response'));
   const state = await submitFinalization(null, data);
