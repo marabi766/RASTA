@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { registry } from '@rasta/observability';
 import { InternalTokenService, tryGetContext } from '@rasta/nest-common';
 import type { NotificationIntent } from '../generated/prisma';
+import { reservationNotices } from '../../test/funds-held';
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { settlementNotices } from '../../test/settlement-completed';
 import {
@@ -425,6 +426,44 @@ describe('ResolutionWorker', () => {
     ]);
   });
 
+  it.each(reservationNotices)(
+    'rechecks wallet access after a failed $referenceType directory lookup',
+    async ({ createEvent, title, body, actionPath }) => {
+      const event = createEvent('ORG-ONE');
+      const decision = decideIntake(
+        event,
+        { topic: 'rasta.economic.v1', partition: 0 },
+        RULES_BY_EVENT,
+      );
+      if (decision.kind !== 'INTENT') throw new Error('Expected a reservation');
+      const row = intent(decision.intent);
+      const repo = fakeRepository([row]);
+      const admin = { userId: 'USR-ADMIN', role: 'ORGANIZATION_ADMIN', email: null };
+      const directory = port(async () => ({ recipients: [admin], truncated: false }));
+      const resolve = jest
+        .spyOn(directory, 'resolve')
+        .mockRejectedValueOnce(new RecipientResolutionError('UNREACHABLE', 'down'));
+      const worker = new ResolutionWorker(repo.repository, directory, options, silent());
+      await worker.tick();
+      expect(repo.dispatched).toEqual([]);
+      expect(repo.deferred).toMatchObject([{ id: row.id, errorClass: 'UNREACHABLE' }]);
+      repo.claimed.push({ ...row, resolutionAttempts: 1 });
+      await worker.tick();
+      expect(resolve).toHaveBeenCalledTimes(2);
+      for (const [query] of resolve.mock.calls) {
+        expect(query).toMatchObject({
+          organizationId: 'ORG-ONE',
+          fresh: true,
+          roles: ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'],
+          excludedRoles: ['AUDITOR'],
+        });
+      }
+      expect(repo.dispatched).toMatchObject([
+        { recipients: [admin], rendered: { title, body, actionPath }, emailTemplate: null },
+      ]);
+    },
+  );
+
   it.each(settlementNotices)(
     'filters auditors and inactive members before limiting $ruleKey recipients',
     async ({ ruleKey, title, body }) => {
@@ -448,7 +487,7 @@ describe('ResolutionWorker', () => {
     },
   );
 
-  it.each(settlementNotices)(
+  it.each([...settlementNotices, { ruleKey: 'funds.held' }])(
     'suppresses $ruleKey for unauthorized and conflicting directory rows',
     async ({ ruleKey }) => {
       const notice = intent({ ruleKey, contextData: {} });

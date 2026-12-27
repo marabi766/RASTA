@@ -1676,7 +1676,7 @@ const walletTemplate = {
 } as const;
 
 const HOLD_PREFIX = 'HLD_';
-const fundsReleasedPayload = z.object({
+const walletHoldPayload = z.object({
   holdId: z
     .string()
     .startsWith(HOLD_PREFIX)
@@ -1687,27 +1687,65 @@ const fundsReleasedPayload = z.object({
   reference: referenceId().min(1),
   amountMinor: minorUnits.refine((amount) => amount > 0n),
   currency: currencySchema,
+});
+type WalletHold = z.infer<typeof walletHoldPayload>;
+
+// A transaction can have several holds. Only changes to the same hold share a stale-event fence.
+const walletHoldScope = {
+  ...privateFinanceScope,
+  subjectType: 'WalletHold',
+  organizationId: ({ organizationId }: WalletHold): string => organizationId,
+  sourceIdentity: ({ holdId, transactionId }: WalletHold) => ({
+    aggregateId: holdId,
+    streamKey: transactionId,
+    requireSequence: true,
+  }),
+  subjectId: ({ organizationId, holdId }: WalletHold): string =>
+    financialSubjectId(organizationId, holdId),
+  severity: 'INFO',
+} as const;
+
+const refundReference = prefixedIdSchema(ID_PREFIXES.payment);
+const fundsHeldPayload = walletHoldPayload
+  .extend({
+    referenceType: z.enum(['TRANSACTION', 'PAYMENT_REFUND']),
+    heldAt: z.iso.datetime(),
+  })
+  .refine(
+    ({ referenceType, reference, transactionId }) =>
+      referenceType === 'TRANSACTION'
+        ? reference === transactionId
+        : refundReference.safeParse(reference).success,
+    { path: ['reference'] },
+  );
+
+export const FUNDS_HELD_RULE: NotificationRule<z.infer<typeof fundsHeldPayload>> = {
+  ...walletHoldScope,
+  ruleKey: 'funds.held',
+  eventName: 'FUNDS_HELD',
+  payloadSchema: fundsHeldPayload,
+  dedupeBucket: () => 'held',
+  contextAllowlist: [],
+  template: {
+    ...walletTemplate,
+    key: 'funds.held.in-app',
+    title: 'وجه در کیف پول سازمان رزرو شد',
+    body: 'این رزرو به معنای پرداخت یا تسویه نیست. جزئیات را در کیف پول سازمان ببینید.',
+  },
+};
+
+const fundsReleasedPayload = walletHoldPayload.extend({
   resolution: z.enum(['RELEASED', 'REFUNDED']),
   resolvedAt: z.iso.datetime(),
 });
 
 export const FUNDS_RELEASED_RULE: NotificationRule<z.infer<typeof fundsReleasedPayload>> = {
-  ...privateFinanceScope,
+  ...walletHoldScope,
   ruleKey: 'funds.released',
   eventName: 'FUNDS_RELEASED',
-  subjectType: 'WalletHold',
   payloadSchema: fundsReleasedPayload,
-  organizationId: ({ organizationId }) => organizationId,
-  sourceIdentity: ({ holdId, transactionId }) => ({
-    aggregateId: holdId,
-    streamKey: transactionId,
-    requireSequence: true,
-  }),
-  // Holds on one transaction share a stream, but each hold resolves only once.
-  subjectId: ({ organizationId, holdId }) => financialSubjectId(organizationId, holdId),
   dedupeBucket: () => 'resolved',
   contextAllowlist: ['resolution'],
-  severity: 'INFO',
   template: {
     ...walletTemplate,
     key: 'funds.released.in-app',
@@ -1961,6 +1999,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
   [SETTLEMENT_COMPLETED_RULE.eventName, SETTLEMENT_COMPLETED_RULE as NotificationRule],
   [SETTLEMENT_REFUSED_RULE.eventName, SETTLEMENT_REFUSED_RULE as NotificationRule],
+  [FUNDS_HELD_RULE.eventName, FUNDS_HELD_RULE as NotificationRule],
   [FUNDS_RELEASED_RULE.eventName, FUNDS_RELEASED_RULE as NotificationRule],
   [PAYMENT_AUTHORIZED_RULE.eventName, PAYMENT_AUTHORIZED_RULE as NotificationRule],
   [PAYMENT_COMPLETED_RULE.eventName, PAYMENT_COMPLETED_RULE as NotificationRule],

@@ -3,6 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
+import { fundsHeld, reservationNotices } from '../../test/funds-held';
 import { fundsReleased, holdNotices } from '../../test/funds-released';
 import { claimNotices } from '../../test/insurance-claim-opened';
 import { insuranceRecorded } from '../../test/insurance-recorded';
@@ -296,10 +297,11 @@ describe('notification dedupe window', () => {
 
   const payerEvents = [
     ...settlementNotices.map(({ createEvent }) => createEvent('ORG-ONE', 'ORG-TWO')),
+    ...reservationNotices.map(({ createEvent }) => createEvent('ORG-ONE')),
     fundsReleased('ORG-ONE', 'REFUNDED'),
     paymentAuthorized('ORG-ONE'),
   ];
-  it.each(payerEvents)('stores one $eventName intent across both replay forms', async (event) => {
+  it.each(payerEvents)('keeps one $eventName intent on both replays ($#)', async (event) => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
@@ -318,6 +320,69 @@ describe('notification dedupe window', () => {
           .prepare('SELECT subject_id FROM notification_intent WHERE organization_id = ?')
           .all('ORG-ONE'),
       ).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('discards a late reservation only for the hold that was already released', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { repository } = dedupeRepository(db, () => start);
+      const transactionId = 'TXN_' + ulid();
+      const held = fundsHeld('ORG-ONE', 'TRANSACTION', transactionId);
+      const released = fundsReleased('ORG-ONE', 'RELEASED', transactionId);
+      released.aggregateId = held.aggregateId;
+      released.payload.holdId = held.aggregateId;
+      released.payload.walletId = held.payload.walletId!;
+      expect(await ingestFinance(repository, released)).toBe('CREATED');
+      expect(await ingestFinance(repository, held)).toBe('DISCARDED_STALE');
+      const other = fundsHeld('ORG-ONE', 'PAYMENT_REFUND', transactionId);
+      expect(await ingestFinance(repository, other)).toBe('CREATED');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('retries a rolled-back wallet receipt without duplicating the related order notice', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const unavailable = new Error('Temporary write failure');
+      const persist = jest
+        .fn((row: Prisma.NotificationIntentCreateInput) => row)
+        .mockImplementationOnce(() => {
+          throw unavailable;
+        });
+      const { repository } = dedupeRepository(db, () => start, persist);
+      const consumer = partsConsumer(repository);
+      const order = orderFundsHolds[0]!.makeEvent('ORG-ONE', 'ORG-TWO');
+      const held = fundsHeld('ORG-ONE', 'TRANSACTION', String(order.payload.transactionId));
+      const marketplace = { topic: 'rasta.marketplace.v1', partition: 0 };
+      const retry = { ...economicSource, topic: economicSource.topic + '.retry' };
+      const stored = db.prepare('SELECT id FROM notification_intent WHERE organization_id = ?');
+      await expect(consumer.handle(held, economicSource)).rejects.toBe(unavailable);
+      expect(stored.all('ORG-ONE')).toHaveLength(0);
+      await expect(consumer.handle(order, marketplace)).resolves.toBeUndefined();
+      await expect(consumer.handle(held, retry)).resolves.toBeUndefined();
+      for (const [event, source] of [
+        [order, marketplace],
+        [held, economicSource],
+      ] as const) {
+        await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle({ ...event, eventId: ulid() }, source)).resolves.toBe(
+          'SKIPPED',
+        );
+      }
+      expect(stored.all('ORG-ONE')).toHaveLength(2);
+      const committed = persist.mock.results.filter(({ type }) => type === 'return');
+      expect(committed.map(({ value }) => value)).toMatchObject([
+        {
+          organizationId: 'ORG-ONE',
+          ruleKey: 'order.funds-held',
+          contextData: { orderId: order.aggregateId, status: 'FUNDS_HELD' },
+        },
+        { organizationId: 'ORG-ONE', ruleKey: 'funds.held', sourceTopic: economicSource.topic },
+      ]);
     } finally {
       db.close();
     }
@@ -455,19 +520,23 @@ describe('notification dedupe window', () => {
     }
   });
 
+  function partsConsumer(repository: NotificationRepository): DispatcherConsumer {
+    return new DispatcherConsumer(
+      () => {
+        throw new Error('Unexpected broker access');
+      },
+      repository,
+      1,
+      { info: jest.fn(), warn: jest.fn(), debug: jest.fn(), error: jest.fn() },
+      financeRules,
+    );
+  }
+
   it('keeps one notice per recorded payment transition and discards late pending retries per tenant', async () => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
-      const consumer = new DispatcherConsumer(
-        () => {
-          throw new Error('Unexpected broker access');
-        },
-        repository,
-        1,
-        { info: jest.fn(), warn: jest.fn(), debug: jest.fn(), error: jest.fn() },
-        rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
-      );
+      const consumer = partsConsumer(repository);
       const economic = { topic: 'rasta.economic.v1', partition: 0 };
       const retry = { ...economic, topic: economic.topic + '.retry' };
       const a = refundEvents('org-a', 'PAY_1');
@@ -1084,9 +1153,10 @@ describe('notification dispatch transaction', () => {
 
   const financeNotices = [
     ...settlementNotices.map((notice) => ({ ...notice, actionPath: null })),
+    ...reservationNotices,
     ...holdNotices,
   ];
-  it.each(financeNotices)('dispatches $title once to an opted-in reader', async (notice) => {
+  it.each(financeNotices)('dispatches $title once to opted-in readers ($#)', async (notice) => {
     const h = fixture();
     const event = notice.createEvent('ORG-ONE', 'ORG-TWO');
     const decision = decideIntake(event, economicSource, financeRules);
@@ -1889,6 +1959,7 @@ describe('provincial notification claims', () => {
   const financeKeys = [
     'settlement.completed',
     'settlement.refused',
+    'funds.held',
     'funds.released',
     'payment.authorized',
     'payment.completed',
