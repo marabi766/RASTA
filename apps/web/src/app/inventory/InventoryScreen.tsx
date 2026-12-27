@@ -1,4 +1,5 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
+import { readStockFocus } from '@/app/marketplace/offers/stock-focus';
 import { SELLER_OFFERS } from '@/app/nav';
 import Link from 'next/link';
 import type { ReactElement } from 'react';
@@ -69,6 +70,8 @@ export interface InventoryQuery {
   readonly warehouse?: string;
   /** One shared stock balance across all offers for this product. */
   readonly productId?: string;
+  /** Opaque seller selection, checked against this session and product by the page. */
+  readonly stockFocus?: string;
   /** Paging of the warehouse list. */
   readonly warehouseCursor?: string;
   /** Paging of the stock of the chosen warehouse. */
@@ -133,6 +136,9 @@ export function inventoryHref(
   const params = new URLSearchParams();
   if (merged.warehouse) params.set('warehouse', merged.warehouse);
   if (merged.productId) params.set('productId', merged.productId);
+  if (merged.stockFocus && merged.productId && merged.productId === query.productId) {
+    params.set('stockFocus', merged.stockFocus);
+  }
   if (merged.warehouseCursor) params.set('wcursor', merged.warehouseCursor);
   if (merged.cursor && !merged.productId && !query.productId) params.set('cursor', merged.cursor);
   if (merged.movementCursor) params.set('mcursor', merged.movementCursor);
@@ -144,6 +150,14 @@ export function inventoryHref(
 
 const RETRYABLE_CLIENT_STATUSES = new Set([408, 429]);
 const SERVER_ERROR_RANGE = { min: 500, max: 599 } as const;
+const HTTP_UNAUTHORIZED = 401;
+
+function accessDenied(result?: ReadResult<unknown> | null): boolean {
+  return (
+    result?.kind === 'FORBIDDEN' ||
+    (result?.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED)
+  );
+}
 
 function isTransientWarehouseFailure(result: ReadResult<unknown>): boolean {
   return (
@@ -173,16 +187,18 @@ function hasOfferTarget(selection: InventorySelection | null, productId?: string
 function OfferManagementLink({
   context,
   productId,
-}: InContext<{ productId: string }>): ReactElement | null {
+  stockFocus,
+}: InContext<{ productId: string; stockFocus?: string }>): ReactElement | null {
   if (!sellerProductFilter.safeParse(productId).success) return null;
   return (
     <Link
       className="mt-1 block w-fit font-medium underline"
-      href={contextHref(context, SELLER_OFFERS, { productId })}
-      aria-label={`مدیریت پیشنهادهای فروش برای ${productId}`}
+      href={contextHref(context, SELLER_OFFERS, stockFocus ? { stockFocus } : { productId })}
+      aria-label={stockFocus ? undefined : `مدیریت پیشنهادهای فروش برای ${productId}`}
       prefetch={false}
+      referrerPolicy="no-referrer"
     >
-      مدیریت پیشنهادهای فروش
+      {stockFocus ? 'بازگشت به پیشنهاد انتخاب‌شده' : 'مدیریت پیشنهادهای فروش'}
     </Link>
   );
 }
@@ -192,7 +208,8 @@ function OfferManagementLink({
 export function InventoryScreen(props: InventoryScreenProps): ReactElement | Promise<ReactElement> {
   if (
     typeof window === 'undefined' &&
-    hasOfferTarget(visibleSelection(props), props.query.productId)
+    (props.query.stockFocus !== undefined ||
+      hasOfferTarget(visibleSelection(props), props.query.productId))
   ) {
     return currentSession().then((session) => inventoryView(props, session));
   }
@@ -204,11 +221,23 @@ export function inventoryView(
   session: WebSession | null,
 ): ReactElement {
   const { warehouses, query, shipments = null, shipmentSides = [], write } = props;
+  if (
+    query.stockFocus !== undefined &&
+    (!session ||
+      pageContext(session) !== query.context ||
+      !query.productId ||
+      readStockFocus(session, query.stockFocus)?.productId !== query.productId ||
+      accessDenied(warehouses) ||
+      accessDenied(props.selection?.warehouse) ||
+      accessDenied(props.selection?.stock))
+  )
+    return <NoAccessState />;
   const selection = visibleSelection(props);
   const roles = session && sessionWriteRoles(session);
+  const choosingWarehouse = query.stockFocus && !query.warehouse && warehouses.kind === 'OK';
   const canManageOffers = Boolean(
     session &&
-    hasOfferTarget(selection, query.productId) &&
+    (choosingWarehouse || hasOfferTarget(selection, query.productId)) &&
     roles &&
     !roles.includes(OVERSIGHT_ROLE) &&
     hasSellerRole(roles) &&
@@ -231,7 +260,11 @@ export function inventoryView(
               موجودی محصول بین همهٔ پیشنهادهای فروش آن مشترک است.
             </p>
             {canManageOffers ? (
-              <OfferManagementLink context={query.context} productId={query.productId} />
+              <OfferManagementLink
+                context={query.context}
+                productId={query.productId}
+                stockFocus={query.stockFocus}
+              />
             ) : null}
           </div>
           <ButtonLink tone="secondary" href={inventoryHref(query, { productId: undefined })}>
@@ -252,7 +285,11 @@ export function inventoryView(
         <MovementsSection result={selection.movements} query={query} />
       ) : null}
       {shipments ? (
-        <ShipmentsSection result={shipments} query={query} sides={shipmentSides} />
+        <ShipmentsSection
+          result={shipments}
+          query={{ ...query, stockFocus: undefined }}
+          sides={shipmentSides}
+        />
       ) : null}
     </div>
   );
@@ -260,7 +297,7 @@ export function inventoryView(
 
 function WarehouseReadError({
   failure,
-  query: { context, warehouse, productId, warehouseCursor, shipmentSide },
+  query: { context, warehouse, productId, stockFocus, warehouseCursor, shipmentSide },
   scope,
 }: {
   failure: Extract<ReadResult<unknown>, { kind: 'UNAVAILABLE' | 'MALFORMED' }>;
@@ -280,7 +317,7 @@ function WarehouseReadError({
 
   // Retry only this read's selection, without stale row cursors or command state.
   const href = inventoryHref(
-    { context, productId, warehouseCursor, shipmentSide },
+    { context, productId, stockFocus, warehouseCursor, shipmentSide },
     { warehouse: selected ? warehouse : undefined },
   );
   return (
@@ -753,7 +790,7 @@ function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<In
 }
 
 function StockRecoveryLink({
-  query: { context, warehouse, productId, shipmentSide },
+  query: { context, warehouse, productId, stockFocus, shipmentSide },
   action,
 }: {
   query: InContext<InventoryQuery>;
@@ -765,7 +802,7 @@ function StockRecoveryLink({
 
   // Start a fresh GET without replaying paging positions or a command confirmation.
   const href = inventoryHref(
-    { context, productId, shipmentSide },
+    { context, productId, stockFocus, shipmentSide },
     { warehouse: action === 'retry' ? warehouse : undefined },
   );
   return (

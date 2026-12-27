@@ -240,7 +240,7 @@ export default async function SellerOffersPage({
   if (!session) redirect('/login?returnTo=/marketplace/offers');
 
   const params = await pageParams(session, searchParams);
-  if (params.focus !== undefined || params.resume !== undefined)
+  if (params.focus !== undefined || params.stockFocus !== undefined || params.resume !== undefined)
     return focusedOffer(session, params);
   const { cursor } = params;
   const result = await listSellerOffers(

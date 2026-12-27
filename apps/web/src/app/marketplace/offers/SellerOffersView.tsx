@@ -4,13 +4,9 @@ import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatMoney, groupDigits, toPersianDigits } from '@/lib/format';
-import { PRODUCT_ID_PATTERN } from '@/lib/inventory-commands';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
-import { webServerEnv } from '@/server/env';
-import { inventoryReadAccess } from '@/server/inventory-access';
 import type { CatalogueChoice } from '@/server/marketplace';
 import { pageHref, type PageParams } from '@/server/page-context';
-import { provincePageEnabled } from '@/server/province';
 import {
   findSavedOffer,
   readSavedOfferLink,
@@ -21,7 +17,7 @@ import {
   type SellerProduct,
 } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
-import { actingScope, sessionAuthority } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import {
   Alert,
   AppShell,
@@ -37,8 +33,10 @@ import {
   TopBar,
 } from '@/ui';
 import { OfferForm } from './OfferForm';
+import { mintStockFocus, mintStockResume, readStockFocus, readStockResume } from './stock-focus';
 
 const CONTINUATION_PATH = '/marketplace/offers/continue';
+const HTTP_UNAUTHORIZED = 401;
 
 export const STATUS_LABELS: Record<NonNullable<SellerOfferFilters['status']>, string> = {
   LOW_STOCK: 'کمبود موجودی',
@@ -97,6 +95,26 @@ export function ProductLabel({
   );
 }
 
+function stockCheckLink(
+  session: WebSession,
+  offer: SellerOffer,
+  filters: SellerOfferFilters,
+): ReactElement | null {
+  const stockFocus = mintStockFocus(session, offer, filters);
+  if (!stockFocus) return null;
+  return (
+    <Link
+      href={pageHref(session, '/inventory', { productId: offer.productId, stockFocus })}
+      prefetch={false}
+      referrerPolicy="no-referrer"
+      aria-label={`بررسی موجودی انبار برای ${offer.productId}`}
+      className="mt-1 inline-block font-medium text-accent-on-surface underline"
+    >
+      بررسی موجودی انبار
+    </Link>
+  );
+}
+
 export function OffersTable({
   session,
   offers,
@@ -109,11 +127,6 @@ export function OffersTable({
   filters: SellerOfferFilters;
 }): ReactElement {
   const productsById = new Map(products?.map((product) => [product.id, product]));
-  const authority = offers.some(isLowStock) ? sessionAuthority(session) : null;
-  const canCheckStock =
-    authority?.organizationId &&
-    provincePageEnabled('/inventory') &&
-    inventoryReadAccess(authority.roles, webServerEnv()).origin;
   return (
     <TableScroll label="پیشنهادهای فروش سازمان">
       <table className="w-full border-collapse text-sm">
@@ -162,16 +175,7 @@ export function OffersTable({
                     واحد
                   </span>
                 )}
-                {isLowStock(offer) && canCheckStock && PRODUCT_ID_PATTERN.test(offer.productId) && (
-                  <Link
-                    href={pageHref(session, '/inventory', { productId: offer.productId })}
-                    prefetch={false}
-                    aria-label={`بررسی موجودی انبار برای ${offer.productId}`}
-                    className="mt-1 inline-block font-medium text-accent-on-surface underline"
-                  >
-                    بررسی موجودی انبار
-                  </Link>
-                )}
+                {stockCheckLink(session, offer, filters)}
               </td>
               <td className="p-3 align-top">
                 {offer.status === 'SUSPENDED' && (
@@ -227,19 +231,30 @@ export function sellerShell(
 
 export async function focusedOffer(
   session: WebSession,
-  { focus, resume }: PageParams,
+  { focus, stockFocus, resume }: PageParams,
 ): Promise<ReactElement> {
-  const saved = readSavedOfferLink(session, focus);
-  if (!saved || typeof focus !== 'string' || Array.isArray(resume))
+  const fromStock = stockFocus !== undefined;
+  const token = fromStock ? stockFocus : focus;
+  if (typeof token !== 'string' || (fromStock && focus !== undefined) || Array.isArray(resume))
     return sellerShell(session, null, <NoAccessState />);
-  const result = await findSavedOffer(session, saved, resume);
-  if (result.kind === 'FORBIDDEN') return sellerShell(session, null, <NoAccessState />);
+  const selected = fromStock ? readStockFocus(session, token) : readSavedOfferLink(session, token);
+  const cursor = fromStock && resume !== undefined ? readStockResume(session, resume) : resume;
+  if (!selected || cursor === null) return sellerShell(session, null, <NoAccessState />);
+  const position = fromStock ? { stockFocus: token } : { focus: token };
+  const label = fromStock ? 'پیشنهاد انتخاب‌شده' : 'پیشنهاد ذخیره‌شده';
+  const result = await findSavedOffer(session, selected, cursor);
+  if (
+    result.kind === 'FORBIDDEN' ||
+    (result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED)
+  ) {
+    return sellerShell(session, null, <NoAccessState />);
+  }
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
   return sellerShell(
     session,
     mode,
-    <Section headingId="seller-offers" title="پیشنهاد ذخیره‌شده">
-      <ButtonLink href={pageHref(session, '/marketplace/offers', saved.filters)} tone="quiet">
+    <Section headingId="seller-offers" title={label}>
+      <ButtonLink href={pageHref(session, '/marketplace/offers', selected.filters)} tone="quiet">
         بازگشت به فهرست پیشنهادها
       </ButtonLink>
       {result.kind === 'OK' ? (
@@ -247,7 +262,7 @@ export async function focusedOffer(
           session={session}
           offers={result.data.items}
           products={result.data.products}
-          filters={saved.filters}
+          filters={selected.filters}
         />
       ) : result.kind === 'MORE' ? (
         <Alert
@@ -255,19 +270,23 @@ export async function focusedOffer(
           title="هنوز همهٔ نتایج بررسی نشده‌اند"
           actions={
             <ButtonLink
-              href={pageHref(session, CONTINUATION_PATH, { focus, resume: result.resume })}
+              href={pageHref(session, CONTINUATION_PATH, {
+                ...position,
+                resume: fromStock ? mintStockResume(session, result.resume) : result.resume,
+              })}
               rel="next"
               tone="secondary"
             >
-              ادامهٔ جست‌وجوی پیشنهاد ذخیره‌شده
+              ادامهٔ جست‌وجوی {label}
             </ButtonLink>
           }
         >
-          جست‌وجو را در صفحه‌های بعد ادامه دهید. نیازی به ثبت دوبارهٔ پیشنهاد نیست.
+          جست‌وجو را در صفحه‌های بعد ادامه دهید.
+          {!fromStock && ' نیازی به ثبت دوبارهٔ پیشنهاد نیست.'}
         </Alert>
       ) : result.kind === 'INVALID_CURSOR' ? (
         <Alert tone="warning" title="ادامهٔ جست‌وجو ممکن نشد">
-          <ButtonLink href={pageHref(session, '/marketplace/offers', { focus })} tone="quiet">
+          <ButtonLink href={pageHref(session, '/marketplace/offers', position)} tone="quiet">
             جست‌وجو از ابتدا
           </ButtonLink>
         </Alert>
@@ -280,11 +299,11 @@ export async function focusedOffer(
                 href={pageHref(
                   session,
                   resume === undefined ? '/marketplace/offers' : CONTINUATION_PATH,
-                  { focus, resume },
+                  { ...position, resume },
                 )}
                 tone="secondary"
               >
-                جست‌وجوی دوبارهٔ پیشنهاد ذخیره‌شده
+                جست‌وجوی دوبارهٔ {label}
               </ButtonLink>
             ) : undefined
           }
@@ -292,7 +311,7 @@ export async function focusedOffer(
           code={result.kind === 'MALFORMED' ? 'CONTRACT_MISMATCH' : `UPSTREAM_${result.status}`}
         />
       ) : (
-        <Alert tone="warning" title="نمایش پیشنهاد ذخیره‌شده ممکن نشد">
+        <Alert tone="warning" title={`نمایش ${label} ممکن نشد`}>
           {result.kind === 'NOT_FOUND'
             ? 'این پیشنهاد در نتایج فعلی پیدا نشد.'
             : 'به فهرست پیشنهادها برگردید و دوباره جست‌وجو کنید.'}

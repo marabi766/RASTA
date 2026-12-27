@@ -90,6 +90,7 @@ function linkParams(
   )?.[1];
   if (!href) throw new Error(`Missing seller link for ${label}`);
   const url = new URL(href.replaceAll('&amp;', '&'), 'http://gateway.test');
+  expect(url.origin).toBe('http://gateway.test');
   expect(url.pathname).toBe(pathname);
   return Object.fromEntries(url.searchParams);
 }
@@ -494,8 +495,19 @@ it.each([draft, published, { ...suspended, id: 'OFR_FOREIGN', supplierOrganizati
 
 const lowStock = { ...published, productId: 'PRD_' + '0'.repeat(26) };
 const stockLabel = 'بررسی موجودی انبار';
+const stockReturnLabel = 'بازگشت به پیشنهاد انتخاب‌شده';
+const reader: WebSession = {
+  ...session,
+  accessToken: actingAccessToken('ORG_B', [], {
+    org_ids: ['ORG_A', 'ORG_B'],
+    org_roles: ['ORG_A:SUPPLIER', 'ORG_A:OPERATOR', 'ORG_B:SUPPLIER', 'ORG_B:OPERATOR'],
+  }),
+};
 
-async function openInventory(active: WebSession, params: Record<string, string>): Promise<string> {
+async function openInventory(
+  active: WebSession,
+  params: Record<string, string | string[] | undefined>,
+): Promise<string> {
   jest.mocked(currentSession).mockResolvedValue(active);
   const page = await InventoryPage({ searchParams: Promise.resolve(params) });
   const { children } = page.props as {
@@ -506,26 +518,21 @@ async function openInventory(active: WebSession, params: Record<string, string>)
   return renderToStaticMarkup(await InventoryScreen(screen.props));
 }
 
+const stockWarehouse = {
+  id: 'WHS_' + '0'.repeat(26),
+  organizationId: 'ORG_A',
+  name: 'انبار مرکزی',
+  createdAt: draft.revision,
+};
+
 it('opens each low-stock product through warehouse selection without editing either offer', async () => {
-  const reader = {
-    ...session,
-    accessToken: actingAccessToken('ORG_B', [], {
-      org_ids: ['ORG_A', 'ORG_B'],
-      org_roles: ['ORG_A:SUPPLIER', 'ORG_A:OPERATOR', 'ORG_B:SUPPLIER', 'ORG_B:OPERATOR'],
-    }),
-  };
   const other = {
     ...published,
     id: 'OFR_OTHER',
     productId: 'PRD_' + '1'.repeat(26),
     availableQuantity: 2,
   };
-  const warehouse = {
-    id: 'WHS_' + '0'.repeat(26),
-    organizationId: 'ORG_A',
-    name: 'انبار مرکزی',
-    createdAt: draft.revision,
-  };
+  const warehouse = stockWarehouse;
   const calls = jest
     .mocked(fetch)
     .mockResolvedValueOnce(response({ items: [lowStock, other], nextCursor: null }))
@@ -571,9 +578,16 @@ it('opens each low-stock product through warehouse selection without editing eit
     const row = html.split('</tr>').find((part) => part.includes(offer.id))!;
     expect(row).toMatch(new RegExp(`name="availableQuantity"[^>]*value="${quantity}"`));
     const params = linkParams(row, stockLabel, '/inventory');
-    expect(params).toEqual(boundQuery(reader, { productId: offer.productId }));
+    expect(params.stockFocus).toBeTruthy();
+    expect(params).toEqual(
+      boundQuery(reader, { productId: offer.productId, stockFocus: params.stockFocus }),
+    );
     const list = await openInventory(reader, params);
     expect(list).toContain('انبار را انتخاب کنید.');
+    expect(linkParams(list, stockReturnLabel)).toEqual(
+      boundQuery(reader, { stockFocus: params.stockFocus }),
+    );
+    expect(list).not.toContain(offer.id);
     expect(stockReads()).toHaveLength(selected.length);
     const href = list.match(/href="(\/inventory\?[^"]*warehouse=[^"]+)"/)?.[1];
     expect(href).toBeDefined();
@@ -588,6 +602,35 @@ it('opens each low-stock product through warehouse selection without editing eit
     expect(stock.split('<tbody>')[1]).toContain(offer.productId);
     expect(stock).toContain('>۹<');
     expect(stock).not.toContain(excluded.productId);
+    expect(linkParams(stock, 'خروجی', '/inventory')).toEqual(
+      boundQuery(reader, { warehouse: warehouse.id, productId: offer.productId, side: 'origin' }),
+    );
+    expect(linkParams(stock, 'حذف فیلتر محصول', '/inventory')).not.toHaveProperty('stockFocus');
+    const back = linkParams(stock, stockReturnLabel);
+    expect(back).toEqual(boundQuery(reader, { stockFocus: params.stockFocus }));
+    calls
+      .mockResolvedValueOnce(
+        response({
+          items: [
+            { ...offer, id: 'OFR_NEAR' },
+            { ...offer, version: 2, revision: nextRevision, availableQuantity: 9 },
+          ],
+          nextCursor: null,
+        }),
+      )
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const returned = await renderPage(reader, {
+      ...back,
+      status: 'DRAFT',
+      returnTo: 'https://invalid.test',
+    });
+    expect(returned.html).toContain(offer.id);
+    expect(returned.html).toMatch(/name="availableQuantity"[^>]*value="۹"/);
+    expect(returned.html).not.toContain('invalid.test');
+    expect(returned.html).not.toMatch(/OFR_NEAR|ذخیره‌شده|کمتر از حداقل سفارش/);
+    expect(linkParams(returned.html, 'بازگشت به فهرست پیشنهادها')).toEqual(
+      boundQuery(reader, { status: 'LOW_STOCK' }),
+    );
   }
   for (const [, init] of calls.mock.calls) {
     expect(init?.method).toBe('GET');
@@ -596,6 +639,205 @@ it('opens each low-stock product through warehouse selection without editing eit
   const switched = await openInventory({ ...reader, organizationId: 'ORG_B' }, selected[0]!);
   expect(switched).not.toMatch(/PRD_|WHS_|انبار مرکزی/);
   expect(stockReads()).toHaveLength(2);
+});
+
+const stockFilters = { status: 'LOW_STOCK', offerQ: 'قطعهٔ ویژه', productId: lowStock.productId };
+const secondReader = { ...reader, organizationId: 'ORG_B' };
+const secondOffer = { ...lowStock, id: 'OFR_SELLER_B', supplierOrganizationId: 'ORG_B' };
+
+async function stockToken(
+  active = reader,
+  offer = lowStock,
+  filters = stockFilters,
+): Promise<string> {
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [offer], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const { html } = await renderPage(active, boundQuery(active, { ...filters, cursor: 'OFR_OLD' }));
+  const params = linkParams(html, stockLabel, '/inventory');
+  expect(params.productId).toBe(offer.productId);
+  expect(params.stockFocus).toBeTruthy();
+  return params.stockFocus!;
+}
+
+it.each([503, 401, 403])(
+  'preserves the stock selection only on a retryable read (%i)',
+  async (status) => {
+    const stockFocus = await stockToken();
+    const params = boundQuery(reader, {
+      stockFocus,
+      productId: lowStock.productId,
+      warehouse: stockWarehouse.id,
+    });
+    const calls = jest
+      .mocked(fetch)
+      .mockClear()
+      .mockImplementation(async (input) => {
+        const path = new URL(String(input)).pathname;
+        if (path === '/v1/warehouses') return response({ items: [stockWarehouse] });
+        if (path === '/v1/warehouses/' + stockWarehouse.id) return response(stockWarehouse);
+        if (path === '/v1/stock') return response({}, status);
+        return response({ items: [] });
+      });
+    const html = await openInventory(reader, params);
+    expect(html).not.toContain(stockReturnLabel);
+    if (status === 503) {
+      expect(linkParams(html, 'تلاش دوباره برای خواندن موجودی', '/inventory')).toEqual(params);
+    } else {
+      expect(html).toContain('دسترسی ندارید');
+      expect(html).not.toMatch(/PRD_|OFR_|stockFocus|انبار مرکزی/);
+    }
+    for (const [, init] of calls.mock.calls) expect(init?.method).toBe('GET');
+  },
+);
+
+it('keeps each seller’s selection and worklist private for the same product', async () => {
+  const filtersB = { ...stockFilters, offerQ: 'محصول دوم' };
+  const first = await stockToken();
+  const second = await stockToken(secondReader, secondOffer, filtersB);
+  const calls = jest.mocked(fetch).mockClear();
+  for (const [active, offer, filters, token, foreign] of [
+    [reader, lowStock, stockFilters, first, second],
+    [secondReader, secondOffer, filtersB, second, first],
+  ] as const) {
+    const body = Buffer.from(token.split('.')[0]!, 'base64url').toString('utf8');
+    expect(body).not.toContain(offer.id);
+    expect(body).not.toContain(filters.offerQ);
+    const denied = await renderPage(active, boundQuery(active, { stockFocus: foreign }));
+    expect(denied.html).toContain('دسترسی ندارید');
+    expect(denied.html).not.toMatch(/OFR_|PRD_|stockFocus|offerQ|name="baseline"/);
+    calls
+      .mockResolvedValueOnce(response({ items: [offer], nextCursor: null }))
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const { html } = await renderPage(
+      active,
+      boundQuery(active, {
+        stockFocus: token,
+        offerQ: 'جست‌وجوی تحمیلی',
+        cursor: 'OFR_OLD',
+        returnTo: '//invalid.test',
+      }),
+    );
+    expect(html).toContain(offer.id);
+    expect(html).not.toContain('invalid.test');
+    expect(html).not.toMatch(/جست‌وجوی تحمیلی|OFR_OLD|درخواست شما ثبت شد/);
+    expect(linkParams(html, 'بازگشت به فهرست پیشنهادها')).toEqual(boundQuery(active, filters));
+    const [url, init] = calls.mock.calls.at(-2)!;
+    expect(String(url)).toBe(
+      'http://gateway.test/v1/offers?q=' + offer.id + '&productId=' + offer.productId,
+    );
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe(active.organizationId);
+  }
+  expect(calls).toHaveBeenCalledTimes(4);
+});
+
+it('never substitutes another offer or trusts a foreign seller when the selection goes stale', async () => {
+  const stockFocus = await stockToken();
+  const calls = jest
+    .mocked(fetch)
+    .mockClear()
+    .mockResolvedValueOnce(response({ items: [{ ...lowStock, id: 'OFR_NEAR' }], nextCursor: null }))
+    .mockResolvedValueOnce(
+      response({ items: [{ ...secondOffer, id: lowStock.id }], nextCursor: null }),
+    );
+  for (const message of ['این پیشنهاد در نتایج فعلی پیدا نشد.', 'CONTRACT_MISMATCH']) {
+    const { html } = await renderPage(reader, boundQuery(reader, { stockFocus }));
+    expect(html).toContain(message);
+    expect(html).not.toMatch(/OFR_|name="baseline"|۹٬۰۰۷|درخواست شما ثبت شد/);
+    expect(linkParams(html, 'بازگشت به فهرست پیشنهادها')).toEqual(boundQuery(reader, stockFilters));
+  }
+  expect(calls).toHaveBeenCalledTimes(2);
+});
+
+it('resumes the exact stock selection without turning it into a save confirmation', async () => {
+  const stockFocus = await stockToken();
+  const calls = jest.mocked(fetch).mockClear();
+  for (const id of ['OFR_1', 'OFR_2', 'OFR_3']) {
+    calls.mockResolvedValueOnce(response({ items: [{ ...lowStock, id }], nextCursor: id }));
+  }
+  const first = await renderPage(reader, boundQuery(reader, { stockFocus }));
+  const next = linkParams(
+    first.html,
+    'ادامهٔ جست‌وجوی پیشنهاد انتخاب‌شده',
+    '/marketplace/offers/continue',
+  );
+  expect(next.stockFocus).toBe(stockFocus);
+  expect(next.focus).toBeUndefined();
+  expect(next.resume).toBeTruthy();
+  const body = Buffer.from(next.resume!.split('.')[0]!, 'base64url').toString('utf8');
+  expect(body).not.toContain(lowStock.id);
+  expect(body).not.toContain('"cursor":');
+  for (const resume of [next.resume + 'x', stockFocus]) {
+    const denied = await renderPage(reader, { ...next, resume }, ContinueOfferPage);
+    expect(denied.html).toContain('دسترسی ندارید');
+  }
+  expect(calls).toHaveBeenCalledTimes(3);
+  calls
+    .mockResolvedValueOnce(response({ items: [lowStock], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const { html } = await renderPage(reader, next, ContinueOfferPage);
+  expect(html).toContain(lowStock.id);
+  expect(html).not.toContain('ذخیره‌شده');
+  expect(linkParams(html, 'بازگشت به فهرست پیشنهادها')).toEqual(boundQuery(reader, stockFilters));
+  expect(String(calls.mock.calls.at(-2)![0])).toContain('&cursor=OFR_3');
+});
+
+it.each([401, 403])(
+  'clears the selection and filters on a seller gateway denial (%i)',
+  async (status) => {
+    const stockFocus = await stockToken();
+    const calls = jest.mocked(fetch).mockClear().mockResolvedValueOnce(response({}, status));
+    const { html } = await renderPage(reader, boundQuery(reader, { stockFocus }));
+    expect(html).toContain('دسترسی ندارید');
+    expect(html).not.toMatch(/OFR_|PRD_|stockFocus|offerQ|name="baseline"/);
+    expect(calls).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('rejects mismatched, expired and out-of-session selections before any reads', async () => {
+  const token = await stockToken();
+  const calls = jest.mocked(fetch).mockClear();
+  const productId = lowStock.productId;
+  for (const [active, stockFocus] of [
+    [secondReader, token],
+    [{ ...reader, csrfToken: 'new-session' }, token],
+    [{ ...reader, subject: 'USR_2' }, token],
+    [{ ...reader, accessToken: actingAccessToken('ORG_A', ['OPERATOR']) }, token],
+    [session, token],
+    [reader, token + 'x'],
+    [reader, [token, token]],
+    [reader, '//invalid.test'],
+  ] satisfies [WebSession, string | string[]][]) {
+    const params = boundQuery(active, { productId, stockFocus });
+    const inventory = await openInventory(active, params);
+    expect(inventory).not.toContain('invalid.test');
+    expect(inventory).not.toMatch(/PRD_|OFR_|stockFocus/);
+    const { html } = await renderPage(active, params);
+    expect(html).toContain('دسترسی ندارید');
+    expect(html).not.toContain('invalid.test');
+    expect(html).not.toMatch(/PRD_|OFR_|stockFocus|offerQ/);
+  }
+  for (const fields of [
+    { productId: 'PRD_' + '2'.repeat(26) },
+    { productId: [productId, productId] },
+    { productId, shipmentOrder: 'ORD_OTHER' },
+    {},
+  ]) {
+    const inventory = await openInventory(
+      reader,
+      boundQuery(reader, { ...fields, stockFocus: token }),
+    );
+    expect(inventory).not.toMatch(/PRD_|OFR_|stockFocus|ORD_OTHER/);
+  }
+  for (const fields of [{ focus: token }, { stockFocus: token, focus: token }]) {
+    expect((await renderPage(reader, boundQuery(reader, fields))).html).toContain('دسترسی ندارید');
+  }
+  jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 60 * 60 * 1000);
+  const expired = boundQuery(reader, { productId, stockFocus: token });
+  expect(await openInventory(reader, expired)).not.toContain(productId);
+  expect((await renderPage(reader, expired)).html).toContain('دسترسی ندارید');
+  expect(calls).not.toHaveBeenCalled();
 });
 
 it.each([
