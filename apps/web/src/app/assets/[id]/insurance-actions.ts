@@ -7,8 +7,10 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import {
   comparisonMessage,
+  fetchReceiptPolicies,
   refreshPolicyVerifications,
   type PolicyIssuanceStatus,
+  type ReceiptPolicies,
   type VerificationTarget,
   confirmInsuranceSimulation,
   freshInsuranceComparison,
@@ -83,15 +85,28 @@ export async function submitPolicyVerifications(
   };
 }
 
-export type InsuranceRecoveryState =
-  InsuranceRecoveryResult | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' };
+type ReceiptReadFailure =
+  { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' } | { kind: 'UNAVAILABLE' };
+export type InsuranceRecoveryState = InsuranceRecoveryResult | ReceiptReadFailure;
+export type ReceiptPoliciesState = ReceiptPolicies | ReceiptReadFailure;
+
+export async function submitReceiptPolicies(
+  assetId: string,
+  renewalPolicyId: string | null,
+  token: string,
+  form: FormData,
+): Promise<ReceiptPoliciesState> {
+  return submitReceiptRead(form, (session) =>
+    fetchReceiptPolicies(session, assetId, renewalPolicyId, token),
+  );
+}
 
 export async function submitRenewalRecovery(
   assetId: string,
   renewalPolicyId: string,
   form: FormData,
 ): Promise<InsuranceRecoveryState> {
-  return submitReceiptRecovery(form, (session) =>
+  return submitReceiptRead(form, (session) =>
     recoverInsuranceRenewal(session, assetId, renewalPolicyId),
   );
 }
@@ -101,15 +116,15 @@ export async function submitNewSaleRecovery(
   recoveryKey: string,
   form: FormData,
 ): Promise<InsuranceRecoveryState> {
-  return submitReceiptRecovery(form, (session) =>
+  return submitReceiptRead(form, (session) =>
     recoverInsuranceNewSale(session, assetId, recoveryKey),
   );
 }
 
-async function submitReceiptRecovery(
+async function submitReceiptRead<T>(
   form: FormData,
-  read: (session: WebSession) => Promise<InsuranceRecoveryResult | undefined>,
-): Promise<InsuranceRecoveryState> {
+  read: (session: WebSession) => Promise<T | undefined>,
+): Promise<T | ReceiptReadFailure> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
   if (

@@ -199,6 +199,7 @@ describe('new sale after losing the tab receipt', () => {
   const recovery = jest.mocked(submitNewSaleRecovery);
   const receipt = {
     kind: 'SIMULATED',
+    policyLookup: 'verified-lookup',
     sample: 'sampleB',
     window: coverageWindow,
     offer: { ...offer, premiumMinor: '9223372036854775806' },
@@ -348,6 +349,7 @@ describe('renewal after losing the tab receipt', () => {
   const renewalProps = { samples, newSale: undefined, requireSelection: true };
   const receipt = {
     kind: 'SIMULATED',
+    policyLookup: 'verified-lookup',
     sample: 'sampleB',
     window: coverageWindow,
     offer: { ...offer, premiumMinor: '9223372036854775806' },
@@ -3180,6 +3182,7 @@ describe('fresh renewal comparison after a saved receipt no longer matches', () 
     expect(screen.queryByRole('button', confirm)).toBeNull();
     action.mockResolvedValueOnce(freshSecond).mockResolvedValueOnce({
       kind: 'SIMULATED',
+      policyLookup: 'verified-lookup',
       sample: 'sampleB',
       window: coverageWindow,
       offer: freshSecond.offer,
@@ -3614,7 +3617,7 @@ it.each([
         throw new Error('lost acknowledgement');
       })
       .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: recoveryReference })
-      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+      .mockResolvedValueOnce({ kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms });
     const first = render(page);
     fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
     fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
@@ -3748,7 +3751,13 @@ describe('pending insurance status availability', () => {
         .mockRejectedValueOnce(new Error('interrupted status lookup'))
         .mockResolvedValueOnce(undefined)
         .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
-        .mockResolvedValueOnce({ kind: 'SIMULATED', sample, window, offer });
+        .mockResolvedValueOnce({
+          kind: 'SIMULATED',
+          policyLookup: 'verified-lookup',
+          sample,
+          window,
+          offer,
+        });
       const first = render(page(review.csrfToken));
       fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
       fireEvent.click(screen.getByRole('button', reviewSecond));
@@ -3962,7 +3971,7 @@ it.each([
       .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' })
       .mockResolvedValueOnce({ kind: 'RETRY', confirmation: reference })
       .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: reference })
-      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+      .mockResolvedValueOnce({ kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms });
     const available = (
       <InsuranceReview
         {...choiceProps}
@@ -4070,7 +4079,7 @@ it.each([
     render(withdrawn);
     const show = comparison().getByRole('button', reopen);
     expect(comparison().queryByText(/ریال/)).toBeNull();
-    action.mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+    action.mockResolvedValueOnce({ kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms });
     fireEvent.click(show);
     expect(await comparison().findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
     expect(Array.from(action.mock.calls[7]?.[3].entries() ?? [])).toEqual([
@@ -4096,6 +4105,7 @@ describe('saved renewal simulation against its source policy', () => {
   };
   const receipt = {
     kind: 'SIMULATED',
+    policyLookup: 'verified-lookup',
     sample: 'sampleB',
     window: coverageWindow,
     offer: { ...offer, premiumMinor: '9223372036854775806' },
@@ -5259,6 +5269,7 @@ describe('saved new-sale simulation in policy history', () => {
   const reference = 'opaque-history-status';
   const receipt = {
     kind: 'SIMULATED',
+    policyLookup: 'verified-lookup',
     sample: 'sampleB',
     window: coverageWindow,
     offer: preview.offers.sampleB,
@@ -6652,8 +6663,8 @@ it.each([
         confirmation: 'dispatch',
         recoveryReference: reference,
       })
-      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms })
-      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+      .mockResolvedValueOnce({ kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms })
+      .mockResolvedValueOnce({ kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms });
     const first = render(page);
     fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
     fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
@@ -6708,6 +6719,7 @@ it('shows recovered renewal dates instead of price deltas when either coverage d
   sessionStorage.setItem(slot, reference);
   action.mockResolvedValueOnce({
     kind: 'SIMULATED',
+    policyLookup: 'verified-lookup',
     sample: 'sampleB',
     window: coverageWindow,
     offer: { ...offer, premiumMinor: '9223372036854775807' },
@@ -6800,6 +6812,7 @@ it.each([
       .mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce({
         kind: 'SIMULATED',
+        policyLookup: 'verified-lookup',
         sample: 'sampleA',
         window: coverageWindow,
         offer: { ...offer, premiumMinor: high, deductibleMinor: low },
@@ -6867,6 +6880,7 @@ it.each([
     sessionStorage.setItem(slot, 'pending');
     action.mockResolvedValueOnce({
       kind: 'SIMULATED',
+      policyLookup: 'verified-lookup',
       sample,
       window: coverageWindow,
       offer: offers[sample],
@@ -6983,6 +6997,7 @@ it('retries a receipt lookup without using the selected offer or replaying confi
   const scope = { ...review, recoveryKey: 'scope', renewalPolicyId: null };
   action.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
     kind: 'SIMULATED',
+    policyLookup: 'verified-lookup',
     sample: 'sampleB',
     window: coverageWindow,
     offer: preview.offers.sampleB,
@@ -7052,6 +7067,7 @@ it.each([
       })
       .mockResolvedValueOnce({
         kind: 'SIMULATED',
+        policyLookup: 'verified-lookup',
         sample: 'sampleA',
         window: windowA,
         offer: { ...offer, premiumMinor: '480000', deductibleMinor: '32000' },
@@ -7104,9 +7120,13 @@ it('keeps a pending request ahead of a saved receipt and promotes only verified 
   sessionStorage.setItem(slot, 'uncertain');
   const scope = { ...review, recoveryKey: 'scope', renewalPolicyId: null };
   const status = { name: 'بررسی وضعیت شبیه‌سازی' };
-  action
-    .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'uncertain' })
-    .mockResolvedValueOnce({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
+  action.mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'uncertain' }).mockResolvedValueOnce({
+    kind: 'SIMULATED',
+    policyLookup: 'verified-lookup',
+    sample: 'sampleA',
+    window: coverageWindow,
+    offer,
+  });
   render(<InsuranceReview {...choiceProps} requireSelection review={scope} />);
   fireEvent.click(screen.getByRole('button', status));
   const retry = await screen.findByRole('button', status);
@@ -7143,7 +7163,13 @@ it.each([
   expect(action).toHaveBeenCalledTimes(1);
   view.rerender(page(key, asset));
   await act(async () => {
-    resolve({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
+    resolve({
+      kind: 'SIMULATED',
+      policyLookup: 'verified-lookup',
+      sample: 'sampleA',
+      window: coverageWindow,
+      offer,
+    });
   });
   expectNoReceipt(null);
   expect(action).toHaveBeenCalledTimes(1);
@@ -7327,7 +7353,13 @@ it('permits a pre-dispatch retry then restores only status for an uncertain resp
     })
     .mockResolvedValueOnce({ kind: 'RETRY', confirmation, retryConfirmation: true })
     .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
-    .mockResolvedValueOnce({ kind: 'SIMULATED', sample: 'sampleA', window: coverageWindow, offer });
+    .mockResolvedValueOnce({
+      kind: 'SIMULATED',
+      policyLookup: 'verified-lookup',
+      sample: 'sampleA',
+      window: coverageWindow,
+      offer,
+    });
   const page = (
     <InsuranceReview
       {...choiceProps}

@@ -4367,7 +4367,7 @@ describe('fixture comparison', () => {
           confirmation: 'signed-confirmation',
           recoveryReference: 'direct-status',
         })
-        .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+        .mockResolvedValueOnce({ kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms });
       const review = {
         ...selectable.review,
         recoveryKey: renewalPolicyId ? 'direct-renewal' : 'direct-sale',
@@ -4421,7 +4421,11 @@ describe('fixture comparison', () => {
           recoveryReference,
         })
         .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
-        .mockResolvedValueOnce(kind === 'SIMULATED' ? { kind, ...terms } : { kind, confirmation });
+        .mockResolvedValueOnce(
+          kind === 'SIMULATED'
+            ? { kind, policyLookup: 'verified-lookup', ...terms }
+            : { kind, confirmation },
+        );
       const review = {
         ...selectable.review,
         recoveryKey: `sale-${kind}-${sample}`,
@@ -4897,7 +4901,7 @@ describe('fixture comparison', () => {
         window: bothAvailable.window,
         offer: bothAvailable.offers.sampleA,
       } as const;
-      const simulated = { kind: 'SIMULATED', ...terms } as const;
+      const simulated = { kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms } as const;
       const check = { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' };
       const group = { name: 'بررسی بیمه‌نامهٔ فعلی' };
       const match = 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
@@ -5143,12 +5147,14 @@ describe('fixture comparison', () => {
         .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'opaque-b' })
         .mockResolvedValueOnce({
           kind: 'SIMULATED',
+          policyLookup: 'verified-lookup',
           sample: 'sampleB',
           window: bothAvailable.window,
           offer: bothAvailable.offers.sampleB,
         })
         .mockResolvedValueOnce({
           kind: 'SIMULATED',
+          policyLookup: 'verified-lookup',
           sample: 'sampleA',
           window: comparison.window,
           offer: comparison.offers.sampleA,
@@ -5234,6 +5240,7 @@ describe('fixture comparison', () => {
       ).getAllByRole('listitem');
     const verified = {
       kind: 'SIMULATED',
+      policyLookup: 'verified-lookup',
       sample: 'sampleB',
       window: bothAvailable.window,
       offer: bothAvailable.offers.sampleB,
@@ -5363,7 +5370,7 @@ describe('fixture comparison', () => {
           recoveryReference: reference,
         })
         .mockRejectedValueOnce(new Error('lost acknowledgement'))
-        .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+        .mockResolvedValueOnce({ kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms });
       const scoped = {
         ...review,
         renewalPolicyId: first.id,
@@ -5635,7 +5642,7 @@ describe('fixture comparison', () => {
         recoveryReference: reference,
       })
       .mockRejectedValueOnce(new Error('lost acknowledgement'))
-      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+      .mockResolvedValueOnce({ kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms });
 
     // Keep the same policy, operator and login across dossiers. Only the acting scope changes.
     async function dossier(
@@ -5735,7 +5742,7 @@ describe('fixture comparison', () => {
       })
       .mockResolvedValueOnce({ kind: 'RETRY', confirmation: 'signed-renewal' })
       .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: 'signed-renewal' })
-      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+      .mockResolvedValueOnce({ kind: 'SIMULATED', policyLookup: 'verified-lookup', ...terms });
     const review = {
       ...selectable.review,
       recoveryKey: 'uncertain-renewal',
