@@ -107,6 +107,39 @@ function isEmpty(row: FixtureRow): boolean {
   return Object.values(row).every((value) => value === null);
 }
 
+function nextPending(
+  pending: string | null,
+  changes: z.infer<typeof postingChanges>,
+): string | null {
+  return changes.clearPending ? null : (changes.replacePending ?? pending);
+}
+
+/** Recovery may only follow the revision it discovered and its own committed
+ * checkpoints and promotions. A different worker can finish and stage new
+ * work while we restore the posting histories. Leave that work for discovery. */
+function recoveryView(
+  store: PendingFixtureStore,
+  organizationId: string,
+  pending: string | null,
+): PendingFixtureStore {
+  let expected = pending;
+  return {
+    read: (id) => (id === organizationId && store.read(id) === expected ? expected : null),
+    readPurchases: (id) => (id === organizationId ? store.readPurchases(id) : undefined),
+    readIssuances: (id) => (id === organizationId ? store.readIssuances(id) : undefined),
+    // A recovery journal can only change work together with its posting evidence.
+    create: () => false,
+    replace: () => false,
+    remove: () => false,
+    savePostings(id, head, changes) {
+      if (id !== organizationId || head !== expected || !store.savePostings(id, head, changes))
+        return false;
+      expected = nextPending(head, changes);
+      return true;
+    },
+  };
+}
+
 function load(
   db: DatabaseSync,
   organizationId: string,
@@ -195,7 +228,10 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
         return null;
       return access(organizationId, undefined, (db) => {
         const { row } = load(db, organizationId);
-        const journal = new RewardFixtureJournal(store, env);
+        const journal = new RewardFixtureJournal(
+          recoveryView(store, organizationId, row.pending),
+          env,
+        );
         // A rejected revision still occupies the slot and must survive for retry.
         if (row.pending !== null)
           return journal.acceptsPending(organizationId, row.pending)
@@ -249,7 +285,7 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
           return null;
         const next = {
           ...row,
-          pending: changes.clearPending ? null : (changes.replacePending ?? row.pending),
+          pending: nextPending(row.pending, changes),
         };
         for (const key of ['purchases', 'issuances'] as const) {
           const change = changes[key];
