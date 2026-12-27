@@ -30,6 +30,7 @@ import { returnInTransit } from './return-in-transit';
 import { returnReceived } from './return-received';
 import { returnResolved } from './return-resolved';
 import { expectPrivateSettlementNotice, settlementNotices } from './settlement-completed';
+import { walletOpeningNotice } from './wallet-opened';
 
 /**
  * `NTF-003` — a preference actually suppresses a delivery.
@@ -231,10 +232,14 @@ describe('preferences decide who is told', () => {
     }
   });
 
-  it.each(settlementNotices)('limits $ruleKey to consenting payer admins', async (notice) => {
+  const financeNotices = [
+    ...settlementNotices.map((notice) => ({ ...notice, actionPath: null })),
+    walletOpeningNotice,
+  ];
+  it.each(financeNotices)('limits $ruleKey to consenting organization admins', async (notice) => {
     const organizationId = 'ORG_' + ulid();
-    const payee = 'ORG_' + ulid();
-    organizations.push(organizationId, payee);
+    const otherOrganizationId = 'ORG_' + ulid();
+    organizations.push(organizationId, otherOrganizationId);
     const rules = rulesForProfile(
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
     );
@@ -251,7 +256,9 @@ describe('preferences decide who is told', () => {
       { userId: unauthorized, role: 'ORGANIZATION_ADMIN' },
       { userId: unauthorized, role: 'AUDITOR' },
     ]);
-    current.recipients.answers.set(payee, [{ userId: otherAdmin, role: 'ORGANIZATION_ADMIN' }]);
+    current.recipients.answers.set(otherOrganizationId, [
+      { userId: otherAdmin, role: 'ORGANIZATION_ADMIN' },
+    ]);
     const finance = {
       organizationId,
       scope: 'CATEGORY',
@@ -260,7 +267,7 @@ describe('preferences decide who is told', () => {
     } as const;
     for (const userId of [admin, muted, unauthorized])
       await storePreference({ ...finance, userId });
-    await storePreference({ ...finance, organizationId: payee, userId: otherAdmin });
+    await storePreference({ ...finance, organizationId: otherOrganizationId, userId: otherAdmin });
     await storePreference({ ...finance, userId: admin, channel: 'EMAIL' });
     await storePreference({
       organizationId,
@@ -277,12 +284,14 @@ describe('preferences decide who is told', () => {
       enabled: false,
     });
 
-    const event = notice.createEvent(organizationId, payee);
+    const event = notice.createEvent(organizationId, otherOrganizationId);
     const topic = SOURCE_TOPICS.economic;
     await expect(
       deliver(current, { ...event, streamKey: 'TXN_' + ulid() }, topic),
     ).rejects.toMatchObject({ reason: 'PAYLOAD_INVALID' });
-    await expect(deliver(current, { ...event, tenantId: payee }, topic)).rejects.toMatchObject({
+    await expect(
+      deliver(current, { ...event, tenantId: otherOrganizationId }, topic),
+    ).rejects.toMatchObject({
       reason: 'TENANT_MISMATCH',
     });
     expect(await rowsFor(w.prisma, organizationId)).toMatchObject({ intents: [], inApp: [] });
@@ -306,7 +315,7 @@ describe('preferences decide who is told', () => {
         ruleKey: notice.ruleKey,
         title: notice.title,
         body: notice.body,
-        actionPath: null,
+        actionPath: notice.actionPath,
       },
     ]);
     expectPrivateSettlementNotice(rows.inApp, event);
@@ -315,7 +324,7 @@ describe('preferences decide who is told', () => {
     expect(rows.emailDeliveries).toHaveLength(3);
     for (const email of rows.emailDeliveries)
       expect(email).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
-    expect(await rowsFor(w.prisma, payee)).toMatchObject({ intents: [], inApp: [] });
+    expect(await rowsFor(w.prisma, otherOrganizationId)).toMatchObject({ intents: [], inApp: [] });
   });
 
   it('deduplicates authorization for consenting admins within the payer organization', async () => {

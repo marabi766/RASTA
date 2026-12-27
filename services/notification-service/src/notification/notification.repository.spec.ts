@@ -5,6 +5,7 @@ import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { fundsHeld, reservationNotices } from '../../test/funds-held';
 import { fundsReleased, holdNotices } from '../../test/funds-released';
+import { walletOpened, walletOpeningNotice } from '../../test/wallet-opened';
 import { claimNotices } from '../../test/insurance-claim-opened';
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { paymentAuthorized } from '../../test/payment-authorized';
@@ -301,6 +302,7 @@ describe('notification dedupe window', () => {
 
   const payerEvents = [
     ...settlementNotices.map(({ createEvent }) => createEvent('ORG-ONE', 'ORG-TWO')),
+    walletOpened('ORG-ONE'),
     ...reservationNotices.map(({ createEvent }) => createEvent('ORG-ONE')),
     fundsReleased('ORG-ONE', 'REFUNDED'),
     paymentAuthorized('ORG-ONE'),
@@ -1163,6 +1165,7 @@ describe('notification dispatch transaction', () => {
 
   const financeNotices = [
     ...settlementNotices.map((notice) => ({ ...notice, actionPath: null })),
+    walletOpeningNotice,
     ...reservationNotices,
     ...holdNotices,
   ];
@@ -1993,6 +1996,7 @@ describe('provincial notification claims', () => {
   const financeKeys = [
     'settlement.completed',
     'settlement.refused',
+    'wallet.opened',
     'funds.held',
     'funds.released',
     'payment.authorized',

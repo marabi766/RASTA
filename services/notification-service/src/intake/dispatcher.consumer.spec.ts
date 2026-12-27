@@ -3,6 +3,7 @@ import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
 import { fundsHeld } from '../../test/funds-held';
 import { fundsReleased } from '../../test/funds-released';
+import { walletOpened } from '../../test/wallet-opened';
 import {
   disputeResolutions,
   orderCancelled,
@@ -1553,6 +1554,103 @@ describe('DispatcherConsumer.handle', () => {
       escalated,
       uncreditedEscalated,
     } = refundEvents('ORG_A', 'PAY_1');
+
+    it('retries a wallet opening under the same opaque subject only for that organization and wallet', async () => {
+      const { consumer, ingest, logger } = setup();
+      const event = walletOpened('ORG-ONE');
+      event.payload.balanceMinor = '9007199254740993';
+      ingest.mockRejectedValueOnce(new Error('connection reset'));
+      await expect(consumer.handle(event, economic)).rejects.toThrow('connection reset');
+      await consumer.handle(event, retry);
+      await consumer.handle(walletOpened('ORG-ONE'), economic);
+      await consumer.handle(
+        {
+          ...event,
+          eventId: ulid(),
+          tenantId: 'ORG-TWO',
+          payload: { ...event.payload, organizationId: 'ORG-TWO' },
+        },
+        economic,
+      );
+      const [first, replay, otherWallet, otherTenant] = ingest.mock.calls.map(([intent]) => intent);
+      expect(first).toMatchObject({
+        organizationId: 'ORG-ONE',
+        ruleKey: 'wallet.opened',
+        sourceTopic: economic.topic,
+        sourcePartitionKey: event.aggregateId,
+        sourceStreamSeq: 1n,
+        subjectType: 'Wallet',
+        subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
+      expect(first!.contextData).toEqual({});
+      expect(replay).toMatchObject({
+        sourceTopic: economic.topic,
+        sourceEventId: event.eventId,
+        subjectId: first!.subjectId,
+        dedupeKey: first!.dedupeKey,
+      });
+      for (const other of [otherWallet, otherTenant]) {
+        expect(other!.subjectId).not.toBe(first!.subjectId);
+        expect(other!.dedupeKey).not.toBe(first!.dedupeKey);
+      }
+      expectNotDisclosed(
+        [first!.subjectId, first!.dedupeKey, logger.lines],
+        Object.values(event.payload),
+        {
+          input: event.payload,
+        },
+      );
+    });
+
+    it('refuses mismatched or invalid wallet openings without storing or logging their values', async () => {
+      const { consumer, ingest, logger } = setup();
+      const event = walletOpened('ORG-ONE');
+      await expect(
+        consumer.handle({ ...event, tenantId: undefined }, economic),
+      ).rejects.toMatchObject({
+        reason: 'MISSING_TENANT',
+      });
+      await expect(
+        consumer.handle({ ...event, tenantId: 'ORG-TWO' }, economic),
+      ).rejects.toMatchObject({
+        reason: 'TENANT_MISMATCH',
+      });
+      await expect(consumer.handle(event, expiryDelivery)).rejects.toMatchObject({
+        reason: 'PAYLOAD_INVALID',
+      });
+      const invalidId = 'WLT_invalid';
+      const otherWalletId = 'WLT_' + ulid();
+      const invalidPatches = [
+        { producer: 'marketplace-service' },
+        { eventVersion: 2 },
+        { aggregateType: 'WalletHold' },
+        { aggregateId: otherWalletId },
+        { streamKey: otherWalletId },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { streamSeq: 1.5 },
+        {
+          aggregateId: invalidId,
+          streamKey: invalidId,
+          payload: { ...event.payload, walletId: invalidId },
+        },
+        { payload: { ...event.payload, organizationId: '' } },
+        { payload: { ...event.payload, currency: 'USD' } },
+        { payload: { ...event.payload, openedAt: 'bad-opening-date' } },
+      ];
+      for (const patch of invalidPatches) {
+        await expect(consumer.handle({ ...event, ...patch }, retry)).rejects.toMatchObject({
+          reason: 'PAYLOAD_INVALID',
+        });
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(
+        logger.lines,
+        [...Object.values(event.payload), invalidId, otherWalletId, 'USD', 'bad-opening-date'],
+        { input: [event.payload, invalidPatches] },
+      );
+    });
 
     describe.each([
       {
