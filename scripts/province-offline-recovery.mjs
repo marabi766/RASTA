@@ -32,6 +32,7 @@ const READ_ROWS = {
 const PRIVATE_FILE = /** @type {const} */ ({ flag: 'wx', mode: 0o600 });
 const FIRST_RIAL = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
 const ASSET = 'rasta_asset';
+const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
 
 /**
  * One bounded confirmation in the CLI's current disposable session. Only
@@ -79,10 +80,10 @@ function digest(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
-// Each tenant has its own synthetic rows in TRANSACTION_CHECKS table order.
+// Each tenant has its own synthetic rows in the selected check's table order.
 // No payment processor or workflow participates in this byte-for-byte check.
-/** @param {string} database */
-function transactions(database) {
+/** @param {string} database @param {boolean} [purchaseRewards] */
+function transactions(database, purchaseRewards = false) {
   return TENANTS.map((organizationId, i) => {
     const amountMinor = (FIRST_RIAL + BigInt(i)).toString();
     switch (database) {
@@ -131,13 +132,37 @@ function transactions(database) {
           { organizationId, purchaseOrderId, quantity, unitPriceMinor },
         ];
       }
-      case 'rasta_economic':
-        return [
+      case 'rasta_economic': {
+        const payments = [
           { organizationId, id: 'intent-' + i, amountMinor, currency: 'IRR' },
           { organizationId, id: 'task-' + i, paymentIntentId: 'intent-' + i },
           { organizationId, id: 'resolution-' + i, taskId: 'task-' + i },
           { organizationId, id: 'journal-' + i, debitMinor: amountMinor, creditMinor: amountMinor },
         ];
+        if (!purchaseRewards) return payments;
+        const order = {
+          organizationId,
+          triggerEvent: PURCHASE_TRIGGER,
+          sourceReference: 'order-' + i,
+        };
+        const ruleIds = ['rule-1', 'rule-2'];
+        const reservation = {
+          ...order,
+          origin: 'EVENT',
+          eventId: 'event-' + i,
+          outcome: 'EVALUATED',
+          ruleIds,
+          subjectUserId: 'synthetic-buyer-' + i,
+          occurredAt: '2026-12-01T00:00:00.000Z',
+        };
+        const details = ruleIds.map((ruleId, index) => ({
+          ...order,
+          ruleId,
+          points: i + index + 1,
+          periodKey: '2026-12',
+        }));
+        return [...payments, reservation, details];
+      }
       case ASSET: {
         const assetId = 'asset-' + i;
         const policyId = 'policy-' + i;
@@ -153,15 +178,65 @@ function transactions(database) {
 }
 
 /**
+ * @typedef {{organizationId: string, triggerEvent: string, sourceReference: string}} OrderKey
+ * @typedef {OrderKey & {origin: string, outcome: string, ruleIds: string[], eventId: string, subjectUserId: string, occurredAt: string}} Reservation
+ * @typedef {OrderKey & {ruleId: string, points: number, periodKey: string}} ReservationDetail
+ * @typedef {{organizationId: string, id?: string, assetId?: string, policyId?: string}} FixtureRow
+ * @typedef {FixtureRow | Reservation | ReservationDetail[]} FixtureTable
+ */
+
+// Each synthetic tenant has one evaluated purchase. Match the complete set
+// of rules, even when two tenants use the same rule IDs.
+/** @param {FixtureTable[]} tables @param {string} organizationId @returns {void} */
+function checkPurchaseReservation(tables, organizationId) {
+  const [, , , , reservation, details] = tables;
+  if (
+    !reservation ||
+    !('ruleIds' in reservation) ||
+    reservation.organizationId !== organizationId ||
+    reservation.triggerEvent !== PURCHASE_TRIGGER ||
+    !reservation.sourceReference ||
+    reservation.origin !== 'EVENT' ||
+    reservation.outcome !== 'EVALUATED' ||
+    !reservation.eventId ||
+    !reservation.subjectUserId ||
+    !reservation.occurredAt ||
+    !Array.isArray(reservation.ruleIds) ||
+    !reservation.ruleIds.length ||
+    !Array.isArray(details) ||
+    details.length !== reservation.ruleIds.length
+  )
+    throw new Error();
+  const remaining = new Set(reservation.ruleIds);
+  for (const detail of details) {
+    if (
+      detail.organizationId !== organizationId ||
+      detail.triggerEvent !== reservation.triggerEvent ||
+      detail.sourceReference !== reservation.sourceReference ||
+      !detail.ruleId.trim() ||
+      !remaining.delete(detail.ruleId) ||
+      !Number.isInteger(detail.points) ||
+      detail.points <= 0 ||
+      !detail.periodKey.trim()
+    )
+      throw new Error();
+  }
+}
+
+/**
  * @param {string} database
- * @param {{organizationId: string, id?: string, assetId?: string, policyId?: string}[][]} records
+ * @param {FixtureTable[][]} records
+ * @param {boolean} [purchaseRewards]
  * @returns {string[][]}
  */
-function fingerprints(database, records) {
+function fingerprints(database, records, purchaseRewards = false) {
   return records.map((tables) => {
+    if (Array.isArray(tables[0])) throw new Error();
     if (database === ASSET) {
       const [policy, claim] = tables;
       if (
+        Array.isArray(claim) ||
+        !('id' in policy && 'policyId' in claim) ||
         !policy.id ||
         !policy.assetId ||
         claim.organizationId !== policy.organizationId ||
@@ -170,6 +245,7 @@ function fingerprints(database, records) {
       )
         throw new Error();
     }
+    if (purchaseRewards) checkPurchaseReservation(tables, tables[0].organizationId);
     return [tables[0].organizationId, ...tables.map((row) => digest(JSON.stringify(row)))];
   });
 }
@@ -191,8 +267,9 @@ export async function offlineRecovery(root, profile, revision) {
   const expected = {};
   const dumps = targets.map((database) => {
     const rows = TENANTS.map((id) => [id, database + '/' + id + '/' + revision]);
-    const records = checks.has(database) ? transactions(database) : undefined;
-    if (records) expected[database] = fingerprints(database, records);
+    const check = checks.get(database);
+    const records = check && transactions(database, check.purchaseRewards);
+    if (records) expected[database] = fingerprints(database, records, check?.purchaseRewards);
     const archive = gzipSync(JSON.stringify({ rows, records }));
     // Bind the source before writing. Never derive evidence from a dump under test.
     const dump = { database, bytes: archive.length, sha256: digest(archive) };
@@ -246,8 +323,9 @@ export async function offlineRecovery(root, profile, revision) {
     )
       throw new Error();
     if (input === MARKERS_SQL) return JSON.stringify([database, rows]);
-    if (input === checks.get(database)?.sql && records !== undefined)
-      return JSON.stringify([database, fingerprints(database, records)]);
+    const check = checks.get(database);
+    if (check && input === check.sql && records !== undefined)
+      return JSON.stringify([database, fingerprints(database, records, check.purchaseRewards)]);
     throw new Error();
   };
   const drill = {
