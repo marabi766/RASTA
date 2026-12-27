@@ -576,6 +576,20 @@ describe('frozen purchase approval request', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it('refuses a confirmed selection when the same buyer loses issuing authority', async () => {
+    const input = await confirmed();
+    const formerIssuer: WebSession = {
+      ...buyer,
+      accessToken: actingAccessToken(buyer.organizationId, ['PROCUREMENT_USER'], {
+        rasta_uid: 'USR-test',
+      }),
+    };
+
+    expect(await requestRfqApproval(formerIssuer, input, post)).toEqual(unavailable);
+    expect(gateway).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it('rejects an expired confirmation before reading any bid', async () => {
     const input = await confirmed();
     const sixMinutes = 6 * 60 * 1000;
