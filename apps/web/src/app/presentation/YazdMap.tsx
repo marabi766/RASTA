@@ -19,7 +19,7 @@ export function YazdMap({groups,active,choose}:{groups:[string,number][];active:
  <svg className={s.geo} viewBox="0 0 595 575" role="group" aria-label="نقشه مراکز شهرستان‌های یزد">
   <defs>
    <pattern id="grid-yazd" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1" fill="currentColor" opacity=".18"/></pattern>
-   <linearGradient id="yazd-land" x1="0" x2="1" y1="0" y2="1"><stop stopColor="#0d9e86" stopOpacity=".32"/><stop offset="1" stopColor="#55c499" stopOpacity=".1"/></linearGradient>
+   <linearGradient id="yazd-land" x1="0" x2="1" y1="0" y2="1"><stop stopColor="var(--yazd-map-near)" stopOpacity=".32"/><stop offset="1" stopColor="var(--yazd-map-far)" stopOpacity=".1"/></linearGradient>
   </defs>
   <rect width="595" height="575" fill="url(#grid-yazd)"/>
   <path d={outline} fill="url(#yazd-land)" stroke="currentColor" strokeLinejoin="round" strokeWidth="2"/>

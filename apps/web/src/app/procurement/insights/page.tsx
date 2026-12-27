@@ -8,6 +8,7 @@ import { CalendarDays, ClipboardList } from 'lucide-react';
 import { Alert, AppShell, ButtonLink, TopBar } from '@/ui';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { pageParams, pageHref } from '@/server/page-context';
 import { currentSession } from '@/server/current-session';
 import { actingScope } from '@/server/session-organization';
 import { buyer, purchasing } from '@/server/work-insights';
@@ -20,7 +21,7 @@ export default async function Insights({searchParams}:{searchParams:Promise<{sou
  if(!session)redirect('/login');
  if(!buyer(session))notFound();
  const shared=canPresent(session);
- const [params,view,company]=await Promise.all([searchParams,shared?presentationView(session):null,purchasing(session)]);
+ const [params,view,company]=await Promise.all([pageParams(session, searchParams),shared?presentationView(session):null,purchasing(session)]);
  const sample=shared&&params.source!=='company';
  const data=sample?(view?{groups:view.groups,entries:view.groups,partial:false}:null):company;
  const picked=sample?view?.groups.find(g=>g.id===params.group):undefined;
@@ -31,7 +32,7 @@ export default async function Insights({searchParams}:{searchParams:Promise<{sou
   </div></div>
   {shared&&<div className="flex flex-wrap items-center gap-3">
     <ButtonLink href="/procurement/insights" tone={sample?'primary':'secondary'}>خریدهای نمونه</ButtonLink>
-    <ButtonLink href="/procurement/insights?source=company" tone={sample?'secondary':'primary'}>خریدهای سازمان</ButtonLink>
+    <ButtonLink href={pageHref(session, '/procurement/insights', { source: 'company' })} tone={sample?'secondary':'primary'}>خریدهای سازمان</ButtonLink>
     {sample&&view&&<span className="text-sm text-content-muted">گزارش نمایشی · {formatJalaliDateTime(view.asOf)}</span>}
   </div>}
   {picked&&<section id="selected-group" className={s.content} aria-label="جزئیات گروه نمونه">

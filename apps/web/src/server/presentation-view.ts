@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
+import { pageHref } from './page-context';
 import type { WebSession } from './session';
 import { actingOrganizationId, sessionRoles } from './session-organization';
 
@@ -23,7 +24,7 @@ export async function presentationView(session:WebSession){
   if (!canPresent(session)) return null;
   try {
     const data=report.parse(JSON.parse(await readFile('/var/lib/rasta-present/view.json','utf8')));
-    const groups=data.groups.map(g=>({...g,href:'/procurement/insights?group='+g.id+'#selected-group'}));
+    const groups=data.groups.map(g=>({...g,href:pageHref(session, '/procurement/insights', { group: g.id })+'#selected-group'}));
     return {...data,groups};
   }catch{return null}
 }

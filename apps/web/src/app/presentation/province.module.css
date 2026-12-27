@@ -1,3 +1,25 @@
+.sky, .geo {
+  --yazd-map-near: #0d9e86;
+  --yazd-map-far: #55c499;
+  --yazd-wall: #438a7e;
+  --yazd-wall-shade: #205e58;
+  --yazd-stone: #a1d9be;
+  --yazd-recess: #124b49;
+  --yazd-foreground-shade: #0c4545;
+  --yazd-outline: #90c9ad;
+  --yazd-sun: #ffd693;
+  --yazd-sunlight: #ffe3a1;
+  --yazd-bird: #c0ebd7;
+  --yazd-dome: #32776b;
+  --yazd-front: #265e58;
+  --yazd-upper: #6ba68c;
+  --yazd-sky: #c9dcb6;
+  --yazd-roof: #154e4d;
+  --yazd-foreground: #0a3439;
+  --yazd-light: #99ceb0;
+  --yazd-window: #ffd998;
+  --yazd-plinth: #28625b;
+}
 .wrap{--ink:var(--color-content);--dim:var(--color-content-muted);--sea:var(--color-accent-on-surface);--base:var(--color-surface-base);--tint:var(--color-muted-surface);--edge:var(--color-border);container-type:inline-size;color:var(--ink);min-width:0;max-width:100%}
 .layout,.list,.tools{background:var(--base);border:1px solid var(--edge)}
 .layout{display:grid;grid-template-columns:minmax(0,34%) minmax(0,1fr);border-radius:20px 20px 0 0;overflow:hidden}
