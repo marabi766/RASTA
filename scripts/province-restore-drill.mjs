@@ -42,6 +42,7 @@ const DRILL_PROJECT = /^restore-drill-[a-f0-9]{16}$/;
 // In particular, never replay instructions or diagnostics read from a private report.
 const DATABASE_NAMES = summaryRegistry(servicesFromLibrary()).databases;
 const INSURANCE_CHECK = 'insurance evidence check';
+const RECONCILIATION_CHECK = 'payment reconciliation check';
 const TRANSACTION_CHECK = 'transaction check';
 const ROLLBACK_VERIFICATION = 'rollback verification';
 const RECOVERY_VERIFICATION = 'recovery verification';
@@ -69,6 +70,10 @@ const DATABASE_CHECKS = new Map([
   [
     TRANSACTION_CHECK,
     'Compare both tenants’ transaction fingerprints with the pinned snapshot. Never edit restored transactions to force a match.',
+  ],
+  [
+    RECONCILIATION_CHECK,
+    'Compare both tenants’ payment evidence with the pinned snapshot. Verify each task belongs to its tenant’s payment intent and each resolution names the same tenant, task and intent. Never patch restored rows or regenerate fingerprints from them.',
   ],
   [
     INSURANCE_CHECK,
@@ -213,6 +218,8 @@ const PURCHASE_REWARD_SQL = `,
 
 // Each ledger leg belongs to its own organization, even in a shared journal.
 // Empty aggregates stay NULL so absent payment evidence cannot pass preflight.
+// Check every link inside the aggregate. Filtering out a detached row could
+// leave a matching digest for the remaining rows.
 /** @param {boolean} purchaseRewards @returns {string} */
 function economicSql(purchaseRewards) {
   return `
@@ -222,9 +229,17 @@ SET bytea_output = 'hex';
 SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
      FROM public.payment_intent t WHERE t.organization_id = tenant),
-  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.payment_intent p
+       WHERE p.organization_id = t.organization_id AND p.id = t.payment_intent_id
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.payment_reconciliation_task t WHERE t.organization_id = tenant),
-  (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
+  (SELECT CASE WHEN bool_and(EXISTS (
+       SELECT 1 FROM public.payment_reconciliation_task k
+       JOIN public.payment_intent p ON p.organization_id = k.organization_id AND p.id = k.payment_intent_id
+       WHERE k.organization_id = t.organization_id AND k.id = t.task_id
+         AND k.payment_intent_id = t.payment_intent_id
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.payment_reconciliation_resolution t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
      FROM public.ledger_entry t WHERE t.organization_id = tenant)${purchaseRewards ? PURCHASE_REWARD_SQL : ''}
@@ -312,6 +327,18 @@ function validFingerprints(rows, columns) {
         row.slice(1).every((value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)),
     )
   );
+}
+
+// Both economic profiles start with the tenant and the three payment digests.
+// Keep ledger and reward mismatches in the general transaction check.
+const PAYMENT_COLUMNS = 3;
+/** @param {unknown} rows @returns {unknown[] | undefined} */
+function paymentEvidence(rows) {
+  if (!Array.isArray(rows)) return;
+  const payments = rows.map((row) =>
+    Array.isArray(row) ? row.slice(0, PAYMENT_COLUMNS + 1) : null,
+  );
+  return validFingerprints(payments, PAYMENT_COLUMNS) ? payments : undefined;
 }
 
 /**
@@ -582,8 +609,11 @@ export async function restoreProvinceFixtures(
     const source = binding && snapshot(restoreManifest, dumpManifest, binding);
     for (const [database, { columns, purchaseRewards }] of checks) {
       if (!source && database !== ASSET && !purchaseRewards) continue;
-      if (!validFingerprints(source?.transactions?.[database], columns)) {
+      const evidence = source?.transactions?.[database];
+      if (!validFingerprints(evidence, columns)) {
         if (database === ASSET) checking(INSURANCE_CHECK, ASSET);
+        else if (source && database === ECONOMIC && !paymentEvidence(evidence))
+          checking(RECONCILIATION_CHECK, ECONOMIC);
         else if (purchaseRewards) checking(TRANSACTION_CHECK, database);
         throw new Error();
       }
@@ -700,8 +730,17 @@ export async function restoreProvinceFixtures(
       if (source && check) {
         checking(database === ASSET ? INSURANCE_CHECK : TRANSACTION_CHECK, database);
         const records = await query(check.sql, database);
-        if (!isDeepStrictEqual(records, [database, source.transactions[database]]))
+        const trusted = source.transactions[database];
+        if (!isDeepStrictEqual(records, [database, trusted])) {
+          if (
+            database === ECONOMIC &&
+            Array.isArray(records) &&
+            records[0] === database &&
+            !isDeepStrictEqual(paymentEvidence(records[1]), paymentEvidence(trusted))
+          )
+            checking(RECONCILIATION_CHECK, ECONOMIC);
           throw new Error();
+        }
         return [actual, records];
       }
       return actual;
