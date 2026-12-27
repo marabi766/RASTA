@@ -32,6 +32,7 @@ const READ_ROWS = {
 const PRIVATE_FILE = /** @type {const} */ ({ flag: 'wx', mode: 0o600 });
 const FIRST_RIAL = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
 const ASSET = 'rasta_asset';
+const ECONOMIC = 'rasta_economic';
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
 
 /**
@@ -132,11 +133,16 @@ function transactions(database, purchaseRewards = false) {
           { organizationId, purchaseOrderId, quantity, unitPriceMinor },
         ];
       }
-      case 'rasta_economic': {
+      case ECONOMIC: {
         const payments = [
           { organizationId, id: 'intent-' + i, amountMinor, currency: 'IRR' },
           { organizationId, id: 'task-' + i, paymentIntentId: 'intent-' + i },
-          { organizationId, id: 'resolution-' + i, taskId: 'task-' + i },
+          {
+            organizationId,
+            id: 'resolution-' + i,
+            taskId: 'task-' + i,
+            paymentIntentId: 'intent-' + i,
+          },
           { organizationId, id: 'journal-' + i, debitMinor: amountMinor, creditMinor: amountMinor },
         ];
         if (!purchaseRewards) return payments;
@@ -181,7 +187,7 @@ function transactions(database, purchaseRewards = false) {
  * @typedef {{organizationId: string, triggerEvent: string, sourceReference: string}} OrderKey
  * @typedef {OrderKey & {origin: string, outcome: string, ruleIds: string[], eventId: string, subjectUserId: string, occurredAt: string}} Reservation
  * @typedef {OrderKey & {ruleId: string, points: number, periodKey: string}} ReservationDetail
- * @typedef {{organizationId: string, id?: string, assetId?: string, policyId?: string}} FixtureRow
+ * @typedef {{organizationId: string, id?: string, assetId?: string, policyId?: string, paymentIntentId?: string, taskId?: string}} FixtureRow
  * @typedef {FixtureRow | Reservation | ReservationDetail[]} FixtureTable
  */
 
@@ -223,14 +229,60 @@ function checkPurchaseReservation(tables, organizationId) {
   }
 }
 
+/** @param {FixtureTable} row @returns {string} */
+function rowDigest(row) {
+  return digest(JSON.stringify(row));
+}
+
+/** @param {unknown} row @param {string} organizationId @returns {row is FixtureRow & {id: string}} */
+function tenantPaymentRow(row, organizationId) {
+  return (
+    row !== null &&
+    typeof row === 'object' &&
+    'id' in row &&
+    typeof row.id === 'string' &&
+    row.id.trim() !== '' &&
+    'organizationId' in row &&
+    row.organizationId === organizationId
+  );
+}
+
+// Like the SQL, invalidate the digest of a broken link even if the supplied
+// rows would otherwise hash to the expected bytes.
+/** @param {string} organizationId @param {readonly unknown[]} tables @returns {(string | null)[]} */
+export function paymentFingerprints(organizationId, [intent, task, resolution]) {
+  const validIntent = tenantPaymentRow(intent, organizationId);
+  const validTask =
+    validIntent && tenantPaymentRow(task, organizationId) && task.paymentIntentId === intent.id;
+  const validResolution =
+    validTask &&
+    tenantPaymentRow(resolution, organizationId) &&
+    resolution.taskId === task.id &&
+    resolution.paymentIntentId === intent.id;
+  return [
+    validIntent ? rowDigest(intent) : null,
+    validTask ? rowDigest(task) : null,
+    validResolution ? rowDigest(resolution) : null,
+  ];
+}
+
 /**
  * @param {string} database
  * @param {FixtureTable[][]} records
  * @param {boolean} [purchaseRewards]
- * @returns {string[][]}
+ * @returns {(string | null)[][]}
  */
 function fingerprints(database, records, purchaseRewards = false) {
-  return records.map((tables) => {
+  return records.map((tables, index) => {
+    if (database === ECONOMIC) {
+      const organizationId = TENANTS[index];
+      if (!Array.isArray(tables)) return [organizationId];
+      const payments = paymentFingerprints(organizationId, tables);
+      // Absent payment rows can shift reward columns. Report the first broken link.
+      if (payments.includes(null)) return [organizationId, ...payments];
+      if (purchaseRewards) checkPurchaseReservation(tables, organizationId);
+      return [organizationId, ...payments, ...tables.slice(payments.length).map(rowDigest)];
+    }
     if (Array.isArray(tables[0])) throw new Error();
     if (database === ASSET) {
       const [policy, claim] = tables;
@@ -245,8 +297,7 @@ function fingerprints(database, records, purchaseRewards = false) {
       )
         throw new Error();
     }
-    if (purchaseRewards) checkPurchaseReservation(tables, tables[0].organizationId);
-    return [tables[0].organizationId, ...tables.map((row) => digest(JSON.stringify(row)))];
+    return [tables[0].organizationId, ...tables.map(rowDigest)];
   });
 }
 
@@ -263,7 +314,7 @@ export async function offlineRecovery(root, profile, revision) {
   const directory = join(root, 'archives');
   const destination = join(root, 'restored');
   mkdirSync(directory);
-  /** @type {Record<string, string[][]>} */
+  /** @type {Record<string, (string | null)[][]>} */
   const expected = {};
   const dumps = targets.map((database) => {
     const rows = TENANTS.map((id) => [id, database + '/' + id + '/' + revision]);
@@ -324,8 +375,12 @@ export async function offlineRecovery(root, profile, revision) {
       throw new Error();
     if (input === MARKERS_SQL) return JSON.stringify([database, rows]);
     const check = checks.get(database);
-    if (check && input === check.sql && records !== undefined)
-      return JSON.stringify([database, fingerprints(database, records, check.purchaseRewards)]);
+    if (check && input === check.sql) {
+      const evidence = Array.isArray(records)
+        ? fingerprints(database, records, check.purchaseRewards)
+        : null;
+      return JSON.stringify([database, evidence]);
+    }
     throw new Error();
   };
   const drill = {

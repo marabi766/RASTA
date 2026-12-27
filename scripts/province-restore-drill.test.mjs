@@ -19,7 +19,7 @@ import { gzipSync } from 'node:zlib';
 import { createProcessRunner, DATABASES_SQL } from './backup-restore-drill-lib.mjs';
 import { fixtureGitEnv } from './fixture-git-env.mjs';
 import { provinceBundlePlan } from './province-bundle-plan.mjs';
-import { offlineRecovery } from './province-offline-recovery.mjs';
+import { offlineRecovery, paymentFingerprints } from './province-offline-recovery.mjs';
 import {
   provinceRestoreFailure,
   restoreProvinceDrill,
@@ -491,8 +491,6 @@ test('snapshot rejects cross-revision, cross-archive and incomplete source evide
     profileDigest: JSON.parse(trusted.restoreManifest).profileDigest,
   };
   let started = false;
-  const withoutEconomic = { ...transactions };
-  delete withoutEconomic.rasta_economic;
   for (const restoreManifest of [
     raw.replace(revision, '0'.repeat(40)),
     raw.replace(trusted.dumpManifestSha256, '0'.repeat(64)),
@@ -503,12 +501,6 @@ test('snapshot rejects cross-revision, cross-archive and incomplete source evide
     raw.replace(
       JSON.stringify(transactions.rasta_procurement),
       JSON.stringify(transactions.rasta_procurement.map((row) => row.slice(0, 5))),
-    ),
-    JSON.stringify({ ...trusted, transactions: withoutEconomic }),
-    raw.replace(JSON.stringify(transactions.rasta_economic[1][3]), 'null'),
-    raw.replace(
-      JSON.stringify(transactions.rasta_economic[0]),
-      JSON.stringify(transactions.rasta_economic[1]),
     ),
   ]) {
     await assert.rejects(
@@ -545,6 +537,25 @@ async function economicCheck(source) {
   assert.ok(check);
   return check;
 }
+
+test('economic SQL checks every task and resolution against the same tenant and payment intent', async () => {
+  for (const source of [profile, rewarded]) {
+    const { sql } = await economicCheck(source);
+    const query = sql.replace(/\s+/g, ' ');
+    const guards = query.matchAll(/CASE WHEN bool_and\(EXISTS \( (.*?) \)\) THEN encode/g);
+    assert.deepEqual(
+      Array.from(guards, ([, condition]) => condition),
+      [
+        'SELECT 1 FROM public.payment_intent p ' +
+          'WHERE p.organization_id = t.organization_id AND p.id = t.payment_intent_id',
+        'SELECT 1 FROM public.payment_reconciliation_task k ' +
+          'JOIN public.payment_intent p ON p.organization_id = k.organization_id AND p.id = k.payment_intent_id ' +
+          'WHERE k.organization_id = t.organization_id AND k.id = t.task_id ' +
+          'AND k.payment_intent_id = t.payment_intent_id',
+      ],
+    );
+  }
+});
 
 test('purchase reward SQL requires both modules and checks each tenant, order and rule in both directions', async () => {
   const base = TRANSACTION_CHECKS.get('rasta_economic');
@@ -593,6 +604,13 @@ test('purchase reward SQL requires both modules and checks each tenant, order an
   assert.match(sql, /ORDER BY t\.source_reference COLLATE "C", t\.rule_id COLLATE "C"/);
 });
 
+const reconciliationFailure = {
+  message: 'Province restore drill failed during payment reconciliation check.',
+  provinceFailure: provinceRestoreFailure({
+    phase: 'payment reconciliation check',
+    database: 'rasta_economic',
+  }),
+};
 const economicFailure = {
   message: 'Province restore drill failed during transaction check.',
   provinceFailure: provinceRestoreFailure({
@@ -605,6 +623,40 @@ const rewardedEvidence = transactions.rasta_economic.map((row, i) => [
   String(i).repeat(64),
   String(i + 2).repeat(64),
 ]);
+
+test('preflight refuses missing or repeated tenant payment evidence before starting either profile', async (t) => {
+  for (const source of [profile, rewarded]) {
+    const { bundle, drill, state } = fixture(t, 'clean', source, true);
+    const trusted = JSON.parse(bundle.restoreManifest);
+    const [a, b] = source === rewarded ? rewardedEvidence : transactions.rasta_economic;
+    let started = false;
+    const target = {
+      ...drill,
+      async startFresh() {
+        started = true;
+      },
+    };
+    for (const evidence of [
+      undefined,
+      [a],
+      [a, a],
+      [a, [b[0], null, ...b.slice(2)]],
+      [[...a.slice(0, 2), null, ...a.slice(3)], b],
+      [a, [...b.slice(0, 3), null, ...b.slice(4)]],
+    ]) {
+      const restoreManifest = JSON.stringify({
+        ...trusted,
+        transactions: { ...transactions, rasta_economic: evidence },
+      });
+      await assert.rejects(
+        restoreProvinceFixtures({ ...bundle, restoreManifest }, target, recoveryPlan(source)),
+        reconciliationFailure,
+      );
+    }
+    assert.equal(started, false);
+    assert.equal(state.calls, 0);
+  }
+});
 
 test('purchase reward preflight refuses marker-only, payment-only or partial evidence before startup', async (t) => {
   const { bundle, drill, state } = fixture(t, 'clean', rewarded, true);
@@ -626,7 +678,6 @@ test('purchase reward preflight refuses marker-only, payment-only or partial evi
     [a, b.slice(0, -1)],
     [[...a.slice(0, -2), null, a[6]], b],
     [a, [...b.slice(0, -1), 'private customer data']],
-    [a, a],
   ]) {
     const restoreManifest = JSON.stringify({
       ...trusted,
@@ -761,6 +812,62 @@ async function offlineRestore(t, source, targets = requiredRestores) {
     economicFile: join(root, 'restored', 'rasta_economic', 'rows.json'),
   };
 }
+
+test('offline recovery requires the tenant, task and intent to agree even with the ledger intact', async (t) => {
+  for (const source of [profile, rewarded]) {
+    const { restored, economicFile } = await offlineRestore(t, source);
+    const {
+      rows,
+      records: [a, b],
+    } = JSON.parse(readFileSync(economicFile, 'utf8'));
+    const [intent, task, resolution, ...rest] = a;
+    const { organizationId } = intent;
+    const [intentHash, taskHash, resolutionHash] = fingerprints([a])[0].slice(1, 4);
+    assert.deepEqual(paymentFingerprints(organizationId, a), [
+      intentHash,
+      taskHash,
+      resolutionHash,
+    ]);
+    assertNoPaymentDetails(JSON.stringify(restored));
+    for (const changed of [
+      [null, task, resolution],
+      [{ ...intent, organizationId: b[0].organizationId }, task, resolution],
+      [intent, null, resolution],
+      [intent, { ...task, organizationId: b[0].organizationId }, resolution],
+      [intent, { ...task, paymentIntentId: b[0].id }, resolution],
+      [intent, task, null],
+      [intent, task, { ...resolution, organizationId: b[0].organizationId }],
+      [intent, task, { ...resolution, taskId: b[1].id }],
+      [intent, task, { ...resolution, paymentIntentId: b[0].id }],
+      [intent, task, { ...resolution, paymentIntentId: 'other-intent' }],
+      [intent, task, { ...resolution, paymentIntentId: undefined }],
+    ]) {
+      // Check semantic invalidation independently of the pinned bytes changing.
+      assert.deepEqual(paymentFingerprints(organizationId, changed), [
+        changed[0] === intent ? intentHash : null,
+        changed[0] === intent && changed[1] === task ? taskHash : null,
+        null,
+      ]);
+      writeFileSync(economicFile, JSON.stringify({ rows, records: [[...changed, ...rest], b] }));
+      await assert.rejects(restored.recheck(), reconciliationFailure);
+    }
+    // Removing a row entirely shifts later columns, including optional rewards.
+    for (const records of [
+      [[intent, resolution, ...rest], b],
+      [a, [...b.slice(0, 2), ...b.slice(3)]],
+      [null, b],
+      undefined,
+    ]) {
+      writeFileSync(economicFile, JSON.stringify({ rows, records }));
+      await assert.rejects(restored.recheck(), reconciliationFailure);
+    }
+    writeFileSync(
+      economicFile,
+      JSON.stringify({ rows, records: [a, [...b.slice(0, 3), null, ...b.slice(4)]] }),
+    );
+    await assert.rejects(restored.recheck(), economicFailure);
+  }
+});
 
 test('purchase reward damage blocks recheck despite intact payments and ledger, and a fresh restore is private', async (t) => {
   const { restored, economicFile } = await offlineRestore(t, rewarded);
@@ -1518,6 +1625,14 @@ child.spawnSync = (command, args, options) => {
     [data.rows[0][1], data.rows[1][1]] = [data.rows[1][1], data.rows[0][1]];
     fs.writeFileSync(path, JSON.stringify(data));
   }
+  if (slot === 'candidate' && (fs.existsSync('cross-link-resolution') || fs.existsSync('missing-task'))) {
+    const path = join('db', 'rasta_economic');
+    const data = JSON.parse(fs.readFileSync(path, 'utf8'));
+    const [a, b] = data.records;
+    if (fs.existsSync('missing-task')) a[1] = null;
+    else a[2].paymentIntentId = b[0].id;
+    fs.writeFileSync(path, JSON.stringify(data));
+  }
   const damage = ['change-quote', 'change-po-quantity', 'change-po-price'].find((name) => fs.existsSync(name));
   if (slot === 'candidate' && damage) {
     const path = join('db', 'rasta_procurement');
@@ -2051,11 +2166,12 @@ for (const fault of ['missing dump', 'different profile', 'wrong-owner']) {
 test('guarded snapshot CLI rejects payment evidence from the other tenant before selection', (t) => {
   const { execute, trusted, bundle } = guardedFixture(t, 'clean', true);
   const [a, b] = transactions.rasta_economic;
-  writeFileSync(join(trusted, 'restore-manifest.json'), bundle.restoreManifest.replace(a[1], b[1]));
-  const { report, operations, status } = execute();
-  assert.equal(status, 1);
-  assert.equal(report.passed, false);
-  assert.equal(report.province, undefined);
+  writeFileSync(join(trusted, 'restore-manifest.json'), bundle.restoreManifest.replace(a[2], b[2]));
+  const result = execute();
+  const { report, operations } = result;
+  const steps = verifySnapshotFailure(result, 'payment reconciliation check', 'rasta_economic');
+  assert.match(steps, /same tenant, task and intent/);
+  assert.match(steps, /Never patch restored rows or regenerate fingerprints/);
   assert.equal(report.cleanup.passed, true);
   assert.deepEqual(operations.slice(-3), [
     'marker rasta_economic/ORG-DRILL-A/' + revision,
@@ -2063,6 +2179,17 @@ test('guarded snapshot CLI rejects payment evidence from the other tenant before
     'transactions rasta_economic',
   ]);
 });
+
+for (const fault of ['missing-task', 'cross-link-resolution']) {
+  test('guarded snapshot CLI refuses restart after late ' + fault, (t) => {
+    const { root, execute } = guardedFixture(t, 'clean', true);
+    writeFileSync(join(root, fault), '');
+    const result = execute();
+    verifySnapshotFailure(result, 'payment reconciliation check', 'rasta_economic');
+    assert.equal(result.operations.filter((op) => op === 'transactions rasta_economic').length, 2);
+    assert.equal(result.report.cleanup.passed, true);
+  });
+}
 
 test('guarded snapshot CLI refuses a different bundle revision before destination setup', (t) => {
   const { execute, trusted, bundle } = guardedFixture(t, 'clean', true);
