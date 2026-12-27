@@ -97,18 +97,22 @@ import {
   type UpdateRewardRuleDto,
 } from './dto';
 
-const issuanceQuery = personalIssuanceHistoryRequest.extend({
-  compensatedOnly: z
-    .enum(['true', 'false'])
-    .transform((value) => value === 'true')
-    .optional(),
-  limit: z
-    .string()
-    .regex(/^[1-9][0-9]*$/)
-    .transform(Number)
-    .pipe(personalIssuanceHistoryRequest.shape.limit.unwrap())
-    .optional(),
-});
+const issuanceFilter = z
+  .enum(['true', 'false'])
+  .transform((value) => value === 'true')
+  .optional();
+const issuanceQuery = z
+  .strictObject({
+    ...personalIssuanceHistoryRequest.shape,
+    compensatedOnly: issuanceFilter,
+    retainedOnly: issuanceFilter,
+    limit: z
+      .string()
+      .regex(/^[1-9][0-9]*$/)
+      .transform(Number)
+      .optional(),
+  })
+  .pipe(personalIssuanceHistoryRequest);
 const statementQuery = z.strictObject({});
 const issuancePointFields = {
   originalPoints: { type: 'string', pattern: '^[0-9]+$' },
@@ -253,7 +257,14 @@ export class RewardController {
     required: false,
     schema: { type: 'boolean', default: false },
     description:
-      'Only include awards with a verified negative points offset. Totals still cover all awards. Keep this filter when following nextCursor. The cursor must belong to the selected history.',
+      'Only include awards with a verified negative points offset. Cannot be combined with retainedOnly=true. Totals still cover all awards. Keep this filter when following nextCursor.',
+  })
+  @ApiQuery({
+    name: 'retainedOnly',
+    required: false,
+    schema: { type: 'boolean', default: false },
+    description:
+      'Only include awards with zero compensation points. Cannot be combined with compensatedOnly=true. Totals still cover all awards. Keep this filter when following nextCursor.',
   })
   @ApiQuery({
     name: 'limit',
@@ -264,7 +275,7 @@ export class RewardController {
   @ApiQuery({
     name: 'sortDir',
     required: false,
-    enum: issuanceQuery.shape.sortDir.unwrap().options,
+    enum: personalIssuanceHistoryRequest.shape.sortDir.unwrap().options,
     description:
       'Posting order defaults to asc (oldest first). Use desc for latest first. Keep the same direction when following nextCursor.',
   })
@@ -272,7 +283,8 @@ export class RewardController {
     name: 'cursor',
     required: false,
     type: String,
-    description: 'Pass nextCursor to resume after that issuance in your active organization.',
+    description:
+      'Pass nextCursor to resume after that issuance. It must still match your selected history in the active organization.',
   })
   @ApiBadRequestResponse({ description: 'Invalid query or cursor outside this history.' })
   @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })

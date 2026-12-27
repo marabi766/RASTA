@@ -57,6 +57,7 @@ import type { LocalPendingFixtureStore } from './fixture-store';
 import {
   type IssuancePostingFixtureStore,
   IssuancePostingSimulation,
+  type PersonalIssuanceHistoryRequest,
   type PersonalIssuanceStatement,
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
@@ -1209,7 +1210,7 @@ export class RewardService {
   }
 
   myIssuanceHistory(
-    request: unknown,
+    request: PersonalIssuanceHistoryRequest,
   ): NonNullable<ReturnType<IssuancePostingSimulation['historyPage']>> {
     const issuances = this.personalFixture('insurance');
     const { organizationId, userId } = getContext();

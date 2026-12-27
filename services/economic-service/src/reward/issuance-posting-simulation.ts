@@ -104,10 +104,17 @@ export const issuanceHistoryRequest = z.strictObject({
   cursor: issuanceReversalScope.shape.issuanceId.optional(),
 });
 // Reconciliation and persisted recovery cursors always advance in posting order.
-export const personalIssuanceHistoryRequest = issuanceHistoryRequest.extend({
-  compensatedOnly: z.boolean().optional(),
-  sortDir: z.enum(['asc', 'desc']).optional(),
-});
+export const personalIssuanceHistoryRequest = issuanceHistoryRequest
+  .extend({
+    compensatedOnly: z.boolean().optional(),
+    retainedOnly: z.boolean().optional(),
+    sortDir: z.enum(['asc', 'desc']).optional(),
+  })
+  .refine(({ compensatedOnly, retainedOnly }) => !(compensatedOnly && retainedOnly), {
+    path: ['retainedOnly'],
+    message: 'compensatedOnly and retainedOnly cannot both be true',
+  });
+export type PersonalIssuanceHistoryRequest = z.input<typeof personalIssuanceHistoryRequest>;
 const reconciliationPage = historyScope.extend({
   ...issuanceHistoryRequest.shape,
   limit: pageSize.prefault(issuanceHistoryDefaultLimit),
@@ -448,7 +455,7 @@ export class IssuancePostingFixtureStore {
 
     const ids = this.issuanceIdsByBeneficiary.get(beneficiaryKey(scope)) ?? [];
     const awards = this.awardsByOrganization.get(scope.organizationId);
-    const { cursor, limit, sortDir, compensatedOnly } = page;
+    const { cursor, limit, sortDir, compensatedOnly, retainedOnly } = page;
     // Mirroring converts between the stable posting position and the traversal
     // position in either direction, even after new awards have been appended.
     const indexInOrder = (position: number): number =>
@@ -477,7 +484,7 @@ export class IssuancePostingFixtureStore {
       originalPoints += BigInt(award.frozenPoints);
       compensationPoints += BigInt(offset);
       // Totals cover all awards. Only matching rows can anchor or fill a page.
-      if (compensatedOnly && offset >= 0) {
+      if ((compensatedOnly && offset >= 0) || (retainedOnly && offset !== 0)) {
         if (issuanceId === cursor) throw invalidCursor();
         continue;
       }
