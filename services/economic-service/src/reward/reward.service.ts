@@ -41,7 +41,11 @@ import { reportAfterCommit } from '../prisma/commit-reporting';
 import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
 import { SourceFactsClient } from '../provenance/source-facts.client';
-import { type PendingFixtureStore, RewardFixtureJournal } from './fixture-journal';
+import {
+  type IssuanceEvaluationTime,
+  type PendingFixtureStore,
+  RewardFixtureJournal,
+} from './fixture-journal';
 import {
   type FixtureHistoryScan,
   type LocalFixtureWorker,
@@ -1027,7 +1031,7 @@ export class RewardService {
     store: PendingFixtureStore,
     readers: {
       purchases?: ReversalReader;
-      issuances?: { owner: IssuancePostingFixtureStore['owner']; asOf: Date };
+      issuances?: { owner: IssuancePostingFixtureStore['owner']; asOf: IssuanceEvaluationTime };
     },
   ): void {
     const worker = getContext();
@@ -1050,20 +1054,26 @@ export class RewardService {
     const scope = { organizationId };
     const owner = issuances?.owner;
     const ownerProfile = snapshotStatementProfile(owner?.profile);
-    const asOf = issuances?.asOf instanceof Date ? new Date(issuances.asOf) : null;
-    // Each callback retains its own worker, fixed tenant and cutoff. Read the
-    // journal lazily, then run the personal projection as the requesting user.
+    const readIssuance = owner?.readIssuance;
+    const sameOwner = (): boolean =>
+      issuances?.owner === owner &&
+      owner?.readIssuance === readIssuance &&
+      isDeepStrictEqual(owner?.profile, ownerProfile);
+    // Capture the clock itself or a private copy of the historical date.
+    // Only the journal runs as the worker. Projection runs as the requesting user.
+    const time = issuances?.asOf;
+    const asOf = time instanceof Date ? new Date(time) : time;
     const parts = purchases
       ? () => runWithContext(worker, () => journal.restorePurchases(scope, purchases))
       : undefined;
     const insurance =
       owner && ownerProfile && asOf
         ? () =>
-            runWithContext(worker, () =>
-              isDeepStrictEqual(owner.profile, ownerProfile)
-                ? journal.restoreIssuances(scope, owner, asOf)
-                : null,
-            )
+            runWithContext(worker, () => {
+              if (!sameOwner()) return null;
+              const restored = journal.restoreIssuances(scope, owner, asOf);
+              return sameOwner() ? restored : null;
+            })
         : undefined;
     // Only an omitted sibling survives. An empty registration clears both.
     this.#restoredStatements.set(organizationId, {
