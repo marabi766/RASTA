@@ -1547,10 +1547,10 @@ describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
     target: typeof scope,
     status: 'SIMULATED' | 'REPLAY' = 'SIMULATED',
     points = 50,
+    ruleId = 'test-rule',
   ): Promise<void> {
     const simulation = harness.app.get(IssuancePostingSimulation);
     const { organizationId, beneficiaryUserId } = target;
-    const ruleId = 'test-rule';
     const rule = {
       organizationId,
       ruleId,
@@ -1576,6 +1576,21 @@ describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
         simulation.simulate(target, { rule, usage }, asOf),
       ),
     ).resolves.toMatchObject({ status });
+  }
+
+  function revokeAward(
+    issuanceId: string,
+  ): ReturnType<IssuancePostingSimulation['deliverRevocation']> {
+    const simulation = harness.app.get(IssuancePostingSimulation);
+    readIssuance.mockResolvedValueOnce({
+      ...issued,
+      issuanceId,
+      status: 'REVOKED',
+      revokedAt: '2026-04-01T00:00:00Z',
+    });
+    return runWithContext(principal(tenantA), () =>
+      simulation.deliverRevocation({ organizationId: tenantA, issuanceId }, asOf),
+    );
   }
 
   it('returns the capped statement and breakdown through posting and revocation retries without side effects', async () => {
@@ -1842,6 +1857,125 @@ describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
+  it('pages only reduced grants and keeps the full totals across compensation and replay', async () => {
+    harness = await start(enabled, RewardService, provider);
+    const simulation = harness.app.get(IssuancePostingSimulation);
+    const tenant = { organizationId: tenantA };
+    for (const id of ['first', 'middle', 'last']) {
+      await award({ ...owner, issuanceId: 'full-' + id }, 'SIMULATED', 50, id);
+      await award({ ...owner, issuanceId: id }, 'SIMULATED', 50, id);
+    }
+    // Exactly exhausting capacity without a reduction must not create another page.
+    await award({ ...owner, issuanceId: 'exact' }, 'SIMULATED', 80, 'exact');
+    await award({ ...owner, issuanceId: 'middle' }, 'REPLAY', 50, 'middle');
+    await expect(revokeAward('full-first')).resolves.toStrictEqual({
+      status: 'SIMULATED',
+      addedPoints: -50,
+    });
+    await expect(revokeAward('middle')).resolves.toStrictEqual({
+      status: 'SIMULATED',
+      addedPoints: -30,
+    });
+    await expect(revokeAward('middle')).resolves.toStrictEqual({
+      status: 'REPLAY',
+      addedPoints: 0,
+    });
+
+    readIssuance.mockClear();
+    const checkpoint = () =>
+      runWithContext(principal(tenantA), () => simulation.checkpointTenant(tenant, 'test'));
+    const saved = checkpoint();
+    expect(saved).not.toBeNull();
+    const buyer = harness.api('buyer');
+    const filter = { cappedOnly: true, limit: 1 };
+    const summary = { originalPoints: '320', compensationPoints: '-80', remainingPoints: '240' };
+    const first = {
+      issuanceId: 'first',
+      originalPoints: 30,
+      compensationPoints: 0,
+      remainingPoints: 30,
+    };
+    const middle = {
+      issuanceId: 'middle',
+      originalPoints: 30,
+      compensationPoints: -30,
+      remainingPoints: 0,
+    };
+    const last = { ...first, issuanceId: 'last' };
+    const page = jest.spyOn(simulation, 'historyPage');
+    const breakdown = jest.spyOn(simulation, 'myBreakdown');
+    await buyer
+      .get(path)
+      .query(filter)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { source: 'FIXTURE', history: [first], nextCursor: 'first', summary });
+    expect(page).toHaveBeenCalledTimes(1);
+    await buyer
+      .get(path)
+      .query({ ...filter, cursor: 'first' })
+      .expect(200, { source: 'FIXTURE', history: [middle], nextCursor: 'middle', summary });
+    await buyer
+      .get(path)
+      .query({ ...filter, cursor: 'middle' })
+      .expect(200, { source: 'FIXTURE', history: [last], summary });
+    await buyer
+      .get(path)
+      .query({ cappedOnly: true, compensatedOnly: true })
+      .expect(200, { source: 'FIXTURE', history: [middle], summary });
+    await buyer
+      .get(path)
+      .query({ cappedOnly: true, retainedOnly: true, sortDir: 'desc' })
+      .expect(200, { source: 'FIXTURE', history: [last, first], summary });
+    for (const query of [
+      { ...filter, cursor: 'full-first' },
+      { ...filter, cursor: 'middle', retainedOnly: true },
+    ]) {
+      const refused = await buyer.get(path).query(query).expect(400);
+      expect(refused.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+      });
+      expect(refused.text).not.toContain(query.cursor);
+      expect(refused.body).not.toHaveProperty('history');
+      expect(refused.body).not.toHaveProperty('summary');
+    }
+    const unfiltered = await buyer.get(path).expect(200);
+    expect(unfiltered.body.history).toHaveLength(7);
+    await buyer.get(path).query({ cappedOnly: false }).expect(200, unfiltered.body);
+    expect(breakdown).not.toHaveBeenCalled();
+    expect(checkpoint()).toStrictEqual(saved);
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('withholds the whole page when an excluded award has inconsistent reversal evidence', async () => {
+    harness = await start(enabled, RewardService, provider);
+    const simulation = harness.app.get(IssuancePostingSimulation);
+    await award(scope);
+    await award({ ...owner, issuanceId: 'test-capped' });
+    const reversal = runWithContext(principal(tenantA), () => simulation.reversal(scope));
+    if (!reversal) throw new Error('Missing fixture award');
+    const offset = jest.spyOn(reversal, 'compensationPoints');
+    readIssuance.mockClear();
+    for (const invalid of [null, -1, 1]) {
+      offset.mockReturnValueOnce(invalid);
+      const response = await harness
+        .api('buyer')
+        .get(path)
+        .query({ cappedOnly: true, sortDir: 'desc', limit: 1 })
+        .expect(403);
+      expect(response.text).not.toContain(scope.issuanceId);
+      expect(response.text).not.toContain('test-capped');
+      expect(response.body).not.toHaveProperty('history');
+      expect(response.body).not.toHaveProperty('summary');
+      expect(response.body).not.toHaveProperty('nextCursor');
+    }
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
   it('pages retained awards past two pages of reversals without changing balances on replay', async () => {
     harness = await start(enabled, RewardService, provider);
     const simulation = harness.app.get(IssuancePostingSimulation);
@@ -1852,19 +1986,8 @@ describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
     );
     const ids = ['old-reversal', 'first-kept', 'gap', 'second-kept', ...newer];
     for (const issuanceId of ids) await award({ ...owner, issuanceId }, 'SIMULATED', 1);
-    const revoke = (issuanceId: string) => {
-      readIssuance.mockResolvedValueOnce({
-        ...issued,
-        issuanceId,
-        status: 'REVOKED',
-        revokedAt: '2026-04-01T00:00:00Z',
-      });
-      return runWithContext(principal(tenantA), () =>
-        simulation.deliverRevocation({ ...tenant, issuanceId }, asOf),
-      );
-    };
     for (const issuanceId of ['old-reversal', 'gap', ...newer]) {
-      await expect(revoke(issuanceId)).resolves.toStrictEqual({
+      await expect(revokeAward(issuanceId)).resolves.toStrictEqual({
         status: 'SIMULATED',
         addedPoints: -1,
       });
@@ -1898,7 +2021,7 @@ describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
         summary,
       });
     await award({ ...owner, issuanceId: 'first-kept' }, 'REPLAY', 1);
-    await expect(revoke('gap')).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
+    await expect(revokeAward('gap')).resolves.toStrictEqual({ status: 'REPLAY', addedPoints: 0 });
     readIssuance.mockClear();
     await buyer
       .get(path)
@@ -2069,7 +2192,7 @@ describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
-  it.each([{}, { sortDir: 'desc' }, { sortDir: 'desc', retainedOnly: true }])(
+  it.each([{}, { sortDir: 'desc' }, { sortDir: 'desc', retainedOnly: true }, { cappedOnly: true }])(
     'gives peer, foreign and missing anchors the same non-disclosing refusal with %j',
     async (order) => {
       harness = await start(enabled, RewardService, provider);
@@ -2103,12 +2226,14 @@ describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
       .query({ compensatedOnly: true })
       .expect(401);
     await request(harness.app.getHttpServer()).get(path).query({ retainedOnly: true }).expect(401);
+    await request(harness.app.getHttpServer()).get(path).query({ cappedOnly: true }).expect(401);
     for (const actor of ['supplier', 'auditor', 'no-id']) {
       await harness.api(actor).get(path).expect(403);
       await harness.api(actor).get(path).query({ limit: 1, cursor: scope.issuanceId }).expect(403);
       await harness.api(actor).get(path).query({ sortDir: 'desc' }).expect(403);
       await harness.api(actor).get(path).query({ compensatedOnly: true }).expect(403);
       await harness.api(actor).get(path).query({ retainedOnly: true }).expect(403);
+      await harness.api(actor).get(path).query({ cappedOnly: true }).expect(403);
     }
     for (const query of [
       { organizationId: tenantB },
@@ -2126,6 +2251,11 @@ describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
       { retainedOnly: true, compensatedOnly: true },
       { retainedOnly: ['true', 'false'] },
       ...['', '0', '1', 'TRUE', ' false'].map((retainedOnly) => ({ retainedOnly })),
+      { cappedOnly: true, organizationId: tenantB },
+      { cappedOnly: true, beneficiaryUserId: 'USR-PEER' },
+      { cappedOnly: true, retainedOnly: true, compensatedOnly: true },
+      { cappedOnly: ['true', 'false'] },
+      ...['', '0', '1', 'TRUE', ' false'].map((cappedOnly) => ({ cappedOnly })),
       { sortDir: ['asc', 'desc'] },
       { sortDir: 'DESC' },
       { sortDir: '' },
@@ -2152,6 +2282,7 @@ describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
     await harness.api('buyer').get(path).query({ limit: 1 }).expect(403);
     await harness.api('buyer').get(path).query({ compensatedOnly: true }).expect(403);
     await harness.api('buyer').get(path).query({ retainedOnly: true }).expect(403);
+    await harness.api('buyer').get(path).query({ cappedOnly: true }).expect(403);
     expect(history).not.toHaveBeenCalled();
   });
 

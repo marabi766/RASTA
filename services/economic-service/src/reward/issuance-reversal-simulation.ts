@@ -213,11 +213,16 @@ export class IssuanceReversalSimulation {
       return entry;
   }
 
-  compensationPoints(input: unknown): number | null {
+  compensationPoints(input: unknown, expectedFrozenPoints?: number): number | null {
     const scope = issuanceReversalScope.safeParse(input).data;
     if (!scope || !canReadIssuanceHistory(this.owner, scope)) return null;
     const entry = this.match(scope);
-    return entry ? (entry.offset?.points ?? 0) : null;
+    if (
+      !entry ||
+      (expectedFrozenPoints !== undefined && entry.original.frozenPoints !== expectedFrozenPoints)
+    )
+      return null;
+    return entry.offset?.points ?? 0;
   }
 
   balance(input: unknown): { netPoints: number; offsets: Offset[] } | null {

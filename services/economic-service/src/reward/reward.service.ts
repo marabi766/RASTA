@@ -66,6 +66,7 @@ import {
 } from './fixture-recovery';
 import type { LocalPendingFixtureStore } from './fixture-store';
 import {
+  type IssuanceHistoryPage,
   type IssuancePostingFixtureStore,
   IssuancePostingSimulation,
   type PersonalIssuanceBreakdown,
@@ -1376,9 +1377,8 @@ export class RewardService {
     return this.personalFixture('insurance').myBreakdown(issuanceId);
   }
 
-  myIssuanceHistory(
-    request: PersonalIssuanceHistoryRequest,
-  ): NonNullable<ReturnType<IssuancePostingSimulation['historyPage']>> {
+  /** Apply cap and compensation filters in the caller's single history scan, before paging. */
+  myIssuanceHistory(request: PersonalIssuanceHistoryRequest): IssuanceHistoryPage {
     const issuances = this.personalFixture('insurance');
     const { organizationId, userId } = getContext();
     const page = issuances.historyPage({ organizationId, beneficiaryUserId: userId }, request);

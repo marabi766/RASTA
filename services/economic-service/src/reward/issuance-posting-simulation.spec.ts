@@ -185,6 +185,7 @@ describe('SYSTEM issuance store recovery', () => {
       for (const [filter, rows] of [
         [{ compensatedOnly: true }, history],
         [{ retainedOnly: true }, retainedHistory],
+        [{ cappedOnly: true }, capReductionPoints === '0' ? [] : [...history, ...retainedHistory]],
       ] as const) {
         const filtered = () =>
           restored.historyPage({ organizationId: current, beneficiaryUserId }, filter);
@@ -619,6 +620,12 @@ describe('SYSTEM issuance delivery', () => {
         addedPoints: 0,
       });
       expect(read()).toStrictEqual(expected);
+      expect(
+        runWithContext(reader, () => restored.historyPage(historyScope, { cappedOnly: true })),
+      ).toStrictEqual({
+        history: [{ issuanceId, originalPoints: 30, compensationPoints: 0, remainingPoints: 30 }],
+        summary: { originalPoints: 30n, compensationPoints: 0n, remainingPoints: 30n },
+      });
       expect(resolve).toHaveBeenCalledTimes(1);
       expect(readIssuance).toHaveBeenCalledTimes(2);
       expect(restored.checkpoint(tenant)).toStrictEqual(saved);
@@ -2124,6 +2131,37 @@ describe('isolated issuance awards', () => {
       expect(readIssuance).toHaveBeenCalledTimes(7);
     }));
 
+  it('rejects inconsistent frozen points and grant ownership in both personal reads', async () => {
+    const { store, simulate, readIssuance } = setup();
+    await expect(simulate()).resolves.toStrictEqual(first);
+    await expect(simulate(nextIssuance)).resolves.toStrictEqual(partial);
+    // Inject corruption after the normal posting and restore checks, only in this fixture.
+    const awards = store['awardsByOrganization'].get(organizationId)!;
+    const award = awards.get(nextIssuance.issuanceId)!;
+    const reader = {
+      ...principal(),
+      authType: 'USER' as const,
+      roles: ['DRIVER'],
+      userId: beneficiaryUserId,
+      platformUserId: true,
+    };
+    readIssuance.mockClear();
+    runWithContext(reader, () => {
+      for (const corrupted of [
+        { ...award, grant: { ...award.grant, points: award.frozenPoints - 1 } },
+        { ...award, grant: { ...award.grant, organizationId: otherTenant } },
+        { ...award, grant: { ...award.grant, beneficiaryUserId: otherUser } },
+        { ...award, grant: { ...award.grant, issuanceId } },
+        { ...award, frozenPoints: award.frozenPoints - 1 },
+      ]) {
+        awards.set(nextIssuance.issuanceId, corrupted);
+        expect(store.historyPage(historyScope, { cappedOnly: true })).toBeNull();
+        expect(() => store.myBreakdown(nextIssuance.issuanceId)).toThrow();
+      }
+    });
+    expect(readIssuance).not.toHaveBeenCalled();
+  });
+
   it('reads only the requested award across handlers and rejects non-personal access', async () => {
     const modules = ['insurance', 'rewards'];
     const { store, simulate, recreate, readIssuance } = setup(modules);
@@ -2293,6 +2331,7 @@ describe('isolated issuance awards', () => {
       ).toBeNull();
       expect(simulation.historyPage(historyScope, { limit: 101 })).toBeNull();
       for (const value of ['true', 'false', 1, null, [true]]) {
+        expect(simulation.historyPage(historyScope, { cappedOnly: value })).toBeNull();
         expect(simulation.historyPage(historyScope, { compensatedOnly: value })).toBeNull();
         expect(simulation.historyPage(historyScope, { retainedOnly: value })).toBeNull();
       }
