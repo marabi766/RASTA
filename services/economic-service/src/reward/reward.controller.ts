@@ -98,6 +98,10 @@ import {
 } from './dto';
 
 const issuanceQuery = personalIssuanceHistoryRequest.extend({
+  compensatedOnly: z
+    .enum(['true', 'false'])
+    .transform((value) => value === 'true')
+    .optional(),
   limit: z
     .string()
     .regex(/^[1-9][0-9]*$/)
@@ -245,6 +249,13 @@ export class RewardController {
   @RequirePlatformUserId()
   @Header('Cache-Control', 'private, no-store')
   @ApiQuery({
+    name: 'compensatedOnly',
+    required: false,
+    schema: { type: 'boolean', default: false },
+    description:
+      'Only include awards with a verified negative points offset. Totals still cover all awards. Keep this filter when following nextCursor. The cursor must belong to the selected history.',
+  })
+  @ApiQuery({
     name: 'limit',
     required: false,
     schema: { type: 'integer', minimum: 1, maximum: issuanceHistoryMaxLimit },
@@ -279,7 +290,7 @@ export class RewardController {
         source: { type: 'string', enum: ['FIXTURE'] },
         nextCursor: {
           type: 'string',
-          description: 'Last issuance ID, present only when more rows exist.',
+          description: 'Last issuance ID, present only when more matching rows exist.',
         },
         history: {
           type: 'array',

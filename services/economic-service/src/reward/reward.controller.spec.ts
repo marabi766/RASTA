@@ -52,7 +52,9 @@ import {
 import { RewardFixtureRecovery } from './fixture-recovery';
 import { createPendingFixtureDirectory, openPendingFixtureStore } from './fixture-store';
 import {
+  issuanceHistoryDefaultLimit,
   issuancePostingFixtureProvider,
+  IssuancePostingFixtureStore,
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
 import { scoreParticipation } from './participation';
@@ -1381,7 +1383,8 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     });
   let harness: Awaited<ReturnType<typeof start>>;
   const readIssuance = jest.fn<Promise<unknown>, [string, string]>();
-  const provider = issuancePostingFixtureProvider({ profile: enabled, readIssuance });
+  const fixture = { profile: enabled, readIssuance };
+  const provider = issuancePostingFixtureProvider(fixture);
 
   beforeEach(() => {
     readIssuance.mockReset();
@@ -1393,6 +1396,7 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
   async function award(
     target: typeof scope,
     status: 'SIMULATED' | 'REPLAY' = 'SIMULATED',
+    points = 50,
   ): Promise<void> {
     const simulation = harness.app.get(IssuancePostingSimulation);
     const { organizationId, beneficiaryUserId } = target;
@@ -1405,7 +1409,7 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
       kind: issued.kind,
       validFrom: issued.issuedAt,
       validTo: null,
-      points: 50,
+      points,
       periodType: 'MONTH',
       periodCap: 80,
     };
@@ -1660,6 +1664,146 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
+  it('finds older compensations once after reload and pages only matching awards for the owner', async () => {
+    harness = await start(enabled, RewardService, provider);
+    const simulation = harness.app.get(IssuancePostingSimulation);
+    const tenant = { organizationId: fixtureOrg };
+    const newer = Array.from({ length: issuanceHistoryDefaultLimit }, (_, i) => 'newer-' + i);
+    const ids = ['old-active', 'first', 'active', 'second', 'third', ...newer];
+    for (const issuanceId of ids) {
+      await award({ ...tenant, beneficiaryUserId: fixtureUser, issuanceId }, 'SIMULATED', 1);
+    }
+    const saved = await runWithContext(fixtureSystem, async () => {
+      for (const issuanceId of ['third', 'first', 'second']) {
+        const key = { ...tenant, issuanceId };
+        readIssuance.mockResolvedValue({
+          ...issued,
+          ...key,
+          beneficiaryUserId: fixtureUser,
+          status: 'REVOKED',
+          revokedAt: '2026-04-01T00:00:00Z',
+        });
+        await expect(simulation.deliverRevocation(key, asOf)).resolves.toStrictEqual({
+          status: 'SIMULATED',
+          addedPoints: -1,
+        });
+        await expect(simulation.deliverRevocation(key, asOf)).resolves.toStrictEqual({
+          status: 'REPLAY',
+          addedPoints: 0,
+        });
+      }
+      return JSON.stringify(simulation.checkpointTenant(tenant, 'test'));
+    });
+    const latest = { sortDir: 'desc', limit: issuanceHistoryDefaultLimit };
+    const summary = {
+      originalPoints: String(ids.length),
+      compensationPoints: '-3',
+      remainingPoints: String(ids.length - 3),
+    };
+    const before = await harness.api('fixture-owner').get(path).query(latest).expect(200);
+    expect(before.body).toStrictEqual({
+      source: 'FIXTURE',
+      history: [...newer].reverse().map((issuanceId) => ({
+        issuanceId,
+        originalPoints: 1,
+        compensationPoints: 0,
+        remainingPoints: 1,
+      })),
+      nextCursor: newer[0],
+      summary,
+    });
+    await harness.app.close();
+    readIssuance.mockReset();
+    const restored = runWithContext(fixtureSystem, () =>
+      IssuancePostingFixtureStore.restore(fixture, tenant, JSON.parse(saved), asOf),
+    );
+    if (!restored) throw new Error('Missing issuance history');
+    harness = await start(enabled, RewardService, {
+      ...provider,
+      useFactory: () => new IssuancePostingSimulation(restored),
+    });
+    const owner = harness.api('fixture-owner');
+    await owner
+      .get(path)
+      .query({ ...latest, compensatedOnly: false })
+      .expect(200, before.body);
+    const offset = (issuanceId: string) => ({
+      issuanceId,
+      originalPoints: 1,
+      compensationPoints: -1,
+      remainingPoints: 0,
+    });
+    const filter = { compensatedOnly: true, limit: 2, sortDir: 'desc' };
+    await owner
+      .get(path)
+      .query(filter)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        source: 'FIXTURE',
+        history: [offset('third'), offset('second')],
+        nextCursor: 'second',
+        summary,
+      });
+    await owner
+      .get(path)
+      .query({ ...filter, cursor: 'second' })
+      .expect(200, {
+        source: 'FIXTURE',
+        history: [offset('first')],
+        summary,
+      });
+    await owner
+      .get(path)
+      .query({ compensatedOnly: true, limit: 1 })
+      .expect(200, {
+        source: 'FIXTURE',
+        history: [offset('first')],
+        nextCursor: 'first',
+        summary,
+      });
+    await owner
+      .get(path)
+      .query({ compensatedOnly: true, cursor: 'first', limit: 2 })
+      .expect(200, {
+        source: 'FIXTURE',
+        history: [offset('second'), offset('third')],
+        summary,
+      });
+    for (const actor of ['fixture-peer', 'fixture-foreign']) {
+      await harness
+        .api(actor)
+        .get(path)
+        .query(filter)
+        .expect(200, {
+          source: 'FIXTURE',
+          history: [],
+          summary: { originalPoints: '0', compensationPoints: '0', remainingPoints: '0' },
+        });
+    }
+    for (const [actor, cursor] of [
+      ['fixture-peer', 'second'],
+      ['fixture-foreign', 'second'],
+      ['fixture-owner', 'active'],
+      ['fixture-owner', 'missing'],
+    ] as const) {
+      const refused = await harness
+        .api(actor)
+        .get(path)
+        .query({ ...filter, cursor })
+        .expect(400);
+      expect(refused.body).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+      });
+      expect(refused.text).not.toContain(cursor);
+      expect(refused.body).not.toHaveProperty('history');
+      expect(refused.body).not.toHaveProperty('summary');
+    }
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
   it.each([{}, { sortDir: 'desc' }])(
     'gives peer, foreign and missing anchors the same non-disclosing refusal with %j',
     async (order) => {
@@ -1689,10 +1833,15 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     harness = await start(enabled, RewardService, provider);
     const history = jest.spyOn(harness.app.get(IssuancePostingSimulation), 'historyPage');
     await request(harness.app.getHttpServer()).get(path).expect(401);
+    await request(harness.app.getHttpServer())
+      .get(path)
+      .query({ compensatedOnly: true })
+      .expect(401);
     for (const actor of ['supplier', 'auditor', 'no-id']) {
       await harness.api(actor).get(path).expect(403);
       await harness.api(actor).get(path).query({ limit: 1, cursor: scope.issuanceId }).expect(403);
       await harness.api(actor).get(path).query({ sortDir: 'desc' }).expect(403);
+      await harness.api(actor).get(path).query({ compensatedOnly: true }).expect(403);
     }
     for (const query of [
       { organizationId: tenantB },
@@ -1701,6 +1850,10 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
       { limit: 1, beneficiaryUserId: 'USR-PEER' },
       { sortDir: 'desc', organizationId: tenantB },
       { sortDir: 'desc', beneficiaryUserId: 'USR-PEER' },
+      { compensatedOnly: true, organizationId: tenantB },
+      { compensatedOnly: true, beneficiaryUserId: 'USR-PEER' },
+      { compensatedOnly: ['true', 'false'] },
+      ...['', '0', '1', 'TRUE', ' false'].map((compensatedOnly) => ({ compensatedOnly })),
       { sortDir: ['asc', 'desc'] },
       { sortDir: 'DESC' },
       { sortDir: '' },
@@ -1720,6 +1873,7 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
     await harness.api('buyer').get(path).expect(403);
     await harness.api('buyer').get(path).query({ limit: 1 }).expect(403);
+    await harness.api('buyer').get(path).query({ compensatedOnly: true }).expect(403);
     expect(history).not.toHaveBeenCalled();
   });
 

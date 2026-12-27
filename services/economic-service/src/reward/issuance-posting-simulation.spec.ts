@@ -119,7 +119,7 @@ describe('SYSTEM issuance store recovery', () => {
     return release;
   }
 
-  it('isolates restored personal statements when tenants share an issuance ID', async () => {
+  it('isolates restored statements and compensated history when tenants share an issuance ID', async () => {
     const { store, simulate, readIssuance } = setup();
     await expect(simulate()).resolves.toStrictEqual(first);
     readIssuance.mockResolvedValueOnce(revoked);
@@ -136,16 +136,18 @@ describe('SYSTEM issuance store recovery', () => {
     ).resolves.toStrictEqual(partial);
 
     const fresh = setup();
-    for (const [current, other, expected] of [
+    for (const [current, other, expected, history] of [
       [
         organizationId,
         otherTenant,
         { originalPoints: '50', compensationPoints: '-50', remainingPoints: '0' },
+        [{ issuanceId, originalPoints: 50, compensationPoints: -50, remainingPoints: 0 }],
       ],
       [
         otherTenant,
         organizationId,
         { originalPoints: '30', compensationPoints: '0', remainingPoints: '30' },
+        [],
       ],
     ] as const) {
       const restored = runWithContext(principal(current), () => {
@@ -163,6 +165,21 @@ describe('SYSTEM issuance store recovery', () => {
       };
       const read = () => restored.myStatement(issuanceId);
       expect(runWithContext(reader, read)).toStrictEqual(expected);
+      const filtered = () =>
+        restored.historyPage(
+          { organizationId: current, beneficiaryUserId },
+          { compensatedOnly: true },
+        );
+      expect(runWithContext(reader, filtered)).toStrictEqual({
+        history,
+        summary: {
+          originalPoints: BigInt(expected.originalPoints),
+          compensationPoints: BigInt(expected.compensationPoints),
+          remainingPoints: BigInt(expected.remainingPoints),
+        },
+      });
+      expect(runWithContext({ ...reader, organizationId: other }, filtered)).toBeNull();
+      expect(runWithContext({ ...reader, userId: otherUser }, filtered)).toBeNull();
       expect(runWithContext({ ...reader, organizationId: other }, read)).toBeNull();
       expect(runWithContext({ ...reader, userId: otherUser }, read)).toBeNull();
       expect(() => runWithContext(principal(current), read)).toThrow();
@@ -1612,6 +1629,7 @@ describe('beneficiary issuance reconciliation', () => {
         { limit: 1.5 },
         { cursor: 'unknown' },
         { sortDir: 'desc' },
+        { compensatedOnly: true },
         { frozenPoints: 1 },
       ])
         await expect(simulation.reconcile({ ...historyScope, ...extra }, asOf)).resolves.toBeNull();
@@ -2210,6 +2228,9 @@ describe('isolated issuance awards', () => {
         simulation.historyPage(historyScope, { ...page, organizationId: otherTenant }),
       ).toBeNull();
       expect(simulation.historyPage(historyScope, { limit: 101 })).toBeNull();
+      for (const compensatedOnly of ['true', 'false', 1, null, [true]]) {
+        expect(simulation.historyPage(historyScope, { compensatedOnly })).toBeNull();
+      }
       expect(simulation.summary({ ...historyScope, beneficiaryUserId: otherUser })).toBeNull();
       expect(simulation.history({ ...historyScope, organizationId: otherTenant })).toBeNull();
       expect(simulation.reversal(request)).toBeNull();
