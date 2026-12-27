@@ -49,6 +49,7 @@ import {
   ORDER_CREATED_RULE,
   ORDER_CREATED_SUPPLIER_RULE,
   ORDER_DISPUTED_RULE,
+  ORDER_DISPUTED_SUPPLIER_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
@@ -1093,7 +1094,11 @@ describe('DispatcherConsumer.handle', () => {
       );
     });
 
-    const dualReceipts = [orderCreated(buyer, supplier), orderCancelled(event)];
+    const dualReceipts = [
+      orderCreated(buyer, supplier),
+      orderCancelled(event),
+      orderDisputes[0]!.makeEvent(buyer, supplier),
+    ];
     it.each(dualReceipts)('rejects misbound $eventName before either write', async (record) => {
       const { consumer, ingest } = setup();
       await expect(consumer.handle(record, marketplace)).rejects.toBeInstanceOf(PoisonEventError);
@@ -1718,44 +1723,94 @@ describe('DispatcherConsumer.handle', () => {
       },
     );
 
-    it.each(orderDisputes)('discloses only the order link for $scenario', async ({ makeEvent }) => {
-      const { consumer, ingest, logger } = setup();
-      const candidate = makeEvent(buyer, supplier);
-      await consumer.handle(candidate, marketplace);
-      const intent = ingest.mock.calls[0]![0];
-      expect(intent).toMatchObject({
-        organizationId: buyer,
-        ruleKey: 'order.disputed',
-        subjectType: 'Order',
-        subjectId: candidate.aggregateId,
-        severity: 'WARNING',
-      });
-      expect(intent.contextData).toEqual({ orderId: candidate.aggregateId });
-      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
-      const notice = renderInApp(ORDER_DISPUTED_RULE.template, intent.contextData);
-      expect(notice).toMatchObject({
-        title: 'برای سفارش قطعات اختلاف ثبت شد',
-        actionPath: '/orders/' + candidate.aggregateId,
-      });
-      const { reason, raisedBy, disputeId } = candidate.payload;
-      expectNotDisclosed(
-        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, notice, logger.lines],
-        [String(reason), String(raisedBy), String(disputeId), supplier],
-        { input: candidate.payload },
-      );
-    });
+    it.each(orderDisputes)(
+      'shows both parties only the order link for $scenario',
+      async ({ makeEvent }) => {
+        const { consumer, ingest, logger } = setup();
+        const candidate = makeEvent(buyer, supplier);
+        const payload = {
+          ...candidate.payload,
+          totalAmountMinor: '918273646',
+          recipientOrganizationId: 'ORG-OTHER',
+        };
+        await runWithContext(marketplaceContext, () =>
+          consumer.handle(
+            { ...candidate, payload },
+            { ...marketplace, key: candidate.aggregateId },
+          ),
+        );
+        expect(ingest).toHaveBeenCalledTimes(2);
+        const original = ingest.mock.calls[0]![0];
+        const received = ingest.mock.calls[1]![0];
+        expect(original).toMatchObject({
+          organizationId: buyer,
+          ruleKey: 'order.disputed',
+          sourceEventId: candidate.eventId,
+        });
+        expect(received).toMatchObject({
+          organizationId: supplier,
+          ruleKey: 'order.disputed-supplier',
+          sourceEventId: candidate.eventId + ':order.disputed-supplier',
+        });
+        expect(received.dedupeKey).not.toBe(original.dedupeKey);
+        const { reason, raisedBy, disputeId } = candidate.payload;
+        for (const [intent, rule, otherParty] of [
+          [original, ORDER_DISPUTED_RULE, supplier],
+          [received, ORDER_DISPUTED_SUPPLIER_RULE, buyer],
+        ] as const) {
+          expect(intent).toMatchObject({
+            subjectType: 'Order',
+            subjectId: candidate.aggregateId,
+            severity: 'WARNING',
+            templateKey: rule.template.key,
+          });
+          expect(intent.contextData).toEqual({ orderId: candidate.aggregateId });
+          expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+          const notice = renderInApp(rule.template, intent.contextData);
+          expect(notice).toEqual({
+            title: 'برای سفارش قطعات اختلاف ثبت شد',
+            body: 'برای بررسی وضعیت اختلاف، جزئیات سفارش را ببینید.',
+            actionPath: '/orders/' + candidate.aggregateId,
+          });
+          expectNotDisclosed(
+            [
+              { ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() },
+              notice,
+              logger.lines,
+            ],
+            [
+              String(reason),
+              String(raisedBy),
+              String(disputeId),
+              otherParty,
+              payload.totalAmountMinor,
+              payload.recipientOrganizationId,
+            ],
+            { input: payload },
+          );
+        }
+      },
+    );
 
     it.each(orderDisputes)('rejects misbound or malformed $scenario', async ({ makeEvent }) => {
       const { consumer, ingest, logger } = setup();
       const candidate = makeEvent(buyer, supplier);
       const { payload } = candidate;
+      const handle = (record: EventEnvelope, source = retry) =>
+        runWithContext(marketplaceContext, () => consumer.handle(record, source));
       for (const override of [
+        { eventId: candidate.eventId + ':order.disputed-supplier' },
+        { eventVersion: 2 },
         { tenantId: supplier },
         { tenantId: 'ORG-OTHER' },
         { producer: 'economic-service' },
         { aggregateType: 'Payment' },
         { aggregateId: 'ORD_' + ulid() },
         { streamKey: 'ORD_' + ulid() },
+        { streamKey: undefined },
+        { streamSeq: undefined },
+        { streamSeq: 0 },
+        { payload: { ...payload, supplierOrganizationId: '' } },
         { payload: { ...payload, supplierOrganizationId: buyer } },
         { payload: { ...payload, disputeId: candidate.aggregateId } },
         { payload: { ...payload, disputeId: 'DSP_invalid' } },
@@ -1764,11 +1819,11 @@ describe('DispatcherConsumer.handle', () => {
         { payload: { ...payload, raisedBy: '' } },
         { payload: { ...payload, raisedAt: null } },
       ]) {
-        await expect(consumer.handle({ ...candidate, ...override }, retry)).rejects.toBeInstanceOf(
+        await expect(handle({ ...candidate, ...override })).rejects.toBeInstanceOf(
           PoisonEventError,
         );
       }
-      await expect(consumer.handle(candidate, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+      await expect(handle(candidate, delivery)).rejects.toBeInstanceOf(PoisonEventError);
       expect(ingest).not.toHaveBeenCalled();
       expectNotDisclosed(
         logger.lines,

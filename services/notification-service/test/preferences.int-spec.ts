@@ -93,8 +93,18 @@ describe('preferences decide who is told', () => {
     );
   }
 
-  const dualReceipts = ['order.created', 'order.cancelled'] as const;
-  it.each(dualReceipts)('delivers %s once to each authorized inbox', async (ruleKey) => {
+  const dualReceipts = [
+    { scenario: 'order placement', ruleKey: 'order.created', makeEvent: orderCreated },
+    {
+      scenario: 'order cancellation',
+      ruleKey: 'order.cancelled',
+      makeEvent: (buyer: string, supplier: string) =>
+        orderCancelled(orderFulfilled(buyer, supplier)),
+    },
+    ...orderDisputes,
+  ];
+  it.each(dualReceipts)('delivers $scenario once to each authorized inbox', async (receipt) => {
+    const { ruleKey, makeEvent } = receipt;
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     organizations.push(buyer, supplier);
@@ -146,10 +156,7 @@ describe('preferences decide who is told', () => {
       enabled: true,
     });
 
-    const event =
-      ruleKey === 'order.created'
-        ? orderCreated(buyer, supplier)
-        : orderCancelled(orderFulfilled(buyer, supplier));
+    const event = makeEvent(buyer, supplier);
     const source = createSystemContext({
       organizationId: buyer,
       callerService: event.producer,
@@ -226,6 +233,13 @@ describe('preferences decide who is told', () => {
         actionPath: '/orders/' + orderId,
       },
     ]);
+    if (event.eventName === 'ORDER_DISPUTED') {
+      expectNotDisclosed(
+        [...buyerRows.inApp, ...supplierRows.inApp],
+        ['reason', 'raisedBy', 'disputeId'].map((key) => String(event.payload[key])),
+        { input: event.payload },
+      );
+    }
     expect(supplierRows.resolutions.map(({ userId }) => userId).sort()).toEqual(
       [seller, globalOnly, otherTenantOnly].sort(),
     );
@@ -255,7 +269,6 @@ describe('preferences decide who is told', () => {
       makeEvent: (buyer: string, supplier: string) =>
         orderCompleted(orderFulfilled(buyer, supplier)),
     },
-    ...orderDisputes,
     ...disputeResolutions,
     ...returnDecisions,
     { scenario: 'return in transit', ruleKey: 'return.in-transit', makeEvent: returnInTransit },
@@ -350,13 +363,6 @@ describe('preferences decide who is told', () => {
           ['resolvedBy', 'responsibility', 'disputeId', 'reason', 'resolution'].map((key) =>
             String(event.payload[key]),
           ),
-          { input: event.payload },
-        );
-      }
-      if (event.eventName === 'ORDER_DISPUTED') {
-        expectNotDisclosed(
-          notice,
-          ['reason', 'raisedBy', 'disputeId'].map((key) => String(event.payload[key])),
           { input: event.payload },
         );
       }
