@@ -407,6 +407,35 @@ describe('isolated purchase order approver inbox', () => {
     expect(audit).toHaveBeenCalledTimes(5);
   });
 
+  it('refuses a one-rial price change with a matching total and leaves the key unbound', async () => {
+    const { terms } = reviewed;
+    const price = BigInt(terms.unitPriceMinor) - 1n;
+    const altered = {
+      ...terms,
+      unitPriceMinor: price.toString(),
+      amountMinor: (price * BigInt(terms.quantity)).toString(),
+    };
+    const result = await observe({ ...reviewed, terms: altered }).expect(404);
+    expect(result.body).toMatchObject({ code: 'NOT_FOUND' });
+    expect(audit).toHaveBeenCalledTimes(1);
+    expectNotDisclosed(
+      [result.body, audit.mock.calls],
+      [
+        key,
+        buyer,
+        supplier,
+        unitPriceMinor,
+        terms.amountMinor,
+        altered.unitPriceMinor,
+        altered.amountMinor,
+      ],
+    );
+    expect(appendOnce).not.toHaveBeenCalled();
+    await expect(resolve(scope)).resolves.toBeNull();
+    await observe().expect(204);
+    expect(original?.detail).toStrictEqual(reviewed);
+  });
+
   it('rejects a stale quotation revision even when the submitted review matches the page', async () => {
     const terms = { ...reviewed.terms, revision: reviewed.terms.revision + 1 };
     query.mockResolvedValueOnce([{ ...target, terms }]);
