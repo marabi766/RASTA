@@ -2,7 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
 import { resolveActor, type NotificationActor } from '../access/access';
 import type { InAppNotification } from '../generated/prisma';
-import { rulesForProfile, type ActiveRules } from '../rules/rules';
+import { rulesByKey, rulesForProfile, type ActiveRules } from '../rules/rules';
 import { requireVisible } from './notification.visibility';
 import { InAppRepository } from './in-app.repository';
 import {
@@ -54,7 +54,7 @@ export class NotificationApiService {
     @Inject(SCRUBBED_LOGGER) private readonly logger: ScrubbedLogger,
     @Inject(ACTIVE_RULES) rules: ActiveRules = rulesForProfile(),
   ) {
-    this.activeRuleKeys = Array.from(rules.values(), (rule) => rule.ruleKey);
+    this.activeRuleKeys = [...rulesByKey(rules).keys()];
   }
 
   async list(query: ListNotificationsQuery): Promise<NotificationPage> {

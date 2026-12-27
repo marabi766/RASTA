@@ -2,7 +2,7 @@ import { emailTemplateForRule } from '../channels/email-templates';
 import { Injectable } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
 import { resolveActor } from '../access/access';
-import { type ActiveRules, type NotificationRule } from '../rules/rules';
+import { rulesByKey, type ActiveRules, type NotificationRule } from '../rules/rules';
 import { CHANNEL_DEFAULTS } from './defaults';
 import { isOverridable, resolvePreference, type Channel } from './precedence';
 import { PreferencesRepository } from './preferences.repository';
@@ -66,7 +66,7 @@ export class PreferencesService {
     private readonly repository: PreferencesRepository,
     rules: ActiveRules,
   ) {
-    this.rulesByKey = new Map(Array.from(rules.values(), (rule) => [rule.ruleKey, rule]));
+    this.rulesByKey = rulesByKey(rules);
     this.activeRuleKeys = [...this.rulesByKey.keys()];
   }
 

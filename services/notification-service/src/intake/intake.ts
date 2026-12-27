@@ -1,4 +1,4 @@
-import { legacyParse } from '@rasta/contracts';
+import { legacyParse, ULID_REGEX } from '@rasta/contracts';
 import type { EventEnvelope } from '@rasta/contracts';
 import { originalDelivery, type EventDelivery } from '@rasta/nest-common';
 import { ulid } from 'ulid';
@@ -13,7 +13,7 @@ import {
 } from '../rules/rules';
 
 /**
- * Turns one delivered envelope into the intent the consumer will try to write,
+ * Turns one delivered envelope into the intents the consumer will try to write,
  * or into a reason not to. Pure: no I/O, no clock beyond the envelope's own.
  *
  * Three outcomes, and they are answered in this order:
@@ -25,7 +25,7 @@ import {
  *             schema, or the payload's organization disagrees with the
  *             envelope's. Retrying changes nothing, so the error is thrown for
  *             the shared consumer to dead-letter (ADR-054 § 7, `POISON`).
- *   INTENT    a fully described intent, ready for the transactional write.
+ *   INTENT    validated receipts, each ready for its own tenant transaction.
  */
 
 export const ID_PREFIX = {
@@ -83,9 +83,14 @@ export interface IntentInput {
   readonly droppedContextKeys: readonly string[];
 }
 
+export interface RoutedIntent {
+  readonly rule: NotificationRule;
+  readonly intent: IntentInput;
+}
+
 export type IntakeDecision =
   | { readonly kind: 'IGNORED' }
-  | { readonly kind: 'INTENT'; readonly rule: NotificationRule; readonly intent: IntentInput };
+  | (RoutedIntent & { readonly kind: 'INTENT'; readonly additional?: RoutedIntent });
 
 export function decideIntake(
   envelope: EventEnvelope,
@@ -131,7 +136,8 @@ export function decideIntake(
   const sourceTopic = originalDelivery(delivery).topic;
   if (
     sourceTopic !== rule.topic ||
-    (rule.recipientOrganizationId &&
+    (rule.additionalRecipient && !ULID_REGEX.test(envelope.eventId)) ||
+    ((rule.recipientOrganizationId || rule.additionalRecipient) &&
       (!rule.subjectProducer ||
         !rule.eventVersion ||
         !source?.requireSequence ||
@@ -154,45 +160,59 @@ export function decideIntake(
   }
   if (rule.matches && !rule.matches(payload)) return { kind: 'IGNORED' };
   // Route only after the originating tenant, aggregate and order stream agree.
-  const organizationId = rule.recipientOrganizationId?.(payload) ?? sourceTenant;
-  const bucket = rule.dedupeBucket(payload, envelope.streamSeq);
-  const { context, dropped } = sanitiseContext(payload, rule.contextAllowlist);
+  const forRecipient = (recipient: NotificationRule, sourceEventId: string): RoutedIntent => {
+    const organizationId = recipient.recipientOrganizationId?.(payload) ?? sourceTenant;
+    const bucket = recipient.dedupeBucket(payload, envelope.streamSeq);
+    const { context, dropped } = sanitiseContext(payload, recipient.contextAllowlist);
 
+    return {
+      rule: recipient,
+      intent: {
+        id: newId('intent'),
+        organizationId,
+        sourceEventId,
+        sourceEventName: envelope.eventName,
+        // A replay arrives on `<topic>.retry` but is the same stream: the
+        // staleness check below the intake compares within one source topic, so
+        // the retry twin must not open a stream of its own (D-039).
+        sourceTopic,
+        // The stream is `topic + partitionKey` (ADR-051 § C-7). The envelope's
+        // `streamKey` is that key when the producer sent one; the aggregate id
+        // is what every producer here partitions on when it did not.
+        sourcePartitionKey: envelope.streamKey ?? envelope.aggregateId,
+        sourceStreamSeq: envelope.streamSeq === undefined ? null : BigInt(envelope.streamSeq),
+        occurredAt: new Date(envelope.occurredAt),
+        correlationId: envelope.correlationId,
+        causationId: envelope.causationId ?? null,
+        ruleKey: recipient.ruleKey,
+        templateKey: recipient.template.key,
+        severity: recipient.severity,
+        classification: recipient.classification,
+        subjectType: recipient.subjectType,
+        subjectId,
+        dedupeKey: dedupeKeyFor({
+          organizationId,
+          ruleKey: recipient.ruleKey,
+          subjectType: recipient.subjectType,
+          subjectId,
+          bucket,
+        }),
+        contextData: context,
+        droppedContextKeys: dropped,
+      },
+    };
+  };
+
+  const primary = forRecipient(rule, envelope.eventId);
+  const additional = rule.additionalRecipient;
+  if (!additional) return { kind: 'INTENT', ...primary };
+
+  // Both processed_event and notification_intent use globally unique event IDs.
+  // Preserve the original marketplace ULID for existing buyer receipts. The
+  // second key retains that ULID and a stable rule suffix, within VARCHAR(64).
   return {
     kind: 'INTENT',
-    rule,
-    intent: {
-      id: newId('intent'),
-      organizationId,
-      sourceEventId: envelope.eventId,
-      sourceEventName: envelope.eventName,
-      // A replay arrives on `<topic>.retry` but is the same stream: the
-      // staleness check below the intake compares within one source topic, so
-      // the retry twin must not open a stream of its own (D-039).
-      sourceTopic,
-      // The stream is `topic + partitionKey` (ADR-051 § C-7). The envelope's
-      // `streamKey` is that key when the producer sent one; the aggregate id
-      // is what every producer here partitions on when it did not.
-      sourcePartitionKey: envelope.streamKey ?? envelope.aggregateId,
-      sourceStreamSeq: envelope.streamSeq === undefined ? null : BigInt(envelope.streamSeq),
-      occurredAt: new Date(envelope.occurredAt),
-      correlationId: envelope.correlationId,
-      causationId: envelope.causationId ?? null,
-      ruleKey: rule.ruleKey,
-      templateKey: rule.template.key,
-      severity: rule.severity,
-      classification: rule.classification,
-      subjectType: rule.subjectType,
-      subjectId,
-      dedupeKey: dedupeKeyFor({
-        organizationId,
-        ruleKey: rule.ruleKey,
-        subjectType: rule.subjectType,
-        subjectId,
-        bucket,
-      }),
-      contextData: context,
-      droppedContextKeys: dropped,
-    },
+    ...primary,
+    additional: forRecipient(additional, `${envelope.eventId}:${additional.ruleKey}`),
   };
 }

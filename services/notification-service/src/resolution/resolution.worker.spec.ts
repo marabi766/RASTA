@@ -1,4 +1,5 @@
 import { offerPublished } from '../../test/offer-published';
+import { orderCreated } from '../../test/order-fulfilled';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { randomBytes } from 'node:crypto';
 import { registry } from '@rasta/observability';
@@ -298,7 +299,11 @@ describe('supplier notice recipients', () => {
     SUPPLIER_REINSTATED: 'تعلیق تأمین‌کننده رفع شد',
   };
 
-  const receiptEvents = { OFFER_PUBLISHED: offerPublished, REVIEW_SUBMITTED: reviewSubmitted };
+  const receiptEvents = {
+    OFFER_PUBLISHED: offerPublished,
+    REVIEW_SUBMITTED: reviewSubmitted,
+    ORDER_CREATED: (supplier: string) => orderCreated('ORG-BUYER', supplier),
+  };
 
   function setup(
     name: (typeof supplierTransitions)[number] | keyof typeof receiptEvents,
@@ -306,7 +311,7 @@ describe('supplier notice recipients', () => {
     failFirst = false,
   ) {
     const decision =
-      name === 'OFFER_PUBLISHED' || name === 'REVIEW_SUBMITTED'
+      name === 'OFFER_PUBLISHED' || name === 'REVIEW_SUBMITTED' || name === 'ORDER_CREATED'
         ? decideIntake(
             receiptEvents[name](affected),
             { topic: 'rasta.marketplace.v1', partition: 0 },
@@ -314,7 +319,9 @@ describe('supplier notice recipients', () => {
           )
         : decideIntake(supplierTransition(name), supplierDelivery, RULES_BY_EVENT);
     if (decision.kind !== 'INTENT') throw new Error('Expected supplier intent');
-    const row = intent(decision.intent);
+    const receipt = name === 'ORDER_CREATED' ? decision.additional : decision;
+    if (!receipt) throw new Error('Missing supplier receipt');
+    const row = intent(receipt.intent);
     const repo = fakeRepository([row]);
     const active = { status: 'ACTIVE', email: 'member@example.test' };
     const members = [
@@ -345,7 +352,7 @@ describe('supplier notice recipients', () => {
     return { worker, repo, row, scopes, resolve };
   }
 
-  const sellerEvents = ['OFFER_PUBLISHED', 'REVIEW_SUBMITTED'] as const;
+  const sellerEvents = ['OFFER_PUBLISHED', 'REVIEW_SUBMITTED', 'ORDER_CREATED'] as const;
   it.each(sellerEvents)('retries %s for active sellers in the signed tenant', async (name) => {
     const sellers = ['ORGANIZATION_ADMIN', 'SUPPLIER'];
     const { worker, repo, row, scopes, resolve } = setup(name, roles, true);
@@ -409,7 +416,7 @@ describe('supplier notice recipients', () => {
     },
   );
 
-  it.each(supplierTransitions)(
+  it.each([...supplierTransitions, ...sellerEvents])(
     'suppresses %s when only a foreign supplier is eligible',
     async (name) => {
       const { worker, repo, row, scopes } = setup(name, []);

@@ -18,6 +18,7 @@ import {
   PAYMENT_REFUNDED_RULE as refunded,
   REFUND_NOT_REACHED,
   UNCREDITED_RESOLUTIONS,
+  rulesByKey,
   rulesForProfile,
   type ActiveRules,
 } from '../rules/rules';
@@ -89,7 +90,7 @@ export class InAppRepository {
     rules: ActiveRules = rulesForProfile(),
   ) {
     // The deployment map is keyed by event name. Retained rows store rule keys.
-    this.activeRuleKeys = Array.from(rules.values(), (rule) => rule.ruleKey);
+    this.activeRuleKeys = [...rulesByKey(rules).keys()];
   }
 
   private owned(actor: NotificationActor, now: Date): Prisma.InAppNotificationWhereInput {

@@ -1,6 +1,6 @@
 import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
-import { runUnscoped } from '@rasta/nest-common';
+import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
 import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
@@ -92,9 +92,154 @@ describe('preferences decide who is told', () => {
     );
   }
 
+  it('delivers placement once to each authorized inbox with independent supplier consent', async () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    organizations.push(buyer, supplier);
+    const foreign = organization();
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+    );
+    const current = wire(undefined, {}, rules, w.prisma);
+    const purchaser = newUserId();
+    const admin = newUserId();
+    const mutedBuyer = newUserId();
+    const seller = newUserId();
+    const globalOnly = newUserId();
+    const unauthorized = newUserId();
+    const otherTenantOnly = newUserId();
+    current.recipients.answers.set(buyer, [
+      { userId: purchaser, role: 'PROCUREMENT_USER' },
+      { userId: admin, role: 'ORGANIZATION_ADMIN' },
+      { userId: mutedBuyer, role: 'PROCUREMENT_USER' },
+    ]);
+    current.recipients.answers.set(supplier, [
+      { userId: seller, role: 'SUPPLIER' },
+      { userId: globalOnly, role: 'ORGANIZATION_ADMIN' },
+      { userId: unauthorized, role: 'PROCUREMENT_USER' },
+      { userId: otherTenantOnly, role: 'SUPPLIER' },
+    ]);
+    current.recipients.answers.set(foreign, [{ userId: otherTenantOnly, role: 'SUPPLIER' }]);
+    const orders = { organizationId: buyer, scope: 'CATEGORY', scopeKey: 'ORDERS' } as const;
+    await storePreference({ ...orders, userId: mutedBuyer, enabled: false });
+    for (const userId of [purchaser, admin, mutedBuyer]) {
+      await storePreference({ ...orders, userId, channel: 'EMAIL', enabled: true });
+    }
+    const consent = { scope: 'RULE', scopeKey: 'order.created-supplier', enabled: true } as const;
+    for (const userId of [seller, unauthorized]) {
+      await storePreference({ ...consent, organizationId: supplier, userId });
+    }
+    await storePreference({
+      ...consent,
+      organizationId: supplier,
+      userId: seller,
+      channel: 'EMAIL',
+    });
+    await storePreference({ ...consent, organizationId: foreign, userId: otherTenantOnly });
+    await storePreference({
+      organizationId: supplier,
+      userId: globalOnly,
+      scope: 'GLOBAL',
+      scopeKey: null,
+      enabled: true,
+    });
+
+    const event = orderCreated(buyer, supplier);
+    const source = createSystemContext({
+      organizationId: buyer,
+      callerService: event.producer,
+      correlationId: event.correlationId,
+    });
+    const placement = (record: EventEnvelope, topic: string) =>
+      runWithContext(source, () =>
+        current.consumer.handle(record, {
+          topic,
+          partition: 0,
+          key: event.aggregateId,
+        }),
+      );
+    const topic = SOURCE_TOPICS.marketplace;
+    await expect(placement({ ...event, tenantId: supplier }, topic)).rejects.toMatchObject({
+      reason: 'TENANT_MISMATCH',
+    });
+    for (const org of [buyer, supplier]) {
+      expect(await rowsFor(w.prisma, org)).toMatchObject({ intents: [], inApp: [] });
+    }
+    await expect(placement(event, topic)).resolves.toBeUndefined();
+    await current.worker.tick();
+    for (const replay of [event, { ...event, eventId: ulid() }]) {
+      await expect(placement(replay, topic + '.retry')).resolves.toBe('SKIPPED');
+    }
+    await current.worker.tick();
+
+    expect(current.recipients.queries).toHaveLength(2);
+    expect(current.recipients.queries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          organizationId: buyer,
+          roles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER'],
+        }),
+        expect.objectContaining({
+          organizationId: supplier,
+          roles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+          fresh: true,
+        }),
+      ]),
+    );
+    const orderId = event.aggregateId;
+    const buyerRows = await rowsFor(w.prisma, buyer);
+    const supplierRows = await rowsFor(w.prisma, supplier);
+    expect(buyerRows.intents).toHaveLength(1);
+    expect(buyerRows.intents[0]?.sourceEventId).toBe(event.eventId);
+    expect(buyerRows.intents[0]?.contextData).toEqual({
+      orderId,
+      promisedDeliveryAt: event.payload.promisedDeliveryAt,
+    });
+    expect(buyerRows.inApp.map(({ userId }) => userId).sort()).toEqual([admin, purchaser].sort());
+    for (const notice of buyerRows.inApp) {
+      expect(notice).toMatchObject({
+        ruleKey: 'order.created',
+        subjectId: orderId,
+        actionPath: '/orders/' + orderId,
+      });
+    }
+    expect(buyerRows.deliveries.find(({ userId }) => userId === mutedBuyer)).toMatchObject({
+      status: 'SUPPRESSED',
+      suppressionReason: 'PREFERENCE_OPT_OUT',
+      attemptCount: 0,
+    });
+    expect(supplierRows.intents).toHaveLength(1);
+    expect(supplierRows.intents[0]?.sourceEventId).toBe(event.eventId + ':' + consent.scopeKey);
+    expect(supplierRows.intents[0]?.contextData).toEqual({ orderId });
+    expect(supplierRows.inApp).toMatchObject([
+      {
+        userId: seller,
+        ruleKey: consent.scopeKey,
+        subjectId: orderId,
+        actionPath: '/orders/' + orderId,
+      },
+    ]);
+    expect(supplierRows.resolutions.map(({ userId }) => userId).sort()).toEqual(
+      [seller, globalOnly, otherTenantOnly].sort(),
+    );
+    for (const row of supplierRows.resolutions) expect(row.emailSnapshot).toBeNull();
+    expect(buyerRows.emailDeliveries).toHaveLength(3);
+    expect(supplierRows.emailDeliveries).toHaveLength(3);
+    for (const email of buyerRows.emailDeliveries) {
+      expect(email).toMatchObject({
+        status: 'SUPPRESSED',
+        suppressionReason: 'NO_EMAIL_TEMPLATE',
+        attemptCount: 0,
+      });
+    }
+    for (const email of supplierRows.emailDeliveries) {
+      expect(email).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+    }
+    expect(await rowsFor(w.prisma, foreign)).toMatchObject({ intents: [], inApp: [] });
+  });
+
   const cases = [
     ...orderFundsHolds,
-    { scenario: 'order placement', ruleKey: 'order.created', makeEvent: orderCreated },
     { scenario: 'supplier confirmation', ruleKey: 'order.confirmed', makeEvent: orderConfirmed },
     { scenario: 'funding failure', ruleKey: 'order.failed', makeEvent: orderFailed },
     {
@@ -172,9 +317,6 @@ describe('preferences decide who is told', () => {
     expect(rows.intents[0]?.contextData).toEqual({
       [isReturn ? 'returnRequestId' : 'orderId']: event.aggregateId,
       ...(event.eventName === 'ORDER_FUNDS_HELD' ? { status: event.payload.status } : {}),
-      ...(event.eventName === 'ORDER_CREATED'
-        ? { promisedDeliveryAt: event.payload.promisedDeliveryAt }
-        : {}),
       ...(event.eventName === 'ORDER_DISPUTE_RESOLVED' ? { outcome: event.payload.outcome } : {}),
     });
     expect(rows.inApp.map(({ userId }) => userId).sort()).toEqual(

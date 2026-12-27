@@ -27,6 +27,7 @@ import {
   ORDER_COMPLETED_RULE,
   ORDER_CONFIRMED_RULE,
   ORDER_CREATED_RULE,
+  ORDER_CREATED_SUPPLIER_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
@@ -60,6 +61,7 @@ import {
   RECOGNITION_RULE_CHANGED_RULE,
   RULES_BY_EVENT,
   RULES_BY_KEY,
+  rulesByKey,
   ruleForEvent,
   ruleForKey,
   rulesForProfile,
@@ -124,6 +126,7 @@ const RULES = [
   ORDER_COMPLETED_RULE,
   ORDER_CONFIRMED_RULE,
   ORDER_CREATED_RULE,
+  ORDER_CREATED_SUPPLIER_RULE,
   ORDER_DISPUTED_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
   ORDER_FAILED_RULE,
@@ -190,6 +193,7 @@ const financeEvents = [
 
 describe('rule catalogue', () => {
   it.each([
+    ORDER_CREATED_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
@@ -553,6 +557,9 @@ describe('rule catalogue', () => {
   ])('subscribes only to active topics for $modules', ({ modules, events }) => {
     const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
     expect([...rules.keys()]).toEqual(events);
+    expect(rulesByKey(rules).has(ORDER_CREATED_SUPPLIER_RULE.ruleKey)).toBe(
+      modules.includes('parts'),
+    );
     const topics = ['rasta.insurance.v1'];
     if (events.includes('PAYMENT_REFUND_UNRECONCILED')) topics.push('rasta.economic.v1');
     if (modules.includes('parts')) topics.push('rasta.marketplace.v1');
