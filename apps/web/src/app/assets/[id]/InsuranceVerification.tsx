@@ -366,6 +366,9 @@ export function FixtureStatus({
   const result = fixtureResult(state);
   const resolved = result === 'MATCH' || result === 'MISMATCH';
   const label = resolved ? 'بررسی دوبارهٔ وضعیت نمونه' : 'بررسی دوبارهٔ نمونه';
+  const renewalLabel = resolved
+    ? 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی'
+    : 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی';
   const action = allowRetry && context && state?.kind !== 'REFUSED' && (
     <Button
       type="button"
@@ -373,7 +376,7 @@ export function FixtureStatus({
       disabled={state?.kind === 'PENDING'}
       onClick={() => void context.check([refresh])}
     >
-      {renewalReceipt ? `${label}ٔ بیمه‌نامهٔ فعلی` : label}
+      {renewalReceipt ? renewalLabel : label}
     </Button>
   );
   const comparison = (
