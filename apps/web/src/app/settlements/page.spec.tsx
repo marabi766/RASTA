@@ -120,8 +120,13 @@ const transaction: Transaction = {
   settlement: { id: settlement.id, settledAt: settlement.settledAt },
 };
 const credited = { ...transaction, status: 'PARTIALLY_REVERSED' };
+const differentSplit = {
+  commissionAmountMinor: '1',
+  netAmountMinor: (BigInt(settlement.netAmountMinor) - 1n).toString(),
+};
 const transactionPath = `/v1/transactions/${transaction.id}`;
 const transactionLink = 'مشاهدهٔ تراکنش و وضعیت اعتراض';
+const refundTransactionLink = 'مشاهدهٔ تراکنش بازپرداخت';
 const returnLink = 'مشاهدهٔ درخواست بازگشت';
 const otherReturnId = 'RET_' + 'C'.repeat(26);
 const resolvedAt = '2026-10-12T08:00:00.000Z';
@@ -156,6 +161,12 @@ const reversal = {
 };
 const credit = formatMoney(reversal.outcome.grossMinor);
 const path = `/v1/settlements/${settlement.id}`;
+const returnEvidencePaths = [
+  `/v1/returns/${RETURN_ID}`,
+  `/v1/orders/${order.id}`,
+  `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
+  `${path}/returns/${RETURN_ID}`,
+];
 const formName = 'پیگیری بازپرداخت کالا';
 
 function expectNoReturnLink(): void {
@@ -341,13 +352,7 @@ it.each([
   ['another settlement', { id: 'STL_' + 'C'.repeat(26) }],
   ['another instant', { settledAt: resolvedAt }],
   ['another currency', { currency: 'USD' }],
-  [
-    'different split',
-    {
-      commissionAmountMinor: '1',
-      netAmountMinor: (BigInt(settlement.netAmountMinor) - 1n).toString(),
-    },
-  ],
+  ['different split', differentSplit],
 ] as const)('withholds settlement evidence for %s', async (_, patch) => {
   respond(transaction, { ...settlement, ...patch });
   await openTransaction();
@@ -491,14 +496,7 @@ it('refreshes pending evidence into a single simulated partial credit for the su
   expect(screen.getByText(/در این تسویهٔ نمایشی/)).toHaveTextContent(
     /هیچ انتقال بانکی واقعی انجام نشده است/,
   );
-  const reads = [
-    path,
-    transactionPath,
-    `/v1/returns/${RETURN_ID}`,
-    `/v1/orders/${order.id}`,
-    `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
-    `${path}/returns/${RETURN_ID}`,
-  ];
+  const reads = [path, transactionPath, ...returnEvidencePaths];
   expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
     ...reads,
     ...reads,
@@ -515,7 +513,7 @@ it.each(['UNLINKED', 'REJECTED'])('offers no return link for a %s refund', async
   expectNoReturnLink();
 });
 
-it('opens only the applied refund’s exact return and rejects the same link after switching parties', async () => {
+async function appliedReturnTarget(): Promise<Parameters<typeof ReturnPage>[0]> {
   const query = await submittedForm();
   respond(settlement, credited, request, order, shipments, reversal);
   const view = render(await page(query));
@@ -530,30 +528,76 @@ it('opens only the applied refund’s exact return and rejects the same link aft
   );
   const target = new URL(link.href);
   view.unmount();
-
-  const follow = (): Promise<React.JSX.Element> =>
-    ReturnPage({
-      params: Promise.resolve({ id: target.pathname.slice('/returns/'.length) }),
-      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
-    });
   jest.mocked(callGateway).mockClear();
-  respond(request, order, shipments, reversal);
-  const detail = render(await follow());
+  return {
+    params: Promise.resolve({ id: target.pathname.slice('/returns/'.length) }),
+    searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+  };
+}
+
+function expectReturnReads(...postingPaths: string[]): void {
+  const calls = jest.mocked(callGateway).mock.calls;
+  const buyer = session();
+  expect(calls.map(([call]) => call.path)).toEqual([...returnEvidencePaths, ...postingPaths]);
+  for (const [{ method, credential }] of calls) {
+    expect(method ?? 'GET').toBe('GET');
+    expect(credentialHeaders(credential)).toEqual({
+      authorization: `Bearer ${buyer.accessToken}`,
+      'x-organization-id': buyer.organizationId,
+    });
+  }
+}
+
+it('opens only the applied refund’s exact return and rejects the same link after switching parties', async () => {
+  const target = await appliedReturnTarget();
+  respond(request, order, shipments, reversal, credited, settlement);
+  const detail = render(await ReturnPage(target));
   expect(screen.getByText(RETURN_ID)).toBeInTheDocument();
   expect(screen.getByText(/در تسویهٔ نمایشی این سفارش/)).toHaveTextContent(credit);
-  expect(jest.mocked(callGateway).mock.calls.map(([call]) => call.path)).toEqual([
-    `/v1/returns/${RETURN_ID}`,
-    `/v1/orders/${order.id}`,
-    `/v1/return-shipments?returnRequestId=${RETURN_ID}&limit=50`,
-    `${path}/returns/${RETURN_ID}`,
-  ]);
+  expectReturnReads(transactionPath, path);
+  const link = screen.getByRole('link', { name: refundTransactionLink });
+  expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(link).toHaveAttribute(
+    'href',
+    `/transactions/${transaction.id}?${CONTEXT_PARAM}=${pageContext(session())}`,
+  );
   detail.unmount();
 
   jest.mocked(callGateway).mockClear();
   jest.mocked(currentSession).mockResolvedValue(session(SUPPLIER));
-  await expect(follow()).rejects.toThrow('NEXT_REDIRECT');
+  await expect(ReturnPage(target)).rejects.toThrow('NEXT_REDIRECT');
   expect(redirect).toHaveBeenLastCalledWith('/returns');
   expect(callGateway).not.toHaveBeenCalled();
+});
+
+it.each([
+  [
+    'a different transaction payee',
+    [{ ...credited, counterpartyOrganizationId: STRANGER }],
+    [transactionPath],
+  ],
+  [
+    'a transaction posted to another settlement',
+    [{ ...credited, settlement: { ...transaction.settlement, id: 'STL_' + 'C'.repeat(26) } }],
+    [transactionPath],
+  ],
+  [
+    'a different settlement split',
+    [credited, { ...settlement, ...differentSplit }],
+    [transactionPath, path],
+  ],
+] as const)('keeps the credit but hides its transaction for %s', async (_, postings, paths) => {
+  const target = await appliedReturnTarget();
+  respond(request, order, shipments, reversal, ...postings);
+  const detail = render(await ReturnPage(target));
+  expectReturnReads(...paths);
+  expect(screen.getByText(/در تسویهٔ نمایشی این سفارش/)).toHaveTextContent(credit);
+  expect(screen.queryByRole('link', { name: refundTransactionLink })).toBeNull();
+  expect(detail.container.querySelector('a[href^="/transactions/"]')).toBeNull();
+  expect(detail.container.innerHTML).not.toContain(transaction.id);
+  expect(detail.container.innerHTML).not.toContain(settlement.journalId);
+  expect(detail.container.innerHTML).not.toContain(STRANGER);
+  expect(detail.container.innerHTML).not.toMatch(/private-reason|private-decision|dispute-1/);
 });
 
 it('follows a simulated partial credit to its transaction and dispute only in the issuing organization', async () => {
@@ -609,13 +653,7 @@ it.each([
   ['unposted state', { status: 'DISPUTED' }],
   ['currency', { currency: 'USD' }],
   ['gross', { grossAmountMinor: '42', netAmountMinor: '42' }],
-  [
-    'split',
-    {
-      commissionAmountMinor: '1',
-      netAmountMinor: (BigInt(settlement.netAmountMinor) - 1n).toString(),
-    },
-  ],
+  ['split', differentSplit],
   ['outside profile', { transactionType: 'UNKNOWN' }],
   ['malformed dispute', { disputeId: undefined }],
 ] as const)('keeps the settlement but withholds the transaction link for %s', async (_, change) => {
