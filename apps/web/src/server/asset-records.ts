@@ -663,6 +663,9 @@ const simulationSelection = reviewSelection.extend({
   submissionId: z.uuidv4(),
   renewalPolicyId: policyId.nullable().prefault(null),
 });
+const confirmationSelection = simulationSelection.extend({
+  renewalReference: z.string().min(1).max(RECOVERY_MAX_LENGTH).optional(),
+});
 const storedOffer = z.strictObject({
   window: insuranceComparisonSchema.shape.window,
   offer: insuranceOfferSchema,
@@ -1117,30 +1120,37 @@ export async function reviewInsuranceQuote(
     submissionId: randomUUID(),
   };
   const ttl = webServerEnv().WEB_SESSION_MAX_AGE_SECONDS;
+  const recoveryReference = await new EncryptJWT({
+    ...command,
+    ...(renewal
+      ? { renewalTerms: { window, offer, ownershipBinding } }
+      : {
+          newSaleTerms: {
+            window,
+            offer,
+            coverageOverlap,
+            adapterBinding: selectedAdapter(result.data, sample),
+          },
+        }),
+  })
+    .setProtectedHeader(RECOVERY_HEADER)
+    .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
+    .encrypt(insuranceDigest('status', session, assetId, renewalPolicyId));
   return {
     ...reviewed,
     confirmation: signPayload(
       session,
       SIMULATION_PURPOSE,
-      { ...command, original: amountsOf(offer) },
+      {
+        ...command,
+        original: amountsOf(offer),
+        // A lost reply can leave only the signed confirmation in memory.
+        // Keep the ownership binding inside the encrypted status reference.
+        ...(renewal && { renewalReference: recoveryReference }),
+      },
       ttl,
     ),
-    recoveryReference: await new EncryptJWT({
-      ...command,
-      ...(renewal
-        ? { renewalTerms: { window, offer, ownershipBinding } }
-        : {
-            newSaleTerms: {
-              window,
-              offer,
-              coverageOverlap,
-              adapterBinding: selectedAdapter(result.data, sample),
-            },
-          }),
-    })
-      .setProtectedHeader(RECOVERY_HEADER)
-      .setExpirationTime(Math.floor(Date.now() / 1000) + ttl)
-      .encrypt(insuranceDigest('status', session, assetId, renewalPolicyId)),
+    recoveryReference,
   };
 }
 
@@ -1240,13 +1250,15 @@ export async function confirmInsuranceSimulation(
     return undefined;
   const status = renewalPolicyId === null ? 'NEW_SALE_STATUS' : 'RENEWAL_STATUS';
   if (operation !== 'CONFIRM' && operation !== status) return undefined;
-  // Keep signed in-memory status checks working. A restored reference can never authorize dispatch.
-  let selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
+  const signed = verifyPayload(session, SIMULATION_PURPOSE, token, confirmationSelection);
+  let selection: z.infer<typeof simulationSelection> | null = signed;
+  // Only status checks may open a reference, never a dispatch.
+  const reference = signed ? signed.renewalReference : token;
   let restored: RestoredTerms | undefined;
-  if (!selection && operation === status && token.length <= RECOVERY_MAX_LENGTH) {
+  if (operation === status && reference && reference.length <= RECOVERY_MAX_LENGTH) {
     try {
       const { payload } = await jwtDecrypt(
-        token,
+        reference,
         insuranceDigest('status', session, assetId, renewalPolicyId),
         {
           keyManagementAlgorithms: [RECOVERY_HEADER.alg],
@@ -1255,6 +1267,15 @@ export async function confirmInsuranceSimulation(
         },
       );
       const recovery = recoverySelection.parse(payload);
+      if (
+        signed &&
+        (recovery.submissionId !== signed.submissionId ||
+          recovery.terms !== signed.terms ||
+          recovery.sample !== signed.sample ||
+          recovery.assetId !== signed.assetId ||
+          recovery.renewalPolicyId !== signed.renewalPolicyId)
+      )
+        return undefined;
       selection = recovery;
       if (operation === 'RENEWAL_STATUS') {
         if (recovery.newSaleTerms) return undefined;
@@ -1289,6 +1310,8 @@ export async function confirmInsuranceSimulation(
   if (fresh?.kind === 'READ_FAILED') return readFailure;
   if (!fresh || fresh.kind !== 'OK') return fresh;
   const { renewal } = fresh;
+  // Keep the live quote checks for signed confirmations while review is still allowed.
+  if (signed && renewal?.renewalEligible === true) restored = undefined;
   let data: InsuranceQuoteResponse | RestoredTerms;
   if (restored) {
     // The asset service checks the live ownership episode and the original
