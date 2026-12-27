@@ -254,7 +254,7 @@ function contract(verified?: VerifiedIssuanceFixture) {
         rewards: [],
       });
     }
-    if (req.url === '/v1/rewards/me/issuance?limit=25') {
+    if (req.url === '/v1/rewards/me/issuance?limit=25&sortDir=desc') {
       rewardEvidence.issuanceReads++;
       return respond(res, 200, issuanceHistory(org === BUYER ? verified : undefined));
     }
