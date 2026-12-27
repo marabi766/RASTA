@@ -108,7 +108,7 @@ async function produce(principal, topic, options = {}) {
   const producer = await connected(
     client(principal).producer({ allowAutoTopicCreation: false, ...options }),
   );
-  await producer.send({
+  return producer.send({
     topic,
     acks: -1,
     messages: [{ key: run, value: JSON.stringify({ aclTest: run }) }],
@@ -184,8 +184,8 @@ async function coordinatorReady(groupId) {
  */
 /**
  * `READ` — the fetch itself, not only the join (WRITE already implies
- * DESCRIBE): reads `topic`/`partition` from `offset` as `principal` until a
- * message arrives, or the reason it was refused.
+ * DESCRIBE): reads this run's marker at `topic`/`partition`/`offset` as
+ * `principal`, or the reason it was refused.
  */
 async function fetchAt(principal, groupId, topic, partition, offset) {
   await coordinatorReady(groupId);
@@ -208,7 +208,13 @@ async function fetchAt(principal, groupId, topic, partition, offset) {
       await consumer.run({
         autoCommit: false,
         eachMessage: async ({ partition: at, message }) => {
-          if (at === partition && BigInt(message.offset) >= BigInt(offset)) done('READ');
+          if (
+            at === partition &&
+            message.offset === String(offset) &&
+            message.key?.toString() === run
+          ) {
+            done('READ');
+          }
         },
       });
       consumer.seek({ topic, partition, offset: String(offset) });
@@ -309,6 +315,32 @@ describe('3. only a topic’s owner writes it', () => {
 });
 
 describe('4. a service reads what it subscribes to, in its own group namespace', () => {
+  for (const [topic, writer] of [
+    ['rasta.supplier.v1', 'supplier-service'],
+    ['rasta.supplier.v1.retry', 'ops-replay'],
+  ]) {
+    test(`notification-service fetches a marker from ${topic}`, async () => {
+      const [landed] = await produce(writer, topic);
+      assert.equal(
+        await fetchAt(
+          'notification-service',
+          `notification-service.dispatcher.acl-${writer}-${run}`,
+          topic,
+          landed.partition,
+          landed.baseOffset,
+        ),
+        'READ',
+      );
+    });
+
+    test(`marketplace-service cannot consume ${topic} in its own namespace`, async () => {
+      assert.equal(
+        await consume('marketplace-service', `marketplace-service.acl-${writer}-${run}`, topic),
+        'TOPIC_AUTHORIZATION_FAILED',
+      );
+    });
+  }
+
   test('maintenance-service joins its own group on rasta.fleet.v1', async () => {
     assert.equal(
       await consume('maintenance-service', `maintenance-service.acl-test-${run}`, 'rasta.fleet.v1'),
@@ -379,6 +411,20 @@ describe('4. a service reads what it subscribes to, in its own group namespace',
 });
 
 describe('5. dead-letter and retry topics', () => {
+  test('the dispatcher can park failed deliveries in its own DLQ without writing any supplier topic', async () => {
+    assert.equal(
+      await refusal(() => produce('notification-service', 'rasta.notification.v1.dlq')),
+      'ALLOWED',
+    );
+    for (const topic of ['rasta.supplier.v1', 'rasta.supplier.v1.retry', 'rasta.supplier.v1.dlq']) {
+      assert.equal(
+        await refusal(() => produce('notification-service', topic)),
+        'TOPIC_AUTHORIZATION_FAILED',
+        topic,
+      );
+    }
+  });
+
   test('a service writes its own dead-letter topic and no other', async () => {
     assert.equal(
       await refusal(() => produce('maintenance-service', 'rasta.maintenance.v1.dlq')),

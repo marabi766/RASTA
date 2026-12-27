@@ -66,6 +66,7 @@ describe('TOPIC_CONSUMERS', () => {
           'rasta.insurance.v1',
           'rasta.maintenance.v1',
           'rasta.marketplace.v1',
+          'rasta.supplier.v1',
         ],
         deadLetterTopic: 'rasta.notification.v1.dlq',
       },
@@ -165,11 +166,16 @@ describe('consumerGroupService', () => {
 describe('consumerDeclarationProblem', () => {
   const dispatcher = {
     groupId: 'notification-service.dispatcher',
-    topics: ['rasta.marketplace.v1', 'rasta.marketplace.v1.retry'],
+    topics: [
+      'rasta.marketplace.v1',
+      'rasta.marketplace.v1.retry',
+      'rasta.supplier.v1',
+      'rasta.supplier.v1.retry',
+    ],
     deadLetterTopic: 'rasta.notification.v1.dlq',
   };
 
-  it('accepts marketplace deliveries and replays for the notification dispatcher', () => {
+  it('accepts marketplace and supplier deliveries and replays for the dispatcher', () => {
     expect(consumerDeclarationProblem('notification-service', dispatcher)).toBeUndefined();
   });
 
@@ -190,7 +196,9 @@ describe('consumerDeclarationProblem', () => {
     'rasta.economic.v1.retry.retry',
     'rasta.marketplace.v1.dlq',
     'rasta.marketplace.v1.retry.retry',
-  ])('refuses the dispatcher if its marketplace subscription also includes %s', (topic) => {
+    'rasta.supplier.v1.dlq',
+    'rasta.supplier.v1.retry.retry',
+  ])('refuses the dispatcher if its subscription also includes %s', (topic) => {
     expect(
       consumerDeclarationProblem('notification-service', {
         ...dispatcher,
@@ -199,7 +207,7 @@ describe('consumerDeclarationProblem', () => {
     ).toBe(`notification-service does not declare a subscription to ${topic}`);
   });
 
-  it('keeps marketplace notifications in the notification group namespace and DLQ', () => {
+  it('keeps the dispatcher in the notification group namespace and DLQ', () => {
     expect(
       consumerDeclarationProblem('notification-service', {
         ...dispatcher,

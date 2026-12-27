@@ -1432,6 +1432,20 @@
       "operation": "WRITE"
     },
     {
+      "principal": "notification-service",
+      "resourceType": "TOPIC",
+      "resourceName": "rasta.supplier.v1.retry",
+      "patternType": "LITERAL",
+      "operation": "READ"
+    },
+    {
+      "principal": "notification-service",
+      "resourceType": "TOPIC",
+      "resourceName": "rasta.supplier.v1",
+      "patternType": "LITERAL",
+      "operation": "READ"
+    },
+    {
       "principal": "ops-replay",
       "resourceType": "GROUP",
       "resourceName": "ops-replay.",
