@@ -1,6 +1,7 @@
 import {
   ID_PREFIXES,
   RETURN_REQUEST_AGGREGATE,
+  ULID_REGEX,
   assetIdSchema,
   prefixedIdSchema,
   returnResolvedPayloadSchema,
@@ -37,6 +38,13 @@ const CLAIM_PATH = /^\/assets\/([^/#]+)#insurance-claims$/;
 const POLICY_PATH = /^\/assets\/([^/?#]+)$/;
 const expiringPolicyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 const expiredPolicyId = prefixedIdSchema(ID_PREFIXES.insurancePolicy);
+const QUALIFICATION_PREFIX = 'QLF_';
+const qualificationId = z
+  .string()
+  .startsWith(QUALIFICATION_PREFIX)
+  .refine((id) => ULID_REGEX.test(id.slice(QUALIFICATION_PREFIX.length)));
+const supplierId = prefixedIdSchema(ID_PREFIXES.supplier);
+const SUPPLIER_PATH = /^\/suppliers\/([^/?#]+)$/;
 const subjectDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const paymentSubject = z.discriminatedUnion('ruleKey', [
   z.object({
@@ -62,6 +70,7 @@ type InboxItem = z.infer<typeof message> & {
   rewardRules?: true;
   orderId?: string;
   returnId?: string;
+  supplierId?: string;
   insurance?: { kind: 'claims' | 'expiry'; assetId: string };
 };
 
@@ -96,6 +105,19 @@ function inboxItem({
       subjectDigest.safeParse(subjectId).success
       ? { ...item, reward: true }
       : item;
+  }
+  if (typeof ruleKey === 'string' && ruleKey.startsWith('supplier.')) {
+    // The subject identifies one decision. Only its supplier record is navigable.
+    if (
+      (ruleKey !== 'supplier.qualified' && ruleKey !== 'supplier.rejected') ||
+      subjectType !== 'Qualification' ||
+      !qualificationId.safeParse(subjectId).success ||
+      typeof actionPath !== 'string'
+    ) {
+      return item;
+    }
+    const id = supplierId.safeParse(SUPPLIER_PATH.exec(actionPath)?.[1]);
+    return id.success ? { ...item, supplierId: id.data } : item;
   }
   if (ruleKey === 'insurance.expiring' || ruleKey === 'insurance.expired') {
     const policyId = ruleKey === 'insurance.expiring' ? expiringPolicyId : expiredPolicyId;
