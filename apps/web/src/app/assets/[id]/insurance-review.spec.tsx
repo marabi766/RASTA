@@ -181,6 +181,12 @@ const policyRefresh = {
   token: 'signed-policy-view',
 };
 const policyStatus = { name: 'بررسی بیمه‌نامهٔ فعلی' };
+const checkPolicy = { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' };
+const match = {
+  kind: 'CHECKED',
+  result: 'MATCH',
+  message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
+} as const;
 const verifyPolicy = jest.mocked(submitPolicyVerification);
 const discard = { name: /کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد/ };
 const confirm = { name: /^تأیید شبیه‌سازی/ };
@@ -416,13 +422,6 @@ describe('renewal after losing the tab receipt', () => {
   } as const;
   const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
   const recovery = jest.mocked(submitRenewalRecovery);
-  const checkPolicy = { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' };
-  const match = {
-    kind: 'CHECKED',
-    result: 'MATCH',
-    message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
-  } as const;
-
   it('rechecks the original policy after lost receipt recovery without replaying the sale', async () => {
     recovery.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce(receipt);
     verifyPolicy
@@ -4186,6 +4185,7 @@ describe('saved renewal simulation against its source policy', () => {
     renewalEligible: true,
     renewalRecoveryKey: 'renewal',
   };
+  const sourceRefresh = { ...policyRefresh, policyId: source.id };
   const receipt = {
     kind: 'SIMULATED',
     policyLookup: 'verified-lookup',
@@ -4198,8 +4198,18 @@ describe('saved renewal simulation against its source policy', () => {
     premiumMinor: string | null,
     history: boolean,
     renewalRecoveryKey = source.renewalRecoveryKey,
+    verificationRefresh?: typeof policyRefresh,
   ) => {
-    const policy = { ...source, validTo, premiumMinor, renewalRecoveryKey };
+    const policy = {
+      ...source,
+      validTo,
+      premiumMinor,
+      renewalRecoveryKey,
+      ...(verificationRefresh && {
+        verificationRefresh,
+        verification: { source: 'FIXTURE', live: 'UNCONFIRMED', result: 'UNAVAILABLE' } as const,
+      }),
+    };
     const other = {
       ...source,
       id: 'INS_01J00000000000000000000002',
@@ -4287,12 +4297,14 @@ describe('saved renewal simulation against its source policy', () => {
     history: boolean,
     recoveryKey = 'renewal',
     href: string | null = renewalHref,
+    refresh?: typeof policyRefresh,
   ) => {
     const policyReview = { ...review, renewalPolicyId: source.id, recoveryKey, preview };
     return history ? (
       <HistoryReceipt
         allowPending
         review={policyReview}
+        refresh={refresh}
         recoveryKey={policyReview.recoveryKey}
         policyNumber={source.policyNumber}
         renewalHref={href ?? undefined}
@@ -4303,6 +4315,7 @@ describe('saved renewal simulation against its source policy', () => {
         {...choiceProps}
         requireSelection
         review={policyReview}
+        refresh={refresh}
         renewalHref={href ?? undefined}
       />
     );
@@ -4820,6 +4833,7 @@ describe('saved renewal simulation against its source policy', () => {
   async function compareEarlier(
     history: boolean,
     failed: 'first' | 'second',
+    content = recoveryView(history),
   ): Promise<ReturnType<typeof render>> {
     sessionStorage.setItem(pendingSlot, pending);
     sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
@@ -4833,7 +4847,7 @@ describe('saved renewal simulation against its source policy', () => {
     } else {
       action.mockResolvedValueOnce(receipt).mockRejectedValueOnce(new Error('interrupted'));
     }
-    const view = render(recoveryView(history));
+    const view = render(content);
     const retry = history ? { name: /پیگیری وضعیت شبیه‌سازی تمدید/ } : status;
     fireEvent.click(screen.getByRole('button', retry));
     fireEvent.click(await screen.findByRole('button', earlier));
@@ -4848,7 +4862,14 @@ describe('saved renewal simulation against its source policy', () => {
   ] as const)(
     'retains only the verified earlier renewal and retries the missing status (history %s, %s)',
     async (history, failed, number) => {
-      const { container } = await compareEarlier(history, failed);
+      const { container } = await compareEarlier(
+        history,
+        failed,
+        <VerificationProvider>
+          {recoveryView(history, 'renewal', renewalHref, sourceRefresh)}
+        </VerificationProvider>,
+      );
+      expect(screen.queryByRole('group', policyStatus)).toBeNull();
       const [missing, verified] =
         failed === 'first' ? [receipt, otherReceipt] : [otherReceipt, receipt];
       const failedRef = failed === 'first' ? reference : otherReference;
@@ -4884,6 +4905,11 @@ describe('saved renewal simulation against its source policy', () => {
       expect(screen.getByRole('group', savedDifferences)).toHaveTextContent(
         formatMoney('9223372036854275806'),
       );
+      verifyPolicy.mockResolvedValueOnce(match);
+      fireEvent.click(screen.getByRole('button', checkPolicy));
+      expect(await screen.findByText(match.message)).toBeVisible();
+      expect(verifyPolicy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('table', savedComparison)).toBe(table);
       expect(screen.queryByRole('button', retryMissing)).toBeNull();
       expect(screen.queryByRole('button', confirm)).toBeNull();
       expect({ ...sessionStorage }).toEqual({
@@ -5170,6 +5196,10 @@ describe('saved renewal simulation against its source policy', () => {
 
   async function compareRenewals(): Promise<void> {
     render(page(source.validTo, null, true));
+    await openRenewalPair();
+  }
+
+  async function openRenewalPair(): Promise<void> {
     fireEvent.click(
       screen.getByRole('button', {
         name: /نمایش رسید شبیه‌سازی تمدید شمارهٔ ۲ برای بیمه‌نامهٔ test-source/,
@@ -5181,6 +5211,134 @@ describe('saved renewal simulation against its source policy', () => {
       }),
     );
   }
+
+  it('retries the current policy from a saved renewal pair without changing its terms', async () => {
+    const saved = JSON.stringify([reference, otherReference]);
+    sessionStorage.setItem(slot, saved);
+    action
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(otherReceipt);
+    verifyPolicy.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce(match);
+    const { container } = render(page(source.validTo, null, true, 'renewal', sourceRefresh));
+    await openRenewalPair();
+    const table = await screen.findByRole('table', savedComparison);
+    const terms = table.textContent;
+    const status = within(screen.getByRole('group', policyStatus));
+    expect(verifyPolicy).not.toHaveBeenCalled();
+    fireEvent.click(status.getByRole('button', checkPolicy));
+    expect(await status.findByText(/دوباره تلاش کنید/)).toBeVisible();
+    fireEvent.click(status.getByRole('button', checkPolicy));
+    expect(await status.findByText(match.message)).toBeVisible();
+    expect(document.getElementById(source.historyAnchor)).toHaveAttribute(
+      'data-unavailable',
+      'false',
+    );
+    expect(status.getByText(/پوشش فعلی را تغییر نمی‌دهد/)).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد.*پوششی ایجاد نشد.*بیمه‌نامهٔ فعلی تمدید نشد/),
+    ).toBeVisible();
+    expect(screen.getByRole('table', savedComparison).textContent).toBe(terms);
+    expect(screen.getByRole('group', savedDifferences)).toHaveTextContent(
+      formatMoney('9223372036854275806'),
+    );
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(saved);
+    expect(container.innerHTML).not.toContain(sourceRefresh.token);
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(verifyPolicy).toHaveBeenCalledTimes(2);
+    for (const [asset, policy, token, form] of verifyPolicy.mock.calls) {
+      expect([asset, policy, token, ...form.entries()]).toEqual([
+        review.assetId,
+        source.id,
+        sourceRefresh.token,
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+    }
+  });
+
+  function pairHistory(binding: typeof policyRefresh, refresh = binding): React.ReactElement {
+    return (
+      <VerificationProvider>
+        <HistoryReceipt
+          allowPending={false}
+          review={{
+            assetId: binding.assetId,
+            csrfToken: binding.csrfToken,
+            renewalPolicyId: binding.policyId,
+          }}
+          recoveryKey={source.renewalRecoveryKey}
+          policyNumber={source.policyNumber}
+          samples={samples}
+          refresh={refresh}
+        />
+      </VerificationProvider>
+    );
+  }
+
+  it('hides verification for a saved renewal pair with an unrelated or missing binding', async () => {
+    sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
+    action.mockResolvedValue(receipt);
+    const view = render(pairHistory(sourceRefresh));
+    await openRenewalPair();
+    const table = await screen.findByRole('table', savedComparison);
+    expect(screen.getByRole('button', checkPolicy)).toBeVisible();
+    for (const change of [
+      { assetId: 'AST-OTHER' },
+      { policyId: 'INS-OTHER' },
+      { csrfToken: 'another-session' },
+      { token: '' },
+    ]) {
+      view.rerender(pairHistory(sourceRefresh, { ...sourceRefresh, ...change }));
+      expect(screen.queryByRole('group', policyStatus)).toBeNull();
+      expect(screen.getByRole('table', savedComparison)).toBe(table);
+    }
+    expect(verifyPolicy).not.toHaveBeenCalled();
+  });
+
+  it.each([{ policyId: 'INS-OTHER' }, { csrfToken: 'another-session' }])(
+    'discards a saved renewal pair and ignores a late verification after %o changes',
+    async (change) => {
+      sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
+      action.mockResolvedValue(receipt);
+      let finish!: (value: InsuranceActions.VerificationState) => void;
+      verifyPolicy
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        )
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+      const view = render(pairHistory(sourceRefresh));
+      await openRenewalPair();
+      await screen.findByRole('table', savedComparison);
+      const check = screen.getByRole('button', checkPolicy);
+      fireEvent.click(check);
+      expect(check).toBeDisabled();
+      fireEvent.click(check);
+      expect(verifyPolicy).toHaveBeenCalledTimes(1);
+      const next = { ...sourceRefresh, ...change, token: 'another-view' };
+      view.rerender(pairHistory(next));
+      expect(screen.queryByRole('table', savedComparison)).toBeNull();
+      expect(screen.queryByRole('group', policyStatus)).toBeNull();
+      expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+      await openRenewalPair();
+      await screen.findByRole('table', savedComparison);
+      await act(async () => finish(match));
+      expect(screen.queryByText(match.message)).toBeNull();
+      fireEvent.click(screen.getByRole('button', checkPolicy));
+      expect(await screen.findByText(/صفحه را تازه کنید/)).toBeVisible();
+      expect(screen.queryByRole('button', checkPolicy)).toBeNull();
+      expect(verifyPolicy).toHaveBeenCalledTimes(2);
+      const [asset, policy, token, form] = verifyPolicy.mock.calls[1]!;
+      expect([asset, policy, token, ...form.entries()]).toEqual([
+        next.assetId,
+        next.policyId,
+        next.token,
+        [CSRF_FIELD, next.csrfToken],
+      ]);
+    },
+  );
 
   it('drops both receipt amounts if terms change during a saved renewal comparison', async () => {
     sessionStorage.setItem(slot, JSON.stringify(['first', 'second']));
@@ -5214,6 +5372,7 @@ describe('saved renewal simulation against its source policy', () => {
       });
     await compareRenewals();
     expect(await screen.findByRole('table', savedComparison)).toBeVisible();
+    expect(screen.queryByRole('group', policyStatus)).toBeNull();
     const differences = within(screen.getByRole('group', savedDifferences));
     expect(
       differences.getByText('حق بیمهٔ رسید شمارهٔ ۱، ۱ ریال بیشتر از رسید شمارهٔ ۲ است.'),
