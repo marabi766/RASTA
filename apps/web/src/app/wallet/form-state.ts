@@ -20,6 +20,7 @@ export type TopUpFormState =
   | RequestNotChecked
   | {
       readonly kind: 'HELD';
+      readonly paymentIntentId?: string;
       readonly releaseToken?: string;
       readonly submissionId: string;
       readonly values: TopUpFormValues;
@@ -39,7 +40,10 @@ export type TopUpFormState =
   // The key is spent. Only a fresh wallet read can offer another submission.
   | { readonly kind: 'DECLINED'; readonly correlationId: string }
   | { readonly kind: 'FAILED'; readonly status: number; readonly correlationId: string }
-  | (UnconfirmedWriteState & { readonly values?: TopUpFormValues });
+  | (UnconfirmedWriteState & {
+      readonly values?: TopUpFormValues;
+      readonly paymentIntentId?: string;
+    });
 
 export const IDLE_TOP_UP_FORM: TopUpFormState = { kind: 'IDLE' };
 

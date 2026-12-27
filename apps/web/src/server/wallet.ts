@@ -11,6 +11,7 @@ import {
   topUpReceiptProof,
 } from '@rasta/contracts';
 import { z } from 'zod';
+import { credentialFetch } from './credential-fetch';
 import { callGateway, GatewayRequestError } from './gateway';
 import { financialReader, transactionIdentity } from './financial-read';
 import { actingOrganizationId, tenantCredential } from './session-organization';
@@ -314,6 +315,75 @@ export function fetchPaymentProvider(
   session: WebSession,
 ): Promise<ReadResult<PaymentProviderDisclosure>> {
   return read(session, '/v1/wallets/provider', () => providerSchema);
+}
+
+const REFERENCE_PURPOSE = 'rasta:wallet-top-up-reference:v1';
+const TOP_UP_SUBMISSION = /^sub_[A-Za-z0-9_-]{38}$/;
+const topUpReferenceSchema = z.strictObject({
+  paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
+  referenceProof: topUpReceiptProof.schema,
+});
+
+/**
+ * Resolve only a just-validated submission or its sealed snapshot. The owner
+ * binds the reference to this reader and the original request on every read.
+ * A reference can select a payment for inspection. It cannot settle the hold.
+ */
+export async function fetchTopUpReference(
+  session: WebSession,
+  walletId: string,
+  submissionId: string,
+  amountMinor: string,
+): Promise<string | undefined> {
+  const reader = financialReader(session);
+  if (
+    !reader ||
+    reader.organizationId !== actingOrganizationId(session) ||
+    !session.subject ||
+    !session.accessToken ||
+    !walletIdSchema.safeParse(walletId).success ||
+    !boundedPositiveMinor.safeParse(amountMinor).success ||
+    !TOP_UP_SUBMISSION.test(submissionId)
+  )
+    return undefined;
+
+  try {
+    const env = webServerEnv();
+    const response = await callGateway<unknown>({
+      baseUrl: env.API_GATEWAY_URL,
+      path: '/v1/wallets/' + encodeURIComponent(walletId) + '/top-up/reference',
+      credential: tenantCredential(session),
+      fetchImpl: (url, init) => {
+        const headers = new Headers(init?.headers);
+        headers.set('x-top-up-submission', submissionId);
+        return credentialFetch(url, { ...init, headers });
+      },
+    });
+    const parsed = topUpReferenceSchema.safeParse(response.data);
+    if (!parsed.success) return undefined;
+    const { paymentIntentId, referenceProof } = parsed.data;
+    const expected = createHmac(topUpReceiptProof.algorithm, session.accessToken)
+      .update(
+        JSON.stringify([
+          REFERENCE_PURPOSE,
+          reader.organizationId,
+          env.OIDC_ISSUER_URL.replace(/\/+$/, ''),
+          session.subject,
+          walletId,
+          submissionId,
+          paymentIntentId,
+          amountMinor,
+          IRR.code,
+        ]),
+      )
+      .digest();
+    return timingSafeEqual(Buffer.from(referenceProof, topUpReceiptProof.encoding), expected)
+      ? paymentIntentId
+      : undefined;
+  } catch (error) {
+    if (error instanceof GatewayRequestError) return undefined;
+    throw error;
+  }
 }
 
 const paymentId = seedIdSchema(ID_PREFIXES.payment);

@@ -10,7 +10,11 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { EMPTY_TOP_UP_FORM } from '@/lib/wallet-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 
-import { UnresolvedPaymentsLink, UnresolvedTopUpNotice } from './UnresolvedTopUpNotice';
+import {
+  UnresolvedPaymentsLink,
+  UnresolvedTopUpNotice,
+  type TopUpRecheck,
+} from './UnresolvedTopUpNotice';
 import { submitTopUp } from './actions';
 import { IDLE_TOP_UP_FORM, type TopUpFormState } from './form-state';
 
@@ -30,13 +34,13 @@ export function TopUpForm({
   csrfToken,
   submissionId,
   initialState = IDLE_TOP_UP_FORM,
-  unresolvedPaymentsHref,
+  recheck,
 }: {
   walletId: string;
   csrfToken: string;
   submissionId: string;
   initialState?: TopUpFormState;
-  unresolvedPaymentsHref?: string;
+  recheck?: TopUpRecheck;
 }): JSX.Element {
   const [state, action, pending] = useActionState(submitTopUp.bind(null, walletId), initialState);
 
@@ -50,6 +54,7 @@ export function TopUpForm({
   }
 
   const held = state.kind === 'HELD' || state.kind === 'UNCONFIRMED';
+  const paymentIntentId = held ? state.paymentIntentId : undefined;
   const locked = held || state.kind === 'NOT_CHECKED';
   const values =
     state.kind === 'INVALID' || held ? (state.values ?? EMPTY_TOP_UP_FORM) : EMPTY_TOP_UP_FORM;
@@ -92,10 +97,11 @@ export function TopUpForm({
           walletId={walletId}
           csrfToken={csrfToken}
           releaseToken={state.releaseToken}
-          unresolvedPaymentsHref={unresolvedPaymentsHref}
+          recheck={recheck}
+          paymentIntentId={paymentIntentId}
         />
-      ) : held && unresolvedPaymentsHref ? (
-        <UnresolvedPaymentsLink href={unresolvedPaymentsHref} />
+      ) : held && recheck ? (
+        <UnresolvedPaymentsLink recheck={recheck} paymentIntentId={paymentIntentId} />
       ) : null}
       {form}
     </>

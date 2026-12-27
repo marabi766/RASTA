@@ -38,7 +38,7 @@ import { demoModeOf } from '@/lib/demo-mode';
 import { providerNotice } from '@/lib/wallet-fields';
 import type { TopUpFormState } from './form-state';
 import { TopUpForm } from './TopUpForm';
-import { UnresolvedTopUpNotice } from './UnresolvedTopUpNotice';
+import { UnresolvedTopUpNotice, type TopUpRecheck } from './UnresolvedTopUpNotice';
 import { ReleaseFeedback } from '@/app/ReleaseFeedback';
 import { walletFilters, walletPaymentHref } from './transaction-navigation';
 import { contextHref, withContext, type InContext } from '@/lib/page-context';
@@ -89,7 +89,7 @@ export interface WalletScreenProps {
   readonly csrfToken: string;
   readonly submissionId: string;
   readonly topUpState?: TopUpFormState;
-  readonly unresolvedPaymentsHref?: string;
+  readonly topUpRecheck?: TopUpRecheck;
   readonly releaseOutcome?: string;
 }
 
@@ -424,7 +424,7 @@ export function WalletScreen({
   csrfToken,
   submissionId,
   topUpState,
-  unresolvedPaymentsHref,
+  topUpRecheck,
   releaseOutcome,
 }: WalletScreenProps): JSX.Element {
   const filtered = Boolean(query.status || query.transactionType);
@@ -483,7 +483,7 @@ export function WalletScreen({
                 walletId={wallet.data.id}
                 csrfToken={csrfToken}
                 releaseToken={releaseKey}
-                unresolvedPaymentsHref={unresolvedPaymentsHref}
+                recheck={topUpRecheck}
               />
             ) : null}
             {scopeRejected ? (
@@ -499,12 +499,15 @@ export function WalletScreen({
                     English sentence; the «حالت نمایشی» label itself is drawn once, above. */}
                 <Alert tone="info">{providerNotice(provider.data.simulated)}</Alert>
                 <TopUpForm
-                  key={releaseKey ?? submissionId}
+                  key={JSON.stringify([
+                    releaseKey ?? submissionId,
+                    topUpState?.kind === 'HELD' ? topUpState.paymentIntentId : undefined,
+                  ])}
                   walletId={wallet.data.id}
                   csrfToken={csrfToken}
                   submissionId={submissionId}
                   initialState={topUpState}
-                  unresolvedPaymentsHref={unresolvedPaymentsHref}
+                  recheck={topUpRecheck}
                 />
               </>
             ) : provider.kind === 'UNAVAILABLE' && providerRetry ? (

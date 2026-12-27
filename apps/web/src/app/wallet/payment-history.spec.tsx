@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import { createHmac } from 'node:crypto';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 import { CSRF_FIELD } from '@/server/csrf';
@@ -13,13 +14,14 @@ import { mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { restoreTopUp } from '@/server/top-up-request';
 import { useUnresolvedStore } from '@/server/unresolved-request';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
-import { fetchUnresolvedPaymentIntents } from '@/server/wallet';
+import { fetchTopUpReference, fetchUnresolvedPaymentIntents } from '@/server/wallet';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import TransactionPage from '../transactions/[id]/page';
 import { submitTopUp } from './actions';
-import { IDLE_TOP_UP_FORM } from './form-state';
+import { IDLE_TOP_UP_FORM, type TopUpFormState } from './form-state';
 import WalletPage from './page';
+import { TopUpForm } from './TopUpForm';
 import { WalletScreen } from './WalletScreen';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -27,6 +29,7 @@ jest.mock('./WalletScreen', () => ({ WalletScreen: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
+    OIDC_ISSUER_URL: 'https://issuer.example/',
     WEB_SESSION_SECRET: 's'.repeat(32),
   }),
 }));
@@ -107,6 +110,8 @@ let items: unknown[];
 let transactionItems: unknown[];
 const simulatedProvider = (): Response => Response.json({ provider: 'mock', simulated: true });
 let providerResponse: () => Response;
+const exactId = 'PAY_01JBY5QPC4H7C82R59HFN2KJD0';
+let referenceResponse: ((key: string | null) => Response) | undefined;
 let detailResponse: () => Response;
 let transactionResponse: () => Response;
 let historyResponse: ((url: URL) => Response) | undefined;
@@ -119,6 +124,7 @@ beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
   requests = [];
   providerResponse = simulatedProvider;
+  referenceResponse = undefined;
   historyResponse = undefined;
   detailResponse = () => Response.json(payment);
   transactionResponse = () => Response.json(topUp);
@@ -146,8 +152,14 @@ beforeEach(() => {
         return providerResponse();
       case '/v1/wallets/WLT-A/top-up':
         throw new TypeError('lost response');
+      case '/v1/wallets/WLT-A/top-up/reference':
+        return (
+          referenceResponse?.(new Headers(init.headers).get('x-top-up-submission')) ??
+          new Response(null, { status: 404 })
+        );
       case '/v1/payment-intents':
         return historyResponse?.(url) ?? Response.json({ items });
+      case '/v1/payment-intents/' + exactId:
       case '/v1/payment-intents/PAY-A':
         return detailResponse();
       case '/v1/transactions':
@@ -1216,18 +1228,23 @@ it('withholds completion on a failed detail refresh even when history still repo
   expectReadOnlyRequests();
 });
 
-async function loseTopUpResponse(): Promise<{ submissionId: string; form: FormData }> {
+async function loseTopUpResponse(): Promise<{
+  submissionId: string;
+  form: FormData;
+  state: TopUpFormState;
+}> {
   const actor = session();
   const submissionId = mintSubmissionId(actor);
   const form = new FormData();
   form.set(CSRF_FIELD, actor.csrfToken);
   form.set(SUBMISSION_FIELD, submissionId);
   form.set('amountMinor', payment.amountMinor);
-  expect(await submitTopUp(wallet.id, IDLE_TOP_UP_FORM, form)).toMatchObject({
+  const state = await submitTopUp(wallet.id, IDLE_TOP_UP_FORM, form);
+  expect(state).toMatchObject({
     kind: 'UNCONFIRMED',
     submissionId,
   });
-  return { submissionId, form };
+  return { submissionId, form, state };
 }
 
 const recheckLabel = 'بررسی دوبارهٔ پرداخت‌های تعیین‌تکلیف‌نشده';
@@ -1264,6 +1281,220 @@ async function prepareHeldWallet(): Promise<number> {
 
 const retryDisclosure = 'تلاش دوباره برای دریافت اطلاعات روش پرداخت';
 const paymentActions = /name="amountMinor"|رها کردن و ثبت درخواست تازه/;
+const exactRecheckLabel = 'بررسی دوبارهٔ وضعیت همین پرداخت';
+const referencePath = '/v1/wallets/WLT-A/top-up/reference';
+
+it('does not send a reference lookup for an unauthorized reader or malformed hold', async () => {
+  const key = mintSubmissionId(session());
+  for (const actor of [
+    session('ORG-A', ['OPERATOR']),
+    session('ORG-A', ['AUDITOR', 'SYSTEM_ADMIN']),
+    { ...session(), organizationId: 'ORG-B' },
+    { ...session(), subject: '' },
+    { ...session(), accessToken: '' },
+  ]) {
+    expect(await fetchTopUpReference(actor, wallet.id, key, payment.amountMinor)).toBeUndefined();
+  }
+  for (const [walletId, submissionId, amountMinor] of [
+    ['WLT-A/other', key, payment.amountMinor],
+    [wallet.id, key + '\n', payment.amountMinor],
+    [wallet.id, '', payment.amountMinor],
+    [wallet.id, key, '0'],
+    [wallet.id, key, '1.1'],
+    [wallet.id, key, '9'.repeat(100)],
+  ] as const) {
+    expect(
+      await fetchTopUpReference(session(), walletId, submissionId, amountMinor),
+    ).toBeUndefined();
+  }
+  expect(requests).toHaveLength(0);
+});
+
+function ownerReference(
+  key: string | null,
+  amount = payment.amountMinor,
+  owner: Partial<Pick<WebSession, 'subject' | 'accessToken' | 'organizationId'>> = {},
+): {
+  paymentIntentId: string;
+  referenceProof: string;
+} {
+  const actor = { ...session(), ...owner };
+  return {
+    paymentIntentId: exactId,
+    referenceProof: createHmac('sha256', actor.accessToken)
+      .update(
+        JSON.stringify([
+          'rasta:wallet-top-up-reference:v1',
+          actor.organizationId,
+          'https://issuer.example',
+          actor.subject,
+          wallet.id,
+          key,
+          exactId,
+          amount,
+          wallet.currency,
+        ]),
+      )
+      .digest('hex'),
+  };
+}
+
+it('offers only the owner-bound reference immediately after the top-up response is lost', async () => {
+  referenceResponse = (key) => Response.json(ownerReference(key));
+  const { submissionId, state } = await loseTopUpResponse();
+  const ctx = pageContext(session());
+  expect(state).toMatchObject({ kind: 'UNCONFIRMED', paymentIntentId: exactId });
+  const html = renderToStaticMarkup(
+    <TopUpForm
+      walletId={wallet.id}
+      csrfToken={session().csrfToken}
+      submissionId={submissionId}
+      initialState={state}
+      recheck={{ context: ctx, paymentRefresh: 'true' }}
+    />,
+  );
+  expect(historyTarget(html, exactRecheckLabel)).toEqual({
+    ctx,
+    paymentId: exactId,
+    paymentRefresh: 'true',
+  });
+  expect(html).toContain('disabled=""');
+  expect(html).not.toContain(ownerReference(submissionId).referenceProof);
+  expect(html).not.toContain(creditPosted);
+  const reads = requests.filter(({ url }) => url.pathname === referencePath);
+  expect(reads).toHaveLength(1);
+  expectReadOnlyRequests(reads);
+  expect(reads[0]?.url.search).toBe('');
+  expect(new Headers(reads[0]?.init.headers).get('x-top-up-submission')).toBe(submissionId);
+  expect(requests.every(({ url }) => !url.href.includes(submissionId))).toBe(true);
+});
+
+it('does not trust an ID posted back with a duplicate attempt or submit the payment again', async () => {
+  const { submissionId, state, form } = await loseTopUpResponse();
+  if (state.kind !== 'UNCONFIRMED') throw new Error('expected an unresolved top-up');
+  form.set('paymentIntentId', exactId);
+  const repeated = await submitTopUp(wallet.id, { ...state, paymentIntentId: exactId }, form);
+  expect(repeated).toMatchObject({ kind: 'UNCONFIRMED', submissionId });
+  expect(repeated).not.toHaveProperty('paymentIntentId');
+  expect(await restoreTopUp(session(), wallet.id)).toMatchObject({ kind: 'HELD', submissionId });
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+});
+
+it('recovers a delayed reference from the hold and rechecks the exact off-page payment read-only', async () => {
+  const before = await prepareHeldWallet();
+  const original = await restoreTopUp(session(), wallet.id);
+  expect(original.kind).toBe('HELD');
+  const ctx = pageContext(session());
+  items = [{ ...pending, id: 'PAY-B' }];
+  referenceResponse = (key) => Response.json(ownerReference(key));
+  detailResponse = () => Response.json({ ...pending, id: exactId, status: 'AUTHORIZED' });
+  const restored = await render({
+    ctx,
+    callback: 'success',
+    paymentCursor: 'PAY-OLD',
+    providerReference: payment.providerReference,
+  });
+  const link = historyTarget(restored, exactRecheckLabel);
+  expect(link).toEqual({ ctx, paymentId: exactId, paymentRefresh: 'true' });
+  expect(detailReads()).toEqual([]);
+  const opened = await render(link);
+  const again = historyTarget(opened, exactRecheckLabel);
+  expect(again).toEqual({ ctx, paymentId: exactId });
+  expect(opened).toContain('در انتظار تعیین نتیجهٔ پرداخت');
+  expect(opened).not.toContain(creditPosted);
+  expect(creditReads()).toEqual([]);
+  detailResponse = () => Response.json({ ...payment, id: exactId });
+  const unmatched = await render(again);
+  expect(unmatched).toContain(creditUnknown);
+  expect(unmatched).not.toContain(creditPosted);
+  transactionResponse = () => Response.json({ ...topUp, sourceReference: exactId });
+  const captured = await render(historyTarget(unmatched, exactRecheckLabel));
+  expect(captured).toContain(creditPosted);
+  expect(captured).not.toContain(payment.providerReference);
+  expect(captured).toContain('رها کردن و ثبت درخواست تازه');
+  expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/' + exactId));
+  expect(await restoreTopUp(session(), wallet.id)).toEqual(original);
+  expectReadOnlyRequests(requests.slice(before));
+  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+});
+
+it.each([
+  ['absent', () => new Response(null, { status: 404 })],
+  ['denied', (key: string | null) => Response.json(ownerReference(key), { status: 403 })],
+  ['another submission', () => Response.json(ownerReference('another-key'))],
+  [
+    'another owner',
+    (key: string | null) =>
+      Response.json(ownerReference(key, payment.amountMinor, { subject: 'USR-2' })),
+  ],
+  [
+    'another organization',
+    (key: string | null) =>
+      Response.json(ownerReference(key, payment.amountMinor, { organizationId: 'ORG-B' })),
+  ],
+  [
+    'a different bearer',
+    (key: string | null) =>
+      Response.json(ownerReference(key, payment.amountMinor, { accessToken: 'other-session' })),
+  ],
+  [
+    'different amount',
+    (key: string | null) => Response.json(ownerReference(key, '9007199254740992')),
+  ],
+  [
+    'substituted ID',
+    (key: string | null) =>
+      Response.json({ ...ownerReference(key), paymentIntentId: exactId.slice(0, -1) + '1' }),
+  ],
+  [
+    'extra data',
+    (key: string | null) =>
+      Response.json({ ...ownerReference(key), amountMinor: payment.amountMinor }),
+  ],
+  [
+    'unavailable',
+    () => {
+      throw new TypeError('service unavailable');
+    },
+  ],
+] as const)('uses the unresolved list when the owner reference is %s', async (_label, respond) => {
+  referenceResponse = respond;
+  const before = await prepareHeldWallet();
+  const html = await render({
+    ctx: pageContext(session()),
+    paymentIntentId: exactId,
+    callback: 'success',
+  });
+  expect(noticeRecheck(html)).toEqual({
+    ctx: pageContext(session()),
+    unresolved: 'true',
+    paymentRefresh: 'true',
+  });
+  expect(html).not.toContain(exactId);
+  expect(html).not.toContain(creditPosted);
+  expect(html).not.toContain(exactRecheckLabel);
+  expect(detailReads()).toEqual([]);
+  expectReadOnlyRequests(requests.slice(before));
+});
+
+it('drops the reference on denied history or detail without exposing or settling the payment', async () => {
+  referenceResponse = (key) => Response.json(ownerReference(key));
+  const before = await prepareHeldWallet();
+  const link = historyTarget(await render(), exactRecheckLabel);
+  detailResponse = () => Response.json({ ...payment, id: exactId }, { status: 403 });
+  const denied = await render(link);
+  expect(noticeRecheck(denied)).toEqual({ ctx: link.ctx, unresolved: 'true' });
+  expect(denied).not.toContain(exactId);
+  historyResponse = () => Response.json({}, { status: 403 });
+  const blocked = await render();
+  expect(blocked).not.toContain(exactId);
+  expect(requests.slice(before).filter(({ url }) => url.pathname === referencePath)).toHaveLength(
+    1,
+  );
+  expect(creditReads()).toEqual([]);
+  expect((await restoreTopUp(session(), wallet.id)).kind).toBe('HELD');
+  expectReadOnlyRequests(requests.slice(before));
+});
 
 it('rechecks the held notice against both unresolved intents without trusting a callback or a selection', async () => {
   const before = await prepareHeldWallet();

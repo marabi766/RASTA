@@ -10,6 +10,7 @@ import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { mayDispatch } from '@/server/money-gate';
 import {
   fetchPaymentProvider,
+  fetchTopUpReference,
   parseTopUpForm,
   topUpFormValues,
   topUpWallet,
@@ -122,7 +123,15 @@ async function attemptTopUp(walletId: string, form: FormData): Promise<TopUpForm
       !result.neverSent &&
       !isProvenRefusal(result.status, result.code));
   await settleUnresolved(reserved.attempt, ambiguous ? 'UNRESOLVED' : 'REFUSED');
-  if (ambiguous) return unconfirmed;
+  if (ambiguous) {
+    const paymentIntentId = await fetchTopUpReference(
+      session,
+      walletId,
+      submissionId,
+      parsed.request.amountMinor,
+    );
+    return paymentIntentId ? { ...unconfirmed, paymentIntentId } : unconfirmed;
+  }
 
   switch (result.kind) {
     case 'INVALID':

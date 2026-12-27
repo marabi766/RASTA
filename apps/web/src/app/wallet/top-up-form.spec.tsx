@@ -73,7 +73,7 @@ describe('TopUpForm', () => {
         walletId="WLT_1"
         csrfToken={CSRF}
         submissionId={SUBMISSION}
-        unresolvedPaymentsHref={href}
+        recheck={{ context: 'scope', paymentRefresh: 'true' }}
       />,
     );
     const link = getByRole('link', { name: /بررسی دوبارهٔ پرداخت‌های تعیین‌تکلیف‌نشده/ });

@@ -68,6 +68,7 @@ jest.mock('@/server/wallet', () => {
   const actual = jest.requireActual('@/server/wallet');
   return {
     ...actual,
+    fetchTopUpReference: async () => undefined,
     topUpWallet: (...args: unknown[]) => topUpWallet(...args),
     fetchWallet: async () => ({ kind: 'OK', data: { id: 'WLT_1' } }),
     fetchHolds: async () => ({ kind: 'OK', data: {} }),
