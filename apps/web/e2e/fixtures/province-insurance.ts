@@ -20,6 +20,7 @@ const path = '/assets/' + assetId;
 const api = '/v1' + path + '/';
 const policyId = 'INS-TEST-1';
 export const policyNumber = 'POL-TEST-417';
+export const evidencePolicyNumber = 'POL-TEST-552';
 export const insurerName = 'بیمه نمونه';
 export const ownerName = 'سازمان مالک نمونه';
 export const strangerName = 'سازمان دوم نمونه';
@@ -71,7 +72,19 @@ function issuanceHistory(award?: VerifiedIssuanceFixture) {
   };
 }
 
-function contract(verified?: VerifiedIssuanceFixture) {
+export interface PolicyHistoryFixture {
+  period: 'sale' | 'renewal';
+  comparison: 'UNAVAILABLE' | 'MATCH';
+  issuance: 'ABSENT' | 'ISSUED' | 'REVOKED' | 'FORBIDDEN';
+}
+
+interface InsuranceScenario {
+  confirmation?: 'DELIVER' | 'LOST';
+  verified?: VerifiedIssuanceFixture;
+  history?: PolicyHistoryFixture;
+}
+
+function contract({ verified, confirmation = 'LOST', history }: InsuranceScenario) {
   const today = new Date();
   function midnight(offset: number): string {
     const date = new Date(today);
@@ -94,13 +107,65 @@ function contract(verified?: VerifiedIssuanceFixture) {
     premiumMinor: '420000',
   };
   const ownershipBinding = randomBytes(32).toString('base64url');
-  const sale = { source: 'FIXTURE', window: windowAt(1), offers, coverageOverlap: true };
+  const sale = {
+    source: 'FIXTURE',
+    window: windowAt(1),
+    offers: structuredClone(offers),
+    coverageOverlap: true,
+  };
   const renewal = {
     source: 'FIXTURE',
     window: windowAt(daysUntilExpiry),
-    offers,
+    offers: structuredClone(offers),
     ownershipBinding,
   };
+  function raisePremiumByOneRial(period: PolicyHistoryFixture['period']): void {
+    const selected = period === 'sale' ? sale.offers.sampleB : renewal.offers.sampleA;
+    selected.premiumMinor = (BigInt(selected.premiumMinor) + 1n).toString();
+  }
+  const sourcePolicy = {
+    id: policyId,
+    organizationId: BUYER,
+    assetId,
+    ...windowAt(daysUntilExpiry - INSURANCE_FIXTURE_DAYS),
+    ...current,
+    insuredValueMinor: null,
+    status: 'ACTIVE',
+    renewalEligible: true,
+  };
+  // Only the independent policy read can supply evidence. Simulation never writes history.
+  function readPolicies(res: ServerResponse): void {
+    if (!history) return respond(res, 200, [sourcePolicy]);
+    if (history.issuance === 'FORBIDDEN') return respond(res, 403, { code: 'FORBIDDEN' });
+    const verification = { source: 'FIXTURE', result: history.comparison, live: 'UNCONFIRMED' };
+    const source = { ...sourcePolicy, verification };
+    if (history.issuance === 'ABSENT') return respond(res, 200, [source]);
+    const start = history.period === 'sale' ? 1 : daysUntilExpiry;
+    const match = {
+      ...sourcePolicy,
+      ...windowAt(start),
+      id: 'INS-TEST-2',
+      policyNumber: evidencePolicyNumber,
+      insurerName: 'بیمهٔ مستقل نمونه',
+      premiumMinor: '630000',
+      daysUntilExpiry: start + INSURANCE_FIXTURE_DAYS,
+      renewalEligible: false,
+    };
+    const issuance = {
+      source: 'OFFLINE',
+      assetId,
+      policyId: match.id,
+      status: history.issuance,
+      verified: true,
+      simulated: false,
+    };
+    return respond(res, 200, [
+      source,
+      { ...match, verification: { ...verification, result: 'UNAVAILABLE' }, issuance },
+      // Same dates, without a verification record for the current owner.
+      { ...match, id: 'INS-TEST-3', policyNumber: 'POL-TEST-553' },
+    ]);
+  }
   const reads = new Map<string, unknown>([
     [
       'dossier',
@@ -123,21 +188,6 @@ function contract(verified?: VerifiedIssuanceFixture) {
         recentActivity: [],
       },
     ],
-    [
-      'insurance-policies',
-      [
-        {
-          id: policyId,
-          organizationId: BUYER,
-          assetId,
-          ...windowAt(daysUntilExpiry - INSURANCE_FIXTURE_DAYS),
-          ...current,
-          insuredValueMinor: null,
-          status: 'ACTIVE',
-          renewalEligible: true,
-        },
-      ],
-    ],
     ['insurance-claims', []],
     ['inspections', []],
     ['insurance-quotes?includeOverlap=true', sale],
@@ -149,6 +199,7 @@ function contract(verified?: VerifiedIssuanceFixture) {
     calls: [] as string[],
     denied: [] as string[],
     historyReads: 0,
+    quoteReads: 0,
     issued: [] as string[],
     originals: [] as string[],
     resolved: [] as string[],
@@ -164,8 +215,8 @@ function contract(verified?: VerifiedIssuanceFixture) {
     if (typeof key === 'string' && key && token) {
       for (const renew of [false, true]) {
         const sample = renew ? 'sampleA' : 'sampleB';
-        const { window } = renew ? renewal : sale;
-        const offer = offers[sample];
+        const { window, offers: quoted } = renew ? renewal : sale;
+        const offer = quoted[sample];
         const terms = {
           selection: { kind: 'REVIEWED', sample, window, offer },
           receipt: 'BOUND_V1',
@@ -173,50 +224,54 @@ function contract(verified?: VerifiedIssuanceFixture) {
         };
         const operation = renew ? 'RENEWAL_SIMULATION' : 'NEW_SALE';
         const status = renew ? 'RENEWAL_STATUS' : 'NEW_SALE_STATUS';
-        const saved = receipts.get(key);
+        let saved = receipts.get(key);
         if (isDeepStrictEqual(body, { ...terms, ...(renew && { operation }) })) {
           evidence.calls.push(operation);
           if (saved) return respond(res, 409);
           const reference = 'SIM-' + randomUUID();
-          receipts.set(key, { operation, reference });
+          saved = { operation, reference };
+          receipts.set(key, saved);
           evidence.originals.push(reference);
           evidence.issued.push(operation);
           // The simulated issuance survives the transport loss. No policy or payment is created.
-          res.destroy();
-          return;
-        }
-        if (
+          if (confirmation === 'LOST') {
+            res.destroy();
+            return;
+          }
+        } else if (
           saved?.operation === operation &&
           isDeepStrictEqual(body, { ...terms, operation: status })
         ) {
           evidence.calls.push(status);
           evidence.resolved.push(saved.reference);
           lookups.set(status, { key, body });
-          const receiptProof = createHmac('sha256', token)
-            .update(
-              JSON.stringify([
-                'rasta:insurance-simulation:v1',
-                BUYER,
-                assetId,
-                key,
-                saved.reference,
-                sample,
-                window.coverage,
-                window.validFrom,
-                window.validTo,
-                offer.currency,
-                offer.premiumMinor,
-                offer.deductibleMinor,
-                ...(renew ? [policyId, ownershipBinding] : []),
-              ]),
-            )
-            .digest('base64url');
-          return respond(res, 200, {
-            status: 'SIMULATED',
-            reference: saved.reference,
-            receiptProof,
-          });
+        } else {
+          continue;
         }
+        const receiptProof = createHmac('sha256', token)
+          .update(
+            JSON.stringify([
+              'rasta:insurance-simulation:v1',
+              BUYER,
+              assetId,
+              key,
+              saved.reference,
+              sample,
+              window.coverage,
+              window.validFrom,
+              window.validTo,
+              offer.currency,
+              offer.premiumMinor,
+              offer.deductibleMinor,
+              ...(renew ? [policyId, ownershipBinding] : []),
+            ]),
+          )
+          .digest('base64url');
+        return respond(res, 200, {
+          status: 'SIMULATED',
+          reference: saved.reference,
+          receiptProof,
+        });
       }
     }
     evidence.calls.push('invalid simulation');
@@ -265,8 +320,12 @@ function contract(verified?: VerifiedIssuanceFixture) {
       return respond(res, 404);
     }
     if (req.method === 'GET') {
-      if (resource === 'insurance-policies') evidence.historyReads++;
+      if (resource === 'insurance-policies') {
+        evidence.historyReads++;
+        return readPolicies(res);
+      }
       const data = reads.get(resource);
+      if (data === sale || data === renewal) evidence.quoteReads++;
       return respond(res, data === undefined ? 404 : 200, data);
     }
     let raw = '';
@@ -291,7 +350,7 @@ function contract(verified?: VerifiedIssuanceFixture) {
     if (!lookup) throw new Error('Missing successful status lookup');
     return replayAsStranger(origin + api + 'insurance-simulations', lookup);
   }
-  return { evidence, handle, foreignLookup };
+  return { evidence, handle, foreignLookup, raisePremiumByOneRial };
 }
 
 function respond(res: ServerResponse, status: number, body: unknown = { code: 'NOT_FOUND' }): void {
@@ -305,6 +364,7 @@ export function buildId(): string {
 interface InsurancePortal {
   url: string;
   evidence: ReturnType<typeof contract>['evidence'];
+  raisePremiumByOneRial: ReturnType<typeof contract>['raisePremiumByOneRial'];
   switchTenant: (target?: BrowserContext) => Promise<void>;
   foreignLookup: (operation: Lookup) => Promise<Response>;
 }
@@ -312,9 +372,9 @@ interface InsurancePortal {
 export async function withInsurancePortal(
   context: BrowserContext,
   run: (portal: InsurancePortal) => Promise<void>,
-  verified?: VerifiedIssuanceFixture,
+  scenario: InsuranceScenario = {},
 ): Promise<void> {
-  const { handle, evidence, foreignLookup } = contract(verified);
+  const { handle, evidence, foreignLookup, raisePremiumByOneRial } = contract(scenario);
   const gateway = createServer(handle);
   const secret = randomBytes(32).toString('hex');
   let child: ChildProcess | undefined;
@@ -360,6 +420,7 @@ export async function withInsurancePortal(
     await run({
       url: url + path,
       evidence,
+      raisePremiumByOneRial,
       switchTenant: (target = context) => signInMember(target, url, secret, customer(STRANGER)),
       foreignLookup: (operation) => foreignLookup(origin, operation),
     });
