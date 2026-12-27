@@ -13,13 +13,12 @@ const notification = z.object({
   providerReference: z.string().min(1),
 });
 
-/** For an already claimed task in a local fixture. No HTTP or event ingress. */
-export function bindLocalCallback(
+/** Bind a local fixture notification to its tenant and intent. No HTTP or event ingress. */
+export function localFixtureNotification(
   input: unknown,
-  task: ClaimedTask,
   provider: PaymentProvider,
   env: EconomicEnv,
-): string {
+): z.infer<typeof notification> {
   const mode = process.env.NODE_ENV;
   const context = getContext();
   if (
@@ -27,7 +26,6 @@ export function bindLocalCallback(
     mode !== env.NODE_ENV ||
     context.authType !== 'SERVICE' ||
     !context.roles.includes('SYSTEM') ||
-    task.organizationId !== getOrganizationId() ||
     !(provider instanceof MockPaymentProvider)
   ) {
     throw RastaError.forbidden();
@@ -36,15 +34,30 @@ export function bindLocalCallback(
   const parsed = notification.safeParse(input);
   if (
     !parsed.success ||
-    parsed.data.organizationId !== task.organizationId ||
-    parsed.data.paymentIntentId !== task.paymentIntentId ||
+    parsed.data.organizationId !== getOrganizationId() ||
     !provider.matchesFixtureAuthorization(
-      task.organizationId,
-      task.paymentIntentId,
+      parsed.data.organizationId,
+      parsed.data.paymentIntentId,
       parsed.data.providerReference,
     )
   ) {
     throw RastaError.forbidden();
   }
-  return parsed.data.providerReference;
+  return parsed.data;
+}
+
+export function bindLocalCallback(
+  input: unknown,
+  task: ClaimedTask,
+  provider: PaymentProvider,
+  env: EconomicEnv,
+): string {
+  const route = localFixtureNotification(input, provider, env);
+  if (
+    route.organizationId !== task.organizationId ||
+    route.paymentIntentId !== task.paymentIntentId
+  ) {
+    throw RastaError.forbidden();
+  }
+  return route.providerReference;
 }

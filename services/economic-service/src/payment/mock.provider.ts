@@ -37,6 +37,7 @@ type MockPayment = { status: 'AUTHORIZED' | 'FAILED' } | CapturedPayment;
 type MockAttempt = {
   readonly organizationHash: string;
   readonly captureHash: string;
+  interruptedCapture?: string;
   readonly authorization: {
     readonly requestHash: string;
     readonly result: Readonly<AuthorizeResult>;
@@ -195,6 +196,41 @@ export class MockPaymentProvider implements PaymentProvider {
       attempt.authorization.result.outcome === 'AUTHORIZED' &&
       attempt.authorization.result.providerReference === providerReference
     );
+  }
+
+  /**
+   * Only a lost capture reply, before the caller can start compensation,
+   * may be recovered this way. A bare CAPTURED status is also possible
+   * during an unresolved refund. Keep the distinction in the fixture.
+   */
+  markInterruptedCapture(organizationId: string, input: CaptureRequest, binding: string): boolean {
+    const attempt = this.fixtureCapture(organizationId, input);
+    if (!attempt || !binding) return false;
+    attempt.interruptedCapture ??= binding;
+    return attempt.interruptedCapture === binding;
+  }
+
+  confirmsInterruptedCapture(
+    organizationId: string,
+    input: CaptureRequest,
+    binding: string,
+  ): boolean {
+    return !!binding && this.fixtureCapture(organizationId, input)?.interruptedCapture === binding;
+  }
+
+  private fixtureCapture(organizationId: string, input: CaptureRequest): MockAttempt | undefined {
+    const { paymentIntentId, providerReference } = input;
+    if (!this.matchesFixtureAuthorization(organizationId, paymentIntentId, providerReference)) {
+      return undefined;
+    }
+    const attempt = this.records.attempts.get(paymentIntentId);
+    const payment = this.records.states.get(providerReference);
+    return attempt?.captureHash === captureHash(input) &&
+      matchesCapture(payment, input) &&
+      payment.status === 'CAPTURED' &&
+      payment.refunds.size === 0
+      ? attempt
+      : undefined;
   }
 
   async authorize(request: AuthorizeRequest): Promise<AuthorizeResult> {

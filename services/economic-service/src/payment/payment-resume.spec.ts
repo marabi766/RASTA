@@ -25,9 +25,10 @@ import {
   MockPaymentProviderFixtureStore,
 } from './mock.provider';
 import { PaymentReconciler } from './payment-reconciler';
-import type {
-  ClaimedTask,
-  PaymentReconciliationRepository,
+import {
+  type ClaimedTask,
+  PAYMENT_RECONCILER,
+  type PaymentReconciliationRepository,
 } from './payment-reconciliation.repository';
 import { topUpRequestHash } from './payment-replay';
 import { PaymentController } from './payment.controller';
@@ -941,6 +942,216 @@ function freshTopUp(mock = new MockPaymentProvider()): ReturnType<typeof retry> 
   f.provider.refund.mockImplementation(mock.refund.bind(mock));
   return f;
 }
+
+describe('lost fixture capture reply', () => {
+  async function lostReply() {
+    const f = retry('purged', 'CREATED');
+    f.tx.paymentIntent.findUnique.mockResolvedValueOnce(null);
+    const fixture = new MockPaymentProvider(0, new MockPaymentProviderFixtureStore());
+    const capture = fixture.capture.bind(fixture);
+    jest.spyOn(fixture, 'capture').mockImplementationOnce(async (input) => {
+      const result = await capture(input);
+      expect(result.outcome).toBe('CAPTURED');
+      throw new Error('lost fixture reply');
+    });
+    const refund = jest.spyOn(fixture, 'refund');
+    const payments = new PaymentService(
+      f.prisma,
+      f.ledger as unknown as LedgerService,
+      f.wallets,
+      f.repository,
+      fixture,
+      f.reconciliation as unknown as PaymentReconciliationRepository,
+      { ...f.env, NODE_ENV: 'test', ECONOMIC_PAYMENT_PROVIDER_TIMEOUT_MS: 1000 },
+    );
+    const controller = new WalletController(f.wallets, payments, f.store);
+    const submit = () =>
+      runWithContext(creator, () =>
+        controller.topUp(
+          walletId,
+          key,
+          { amountMinor: '2500', instrument: undefined },
+          'Bearer sample-access',
+        ),
+      );
+    await expect(submit()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.intent).toMatchObject({
+      status: 'AUTHORIZED',
+      failureReason: null,
+      transactionId: null,
+    });
+    expect(f.credit).not.toHaveBeenCalled();
+    const reconcile = () =>
+      runWithContext(
+        createSystemContext({ organizationId, correlationId: 'sample-recovery' }),
+        () =>
+          payments.reconcileFixtureTopUp({
+            organizationId,
+            paymentIntentId: f.intent.id,
+            providerReference: f.intent.providerReference,
+          }),
+      );
+    return { ...f, submit, reconcile, fixture, refund };
+  }
+
+  it.each(['owner', 'system'])('rechecks the locked result when %s wins', async (winner) => {
+    const f = await lostReply();
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const status = f.fixture.getStatus.bind(f.fixture);
+    jest.spyOn(f.fixture, 'getStatus').mockImplementationOnce(async (reference) => {
+      started();
+      await wait;
+      return status(reference);
+    });
+    // Both observed the interrupted attempt. Delay one result until after the first commit.
+    const late = winner === 'owner' ? f.reconcile() : f.submit();
+    await Promise.race([ready, late]);
+    const first = await (winner === 'owner' ? f.submit() : f.reconcile());
+    release();
+    const second = await late;
+    expect(f.fixture.getStatus).toHaveBeenCalledTimes(2);
+    expect(first).toMatchObject({
+      status: 'CAPTURED',
+      transactionId: expect.any(String),
+      journalId: expect.any(String),
+    });
+    expect(second).toMatchObject({
+      status: 'CAPTURED',
+      transactionId: first.transactionId,
+      journalId: first.journalId,
+    });
+    expect(f.credit).toHaveBeenCalledTimes(1);
+    expect(f.tx.transaction.create).toHaveBeenCalledTimes(1);
+    expect(f.tx.transaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          organizationId,
+          sourceReference: f.intent.id,
+          createdBy: winner === 'owner' ? creator.userId : PAYMENT_RECONCILER,
+        }),
+      }),
+    );
+    expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(
+      f.ledger.enqueue.mock.calls.filter(
+        ([, event]) => event.eventName === ECONOMIC_EVENTS.PAYMENT_COMPLETED,
+      ),
+    ).toHaveLength(1);
+    expect(f.fixture.capture).toHaveBeenCalledTimes(1);
+    expect(f.refund).not.toHaveBeenCalled();
+  });
+
+  it('keeps the original owner receipt available after a standalone reconciliation', async () => {
+    const f = await lostReply();
+    const lookup = jest.spyOn(f.fixture, 'getStatus');
+    const recovered = await f.reconcile();
+    expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    await expect(f.submit()).resolves.toMatchObject({
+      paymentIntentId: recovered.paymentIntentId,
+      transactionId: recovered.transactionId,
+      journalId: recovered.journalId,
+      status: 'CAPTURED',
+    });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(f.credit).toHaveBeenCalledTimes(1);
+    expect(f.fixture.capture).toHaveBeenCalledTimes(1);
+    expect(f.refund).not.toHaveBeenCalled();
+  });
+
+  it('refuses a stale positive status if the provider recorded a refund before the lock', async () => {
+    const f = await lostReply();
+    const status = f.fixture.getStatus.bind(f.fixture);
+    jest.spyOn(f.fixture, 'getStatus').mockImplementationOnce(async (reference) => {
+      const observed = await status(reference);
+      await f.fixture.refund({
+        paymentIntentId: f.intent.id,
+        providerReference: reference,
+        idempotencyKey: key + ':uncredited',
+        amountMinor: f.intent.amountMinor,
+        currency: f.intent.currency,
+        reason: 'fixture refund',
+      });
+      return observed;
+    });
+    await expect(f.submit()).rejects.toMatchObject(unresolvedTopUp);
+    expect(await status(f.intent.providerReference!)).toBe('REFUNDED');
+    await expect(f.reconcile()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.tx.transaction.create).not.toHaveBeenCalled();
+    expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.refund).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a changed creator between provider verification and the row lock', async () => {
+    const f = await lostReply();
+    const status = f.fixture.getStatus.bind(f.fixture);
+    jest.spyOn(f.fixture, 'getStatus').mockImplementationOnce(async (reference) => {
+      const result = await status(reference);
+      f.intent.createdBySubject = 'other';
+      return result;
+    });
+    await expect(f.reconcile()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.tx.transaction.create).not.toHaveBeenCalled();
+    expect(f.refund).not.toHaveBeenCalled();
+  });
+
+  it('refuses another posting when an AUTHORIZED intent already has a source transaction', async () => {
+    const f = await lostReply();
+    f.tx.transaction.findFirst.mockResolvedValueOnce({ id: 'stray-transaction' });
+    await expect(f.reconcile()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.tx.transaction.findFirst).toHaveBeenCalledWith({
+      where: { organizationId, sourceType: 'PAYMENT_INTENT', sourceReference: f.intent.id },
+      select: { id: true },
+    });
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.tx.transaction.create).not.toHaveBeenCalled();
+    expect(f.refund).not.toHaveBeenCalled();
+  });
+
+  it('does not consume the owner retry or post until a status lookup confirms the capture', async () => {
+    const f = await lostReply();
+    jest
+      .spyOn(f.fixture, 'getStatus')
+      .mockResolvedValueOnce('UNKNOWN')
+      .mockRejectedValueOnce(new Error('private fixture detail'));
+    await expect(f.submit()).rejects.toMatchObject(unresolvedTopUp);
+    await expect(f.reconcile()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.intent).toMatchObject({ status: 'AUTHORIZED', transactionId: null });
+    expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.tx.transaction.create).not.toHaveBeenCalled();
+
+    const receipt = await f.submit();
+    await expect(f.reconcile()).resolves.toMatchObject({
+      status: 'CAPTURED',
+      transactionId: receipt.transactionId,
+      journalId: receipt.journalId,
+    });
+    expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(f.credit).toHaveBeenCalledTimes(1);
+    expect(f.fixture.capture).toHaveBeenCalledTimes(1);
+    expect(f.refund).not.toHaveBeenCalled();
+  });
+
+  it('leaves a rolled-back posting recoverable without starting a refund', async () => {
+    const f = await lostReply();
+    f.credit.mockRejectedValueOnce(new Error('synthetic unavailable ledger'));
+    await expect(f.submit()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.intent).toMatchObject({ status: 'AUTHORIZED', transactionId: null });
+    await expect(f.reconcile()).resolves.toMatchObject({ status: 'CAPTURED' });
+    expect(f.fixture.capture).toHaveBeenCalledTimes(1);
+    expect(f.refund).not.toHaveBeenCalled();
+  });
+});
 
 function expectPendingTopUp(f: ReturnType<typeof retry>, authorized: boolean, suffix = ''): void {
   expect(f.intent).toMatchObject({

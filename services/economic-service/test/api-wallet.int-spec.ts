@@ -3,11 +3,20 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { admin, apiTenant, auditor, bearer, startApi, type ApiHarness } from './api-helpers';
 import { cleanup, id } from './helpers';
-import { EXCEPTION_FILTER_LOGGER, runUnscoped, type JsonSchema } from '@rasta/nest-common';
+import {
+  createSystemContext,
+  EXCEPTION_FILTER_LOGGER,
+  runUnscoped,
+  runWithContext,
+  type JsonSchema,
+} from '@rasta/nest-common';
 import { recordCalls } from '@rasta/testing';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { enrichOpenApiDocument } from '../src/openapi/document';
 import { schemaMismatches } from '../src/openapi/schema-mismatches';
+import { LedgerService } from '../src/ledger/ledger.service';
+import { MockPaymentProvider, MockPaymentProviderFixtureStore } from '../src/payment/mock.provider';
+import { PaymentService, type TopUpResult } from '../src/payment/payment.service';
 
 /**
  * The wallet and payment HTTP surface, every path including the refusals.
@@ -649,4 +658,273 @@ describe('wallet API', () => {
       roles: ['UNION_ADMIN'],
     });
   }
+});
+
+describe('wallet recovery after a fixture capture reply is lost', () => {
+  const provider = new MockPaymentProvider(0, new MockPaymentProviderFixtureStore());
+  const capture = provider.capture.bind(provider);
+  const getStatus = provider.getStatus.bind(provider);
+  const amountMinor = '5000000';
+  const organizations: string[] = [];
+  let harness: ApiHarness;
+  let http: Server;
+  let payments: PaymentService;
+
+  beforeAll(async () => {
+    harness = await startApi({ paymentProvider: provider });
+    payments = harness.app.get(PaymentService);
+    http = harness.app.getHttpServer() as Server;
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    await cleanup(harness.prisma, organizations);
+    await harness.close();
+  });
+
+  type Route = { organizationId: string; paymentIntentId: string; providerReference: string };
+
+  function reconcile(route: Route, organizationId = route.organizationId): Promise<TopUpResult> {
+    return runWithContext(
+      createSystemContext({ organizationId, correlationId: id('recheck') }),
+      () => payments.reconcileFixtureTopUp(route),
+    );
+  }
+
+  async function interrupt() {
+    const organizationId = apiTenant('LOST');
+    organizations.push(organizationId);
+    const owner = admin(organizationId);
+    const wallet = () =>
+      request(http).get('/v1/wallets/me').set('authorization', `Bearer ${owner}`).expect(200);
+    const initial = await wallet();
+    const before = BigInt(initial.body.ledgerBalanceMinor);
+    const walletId = initial.body.id as string;
+    const key = id('lost');
+    const submit = (token = owner, amount = amountMinor) =>
+      request(http)
+        .post(`/v1/wallets/${walletId}/top-up`)
+        .set('authorization', `Bearer ${token}`)
+        .set('idempotency-key', key)
+        .send({ amountMinor: amount });
+    const reference = (token = owner) =>
+      request(http)
+        .get(`/v1/wallets/${walletId}/top-up/reference`)
+        .set('authorization', `Bearer ${token}`)
+        .set('x-top-up-submission', key);
+    // Drop only the reply. The actual simulated provider must have captured the charge.
+    jest.spyOn(provider, 'capture').mockImplementationOnce(async (input) => {
+      const result = await capture(input);
+      expect(result.outcome).toBe('CAPTURED');
+      throw new Error('private fixture callback detail');
+    });
+    const unresolved = await submit().expect(422);
+    expect(unresolved.body).toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+      details: [{ path: 'topUp', code: 'TOP_UP_UNRESOLVED' }],
+    });
+    expect(unresolved.text).not.toContain('private fixture callback detail');
+    expect(unresolved.text).not.toContain(key);
+    const original = await reference().expect(200);
+    const paymentIntentId = original.body.paymentIntentId as string;
+    const status = (token = owner) =>
+      request(http)
+        .get(`/v1/payment-intents/${paymentIntentId}`)
+        .set('authorization', `Bearer ${token}`);
+    const pending = await status().expect(200);
+    expect(pending.body).toMatchObject({
+      id: paymentIntentId,
+      walletId,
+      organizationId,
+      amountMinor,
+      currency: 'IRR',
+      status: 'AUTHORIZED',
+      simulated: true,
+      provider: 'mock',
+      transactionId: null,
+      capturedAt: null,
+      failureReason: null,
+    });
+    const route = {
+      organizationId,
+      paymentIntentId,
+      providerReference: pending.body.providerReference as string,
+    };
+    expect(await getStatus(route.providerReference)).toBe('CAPTURED');
+    expect(BigInt((await wallet()).body.ledgerBalanceMinor)).toBe(before);
+    return { route, wallet, before, submit, reference, status, pending: pending.body as unknown };
+  }
+
+  it('lets concurrent owner and SYSTEM rechecks converge on one balanced posting and one stable status', async () => {
+    const authorize = jest.spyOn(provider, 'authorize');
+    const refund = jest.spyOn(provider, 'refund');
+    const { route, wallet, before, submit, status, reference } = await interrupt();
+    const { organizationId, paymentIntentId } = route;
+    const otherOwner = admin(organizationId, ['ORGANIZATION_ADMIN'], 'other');
+    await reference(otherOwner).expect(404);
+    await submit(otherOwner).expect(409);
+    await submit(undefined, '5000001').expect(409);
+
+    // Both callers must observe AUTHORIZED before either can start the posting transaction.
+    let release!: () => void;
+    const both = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const lookup = jest.spyOn(provider, 'getStatus').mockImplementation(async (reference) => {
+      if (lookup.mock.calls.length === 2) release();
+      await both;
+      return getStatus(reference);
+    });
+    const [receipt, recovery] = await Promise.all([submit().expect(201), reconcile(route)]);
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(recovery).toMatchObject({
+      paymentIntentId,
+      status: 'CAPTURED',
+      amountMinor: BigInt(amountMinor),
+      simulated: true,
+      journalId: expect.any(String),
+      transactionId: expect.any(String),
+    });
+    const { transactionId, journalId } = recovery;
+    if (!transactionId || !journalId) throw new Error('Missing capture evidence');
+    const balance = (before + BigInt(amountMinor)).toString();
+    expect(receipt.body).toMatchObject({
+      paymentIntentId,
+      transactionId,
+      journalId,
+      status: 'CAPTURED',
+      amountMinor,
+      currency: 'IRR',
+      provider: 'mock',
+      simulated: true,
+      balances: { ledgerBalanceMinor: balance },
+      receiptProof: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    const current = await status().expect(200);
+    expect(current.body).toMatchObject({
+      id: paymentIntentId,
+      status: 'CAPTURED',
+      transactionId,
+      capturedAt: expect.any(String),
+      failureReason: null,
+      providerReference: route.providerReference,
+      simulated: true,
+      amountMinor,
+    });
+    expect((await submit().expect(201)).body).toEqual(receipt.body);
+    expect(await reconcile(route)).toEqual(recovery);
+    expect((await status().expect(200)).body).toEqual(current.body);
+    expect((await wallet()).body.ledgerBalanceMinor).toBe(balance);
+    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(provider.capture).toHaveBeenCalledTimes(1);
+    expect(refund).not.toHaveBeenCalled();
+
+    const clearing = harness.app.get(LedgerService).ownerOf('PAYMENT_CLEARING', organizationId);
+    const db = harness.prisma.client;
+    await runUnscoped('inspect both owners of the synthetic journal', async () => {
+      expect(
+        await db.transaction.findMany({
+          where: { organizationId, sourceReference: paymentIntentId },
+        }),
+      ).toEqual([
+        expect.objectContaining({
+          id: transactionId,
+          status: 'SETTLED',
+          grossAmountMinor: BigInt(amountMinor),
+        }),
+      ]);
+      expect(
+        await db.journal.findMany({ where: { organizationId, journalType: 'WALLET_TOP_UP' } }),
+      ).toEqual([expect.objectContaining({ id: journalId, transactionId })]);
+      const entries = await db.ledgerEntry.findMany({
+        where: { organizationId: { in: [organizationId, clearing] }, journalId },
+        select: { organizationId: true, direction: true, amountMinor: true, currency: true },
+      });
+      const terms = { amountMinor: BigInt(amountMinor), currency: 'IRR' };
+      expect(entries).toHaveLength(2);
+      expect(entries).toEqual(
+        expect.arrayContaining([
+          { ...terms, organizationId: clearing, direction: 'DEBIT' },
+          { ...terms, organizationId, direction: 'CREDIT' },
+        ]),
+      );
+      const completed = await db.outboxMessage.findMany({
+        where: { organizationId, eventName: 'PAYMENT_COMPLETED' },
+      });
+      expect(completed).toHaveLength(1);
+      expect(completed[0]).toMatchObject({
+        partitionKey: transactionId,
+        payload: {
+          payload: {
+            organizationId,
+            paymentIntentId,
+            journalId,
+            transactionId,
+            simulated: true,
+            amountMinor,
+          },
+        },
+      });
+    });
+  });
+
+  it('keeps both wallets unchanged for an unknown result, a crossed reference or a foreign tenant', async () => {
+    const refund = jest.spyOn(provider, 'refund');
+    const a = await interrupt();
+    const b = await interrupt();
+    await a.status(admin(b.route.organizationId)).expect(404);
+    await a.reference(admin(b.route.organizationId)).expect(404);
+    await a.submit(admin(b.route.organizationId)).expect(404);
+    const lookup = jest.spyOn(provider, 'getStatus').mockResolvedValue('UNKNOWN');
+    await expect(reconcile(a.route, b.route.organizationId)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await expect(
+      reconcile({ ...a.route, providerReference: b.route.providerReference }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(reconcile({ ...a.route, providerReference: 'unknown' })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(lookup).not.toHaveBeenCalled();
+    await a.submit().expect(422);
+    await expect(reconcile(a.route)).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(lookup).toHaveBeenCalledTimes(2);
+    for (const attempt of [a, b]) {
+      expect((await attempt.status().expect(200)).body).toEqual(attempt.pending);
+      expect(BigInt((await attempt.wallet()).body.ledgerBalanceMinor)).toBe(attempt.before);
+      const { organizationId } = attempt.route;
+      await runUnscoped('check absence of any credit for this synthetic tenant', async () => {
+        const db = harness.prisma.client;
+        expect(
+          await db.transaction.count({
+            where: { organizationId, transactionType: 'WALLET_TOP_UP' },
+          }),
+        ).toBe(0);
+        expect(
+          await db.journal.count({ where: { organizationId, journalType: 'WALLET_TOP_UP' } }),
+        ).toBe(0);
+        expect(
+          await db.outboxMessage.count({
+            where: { organizationId, eventName: 'PAYMENT_COMPLETED' },
+          }),
+        ).toBe(0);
+      });
+    }
+    // Unknown must leave the original key usable for a later confirmed recheck.
+    lookup.mockRestore();
+    const receipt = await a.submit().expect(201);
+    expect(receipt.body).toMatchObject({
+      paymentIntentId: a.route.paymentIntentId,
+      status: 'CAPTURED',
+      amountMinor,
+    });
+    expect(BigInt((await a.wallet()).body.ledgerBalanceMinor)).toBe(a.before + BigInt(amountMinor));
+    expect((await b.status().expect(200)).body).toEqual(b.pending);
+    expect(BigInt((await b.wallet()).body.ledgerBalanceMinor)).toBe(b.before);
+    expect(provider.capture).toHaveBeenCalledTimes(2);
+    expect(refund).not.toHaveBeenCalled();
+  });
 });
