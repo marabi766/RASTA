@@ -128,6 +128,7 @@ const transactionSchema = transactionIdentity.extend({
 // Bind the evidence to this response only. Party IDs, business line and fee
 // stay out of the display DTO even when a transaction has no payment link.
 const rowPostings = new WeakMap<object, PaymentPosting>();
+const orderSuppliers = new WeakMap<object, string>();
 
 const transactionPageSchema = (organizationId: string, includeIncoming: boolean, type?: string) => {
   const visibleRow = transactionSchema.transform((tx, ctx) => {
@@ -138,7 +139,6 @@ const transactionPageSchema = (organizationId: string, includeIncoming: boolean,
       commissionAmountMinor,
       ...row
     } = tx;
-    void businessLine;
     void commissionAmountMinor;
     const party = payer === organizationId || (includeIncoming && payee === organizationId);
     if (!party || (type && row.transactionType !== type)) {
@@ -148,6 +148,15 @@ const transactionPageSchema = (organizationId: string, includeIncoming: boolean,
     if (row.sourceType === 'PAYMENT_INTENT') {
       const posting = paymentPosting.safeParse(tx).data;
       if (posting) rowPostings.set(row, posting);
+    } else if (
+      row.sourceType === 'ORDER' &&
+      row.transactionType === 'MARKETPLACE_ORDER' &&
+      (businessLine === null || businessLine === 'PARTS') &&
+      payer === organizationId &&
+      payee &&
+      payee !== payer
+    ) {
+      orderSuppliers.set(row, payee);
     }
     return row;
   });
@@ -165,6 +174,10 @@ const transactionPageSchema = (organizationId: string, includeIncoming: boolean,
 
 export type TransactionPage = z.infer<ReturnType<typeof transactionPageSchema>>;
 export type WalletTransaction = TransactionPage['items'][number];
+
+export function walletOrderSupplier(row: WalletTransaction): string | undefined {
+  return orderSuppliers.get(row);
+}
 
 // Strip the service's English notice. The screen renders its own Persian disclosure.
 const providerSchema = z.object({

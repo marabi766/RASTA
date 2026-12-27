@@ -31,6 +31,7 @@ import {
   type ReturnCommand,
 } from '@/lib/return-fields';
 import type { Binding } from '@/lib/unresolved-order';
+import { contextHref } from '@/lib/page-context';
 import type { ReadResult } from '@/server/assets';
 import type { ReturnRequest, ReturnShipment, ShipmentAssessment } from '@/server/returns';
 import { ContextField } from '@/app/ContextField';
@@ -50,6 +51,7 @@ import { ReturnCommands, type OfferedReturnCommand } from '../ReturnCommands';
 
 export interface ReturnDetailScreenProps {
   readonly refund?: ReturnRefund | null;
+  readonly walletRefund?: string;
   readonly context: string;
   readonly settlementHref?: string | null;
   readonly orderLinks: { readonly order: string; readonly returns: string } | null;
@@ -295,11 +297,15 @@ function Goods({
 function RefreshReturn({
   pageHref,
   context,
+  walletRefund,
   label,
-}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context'> & { label: string }): React.JSX.Element {
+}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context' | 'walletRefund'> & {
+  label: string;
+}): React.JSX.Element {
   return (
     <form method="get" action={pageHref} rel="noreferrer">
       <ContextField context={context} />
+      {walletRefund && <input type="hidden" name="walletRefund" value={walletRefund} />}
       <Button type="submit" tone="secondary">
         {label}
       </Button>
@@ -311,8 +317,9 @@ function RefundNotice({
   refund,
   pageHref,
   context,
+  walletRefund,
   settlementHref,
-}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context'> & {
+}: Pick<ReturnDetailScreenProps, 'pageHref' | 'context' | 'walletRefund'> & {
   refund: ReturnRefund;
   settlementHref: string | null;
 }): React.JSX.Element {
@@ -335,8 +342,18 @@ function RefundNotice({
             <RefreshReturn
               pageHref={pageHref}
               context={context}
+              walletRefund={walletRefund}
               label="بررسی دوبارهٔ وضعیت بازپرداخت"
             />
+          ) : null}
+          {walletRefund ? (
+            <ButtonLink
+              href={contextHref(context, '/wallet#payment-history', { walletRefund })}
+              tone="secondary"
+              referrerPolicy="no-referrer"
+            >
+              بازگشت به کیف پول و بررسی دوبارهٔ بازپرداخت
+            </ButtonLink>
           ) : null}
           {refund.status !== 'UNVERIFIED' && settlementHref ? (
             <ButtonLink href={settlementHref} tone="quiet" referrerPolicy="no-referrer">
@@ -381,6 +398,7 @@ function RefundNotice({
 
 export function ReturnDetailScreen({
   refund,
+  walletRefund,
   context,
   settlementHref = null,
   orderLinks,
@@ -477,6 +495,7 @@ export function ReturnDetailScreen({
         {request.status === 'RESOLVED' && refund ? (
           <RefundNotice
             refund={refund}
+            walletRefund={walletRefund}
             pageHref={pageHref}
             context={context}
             settlementHref={settlementHref}

@@ -9,7 +9,8 @@ import { readFlash } from '@/server/flash';
 import { fetchReturnOrder } from '@/server/orders';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import { moduleEnabled } from '@/server/province';
-import { readReturnRefund } from '@/server/return-refund';
+import { readReturnRefundEvidence } from '@/server/return-refund';
+import { walletRefundOrigin } from '@/server/wallet-return';
 import { mintReturnSubmission } from '@/server/return-replay';
 import {
   RETURN_ORDER_ID_PATTERN,
@@ -109,14 +110,20 @@ export default async function ReturnPage({
           returns: pageHref(session, '/returns', { role, orderId }),
         }
       : null;
-  const refund =
+  const evidence =
     result.kind === 'OK'
-      ? await readReturnRefund(session, id, result.data, verifiedOrder, shipments, {
+      ? await readReturnRefundEvidence(session, id, result.data, verifiedOrder, shipments, {
           includeTransaction: true,
         })
       : null;
 
-  // readReturnRefund verifies the payer, settlement and return together. Mirror
+  const refund = evidence?.refund ?? null;
+  const walletRefund =
+    query.params.walletRefund !== undefined
+      ? await walletRefundOrigin(session, query.params, id, verifiedOrder, evidence)
+      : undefined;
+
+  // readReturnRefundEvidence verifies the payer, settlement and return together. Mirror
   // the settlement lookup form so its page rechecks the evidence on every visit.
   const sessionMaxAgeSeconds = webServerEnv().WEB_SESSION_MAX_AGE_SECONDS;
   const settlementId = verifiedOrder?.economicSettlementId;
@@ -175,6 +182,7 @@ export default async function ReturnPage({
           orderLinks={orderLinks}
           productNames={productNames}
           refund={refund}
+          walletRefund={walletRefund}
           context={pageContext(session)}
           settlementHref={settlementHref}
           shipments={shipments}

@@ -12,6 +12,8 @@ import { RETURNS_PER_PAGE } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { submissionBinding } from '@/server/submission';
+import { useUnresolvedStore } from '@/server/unresolved-request';
+import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import {
   AUTHORIZED,
   BUYER,
@@ -32,6 +34,7 @@ import { OrderReturns } from '../orders/[id]/OrderReturns';
 import OrderPage from '../orders/[id]/page';
 import SettlementPage from '../settlements/[id]/page';
 import TransactionPage from '../transactions/[id]/page';
+import WalletPage from '../wallet/page';
 import ReturnPage from './[id]/page';
 import ReturnsPage from './page';
 
@@ -788,6 +791,424 @@ describe('resolved return to payer settlement', () => {
     expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
     return url;
   }
+
+  describe('wallet order payment → return → refreshed refund review', () => {
+    const wallet = {
+      id: 'WLT-A',
+      organizationId: BUYER,
+      currency: 'IRR',
+      status: 'ACTIVE',
+      ledgerBalanceMinor: '0',
+      pendingBalanceMinor: '0',
+      availableBalanceMinor: '0',
+      createdAt: resolvedAt,
+      updatedAt: resolvedAt,
+    };
+    const provider = { provider: 'mock', simulated: true };
+    const empty = { items: [] };
+    const pending = { ...reversal, outcome: { status: 'PENDING' } };
+    const original = { ...transaction, status: 'SETTLED' };
+    const walletPath = '/v1/wallets/me?currency=IRR';
+    const holdsPath = '/v1/wallets/WLT-A/holds';
+    const providerPath = '/v1/wallets/provider';
+    const reviewReads = [
+      walletPath,
+      holdsPath,
+      providerPath,
+      transactionPath,
+      settlementPath,
+      `/v1/returns?role=BUYER&limit=100&orderId=${ORDER_ID}`,
+      ...evidence.slice(1),
+    ];
+    const openReview = 'بررسی بازپرداخت سفارش';
+    const openReturn = 'مشاهدهٔ جزئیات بازگشت کالا';
+    const back = 'بازگشت به کیف پول و بررسی دوبارهٔ بازپرداخت';
+    const unavailable = /بازپرداختی برای این پرداخت قابل تأیید نیست/;
+
+    beforeEach(() => {
+      jest.mocked(callGatewayWrite).mockClear();
+      useUnresolvedStore(memoryUnresolvedStore());
+    });
+    afterEach(() => useUnresolvedStore());
+
+    function follow(label: string, path: string): URL {
+      const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: label });
+      expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
+      const url = new URL(anchor.href);
+      expect(url.origin).toBe(window.location.origin);
+      expect(url.pathname).toBe(path);
+      expect([...url.searchParams.keys()].sort()).toEqual(['ctx', 'walletRefund']);
+      expect(url.searchParams.get('ctx')).toBe(pageContext(payer));
+      if (path === '/wallet') expect(url.hash).toBe('#payment-history');
+      return url;
+    }
+
+    async function showWallet(url?: URL, session = payer): Promise<void> {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      show(
+        await WalletPage({
+          searchParams: Promise.resolve(url ? Object.fromEntries(url.searchParams) : {}),
+        }),
+      );
+    }
+
+    async function start(items: unknown[] = [original]): Promise<void> {
+      respond(wallet, empty, { items, nextCursor: null, hasMore: false }, provider, empty);
+      await showWallet();
+      expectScopedReads(payer, [
+        walletPath,
+        holdsPath,
+        '/v1/transactions?limit=20',
+        providerPath,
+        '/v1/payment-intents?limit=11',
+      ]);
+      gateway.mockClear();
+    }
+
+    async function fromPayment(posted = false): Promise<URL> {
+      await start([posted ? transaction : original]);
+      const url = follow(openReview, '/wallet');
+      respond(
+        wallet,
+        empty,
+        provider,
+        posted ? transaction : original,
+        settlement,
+        { items: [request] },
+        order,
+        shipments,
+        posted ? reversal : pending,
+      );
+      await showWallet(url);
+      expectScopedReads(payer, reviewReads);
+      gateway.mockClear();
+      if (posted) {
+        expect(document.body).toHaveTextContent(credit);
+      } else {
+        expect(document.body).toHaveTextContent(/بازپرداخت در انتظار تصمیم است/);
+        expect(document.body).not.toHaveTextContent(/ریال/);
+      }
+      const target = follow(openReturn, `/returns/${RETURN_ID}`);
+      expect(target.searchParams.get('walletRefund')).not.toBe(
+        url.searchParams.get('walletRefund'),
+      );
+      for (const link of [url, target]) {
+        const body = link.searchParams.get('walletRefund')?.split('.')[0] ?? '';
+        const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as unknown;
+        expect(payload).toEqual({
+          exp: expect.any(Number),
+          transactionId: transaction.id,
+          posting: expect.any(String),
+          listing: expect.any(String),
+          ...(link === target ? { target: expect.any(String) } : {}),
+        });
+        expectNotDisclosed(JSON.stringify(payload), [
+          BUYER,
+          SUPPLIER,
+          wallet.id,
+          ORDER_ID,
+          RETURN_ID,
+          settlement.id,
+          settlement.grossAmountMinor,
+          transaction.disputeReason,
+        ]);
+      }
+      return target;
+    }
+
+    it.each([
+      { before: 'PENDING', after: 'PENDING' },
+      { before: 'PENDING', after: 'APPLIED' },
+      { before: 'APPLIED', after: 'APPLIED' },
+    ])(
+      'rereads only the selected payment on return ($before → $after)',
+      async ({ before, after }) => {
+        const posted = before === 'APPLIED';
+        const url = await fromPayment(posted);
+        if (posted) {
+          respond(request, order, shipments, reversal, transaction, settlement, wallet, provider);
+          await detail(payer, url);
+          expectScopedReads(payer, [...detailReads, walletPath, providerPath]);
+        } else {
+          const reads = [...evidence, walletPath, providerPath, transactionPath, settlementPath];
+          respond(request, order, shipments, pending, wallet, provider, original, settlement);
+          await detail(payer, url);
+          const refresh = submitGet(refreshName, url.pathname);
+          expect([...refresh.searchParams].sort()).toEqual([...url.searchParams].sort());
+          respond(request, order, shipments, pending, wallet, provider, original, settlement);
+          await detail(payer, refresh);
+          expectScopedReads(payer, [...reads, ...reads]);
+        }
+        const review = follow(back, '/wallet');
+        expect([...review.searchParams].sort()).toEqual([...url.searchParams].sort());
+        gateway.mockClear();
+        const applied = after === 'APPLIED';
+        respond(
+          wallet,
+          empty,
+          provider,
+          applied ? transaction : original,
+          settlement,
+          { items: [request] },
+          order,
+          shipments,
+          applied ? reversal : pending,
+        );
+        await showWallet(review);
+        expectScopedReads(payer, reviewReads);
+        expect(document.body).toHaveTextContent(transaction.id);
+        expect(document.body).toHaveTextContent(RETURN_ID);
+        expect(document.body).not.toHaveTextContent(transaction.disputeReason);
+        expect(document.querySelector('form')).toBeNull();
+        if (applied) {
+          expect(document.body).toHaveTextContent(/ثبت سند برگشت در دفتر کل تأیید شد/);
+          expect(document.body).toHaveTextContent(credit);
+        } else {
+          expect(document.body).toHaveTextContent(/بازپرداخت در انتظار تصمیم است/);
+          expect(document.body).not.toHaveTextContent(/ریال|ثبت سند برگشت در دفتر کل تأیید شد/);
+        }
+      },
+    );
+
+    it('does not select duplicate orders, unrelated postings, or self payments', async () => {
+      await start([transaction, { ...transaction, id: 'TXN-2' }]);
+      expect(screen.queryByRole('link', { name: openReview })).toBeNull();
+      await start([{ ...transaction, sourceType: 'PAYMENT_INTENT' }]);
+      expect(screen.queryByRole('link', { name: openReview })).toBeNull();
+      await start([{ ...transaction, counterpartyOrganizationId: BUYER }]);
+      expect(screen.queryByRole('link', { name: openReview })).toBeNull();
+      await start([{ ...original, settledAt: 'invalid' }]);
+      expect(screen.queryByRole('link', { name: openReview })).toBeNull();
+      await start([{ ...original, netAmountMinor: '-1' }]);
+      expect(screen.queryByRole('link', { name: openReview })).toBeNull();
+    });
+
+    it.each([{ netAmountMinor: '1' }, { settledAt: resolvedAt }])(
+      'requires the posted transaction to match the selected wallet row %j',
+      async (different) => {
+        await start([{ ...original, ...different }]);
+        const review = follow(openReview, '/wallet');
+        respond(wallet, empty, provider, original);
+        await showWallet(review);
+        expectScopedReads(payer, reviewReads.slice(0, 4));
+        expect(screen.getByText(unavailable)).toBeVisible();
+        expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+        expect(document.body).not.toHaveTextContent(/ریال/);
+      },
+    );
+
+    it('rejects duplicate selections before reading the payment', async () => {
+      await start();
+      const selection = follow(openReview, '/wallet').searchParams.get('walletRefund') ?? '';
+      respond(wallet, empty, provider);
+      show(
+        await WalletPage({
+          searchParams: Promise.resolve({
+            ctx: pageContext(payer),
+            walletRefund: [selection, selection],
+          }),
+        }),
+      );
+      expectScopedReads(payer, reviewReads.slice(0, 3));
+      expect(screen.getByText(unavailable)).toBeVisible();
+      expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+    });
+
+    it('rejects altered, mixed and cross-session selections before reading the payment', async () => {
+      const url = await fromPayment();
+      url.pathname = '/wallet';
+      const mixed = new URL(url);
+      mixed.searchParams.set('paymentId', 'PAY-A');
+      const altered = new URL(url);
+      altered.searchParams.set('walletRefund', url.searchParams.get('walletRefund') + 'x');
+      for (const [selection, actor] of [
+        [mixed, payer],
+        [altered, payer],
+        [url, { ...payer, csrfToken: 'another-login' }],
+        [url, { ...payer, subject: 'USR_ANOTHER' }],
+      ] as const) {
+        respond(wallet, empty, provider);
+        await showWallet(selection, actor);
+        expectScopedReads(actor, reviewReads.slice(0, 3));
+        gateway.mockClear();
+        expect(screen.getByText(unavailable)).toBeVisible();
+        expect(document.body).not.toHaveTextContent(transaction.id);
+        expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+      }
+    });
+
+    it('rejects a switched tenant and stops offering the link after loss of financial access', async () => {
+      const url = await fromPayment();
+      respond(request, order, shipments);
+      await detail(buyer, url);
+      expectScopedReads(buyer, evidence.slice(0, 3));
+      expect(screen.queryByRole('link', { name: back })).toBeNull();
+      expect(document.querySelector('[name="walletRefund"]')).toBeNull();
+      expect(document.body).not.toHaveTextContent(/ریال/);
+      gateway.mockClear();
+      url.pathname = '/wallet';
+      url.searchParams.set('ctx', pageContext(payee));
+      respond({ ...wallet, organizationId: SUPPLIER }, empty, provider);
+      await showWallet(url, payee);
+      expectScopedReads(payee, reviewReads.slice(0, 3));
+      expect(screen.getByText(unavailable)).toBeVisible();
+      expect(document.body).not.toHaveTextContent(RETURN_ID);
+      expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+    });
+
+    it('drops an expired selection when refreshing a pending return', async () => {
+      const url = await fromPayment();
+      const time = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60 * 1000);
+      try {
+        respond(request, order, shipments, pending);
+        await detail(payer, url);
+        expectScopedReads(payer, evidence);
+        expect(screen.queryByRole('link', { name: back })).toBeNull();
+        submitRefresh();
+      } finally {
+        time.mockRestore();
+      }
+    });
+
+    it('suppresses the return handoff if the wallet, payment, or settlement no longer matches', async () => {
+      const url = await fromPayment();
+      for (const [answers, paths] of [
+        [[{ ...wallet, id: 'WLT-B' }], [walletPath]],
+        [
+          [wallet, { provider: 'other', simulated: false }],
+          [walletPath, providerPath],
+        ],
+        [
+          [wallet, provider, { ...original, sourceReference: second.orderId }],
+          [walletPath, providerPath, transactionPath],
+        ],
+        [
+          [wallet, provider, original, { ...settlement, transactionId: 'TXN-2' }],
+          [walletPath, providerPath, transactionPath, settlementPath],
+        ],
+      ] as const) {
+        respond(request, order, shipments, pending, ...answers);
+        await detail(payer, url);
+        expectScopedReads(payer, [...evidence, ...paths]);
+        gateway.mockClear();
+        expect(screen.queryByRole('link', { name: back })).toBeNull();
+        submitRefresh();
+      }
+    });
+
+    it('keeps independently verified credit but drops an origin with a changed posting', async () => {
+      const url = await fromPayment(true);
+      const changed = {
+        commissionAmountMinor: '1',
+        netAmountMinor: (BigInt(settlement.netAmountMinor) - 1n).toString(),
+      };
+      respond(
+        request,
+        order,
+        shipments,
+        reversal,
+        { ...transaction, ...changed },
+        { ...settlement, ...changed },
+      );
+      await detail(payer, url);
+      expectScopedReads(payer, detailReads);
+      expect(screen.getByRole('link', { name: transactionName })).toBeVisible();
+      expect(document.body).toHaveTextContent(credit);
+      expect(screen.queryByRole('link', { name: back })).toBeNull();
+      expect(document.querySelector('[name="walletRefund"]')).toBeNull();
+    });
+
+    it('does not carry a selection into an unauthorized or different return', async () => {
+      const url = await fromPayment();
+      respond(request, order, shipments, pending);
+      gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'wallet-denied'));
+      await detail(payer, url);
+      expectScopedReads(payer, [...evidence, walletPath]);
+      expect(screen.queryByRole('link', { name: back })).toBeNull();
+      gateway.mockClear();
+      url.pathname = `/returns/${second.id}`;
+      respond(
+        { ...request, id: second.id },
+        order,
+        {
+          items: shipments.items.map((row) => ({ ...row, returnRequestId: second.id })),
+        },
+        { ...pending, returnRequestId: second.id },
+      );
+      await detail(payer, url);
+      expectScopedReads(
+        payer,
+        evidence.map((path) => path.replace(RETURN_ID, second.id)),
+      );
+      expect(screen.queryByRole('link', { name: back })).toBeNull();
+      expect(document.querySelector('[name="walletRefund"]')).toBeNull();
+    });
+
+    it('stops before reading another return on the same payment when the selection is gone', async () => {
+      const url = await fromPayment();
+      url.pathname = '/wallet';
+      respond(wallet, empty, provider, transaction, settlement, {
+        items: [{ ...request, id: second.id }],
+      });
+      await showWallet(url);
+      expectScopedReads(payer, reviewReads.slice(0, 6));
+      expect(screen.getByText(unavailable)).toBeVisible();
+      expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+      expect(document.body).not.toHaveTextContent(second.id);
+      expect(document.body).not.toHaveTextContent(/ریال/);
+    });
+
+    it('never restores a link if the order now belongs to a different payment', async () => {
+      const url = await fromPayment();
+      url.pathname = '/wallet';
+      respond(
+        wallet,
+        empty,
+        provider,
+        original,
+        settlement,
+        { items: [request] },
+        {
+          ...order,
+          economicTransactionId: 'TXN-2',
+        },
+      );
+      await showWallet(url);
+      expectScopedReads(payer, reviewReads.slice(0, 7));
+      expect(screen.getByText(unavailable)).toBeVisible();
+      expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+      expect(document.body).not.toHaveTextContent(/ریال/);
+    });
+
+    it('never restores a wallet amount when the owner denies or contradicts the reversal', async () => {
+      const url = await fromPayment(true);
+      respond(request, order, shipments, reversal, transaction, settlement, wallet, provider);
+      await detail(payer, url);
+      const review = follow(back, '/wallet');
+      gateway.mockClear();
+      for (const outcome of [null, { ...reversal, returnRequestId: second.id }, reversal]) {
+        respond(
+          wallet,
+          empty,
+          provider,
+          outcome === reversal ? original : transaction,
+          settlement,
+          { items: [request] },
+          order,
+          shipments,
+        );
+        if (outcome) respond(outcome);
+        else gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'reversal-denied'));
+        await showWallet(review);
+        expectScopedReads(payer, reviewReads);
+        gateway.mockClear();
+        expect(screen.getByText(unavailable)).toBeVisible();
+        expect(document.body).not.toHaveTextContent(/ریال/);
+        expect(document.body).not.toHaveTextContent(RETURN_ID);
+        expect(screen.queryByRole('link', { name: openReturn })).toBeNull();
+      }
+    });
+  });
 
   async function retryAfterUnavailableReturn(): Promise<URL> {
     jest.mocked(callGatewayWrite).mockClear();
