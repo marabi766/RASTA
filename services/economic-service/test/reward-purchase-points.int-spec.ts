@@ -15,6 +15,7 @@ import { Prisma, PrismaClient, type SettlementReversalStatus } from '../src/gene
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { SourceFactsClient, type OrderPurchaseFact } from '../src/provenance/source-facts.client';
 import { reservePurchasePoints } from '../src/reward/purchase-reservation';
+import { inspectPurchaseReservationInTransaction } from '../src/reward/purchase-reservation-evidence';
 import { PurchaseReservationRepository } from '../src/reward/purchase-reservation.repository';
 import {
   decidePurchasePoints,
@@ -437,6 +438,8 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
     { transactionType: 'PROCUREMENT_ORDER' },
     { businessLine: 'INSURANCE' },
     { status: 'HELD' },
+    { status: 'PARTIALLY_REVERSED' },
+    { status: 'REVERSED' },
     { linkedTransaction: id('TXN') },
     { transactionGross: gross - 1n },
     { settlementGross: gross - 1n },
@@ -657,6 +660,26 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
           });
 
           await tx.$executeRaw`CREATE TEMP TABLE journal ON COMMIT DROP AS TABLE public.journal WITH NO DATA`;
+          const inspect = (claim = event, fact = ownerOrder) =>
+            inspectPurchaseReservationInTransaction(
+              tx,
+              claim,
+              ruleId,
+              { profile, marketplace: { order: async () => fact } },
+              at,
+            );
+          await expect(inspect()).resolves.toMatchObject({
+            status: 'RESERVATION_VERIFIED',
+            eventId: event.eventId,
+            ruleId,
+            points: 15,
+          });
+          await expect(inspect({ ...event, eventId: id('EVT') })).resolves.toBe(
+            'SOURCE_UNCONFIRMED',
+          );
+          await expect(inspect(event, { ...ownerOrder, placedBy: 'USR-TEST-OTHER' })).resolves.toBe(
+            'SOURCE_UNCONFIRMED',
+          );
           const apply = (reversalId: string) =>
             rewards.reconcilePurchaseReversalInTransaction(tx, {
               organizationId: buyer,
@@ -683,11 +706,29 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
           }
 
           await tx.$executeRaw`SAVEPOINT before_grant`;
+          // Even a partial refund whose status has not propagated to the transaction blocks recovery.
+          await appliedCase(buyer, 1n, 0n);
+          await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
+          await tx.$executeRaw`ROLLBACK TO SAVEPOINT before_grant`;
+          await tx.$executeRaw`
+            INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+            VALUES (${buyer}, ${id('TXN')}, ${settlementId}, 'REJECTED')
+          `;
+          await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
+          await tx.$executeRaw`ROLLBACK TO SAVEPOINT before_grant`;
+          await tx.$executeRaw`
+            INSERT INTO pg_temp.settlement_reversal
+              (organization_id, transaction_id, settlement_id, status, journal_id)
+            VALUES (${buyer}, ${transactionId}, ${settlementId}, 'REJECTED', ${id('JRN')})
+          `;
+          await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
+          await tx.$executeRaw`ROLLBACK TO SAVEPOINT before_grant`;
           await tx.$executeRaw`
             UPDATE pg_temp."transaction" SET status = 'REVERSED'
               WHERE organization_id = ${buyer} AND id = ${transactionId}
           `;
           await expect(apply(await appliedCase(buyer, gross, 1n))).resolves.toBe('NO_GRANTS');
+          await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
           await tx.$executeRaw`ROLLBACK TO SAVEPOINT before_grant`;
 
           // One historical credit in the migrated tables, shared by every read and reversal.
@@ -706,6 +747,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
               grantedAt: at,
             },
           });
+          await expect(inspect()).resolves.toBe('ALREADY_GRANTED');
           const low = id('RWL');
           const high = id('RWL');
           for (const level of [
@@ -744,6 +786,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             `;
             const partial = await appliedCase(buyer, 1n, 0n);
             await expect(apply(partial)).resolves.toBe('PARTIALLY_APPLIED');
+            await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
             await expectStanding(15, high);
 
             await tx.$executeRaw`
@@ -751,6 +794,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
                 WHERE organization_id = ${buyer} AND id = ${transactionId}
             `;
             const full = await appliedCase(buyer, gross - 1n, 1n);
+            await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
             const scopedOutbox = { organizationId: buyer, correlationId: event.correlationId };
             const offsets = (): Promise<unknown[]> => tx.$queryRaw`
               SELECT rule_id, reserved_points, compensation_points FROM reward_purchase_reservation_compensation_detail
@@ -1393,6 +1437,27 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
       expect(results[1 - winner]).toEqual({ eligible: false, reason: 'NO_ELIGIBLE_RULE' });
       const winning = claims[winner]!;
       const losing = claims[1 - winner]!;
+      const inspect = (claim: typeof event) =>
+        runWithContext(caller, () =>
+          scoped.transaction((tx) =>
+            inspectPurchaseReservationInTransaction(
+              tx,
+              claim,
+              ruleId,
+              { marketplace: { order: orderFacts }, profile },
+              at,
+            ),
+          ),
+        );
+      await expect(inspect(event)).resolves.toMatchObject({
+        status: 'RESERVATION_VERIFIED',
+        ...full,
+      });
+      await expect(inspect(winning)).resolves.toMatchObject({
+        status: 'RESERVATION_VERIFIED',
+        ...clipped,
+      });
+      await expect(inspect(losing)).resolves.toBe('SOURCE_UNCONFIRMED');
       for (const claim of [event, ...claims]) {
         await expect(reserveAtGate({ ...claim, eventId: id('EVT') })).resolves.toEqual(replay);
       }

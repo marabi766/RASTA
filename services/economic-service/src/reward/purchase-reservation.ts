@@ -52,15 +52,49 @@ async function lockedSnapshot(
     VALUES (${organizationId}, ${userId}, 0, 0, now() AT TIME ZONE 'UTC')
     ON CONFLICT (organization_id, user_id) DO NOTHING
   `;
+  if (!(await lockPurchaseSubject(tx, organizationId, userId))) return null;
+
+  // A fresh statement after the wait sees the winner at READ COMMITTED.
+  return purchaseSnapshotReader(tx)(source, userId, at);
+}
+
+/** Recovery must find the original subject lock row. Never recreate it on a read. */
+export async function lockPurchaseSubject(
+  tx: ExtendedPrismaClient,
+  organizationId: string,
+  userId: string,
+): Promise<boolean> {
+  if (!canAccessPurchaseReservation(organizationId)) return false;
   const locked = await tx.$queryRaw<{ user_id: string }[]>`
     SELECT user_id FROM reward_balance
      WHERE organization_id = ${organizationId} AND user_id = ${userId}
      FOR UPDATE
   `;
-  if (locked.length !== 1) return null;
+  return locked.length === 1 && locked[0]?.user_id === userId;
+}
 
-  // A fresh statement after the wait sees the winner at READ COMMITTED.
-  return purchaseSnapshotReader(tx)(source, userId, at);
+/** No database locks during the owner read. Re-read settlement evidence in
+ * a fresh statement after the READ COMMITTED gate and the obligation lock. */
+export function lockedPurchaseReader(
+  tx: ExtendedPrismaClient,
+  marketplace: ReservationDependencies['marketplace'],
+): Pick<PurchasePointsReader, 'order' | 'settlement'> {
+  return {
+    order: (tenant, orderId) => marketplace.order(tenant, orderId),
+    async settlement(tenant, orderId) {
+      if (!canAccessPurchaseReservation(tenant)) return null;
+      await lockRewardConfiguration(tx, 'read');
+      const locked = await tx.$queryRaw<{ id: string }[]>`
+        SELECT t.id FROM "transaction" t
+        JOIN settlement s ON s.transaction_id = t.id AND s.organization_id = ${tenant}
+        WHERE t.organization_id = ${tenant} AND t.source_type = ${ORDER_SOURCE_TYPE}
+          AND t.source_reference = ${orderId}
+        FOR UPDATE OF t, s
+      `;
+      if (locked.length !== 1) return null;
+      return purchaseSettlementReader(tx)(tenant, orderId);
+    },
+  };
 }
 
 /**
@@ -80,21 +114,7 @@ export async function reservePurchasePoints(
     return await db.transaction(async (tx) => {
       let subject: Subject | undefined;
       const reader: PurchasePointsReader = {
-        order: (tenant, orderId) => marketplace.order(tenant, orderId),
-        async settlement(tenant, orderId) {
-          // No database locks during the owner read. The configuration gate
-          // rejects stale isolation levels. Read evidence afresh after locking.
-          await lockRewardConfiguration(tx, 'read');
-          const locked = await tx.$queryRaw<{ id: string }[]>`
-            SELECT t.id FROM "transaction" t
-            JOIN settlement s ON s.transaction_id = t.id AND s.organization_id = ${tenant}
-            WHERE t.organization_id = ${tenant} AND t.source_type = ${ORDER_SOURCE_TYPE}
-              AND t.source_reference = ${orderId}
-            FOR UPDATE OF t, s
-          `;
-          if (locked.length !== 1) return null;
-          return purchaseSettlementReader(tx)(tenant, orderId);
-        },
+        ...lockedPurchaseReader(tx, marketplace),
         async snapshot(...verified) {
           subject = verified;
           return lockedSnapshot(tx, ...verified);

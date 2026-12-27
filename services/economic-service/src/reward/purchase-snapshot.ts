@@ -1,6 +1,7 @@
 import { getOrganizationId } from '@rasta/nest-common';
-import type { Prisma } from '../generated/prisma';
+import { Prisma } from '../generated/prisma';
 import type { PurchasePointsReader } from './purchase-points';
+import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import { isoWeekWindow, periodKeyFor, type RewardRuleView } from './rule-engine';
 
 type SnapshotRow = {
@@ -22,11 +23,13 @@ type SnapshotRow = {
  */
 export function purchaseSnapshotReader(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  retainedRuleId?: string,
 ): PurchasePointsReader['snapshot'] {
   return async ({ organizationId, triggerEvent, sourceReference }, userId, at) => {
     if (
       !organizationId ||
       getOrganizationId() !== organizationId ||
+      (retainedRuleId !== undefined && !canAccessPurchaseReservation(organizationId)) ||
       !sourceReference ||
       !userId ||
       triggerEvent !== 'ORDER_COMPLETED'
@@ -35,6 +38,20 @@ export function purchaseSnapshotReader(
 
     // Match RewardService.pointsInPeriod, including ambiguous legacy week keys.
     const { start, end, legacyKeys } = isoWeekWindow(at);
+    // On a retained read a later reservation may already be clipped. Count
+    // its actual points and fail closed at the cap if its detail is absent.
+    const outstanding =
+      retainedRuleId === undefined
+        ? Prisma.sql`SELECT count(*) FROM reward_source_evaluation e`
+        : Prisma.sql`SELECT COALESCE(SUM(COALESCE(d.points, r.period_cap)), 0)
+                     FROM reward_source_evaluation e
+                     LEFT JOIN reward_purchase_reservation_detail d
+                       ON d.organization_id = e.organization_id AND d.trigger_event = e.trigger_event
+                      AND d.source_reference = e.source_reference AND d.rule_id = r.id`;
+    const selection =
+      retainedRuleId === undefined
+        ? Prisma.sql`NOT s.evaluated`
+        : Prisma.sql`s.evaluated AND r.id = ${retainedRuleId}`;
     const rows = await db.$queryRaw<SnapshotRow[]>`
       WITH source_state AS (
         SELECT c.cutover_at AS "cutoverAt", EXISTS (
@@ -76,9 +93,9 @@ export function purchaseSnapshotReader(
                       END
                  ) END AS used,
                  CASE WHEN r.period_cap IS NULL THEN 0 ELSE (
-                   SELECT count(*)
-                     FROM reward_source_evaluation e
+                   ${outstanding}
                     WHERE e.organization_id = ${organizationId} AND e.subject_user_id = ${userId}
+                      AND e.source_reference <> ${sourceReference}
                       AND e.trigger_event = r.trigger_event AND e.outcome = 'EVALUATED'
                       AND r.id = ANY(e.rule_ids)
                       AND e.occurred_at >= date_trunc(lower(r.period_type::text), ${at}::timestamp)
@@ -101,7 +118,7 @@ export function purchaseSnapshotReader(
                WHERE rule_id = r.id AND effective_at <= ${at}
                ORDER BY effective_at DESC, id DESC LIMIT 1
             ) h
-           WHERE NOT s.evaluated AND s."cutoverAt" <= ${at}
+           WHERE ${selection} AND s."cutoverAt" <= ${at}
              AND (r.organization_id = ${organizationId} OR r.organization_id IS NULL)
              AND r.trigger_event = ${triggerEvent}
              AND r.reward_type = 'POINTS' AND r.credit_per_point_minor IS NULL
@@ -129,7 +146,8 @@ export function purchaseSnapshotReader(
       if (!Number.isSafeInteger(Number(used)) || used < 0n || reservations < 0n) return null;
       // Only the last fixed-points reservation can be clipped. Saturate at
       // the cap before converting to number, even for very large counts.
-      const total = used + reservations * BigInt(rule.points);
+      const total =
+        used + (retainedRuleId === undefined ? reservations * BigInt(rule.points) : reservations);
       const points =
         rule.periodCap !== null && total >= BigInt(rule.periodCap) ? rule.periodCap : Number(total);
       rules.push({ ...rule, statusHistory: [{ id: historyId, effectiveAt, status: 'ACTIVE' }] });

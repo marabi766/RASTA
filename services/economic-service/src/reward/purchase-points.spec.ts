@@ -8,9 +8,11 @@ import { WalletService } from '../wallet/wallet.service';
 import { decidePurchasePoints, type PurchasePointsReader } from './purchase-points';
 import { RewardService } from './reward.service';
 import { reservePurchasePoints } from './purchase-reservation';
+import { inspectPurchaseReservationInTransaction } from './purchase-reservation-evidence';
 import { PurchaseReservationRepository } from './purchase-reservation.repository';
 import { previewPurchasePoints, previewPurchasePointsBreakdown } from './purchase-preview';
 import { purchaseSettlementReader } from './purchase-settlement';
+import { purchaseSnapshotReader } from './purchase-snapshot';
 import type { RewardRuleView } from './rule-engine';
 
 const profile = { provinceId: 'test', modules: ['parts', 'rewards'] };
@@ -156,6 +158,198 @@ describe('purchase settlement reader and composed preview', () => {
     organizationId: buyer,
     callerService: 'economic-service',
     correlationId: event.correlationId,
+  });
+
+  describe('retained purchase evidence in a caller transaction', () => {
+    const ruleId = 'RWR_00000000000000000000000001';
+    const detail = {
+      ruleId,
+      points: 15,
+      periodKey: '2026-03',
+      granted: false,
+      grantMatches: true,
+      compensationPoints: null,
+    };
+    const snapshot = {
+      ...rule,
+      id: ruleId,
+      historyId: 1n,
+      effectiveAt: at,
+      cutoverAt: at,
+      evaluated: true,
+      used: 0n,
+      reservations: 5n,
+    };
+
+    function evidence(
+      details: unknown[] = [detail],
+      rules: unknown[] = [snapshot],
+      facts: unknown[] = [row],
+      subjects: unknown[] = [{ user_id: placedBy }],
+    ) {
+      const marketplace = { order: jest.fn().mockResolvedValue(order) };
+      const tx = {
+        $queryRaw: jest
+          .fn()
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([{ id: transactionId }])
+          .mockResolvedValueOnce(facts)
+          .mockResolvedValueOnce(subjects)
+          .mockResolvedValueOnce(details)
+          .mockResolvedValueOnce(rules),
+        $executeRaw: jest.fn(),
+      };
+      const inspect = (claim = event, key = ruleId) =>
+        inspectPurchaseReservationInTransaction(
+          tx as unknown as ExtendedPrismaClient,
+          claim,
+          key,
+          { marketplace, profile },
+          after,
+        );
+      return { marketplace, tx, inspect, read: () => runWithContext(principal, inspect) };
+    }
+
+    it.each([
+      [15, 0n, 5n],
+      [5, 15n, 0n],
+    ] as const)(
+      'recovers %i frozen points with the original audit links and no writes',
+      async (points, used, reservations) => {
+        const { read, tx } = evidence(
+          [{ ...detail, points }],
+          [{ ...snapshot, used, reservations }],
+        );
+        await expect(read()).resolves.toEqual({
+          status: 'RESERVATION_VERIFIED',
+          organizationId: buyer,
+          triggerEvent: event.eventName,
+          sourceReference: orderId,
+          eventId: event.eventId,
+          correlationId: event.correlationId,
+          occurredAt: completedAt,
+          userId: placedBy,
+          transactionId,
+          settlementId,
+          ruleId,
+          points,
+          periodKey: detail.periodKey,
+        });
+        expect(tx.$executeRaw).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(
+      [
+        [],
+        [detail, detail],
+        [{ ...detail, points: 14 }],
+        [{ ...detail, periodKey: '2026-02' }],
+        [{ ...detail, ruleId: 'RWR_00000000000000000000000002' }],
+        [{ ...detail, granted: true, grantMatches: false }],
+        [{ ...detail, compensationPoints: -16 }],
+      ].map((details) => ({ details })),
+    )('rejects missing or inconsistent retained details %#', async ({ details }) => {
+      await expect(evidence(details).read()).resolves.toBe('SOURCE_UNCONFIRMED');
+    });
+
+    it.each([
+      { evaluated: false },
+      { evaluated: 'true' },
+      { id: null },
+      { cutoverAt: after },
+      { effectiveAt: after },
+      { periodCap: 19 },
+      { used: 20n },
+      { organizationId: supplier },
+      { validTo: at },
+      { condition: { field: 'totalCostMinor', op: 'gt', value: payload.totalAmountMinor } },
+    ])('refuses changed eligibility or cap %#', async (change) => {
+      await expect(evidence([detail], [{ ...snapshot, ...change }]).read()).resolves.toBe(
+        'SOURCE_UNCONFIRMED',
+      );
+    });
+
+    it.each([
+      [null, 'ALREADY_GRANTED'],
+      [-1, 'ALREADY_COMPENSATED'],
+      [-15, 'ALREADY_COMPENSATED'],
+    ] as const)(
+      'stops redelivery before rechecking the cap with offset %s',
+      async (compensationPoints, expected) => {
+        const { read, tx } = evidence([{ ...detail, granted: true, compensationPoints }], []);
+        await expect(read()).resolves.toBe(expected);
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(5);
+        expect(tx.$executeRaw).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects cross-tenant, user, unlinked or non-transactional reads before contacting either owner', async () => {
+      const { tx, inspect, marketplace } = evidence();
+      await expect(runWithContext(context, inspect)).resolves.toBe('SOURCE_UNCONFIRMED');
+      await expect(runWithContext({ ...principal, userId: placedBy }, inspect)).resolves.toBe(
+        'SOURCE_UNCONFIRMED',
+      );
+      await runWithContext(principal, async () => {
+        await expect(inspect({ ...event, tenantId: supplier })).resolves.toBe('SOURCE_UNCONFIRMED');
+        await expect(inspect({ ...event, correlationId: 'unlinked' })).resolves.toBe(
+          'SOURCE_UNCONFIRMED',
+        );
+        await expect(inspect(event, 'invalid')).resolves.toBe('SOURCE_UNCONFIRMED');
+        Object.assign(tx, { $transaction: jest.fn() });
+        await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
+      });
+      expect(marketplace.order).not.toHaveBeenCalled();
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('does not expose the retained cap snapshot to an ordinary buyer', async () => {
+      const { tx } = evidence();
+      const source = {
+        organizationId: buyer,
+        triggerEvent: 'ORDER_COMPLETED',
+        sourceReference: orderId,
+      } as const;
+      await expect(
+        runWithContext(context, () => purchaseSnapshotReader(tx, ruleId)(source, placedBy, at)),
+      ).resolves.toBeNull();
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it.each([[], [{ user_id: 'USR-TEST-OTHER' }]].map((subjects) => ({ subjects })))(
+      'never creates or substitutes an absent subject lock %#',
+      async ({ subjects }) => {
+        const { tx, read } = evidence([detail], [snapshot], [row], subjects);
+        await expect(read()).resolves.toBe('SOURCE_UNCONFIRMED');
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(4);
+        expect(tx.$executeRaw).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([{ returnClear: false }, { cancelledAt: completedAt }, { status: 'CANCELLED' }])(
+      'stops cancelled or returned orders before locking %#',
+      async (change) => {
+        const { marketplace, tx, read } = evidence();
+        marketplace.order.mockResolvedValue({ ...order, ...change });
+        await expect(read()).resolves.toBe('SOURCE_UNCONFIRMED');
+        expect(tx.$queryRaw).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['PARTIALLY_REVERSED', 'REVERSED'])(
+      'refuses a %s transaction after reservation',
+      async (status) => {
+        const { read, tx } = evidence([detail], [snapshot], [{ ...row, status }]);
+        await expect(read()).resolves.toBe('SOURCE_UNCONFIRMED');
+        expect(tx.$executeRaw).not.toHaveBeenCalled();
+      },
+    );
+
+    it('discards upstream error details', async () => {
+      const { read, marketplace } = evidence();
+      marketplace.order.mockRejectedValue(new Error(payload.totalAmountMinor));
+      await expect(read()).resolves.toBe('UPSTREAM_UNAVAILABLE');
+    });
   });
 
   describe('internal purchase reservation', () => {
@@ -325,6 +519,21 @@ describe('purchase settlement reader and composed preview', () => {
           placedBy,
           at,
         ]);
+      },
+    );
+
+    it.each(['PARTIALLY_REVERSED', 'REVERSED'])(
+      'refuses a %s transaction before the first reservation',
+      async (status) => {
+        const { reserve, tx, onReserved } = reservationFixture();
+        tx.$queryRaw
+          .mockReset()
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([{ id: transactionId }])
+          .mockResolvedValueOnce([{ ...row, status }]);
+        await expect(reserve()).resolves.toEqual(unconfirmed);
+        expect(tx.$executeRaw).not.toHaveBeenCalled();
+        expect(onReserved).not.toHaveBeenCalled();
       },
     );
 
