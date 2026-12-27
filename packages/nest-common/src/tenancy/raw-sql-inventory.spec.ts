@@ -140,6 +140,8 @@ describe('marketplace and inventory SQL', () => {
     [returns, 'id = ${id} ${scope}', 1],
     [catalogue, '${matching} AND ${attainable}', 1],
     [catalogue, 'o.organization_id = ANY(${[...eligible]}::text[])', 1],
+    [catalogue, '${seek}', 1],
+    [catalogue, 'LIMIT ${end + 1}', 1],
     [catalogue, "id = ${productId} AND status = 'ACTIVE' FOR SHARE", 1],
     [catalogue, 'id = ${offerId} ${scope} FOR UPDATE', 1],
     [items, lockOwner, 1],
@@ -223,8 +225,11 @@ describe('marketplace and inventory Jest references', () => {
     const source = readFileSync(join(root, file), 'utf8');
     const reviewed = inventory.filter((row) => row.file === file);
     expect(reviewed.map(key)).toEqual(sites(source, file).map(key));
-    expect(reviewed).toHaveLength(9);
+    expect(reviewed).toHaveLength(11);
     expect(source).toContain('const $queryRaw = jest.fn()');
+    for (const row of reviewed) {
+      expect(row.decision).toMatch(/^platform-wide: Jest mock binding .+\. No database access\.$/);
+    }
     const changed = source.replace(
       /(const \{[^}]*?)\$queryRaw(?=[^}]*\}\s*=\s*catalogue\()/g,
       '$1$queryRaw: execute',
@@ -357,11 +362,11 @@ describe('economic purchase rewards', () => {
     expect(unclassified(actual, reviewed)).toEqual([]);
   });
 
-  const allMockReferences = /\.\$(?:query|execute)Raw\b/g;
+  const allMockReferences = /\.\$(?:query|execute)Raw(?:Unsafe)?\b/g;
   it.each<[string, string | RegExp, number]>([
     ['fixture-recovery-run.spec.ts', 'fixture.db.$executeRaw', 5],
     ['fixture-recovery.spec.ts', 'db.$queryRaw', 2],
-    ['purchase-compensation.spec.ts', allMockReferences, 12],
+    ['purchase-compensation.spec.ts', allMockReferences, 19],
     ['purchase-points.spec.ts', allMockReferences, 23],
     ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 53],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
@@ -482,18 +487,81 @@ describe('economic purchase rewards', () => {
   });
 });
 
+describe('settlement reversal catch-up', () => {
+  const file = 'services/economic-service/src/settlement/purchase-reversal-catch-up.ts';
+  const source = readFileSync(join(root, file), 'utf8');
+  const reviewed = inventory.filter((row) => row.file === file);
+
+  it('only approves a single organization-bound reversal lookup', () => {
+    const original = sites(source, file);
+    expect(reviewed.map((row) => row.decision)).toEqual(['has bound organization predicate']);
+    expect(reviewed.map(key)).toEqual(original.map(key));
+    expect(unclassified(sites(source + '\n' + source, file), reviewed)).toEqual([
+      { ...original[0], occurrence: 1 },
+    ]);
+  });
+
+  it.each([
+    's.transaction_id = r.transaction_id',
+    's.organization_id = ${organizationId}',
+    's.payer_organization_id = ${organizationId}',
+    't.organization_id = ${organizationId}',
+    't.counterparty_organization_id = s.payee_organization_id',
+    'j.organization_id = ${organizationId}',
+    'j.transaction_id = t.id',
+    "j.journal_type = 'SETTLEMENT_REVERSAL'",
+    'r.organization_id = ${organizationId}',
+    "r.status = 'APPLIED'",
+    't.source_type = ${ORDER_SOURCE_TYPE}',
+    't.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"',
+    "t.business_line = 'PARTS'",
+    "t.currency = 'IRR'",
+    "t.status IN ('PARTIALLY_REVERSED', 'REVERSED')",
+    '${before}',
+    'LIMIT ${limit + 1}',
+  ])('requires fresh review after changing %s', (guard) => {
+    const change = source.replace(guard, 'TRUE');
+    expect(change).not.toBe(source);
+    expect(unclassified(sites(change, file), reviewed)).toHaveLength(1);
+  });
+});
+
 describe('interpolated SQL fragments and compensation guards', () => {
   const reward = 'services/economic-service/src/reward/';
   // Call hashes stop at interpolations. Compensation also relies on the caller's
   // tenant, the locked grant plan, replay checks and rollback on a short batch.
   it.each<[string, Record<string, string>]>([
+    // Candidate rows and cursors must stay inside the SYSTEM payer's applied cases.
+    [
+      'services/economic-service/src/settlement/purchase-reversal-catch-up.ts',
+      {
+        MAX_CASES: 'f086ae4c5d06c773d28c17756edb4ed3a5dad9d96f146db938c9a932448ddfef',
+        suffix: 'cbde5291b413a07872e82da607028b06f3df3c1177a2ff662362c2d025e1444f',
+        reversalPattern: 'ae6440a2207009e5b6274387be0e9397bca64961925c8b125f34ea570840f0ce',
+        orderPattern: '05f25d965f68e2ee8839a1075507bd2f462591cfb88f57122ce78578745ccf36',
+        checkpoint: '3cf0b07cfc0d5a58eefe5c1004416311889975f29bd09f92c5e101e8b1106571',
+        requestSchema: '55a20b7caf8367bbc4265a0c1fedabf83986ed5eb7084b0804572b3bb69d4dbf',
+        'runPage()': '66307b8946c1a75da2ea7dd4ec1201ad9be03b97d0c9b78e6d30bdb10f6b26b1',
+        'candidates()': 'a6040e773ac885dd219e88faeeafb4abf2b5c188b4da240d7869c51e0def7fcf',
+        'reconcile()': 'fba3dd5c4ebe42190598d92b850d1bf2e0bf5a51a39ad2e49e6128a82a65a7f7',
+      },
+    ],
+    // The bound seek fragment and the buyer-scoped cursor constrain the ranking query.
+    [
+      'services/marketplace-service/src/offer/catalogue.service.ts',
+      {
+        'searchCursor()': 'd36d6fc7ff7ed436a9fb22ef1f1003cd149d7272be0e58d2aba3c6bcbe173431',
+        'searchProducts()': 'd32e5d2eb504f20dd56be12c08b25f7f3cd5d8eb0c5b8307ed99f99018ba61fc',
+        'eligibleSuppliers()': '89d5d316fc83e746beae0298641e2dda552a114d29103c60fbb3e60c1c92fb7e',
+      },
+    ],
     [
       reward + 'purchase-compensation.ts',
       {
         compensationRequest: '362c4fe992b47244b128c10ad553e2a934b7bd38cb1aaab696e4a9af20d8f0c9',
         grantSchema: 'f33222e3b4be3e834323d89db41e8a99546beb23310f9c93f530edb8add351f1',
         'lockPurchaseCompensation()':
-          'bfc55a98e24c45fcdf456a55789dc8861ef26bb5a1a3a6d5b090916073de5e67',
+          'dfb9d0401e6bebe22eebcb08ac904f1f49b48bdf6c44d88f0ee9e40e155154dd',
       },
     ],
     [
@@ -534,8 +602,16 @@ describe('interpolated SQL fragments and compensation guards', () => {
     [
       reward + 'reward.service.ts',
       {
+        'purchaseReversalClaim()':
+          'f48f7bd9ec662b6f0e084e3609201e4c5f69091954f4b7ad5e0b654d539560a3',
+        'reconcilePurchaseReversalInTransaction()':
+          'cda006e53e26eee4d084ac8279896b238b117cb72d883a0ac15dcdeb63800f9c',
         'reconcilePurchaseReversal()':
-          '62004329cd68cff50c537b25b19254d33fa978e9e39a2c301c86206d54238367',
+          'f56883a7fbaece90cee819ffc8490aa6fbece59bc3a7d30dab9debcc634937f0',
+        'offsetPurchaseGrants()':
+          'fd3c7e25085fb526c760ec1edb3722d62e377417d52261919f2e97dd58600ae4',
+        'auditPurchaseCompensation()':
+          '4fdbe02de0fb4ab5c216241286f1696d87fd0b5878dc56b60a55f6e8f1aa3768',
         frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
         'outstandingBoundary()': 'c29afeedf897ddc5cd89564fc8c09917d1fe4e9629681958070de25ffa27160a',
         'outstandingEvaluations()':

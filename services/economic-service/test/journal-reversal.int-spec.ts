@@ -1,10 +1,11 @@
 import { ulid } from 'ulid';
-import { runUnscoped } from '@rasta/nest-common';
+import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
 import {
   asActor,
   cleanup,
   fundWallet,
   newPrisma,
+  ORDER_HOLD_DEADLINE,
   readBalances,
   tenants,
   wire,
@@ -178,16 +179,28 @@ describe('journal reversal refusals (real database)', () => {
     expect((failure as Error).message).not.toContain('/v1/transactions/{id}/refund');
   }
 
-  const createHeld = (amountMinor: string) =>
-    asActor({ organizationId: payer }, () =>
-      wiring.transactions.create({
-        transactionType: 'MARKETPLACE_ORDER',
-        counterpartyOrganizationId: payee,
-        grossAmountMinor: amountMinor,
-        currency: 'IRR',
-        holdFunds: true,
+  const createHeld = (amountMinor: string) => {
+    const orderId = `ORD_${ulid()}`;
+    return runWithContext(
+      createSystemContext({
+        organizationId: payer,
+        callerService: 'marketplace-service',
+        correlationId: ulid(),
       }),
+      () =>
+        wiring.transactions.create({
+          transactionType: 'MARKETPLACE_ORDER',
+          sourceType: 'ORDER',
+          sourceReference: orderId,
+          idempotencyKey: `order:${orderId}:hold`,
+          counterpartyOrganizationId: payee,
+          grossAmountMinor: amountMinor,
+          currency: 'IRR',
+          holdFunds: true,
+          holdNotAfter: ORDER_HOLD_DEADLINE,
+        }),
     );
+  };
 
   it('refuses a top-up, and names the payment refund its intent can take', async () => {
     // Posted by `PaymentService.topUp`: the journal, its transaction and its

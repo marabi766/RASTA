@@ -1156,86 +1156,135 @@
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 85,
+    "line": 94,
     "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
     "occurrence": 0,
     "decision": "platform-wide: Jest mock returns a full compensation detail count for the posted grants. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 89,
+    "line": 95,
+    "hash": "b4875347638b653073dd7bbbb97a036ccb6448becd0a99760772d8e5287954ba",
+    "occurrence": 0,
+    "decision": "platform-wide: Jest mock returns one audit stream sequence to the transaction. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
+    "line": 102,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 0,
     "decision": "platform-wide: Jest mock supplies the locked purchase, reversal, frozen grants and balance. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 101,
+    "line": 120,
+    "hash": "b4875347638b653073dd7bbbb97a036ccb6448becd0a99760772d8e5287954ba",
+    "occurrence": 1,
+    "decision": "platform-wide: Jest mock verifies that refused compensation allocates no stream sequence. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
+    "line": 122,
     "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
     "occurrence": 1,
     "decision": "platform-wide: Jest mock checks that refused or repeated compensation writes no details. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 110,
-    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "line": 140,
+    "hash": "b4875347638b653073dd7bbbb97a036ccb6448becd0a99760772d8e5287954ba",
     "occurrence": 2,
-    "decision": "platform-wide: Jest mock counts the single compensation batch for two awards. No database access."
+    "decision": "platform-wide: Jest mock checks the order stream and tenant when allocating the audit sequence. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 111,
-    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
-    "occurrence": 3,
-    "decision": "platform-wide: Jest mock checks tenant, trigger, order, rule and points bindings for compensation. No database access."
-  },
-  {
-    "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 204,
+    "line": 209,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
     "occurrence": 1,
-    "decision": "platform-wide: Jest mock resets reversal evidence before checking the member balance. No database access."
+    "decision": "platform-wide: Jest mock checks refusal of an invalid actor or claim before loading reversal evidence. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
+    "line": 219,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock simulates an incomplete batch in the transactional compensation path. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
     "line": 222,
+    "hash": "b4875347638b653073dd7bbbb97a036ccb6448becd0a99760772d8e5287954ba",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock rejects audit sequence allocation to exercise transactional rollback. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
+    "line": 246,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 3,
+    "decision": "platform-wide: Jest mock counts the single compensation batch for two awards. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
+    "line": 247,
     "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
     "occurrence": 4,
+    "decision": "platform-wide: Jest mock checks tenant, trigger, order, rule and points bindings for compensation. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
+    "line": 340,
+    "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
+    "occurrence": 2,
+    "decision": "platform-wide: Jest mock resets reversal evidence before checking the member balance. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
+    "line": 358,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 5,
     "decision": "platform-wide: Jest mock returns one offset for the posted grant only. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 238,
+    "line": 374,
     "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
-    "occurrence": 5,
+    "occurrence": 6,
     "decision": "platform-wide: Jest mock returns one offset for the grant remaining after a sibling reversal. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 288,
+    "line": 376,
+    "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
+    "occurrence": 7,
+    "decision": "platform-wide: Jest mock checks the compensation binds for the remaining grant after a sibling reversal. No database access."
+  },
+  {
+    "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
+    "line": 436,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 2,
+    "occurrence": 3,
     "decision": "platform-wide: Jest mock supplies missing or mismatched reversal cases. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 300,
+    "line": 448,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 3,
+    "occurrence": 4,
     "decision": "platform-wide: Jest mock supplies an exact case without an unambiguous order snapshot. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 306,
+    "line": 454,
     "hash": "6e87078b8ea82416afd8ad8650f3abadb89389794464c75dc2a9e4c2f194cb6f",
-    "occurrence": 4,
+    "occurrence": 5,
     "decision": "platform-wide: Jest mock checks that attribution covers the whole order across settlements. No database access."
   },
   {
     "file": "services/economic-service/src/reward/purchase-compensation.spec.ts",
-    "line": 341,
+    "line": 489,
     "hash": "1f527e8467bee865f6f9cc4ae325e4bff4a9ab3de1bf52d26d2023e172dcf787",
-    "occurrence": 6,
+    "occurrence": 8,
     "decision": "platform-wide: Jest mock simulates a short compensation insert on conflict. No database access."
   },
   {
@@ -2857,80 +2906,87 @@
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 203,
+    "line": 277,
     "hash": "6f99b0327b1fdba6e7978d1ab0764b9b811375eab47b615db2b36b9419708051",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 376,
+    "line": 454,
     "hash": "b7e7727c40c629430526083e0179b3390d7fad228ac9aaa692d5fb969994a23b",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 421,
+    "line": 499,
     "hash": "ddaa744b9eac695f0929e181eac40c2eed25e420f370352916b3ae49cbe97fa6",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 522,
+    "line": 600,
     "hash": "19752c28489b7fef6ed2407cdf17a6d0d89998661283b6a53d7c8a1cb71ea420",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 561,
+    "line": 639,
     "hash": "5f48855d4c25da3242c3bf60b69430aa257c3b223b7b04662f1a2fa4ef9f7a94",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 889,
-    "hash": "9326d6170111f06aa7efa8ce50c0c27ae7e2abe3a9a39b1034ae93ad0ffd1453",
+    "line": 956,
+    "hash": "6931e595369f9e3cc6417b071c031a400dcf2f3b82aa0abf2bd2afd8ebcf48cf",
     "occurrence": 0,
     "decision": "platform-wide: INSERT binds the verified organization, purchase trigger and order to each frozen rule and its negative points. The same key prevents duplicate compensation and a short batch aborts the transaction."
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 1088,
+    "line": 1718,
     "hash": "749733bdaf9877fcfa64f44e766ab8f666a0fd20ea965d4749ffb7782f5c5432",
     "occurrence": 0,
     "decision": "platform-wide: creates the reward balance for the explicitly supplied organization and user; bound insert values and composite unique key prevent ambiguity"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 1112,
+    "line": 1742,
     "hash": "63ca84ff1f56b762278000c15e352936ab077c20ed94c32a10b6b57a3a4ef1b9",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 1143,
+    "line": 1773,
     "hash": "d02037f790ea3a082b3c6b5319b4ea0628c2a01a86b88e02056bc3afb5a35600",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 1576,
+    "line": 2066,
     "hash": "7eff152ccb06a43258cee35bfc47f91ffdfb95638929d48592eb347c2400b932",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/reward/reward.service.ts",
-    "line": 1455,
+    "line": 2096,
     "hash": "cbcec50989c75261ecaae6e7f7726b4d4164796180c8bd35342d75e07a3f24b5",
     "occurrence": 0,
     "decision": "platform-wide: obtains the database clock for rule changes; no domain rows accessed"
+  },
+  {
+    "file": "services/economic-service/src/settlement/purchase-reversal-catch-up.ts",
+    "line": 103,
+    "hash": "fdba4250e7f8dfb4f73466283f83f4b24cdf5de8339b5d440988b7697955a9e7",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
   },
   {
     "file": "services/economic-service/src/settlement/settlement.service.ts",
@@ -4474,91 +4530,105 @@
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
-    "line": 113,
+    "line": 122,
     "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
     "occurrence": 0,
     "decision": "platform-wide: Jest mock binding supplies a ranked id for inconsistent comparison rows. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
-    "line": 120,
+    "line": 129,
     "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
     "occurrence": 1,
     "decision": "platform-wide: Jest mock binding checks literal substring parameters in ranking. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
-    "line": 139,
+    "line": 148,
     "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
     "occurrence": 2,
     "decision": "platform-wide: Jest mock binding supplies product order for ranked group loading. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
-    "line": 211,
+    "line": 224,
     "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
     "occurrence": 3,
     "decision": "platform-wide: Jest mock binding supplies rankings for direct order priority comparisons. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
-    "line": 236,
+    "line": 249,
     "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
     "occurrence": 4,
     "decision": "platform-wide: Jest mock binding supplies rankings for spare comparison slots. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
-    "line": 279,
+    "line": 292,
     "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
     "occurrence": 5,
     "decision": "platform-wide: Jest mock binding supplies rankings when stock is insufficient. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
-    "line": 293,
+    "line": 312,
     "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
     "occurrence": 6,
+    "decision": "platform-wide: Jest mock binding checks cursor ordering and bounded pagination with a ranked anchor. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 338,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 7,
+    "decision": "platform-wide: Jest mock binding checks invalid search scopes and vanished cursor anchors. No database access."
+  },
+  {
+    "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
+    "line": 366,
+    "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
+    "occurrence": 8,
     "decision": "platform-wide: Jest mock binding supplies an empty ranked page. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
-    "line": 300,
+    "line": 373,
     "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
-    "occurrence": 7,
+    "occurrence": 9,
     "decision": "platform-wide: Jest mock binding checks eligible seller parameters after candidate checks. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.search.spec.ts",
-    "line": 337,
+    "line": 410,
     "hash": "9fb51b8699f2c4866240bf7e51e01f30e052dbc049a37e5026c5f46272142450",
-    "occurrence": 8,
+    "occurrence": 10,
     "decision": "platform-wide: Jest mock binding checks rankings after seller approval lapses. No database access."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.service.ts",
-    "line": 201,
+    "line": 231,
     "hash": "3889c2a1bb7dabf78ca11017e37b8c3656a937cea9dec4a284ee563ae621dc25",
     "occurrence": 0,
     "decision": "platform-wide: Discover distinct suppliers for eligibility checks across published offers on active, attainable goods, excluding the bound buyer."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.service.ts",
-    "line": 222,
-    "hash": "e9033272f410eb639f80f4c2bb10e0d5c69ba3dbc12fd72128b45d940f3de21c",
+    "line": 265,
+    "hash": "ec96d17b893267106d41924c46804f389cc0adf8387f3da3b9d46f70a46766e7",
     "occurrence": 0,
-    "decision": "platform-wide: Rank active products across published offers. Only attainable offers from bound eligible suppliers contribute to price ranking, with a comparison-only fallback."
+    "decision": "platform-wide: Rank active products from published offers only. The bound anchor must belong to the same buyer search. Only eligible, attainable offers contribute to the rank; comparison-only products sort last."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.service.ts",
-    "line": 349,
+    "line": 404,
     "hash": "1ca7ffbb7185f7b898a3b16b098138a3dc9add584efef6b4a8c2317a1548e2ac",
     "occurrence": 0,
     "decision": "platform-wide: Supplier locks a shared active product by bound id FOR SHARE until offer creation commits."
   },
   {
     "file": "services/marketplace-service/src/offer/catalogue.service.ts",
-    "line": 462,
+    "line": 517,
     "hash": "5974cfa48165b9bb217bc49dd32b33b7ce762f146021f177142f54cc1ff8f520",
     "occurrence": 0,
     "decision": "platform-wide: Offer update locks the bound id FOR UPDATE with tenant scope except for platform operators. assertOfferOwner and an owner-scoped reread precede edits."
