@@ -246,7 +246,8 @@ type PageItems = {
 type Recovery = PageItems & { next: Continuation | null };
 export type RecoveryRun = { pages: PageItems[] } & (
   | { stopReason: 'EXHAUSTED'; next: null }
-  | { stopReason: 'RETRY' | 'BUDGET_EXHAUSTED'; next: Continuation }
+  | { stopReason: 'RETRY'; next: Continuation; retry: Streams }
+  | { stopReason: 'BUDGET_EXHAUSTED'; next: Continuation }
 );
 export type RetainedRun = { delivery: ReplayResult; scan: RecoveryRun | null };
 
@@ -291,13 +292,66 @@ function validateScopes(input: unknown): LocalRecoveryOptions['permitted'] | nul
   }
 }
 
-type ScopeOutcome = {
+type JournalRun = NonNullable<Awaited<ReturnType<RewardFixtureJournal['run']>>>;
+type StopReason = RecoveryRun['stopReason'] | 'FAILED';
+type StreamOutcome = StopReason | 'PENDING' | 'REJECTED' | 'DISABLED';
+type RunOutcome = { stopReason: StopReason; streams: Record<keyof Streams, StreamOutcome> };
+type ScopeOutcome = RunOutcome & {
   organizationId: string;
   provinceId: string;
-  stopReason: RecoveryRun['stopReason'] | 'FAILED';
 };
 
 export type LocalRecoveryResult = { scopes: ScopeOutcome[]; unavailable: number };
+
+function blocked(stopReason: 'FAILED' | 'RETRY'): RunOutcome {
+  const state = stopReason === 'FAILED' ? 'FAILED' : 'PENDING';
+  return { stopReason, streams: { purchases: state, issuances: state } };
+}
+
+/** Project only closed status codes. A live cursor can mean a pinned retry
+ * or ordinary pagination. Every queued batch still needs its enabled scans. */
+function summarizeRun(result: JournalRun, maxPages: number): RunOutcome {
+  const { scan, delivery, queued, completed = [] } = result;
+  const heads = [...completed, result];
+  const pages = heads.reduce((count, head) => count + (head.scan?.pages.length ?? 0), 0);
+  const reason = scan?.stopReason ?? 'RETRY';
+  const stopReason = reason === 'EXHAUSTED' && queued ? 'BUDGET_EXHAUSTED' : reason;
+
+  function stream(key: keyof Streams): StreamOutcome {
+    if (!scan) return delivery?.[key].some(needsRetry) ? 'RETRY' : 'PENDING';
+    if (scan.stopReason === 'RETRY' && scan.retry[key]) return 'RETRY';
+    if (scan.next?.[key] || queued) return pages >= maxPages ? 'BUDGET_EXHAUSTED' : 'PENDING';
+    const refused = heads.some(
+      (head) =>
+        head.delivery?.[key].some(
+          (item) => item && 'status' in item && item.status === 'REFUSED' && !needsRetry(item),
+        ) ||
+        (key === 'issuances' &&
+          head.scan?.pages.some((page) =>
+            page.issuances?.some((item) => item.status === 'REFUSED'),
+          )),
+    );
+    return refused ? 'REJECTED' : 'EXHAUSTED';
+  }
+
+  return {
+    stopReason,
+    streams: { purchases: stream('purchases'), issuances: stream('issuances') },
+  };
+}
+
+function scopeOutcome(organizationId: string, env: FixtureEnv, run: RunOutcome): ScopeOutcome {
+  const profile = env.RASTA_PROVINCE_PROFILE;
+  return {
+    organizationId,
+    provinceId: profile.provinceId,
+    stopReason: run.stopReason,
+    streams: {
+      purchases: moduleSelected(profile, 'parts') ? run.streams.purchases : 'DISABLED',
+      issuances: moduleSelected(profile, 'insurance') ? run.streams.issuances : 'DISABLED',
+    },
+  };
+}
 
 /** Look up permitted keys only. A saved head takes precedence over a fresh
  * scan. An incompatible head contributes only to the anonymous unavailable count. */
@@ -329,11 +383,7 @@ export async function recoverPendingFixtures(
           return;
         }
         const { journal, kind } = candidate;
-        outcome = {
-          organizationId,
-          provinceId: env.RASTA_PROVINCE_PROFILE.provinceId,
-          stopReason: 'FAILED',
-        };
+        outcome = scopeOutcome(organizationId, env, blocked('FAILED'));
         const recovery = restore(organizationId, journal);
         if (!recovery) return;
         // Claim against the exact histories and an empty pending slot. A
@@ -345,7 +395,8 @@ export async function recoverPendingFixtures(
           )
             return;
         }
-        outcome.stopReason = await recovery.runJournal(journal, organizationId, budget);
+        const run = await recovery.runJournalOutcome(journal, organizationId, budget);
+        outcome = scopeOutcome(organizationId, env, run);
       });
     } catch {
       // Only a verified candidate can report FAILED. Keep other failures anonymous.
@@ -414,15 +465,21 @@ export class RewardFixtureRecovery {
     organizationId: string,
     maxPages: number,
   ): Promise<ScopeOutcome['stopReason']> {
+    return (await this.runJournalOutcome(journal, organizationId, maxPages)).stopReason;
+  }
+
+  async runJournalOutcome(
+    journal: RewardFixtureJournal,
+    organizationId: string,
+    maxPages: number,
+  ): Promise<RunOutcome> {
     if (process.env.NODE_ENV !== 'test' || !canAccessPurchaseReservation(organizationId))
-      return 'FAILED';
-    if (this.#resuming.has(organizationId)) return 'RETRY';
+      return blocked('FAILED');
+    if (this.#resuming.has(organizationId)) return blocked('RETRY');
     this.#resuming.add(organizationId);
     try {
       const result = await journal.run({ organizationId }, this, maxPages);
-      if (!result) return 'FAILED';
-      const reason = result.scan?.stopReason ?? 'RETRY';
-      return reason === 'EXHAUSTED' && result.queued ? 'BUDGET_EXHAUSTED' : reason;
+      return result ? summarizeRun(result, maxPages) : blocked('FAILED');
     } finally {
       this.#resuming.delete(organizationId);
     }
@@ -752,7 +809,8 @@ export class RewardFixtureRecovery {
       if (save && !save(next)) return null;
       pages.push(items);
       if (!next) return { pages, stopReason: 'EXHAUSTED', next: null };
-      if (result.retry) return { pages, stopReason: 'RETRY', next };
+      if (result.retry.purchases || result.retry.issuances)
+        return { pages, stopReason: 'RETRY', next, retry: result.retry };
       position = next;
     }
     return { pages, stopReason: 'BUDGET_EXHAUSTED', next: position };
@@ -762,7 +820,7 @@ export class RewardFixtureRecovery {
     position: request,
     cutoff,
     streams,
-  }: RecoveryRequest): Promise<{ page: Recovery; retry: boolean } | null> {
+  }: RecoveryRequest): Promise<{ page: Recovery; retry: Streams } | null> {
     const { organizationId, purchases, issuances } = request;
     if (!canAccessPurchaseReservation(organizationId)) return null;
     const [orders, awards] = await Promise.all([
@@ -784,7 +842,7 @@ export class RewardFixtureRecovery {
         : null;
     return {
       page: { purchases: orders.items, issuances: awards.items, next },
-      retry: orders.retry || awards.retry,
+      retry: { purchases: orders.retry, issuances: awards.retry },
     };
   }
 }
