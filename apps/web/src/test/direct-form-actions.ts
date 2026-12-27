@@ -30,6 +30,15 @@ const RFQ_SCOPE = { baseline: 'test-baseline', csrfToken: 'test-csrf' } as const
 // Keep their call sites type-checked and keyed by the exact runtime export.
 export const DIRECT_REFUSALS = new Map<string, (form: FormData) => unknown[]>([
   [
+    actionKey(INSURANCE_ACTIONS, 'submitReceiptPolicies'),
+    (form): Parameters<InsuranceActions['submitReceiptPolicies']> => [
+      'AST_1',
+      null,
+      'receipt-lookup',
+      form,
+    ],
+  ],
+  [
     actionKey(INSURANCE_ACTIONS, 'submitRenewalRecovery'),
     (form): Parameters<InsuranceActions['submitRenewalRecovery']> => ['AST_1', 'POL_1', form],
   ],

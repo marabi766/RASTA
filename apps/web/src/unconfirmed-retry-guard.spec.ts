@@ -512,6 +512,7 @@ it.each(DIRECT_CASES)(
 );
 
 it.each([
+  ['submitReceiptPolicies', 'fetchReceiptPolicies'],
   ['submitRenewalRecovery', 'recoverInsuranceRenewal'],
   ['submitNewSaleRecovery', 'recoverInsuranceNewSale'],
   ['refreshInsuranceComparison', 'freshInsuranceComparison'],
@@ -526,6 +527,7 @@ it.each([
       .spyOn(globalThis, 'fetch')
       .mockRejectedValue(new Error('unexpected dispatch'));
     const reads = {
+      fetchReceiptPolicies: jest.spyOn(records, 'fetchReceiptPolicies').mockResolvedValue(undefined),
       recoverInsuranceRenewal: jest
         .spyOn(records, 'recoverInsuranceRenewal')
         .mockResolvedValue(undefined),
