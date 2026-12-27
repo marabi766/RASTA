@@ -6,7 +6,7 @@ import { useState, type ReactNode } from 'react';
 import { useFormStatus } from 'react-dom';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, MINUS_SIGN, toPersianDigits } from '@/lib/format';
-import type { PurchaseStatementResult } from '@/server/rewards';
+import type { PurchaseStatementIntent, PurchaseStatementResult } from '@/server/rewards';
 import { Button } from '@/ui/action/Button';
 import { controlClassName } from '@/ui/form/Field';
 import { findPurchasePoints } from './actions';
@@ -25,18 +25,25 @@ function points(value: string): string {
 }
 
 type Totals = Extract<PurchaseStatementResult, { kind: 'found' }>['totals'];
-type Statement = { result: PurchaseStatementResult | { kind: 'loading' }; previous: Totals | null };
+type Statement = {
+  intent: PurchaseStatementIntent;
+  result: PurchaseStatementResult | { kind: 'loading' };
+  previous: Totals | null;
+};
 
-function statementLabel(statement: Statement | null): string {
-  switch (statement?.result.kind) {
+function statementLabel(intent: PurchaseStatementIntent, statement: Statement | null): string {
+  const breakdown = intent === 'breakdown';
+  switch (statement?.intent === intent ? statement.result.kind : undefined) {
     case 'loading':
       return 'در حال دریافت…';
     case 'unavailable':
-      return 'تلاش دوباره برای دریافت صورت‌حساب';
+      return breakdown
+        ? 'تلاش دوباره برای دریافت ریز پاداش‌ها'
+        : 'تلاش دوباره برای دریافت صورت‌حساب';
     case 'found':
-      return 'بررسی دوبارهٔ صورت‌حساب همین سفارش';
+      return breakdown ? 'بررسی دوبارهٔ ریز پاداش‌ها' : 'بررسی دوبارهٔ صورت‌حساب همین سفارش';
     default:
-      return 'صورت‌حساب امتیاز آزمایشی';
+      return breakdown ? 'ریز پاداش‌های آزمایشی' : 'صورت‌حساب امتیاز آزمایشی';
   }
 }
 
@@ -49,11 +56,41 @@ function comparison(previous: Totals, current: Totals): string {
   return 'صورت‌حساب این سفارش از آخرین بررسی موفق تغییر کرده است.';
 }
 
+function PointTotals({
+  totals,
+  perGrant = false,
+}: {
+  totals: Totals;
+  perGrant?: boolean;
+}): React.JSX.Element {
+  return (
+    <dl className="grid gap-3 wrap-anywhere tabular-nums sm:grid-cols-3">
+      <div>
+        <dt>امتیاز اولیه</dt>
+        <dd>
+          <bdi dir="ltr">{points(totals.originalPoints)}</bdi>
+        </dd>
+      </div>
+      <div>
+        <dt>{perGrant ? 'امتیاز کسرشده' : 'اصلاح امتیاز'}</dt>
+        <dd>
+          <bdi dir="ltr">{points(totals.compensationPoints)}</bdi>
+        </dd>
+      </div>
+      <div>
+        <dt>{perGrant ? 'امتیاز باقی‌مانده' : 'امتیاز خالص'}</dt>
+        <dd className="font-bold">
+          <bdi dir="ltr">{points(totals.netPoints)}</bdi>
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
 function PurchaseStatement({ result, previous }: Statement): React.JSX.Element | null {
   if (result.kind === 'loading') return null;
   if (result.kind !== 'found')
     return <p role={result.kind === 'missing' ? 'status' : 'alert'}>{messages[result.kind]}</p>;
-  const { originalPoints, compensationPoints, netPoints } = result.totals;
   return (
     <div role="status" className="space-y-2 rounded-md bg-surface-sunken p-3">
       <h3 className="font-bold">صورت‌حساب امتیاز آزمایشی این سفارش</h3>
@@ -61,22 +98,17 @@ function PurchaseStatement({ result, previous }: Statement): React.JSX.Element |
         این امتیازها به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج یا تبدیل به اعتبار نیستند.
       </p>
       {previous && <p className="font-bold">{comparison(previous, result.totals)}</p>}
-      <dl className="grid gap-3 tabular-nums sm:grid-cols-3">
-        <div>
-          <dt>امتیاز اولیه</dt>
-          <dd>{points(originalPoints)}</dd>
-        </div>
-        <div>
-          <dt>اصلاح امتیاز</dt>
-          <dd>
-            <bdi dir="ltr">{points(compensationPoints)}</bdi>
-          </dd>
-        </div>
-        <div>
-          <dt>امتیاز خالص</dt>
-          <dd className="font-bold">{points(netPoints)}</dd>
-        </div>
-      </dl>
+      <PointTotals totals={result.totals} />
+      {result.lines && (
+        <ol aria-label="ریز پاداش‌ها به ترتیب ثبت" className="divide-y divide-border">
+          {result.lines.map((line, index) => (
+            <li key={index} className="space-y-1 py-2">
+              <h4 className="font-bold">پاداش {points(String(index + 1))}</h4>
+              <PointTotals totals={line} perGrant />
+            </li>
+          ))}
+        </ol>
+      )}
     </div>
   );
 }
@@ -93,23 +125,27 @@ export function PurchaseLookup({
   const [statement, setStatement] = useState<Statement | null>(null);
   const busy = statement?.result.kind === 'loading' || pending;
 
-  async function readStatement(form: FormData): Promise<void> {
+  async function readStatement(form: FormData, intent: PurchaseStatementIntent): Promise<void> {
     if (busy) return;
+    // Equal totals do not imply that individual grants are unchanged.
+    const summary = intent === 'statement' && statement?.intent === intent ? statement : null;
     const previous =
-      statement?.result.kind === 'found' ? statement.result.totals : (statement?.previous ?? null);
-    const request: Statement = { result: { kind: 'loading' }, previous };
+      summary?.result.kind === 'found' ? summary.result.totals : (summary?.previous ?? null);
+    const request: Statement = { intent, result: { kind: 'loading' }, previous };
     setStatement(request);
     setEdited(true);
     let result: PurchaseStatementResult;
     try {
-      result = await findPurchasePoints(form, 'statement');
+      result = await findPurchasePoints(form, intent);
     } catch (error) {
       unstable_rethrow(error);
       result = { kind: 'unavailable' };
     }
     // Only a transient failure can carry the last successful read into a retry.
     const baseline = result.kind === 'found' || result.kind === 'unavailable' ? previous : null;
-    setStatement((current) => (current === request ? { result, previous: baseline } : current));
+    setStatement((current) =>
+      current === request ? { intent, result, previous: baseline } : current,
+    );
   }
 
   return (
@@ -120,7 +156,7 @@ export function PurchaseLookup({
       <p id="order-hint" className="text-sm text-content-muted">
         شناسهٔ کامل سفارش را وارد کنید. جست‌وجو همهٔ صفحه‌ها و تاریخ‌های خرید را در بر می‌گیرد.
       </p>
-      <div className="flex flex-col gap-2 sm:flex-row">
+      <div className={statements ? 'grid gap-2 sm:grid-cols-3' : 'flex flex-col gap-2 sm:flex-row'}>
         <input
           id="orderId"
           name="orderId"
@@ -130,7 +166,7 @@ export function PurchaseLookup({
           spellCheck={false}
           aria-labelledby="order-label"
           aria-describedby="order-hint"
-          className={controlClassName}
+          className={`${controlClassName} sm:col-span-3`}
           readOnly={busy}
           onChange={() => {
             setStatement(null);
@@ -140,19 +176,21 @@ export function PurchaseLookup({
         <Button type="submit" disabled={busy}>
           جست‌وجوی امتیاز خرید
         </Button>
-        {statements && (
-          <Button
-            type="button"
-            tone="secondary"
-            disabled={busy}
-            onClick={(event) => {
-              const form = event.currentTarget.form;
-              if (form?.reportValidity()) void readStatement(new FormData(form));
-            }}
-          >
-            {statementLabel(statement)}
-          </Button>
-        )}
+        {statements &&
+          (['statement', 'breakdown'] as const).map((intent) => (
+            <Button
+              key={intent}
+              type="button"
+              tone="secondary"
+              disabled={busy}
+              onClick={(event) => {
+                const form = event.currentTarget.form;
+                if (form?.reportValidity()) void readStatement(new FormData(form), intent);
+              }}
+            >
+              {statementLabel(intent, statement)}
+            </Button>
+          ))}
       </div>
 
       {!edited && children}
