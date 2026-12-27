@@ -90,16 +90,18 @@ async function renderPage(
 
 function linkParams(
   html: string,
-  label: string,
+  label: string | RegExp,
   pathname = '/marketplace/offers',
+  hash?: string,
 ): Record<string, string> {
-  const href = [...html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].find(
-    ([, , text]) => text === label,
+  const href = [...html.matchAll(/<a [^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)].find(
+    ([, , text]) => (typeof label === 'string' ? text === label : label.test(text ?? '')),
   )?.[1];
   if (!href) throw new Error(`Missing seller link for ${label}`);
   const url = new URL(href.replaceAll('&amp;', '&'), 'http://gateway.test');
   expect(url.origin).toBe('http://gateway.test');
   expect(url.pathname).toBe(pathname);
+  if (hash !== undefined) expect(url.hash).toBe(hash);
   return Object.fromEntries(url.searchParams);
 }
 
@@ -2422,6 +2424,7 @@ describe('seller writes', () => {
 
 const product = { id: 'PRD_1', name: 'لنت', category: 'ترمز', unit: 'جفت', sku: 'A-1' };
 const catalogueRetryLabel = 'جست‌وجوی دوبارهٔ کالا و خدمت';
+const catalogueReturnLabel = 'بازگشت به نتایج جست‌وجوی کالا و خدمت';
 
 function prepareCatalogue(): void {
   jest
@@ -2429,6 +2432,166 @@ function prepareCatalogue(): void {
     .mockResolvedValueOnce(response({ items: [draft], nextCursor: null }))
     .mockResolvedValueOnce(response({ simulated: true }));
 }
+
+it('returns from organization offers to the same catalogue search and switches products with GET only', async () => {
+  const search = { q: 'لنت & +', limit: '50' };
+  const origin = { returnQ: search.q, returnLimit: search.limit };
+  const choices = [
+    { ...product, id: draft.productId },
+    { ...product, id: 'PRD_B', sku: 'B-2' },
+  ];
+  prepareCatalogue();
+  jest.mocked(fetch).mockResolvedValueOnce(response({ items: choices }));
+  const results = await renderPage(
+    session,
+    boundQuery(session, {
+      q: `  ${search.q}  `,
+      limit: search.limit,
+      status: draft.status,
+      offerQ: 'old',
+      cursor: 'OFR_9',
+      saved: 'UNTRUSTED',
+      [FLASH_PARAM]: 'STALE',
+    }),
+  );
+  const first = linkParams(results.html, /A-1/, '/marketplace/offers', '#seller-offers');
+  expect(first).toEqual(boundQuery(session, { ...origin, productId: draft.productId }));
+
+  prepareCatalogue();
+  const offers = await renderPage(session, first);
+  expect(offers.html).toContain(draft.id);
+  expect(linkParams(offers.html, 'پیش‌نویس، ۱ پیشنهاد')).toEqual({
+    ...first,
+    status: draft.status,
+  });
+  const offerSearch = offers.html
+    .split('aria-label="جست‌وجوی پیشنهادهای فروش"')[1]!
+    .split('</form>')[0]!;
+  expect(offerSearch).toContain('name="returnQ" value="لنت &amp; +"');
+  expect(offerSearch).toContain('name="returnLimit" value="50"');
+  const table = offers.html.split('<tbody>')[1]!.split('</tbody>')[0]!;
+  expect(table).not.toMatch(/returnQ|returnLimit/);
+  const stamp = table.match(/name="baseline" value="([^"]+)"/)?.[1];
+  const schema = z.object({ submissionId: z.string(), offer: z.unknown(), worklist: z.unknown() });
+  expect(verifyPayload(session, 'seller-offer', stamp, schema)?.worklist).toEqual({
+    productId: draft.productId,
+  });
+  const back = linkParams(
+    offers.html,
+    catalogueReturnLabel,
+    '/marketplace/offers',
+    '#seller-offer-create',
+  );
+  expect(back).toEqual(boundQuery(session, search));
+
+  prepareCatalogue();
+  jest.mocked(fetch).mockResolvedValueOnce(response({ items: choices }));
+  const restored = await renderPage(session, back);
+  expect(restored.html).toContain('name="q" value="لنت &amp; +"');
+  expect(restored.html).toContain('<option value="50" selected="">');
+  const second = linkParams(restored.html, /B-2/, '/marketplace/offers', '#seller-offers');
+  expect(second).toEqual(boundQuery(session, { ...origin, productId: 'PRD_B' }));
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const empty = await renderPage(session, second);
+  expect(empty.html).toContain('برای این کالا یا خدمت پیشنهادی پیدا نشد');
+  expect(linkParams(empty.html, catalogueReturnLabel)).toEqual(back);
+  expect(empty.html).not.toContain(draft.id);
+  const calls = jest.mocked(fetch).mock.calls;
+  expect(calls).toHaveLength(10);
+  const catalogue = `http://gateway.test/v1/products?${new URLSearchParams(search)}`;
+  expect(String(calls[2]![0])).toBe(catalogue);
+  expect(String(calls[3]![0])).toBe('http://gateway.test/v1/offers?productId=PRD_A');
+  expect(String(calls[5]![0])).toBe('http://gateway.test/v1/offers');
+  expect(String(calls[7]![0])).toBe(catalogue);
+  expect(String(calls[8]![0])).toBe('http://gateway.test/v1/offers?productId=PRD_B');
+  for (const [, init] of calls) {
+    expect(init?.method).toBe('GET');
+    expect(new Headers(init?.headers).get('x-organization-id')).toBe(session.organizationId);
+  }
+});
+
+it('keeps a safe way back when offers and then the original catalogue search are unavailable', async () => {
+  const selected = boundQuery(session, { productId: draft.productId, returnQ: 'لنت' });
+  const filtered = { ...selected, offerQ: 'جلو' };
+  jest.mocked(fetch).mockResolvedValueOnce(response({ message: 'PRIVATE_DETAIL' }, 503));
+  const failed = await renderPage(session, { ...filtered, saved: 'STALE' });
+  expect(failed.html).not.toMatch(/PRIVATE_DETAIL|STALE|name="baseline"|درخواست شما ثبت شد/);
+  expect(linkParams(failed.html, listRetryLabel)).toEqual(filtered);
+  expect(linkParams(failed.html, 'پاک کردن جست‌وجو')).toEqual(selected);
+  const back = linkParams(failed.html, catalogueReturnLabel);
+  expect(back).toEqual(boundQuery(session, { q: 'لنت' }));
+
+  prepareCatalogue();
+  jest.mocked(fetch).mockResolvedValueOnce(response({ message: 'PRIVATE_DETAIL' }, 503));
+  const unavailable = await renderPage(session, back);
+  expect(unavailable.html).not.toMatch(/PRIVATE_DETAIL|type="radio"|ثبت و انتشار پیشنهاد/);
+  expect(linkParams(unavailable.html, catalogueRetryLabel)).toEqual(back);
+  expect(fetch).toHaveBeenCalledTimes(4);
+  for (const [, init] of jest.mocked(fetch).mock.calls) expect(init?.method).toBe('GET');
+});
+
+it.each([401, 403])(
+  'hides the catalogue return when access to offers is denied (%i)',
+  async (status) => {
+    jest.mocked(fetch).mockResolvedValueOnce(response({}, status));
+    const { html } = await renderPage(
+      session,
+      boundQuery(session, {
+        productId: draft.productId,
+        returnQ: 'PRIVATE_SEARCH',
+        returnLimit: '100',
+      }),
+    );
+    expect(html).toContain('دسترسی ندارید');
+    expect(html).not.toContain(catalogueReturnLabel);
+    expect(html).not.toMatch(/PRIVATE_SEARCH|PRD_A|returnQ|returnLimit|name="baseline"/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('drops product and return state for a different organization or a non-seller', async () => {
+  const selected = boundQuery(session, {
+    productId: draft.productId,
+    returnQ: 'PRIVATE_SEARCH',
+    returnLimit: '100',
+  });
+  const denied = await renderPage(
+    { ...session, accessToken: actingAccessToken('ORG_A', ['OPERATOR']) },
+    selected,
+  );
+  expect(denied.html).toContain('دسترسی ندارید');
+  expect(fetch).not.toHaveBeenCalled();
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const switched = await renderPage({ ...session, organizationId: 'ORG_B' }, selected);
+  for (const { html } of [denied, switched]) {
+    expect(html).not.toContain(catalogueReturnLabel);
+    expect(html).not.toMatch(/PRIVATE_SEARCH|PRD_A|returnQ|returnLimit/);
+  }
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(String(jest.mocked(fetch).mock.calls[0]![0])).toBe('http://gateway.test/v1/offers');
+});
+
+it.each([
+  { returnQ: ['PRIVATE_SEARCH', 'other'] },
+  { returnQ: 'PRIVATE_SEARCH', returnLimit: '51' },
+  { returnQ: 'PRIVATE_SEARCH', returnLimit: ['25', '50'] },
+  { returnQ: 'PRIVATE_SEARCH', productId: undefined },
+])('discards an invalid or unscoped catalogue return %#', async (params) => {
+  prepareCatalogue();
+  const { html } = await renderPage(
+    session,
+    boundQuery(session, { productId: draft.productId, ...params }),
+  );
+  expect(html).not.toContain(catalogueReturnLabel);
+  expect(html).not.toMatch(/PRIVATE_SEARCH|returnQ|returnLimit/);
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
 
 it('retries the validated catalogue GET and restores a selectable product without writing', async () => {
   const search = { q: 'لنت & +', limit: '50' };

@@ -52,6 +52,23 @@ export const dynamic = 'force-dynamic';
 const HTTP_UNAUTHORIZED = 401;
 const HTTP_SERVER_ERROR_MIN = 500;
 
+type CatalogueOrigin = { returnQ: string; returnLimit: string | undefined };
+type OfferListParams = SellerOfferFilters & Partial<CatalogueOrigin>;
+
+function catalogueLimit(
+  raw: PageParams[string],
+): (typeof PRODUCT_SEARCH_LIMITS)[number] | undefined {
+  return PRODUCT_SEARCH_LIMITS.find((value) => String(value) === raw);
+}
+
+function catalogueOrigin(params: PageParams): CatalogueOrigin | undefined {
+  if (params.q !== undefined || params.limit !== undefined) return undefined;
+  const query = catalogueQuery.safeParse(params.returnQ);
+  const limit = catalogueLimit(params.returnLimit);
+  if (!query.success || (params.returnLimit !== undefined && limit === undefined)) return undefined;
+  return { returnQ: query.data, returnLimit: limit?.toString() };
+}
+
 function OfferStatusSummary({
   session,
   offers,
@@ -59,7 +76,7 @@ function OfferStatusSummary({
 }: {
   session: WebSession;
   offers: readonly SellerOffer[];
-  filters: SellerOfferFilters;
+  filters: OfferListParams;
 }): ReactElement {
   const counts = new Map<SellerOffer['status'], number>();
   for (const { status } of offers) {
@@ -93,13 +110,14 @@ function OfferStatusSummary({
 async function newOffer(
   session: WebSession,
   { q, limit: rawLimit }: PageParams,
-  filters: SellerOfferFilters,
+  filters: OfferListParams,
 ): Promise<ReactElement> {
-  const { status, offerQ, productId } = filters;
+  const { status, offerQ, productId, returnQ, returnLimit } = filters;
   const query = catalogueQuery.safeParse(q);
-  const limit = PRODUCT_SEARCH_LIMITS.find((value) => String(value) === rawLimit);
+  const limit = catalogueLimit(rawLimit);
   const invalidLimit = rawLimit !== undefined && limit === undefined;
-  const selectedLimit = limit ?? PRODUCT_SEARCH_LIMITS[0];
+  const selectedLimit = limit ?? catalogueLimit(returnLimit) ?? PRODUCT_SEARCH_LIMITS[0];
+  const searchText = query.data ?? returnQ ?? '';
   const result =
     query.success && !invalidLimit
       ? await searchCatalogueChoices(session, query.data, limit)
@@ -124,13 +142,13 @@ async function newOffer(
           {(control) => (
             <input
               {...control}
-              key={query.data}
+              key={searchText}
               type="search"
               dir="auto"
               name="q"
               required
               maxLength={MAX_CATALOGUE_QUERY}
-              defaultValue={query.data ?? ''}
+              defaultValue={searchText}
               className={controlClassName}
             />
           )}
@@ -207,10 +225,11 @@ async function newOffer(
                     <ButtonLink
                       tone="quiet"
                       className="h-auto max-w-full flex-col items-start text-start whitespace-normal"
-                      href={
-                        pageHref(session, '/marketplace/offers', { productId: product.id }) +
-                        '#seller-offers'
-                      }
+                      href={pageHref(session, '/marketplace/offers#seller-offers', {
+                        productId: product.id,
+                        returnQ: query.data,
+                        returnLimit: limit?.toString(),
+                      })}
                     >
                       مشاهدهٔ پیشنهادهای سازمان برای
                       <ProductLabel id={product.id} product={product} />
@@ -275,6 +294,9 @@ export default async function SellerOffersPage({
   const productId = sellerProductFilter.safeParse(params.productId).data;
   const status = sellerOfferFilter.options.find((value) => value === params.status);
   const filters = { status, offerQ, productId };
+  // Catalogue navigation belongs to GET links only, never the signed offer worklist.
+  const origin = productId ? catalogueOrigin(params) : undefined;
+  const listParams = { ...filters, ...origin };
   const nextCursor = result.kind === 'OK' ? result.data.nextCursor : null;
   const showFirst =
     cursor !== undefined &&
@@ -289,7 +311,7 @@ export default async function SellerOffersPage({
     result.kind === 'UNAVAILABLE' && result.status >= HTTP_SERVER_ERROR_MIN ? (
       <ButtonLink
         href={pageHref(session, '/marketplace/offers', {
-          ...filters,
+          ...listParams,
           cursor: typeof cursor === 'string' ? cursor : undefined,
         })}
         tone="secondary"
@@ -319,7 +341,7 @@ export default async function SellerOffersPage({
             موجودی اعلام‌شده، توان تأمین شماست و موجودی انبار را تغییر نمی‌دهد. قیمت سفارش‌های
             ثبت‌شده با ویرایش پیشنهاد تغییر نمی‌کند.
           </p>
-          {await newOffer(session, params, filters)}
+          {await newOffer(session, params, listParams)}
         </Section>
       )}
       <Section headingId="seller-offers" title="فهرست پیشنهادها">
@@ -335,6 +357,17 @@ export default async function SellerOffersPage({
               <span>
                 شناسهٔ کالا یا خدمت <Identifier>{productId}</Identifier>
               </span>
+            )}
+            {origin && (
+              <ButtonLink
+                href={pageHref(session, '/marketplace/offers#seller-offer-create', {
+                  q: origin.returnQ,
+                  limit: origin.returnLimit,
+                })}
+                tone="secondary"
+              >
+                بازگشت به نتایج جست‌وجوی کالا و خدمت
+              </ButtonLink>
             )}
             <ButtonLink
               href={contextHref(
@@ -359,6 +392,10 @@ export default async function SellerOffersPage({
             <ContextField context={pageContext(session)} />
             {status && <input type="hidden" name="status" value={status} />}
             {productId && <input type="hidden" name="productId" value={productId} />}
+            {origin && <input type="hidden" name="returnQ" value={origin.returnQ} />}
+            {origin?.returnLimit && (
+              <input type="hidden" name="returnLimit" value={origin.returnLimit} />
+            )}
             <div className="min-w-0 grow">
               <Field label="نام یا کد کالا یا خدمت، یا شناسهٔ کامل پیشنهاد">
                 {(control) => (
@@ -378,7 +415,7 @@ export default async function SellerOffersPage({
             <Button type="submit">جست‌وجو در پیشنهادها</Button>
             {offerQ && (
               <ButtonLink
-                href={pageHref(session, '/marketplace/offers', { status, productId })}
+                href={pageHref(session, '/marketplace/offers', { status, productId, ...origin })}
                 tone="quiet"
               >
                 پاک کردن جست‌وجو
@@ -398,7 +435,7 @@ export default async function SellerOffersPage({
               return (
                 <ButtonLink
                   key={value ?? 'all'}
-                  href={pageHref(session, '/marketplace/offers', { ...filters, status: value })}
+                  href={pageHref(session, '/marketplace/offers', { ...listParams, status: value })}
                   aria-current={active ? 'page' : undefined}
                   tone={active ? 'primary' : 'secondary'}
                 >
@@ -469,7 +506,11 @@ export default async function SellerOffersPage({
                 پیشنهادها به ترتیب نزولی شناسه نمایش داده می‌شوند. موجودی را فروشنده اعلام کرده است
                 و ممکن است با موجودی انبار متفاوت باشد.
               </p>
-              <OfferStatusSummary session={session} offers={result.data.items} filters={filters} />
+              <OfferStatusSummary
+                session={session}
+                offers={result.data.items}
+                filters={listParams}
+              />
               <OffersTable
                 session={session}
                 offers={result.data.items}
@@ -481,14 +522,14 @@ export default async function SellerOffersPage({
         {(showFirst || nextCursor) && (
           <nav aria-label="صفحه‌بندی پیشنهادها" className="mt-4 flex flex-wrap gap-3">
             {showFirst && (
-              <ButtonLink href={pageHref(session, '/marketplace/offers', filters)} tone="quiet">
+              <ButtonLink href={pageHref(session, '/marketplace/offers', listParams)} tone="quiet">
                 صفحهٔ نخست
               </ButtonLink>
             )}
             {nextCursor && (
               <ButtonLink
                 href={pageHref(session, '/marketplace/offers', {
-                  ...filters,
+                  ...listParams,
                   cursor: nextCursor,
                 })}
                 tone="secondary"
