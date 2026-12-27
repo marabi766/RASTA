@@ -30,8 +30,18 @@ const DISABLED = ['/v1/warehouses', '/v1/insurance-policies'];
 const OFFLINE = '--offline-recovery';
 const ROLLBACK = '--offline-rollback';
 const GUIDED = '--offline-health-recheck';
-const STOPPED =
-  'STOPPED — راه‌اندازی و اعمال مجدد تغییرات ممنوع است. نسخه، پشتیبان، نشانگرهای هر دو مستأجر و مسیرها را بررسی کنید.\n';
+const STOPPED = 'STOPPED — راه‌اندازی و اعمال مجدد تغییرات ممنوع است. ';
+const EXPECTED_ACTION = {
+  rollback:
+    'به‌صورت آفلاین، نسخه و نمایهٔ ساخت قبلی را با پشتیبان تطبیق دهید و تنظیمات مسیرهای باز و بسته را بررسی کنید.',
+  'reward journal recovery':
+    'پشتیبان دفتر پاداش را دست‌نخورده نگه دارید. جبران‌های معوق هر مستأجر را آفلاین با ثبت‌های دفتر تطبیق دهید. جبران را دوباره ثبت نکنید.',
+  'health recheck':
+    'فرصت بررسی دوبارهٔ سلامت پایان یافت. به‌صورت آفلاین، ثبات نسخه و داده‌ها و علت اختلال مسیر را بررسی کنید.',
+  'recovery verification':
+    'به‌صورت آفلاین، اثر انگشت پشتیبان را با فهرست ثبت‌شده و نشانگرها و تراکنش‌های هر دو مستأجر را جداگانه با مبدأ تطبیق دهید.',
+};
+/** @typedef {keyof typeof EXPECTED_ACTION} StoppedPhase */
 const ROUTE_FAILURE =
   'STOPPED — تمرین محلی متوقف شد. مسیر /v1/rfqs/R1/quotations/mine در نسخهٔ قبلی پاسخ 503 داد.\n';
 const PROMPT =
@@ -61,6 +71,20 @@ function runCLI(args, preload = [], input) {
   });
   assert.ifError(result.error);
   return result;
+}
+
+/**
+ * Exact output excludes fixture data, child errors and any further prompt.
+ * @param {ReturnType<typeof runCLI>} run
+ * @param {StoppedPhase} phase
+ * @param {string} [prefix]
+ * @returns {void}
+ */
+function assertStopped(run, phase, prefix = '') {
+  assert.equal(run.status, 1);
+  assert.equal(run.stdout, '');
+  const failure = `Province rollback drill failed during ${phase}.\n`;
+  assert.equal(run.stderr, prefix + failure + STOPPED + EXPECTED_ACTION[phase] + '\n');
 }
 
 /** @param {string} flag @param {ReturnType<typeof runCLI>} [run] @returns {void} */
@@ -213,6 +237,8 @@ function rewardRollback(fault = '') {
     RewardFixtureJournal.prototype.run = async function(scope, ...args) {
       const result = await run.call(this, scope, ...args);
       if (working) trace(scope.organizationId.slice(-1) + ' ' + (result?.scan?.stopReason ?? 'idle'));
+      if (working && fault === 'after write')
+        throw new Error('private posting amountMinor=9007199254740993 ' + scope.organizationId + ' ' + working);
       return result;
     };
   `;
@@ -283,17 +309,26 @@ for (const [fault, description, expected] of /** @type {const} */ ([
     'failed compensation write',
     ['previous', 'candidate', 'copied', 'A pending', 'B postings', 'save A', 'A idle', 'unchanged'],
   ],
+  [
+    'after write',
+    'private journal error after compensation',
+    [
+      'previous',
+      'candidate',
+      'copied',
+      'A pending',
+      'B postings',
+      'save A',
+      'A EXHAUSTED',
+      'advanced',
+    ],
+  ],
   ['leak', 'cross-tenant read', ['previous', 'candidate', 'copied', 'unchanged']],
   ['occupied', 'existing retained backup', []],
 ])) {
   test('reward rollback stops before switching on ' + description, () => {
     const { run, steps } = rewardRollback(fault);
-    assert.equal(run.status, 1);
-    assert.equal(run.stdout, '');
-    assert.equal(
-      run.stderr,
-      'Province rollback drill failed during reward journal recovery.\n' + STOPPED,
-    );
+    assertStopped(run, 'reward journal recovery');
     assert.deepEqual(steps, [...expected, 'retained']);
   });
 }
@@ -370,6 +405,16 @@ function traceCLI(flag, fault, phase, input) {
       if (probe && fault === 'unhealthy quotation') options.env.DRILL_RESTORED_ROUTE = '503';
       const result = spawnSync(command, args, options);
       trace(slot + (args[1] || ''));
+      if (check && fault === 'launcher' && checks === (phase === 'second check' ? 2 : 1))
+        throw new Error('private launcher failure ' + options.cwd + '\\nrecheck');
+      if (probe && checks === 1 && ['two outages', 'order outage'].includes(fault)) {
+        const routes = JSON.parse(result.stdout);
+        const failed = routes.findIndex((row) => row[1] === 503);
+        if (fault === 'order outage') routes[failed] = [routes[failed][0], ...routes[1].slice(1)];
+        routes[1] = [routes[1][0], 503, ''];
+        result.stdout = JSON.stringify(routes);
+        return result;
+      }
       if (probe && ['wrong marker', 'open gate', 'private route', 'private body'].includes(fault)) {
         const routes = JSON.parse(result.stdout);
         if (fault === 'wrong marker') routes[1][2] = 'private marker';
@@ -432,18 +477,15 @@ for (const [flag, fault, phase] of [
   [ROLLBACK, 'quotation', 'recovery verification'],
 ]) {
   test(`${flag} withholds evidence on ${fault} damage during ${phase}`, () => {
-    const {
-      run: { status, stdout, stderr },
-      steps,
-    } = traceCLI(flag, fault, phase, 'recheck\n');
-    assert.equal(status, 1);
-    assert.equal(stdout, '');
+    const { run, steps } = traceCLI(flag, fault, phase, 'recheck\n');
     const stopped = phase === 'rollback' || phase === 'recovery verification';
-    const route = fault === 'unhealthy quotation' ? ROUTE_FAILURE : '';
-    assert.equal(
-      stderr,
-      route + `Province rollback drill failed during ${phase}.\n` + (stopped ? STOPPED : ''),
-    );
+    if (stopped) {
+      assertStopped(run, phase, fault === 'unhealthy quotation' ? ROUTE_FAILURE : '');
+    } else {
+      assert.equal(run.status, 1);
+      assert.equal(run.stdout, '');
+      assert.equal(run.stderr, `Province rollback drill failed during ${phase}.\n`);
+    }
     const expected = fault === 'archive' ? [] : ['restore'];
     if (phase !== 'restore')
       expected.push('select previous', 'previous', 'select candidate', 'candidate');
@@ -465,6 +507,19 @@ const STOPPED_STEPS = [
   'previous',
 ];
 
+test('rollback stops on a private launcher error before the restored probe or prompt', () => {
+  const { run, steps } = traceCLI(GUIDED, 'launcher', 'rollback', 'recheck\n');
+  assertStopped(run, 'rollback');
+  assert.deepEqual(steps, STOPPED_STEPS.slice(0, -1));
+});
+
+test('final verification rejects a rechecked route outside the guided scenario', () => {
+  const { run, steps } = traceCLI(GUIDED, 'order outage', '', 'recheck\n');
+  const orderFailure = ROUTE_FAILURE.replace('/v1/rfqs/R1/quotations/mine', '/v1/orders');
+  assertStopped(run, 'recovery verification', orderFailure + PROMPT);
+  assert.deepEqual(steps, [...STOPPED_STEPS, 'previous--check', 'previous']);
+});
+
 test('guided recovery verifies the same restored selection without applying it again', () => {
   const { run, steps } = traceCLI(GUIDED, '', '', 'recheck\r\n');
   checkOfflineReport(GUIDED, run);
@@ -482,22 +537,22 @@ for (const [reason, input] of /** @type {const} */ ([
 ])) {
   test(`guided recovery stops on ${reason} without a second launch`, () => {
     const { run, steps } = traceCLI(GUIDED, '', reason, input);
-    assert.equal(run.status, 1);
-    assert.equal(run.stdout, '');
-    assert.equal(
-      run.stderr,
-      ROUTE_FAILURE + PROMPT + 'Province rollback drill failed during rollback.\n' + STOPPED,
-    );
+    assertStopped(run, 'rollback', ROUTE_FAILURE + PROMPT);
     assert.deepEqual(steps, STOPPED_STEPS);
   });
 }
 
-for (const fault of ['wrong marker', 'open gate', 'private route', 'private body', '503']) {
+for (const fault of [
+  'wrong marker',
+  'open gate',
+  'private route',
+  'private body',
+  'two outages',
+  '503',
+]) {
   test(`guided recovery offers no retry or child output on ${fault}`, () => {
     const { run, steps } = traceCLI(GUIDED, fault, '', 'recheck\n');
-    assert.equal(run.status, 1);
-    assert.equal(run.stdout, '');
-    assert.equal(run.stderr, 'Province rollback drill failed during rollback.\n' + STOPPED);
+    assertStopped(run, 'rollback');
     assert.deepEqual(steps, STOPPED_STEPS);
   });
 }
@@ -506,19 +561,18 @@ for (const [fault, when, ...extra] of [
   ['tenant', 'pause', 'altered'],
   ['retained backup', 'pause', 'altered'],
   ['quotation', 'pause', 'altered'],
+  ['launcher', 'second check', 'previous--check'],
   ['tenant', 'second check', 'previous--check', 'altered'],
   ['unhealthy quotation', 'probe', 'previous--check', 'previous'],
+  ['order', 'recovery verification', 'previous--check', 'previous', 'altered'],
+  ['group', 'recovery verification', 'previous--check', 'previous', 'altered'],
   ['quotation', 'recovery verification', 'previous--check', 'previous', 'altered'],
+  ['journal', 'recovery verification', 'previous--check', 'previous', 'altered'],
 ]) {
   test(`guided recovery stops on ${fault} during ${when} without reapplying the backup`, () => {
     const { run, steps } = traceCLI(GUIDED, fault, when, 'recheck\n');
     const phase = when === 'recovery verification' ? when : 'health recheck';
-    assert.equal(run.status, 1);
-    assert.equal(run.stdout, '');
-    assert.equal(
-      run.stderr,
-      ROUTE_FAILURE + PROMPT + `Province rollback drill failed during ${phase}.\n` + STOPPED,
-    );
+    assertStopped(run, phase, ROUTE_FAILURE + PROMPT);
     assert.deepEqual(steps, [...STOPPED_STEPS, ...extra]);
   });
 }
