@@ -62,9 +62,9 @@ export function visiblePortalNavigation(
 
   return [
     ...scopedItems,
-    ...(canPresent(session) && provincePageEnabled('/procurement/demands')
+    ...(provincePageEnabled('/fleet-insights') && canPresent(session) && provincePageEnabled('/procurement/demands')
       ? [{ href: '/presentation', label: 'نقشه و گزارش استان' }] : []),
-    ...(hasOrganization && scopedItems.some(i => (i.destination ?? i.href) === '/procurement/demands')
+    ...(provincePageEnabled('/fleet-insights') && hasOrganization && scopedItems.some(i => (i.destination ?? i.href) === '/procurement/demands')
       ? [{ href: '/procurement/insights', label: 'تحلیل خرید تجمیعی' }] : []),
     ...(hasOrganization || isSystemAdmin ? ACTIVITY_NAV_ITEMS : []),
     { href: '/my-forms', label: 'فرم‌های من' },

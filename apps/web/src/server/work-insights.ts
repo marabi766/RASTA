@@ -8,7 +8,7 @@ import type { WebSession } from './session';
 import { actingOrganizationId, sessionWriteRoles } from './session-organization';
 
 export function buyer(session:WebSession){
- return provincePageEnabled('/procurement/demands') && !!actingOrganizationId(session)&&canUseDemands(sessionWriteRoles(session),webServerEnv());
+ return provincePageEnabled('/fleet-insights') && provincePageEnabled('/procurement/demands') && !!actingOrganizationId(session)&&canUseDemands(sessionWriteRoles(session),webServerEnv());
 }
 export type BuyWindow={
  id:string; product:string; title:string; amount:number; needs:number; threshold:number;
