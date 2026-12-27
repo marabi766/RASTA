@@ -1165,10 +1165,12 @@ function CurrentOfferComparison({
   quote: { window, offers },
   samples,
   reviewed,
+  onSelect,
 }: {
   quote: Quote;
   samples: Labels;
   reviewed: Extract<InsuranceReviewState, { kind: 'REVIEWED' }> | undefined;
+  onSelect: (id: keyof Labels) => void;
 }): ReactElement | null {
   const [open, setOpen] = useState(false);
   // Both samples belong to one quote window. Never mix a new pair with stale reviewed terms.
@@ -1209,9 +1211,16 @@ function CurrentOfferComparison({
             difference={currentDifference}
           />
           <p className="text-content-muted">
-            یکسان بودن دوره به معنی یکسان بودن شرایط پوشش نیست. مقایسه، پیشنهادی را انتخاب یا تأیید
-            نمی‌کند.
+            یکسان بودن دوره به معنی یکسان بودن شرایط پوشش نیست. پس از انتخاب، شرایط پیشنهاد را
+            دوباره بررسی کنید. شبیه‌سازی به تأیید جداگانهٔ شما نیاز دارد.
           </p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {SAMPLES.map((id) => (
+              <Button key={id} type="button" tone="secondary" onClick={() => onSelect(id)}>
+                انتخاب پیشنهاد {samples[id]} برای بررسی
+              </Button>
+            ))}
+          </div>
         </div>
       )}
     </details>
@@ -2119,7 +2128,8 @@ function OfferReview({
   const selected = reopened
     ? state.sample
     : (picked ?? (state.kind === 'SIMULATED' ? state.sample : explicit ? undefined : choices[0]));
-  const chooseOffer = renewal || requireSelection;
+  // A direct sale also uses the radio group once the buyer chooses from the comparison.
+  const chooseOffer = renewal || requireSelection || picked !== undefined;
   const restart =
     state.kind === 'CHANGED' &&
     !refreshed &&
@@ -2305,6 +2315,7 @@ function OfferReview({
             quote={quote}
             samples={samples}
             reviewed={state.kind === 'REVIEWED' ? state : undefined}
+            onSelect={select}
           />
         )}
       {comparison.active &&
