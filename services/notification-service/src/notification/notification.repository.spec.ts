@@ -1794,6 +1794,7 @@ describe('provincial notification claims', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  const supplierKeys = ['supplier.suspended', 'supplier.reinstated'];
   const financeKeys = [
     'settlement.completed',
     'settlement.refused',
@@ -1834,6 +1835,7 @@ describe('provincial notification claims', () => {
         'return.received',
         'return.inspected',
         'return.resolved',
+        ...supplierKeys,
       ],
     },
     {
@@ -1869,13 +1871,14 @@ describe('provincial notification claims', () => {
         'return.received',
         'return.inspected',
         'return.resolved',
+        ...supplierKeys,
       ],
     },
     {
       modules: ['rewards'],
       keys: ['inspection.expiring', ...financeKeys, 'reward.granted', 'reward.level-changed'],
     },
-    { modules: ['procurement'], keys: ['inspection.expiring'] },
+    { modules: ['procurement'], keys: ['inspection.expiring', ...supplierKeys] },
     { modules: [], keys: [] },
   ])('limits both candidate sets before leasing rows for $modules', async ({ modules, keys }) => {
     const query = jest.fn().mockResolvedValue([]);
