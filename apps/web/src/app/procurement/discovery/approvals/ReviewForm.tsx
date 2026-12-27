@@ -3,13 +3,14 @@
 import { plainText } from '@rasta/contracts';
 import { useActionState, useId, useState } from 'react';
 import { CSRF_FIELD } from '@/lib/form-fields';
-import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import { SESSION_REFUSAL_MESSAGES, type SessionRefusal } from '@/lib/session-refusal';
 import type { DecisionResult, ReviewResult } from '@/server/rfq-approver-decision';
 import { Alert, Button, Field, controlClassName } from '@/ui';
 import { formatCount } from '../../ProcurementFacts';
 import { submitReview, submitDecision, submitDecisionReceipt } from './actions';
 
 const CONFIRMATION = 'شرایط و مبلغ این گام را بررسی کردم.';
+const REVIEW_UNKNOWN = 'نتیجهٔ ثبت بررسی مشخص نیست.';
 const GRANT_LABEL = 'تأیید این گام';
 const REJECT_LABEL = 'رد این گام';
 const MAX_REASON_LENGTH = 500;
@@ -26,11 +27,17 @@ function rejectionError(reason: string): string | undefined {
   return undefined;
 }
 
-async function confirmReview(previous: ReviewResult | null, form: FormData): Promise<ReviewResult> {
+type ReviewState = ReviewResult | { kind: 'RETRY_REFUSED'; reason: SessionRefusal };
+
+async function confirmReview(previous: ReviewState | null, form: FormData): Promise<ReviewState> {
+  // A queued submission must not reopen a refused or already recorded review.
+  if (previous && previous.kind !== 'UNKNOWN_OUTCOME' && previous.kind !== 'UNAVAILABLE')
+    return previous;
   try {
     const result = await submitReview(form);
-    // A refused retry cannot settle an earlier lost reply.
-    return previous?.kind === 'UNKNOWN_OUTCOME' && result.kind !== 'RECORDED' ? previous : result;
+    if (previous?.kind !== 'UNKNOWN_OUTCOME' || result.kind === 'RECORDED') return result;
+    // The refusal applies to this retry only. The original review may have been recorded.
+    return result.kind === 'REFUSED' ? { kind: 'RETRY_REFUSED', reason: result.reason } : previous;
   } catch {
     return { kind: 'UNKNOWN_OUTCOME' };
   }
@@ -45,6 +52,13 @@ export function ReviewForm({
 }: StepControls & { review: string }): React.JSX.Element {
   const [result, action, pending] = useActionState(confirmReview, null);
   const confirmationId = useId();
+  if (result?.kind === 'RETRY_REFUSED')
+    return (
+      <Alert tone="danger" title={REVIEW_UNKNOWN}>
+        <p>{SESSION_REFUSAL_MESSAGES[result.reason]}</p>
+        <p>پیش از ارسال دوباره، نتیجهٔ تلاش قبلی را در کارتابل بررسی کنید.</p>
+      </Alert>
+    );
   if (result?.kind === 'REFUSED')
     return <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[result.reason]}</Alert>;
   if (result?.kind === 'RECORDED')
@@ -66,7 +80,7 @@ export function ReviewForm({
       <input type="hidden" name={CSRF_FIELD} value={csrf} />
       <input type="hidden" name="review" value={review} />
       {result?.kind === 'UNKNOWN_OUTCOME' && (
-        <Alert tone="warning" title="نتیجهٔ ثبت بررسی مشخص نیست.">
+        <Alert tone="warning" title={REVIEW_UNKNOWN}>
           برای پیگیری با همان شناسه، از همین فرم دوباره تلاش کنید.
         </Alert>
       )}
