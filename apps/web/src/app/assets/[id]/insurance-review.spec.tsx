@@ -13,11 +13,13 @@ import { verifyCsrf } from '@/server/csrf';
 import { currentSession } from '@/server/current-session';
 import { AssetRecords } from './AssetRecords';
 import { HistoryReceipt, InsuranceReview } from './InsuranceReview';
+import { VerificationProvider } from './InsuranceVerification';
 import type * as InsuranceActions from './insurance-actions';
 import {
   refreshInsuranceComparison,
   submitInsuranceReview,
   submitNewSaleRecovery,
+  submitPolicyVerification,
   submitRenewalRecovery,
 } from './insurance-actions';
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
@@ -26,6 +28,7 @@ jest.mock('./insurance-actions', () => ({
   refreshInsuranceComparison: jest.fn(),
   submitInsuranceReview: jest.fn(),
   submitNewSaleRecovery: jest.fn(),
+  submitPolicyVerification: jest.fn(),
   submitRenewalRecovery: jest.fn(),
 }));
 jest.mock('@/server/asset-records', () => ({
@@ -157,6 +160,14 @@ const review = {
   csrfToken: 'test-csrf',
   tokens: { sampleA: 'baseline-a', sampleB: 'baseline-b' },
 };
+const policyRefresh = {
+  assetId: review.assetId,
+  policyId,
+  csrfToken: review.csrfToken,
+  token: 'signed-policy-view',
+};
+const policyStatus = { name: 'بررسی بیمه‌نامهٔ فعلی' };
+const verifyPolicy = jest.mocked(submitPolicyVerification);
 const discard = { name: /کنار گذاشتن شرایط و بازگشت به انتخاب پیشنهاد/ };
 const confirm = { name: /^تأیید شبیه‌سازی/ };
 const adjust = { name: /^تنظیم سقف‌ها برای پیشنهاد/ };
@@ -167,6 +178,7 @@ const reopen = { name: 'نمایش آخرین رسید شبیه‌سازی در 
 beforeEach(() => {
   action.mockReset();
   refreshOffers.mockReset();
+  verifyPolicy.mockReset();
   jest.mocked(submitNewSaleRecovery).mockReset();
   jest.mocked(submitRenewalRecovery).mockReset();
   sessionStorage.clear();
@@ -283,6 +295,20 @@ describe('new sale after losing the tab receipt', () => {
     expect(refreshOffers).not.toHaveBeenCalled();
   });
 
+  it('keeps current policy checks off recovered new sales', async () => {
+    recovery.mockResolvedValueOnce(receipt);
+    render(
+      <VerificationProvider>
+        <InsuranceReview {...saleProps} review={sale} refresh={policyRefresh} />
+      </VerificationProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(screen.queryByRole('group', policyStatus)).toBeNull();
+    expect(verifyPolicy).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('discards the prior owner’s terms when the scope changes and requires a recovery key', async () => {
     recovery.mockResolvedValueOnce(receipt);
     const page = render(<InsuranceReview {...saleProps} review={sale} />);
@@ -314,6 +340,128 @@ describe('renewal after losing the tab receipt', () => {
   } as const;
   const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
   const recovery = jest.mocked(submitRenewalRecovery);
+  const checkPolicy = { name: 'بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی' };
+  const match = {
+    kind: 'CHECKED',
+    result: 'MATCH',
+    message: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
+  } as const;
+
+  it('rechecks the original policy after lost receipt recovery without replaying the sale', async () => {
+    recovery.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce(receipt);
+    verifyPolicy
+      .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+      .mockResolvedValueOnce(match)
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+    render(
+      <VerificationProvider>
+        <InsuranceReview {...renewalProps} review={renewal} refresh={policyRefresh} />
+      </VerificationProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByText(/پیگیری فعلاً ممکن نیست/)).toBeVisible();
+    expect(screen.queryByRole('group', policyStatus)).toBeNull();
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    const status = within(screen.getByRole('group', policyStatus));
+    expect(status.getByRole('status')).toHaveTextContent('اطلاعات نمونه در دسترس نیست.');
+    expect(verifyPolicy).not.toHaveBeenCalled();
+    fireEvent.click(status.getByRole('button', checkPolicy));
+    expect(await status.findByText(/دوباره تلاش کنید/)).toBeVisible();
+    fireEvent.click(status.getByRole('button', checkPolicy));
+    expect(await status.findByText(match.message)).toBeVisible();
+    expect(status.getByText(/پوشش فعلی را تغییر نمی‌دهد/)).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد.*پوششی ایجاد نشد.*بیمه‌نامهٔ فعلی تمدید نشد/),
+    ).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'بررسی دوبارهٔ وضعیت نمونهٔ بیمه‌نامهٔ فعلی' }),
+    );
+    expect(await status.findByText(/صفحه را تازه کنید/)).toBeVisible();
+    expect(status.queryByText(match.message)).toBeNull();
+    expect(status.queryByRole('button')).toBeNull();
+    expect(verifyPolicy).toHaveBeenCalledTimes(3);
+    for (const [asset, prior, token, form] of verifyPolicy.mock.calls) {
+      expect([asset, prior, token, ...form.entries()]).toEqual([
+        review.assetId,
+        policyId,
+        policyRefresh.token,
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+    }
+    expect(recovery).toHaveBeenCalledTimes(2);
+    expect(action).not.toHaveBeenCalled();
+    expect(submitNewSaleRecovery).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+  });
+
+  it('isolates a late policy check when the owner of recovered history changes', async () => {
+    const history = (recoveryKey: string, token: string): React.ReactElement => (
+      <VerificationProvider>
+        <HistoryReceipt
+          review={renewal}
+          recoveryKey={recoveryKey}
+          samples={samples}
+          allowPending
+          refresh={{ ...policyRefresh, token }}
+        />
+      </VerificationProvider>
+    );
+    let finish!: (value: InsuranceActions.VerificationState) => void;
+    verifyPolicy
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    recovery.mockResolvedValueOnce(receipt).mockResolvedValueOnce(receipt);
+    const page = render(history('owner-a', 'view-a'));
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    const check = screen.getByRole('button', checkPolicy);
+    fireEvent.click(check);
+    expect(check).toBeDisabled();
+    fireEvent.click(check);
+    expect(verifyPolicy).toHaveBeenCalledTimes(1);
+    page.rerender(history('owner-b', 'view-b'));
+    expect(screen.queryByRole('group', policyStatus)).toBeNull();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    await act(async () => finish(match));
+    expect(screen.queryByText(match.message)).toBeNull();
+    const status = within(screen.getByRole('group', policyStatus));
+    expect(status.getByRole('status')).toHaveTextContent('اطلاعات نمونه در دسترس نیست.');
+    fireEvent.click(status.getByRole('button', checkPolicy));
+    expect(await status.findByText(/دوباره تلاش کنید/)).toBeVisible();
+    expect(verifyPolicy.mock.calls.map(([, , token]) => token)).toEqual(['view-a', 'view-b']);
+    expect(recovery).toHaveBeenCalledTimes(2);
+    expect(action).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+  });
+
+  it.each([{ assetId: 'AST-OTHER' }, { policyId: 'INS-OTHER' }, { csrfToken: 'stale' }])(
+    'withholds a recovered policy check for a mismatched scope %o',
+    async (mismatch) => {
+      recovery.mockResolvedValueOnce(receipt);
+      render(
+        <VerificationProvider>
+          <InsuranceReview
+            {...renewalProps}
+            review={renewal}
+            refresh={{ ...policyRefresh, ...mismatch }}
+          />
+        </VerificationProvider>,
+      );
+      fireEvent.click(screen.getByRole('button', lookup));
+      expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expect(screen.queryByRole('group', policyStatus)).toBeNull();
+      expect(verifyPolicy).not.toHaveBeenCalled();
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
 
   it('only reads on demand, hides stale money on retry and never submits a selection', async () => {
     let resolve!: (value: typeof receipt) => void;
