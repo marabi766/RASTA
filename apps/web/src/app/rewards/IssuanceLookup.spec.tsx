@@ -2,7 +2,8 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { currentSession } from '@/server/current-session';
 import { mintSubmissionId } from '@/server/submission';
 import { writeThroughGateway } from '@/server/write';
-import { issued, issuedStatement, member, reversedStatement, revoked } from '@/test/reward-issuance';
+import { issued, member, revoked } from '@/test/reward-issuance';
+import { issuedBreakdown, reversedBreakdown } from './__tests__/issuance-history.fixture';
 import { IssuanceLookup } from './IssuanceLookup';
 
 jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
@@ -24,7 +25,7 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
     .mockResolvedValueOnce({
       kind: 'CREATED',
       correlationId: 'test',
-      data: { source: 'FIXTURE', statement: reversedStatement },
+      data: { source: 'FIXTURE', statement: reversedBreakdown },
     })
     .mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'test' });
   const view = render(
@@ -45,18 +46,33 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   expect(screen.queryByRole('alert')).toBeNull();
   fireEvent.click(submit);
   const result = await screen.findByRole('status');
+  expect(result.closest('form')).toHaveAttribute('dir', 'rtl');
+  expect(
+    within(result)
+      .getAllByRole('term')
+      .map((item) => item.textContent),
+  ).toEqual([
+    'امتیاز پیش از اعمال سقف',
+    'کاهش بابت سقف',
+    'امتیاز ثبت‌شده پس از اعمال سقف',
+    'اصلاح بابت ابطال',
+    'امتیاز باقی‌مانده',
+  ]);
+  expect(Array.from(result.querySelectorAll('bdi[dir="ltr"]'), (node) => node.textContent)).toEqual(
+    ['−۲٬۹۹۹', '−۲٬۰۰۱'],
+  );
   expect(
     within(result)
       .getAllByRole('definition')
       .map((item) => item.textContent),
-  ).toEqual(['۲٬۰۰۱', '−۲٬۰۰۱', '۰']);
+  ).toEqual(['۵٬۰۰۰', '−۲٬۹۹۹', '۲٬۰۰۱', '−۲٬۰۰۱', '۰']);
   expect(input).toHaveValue('');
   expect(writeThroughGateway).toHaveBeenNthCalledWith(
     2,
     session,
     expect.objectContaining({
       method: 'POST',
-      path: '/v1/rewards/me/issuance/statement',
+      path: '/v1/rewards/me/issuance/breakdown',
       idempotency: 'NONE',
       body: { issuanceId: revoked.issuanceId },
     }),
@@ -76,11 +92,13 @@ it('keeps a miss editable, shows only the corrected issuance and clears private 
   expect(await screen.findByRole('alert')).toHaveTextContent('تأیید نشد');
   expect(input).toHaveValue('');
   expect(screen.queryByRole('status')).toBeNull();
-  expect(view.container.innerHTML).not.toMatch(/private-active|private-revoked|۲٬۰۰۱|۱۲٬۳۴۵/);
+  expect(view.container.innerHTML).not.toMatch(
+    /private-active|private-revoked|۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱|۱۲٬۳۴۵/,
+  );
   expect(writeThroughGateway).toHaveBeenCalledTimes(3);
 });
 
-const award = { originalPoints: '2001', compensationPoints: '0', remainingPoints: '2001' };
+const award = { ...reversedBreakdown, compensationPoints: '0', remainingPoints: '2001' };
 const match = (statement: typeof award) => ({
   kind: 'CREATED' as const,
   correlationId: 'test',
@@ -96,8 +114,8 @@ it('compares consecutive successful offsets only until the member enters another
     .mocked(writeThroughGateway)
     .mockResolvedValueOnce(match(award))
     .mockResolvedValueOnce(match(award))
-    .mockResolvedValueOnce(match(reversedStatement))
-    .mockResolvedValueOnce(match(issuedStatement));
+    .mockResolvedValueOnce(match(reversedBreakdown))
+    .mockResolvedValueOnce(match(issuedBreakdown));
   render(<IssuanceLookup csrf={session.csrfToken} submission={mintSubmissionId(session)} />);
   const input = screen.getByRole('textbox');
   const submit = screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' });
@@ -135,8 +153,8 @@ it('compares against the last success after an outage and drops the comparison o
     .mocked(writeThroughGateway)
     .mockResolvedValueOnce(match(award))
     .mockResolvedValueOnce({ kind: 'UNAVAILABLE', status: 503, correlationId: 'test' })
-    .mockResolvedValueOnce(match(reversedStatement))
-    .mockResolvedValueOnce(match(reversedStatement))
+    .mockResolvedValueOnce(match(reversedBreakdown))
+    .mockResolvedValueOnce(match(reversedBreakdown))
     .mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'test' });
   const view = render(
     <IssuanceLookup csrf={session.csrfToken} submission={mintSubmissionId(session)} />,
@@ -151,7 +169,7 @@ it('compares against the last success after an outage and drops the comparison o
   expect(recheck).toBeDisabled();
   expect(screen.queryByRole('status')).toBeNull();
   expect(await screen.findByRole('alert')).toHaveTextContent('دریافت امتیاز صدور ممکن نشد');
-  expect(view.container.innerHTML).not.toMatch(/۲٬۰۰۱|آخرین بررسی موفق/);
+  expect(view.container.innerHTML).not.toMatch(/۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱|آخرین بررسی موفق/);
   for (const comparison of [changed, unchanged]) {
     fireEvent.click(recheck);
     const result = await screen.findByRole('status');
@@ -160,14 +178,16 @@ it('compares against the last success after an outage and drops the comparison o
       within(result)
         .getAllByRole('definition')
         .map((item) => item.textContent),
-    ).toEqual(['۲٬۰۰۱', '−۲٬۰۰۱', '۰']);
+    ).toEqual(['۵٬۰۰۰', '−۲٬۹۹۹', '۲٬۰۰۱', '−۲٬۰۰۱', '۰']);
     expect(view.container.innerHTML).not.toMatch(/private-revoked|recheckRef/);
     expect(window.location.href).not.toContain(revoked.issuanceId);
   }
   fireEvent.click(recheck);
   expect(await screen.findByRole('alert')).toHaveTextContent('تأیید نشد');
   expect(screen.queryByRole('status')).toBeNull();
-  expect(view.container.innerHTML).not.toMatch(/۲٬۰۰۱|آخرین بررسی موفق|private-revoked|recheckRef/);
+  expect(view.container.innerHTML).not.toMatch(
+    /۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱|آخرین بررسی موفق|private-revoked|recheckRef/,
+  );
   expect(screen.queryByRole('button', { name: /بررسی دوباره/ })).toBeNull();
   expect(writeThroughGateway).toHaveBeenCalledTimes(5);
 });

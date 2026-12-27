@@ -15,8 +15,9 @@ const RefreshAction = createContext<{
   refresh: () => void;
   inline: ReadonlyMap<string, React.JSX.Element>;
 } | null>(null);
+// History compares posted totals only. Grants and cap reductions belong to individual reads.
 const fields = [
-  ['originalPoints', 'امتیاز اولیه'],
+  ['originalPoints', 'امتیاز ثبت‌شده پس از اعمال سقف'],
   ['compensationPoints', 'اصلاح بابت ابطال'],
   ['remainingPoints', 'امتیاز باقی‌مانده'],
 ] as const;
@@ -39,6 +40,10 @@ function snapshot(summary: Summary, rows: readonly RefreshRow[]): Snapshot {
 
 export function IssuanceRowAction({ matchKey }: { matchKey: string }): React.JSX.Element | null {
   return useContext(RefreshAction)?.inline.get(matchKey) ?? null;
+}
+
+export function useIssuanceRefreshPending(): boolean {
+  return useContext(RefreshAction)?.pending ?? false;
 }
 
 export function IssuanceRefreshButton(): React.JSX.Element | null {

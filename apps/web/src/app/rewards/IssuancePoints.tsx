@@ -1,5 +1,5 @@
 import { groupDigits, toPersianDigits } from '@/lib/format';
-import type { IssuanceHistory, IssuanceNavigation } from '@/server/rewards';
+import type { IssuanceBreakdown, IssuanceHistory, IssuanceNavigation } from '@/server/rewards';
 import { ButtonLink } from '@/ui/action/Button';
 
 type IssuanceFilter = IssuanceNavigation['issuance'];
@@ -46,33 +46,54 @@ export function IssuanceFilters({
   );
 }
 
+function deduction(points: string): React.JSX.Element {
+  // The cap is an unsigned reduction, whereas a reversal is already signed.
+  const magnitude = points.replace(/^-/, '');
+  return (
+    <bdi dir="ltr">{magnitude === '0' ? '۰' : '−' + toPersianDigits(groupDigits(magnitude))}</bdi>
+  );
+}
+
 export function IssuancePoints(
   props:
-    | { values: IssuanceHistory['summary'] | IssuanceHistory['history'][number] }
+    | {
+        values: IssuanceBreakdown | IssuanceHistory['summary'] | IssuanceHistory['history'][number];
+      }
     | { originalPoints: number },
 ): React.JSX.Element {
+  const breakdown = 'values' in props && 'grantPoints' in props.values ? props.values : null;
   const original = 'values' in props ? props.values.originalPoints : props.originalPoints;
   const compensation = 'values' in props ? String(props.values.compensationPoints) : null;
   const unavailable = 'در دسترس نیست';
   return (
-    <dl className="grid gap-3 tabular-nums sm:grid-cols-3">
+    <dl
+      className={
+        breakdown
+          ? 'grid gap-3 tabular-nums sm:grid-cols-2 lg:grid-cols-5'
+          : 'grid gap-3 tabular-nums sm:grid-cols-3'
+      }
+    >
+      {breakdown && (
+        <>
+          <div>
+            <dt className="text-sm text-content-muted">امتیاز پیش از اعمال سقف</dt>
+            <dd>{toPersianDigits(groupDigits(breakdown.grantPoints))}</dd>
+          </div>
+          <div>
+            <dt className="text-sm text-content-muted">کاهش بابت سقف</dt>
+            <dd>{deduction(breakdown.capReductionPoints)}</dd>
+          </div>
+        </>
+      )}
       <div>
-        <dt className="text-sm text-content-muted">امتیاز اولیه</dt>
+        <dt className="text-sm text-content-muted">
+          {breakdown ? 'امتیاز ثبت‌شده پس از اعمال سقف' : 'امتیاز اولیه'}
+        </dt>
         <dd>{toPersianDigits(groupDigits(String(original)))}</dd>
       </div>
       <div>
         <dt className="text-sm text-content-muted">اصلاح بابت ابطال</dt>
-        <dd>
-          {compensation === null ? (
-            unavailable
-          ) : (
-            <bdi dir="ltr">
-              {compensation === '0'
-                ? '۰'
-                : '−' + toPersianDigits(groupDigits(compensation.slice(1)))}
-            </bdi>
-          )}
-        </dd>
+        <dd>{compensation === null ? unavailable : deduction(compensation)}</dd>
       </div>
       <div>
         <dt className="text-sm text-content-muted">امتیاز باقی‌مانده</dt>

@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { Suspense, use, useEffect, useState } from 'react';
 import type * as Transport from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
@@ -11,13 +12,17 @@ import {
   fixture,
   issuanceUrl,
   issued,
-  issuedStatement,
   member,
   mixed,
-  reversedStatement,
   revoked,
 } from '@/test/reward-issuance';
-import { issuancePageUrl, retainedPageUrl, stubReads } from './__tests__/issuance-history.fixture';
+import {
+  issuancePageUrl,
+  issuedBreakdown,
+  retainedPageUrl,
+  reversedBreakdown,
+  stubReads,
+} from './__tests__/issuance-history.fixture';
 import { IssuanceRefresh } from './IssuanceRefresh';
 import RewardsPage from './page';
 
@@ -190,7 +195,7 @@ it('matches only previously visible awards despite new seals, equal points, reor
   gateway.mockResolvedValueOnce(
     json({
       source: 'FIXTURE',
-      statement: { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' },
+      statement: { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' },
     }),
   );
   fireEvent.click(within(changes).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۳' }));
@@ -199,7 +204,7 @@ it('matches only previously visible awards despite new seals, equal points, reor
   );
   expect(gateway).toHaveBeenCalledTimes(1);
   const [url, init] = gateway.mock.calls[0]!;
-  expect(String(url)).toBe(issuanceUrl + '/statement');
+  expect(String(url)).toBe(issuanceUrl + '/breakdown');
   expect(init).toMatchObject({
     method: 'POST',
     cache: 'no-store',
@@ -395,12 +400,12 @@ it('rechecks equal awards by original identity after filtering and keeps later o
   const [first, last] = within(section).getAllByRole('listitem');
   if (!first || !last) throw new Error('Expected both retained awards');
   const checkThird = within(last).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۳' });
-  const reversal = { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' };
+  const reversal = { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' };
   gateway.mockClear();
   gateway
-    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedStatement }))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedBreakdown }))
     .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversal }))
-    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedStatement }));
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedBreakdown }));
   fireEvent.click(checkThird);
   expect(checkThird).toBeDisabled();
   expect(await within(last).findByRole('status')).toHaveTextContent('امتیاز باقی‌مانده۱۲٬۳۴۵');
@@ -423,7 +428,7 @@ it('rechecks equal awards by original identity after filtering and keeps later o
     ['۲۴٬۶۹۰', '۰', '۲۴٬۶۹۰'],
     ['۱۲٬۳۴۵', '۰', '۱۲٬۳۴۵'],
     ['۱۲٬۳۴۵', '۰', '۱۲٬۳۴۵'],
-    ['۱۲٬۳۴۵', '−۱۲٬۳۴۵', '۰'],
+    ['۱۵٬۰۰۰', '−۲٬۶۵۵', '۱۲٬۳۴۵', '−۱۲٬۳۴۵', '۰'],
   ]);
   fireEvent.click(within(first).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۱' }));
   expect(await within(first).findByRole('status')).toHaveTextContent('امتیاز باقی‌مانده۱۲٬۳۴۵');
@@ -434,7 +439,7 @@ it('rechecks equal awards by original identity after filtering and keeps later o
   expect(mockRefresh).not.toHaveBeenCalled();
   expect(gateway.mock.calls).toHaveLength(3);
   gateway.mock.calls.forEach(([url, init], index) => {
-    expect(String(url)).toBe(issuanceUrl + '/statement');
+    expect(String(url)).toBe(issuanceUrl + '/breakdown');
     expect(init).toMatchObject({
       method: 'POST',
       cache: 'no-store',
@@ -518,7 +523,7 @@ it('refreshes a changed inline award on page two and retries from the same scope
   gateway.mockResolvedValueOnce(
     json({
       source: 'FIXTURE',
-      statement: { ...issuedStatement, compensationPoints: '-12345', remainingPoints: '0' },
+      statement: { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' },
     }),
   );
   fireEvent.click(recheck);
@@ -597,13 +602,13 @@ it('looks up a missing reference, award and subsequent compensation while histor
   if (!form) throw new Error('Missing issuance lookup form');
   const lookup = within(form);
   const typo = revoked.issuanceId.toUpperCase();
-  const award = { ...reversedStatement, compensationPoints: '0', remainingPoints: '2001' };
+  const award = { ...reversedBreakdown, compensationPoints: '0', remainingPoints: '2001' };
   gateway.mockClear();
   gateway
     .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }))
     .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: award }))
     .mockResolvedValueOnce(json({}, { status: 503 }))
-    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedStatement }));
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedBreakdown }));
 
   fireEvent.change(input, { target: { value: typo } });
   fireEvent.click(lookup.getByRole('button'));
@@ -633,7 +638,7 @@ it('looks up a missing reference, award and subsequent compensation while histor
   expect(mockRefresh).not.toHaveBeenCalled();
   expect(gateway).toHaveBeenCalledTimes(4);
   gateway.mock.calls.forEach(([url, init], index) => {
-    expect(String(url)).toBe(issuanceUrl + '/statement');
+    expect(String(url)).toBe(issuanceUrl + '/breakdown');
     expect(init).toMatchObject({
       method: 'POST',
       cache: 'no-store',
@@ -648,10 +653,102 @@ it('looks up a missing reference, award and subsequent compensation while histor
   view.rerender(await page(fixture, member('ORG-B'), 503));
   expect(screen.getByRole('textbox', field)).toHaveValue('');
   expect(screen.queryByRole('button', recheck)).toBeNull();
-  expect(view.container).not.toHaveTextContent('۲٬۰۰۱');
+  expect(view.container).not.toHaveTextContent(/۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱/);
 });
 
 const retryDetail = { name: 'دریافت دوبارهٔ جزئیات این صدور' };
+
+it('clears a mismatched cap, rechecks the same receipt and drops all evidence on a missing match', async () => {
+  const view = render(await page(empty));
+  const input = screen.getByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' });
+  const form = input.closest('form');
+  if (!form) throw new Error('Missing issuance lookup form');
+  const lookup = within(form);
+  const recheck = { name: 'بررسی دوبارهٔ امتیاز همین صدور' };
+  const award = { ...reversedBreakdown, compensationPoints: '0', remainingPoints: '2001' };
+  gateway.mockClear();
+  gateway
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: award }))
+    .mockResolvedValueOnce(
+      json({ source: 'FIXTURE', statement: { ...award, capReductionPoints: '2998' } }),
+    )
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedBreakdown }))
+    .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }));
+  fireEvent.change(input, { target: { value: revoked.issuanceId } });
+  fireEvent.click(lookup.getByRole('button'));
+  expect(await lookup.findByRole('status')).toHaveTextContent(/۵٬۰۰۰.*−۲٬۹۹۹.*۲٬۰۰۱.*۰.*۲٬۰۰۱/);
+  fireEvent.click(lookup.getByRole('button', recheck));
+  expect(await lookup.findByRole('alert')).toHaveTextContent('دوباره تلاش کنید');
+  expect(lookup.queryByRole('status')).toBeNull();
+  expect(form).not.toHaveTextContent(/۵٬۰۰۰|۲٬۹۹۹|۲٬۹۹۸|۲٬۰۰۱/);
+  expect(lookup.getByRole('link', retryDetail)).toBeVisible();
+  fireEvent.click(lookup.getByRole('button', recheck));
+  const result = await lookup.findByRole('status');
+  expect(result).toHaveTextContent(/۵٬۰۰۰.*−۲٬۹۹۹.*۲٬۰۰۱.*−۲٬۰۰۱.*۰/);
+  expect(result).toHaveTextContent('از آخرین بررسی موفق تغییر کرده است');
+  fireEvent.click(lookup.getByRole('button', recheck));
+  expect(await lookup.findByRole('alert')).toHaveTextContent('پیدا نشد');
+  expect(lookup.queryByRole('button', recheck)).toBeNull();
+  expect(lookup.queryByRole('link', retryDetail)).toBeNull();
+  expect(view.container.innerHTML).not.toMatch(
+    /۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱|آخرین بررسی موفق|private-revoked|recheckRef/,
+  );
+  expect(gateway).toHaveBeenCalledTimes(4);
+  for (const [url, init] of gateway.mock.calls) {
+    expect(String(url)).toBe(issuanceUrl + '/breakdown');
+    expect(init).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ issuanceId: revoked.issuanceId }),
+    });
+  }
+});
+
+it('hides the breakdown throughout a pending refresh into a new session', async () => {
+  const session = member();
+  const initial = await page(empty, session);
+  let finishRead!: (tree: React.JSX.Element) => void;
+  const next = new Promise<React.JSX.Element>((resolve) => {
+    finishRead = resolve;
+  });
+  // Keep the old page mounted while the router waits for the next server render.
+  function Portal(): React.JSX.Element {
+    const [requested, setRequested] = useState(false);
+    useEffect(() => {
+      mockRefresh.mockImplementationOnce(() => setRequested(true));
+    }, []);
+    return requested ? use(next) : initial;
+  }
+  const view = render(
+    <Suspense fallback={null}>
+      <Portal />
+    </Suspense>,
+  );
+  const field = { name: 'شناسهٔ صدور بیمه‌نامه' };
+  const input = screen.getByRole('textbox', field);
+  const recheck = { name: 'بررسی دوبارهٔ امتیاز همین صدور' };
+  gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedBreakdown }));
+  fireEvent.change(input, { target: { value: issued.issuanceId } });
+  fireEvent.click(screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' }));
+  expect(await screen.findByText('۱۵٬۰۰۰')).toBeVisible();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', button));
+  });
+  expect(await screen.findByText('در حال دریافت سابقهٔ صدور…')).toBeVisible();
+  expect(input).toHaveAttribute('readonly');
+  expect(screen.getByRole('button', recheck)).toBeDisabled();
+  expect(view.container.innerHTML).not.toMatch(/۱۵٬۰۰۰|۲٬۶۵۵|۱۲٬۳۴۵|private-active/);
+  const replacement = await page(empty, { ...session, issuedAt: session.issuedAt + 1 });
+  await act(async () => {
+    finishRead(replacement);
+    await next;
+  });
+  expect(screen.getByRole('textbox', field)).not.toHaveAttribute('readonly');
+  expect(screen.queryByRole('button', recheck)).toBeNull();
+  expect(view.container.innerHTML).not.toMatch(
+    /۱۵٬۰۰۰|۲٬۶۵۵|۱۲٬۳۴۵|private-active|آخرین دریافت موفق/,
+  );
+});
 
 async function clickDetailRetry(session: WebSession): Promise<URL> {
   const view = render(await page(empty, session));
@@ -690,14 +787,14 @@ function stubStatement(response: Response): void {
   const reads = gateway.getMockImplementation();
   if (!reads) throw new Error('Missing page reads');
   gateway.mockImplementation(async (path, init) =>
-    String(path) === issuanceUrl + '/statement' ? response : reads(path, init),
+    String(path) === issuanceUrl + '/breakdown' ? response : reads(path, init),
   );
 }
 
 it('navigates after a 503 to the same personal statement using only fresh reads', async () => {
   const session = member();
   const url = await clickDetailRetry(session);
-  stubStatement(json({ source: 'FIXTURE', statement: reversedStatement }));
+  stubStatement(json({ source: 'FIXTURE', statement: reversedBreakdown }));
   const searchParams = Promise.resolve(Object.fromEntries(url.searchParams));
   const detail = await RewardsPage({ searchParams });
   const result = render(detail).getByText('امتیاز آزمایشی این صدور').closest('[role="status"]');
@@ -706,7 +803,7 @@ it('navigates after a 503 to the same personal statement using only fresh reads'
   const statements = gateway.mock.calls.filter(([, init]) => init.method !== 'GET');
   expect(statements).toHaveLength(1);
   for (const [path, init] of statements) {
-    expect(String(path)).toBe(issuanceUrl + '/statement');
+    expect(String(path)).toBe(issuanceUrl + '/breakdown');
     expect(init).toMatchObject({
       method: 'POST',
       cache: 'no-store',
@@ -771,10 +868,12 @@ it('retries only the private statement without fetching history and clears it on
     expect(input).toHaveValue(revoked.issuanceId);
     expect(form.innerHTML).not.toContain(revoked.issuanceId);
 
-    gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedStatement }));
+    gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversedBreakdown }));
     fireEvent.click(lookup.getByRole('button', { name: 'تلاش دوباره' }));
     const result = await lookup.findByRole('status');
     expect(Array.from(result.querySelectorAll('dd'), (node) => node.textContent)).toEqual([
+      '۵٬۰۰۰',
+      '−۲٬۹۹۹',
       '۲٬۰۰۱',
       '−۲٬۰۰۱',
       '۰',
@@ -788,7 +887,7 @@ it('retries only the private statement without fetching history and clears it on
     fireEvent.click(lookup.getByRole('button'));
     expect(await lookup.findByRole('alert')).toHaveTextContent('تأیید نشد');
     expect(input).toHaveValue('');
-    expect(form.innerHTML).not.toMatch(/private-active|private-revoked|۲٬۰۰۱/);
+    expect(form.innerHTML).not.toMatch(/private-active|private-revoked|۵٬۰۰۰|۲٬۹۹۹|۲٬۰۰۱/);
     expect(
       gateway.mock.calls.map(([url, { method, cache, body }]) => [
         String(url),
@@ -798,7 +897,7 @@ it('retries only the private statement without fetching history and clears it on
       ]),
     ).toEqual(
       [revoked, revoked, issued].map(({ issuanceId }) => [
-        issuanceUrl + '/statement',
+        issuanceUrl + '/breakdown',
         'POST',
         'no-store',
         JSON.stringify({ issuanceId }),
@@ -811,16 +910,18 @@ it('retries only the private statement without fetching history and clears it on
   }
 });
 
-it.each(['result', 'draft', 'missing'])(
+it.each(['result', 'draft', 'missing', 'late result'])(
   'drops the private lookup %s when switching organizations',
   async (state) => {
     const view = render(await page(fixture));
     const field = { name: 'شناسهٔ صدور بیمه‌نامه' };
     const submit = { name: 'جست‌وجوی امتیاز صدور' };
     const reference = state === 'missing' ? issued.issuanceId.toUpperCase() : issued.issuanceId;
-    fireEvent.change(screen.getByRole('textbox', field), { target: { value: reference } });
+    const previous = screen.getByRole('textbox', field);
+    let finishLookup: (() => void) | undefined;
+    fireEvent.change(previous, { target: { value: reference } });
     if (state === 'result') {
-      gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedStatement }));
+      gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedBreakdown }));
       fireEvent.click(screen.getByRole('button', submit));
       expect(await screen.findByText('امتیاز آزمایشی این صدور')).toBeVisible();
     } else if (state === 'missing') {
@@ -828,6 +929,18 @@ it.each(['result', 'draft', 'missing'])(
       fireEvent.click(screen.getByRole('button', submit));
       expect(await screen.findByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
       expect(screen.getByRole('textbox', field)).toHaveValue(reference);
+    } else if (state === 'late result') {
+      gateway.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            finishLookup = () => resolve(json({ source: 'FIXTURE', statement: issuedBreakdown }));
+          }),
+      );
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', submit));
+      });
+      expect(finishLookup).toBeDefined();
+      expect(previous).toHaveAttribute('readonly');
     }
     view.rerender(await page(empty, member('ORG-B')));
     expect(screen.queryByText('امتیاز آزمایشی این صدور')).toBeNull();
@@ -838,7 +951,16 @@ it.each(['result', 'draft', 'missing'])(
     gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: null }));
     fireEvent.click(screen.getByRole('button', submit));
     expect(await screen.findByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
+    if (finishLookup) {
+      // The old action finishes after the new tenant has already received a miss.
+      await act(async () => {
+        finishLookup?.();
+      });
+      expect(previous).toHaveValue('');
+      expect(screen.getByText('این شناسه در سابقهٔ صدور شما پیدا نشد.')).toBeVisible();
+      expect(screen.queryByRole('button', { name: /بررسی دوبارهٔ امتیاز همین صدور/ })).toBeNull();
+    }
     expect(next).toHaveValue(issued.issuanceId);
-    expect(view.container.innerHTML).not.toMatch(/private-active|۱۲٬۳۴۵/);
+    expect(view.container.innerHTML).not.toMatch(/private-active|۱۵٬۰۰۰|۲٬۶۵۵|۱۲٬۳۴۵/);
   },
 );
