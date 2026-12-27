@@ -5,7 +5,7 @@ import { MAX_QUANTITY } from '@/lib/demand-commands';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { currentSession } from '@/server/current-session';
 import { submitDemand } from '@/server/demand-commands';
-import { callGateway } from '@/server/gateway';
+import { callGateway, GatewayRequestError } from '@/server/gateway';
 import type { WebSession } from '@/server/session';
 import { useUnresolvedStore } from '@/server/unresolved-request';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
@@ -105,6 +105,7 @@ const expired = {
 };
 const actionName = 'ثبت نیاز برای همین کالا';
 const backName = 'بازگشت به خرید تجمیعی';
+const retryName = 'تلاش دوباره برای خواندن نیاز';
 const source = { fromAggregation: open.id };
 const contribution: DemandRecord = {
   id: 'DMD_01J00000000000000000000001',
@@ -136,6 +137,14 @@ function saved(params: PageParams): Promise<React.JSX.Element> {
 
 function linkUrl(name: string): URL {
   return new URL(screen.getByRole('link', { name }).getAttribute('href')!, 'http://localhost');
+}
+
+function expectHiddenDemand(): void {
+  expect(screen.queryByText(contribution.note!)).toBeNull();
+  expect(screen.queryByText(open.productId)).toBeNull();
+  expect(screen.queryByText(/درخواست نیاز ثبت شد/)).toBeNull();
+  expect(screen.queryByRole('heading', { name: 'پس گرفتن نیاز' })).toBeNull();
+  expect(screen.queryByRole('link', { name: backName })).toBeNull();
 }
 
 function page(params = boundQuery(session, source)): Promise<React.JSX.Element> {
@@ -282,6 +291,167 @@ it.each([undefined, 'members+/=&page'])(
     expect(submitDemand).toHaveBeenCalledTimes(1);
   },
 );
+
+it.each(['unavailable', 'malformed'])(
+  'recovers the %s demand receipt with separate queue cursors and no second submission',
+  async (failure) => {
+    const list = { status: contribution.status, cursor: 'demands+/=&page' };
+    const origin = {
+      ...source,
+      fromStatus: 'OPEN',
+      fromListCursor: 'groups+/=&page',
+      fromContributions: '1',
+      fromCursor: 'members+/=&page',
+    };
+    const view = render(await page(boundQuery(session, origin)));
+    editQuantity('۱۲');
+    const data = new FormData(form());
+    data.set('note', contribution.note!);
+    jest.mocked(submitDemand).mockResolvedValueOnce({
+      kind: 'CREATED',
+      data: { id: contribution.id },
+      correlationId: 'submitted',
+    });
+    await expect(submitContributionRequest(IDLE_DEMAND_FORM, data)).rejects.toThrow('redirect');
+    const receipt = new URL(jest.mocked(redirect).mock.calls[0]![0], 'http://localhost');
+    const gateway = jest.mocked(callGateway).mockClear();
+    if (failure === 'unavailable') {
+      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'demand-read'));
+    } else {
+      gateway.mockResolvedValueOnce({
+        data: { ...contribution, quantity: 0 },
+        correlationId: 'demand-read',
+      });
+    }
+    view.rerender(
+      await saved({
+        ...Object.fromEntries(receipt.searchParams),
+        ...list,
+        [CSRF_FIELD]: 'private',
+        [SUBMISSION_FIELD]: 'key',
+        [REPLAY_FIELD]: 'held',
+        [CONTRIBUTION_FIELD]: 'token',
+        returnTo: '//foreign.test',
+        note: contribution.note!,
+      }),
+    );
+    expectHiddenDemand();
+    expect(screen.getByText('demand-read')).toBeTruthy();
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const retry = linkUrl(retryName);
+    expect(retry.origin).toBe(receipt.origin);
+    expect(retry.pathname).toBe(`/procurement/demands/${contribution.id}`);
+    expect(Object.fromEntries(retry.searchParams)).toEqual(
+      boundQuery(session, { ...list, ...origin }),
+    );
+
+    gateway.mockResolvedValueOnce({ data: contribution, correlationId: 'read-again' });
+    view.rerender(await saved(Object.fromEntries(retry.searchParams)));
+    expect(screen.getByText(contribution.note!)).toBeTruthy();
+    expect(screen.queryByText(/درخواست نیاز ثبت شد/)).toBeNull();
+    expect(screen.queryByRole('link', { name: retryName })).toBeNull();
+    const demands = linkUrl('بازگشت به فهرست نیازها');
+    expect(Object.fromEntries(demands.searchParams)).toEqual(boundQuery(session, list));
+    const back = linkUrl(backName);
+    expect(back.pathname).toBe(`/procurement/discovery/aggregations/${open.id}`);
+    expect(back.hash).toBe('#contributions');
+    expect(Object.fromEntries(back.searchParams)).toEqual(
+      boundQuery(session, {
+        status: origin.fromStatus,
+        listCursor: origin.fromListCursor,
+        contributions: '1',
+        cursor: origin.fromCursor,
+      }),
+    );
+    view.rerender(await detail(Object.fromEntries(back.searchParams)));
+    expect(fetchDemands).toHaveBeenLastCalledWith(session, {
+      aggregation: open,
+      cursor: origin.fromCursor,
+    });
+    expect(gateway.mock.calls.map(([request]) => [request.method ?? 'GET', request.path])).toEqual([
+      ['GET', `/v1/demand-requests/${contribution.id}`],
+      ['GET', `/v1/demand-requests/${contribution.id}`],
+      ['GET', `/v1/aggregations/${open.id}`],
+      ['GET', `/v1/aggregations/${open.id}`],
+    ]);
+    expect(submitDemand).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each([401, 403, 404, 'foreign'] as const)(
+  'hides demand details when retry returns %s',
+  async (failure) => {
+    const gateway = jest.mocked(callGateway);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'unavailable'));
+    const view = render(await saved(boundQuery(session, source)));
+    const retry = linkUrl(retryName);
+    gateway.mockClear();
+    if (failure === 'foreign') {
+      gateway.mockResolvedValueOnce({
+        data: { ...contribution, organizationId: 'ORG-B' },
+        correlationId: 'foreign',
+      });
+    } else {
+      gateway.mockRejectedValueOnce(new GatewayRequestError(failure, 'denied'));
+    }
+    view.rerender(await saved(Object.fromEntries(retry.searchParams)));
+    expectHiddenDemand();
+    expect(view.container.innerHTML).not.toContain(contribution.id);
+    expect(view.container.innerHTML).not.toContain(open.id);
+    expect(screen.queryByRole('link', { name: retryName })).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(submitDemand).not.toHaveBeenCalled();
+  },
+);
+
+it('drops invalid queue fields and rechecks the demand role on retry', async () => {
+  jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(408, 'timeout'));
+  render(
+    await saved(
+      boundQuery(session, {
+        ...source,
+        fromCursor: 'orphan',
+        status: ['SUBMITTED', 'WITHDRAWN'],
+        cursor: 'x'.repeat(513),
+        returnTo: '//foreign.test',
+      }),
+    ),
+  );
+  const retry = linkUrl(retryName);
+  expect(Object.fromEntries(retry.searchParams)).toEqual(boundQuery(session));
+  jest.mocked(currentSession).mockResolvedValue({
+    ...session,
+    accessToken: actingAccessToken('ORG-A', [], { sub: session.subject, rasta_uid: 'USR_1' }),
+  });
+  await expect(saved(Object.fromEntries(retry.searchParams))).rejects.toThrow('not found');
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(submitDemand).not.toHaveBeenCalled();
+});
+
+it.each(['..', 'DMD-1/withdraw'])('rejects unsafe demand path %s before reading', async (id) => {
+  render(
+    await DemandPage({
+      params: Promise.resolve({ id }),
+      searchParams: Promise.resolve(boundQuery(session, source)),
+    }),
+  );
+  expectHiddenDemand();
+  expect(screen.queryByRole('link', { name: retryName })).toBeNull();
+  expect(callGateway).not.toHaveBeenCalled();
+});
+
+it('binds a bare retry to its organization and rejects it before any read after a switch', async () => {
+  jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(429, 'limited'));
+  const view = render(await saved({}));
+  const retry = linkUrl(retryName);
+  expect(Object.fromEntries(retry.searchParams)).toEqual(boundQuery(session));
+  jest.mocked(currentSession).mockResolvedValue(buyer('ORG-B'));
+  view.rerender(await saved(Object.fromEntries(retry.searchParams)));
+  expectHiddenDemand();
+  expect(screen.queryByRole('link', { name: retryName })).toBeNull();
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(submitDemand).not.toHaveBeenCalled();
+});
 
 it.each([
   ['expired window', expired],

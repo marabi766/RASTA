@@ -3,8 +3,10 @@ import { notFound, redirect } from 'next/navigation';
 import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { DEMAND_NOTICES, isDemandStatus } from '@/lib/demand-commands';
 import { FLASH_PARAM } from '@/lib/form-fields';
+import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { discoveryViews, procurementEnabled } from '@/server/rfq-capability';
+import { discoveryCursorSchema } from '@/server/rfq-links';
 import { fetchAggregation, fetchDemand, fetchDemandAggregation } from '@/server/demands';
 import { mintWithdrawal } from '@/server/demand-withdrawal';
 import { readFlash } from '@/server/flash';
@@ -24,6 +26,8 @@ import { DemandDetailScreen } from './DemandDetailScreen';
  * and its window is checked separately in `server/demands.ts`.
  */
 export const dynamic = 'force-dynamic';
+const DEMAND_PATH_SEGMENT = /^[A-Za-z0-9_-]+$/u;
+const RETRYABLE_READ_STATUSES = new Set([408, 429]);
 
 export default async function DemandPage({
   params,
@@ -43,19 +47,35 @@ export default async function DemandPage({
   const { kind, params: query } = await pageParamsWithContext(session, searchParams);
   const context = pageContext(session);
   const status = typeof query.status === 'string' ? query.status.trim() : undefined;
-  const cursor = typeof query.cursor === 'string' ? query.cursor.trim() || undefined : undefined;
-  const backHref = demandsHref({
-    context,
+  const cursor = typeof query.cursor === 'string' ? query.cursor.trim() : undefined;
+  const list = {
     status: isDemandStatus(status) ? status : undefined,
-    cursor,
-  });
+    cursor: discoveryCursorSchema.safeParse(cursor).data,
+  };
+  const backHref = demandsHref({ context, ...list });
 
   const result =
-    kind === 'rejected' ? ({ kind: 'NOT_FOUND' } as const) : await fetchDemand(session, id);
+    kind === 'rejected' || !DEMAND_PATH_SEGMENT.test(id)
+      ? ({ kind: 'NOT_FOUND' } as const)
+      : await fetchDemand(session, id);
   const aggregation =
     result.kind === 'OK' ? await fetchDemandAggregation(session, result.data) : null;
   // The service chooses the window on write. The original window is only a way back.
   const origin = contributionOrigin.safeParse(query).data;
+  // Repeat only the scoped GET, even on a bare path. Never carry a flash or form fields.
+  const canRetry =
+    result.kind === 'MALFORMED' ||
+    (result.kind === 'UNAVAILABLE' &&
+      (RETRYABLE_READ_STATUSES.has(result.status) ||
+        (result.status >= 500 && result.status < 600)));
+  const retryHref = canRetry
+    ? contextHref(
+        context,
+        `/procurement/demands/${encodeURIComponent(id)}`,
+        { ...list, ...origin },
+        { bindPath: true },
+      )
+    : undefined;
   const different =
     origin && result.kind === 'OK' && origin.fromAggregation !== result.data.aggregationId;
   const source = different ? await fetchAggregation(session, origin.fromAggregation) : aggregation;
@@ -100,6 +120,7 @@ export default async function DemandPage({
         <DemandDetailScreen
           context={context}
           result={result}
+          retryHref={retryHref}
           aggregation={aggregation}
           withdrawal={
             result.kind === 'OK' && aggregation?.kind === 'OK'
