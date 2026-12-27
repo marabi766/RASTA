@@ -1279,6 +1279,17 @@ async function prepareHeldWallet(): Promise<number> {
   return requests.length;
 }
 
+// Each read mints a release token with a second-based expiry. Compare full
+// snapshots at the same instant without freezing page navigation.
+async function readHeldSnapshot(readAt: number): ReturnType<typeof restoreTopUp> {
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(readAt);
+  try {
+    return await restoreTopUp(session(), wallet.id);
+  } finally {
+    clock.mockRestore();
+  }
+}
+
 const retryDisclosure = 'تلاش دوباره برای دریافت اطلاعات روش پرداخت';
 const paymentActions = /name="amountMinor"|رها کردن و ثبت درخواست تازه/;
 const exactRecheckLabel = 'بررسی دوبارهٔ وضعیت همین پرداخت';
@@ -1382,7 +1393,8 @@ it('does not trust an ID posted back with a duplicate attempt or submit the paym
 
 it('recovers a delayed reference from the hold and rechecks the exact off-page payment read-only', async () => {
   const before = await prepareHeldWallet();
-  const original = await restoreTopUp(session(), wallet.id);
+  const readAt = Date.now();
+  const original = await readHeldSnapshot(readAt);
   expect(original.kind).toBe('HELD');
   const ctx = pageContext(session());
   items = [{ ...pending, id: 'PAY-B' }];
@@ -1413,7 +1425,7 @@ it('recovers a delayed reference from the hold and rechecks the exact off-page p
   expect(captured).not.toContain(payment.providerReference);
   expect(captured).toContain('رها کردن و ثبت درخواست تازه');
   expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/' + exactId));
-  expect(await restoreTopUp(session(), wallet.id)).toEqual(original);
+  expect(await readHeldSnapshot(readAt)).toEqual(original);
   expectReadOnlyRequests(requests.slice(before));
   expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
 });
@@ -2343,18 +2355,8 @@ describe('payment history round trip through the original posting', () => {
 
 it('returns from an older uncertain payment to the preceding live page without another top-up', async () => {
   const before = await prepareHeldWallet();
-  // Each read mints a release token with a second-based expiry. Compare the
-  // complete snapshots at the same instant without freezing page navigation.
   const readAt = Date.now();
-  async function readHeldSnapshot() {
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(readAt);
-    try {
-      return await restoreTopUp(session(), wallet.id);
-    } finally {
-      clock.mockRestore();
-    }
-  }
-  const held = await readHeldSnapshot();
+  const held = await readHeldSnapshot(readAt);
   expect(held.kind).toBe('HELD');
   const query = {
     ctx: pageContext(session()),
@@ -2417,7 +2419,7 @@ it('returns from an older uncertain payment to the preceding live page without a
   ]);
   expect(detailReads()).toEqual(Array(4).fill('/v1/payment-intents/PAY-A'));
   expect(creditReads()).toEqual(Array(3).fill('/v1/transactions/TXN-A'));
-  expect(await readHeldSnapshot()).toEqual(held);
+  expect(await readHeldSnapshot(readAt)).toEqual(held);
   expectReadOnlyRequests(requests.slice(before));
   expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
 });
