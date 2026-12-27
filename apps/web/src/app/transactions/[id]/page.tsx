@@ -1,8 +1,8 @@
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 
-import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
-import { walletFilters } from '@/app/wallet/transaction-navigation';
+import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { paymentReturnLink, walletFilters } from '@/app/wallet/transaction-navigation';
 import { contextHref } from '@/lib/page-context';
 import { readSettlementEvidence } from '@/server/settlement-evidence';
 import { FLASH_PARAM } from '@/lib/form-fields';
@@ -64,13 +64,17 @@ export default async function TransactionPage({
 
   const context = pageContext(session);
   const filters = query.from === 'wallet' ? walletFilters(query) : undefined;
-  const backHref = contextHref(context, '/wallet', filters);
+  const payment =
+    filters && query.paymentReturn !== undefined
+      ? paymentReturnLink(session, context, id, filters, query.paymentReturn, result)
+      : undefined;
   // Keep the retry tagged even for a bare detail URL. Never replay a flash or arbitrary query.
   const retryHref =
     result.kind === 'UNAVAILABLE'
       ? contextHref(context, `/transactions/${encodeURIComponent(id)}`, {
           from: filters ? 'wallet' : 'transaction',
           ...filters,
+          paymentReturn: payment?.retry,
         })
       : undefined;
 
@@ -100,14 +104,14 @@ export default async function TransactionPage({
       sessionMaxAgeSeconds={webServerEnv().WEB_SESSION_MAX_AGE_SECONDS}
       notice={notice}
     />,
-    backHref,
+    payment ?? { href: contextHref(context, '/wallet', filters) },
   );
 }
 
 function renderTransactionPage(
   session: WebSession,
   detail: ReactElement | null,
-  backHref = '/wallet',
+  back: { href: string; selected?: boolean; retry?: string } = { href: '/wallet' },
 ): ReactElement {
   return (
     <AppShell
@@ -128,9 +132,16 @@ function renderTransactionPage(
             : 'این پیوند برای سازمان فعلی معتبر نیست. تراکنش را از فهرست تراکنش‌های کیف پول باز کنید.'
         }
       />
-      <div className="mt-2">
-        <ButtonLink href={backHref} tone="quiet">
-          بازگشت به کیف پول و تراکنش‌ها
+      <div className="mt-2" dir="rtl">
+        {back.selected === false && !back.retry && (
+          <Alert>پیوند بازگشت به پرداخت معتبر نیست. پرداخت را دوباره از سوابق انتخاب کنید.</Alert>
+        )}
+        <ButtonLink href={back.href} tone="quiet" referrerPolicy="no-referrer">
+          {back.selected === undefined
+            ? 'بازگشت به کیف پول و تراکنش‌ها'
+            : back.selected
+              ? 'بازگشت به همین پرداخت'
+              : 'بازگشت به سوابق پرداخت'}
         </ButtonLink>
       </div>
       {detail ? <div className="mt-4">{detail}</div> : null}

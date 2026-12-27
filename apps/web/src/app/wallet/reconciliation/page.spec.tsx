@@ -8,6 +8,7 @@ import type { WebSession } from '@/server/session';
 import { useUnresolvedStore } from '@/server/unresolved-request';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import { actingAccessToken } from '@/test/session-token';
+import TransactionPage from '../../transactions/[id]/page';
 import WalletPage from '../page';
 import { refreshRequeueStatus, submitProposal, submitRejection, submitRequeue } from './actions';
 import ReconciliationPage from './page';
@@ -1463,10 +1464,27 @@ describe('payment from a reconciliation case', () => {
     expect(refreshFields(opened, 'به‌روزرسانی وضعیت')).toEqual({ ...link, paymentRefresh: 'true' });
     expect(follow(opened, 'بستن جزئیات سند برگشت', '/wallet#payment-history')).toEqual(target);
 
-    // Queue membership must still hold when an existing link is opened again.
+    const posting = follow(
+      opened,
+      'مشاهدهٔ تراکنش اصلی افزایش موجودی',
+      `/transactions/${payment.transactionId}`,
+    );
+    expect(Object.keys(posting).sort()).toEqual(['ctx', 'from', 'paymentReturn']);
+    const page = await TransactionPage({
+      params: Promise.resolve({ id: payment.transactionId }),
+      searchParams: Promise.resolve(posting),
+    });
+    const returned = follow(
+      renderToStaticMarkup((page.props as { children: React.ReactNode }).children),
+      'بازگشت به همین پرداخت',
+      '/wallet#payment-reversal',
+    );
+    expect(returned).toEqual(link);
+
+    // Queue membership must still hold on return from the posting.
     reviewResponse = empty;
     const count = walletReads.length;
-    const stale = await wallet(link);
+    const stale = await wallet(returned);
     expect(stale).not.toMatch(/id="payment-reversal"|PAY-|TXN-A|بازپرداخت تکمیل شد/);
     expect(walletReads.slice(count).map(({ url }) => url.pathname)).not.toContain(paymentPath);
   });
