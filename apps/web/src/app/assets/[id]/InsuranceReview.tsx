@@ -226,7 +226,10 @@ type PreviousTerms = Pick<
   Extract<InsuranceReviewState, { kind: 'REVIEWED' }>,
   'sample' | 'window' | 'offer'
 >;
-type RefreshedComparison = { previous: PreviousTerms; result: ComparisonState };
+type OfferPair = Record<keyof Labels, OfferAmounts>;
+// Only display data survives a failed read. A snapshot can never authorize a review.
+type ComparisonSnapshot = PreviousTerms & { history?: OfferPair | { updated: OfferAmounts } };
+type RefreshedComparison = { previous: ComparisonSnapshot; result: ComparisonState };
 
 function displayedTerms({ sample, window, offer }: PreviousTerms): PreviousTerms {
   return { sample, window, offer };
@@ -538,6 +541,7 @@ function OfferCeilings({
         {active &&
           premium !== null &&
           deductible !== null &&
+          (matches.length > 0 || excesses.length > 0) &&
           (matches.length
             ? `پیشنهادهای مطابق با سقف‌ها متعلق به ${matches.map((id) => samples[id]).join(' و ')} است.`
             : 'هیچ‌یک از پیشنهادهای موجود با سقف‌های واردشده مطابقت ندارد.')}
@@ -664,7 +668,7 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
 
 function ScopedReview(props: ReviewProps): ReactElement {
   const [refreshed, setRefreshed] = useState<RefreshedComparison>();
-  const [loading, setLoading] = useState<PreviousTerms>();
+  const [loading, setLoading] = useState<ComparisonSnapshot>();
   // Remount the action even when discarding a default offer with no explicit selection.
   const [selection, select] = useReducer(
     (current: Selection, change: SelectionChange): Selection => {
@@ -690,7 +694,7 @@ function ScopedReview(props: ReviewProps): ReactElement {
       returnedFromReceipt: false,
     },
   );
-  async function refreshOffers(previous: PreviousTerms): Promise<void> {
+  async function refreshOffers(previous: ComparisonSnapshot): Promise<void> {
     const { assetId, renewalPolicyId, csrfToken, recoveryKey } = props.review;
     if (!isReference(recoveryKey) || loading) return;
     // Remount for a status check if a request appeared since the review opened.
@@ -702,7 +706,10 @@ function ScopedReview(props: ReviewProps): ReactElement {
     form.set(CSRF_FIELD, csrfToken);
     try {
       const result = await refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
-      setRefreshed({ previous, result });
+      setRefreshed({
+        previous: result.kind === 'COMPARISON' ? displayedTerms(previous) : previous,
+        result,
+      });
     } catch {
       setRefreshed({ previous, result: { kind: 'UNAVAILABLE' } });
     } finally {
@@ -715,8 +722,9 @@ function ScopedReview(props: ReviewProps): ReactElement {
   // Invalidate a copied ceiling without remounting a pending review or a recovered receipt.
   const { limits } = selection;
   const recordedPremium =
-    (fresh?.current ?? props.source ?? props.review.preview?.current)?.premiumMinor ?? null;
-  if (limits?.fromPolicy && limits.premium !== recordedPremium) {
+    (refreshed ? fresh?.current : (props.source ?? props.review.preview?.current))?.premiumMinor ??
+    null;
+  if (limits?.fromPolicy && (!refreshed || fresh) && limits.premium !== recordedPremium) {
     select({ premium: '', deductible: limits.deductible });
   }
   if (loading)
@@ -1084,38 +1092,84 @@ const DATE_CHANGE_LABEL = {
   both: 'تاریخ شروع و پایان پوشش تغییر کرده است.',
 };
 
+function sameAmounts(first: OfferAmounts, second: OfferAmounts): boolean {
+  return (
+    first.premiumMinor === second.premiumMinor && first.deductibleMinor === second.deductibleMinor
+  );
+}
+
+function comparableOffer(quote: Quote, terms: PreviousTerms): OfferAmounts | undefined {
+  const selected = quote.offers[terms.sample];
+  if (
+    selected.status !== 'AVAILABLE' ||
+    quote.window.coverage !== terms.window.coverage ||
+    coverageDateChange(quote.window, terms.window) !== null
+  )
+    return;
+  return selected;
+}
+
+function matchesQuote(quote: Quote, terms: PreviousTerms): boolean {
+  const selected = comparableOffer(quote, terms);
+  return !!selected && sameAmounts(selected, terms.offer);
+}
+
+function offerPair(quote: Quote, reviewed?: PreviousTerms): OfferPair | undefined {
+  const { sampleA, sampleB } = quote.offers;
+  if (sampleA.status !== 'AVAILABLE' || sampleB.status !== 'AVAILABLE') return;
+  if (reviewed && !matchesQuote(quote, reviewed)) return;
+  return { sampleA, sampleB };
+}
+
 function PreviousComparison({
   previous,
   samples,
   result,
 }: {
-  previous: PreviousTerms;
+  previous: ComparisonSnapshot;
   samples: Labels;
   result?: ComparisonState;
 }): ReactElement {
   const fresh = result?.kind === 'COMPARISON' ? result.quote : undefined;
-  const sameSample = fresh?.offers[previous.sample];
   const shifted = fresh && coverageDateChange(previous.window, fresh.window);
   const changedCoverage = fresh && previous.window.coverage !== fresh.window.coverage;
   const label = samples[previous.sample];
+  const { history } = previous;
+  const updated = history && 'updated' in history ? history.updated : undefined;
+  const compared = updated ?? (fresh && !fresh.coverageOverlap && comparableOffer(fresh, previous));
+  const stale = result?.kind === 'REFUSED' || result?.kind === 'UNAVAILABLE';
   return (
     <section
       aria-label="مقایسه با انتخاب قبلی"
       className="flex flex-col gap-2 rounded-lg border border-border p-3 text-sm"
     >
       <h4 className="font-medium">انتخاب قبلی شما از {label}، فقط برای مقایسه</h4>
+      {stale && (
+        <Alert tone="warning">
+          این مقایسه به‌روز نیست. برای تأیید شبیه‌سازی، پیشنهادهای تازه را دریافت کنید و پیشنهاد
+          مورد نظر را دوباره انتخاب و بررسی کنید.
+        </Alert>
+      )}
       <p>
         {policyCoverageLabel(previous.window.coverage)} <CoveragePeriod period={previous.window} />
       </p>
-      {sameSample?.status === 'AVAILABLE' &&
-      !shifted &&
-      !changedCoverage &&
-      !fresh?.coverageOverlap ? (
+      {history && 'sampleA' in history ? (
+        <OfferPairTable pair={history} samples={samples} historical />
+      ) : compared ? (
         <OfferAmountTable
-          caption={`مقایسهٔ انتخاب قبلی با پیشنهاد تازهٔ ${label} در همان دورهٔ پوشش`}
-          headings={['مورد', 'انتخاب قبلی', 'پیشنهاد تازه', 'تفاوت']}
+          caption={
+            updated
+              ? `تغییر مبالغ در مقایسهٔ قبلی ${label}`
+              : `مقایسهٔ انتخاب قبلی با پیشنهاد تازهٔ ${label} در همان دورهٔ پوشش`
+          }
+          headings={[
+            'مورد',
+            'انتخاب قبلی',
+            updated ? 'آخرین مبلغ مشاهده‌شده' : 'پیشنهاد تازه',
+            'تفاوت',
+          ]}
           first={previous.offer}
-          second={sameSample}
+          second={compared}
           difference={priceDifference}
         />
       ) : (
@@ -1170,8 +1224,37 @@ function currentDifference(first: string, second: string): string {
   return `${formatMoney(delta < 0n ? -delta : delta)} ${delta < 0n ? 'کمتر' : 'بیشتر'}`;
 }
 
+function OfferPairTable({
+  pair,
+  samples,
+  historical = false,
+}: {
+  pair: OfferPair;
+  samples: Labels;
+  historical?: boolean;
+}): ReactElement {
+  return (
+    <OfferAmountTable
+      caption={
+        historical
+          ? 'حق بیمه و فرانشیز دو پیشنهاد در مقایسهٔ قبلی'
+          : 'حق بیمه و فرانشیز دو پیشنهاد در همین دورهٔ پوشش'
+      }
+      headings={[
+        'مورد',
+        samples.sampleA,
+        samples.sampleB,
+        `تفاوت ${samples.sampleA} نسبت به ${samples.sampleB}`,
+      ]}
+      first={pair.sampleA}
+      second={pair.sampleB}
+      difference={currentDifference}
+    />
+  );
+}
+
 function CurrentOfferComparison({
-  quote: { window, offers },
+  quote,
   samples,
   reviewed,
   onSelect,
@@ -1183,19 +1266,9 @@ function CurrentOfferComparison({
 }): ReactElement | null {
   const [open, setOpen] = useState(false);
   // Both samples belong to one quote window. Never mix a new pair with stale reviewed terms.
-  const { sampleA, sampleB } = offers;
-  if (sampleA.status !== 'AVAILABLE' || sampleB.status !== 'AVAILABLE') return null;
-  if (reviewed) {
-    const selected = offers[reviewed.sample];
-    if (
-      selected.status !== 'AVAILABLE' ||
-      window.coverage !== reviewed.window.coverage ||
-      coverageDateChange(window, reviewed.window) !== null ||
-      selected.premiumMinor !== reviewed.offer.premiumMinor ||
-      selected.deductibleMinor !== reviewed.offer.deductibleMinor
-    )
-      return null;
-  }
+  const pair = offerPair(quote, reviewed);
+  if (!pair) return null;
+  const { window } = quote;
   return (
     <details
       className="min-w-0 rounded-lg border border-border p-3 text-sm"
@@ -1207,18 +1280,7 @@ function CurrentOfferComparison({
           <p>
             {policyCoverageLabel(window.coverage)} <CoveragePeriod period={window} />
           </p>
-          <OfferAmountTable
-            caption="حق بیمه و فرانشیز دو پیشنهاد در همین دورهٔ پوشش"
-            headings={[
-              'مورد',
-              samples.sampleA,
-              samples.sampleB,
-              `تفاوت ${samples.sampleA} نسبت به ${samples.sampleB}`,
-            ]}
-            first={sampleA}
-            second={sampleB}
-            difference={currentDifference}
-          />
+          <OfferPairTable pair={pair} samples={samples} />
           <p className="text-content-muted">
             یکسان بودن دوره به معنی یکسان بودن شرایط پوشش نیست. پس از انتخاب، شرایط پیشنهاد را
             دوباره بررسی کنید. شبیه‌سازی به تأیید جداگانهٔ شما نیاز دارد.
@@ -2006,6 +2068,7 @@ async function submitWithRecovery(
   review: InsuranceReviewForm,
   slot: string | undefined,
   isActive: () => boolean,
+  refreshedQuote: Quote | undefined,
   previous: LocalState,
   form: FormData,
 ): Promise<LocalState> {
@@ -2023,8 +2086,12 @@ async function submitWithRecovery(
       return { kind: 'UNAVAILABLE' };
     try {
       const result = await submit();
-      if (result.kind === 'REVIEWED' && result.sample === sample)
+      if (result.kind === 'REVIEWED' && result.sample === sample) {
+        // A refreshed selection must still match the amounts and period the buyer chose.
+        if (refreshedQuote && !matchesQuote(refreshedQuote, result))
+          return { kind: 'CHANGED', failedSample: sample };
         return restart ? { ...result, restarted: true } : result;
+      }
       if (result.kind === 'REFUSED') return result;
       if (result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE') {
         if (previous.kind === 'REVIEWED' && previous.sample === sample)
@@ -2137,7 +2204,7 @@ function OfferReview({
 }: ReviewProps &
   Selection & {
     refreshed: RefreshedComparison | undefined;
-    refreshOffers: (previous: PreviousTerms) => Promise<void>;
+    refreshOffers: (previous: ComparisonSnapshot) => Promise<void>;
     recordedPremium: string | null;
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
@@ -2146,8 +2213,10 @@ function OfferReview({
   const [initial] = useState(() => restore(slot));
   const [recovering, setRecovering] = useState(false);
   const isActive = useReceiptScopeActive();
+  const refreshedQuote =
+    refreshed?.result.kind === 'COMPARISON' ? refreshed.result.quote : undefined;
   const [state, action, pending] = useActionState(
-    submitWithRecovery.bind(null, review, slot, isActive),
+    submitWithRecovery.bind(null, review, slot, isActive, refreshedQuote),
     initial,
   );
   const groupId = useId();
@@ -2251,14 +2320,26 @@ function OfferReview({
   const expired = state.kind === 'CHANGED' || state.kind === 'UNAVAILABLE' ? state : undefined;
   const failed = expired?.failedSample;
   const priorOffer = failed && quote?.offers[failed];
-  const previous = reviewed
+  const previous: ComparisonSnapshot | undefined = reviewed
     ? displayedTerms(state)
     : (expired?.previousTerms ??
-      refreshed?.previous ??
       (failed && quote && priorOffer?.status === 'AVAILABLE'
         ? { sample: failed, window: quote.window, offer: priorOffer }
-        : undefined));
+        : refreshed?.previous));
   const choosing = state.kind === 'IDLE' || canReopen || state.kind === 'REVIEW_RETRY';
+  function snapshot(terms: ComparisonSnapshot): ComparisonSnapshot {
+    if (!quote) return terms;
+    const change = expired?.kind === 'CHANGED' ? expired.repricing : undefined;
+    if (change?.sample === terms.sample && sameAmounts(change.original, terms.offer))
+      return { ...terms, history: { updated: change.fresh } };
+    if (choosing && refreshedQuote && !refreshedQuote.coverageOverlap) {
+      const selected = comparableOffer(refreshedQuote, terms);
+      if (selected && !sameAmounts(selected, terms.offer))
+        return { ...terms, history: { updated: selected } };
+    }
+    const pair = !restarted && choices.length === SAMPLES.length && offerPair(quote, terms);
+    return pair ? { ...terms, history: pair } : terms;
+  }
   // A changed scope without verified repricing must discard the previous terms.
   const needsFreshPage =
     expired?.kind === 'CHANGED' && expired.comparisonHref && !expired.repricing;
@@ -2281,7 +2362,7 @@ function OfferReview({
         {expired && (expired.kind !== 'CHANGED' || !expired.repricing) && (
           <PreviousComparison previous={previous} samples={samples} />
         )}
-        <Button type="button" tone="secondary" onClick={() => refreshOffers(previous)}>
+        <Button type="button" tone="secondary" onClick={() => refreshOffers(snapshot(previous))}>
           دریافت پیشنهادهای تازه برای مقایسه
         </Button>
       </div>
