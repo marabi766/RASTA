@@ -25,6 +25,9 @@ import { PurchasePostingFixtureStore } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import type { ReversalReader } from './purchase-reversal-simulation';
 
+/** A fixed historical cutoff or a synchronous clock supplied by the local worker. */
+export type IssuanceEvaluationTime = Date | (() => Date);
+
 type PostingChange = { expected: string | null; record: string | null };
 type PendingChange =
   | { replacePending?: string; clearPending?: never }
@@ -200,11 +203,11 @@ export class RewardFixtureJournal {
     }
   }
 
-  /** Rebuild privately with the caller's owner and cutoff, even after acknowledgement. */
+  /** Pin one instant for the entire restoration, including all retained revocations. */
   restoreIssuances(
     scope: unknown,
     owner: IssuancePostingFixtureStore['owner'],
-    asOf: Date,
+    asOf: IssuanceEvaluationTime,
     resolveFixture?: ConstructorParameters<typeof IssuancePostingFixtureStore>[1],
   ): IssuancePostingFixtureStore | null {
     try {
@@ -212,6 +215,9 @@ export class RewardFixtureJournal {
       const profile = this.env.RASTA_PROVINCE_PROFILE;
       if (!tenant || !this.#allowed(tenant.organizationId) || !moduleSelected(profile, 'insurance'))
         return null;
+      const instant = typeof asOf === 'function' ? asOf() : asOf;
+      const cutoff = z.date().safeParse(instant).data?.getTime();
+      if (cutoff === undefined) return null;
       const record = this.store.readIssuances(tenant.organizationId);
       if (!record) return null;
       const saved = completedIssuances.safeParse(decode(record)).data;
@@ -220,7 +226,7 @@ export class RewardFixtureJournal {
         owner,
         tenant,
         saved.checkpoint,
-        asOf,
+        new Date(cutoff),
         resolveFixture,
       );
       return restored?.matchesProvince(profile.provinceId) ? restored : null;

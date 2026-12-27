@@ -44,7 +44,11 @@ import {
   legacyCreateRewardRuleSchema,
   type UpdateRewardRuleDto,
 } from './dto';
-import { RewardFixtureJournal, type PendingFixtureStore } from './fixture-journal';
+import {
+  type IssuanceEvaluationTime,
+  type PendingFixtureStore,
+  RewardFixtureJournal,
+} from './fixture-journal';
 import { RewardFixtureRecovery } from './fixture-recovery';
 import { createPendingFixtureDirectory, openPendingFixtureStore } from './fixture-store';
 import {
@@ -451,7 +455,7 @@ describe('personal statements from restored posting fixtures', () => {
 
   function restore(
     store: PendingFixtureStore = open(),
-    asOf = fixtureCutoff,
+    asOf: IssuanceEvaluationTime = fixtureCutoff,
     order: (typeof registrations)[number] = 'together',
   ): {
     query: jest.Mock;
@@ -545,7 +549,7 @@ describe('personal statements from restored posting fixtures', () => {
     await next.post(issuancePath).send({ issuanceId }).expect(200, award.body);
   });
 
-  it.each(registrations)('shows peer compensation exactly once (%s)', async (order) => {
+  it.each(registrations)('shows peer compensation exactly once when due (%s)', async (order) => {
     await drain('ACTIVE');
     await startReader();
     const store = open();
@@ -553,7 +557,11 @@ describe('personal statements from restored posting fixtures', () => {
       jest.spyOn(store, method),
     );
     const pending = jest.spyOn(store, 'read');
-    const { query, readIssuance } = restore(store, fixtureCutoff, order);
+    const revokedAt = new Date('2026-04-01T00:00:00Z');
+    let instant = new Date(revokedAt.getTime() - 1);
+    const clock = jest.fn(() => instant);
+    const { query, readIssuance } = restore(store, clock, order);
+    expect(clock).not.toHaveBeenCalled();
     const owner = harness.api('fixture-owner');
     const readOwner = async () => ({
       purchase: (await owner.post(purchasePath).send({ orderId }).expect(200)).body,
@@ -573,6 +581,7 @@ describe('personal statements from restored posting fixtures', () => {
         summary: activeIssuance,
       },
     });
+    expect(clock).toHaveBeenCalledTimes(2);
     const compensated = {
       purchase: { source: 'FIXTURE', statement: purchase },
       orders: { source: 'FIXTURE', items: [{ orderId, ...purchase }] },
@@ -584,9 +593,15 @@ describe('personal statements from restored posting fixtures', () => {
       },
     };
     await scanSavedAwards();
+    // The peer has persisted a cancellation one millisecond ahead of this worker.
+    await owner.post(issuancePath).send({ issuanceId }).expect(403);
+    await owner.get(issuanceHistory).expect(403);
+    expect(clock).toHaveBeenCalledTimes(4);
+    instant = revokedAt;
     expect(await readOwner()).toEqual(compensated);
     await scanSavedAwards();
     expect(await readOwner()).toEqual(compensated);
+    expect(clock).toHaveBeenCalledTimes(8);
     for (const write of mutations) expect(write).not.toHaveBeenCalled();
     expect(pending).not.toHaveBeenCalled();
     expect(query).not.toHaveBeenCalled();
@@ -595,6 +610,39 @@ describe('personal statements from restored posting fixtures', () => {
     expect(harness.db.$transaction).not.toHaveBeenCalled();
     expect(harness.run).not.toHaveBeenCalled();
     expect(harness.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('pins the sampled time before reading the journal and refuses later clock failures', async () => {
+    await drain();
+    await startReader();
+    const store = open();
+    const instant = new Date(fixtureCutoff);
+    const clock = jest.fn(() => instant);
+    const read = store.readIssuances.bind(store);
+    const reads = jest.spyOn(store, 'readIssuances').mockImplementationOnce((organizationId) => {
+      instant.setTime(NaN);
+      return read(organizationId);
+    });
+    restore(store, clock);
+    const user = harness.api('fixture-owner');
+    const expected = { source: 'FIXTURE', statement: issuance };
+    await user.post(issuancePath).send({ issuanceId }).expect(200, expected);
+
+    const invalid = await user.post(issuancePath).send({ issuanceId }).expect(403);
+    const privateText = 'private-clock-failure';
+    clock.mockImplementationOnce(() => {
+      throw new Error(privateText);
+    });
+    const unavailable = await user.get(issuanceHistory).expect(403);
+    for (const response of [invalid, unavailable]) {
+      expectNotDisclosed(response.body, [privateText, issuanceId, fixtureOrg, fixtureUser]);
+    }
+    await user.post(purchasePath).send({ orderId }).expect(200);
+    expect(reads).toHaveBeenCalledTimes(1);
+    instant.setTime(fixtureCutoff.getTime());
+    await user.post(issuancePath).send({ issuanceId }).expect(200, expected);
+    expect(clock).toHaveBeenCalledTimes(4);
+    expect(reads).toHaveBeenCalledTimes(2);
   });
 
   it('keeps the registered cutoff when a peer saves a later revocation', async () => {
@@ -685,15 +733,41 @@ describe('personal statements from restored posting fixtures', () => {
       profile: { ...fixtureEnv.RASTA_PROVINCE_PROFILE, modules },
       readIssuance: jest.fn(),
     };
-    register(store, { issuances: { owner, asOf: fixtureCutoff } });
+    const clock = jest.fn(() => fixtureCutoff);
+    register(store, { issuances: { owner, asOf: clock } });
     register(store, { purchases: { $queryRaw: jest.fn() } });
     modules.push('inventory');
     const user = harness.api('fixture-owner');
     await user.post(issuancePath).send({ issuanceId }).expect(403);
     await user.get(issuanceHistory).expect(403);
     expect(issuances).not.toHaveBeenCalled();
+    expect(clock).not.toHaveBeenCalled();
     await user.post(purchasePath).send({ orderId }).expect(200);
   });
+
+  it.each(['owner', 'reader'])(
+    'rejects a replaced %s during clock evaluation even with the same profile',
+    async (change) => {
+      await drain();
+      await startReader();
+      const clock = jest.fn(() => fixtureCutoff);
+      const readIssuance = jest.fn();
+      const owner = { profile: enabled, readIssuance };
+      const issuances = { owner, asOf: clock };
+      register(open(), { issuances });
+      clock.mockImplementationOnce(() => {
+        if (change === 'owner') issuances.owner = { ...owner };
+        else owner.readIssuance = jest.fn();
+        return fixtureCutoff;
+      });
+      const user = harness.api('fixture-owner');
+      await user.post(issuancePath).send({ issuanceId }).expect(403);
+      await user.get(issuanceHistory).expect(403);
+      expect(clock).toHaveBeenCalledTimes(1);
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(issuances.owner.readIssuance).not.toHaveBeenCalled();
+    },
+  );
 
   it('does not reauthorize a revoked issuance reader on the next purchase registration', async () => {
     await drain();
@@ -702,9 +776,10 @@ describe('personal statements from restored posting fixtures', () => {
     const issuances = jest.spyOn(store, 'readIssuances');
     const roles = [...fixtureSystem.roles];
     const worker = { ...fixtureSystem, roles };
+    const clock = jest.fn(() => fixtureCutoff);
     register(
       store,
-      { issuances: { owner: { profile: enabled, readIssuance: jest.fn() }, asOf: fixtureCutoff } },
+      { issuances: { owner: { profile: enabled, readIssuance: jest.fn() }, asOf: clock } },
       worker,
     );
     roles.length = 0;
@@ -718,6 +793,7 @@ describe('personal statements from restored posting fixtures', () => {
     await owner.post(issuancePath).send({ issuanceId }).expect(403);
     await owner.get(issuanceHistory).expect(403);
     expect(issuances).not.toHaveBeenCalled();
+    expect(clock).not.toHaveBeenCalled();
     await owner.post(purchasePath).send({ orderId }).expect(200);
   });
 
@@ -859,7 +935,8 @@ describe('personal statements from restored posting fixtures', () => {
         ),
       ).toThrow(forbidden);
     }
-    restore(store, fixtureCutoff, 'purchases first');
+    const clock = jest.fn(() => fixtureCutoff);
+    restore(store, clock, 'purchases first');
     const insufficientRole = expect.objectContaining({ code: 'INSUFFICIENT_ROLE' });
     for (const [context, error] of [
       [fixtureSystem, forbidden],
@@ -878,6 +955,7 @@ describe('personal statements from restored posting fixtures', () => {
     }
     expect(purchases).not.toHaveBeenCalled();
     expect(issuances).not.toHaveBeenCalled();
+    expect(clock).not.toHaveBeenCalled();
   });
 
   it('refuses restoration outside test mode before opening personal history', async () => {
