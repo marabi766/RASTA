@@ -15,11 +15,12 @@ import { contextHref } from '@/lib/page-context';
 import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
 import { canRecordAssetCompliance } from '@/server/asset-records';
 import { financialReader } from '@/server/financial-read';
-import { personalInbox } from '@/server/notifications';
+import { personalInbox, REWARD_RULES_PATH } from '@/server/notifications';
 import { pageContext, personalNoticeHref } from '@/server/page-context';
 import { canReadPlatformOrganizations } from '@/server/platform-organizations';
 import { moduleEnabled } from '@/server/province';
 import { registrationAgenda } from '@/server/province-overview';
+import { canReadRewardRules } from '@/server/rewards-rules';
 import type { WebSession } from '@/server/session';
 import {
   actingOrganizationId,
@@ -67,18 +68,23 @@ export async function Center({
   const inbox = personal ? await personalInbox(session, unreadOnly) : null;
   const hasInsurance = inbox?.items.some(({ insurance }) => insurance);
   const hasPayment = inbox?.items.some(({ paymentHistory }) => paymentHistory);
+  const hasRewardRules = inbox?.items.some(({ rewardRules }) => rewardRules);
   const navigation =
     hasInsurance ||
     hasPayment ||
+    hasRewardRules ||
     inbox?.items.some(({ orderId, returnId, reward }) => orderId || returnId || reward)
       ? visiblePortalNavigation(session)
       : [];
   const canOpenOrders = navigation.some(({ href }) => href === '/orders');
   const canOpenReturns = navigation.some(({ href }) => href === '/returns');
-  // Notices can cover any activity, so open the owner's unfiltered rewards page.
-  const rewardsHref = navigation.some(({ destination }) => destination === PURCHASE_REWARDS)
-    ? personalNoticeHref(session, PURCHASE_REWARDS)
-    : undefined;
+  const canOpenRewards = navigation.some(({ destination }) => destination === PURCHASE_REWARDS);
+  // Grants and levels cover any activity. Rule receipts require separate read access.
+  const rewardsHref = canOpenRewards ? personalNoticeHref(session, PURCHASE_REWARDS) : undefined;
+  const rewardRulesHref =
+    hasRewardRules && canOpenRewards && canReadRewardRules(session)
+      ? personalNoticeHref(session, REWARD_RULES_PATH)
+      : undefined;
   const paymentHistoryHref =
     hasPayment && navigation.some(({ href }) => href === '/wallet') && financialReader(session)
       ? personalNoticeHref(session, walletReviewHref(context))
@@ -113,6 +119,9 @@ export async function Center({
           : {}),
         ...(rewardsHref && message.reward
           ? { detail: { href: rewardsHref, label: 'مشاهدهٔ پاداش‌ها' } }
+          : {}),
+        ...(rewardRulesHref && message.rewardRules
+          ? { detail: { href: rewardRulesHref, label: 'مشاهدهٔ قواعد پاداش' } }
           : {}),
         ...(canOpenOrders && message.orderId
           ? { detail: { href: disputeOrderHref(context, message.orderId), label: 'مشاهدهٔ سفارش' } }

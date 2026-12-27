@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { fireEvent, render, screen } from '@testing-library/react';
 
 import AssetDossierPage from '@/app/assets/[id]/page';
@@ -5,6 +6,7 @@ import CalendarPage from '@/app/calendar/page';
 import OrderPage from '@/app/orders/[id]/page';
 import ReturnPage from '@/app/returns/[id]/page';
 import RewardsPage from '@/app/rewards/page';
+import RewardRulesPage from '@/app/rewards/rules/page';
 import WalletPage from '@/app/wallet/page';
 import { currentSession } from '@/server/current-session';
 import {
@@ -356,6 +358,177 @@ it.each([
   expect(screen.getAllByText(unread.title)).toHaveLength(2);
   expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
   expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+describe('reward rule change receipts', () => {
+  const openRules = 'مشاهدهٔ قواعد پاداش';
+  const ruleId = 'RWR_' + '0'.repeat(26);
+  const receipt = {
+    ...unread,
+    title: 'رسید تغییر قاعدهٔ پاداش',
+    body: 'پیش‌نویس قاعدهٔ پاداش خرید ثبت شد و غیرفعال است.',
+    ruleKey: 'reward.rule-changed',
+    subjectType: 'RewardRule',
+    subjectId: createHash('sha256')
+      .update([member.organizationId, ruleId, member.userId].join('|'))
+      .digest('hex'),
+    actionPath: '/rewards/rules',
+  };
+
+  function ruleSession(system: boolean, actor = member.userId): WebSession {
+    return {
+      ...session,
+      accessToken: actingAccessToken('ORG-TEST-A', [], {
+        org_ids: organizations,
+        org_roles: ['ORG-TEST-A:ORGANIZATION_ADMIN', 'ORG-TEST-B:OPERATOR'],
+        realm_access: { roles: system ? ['SYSTEM_ADMIN'] : [] },
+        rasta_uid: actor,
+      }),
+    };
+  }
+
+  const owner = ruleSession(true);
+
+  it('opens the private receipt in the pinned organization and rechecks access on arrival', async () => {
+    current.mockResolvedValue(owner);
+    deliverNotices(receipt);
+    const view = render(await inboxPage());
+    await expect(jest.mocked(personalInbox).mock.results[0]?.value).resolves.toEqual({
+      items: [{ ...unread, title: receipt.title, body: receipt.body, rewardRules: true }],
+      hasMore: false,
+    });
+    const link = screen.getByRole<HTMLAnchorElement>('link', { name: openRules });
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(link.href);
+    expect(url.pathname + url.hash).toBe('/rewards/rules');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ctx: pageContext(owner),
+      noticeOwner: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    expect(view.container.innerHTML).not.toContain(receipt.subjectId);
+    expect(link.href).not.toMatch(/ORG-TEST|USR-TEST|test-reader|NTF_|RWR_/);
+    expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const follow = (): ReturnType<typeof RewardRulesPage> =>
+      RewardRulesPage({ searchParams: Promise.resolve(Object.fromEntries(url.searchParams)) });
+    const rule = {
+      id: ruleId,
+      organizationId: member.organizationId,
+      triggerEvent: 'ORDER_COMPLETED',
+      status: 'INACTIVE',
+      points: 37,
+      validFrom: unread.createdAt,
+      validTo: null,
+      periodType: null,
+      periodCap: null,
+    };
+    gateway.mockImplementation(async ({ path }) => ({
+      correlationId: 'rules',
+      data: { items: path === '/v1/rewards/rules' ? [rule] : [] },
+    }));
+    view.rerender(await follow());
+    expect(screen.getByRole('heading', { name: 'قواعد پاداش و مشارکت' })).toBeVisible();
+    expect(screen.getByRole('heading', { name: 'تکمیل سفارش' })).toBeVisible();
+    expect(view.container.innerHTML).not.toContain(ruleId);
+    for (const [request] of gateway.mock.calls) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(request.credential)['x-organization-id']).toBe(
+        member.organizationId,
+      );
+    }
+
+    gateway.mockClear();
+    current.mockResolvedValue(ruleSession(false));
+    await expect(follow()).rejects.toThrow('not found');
+    current.mockResolvedValue(owner);
+    mockRewardsEnabled = false;
+    await expect(follow()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+    mockRewardsEnabled = true;
+    gateway.mockResolvedValue({ correlationId: 'rules', data: { items: [] } });
+    for (const changed of [
+      { ...owner, organizationId: 'ORG-TEST-A' },
+      ruleSession(true, 'USR-OTHER'),
+      { ...owner, subject: 'other-reader' },
+    ]) {
+      gateway.mockClear();
+      current.mockResolvedValue(changed);
+      await expect(follow()).rejects.toThrow('not found');
+      for (const [request] of gateway.mock.calls) {
+        expect(request.method ?? 'GET').toBe('GET');
+        expect(credentialHeaders(request.credential)['x-organization-id']).toBe(
+          changed.organizationId,
+        );
+      }
+    }
+    current.mockResolvedValue(owner);
+    url.searchParams.set('noticeOwner', 'a'.repeat(43));
+    await expect(follow()).rejects.toThrow('not found');
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('keeps each destination on its own receipt in a mixed inbox', async () => {
+    current.mockResolvedValue(owner);
+    const grant = { ...rewardNotice, id: 'NTF_grant', title: 'رسید پاداش' };
+    const altered = {
+      ...receipt,
+      id: 'NTF_altered',
+      title: 'رسید دیگر',
+      actionPath: '/rewards/rules?ctx=foreign',
+    };
+    deliverNotices(grant, altered, receipt);
+    render(await inboxPage());
+    expect(screen.getByText(altered.title)).toBeVisible();
+    expect(screen.getByRole('link', { name: openRules }).closest('article')).toHaveTextContent(
+      receipt.title,
+    );
+    expect(screen.getByRole('link', { name: openRewards }).closest('article')).toHaveTextContent(
+      grant.title,
+    );
+  });
+
+  it.each([
+    ['disabled rewards', owner, false],
+    ['rule access only in another organization', ruleSession(false), true],
+    ['auditor with a reader role', rewardSession(['ORGANIZATION_ADMIN', 'AUDITOR']), true],
+    ['tenant-only system role', rewardSession(['OPERATOR', 'SYSTEM_ADMIN']), true],
+    ['missing actor', orderSession('ORGANIZATION_ADMIN'), true],
+  ] as const)(
+    'keeps the receipt readable without a link for %s',
+    async (_label, viewer, enabled) => {
+      current.mockResolvedValue(viewer);
+      mockRewardsEnabled = enabled;
+      deliverNotices(receipt);
+      render(await inboxPage());
+      expect(screen.getByText(receipt.body)).toBeVisible();
+      expect(screen.queryByRole('link', { name: openRules })).toBeNull();
+      expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
+      expect(gateway).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    { ruleKey: 'reward.granted' },
+    { subjectType: 'Reward' },
+    { subjectId: ruleId },
+    { subjectId: 'a'.repeat(63) },
+    { subjectId: 'z'.repeat(64) },
+    { actionPath: null },
+    { actionPath: '/rewards' },
+    { actionPath: '/rewards/rules?trigger=ORDER_COMPLETED' },
+    { actionPath: '/rewards/rules#rules' },
+    { actionPath: 'https://external.test/rewards/rules' },
+    orderNotice,
+  ])('does not navigate on altered rule receipt %#', async (changes) => {
+    current.mockResolvedValue(owner);
+    deliverNotices({ ...receipt, ...changes });
+    render(await inboxPage());
+    expect(screen.queryByRole('link', { name: openRules })).toBeNull();
+    expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
+    expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
+    expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeVisible();
+    expect(write).not.toHaveBeenCalled();
+  });
 });
 
 describe('simulated payment notices', () => {
