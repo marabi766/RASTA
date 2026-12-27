@@ -49,6 +49,42 @@ function fixture() {
 }
 
 describe('purchase reversal simulation', () => {
+  it('requires both the exact posted subset and the entire frozen reservation on retry', () =>
+    runWithContext(principal, async () => {
+      const db = { $queryRaw: jest.fn() };
+      const restore = (rules: (typeof a)[]) =>
+        PurchaseReversalSimulation.restore(db, scope, [a], [], rules);
+      expect(restore([b])).toBeNull();
+      expect(restore([a, b, b])).toBeNull();
+      expect(restore([{ ...a, points: 6 }, b])).toBeNull();
+      const simulation = restore([a, b]);
+      if (!simulation) throw new Error('Rejected partial posting');
+      const snapshot = { ...full, grants: [postedA] };
+      for (const change of [
+        { grants: [postedA, postedB] },
+        { grants: [postedB] },
+        { grants: [] },
+        { evaluation: { userId, rules: [ruleA] } },
+        { evaluation: { userId, rules: [ruleA, ruleA] } },
+        { evaluation: { userId, rules: [ruleA, { ...ruleB, reservedPoints: null }] } },
+        { evaluation: { userId, rules: [ruleA, { ...ruleB, reservedPoints: 12 }] } },
+        { cases: ['APPLIED', 'OPEN'] },
+        { status: 'PARTIALLY_REVERSED', fullyReversed: false },
+      ]) {
+        db.$queryRaw
+          .mockResolvedValueOnce([target])
+          .mockResolvedValueOnce([{ ...snapshot, ...change }]);
+        expect(await simulation.simulate(scope, first)).toBeNull();
+        expect(simulation.balance(scope)).toEqual({ netPoints: 7n, compensations: [] });
+      }
+      db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([snapshot]);
+      expect(await simulation.simulate(scope, first)).toBe(1);
+      expect(simulation.balance(scope)).toEqual({
+        netPoints: 0n,
+        compensations: [{ grantId: a.id, points: -7n }],
+      });
+    }));
+
   it('rechecks discovered cases, pending siblings and frozen buyer evidence on every retry', () =>
     runWithContext(principal, async () => {
       const { db, simulation } = fixture();

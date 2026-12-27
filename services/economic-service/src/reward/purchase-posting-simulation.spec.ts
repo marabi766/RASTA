@@ -1211,6 +1211,24 @@ describe('isolated purchase posting simulation', () => {
       expect(db.$executeRaw).not.toHaveBeenCalled();
     }));
 
+  it('blocks stale credit but keeps a refund unresolved until the posting is recovered', () =>
+    runWithContext(principal, async () => {
+      const frozen = await reserve(first, 15n);
+      const db = { $queryRaw: jest.fn() };
+      const handler = new PurchasePostingSimulation(async () => frozen, clear, db);
+      const snapshot = {
+        ...beforePosting,
+        grants: [{ id: `RWD_${'5'.repeat(26)}`, userId, ruleId, points: 5 }],
+        evaluation: { userId, rules: [{ ruleId, reservedPoints: 5 }] },
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        db.$queryRaw.mockResolvedValueOnce([applied]).mockResolvedValueOnce([snapshot]);
+        expect(await handler.compensate(organizationId, caseId)).toBeNull();
+        expect(await handler.simulate(first)).toBe(0);
+        expect(handler.postedPoints(first, ruleId)).toBeUndefined();
+      }
+    }));
+
   it('retains a verified case across duplicate delivery and stale clearance in this tenant only', () =>
     runWithContext(principal, async () => {
       const frozen = await reserve(first, 15n);

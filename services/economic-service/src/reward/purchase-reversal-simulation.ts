@@ -25,10 +25,13 @@ const scopeSchema = z.strictObject({
   orderId: prefixedIdSchema(ID_PREFIXES.order),
   settlementId: settlementIdSchema,
 });
-export const purchaseFixtureGrant = z.strictObject({
-  id: prefixedIdSchema(ID_PREFIXES.reward),
+const reservedRule = z.object({
   ruleId: z.string().regex(new RegExp(`^RWR_${ULID_REGEX.source.slice(1)}`)),
   points: createRewardRuleSchema.shape.points,
+});
+export const purchaseFixtureGrant = z.strictObject({
+  id: prefixedIdSchema(ID_PREFIXES.reward),
+  ...reservedRule.shape,
 });
 type Scope = z.infer<typeof scopeSchema>;
 type Grant = z.infer<typeof purchaseFixtureGrant>;
@@ -82,24 +85,30 @@ export class PurchaseReversalSimulation {
     private readonly db: ReversalReader,
     private readonly purchase: Scope,
     private readonly grants: Grant[],
+    private readonly reservations: ReadonlyMap<string, number>,
   ) {}
 
   static seed(
     db: ReversalReader,
     scope: Scope,
     grants: readonly Grant[],
+    reservations: readonly z.infer<typeof reservedRule>[] = grants,
   ): PurchaseReversalSimulation | null {
     const purchase = authorized(scope);
     if (!purchase) return null;
     const parsed = purchaseFixtureGrant.array().nonempty().safeParse(grants);
-    if (!parsed.success) return null;
+    const frozen = reservedRule.array().nonempty().safeParse(reservations);
+    if (!parsed.success || !frozen.success) return null;
     const rows = parsed.data;
+    const rules = new Map(frozen.data.map(({ ruleId, points }) => [ruleId, points]));
     if (
+      rules.size !== frozen.data.length ||
       new Set(rows.map((g) => g.id)).size !== rows.length ||
-      new Set(rows.map((g) => g.ruleId)).size !== rows.length
+      new Set(rows.map((g) => g.ruleId)).size !== rows.length ||
+      rows.some(({ ruleId, points }) => rules.get(ruleId) !== points)
     )
       return null;
-    return new PurchaseReversalSimulation(db, purchase, rows);
+    return new PurchaseReversalSimulation(db, purchase, rows, rules);
   }
 
   /** Trusted fixture storage only. A committed offset covers every original
@@ -109,8 +118,9 @@ export class PurchaseReversalSimulation {
     scope: Scope,
     grants: readonly Grant[],
     offsets: readonly { grantId: string; points: string }[],
+    reservations: readonly z.infer<typeof reservedRule>[] = grants,
   ): PurchaseReversalSimulation | null {
-    const seed = this.seed(db, scope, grants);
+    const seed = this.seed(db, scope, grants, reservations);
     if (!seed || !offsets.length) return seed;
     const expected = new Map(seed.grants.map(({ id, points }) => [id, -BigInt(points)]));
     if (
@@ -197,24 +207,22 @@ export class PurchaseReversalSimulation {
       snapshot.hasPendingCase ||
       snapshot.evaluation?.userId !== userId ||
       snapshot.grants.length !== this.grants.length ||
-      snapshot.evaluation.rules.length !== this.grants.length
+      snapshot.evaluation.rules.length !== this.reservations.size
     )
       return false;
 
-    // Require a bijection across posting, actual grants and frozen reservations.
-    // Equal totals cannot justify offsetting a different grant or rule.
+    // A refund can interrupt a multi-rule posting. Confirm the whole frozen
+    // evaluation independently of the exact subset that reached the journal.
     const posted = new Map(snapshot.grants.map((grant) => [grant.id, grant]));
     const frozen = new Map(
       snapshot.evaluation.rules.map((rule) => [rule.ruleId, rule.reservedPoints]),
     );
+    for (const [ruleId, points] of this.reservations) {
+      if (frozen.get(ruleId) !== points) return false;
+    }
     return this.grants.every(({ id, ruleId, points }) => {
       const grant = posted.get(id);
-      return (
-        grant?.userId === userId &&
-        grant.ruleId === ruleId &&
-        grant.points === points &&
-        frozen.get(ruleId) === points
-      );
+      return grant?.userId === userId && grant.ruleId === ruleId && grant.points === points;
     });
   }
 
