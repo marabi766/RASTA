@@ -57,6 +57,41 @@ describe('global search input', () => {
     expect(screen.getByText('نتیجه‌ای پیدا نشد')).toBeVisible();
   });
 
+  it('matches a Persian supplier name with a typo and keeps the guarded record link', () => {
+    const href = '/suppliers/SUP_4101?ctx=test-tag';
+    const label = 'تأمین‌کنندگان';
+    const supplier: SearchEntry = {
+      id: 'supplier:SUP_4101',
+      title: 'قطعه‌سازان کویر',
+      identifier: 'SUP_4101',
+      group: 'supplier',
+      href,
+    };
+    render(
+      <SearchPanel
+        entries={[supplier]}
+        organizationsAvailable
+        recordCoverage={[
+          {
+            group: 'supplier',
+            label,
+            href: '/suppliers?ctx=test-tag',
+            state: 'READY',
+            count: 1,
+            limited: false,
+          },
+        ]}
+      />,
+    );
+    const box = screen.getByRole('searchbox');
+    expect(box).toHaveAttribute('placeholder', 'مثلاً نام یا شناسهٔ تأمین‌کننده');
+    fireEvent.change(box, { target: { value: 'کوبر' } });
+    expect(screen.getByRole('heading', { name: label })).toBeVisible();
+    expect(screen.getByRole('link', { name: /کویر.*SUP_4101/ })).toHaveAttribute('href', href);
+    fireEvent.change(box, { target: { value: 'SUP_4102' } });
+    expect(screen.getByText('نتیجه‌ای پیدا نشد')).toBeVisible();
+  });
+
   it('separates incoming orders from purchases and filters by the supplier reference', () => {
     const href = '/orders/ORD_2002?role=SUPPLIER&ctx=test-tag';
     render(<SearchPanel entries={[

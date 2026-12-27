@@ -1,6 +1,20 @@
 'use client';
 
-import { Archive, ArrowLeft, Building2, FileText, FolderKanban, Inbox, LayoutGrid, Package, Search, ShoppingCart, Tags, Truck } from 'lucide-react';
+import {
+  Archive,
+  ArrowLeft,
+  Building2,
+  FileText,
+  FolderKanban,
+  Handshake,
+  Inbox,
+  LayoutGrid,
+  Package,
+  Search,
+  ShoppingCart,
+  Tags,
+  Truck,
+} from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
 
@@ -18,10 +32,22 @@ const GROUPS = [
   { id: 'buyerRfq', title: 'استعلام‌های خرید', Icon: FileText },
   { id: 'supplierOrder', title: 'سفارش‌های دریافتی', Icon: Inbox },
   { id: 'sellerOffer', title: 'پیشنهادهای فروش سازمان', Icon: Tags },
+  { id: 'supplier', title: 'تأمین‌کنندگان', Icon: Handshake },
   { id: 'asset', title: 'ماشین‌آلات', Icon: Truck },
   { id: 'project', title: 'پروژه‌ها', Icon: FolderKanban },
   { id: 'warehouse', title: 'انبارها', Icon: Archive },
 ] as const;
+
+function searchPlaceholder(loaded: readonly SearchRecordCoverage[]): string {
+  if (loaded.some(({ group }) => group === 'sellerOffer'))
+    return 'مثلاً شناسهٔ پیشنهاد فروش، شناسهٔ سفارش یا کد کالا';
+  if (loaded.some(({ group }) => group === 'order'))
+    return 'مثلاً شناسهٔ سفارش خرید، نام یا کد کالا';
+  if (loaded.some(({ group }) => group === 'product'))
+    return 'مثلاً نام یا کد کالا، ماشین یا سازمان';
+  if (loaded.some(({ group }) => group === 'supplier')) return 'مثلاً نام یا شناسهٔ تأمین‌کننده';
+  return 'مثلاً نام یک ماشین، پروژه یا سازمان';
+}
 
 export function SearchPanel({
   entries,
@@ -57,13 +83,7 @@ export function SearchPanel({
             maxLength={MAX_SEARCH_LENGTH}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder={loaded.some(({ group }) => group === 'sellerOffer')
-              ? 'مثلاً شناسهٔ پیشنهاد فروش، شناسهٔ سفارش یا کد کالا'
-              : loaded.some(({ group }) => group === 'order')
-              ? 'مثلاً شناسهٔ سفارش خرید، نام یا کد کالا'
-              : loaded.some(({ group }) => group === 'product')
-              ? 'مثلاً نام یا کد کالا، ماشین یا سازمان'
-              : 'مثلاً نام یک ماشین، پروژه یا سازمان'}
+            placeholder={searchPlaceholder(loaded)}
             className="w-full rounded-xl border border-border-strong bg-surface-raised py-3 ps-12 pe-4 text-base text-content placeholder:text-content-muted"
           />
         </label>

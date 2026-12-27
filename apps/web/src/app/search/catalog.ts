@@ -16,6 +16,7 @@ import type { SearchEntry } from './match';
 import {
   readOperationalSearchSources,
   readWithinSearchDeadline,
+  SUPPLIER_DIRECTORY,
   type SearchRecordCoverage,
 } from './records';
 
@@ -35,7 +36,7 @@ const MODULE_ALIASES: Readonly<Record<string, readonly string[]>> = {
   '/contracts': ['قرارداد', 'پیمان', 'صورت وضعیت'],
   '/inventory': ['موجودی', 'انبارداری', 'محموله'],
   [INCOMING_SHIPMENTS]: ['محموله', 'دریافت', 'انبار'],
-  '/suppliers': ['تأمین کننده', 'فروشنده'],
+  [SUPPLIER_DIRECTORY]: ['تأمین کننده', 'فروشنده'],
   '/procurement/demands': ['درخواست خرید', 'نیاز', 'تدارکات', 'خرید تجمیعی'],
   [AGGREGATIONS]: ['تجمیع تقاضا', 'خرید تجمیعی'],
   [BUYER_RFQS]: ['استعلام محرمانه', 'استعلام قیمت خریدار', 'RFQ'],
@@ -98,16 +99,10 @@ export async function loadSearchCatalog(
   organizationsAvailable: boolean;
   recordCoverage: SearchRecordCoverage[];
 }> {
-  const modules: SearchEntry[] = visiblePortalNavigation(session)
-    .filter(({ href }) => href !== '/search')
-    .map(({ href, label, destination = href }) => ({
-      id: destination,
-      title: label,
-      href,
-      group: 'module',
-      aliases: ownValue(MODULE_ALIASES, destination),
-    }));
-  const visibleDestinations = new Set(modules.map(({ id }) => id));
+  const navigation = visiblePortalNavigation(session).filter(({ href }) => href !== '/search');
+  const visibleDestinations = new Set(
+    navigation.map(({ href, destination = href }) => destination),
+  );
   const operationalReads = readOperationalSearchSources(session, visibleDestinations);
   const [organizations, ...records] = await Promise.all([
     visibleDestinations.has('/organizations')
@@ -115,6 +110,22 @@ export async function loadSearchCatalog(
       : { entries: [], available: true },
     ...operationalReads,
   ]);
+  const recordCoverage = records.flatMap(({ coverage }) => (coverage ? [coverage] : []));
+  // The supplier reader owns the context-bound directory link. A denied read has no shortcut.
+  const directory = recordCoverage.find(({ group }) => group === 'supplier');
+  const modules = navigation.flatMap(({ href, label, destination = href }): SearchEntry[] => {
+    const target = destination === SUPPLIER_DIRECTORY ? directory?.href : href;
+    if (!target) return [];
+    return [
+      {
+        id: destination,
+        title: label,
+        href: target,
+        group: 'module',
+        aliases: ownValue(MODULE_ALIASES, destination),
+      },
+    ];
+  });
   return {
     entries: [
       ...modules,
@@ -122,6 +133,6 @@ export async function loadSearchCatalog(
       ...records.flatMap(({ entries }) => entries),
     ],
     organizationsAvailable: organizations?.available ?? false,
-    recordCoverage: records.flatMap(({ coverage }) => coverage ? [coverage] : []),
+    recordCoverage,
   };
 }
