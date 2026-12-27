@@ -51,6 +51,7 @@ import {
   ORDER_DISPUTED_RULE,
   ORDER_DISPUTED_SUPPLIER_RULE,
   ORDER_DISPUTE_RESOLVED_RULE,
+  ORDER_DISPUTE_RESOLVED_SUPPLIER_RULE,
   ORDER_FAILED_RULE,
   ORDER_SETTLEMENT_FAILED_RULE,
   ORDER_SETTLEMENT_STARTED_RULE,
@@ -1906,45 +1907,55 @@ describe('DispatcherConsumer.handle', () => {
           ...statuses.map((orderStatus) => ({ ...legacy, orderStatus })),
         ]) {
           const { consumer, ingest, logger } = setup();
-          await consumer.handle({ ...candidate, payload }, marketplace);
-          expect(ingest).toHaveBeenCalledTimes(1);
-          const intent = ingest.mock.calls[0]![0];
-          expect(intent).toMatchObject({
-            organizationId: buyer,
-            ruleKey: 'order.dispute-resolved',
-            subjectType: 'Order',
-            subjectId: candidate.aggregateId,
-            severity: 'INFO',
-          });
-          expect(intent.contextData).toEqual({ orderId: candidate.aggregateId, outcome });
-          expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
-          const notice = renderInApp(ORDER_DISPUTE_RESOLVED_RULE.template, intent.contextData);
+          await runWithContext(marketplaceContext, () =>
+            consumer.handle(
+              { ...candidate, payload },
+              { ...marketplace, key: candidate.aggregateId },
+            ),
+          );
+          expect(ingest).toHaveBeenCalledTimes(2);
           const decision =
             outcome === 'SETTLE'
               ? 'روند انجام سفارش از سر گرفته شد.'
               : 'فرایند لغو سفارش آغاز شد. این پیام تأیید بازگشت وجه نیست.';
-          expect(notice).toMatchObject({
-            title: 'نتیجهٔ رسیدگی به اختلاف سفارش قطعات ثبت شد',
-            body: decision + ' برای پیگیری، جزئیات سفارش را ببینید.',
-            actionPath: '/orders/' + candidate.aggregateId,
-          });
           const { reason, resolution, resolvedBy, disputeId, responsibility } = legacy;
-          expectNotDisclosed(
-            [
-              { ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() },
-              notice,
-              logger.lines,
-            ],
-            [
-              String(reason),
-              String(resolution),
-              String(resolvedBy),
-              String(disputeId),
-              String(responsibility),
-              supplier,
-            ],
-            { input: payload },
-          );
+          for (const [intent, rule, organizationId, otherParty] of [
+            [ingest.mock.calls[0]![0], ORDER_DISPUTE_RESOLVED_RULE, buyer, supplier],
+            [ingest.mock.calls[1]![0], ORDER_DISPUTE_RESOLVED_SUPPLIER_RULE, supplier, buyer],
+          ] as const) {
+            expect(intent).toMatchObject({
+              organizationId,
+              ruleKey: rule.ruleKey,
+              templateKey: rule.template.key,
+              subjectType: 'Order',
+              subjectId: candidate.aggregateId,
+              severity: 'INFO',
+            });
+            expect(intent.contextData).toEqual({ orderId: candidate.aggregateId, outcome });
+            expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+            const notice = renderInApp(rule.template, intent.contextData);
+            expect(notice).toMatchObject({
+              title: 'نتیجهٔ رسیدگی به اختلاف سفارش قطعات ثبت شد',
+              body: decision + ' برای پیگیری، جزئیات سفارش را ببینید.',
+              actionPath: '/orders/' + candidate.aggregateId,
+            });
+            expectNotDisclosed(
+              [
+                { ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() },
+                notice,
+                logger.lines,
+              ],
+              [
+                String(reason),
+                String(resolution),
+                String(resolvedBy),
+                String(disputeId),
+                String(responsibility),
+                otherParty,
+              ],
+              { input: payload },
+            );
+          }
         }
       },
     );

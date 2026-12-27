@@ -9,9 +9,13 @@ import {
   rewardRuleChanged,
 } from '../../test/reward-granted';
 import { insuranceRecorded } from '../../test/insurance-recorded';
+import { disputeResolutions } from '../../test/order-fulfilled';
 import { settlementCompleted, settlementRefused } from '../../test/settlement-completed';
+import { emailTemplateForRule } from '../channels/email-templates';
+import { CHANNEL_DEFAULTS } from '../preferences/defaults';
+import { resolvePreference, type PreferenceRow } from '../preferences/precedence';
 import { renderInApp } from '../rules/render';
-import { rulesForProfile } from '../rules/rules';
+import { rulesForProfile, SOURCE_TOPICS } from '../rules/rules';
 import { decideIntake, ID_PREFIX, newId, PoisonEventError, POISON_REASONS } from './intake';
 
 const delivery = Object.freeze({ topic: 'rasta.insurance.v1', partition: 0 });
@@ -100,6 +104,109 @@ describe('policy recording intake', () => {
       parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
     );
     expect(decideIntake(event, delivery, parts)).toEqual({ kind: 'IGNORED' });
+  });
+});
+
+describe.each(disputeResolutions)('$scenario intake', ({ makeEvent, outcome, ruleKey }) => {
+  const rules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+  );
+  const buyer = 'ORG_' + ulid();
+  const supplier = 'ORG_' + ulid();
+  const event = makeEvent(buyer, supplier);
+  const source = { topic: SOURCE_TOPICS.marketplace, partition: 0, key: event.aggregateId };
+  const supplierKey = 'order.dispute-resolved-supplier';
+
+  it('routes only the decision and private order link to each party', () => {
+    const payload = {
+      ...event.payload,
+      recipientOrganizationId: 'ORG-OTHER',
+      totalAmountMinor: '918273646',
+    };
+    const result = decideIntake({ ...event, payload }, source, rules);
+    if (result.kind !== 'INTENT' || !result.additional) throw new Error('Expected both parties');
+    expect(result.intent).toMatchObject({
+      organizationId: buyer,
+      ruleKey,
+      sourceEventId: event.eventId,
+    });
+    expect(result.additional.intent).toMatchObject({
+      organizationId: supplier,
+      ruleKey: supplierKey,
+      sourceEventId: event.eventId + ':' + supplierKey,
+    });
+    const decision =
+      outcome === 'SETTLE'
+        ? 'روند انجام سفارش از سر گرفته شد.'
+        : 'فرایند لغو سفارش آغاز شد. این پیام تأیید بازگشت وجه نیست.';
+    for (const { intent, rule } of [result, result.additional]) {
+      expect(intent.contextData).toStrictEqual({ orderId: event.aggregateId, outcome });
+      expect(renderInApp(rule.template, intent.contextData)).toEqual({
+        title: 'نتیجهٔ رسیدگی به اختلاف سفارش قطعات ثبت شد',
+        body: decision + ' برای پیگیری، جزئیات سفارش را ببینید.',
+        actionPath: '/orders/' + event.aggregateId,
+      });
+      expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+    }
+  });
+
+  it('requires supplier in-app consent separately from buyer and global preferences', () => {
+    const result = decideIntake(event, source, rules);
+    if (result.kind !== 'INTENT' || !result.additional) throw new Error('Expected both parties');
+    const { rule } = result.additional;
+    expect(rule).toMatchObject({
+      recipientRoles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+      excludedRoles: ['AUDITOR'],
+      requiresScopedOptIn: true,
+    });
+    const enabled = (...rows: PreferenceRow[]) =>
+      resolvePreference(rows, rule, 'IN_APP', CHANNEL_DEFAULTS).enabled;
+    const global = { scope: 'GLOBAL', scopeKey: null, channel: 'IN_APP', enabled: true } as const;
+    const category = { ...global, scope: 'CATEGORY', scopeKey: 'SUPPLIERS' } as const;
+    const specific = { ...global, scope: 'RULE', scopeKey: supplierKey } as const;
+    expect(enabled()).toBe(false);
+    expect(
+      enabled(global, { ...category, scopeKey: 'ORDERS' }, { ...specific, scopeKey: ruleKey }),
+    ).toBe(false);
+    expect(enabled({ ...specific, channel: 'EMAIL' })).toBe(false);
+    expect(enabled(category)).toBe(true);
+    expect(enabled(specific)).toBe(true);
+    expect(enabled(category, { ...specific, enabled: false })).toBe(false);
+  });
+
+  it('deduplicates retries per party and dispute, even with a fresh event ID', () => {
+    const keys = (record: EventEnvelope, topic: string) => {
+      const result = decideIntake(record, { ...source, topic }, rules);
+      if (result.kind !== 'INTENT' || !result.additional) throw new Error('Expected both parties');
+      return [result.intent.dedupeKey, result.additional.intent.dedupeKey] as const;
+    };
+    const first = keys(event, source.topic);
+    expect(first[0]).not.toBe(first[1]);
+    const replay = { ...event, eventId: ulid(), streamSeq: 2 };
+    expect(keys(replay, source.topic + '.retry')).toEqual(first);
+    const next = keys(
+      { ...replay, payload: { ...event.payload, disputeId: 'DSP_' + ulid() } },
+      source.topic,
+    );
+    expect(next[0]).not.toBe(first[0]);
+    expect(next[1]).not.toBe(first[1]);
+  });
+
+  it('rejects mismatched parties or order streams before routing either receipt', () => {
+    for (const override of [
+      { tenantId: supplier },
+      { payload: { ...event.payload, buyerOrganizationId: 'ORG_' + ulid() } },
+      { payload: { ...event.payload, supplierOrganizationId: buyer } },
+      { streamKey: 'ORD_' + ulid() },
+      { streamSeq: undefined },
+    ]) {
+      expect(() => decideIntake({ ...event, ...override }, source, rules)).toThrow(
+        PoisonEventError,
+      );
+    }
+    expect(() => decideIntake(event, { ...source, key: 'ORD_' + ulid() }, rules)).toThrow(
+      PoisonEventError,
+    );
   });
 });
 
