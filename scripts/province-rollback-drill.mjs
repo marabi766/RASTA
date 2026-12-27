@@ -4,7 +4,7 @@
 // deliberately replaces a healthy candidate using the verified local backup.
 // --offline-health-recheck also exercises a transient restored-route outage.
 // With economic-service built, NODE_ENV=test RASTA_PROVINCE_REWARD_JOURNAL_DRILL=1
-// adds a disposable SQLite journal to --offline-rollback. Only generated builds
+// adds a disposable SQLite journal to --offline-rollback or --offline-recovery. Only generated builds
 // and synthetic records. No deployment paths or live upstreams. See docs/province-profile.md.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -54,6 +54,7 @@ const ENABLED = [
 ];
 const REWARDS = '/v1/rewards/me';
 const WAREHOUSES = '/v1/warehouses';
+const RETURN_SHIPMENTS = '/v1/return-shipments';
 const INSURANCE = '/v1/insurance-policies';
 const CANDIDATE_ENABLED = [...ENABLED, REWARDS];
 const CANDIDATE_DISABLED = [WAREHOUSES, INSURANCE];
@@ -131,7 +132,12 @@ export async function probeFixture(slot, config) {
     const path = request.url ?? '';
     // Misapply one module gate in the synthetic candidate only.
     let route = path;
-    if (scenario === 'misrouted' && path === REWARDS) route = WAREHOUSES;
+    if (scenario === RECOVERY_FAULT) {
+      // The journal profile already has rewards. Misroute the newly enabled gate.
+      const inventory = profile.modules.includes('inventory');
+      if (path === (inventory ? WAREHOUSES : REWARDS))
+        route = inventory ? RETURN_SHIPMENTS : WAREHOUSES;
+    }
     if (scenario === 'exposed' && path === WAREHOUSES) route = REWARDS;
     const required = config.provinceApiModule(route);
     if (path === HEALTH) {
@@ -251,7 +257,7 @@ function stageFixture(stage, app, slot) {
  * @typedef {{tenants: number, purchasePostings: number, issuancePostings: number, pendingCompensations: number, resumed: number}} RewardReport
  * @typedef {object} RecoveryAdapter
  * @property {(plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof import('./province-restore-drill.mjs').restoreProvinceFixtures>} restore
- * @property {boolean} [rewardJournal] Test-only planned rollback with retained reward histories.
+ * @property {boolean} [rewardJournal] Test-only offline recovery with retained reward histories.
  * @property {boolean} [unhealthyRestoredRoute] Inject a synthetic outage on the first restored probe.
  * @property {(route: string) => Promise<boolean>} [confirmHealthRecheck] Explicit consent for a single fresh probe.
  */
@@ -423,8 +429,9 @@ async function prepareRewardJournal(root, serializedProfile) {
   const issuedAt = '2026-03-31T23:59:59Z';
   const userId = 'USR-TEST-BUYER';
   const ruleId = 'RWR_00000000000000000000000001';
-  const points = 5;
-  const detail = { ruleId, points, periodKey: '2026-03' };
+  // Identical owner and record IDs, distinct credits even when both nets are zero.
+  const pendingPoints = 5;
+  const settledPoints = 7;
   const suffix = '1'.repeat(26);
   const orderId = 'ORD_' + suffix;
   const settlementId = 'STL_' + suffix;
@@ -457,6 +464,8 @@ async function prepareRewardJournal(root, serializedProfile) {
     const award = { organizationId, beneficiaryUserId: userId, issuanceId: 'test-1' };
     const issued = { ...award, kind: 'NEW_SALE', issuedAt, verified: true, simulated: false };
     const pending = organizationId === TENANTS[0];
+    const points = pending ? pendingPoints : settledPoints;
+    const detail = { ruleId, points, periodKey: '2026-03' };
     return runWithContext(context, async () => {
       // Snapshot the original grants for a scoped, read-only synthetic reversal source.
       const reader = {
@@ -587,13 +596,13 @@ async function prepareRewardJournal(root, serializedProfile) {
           : offset?.status !== 'SIMULATED' || offset.addedPoints !== -points)
       )
         throw new Error();
-      return { context, scope, pending, purchase, award, db, owner };
+      return { context, scope, pending, points, purchase, award, db, owner };
     });
   }
 
   /** @param {Awaited<ReturnType<typeof seed>>} tenant @param {boolean} pending */
   function reopen(tenant, pending) {
-    const { scope, purchase, award, db, owner } = tenant;
+    const { scope, points, purchase, award, db, owner } = tenant;
     const store = openPendingFixtureStore(directory);
     for (const other of TENANTS) {
       if (other === scope.organizationId) continue;
@@ -621,6 +630,40 @@ async function prepareRewardJournal(root, serializedProfile) {
       policy.offsets.length !== offsets
     )
       throw new Error();
+    // Reconstruct the owner's view from the journal, independently of the internal balance.
+    const { correlationId, requestId, startedAt } = tenant.context;
+    const buyer = /** @type {const} */ ({
+      correlationId,
+      requestId,
+      startedAt,
+      ...scope,
+      organizationIds: [scope.organizationId],
+      authType: 'USER',
+      platformUserId: true,
+      userId,
+      roles: ['DRIVER'],
+    });
+    const statements = () => ({
+      purchase: purchases.myStatement(orderId),
+      issuance: issuances.myStatement(award.issuanceId),
+    });
+    const originalPoints = String(points);
+    const compensationPoints = String(-points);
+    if (
+      !isDeepStrictEqual(runWithContext(buyer, statements), {
+        purchase: { originalPoints, compensationPoints, netPoints: '0' },
+        issuance: {
+          originalPoints,
+          compensationPoints: pending ? '0' : compensationPoints,
+          remainingPoints: String(net),
+        },
+      }) ||
+      !isDeepStrictEqual(runWithContext({ ...buyer, userId: 'USR-TEST-OTHER' }, statements), {
+        purchase: null,
+        issuance: null,
+      })
+    )
+      throw new Error();
     const purchaseHistory = store.readPurchases(scope.organizationId);
     const issuanceHistory = store.readIssuances(scope.organizationId);
     if (!purchaseHistory || !issuanceHistory) throw new Error();
@@ -644,6 +687,8 @@ async function prepareRewardJournal(root, serializedProfile) {
     unlinkSync(file);
     /** @type {Buffer | undefined} */
     let recovered;
+    /** @type {Map<string, {purchaseHistory: string, issuanceHistory: string}>} */
+    const histories = new Map();
     function verify() {
       if (
         !readJournal(backup).equals(pinned) ||
@@ -655,6 +700,22 @@ async function prepareRewardJournal(root, serializedProfile) {
     return {
       close,
       verify,
+      verifyRestart() {
+        if (!recovered) throw new Error();
+        verify();
+        // The owner's totals omit details such as the reservation period.
+        for (const tenant of tenants) {
+          const expected = histories.get(tenant.scope.organizationId);
+          const current = runWithContext(tenant.context, () => reopen(tenant, false));
+          if (
+            !expected ||
+            current.purchaseHistory !== expected.purchaseHistory ||
+            current.issuanceHistory !== expected.issuanceHistory
+          )
+            throw new Error();
+        }
+        verify();
+      },
       /** @returns {Promise<RewardReport>} */
       async resume() {
         const bytes = readJournal(backup);
@@ -681,7 +742,7 @@ async function prepareRewardJournal(root, serializedProfile) {
             result.scan.pages[0]?.purchases?.length ||
             offset?.status !== 'SIMULATED' ||
             offset.issuanceId !== tenant.award.issuanceId ||
-            offset.addedPoints !== -points ||
+            offset.addedPoints !== -tenant.points ||
             result.delivery !== null ||
             result.completed ||
             result.queued
@@ -700,6 +761,10 @@ async function prepareRewardJournal(root, serializedProfile) {
               (await after.journal.run(tenant.scope, after.runner, ONE_PAGE)) !== null
             )
               throw new Error();
+            histories.set(tenant.scope.organizationId, {
+              purchaseHistory: after.purchaseHistory,
+              issuanceHistory: after.issuanceHistory,
+            });
           });
         }
         verify();
@@ -734,7 +799,12 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
   let journal;
   try {
     const withRewards = recovery?.rewardJournal === true;
-    if (withRewards && (process.env.NODE_ENV !== 'test' || action !== PLANNED_ROLLBACK))
+    if (
+      withRewards &&
+      (process.env.NODE_ENV !== 'test' ||
+        (action !== PLANNED_ROLLBACK && action !== RECOVERY_FAULT) ||
+        recovery.unhealthyRestoredRoute)
+    )
       throw new Error();
     const active = join(root, 'active.json');
     const data = join(root, FIXTURE);
@@ -789,7 +859,12 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     verifyBackup();
 
     function verifyBackup() {
-      journal?.verify();
+      try {
+        journal?.verify();
+      } catch {
+        phase = REWARD_RECOVERY;
+        throw new Error();
+      }
       if (
         !isDeepStrictEqual(request, plan) ||
         !isDeepStrictEqual(restored, backup) ||
@@ -905,7 +980,8 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       ];
       accepted = observed.status === 0 && isDeepStrictEqual(observed.results, expected);
     } finally {
-      if (!accepted && !planned) {
+      // Journal writes require an exact match for the injected fault first.
+      if (!accepted && !planned && !journal) {
         phase = ROLLBACK;
         stoppedRoute = restartPrevious();
         // An unexpected candidate result must not obscure a failed rollback
@@ -927,25 +1003,10 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     const candidateStatus = scenario === '503' ? 503 : 200;
     let failedRoute;
     let rewardJournal;
-    if (planned) {
-      if (!accepted || !backup) throw new Error();
-      phase = 'rollback preflight';
-      // Check the retained dumps and restored rows while the healthy candidate
-      // is still selected. Revalidate the selection and receipt after the await.
-      await backup.recheck();
-      runtime(candidate);
-      if (journal) {
-        phase = REWARD_RECOVERY;
-        rewardJournal = await journal.resume();
-        await backup.recheck();
-        runtime(candidate);
-      }
-      phase = ROLLBACK;
-      stoppedRoute = restartPrevious();
-    } else {
+    if (!planned) {
       const expectedFailure = [[HEALTH, candidateStatus, 'candidate']];
-      if (scenario === 'misrouted') {
-        failedRoute = REWARDS;
+      if (scenario === RECOVERY_FAULT) {
+        failedRoute = withRewards ? WAREHOUSES : REWARDS;
         expectedFailure.push(...previousRoutes);
       } else if (scenario === 'exposed') {
         failedRoute = WAREHOUSES;
@@ -956,6 +1017,22 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
         !isDeepStrictEqual(observed.results, expectedFailure)
       )
         throw new Error();
+    }
+    if (planned || journal) {
+      if ((planned && !accepted) || !backup) throw new Error();
+      phase = 'rollback preflight';
+      // Check the retained dumps and restored rows while the candidate is still
+      // selected. Revalidate the selection and receipt after each await.
+      await backup.recheck();
+      runtime(candidate);
+      if (journal) {
+        phase = REWARD_RECOVERY;
+        rewardJournal = await journal.resume();
+        await backup.recheck();
+        runtime(candidate);
+      }
+      phase = ROLLBACK;
+      stoppedRoute = restartPrevious();
     }
     if (stoppedRoute) {
       if (!backup || (await recovery?.confirmHealthRecheck?.(stoppedRoute)) !== true)
@@ -975,6 +1052,11 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       phase = RECOVERY_VERIFICATION;
       await backup.recheck();
       runtime(previous);
+      if (journal) {
+        phase = REWARD_RECOVERY;
+        journal.verifyRestart();
+        runtime(previous);
+      }
       evidence = {
         ...previous.binding,
         ...(planned ? { replaced: candidate.binding } : { rejected: candidate.binding }),
@@ -1037,6 +1119,7 @@ async function rehearseRecovery(mode) {
       !report.recovery ||
       !report.restartRecommendation ||
       report.restored !== 'previous' ||
+      (rewardJournal && !report.rewardJournal) ||
       (guided && report.healthRecheck?.route !== MY_QUOTATIONS)
     )
       throw new StoppedError(RECOVERY_VERIFICATION);
@@ -1057,7 +1140,8 @@ if (import.meta.main) {
   try {
     if (
       process.env.RASTA_PROVINCE_REWARD_JOURNAL_DRILL === '1' &&
-      (process.env.NODE_ENV !== 'test' || args[0] !== OFFLINE_ROLLBACK)
+      (process.env.NODE_ENV !== 'test' ||
+        (args[0] !== OFFLINE_ROLLBACK && args[0] !== OFFLINE_RECOVERY))
     )
       throw new DrillError('Invalid province rollback drill arguments.');
     if (

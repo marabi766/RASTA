@@ -9,6 +9,7 @@ import test from 'node:test';
 import { fixtureGitEnv } from './fixture-git-env.mjs';
 import { offlineRecovery } from './province-offline-recovery.mjs';
 import { rollbackProvinceDrill } from './province-rollback-drill.mjs';
+import { profileDigest } from './province-start.mjs';
 
 const PREVIOUS = ['parts', 'procurement', 'rfq'];
 const ENTRY = 'previous/runtime/api-gateway/dist/main.js';
@@ -154,11 +155,15 @@ test('explicit offline rollback replaces a healthy candidate without reporting a
   checkOfflineReport(ROLLBACK);
 });
 
-test('reward rollback requires test mode and the explicit planned rollback command', () => {
+test('reward journal requires test mode and one explicit offline rollback or recovery', () => {
   for (const [mode, args] of /** @type {const} */ ([
+    ['production', [OFFLINE]],
+    ['production', [ROLLBACK]],
+    ['development', [OFFLINE]],
     ['development', [ROLLBACK]],
     ['test', []],
-    ['test', [OFFLINE]],
+    ['test', [OFFLINE, 'private.sqlite']],
+    ['test', [OFFLINE, ROLLBACK]],
     ['test', [GUIDED]],
   ])) {
     const setup = `process.env.NODE_ENV = '${mode}';
@@ -175,21 +180,71 @@ test('reward rollback requires test mode and the explicit planned rollback comma
 
 // Observe the actual SQLite restore before cleanup. Faults affect only the
 // child process, never the source journal or the CLI's public arguments.
-/** @param {string} [fault] */
-function rewardRollback(fault = '') {
+/** @param {string} [fault] @param {typeof OFFLINE | typeof ROLLBACK} [mode] */
+function rewardRollback(fault = '', mode = ROLLBACK) {
   const observer = `
+    import child from 'node:child_process';
     import fs from 'node:fs';
     import { createRequire, syncBuiltinESMExports } from 'node:module';
     import { basename, dirname } from 'node:path';
+    import { isDeepStrictEqual } from 'node:util';
     process.env.NODE_ENV = 'test';
     process.env.RASTA_PROVINCE_REWARD_JOURNAL_DRILL = '1';
     const require = createRequire(process.argv[1]);
     const api = require('../services/economic-service/dist/reward/fixture-store.js');
     const { RewardFixtureJournal } = require('../services/economic-service/dist/reward/fixture-journal.js');
+    const { PurchasePostingFixtureStore } = require('../services/economic-service/dist/reward/purchase-posting-simulation.js');
+    const { IssuancePostingFixtureStore } = require('../services/economic-service/dist/reward/issuance-posting-simulation.js');
+    const { getContext } = require('../packages/nest-common/dist/index.js');
     const fault = ${JSON.stringify(fault)};
     const trace = (value) => fs.writeSync(3, value + '\\n');
     const { writeFileSync, renameSync, rmSync, readFileSync } = fs;
-    let backup, pinned, working, restoredEconomic;
+    let backup, pinned, working, restoredEconomic, checkedOwner;
+    let restarted = false;
+    const { spawnSync } = child;
+    child.spawnSync = (command, args, options) => {
+      if (args[0] !== 'start.mjs' || args.length !== 1) return spawnSync(command, args, options);
+      const slot = basename(dirname(dirname(options.cwd)));
+      if (slot === 'candidate' && fault === 'healthy') options.env.DRILL_CANDIDATE = 'good';
+      if (slot === 'candidate' && fault === 'outage') options.env.DRILL_CANDIDATE = '503';
+      const result = spawnSync(command, args, options);
+      if (slot === 'previous' && working && result.status === 0) {
+        restarted = true;
+        trace('restarted');
+        if (fault === 'changed journal') fs.appendFileSync(working, 'drift');
+      }
+      return result;
+    };
+    for (const [kind, Store] of [
+      ['purchase', PurchasePostingFixtureStore],
+      ['issuance', IssuancePostingFixtureStore],
+    ]) {
+      const { myStatement } = Store.prototype;
+      Store.prototype.myStatement = function(id) {
+        const result = myStatement.call(this, id);
+        if (!restarted) return result;
+        const { organizationId, userId, authType } = getContext();
+        const key = organizationId.slice(-1);
+        if (userId === 'USR-TEST-OTHER') {
+          if (fault === 'non-owner' && kind === 'issuance') return { remainingPoints: '0' };
+          if (kind === 'issuance' && result === null) checkedOwner = organizationId;
+          if (result === null) trace(key + ' private ' + kind);
+          return result;
+        }
+        const points = key === 'A' ? '5' : '7';
+        const expected = {
+          originalPoints: points,
+          compensationPoints: '-' + points,
+          [kind === 'purchase' ? 'netPoints' : 'remainingPoints']: '0',
+        };
+        if (authType === 'USER' && userId === 'USR-TEST-BUYER' && isDeepStrictEqual(result, expected))
+          trace(key + ' owner ' + kind);
+        // A zero balance alone cannot distinguish the two owners' histories.
+        if (fault === kind && key === 'B')
+          return { ...result, originalPoints: '5', compensationPoints: '-5' };
+        return result;
+      };
+    }
     fs.writeFileSync = (file, data, options) => {
       if (basename(file) === 'rows.json' && basename(dirname(file)) === 'rasta_economic')
         restoredEconomic = file;
@@ -209,6 +264,7 @@ function rewardRollback(fault = '') {
       if (basename(to) !== 'active.json') return;
       const slot = JSON.parse(readFileSync(to)).slot;
       trace(slot);
+      if (slot === 'candidate' && fault === 'changed backup') fs.appendFileSync(backup, 'drift');
       // Only after journal recovery and reselection, leave the pinned dump,
       // payment rows and ledger intact and damage a restored purchase detail.
       if (slot !== 'previous' || !working ||
@@ -232,6 +288,15 @@ function rewardRollback(fault = '') {
     api.openPendingFixtureStore = (dir) => {
       const store = open(dir);
       if (working && fault === 'leak') store.readPurchases = () => 'private posting';
+      if (restarted && fault === 'posting detail') {
+        // Diverge on readback only, after both owner statements matched.
+        const { readPurchases } = store;
+        store.readPurchases = (id) => {
+          const history = readPurchases(id);
+          if (id !== checkedOwner || !history) return history;
+          return history.replaceAll('2026-03', '2026-02');
+        };
+      }
       const { recoveryCandidate, savePostings } = store;
       store.recoveryCandidate = (id, env, include) => {
         const key = id.slice(-1);
@@ -261,7 +326,7 @@ function rewardRollback(fault = '') {
     };
   `;
   const run = runCLI(
-    [ROLLBACK],
+    [mode],
     [
       '--disable-warning=ExperimentalWarning',
       '--import',
@@ -272,54 +337,122 @@ function rewardRollback(fault = '') {
   return { run, steps: run.output[3].trim().split('\n') };
 }
 
-test('reward rollback resumes only the interrupted compensation and a second reopen is idle', () => {
-  const { run, steps } = rewardRollback();
-  assert.equal(run.stderr, '');
-  assert.equal(run.status, 0);
-  assert.deepEqual(steps, [
-    'previous',
-    'candidate',
-    'copied',
-    'A pending',
-    'B postings',
-    'save A',
-    'A EXHAUSTED',
-    'A postings',
-    'A idle',
-    'B postings',
-    'B idle',
-    'previous',
-    'advanced',
-    'retained',
-  ]);
-  const report = JSON.parse(run.stdout);
-  assert.equal(report.candidateStatus, 200);
-  assert.equal(report.restored, 'previous');
-  assert.equal(report.recheckedTenants, 2);
-  assert.equal(report.recovery.revision, checkoutRevision());
-  assert.equal(report.restartRecommendation.scope, 'isolated-rehearsal');
-  assert.equal(report.restartRecommendation.slot, 'previous');
-  assert.deepEqual(report.enabled, [...ENABLED, REWARDS, DISABLED[1]]);
-  assert.deepEqual(report.disabled, [DISABLED[0]]);
-  assert.deepEqual(report.rewardJournal, {
-    tenants: 2,
-    purchasePostings: 2,
-    issuancePostings: 2,
-    pendingCompensations: 1,
-    resumed: 1,
-  });
-  assert.doesNotMatch(run.stdout, /ORG-DRILL|USR-TEST|RWR_|ORD_|amountMinor|\.sqlite|\.province-/i);
-  assert.doesNotMatch(
-    run.stdout,
-    /synthetic-buyer-|order-[01]|event-[01]|rule-[12]|periodKey|subjectUserId/,
+for (const mode of /** @type {const} */ ([ROLLBACK, OFFLINE])) {
+  test(
+    mode + ' resumes only the interrupted compensation, stays idle and restores owner statements',
+    () => {
+      const { run, steps } = rewardRollback('', mode);
+      assert.equal(run.stderr, '');
+      assert.equal(run.status, 0);
+      assert.deepEqual(steps, [
+        'previous',
+        'candidate',
+        'copied',
+        'A pending',
+        'B postings',
+        'save A',
+        'A EXHAUSTED',
+        'A postings',
+        'A idle',
+        'B postings',
+        'B idle',
+        'previous',
+        'restarted',
+        'A postings',
+        'A owner purchase',
+        'A owner issuance',
+        'A private purchase',
+        'A private issuance',
+        'B postings',
+        'B owner purchase',
+        'B owner issuance',
+        'B private purchase',
+        'B private issuance',
+        'advanced',
+        'retained',
+      ]);
+      const report = JSON.parse(run.stdout);
+      const planned = mode === ROLLBACK;
+      assert.equal(report.mode, mode.slice(2));
+      assert.equal(report.scenario, planned ? 'good' : 'misrouted');
+      assert.equal(report.candidateStatus, 200);
+      if (planned) assert.equal(Object.hasOwn(report, 'failedRoute'), false);
+      else assert.equal(report.failedRoute, DISABLED[0]);
+      assert.equal(report.restored, 'previous');
+      assert.equal(report.recheckedTenants, 2);
+      assert.equal(report.recovery.revision, checkoutRevision());
+      assert.equal(Object.hasOwn(report.recovery, planned ? 'rejected' : 'replaced'), false);
+      const candidate = planned ? report.recovery.replaced : report.recovery.rejected;
+      const modules = [...PREVIOUS, 'rewards', 'insurance'];
+      assert.equal(report.recovery.profileDigest, profileDigest({ provinceId: 'آزمایش', modules }));
+      assert.equal(
+        candidate.profileDigest,
+        profileDigest({ provinceId: 'آزمایش', modules: [...modules, 'inventory'] }),
+      );
+      assert.equal(candidate.revision, report.recovery.revision);
+      assert.notEqual(candidate.pin, report.recovery.pin);
+      assert.equal(report.restartRecommendation.scope, 'isolated-rehearsal');
+      assert.equal(report.restartRecommendation.slot, 'previous');
+      assert.deepEqual(report.enabled, [...ENABLED, REWARDS, DISABLED[1]]);
+      assert.deepEqual(report.disabled, [DISABLED[0]]);
+      assert.deepEqual(report.rewardJournal, {
+        tenants: 2,
+        purchasePostings: 2,
+        issuancePostings: 2,
+        pendingCompensations: 1,
+        resumed: 1,
+      });
+      assert.doesNotMatch(
+        run.stdout,
+        /ORG-DRILL|USR-TEST|RWR_|ORD_|amountMinor|\.sqlite|\.province-/i,
+      );
+      assert.doesNotMatch(
+        run.stdout,
+        /synthetic-buyer-|order-[01]|event-[01]|rule-[12]|periodKey|subjectUserId/,
+      );
+      assert.doesNotMatch(
+        run.stdout,
+        /originalPoints|compensationPoints|remainingPoints|netPoints/,
+      );
+    },
   );
-});
+}
 
 for (const fault of ['missing purchase detail', 'foreign purchase detail']) {
   test('reward rollback withholds restart on ' + fault + ' after reselection', () => {
     const { run, steps } = rewardRollback(fault);
     assertStopped(run, 'recovery verification');
-    assert.deepEqual(steps.slice(-4), ['previous', fault, 'advanced', 'retained']);
+    assert.deepEqual(steps.slice(-5), ['previous', fault, 'restarted', 'advanced', 'retained']);
+  });
+}
+
+for (const fault of ['healthy', 'outage']) {
+  test('reward recovery requires the expected candidate fault before copying: ' + fault, () => {
+    const { run, steps } = rewardRollback(fault, OFFLINE);
+    assert.equal(run.status, 1);
+    assert.equal(run.stdout, '');
+    assert.equal(run.stderr, 'Province rollback drill failed during candidate startup.\n');
+    assert.deepEqual(steps, ['previous', 'candidate', 'retained']);
+  });
+}
+
+test('reward recovery stops before copying a changed retained journal', () => {
+  const { run, steps } = rewardRollback('changed backup', OFFLINE);
+  assertStopped(run, 'reward journal recovery');
+  assert.deepEqual(steps, ['previous', 'candidate', 'overwritten']);
+});
+
+for (const fault of ['changed journal', 'posting detail', 'purchase', 'issuance', 'non-owner']) {
+  test('reward recovery withholds the recommendation on divergence after restart: ' + fault, () => {
+    const { run, steps } = rewardRollback(fault, OFFLINE);
+    assertStopped(run, 'reward journal recovery');
+    assert.ok(steps.includes('restarted'));
+    if (fault === 'posting detail') assert.ok(steps.includes('A private issuance'));
+    assert.deepEqual(
+      steps.filter((step) => step.startsWith('save ')),
+      ['save A'],
+    );
+    assert.deepEqual(steps.slice(-2), ['advanced', 'retained']);
   });
 }
 
@@ -356,11 +489,13 @@ for (const [fault, description, expected] of /** @type {const} */ ([
   ['leak', 'cross-tenant read', ['previous', 'candidate', 'copied', 'unchanged']],
   ['occupied', 'existing retained backup', []],
 ])) {
-  test('reward rollback stops before switching on ' + description, () => {
-    const { run, steps } = rewardRollback(fault);
-    assertStopped(run, 'reward journal recovery');
-    assert.deepEqual(steps, [...expected, 'retained']);
-  });
+  for (const mode of /** @type {const} */ ([ROLLBACK, OFFLINE])) {
+    test(mode + ' stops before switching on ' + description, () => {
+      const { run, steps } = rewardRollback(fault, mode);
+      assertStopped(run, 'reward journal recovery');
+      assert.deepEqual(steps, [...expected, 'retained']);
+    });
+  }
 }
 
 test('CLI forbids paths, unknown switches and extra arguments without echo or fallback', () => {
