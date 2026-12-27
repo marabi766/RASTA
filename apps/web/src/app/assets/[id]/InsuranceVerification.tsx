@@ -13,7 +13,11 @@ import {
 import { CSRF_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
 import { policyCoverageLabel } from '@/lib/labels';
-import type { InsurancePolicySummary, PolicyIssuanceStatus } from '@/server/asset-records';
+import type {
+  InsurancePolicySummary,
+  InsuranceReviewForm,
+  PolicyIssuanceStatus,
+} from '@/server/asset-records';
 import { Button, Identifier, IsolatedText } from '@/ui';
 import { AssetRecordsPolicyLookup } from './AssetRecordsPolicyLookup';
 import {
@@ -24,6 +28,7 @@ import {
 import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
 
 type Refresh = NonNullable<InsurancePolicySummary['verificationRefresh']>;
+export type ReceiptScope = Pick<InsuranceReviewForm, 'assetId' | 'csrfToken' | 'renewalPolicyId'>;
 type FixtureResult = Extract<VerificationState, { kind: 'CHECKED' }>['result'];
 type State = VerificationState | { kind: 'PENDING'; previous: VerificationState | undefined };
 type Lookup = ComponentProps<typeof AssetRecordsPolicyLookup>;
@@ -348,6 +353,27 @@ export function IssuanceStatus({
       )}
     </span>
   );
+}
+
+export function RenewalPolicyVerification({
+  review,
+  refresh,
+}: {
+  review: ReceiptScope;
+  refresh: Refresh | undefined;
+}): ReactNode {
+  if (
+    !review.renewalPolicyId ||
+    !review.assetId ||
+    !review.csrfToken ||
+    !refresh?.token ||
+    refresh.assetId !== review.assetId ||
+    refresh.policyId !== review.renewalPolicyId ||
+    refresh.csrfToken !== review.csrfToken
+  ) {
+    return null;
+  }
+  return <FixtureStatus refresh={refresh} initial="اطلاعات نمونه در دسترس نیست." renewalReceipt />;
 }
 
 export function FixtureStatus({

@@ -28,7 +28,11 @@ import {
   TableScroll,
   controlClassName,
 } from '@/ui';
-import { FixtureStatus, issuanceText } from './InsuranceVerification';
+import {
+  issuanceText,
+  RenewalPolicyVerification,
+  type ReceiptScope,
+} from './InsuranceVerification';
 import {
   refreshInsuranceComparison,
   submitInsuranceReview,
@@ -924,8 +928,6 @@ export function RenewalLink({
   );
 }
 
-type ReceiptScope = Pick<InsuranceReviewForm, 'assetId' | 'csrfToken' | 'renewalPolicyId'>;
-
 function useReceiptScopeActive(): () => boolean {
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -1661,14 +1663,7 @@ function OfferTerms({
           {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
         </Alert>
       )}
-      {simulated &&
-        renewal &&
-        refresh &&
-        refresh.assetId === review.assetId &&
-        refresh.policyId === review.renewalPolicyId &&
-        refresh.csrfToken === review.csrfToken && (
-          <FixtureStatus refresh={refresh} initial="اطلاعات نمونه در دسترس نیست." renewalReceipt />
-        )}
+      {simulated && <RenewalPolicyVerification review={review} refresh={refresh} />}
       {simulated && renewal && renewalHref && (
         <a href={renewalHref} className="self-start underline underline-offset-4">
           مشاهدهٔ سابقهٔ بیمه‌نامهٔ فعلی
@@ -1868,7 +1863,9 @@ function SavedReceiptComparison({
   );
 }
 
-type ReceiptViewProps = Pick<ReviewProps, 'samples' | 'renewalHref'> & { review: ReceiptScope };
+type ReceiptViewProps = Pick<ReviewProps, 'samples' | 'renewalHref' | 'refresh'> & {
+  review: ReceiptScope;
+};
 
 function ReadOnlyReceipt({
   receipt,
@@ -1896,6 +1893,7 @@ function ReceiptPairResult({
   references,
   samples,
   review,
+  refresh,
   renewalHref,
   policyLabel,
   check,
@@ -1955,6 +1953,7 @@ function ReceiptPairResult({
         samples={samples}
         renewal={review.renewalPolicyId !== null}
       />
+      <RenewalPolicyVerification review={review} refresh={refresh} />
       <Button type="button" tone="secondary" onClick={() => startTransition(() => check(null))}>
         بستن مقایسهٔ رسیدها
       </Button>
@@ -2004,6 +2003,7 @@ function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
     slot,
     review.assetId,
     review.renewalPolicyId,
+    review.csrfToken,
     renewalHref,
     pendingReference,
     references,
@@ -2051,6 +2051,7 @@ function EarlierRenewals(props: EarlierReceiptListProps): ReactElement {
 
 function EarlierReceiptList({
   review,
+  refresh,
   samples,
   renewalHref,
   slot,
@@ -2131,6 +2132,7 @@ function EarlierReceiptList({
           comparison={lookup}
           references={references}
           review={review}
+          refresh={refresh}
           samples={samples}
           renewalHref={renewalHref}
           check={check}
@@ -2378,7 +2380,7 @@ type HistoryProps = {
 };
 
 export function HistoryReceipt(props: HistoryProps): ReactElement | null {
-  const { assetId, renewalPolicyId } = props.review;
+  const { assetId, renewalPolicyId, csrfToken } = props.review;
   const slot = recoverySlot(props.recoveryKey);
   const references = useSavedReferences(slot);
   const pendingSlot = props.allowPending ? slot : undefined;
@@ -2394,7 +2396,7 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
   if (!references && !pendingReference && !props.emptyMessage && !canFindReceipt) return null;
   return (
     <ReceiptHistory
-      key={JSON.stringify([props.recoveryKey, assetId, renewalPolicyId])}
+      key={JSON.stringify([props.recoveryKey, assetId, renewalPolicyId, csrfToken])}
       {...props}
       canFindReceipt={canFindReceipt}
       references={references ?? []}
@@ -2510,6 +2512,7 @@ function ReceiptHistory({
         {result?.kind === 'RECEIPT_RETRY' && result.statusRetry && isReference(recoveryKey) && (
           <EarlierReceipts
             review={review}
+            refresh={refresh}
             samples={samples}
             renewalHref={renewalHref}
             slot={slot}
@@ -2557,6 +2560,7 @@ function ReceiptHistory({
           comparison={comparison}
           references={references}
           review={review}
+          refresh={refresh}
           samples={samples}
           check={check}
           policyLabel={policyLabel}
@@ -3310,6 +3314,7 @@ function OfferReview({
         {!pending && slot && state.kind === 'RETRY' && state.statusRetry && (
           <EarlierReceipts
             review={review}
+            refresh={refresh}
             samples={samples}
             renewalHref={renewalHref}
             slot={slot}
