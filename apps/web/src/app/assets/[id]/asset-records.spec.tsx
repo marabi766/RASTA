@@ -122,6 +122,7 @@ describe('claim follow-up', () => {
     evidenceHref: '/assets/AST-TEST?claimFocus=claim-selected&ctx=pinned#claim-selected',
   };
   const stageSummary = 'پرونده‌های خسارت به تفکیک مرحله';
+  const retryEvidence = 'تلاش دوباره برای بررسی مدارک پرونده';
   const stageNavigation = (): HTMLElement => screen.getByRole('navigation', { name: stageSummary });
 
   function incident(anchor: string, status: ClaimFollowUp['status']): ClaimFollowUp {
@@ -297,7 +298,7 @@ describe('claim follow-up', () => {
     }
   });
 
-  describe('opening and retrying the claim list with readable policy history', () => {
+  describe('opening and retrying claims with readable policy history', () => {
     const assetId = 'AST-TEST';
     const path = `/assets/${assetId}`;
     const claimsPath = `/v1${path}/insurance-claims`;
@@ -320,8 +321,23 @@ describe('claim follow-up', () => {
       incidentAt: claim.incidentAt,
       status: claim.status,
       description: 'private-note',
-      claimedAmountMinor: '123456789',
+      claimedAmountMinor: '123456789012345',
     };
+    const detailPath = `${claimsPath}/${incident.id}`;
+    const documents = [
+      {
+        id: 'CLD-ONE',
+        documentId: 'DOC-ONE',
+        state: 'ATTACHED',
+        documentRemovedAt: null,
+      },
+      {
+        id: 'CLD-TWO',
+        documentId: 'DOC-TWO',
+        state: 'DOCUMENT_REMOVED',
+        documentRemovedAt: '2026-10-10T00:00:00.000Z',
+      },
+    ];
     const gateway = jest.mocked(callGateway);
 
     beforeEach(() => {
@@ -340,7 +356,13 @@ describe('claim follow-up', () => {
       window.history.replaceState(null, '', '/');
     });
 
-    async function records(status: number): Promise<ReactElement> {
+    async function records(
+      status: number,
+      {
+        detailStatus,
+        claims = [incident],
+      }: { detailStatus?: number; claims?: (typeof incident)[] } = {},
+    ): Promise<ReactElement> {
       gateway.mockClear().mockImplementation(async ({ path: requestPath }) => {
         const correlationId = 'test';
         if (requestPath === `/v1${path}/insurance-policies`) {
@@ -348,7 +370,11 @@ describe('claim follow-up', () => {
         }
         if (requestPath === claimsPath) {
           if (status !== 200) throw new GatewayRequestError(status, correlationId);
-          return { data: [incident], correlationId };
+          return { data: claims, correlationId };
+        }
+        if (requestPath === detailPath && detailStatus !== undefined) {
+          if (detailStatus !== 200) throw new GatewayRequestError(detailStatus, correlationId);
+          return { data: { ...incident, coveragePeriod, documents }, correlationId };
         }
         return { data: [], correlationId };
       });
@@ -359,12 +385,15 @@ describe('claim follow-up', () => {
           searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
         });
       const reads = gateway.mock.calls.map(([request]) => request);
-      expect(reads.filter((request) => request.path.startsWith(claimsPath))).toEqual([
-        expect.objectContaining({
-          path: claimsPath,
-          credential: expect.objectContaining({ organizationId: session.organizationId }),
-        }),
-      ]);
+      const expectedPaths = detailStatus === undefined ? [claimsPath] : [claimsPath, detailPath];
+      expect(reads.filter((request) => request.path.startsWith(claimsPath))).toEqual(
+        expectedPaths.map((path) =>
+          expect.objectContaining({
+            path,
+            credential: expect.objectContaining({ organizationId: session.organizationId }),
+          }),
+        ),
+      );
       for (const request of reads) {
         expect(request.method ?? 'GET').toBe('GET');
         expect(request).not.toHaveProperty('body');
@@ -379,7 +408,27 @@ describe('claim follow-up', () => {
       expect(document.getElementById(anchor)).toHaveTextContent(recorded.policyNumber);
     }
 
-    it('blocks both the claims destination and its evidence link after a manager switches organization', async () => {
+    function expectPrivateFieldsHidden(): void {
+      expect(document.body.innerHTML).not.toMatch(/CLM-|CLD-|DOC-|private-note/);
+      expect(document.body.innerHTML).not.toContain(incident.claimedAmountMinor);
+      expect(document.body).not.toHaveTextContent(formatMoney(incident.claimedAmountMinor));
+    }
+
+    function follow(anchor: HTMLAnchorElement): URL {
+      // jsdom does not navigate. Route the clicked link back through the page loader.
+      anchor.addEventListener(
+        'click',
+        (event) => {
+          event.preventDefault();
+          window.history.pushState(null, '', anchor.href);
+        },
+        { once: true },
+      );
+      fireEvent.click(anchor);
+      return new URL(window.location.href);
+    }
+
+    it('blocks the claim list, evidence and its retry after a manager switches organization', async () => {
       const manager = (organizationId: string) => ({
         ...session,
         organizationId,
@@ -412,12 +461,17 @@ describe('claim follow-up', () => {
       const jump = new URL(within(stageNavigation()).getByRole<HTMLAnchorElement>('link').href);
       expect(jump.search).toBe(destination.search);
       expect(jump.hash).toBe(evidence.hash);
+      window.history.replaceState(null, '', evidence.href);
+      rerender(await records(200, { detailStatus: 503 }));
+      const retryUrl = new URL(
+        screen.getByRole<HTMLAnchorElement>('link', { name: retryEvidence }).href,
+      );
 
       jest.mocked(currentSession).mockResolvedValue(manager('ORG_2'));
       jest.mocked(fetchDossier).mockClear();
       jest.mocked(readFromGateway).mockClear();
       gateway.mockClear();
-      for (const url of [destination, evidence, jump]) {
+      for (const url of [destination, evidence, jump, retryUrl]) {
         expect(url.pathname).toBe(path);
         const shell: ReactElement<{ children: React.ReactNode }> = await AssetDossierPage({
           params: Promise.resolve({ id: assetId }),
@@ -431,6 +485,7 @@ describe('claim follow-up', () => {
         rerender(<>{shell.props.children}</>);
         expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
         expect(screen.queryByLabelText(stageSummary)).toBeNull();
+        expect(screen.queryByRole('link', { name: /بررسی مدارک پرونده/ })).toBeNull();
         expect(document.body.innerHTML).not.toContain(recorded.policyNumber);
         expect(document.body.innerHTML).not.toContain(assetId);
       }
@@ -444,17 +499,7 @@ describe('claim follow-up', () => {
         expect(screen.queryByRole('link', { name: /پیگیری خسارت/ })).toBeNull();
         const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: retry });
         const previous = window.location.search;
-        // jsdom does not navigate. Route the clicked link back through the page loader.
-        anchor.addEventListener(
-          'click',
-          (event) => {
-            event.preventDefault();
-            window.history.pushState(null, '', anchor.href);
-          },
-          { once: true },
-        );
-        fireEvent.click(anchor);
-        const url = new URL(window.location.href);
+        const url = follow(anchor);
         expect(url.pathname).toBe(path);
         expect(url.hash).toBe('#insurance-claims');
         expect(url.search).not.toBe(previous);
@@ -473,8 +518,81 @@ describe('claim follow-up', () => {
         `#${row.id}`,
       );
       expect(within(row).getByRole('link', { name: 'بررسی مدارک پرونده' })).toBeVisible();
-      expect(document.body.innerHTML).not.toMatch(/CLM-ONE|private-note|123456789/);
+      expectPrivateFieldsHidden();
     });
+
+    it('retries only the selected evidence after a reorder and recovers the original policy and document counts', async () => {
+      const { rerender } = render(await records(200));
+      const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+      const policyLink = within(row)
+        .getByRole('link', { name: /بیمه‌نامهٔ زمان حادثه/ })
+        .getAttribute('href');
+      follow(within(row).getByRole('link', { name: 'بررسی مدارک پرونده' }));
+      const claims = [{ ...incident, id: 'CLM-TWO' }, incident];
+      for (const detailStatus of [503, 408, 429, 200]) {
+        rerender(await records(200, { detailStatus, claims }));
+        expectHistory();
+        const selected = screen.getByRole('listitem', { name: /خسارت ۲/ });
+        expect(selected.id).toBe(row.id);
+        expect(
+          within(selected).getByRole('link', { name: /بیمه‌نامهٔ زمان حادثه/ }),
+        ).toHaveAttribute('href', policyLink);
+        expect(screen.getByRole('link', { name: 'بررسی مدارک پرونده' })).toBeVisible();
+        expect(screen.queryByRole('link', { name: retry })).toBeNull();
+        expectPrivateFieldsHidden();
+        if (detailStatus === 200) break;
+        expect(selected).toHaveTextContent(/وضعیت مدارک نامشخص/);
+        expect(selected).not.toHaveTextContent(
+          /پیوست‌های ثبت‌شده|مدرک حذف شده|در سازمان فعلی مدرکی|می‌توانید بررسی پرونده/,
+        );
+        const previous = window.location.search;
+        const url = follow(within(selected).getByRole('link', { name: retryEvidence }));
+        expect(url.pathname).toBe(path);
+        expect(url.hash).toBe(`#${row.id}`);
+        expect(url.search).not.toBe(previous);
+        expect(Object.fromEntries(url.searchParams)).toEqual({
+          ctx: pageContext(session),
+          claimFocus: row.id,
+          claimRetry: expect.any(String),
+        });
+      }
+      const recovered = document.getElementById(row.id);
+      expect(recovered).toHaveTextContent('پیوست‌های ثبت‌شده: ۱. کامل بودن مدارک مشخص نیست.');
+      expect(recovered).toHaveTextContent('۱ مدرک حذف شده است.');
+      expect(recovered).not.toHaveTextContent(/وضعیت مدارک نامشخص/);
+      expect(screen.queryByRole('link', { name: retryEvidence })).toBeNull();
+    });
+
+    it.each([403, 'unmatched policy'] as const)(
+      'removes selected evidence and its retry on %s',
+      async (outcome) => {
+        const { rerender } = render(await records(200));
+        follow(screen.getByRole('link', { name: 'بررسی مدارک پرونده' }));
+        rerender(await records(200, { detailStatus: 200 }));
+        expect(screen.getByText(/پیوست‌های ثبت‌شده/)).toBeVisible();
+        rerender(await records(200, { detailStatus: 503 }));
+        expect(
+          screen.queryByText(/پیوست‌های ثبت‌شده|مدرک حذف شده|دورهٔ اعتبار بیمه‌نامه در زمان حادثه/),
+        ).toBeNull();
+        follow(screen.getByRole('link', { name: retryEvidence }));
+        rerender(
+          await records(
+            200,
+            outcome === 403
+              ? { detailStatus: outcome }
+              : { claims: [{ ...incident, policyId: 'INS-OTHER' }] },
+          ),
+        );
+        expectHistory();
+        const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+        expect(row).toHaveTextContent(outcome === 403 ? /اجازهٔ مشاهدهٔ مدارک/ : /تطبیق بیمه‌نامه/);
+        expect(row).not.toHaveTextContent(
+          /پیوست‌های ثبت‌شده|مدرک حذف شده|دورهٔ اعتبار|وضعیت مدارک نامشخص|می‌توانید بررسی پرونده/,
+        );
+        expect(screen.queryByRole('link', { name: /بررسی مدارک پرونده/ })).toBeNull();
+        expectPrivateFieldsHidden();
+      },
+    );
 
     it('removes a previously visible claim and all recovery links on 403', async () => {
       const { rerender } = render(await records(200));
@@ -486,7 +604,7 @@ describe('claim follow-up', () => {
       expect(screen.queryByRole('link', { name: retry })).toBeNull();
       expect(screen.queryByRole('link', { name: /پیگیری خسارت|بررسی مدارک پرونده/ })).toBeNull();
       expect(document.body.innerHTML).not.toContain(row.id);
-      expect(document.body.innerHTML).not.toMatch(/CLM-ONE|private-note|123456789/);
+      expectPrivateFieldsHidden();
     });
   });
 
@@ -588,6 +706,11 @@ describe('claim follow-up', () => {
 
   it.each([
     { evidence: { kind: 'FORBIDDEN' } as const, message: /اجازهٔ مشاهدهٔ مدارک/ },
+    { evidence: { kind: 'NOT_FOUND' } as const, message: /وضعیت مدارک نامشخص/ },
+    {
+      evidence: { kind: 'UNAVAILABLE', status: 401, correlationId: 'test' } as const,
+      message: /وضعیت مدارک نامشخص/,
+    },
     {
       evidence: { kind: 'MALFORMED', correlationId: 'test' } as const,
       message: /وضعیت مدارک نامشخص/,
@@ -599,11 +722,45 @@ describe('claim follow-up', () => {
         <AssetRecords {...props} claims={ok([{ ...claim, canStartReview: true, evidence }])} />,
       );
       expect(screen.getByText(message)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /بررسی مدارک پرونده/ })).toBeNull();
       expect(
         screen.queryByText(/در سازمان فعلی مدرکی|مدرک حذف شده|می‌توانید بررسی پرونده/),
       ).toBeNull();
     },
   );
+
+  it('uses only the supplied evidence link for a temporary failure and drops it when revoked', () => {
+    const evidence = { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' } as const;
+    const failed = { ...claim, evidence };
+    const { rerender } = render(<AssetRecords {...props} claims={ok([failed])} />);
+    expect(screen.getByRole('link', { name: retryEvidence })).toHaveAttribute(
+      'href',
+      claim.evidenceHref,
+    );
+    rerender(<AssetRecords {...props} claims={ok([{ ...failed, evidenceHref: null }])} />);
+    expect(screen.getByText(/وضعیت مدارک نامشخص/)).toBeVisible();
+    expect(screen.queryByRole('link', { name: /بررسی مدارک پرونده/ })).toBeNull();
+  });
+
+  it('hides selected evidence and its retry if the scoped policy changes under the same number', () => {
+    const replacement = ok([policy({ historyAnchor: 'policy-replacement' })]);
+    const { rerender } = render(<AssetRecords {...props} />);
+    for (const evidence of [
+      ok({ coveragePeriod, attached: 1, removed: 1 }),
+      { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' } as const,
+    ]) {
+      const claims = ok([{ ...claim, evidence }]);
+      rerender(<AssetRecords {...props} claims={claims} />);
+      expect(document.getElementById(claim.anchor)).toHaveTextContent(
+        /پیوست‌های ثبت‌شده|تلاش دوباره/,
+      );
+      rerender(<AssetRecords {...props} policies={replacement} claims={claims} />);
+      const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+      expect(row).toHaveTextContent(/تطبیق بیمه‌نامه/);
+      expect(row).not.toHaveTextContent(/پیوست‌های ثبت‌شده|مدرک حذف شده|دورهٔ اعتبار/);
+      expect(within(row).queryByRole('link')).toBeNull();
+    }
+  });
 
   it('jumps only to the warning on policy mismatch and respects both read denials', () => {
     const { rerender } = render(

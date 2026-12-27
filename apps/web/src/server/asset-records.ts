@@ -521,6 +521,13 @@ export type InsuranceClaimRead = ReadResult<ClaimFollowUp[]> & { readonly retryH
 
 const RETRYABLE_CLAIM_ERRORS = new Set([408, 429]);
 
+export function canRetryClaimRead(result: ReadResult<unknown>): boolean {
+  return (
+    result.kind === 'UNAVAILABLE' &&
+    ((result.status >= 500 && result.status < 600) || RETRYABLE_CLAIM_ERRORS.has(result.status))
+  );
+}
+
 export async function fetchInsuranceClaims(
   session: WebSession,
   assetId: string,
@@ -544,10 +551,8 @@ export async function fetchInsuranceClaims(
     path,
     z.array(claim).refine((rows) => new Set(rows.map((row) => row.id)).size === rows.length),
   );
-  if (
-    list.kind === 'UNAVAILABLE' &&
-    ((list.status >= 500 && list.status < 600) || RETRYABLE_CLAIM_ERRORS.has(list.status))
-  ) {
+  if (list.kind !== 'OK') {
+    if (!canRetryClaimRead(list)) return list;
     // A fresh document GET even on repeated outages. Reopen only the list, never a
     // claim detail or a form. Readers without comparison rights need the same scope.
     return {
@@ -557,12 +562,14 @@ export async function fetchInsuranceClaims(
       }),
     };
   }
-  if (list.kind !== 'OK') return list;
 
   const history = new Map(policies.map((policy) => [policy.id, policy]));
   const context = pageContext(session);
-  const href = (key: 'claimFocus' | 'policyFocus', anchor: string): string =>
-    contextHref(context, `/assets/${encodeURIComponent(assetId)}#${anchor}`, { [key]: anchor });
+  const href = (key: 'claimFocus' | 'policyFocus', anchor: string, claimRetry?: string): string =>
+    contextHref(context, `/assets/${encodeURIComponent(assetId)}#${anchor}`, {
+      [key]: anchor,
+      claimRetry,
+    });
   const canReview = canReviewInsurance(session, assetId);
   const data: ClaimFollowUp[] = [];
   for (const { id, policyId: recordedId, status, incidentAt } of list.data) {
@@ -629,6 +636,8 @@ export async function fetchInsuranceClaims(
         };
       } else {
         row.evidence = detail;
+        // A link to the current query and fragment only scrolls, even on repeated failures.
+        if (canRetryClaimRead(detail)) row.evidenceHref = href('claimFocus', anchor, randomUUID());
       }
     }
     data.push(row);
