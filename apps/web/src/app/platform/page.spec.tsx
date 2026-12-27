@@ -33,7 +33,7 @@ const first = organizationProfile('ORG-TEST-A', 'سازمان آزمایشی ا�
 const second = organizationProfile('ORG-TEST-B', 'سازمان آزمایشی ب');
 const gateway = jest.mocked(callGateway);
 
-const pendingPath = '/v1/registration-requests?status=PENDING&limit=5';
+const pendingPath = '/v1/registration-requests?status=PENDING&limit=100';
 const office = {
   ...first,
   type: 'DEHYARI',
@@ -232,17 +232,17 @@ it('reads the compact board only on an unpinned global admin home', async () => 
 it('limits both cursor chains to authorized GETs and projects only local aggregates', async () => {
   const other = { ...office, ...second, type: 'DEHYARI',
     metadata: { provinceId: 'other', directoryCounty: 'شهرستان دیگر، استان test' } };
-  const requests = Array.from({ length: 6 }, (_, index) => ({
+  const requests = Array.from({ length: 101 }, (_, index) => ({
     id: 'REG_' + String(index).padStart(26, '0'), status: 'PENDING',
     requestedOrganizationId: index ? first.id : second.id, fullName: 'private', email: 'private@example.test',
   }));
   gateway.mockResolvedValueOnce(page(directory, 'ORG-TEST-99'))
     .mockResolvedValueOnce(page([office, other]))
-    .mockResolvedValueOnce(page(requests.slice(0, 5), 'page_2'))
-    .mockResolvedValueOnce(page(requests.slice(5)));
+    .mockResolvedValueOnce(page(requests.slice(0, 100), 'page_2'))
+    .mockResolvedValueOnce(page(requests.slice(100)));
   expect(await fetchProvinceSnapshot(session(second.id, ['SYSTEM_ADMIN']))).toEqual({
-    total: 102, pending: 5, offices: [{
-      id: first.id, name: first.name, county: 'نمونه', district: 'مرکزی', grade: 3, pending: 5,
+    total: 102, pending: 100, offices: [{
+      id: first.id, name: first.name, county: 'نمونه', district: 'مرکزی', grade: 3, pending: 100,
     }],
   });
   expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
@@ -292,9 +292,27 @@ it('withholds totals when the directory still has more rows at the page limit', 
   expect(gateway).toHaveBeenCalledTimes(50);
 });
 
+it('counts all 375 pending registrations without returning applicants or changing membership', async () => {
+  gateway.mockResolvedValueOnce(page([office]));
+  const requests = Array.from({ length: 375 }, (_, index) => ({
+    id: 'REG_' + String(index).padStart(26, '0'), status: 'PENDING', requestedOrganizationId: first.id,
+    fullName: 'private applicant', email: 'private@example.test',
+  }));
+  for (let i = 0; i < requests.length; i += 100) {
+    gateway.mockResolvedValueOnce(page(requests.slice(i, i + 100), i === 300 ? null : 'after_' + (i + 100)));
+  }
+  const snapshot = await fetchProvinceSnapshot(session(first.id, ['SYSTEM_ADMIN']));
+  expect(snapshot?.pending).toBe(375);
+  expect(snapshot?.offices[0]?.pending).toBe(375);
+  expect(JSON.stringify(snapshot)).not.toContain('private');
+  expect(gateway.mock.calls.slice(1).map(([request]) => request.path)).toEqual([
+    pendingPath, ...[100, 200, 300].map(n => pendingPath + '&cursor=after_' + n),
+  ]);
+});
+
 it('keeps the matched directory but withholds all pending counts after a failed read', async () => {
   gateway.mockResolvedValueOnce(page([{ ...office, metadata: { directoryCounty: 'شهرستان نمونه، استان test' } }]))
-    .mockResolvedValueOnce(page(Array.from({ length: 5 }, (_, index) => ({
+    .mockResolvedValueOnce(page(Array.from({ length: 100 }, (_, index) => ({
       id: 'REG_' + String(index).padStart(26, '0'), status: 'PENDING', requestedOrganizationId: first.id,
     })), 'page_2'))
     .mockRejectedValueOnce(new GatewayRequestError(403, 'test'));

@@ -562,16 +562,21 @@ it.each([
       'shipments',
     );
     expect(inventoryReads()[0]?.path).toBe(list);
+    // The browser keeps the side and bounded page history, but only the final
+    // cursor may be sent to inventory-service.
+    const history: string[] = [];
     for (const cursor of cursors) {
+      history.push(cursor);
+      const expectedCursor = history.length === 1 ? cursor : [side, ...history].join('.');
       link = inventory.getByRole<HTMLAnchorElement>('link', { name: 'محموله‌های بعدی' });
       expect(link).toHaveAttribute(
         'href',
-        `/inventory?side=${side}&scursor=${cursor}&${CONTEXT_PARAM}=${context}`,
+        `/inventory?side=${side}&scursor=${expectedCursor}&${CONTEXT_PARAM}=${context}`,
       );
       inventory = await followShipmentList(link);
       expect(inventoryReads().at(-1)?.path).toBe(`${list}&cursor=${cursor}`);
     }
-    const position = `side=${side}&scursor=${cursors.at(-1)}&${CONTEXT_PARAM}=${context}`;
+    const position = `side=${side}&scursor=${[side, ...cursors].join('.')}&${CONTEXT_PARAM}=${context}`;
     const detail = inventory.getByRole<HTMLAnchorElement>('link', { name: delivered.id });
     expect(detail).toHaveAttribute(
       'href',

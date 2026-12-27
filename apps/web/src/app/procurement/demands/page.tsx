@@ -1,3 +1,4 @@
+import { CatalogueSearchField } from '@/app/CatalogueSearchFields';
 import { notFound, redirect } from 'next/navigation';
 
 import {
@@ -5,10 +6,8 @@ import {
   AppShell,
   Button,
   ButtonLink,
-  Field,
   PageHeader,
   TopBar,
-  controlClassName,
 } from '@/ui';
 import {
   PENDING_UNCHECKED_MESSAGE,
@@ -121,20 +120,13 @@ async function newDemand(
         <ContextField context={list.context} />
         {list.status && <input type="hidden" name="status" value={list.status} />}
         {list.cursor && <input type="hidden" name="cursor" value={list.cursor} />}
-        <Field key={query.data} label="نام یا کد کالا" required>
-          {(control) => (
-            <input
-              {...control}
-              type="search"
-              dir="auto"
-              name="q"
-              required
-              maxLength={MAX_CATALOGUE_QUERY}
-              defaultValue={query.data ?? ''}
-              className={controlClassName}
-            />
-          )}
-        </Field>
+        <CatalogueSearchField
+          name="q"
+          label="نام یا کد کالا"
+          value={query.data ?? ''}
+          maxLength={MAX_CATALOGUE_QUERY}
+          required
+        />
         <Button type="submit">جست‌وجو در بازار</Button>
       </form>
       {params.q !== undefined && !query.success && (

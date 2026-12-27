@@ -573,6 +573,7 @@ describe('what goes on the wire', () => {
       [directory, null, platform, platformCredential],
       [directory + '?membersAfter=M_2&pendingAfter=P_2', ORG, assigned, platformCredential],
       [pending, null, platform, platformCredential],
+      ['/v1/registration-requests?status=PENDING&limit=100&cursor=page_2', null, platform, platformCredential],
       [
         pending + '&cursor=next_2',
         ORG,
@@ -630,6 +631,9 @@ describe('what goes on the wire', () => {
       ['/v1/registration-requests', null, platform],
       ['/v1/registration-requests?status=APPROVED&limit=5', null, platform],
       ['/v1/registration-requests?status=PENDING&limit=50', null, platform],
+      ['/v1/registration-requests?status=PENDING&limit=101', null, platform],
+      ['/v1/registration-requests?status=PENDING&limit=100&limit=5', null, platform],
+      ['/v1/registration-requests?status=APPROVED&limit=100', null, platform],
       [pending + '&status=APPROVED', null, platform],
       [pending + '&username=test', null, platform],
       [pending + '&cursor=a&cursor=b', null, platform],

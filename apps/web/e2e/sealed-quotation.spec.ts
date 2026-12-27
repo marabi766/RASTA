@@ -341,23 +341,32 @@ test('permission loss blocks revision and only the latest authorized terms reach
       'product-marker',
       'کیفیت کالا',
     ];
-    async function deniedResponseBody(): Promise<string> {
-      const submission = await supplier.waitForRequest((outgoing) => {
-        const target = new URL(outgoing.url());
-        return outgoing.method() === 'POST' && target.origin === url && target.pathname === detail;
-      });
-      const response = await submission.response();
-      if (!response) throw new Error('Missing quotation action response');
-      expect(response.status()).toBe(200);
-      return response.text();
-    }
-
     async function submitDenied(button: Locator, notice: RegExp): Promise<void> {
-      // Start reading before the click settles or Chromium may evict the body on navigation.
-      const [body] = await Promise.all([deniedResponseBody(), button.click()]);
+      // Inspect the real upstream response before giving it to Chromium. A navigation
+      // can otherwise discard the response body even before Playwright resolves it.
+      const target = (value: URL) => value.origin === url && value.pathname === detail;
+      let body = '';
+      let status = 0;
+      let attempts = 0;
+      const inspectAction = async (route: import('@playwright/test').Route) => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        attempts += 1;
+        const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+        status = response.status();
+        body = await response.text();
+        await route.fulfill({ response });
+      };
+      await supplier.route(target, inspectAction);
+      try {
+        await button.click();
+        await expect(supplier.getByText(notice)).toBeVisible();
+      } finally {
+        await supplier.unroute(target, inspectAction);
+      }
+      expect(attempts).toBe(1);
+      expect(status).toBe(200);
       expect(body.trim().length).toBeGreaterThan(0);
       expectNotDisclosed(body, protectedFields);
-      await expect(supplier.getByText(notice)).toBeVisible();
       await expect(button).toHaveCount(0);
     }
 
@@ -571,8 +580,17 @@ test('permission loss blocks revision and only the latest authorized terms reach
     });
 
     expect(await inspect('deadline')).toBe('deadline');
-    await buyer.getByRole('button', { name: 'بستن استعلام' }).click();
-    await buyer.waitForURL(
+    // Register before the submit. Next updates the router with a server-action
+    // redirect and need not fire a second document load in the current tab.
+    const [close] = await Promise.all([
+      buyer.waitForResponse((result) => {
+        const target = new URL(result.url());
+        return result.request().method() === 'POST' && target.origin === url && target.pathname === detail;
+      }, transitionTimeout),
+      buyer.getByRole('button', { name: 'بستن استعلام' }).click(),
+    ]);
+    expect(close.status()).toBe(303);
+    await expect(buyer).toHaveURL(
       ({ pathname, searchParams }) =>
         pathname === detail && searchParams.get('side') === 'BUYER' && !searchParams.has('review'),
       transitionTimeout,
@@ -602,7 +620,7 @@ test('permission loss blocks revision and only the latest authorized terms reach
     await openSealedReview(confirmer);
     expectNotDisclosed(await confirmer.content(), [...sealedFields, code]);
     await confirmOpening(confirmer, code);
-    await confirmer.waitForURL(
+    await expect(confirmer).toHaveURL(
       ({ pathname, searchParams }) =>
         pathname === detail &&
         searchParams.get('review') === '1' &&
