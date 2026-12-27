@@ -1,4 +1,8 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import {
+  PurchasePostingFixtureStore,
+  PurchasePostingSimulation,
+} from './purchase-posting-simulation';
 import { PurchaseReversalSimulation } from './purchase-reversal-simulation';
 
 const scope = {
@@ -49,6 +53,106 @@ function fixture() {
 }
 
 describe('purchase reversal simulation', () => {
+  it('only restores an empty offset set or the exact inverse of every grant', () =>
+    runWithContext(principal, () => {
+      const db = { $queryRaw: jest.fn() };
+      const restore = (offsets: unknown) =>
+        PurchaseReversalSimulation.restore(db, scope, [a, b], offsets);
+      const left = { grantId: a.id, points: '-7' };
+      const right = { grantId: b.id, points: '-11' };
+      const other = { grantId: `RWD_${'9'.repeat(26)}` };
+      for (const corrupt of [
+        null,
+        { length: 0 },
+        [left],
+        [left, left],
+        [left, other],
+        [left, { ...other, points: '-11' }],
+        [left, { ...right, points: '-12' }],
+        [
+          { ...left, points: '-6' },
+          { ...right, points: '-12' },
+        ],
+        [left, right, right],
+      ])
+        expect(restore(corrupt)).toBeNull();
+      expect(restore([])?.balance(scope)).toEqual(opening);
+      expect(restore([right, left])?.balance(scope)).toEqual(closing);
+      expect(db.$queryRaw).not.toHaveBeenCalled();
+    }));
+
+  it('rechecks cumulative coverage after each restart without counting partial deliveries', () =>
+    runWithContext(principal, async () => {
+      const db = { $queryRaw: jest.fn() };
+      const last = `SRV_${'9'.repeat(26)}`;
+      // The evidence reader returns distinct statuses, regardless of case count.
+      const partial = { ...full, status: 'PARTIALLY_REVERSED', fullyReversed: false };
+      const { organizationId } = scope;
+      const settledAt = '2026-03-01T00:00:00.000Z';
+      const claim = {
+        organizationId,
+        settlementId,
+        transactionId: `TXN_${'1'.repeat(26)}`,
+        journalId: `JRN_${'2'.repeat(26)}`,
+        settledAt,
+        payerOrganizationId: organizationId,
+        payeeOrganizationId: 'ORG-TEST-SUPPLIER',
+        grossAmountMinor: '100',
+        commissionAmountMinor: '1',
+        netAmountMinor: '99',
+        currency: 'IRR',
+      };
+      let saved = JSON.stringify({
+        purchase: scope,
+        claim,
+        details: [a, b].map(({ ruleId, points }) => ({ ruleId, points, periodKey: '2026-03' })),
+        grants: [a, b],
+        offsets: [],
+      });
+      const read = jest.fn(async () => null);
+      for (const [reversalId, evidence, count, balance] of [
+        [first, partial, null, opening],
+        [first, partial, null, opening],
+        [sibling, partial, null, opening],
+        [first, partial, null, opening],
+        [sibling, full, 2, closing],
+        [last, full, 0, closing],
+        [first, full, 0, closing],
+        [sibling, partial, null, closing],
+      ] as const) {
+        const store = PurchasePostingFixtureStore.restore(db, scope, JSON.parse(saved));
+        if (!store) throw new Error('Rejected a valid checkpoint');
+        const handler = new PurchasePostingSimulation(
+          read,
+          () => null,
+          store,
+          async () => null,
+        );
+        const appliedCase = [{ ...target, reversalId }];
+        db.$queryRaw
+          .mockResolvedValueOnce(appliedCase)
+          .mockResolvedValueOnce(appliedCase)
+          .mockResolvedValueOnce([evidence]);
+        const delivery = await handler.deliver({
+          eventId: 'test-' + reversalId,
+          eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+          eventVersion: 1,
+          producer: 'economic-service',
+          aggregateType: 'SettlementReversal',
+          aggregateId: reversalId,
+          tenantId: organizationId,
+          correlationId: principal.correlationId,
+          occurredAt: settledAt,
+          actor: { type: 'USER', id: userId },
+          payload: { reversalId, status: 'APPLIED' },
+        });
+        expect(delivery).toEqual(count === null ? null : { compensatedGrants: count });
+        expect(store.reversal(scope)?.balance(scope)).toEqual(balance);
+        saved = JSON.stringify(store.checkpoint(scope));
+      }
+      expect(read).not.toHaveBeenCalled();
+    }));
+
   it('requires both the exact posted subset and the entire frozen reservation on retry', () =>
     runWithContext(principal, async () => {
       const db = { $queryRaw: jest.fn() };

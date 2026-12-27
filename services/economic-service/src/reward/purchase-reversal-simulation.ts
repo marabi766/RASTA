@@ -33,6 +33,9 @@ export const purchaseFixtureGrant = z.strictObject({
   id: prefixedIdSchema(ID_PREFIXES.reward),
   ...reservedRule.shape,
 });
+const savedOffsets = z.array(
+  z.strictObject({ grantId: purchaseFixtureGrant.shape.id, points: z.string() }),
+);
 type Scope = z.infer<typeof scopeSchema>;
 type Grant = z.infer<typeof purchaseFixtureGrant>;
 export type ReversalReader = Pick<Prisma.TransactionClient, '$queryRaw'>;
@@ -79,7 +82,9 @@ function authorized(scope: Scope): Scope | null {
 /** Only the original posting can supply the opening balance. The reversal
  * snapshot must independently confirm every grant before compensation. */
 export class PurchaseReversalSimulation {
-  private compensations = new Map<string, bigint>();
+  // Applied partials accumulate in the settlement journals. Recovery rechecks
+  // their coverage and can only offset the entire original posting once.
+  private compensated = false;
 
   private constructor(
     private readonly db: ReversalReader,
@@ -117,19 +122,19 @@ export class PurchaseReversalSimulation {
     db: ReversalReader,
     scope: Scope,
     grants: readonly Grant[],
-    offsets: readonly { grantId: string; points: string }[],
+    offsets: unknown,
     reservations: readonly z.infer<typeof reservedRule>[] = grants,
   ): PurchaseReversalSimulation | null {
     const seed = this.seed(db, scope, grants, reservations);
-    if (!seed || !offsets.length) return seed;
-    const expected = new Map(seed.grants.map(({ id, points }) => [id, -BigInt(points)]));
-    if (
-      offsets.length !== expected.size ||
-      new Set(offsets.map(({ grantId }) => grantId)).size !== expected.size ||
-      offsets.some(({ grantId, points }) => expected.get(grantId)?.toString() !== points)
-    )
+    if (!seed) return null;
+    const saved = savedOffsets.safeParse(offsets).data;
+    if (!saved) return null;
+    if (!saved.length) return seed;
+    if (saved.length !== seed.grants.length) return null;
+    const byGrant = new Map(saved.map(({ grantId, points }) => [grantId, points]));
+    if (seed.grants.some(({ id, points }) => byGrant.get(id) !== (-BigInt(points)).toString()))
       return null;
-    seed.compensations = expected;
+    seed.compensated = true;
     return seed;
   }
 
@@ -154,7 +159,7 @@ export class PurchaseReversalSimulation {
     if (!this.permits(scope)) return null;
     const lines = this.grants.map(({ id: grantId, ruleId, points }) => {
       const awardedPoints = BigInt(points);
-      const compensationPoints = this.compensations.get(grantId) ?? 0n;
+      const compensationPoints = this.compensated ? -awardedPoints : 0n;
       return {
         grantId,
         ruleId,
@@ -229,7 +234,7 @@ export class PurchaseReversalSimulation {
   // Applied discovery also returns no rows for missing or unverified purchases.
   // Only a fresh settled order with no non-rejected cases proves clearance.
   private async confirmedClear(): Promise<boolean> {
-    if (this.compensations.size || !this.permits(this.purchase)) return false;
+    if (this.compensated || !this.permits(this.purchase)) return false;
     const { organizationId, orderId, settlementId } = this.purchase;
     const settlement = clearedSettlement.safeParse(
       await purchaseSettlementReader(this.db)(organizationId, orderId),
@@ -259,7 +264,7 @@ export class PurchaseReversalSimulation {
       if (!candidate) {
         const clear = await this.confirmedClear();
         if (!this.permits(this.purchase)) return null;
-        return clear && !this.compensations.size
+        return clear && !this.compensated
           ? { status: 'NO_APPLIED_REVERSAL', compensatedGrants: 0 }
           : unresolved;
       }
@@ -284,8 +289,8 @@ export class PurchaseReversalSimulation {
     }
     // Applied siblings share the original grants. Publish the entire set in
     // one synchronous step after the last await, including on concurrent retries.
-    if (this.compensations.size) return 0;
-    this.compensations = new Map(this.grants.map(({ id, points }) => [id, -BigInt(points)]));
-    return this.compensations.size;
+    if (this.compensated) return 0;
+    this.compensated = true;
+    return this.grants.length;
   }
 }
