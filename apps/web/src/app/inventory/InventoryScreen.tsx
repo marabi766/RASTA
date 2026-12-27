@@ -50,7 +50,7 @@ import type {
 
 import type { AdjustableItem } from './InventoryCommandForm';
 import { InventoryCommands, type OfferedInventoryCommand } from './InventoryCommands';
-import { shipmentPosition } from './shipment-navigation';
+import { shipmentNavigation, shipmentPosition } from './shipment-navigation';
 
 /**
  * Warehouses, their stock levels, the ledger and the shipments (docs/16
@@ -80,7 +80,7 @@ export interface InventoryQuery {
   readonly movementCursor?: string;
   /** Omit to show all shipments visible to this viewer. */
   readonly shipmentSide?: ShipmentSide;
-  /** Paging within the chosen shipment direction. */
+  /** Local shipment history for the selected direction, never sent to the service. */
   readonly shipmentCursor?: string;
 }
 
@@ -145,6 +145,11 @@ export function inventoryHref(
   if (merged.shipmentSide) params.set('side', merged.shipmentSide);
   if (merged.shipmentCursor) params.set('scursor', merged.shipmentCursor);
   const text = params.toString();
+  // Returning to page one can remove the last query parameter. Keep this
+  // navigation bound to the same organization even in the unfiltered view.
+  if (!text && query.shipmentCursor) {
+    return contextHref(query.context, '/inventory', {}, { bindPath: true });
+  }
   return withContext(query.context, text ? `/inventory?${text}` : '/inventory');
 }
 
@@ -719,6 +724,11 @@ function ShipmentsSection({
 function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<InventoryQuery> }) {
   const statusLabels = page.items.map((shipment) => shipmentStatusLabel(shipment.status));
   const position = shipmentPosition(query.shipmentSide, query.shipmentCursor);
+  const { cursor, previous, next } = shipmentNavigation(
+    query.shipmentSide,
+    query.shipmentCursor,
+    page.nextCursor,
+  );
 
   return (
     <>
@@ -740,8 +750,8 @@ function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<In
       </div>
       {page.items.length === 0 ? (
         <EmptyState
-          title="محموله‌ای نیست"
-          description="در این فهرست محموله‌ای برای نمایش وجود ندارد."
+          title={cursor || next ? 'صفحهٔ خالی' : 'محموله‌ای نیست'}
+          description="در این صفحه محموله‌ای برای نمایش وجود ندارد."
         />
       ) : (
         <ul className="flex flex-col gap-3">
@@ -774,16 +784,28 @@ function ShipmentList({ page, query }: { page: ShipmentPage; query: InContext<In
           ))}
         </ul>
       )}
-      {page.nextCursor ? (
-        <div className="mt-4">
-          <ButtonLink
-            href={inventoryHref(query, { shipmentCursor: page.nextCursor })}
-            referrerPolicy="no-referrer"
-            tone="secondary"
-          >
-            محموله‌های بعدی
-          </ButtonLink>
-        </div>
+      {cursor || next ? (
+        <nav dir="rtl" aria-label="صفحه‌های محموله‌ها" className="mt-4 flex flex-wrap gap-2">
+          {cursor ? (
+            <ButtonLink
+              href={`${inventoryHref(query, { shipmentCursor: previous })}#shipments`}
+              title={previous ? undefined : 'بازگشت به نخستین صفحهٔ محموله‌ها'}
+              referrerPolicy="no-referrer"
+              tone="secondary"
+            >
+              محموله‌های قبلی
+            </ButtonLink>
+          ) : null}
+          {next ? (
+            <ButtonLink
+              href={inventoryHref(query, { shipmentCursor: next })}
+              referrerPolicy="no-referrer"
+              tone="secondary"
+            >
+              محموله‌های بعدی
+            </ButtonLink>
+          ) : null}
+        </nav>
       ) : null}
     </>
   );

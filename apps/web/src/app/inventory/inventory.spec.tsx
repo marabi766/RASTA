@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { INVENTORY_READ_ONLY_NOTE } from '@/lib/inventory-commands';
@@ -21,9 +21,14 @@ import {
   type InventoryWriteView,
 } from './InventoryScreen';
 import { submitInventoryCommand } from './inventory-actions';
+import InventoryPage from './page';
+import ShipmentPage from './shipments/[id]/page';
+import { currentSession } from '@/server/current-session';
+import { callGateway, callGatewayWrite } from '@/server/gateway';
 import { pageContext, pageParamsWithContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
+import { credentialHeaders } from '@/server/session-organization';
 import { actingAccessToken } from '@/test/session-token';
 import { TEST_CONTEXT } from '@/test/page-context';
 import { bindingOf } from '@/test/unresolved-binding';
@@ -37,8 +42,24 @@ import { withContext } from '@/lib/page-context';
  */
 
 jest.mock('./inventory-actions', () => ({ submitInventoryCommand: jest.fn() }));
+jest.mock('next/headers', () => ({ headers: async () => ({ get: () => null }) }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
-  webServerEnv: () => ({ WEB_SESSION_SECRET: 's'.repeat(32) }),
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_PUBLIC_ORIGIN: 'http://portal.test',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
+    WEB_INVENTORY_IDEMPOTENCY_TTL_HOURS: 24,
+    WEB_INVENTORY_REPLAY_MARGIN_SECONDS: 60,
+    WEB_INVENTORY_ROLES: ['ORGANIZATION_ADMIN', 'OPERATOR'],
+    WEB_INVENTORY_READER_ROLES: ['ORGANIZATION_ADMIN'],
+  }),
 }));
 jest.mock('@/server/province', () => ({
   ...jest.requireActual('@/server/province'),
@@ -116,21 +137,22 @@ function followReadLink(name: string, href: string, context: string): void {
   expect(submitInventoryCommand).not.toHaveBeenCalled();
 }
 
+const operator = (organizationId: string): WebSession => ({
+  subject: 'USR_1',
+  username: 'operator',
+  organizationId,
+  accessToken: actingAccessToken(organizationId, ['ORGANIZATION_ADMIN']),
+  accessTokenExpiresAt: 2_000_000_000,
+  refreshToken: 'test-refresh',
+  csrfToken: 'test-csrf',
+  issuedAt: 1_900_000_000,
+});
+
 describe('warehouse and movement history recovery', () => {
   const retry = 'تلاش دوباره برای خواندن دفتر حرکت موجودی';
   const older = 'حرکت‌های قدیمی‌تر';
   const productId = 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ';
   const movementCursor = 'SMV_01HZZZZZZZZZZZZZZZZZZZZZZZ';
-  const operator = (organizationId: string): WebSession => ({
-    subject: 'USR_1',
-    username: 'operator',
-    organizationId,
-    accessToken: actingAccessToken(organizationId, ['ORGANIZATION_ADMIN']),
-    accessTokenExpiresAt: 2_000_000_000,
-    refreshToken: 'test-refresh',
-    csrfToken: 'test-csrf',
-    issuedAt: 1_900_000_000,
-  });
   const session = operator('ORG_A');
   const context = pageContext(session);
   const query = { context, warehouse: WAREHOUSE_ID, productId };
@@ -403,6 +425,196 @@ describe('shipments on the current page', () => {
       .getAllByRole('listitem')
       .map((item) => item.textContent);
   const retry = 'تلاش دوباره برای خواندن فهرست محموله‌ها';
+
+  describe('shipment list history across detail visits', () => {
+    const first = 'SHP_01J0000000000000000000000A';
+    const second = 'SHP_01J0000000000000000000000B';
+    const third = 'SHP_01J0000000000000000000000C';
+    const longHistory = Array.from(
+      { length: 17 },
+      (_, i) => `SHP_${String(i + 1).padStart(26, '0')}`,
+    );
+    const next = 'محموله‌های بعدی';
+    const previous = 'محموله‌های قبلی';
+    const back = 'بازگشت به فهرست محموله‌ها';
+    const viewer = operator('ORG_CONSIGNEE');
+    const ctx = pageContext(viewer);
+    const gateway = jest.mocked(callGateway);
+
+    beforeEach(() => {
+      jest.clearAllMocks();
+      jest.mocked(currentSession).mockResolvedValue(viewer);
+      gateway.mockImplementation(async ({ path }) => {
+        const correlationId = 'test-read';
+        const { pathname, searchParams } = new URL(path, 'http://gateway.test');
+        if (pathname === '/v1/warehouses') return { data: page([]).data, correlationId };
+        if (pathname === '/v1/shipments') {
+          if (searchParams.get('side') === 'origin') return { data: page([]).data, correlationId };
+          const cursor = searchParams.get('cursor');
+          const id = cursor === first ? second : cursor === second ? third : first;
+          return {
+            data: page([shipment(id, 'DELIVERED')], id === third ? null : id).data,
+            correlationId,
+          };
+        }
+        const data = shipment(third, 'DELIVERED');
+        if (path === `/v1/shipments/${third}`) return { data, correlationId };
+        if (path === `/v1/shipments/${third}/tracking`) {
+          return { data: { ...data, shipmentId: third, events: [] }, correlationId };
+        }
+        throw new Error('Unexpected read');
+      });
+    });
+
+    afterEach(() => {
+      expect(callGatewayWrite).not.toHaveBeenCalled();
+      expect(submitInventoryCommand).not.toHaveBeenCalled();
+    });
+
+    async function visit(query: Record<string, string | string[]>, id?: string): Promise<void> {
+      cleanup();
+      const searchParams = Promise.resolve(query);
+      const result = id
+        ? await ShipmentPage({ params: Promise.resolve({ id }), searchParams })
+        : await InventoryPage({ searchParams });
+      const { children } = result.props as { children: React.ReactNode };
+      render(<>{children}</>);
+    }
+
+    function target(name: string): URL {
+      const link = screen.getByRole<HTMLAnchorElement>('link', { name });
+      expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+      const url = new URL(link.href);
+      expect(url.searchParams.get('ctx')).toBe(ctx);
+      return url;
+    }
+
+    async function follow(name: string, id?: string): Promise<URL> {
+      const url = target(name);
+      expect(url.pathname).toBe(id ? `/inventory/shipments/${id}` : '/inventory');
+      await visit(Object.fromEntries(url.searchParams), id);
+      return url;
+    }
+
+    function listReads(): URLSearchParams[] {
+      return gateway.mock.calls
+        .map(([{ path }]) => new URL(path, 'http://gateway.test'))
+        .filter(({ pathname }) => pathname === '/v1/shipments')
+        .map(({ searchParams }) => searchParams);
+    }
+
+    it('returns to page three, walks back twice and starts the other side on page one', async () => {
+      await visit({ side: 'consignee', ctx });
+      expect(screen.queryByRole('link', { name: previous })).toBeNull();
+      await follow(next);
+      const pageThree = await follow(next);
+      await follow(third, third);
+      const returned = await follow(back);
+      expect(returned.hash).toBe('#shipments');
+      expect(returned.search).toBe(pageThree.search);
+      expect(target(third).searchParams.get('side')).toBe('consignee');
+      expect(screen.queryByRole('link', { name: next })).toBeNull();
+      const changeSide = target('خروجی');
+      expect(changeSide.searchParams.has('scursor')).toBe(false);
+      await follow(previous);
+      expect(target(second).searchParams.get('scursor')).toBe(first);
+      await follow(previous);
+      expect(target(first).searchParams.has('scursor')).toBe(false);
+      expect(screen.getByRole('link', { name: 'ورودی' })).toHaveAttribute('aria-current', 'page');
+      expect(screen.queryByRole('link', { name: previous })).toBeNull();
+      const reads = listReads();
+      expect(reads.map((params) => params.get('cursor'))).toEqual([
+        null,
+        first,
+        second,
+        second,
+        first,
+        null,
+      ]);
+      for (const params of reads) {
+        expect(params.get('side')).toBe('consignee');
+        expect([...params.keys()].every((key) => ['limit', 'side', 'cursor'].includes(key))).toBe(
+          true,
+        );
+      }
+      await visit(Object.fromEntries(changeSide.searchParams));
+      expect(screen.getByRole('link', { name: 'خروجی' })).toHaveAttribute('aria-current', 'page');
+      expect(screen.queryByRole('link', { name: previous })).toBeNull();
+      expect(listReads().at(-1)?.has('cursor')).toBe(false);
+      for (const [{ credential, method }] of gateway.mock.calls) {
+        expect(method ?? 'GET').toBe('GET');
+        expect(credentialHeaders(credential)).toEqual({
+          authorization: `Bearer ${viewer.accessToken}`,
+          'x-organization-id': viewer.organizationId,
+        });
+      }
+    });
+
+    it.each([
+      { scursor: [first, second] },
+      { scursor: `consignee.${first}.${first}` },
+      { scursor: `consignee.${first}.${second}&side=origin` },
+      { scursor: `origin.${first}.${second}` },
+      { scursor: `consignee.${longHistory.join('.')}` },
+    ])('discards malformed history #%# without broadening the filter', async ({ scursor }) => {
+      await visit({ side: 'consignee', ctx, scursor });
+      expect(listReads().map((p) => [p.get('side'), p.get('cursor')])).toEqual([
+        ['consignee', null],
+      ]);
+      expect(screen.queryByRole('link', { name: previous })).toBeNull();
+      expect(target(first).searchParams.has('scursor')).toBe(false);
+      expect(target(next).searchParams.get('scursor')).toBe(first);
+      await visit({ side: 'consignee', ctx, from: 'inventory', scursor }, third);
+      expect(screen.queryByRole('link', { name: back })).toBeNull();
+      expect(screen.getByRole('link', { name: 'بازگشت به انبار' })).toHaveAttribute(
+        'href',
+        '/inventory',
+      );
+    });
+
+    it('keeps the most recent 16 positions when paging beyond the URL history limit', () => {
+      const shipmentCursor = `all.${longHistory.slice(0, -1).join('.')}`;
+      render(
+        <InventoryScreen
+          {...props}
+          query={{ context: ctx, shipmentCursor }}
+          shipments={page([], longHistory.at(-1))}
+        />,
+      );
+      expect(target(next).searchParams.get('scursor')).toBe(
+        `all.${longHistory.slice(1).join('.')}`,
+      );
+      expect(target(previous).searchParams.get('scursor')).toBe(
+        `all.${longHistory.slice(0, -2).join('.')}`,
+      );
+    });
+
+    it('rejects a previous-page link after an organization switch before any reads', async () => {
+      await visit({ side: 'consignee', ctx, scursor: `consignee.${first}.${second}` });
+      jest.mocked(currentSession).mockResolvedValue(operator('ORG_OTHER'));
+      gateway.mockClear();
+      await follow(previous);
+      expect(gateway).not.toHaveBeenCalled();
+      expect(screen.queryByRole('link', { name: second })).toBeNull();
+    });
+
+    it('keeps context when leaving an empty unfiltered page and suppresses a looping cursor', () => {
+      render(
+        <InventoryScreen
+          {...props}
+          query={{ context: ctx, shipmentCursor: first }}
+          shipments={page([], first)}
+        />,
+      );
+      expect(screen.getByText('صفحهٔ خالی')).toBeVisible();
+      expect(screen.getByRole('link', { name: previous })).toHaveAttribute(
+        'title',
+        'بازگشت به نخستین صفحهٔ محموله‌ها',
+      );
+      expect(target(previous).search).toBe(`?ctx=${ctx}`);
+      expect(screen.queryByRole('link', { name: next })).toBeNull();
+    });
+  });
 
   it.each([UNAVAILABLE, MALFORMED])(
     'reopens the same outbound page after $kind without submitting a command',
