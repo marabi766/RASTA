@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { guardedFetch } from '@rasta/testing';
 import { actingAccessToken } from '../../src/test/session-token';
@@ -33,6 +34,7 @@ export async function replayFinalization(sent: Request, origin: string): Promise
 const members = {
   requester: ['ORG-A', 'ORGANIZATION_ADMIN', 'USR-APITEST-12345680'],
   invited: ['ORG-B', 'SUPPLIER', 'USR-APITEST-12345678'],
+  withdrawing: ['ORG-E', 'SUPPLIER', 'USR-APITEST-12345681'],
   approver: ['ORG-C', 'UNION_ADMIN', 'USR-APITEST-12345679'],
 } as const;
 type Actor = keyof typeof members;
@@ -52,10 +54,12 @@ const receivedAt = instant(-1);
 const quotationClosingAt = instant(1);
 const rfqId = 'RFQ_01H00000000000000000000000';
 const rfq = '/v1/rfqs/' + rfqId;
-const quotation = 'PUT ' + rfq + '/quotations/mine';
-const openingRequest = 'POST ' + rfq + '/open-quotations';
-const finalize = 'POST ' + rfq + '/evaluate';
-const preview = 'POST ' + rfq + '/purchase-order/approval-preview';
+const quotation = 'invited PUT ' + rfq + '/quotations/mine';
+const withdrawal = 'withdrawing POST ' + rfq + '/quotations/mine/withdraw';
+const revision = 'withdrawing PUT ' + rfq + '/quotations/mine';
+const openingRequest = 'requester POST ' + rfq + '/open-quotations';
+const finalize = 'requester POST ' + rfq + '/evaluate';
+const preview = 'requester POST ' + rfq + '/purchase-order/approval-preview';
 const quotationId = 'QOT_02H00000000000000000000000';
 const approvalId = 'POA_03H00000000000000000000000';
 const purchaseOrderId = 'PO_04H00000000000000000000000';
@@ -82,6 +86,24 @@ const alternative = {
     unitPriceMinor: '2500000',
     answers: [{ criterionCode: 'QUALITY', answer: 'پاسخ محرمانه دیگر' }],
   },
+};
+const withdrawingBid = {
+  receivedAt: instant(-1.5),
+  quotationId: 'QOT_05H00000000000000000000000',
+  supplierOrganizationId: members.withdrawing[0],
+  status: 'SUBMITTED',
+  content: {
+    unitPriceMinor: '1345678',
+    answers: [{ criterionCode: 'QUALITY', answer: 'پاسخ محرمانه پیشنهاد پس‌گرفته‌شده' }],
+  },
+};
+const withdrawingReceipt = {
+  quotationId: withdrawingBid.quotationId,
+  rfqId,
+  revision: 2,
+  receivedAt: withdrawingBid.receivedAt,
+  contentCommitment: 'c'.repeat(64),
+  receipt: 'd'.repeat(64),
 };
 const changedUnitPrice = BigInt(terms.unitPriceMinor) + 1n;
 const repriced = {
@@ -122,6 +144,8 @@ export class ProcurementHandoffs {
   readonly purchaseOrderId = purchaseOrderId;
   readonly terms = terms;
   readonly alternative = alternative;
+  readonly withdrawingBid = withdrawingBid;
+  readonly withdrawingReceipt = withdrawingReceipt;
   readonly repriced = repriced;
   readonly receipt = receipt;
   readonly answer = answer;
@@ -130,20 +154,25 @@ export class ProcurementHandoffs {
   readonly snapshot: {
     status: Status;
     submitted: boolean;
+    withdrawn: boolean;
     history: 'none' | 'pending' | 'issued' | 'substituted' | 'repriced' | 'duplicate';
-  } = { status: 'PUBLISHED', submitted: false, history: 'none' };
+  } = { status: 'PUBLISHED', submitted: false, withdrawn: false, history: 'none' };
 
   readonly quotation = quotation;
+  readonly withdrawal = withdrawal;
+  readonly revision = revision;
   readonly openingRequest = openingRequest;
   readonly finalize = finalize;
   readonly writes: string[] = [];
   readonly keys: string[] = [];
 
-  private readonly commands = new Map<string, { actor: Actor; status: Status; body: unknown }>([
+  private readonly commands = new Map<
+    string,
+    { status: Status; withdrawn?: boolean; body: unknown }
+  >([
     [
       quotation,
       {
-        actor: 'invited',
         status: 'PUBLISHED',
         body: {
           content: {
@@ -154,13 +183,25 @@ export class ProcurementHandoffs {
       },
     ],
     [
-      openingRequest,
-      { actor: 'requester', status: 'CLOSED', body: { expectedVersion: versions.CLOSED } },
+      withdrawal,
+      {
+        status: 'PUBLISHED',
+        withdrawn: false,
+        body: { expectedRevision: withdrawingReceipt.revision },
+      },
     ],
+    [
+      revision,
+      {
+        status: 'PUBLISHED',
+        withdrawn: true,
+        body: { expectedRevision: withdrawingReceipt.revision, content: withdrawingBid.content },
+      },
+    ],
+    [openingRequest, { status: 'CLOSED', body: { expectedVersion: versions.CLOSED } }],
     [
       finalize,
       {
-        actor: 'requester',
         status: 'EVALUATING',
         body: { expectedVersion: versions.EVALUATING },
       },
@@ -168,7 +209,6 @@ export class ProcurementHandoffs {
     [
       preview,
       {
-        actor: 'requester',
         status: 'EVALUATED',
         body: { expectedVersion: terms.rfqVersion, quotationId, justification: reason },
       },
@@ -189,7 +229,8 @@ export class ProcurementHandoffs {
       return data ? { status: 200, data } : { status: 404, data: { code: 'NOT_FOUND' } };
     }
 
-    const command = method + ' ' + path;
+    const actor = this.actor(org, authorization);
+    const command = actor + ' ' + method + ' ' + path;
     const expected = this.commands.get(command);
     const key = headers['idempotency-key'];
     let matches = false;
@@ -203,19 +244,38 @@ export class ProcurementHandoffs {
       matches &&
       (this.snapshot.status === expected.status ||
         (command === finalize && this.snapshot.status === 'AWARDED')) &&
-      this.actor(org, authorization) === expected.actor;
+      (expected.withdrawn === undefined || expected.withdrawn === this.snapshot.withdrawn);
     // ADR-070 §6 excludes the read-only approval preview from idempotency.
     if (valid && command === preview && key === undefined) {
-      this.reads.push(expected.actor + ' ' + path);
+      this.reads.push(actor + ' ' + path);
       return { status: 200, data: { ...terms, steps } };
     }
     if (valid && command !== preview && typeof key === 'string' && key.length > 0) {
       this.writes.push(command);
       this.keys.push(key);
+      if (command === revision) {
+        const code = 'QUOTATION_NOT_SUBMITTED';
+        const message = 'Quotation refused: ' + code;
+        return {
+          status: 422,
+          data: {
+            code: 'BUSINESS_RULE_VIOLATION',
+            message,
+            details: [{ path: 'quotation', code, message }],
+          },
+        };
+      }
     } else {
       this.writes.push('unexpected or invalid command');
     }
     return { status: 409, data: { code: 'OPTIMISTIC_LOCK_FAILED', message: 'Stale version' } };
+  }
+
+  // Check the selector against a real ranked link before trying an unlisted quotation.
+  rankedTag(secret: string, id: string): string {
+    return createHmac('sha256', secret)
+      .update(JSON.stringify(['rfq-ranked-quotation/v1', organizationId, rfqId, id]))
+      .digest('base64url');
   }
 
   member(actor: Actor): { subject: string; organizationId: string; accessToken: string } {
@@ -286,21 +346,28 @@ export class ProcurementHandoffs {
         ],
       };
     }
-    if (actor === 'invited') {
+    if (actor === 'invited' || actor === 'withdrawing') {
       if (path !== rfq + '/quotations/mine') return;
-      if (!this.snapshot.submitted) return null;
+      if (actor === 'invited' && !this.snapshot.submitted) return null;
+      const withdrawn = actor === 'withdrawing' && this.snapshot.withdrawn;
+      const own =
+        actor === 'withdrawing'
+          ? withdrawingReceipt
+          : {
+              quotationId,
+              rfqId,
+              revision: terms.revision,
+              receivedAt,
+              contentCommitment: 'a'.repeat(64),
+              receipt,
+            };
       return taggedReceipt(
         {
-          quotationId,
-          rfqId,
-          status: 'SUBMITTED',
-          revision: terms.revision,
-          receivedAt,
-          contentCommitment: 'a'.repeat(64),
-          receipt,
-          withdrawnAt: null,
+          ...own,
+          status: withdrawn ? 'WITHDRAWN' : 'SUBMITTED',
+          withdrawnAt: withdrawn ? instant(-0.5) : null,
         },
-        { method: 'GET', headers: { authorization, 'x-organization-id': supplierOrganizationId } },
+        { method: 'GET', headers: { authorization, 'x-organization-id': members[actor][0] } },
         organizationId,
       );
     }
@@ -353,7 +420,9 @@ export class ProcurementHandoffs {
           answers: [{ criterionCode: 'QUALITY', answer }],
         },
       };
-      const bids = this.snapshot.submitted ? [alternative, quotation] : [alternative];
+      const bids = [alternative];
+      if (!this.snapshot.withdrawn) bids.push(withdrawingBid);
+      if (this.snapshot.submitted) bids.push(quotation);
       return {
         rfqId,
         opened,
@@ -361,7 +430,12 @@ export class ProcurementHandoffs {
         items: opened ? bids : bids.map((bid) => ({ receivedAt: bid.receivedAt })),
       };
     }
-    if (path === rfq + '/evaluation' && opened) {
+    if (
+      path === rfq + '/evaluation' &&
+      opened &&
+      this.snapshot.submitted &&
+      this.snapshot.withdrawn
+    ) {
       return {
         rfqId,
         ready: true,

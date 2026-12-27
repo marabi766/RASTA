@@ -307,7 +307,10 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
   const { snapshot, terms, approvalId, purchaseOrderId, alternative, repriced } = fixture;
   const { rfqId, quotationId, supplierOrganizationId } = terms;
   const rfq = '/v1/rfqs/' + rfqId;
-  const { quotation, openingRequest, finalize, writes, keys } = fixture;
+  const { quotation, withdrawal, revision, openingRequest, finalize, writes, keys } = fixture;
+  const { withdrawingBid, withdrawingReceipt } = fixture;
+  const beforeOpening = [quotation, withdrawal, revision];
+  const throughOpening = [...beforeOpening, openingRequest];
   const gateway = createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -336,7 +339,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     '۲٬۵۰۰٬۰۰۰',
     alternative.content.answers[0].answer,
   ];
-  const sealed = [
+  const otherSuppliers = [
     ...prices,
     ...otherBid,
     fixture.answer,
@@ -344,6 +347,21 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
     quotationId,
     fixture.receipt,
   ];
+  const withdrawnTerms = [
+    withdrawingBid.content.unitPriceMinor,
+    '۱٬۳۴۵٬۶۷۸',
+    '4037034',
+    '۴٬۰۳۷٬۰۳۴',
+    withdrawingBid.content.answers[0].answer,
+  ];
+  const withdrawn = [
+    ...withdrawnTerms,
+    withdrawingBid.quotationId,
+    withdrawingBid.supplierOrganizationId,
+    withdrawingReceipt.contentCommitment,
+    withdrawingReceipt.receipt,
+  ];
+  const sealed = [...otherSuppliers, ...withdrawn];
 
   async function assertAmounts(region: Locator): Promise<void> {
     await expect(fact(region, 'مقدار')).toHaveText('۳');
@@ -421,6 +439,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
         ...prices,
         fixture.answer,
         ...otherBid,
+        ...withdrawn,
       ]);
     });
 
@@ -438,13 +457,78 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       expect(fixture.reads).not.toContain('requester ' + rfq + '/quotations');
       await requester.goto(detail + '?side=BUYER');
       await main.getByRole('link', { name: 'مشاهده پیشنهادها' }).click();
-      await expect(main).toContainText('تعداد پیشنهادهای فعال: ۲');
+      await expect(main).toContainText('تعداد پیشنهادهای فعال: ۳');
       expectNotDisclosed(await requester.content(), sealed);
       expectNotDisclosed(await (await requester.reload())?.text(), sealed);
       expect(writes).toEqual([quotation]);
     });
 
-    await test.step('opening requires closure and the opened quotation matches the submission', async () => {
+    await test.step('withdrawal preserves the receipt and a stale revision cannot restore the bid', async () => {
+      const withdrawing = await visit('withdrawing');
+      const own = withdrawing.getByRole('main');
+      const supplierDetail = detail + '?side=SUPPLIER';
+      const initial = await withdrawing.goto(supplierDetail);
+      await expect(fact(own, 'شناسه پیشنهاد')).toHaveText(withdrawingBid.quotationId);
+      await expect(fact(own, 'رسید')).toHaveText(withdrawingReceipt.receipt);
+      await expect(fact(own, 'نسخه')).toHaveText('۲');
+      expectNotDisclosed(await initial?.text(), [...withdrawnTerms, ...otherSuppliers]);
+
+      // Keep a valid revision form open in the same session until after withdrawal.
+      const stale = await withdrawing.context().newPage();
+      await stale.goto(supplierDetail);
+      await expect(stale.getByLabel(/شماره نسخه آخرین رسید/)).toHaveValue('2');
+      await stale.getByLabel(/قیمت واحد/).fill(withdrawingBid.content.unitPriceMinor);
+      await stale.getByLabel(/کیفیت/).fill(withdrawingBid.content.answers[0].answer);
+      await stale.getByRole('button', { name: 'بازبینی پیشنهاد' }).click();
+      const review = stale.getByRole('region', { name: 'بازبینی نهایی پیشنهاد' });
+      await expect(review).toContainText('۱٬۳۴۵٬۶۷۸');
+      await expect(review).toContainText('۴٬۰۳۷٬۰۳۴');
+
+      await own
+        .getByRole('combobox', { name: /نوع درخواست/ })
+        .selectOption({ label: 'انصراف از پیشنهاد' });
+      await own.getByRole('checkbox', { name: /می‌پذیرم که پس از انصراف/ }).check();
+      await own.getByRole('button', { name: 'انصراف قطعی' }).click();
+      await expect(own).toContainText('درخواست پذیرفته نشد.');
+      await expect(own).not.toContainText('انصراف قطعی ثبت شد.');
+      expect(writes).toEqual([quotation, withdrawal]);
+
+      // Only an independent read of the withdrawn snapshot confirms the new status.
+      snapshot.withdrawn = true;
+      const receipt = await withdrawing.reload();
+      await expect(own).toContainText('انصراف قطعی ثبت شد.');
+      await expect(fact(own, 'شناسه پیشنهاد')).toHaveText(withdrawingBid.quotationId);
+      await expect(fact(own, 'رسید')).toHaveText(withdrawingReceipt.receipt);
+      await expect(fact(own, 'اثر انگشت محتوا')).toHaveText(withdrawingReceipt.contentCommitment);
+      await expect(fact(own, 'نسخه')).toHaveText('۲');
+      await expect(fact(own, 'زمان انصراف')).toBeVisible();
+      await expect(own.getByRole('combobox', { name: /نوع درخواست/ })).toHaveCount(0);
+      await expect(own.getByLabel(/قیمت واحد/)).toHaveCount(0);
+      expectNotDisclosed(await receipt?.text(), [...withdrawnTerms, ...otherSuppliers]);
+
+      await review.getByRole('button', { name: 'تأیید و ثبت نسخه جدید' }).click();
+      await expect(stale.getByRole('main')).toContainText('درخواست پذیرفته نشد.');
+      expect(writes).toEqual(beforeOpening);
+      expect(new Set(keys).size).toBe(beforeOpening.length);
+      expectNotDisclosed(decodeURIComponent(stale.url()), withdrawn);
+      expectNotDisclosed(await (await stale.reload())?.text(), [
+        ...withdrawnTerms,
+        ...otherSuppliers,
+      ]);
+      await expect(stale.getByRole('main')).toContainText('انصراف قطعی ثبت شد.');
+      await expect(fact(stale.getByRole('main'), 'رسید')).toHaveText(withdrawingReceipt.receipt);
+
+      const independent = await invited.goto(withdrawing.url());
+      await expect(fact(invited.getByRole('main'), 'رسید')).toHaveText(fixture.receipt);
+      await expect(fact(invited.getByRole('main'), 'شناسه پیشنهاد')).toHaveText(quotationId);
+      expectNotDisclosed(await independent?.text(), withdrawn);
+      expectNotDisclosed(await invited.content(), withdrawn);
+      expectNotDisclosed(await (await requester.reload())?.text(), sealed);
+      await expect(main).toContainText('تعداد پیشنهادهای فعال: ۲');
+      expectNotDisclosed(await requester.content(), sealed);
+    });
+
+    await test.step('only the two remaining bids reach opening and evaluation', async () => {
       snapshot.status = 'CLOSED';
       await requester.goto(opening.href);
       await main
@@ -452,18 +536,27 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
         .selectOption({ label: 'درخواست بازگشایی و دریافت کد' });
       await main.getByRole('button', { name: 'درخواست بازگشایی' }).click();
       await expect(main).toContainText('بازگشایی تأیید نشد.');
-      expect(writes).toEqual([quotation, openingRequest]);
+      expect(writes).toEqual(throughOpening);
       expectNotDisclosed(await requester.content(), sealed);
       snapshot.status = 'EVALUATING';
       await requester.goto(detail + '?side=BUYER');
       await main.getByRole('link', { name: 'مشاهده پیشنهادها' }).click();
+      await expect(main).toContainText('تعداد پیشنهادهای فعال: ۲');
       await expect(main).toContainText(quotationId);
       await expect(main).toContainText(fixture.answer);
       await expect(main).toContainText(unitPrice);
       await expect(main).toContainText(alternative.quotationId);
       await expect(main).toContainText(alternative.content.answers[0].answer);
+      await expect(main).toContainText('۲٬۵۰۰٬۰۰۰');
+      expectNotDisclosed(await requester.content(), withdrawn);
+      expectNotDisclosed(await (await requester.reload())?.text(), withdrawn);
       await main.getByRole('link', { name: 'مشاهده ارزیابی' }).click();
       await expect(main.getByRole('checkbox', { name: 'تأیید نهایی شدن ارزیابی' })).toBeVisible();
+      await expect(main.getByText('رتبه موقت', { exact: true })).toHaveCount(2);
+      await expect(main).toContainText(quotationId);
+      await expect(main).toContainText(alternative.quotationId);
+      expectNotDisclosed(await requester.content(), withdrawn);
+      expectNotDisclosed(await (await requester.reload())?.text(), withdrawn);
     });
 
     const submission =
@@ -482,20 +575,66 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
           main.getByRole('button', { name: 'نهایی کردن ارزیابی' }).click(),
         ]);
         await expect(main).toContainText('نهایی شدن ارزیابی تأیید نشد.');
-        expect(writes).toEqual([quotation, openingRequest, finalize]);
+        expect(writes).toEqual([...throughOpening, finalize]);
         const retry = await replayFinalization(sent, origin);
         expect(retry.status).toBe(200);
-        expect(writes).toEqual([quotation, openingRequest, finalize, finalize]);
-        expect(new Set(keys).size).toBe(3);
-        expect(keys[2] === keys[3]).toBe(true);
+        expect(writes).toEqual([...throughOpening, finalize, finalize]);
+        expect(new Set(keys).size).toBe(throughOpening.length + 1);
+        expect(keys[throughOpening.length] === keys.at(-1)).toBe(true);
         expectNotDisclosed(await retry.text(), [purchaseOrderId, approvalId, ...prices]);
         return sent;
       });
 
-    await test.step('finalized evaluation links to the ranked quotation with the full price', async () => {
+    await test.step('a withdrawn quotation cannot be selected even with a valid direct selector', async () => {
       snapshot.status = 'EVALUATED';
-      await requester.reload();
+      const ranked = await requester.reload();
       await expect(main.getByRole('button', { name: 'نهایی کردن ارزیابی' })).toHaveCount(0);
+      await expect(main.getByText('رتبه نهایی', { exact: true })).toHaveCount(2);
+      await expect(
+        main.getByRole('link', { name: new RegExp('مشاهده .*' + alternative.quotationId) }),
+      ).toBeVisible();
+      expectNotDisclosed(await ranked?.text(), withdrawn);
+      const href = await main
+        .getByRole('link', { name: new RegExp('مشاهده .*' + quotationId) })
+        .getAttribute('href');
+      if (!href) throw new Error('Missing ranked quotation link');
+      const direct = new URL(href, origin);
+      expect(direct.origin).toBe(origin);
+      expect(direct.searchParams.get('ranked')).toBe(fixture.rankedTag(secret, quotationId));
+
+      // Reusing a real buyer link must not trigger either audited read for a supplier.
+      const readCount = fixture.reads.length;
+      const supplierView = await invited.goto(direct.href);
+      await expect(
+        invited.getByRole('link', { name: 'بازگشت به دعوت‌های تأمین‌کننده' }),
+      ).toBeVisible();
+      await expect(invited.getByRole('textbox', { name: 'پیش‌نویس دلیل انتخاب' })).toHaveCount(0);
+      const confidential = [...withdrawn, ...otherBid, ...prices, fixture.answer];
+      expectNotDisclosed(await supplierView?.text(), confidential);
+      expectNotDisclosed(await invited.content(), confidential);
+      expect(
+        fixture.reads
+          .slice(readCount)
+          .filter(
+            (read) =>
+              read.endsWith(' ' + rfq + '/quotations') || read.endsWith(' ' + rfq + '/evaluation'),
+          ),
+      ).toEqual([]);
+
+      direct.searchParams.set('ranked', fixture.rankedTag(secret, withdrawingBid.quotationId));
+      const quotationReads = (): string[] =>
+        fixture.reads.filter((read) => read.endsWith(' ' + rfq + '/quotations'));
+      const before = quotationReads();
+      const denied = await requester.goto(direct.href);
+      await expect(main).toContainText('جزئیات این پیشنهاد در دسترس نیست.');
+      await expect(main.getByRole('textbox', { name: 'پیش‌نویس دلیل انتخاب' })).toHaveCount(0);
+      expectNotDisclosed(await denied?.text(), withdrawn);
+      expectNotDisclosed(await requester.content(), withdrawn);
+      expect(quotationReads()).toEqual(before);
+      await main.getByRole('link', { name: 'بازگشت به رتبه‌بندی' }).click();
+    });
+
+    await test.step('finalized evaluation links to the ranked quotation with the full price', async () => {
       await main.getByRole('link', { name: new RegExp('مشاهده .*' + quotationId) }).click();
       await expect(fact(main, 'قیمت واحد')).toContainText(unitPrice);
       await expect(fact(main, 'مبلغ کل برای مقدار درخواستی')).toContainText(amount);
@@ -508,6 +647,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       await expect(preview).toContainText('تأیید مستقل خرید');
       await expect(fact(preview, 'شناسه استعلام')).toHaveText(rfqId);
       await assertSelectedTerms(preview);
+      expectNotDisclosed(await requester.content(), withdrawn);
       await expect(main.getByRole('button', { name: 'ارسال درخواست تأیید خرید' })).toBeDisabled();
       expectNotDisclosed(decodeURIComponent(requester.url()), [reason, ...prices, quotationId]);
     });
@@ -531,7 +671,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
       await expect(fact(review, 'دلیل انتخاب')).toHaveText(fixture.reason);
       await assertAmounts(review);
       await expect(review.getByRole('button', { name: 'ثبت تصمیم این گام' })).toHaveCount(0);
-      expectNotDisclosed(await approver.content(), otherBid);
+      expectNotDisclosed(await approver.content(), [...otherBid, ...withdrawn]);
       for (const [actor, denial] of [
         [requester, 'پیوند صفحه معتبر نیست'],
         [invited, 'کارتابل برای سازمان یا نقش فعلی در دسترس نیست.'],
@@ -568,14 +708,14 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
         await expect(fact(main, 'شناسه سفارش خرید')).toHaveText(purchaseOrderId);
         await expect(fact(main, 'شناسه درخواست تأیید')).toHaveText(approvalId);
         await assertSelectedTerms(main);
-        expectNotDisclosed(await requester.content(), otherBid);
+        expectNotDisclosed(await requester.content(), [...otherBid, ...withdrawn]);
       }
       await assertReceipt();
       const retry = await replayFinalization(submission, origin);
       expect(retry.status).toBe(200);
       expectNotDisclosed(await retry.text(), [purchaseOrderId, approvalId, ...prices]);
-      expect(writes).toEqual([quotation, openingRequest, finalize, finalize, finalize]);
-      expect(keys[2] === keys[4]).toBe(true);
+      expect(writes).toEqual([...throughOpening, finalize, finalize, finalize]);
+      expect(keys[throughOpening.length] === keys.at(-1)).toBe(true);
       await requester.reload();
       await assertReceipt();
       expectNotDisclosed(decodeURIComponent(requester.url()), [
@@ -620,7 +760,7 @@ test('grouped RFQ handoffs protect sealed and awarded terms across roles', async
         ]);
       }
     });
-    expect(writes).toEqual([quotation, openingRequest, finalize, finalize, finalize]);
+    expect(writes).toEqual([...throughOpening, finalize, finalize, finalize]);
   } finally {
     await Promise.all(contexts.map((context) => context.close()));
     for (const child of children) if (child.connected) child.disconnect();
