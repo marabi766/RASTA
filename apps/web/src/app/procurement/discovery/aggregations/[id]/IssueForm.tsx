@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Fact, formatCount } from '@/app/procurement/ProcurementFacts';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { groupDigits, toLatinDigits, toPersianDigits } from '@/lib/format';
 import { toJalaliInput } from '@/lib/format/jalali-input';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
+import type { AggregationRecord } from '@/server/demands';
 import type { IssueFields, IssueResult } from '@/server/rfq-issue';
 import {
   Alert,
@@ -280,10 +282,14 @@ interface Review {
   weights: number[];
 }
 
+type IssueGroup = Pick<AggregationRecord, 'id' | 'productId' | 'demandCount' | 'totalQuantity'>;
+
 function IssueReview({
+  aggregation,
   review,
   names,
 }: {
+  aggregation: IssueGroup;
   review: Review;
   names: ReadonlyMap<string, string>;
 }): React.JSX.Element {
@@ -298,7 +304,16 @@ function IssueReview({
       <h3 ref={heading} tabIndex={-1} className="font-bold">
         بازبینی استعلام محرمانه
       </h3>
+      <p>با تأیید شما، یک استعلام برای همه نیازهای زنده این تجمیع صادر می‌شود.</p>
       <dl className="grid gap-2 sm:grid-cols-2">
+        <Fact label="شناسه تجمیع">
+          <Identifier>{aggregation.id}</Identifier>
+        </Fact>
+        <Fact label="کالا">
+          <Identifier>{aggregation.productId}</Identifier>
+        </Fact>
+        <Fact label="شمار نیازهای زنده">{formatCount(aggregation.demandCount)}</Fact>
+        <Fact label="جمع مقدار نیازهای زنده">{formatCount(aggregation.totalQuantity)}</Fact>
         <div>
           <dt className="text-sm text-content-subtle">ماهیت خرید</dt>
           <dd>{tenderNatureLabel(value('procurementNature'))}</dd>
@@ -341,11 +356,13 @@ function IssueReview({
 }
 
 export function IssueForm({
+  aggregation,
   fields,
   onLockChange,
   natures,
   maxCriteria,
 }: {
+  aggregation: IssueGroup;
   fields: IssueFields;
   onLockChange?: (state: 'pending' | 'locked' | null) => void;
   natures: readonly string[];
@@ -540,7 +557,7 @@ export function IssueForm({
       )}
       {review ? (
         <>
-          {!retry && <IssueReview review={review} names={names} />}
+          {!retry && <IssueReview aggregation={aggregation} review={review} names={names} />}
           <div className="flex flex-wrap gap-3">
             {!retry && (
               <Button
