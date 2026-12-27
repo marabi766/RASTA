@@ -43,6 +43,8 @@ import { lockRewardConfiguration } from './configuration-lock';
 import { SourceFactsClient } from '../provenance/source-facts.client';
 import { type PendingFixtureStore, RewardFixtureJournal } from './fixture-journal';
 import {
+  type FixtureHistoryScan,
+  type LocalFixtureWorker,
   type LocalRecoveryResult,
   recoverPendingFixtures,
   RewardFixtureRecovery,
@@ -989,18 +991,34 @@ export class RewardService {
     store: LocalPendingFixtureStore,
     maxPages: number,
   ): Promise<LocalRecoveryResult | null> {
+    // Omit scan so an idle resume never reopens completed postings.
+    return recoverPendingFixtures(store, this.fixtureWorkerOptions(maxPages));
+  }
+
+  /** Explicit local check for refunds and cancellations after delivery drains.
+   * A saved head takes precedence and keeps its original cutoff and cursors. */
+  async reconcilePostedFixtures(
+    store: LocalPendingFixtureStore,
+    maxPages: number,
+    scan: FixtureHistoryScan,
+  ): Promise<LocalRecoveryResult | null> {
+    const worker = this.fixtureWorkerOptions(maxPages);
+    // A missing scan must not turn a malformed request into a pending delivery.
+    if (scan === undefined) return null;
+    return recoverPendingFixtures(store, { ...worker, scan });
+  }
+
+  private fixtureWorkerOptions(maxPages: number): LocalFixtureWorker {
     const organizationId = this.fixtureOrganizationId(getContext());
     const recovery = this.fixtureRecovery;
     if (process.env.NODE_ENV !== 'test' || !recovery) throw RastaError.forbidden();
     const { NODE_ENV, RASTA_PROVINCE_PROFILE } = this.env;
-    // Already in the verified worker context. Omit scan so an idle call
-    // cannot start a fresh reconciliation of completed postings.
-    return recoverPendingFixtures(store, {
+    return {
       permitted: [{ organizationId, env: { NODE_ENV, RASTA_PROVINCE_PROFILE } }],
       maxPagesPerScope: maxPages,
       inScope: (_id, operation) => operation(),
       restore: () => recovery,
-    });
+    };
   }
 
   /** Local fixture runner only. Another worker can commit compensation after

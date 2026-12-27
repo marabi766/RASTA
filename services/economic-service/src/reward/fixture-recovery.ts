@@ -267,15 +267,19 @@ const permittedScopes = boundedSignals(
 );
 
 const historyScan = start.omit({ organizationId: true }).extend({ asOf: z.date() }).optional();
+export type FixtureHistoryScan = NonNullable<z.input<typeof historyScan>>;
 
-interface LocalRecoveryOptions {
+export interface LocalFixtureWorker {
   permitted: readonly { organizationId: string; env: FixtureEnv }[];
   maxPagesPerScope: number;
-  /** Opt in to a fresh compensation pass only for scopes with no pending work. */
-  scan?: z.input<typeof historyScan>;
   /** The trusted fixture harness supplies its existing tenant context. */
   inScope(organizationId: string, operation: () => Promise<void>): Promise<void>;
   restore(organizationId: string, journal: RewardFixtureJournal): RewardFixtureRecovery | null;
+}
+
+interface LocalRecoveryOptions extends LocalFixtureWorker {
+  /** Opt in to a fresh compensation pass only for scopes with no pending work. */
+  scan?: FixtureHistoryScan;
 }
 
 function validateScopes(input: unknown): LocalRecoveryOptions['permitted'] | null {

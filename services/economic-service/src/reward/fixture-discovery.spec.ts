@@ -125,8 +125,8 @@ describe('bounded local reward recovery after restart', () => {
     );
   }
 
-  async function deliver(): Promise<ReturnType<typeof missedAwards>> {
-    const fixture = missedAwards();
+  async function deliver(partial?: Set<string>): Promise<ReturnType<typeof missedAwards>> {
+    const fixture = missedAwards(partial);
     const { purchases, issuances } = fixture.batch;
     await inScope(organizationId, async () => {
       const journal = new RewardFixtureJournal(open(), env);
@@ -356,19 +356,110 @@ describe('bounded local reward recovery after restart', () => {
       expectReversedOnce(fixture);
     });
 
+    it('checks drained postings only on request and compensates each late refund and cancellation once', async () => {
+      const fixture = await deliver();
+      const service = await worker(fixture.recovery);
+      const store = open();
+      const delivered = saved();
+      await inScope(organizationId, async () => {
+        expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(idle);
+        expect(saved()).toEqual(delivered);
+        expect(fixture.query).not.toHaveBeenCalled();
+        expect(fixture.readIssuance).not.toHaveBeenCalled();
+
+        expect(await service.reconcilePostedFixtures(store, 1, scan)).toStrictEqual(
+          stopped('BUDGET_EXHAUSTED'),
+        );
+        expect(saved().pending).toEqual(expect.any(String));
+        expect(fixture.readIssuance.mock.calls).toEqual([
+          [organizationId, rows[0].award.issuanceId],
+        ]);
+        // A second request must finish the pinned page at its original cutoff.
+        expect(
+          await service.reconcilePostedFixtures(store, 1, { asOf: beforeReversal }),
+        ).toStrictEqual(stopped('EXHAUSTED'));
+        expect(fixture.readIssuance.mock.calls).toEqual(
+          rows.map(({ award }) => [organizationId, award.issuanceId]),
+        );
+        const finished = saved();
+        expect(finished.pending).toBeNull();
+        expectReversedOnce(fixture);
+
+        expect(await service.reconcilePostedFixtures(store, 1, { asOf })).toStrictEqual(
+          stopped('EXHAUSTED'),
+        );
+        expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(idle);
+        expect(saved()).toEqual(finished);
+      });
+      expect(fixture.resolveSettlement).toHaveBeenCalledTimes(rows.length);
+      expectReversedOnce(fixture);
+    });
+
+    it('holds a late partial refund until complete without reopening cancelled issuances', async () => {
+      const partial = new Set([rows[0].purchase.orderId]);
+      const fixture = await deliver(partial);
+      const service = await worker(fixture.recovery);
+      const store = open();
+      await inScope(organizationId, async () => {
+        expect(await service.reconcilePostedFixtures(store, 1, { asOf })).toStrictEqual(
+          stopped('RETRY', 'RETRY', 'EXHAUSTED'),
+        );
+        const { orders, awards } = fixture.histories();
+        expect(orders[0]).toMatchObject({ compensationPoints: '0', netPoints: String(points) });
+        expect(awards?.map((award) => award.remainingPoints)).toEqual([0, 0]);
+
+        fixture.readIssuance.mockClear();
+        partial.clear();
+        expect(await service.reconcilePostedFixtures(store, 1, scan)).toStrictEqual(
+          stopped('EXHAUSTED'),
+        );
+        expect(fixture.readIssuance).not.toHaveBeenCalled();
+        expect(await service.resumePendingFixtures(store, 1)).toStrictEqual(idle);
+      });
+      expectReversedOnce(fixture);
+    });
+
+    it.each(['purchase', 'issuance'])(
+      'resumes only the interrupted %s history after the local worker restarts',
+      async (stream) => {
+        const fixture = await deliver();
+        const service = await worker(fixture.recovery);
+        const store = open();
+        const reader = stream === 'purchase' ? fixture.query : fixture.readIssuance;
+        const sibling = stream === 'purchase' ? fixture.readIssuance : fixture.query;
+        reader.mockRejectedValueOnce(new Error('private owner failure'));
+        await inScope(organizationId, async () => {
+          expect(await service.reconcilePostedFixtures(store, 1, { asOf })).toStrictEqual(
+            stream === 'purchase'
+              ? stopped('RETRY', 'RETRY', 'EXHAUSTED')
+              : stopped('RETRY', 'EXHAUSTED', 'RETRY'),
+          );
+          expect(saved().pending).toEqual(expect.any(String));
+          expect(sibling).toHaveBeenCalled();
+          sibling.mockClear();
+          const reopened = open();
+          const recovery = reopen(fixture, new RewardFixtureJournal(reopened, env));
+          if (!recovery) throw new Error('Missing fixture recovery');
+          const restarted = await worker(recovery);
+          expect(await restarted.resumePendingFixtures(reopened, 1)).toStrictEqual(
+            stopped('EXHAUSTED'),
+          );
+          expect(await restarted.resumePendingFixtures(reopened, 1)).toStrictEqual(idle);
+          expect(sibling).not.toHaveBeenCalled();
+        });
+        expect(saved().pending).toBeNull();
+        expect(fixture.resolveSettlement).toHaveBeenCalledTimes(rows.length);
+        expectReversedOnce(fixture);
+      },
+    );
+
     it('keeps the durable scan position after a refused write and retries without new awards', async () => {
       const fixture = await deliver();
       const service = await worker(fixture.recovery);
       const store = open();
       const resume = () => runWithContext(system, () => service.resumePendingFixtures(store, 1));
       expect(
-        await recoverPendingFixtures(store, {
-          permitted,
-          inScope,
-          scan,
-          maxPagesPerScope: 1,
-          restore: () => fixture.recovery,
-        }),
+        await runWithContext(system, () => service.reconcilePostedFixtures(store, 1, scan)),
       ).toEqual(stopped('BUDGET_EXHAUSTED'));
       const checkpoint = saved();
       jest.spyOn(store, 'savePostings').mockReturnValueOnce(false);
@@ -594,49 +685,76 @@ describe('bounded local reward recovery after restart', () => {
       expect(fixture.histories().awards).toHaveLength(1);
     });
 
-    it('refuses production, missing providers and unauthorized workers before reading a tenant', async () => {
+    it('rejects invalid scan inputs before discovering even a pending delivery', async () => {
       const { batch, recovery } = missedAwards();
+      const service = await worker(recovery);
       const store = open();
-      runWithContext(system, () => {
-        expect(new RewardFixtureJournal(store, env).stage(batch, asOf)).toBe(true);
-      });
-      const before = saved();
       const discover = jest.spyOn(store, 'recoveryCandidate');
-      const localWorker = await worker(recovery);
-      const forbidden = expect.objectContaining({ code: 'FORBIDDEN' });
-      for (const service of [
-        await worker(),
-        await worker(recovery, { ...env, NODE_ENV: 'production' }),
-        await worker(recovery, {
-          ...env,
-          RASTA_PROVINCE_PROFILE: { ...province, modules: ['parts'] },
-        }),
-      ]) {
-        await expect(
-          runWithContext(system, () => service.resumePendingFixtures(store, 1)),
-        ).rejects.toMatchObject(forbidden);
-      }
-      for (const caller of [
-        owner,
-        { ...system, roles: [] },
-        { ...system, callerService: 'other' },
-      ]) {
-        await expect(
-          runWithContext(caller, () => localWorker.resumePendingFixtures(store, 1)),
-        ).rejects.toMatchObject(forbidden);
-      }
-      expect(
-        await runWithContext(system, () => localWorker.resumePendingFixtures(store, 0)),
-      ).toBeNull();
-      expect(discover).not.toHaveBeenCalled();
-      expect(
-        await runWithContext({ ...system, organizationId: other }, () =>
-          localWorker.resumePendingFixtures(store, 1),
-        ),
-      ).toEqual(idle);
-      expect(discover.mock.calls.map(([id]) => id)).toEqual([other]);
-      expect(saved()).toEqual(before);
+      await inScope(organizationId, async () => {
+        expect(new RewardFixtureJournal(store, env).stage(batch, asOf)).toBe(true);
+        const before = saved();
+        // @ts-expect-error A JavaScript caller may omit the required scan.
+        expect(await service.reconcilePostedFixtures(store, 1)).toBeNull();
+        for (const invalid of [
+          { asOf: new Date(NaN) },
+          { ...scan, purchaseLimit: 0 },
+          { ...scan, issuanceLimit: 101 },
+          { ...scan, organizationId: other },
+        ]) {
+          expect(await service.reconcilePostedFixtures(store, 1, invalid)).toBeNull();
+        }
+        expect(await service.reconcilePostedFixtures(store, 11, scan)).toBeNull();
+        expect(discover).not.toHaveBeenCalled();
+        expect(saved()).toEqual(before);
+      });
     });
+
+    it.each(['resume', 'reconcile'])(
+      'refuses production, missing providers and unauthorized workers before %s',
+      async (operation) => {
+        const { batch, recovery } = missedAwards();
+        const store = open();
+        const pass = (service: RewardService, maxPages = 1) =>
+          operation === 'resume'
+            ? service.resumePendingFixtures(store, maxPages)
+            : service.reconcilePostedFixtures(store, maxPages, scan);
+        runWithContext(system, () => {
+          expect(new RewardFixtureJournal(store, env).stage(batch, asOf)).toBe(true);
+        });
+        const before = saved();
+        const discover = jest.spyOn(store, 'recoveryCandidate');
+        const localWorker = await worker(recovery);
+        const forbidden = expect.objectContaining({ code: 'FORBIDDEN' });
+        for (const service of [
+          await worker(),
+          await worker(recovery, { ...env, NODE_ENV: 'production' }),
+          await worker(recovery, {
+            ...env,
+            RASTA_PROVINCE_PROFILE: { ...province, modules: ['parts'] },
+          }),
+        ]) {
+          await expect(runWithContext(system, () => pass(service))).rejects.toMatchObject(
+            forbidden,
+          );
+        }
+        for (const caller of [
+          owner,
+          { ...system, roles: [] },
+          { ...system, callerService: 'other' },
+        ]) {
+          await expect(runWithContext(caller, () => pass(localWorker))).rejects.toMatchObject(
+            forbidden,
+          );
+        }
+        expect(await runWithContext(system, () => pass(localWorker, 0))).toBeNull();
+        expect(discover).not.toHaveBeenCalled();
+        expect(
+          await runWithContext({ ...system, organizationId: other }, () => pass(localWorker)),
+        ).toEqual(idle);
+        expect(discover.mock.calls.map(([id]) => id)).toEqual([other]);
+        expect(saved()).toEqual(before);
+      },
+    );
   });
 
   it('keeps an owner retry pending and charges a repeated context callback only once', async () => {
