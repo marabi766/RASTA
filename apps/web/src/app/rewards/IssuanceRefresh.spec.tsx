@@ -50,6 +50,7 @@ jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 
 const gateway = jest.mocked(credentialFetch);
 const button = { name: 'به‌روزرسانی سابقهٔ صدور' };
+const reversal = { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' };
 const compensated = {
   source: 'FIXTURE',
   history: [{ ...issued, compensationPoints: -issued.originalPoints, remainingPoints: 0 }, revoked],
@@ -201,12 +202,7 @@ it('matches only previously visible awards despite new seals, equal points, reor
   expect(gateway.mock.calls.some(([, init]) => init.method === 'POST')).toBe(false);
 
   gateway.mockClear();
-  gateway.mockResolvedValueOnce(
-    json({
-      source: 'FIXTURE',
-      statement: { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' },
-    }),
-  );
+  gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversal }));
   fireEvent.click(within(changes).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۳' }));
   expect(await within(changes).findByRole('status')).toHaveTextContent(
     'از آخرین بررسی موفق تغییری نکرده است',
@@ -409,7 +405,6 @@ it('rechecks equal awards by original identity after filtering and keeps later o
   const [first, last] = within(section).getAllByRole('listitem');
   if (!first || !last) throw new Error('Expected both retained awards');
   const checkThird = within(last).getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۳' });
-  const reversal = { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' };
   gateway.mockClear();
   gateway
     .mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedBreakdown }))
@@ -477,7 +472,7 @@ it('rechecks equal awards by original identity after filtering and keeps later o
   expect(screen.queryByText(/نتیجهٔ بررسی دوباره/)).toBeNull();
 });
 
-it('refreshes a changed inline award on page two and retries from the same scoped history after an outage', async () => {
+it.each(['inline', 'manual'])('retries a scoped %s refresh on page two', async (mode) => {
   const session = member();
   const prefix = {
     ...fixture,
@@ -490,7 +485,7 @@ it('refreshes a changed inline award on page two and retries from the same scope
     nextCursor: 'private-prefix-24',
     summary: { originalPoints: '14525', compensationPoints: '-2100', remainingPoints: '12425' },
   };
-  // A second cancellation on the preceding page is invisible to the row lookup.
+  // A second cancellation on the preceding page is invisible to the single-issuance lookup.
   const updated = {
     ...prefix,
     history: prefix.history.map((row, index) =>
@@ -526,21 +521,32 @@ it('refreshes a changed inline award on page two and retries from the same scope
   const view = render(await page(prefix, session));
   const pageTwo = follow('صفحهٔ بعدی سابقهٔ صدور');
   view.rerender(await read(pageTwo, { ...mixed, summary: prefix.summary }));
-  const recheck = screen.getByRole('button', { name: 'بررسی دوبارهٔ امتیاز صدور ۲۶' });
-  const row = recheck.closest('li');
-  if (!row) throw new Error('Missing issuance row');
-  gateway.mockResolvedValueOnce(
-    json({
-      source: 'FIXTURE',
-      statement: { ...issuedBreakdown, compensationPoints: '-12345', remainingPoints: '0' },
-    }),
-  );
+  const manual = mode === 'manual';
+  if (manual) {
+    gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: issuedBreakdown }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'شناسهٔ صدور بیمه‌نامه' }), {
+      target: { value: issued.issuanceId },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' }));
+  }
+  const recheck = await screen.findByRole('button', {
+    name: manual ? 'بررسی دوبارهٔ امتیاز همین صدور' : 'بررسی دوبارهٔ امتیاز صدور ۲۶',
+  });
+  const lookup = recheck.closest(manual ? 'form' : 'li');
+  if (!lookup) throw new Error('Missing issuance lookup');
+  gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversal }));
   fireEvent.click(recheck);
-  const inline = await within(row).findByRole('button', button);
+  const inline = await within(lookup).findByRole('button', button);
+  expect(inline).toHaveAttribute('type', 'button');
   expect(issuanceRegion()).toHaveTextContent(/۱۴٬۵۲۵.*−۲٬۱۰۰.*۱۲٬۴۲۵.*۲ مورد انتخاب‌شده.*۱۲٬۴۰۰/);
   expect(mockReplace).not.toHaveBeenCalled();
   gateway.mockClear();
+  const submit = jest.fn();
+  lookup.addEventListener('submit', submit);
   fireEvent.click(inline);
+  expect(submit).not.toHaveBeenCalled();
+  expect(gateway).not.toHaveBeenCalled();
+  expect(mockRefresh).not.toHaveBeenCalled();
   expect(mockReplace).toHaveBeenCalledTimes(1);
   const href = mockReplace.mock.calls[0]?.[0];
   if (!href) throw new Error('Missing history refresh URL');
@@ -633,11 +639,13 @@ it('looks up a missing reference, award and subsequent compensation while histor
   fireEvent.click(lookup.getByRole('button', recheck));
   expect(await lookup.findByRole('alert')).toHaveTextContent('دوباره تلاش کنید');
   expect(lookup.queryByRole('status')).toBeNull();
+  expect(lookup.queryByRole('button', button)).toBeNull();
   fireEvent.click(lookup.getByRole('button', recheck));
   const result = await lookup.findByRole('status');
   expect(result).toHaveTextContent('اصلاح بابت ابطال−۲٬۰۰۱');
   expect(result).toHaveTextContent('امتیاز باقی‌مانده۰');
   expect(result).toHaveTextContent('از آخرین بررسی موفق تغییر کرده است');
+  expect(lookup.getByRole('button', button)).toBeEnabled();
   expect(screen.getByText('دریافت سابقهٔ صدور بیمه‌نامه ممکن نشد')).toBeVisible();
   expect(historyComparison).toBeEmptyDOMElement();
   expect(view.container.innerHTML).not.toMatch(
@@ -773,7 +781,7 @@ it('clears a mismatched cap, rechecks the same receipt and drops all evidence on
   }
 });
 
-it('hides the breakdown throughout a pending refresh into a new session', async () => {
+it.each(['global', 'manual'])('hides details during a pending %s refresh', async (mode) => {
   const session = member();
   const initial = await page(empty, session);
   let finishRead!: (tree: React.JSX.Element) => void;
@@ -800,10 +808,28 @@ it('hides the breakdown throughout a pending refresh into a new session', async 
   fireEvent.change(input, { target: { value: issued.issuanceId } });
   fireEvent.click(screen.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' }));
   expect(await screen.findByText('۱۵٬۰۰۰')).toBeVisible();
+  const form = input.closest('form');
+  if (!form) throw new Error('Missing issuance lookup form');
+  const lookup = within(form);
+  if (mode === 'manual') {
+    gateway.mockResolvedValueOnce(json({ source: 'FIXTURE', statement: reversal }));
+    fireEvent.click(lookup.getByRole('button', recheck));
+    expect(await lookup.findByRole('status')).toHaveTextContent(
+      'از آخرین بررسی موفق تغییر کرده است',
+    );
+  }
+  const action = (mode === 'manual' ? lookup : screen).getByRole('button', button);
+  gateway.mockClear();
   await act(async () => {
-    fireEvent.click(screen.getByRole('button', button));
+    fireEvent.click(action);
   });
   expect(await screen.findByText('در حال دریافت سابقهٔ صدور…')).toBeVisible();
+  expect(lookup.queryByRole('button', button)).toBeNull();
+  const pending = screen.getByRole('button', button);
+  expect(pending).toBeDisabled();
+  fireEvent.click(pending);
+  expect(mockRefresh).toHaveBeenCalledTimes(1);
+  expect(gateway).not.toHaveBeenCalled();
   expect(input).toHaveAttribute('readonly');
   expect(screen.getByRole('button', recheck)).toBeDisabled();
   expect(view.container.innerHTML).not.toMatch(/۱۵٬۰۰۰|۲٬۶۵۵|۱۲٬۳۴۵|private-active/);
