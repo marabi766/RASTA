@@ -71,6 +71,7 @@ import { rewardChangeCause } from './rule-reservation';
 
 const root = '/v1/rewards';
 const purchaseBreakdown = root + '/me/purchase/breakdown';
+const issuanceBreakdown = root + '/me/issuance/breakdown';
 const tenantA = 'ORG-ALPHA';
 const tenantB = 'ORG-BETA';
 const key = 'reward-profile-key';
@@ -389,9 +390,17 @@ describe('personal statements from restored posting fixtures', () => {
     directory = createPendingFixtureDirectory();
   });
 
-  async function drain(state: 'COMPENSATED' | 'ACTIVE' = 'COMPENSATED'): Promise<void> {
+  async function drain(
+    state: 'COMPENSATED' | 'ACTIVE' = 'COMPENSATED',
+    issuanceOpening = 0,
+  ): Promise<void> {
     await runWithContext(fixtureSystem, async () => {
-      const { batch, recovery, query, readIssuance } = missedAwards(new Set(), [fixtureRows[0]]);
+      const { batch, recovery, query, readIssuance } = missedAwards(
+        new Set(),
+        [fixtureRows[0]],
+        undefined,
+        issuanceOpening,
+      );
       if (state === 'ACTIVE') {
         // Keep both sources at their initial, confirmed state for the whole scan.
         query.mockResolvedValueOnce([]).mockResolvedValueOnce([
@@ -480,6 +489,36 @@ describe('personal statements from restored posting fixtures', () => {
     }
     return { query, readIssuance };
   }
+
+  it('restores a capped issuance breakdown and keeps the reduction separate from later revocation', async () => {
+    await drain('ACTIVE', 2);
+    await startReader();
+    const { query, readIssuance } = restore();
+    const owner = harness.api('fixture-owner');
+    const read = () =>
+      owner
+        .post(issuanceBreakdown)
+        .send({ issuanceId })
+        .expect('Cache-Control', 'private, no-store');
+    const frozen = { grantPoints: '5', capReductionPoints: '2', originalPoints: '3' };
+    await read().expect(200, {
+      source: 'FIXTURE',
+      statement: { ...frozen, compensationPoints: '0', remainingPoints: '3' },
+    });
+    await scanSavedAwards();
+    await read().expect(200, {
+      source: 'FIXTURE',
+      statement: { ...frozen, compensationPoints: '-3', remainingPoints: '0' },
+    });
+    expect(query).not.toHaveBeenCalled();
+    expect(readIssuance).not.toHaveBeenCalled();
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.db.$transaction).not.toHaveBeenCalled();
+    expect(harness.enqueue).not.toHaveBeenCalled();
+    expect(harness.tx.reward.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.create).not.toHaveBeenCalled();
+    expect(harness.tx.ledgerEntry.createMany).not.toHaveBeenCalled();
+  });
 
   it('serves signed offsets after queue drain on a fresh instance without awarding points', async () => {
     await drain();
@@ -831,6 +870,7 @@ describe('personal statements from restored posting fixtures', () => {
     await peer.post(purchasePath).send({ orderId }).expect(200, missing);
     await peer.post(purchaseBreakdown).send({ orderId }).expect(200, missing);
     await peer.post(issuancePath).send({ issuanceId }).expect(200, missing);
+    await peer.post(issuanceBreakdown).send({ issuanceId }).expect(200, missing);
     await peer.post(purchaseHistory).send({}).expect(200, { source: 'FIXTURE', items: [] });
     await peer.get(issuanceHistory).expect(200, {
       source: 'FIXTURE',
@@ -850,6 +890,7 @@ describe('personal statements from restored posting fixtures', () => {
     await foreign.post(purchasePath).send({ orderId }).expect(403);
     await foreign.post(purchaseBreakdown).send({ orderId }).expect(403);
     await foreign.post(issuancePath).send({ issuanceId }).expect(403);
+    await foreign.post(issuanceBreakdown).send({ issuanceId }).expect(403);
     await foreign.post(purchaseHistory).send({}).expect(403);
     await foreign.get(issuanceHistory).expect(403);
     expect(harness.storage).not.toHaveBeenCalled();
@@ -910,7 +951,8 @@ describe('personal statements from restored posting fixtures', () => {
     const owner = harness.api('fixture-owner');
     const order = await owner.post(purchasePath).send({ orderId }).expect(403);
     const award = await owner.post(issuancePath).send({ issuanceId }).expect(403);
-    for (const response of [order, award]) {
+    const breakdown = await owner.post(issuanceBreakdown).send({ issuanceId }).expect(403);
+    for (const response of [order, award, breakdown]) {
       expectNotDisclosed(response.body, [
         privateText,
         orderId,
@@ -965,6 +1007,7 @@ describe('personal statements from restored posting fixtures', () => {
         expect(() => service.myPurchaseBreakdown(orderId)).toThrow(error);
         expect(() => service.myPurchaseHistory({})).toThrow(error);
         expect(() => service.myIssuanceStatement(issuanceId)).toThrow(error);
+        expect(() => service.myIssuanceBreakdown(issuanceId)).toThrow(error);
         expect(() => service.myIssuanceHistory({})).toThrow(error);
       });
     }
@@ -1466,7 +1509,7 @@ describe('POST /v1/rewards/me/purchase/statement, breakdown and history', () => 
   });
 });
 
-describe('GET /v1/rewards/me/issuance and POST statement', () => {
+describe('GET /v1/rewards/me/issuance and POST statement and breakdown', () => {
   const path = root + '/me/issuance';
   const statement = path + '/statement';
   const enabled = profile('insurance', 'rewards');
@@ -1535,20 +1578,32 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     ).resolves.toMatchObject({ status });
   }
 
-  it('returns the capped statement through posting and revocation retries without side effects', async () => {
+  it('returns the capped statement and breakdown through posting and revocation retries without side effects', async () => {
     harness = await start(enabled, RewardService, provider);
     const simulation = harness.app.get(IssuancePostingSimulation);
     const second = { ...scope, issuanceId: 'test-capped' };
     const body = { issuanceId: second.issuanceId };
-    const read = () =>
-      harness.api('buyer').post(statement).send(body).expect('Cache-Control', 'private, no-store');
+    const read = async (compensationPoints: string, remainingPoints: string): Promise<void> => {
+      const points = { originalPoints: '30', compensationPoints, remainingPoints };
+      const buyer = harness.api('buyer');
+      await buyer
+        .post(statement)
+        .send(body)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, { source: 'FIXTURE', statement: points });
+      await buyer
+        .post(issuanceBreakdown)
+        .send(body)
+        .expect('Cache-Control', 'private, no-store')
+        .expect(200, {
+          source: 'FIXTURE',
+          statement: { ...points, grantPoints: '50', capReductionPoints: '20' },
+        });
+    };
     await award(scope);
     await award(second);
     await award(second, 'REPLAY');
-    await read().expect(200, {
-      source: 'FIXTURE',
-      statement: { originalPoints: '30', compensationPoints: '0', remainingPoints: '30' },
-    });
+    await read('0', '30');
     readIssuance.mockResolvedValue({
       ...issued,
       ...second,
@@ -1564,53 +1619,60 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
           simulation.deliverRevocation({ organizationId: tenantA, ...body }, asOf),
         ),
       ).resolves.toStrictEqual({ status, addedPoints });
-      await read().expect(200, {
-        source: 'FIXTURE',
-        statement: { originalPoints: '30', compensationPoints: '-30', remainingPoints: '0' },
-      });
+      await read('-30', '0');
     }
     expect(readIssuance).toHaveBeenCalledTimes(5);
     expect(harness.storage).not.toHaveBeenCalled();
     expect(harness.enqueue).not.toHaveBeenCalled();
   });
 
-  it('gives the same private miss for missing, peer and foreign issuance references', async () => {
-    harness = await start(enabled, RewardService, provider);
-    await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
-    await award({ ...scope, organizationId: tenantB, issuanceId: 'test-foreign' });
-    for (const issuanceId of ['test-missing', 'test-peer', 'test-foreign']) {
-      await harness
-        .api('buyer')
-        .post(statement)
-        .send({ issuanceId })
-        .expect('Cache-Control', 'private, no-store')
-        .expect(200, { source: 'FIXTURE', statement: null });
-    }
-    expect(readIssuance).toHaveBeenCalledTimes(2);
-  });
+  it.each([statement, issuanceBreakdown])(
+    'gives the same private miss for missing, peer and foreign issuances on %s',
+    async (endpoint) => {
+      harness = await start(enabled, RewardService, provider);
+      await award({ ...scope, issuanceId: 'test-peer', beneficiaryUserId: 'USR-PEER' });
+      await award({ ...scope, organizationId: tenantB, issuanceId: 'test-foreign' });
+      for (const issuanceId of ['test-missing', 'test-peer', 'test-foreign']) {
+        await harness
+          .api('buyer')
+          .post(endpoint)
+          .send({ issuanceId })
+          .expect('Cache-Control', 'private, no-store')
+          .expect(200, { source: 'FIXTURE', statement: null });
+      }
+      expect(readIssuance).toHaveBeenCalledTimes(2);
+    },
+  );
 
-  it('rejects unauthorized statements and scope overrides before lookup', async () => {
-    harness = await start(enabled, RewardService, provider);
-    const read = jest.spyOn(harness.app.get(IssuancePostingSimulation), 'myStatement');
-    const body = { issuanceId: scope.issuanceId };
-    await request(harness.app.getHttpServer()).post(statement).send(body).expect(401);
-    for (const actor of ['supplier', 'auditor', 'no-id']) {
-      await harness.api(actor).post(statement).send(body).expect(403);
-    }
-    const buyer = harness.api('buyer');
-    for (const invalid of [
-      {},
-      { ...body, organizationId: tenantB },
-      { ...body, beneficiaryUserId: 'USR-PEER' },
-      ...['', 'bad/id', 'x'.repeat(129), [scope.issuanceId], 1].map((issuanceId) => ({
-        issuanceId,
-      })),
-    ]) {
-      await buyer.post(statement).send(invalid).expect(400);
-    }
-    await buyer.post(statement).query({ limit: 1 }).send(body).expect(400);
-    expect(read).not.toHaveBeenCalled();
-  });
+  it.each([
+    [statement, 'myStatement'],
+    [issuanceBreakdown, 'myBreakdown'],
+  ] as const)(
+    'rejects unauthorized reads and scope overrides before lookup on %s',
+    async (endpoint, method) => {
+      harness = await start(enabled, RewardService, provider);
+      const read = jest.spyOn(harness.app.get(IssuancePostingSimulation), method);
+      const body = { issuanceId: scope.issuanceId };
+      await request(harness.app.getHttpServer()).post(endpoint).send(body).expect(401);
+      for (const actor of ['supplier', 'auditor', 'no-id']) {
+        await harness.api(actor).post(endpoint).send(body).expect(403);
+      }
+      const buyer = harness.api('buyer');
+      for (const invalid of [
+        {},
+        { ...body, organizationId: tenantB },
+        { ...body, beneficiaryUserId: 'USR-PEER' },
+        { ...body, grantPoints: '999' },
+        ...['', 'bad/id', 'x'.repeat(129), [scope.issuanceId], 1].map((issuanceId) => ({
+          issuanceId,
+        })),
+      ]) {
+        await buyer.post(endpoint).send(invalid).expect(400);
+      }
+      await buyer.post(endpoint).query({ limit: 1 }).send(body).expect(400);
+      expect(read).not.toHaveBeenCalled();
+    },
+  );
 
   it('shares one award and compensation across deliveries and private reads only within one app', async () => {
     harness = await start(enabled, RewardService, provider);
@@ -2081,6 +2143,11 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     harness = await start(profile(selected), RewardService, provider);
     const history = jest.spyOn(harness.app.get(IssuancePostingSimulation), 'historyPage');
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
+    await harness
+      .api('buyer')
+      .post(issuanceBreakdown)
+      .send({ issuanceId: scope.issuanceId })
+      .expect(403);
     await harness.api('buyer').get(path).expect(403);
     await harness.api('buyer').get(path).query({ limit: 1 }).expect(403);
     await harness.api('buyer').get(path).query({ compensatedOnly: true }).expect(403);
@@ -2091,6 +2158,11 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
   it('fails closed without an explicit adapter', async () => {
     harness = await start(enabled);
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
+    await harness
+      .api('buyer')
+      .post(issuanceBreakdown)
+      .send({ issuanceId: scope.issuanceId })
+      .expect(403);
     await harness.api('buyer').get(path).expect(403);
   });
 
@@ -2109,6 +2181,11 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
         .expect(200, { source: 'FIXTURE', statement: null });
       await harness
         .api(actor)
+        .post(issuanceBreakdown)
+        .send({ issuanceId: scope.issuanceId })
+        .expect(200, { source: 'FIXTURE', statement: null });
+      await harness
+        .api(actor)
         .get(path)
         .expect(200, {
           source: 'FIXTURE',
@@ -2118,6 +2195,11 @@ describe('GET /v1/rewards/me/issuance and POST statement', () => {
     }
     modules.pop();
     await harness.api('buyer').post(statement).send({ issuanceId: scope.issuanceId }).expect(403);
+    await harness
+      .api('buyer')
+      .post(issuanceBreakdown)
+      .send({ issuanceId: scope.issuanceId })
+      .expect(403);
     await harness.api('buyer').get(path).query({ limit: 100 }).expect(403);
   });
 });

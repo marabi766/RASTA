@@ -235,6 +235,7 @@ export function missedAwards(
     NonNullable<ReturnType<PurchasePostingFixtureStore['checkpoint']>>,
     'details' | 'grants'
   >,
+  issuanceOpening = 0,
 ): MissedAwardsFixture {
   const purchaseDetails = interrupted?.details ?? [{ ...detail }];
   const batch: Batch = {
@@ -315,7 +316,7 @@ export function missedAwards(
       beneficiaryUserId: userId,
       ruleId,
       periodKey: detail.periodKey,
-      usedPoints: 0,
+      usedPoints: issuanceOpening,
     },
   });
   const issuanceStore = new IssuancePostingFixtureStore(

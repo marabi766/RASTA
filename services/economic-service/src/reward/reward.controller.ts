@@ -17,6 +17,7 @@ import {
   ApiOkResponse,
   ApiOperation,
   ApiQuery,
+  type ApiResponseOptions,
   ApiTags,
 } from '@nestjs/swagger';
 import { RastaError, RequirePlatformUserId, Roles, zodPipe } from '@rasta/nest-common';
@@ -27,6 +28,7 @@ import {
   issuanceHistoryDefaultLimit,
   issuanceHistoryMaxLimit,
   issuanceStatementRequest,
+  type PersonalIssuanceBreakdown,
   personalIssuanceHistoryRequest,
   type PersonalIssuanceStatement,
 } from './issuance-posting-simulation';
@@ -115,11 +117,45 @@ const issuanceQuery = z
   })
   .pipe(personalIssuanceHistoryRequest);
 const statementQuery = z.strictObject({});
+const issuanceStatementBody = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['issuanceId'],
+  properties: {
+    issuanceId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' },
+  },
+};
 const issuancePointFields = {
   originalPoints: { type: 'string', pattern: '^[0-9]+$' },
   compensationPoints: { type: 'string', pattern: '^(0|-[1-9][0-9]*)$' },
   remainingPoints: { type: 'string', pattern: '^[0-9]+$' },
 };
+const issuanceBreakdownFields = {
+  ...issuancePointFields,
+  grantPoints: { type: 'string', pattern: '^[1-9][0-9]*$' },
+  capReductionPoints: { type: 'string', pattern: '^(0|[1-9][0-9]*)$' },
+};
+
+function issuanceStatementResponse(properties: typeof issuancePointFields): ApiResponseOptions {
+  return {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source', 'statement'],
+      properties: {
+        source: { type: 'string', enum: ['FIXTURE'] },
+        statement: {
+          type: 'object',
+          nullable: true,
+          additionalProperties: false,
+          required: Object.keys(properties),
+          properties,
+        },
+      },
+    },
+  };
+}
+
 const purchaseStatementBody = {
   type: 'object',
   additionalProperties: false,
@@ -223,42 +259,40 @@ export class RewardController {
     description:
       'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. Returns decimal strings with a signed revocation offset, or a null statement for missing or unowned awards. No spendable credit.',
   })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['issuanceId'],
-      properties: {
-        issuanceId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$' },
-      },
-    },
-  })
+  @ApiBody({ schema: issuanceStatementBody })
   @ApiBadRequestResponse({
     description: 'Expected only a valid issuanceId in the body and no query.',
   })
   @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
-  @ApiOkResponse({
-    schema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['source', 'statement'],
-      properties: {
-        source: { type: 'string', enum: ['FIXTURE'] },
-        statement: {
-          type: 'object',
-          nullable: true,
-          additionalProperties: false,
-          required: Object.keys(issuancePointFields),
-          properties: issuancePointFields,
-        },
-      },
-    },
-  })
+  @ApiOkResponse(issuanceStatementResponse(issuancePointFields))
   myIssuanceStatement(
     @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalIssuanceStatement | null } {
     return { source: 'FIXTURE', statement: this.rewards.myIssuanceStatement(body.issuanceId) };
+  }
+
+  @Post('me/issuance/breakdown')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s simulated insurance grant and cap reduction for one issuance',
+    description:
+      'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. The stored grantPoints minus capReductionPoints gives the frozen originalPoints. Adding signed compensationPoints gives remainingPoints. All values are decimal strings with no spendable credit. Missing and unowned awards return a null statement.',
+  })
+  @ApiBody({ schema: issuanceStatementBody })
+  @ApiBadRequestResponse({
+    description: 'Expected only a valid issuanceId in the body and no query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse(issuanceStatementResponse(issuanceBreakdownFields))
+  myIssuanceBreakdown(
+    @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; statement: PersonalIssuanceBreakdown | null } {
+    return { source: 'FIXTURE', statement: this.rewards.myIssuanceBreakdown(body.issuanceId) };
   }
 
   @Get('me/issuance')

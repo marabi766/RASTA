@@ -153,6 +153,12 @@ interface IssuanceSummary {
 }
 
 export type PersonalIssuanceStatement = Record<keyof IssuanceSummary, string>;
+export type PersonalIssuanceBreakdown = PersonalIssuanceStatement & {
+  /** Points specified by the grant before applying the period cap. */
+  grantPoints: string;
+  /** Nonnegative amount withheld at posting, independent of later compensation. */
+  capReductionPoints: string;
+};
 
 interface IssuanceHistoryPage {
   readonly history: readonly IssuanceHistoryEntry[];
@@ -413,8 +419,15 @@ export class IssuancePostingFixtureStore {
     return result;
   }
 
-  /** Look up only the caller's frozen award. No history scan or owner request. */
   myStatement(issuanceId: string): PersonalIssuanceStatement | null {
+    const points = this.myBreakdown(issuanceId);
+    if (!points) return null;
+    const { originalPoints, compensationPoints, remainingPoints } = points;
+    return { originalPoints, compensationPoints, remainingPoints };
+  }
+
+  /** Look up only the caller's frozen award. No history scan, repricing or owner request. */
+  myBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
     const caller = tryGetContext();
     if (caller?.authType !== 'USER') throw RastaError.forbidden();
     const scope = issuanceReversalScope.safeParse({
@@ -429,6 +442,8 @@ export class IssuancePostingFixtureStore {
     const offset = award.reversal.compensationPoints(scope);
     if (offset === null) throw RastaError.forbidden();
     return {
+      grantPoints: award.grant.points.toString(),
+      capReductionPoints: (award.grant.points - award.frozenPoints).toString(),
       originalPoints: award.frozenPoints.toString(),
       compensationPoints: offset.toString(),
       remainingPoints: (award.frozenPoints + offset).toString(),
@@ -819,6 +834,10 @@ export class IssuancePostingSimulation {
 
   myStatement(issuanceId: string): PersonalIssuanceStatement | null {
     return this.store.myStatement(issuanceId);
+  }
+
+  myBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
+    return this.store.myBreakdown(issuanceId);
   }
 
   history(input: unknown): readonly IssuanceHistoryEntry[] | null {
