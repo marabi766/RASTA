@@ -71,6 +71,7 @@ import {
   IssuancePostingSimulation,
   type PersonalIssuanceBreakdown,
   type PersonalIssuanceHistoryRequest,
+  type PersonalIssuanceRevocation,
   type PersonalIssuanceStatement,
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
@@ -807,7 +808,7 @@ type StatementFixtures = {
   > | null;
   readonly insurance: Pick<
     IssuancePostingSimulation,
-    'myStatement' | 'myBreakdown' | 'historyPage'
+    'myStatement' | 'myBreakdown' | 'myRevocation' | 'historyPage'
   > | null;
 };
 
@@ -1383,6 +1384,10 @@ export class RewardService {
 
   myIssuanceBreakdown(issuanceId: string): PersonalIssuanceBreakdown | null {
     return this.personalFixture('insurance').myBreakdown(issuanceId);
+  }
+
+  myIssuanceRevocation(issuanceId: string): PersonalIssuanceRevocation | null {
+    return this.personalFixture('insurance').myRevocation(issuanceId);
   }
 
   /** Apply cap and compensation filters in the caller's single history scan, before paging. */

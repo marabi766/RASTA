@@ -494,7 +494,8 @@ describe('SYSTEM issuance store recovery', () => {
         IssuancePostingFixtureStore.restore(store.owner, tenant, value, asOf, () => fixture);
       const restored = restore(saved);
       if (!restored) throw new Error('restore failed');
-      const restarted = dispatcher(new IssuancePostingSimulation(restored));
+      const recovered = new IssuancePostingSimulation(restored);
+      const restarted = dispatcher(recovered);
       readIssuance.mockResolvedValueOnce({
         ...revoked,
         revokedAt: new Date(revoked.revokedAt).toISOString(),
@@ -509,6 +510,28 @@ describe('SYSTEM issuance store recovery', () => {
       expect(restored.history(historyScope)).toStrictEqual([]);
       expect(restored.summary(historyScope)?.remainingPoints).toBe(0n);
       expect(restored.reversal(request)).toBeNull();
+      const reader = {
+        ...principal(),
+        authType: 'USER' as const,
+        roles: ['DRIVER'],
+        platformUserId: true,
+        userId: beneficiaryUserId,
+      };
+      const read = () => recovered.myRevocation(issuanceId);
+      readIssuance.mockClear();
+      expect(read).toThrow();
+      for (const change of [{ platformUserId: false }, { roles: [] }, { roles: ['AUDITOR'] }]) {
+        expect(() => runWithContext({ ...reader, ...change }, read)).toThrow();
+      }
+      expect(runWithContext(reader, read)).toStrictEqual({
+        status: 'REVOKED_BEFORE_AWARD',
+        addedPoints: '0',
+      });
+      expect(runWithContext({ ...reader, userId: otherUser }, read)).toBeNull();
+      expect(runWithContext({ ...reader, organizationId: otherTenant }, read)).toBeNull();
+      expect(runWithContext(reader, () => recovered.myStatement(issuanceId))).toBeNull();
+      expect(readIssuance).not.toHaveBeenCalled();
+      expect(restored.checkpoint(tenant)).toStrictEqual(saved);
       expect(
         restore({ ...saved, retained: [{ ...revoked, organizationId: otherTenant }] }),
       ).toBeNull();

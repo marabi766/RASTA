@@ -30,7 +30,9 @@ import {
   issuanceStatementRequest,
   type PersonalIssuanceBreakdown,
   personalIssuanceHistoryRequest,
+  type PersonalIssuanceRevocation,
   type PersonalIssuanceStatement,
+  preAwardRevocation,
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
@@ -138,15 +140,23 @@ const issuanceBreakdownFields = {
   capReductionPoints: { type: 'string', pattern: '^(0|[1-9][0-9]*)$' },
 };
 
-function issuanceStatementResponse(properties: typeof issuancePointFields): ApiResponseOptions {
+const issuanceRevocationFields = {
+  status: { type: 'string', enum: [preAwardRevocation.status] },
+  addedPoints: { type: 'string', enum: [preAwardRevocation.addedPoints] },
+};
+
+function issuanceDetailResponse(
+  field: 'statement' | 'revocation',
+  properties: typeof issuancePointFields | typeof issuanceRevocationFields,
+): ApiResponseOptions {
   return {
     schema: {
       type: 'object',
       additionalProperties: false,
-      required: ['source', 'statement'],
+      required: ['source', field],
       properties: {
         source: { type: 'string', enum: ['FIXTURE'] },
-        statement: {
+        [field]: {
           type: 'object',
           nullable: true,
           additionalProperties: false,
@@ -267,7 +277,7 @@ export class RewardController {
     description: 'Expected only a valid issuanceId in the body and no query.',
   })
   @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
-  @ApiOkResponse(issuanceStatementResponse(issuancePointFields))
+  @ApiOkResponse(issuanceDetailResponse('statement', issuancePointFields))
   myIssuanceStatement(
     @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
@@ -290,12 +300,35 @@ export class RewardController {
     description: 'Expected only a valid issuanceId in the body and no query.',
   })
   @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
-  @ApiOkResponse(issuanceStatementResponse(issuanceBreakdownFields))
+  @ApiOkResponse(issuanceDetailResponse('statement', issuanceBreakdownFields))
   myIssuanceBreakdown(
     @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
     @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
   ): { source: 'FIXTURE'; statement: PersonalIssuanceBreakdown | null } {
     return { source: 'FIXTURE', statement: this.rewards.myIssuanceBreakdown(body.issuanceId) };
+  }
+
+  @Post('me/issuance/revocation')
+  @HttpCode(200)
+  @Roles(...issuanceReaderRoles)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'The caller’s confirmed fixture revocation before an issuance award',
+    description:
+      'Read only. Requires insurance, rewards and an explicitly supplied or restored fixture. A revocation retained before any award added zero points. Missing or unowned evidence and revocations after an award return a null revocation.',
+  })
+  @ApiBody({ schema: issuanceStatementBody })
+  @ApiBadRequestResponse({
+    description: 'Expected only a valid issuanceId in the body and no query.',
+  })
+  @ApiForbiddenResponse({ description: 'Personal issuance fixture access is unavailable.' })
+  @ApiOkResponse(issuanceDetailResponse('revocation', issuanceRevocationFields))
+  myIssuanceRevocation(
+    @Body(zodPipe(issuanceStatementRequest)) body: z.infer<typeof issuanceStatementRequest>,
+    @Query(zodPipe(statementQuery)) _query: z.infer<typeof statementQuery>,
+  ): { source: 'FIXTURE'; revocation: PersonalIssuanceRevocation | null } {
+    return { source: 'FIXTURE', revocation: this.rewards.myIssuanceRevocation(body.issuanceId) };
   }
 
   @Get('me/issuance')
