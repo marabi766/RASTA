@@ -1,13 +1,21 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import { currentSession } from '@/server/current-session';
+import { currentSession, missingSessionReason } from '@/server/current-session';
 import { mintSubmissionId } from '@/server/submission';
 import { writeThroughGateway } from '@/server/write';
 import { issued, member, revoked } from '@/test/reward-issuance';
 import { issuedBreakdown, reversedBreakdown } from './__tests__/issuance-history.fixture';
 import { IssuanceLookup } from './IssuanceLookup';
+import { IssuanceRefresh } from './IssuanceRefresh';
 
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual<typeof import('next/navigation')>('next/navigation'),
+  useRouter: () => ({ refresh: jest.fn() }),
+}));
 jest.mock('@/server/write', () => ({ writeThroughGateway: jest.fn() }));
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({ WEB_SESSION_SECRET: 'test-only-issuance-context' }),
 }));
@@ -106,6 +114,48 @@ const match = (statement: typeof award) => ({
 });
 const changed = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییر کرده است.';
 const unchanged = 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییری نکرده است.';
+
+it('offers a manual history refresh only for a confirmed change and clears it on refusal', async () => {
+  const session = member();
+  jest.mocked(currentSession).mockResolvedValue(session);
+  jest
+    .mocked(writeThroughGateway)
+    .mockResolvedValueOnce(match(award))
+    .mockResolvedValueOnce(match(award))
+    .mockResolvedValueOnce(match(reversedBreakdown));
+  render(
+    <IssuanceRefresh readId="history" summary={null} rows={[]}>
+      <IssuanceLookup csrf={session.csrfToken} submission={mintSubmissionId(session)} />
+    </IssuanceRefresh>,
+  );
+  const input = screen.getByRole('textbox');
+  const form = input.closest('form');
+  if (!form) throw new Error('Missing issuance lookup form');
+  const lookup = within(form);
+  const refresh = { name: 'به‌روزرسانی سابقهٔ صدور' };
+  fireEvent.change(input, { target: { value: revoked.issuanceId } });
+  fireEvent.click(lookup.getByRole('button', { name: 'جست‌وجوی امتیاز صدور' }));
+  expect(await lookup.findByRole('status')).toHaveTextContent('امتیاز باقی‌مانده۲٬۰۰۱');
+  expect(lookup.queryByRole('button', refresh)).toBeNull();
+  const recheck = lookup.getByRole('button', { name: /بررسی دوباره/ });
+  fireEvent.click(recheck);
+  expect(await lookup.findByRole('status')).toHaveTextContent(unchanged);
+  expect(lookup.queryByRole('button', refresh)).toBeNull();
+  fireEvent.click(recheck);
+  expect(await lookup.findByRole('status')).toHaveTextContent(changed);
+  expect(lookup.getByRole('status')).toHaveTextContent('برای دیدن تغییرات در فهرست و جمع امتیازها');
+  expect(lookup.getByRole('button', refresh)).toBeEnabled();
+
+  jest.mocked(currentSession).mockResolvedValueOnce(null);
+  jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+  fireEvent.click(recheck);
+  expect(lookup.queryByRole('button', refresh)).toBeNull();
+  expect(await lookup.findByRole('alert')).toHaveTextContent('نشست شما پایان یافته است');
+  expect(lookup.queryByRole('status')).toBeNull();
+  expect(lookup.queryByRole('button', refresh)).toBeNull();
+  expect(recheck).not.toBeInTheDocument();
+  expect(writeThroughGateway).toHaveBeenCalledTimes(3);
+});
 
 it('compares consecutive successful offsets only until the member enters another reference', async () => {
   const session = member();

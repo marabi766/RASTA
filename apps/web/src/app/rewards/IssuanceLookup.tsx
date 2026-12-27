@@ -142,7 +142,7 @@ export function IssuanceLookup({
               : 'اصلاح بابت ابطال این صدور از آخرین بررسی موفق تغییری نکرده است.'}
           </p>
         )}
-        {row && (
+        {(row || result.offsetChanged) && (
           <p className="text-sm text-content-muted">
             این بررسی فقط برای همین صدور است. برای دیدن تغییرات در فهرست و جمع امتیازها،
             «به‌روزرسانی سابقهٔ صدور» را بزنید.
@@ -175,12 +175,15 @@ export function IssuanceLookup({
           : 'بررسی دوبارهٔ امتیاز همین صدور'}
     </Button>
   );
+  const refreshHistory = result?.kind === 'found' && result.offsetChanged && (
+    <IssuanceRefreshButton />
+  );
   if (row) {
     return (
       <div dir="rtl" className="space-y-2">
         {recheck}
         {feedback}
-        {result?.kind === 'found' && result.offsetChanged && <IssuanceRefreshButton />}
+        {refreshHistory}
       </div>
     );
   }
@@ -230,12 +233,15 @@ export function IssuanceLookup({
         </Button>
       </div>
       {feedback}
-      {recheck}
-      {!busy && links.history && (
-        <ButtonLink href={links.history} referrerPolicy="no-referrer">
-          تلاش دوباره برای همین صفحه
-        </ButtonLink>
-      )}
+      <div className="flex flex-wrap gap-2 empty:hidden">
+        {recheck}
+        {refreshHistory}
+        {!busy && links.history && (
+          <ButtonLink href={links.history} referrerPolicy="no-referrer">
+            تلاش دوباره برای همین صفحه
+          </ButtonLink>
+        )}
+      </div>
     </form>
   );
 }
