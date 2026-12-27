@@ -1,6 +1,6 @@
 import { ID_PREFIXES, plainText, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
-import { callGateway, GatewayRequestError } from './gateway';
+import { callGateway, GatewayOutcomeUnknownError, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import type { WebSession } from './session';
@@ -94,6 +94,7 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
+  options?: { readonly unreadableBodyIsMalformed: boolean },
 ): Promise<ReadResult<z.infer<S>>> {
   try {
     const response = await callGateway<unknown>({
@@ -106,6 +107,15 @@ async function read<S extends z.ZodTypeAny>(
     if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
+    // Buyer search offers retry on a real 502. The gateway also uses 502
+    // for an unreadable 2xx, which is an invalid catalogue page.
+    if (
+      options?.unreadableBodyIsMalformed &&
+      error instanceof GatewayOutcomeUnknownError &&
+      error.reason === 'UNREADABLE_BODY'
+    ) {
+      return { kind: 'MALFORMED', correlationId: error.correlationId };
+    }
     if (error instanceof GatewayRequestError) {
       if (error.status === 403) return { kind: 'FORBIDDEN' };
       if (error.status === 404) return { kind: 'NOT_FOUND' };
@@ -141,6 +151,7 @@ export function searchProducts(
     session,
     productSearchPath(query),
     productPageSchema(query.limit ?? DEFAULT_SEARCH_LIMIT),
+    { unreadableBodyIsMalformed: true },
   );
 }
 

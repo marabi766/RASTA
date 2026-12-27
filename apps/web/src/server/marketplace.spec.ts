@@ -80,6 +80,8 @@ const PRODUCT = {
   offers: [OFFER],
 };
 
+const TRUNCATED_PAGE = '{"correlationId":"sample-untrusted-id","items":[{"name":"sample-private';
+
 describe('seller catalogue choices', () => {
   const seller = { ...SESSION, accessToken: actingAccessToken('ORG_1', ['SUPPLIER']) };
   const products = Array.from({ length: 101 }, (_, index) => ({
@@ -126,6 +128,18 @@ describe('seller catalogue choices', () => {
     const result = await withFetch(impl, () => searchCatalogueChoices(seller, 'شیلنگ', 50));
     expect(result.kind).toBe('MALFORMED');
   });
+
+  it('keeps the existing gateway failure for an unreadable seller lookup on the same route', async () => {
+    const result = await withFetch(
+      async () => new Response(TRUNCATED_PAGE),
+      () => searchCatalogueChoices(seller, 'شیلنگ'),
+    );
+    expect(result).toStrictEqual({
+      kind: 'UNAVAILABLE',
+      status: 502,
+      correlationId: expect.any(String),
+    });
+  });
 });
 
 describe('searching the catalogue', () => {
@@ -148,14 +162,48 @@ describe('searching the catalogue', () => {
   it('keeps each product’s offers, sorted as the service returned them', async () => {
     const { impl } = answering({ items: [PRODUCT] });
     const result = await withFetch(impl, () => searchProducts(SESSION));
-    expect(result.kind).toBe('OK');
-    if (result.kind !== 'OK') return;
-    expect(result.data.items[0]!.offers[0]!.unitPriceMinor).toBe('300000');
+    expect(result).toStrictEqual({ kind: 'OK', data: { items: [PRODUCT] } });
+  });
+
+  it.each([
+    ['unreadable JSON', 200, TRUNCATED_PAGE, { kind: 'MALFORMED' }],
+    ['invalid product data', 200, '{"items":[{"name":"sample-private"}]}', { kind: 'MALFORMED' }],
+    ['a gateway outage', 502, TRUNCATED_PAGE, { kind: 'UNAVAILABLE', status: 502 }],
+  ] as const)(
+    'classifies %s (HTTP %i) with only the request correlation ID',
+    async (_, status, body, expected) => {
+      const correlationIds: (string | null)[] = [];
+      const result = await withFetch(
+        async (_url, init) => {
+          correlationIds.push(new Headers(init?.headers).get('x-correlation-id'));
+          return new Response(body, { status, headers: { 'content-type': 'application/json' } });
+        },
+        () => searchProducts(SESSION, { q: 'شیلنگ' }),
+      );
+      expect(correlationIds).toEqual([expect.any(String)]);
+      expect(result).toStrictEqual({ ...expected, correlationId: correlationIds[0] });
+    },
+  );
+
+  it('keeps transport failures retryable without returning the exception', async () => {
+    const result = await withFetch(
+      async () => {
+        throw new TypeError('sample-private-transport-detail');
+      },
+      () => searchProducts(SESSION),
+    );
+    expect(result).toStrictEqual({
+      kind: 'UNAVAILABLE',
+      status: 503,
+      correlationId: expect.any(String),
+    });
   });
 
   it('separates a refusal from an outage', async () => {
     const forbidden = answering({}, 403);
-    expect((await withFetch(forbidden.impl, () => searchProducts(SESSION))).kind).toBe('FORBIDDEN');
+    expect(await withFetch(forbidden.impl, () => searchProducts(SESSION))).toStrictEqual({
+      kind: 'FORBIDDEN',
+    });
 
     const broken = answering({}, 503);
     const result = await withFetch(broken.impl, () => searchProducts(SESSION));
