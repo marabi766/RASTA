@@ -11,6 +11,7 @@ import {
 } from '@/server/asset-records';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession } from '@/server/current-session';
+import { actingAccessToken } from '@/test/session-token';
 import { AssetRecords } from './AssetRecords';
 import { HistoryReceipt, InsuranceReview } from './InsuranceReview';
 import { VerificationProvider } from './InsuranceVerification';
@@ -5041,6 +5042,199 @@ describe('saved new-sale simulation in policy history', () => {
     expect(action).toHaveBeenCalledTimes(3);
   });
 
+  const pendingSale = 'pending-sale';
+  const saleStatus = { name: 'بررسی وضعیت شبیه‌سازی' };
+  const priorSale = { name: /^مشاهدهٔ رسید قبلی خرید بیمهٔ جدید شمارهٔ / };
+  const secondSale = { name: 'مشاهدهٔ رسید قبلی خرید بیمهٔ جدید شمارهٔ ۲' };
+
+  it.each([track, saleStatus])(
+    'lets the owner inspect an earlier sale after a timeout and retry only status via $name',
+    async ({ name }) => {
+      sessionStorage.setItem(saved, twoReferences);
+      const owner = {
+        subject: 'USR_1',
+        username: 'owner',
+        organizationId: 'ORG_1',
+        accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER']),
+        accessTokenExpiresAt: 2_000_000_000,
+        refreshToken: 'test-refresh',
+        csrfToken: scope.csrfToken,
+        issuedAt: 1_900_000_000,
+      };
+      const requests = [
+        [BASELINE_FIELD, review.tokens.sampleB],
+        [SUBMISSION_FIELD, 'dispatch'],
+        [NEW_SALE_STATUS_FIELD, pendingSale],
+        [NEW_SALE_STATUS_FIELD, 'older-reference'],
+        [NEW_SALE_STATUS_FIELD, pendingSale],
+      ];
+      const session = jest.mocked(currentSession).mockClear();
+      const csrf = jest.mocked(verifyCsrf).mockClear();
+      const { submitInsuranceReview: submit } =
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+      action.mockImplementation(async (...args) => {
+        session.mockResolvedValueOnce(owner);
+        csrf.mockReturnValueOnce({ ok: true });
+        return submit(...args);
+      });
+      jest.mocked(reviewInsuranceQuote).mockResolvedValueOnce({
+        ...receipt,
+        kind: 'REVIEWED',
+        confirmation: 'dispatch',
+        recoveryReference: pendingSale,
+      });
+      const check = jest.mocked(confirmInsuranceSimulation).mockReset();
+      check
+        .mockRejectedValueOnce(new Error('confirmation timeout'))
+        .mockRejectedValueOnce(new Error('status timeout'))
+        .mockResolvedValueOnce(olderReceipt)
+        .mockResolvedValueOnce(receipt);
+
+      const sale = render(refreshed(preview.offers.sampleB));
+      fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد ' + samples.sampleB }));
+      fireEvent.click(await screen.findByRole('button', confirm));
+      expect(await screen.findByRole('button', saleStatus)).toBeEnabled();
+      expect(screen.queryByRole('button', priorSale)).toBeNull();
+      const unresolved = { [slot]: pendingSale, [saved]: twoReferences };
+      expect({ ...sessionStorage }).toEqual(unresolved);
+      sale.unmount();
+
+      const { container } = render(page());
+      expect(screen.queryByRole('button', priorSale)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name }));
+      const earlier = await screen.findByRole('button', secondSale);
+      expect(screen.getAllByRole('button', priorSale)).toHaveLength(2);
+      expect(screen.getByText(/نتیجهٔ درخواست در انتظار هنوز مشخص نیست/)).toBeVisible();
+      expect(action).toHaveBeenCalledTimes(3);
+      expect(container).not.toHaveTextContent(/ریال|رسید شبیه‌سازی/);
+      fireEvent.click(earlier);
+      expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleA)).toBeVisible();
+      expect(container).toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+      expect(
+        screen.getByText('هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.'),
+      ).toBeVisible();
+      expect(container.innerHTML).not.toMatch(/older-reference|opaque-history-status/);
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.queryByRole('radio')).toBeNull();
+      expect({ ...sessionStorage }).toEqual(unresolved);
+
+      fireEvent.click(screen.getByRole('button', { name }));
+      expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+      expect(container).not.toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+      expect(screen.queryByRole('button', priorSale)).toBeNull();
+      expect(screen.queryByRole('button', track)).toBeNull();
+      expect(screen.queryByRole('button', saleStatus)).toBeNull();
+      expect({ ...sessionStorage }).toEqual({
+        [saved]: JSON.stringify([pendingSale, reference, 'older-reference']),
+      });
+      expect(
+        action.mock.calls.map(([asset, policy, previous, form]) => [
+          asset,
+          policy,
+          previous,
+          ...form.entries(),
+        ]),
+      ).toEqual(
+        requests.map((entry) => [
+          scope.assetId,
+          null,
+          { kind: 'IDLE' },
+          [CSRF_FIELD, scope.csrfToken],
+          entry,
+        ]),
+      );
+      expect(session).toHaveBeenCalledTimes(requests.length);
+      expect(csrf).toHaveBeenCalledTimes(requests.length);
+      expect(check.mock.calls).toEqual([
+        [owner, scope.assetId, null, 'dispatch', 'CONFIRM'],
+        [owner, scope.assetId, null, pendingSale, 'NEW_SALE_STATUS'],
+        [owner, scope.assetId, null, 'older-reference', 'NEW_SALE_STATUS'],
+        [owner, scope.assetId, null, pendingSale, 'NEW_SALE_STATUS'],
+      ]);
+    },
+  );
+
+  it.each([track, saleStatus])(
+    'hides stale and foreign sale terms while $name remains pending',
+    async ({ name }) => {
+      const foreign = 'opaque-foreign-sale';
+      sessionStorage.setItem(slot, pendingSale);
+      sessionStorage.setItem(
+        saved,
+        JSON.stringify([pendingSale, foreign, 'older-reference', foreign]),
+      );
+      const stored = { ...sessionStorage };
+      let finish!: (value: typeof olderReceipt) => void;
+      action
+        .mockRejectedValueOnce(new Error('status timeout'))
+        .mockResolvedValueOnce(olderReceipt)
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_ORGANIZATION' })
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        );
+      const view = render(page());
+      fireEvent.click(screen.getByRole('button', { name }));
+      fireEvent.click(await screen.findByRole('button', secondSale));
+      expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleA)).toBeVisible();
+      const buttons = screen.getAllByRole('button', priorSale);
+      expect(buttons).toHaveLength(2);
+      fireEvent.click(buttons[0]!);
+      expect(await screen.findByText(/رسید در دسترس نیست/)).toBeVisible();
+      expect(view.container.innerHTML).not.toContain(foreign);
+      expect(view.container).not.toHaveTextContent(/ریال|رسید شبیه‌سازی/);
+      expect({ ...sessionStorage }).toEqual(stored);
+      fireEvent.click(screen.getByRole('button', secondSale));
+      expect(await screen.findByText(/برای این ورود هیچ سازمانی انتخاب نشده است/)).toBeVisible();
+      expect(view.container).not.toHaveTextContent(/ریال|رسید شبیه‌سازی/);
+      expect(screen.getByRole('button', { name })).toBeEnabled();
+      fireEvent.click(screen.getByRole('button', secondSale));
+      expect(await screen.findByText('در حال بررسی رسید قبلی…')).toBeVisible();
+      view.rerender(page({ ...outage, review: { ...scope, recoveryKey: 'other-org' } }, 'org-b'));
+      await act(async () => finish(olderReceipt));
+      expect(screen.queryByRole('button', priorSale)).toBeNull();
+      expect(view.container).not.toHaveTextContent(/ریال|رسید شبیه‌سازی/);
+      expect({ ...sessionStorage }).toEqual(stored);
+      expect(action.mock.calls.map(([, , , form]) => form.get(NEW_SALE_STATUS_FIELD))).toEqual([
+        pendingSale,
+        'older-reference',
+        foreign,
+        'older-reference',
+        'older-reference',
+      ]);
+    },
+  );
+
+  it.each([track, saleStatus])(
+    'keeps one earlier sale optional and clears it when removed during $name',
+    async ({ name }) => {
+      sessionStorage.setItem(slot, pendingSale);
+      action
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: pendingSale })
+        .mockResolvedValueOnce(receipt);
+      render(page());
+      fireEvent.click(screen.getByRole('button', { name }));
+      const summary = await screen.findByText('رسید قبلی خرید بیمهٔ جدید');
+      expect(screen.queryByRole('button', priorSale)).toBeNull();
+      fireEvent.click(summary);
+      const earlier = await screen.findByRole('button', priorSale);
+      expect(action).toHaveBeenCalledTimes(1);
+      fireEvent.click(earlier);
+      expect(await screen.findByText('رسید شبیه‌سازی ' + samples.sampleB)).toBeVisible();
+      act(() => {
+        sessionStorage.removeItem(saved);
+        window.dispatchEvent(new Event('pageshow'));
+      });
+      expect(screen.queryByText(/ریال|رسید شبیه‌سازی/)).toBeNull();
+      expect(screen.getByRole('button', { name })).toBeEnabled();
+      expect({ ...sessionStorage }).toEqual({ [slot]: pendingSale });
+      expect(action).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it.each([
     { kind: 'UNVERIFIED', confirmation: 'pending' },
     { kind: 'STATUS_TERMS_CHANGED', confirmation: 'pending' },
@@ -5057,6 +5251,8 @@ describe('saved new-sale simulation in policy history', () => {
       expect(await history().findByText(message)).toBeVisible();
       expect(history().getByRole('button', track)).toBeEnabled();
       expect(history().queryByRole('button', show)).toBeNull();
+      expect(screen.queryByRole('button', priorSale)).toBeNull();
+      expect(screen.queryByText('رسید قبلی خرید بیمهٔ جدید')).toBeNull();
       expect(screen.queryByText(/ریال|^رسید شبیه‌سازی/)).toBeNull();
       expect(screen.queryByRole('button', confirm)).toBeNull();
       expect({ ...sessionStorage }).toEqual({ [slot]: 'pending', [saved]: reference });
