@@ -1761,6 +1761,37 @@ const walletTemplate = {
   actionPath: '/wallet',
 } as const;
 
+const walletOpenedPayload = z.object({
+  walletId: prefixedIdSchema(ID_PREFIXES.wallet),
+  organizationId: organizationIdSchema,
+  currency: currencySchema,
+  openedAt: z.iso.datetime(),
+});
+
+export const WALLET_OPENED_RULE: NotificationRule<z.infer<typeof walletOpenedPayload>> = {
+  ...privateFinanceScope,
+  ruleKey: 'wallet.opened',
+  eventName: 'WALLET_OPENED',
+  subjectType: 'Wallet',
+  payloadSchema: walletOpenedPayload,
+  organizationId: ({ organizationId }) => organizationId,
+  sourceIdentity: ({ walletId }) => ({
+    aggregateId: walletId,
+    streamKey: walletId,
+    requireSequence: true,
+  }),
+  subjectId: ({ organizationId, walletId }) => financialSubjectId(organizationId, walletId),
+  dedupeBucket: () => 'opened',
+  contextAllowlist: [],
+  severity: 'INFO',
+  template: {
+    ...walletTemplate,
+    key: 'wallet.opened.in-app',
+    title: 'کیف پول سازمان ایجاد شد',
+    body: 'ایجاد کیف پول به معنای واریز وجه نیست. پرداخت‌ها در رستا شبیه‌سازی می‌شوند.',
+  },
+};
+
 const HOLD_PREFIX = 'HLD_';
 const walletHoldPayload = z.object({
   holdId: z
@@ -2085,6 +2116,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
   [SETTLEMENT_COMPLETED_RULE.eventName, SETTLEMENT_COMPLETED_RULE as NotificationRule],
   [SETTLEMENT_REFUSED_RULE.eventName, SETTLEMENT_REFUSED_RULE as NotificationRule],
+  [WALLET_OPENED_RULE.eventName, WALLET_OPENED_RULE as NotificationRule],
   [FUNDS_HELD_RULE.eventName, FUNDS_HELD_RULE as NotificationRule],
   [FUNDS_RELEASED_RULE.eventName, FUNDS_RELEASED_RULE as NotificationRule],
   [PAYMENT_AUTHORIZED_RULE.eventName, PAYMENT_AUTHORIZED_RULE as NotificationRule],

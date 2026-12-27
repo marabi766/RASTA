@@ -5,6 +5,7 @@ import type { NotificationIntent } from '../generated/prisma';
 import { reservationNotices } from '../../test/funds-held';
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { settlementNotices } from '../../test/settlement-completed';
+import { walletOpeningNotice } from '../../test/wallet-opened';
 import {
   supplierDelivery,
   supplierTransition,
@@ -426,8 +427,8 @@ describe('ResolutionWorker', () => {
     ]);
   });
 
-  it.each(reservationNotices)(
-    'rechecks wallet access after a failed $referenceType directory lookup',
+  it.each([...reservationNotices, walletOpeningNotice])(
+    'rechecks wallet access after a failed $ruleKey directory lookup ($#)',
     async ({ createEvent, title, body, actionPath }) => {
       const event = createEvent('ORG-ONE');
       const decision = decideIntake(
@@ -435,7 +436,7 @@ describe('ResolutionWorker', () => {
         { topic: 'rasta.economic.v1', partition: 0 },
         RULES_BY_EVENT,
       );
-      if (decision.kind !== 'INTENT') throw new Error('Expected a reservation');
+      if (decision.kind !== 'INTENT') throw new Error('Expected a wallet notice');
       const row = intent(decision.intent);
       const repo = fakeRepository([row]);
       const admin = { userId: 'USR-ADMIN', role: 'ORGANIZATION_ADMIN', email: null };
@@ -487,7 +488,7 @@ describe('ResolutionWorker', () => {
     },
   );
 
-  it.each([...settlementNotices, { ruleKey: 'funds.held' }])(
+  it.each([...settlementNotices, walletOpeningNotice, { ruleKey: 'funds.held' }])(
     'suppresses $ruleKey for unauthorized and conflicting directory rows',
     async ({ ruleKey }) => {
       const notice = intent({ ruleKey, contextData: {} });

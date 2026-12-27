@@ -66,6 +66,7 @@ import {
   SUPPLIER_REINSTATED_RULE,
   SUPPLIER_SUSPENDED_RULE,
   TEMPLATE_CATALOGUE_VERSION,
+  WALLET_OPENED_RULE,
   type NotificationRule,
 } from './rules';
 import { emailTemplateForRule } from '../channels/email-templates';
@@ -150,6 +151,7 @@ const RULES = [
   SETTLEMENT_REFUSED_RULE,
   SUPPLIER_SUSPENDED_RULE,
   SUPPLIER_REINSTATED_RULE,
+  WALLET_OPENED_RULE,
 ] as const;
 
 const supplierEvents = ['SUPPLIER_SUSPENDED', 'SUPPLIER_REINSTATED'];
@@ -157,6 +159,7 @@ const financeEvents = [
   'INSPECTION_EXPIRING',
   'SETTLEMENT_COMPLETED',
   'SETTLEMENT_REFUSED',
+  'WALLET_OPENED',
   'FUNDS_HELD',
   'FUNDS_RELEASED',
   'PAYMENT_AUTHORIZED',
@@ -181,6 +184,7 @@ describe('rule catalogue', () => {
     INSURANCE_RECORDED_RULE,
     SETTLEMENT_COMPLETED_RULE,
     SETTLEMENT_REFUSED_RULE,
+    WALLET_OPENED_RULE,
     FUNDS_HELD_RULE,
     FUNDS_RELEASED_RULE,
     PAYMENT_AUTHORIZED_RULE,
@@ -458,6 +462,7 @@ describe('rule catalogue', () => {
       'SETTLEMENT_REFUSED',
       'SUPPLIER_REINSTATED',
       'SUPPLIER_SUSPENDED',
+      'WALLET_OPENED',
     ]);
     expect(RULES_BY_KEY.size).toBe(RULES.length);
     expect(ruleForEvent('BREAKDOWN_REPORTED')).toBeUndefined();
@@ -1086,6 +1091,7 @@ describe('the producers still declare the fields the catalogue reads', () => {
 
   it.each([
     ['settlementCompletedPayload', SETTLEMENT_COMPLETED_RULE],
+    ['walletOpenedPayload', WALLET_OPENED_RULE],
     ['fundsHeldPayload', FUNDS_HELD_RULE],
     ['fundsReleasedPayload', FUNDS_RELEASED_RULE],
     ['paymentAuthorizedPayload', PAYMENT_AUTHORIZED_RULE],

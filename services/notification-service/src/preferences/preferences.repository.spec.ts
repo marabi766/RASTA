@@ -353,11 +353,20 @@ it('edits only active rows for this user and tenant, retaining paused choices th
     enabled: false,
   } as const;
   const insurance = { ...inspection, scopeKey: 'insurance.expiring' };
+  const wallet = {
+    scope: 'RULE',
+    scopeKey: 'wallet.opened',
+    channel: 'IN_APP',
+    enabled: true,
+  } as const;
+  const walletQuery = { ruleKey: wallet.scopeKey, channel: wallet.channel };
   const untouched = [
     insurance,
     { ...inspection, scopeKey: 'maintenance.due' },
     { ...inspection, userId: 'USR_2' },
     { ...inspection, organizationId: 'ORG_B' },
+    { ...wallet, userId: 'USR_2' },
+    { ...wallet, organizationId: 'ORG_B' },
   ];
   const h = harness({ preferences: [inspection, ...untouched] });
   const forModules = (modules: string[]): PreferencesService =>
@@ -368,6 +377,7 @@ it('edits only active rows for this user and tenant, retaining paused choices th
   const parts = forModules(['parts']);
   const edited = [
     { ...inspection, enabled: true },
+    wallet,
     { scope: 'GLOBAL', scopeKey: null, channel: 'EMAIL', enabled: true },
     { scope: 'CATEGORY', scopeKey: 'EXPIRY', channel: 'EMAIL', enabled: false },
   ] as const;
@@ -383,7 +393,16 @@ it('edits only active rows for this user and tenant, retaining paused choices th
     },
     async () => {
       expect(await parts.listOwn()).toEqual({ preferences: [inspection] });
+      expect(await parts.effective(walletQuery)).toMatchObject({ enabled: false });
+      await expect(parts.replaceOwn([{ ...wallet, channel: 'EMAIL' }])).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      expect(h.enqueued).toHaveLength(0);
       expect(await parts.replaceOwn(edited)).toEqual({ preferences: edited });
+      expect(await parts.effective(walletQuery)).toMatchObject({
+        enabled: true,
+        decidedBy: 'RULE',
+      });
       expect(h.enqueued).toHaveLength(1);
       await parts.replaceOwn([...edited].reverse());
       expect(h.enqueued).toHaveLength(1);
@@ -396,6 +415,7 @@ it('edits only active rows for this user and tenant, retaining paused choices th
         decidedBy: 'RULE',
       });
       expect(await parts.replaceOwn([])).toEqual({ preferences: [] });
+      expect(await parts.effective(walletQuery)).toMatchObject({ enabled: false });
       await parts.replaceOwn([]);
       expect(h.stored().preferences).toEqual(untouched);
       expect(h.tx.notificationPreference.deleteMany).toHaveBeenCalledTimes(2);
