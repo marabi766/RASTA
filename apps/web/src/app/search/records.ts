@@ -1,5 +1,7 @@
 import { AGGREGATIONS, BUYER_RFQS, SELLER_OFFERS } from '@/app/nav';
 import { rfqHref } from '@/app/procurement/ProcurementLinks';
+import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplier-record-link';
+import { withoutBidiControls } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import { fetchAssets, type ReadResult } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
@@ -14,13 +16,21 @@ import { OVERSIGHT_ROLE } from '@/server/roles-guard';
 import { listSellerOffers } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
+import { fetchSuppliers } from '@/server/suppliers';
 
 import type { RecordSearchGroup, SearchEntry } from './match';
 
 export const SEARCH_RECORDS_PER_SOURCE = 20;
+export const SUPPLIER_DIRECTORY = '/suppliers';
 const SEARCH_SOURCE_DEADLINE_MS = 1200;
 const BUYER_QUERY = { role: 'BUYER' } as const;
 const SUPPLIER_QUERY = { role: 'SUPPLIER' } as const;
+// Control characters can disguise a reference and lone surrogates break URL encoding.
+const UNSAFE_SUPPLIER_ID = /[\p{Cc}\p{Cf}\p{Cs}]/u;
+
+function supplierSearchHref(context: string, path = SUPPLIER_DIRECTORY): string {
+  return contextHref(context, path, {}, { bindPath: true });
+}
 
 export interface SearchRecordCoverage {
   readonly group: RecordSearchGroup;
@@ -65,7 +75,7 @@ async function readSource<T extends { readonly id: string }>(
   label: string,
   href: string,
   request: Promise<ReadResult<SourcePage<T>> | { readonly kind: `INVALID_${string}` }>,
-  toEntry: (item: T) => { title: string; identifier: string; href: string },
+  toEntry: (item: T) => { title: string; identifier: string; href: string } | null,
 ): Promise<SourceResult> {
   const result = await readWithinSearchDeadline(request);
   if (result?.kind === 'FORBIDDEN') return { entries: [], coverage: null };
@@ -73,10 +83,12 @@ async function readSource<T extends { readonly id: string }>(
     return { entries: [], coverage: { group, label, href, state: 'UNAVAILABLE', count: 0, limited: false } };
   }
 
-  const entries = result.data.items.slice(0, SEARCH_RECORDS_PER_SOURCE).map((item): SearchEntry => {
-    const entry = toEntry(item);
-    return { ...entry, id: group + ':' + item.id, group };
-  });
+  const entries = result.data.items
+    .slice(0, SEARCH_RECORDS_PER_SOURCE)
+    .flatMap((item): SearchEntry[] => {
+      const entry = toEntry(item);
+      return entry ? [{ ...entry, id: group + ':' + item.id, group }] : [];
+    });
   return {
     entries,
     coverage: {
@@ -154,6 +166,34 @@ export function readOperationalSearchSources(
         href: pageHref(session, SELLER_OFFERS, { offerQ: id }),
       }),
     ));
+  }
+  const scope = visibleLinks.has(SUPPLIER_DIRECTORY) && supplierRecordScope(session);
+  if (scope) {
+    const context = pageContext(session);
+    reads.push(
+      readSource(
+        'supplier',
+        'تأمین‌کنندگان',
+        supplierSearchHref(context),
+        fetchSuppliers(session, {
+          limit: SEARCH_RECORDS_PER_SOURCE,
+          ...(scope.kind === 'ORGANIZATION' ? { organizationIds: [scope.organizationId] } : {}),
+        }),
+        (supplier) => {
+          // The directory spans organizations. Only project a name if this reader can open the record.
+          if (!supplier.organizationId.trim() || UNSAFE_SUPPLIER_ID.test(supplier.id)) return null;
+          const path = supplierRecordHref(scope, supplier);
+          if (!path) return null;
+          const title = withoutBidiControls(supplier.displayName).trim();
+          if (!title) return null;
+          return {
+            title,
+            identifier: supplier.id,
+            href: supplierSearchHref(context, path),
+          };
+        },
+      ),
+    );
   }
   if (visibleLinks.has('/assets')) {
     reads.push(readSource('asset', 'ماشین‌آلات', '/assets', fetchAssets(session), ({ id, name }) => ({

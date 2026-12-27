@@ -6,13 +6,14 @@ import { callGateway, GatewayRequestError } from '@/server/gateway';
 import { fetchWarehouses } from '@/server/inventory';
 import { searchProducts, type Product } from '@/server/marketplace';
 import { fetchOrder, ORDERS_PER_PAGE } from '@/server/orders';
-import { pageParams } from '@/server/page-context';
+import { pageParams, pageParamsWithContext } from '@/server/page-context';
 import { fetchProjects } from '@/server/projects';
 import { fetchOrganization, fetchOrganizationDirectory } from '@/server/organizations';
 import { fetchRfq } from '@/server/rfqs';
 import { listSellerOffers, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders, UnresolvedSessionOrganization } from '@/server/session-organization';
+import { fetchSuppliers } from '@/server/suppliers';
 import { actingAccessToken } from '@/test/session-token';
 
 import { loadSearchCatalog } from './catalog';
@@ -43,6 +44,7 @@ jest.mock('@/server/gateway', () => ({
 }));
 jest.mock('@/server/projects', () => ({ fetchProjects: jest.fn() }));
 jest.mock('@/server/inventory', () => ({ fetchWarehouses: jest.fn() }));
+jest.mock('@/server/suppliers', () => ({ fetchSuppliers: jest.fn() }));
 jest.mock('@/server/marketplace', () => ({
   ...jest.requireActual<typeof import('@/server/marketplace')>('@/server/marketplace'),
   searchProducts: jest.fn(),
@@ -68,6 +70,7 @@ const readAssets = jest.mocked(fetchAssets);
 const readProjects = jest.mocked(fetchProjects);
 const readWarehouses = jest.mocked(fetchWarehouses);
 const readProducts = jest.mocked(searchProducts);
+const readSuppliers = jest.mocked(fetchSuppliers);
 const gateway = jest.mocked(callGateway);
 
 beforeEach(() => {
@@ -78,6 +81,7 @@ beforeEach(() => {
   readProjects.mockReset();
   readWarehouses.mockReset();
   readProducts.mockReset().mockResolvedValue({ kind: 'FORBIDDEN' });
+  readSuppliers.mockReset().mockResolvedValue({ kind: 'FORBIDDEN' });
   gateway.mockReset().mockResolvedValue({ data: { items: [] }, correlationId: 'search-test' });
 });
 
@@ -134,6 +138,168 @@ function useProvinceNavigation(session: WebSession, modules: string[], hasDiscov
     mockVisibleLinks = [...visiblePortalNavigation(session)];
   });
 }
+
+describe('supplier directory in portal search', () => {
+  const reader = makeSession('ORG_A', ['FLEET_MANAGER']);
+  const directory = { href: '/suppliers', label: 'تأمین‌کنندگان' };
+  const supplier = {
+    id: 'SUP_4101',
+    organizationId: 'ORG_A',
+    displayName: 'قطعه‌سازان کویر',
+    status: 'ACTIVE',
+    capabilities: ['PRIVATE_CATEGORY'],
+    qualifiedFor: ['PRIVATE_WORK'],
+    registeredAt: '2026-12-16T08:00:00.000Z',
+    privateScore: 7654321,
+  };
+  const foreign = { ...supplier, id: 'SUP_4102', organizationId: 'ORG_B', displayName: 'سپهر' };
+
+  beforeEach(() => {
+    readOrganization.mockResolvedValue({ kind: 'FORBIDDEN' });
+    readSuppliers.mockImplementation(
+      jest.requireActual<typeof import('@/server/suppliers')>('@/server/suppliers').fetchSuppliers,
+    );
+  });
+
+  it.each(['parts', 'procurement'])(
+    'scopes the %s directory and projects only readable links',
+    async (module) => {
+      useProvinceNavigation(reader, [module]);
+      gateway.mockResolvedValueOnce({
+        data: {
+          items: [
+            foreign,
+            { ...supplier, displayName: ' \u202e' + supplier.displayName + ' ' },
+            { ...supplier, id: '..', displayName: 'نامعتبر' },
+            { ...supplier, id: 'SUP_\ud800', displayName: 'نامعتبر' },
+            { ...supplier, id: 'SUP_4103', displayName: ' \u202e' },
+          ],
+          hasMore: true,
+          nextCursor: 'PRIVATE_CURSOR',
+        },
+        correlationId: 'supplier-list',
+      });
+      const catalog = await loadSearchCatalog(reader);
+      expect(gateway).toHaveBeenCalledTimes(1);
+      const [request] = gateway.mock.calls[0]!;
+      expect(request.path).toBe('/v1/suppliers?limit=20&organizationId=ORG_A');
+      expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG_A');
+
+      const matches = searchEntries(catalog.entries, 'كوير');
+      expect(matches).toEqual([
+        {
+          id: 'supplier:SUP_4101',
+          group: 'supplier',
+          title: supplier.displayName,
+          identifier: supplier.id,
+          href: expect.any(String),
+        },
+      ]);
+      expect(searchEntries(catalog.entries, 'sup۴۱۰۱')).toEqual(matches);
+      expect(searchEntries(catalog.entries, 'SUP_4102')).toEqual([]);
+      const serialized = JSON.stringify(catalog);
+      expect(serialized).not.toMatch(
+        /سپهر|SUP_4102|نامعتبر|ORG_[AB]|PRIVATE|7654321|ACTIVE|registeredAt/,
+      );
+      for (const token of [reader.accessToken, reader.refreshToken, reader.csrfToken]) {
+        expect(serialized).not.toContain(token);
+      }
+
+      const link = catalog.entries.find(({ id }) => id === '/suppliers')!;
+      expect(catalog.recordCoverage).toContainEqual({
+        group: 'supplier',
+        label: directory.label,
+        href: link.href,
+        state: 'READY',
+        count: 1,
+        limited: true,
+      });
+      const detail = new URL(matches[0]!.href, 'https://portal.test');
+      expect(detail.pathname).toBe('/suppliers/SUP_4101');
+      expect(link.href).toBe('/suppliers' + detail.search);
+      const query = Object.fromEntries(detail.searchParams);
+      expect(await pageParamsWithContext(reader, query)).toEqual({ kind: 'valid', params: {} });
+      const switched = makeSession('ORG_B', ['FLEET_MANAGER']);
+      expect(await pageParamsWithContext(switched, query)).toEqual({
+        kind: 'rejected',
+        params: {},
+      });
+    },
+  );
+
+  it('does not infer directory access from a related link when suppliers are disabled', async () => {
+    useProvinceNavigation(reader, ['inventory']);
+    mockVisibleLinks.push({ href: SUPPLIER_INVITATIONS, label: 'دعوت‌ها' });
+    const catalog = await loadSearchCatalog(reader);
+    expect(readSuppliers).not.toHaveBeenCalled();
+    expect(JSON.stringify(catalog)).not.toContain('/suppliers');
+  });
+
+  it.each([
+    ['no organization', makeSession(null, ['SYSTEM_ADMIN'])],
+    ['unrelated role', makeSession('ORG_A', ['DRIVER'])],
+    ['auditor override', makeSession('ORG_A', ['SYSTEM_ADMIN', 'AUDITOR'])],
+  ] as const)('rejects a stale directory menu for %s', async (_reason, session) => {
+    mockVisibleLinks = [directory];
+    const catalog = await loadSearchCatalog(session);
+    expect(readSuppliers).not.toHaveBeenCalled();
+    expect(catalog.recordCoverage).toEqual([]);
+    expect(catalog.entries).toEqual([]);
+  });
+
+  it('keeps platform reads tenant-authenticated, bounded and free of private fields', async () => {
+    mockVisibleLinks = [directory];
+    const items = Array.from({ length: SEARCH_RECORDS_PER_SOURCE + 1 }, (_, index) => ({
+      ...foreign,
+      id: 'SUP_' + index,
+    }));
+    gateway.mockResolvedValueOnce({
+      data: { items, hasMore: false, nextCursor: null },
+      correlationId: 'platform',
+    });
+    const catalog = await loadSearchCatalog(makeSession('ORG_A', ['UNION_ADMIN']));
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const [request] = gateway.mock.calls[0]!;
+    expect(request.path).toBe('/v1/suppliers?limit=20');
+    expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG_A');
+    expect(searchEntries(catalog.entries, foreign.displayName)).toHaveLength(
+      SEARCH_RECORDS_PER_SOURCE,
+    );
+    expect(JSON.stringify(catalog)).not.toMatch(/SUP_20|PRIVATE|ORG_B|7654321/);
+  });
+
+  it('omits supplier coverage when the gateway forbids the directory read', async () => {
+    mockVisibleLinks = [directory];
+    gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'denied'));
+    const catalog = await loadSearchCatalog(reader);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(catalog.recordCoverage).toEqual([]);
+    expect(catalog.entries).toEqual([]);
+  });
+
+  it('returns other results when the supplier read exceeds the source deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      mockVisibleLinks = [...baseline, directory];
+      readOrganization.mockResolvedValue(successfulOrganization('ORG_A', 'سازمان نمونه'));
+      gateway.mockImplementationOnce(() => new Promise(() => undefined));
+      const pending = loadSearchCatalog(reader);
+      await jest.advanceTimersByTimeAsync(1200);
+      const catalog = await pending;
+      expect(catalog.entries.some(({ group }) => group === 'organization')).toBe(true);
+      expect(catalog.recordCoverage).toEqual([
+        expect.objectContaining({
+          group: 'supplier',
+          state: 'UNAVAILABLE',
+          count: 0,
+          limited: false,
+        }),
+      ]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
 
 describe('buyer RFQs in portal search', () => {
   const buyer = makeSession('ORG-A', ['PROCUREMENT_USER']);
