@@ -125,6 +125,7 @@ export function DiscoveryScreen({
   )
     return <NoAccessState description="این فهرست در دسترس نیست." />;
   const canNavigate = result.kind !== 'FORBIDDEN' && result.kind !== 'NOT_FOUND';
+  const navigationViews = canNavigate ? views : views.filter((key) => key !== view);
   const firstPage = discoveryHref(context, view, undefined, status);
   const listOrigin: AggregationListState = {
     status: status === 'OPEN' ? status : undefined,
@@ -134,18 +135,20 @@ export function DiscoveryScreen({
   const at = new Date().toISOString();
   return (
     <div className="flex flex-col gap-4">
-      <nav aria-label="بخش تدارکات" className="flex flex-wrap gap-2">
-        {views.map((key) => (
-          <Link
-            className="rounded-md border border-border px-3 py-2 current-page:bg-surface-sunken current-page:font-bold current-page:underline current-page:underline-offset-4"
-            aria-current={view === key ? 'page' : undefined}
-            key={key}
-            href={view === key ? firstPage : discoveryHref(context, key)}
-          >
-            {viewLabels[key]}
-          </Link>
-        ))}
-      </nav>
+      {navigationViews.length > 0 ? (
+        <nav aria-label="بخش تدارکات" className="flex flex-wrap gap-2">
+          {navigationViews.map((key) => (
+            <Link
+              className="rounded-md border border-border px-3 py-2 current-page:bg-surface-sunken current-page:font-bold current-page:underline current-page:underline-offset-4"
+              aria-current={view === key ? 'page' : undefined}
+              key={key}
+              href={view === key ? firstPage : discoveryHref(context, key)}
+            >
+              {viewLabels[key]}
+            </Link>
+          ))}
+        </nav>
+      ) : null}
       {canNavigate ? (
         <form
           key={discoveryHref(context, view, cursor, status)}
@@ -159,8 +162,10 @@ export function DiscoveryScreen({
           <label htmlFor="rfq-status" className="flex flex-col gap-1.5 text-sm font-medium">
             {view === 'aggregations' ? 'وضعیت پنجره تجمیع' : 'وضعیت استعلام'}
             <select
-              // A refresh keeps the URL. Restore its applied filter when results return.
-              key={result.kind}
+              // A retry can fail again at the same URL. Restore the applied status on each read.
+              key={
+                'correlationId' in result ? `${result.kind}:${result.correlationId}` : result.kind
+              }
               id="rfq-status"
               name="status"
               defaultValue={status ?? ''}
