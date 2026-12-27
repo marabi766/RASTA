@@ -2486,11 +2486,15 @@ describe('reading', () => {
           );
         });
 
-        async function checkLostRenewal(afterExpiry: boolean): Promise<void> {
+        async function checkLostRenewal(
+          afterExpiry: boolean,
+          useSignedConfirmation = false,
+        ): Promise<void> {
           const expiry = Date.parse(renewal.validTo);
           if (afterExpiry) jest.setSystemTime(expiry - 1);
           const form = await renewalConfirmation();
           const confirmation = String(form.get(SUBMISSION_FIELD));
+          const statusToken = useSignedConfirmation ? confirmation : form.recoveryReference;
           form.set('premiumMinor', '1');
           form.set('ownershipGeneration', '9');
           form.set('ownershipBinding', 'C'.repeat(43));
@@ -2552,11 +2556,17 @@ describe('reading', () => {
                 kind: 'RETRY',
                 confirmation,
               });
-              const retry = { kind: 'RETRY', confirmation: form.recoveryReference };
+              const retry = { kind: 'RETRY', confirmation: statusToken };
               if (afterExpiry) jest.setSystemTime(expiry);
-              form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);
+              form.set(RENEWAL_STATUS_FIELD, statusToken);
               expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
               form.delete(SUBMISSION_FIELD);
+              // Status accepts only the CSRF token and reference, even after a lost reply.
+              expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
+              expect(policyReads).toBe(1);
+              form.delete('premiumMinor');
+              form.delete('ownershipGeneration');
+              form.delete('ownershipBinding');
               if (afterExpiry) {
                 transferred = true;
                 expect(await submit(form, ASSET, renewal.id)).toMatchObject({
@@ -2567,7 +2577,7 @@ describe('reading', () => {
               }
               expect(await submit(form, ASSET, renewal.id)).toEqual({
                 kind: 'UNVERIFIED',
-                confirmation: form.recoveryReference,
+                confirmation: statusToken,
               });
               expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
               expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
@@ -2606,12 +2616,45 @@ describe('reading', () => {
         it('rejects transferred or mismatched ownership before recovering a lost renewal after expiry by status only', () =>
           checkLostRenewal(true));
 
-        it('keeps an expired renewal pending when lookup is refused before completion', async () => {
+        it('recovers a lost renewal from the signed confirmation after expiry without requoting', () =>
+          checkLostRenewal(true, true));
+
+        it('never dispatches the signed renewal after expiry or restores a different policy premium', async () => {
+          const form = await renewalConfirmation();
+          const confirmation = String(form.get(SUBMISSION_FIELD));
+          const policy = {
+            ...renewal,
+            status: 'EXPIRED',
+            renewalEligible: false,
+            renewalUnavailableReason: 'EXPIRED',
+          };
+          const expired = answering([policy]);
+          expect(
+            await withFetch(expired.impl, () => submit(form, ASSET, renewal.id)),
+          ).toMatchObject({
+            kind: 'UNAVAILABLE',
+          });
+          expect(expired.urls).toEqual([endpoint + '/insurance-policies']);
+
+          form.delete(SUBMISSION_FIELD);
+          form.set(RENEWAL_STATUS_FIELD, confirmation);
+          const changed = answering([{ ...policy, premiumMinor: '1' }]);
+          expect(await withFetch(changed.impl, () => submit(form, ASSET, renewal.id))).toEqual({
+            kind: 'STATUS_TERMS_CHANGED',
+            confirmation,
+          });
+          expect(changed.urls).toEqual([endpoint + '/insurance-policies']);
+        });
+
+        async function checkExpiredPending(useSignedConfirmation: boolean): Promise<void> {
           const expiry = Date.parse(renewal.validTo);
           jest.setSystemTime(expiry - 1);
           const form = await renewalConfirmation();
+          const statusToken = useSignedConfirmation
+            ? String(form.get(SUBMISSION_FIELD))
+            : form.recoveryReference;
           form.delete(SUBMISSION_FIELD);
-          form.set(RENEWAL_STATUS_FIELD, form.recoveryReference);
+          form.set(RENEWAL_STATUS_FIELD, statusToken);
           jest.setSystemTime(expiry);
           const policies = answering([
             {
@@ -2644,7 +2687,7 @@ describe('reading', () => {
               for (let check = 0; check < 2; check++) {
                 expect(await submit(form, ASSET, renewal.id)).toEqual({
                   kind: 'RETRY',
-                  confirmation: form.recoveryReference,
+                  confirmation: statusToken,
                 });
               }
             },
@@ -2652,7 +2695,13 @@ describe('reading', () => {
           expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
           expect(keys).toEqual([keys[0], keys[0]]);
           expect(policies.urls).toHaveLength(2);
-        });
+        }
+
+        it('keeps an expired renewal pending when lookup is refused before completion', () =>
+          checkExpiredPending(false));
+
+        it('keeps the signed confirmation pending when an expired status check is refused', () =>
+          checkExpiredPending(true));
 
         it.each(['policies', 'quotes'])(
           'keeps renewal status lookup-only across %s outages',
@@ -3215,6 +3264,9 @@ describe('reading', () => {
               expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
               form.delete(SUBMISSION_FIELD);
               form.set('premiumMinor', '1');
+              expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+              expect(posts).toHaveLength(1);
+              form.delete('premiumMinor');
               expect(await submit(form)).toEqual({
                 kind: 'UNVERIFIED',
                 confirmation: form.recoveryReference,

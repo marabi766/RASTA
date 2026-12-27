@@ -484,6 +484,7 @@ describe('POST insurance-simulations', () => {
       ownershipGeneration: 9,
       transfers: [...asset.transfers, { id: 'moved' }, { id: 'returned' }],
     };
+    const expiredPolicies = asset.policies.map((policy) => ({ ...policy, status: 'EXPIRED' }));
     const quotePath = `/v1/assets/${assetId}/insurance-quotes`;
     const submit = () => post().set('Authorization', `Bearer ${token}`);
     const recovery = { operation: 'RENEWAL_RECOVERY', receipt: 'BOUND_V1', renewalPolicyId };
@@ -963,6 +964,53 @@ describe('POST insurance-simulations', () => {
       await submit().send(status).expect(200, saved);
       await restart(service(enabled));
       await submit().send(status).expect(200, saved);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+    });
+
+    it('recovers only the recorded receipt when the original policy changes to EXPIRED', async () => {
+      const body = await review();
+      const saved = simulationResponseSchema.parse((await submit().send(body).expect(200)).body);
+      if (saved.status !== 'SIMULATED' || !('receiptProof' in saved))
+        throw new Error('Missing bound fixture receipt');
+      const status = { ...body, operation: 'RENEWAL_STATUS' };
+      // The reply was lost after completion. Change the stored status independently of validTo.
+      await restart(service(enabled));
+      findFirst.mockResolvedValue({ ...asset, policies: expiredPolicies });
+      await submit().send(body).expect(422);
+      await submit().send(status).expect(200, saved);
+      const replay = await recover().send(recovery).expect(200);
+      expect(replay.body).toMatchObject({
+        status: 'RECOVERED',
+        reference: saved.reference,
+        selection: body.selection,
+        ownershipBinding: body.ownershipBinding,
+      });
+
+      findFirst.mockResolvedValue({ ...returned, policies: expiredPolicies });
+      await submit().send(status).expect(404);
+      await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expectNotDisclosed(audit.mock.calls, [
+        saved.reference,
+        saved.receiptProof,
+        body.ownershipBinding,
+      ]);
+    });
+
+    it('leaves a lost provider reply unresolved when the policy changes to EXPIRED', async () => {
+      const body = await loseReceipt();
+      findFirst.mockResolvedValue({ ...asset, policies: expiredPolicies });
+      await submit()
+        .send({ ...body, operation: 'RENEWAL_STATUS' })
+        .expect(422);
+      await recover().send(recovery).expect(422);
+      await submit().send(body).expect(422);
       expect(attempts.createMany).toHaveBeenCalledTimes(1);
       expect(attempts.updateMany).toHaveBeenCalledTimes(1);
       expect(lookup).not.toHaveBeenCalled();
