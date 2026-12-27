@@ -4,6 +4,7 @@ import { currentSession } from '@/server/current-session';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
+import { taggedReceipt } from '@/test/procurement/quotation-receipt';
 import { actingAccessToken } from '@/test/session-token';
 import RfqPage from './[id]/page';
 import AggregationPage from './aggregations/[id]/page';
@@ -204,25 +205,36 @@ it('checks only on demand, replaces stale results on retry and drops late replie
     .mockResolvedValueOnce({ kind: 'SUBMITTED', revision: 3 })
     .mockResolvedValueOnce({ kind: 'WITHDRAWN' })
     .mockResolvedValueOnce({ kind: 'ABSENT' })
+    .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
     .mockRejectedValueOnce(new Error('private-error'));
-  for (const message of [
-    /نسخه ۳/,
-    /انصراف سازمان شما/,
-    /تاکنون پیشنهادی/,
-    /وضعیت پیشنهاد خوانده نشد/,
-  ]) {
+  const statusLink = /مشاهده آخرین وضعیت پیشنهاد در استعلام.*RFQ-7/;
+  for (const [message, showLink] of [
+    [/نسخه ۳/, true],
+    [/انصراف سازمان شما/, true],
+    [/نتیجه آن همچنان نامشخص است/, true],
+    [/وضعیت پیشنهاد خوانده نشد/, false],
+    [/وضعیت پیشنهاد خوانده نشد/, false],
+  ] as const) {
     fireEvent.click(button);
     expect(button.hasAttribute('disabled')).toBe(true);
     expect(screen.getByText(/در حال بررسی وضعیت/)).toBeTruthy();
+    expect(links()).toEqual(original);
     expect(await screen.findByText(message)).toBeTruthy();
     expect(check).toHaveBeenLastCalledWith({
       rfqId: 'RFQ-7',
       context: 'tenant-tag',
       csrfToken: 'csrf',
     });
-    expect(links()).toEqual(original);
+    if (showLink) {
+      expect(screen.getByRole('link', { name: statusLink })).toHaveAttribute(
+        'href',
+        '/procurement/discovery/RFQ-7?side=SUPPLIER&cursor=old&ctx=tenant-tag&quotation=status#rfq-quotation',
+      );
+    } else {
+      expect(links()).toEqual(original);
+    }
   }
-  expect(screen.queryByText(/تاکنون پیشنهادی|private-error/)).toBeNull();
+  expect(screen.queryByText(/نتیجه آن همچنان نامشخص است|private-error/)).toBeNull();
   check.mockResolvedValueOnce({ kind: 'SUBMITTED', revision: 4 });
   fireEvent.click(button);
   rerender(invitation('new-tenant', 'csrf'));
@@ -230,6 +242,7 @@ it('checks only on demand, replaces stale results on retry and drops late replie
     await check.mock.results.at(-1)?.value;
   });
   expect(screen.queryByText(/نسخه ۴|در حال بررسی وضعیت/)).toBeNull();
+  expect(screen.queryByRole('link', { name: statusLink })).toBeNull();
 });
 
 it('keeps the supplier path focusable and isolates long codes and precise Tehran deadlines', () => {
@@ -780,6 +793,91 @@ describe('RFQ pages', () => {
       }
       expect(container.innerHTML).not.toMatch(competingBid);
     }
+
+    it('rechecks the linked RFQ on retry without restoring a stale revision or an editable form', async () => {
+      const origin = {
+        ctx: pageContext(supplier),
+        view: 'supplier',
+        status: 'PUBLISHED',
+        cursor: 'RFQ-2+&side=BUYER',
+      };
+      respond({ items: [published], nextCursor: null });
+      const list = render(await DiscoveryPage({ searchParams: Promise.resolve(origin) }));
+      jest.mocked(checkQuotationStatus).mockResolvedValueOnce({ kind: 'SUBMITTED', revision: 3 });
+      fireEvent.click(screen.getByRole('button', { name: /بررسی وضعیت پیشنهاد من/ }));
+      const link = await screen.findByRole<HTMLAnchorElement>('link', {
+        name: /مشاهده آخرین وضعیت پیشنهاد در استعلام.*RFQ-1/,
+      });
+      const url = new URL(link.href);
+      expect(url.pathname).toBe('/procurement/discovery/RFQ-1');
+      expect(url.hash).toBe('#rfq-quotation');
+      query = Object.fromEntries(url.searchParams);
+      expect(query).toEqual({
+        ctx: origin.ctx,
+        side: 'SUPPLIER',
+        status: origin.status,
+        cursor: origin.cursor,
+        quotation: 'status',
+      });
+      list.unmount();
+      expect(gateway.mock.calls.map(([call]) => call.method ?? 'GET')).toEqual(['GET']);
+      gateway.mockClear();
+
+      failReceipt();
+      respond(published, undefined);
+      await retry([detailPath, minePath]);
+      expect(screen.getByRole('heading', { name: 'پیشنهاد محرمانه' })).toHaveAttribute(
+        'id',
+        url.hash.slice(1),
+      );
+      expect(screen.getByText(/هنوز رسیدی برای سازمان شما یافت نشد/)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'به‌روزرسانی وضعیت پیشنهاد' })).toBeEnabled();
+      expect(screen.getByRole('main').innerHTML).not.toMatch(
+        /نسخه ۳|name="operation"|answer\.QUALITY/,
+      );
+      const back = screen.getByRole<HTMLAnchorElement>('link', {
+        name: 'بازگشت به دعوت‌های تأمین‌کننده',
+      });
+      expect(Object.fromEntries(new URL(back.href).searchParams)).toEqual(origin);
+      expect(checkQuotationStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it('refreshes a withdrawn quotation even when its receipt digest did not change', async () => {
+      const target = { ...query, quotation: 'status' };
+      const init = {
+        headers: {
+          authorization: `Bearer ${supplier.accessToken}`,
+          'x-organization-id': supplier.organizationId,
+        },
+      };
+      const submitted = {
+        quotationId: 'QOT-1',
+        rfqId: rfq.id,
+        status: 'SUBMITTED',
+        revision: 1,
+        receivedAt: rfq.issuedAt,
+        contentCommitment: 'a'.repeat(64),
+        receipt: 'b'.repeat(64),
+        withdrawnAt: null,
+      };
+      const withdrawn = { ...submitted, status: 'WITHDRAWN', withdrawnAt: rfq.issuedAt };
+      respond(published, taggedReceipt(submitted, init), published, taggedReceipt(withdrawn, init));
+      const { container, rerender } = render(await page(target));
+      expect(screen.getByText(/آخرین رسید تأییدشده/)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'به‌روزرسانی وضعیت پیشنهاد' }));
+      expect(mockRefresh).toHaveBeenCalledTimes(1);
+      rerender(await page(target));
+      expect(screen.queryByText(/آخرین رسید تأییدشده/)).toBeNull();
+      expect(screen.getByText(/انصراف قطعی ثبت شد/)).toBeInTheDocument();
+      expect(container.querySelector('[name="operation"]')).toBeNull();
+      expect(gateway.mock.calls.map(([call]) => call.method ?? 'GET')).toEqual([
+        'GET',
+        'GET',
+        'GET',
+        'GET',
+      ]);
+    });
 
     it('restores the eligible form only after a fresh read confirms no receipt', async () => {
       failReceipt();

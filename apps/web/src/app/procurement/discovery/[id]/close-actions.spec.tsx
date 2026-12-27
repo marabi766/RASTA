@@ -630,6 +630,10 @@ describe('invited supplier quotation', () => {
     return { rfqId: rfq.id, context: pageContext(supplier), csrfToken: supplier.csrfToken };
   }
 
+  function statusQuery(): Query {
+    return { ctx: pageContext(supplier), side: 'SUPPLIER', quotation: 'status' };
+  }
+
   function linkedQuery(html: string, pathname: string): Record<string, string> {
     const url = [...html.matchAll(/href="([^"]+)"/g)]
       .map(([, href]) => new URL(href!.replaceAll('&amp;', '&'), 'http://web.test'))
@@ -668,8 +672,10 @@ describe('invited supplier quotation', () => {
     );
     answer(rfq);
     answer(receipt);
-    const page = await detail(query);
+    const page = await detail({ ...query, quotation: 'status' });
     expect(linkedQuery(page, base)).toEqual(origin);
+    expect(page).toContain('این بخش فقط برای پیگیری است');
+    expect(page).not.toMatch(/name="(?:operation|unitPriceMinor|baseline|answer\.QUALITY)"/);
     expect(page).toContain(receipt.receipt);
     expect(page).toContain(withdrawn ? 'انصراف قطعی ثبت شد' : 'آخرین رسید تأییدشده');
     expectNotDisclosed(page, [unit, privateText, 'sealed-marker']);
@@ -721,6 +727,30 @@ describe('invited supplier quotation', () => {
       expect(await checkQuotationStatus(request)).toEqual({ kind: 'UNAVAILABLE' });
     expect(gateway).toHaveBeenCalledTimes(2);
     for (const [url] of gateway.mock.calls) expect(String(url)).not.toContain('/mine');
+  });
+
+  it('rejects stale or mixed status links and rechecks the invitation before reading a receipt', async () => {
+    const target = statusQuery();
+    for (const change of [
+      { ctx: undefined },
+      { ctx: pageContext(buyer) },
+      { side: 'BUYER' },
+      { review: '1' },
+      { quotation: ['status', 'status'] },
+      { quotation: 'SUBMITTED' },
+      { revision: '2' },
+    ]) {
+      await expect(detail({ ...target, ...change })).rejects.toThrow('not found');
+    }
+    for (const actor of [member('ORG-C', 'SUPPLIER'), mixed]) {
+      session.mockResolvedValueOnce(actor);
+      await expect(detail(target)).rejects.toThrow('not found');
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    answer({ detail: privateText }, 403);
+    const denied = await detail(target);
+    expect(denied).not.toMatch(/rfq-quotation|answer\.QUALITY|sealed-marker/);
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([rfqPath]);
   });
 
   it('suppresses receipts on a saved invitation after switching between two suppliers', async () => {
@@ -881,6 +911,49 @@ describe('invited supplier quotation', () => {
     emptyReceipt();
     expect(await checkQuotationReceipt(input)).toEqual(unavailable);
     expect(gateway.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
+  it('keeps an unresolved status read-only until the supplier receipt is recovered after closing', async () => {
+    const form = await draft();
+    answer(rfq);
+    gateway.mockRejectedValueOnce(new Error(privateText));
+    expect(await submitQuotation(null, form)).toMatchObject({ kind: 'UNCONFIRMED' });
+    const offset = gateway.mock.calls.length;
+    answer(rfq);
+    emptyReceipt();
+    expect(await checkQuotationStatus(statusRequest())).toEqual({ kind: 'ABSENT' });
+    answer(rfq);
+    emptyReceipt();
+    const target = statusQuery();
+    const pending = await detail(target);
+    expect(pending).toContain('هنوز رسیدی برای سازمان شما یافت نشد');
+    expect(pending).not.toContain(quote.receipt);
+    jest.setSystemTime(Date.parse(rfq.quotationClosingAt));
+    answer(closed);
+    answer(quote);
+    const recovered = await detail(target);
+    expect(recovered).toContain(quote.receipt);
+    for (const html of [pending, recovered]) {
+      expect(html).toContain('این بخش فقط برای پیگیری است');
+      expectNotDisclosed(html, [
+        unit,
+        '۳۰۷۴۴۵۷۳۴۵۶۱۸۲۵۸۶۰۲',
+        privateText,
+        'answer.QUALITY',
+        'name="operation"',
+      ]);
+    }
+    const reads = gateway.mock.calls.slice(offset);
+    expect(reads.map(([url]) => String(url))).toEqual([
+      rfqPath,
+      path,
+      rfqPath,
+      path,
+      rfqPath,
+      path,
+    ]);
+    expect(reads.every(([, init]) => init?.method === 'GET' && init.body === undefined)).toBe(true);
+    expect(gateway.mock.calls.filter(([, init]) => init?.method !== 'GET')).toHaveLength(1);
   });
 
   it('recovers the recorded receipt after a lost reply across closing without replay', async () => {
