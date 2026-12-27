@@ -3,6 +3,7 @@ import { AggregationSection } from '../../AggregationSection';
 
 import {
   Alert,
+  ButtonLink,
   EmptyState,
   ErrorState,
   Identifier,
@@ -30,6 +31,7 @@ import { WithdrawalForm } from './WithdrawalForm';
 export interface DemandDetailScreenProps {
   readonly context: string;
   readonly result: ReadResult<DemandRecord>;
+  readonly retryHref?: string;
   readonly allowBuyerRfq?: boolean;
   /** Null when the window was not requested for the active organization. */
   readonly aggregation: ReadResult<AggregationRecord> | null;
@@ -40,6 +42,7 @@ export interface DemandDetailScreenProps {
 
 export function DemandDetailScreen({
   result,
+  retryHref,
   aggregation,
   withdrawal,
   allowBuyerRfq = false,
@@ -59,10 +62,19 @@ export function DemandDetailScreen({
   }
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
     return (
-      <ErrorState
-        description="نیاز خوانده نشد. کمی بعد دوباره تلاش کنید."
-        correlationId={result.correlationId}
-      />
+      <div className="flex flex-col items-center gap-3">
+        <ErrorState
+          className="w-full wrap-anywhere"
+          title="جزئیات نیاز خوانده نشد"
+          description="وضعیت نیاز از روی این صفحه مشخص نیست."
+          correlationId={result.correlationId}
+        />
+        {retryHref && (
+          <ButtonLink tone="secondary" href={retryHref}>
+            تلاش دوباره برای خواندن نیاز
+          </ButtonLink>
+        )}
+      </div>
     );
   }
 
