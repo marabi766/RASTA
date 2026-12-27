@@ -230,8 +230,12 @@ type PreviousTerms = Pick<
 type OfferPair = Record<keyof Labels, OfferAmounts>;
 // Only display data survives a failed read. A snapshot can never authorize a review.
 type ComparisonSnapshot = PreviousTerms & { history?: OfferPair | { updated: OfferAmounts } };
-// A provider retry or changed receipt has no verified selection to compare.
-type RefreshedComparison = { previous: ComparisonSnapshot | undefined; result: ComparisonState };
+// A partial quote retry and a changed receipt both lack a reviewed selection,
+// but only the receipt needs its own recovery controls when the read fails.
+type RefreshRequest =
+  | { origin: 'PARTIAL' | 'RECEIPT'; previous?: never }
+  | { origin: 'REVIEW'; previous: ComparisonSnapshot };
+type RefreshedComparison = RefreshRequest & { result: ComparisonState };
 
 function displayedTerms({ sample, window, offer }: PreviousTerms): PreviousTerms {
   return { sample, window, offer };
@@ -673,7 +677,7 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
 
 function ScopedReview(props: ReviewProps): ReactElement {
   const [refreshed, setRefreshed] = useState<RefreshedComparison>();
-  const [loading, setLoading] = useState<Pick<RefreshedComparison, 'previous'>>();
+  const [loading, setLoading] = useState<RefreshRequest>();
   // Remount the action even when discarding a default offer with no explicit selection.
   const [selection, select] = useReducer(
     (current: Selection, change: SelectionChange): Selection => {
@@ -699,24 +703,25 @@ function ScopedReview(props: ReviewProps): ReactElement {
       returnedFromReceipt: false,
     },
   );
-  async function refreshOffers(previous?: ComparisonSnapshot): Promise<void> {
+  async function refreshOffers(request: RefreshRequest): Promise<void> {
     const { assetId, renewalPolicyId, csrfToken, recoveryKey } = props.review;
     if (!isReference(recoveryKey) || loading) return;
     // Remount for a status check if a request appeared since the review opened.
     select(undefined);
     const existing = restore(recoverySlot(recoveryKey));
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
-    setLoading({ previous });
+    setLoading(request);
     const form = new FormData();
     form.set(CSRF_FIELD, csrfToken);
     try {
       const result = await refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
-      setRefreshed({
-        previous: previous && result.kind === 'COMPARISON' ? displayedTerms(previous) : previous,
-        result,
-      });
+      const next =
+        request.origin === 'REVIEW' && result.kind === 'COMPARISON'
+          ? { ...request, previous: displayedTerms(request.previous) }
+          : request;
+      setRefreshed({ ...next, result });
     } catch {
-      setRefreshed({ previous, result: { kind: 'UNAVAILABLE' } });
+      setRefreshed({ ...request, result: { kind: 'UNAVAILABLE' } });
     } finally {
       setLoading(undefined);
     }
@@ -1195,7 +1200,7 @@ function FreshOfferDetails({
   );
 }
 
-function NewSaleRetry({
+function PartialComparisonRetry({
   result,
   samples,
   onRetry,
@@ -2679,7 +2684,7 @@ function OfferReview({
 }: ReviewProps &
   Selection & {
     refreshed: RefreshedComparison | undefined;
-    refreshOffers: (previous?: ComparisonSnapshot) => Promise<void>;
+    refreshOffers: (request: RefreshRequest) => Promise<void>;
     recordedPremium: string | null;
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
@@ -2720,8 +2725,7 @@ function OfferReview({
   const quote = renewal ? preview : newSale;
   const receiptComparison =
     renewal &&
-    refreshed &&
-    !refreshed.previous &&
+    refreshed?.origin === 'RECEIPT' &&
     (state.kind === 'IDLE' || state.kind === 'SAVED_RECEIPT')
       ? refreshed.result
       : undefined;
@@ -2745,7 +2749,11 @@ function OfferReview({
         </Alert>
         <p className="text-sm text-content-muted">درخواست قبلی دوباره ارسال نمی‌شود.</p>
         {!refused && (
-          <Button type="button" tone="secondary" onClick={() => refreshOffers()}>
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={() => refreshOffers({ origin: 'RECEIPT' })}
+          >
             دریافت پیشنهادهای تازه برای مقایسه
           </Button>
         )}
@@ -2912,7 +2920,11 @@ function OfferReview({
         {expired && (expired.kind !== 'CHANGED' || !expired.repricing) && (
           <PreviousComparison previous={previous} samples={samples} />
         )}
-        <Button type="button" tone="secondary" onClick={() => refreshOffers(snapshot(previous))}>
+        <Button
+          type="button"
+          tone="secondary"
+          onClick={() => refreshOffers({ origin: 'REVIEW', previous: snapshot(previous) })}
+        >
           دریافت پیشنهادهای تازه برای مقایسه
         </Button>
       </div>
@@ -2923,11 +2935,13 @@ function OfferReview({
     !pending && !recovering && state.kind === 'IDLE' ? comparisonRetryHref : undefined;
   const retry =
     retryHref &&
-    !renewal &&
     slot &&
-    !refreshed?.previous &&
-    (refreshed || (newSale && comparison.active)) ? (
-      <NewSaleRetry result={refreshed?.result} samples={samples} onRetry={() => refreshOffers()} />
+    (refreshed ? refreshed.origin === 'PARTIAL' : quote && comparison.active) ? (
+      <PartialComparisonRetry
+        result={refreshed?.result}
+        samples={samples}
+        onRetry={() => refreshOffers({ origin: 'PARTIAL' })}
+      />
     ) : retryHref && !refreshed ? (
       <p dir="rtl" className="text-sm text-content">
         با تلاش دوباره، همهٔ پیشنهادها به‌روز می‌شوند و باید پیشنهاد را دوباره انتخاب کنید.
