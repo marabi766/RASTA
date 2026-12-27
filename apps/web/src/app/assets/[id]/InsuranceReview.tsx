@@ -2741,6 +2741,12 @@ function OfferReview({
   // A changed scope without verified repricing must discard the previous terms.
   const needsFreshPage =
     expired?.kind === 'CHANGED' && expired.comparisonHref && !expired.repricing;
+  const previousSample = refreshed?.previous?.sample;
+  const alternative =
+    choosing && previousSample && refreshedQuote?.offers[previousSample].status === 'UNAVAILABLE'
+      ? choices.find((id) => id !== previousSample)
+      : undefined;
+  const alternativeOffer = alternative && refreshedQuote?.offers[alternative];
   const refreshControl =
     previous &&
     slot &&
@@ -2758,6 +2764,36 @@ function OfferReview({
             selected={selected === refreshed.previous.sample}
             {...(choices.includes(refreshed.previous.sample) && { onSelect: select })}
           />
+        )}
+        {alternative && refreshedQuote && alternativeOffer?.status === 'AVAILABLE' && (
+          <section
+            aria-label="پیشنهاد جایگزین برای بررسی"
+            className="flex min-w-0 flex-col gap-2 break-words rounded-lg border border-border p-3 text-sm"
+          >
+            <h4 className="font-medium">پیشنهاد جایگزین {samples[alternative]}</h4>
+            <div id={`${groupId}-alternative-terms`} className="flex flex-col gap-1">
+              <p>
+                {policyCoverageLabel(refreshedQuote.window.coverage)}{' '}
+                <CoveragePeriod period={refreshedQuote.window} />
+              </p>
+              <p>
+                حق بیمه {formatMoney(alternativeOffer.premiumMinor)}، فرانشیز{' '}
+                {formatMoney(alternativeOffer.deductibleMinor)}
+              </p>
+            </div>
+            {selected === alternative ? (
+              <p role="status">پیشنهاد جایگزین {samples[alternative]} برای بررسی انتخاب شده است.</p>
+            ) : (
+              <Button
+                type="button"
+                tone="secondary"
+                aria-describedby={`${groupId}-alternative-terms`}
+                onClick={() => select(alternative)}
+              >
+                انتخاب پیشنهاد جایگزین {samples[alternative]} برای بررسی
+              </Button>
+            )}
+          </section>
         )}
         {expired && (expired.kind !== 'CHANGED' || !expired.repricing) && (
           <PreviousComparison previous={previous} samples={samples} />
