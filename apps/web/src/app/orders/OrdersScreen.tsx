@@ -637,6 +637,9 @@ function OrderStageSummary({
   );
 }
 
+const HTTP_SERVER_ERROR_MIN = 500;
+const HTTP_SERVER_ERROR_MAX = 599;
+
 function OrdersBody({
   result,
   query,
@@ -653,13 +656,33 @@ function OrdersBody({
     return <EmptyState title="سفارشی یافت نشد" description="این نشست سازمان فعالی ندارد." />;
   }
 
+  const detailQuery = {
+    ...(orderQueueParams(query, query.role) ?? { role: query.role }),
+    context: query.context,
+  };
+  const lookup = <OrderLookup key={query.context} query={detailQuery} />;
+
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
-    return (
+    const error = (
       <ErrorState
         description="فهرست سفارش‌ها خوانده نشد. کمی بعد دوباره تلاش کنید."
         correlationId={result.correlationId}
       />
     );
+    // UNAVAILABLE includes 401, and MALFORMED can signal a tenant mismatch.
+    if (
+      result.kind === 'UNAVAILABLE' &&
+      result.status >= HTTP_SERVER_ERROR_MIN &&
+      result.status <= HTTP_SERVER_ERROR_MAX
+    ) {
+      return (
+        <Section headingId="orders" title={ORDER_LIST_ROLE_LABELS[query.role]}>
+          {error}
+          {lookup}
+        </Section>
+      );
+    }
+    return error;
   }
 
   const page = result.data;
@@ -667,15 +690,10 @@ function OrdersBody({
     order,
     actions: queueActions(order, query.role, demoMode),
   }));
-  const detailQuery = {
-    ...(orderQueueParams(query, query.role) ?? { role: query.role }),
-    context: query.context,
-  };
-
   return (
     <Section headingId="orders" title={ORDER_LIST_ROLE_LABELS[query.role]}>
       <StatusFilters query={query} />
-      <OrderLookup key={query.context} query={detailQuery} />
+      {lookup}
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
       <PickingSummary orders={picks} stockContext={stock ? query.context : null} stock={stock} />
       {rows.length > 0 ? <OrderStageSummary orders={page.items} query={query} /> : null}
