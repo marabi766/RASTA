@@ -1,9 +1,11 @@
 import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { parseProvinceProfile } from '@rasta/config';
+import { createSystemContext, getOrganizationId, runWithContext } from '@rasta/nest-common';
 import { fundsHeld } from '../../test/funds-held';
 import { fundsReleased } from '../../test/funds-released';
 import { offerPublished } from '../../test/offer-published';
+import { reviewSubmitted } from '../../test/review-submitted';
 import { walletOpened } from '../../test/wallet-opened';
 import {
   disputeResolutions,
@@ -378,6 +380,139 @@ describe('DispatcherConsumer.handle', () => {
       [supplier, event.aggregateId, String(productId), String(unitPriceMinor)],
       { input: [event, invalid] },
     );
+  });
+
+  describe('supplier receipts for submitted reviews', () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    const event = reviewSubmitted(supplier, buyer);
+    const marketplace = {
+      topic: 'rasta.marketplace.v1',
+      partition: 0,
+      key: event.streamKey ?? null,
+    };
+    const source = createSystemContext({
+      organizationId: buyer,
+      callerService: event.producer,
+      correlationId: event.correlationId,
+    });
+
+    it('writes in supplier scope, restores buyer scope and retains only the order link', async () => {
+      const { consumer, ingest, logger } = setup();
+      const privateFields = {
+        buyerName: 'PRIVATE-BUYER',
+        comment: 'PRIVATE-REVIEW',
+        totalAmountMinor: '918273645',
+      };
+      const payload = { ...event.payload, qualityRating: 3, ...privateFields };
+      ingest.mockImplementationOnce(async () => {
+        expect(getOrganizationId()).toBe(supplier);
+        return { kind: 'CREATED' };
+      });
+      await runWithContext(source, async () => {
+        await expect(consumer.handle({ ...event, payload }, marketplace)).resolves.toBeUndefined();
+        expect(getOrganizationId()).toBe(buyer);
+      });
+      const intent = ingest.mock.calls[0]![0];
+      expect(intent).toMatchObject({
+        organizationId: supplier,
+        ruleKey: 'review.submitted',
+        subjectType: 'Review',
+        subjectId: event.aggregateId,
+        sourcePartitionKey: event.streamKey,
+      });
+      expect(intent.contextData).toEqual({ orderId: event.streamKey });
+      expectNotDisclosed(
+        [{ ...intent, sourceStreamSeq: intent.sourceStreamSeq?.toString() }, logger.lines],
+        [buyer, ...Object.values(privateFields)],
+        { input: payload },
+      );
+    });
+
+    it('restores buyer scope when the supplier write fails', async () => {
+      const { consumer, ingest } = setup();
+      const failure = new Error('Synthetic write failure');
+      ingest.mockImplementationOnce(async () => {
+        expect(getOrganizationId()).toBe(supplier);
+        throw failure;
+      });
+      await runWithContext(source, async () => {
+        await expect(consumer.handle(event, marketplace)).rejects.toBe(failure);
+        expect(getOrganizationId()).toBe(buyer);
+      });
+    });
+
+    it('refuses an unsafe order link even if all source keys match', async () => {
+      const { consumer, ingest, logger } = setup();
+      const orderId = event.streamKey + '/../private';
+      const invalid = { ...event, streamKey: orderId, payload: { ...event.payload, orderId } };
+      await expect(
+        runWithContext(source, () => consumer.handle(invalid, { ...marketplace, key: orderId })),
+      ).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [orderId]);
+    });
+
+    it.each([
+      { tenantId: supplier },
+      { payload: { ...event.payload, buyerOrganizationId: 'ORG_' + ulid() } },
+      { payload: { ...event.payload, supplierOrganizationId: buyer } },
+      { payload: { ...event.payload, supplierOrganizationId: '' } },
+      { payload: { ...event.payload, orderId: 'ORD_' + ulid() } },
+      { streamKey: 'ORD_' + ulid() },
+      { aggregateId: 'REV_' + ulid() },
+      { aggregateId: 'REV-invalid', payload: { ...event.payload, reviewId: 'REV-invalid' } },
+      { aggregateType: 'Order' },
+      { producer: 'other-service' },
+      { streamSeq: 0 },
+      { eventVersion: 2 },
+      { payload: { ...event.payload, rating: 0 } },
+      { payload: { ...event.payload, qualityRating: 6 } },
+      { payload: { ...event.payload, submittedAt: 'invalid' } },
+    ])('refuses inconsistent or malformed review evidence #%#', async (change) => {
+      const { consumer, ingest, logger } = setup();
+      const invalid = { ...event, ...change };
+      await expect(
+        runWithContext(source, () => consumer.handle(invalid, marketplace)),
+      ).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [buyer, supplier, event.aggregateId]);
+    });
+
+    it.each([{ key: null }, { key: 'ORD_' + ulid() }, { topic: 'rasta.economic.v1' }])(
+      'rejects a conflicting transport route %#',
+      async (change) => {
+        const { consumer, ingest } = setup();
+        await expect(
+          runWithContext(source, () => consumer.handle(event, { ...marketplace, ...change })),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+        expect(ingest).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { organizationId: supplier },
+      { callerService: 'other-service' },
+      { authType: 'USER' as const },
+      { roles: ['SUPPLIER'] },
+    ])('rejects a conflicting consumer context %#', async (change) => {
+      const { consumer, ingest } = setup();
+      await expect(
+        runWithContext({ ...source, ...change }, () => consumer.handle(event, marketplace)),
+      ).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+    });
+
+    it('requires the originating consumer context and the parts module', async () => {
+      const { consumer, ingest } = setup();
+      await expect(consumer.handle(event, marketplace)).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      const disabled = setup('rewards');
+      await expect(
+        runWithContext(source, () => disabled.consumer.handle(event, marketplace)),
+      ).resolves.toBe('SKIPPED');
+      expect(disabled.ingest).not.toHaveBeenCalled();
+    });
   });
 
   describe('parts order notifications', () => {

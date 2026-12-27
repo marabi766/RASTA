@@ -98,6 +98,7 @@ describe('in-app deployment scope', () => {
         'order.receipt-confirmed',
         'order.cancelled',
         'order.completed',
+        'review.submitted',
         'order.failed',
         'order.settlement-started',
         'order.settlement-failed',
@@ -151,6 +152,8 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'order.confirmed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.fulfilled' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.completed' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'review.submitted' },
+      { ...actor, userId: 'USR_B', ruleKey: 'review.submitted' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.fulfilled' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.settlement-started' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.settlement-started' },
@@ -160,6 +163,7 @@ describe('in-app deployment scope', () => {
       { ...actor, userId: 'USR_B', ruleKey: 'order.disputed' },
       { ...actor, organizationId: 'ORG_B', ruleKey: 'order.dispute-resolved' },
       { ...actor, userId: 'USR_B', ruleKey: 'order.dispute-resolved' },
+      { ...actor, id: 'NTN_18', ruleKey: 'review.submitted' },
       { ...actor, id: 'NTN_17', ruleKey: 'offer.published' },
       { ...actor, id: 'NTN_16', ruleKey: 'wallet.opened' },
       { ...actor, id: 'NTN_15', ruleKey: 'funds.held' },
@@ -187,7 +191,7 @@ describe('in-app deployment scope', () => {
         .filter((r) => r.organizationId === org && r.userId === user && keys.includes(r.ruleKey))
         .slice(0, Number(take));
     });
-    const visibleCount = 17;
+    const visibleCount = 18;
     expect(await listPage({ actor, now, limit: visibleCount })).toEqual({
       rows: rows.slice(-visibleCount),
       hasMore: false,
@@ -221,6 +225,10 @@ describe('in-app deployment scope', () => {
     });
     expect(await listPage({ actor, now, limit: 1, ruleKey: 'offer.published' })).toEqual({
       rows: [{ ...actor, id: 'NTN_17', ruleKey: 'offer.published' }],
+      hasMore: false,
+    });
+    expect(await listPage({ actor, now, limit: 1, ruleKey: 'review.submitted' })).toEqual({
+      rows: [{ ...actor, id: 'NTN_18', ruleKey: 'review.submitted' }],
       hasMore: false,
     });
     expect(await unreadCount(actor, visibleCount + 1)).toBe(visibleCount);

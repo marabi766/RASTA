@@ -117,21 +117,25 @@ export function decideIntake(
 
   const payload = parsed.data;
   // An administrator's envelope tenant does not make a platform-wide rule tenant-owned.
-  const recipientTenant = rule.organizationId(payload);
-  if (recipientTenant === null) return { kind: 'IGNORED' };
-  if (recipientTenant !== envelope.tenantId) {
+  const sourceTenant = rule.organizationId(payload);
+  if (sourceTenant === null) return { kind: 'IGNORED' };
+  if (sourceTenant !== envelope.tenantId) {
     throw new PoisonEventError(
       POISON_REASONS.TENANT_MISMATCH,
       `${envelope.eventName} ${envelope.eventId} names a different organization in its payload than its envelope`,
     );
   }
 
-  const organizationId = envelope.tenantId;
   const subjectId = rule.subjectId(payload);
   const source = rule.sourceIdentity?.(payload);
   const sourceTopic = originalDelivery(delivery).topic;
   if (
     sourceTopic !== rule.topic ||
+    (rule.recipientOrganizationId &&
+      (!rule.subjectProducer ||
+        !rule.eventVersion ||
+        !source?.requireSequence ||
+        (delivery.key !== undefined && delivery.key !== source.streamKey))) ||
     (source?.requireSequence &&
       (!Number.isSafeInteger(envelope.streamSeq) || (envelope.streamSeq ?? 0) <= 0)) ||
     (rule.eventVersion !== undefined && envelope.eventVersion !== rule.eventVersion) ||
@@ -149,6 +153,8 @@ export function decideIntake(
     );
   }
   if (rule.matches && !rule.matches(payload)) return { kind: 'IGNORED' };
+  // Route only after the originating tenant, aggregate and order stream agree.
+  const organizationId = rule.recipientOrganizationId?.(payload) ?? sourceTenant;
   const bucket = rule.dedupeBucket(payload, envelope.streamSeq);
   const { context, dropped } = sanitiseContext(payload, rule.contextAllowlist);
 

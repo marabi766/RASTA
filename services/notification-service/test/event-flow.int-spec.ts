@@ -26,6 +26,7 @@ import {
 import { refundEvents } from './refund-events';
 import { returnInspected } from './return-inspected';
 import { cancellationCases, returnReceipts } from './return-receipts';
+import { reviewSubmitted } from './review-submitted';
 import {
   privateActor,
   privateReason,
@@ -1449,6 +1450,78 @@ describeWithKafka('event flow over Kafka', () => {
         attempts: [],
         resolutions: [],
       });
+    },
+    2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
+  it(
+    'delivers a review once to the opted-in supplier across order and tenant mismatches',
+    async () => {
+      const buyer = 'ORG_' + ulid();
+      const supplier = 'ORG_' + ulid();
+      organizations.push(buyer, supplier);
+      const userId = newUserId();
+      const muted = newUserId();
+      const other = newUserId();
+      const ruleKey = 'review.submitted';
+      w.recipients.answers.set(supplier, [
+        { userId, role: 'SUPPLIER' },
+        { userId: muted, role: 'ORGANIZATION_ADMIN' },
+        { userId: other, role: 'PROCUREMENT_USER' },
+      ]);
+      w.recipients.answers.set(buyer, [{ userId, role: 'SUPPLIER' }]);
+      await optIntoRule(supplier, userId, ruleKey);
+      await optIntoRule(supplier, other, ruleKey);
+      await optOutOfCategory(supplier, muted, 'SUPPLIERS');
+      await optIntoRule(buyer, userId, ruleKey);
+
+      const topic = SOURCE_TOPICS.marketplace;
+      const event = reviewSubmitted(supplier, buyer);
+      await publish(topic, { ...event, eventId: ulid(), tenantId: supplier });
+      await publish(topic, {
+        ...event,
+        eventId: ulid(),
+        payload: { ...event.payload, orderId: 'ORD_' + ulid() },
+      });
+      await publish(topic, event);
+      await waitFor(
+        'supplier review',
+        intentFor(event.eventId, supplier),
+        DELIVERY_TIMEOUT_MS,
+        250,
+      );
+      await w.worker.tick();
+      await replayAndWait(topic, supplier, event);
+      await w.worker.tick();
+
+      const rows = await rowsFor(w.prisma, supplier);
+      expect(rows.intents).toMatchObject([
+        { sourceEventId: event.eventId, ruleKey, status: 'DISPATCHED' },
+      ]);
+      expect(rows.intents[0]?.contextData).toEqual({ orderId: event.streamKey });
+      expect(rows.dedupe).toMatchObject([{ seenCount: 2 }]);
+      expect(rows.emailDeliveries).toHaveLength(2);
+      expect(
+        rows.emailDeliveries.every((row) => row.status === 'SUPPRESSED' && row.attemptCount === 0),
+      ).toBe(true);
+      expect(rows.attempts).toHaveLength(1);
+      expect(rows.inApp).toMatchObject([{ organizationId: supplier, userId }]);
+      const page = await asUser(supplier, userId, () => inbox.list({ limit: 2 }));
+      expect(page.items).toMatchObject([
+        { ruleKey, subjectId: event.aggregateId, actionPath: '/orders/' + event.streamKey },
+      ]);
+      expectNotDisclosed(page, [buyer], { input: event.payload });
+      expect(await rowsFor(w.prisma, buyer)).toMatchObject({ intents: [], inApp: [] });
+      for (const [tenant, actor] of [
+        [buyer, userId],
+        [supplier, muted],
+        [supplier, other],
+      ] as const) {
+        await asUser(tenant, actor, async () => {
+          expect((await inbox.list({ limit: 2 })).items).toEqual([]);
+          await expect(inbox.get(page.items[0]!.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        });
+      }
     },
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );

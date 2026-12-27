@@ -7,6 +7,7 @@ import {
   currencySchema,
   ID_PREFIXES,
   keptTextWithin,
+  orderReviewReceiptSchema,
   organizationIdSchema,
   plainText,
   prefixedIdSchema,
@@ -118,6 +119,8 @@ export interface NotificationRule<TPayload = unknown> {
   matches?(payload: TPayload): boolean;
   /** Must match the envelope. Platform-wide records have no recipient tenant. */
   organizationId(payload: TPayload): string | null;
+  /** Only a strictly identified source can address a different party to the order. */
+  recipientOrganizationId?(payload: TPayload): string;
   readonly subjectType: string;
   subjectId(payload: TPayload): string;
   /** Personal notices bind the intended reader to the opaque inbox subject. */
@@ -735,6 +738,17 @@ const orderCompletedPayload = orderWithAmount
     path: ['supplierOrganizationId'],
   });
 
+const reviewSubmittedPayload = orderParties
+  .extend({
+    reviewId: orderReviewReceiptSchema.shape.id,
+    rating: orderReviewReceiptSchema.shape.rating,
+    qualityRating: orderReviewReceiptSchema.shape.rating.optional(),
+    submittedAt: z.iso.datetime(),
+  })
+  .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
+    path: ['supplierOrganizationId'],
+  });
+
 // The supplier stream spans multiple qualifications and suspensions. Bind
 // each notice to its own aggregate and link only to the supplier record.
 function supplierAggregateId(prefix: string): z.ZodString {
@@ -895,7 +909,18 @@ const offerPublishedPayload = z.object({
   publishedAt: z.iso.datetime(),
 });
 
+const supplierReceipt = {
+  severity: 'INFO',
+  classification: 'ROUTINE',
+  category: 'SUPPLIERS',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  recipientRoles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
+  excludedRoles: ['AUDITOR'],
+} as const;
+
 export const OFFER_PUBLISHED_RULE: NotificationRule<z.infer<typeof offerPublishedPayload>> = {
+  ...supplierReceipt,
   ruleKey: 'offer.published',
   eventName: 'OFFER_PUBLISHED',
   eventVersion: 1,
@@ -913,13 +938,6 @@ export const OFFER_PUBLISHED_RULE: NotificationRule<z.infer<typeof offerPublishe
   // Marketplace republishes visible edits. Replays of the same version share a receipt.
   dedupeBucket: ({ version }) => String(version),
   contextAllowlist: [],
-  severity: 'INFO',
-  classification: 'ROUTINE',
-  category: 'SUPPLIERS',
-  requiresScopedOptIn: true,
-  mandatoryChannels: [],
-  recipientRoles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
-  excludedRoles: ['AUDITOR'],
   template: {
     key: 'offer.published.in-app',
     version: TEMPLATE_CATALOGUE_VERSION,
@@ -1223,6 +1241,34 @@ export const ORDER_COMPLETED_RULE: NotificationRule<z.infer<typeof orderComplete
     key: 'order.completed.in-app',
     title: 'سفارش قطعات تکمیل شد',
     body: 'جزئیات سفارش تکمیل‌شده را در صفحه سفارش ببینید.',
+  },
+};
+
+export const REVIEW_SUBMITTED_RULE: NotificationRule<z.infer<typeof reviewSubmittedPayload>> = {
+  ...supplierReceipt,
+  ruleKey: 'review.submitted',
+  eventName: 'REVIEW_SUBMITTED',
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.marketplace,
+  subjectProducer: 'marketplace-service',
+  payloadSchema: reviewSubmittedPayload,
+  // The buyer submits the review. Only the supplier receives the receipt.
+  organizationId: ({ buyerOrganizationId }) => buyerOrganizationId,
+  recipientOrganizationId: ({ supplierOrganizationId }) => supplierOrganizationId,
+  subjectType: 'Review',
+  subjectId: ({ reviewId }) => reviewId,
+  sourceIdentity: ({ reviewId, orderId }) => ({
+    aggregateId: reviewId,
+    streamKey: orderId,
+    requireSequence: true,
+  }),
+  dedupeBucket: () => 'submitted',
+  contextAllowlist: ['orderId'],
+  template: {
+    ...orderTemplate,
+    key: 'review.submitted.in-app',
+    title: 'برای سفارش شما ارزیابی ثبت شد',
+    body: 'جزئیات سفارش را در صفحه سفارش ببینید.',
   },
 };
 
@@ -2278,6 +2324,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [ORDER_RECEIPT_CONFIRMED_RULE.eventName, ORDER_RECEIPT_CONFIRMED_RULE as NotificationRule],
   [ORDER_CANCELLED_RULE.eventName, ORDER_CANCELLED_RULE as NotificationRule],
   [ORDER_COMPLETED_RULE.eventName, ORDER_COMPLETED_RULE as NotificationRule],
+  [REVIEW_SUBMITTED_RULE.eventName, REVIEW_SUBMITTED_RULE as NotificationRule],
   [ORDER_FAILED_RULE.eventName, ORDER_FAILED_RULE as NotificationRule],
   [ORDER_SETTLEMENT_STARTED_RULE.eventName, ORDER_SETTLEMENT_STARTED_RULE as NotificationRule],
   [ORDER_SETTLEMENT_FAILED_RULE.eventName, ORDER_SETTLEMENT_FAILED_RULE as NotificationRule],
