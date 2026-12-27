@@ -58,16 +58,24 @@ async function inspectPlan(
   source: string,
   options: readonly ModuleOption[],
 ): Promise<Review> {
-  if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_PLAN_BYTES)
-    return 'size';
-  let raw: string;
+  const { size } = file;
+  if (!Number.isSafeInteger(size) || size < 1 || size > MAX_PLAN_BYTES) return 'size';
+  let bytes: ArrayBuffer | null;
   try {
-    raw = await file.text();
+    // Probe one extra byte in the Blob view so a longer file cannot pass as a valid prefix.
+    const part = file.slice(0, size + 1);
+    if (part.size !== size) return 'size';
+    bytes = await new Promise<ArrayBuffer | null>((resolve) => {
+      const reader = new FileReader();
+      // loadend also fires on error or abort, with no result.
+      reader.onloadend = () => resolve(reader.result instanceof ArrayBuffer ? reader.result : null);
+      reader.readAsArrayBuffer(part);
+    });
   } catch {
     return 'unreadable';
   }
-  if (raw.length > MAX_PLAN_BYTES || new TextEncoder().encode(raw).length > MAX_PLAN_BYTES)
-    return 'size';
+  if (!bytes) return 'unreadable';
+  if (bytes.byteLength !== size) return 'size';
   const schema = z.strictObject({
     format: z.literal(PLAN_FORMAT),
     source: z.string().regex(/^[a-f0-9]{64}$/),
@@ -76,8 +84,11 @@ async function inspectPlan(
       .min(1)
       .max(options.length),
   });
+  let raw: string;
   let value: unknown;
   try {
+    // Preserve a BOM so JSON.parse rejects it just as the change-plan CLI does.
+    raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     value = JSON.parse(raw);
   } catch {
     return 'invalid';
