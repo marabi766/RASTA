@@ -1,8 +1,10 @@
+import { organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
+import { contextHref } from '@/lib/page-context';
 import { financialReader, transactionIdentity } from './financial-read';
 import { utcInstant } from './instant';
-import type { ReturnOrder } from './orders';
-import { pageHref, type PageParams } from './page-context';
+import { fetchOrder, fetchReturnOrder, ORDERS_PER_PAGE, type ReturnOrder } from './orders';
+import { pageContext, pageHref, type PageParams } from './page-context';
 import { provincePageEnabled } from './province';
 import {
   canReadReturnCredit,
@@ -21,9 +23,87 @@ import {
   fetchWallet,
   TRANSACTIONS_PER_PAGE,
   walletOrderSupplier,
+  type HoldsPage,
   type TransactionPage,
   type Wallet,
+  type WalletHold,
 } from './wallet';
+
+const HOLD_ORDER_BATCH_SIZE = 4;
+
+/** Navigation evidence only. A hold cannot establish a posting or a settlement. */
+export async function readWalletHoldOrders(
+  session: WebSession,
+  wallet: Wallet,
+  holds: HoldsPage,
+  transactions?: TransactionPage,
+): Promise<ReadonlyMap<WalletHold, string>> {
+  const links = new Map<WalletHold, string>();
+  if (
+    financialReader(session)?.organizationId !== wallet.organizationId ||
+    !provincePageEnabled('/wallet') ||
+    !provincePageEnabled('/orders')
+  )
+    return links;
+
+  // Only a scoped marketplace row can translate a TRANSACTION hold to an ORDER.
+  // Never send the raw transaction reference to the order endpoint.
+  const targets = new Map<string, { orderId: string; supplier?: string; rows: WalletHold[] }>();
+  for (const hold of holds.items) {
+    if (hold.walletId !== wallet.id || hold.currency !== wallet.currency) continue;
+    let orderId = hold.reference;
+    let supplier: string | undefined;
+    if (hold.referenceType === 'TRANSACTION' && provincePageEnabled('/transactions')) {
+      const row = transactions?.items.find(({ id }) => id === hold.reference);
+      if (!row?.sourceReference || row.grossAmountMinor !== hold.amountMinor) continue;
+      supplier = walletOrderSupplier(row);
+      if (!supplier) continue;
+      orderId = row.sourceReference;
+    } else if (hold.referenceType !== 'ORDER') continue;
+    if (!RETURN_ORDER_ID_PATTERN.test(orderId)) continue;
+    const target = targets.get(hold.reference);
+    if (target) target.rows.push(hold);
+    else if (targets.size < ORDERS_PER_PAGE)
+      targets.set(hold.reference, { orderId, supplier, rows: [hold] });
+  }
+
+  // Bound optional reads to one order page. Keep authorizations local
+  // to this request and attach a destination only to the exact matching row.
+  const reads = [...targets.values()];
+  const context = pageContext(session);
+  for (let offset = 0; offset < reads.length; offset += HOLD_ORDER_BATCH_SIZE) {
+    const batch = reads.slice(offset, offset + HOLD_ORDER_BATCH_SIZE);
+    const outcomes = await Promise.all(
+      batch.map(async ({ orderId, supplier, rows }) => {
+        const result = supplier
+          ? await fetchReturnOrder(session, orderId)
+          : await fetchOrder(session, orderId);
+        return { result, supplier, rows };
+      }),
+    );
+    for (const { result, supplier, rows } of outcomes) {
+      if (result.kind !== 'OK') continue;
+      const order: ReturnOrder = result.data;
+      if (
+        order.buyerOrganizationId !== wallet.organizationId ||
+        order.supplierOrganizationId === wallet.organizationId ||
+        !organizationIdSchema.safeParse(order.supplierOrganizationId).success ||
+        (supplier && order.supplierOrganizationId !== supplier) ||
+        order.currency !== wallet.currency
+      )
+        continue;
+      const path = `/orders/${encodeURIComponent(order.id)}`;
+      const href = contextHref(context, path, {}, { bindPath: true });
+      for (const hold of rows) {
+        if (supplier && order.economicTransactionId !== hold.reference) continue;
+        if (order.totalAmountMinor === hold.amountMinor) links.set(hold, href);
+      }
+    }
+    // Keep verified siblings, but don't wait through repeated gateway timeouts.
+    if (outcomes.some(({ result }) => result.kind === 'UNAVAILABLE')) break;
+  }
+  return links;
+}
 
 // No return URL, party IDs, amounts or mutable refund state in the browser.
 // The first ticket selects a wallet posting. Only a verified reversal lookup

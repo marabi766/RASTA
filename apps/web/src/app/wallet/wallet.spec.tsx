@@ -1,4 +1,4 @@
-import { render } from '@testing-library/react';
+import { render, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import type { ReactNode } from 'react';
 
@@ -22,7 +22,7 @@ import type {
   Wallet,
 } from '@/server/wallet';
 import { TEST_CONTEXT } from '@/test/page-context';
-import { BUYER, ORDER_ID, SUPPLIER } from '@/test/return-fixtures';
+import { BUYER, COMPLETED_ORDER, ORDER_ID, STRANGER, SUPPLIER } from '@/test/return-fixtures';
 import { actingAccessToken } from '@/test/session-token';
 import { CONTEXT_PARAM, withContext } from '@/lib/page-context';
 import { RELEASE_TEMPLATES, releaseMessage, type ReleaseFeedbackKey } from '@/lib/release-messages';
@@ -62,8 +62,17 @@ jest.mock('@/server/env', () => ({
 // state updates land outside `act` and drown the output in warnings.
 jest.mock('next/link', () => ({
   __esModule: true,
-  default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => (
-    <a href={href} {...rest}>
+  default: ({
+    href,
+    children,
+    prefetch,
+    ...rest
+  }: {
+    href: string;
+    children: React.ReactNode;
+    prefetch?: boolean;
+  }) => (
+    <a href={href} data-prefetch={prefetch} {...rest}>
       {children}
     </a>
   ),
@@ -272,6 +281,213 @@ function buyerSession(): WebSession {
     issuedAt: 1_900_000_000,
   };
 }
+
+describe('wallet hold order links', () => {
+  const buyer = buyerSession();
+  const wallet = { ...WALLET, id: 'WLT-A', organizationId: BUYER };
+  const hold = {
+    ...HOLDS.items[0]!,
+    walletId: wallet.id,
+    reference: ORDER_ID,
+    amountMinor: COMPLETED_ORDER.totalAmountMinor,
+  };
+  const transaction = {
+    ...TRANSACTIONS.items[0]!,
+    id: 'TXN-1',
+    organizationId: BUYER,
+    counterpartyOrganizationId: SUPPLIER,
+    businessLine: 'PARTS',
+    sourceType: 'ORDER',
+    sourceReference: ORDER_ID,
+    grossAmountMinor: hold.amountMinor,
+    netAmountMinor: '0',
+    status: 'HELD',
+    heldProven: true,
+    settledAt: null,
+  };
+  const transactionHold = { ...hold, referenceType: 'TRANSACTION', reference: transaction.id };
+  const extraHolds = Array.from({ length: 21 }, (_, index) => ({
+    ...hold,
+    id: `HLD_EXTRA_${index}`,
+    reference: `ORD_${String(index).padStart(26, '0')}`,
+  }));
+  const orderPath = `/v1/orders/${ORDER_ID}`;
+  const href = `/orders/${ORDER_ID}?${CONTEXT_PARAM}=${pageContext(buyer)}`;
+  const linkName = 'مشاهدهٔ سفارش';
+
+  function orderReads(): string[] {
+    return jest
+      .mocked(callGateway)
+      .mock.calls.map(([{ path }]) => path)
+      .filter((path) => path.startsWith('/v1/orders'));
+  }
+
+  async function open({
+    holds = [hold],
+    transactions = [],
+    order = COMPLETED_ORDER,
+    error,
+    providerDown,
+    ctx = pageContext(buyer),
+  }: {
+    holds?: HoldsPage['items'];
+    transactions?: unknown[];
+    order?: unknown;
+    error?: number;
+    providerDown?: boolean;
+    ctx?: string;
+  } = {}): Promise<ReturnType<typeof render>> {
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+    jest.mocked(callGatewayWrite).mockClear();
+    const gateway = jest
+      .mocked(callGateway)
+      .mockClear()
+      .mockImplementation(async ({ path }) => {
+        const correlationId = 'test-hold';
+        switch (new URL(path, document.baseURI).pathname) {
+          case '/v1/wallets/me':
+            return { data: wallet, correlationId };
+          case '/v1/wallets/WLT-A/holds':
+            return { data: { items: holds }, correlationId };
+          case '/v1/wallets/provider':
+            if (providerDown) throw new GatewayRequestError(503, correlationId);
+            return { data: PROVIDER, correlationId };
+          case '/v1/transactions':
+            return { data: { ...TRANSACTIONS, items: transactions }, correlationId };
+          case '/v1/payment-intents':
+            return { data: { items: [] }, correlationId };
+          case orderPath:
+            if (error) throw new GatewayRequestError(error, correlationId);
+            return { data: order, correlationId };
+          default:
+            if (path.startsWith('/v1/orders/'))
+              throw new GatewayRequestError(error ?? 503, correlationId);
+            throw new Error('Unexpected wallet request');
+        }
+      });
+    const page = await WalletPage({ searchParams: Promise.resolve({ ctx }) });
+    for (const [{ method, credential }] of gateway.mock.calls) {
+      expect(method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(credential)['x-organization-id']).toBe(BUYER);
+    }
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+    return render(<>{(page.props as { children: ReactNode }).children}</>);
+  }
+
+  it('links only the matching amount after one authorized read, without implying a payment', async () => {
+    const view = await open({ holds: [hold, { ...hold, id: 'HLD_2', amountMinor: '146000001' }] });
+    expect(orderReads()).toEqual([orderPath]);
+    const table = view.getByRole('table', { name: 'فهرست وجوه در وثیقه' });
+    const link = within(table).getByRole('link', { name: linkName });
+    expect(link).toHaveAttribute('href', href);
+    expect(link).toHaveAttribute('data-prefetch', 'false');
+    expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(link.closest('tr')).toHaveTextContent(formatMoney(hold.amountMinor));
+    expect(link.closest('tr')).toHaveTextContent('در وثیقه');
+    expect(within(table).getAllByText(ORDER_ID)).toHaveLength(2);
+    expect(table).not.toHaveTextContent('تسویه‌شده');
+    expect(view.getByText('حالت نمایشی')).toBeVisible();
+    expect(
+      view.getByText(/به‌تنهایی ثبت در دفتر کل، پرداخت یا تسویهٔ سفارش را تأیید نمی‌کند/),
+    ).toBeVisible();
+    expect(view.container.innerHTML).not.toContain(SUPPLIER);
+    expect(view.container.innerHTML).not.toContain(COMPLETED_ORDER.lines[0]!.productName);
+  });
+
+  it('never sends malformed or unrelated references to marketplace', async () => {
+    const holds = [
+      { ...hold, reference: 'ORD_1' },
+      { ...hold, reference: ORDER_ID.toLowerCase() },
+      { ...hold, reference: `${ORDER_ID}/../other?ctx=x` },
+      { ...hold, referenceType: 'PAYMENT_INTENT' },
+      { ...hold, referenceType: 'TRANSACTION' },
+      transactionHold,
+    ].map((item, index) => ({ ...item, id: `HLD_${index}` }));
+    const view = await open({ holds, transactions: [{ ...transaction, sourceType: 'OTHER' }] });
+    expect(orderReads()).toEqual([]);
+    expect(view.queryByText(linkName)).toBeNull();
+    expect(view.getByText('ORD_1')).toBeVisible();
+  });
+
+  it.each([
+    ['foreign buyer', { buyerOrganizationId: STRANGER }],
+    ['supplier view', { buyerOrganizationId: STRANGER, supplierOrganizationId: BUYER }],
+    ['self order', { supplierOrganizationId: BUYER }],
+    ['malformed supplier', { supplierOrganizationId: '' }],
+    ['different order', { id: `${ORDER_ID.slice(0, -1)}B` }],
+    ['inconsistent lines', { totalAmountMinor: '146000001' }],
+    ['different currency', { currency: 'USD' }],
+  ])('keeps the hold as plain text with %s', async (_reason, overrides) => {
+    const view = await open({ order: { ...COMPLETED_ORDER, ...overrides } });
+    expect(orderReads()).toEqual([orderPath]);
+    expect(view.getByText(ORDER_ID)).toBeVisible();
+    expect(view.queryByText(linkName)).toBeNull();
+  });
+
+  it.each([403, 404, 503])('preserves the hold without a link on HTTP %i', async (error) => {
+    const view = await open({ error });
+    expect(orderReads()).toEqual([orderPath]);
+    expect(view.getByText(ORDER_ID)).toBeVisible();
+    expect(view.queryByText(linkName)).toBeNull();
+  });
+
+  it('limits optional reads to one page without hiding later holds', async () => {
+    const view = await open({ holds: extraHolds, error: 404 });
+    expect(orderReads()).toHaveLength(20);
+    expect(view.getByText(extraHolds.at(-1)!.reference)).toBeVisible();
+    expect(view.queryByText(linkName)).toBeNull();
+  });
+
+  it('keeps a verified sibling and stops after the first unavailable batch', async () => {
+    const view = await open({ holds: [hold, ...extraHolds] });
+    expect(orderReads()).toHaveLength(4);
+    expect(view.getByRole('link', { name: linkName })).toHaveAttribute('href', href);
+    expect(view.getByText(extraHolds.at(-1)!.reference)).toBeVisible();
+  });
+
+  it.each([{ providerDown: true }, { ctx: pageContext({ ...buyer, organizationId: SUPPLIER }) }])(
+    'does not probe orders without a valid disclosure and context (%#)',
+    async (options) => {
+      const view = await open(options);
+      expect(orderReads()).toEqual([]);
+      expect(view.queryByText(linkName)).toBeNull();
+    },
+  );
+
+  it.each([
+    { sourceReference: 'ORD_1' },
+    { grossAmountMinor: '146000001' },
+    { organizationId: SUPPLIER, counterpartyOrganizationId: BUYER },
+  ])('does not probe orders for an unverified transaction row (%#)', async (changes) => {
+    const view = await open({
+      holds: [transactionHold],
+      transactions: [{ ...transaction, ...changes }],
+    });
+    expect(orderReads()).toEqual([]);
+    expect(view.queryByText(linkName)).toBeNull();
+  });
+
+  it.each([
+    [transaction.id, SUPPLIER, true],
+    ['TXN-2', SUPPLIER, false],
+    [transaction.id, STRANGER, false],
+  ] as const)(
+    'checks the reciprocal transaction %s and supplier %s',
+    async (economicTransactionId, supplierOrganizationId, matches) => {
+      const view = await open({
+        holds: [transactionHold],
+        transactions: [transaction],
+        order: { ...COMPLETED_ORDER, economicTransactionId, supplierOrganizationId },
+      });
+      expect(orderReads()).toEqual([orderPath]);
+      const table = view.getByRole('table', { name: 'فهرست وجوه در وثیقه' });
+      expect(table).toHaveTextContent(transaction.id);
+      const link = within(table).queryByRole('link', { name: linkName });
+      if (matches) expect(link).toHaveAttribute('href', href);
+      else expect(link).toBeNull();
+    },
+  );
+});
 
 describe('wallet collection recovery after payment return', () => {
   const transactionsRetry = 'تلاش دوباره برای دریافت تراکنش‌ها';
