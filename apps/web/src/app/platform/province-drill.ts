@@ -10,10 +10,37 @@ const build = z.strictObject({
 const databases = z.array(z.string());
 // The versioned snapshot always checks transactions for these three owners.
 const transactionOwners = ['rasta_marketplace', 'rasta_procurement', 'rasta_economic'];
+const HEALTH_UNAVAILABLE = 503;
+const REWARDS = '/v1/rewards/me';
+const WAREHOUSES = '/v1/warehouses';
+
+// These routes are the readback of the previous build, common to all three faults.
+const restored = z.strictObject({
+  restored: z.literal('previous'),
+  enabled: z.tuple([
+    z.literal('/v1/orders'),
+    z.literal('/v1/demand-requests'),
+    z.literal('/v1/aggregations'),
+    z.literal('/v1/rfqs'),
+    z.literal('/v1/rfqs/R1/quotations/mine'),
+  ]),
+  disabled: z.tuple([
+    z.literal(REWARDS),
+    z.literal(WAREHOUSES),
+    z.literal('/v1/insurance-policies'),
+  ]),
+  databases,
+  recovery: build.extend({ rejected: build, databases, dumpManifestSha256: sha256 }),
+  // The writer releases this recommendation only after successful cleanup.
+  restartRecommendation: z.strictObject({
+    scope: z.literal('isolated-rehearsal'),
+    slot: z.literal('previous'),
+    requiredRestores: z.array(z.strictObject({ service: z.string(), database: z.string() })),
+  }),
+});
 
 // backup-restore-drill-main writes intermediate reports with passed=false.
-// Only the versioned 'misrouted' scenario in province-restore-drill returns
-// recovery. The standalone rollback output and legacy database list cannot bind a dump.
+// The standalone rollback output and legacy database list cannot bind a dump.
 const report = z.object({
   version: z.literal(5),
   fixture: z.literal('synthetic provincial tenant markers'),
@@ -21,32 +48,33 @@ const report = z.object({
   finishedAt: z.iso.datetime(),
   passed: z.literal(true),
   interrupted: z.literal(false),
-  cleanup: z.object({ passed: z.literal(true), foreign: z.never().optional() }),
+  databases: z.tuple([]),
+  cleanup: z.strictObject({
+    passed: z.literal(true),
+    orphanRetry: z
+      .strictObject({
+        retried: z.array(z.int().positive()).min(1),
+        remaining: z.tuple([]),
+      })
+      .optional(),
+  }),
+  processGroups: z.tuple([]).optional(),
+  orphanProcessGroups: z.tuple([]).optional(),
   signals: z.tuple([]),
   error: z.never().optional(),
   reportWriteFailures: z.never().optional(),
-  province: z.strictObject({
-    candidateStatus: z.literal(200),
-    failedRoute: z.literal('/v1/rewards/me'),
-    restored: z.literal('previous'),
-    enabled: z.tuple([
-      z.literal('/v1/orders'),
-      z.literal('/v1/demand-requests'),
-      z.literal('/v1/aggregations'),
-      z.literal('/v1/rfqs'),
-      z.literal('/v1/rfqs/R1/quotations/mine'),
-    ]),
-    disabled: z.tuple([
-      z.literal('/v1/rewards/me'),
-      z.literal('/v1/warehouses'),
-      z.literal('/v1/insurance-policies'),
-    ]),
-    databases,
-    recovery: build.extend({ rejected: build, databases, dumpManifestSha256: sha256 }),
-  }),
+  provinceCheck: z.never().optional(),
+  provinceFailure: z.never().optional(),
+  province: z.discriminatedUnion('candidateStatus', [
+    restored.extend({ candidateStatus: z.literal(HEALTH_UNAVAILABLE) }),
+    restored.extend({
+      candidateStatus: z.literal(200),
+      failedRoute: z.enum([REWARDS, WAREHOUSES]),
+    }),
+  ]),
 });
 
-export type Evidence = 'unverified' | 'mismatch' | 'incomplete' | 'matching';
+export type Evidence = 'unverified' | 'mismatch' | 'incomplete' | 'misrouted' | 'exposed' | '503';
 
 export function inspectDrill(
   raw: string,
@@ -76,15 +104,24 @@ export function inspectDrill(
     )
       return 'mismatch';
 
-    const expected = new Set(services.map(databaseName));
+    const expected = new Map(services.map((target) => [databaseName(target), target.service]));
     if (!expected.size || expected.size !== services.length) return 'unverified';
+    const { requiredRestores } = province.restartRecommendation;
+    if (requiredRestores.some(({ database, service }) => expected.get(database) !== service))
+      return 'mismatch';
     let incomplete = transactionOwners.some((name) => !expected.has(name));
-    for (const list of [province.databases, recovery.databases]) {
+    for (const list of [
+      province.databases,
+      recovery.databases,
+      requiredRestores.map((row) => row.database),
+    ]) {
       if (new Set(list).size !== list.length || list.some((db) => !expected.has(db)))
         return 'mismatch';
       if (list.length < expected.size) incomplete = true;
     }
-    return incomplete ? 'incomplete' : 'matching';
+    if (incomplete) return 'incomplete';
+    if (province.candidateStatus === HEALTH_UNAVAILABLE) return '503';
+    return province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted';
   } catch {
     return 'unverified';
   }

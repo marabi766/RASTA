@@ -10,6 +10,11 @@ const fa = new Intl.NumberFormat('fa-IR');
 type Result = Awaited<ReturnType<typeof inspectFiles>> | { kind: 'reading' | 'unreadable' } | null;
 const pickerStyle =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
+
+function matchingEvidence(reason: string): string {
+  return `شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است. طبق گزارش تمرین، ساخت پیشنهادی به‌دلیل ${reason} رد شد و ساخت قبلی بازگردانده شد. نسخهٔ کد را با نسخهٔ مورد تأیید بسنجید و بازیابی فایل‌های اصلی را در محیط جداگانه بیازمایید.`;
+}
+
 const messages: Record<Evidence | 'reading', string> = {
   reading: 'در حال بررسی گزارش تمرین…',
   unverified:
@@ -18,8 +23,9 @@ const messages: Record<Evidence | 'reading', string> = {
     'شواهد با فهرست، نمایه یا مشخصات ساخت‌ها هم‌خوانی ندارد. گزارش مربوط به همین فهرست و نمایه را پیدا کنید و شناسه‌های ساخت را با مرجع معتبر بسنجید.',
   incomplete:
     'پوشش سرویس‌ها در گزارش ناقص است. تمرین را با مجموعهٔ کامل سرویس‌ها در محیط جداگانه تکرار کنید.',
-  matching:
-    'شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است. طبق گزارش، ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد و ساخت قبلی بازگردانده شد. نسخهٔ کد را با نسخهٔ مورد تأیید بسنجید و بازیابی فایل‌های اصلی را در محیط جداگانه بیازمایید.',
+  misrouted: matchingEvidence('خطای مسیر پاداش'),
+  exposed: matchingEvidence('باز بودن غیرمجاز مسیر انبارها'),
+  '503': matchingEvidence('پاسخ ۵۰۳ در بررسی سلامت'),
 };
 
 function Findings({ result }: { result: Result }): ReactElement | null {
