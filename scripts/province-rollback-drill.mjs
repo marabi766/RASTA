@@ -503,7 +503,8 @@ function readJournal(path) {
  */
 async function prepareRewardJournal(root, serializedProfile) {
   const { TENANTS } = await import('./province-restore-drill.mjs');
-  const { loadProvinceProfile } = await import('../packages/config/dist/index.js');
+  const { loadProvinceProfile, parseProvinceProfile } =
+    await import('../packages/config/dist/index.js');
   const { createSystemContext, runWithContext } =
     await import('../packages/nest-common/dist/index.js');
   const { createPendingFixtureDirectory, openPendingFixtureStore, pendingFixtureFile } =
@@ -517,6 +518,10 @@ async function prepareRewardJournal(root, serializedProfile) {
   const { IssuancePostingFixtureStore, IssuancePostingSimulation } =
     await import('../services/economic-service/dist/reward/issuance-posting-simulation.js');
   const profile = loadProvinceProfile({ RASTA_PROVINCE_PROFILE: serializedProfile });
+  const otherProfile = parseProvinceProfile({
+    ...profile,
+    provinceId: profile.provinceId + '-other',
+  });
   const env = { NODE_ENV: /** @type {const} */ ('test'), RASTA_PROVINCE_PROFILE: profile };
   const asOf = new Date('2026-04-02T00:00:00Z');
   const issuedAt = '2026-03-31T23:59:59Z';
@@ -673,8 +678,8 @@ async function prepareRewardJournal(root, serializedProfile) {
       const savedIssuances = journal.restoreIssuances(scope, owner, asOf);
       if (!savedPurchases || !savedIssuances) throw new Error();
       const runner = recovery(savedPurchases, savedIssuances);
-      const start = { organizationId, purchaseLimit: 1, issuanceLimit: 1 };
-      if (!journal.startScan(start, asOf, runner)) throw new Error();
+      const scan = { organizationId, purchaseLimit: 1, issuanceLimit: 1 };
+      if (!journal.startScan(scan, asOf, runner)) throw new Error();
       unavailable = pending;
       const first = await journal.run(scope, runner, ONE_PAGE);
       unavailable = false;
@@ -689,7 +694,7 @@ async function prepareRewardJournal(root, serializedProfile) {
           : offset?.status !== 'SIMULATED' || offset.addedPoints !== -points)
       )
         throw new Error();
-      return { context, scope, pending, points, purchase, award, db, owner };
+      return { context, scope, scan, pending, points, purchase, award, db, owner };
     });
   }
 
@@ -712,6 +717,16 @@ async function prepareRewardJournal(root, serializedProfile) {
     const purchases = journal.restorePurchases(scope, db);
     const issuances = journal.restoreIssuances(scope, owner, asOf);
     if (!purchases || !issuances) throw new Error();
+    // Keep the organization, readers and enabled modules identical across provinces.
+    const foreign = new RewardFixtureJournal(store, {
+      ...env,
+      RASTA_PROVINCE_PROFILE: otherProfile,
+    });
+    if (
+      foreign.restorePurchases(scope, db) !== null ||
+      foreign.restoreIssuances(scope, { ...owner, profile: otherProfile }, asOf) !== null
+    )
+      throw new Error();
     const order = purchases.reversal(purchase)?.balance(purchase);
     const policy = issuances.reversal(award)?.balance(award);
     const net = pending ? points : 0;
@@ -763,6 +778,36 @@ async function prepareRewardJournal(root, serializedProfile) {
     return { journal, runner: recovery(purchases, issuances), purchaseHistory, issuanceHistory };
   }
 
+  /**
+   * Exercise both reversals even though the durable queue is empty after restart.
+   * @param {Awaited<ReturnType<typeof seed>>} tenant
+   * @param {InstanceType<typeof RewardFixtureRecovery>} runner
+   */
+  async function verifyReplay({ scope, scan, award }, runner) {
+    const snapshot = () => {
+      const purchases = runner.purchaseCheckpoint(scope);
+      const issuances = runner.issuanceCheckpoint(scope, profile.provinceId);
+      if (!purchases || !issuances) throw new Error();
+      return { purchases, issuances };
+    };
+    const before = snapshot();
+    const replay = await runner.runTenant(scan, asOf, ONE_PAGE);
+    if (
+      !isDeepStrictEqual(replay, {
+        stopReason: 'EXHAUSTED',
+        next: null,
+        pages: [
+          {
+            purchases: [{ orderId, status: 'ALREADY_COMPENSATED', compensatedGrants: 0 }],
+            issuances: [{ issuanceId: award.issuanceId, status: 'REPLAY', addedPoints: 0 }],
+          },
+        ],
+      }) ||
+      !isDeepStrictEqual(snapshot(), before)
+    )
+      throw new Error();
+  }
+
   const directory = createPendingFixtureDirectory();
   const close = () => rmSync(directory, { recursive: true, force: true });
   try {
@@ -793,7 +838,7 @@ async function prepareRewardJournal(root, serializedProfile) {
     return {
       close,
       verify,
-      verifyRestart() {
+      async verifyRestart() {
         if (!recovered) throw new Error();
         verify();
         // The owner's totals omit details such as the reservation period.
@@ -806,6 +851,7 @@ async function prepareRewardJournal(root, serializedProfile) {
             current.issuanceHistory !== expected.issuanceHistory
           )
             throw new Error();
+          await runWithContext(tenant.context, () => verifyReplay(tenant, current.runner));
         }
         verify();
       },
@@ -1164,7 +1210,8 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       runtime(previous);
       if (journal) {
         phase = REWARD_RECOVERY;
-        journal.verifyRestart();
+        await journal.verifyRestart();
+        await backup.recheck();
         runtime(previous);
       }
       evidence = {
