@@ -849,6 +849,15 @@ function receiptSnapshot(slot: string | undefined, pendingReference = ''): strin
   }
 }
 
+function matchesReceiptList(slot: string, references: string[], pendingReference = ''): boolean {
+  const saved = receiptReferences(receiptSnapshot(slot, pendingReference)).filter(
+    (ref) => ref !== pendingReference,
+  );
+  return (
+    saved.length === references.length && saved.every((ref, index) => references[index] === ref)
+  );
+}
+
 function pendingSnapshot(slot: string | undefined): string | null {
   if (!slot) return null;
   const state = restore(slot);
@@ -922,7 +931,7 @@ function useReceiptScopeActive(): () => boolean {
 async function readReceiptStatus(
   review: ReceiptScope,
   reference: string,
-): Promise<InsuranceReviewState> {
+): Promise<InsuranceReviewState | undefined> {
   const form = new FormData();
   form.set(CSRF_FIELD, review.csrfToken);
   form.set(
@@ -937,8 +946,12 @@ async function readReceiptStatus(
       form,
     );
   } catch {
-    return { kind: 'RETRY', confirmation: reference };
+    return undefined;
   }
+}
+
+function canRetryReceipt(result: InsuranceReviewState, reference: string): boolean {
+  return result.kind === 'RETRY' && !result.retryConfirmation && result.confirmation === reference;
 }
 
 function isTransientStatus(result: InsuranceReviewState): boolean {
@@ -962,6 +975,7 @@ async function reopenReceipt(
   const result = await readReceiptStatus(review, reference);
   // Ignore responses for a discarded scope before changing its saved references.
   if (!isActive()) return retry;
+  if (!result) return { ...retry, statusRetry: source === 'PENDING' };
   if (result.kind === 'REFUSED') return result;
   if (source === 'PENDING') {
     // A failed lookup says nothing about whether the original request completed.
@@ -980,7 +994,8 @@ async function reopenReceipt(
   }
   if (result.kind === 'SIMULATED')
     return { ...result, reopened: true, recoveryReference: reference };
-  if (result.kind !== 'UNAVAILABLE' && result.kind !== 'CHANGED') return retry;
+  if (result.kind !== 'UNAVAILABLE' && result.kind !== 'CHANGED')
+    return { ...retry, statusRetry: canRetryReceipt(result, reference) };
   try {
     updateReceipts(slot, reference, 'REMOVE');
     window.dispatchEvent(new Event(RECEIPT_CHANGE));
@@ -1512,10 +1527,38 @@ function OfferTerms({
 
 type SavedReceipt = Extract<InsuranceReviewState, { kind: 'SIMULATED' }>;
 type ReceiptPair = [string, string];
+type ReceiptSelection = [string] | ReceiptPair | 'RETRY_MISSING' | null;
 type ReceiptLookup =
   | { kind: 'SINGLE'; reference: string; result: LocalState }
   | { kind: 'PAIR_RETRY'; references: ReceiptPair }
+  | { kind: 'PARTIAL'; references: ReceiptPair; verified: string; receipt: SavedReceipt }
   | { kind: 'PAIR'; references: ReceiptPair; receipts: [SavedReceipt, SavedReceipt] };
+
+// Only an explicit retry of this pair may reuse its verified side. Opening a new
+// comparison always checks both references, including the previously open receipt.
+async function compareReceipts(
+  selection: ReceiptPair | 'RETRY_MISSING',
+  previous: ReceiptLookup | null,
+  read: (reference: string) => Promise<LocalState | null>,
+): Promise<ReceiptLookup | null> {
+  const retained = selection === 'RETRY_MISSING' && previous?.kind === 'PARTIAL' ? previous : null;
+  const references = selection === 'RETRY_MISSING' ? retained?.references : selection;
+  if (!references || references[0] === references[1]) return null;
+  let partial: Extract<ReceiptLookup, { kind: 'PARTIAL' }> | undefined;
+  for (const reference of references) {
+    const result = retained?.verified === reference ? retained.receipt : await read(reference);
+    if (!result) return null;
+    if (result.kind === 'RECEIPT_RETRY') {
+      // An unverified response cannot establish which side is safe to retain.
+      if (!result.statusRetry) return { kind: 'PAIR_RETRY', references };
+      continue;
+    }
+    if (result.kind !== 'SIMULATED') return { kind: 'SINGLE', reference, result };
+    if (partial) return { kind: 'PAIR', references, receipts: [partial.receipt, result] };
+    partial = { kind: 'PARTIAL', references, verified: reference, receipt: result };
+  }
+  return partial ?? { kind: 'PAIR_RETRY', references };
+}
 
 function SavedReceiptComparison({
   pair,
@@ -1601,6 +1644,97 @@ function SavedReceiptComparison({
   );
 }
 
+function ReadOnlyReceipt({
+  receipt,
+  samples,
+  review,
+}: {
+  receipt: SavedReceipt;
+  samples: Labels;
+  review: ReceiptScope;
+}): ReactElement {
+  return (
+    <OfferTerms
+      state={receipt}
+      eligibleSamples={SAMPLES}
+      samples={samples}
+      review={review}
+      refresh={undefined}
+      renewalHref={undefined}
+      source={undefined}
+      quote={undefined}
+      overlapCandidates={undefined}
+    />
+  );
+}
+
+function ReceiptPairResult({
+  comparison,
+  references,
+  samples,
+  review,
+  policyLabel,
+  check,
+}: {
+  comparison: Exclude<ReceiptLookup, { kind: 'SINGLE' }>;
+  references: string[];
+  samples: Labels;
+  review: ReceiptScope;
+  policyLabel: string;
+  check: (selection: ReceiptSelection) => void;
+}): ReactElement {
+  const number = (ref: string): string => toPersianDigits(String(references.indexOf(ref) + 1));
+  if (comparison.kind === 'PARTIAL') {
+    const [first, second] = comparison.references;
+    const missing = comparison.verified === first ? second : first;
+    return (
+      <>
+        <Alert tone="info">
+          فقط رسید شمارهٔ {number(comparison.verified)} تأیید شد. برای مقایسه، رسید شمارهٔ{' '}
+          {number(missing)} را دوباره بررسی کنید.
+        </Alert>
+        <Button
+          type="button"
+          tone="secondary"
+          onClick={() => startTransition(() => check('RETRY_MISSING'))}
+        >
+          تلاش دوباره برای بررسی رسید شمارهٔ {number(missing)}
+          {policyLabel}
+        </Button>
+        <ReadOnlyReceipt receipt={comparison.receipt} samples={samples} review={review} />
+      </>
+    );
+  }
+  if (comparison.kind === 'PAIR_RETRY') {
+    return (
+      <>
+        <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
+        <Button
+          type="button"
+          tone="secondary"
+          onClick={() => startTransition(() => check(comparison.references))}
+        >
+          تلاش دوباره برای مقایسهٔ رسیدهای شمارهٔ {comparison.references.map(number).join(' و ')}
+          {policyLabel}
+        </Button>
+      </>
+    );
+  }
+  return (
+    <>
+      <SavedReceiptComparison
+        pair={comparison}
+        references={references}
+        samples={samples}
+        renewal={review.renewalPolicyId !== null}
+      />
+      <Button type="button" tone="secondary" onClick={() => startTransition(() => check(null))}>
+        بستن مقایسهٔ رسیدها
+      </Button>
+    </>
+  );
+}
+
 type EarlierRenewalsProps = {
   review: ReceiptScope;
   samples: Labels;
@@ -1622,7 +1756,13 @@ function EarlierRenewals(props: EarlierRenewalsProps): ReactElement | null {
   // Discard verified terms on any change to the pending request or saved list.
   return (
     <EarlierReceiptList
-      key={JSON.stringify([pendingReference, references])}
+      key={JSON.stringify([
+        slot,
+        review.assetId,
+        review.renewalPolicyId,
+        pendingReference,
+        references,
+      ])}
       {...props}
       references={references}
     />
@@ -1637,56 +1777,85 @@ function EarlierReceiptList({
   policyLabel = '',
   references,
 }: EarlierRenewalsProps & { references: string[] }): ReactElement {
-  const [lookup, check, busy] = useActionState(
-    async (_previous: unknown, reference: string): Promise<InsuranceReviewState | null> => {
-      const current = () =>
-        receiptReferences(receiptSnapshot(slot, pendingReference)).includes(reference);
-      if (reference === pendingReference || !current()) return null;
+  const isActive = useReceiptScopeActive();
+  const [lookup, check, busy] = useActionState<ReceiptLookup | null, ReceiptSelection>(
+    async (previous, selection) => {
+      if (!selection) return null;
+      const current = (): boolean =>
+        isActive() && matchesReceiptList(slot, references, pendingReference);
       // Reading an older receipt must never finish recovery or modify saved references.
-      const result = await readReceiptStatus(review, reference);
-      return current() ? result : null;
+      async function read(reference: string): Promise<LocalState | null> {
+        if (!references.includes(reference) || !current()) return null;
+        const result = await readReceiptStatus(review, reference);
+        if (!current()) return null;
+        if (!result || canRetryReceipt(result, reference))
+          return { kind: 'RECEIPT_RETRY', reference, statusRetry: true };
+        if (result.kind === 'SIMULATED' || result.kind === 'REFUSED') return result;
+        if (isTransientStatus(result)) return { kind: 'RECEIPT_RETRY', reference };
+        return { kind: 'RECEIPT_UNAVAILABLE' };
+      }
+      if (selection === 'RETRY_MISSING' || selection.length === 2)
+        return compareReceipts(selection, previous, read);
+      const [reference] = selection;
+      const result = await read(reference);
+      return result && { kind: 'SINGLE', reference, result };
     },
     null,
   );
-  const result = busy ? null : lookup;
+  const single = !busy && lookup?.kind === 'SINGLE' ? lookup : null;
+  const result = single?.result;
+  const opened = result?.kind === 'SIMULATED' ? single?.reference : undefined;
   return (
     <div dir="rtl" aria-live="polite" className="mt-3 flex flex-col items-start gap-2">
       <p className="text-sm">
         این رسیدها مربوط به تمدیدهای آزمایشی قبلی‌اند و نتیجهٔ درخواست در انتظار را نشان نمی‌دهند.
       </p>
       {references.map((reference, index) => {
-        const title = 'مشاهدهٔ رسید قبلی تمدید شمارهٔ ' + toPersianDigits(String(index + 1));
+        const number = toPersianDigits(String(index + 1));
+        const title = 'مشاهدهٔ رسید قبلی تمدید شمارهٔ ' + number;
+        const compare = 'مقایسه با رسید شمارهٔ ' + number;
         return (
-          <Button
-            key={reference}
-            type="button"
-            tone="secondary"
-            disabled={busy}
-            aria-label={title + policyLabel}
-            onClick={() => startTransition(() => check(reference))}
-          >
-            {title}
-          </Button>
+          <div key={reference} className="flex flex-col items-start gap-2">
+            <Button
+              type="button"
+              tone="secondary"
+              disabled={busy}
+              aria-label={title + policyLabel}
+              onClick={() => startTransition(() => check([reference]))}
+            >
+              {title}
+            </Button>
+            {opened && opened !== reference && (
+              <Button
+                type="button"
+                tone="secondary"
+                aria-label={compare + policyLabel}
+                onClick={() => startTransition(() => check([opened, reference]))}
+              >
+                {compare}
+              </Button>
+            )}
+          </div>
         );
       })}
       {busy && <p>در حال بررسی رسید قبلی…</p>}
-      {result?.kind === 'SIMULATED' ? (
-        <OfferTerms
-          state={result}
-          eligibleSamples={SAMPLES}
-          samples={samples}
+      {!busy && lookup && lookup.kind !== 'SINGLE' && (
+        <ReceiptPairResult
+          comparison={lookup}
+          references={references}
           review={review}
-          refresh={undefined}
-          renewalHref={undefined}
-          source={undefined}
-          quote={undefined}
-          overlapCandidates={undefined}
+          samples={samples}
+          check={check}
+          policyLabel={policyLabel}
         />
+      )}
+      {result?.kind === 'SIMULATED' ? (
+        <ReadOnlyReceipt receipt={result} samples={samples} review={review} />
       ) : result ? (
         <Alert tone="info">
           {result.kind === 'REFUSED'
             ? reviewMessage(result)
-            : isTransientStatus(result)
+            : result.kind === 'RECEIPT_RETRY'
               ? RECEIPT_RETRY_MESSAGE
               : RECEIPT_UNAVAILABLE_MESSAGE}
         </Alert>
@@ -1864,30 +2033,29 @@ function ReceiptHistory({
   const renewal = review.renewalPolicyId !== null;
   const label = renewal ? 'نمایش رسید شبیه‌سازی تمدید' : 'نمایش رسید شبیه‌سازی خرید بیمهٔ جدید';
   const isActive = useReceiptScopeActive();
-  const [lookup, check, pending] = useActionState(
-    async (
-      _previous: unknown,
-      selection: [string] | ReceiptPair | null,
-    ): Promise<ReceiptLookup | null> => {
+  const historyVersion = useRef(0);
+  const historyKey = JSON.stringify([pendingReference, references]);
+  useLayoutEffect(() => {
+    // Removing and restoring the same reference must still invalidate an in-flight comparison.
+    historyVersion.current += 1;
+  }, [historyKey]);
+  const [lookup, check, pending] = useActionState<ReceiptLookup | null, ReceiptSelection>(
+    async (previous, selection) => {
       if (!selection || !isActive()) return null;
-      const [reference] = selection;
-      if (selection.length === 1) {
+      if (selection !== 'RETRY_MISSING' && selection.length === 1) {
+        const [reference] = selection;
         const source = reference === pendingReference ? 'PENDING' : 'SAVED';
         const result = await reopenReceipt(review, slot, reference, isActive, source);
         return { kind: 'SINGLE', reference, result };
       }
-      const other = selection[1];
-      const saved = receiptReferences(receiptSnapshot(slot));
-      if (other === reference || !selection.every((ref) => saved.includes(ref))) return null;
-      // Only the references survive a transient failure. Never reuse either side's terms.
-      const retry = { kind: 'PAIR_RETRY', references: selection } as const;
-      const result = await reopenReceipt(review, slot, reference, isActive);
-      if (result.kind === 'RECEIPT_RETRY') return retry;
-      if (result.kind !== 'SIMULATED') return { kind: 'SINGLE', reference, result };
-      const second = await reopenReceipt(review, slot, other, isActive);
-      if (second.kind === 'RECEIPT_RETRY') return retry;
-      if (second.kind !== 'SIMULATED') return { kind: 'SINGLE', reference: other, result: second };
-      return { kind: 'PAIR', references: selection, receipts: [result, second] };
+      const version = historyVersion.current;
+      const current = (): boolean =>
+        isActive() && version === historyVersion.current && matchesReceiptList(slot, references);
+      return compareReceipts(selection, previous, async (reference) => {
+        if (!references.includes(reference) || !current()) return null;
+        const result = await reopenReceipt(review, slot, reference, current);
+        return result.kind === 'RECEIPT_UNAVAILABLE' || current() ? result : null;
+      });
     },
     null,
   );
@@ -1969,34 +2137,15 @@ function ReceiptHistory({
   return (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       {unavailable && <Alert tone="info">{RECEIPT_UNAVAILABLE_MESSAGE}</Alert>}
-      {comparison?.kind === 'PAIR_RETRY' && (
-        <>
-          <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>
-          <Button
-            type="button"
-            tone="secondary"
-            onClick={() => startTransition(() => check(comparison.references))}
-          >
-            تلاش دوباره برای مقایسهٔ رسیدهای شمارهٔ{' '}
-            {comparison.references
-              .map((ref) => toPersianDigits(String(references.indexOf(ref) + 1)))
-              .join(' و ')}
-            {policyLabel}
-          </Button>
-        </>
-      )}
-      {comparison?.kind === 'PAIR' && (
-        <>
-          <SavedReceiptComparison
-            pair={comparison}
-            references={references}
-            samples={samples}
-            renewal={renewal}
-          />
-          <Button type="button" tone="secondary" onClick={() => startTransition(() => check(null))}>
-            بستن مقایسهٔ رسیدها
-          </Button>
-        </>
+      {comparison && (
+        <ReceiptPairResult
+          comparison={comparison}
+          references={references}
+          review={review}
+          samples={samples}
+          check={check}
+          policyLabel={policyLabel}
+        />
       )}
       {references.length > 1 && <p>رسیدهای این زبانه از تازه‌ترین به قدیمی‌ترین</p>}
       {references.length > 1 && !opened && !pending && !comparison && (

@@ -2823,6 +2823,35 @@ describe('pending insurance status availability', () => {
   });
 
   it.each([
+    [null, RENEWAL_STATUS_FIELD, 'saved-reference', undefined],
+    [policyId, NEW_SALE_STATUS_FIELD, 'saved-reference', undefined],
+    [policyId, RENEWAL_STATUS_FIELD, 'saved-reference', 'extra'],
+    [policyId, RENEWAL_STATUS_FIELD, 'saved-reference', SUBMISSION_FIELD],
+    [policyId, RENEWAL_STATUS_FIELD, 'saved-reference', RENEWAL_STATUS_FIELD],
+    [null, NEW_SALE_STATUS_FIELD, 'saved-reference', BASELINE_FIELD],
+    [null, NEW_SALE_STATUS_FIELD, '', undefined],
+    [policyId, RENEWAL_STATUS_FIELD, new File([], 'receipt'), undefined],
+  ] as const)(
+    'rejects a malformed or out-of-scope receipt lookup (%s, %s, %s, %s)',
+    async (policy, field, input, extra) => {
+      const { submitInsuranceReview: submit } =
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+      const check = jest.mocked(confirmInsuranceSimulation).mockReset();
+      const quote = jest.mocked(reviewInsuranceQuote).mockClear();
+      jest.mocked(verifyCsrf).mockReturnValueOnce({ ok: true });
+      const form = new FormData();
+      form.set(CSRF_FIELD, review.csrfToken);
+      form.set(field, input);
+      if (extra) form.append(extra, 'other-reference');
+      await expect(submit(review.assetId, policy, { kind: 'IDLE' }, form)).resolves.toEqual({
+        kind: 'UNAVAILABLE',
+      });
+      expect(check).not.toHaveBeenCalled();
+      expect(quote).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
     [null, NEW_SALE_STATUS_FIELD, 'NEW_SALE_STATUS'],
     [policyId, RENEWAL_STATUS_FIELD, 'RENEWAL_STATUS'],
   ] as const)(
@@ -3275,8 +3304,8 @@ describe('saved renewal simulation against its source policy', () => {
   const pending = 'opaque-pending-renewal';
   const earlier = { name: /^مشاهدهٔ رسید قبلی تمدید شمارهٔ ۱/ };
   const status = { name: 'بررسی وضعیت شبیه‌سازی' };
-  const recoveryView = (history: boolean) => {
-    const policyReview = { ...review, renewalPolicyId: source.id, recoveryKey: 'renewal', preview };
+  const recoveryView = (history: boolean, recoveryKey = 'renewal') => {
+    const policyReview = { ...review, renewalPolicyId: source.id, recoveryKey, preview };
     return history ? (
       <HistoryReceipt
         allowPending
@@ -3361,6 +3390,162 @@ describe('saved renewal simulation against its source policy', () => {
       );
     },
   );
+
+  const otherReference = 'opaque-other-renewal';
+  const otherReceipt = { ...receipt, sample: 'sampleA', offer } as const;
+  const retryMissing = { name: /^تلاش دوباره برای بررسی رسید شمارهٔ/ };
+
+  async function compareEarlier(
+    history: boolean,
+    failed: 'first' | 'second',
+  ): Promise<ReturnType<typeof render>> {
+    sessionStorage.setItem(pendingSlot, pending);
+    sessionStorage.setItem(slot, JSON.stringify([reference, otherReference]));
+    action
+      .mockRejectedValueOnce(new Error('pending status interrupted'))
+      .mockResolvedValueOnce({ ...receipt, offer: { ...offer, premiumMinor: '123456' } });
+    if (failed === 'first') {
+      action
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: reference })
+        .mockResolvedValueOnce(otherReceipt);
+    } else {
+      action.mockResolvedValueOnce(receipt).mockRejectedValueOnce(new Error('interrupted'));
+    }
+    const view = render(recoveryView(history));
+    const retry = history ? { name: /پیگیری وضعیت شبیه‌سازی تمدید/ } : status;
+    fireEvent.click(screen.getByRole('button', retry));
+    fireEvent.click(await screen.findByRole('button', earlier));
+    fireEvent.click(await screen.findByRole('button', { name: /^مقایسه با رسید شمارهٔ ۲/ }));
+    await screen.findByRole('button', retryMissing);
+    return view;
+  }
+
+  it.each([
+    [false, 'first', '۱'],
+    [true, 'second', '۲'],
+  ] as const)(
+    'retains only the verified earlier renewal and retries the missing status (history %s, %s)',
+    async (history, failed, number) => {
+      const { container } = await compareEarlier(history, failed);
+      const [missing, verified] =
+        failed === 'first' ? [receipt, otherReceipt] : [otherReceipt, receipt];
+      const failedRef = failed === 'first' ? reference : otherReference;
+      const retry = screen.getByRole('button', retryMissing);
+      expect(retry).toHaveTextContent('تلاش دوباره برای بررسی رسید شمارهٔ ' + number);
+      expect(container).toHaveTextContent(formatMoney(verified.offer.premiumMinor));
+      expect(container).not.toHaveTextContent(formatMoney(missing.offer.premiumMinor));
+      expect(container).not.toHaveTextContent(formatMoney('123456'));
+      expect(container.innerHTML).not.toContain(reference);
+      expect(container.innerHTML).not.toContain(otherReference);
+      expect(container).not.toHaveTextContent(pending);
+      expect(screen.queryByRole('table', savedComparison)).toBeNull();
+      expect(screen.queryByRole('group', savedDifferences)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      action
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: failedRef })
+        .mockResolvedValueOnce(missing);
+      fireEvent.click(retry);
+      fireEvent.click(await screen.findByRole('button', retryMissing));
+      const table = await screen.findByRole('table', savedComparison);
+      expect(
+        within(table)
+          .getAllByRole('columnheader')
+          .map((cell) => cell.textContent),
+      ).toEqual(['مورد', 'رسید شمارهٔ ۱', 'رسید شمارهٔ ۲']);
+      expect(
+        within(table)
+          .getAllByRole('cell')
+          .slice(0, 2)
+          .map((cell) => cell.textContent),
+      ).toEqual([samples.sampleB, samples.sampleA]);
+      expect(screen.getByRole('group', savedDifferences)).toHaveTextContent(
+        formatMoney('9223372036854275806'),
+      );
+      expect(screen.queryByRole('button', retryMissing)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect({ ...sessionStorage }).toEqual({
+        [pendingSlot]: pending,
+        [slot]: JSON.stringify([reference, otherReference]),
+      });
+      expect(
+        action.mock.calls.map(([asset, policy, previous, form]) => [
+          asset,
+          policy,
+          previous,
+          ...form.entries(),
+        ]),
+      ).toEqual(
+        [pending, reference, reference, otherReference, failedRef, failedRef].map((ref) => [
+          review.assetId,
+          source.id,
+          { kind: 'IDLE' },
+          [CSRF_FIELD, review.csrfToken],
+          [RENEWAL_STATUS_FIELD, ref],
+        ]),
+      );
+    },
+  );
+
+  it.each([
+    { kind: 'UNAVAILABLE' },
+    { kind: 'CHANGED' },
+    { kind: 'REFUSED', reason: 'NO_ORGANIZATION' },
+    { kind: 'STATUS_TERMS_CHANGED', confirmation: otherReference },
+    { kind: 'UNVERIFIED', confirmation: otherReference },
+    { kind: 'RETRY', confirmation: 'substituted' },
+    { kind: 'RETRY', confirmation: otherReference, retryConfirmation: true },
+  ] as const)('withdraws earlier renewal terms on an invalid retry ($kind)', async (result) => {
+    const { container } = await compareEarlier(true, 'second');
+    action.mockResolvedValueOnce(result);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', retryMissing));
+    });
+    expect(container).not.toHaveTextContent(/ریال|opaque-|substituted/);
+    expect(screen.queryByRole('table', savedComparison)).toBeNull();
+    expect(screen.queryByRole('group', savedDifferences)).toBeNull();
+    expect(screen.queryByRole('button', retryMissing)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.getItem(pendingSlot)).toBe(pending);
+    expect(action).toHaveBeenCalledTimes(5);
+  });
+
+  it('drops the earlier pair on a buyer change even when a missing status resolves late', async () => {
+    const view = await compareEarlier(false, 'first');
+    let finish!: (value: typeof receipt) => void;
+    action.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', retryMissing));
+    });
+    view.rerender(recoveryView(false, 'another-buyer'));
+    await act(async () => {
+      finish(receipt);
+    });
+    view.rerender(recoveryView(false));
+    expect(view.container).not.toHaveTextContent(/ریال|opaque-/);
+    expect(screen.queryByRole('table', savedComparison)).toBeNull();
+    expect(screen.queryByRole('button', retryMissing)).toBeNull();
+    expect(screen.queryByRole('button', earlier)).toBeNull();
+    expect(sessionStorage.getItem(pendingSlot)).toBe(pending);
+    expect(action).toHaveBeenCalledTimes(5);
+  });
+
+  it('forgets a partial earlier comparison when a saved reference is removed and restored', async () => {
+    const { container } = await compareEarlier(true, 'second');
+    for (const refs of [[otherReference], [reference, otherReference]]) {
+      sessionStorage.setItem(slot, JSON.stringify(refs));
+      act(() => {
+        window.dispatchEvent(new Event('pageshow'));
+      });
+      expect(container).not.toHaveTextContent(/ریال|opaque-/);
+      expect(screen.queryByRole('button', retryMissing)).toBeNull();
+      expect(screen.queryByRole('table', savedComparison)).toBeNull();
+    }
+    expect(action).toHaveBeenCalledTimes(4);
+  });
 
   it('hides earlier renewal terms on a scope change and requires fresh verification on return', async () => {
     sessionStorage.setItem(pendingSlot, pending);
@@ -3624,6 +3809,51 @@ describe('saved renewal simulation against its source policy', () => {
       ]);
     }
   });
+
+  it.each(['first', 'second'])(
+    'retries only the scoped %s renewal status while history is unchanged',
+    async (failed) => {
+      sessionStorage.setItem(slot, JSON.stringify(['first', 'second']));
+      const { submitInsuranceReview: submit } =
+        jest.requireActual<typeof InsuranceActions>('./insurance-actions');
+      action.mockImplementation(submit);
+      const csrf = jest.mocked(verifyCsrf).mockReset();
+      for (let i = 0; i < 4; i++) csrf.mockReturnValueOnce({ ok: true });
+      const retry = { kind: 'RETRY', confirmation: failed } as const;
+      const check = jest
+        .mocked(confirmInsuranceSimulation)
+        .mockReset()
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce(failed === 'second' ? retry : receipt)
+        .mockResolvedValueOnce(failed === 'first' ? retry : otherReceipt)
+        .mockResolvedValueOnce(failed === 'second' ? receipt : otherReceipt);
+      await compareRenewals();
+      const button = await screen.findByRole('button', retryMissing);
+      expect(screen.queryByRole('table', savedComparison)).toBeNull();
+      expect(screen.queryByRole('group', savedDifferences)).toBeNull();
+      expect(document.body).toHaveTextContent(
+        formatMoney(failed === 'second' ? offer.premiumMinor : receipt.offer.premiumMinor),
+      );
+      fireEvent.click(button);
+      const table = await screen.findByRole('table', savedComparison);
+      expect(
+        within(table)
+          .getAllByRole('cell')
+          .slice(0, 2)
+          .map((cell) => cell.textContent),
+      ).toEqual([samples.sampleB, samples.sampleA]);
+      expect(check.mock.calls.map(([, ...args]) => args)).toEqual(
+        ['second', 'second', 'first', failed].map((ref) => [
+          review.assetId,
+          source.id,
+          ref,
+          'RENEWAL_STATUS',
+        ]),
+      );
+      expect(csrf).toHaveBeenCalledTimes(4);
+      expect(sessionStorage.getItem(slot)).toBe(JSON.stringify(['first', 'second']));
+    },
+  );
 
   it('rechecks the selected renewals after history shifts and hides both on lost access', async () => {
     sessionStorage.setItem(slot, JSON.stringify(['first', 'second']));
@@ -4221,6 +4451,80 @@ describe('saved new-sale simulation in policy history', () => {
       JSON.stringify([step === 1 ? 'older-reference' : reference]),
     );
   });
+
+  it.each(['buyer change', 'expiry'])(
+    'withdraws a partially verified sale pair on %s',
+    async (scenario) => {
+      sessionStorage.setItem(saved, twoReferences);
+      action
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: reference })
+        .mockResolvedValueOnce(olderReceipt);
+      const view = render(page());
+      await compareSaved();
+      const missing = { name: /^تلاش دوباره برای بررسی رسید شمارهٔ ۱/ };
+      const button = await history().findByRole('button', missing);
+      expect(view.container).toHaveTextContent(formatMoney(olderReceipt.offer.premiumMinor));
+      expect(history().queryByRole('table', savedComparison)).toBeNull();
+      if (scenario === 'buyer change') {
+        view.rerender(page({ ...outage, review: scope }, 'org-b'));
+        view.rerender(page());
+        expect(action).toHaveBeenCalledTimes(3);
+      } else {
+        action.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+        fireEvent.click(button);
+        expect(await history().findByText(/مهلت نمایش/)).toBeVisible();
+        expect(sessionStorage.getItem(saved)).toBe(JSON.stringify(['older-reference']));
+        expect(action.mock.calls.map(([, , , form]) => [...form.entries()])).toEqual(
+          [reference, reference, 'older-reference', reference].map((ref) => [
+            [CSRF_FIELD, review.csrfToken],
+            [NEW_SALE_STATUS_FIELD, ref],
+          ]),
+        );
+      }
+      expect(history().queryByRole('button', missing)).toBeNull();
+      expect(history().queryByRole('table', savedComparison)).toBeNull();
+      expect(history().queryByRole('group', savedDifferences)).toBeNull();
+      expect(history().queryByText(/ریال/)).toBeNull();
+    },
+  );
+
+  it.each([receipt, { kind: 'UNAVAILABLE' }] as const)(
+    'ignores a late $kind retry when the verified sale receipt disappeared and returned mid-read',
+    async (result) => {
+      sessionStorage.setItem(saved, twoReferences);
+      let finish!: (value: typeof result) => void;
+      action
+        .mockResolvedValueOnce(receipt)
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation: reference })
+        .mockResolvedValueOnce(olderReceipt)
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        );
+      render(page());
+      await compareSaved();
+      const missing = { name: /^تلاش دوباره برای بررسی رسید شمارهٔ ۱/ };
+      fireEvent.click(await history().findByRole('button', missing));
+      expect(await history().findByText(/در حال بررسی رسید/)).toBeVisible();
+      for (const refs of [reference, twoReferences]) {
+        sessionStorage.setItem(saved, refs);
+        act(() => {
+          window.dispatchEvent(new Event('pageshow'));
+        });
+      }
+      await act(async () => {
+        finish(result);
+      });
+      expect(sessionStorage.getItem(saved)).toBe(twoReferences);
+      expect(history().queryByRole('table', savedComparison)).toBeNull();
+      expect(history().queryByRole('group', savedDifferences)).toBeNull();
+      expect(history().queryByRole('button', missing)).toBeNull();
+      expect(history().queryByText(/ریال/)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(4);
+    },
+  );
 
   it('forgets a failed selection on organization change even with identical saved references', async () => {
     sessionStorage.setItem(saved, twoReferences);
