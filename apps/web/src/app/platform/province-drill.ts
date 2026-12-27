@@ -1,3 +1,4 @@
+import type { ProvinceService } from '@rasta/config';
 import { z } from 'zod';
 import { databaseName, MAX_LIST_BYTES, type BackupTarget } from './province-backup';
 
@@ -9,7 +10,12 @@ const build = z.strictObject({
 });
 const databases = z.array(z.string());
 // The versioned snapshot always checks transactions for these three owners.
-const transactionOwners = ['rasta_marketplace', 'rasta_procurement', 'rasta_economic'];
+const transactionOwners = [
+  'marketplace',
+  'procurement',
+  'economic',
+] as const satisfies readonly ProvinceService[];
+export type TransactionOwner = (typeof transactionOwners)[number];
 const HEALTH_UNAVAILABLE = 503;
 const REWARDS = '/v1/rewards/me';
 const WAREHOUSES = '/v1/warehouses';
@@ -78,7 +84,17 @@ export type Evidence = 'unverified' | 'mismatch' | 'incomplete' | 'misrouted' | 
 export type EvidenceSection = 'drill' | 'recovery' | 'restart';
 export type DrillInspection =
   | { kind: Exclude<Evidence, 'incomplete'> }
-  | { kind: 'incomplete'; missing: { label: string; sections: EvidenceSection[] }[] };
+  | {
+      kind: 'incomplete';
+      missingOwners: TransactionOwner[];
+      missing: { label: string; sections: EvidenceSection[] }[];
+    };
+
+// Owner requirements come from the versioned drill, never from an imported file.
+export function missingTransactionOwners(services: readonly BackupTarget[]): TransactionOwner[] {
+  const active = new Set(services.map(({ service }) => service));
+  return transactionOwners.filter((owner) => !active.has(owner));
+}
 
 export function inspectDrill(...args: Parameters<typeof inspectDrillDetails>): Evidence {
   return inspectDrillDetails(...args).kind;
@@ -140,8 +156,9 @@ export function inspectDrillDetails(
         .map(({ section }) => section);
       if (sections.length) missing.push({ label, sections });
     }
-    if (missing.length || transactionOwners.some((name) => !expected.has(name)))
-      return { kind: 'incomplete', missing };
+    const missingOwners = missingTransactionOwners(services);
+    if (missing.length || missingOwners.length)
+      return { kind: 'incomplete', missing, missingOwners };
     if (province.candidateStatus === HEALTH_UNAVAILABLE) return { kind: '503' };
     return { kind: province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted' };
   } catch {
