@@ -38,7 +38,10 @@ const UNHEALTHY_EXIT = 75;
 const GATEWAY = 'api-gateway';
 const PREVIOUS = ['parts', 'procurement', 'rfq'];
 const REWARD_MODULES = [...PREVIOUS, 'rewards', 'insurance'];
+const ROLLBACK = 'rollback';
 const REWARD_RECOVERY = 'reward journal recovery';
+const HEALTH_RECHECK = 'health recheck';
+const RECOVERY_VERIFICATION = 'recovery verification';
 const MAX_JOURNAL_BYTES = 64 * 1024 * 1024;
 const ONE_PAGE = 1;
 const MY_QUOTATIONS = '/v1/rfqs/R1/quotations/mine';
@@ -330,9 +333,32 @@ async function assemble(root, slot, modules, revision) {
   };
 }
 
+// Terminal guidance is fixed. Only confirmHealthRecheck can offer a live prompt.
+const STOPPED_ACTIONS = Object.freeze({
+  [ROLLBACK]:
+    'به‌صورت آفلاین، نسخه و نمایهٔ ساخت قبلی را با پشتیبان تطبیق دهید و تنظیمات مسیرهای باز و بسته را بررسی کنید.',
+  [REWARD_RECOVERY]:
+    'پشتیبان دفتر پاداش را دست‌نخورده نگه دارید. جبران‌های معوق هر مستأجر را آفلاین با ثبت‌های دفتر تطبیق دهید. جبران را دوباره ثبت نکنید.',
+  [HEALTH_RECHECK]:
+    'فرصت بررسی دوبارهٔ سلامت پایان یافت. به‌صورت آفلاین، ثبات نسخه و داده‌ها و علت اختلال مسیر را بررسی کنید.',
+  [RECOVERY_VERIFICATION]:
+    'به‌صورت آفلاین، اثر انگشت پشتیبان را با فهرست ثبت‌شده و نشانگرها و تراکنش‌های هر دو مستأجر را جداگانه با مبدأ تطبیق دهید.',
+});
+
+/** @param {string} phase @returns {phase is keyof typeof STOPPED_ACTIONS} */
+function isStoppedPhase(phase) {
+  return Object.hasOwn(STOPPED_ACTIONS, phase);
+}
+
 class DrillError extends Error {}
 class StoppedError extends DrillError {
   stopped = true;
+
+  /** @param {keyof typeof STOPPED_ACTIONS} phase */
+  constructor(phase) {
+    super(`Province rollback drill failed during ${phase}.`);
+    this.action = STOPPED_ACTIONS[phase];
+  }
 }
 
 /** @param {string[]} enabled @param {string[]} disabled @param {Buffer} data @returns {(string | number)[][]} */
@@ -880,7 +906,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       accepted = observed.status === 0 && isDeepStrictEqual(observed.results, expected);
     } finally {
       if (!accepted && !planned) {
-        phase = 'rollback';
+        phase = ROLLBACK;
         stoppedRoute = restartPrevious();
         // An unexpected candidate result must not obscure a failed rollback
         // or authorize a recheck of an unverified scenario.
@@ -914,7 +940,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
         await backup.recheck();
         runtime(candidate);
       }
-      phase = 'rollback';
+      phase = ROLLBACK;
       stoppedRoute = restartPrevious();
     } else {
       const expectedFailure = [[HEALTH, candidateStatus, 'candidate']];
@@ -936,7 +962,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
         throw new Error();
       // Stay on the same selection. Nothing from before the operator pause
       // authorizes another launch, including a previously successful --check.
-      phase = 'health recheck';
+      phase = HEALTH_RECHECK;
       runtime(previous);
       await backup.recheck();
       checkLauncher();
@@ -946,7 +972,7 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
     /** @type {Recovery | undefined} */
     let evidence;
     if (backup) {
-      phase = 'recovery verification';
+      phase = RECOVERY_VERIFICATION;
       await backup.recheck();
       runtime(previous);
       evidence = {
@@ -974,15 +1000,8 @@ export async function rollbackProvinceDrill(onSelection, action = '503', recover
       disabled: withRewards ? [WAREHOUSES] : [...DISABLED],
     };
   } catch {
-    const message = `Province rollback drill failed during ${phase}.`;
-    if (
-      phase === REWARD_RECOVERY ||
-      phase === 'rollback' ||
-      phase === 'health recheck' ||
-      phase === 'recovery verification'
-    )
-      throw new StoppedError(message);
-    throw new DrillError(message);
+    if (isStoppedPhase(phase)) throw new StoppedError(phase);
+    throw new DrillError(`Province rollback drill failed during ${phase}.`);
   } finally {
     journal?.close();
     rmSync(root, { recursive: true, force: true });
@@ -1020,7 +1039,7 @@ async function rehearseRecovery(mode) {
       report.restored !== 'previous' ||
       (guided && report.healthRecheck?.route !== MY_QUOTATIONS)
     )
-      throw new StoppedError('Province rollback drill failed during recovery verification.');
+      throw new StoppedError(RECOVERY_VERIFICATION);
     return {
       mode: mode.slice(2),
       scenario: planned ? 'good' : RECOVERY_FAULT,
@@ -1061,7 +1080,7 @@ if (import.meta.main) {
     process.stderr.write(prefix + message + '\n');
     if (error instanceof StoppedError)
       process.stderr.write(
-        'STOPPED — راه‌اندازی و اعمال مجدد تغییرات ممنوع است. نسخه، پشتیبان، نشانگرهای هر دو مستأجر و مسیرها را بررسی کنید.\n',
+        `STOPPED — راه‌اندازی و اعمال مجدد تغییرات ممنوع است. ${error.action}\n`,
       );
     process.exitCode = 1;
   }
