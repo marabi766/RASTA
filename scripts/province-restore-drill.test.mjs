@@ -119,6 +119,7 @@ const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.
 const project = 'restore-drill-0123456789abcdef';
 const modules = ['parts', 'procurement', 'rfq'];
 const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
+const stocked = JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'inventory'] });
 const rewarded = JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'rewards'] });
 const insured = JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'insurance'] });
 const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -263,6 +264,10 @@ const requiredRestores = databases.map((database) => ({
   service: database.slice('rasta_'.length),
   database,
 }));
+const stockedTargets = [
+  ...requiredRestores,
+  { service: 'inventory', database: 'rasta_inventory' },
+].sort((a, b) => a.service.localeCompare(b.service));
 const first = databases[0];
 const last = databases[databases.length - 1];
 // Both offline transports return all rows, so require the same unfiltered SQL.
@@ -729,6 +734,103 @@ const rewardedEvidence = transactions.rasta_economic.map((row, i) => [
   ...row.slice(5),
 ]);
 
+test('only parts with inventory require both owners’ tenant-scoped purchase evidence', async () => {
+  for (const source of [
+    profile,
+    stocked,
+    JSON.stringify({ provinceId: 'آزمایش', modules: ['inventory'] }),
+  ]) {
+    const plan = await provinceBundlePlan({ RASTA_PROVINCE_PROFILE: source });
+    assert.ok(!('error' in plan));
+    const checks = transactionChecksFor(plan);
+    const marketplace = checks.get('rasta_marketplace');
+    const inventory = checks.get('rasta_inventory');
+    if (source !== stocked) {
+      assert.equal(inventory, undefined);
+      assert.equal(marketplace?.columns, source === profile ? 6 : undefined);
+      continue;
+    }
+    assert.ok(marketplace && inventory);
+    assert.equal(marketplace.columns, 8);
+    assert.equal(inventory.columns, 4);
+    for (const { sql, columns } of [marketplace, inventory]) {
+      assert.equal(sql.match(/encode\(sha256\(convert_to\(jsonb_agg/g)?.length, columns);
+      assert.doesNotMatch(sql, /\b(?:INSERT|UPDATE|DELETE|CALL)\b/i);
+    }
+    assert.match(
+      marketplace.sql,
+      /o\.organization_id = t\.organization_id AND o\.id = t\.order_id/,
+    );
+    assert.match(
+      marketplace.sql,
+      /f\.organization_id = l\.organization_id AND f\.order_id = l\.order_id/,
+    );
+    assert.match(
+      marketplace.sql,
+      /o\.receipt_confirmed_at BETWEEN o\.fulfilled_at AND o\.completed_at/,
+    );
+    assert.match(
+      inventory.sql,
+      /i\.organization_id = r\.organization_id AND i\.warehouse_id = r\.warehouse_id/,
+    );
+    assert.match(
+      inventory.sql,
+      /s\.organization_id = r\.organization_id AND s\.origin_warehouse_id = r\.warehouse_id/,
+    );
+    assert.match(inventory.sql, /s\.order_reference = r\.order_reference/);
+  }
+});
+
+test('missing or foreign purchase fingerprints stop recovery before destination startup', async (t) => {
+  const { bundle, drill, state } = fixture(t, 'clean', profile, true);
+  const trusted = JSON.parse(bundle.restoreManifest);
+  /** @type {(string | null)[][]} */
+  const marketplace = transactions.rasta_marketplace.map((row, i) =>
+    row.toSpliced(-1, 0, 'c'.repeat(64), String(i).repeat(64)),
+  );
+  const hash = 'a'.repeat(64);
+  /** @type {(string | null)[][]} */
+  const [a, b] = tenants.map((org, i) => [org, hash, hash, hash, String(1 - i).repeat(64)]);
+  let started = false;
+  const target = {
+    ...drill,
+    async startFresh() {
+      started = true;
+    },
+  };
+  await assert.rejects(restoreProvinceFixtures({ ...bundle, profile: stocked }, target), {
+    message: 'Province restore drill failed during purchase fulfilment check.',
+  });
+  const [firstBuyer, secondBuyer] = marketplace;
+  for (const { phase, inventory = [a, b], purchases = marketplace } of [
+    { phase: 'stock reservation check', inventory: null },
+    { phase: 'stock reservation check', inventory: [a.with(1, null), b] },
+    { phase: 'shipment check', inventory: [a, b.with(3, null)] },
+    { phase: 'purchase fulfilment check', inventory: [a.with(-1, b[4]), b] },
+    { phase: 'purchase receipt check', purchases: [firstBuyer.with(6, null), secondBuyer] },
+    { phase: 'purchase receipt check', purchases: transactions.rasta_marketplace },
+    { phase: 'transaction check', purchases: [firstBuyer, secondBuyer.with(-1, null)] },
+  ]) {
+    const restoreManifest = JSON.stringify({
+      ...trusted,
+      transactions: {
+        ...transactions,
+        rasta_marketplace: purchases,
+        rasta_inventory: inventory ?? undefined,
+      },
+    });
+    await assert.rejects(
+      restoreProvinceFixtures({ ...bundle, profile: stocked, restoreManifest }, target, {
+        ...recoveryPlan(stocked),
+        requiredRestores: stockedTargets,
+      }),
+      { message: 'Province restore drill failed during ' + phase + '.' },
+    );
+  }
+  assert.equal(started, false);
+  assert.equal(state.calls, 0);
+});
+
 test('parts rejects incomplete return evidence and mismatched refund links before startup', async (t) => {
   const { bundle, drill, state } = fixture(t, 'clean', profile, true);
   const trusted = JSON.parse(bundle.restoreManifest);
@@ -974,10 +1076,134 @@ async function offlineRestore(t, source, targets = requiredRestores) {
     restored,
     file: join(root, 'restored', 'rasta_asset', 'rows.json'),
     marketplaceFile: join(root, 'restored', 'rasta_marketplace', 'rows.json'),
+    inventoryFile: join(root, 'restored', 'rasta_inventory', 'rows.json'),
     procurementFile: join(root, 'restored', 'rasta_procurement', 'rows.json'),
     economicFile: join(root, 'restored', 'rasta_economic', 'rows.json'),
   };
 }
+
+test('both restored purchases retain consumed stock, outbound delivery and buyer receipt without replay', async (t) => {
+  const { restored, marketplaceFile, inventoryFile, economicFile } = await offlineRestore(
+    t,
+    JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'inventory', 'rewards'] }),
+    stockedTargets,
+  );
+  const files = [marketplaceFile, inventoryFile, economicFile];
+  const before = files.map((file) => readFileSync(file, 'utf8'));
+  const [purchases, stock, payments] = before.map((raw) => JSON.parse(raw).records);
+  for (const [i, buyer] of tenants.entries()) {
+    const [order, line, request, , , fulfilment] = purchases[i];
+    const [item, reservation, shipment] = stock[1 - i];
+    assert.equal(order.organizationId, buyer);
+    for (const row of [item, reservation, shipment])
+      assert.equal(row.organizationId, order.supplierOrganizationId);
+    assert.equal(item.productId, line.productId);
+    assert.equal(reservation.stockItemId, item.id);
+    assert.equal(reservation.orderReference, order.id);
+    assert.equal(reservation.quantity, line.quantity);
+    assert.equal(reservation.status, 'CONSUMED');
+    assert.equal(shipment.orderReference, order.id);
+    assert.equal(shipment.consigneeOrganizationId, buyer);
+    assert.equal(shipment.originWarehouseId, reservation.warehouseId);
+    assert.equal(shipment.status, 'DELIVERED');
+    assert.notEqual(shipment.id, request.returnShipmentId);
+    assert.equal(fulfilment.organizationId, buyer);
+    assert.equal(fulfilment.orderId, order.id);
+    assert.equal(fulfilment.fulfilledByOrganizationId, order.supplierOrganizationId);
+    assert.ok(order.receiptConfirmedBy && shipment.deliveredAt <= order.receiptConfirmedAt);
+    assert.equal(payments[i][4].sourceReference, order.id);
+    assert.equal(payments[i][5].length, 2);
+    assert.equal(payments[i].at(-1).status, 'OPEN');
+    assert.equal(payments[i].at(-1).journalId, null);
+  }
+  await restored.recheck();
+  assert.deepEqual(
+    files.map((file) => readFileSync(file, 'utf8')),
+    before,
+  );
+  assertNoReturnDetails(JSON.stringify(restored));
+});
+
+test('damaged purchase links keep the target offline with private, read-only recovery steps', async (t) => {
+  const { restored, marketplaceFile, inventoryFile } = await offlineRestore(
+    t,
+    stocked,
+    stockedTargets,
+  );
+  for (const [database, file] of [
+    ['rasta_inventory', inventoryFile],
+    ['rasta_marketplace', marketplaceFile],
+  ]) {
+    const original = readFileSync(file, 'utf8');
+    const {
+      rows,
+      records: [a, b],
+    } = JSON.parse(original);
+    const cases =
+      database === 'rasta_inventory'
+        ? {
+            'stock reservation check': [
+              a.with(0, b[0]),
+              a.with(1, null),
+              a.with(1, b[1]),
+              a.with(1, { ...a[1], holderOrganizationId: tenants[1] }),
+              a.with(1, { ...a[1], stockItemId: b[0].id }),
+              a.with(1, { ...a[1], orderReference: b[1].orderReference }),
+              a.with(1, { ...a[1], quantity: 2 }),
+              a.with(1, { ...a[1], status: 'ACTIVE' }),
+            ],
+            'shipment check': [
+              a.slice(0, 2),
+              a.with(2, b[2]),
+              [...a, a[2]],
+              a.with(2, { ...a[2], originWarehouseId: b[2].originWarehouseId }),
+              a.with(2, { ...a[2], orderReference: b[2].orderReference }),
+              a.with(2, { ...a[2], consigneeOrganizationId: null }),
+              a.with(2, { ...a[2], consigneeOrganizationId: tenants[0] }),
+              a.with(2, { ...a[2], dispatchedAt: null }),
+              a.with(2, { ...a[2], deliveredBy: 'private synthetic carrier' }),
+            ],
+          }
+        : {
+            'purchase receipt check': [
+              a.slice(0, 5),
+              a.with(5, b[5]),
+              a.with(5, { ...a[5], orderId: b[0].id }),
+              a.with(5, { ...a[5], fulfilledByOrganizationId: tenants[0] }),
+              a.with(0, { ...a[0], receiptConfirmedAt: null }),
+              a.with(0, { ...a[0], receiptConfirmedBy: b[0].receiptConfirmedBy }),
+            ],
+          };
+    for (const [phase, variants] of Object.entries(cases)) {
+      const failure = provinceRestoreFailure({ phase, database });
+      assert.match(failure.steps.join(' '), /replay dispatch/);
+      assert.match(failure.steps.join(' '), /fresh empty isolated target/);
+      for (const damaged of variants) {
+        const raw = JSON.stringify({ rows, records: [damaged, b] });
+        writeFileSync(file, raw);
+        await assert.rejects(restored.recheck(), (error) => {
+          assert.ok(error instanceof Error && 'provinceFailure' in error);
+          assert.equal(error.message, 'Province restore drill failed during ' + phase + '.');
+          assert.deepEqual(error.provinceFailure, failure);
+          const output = error.message + JSON.stringify(error);
+          assertNoReturnDetails(output);
+          assert.doesNotMatch(
+            output,
+            /synthetic-|stock-[01]|outbound-[01]|reservation-[01]|[0-9a-f]{64}/,
+          );
+          return true;
+        });
+        assert.equal(readFileSync(file, 'utf8'), raw);
+      }
+    }
+    if (database === 'rasta_marketplace') {
+      const damaged = a.with(2, { ...a[2], orderId: b[0].id });
+      writeFileSync(file, JSON.stringify({ rows, records: [damaged, b] }));
+      await rejectPrivateReturnDamage(restored, database);
+    }
+    writeFileSync(file, original);
+  }
+});
 
 test('both buyers can trace a restored return to its original line and open refund case', async (t) => {
   const { marketplaceFile, economicFile, restored } = await offlineRestore(t, profile);
