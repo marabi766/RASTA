@@ -4,12 +4,7 @@ import { ContextField } from '@/app/ContextField';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import {
-  formatJalaliDateTime,
-  groupDigits,
-  jalaliOfCalendarDay,
-  toPersianDigits,
-} from '@/lib/format';
+import { formatJalaliDateTime, jalaliOfCalendarDay, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
 import {
@@ -40,7 +35,7 @@ import {
   rewardsEnabled,
   signPurchaseReturn,
 } from '@/server/rewards';
-import { canReadRewardRules } from '@/server/rewards-rules';
+import { canReadRewardRules, fetchPurchasePostingAvailability } from '@/server/rewards-rules';
 import type { WebSession } from '@/server/session';
 import { actingScope, sessionOrganization } from '@/server/session-organization';
 import { mintSubmissionId } from '@/server/submission';
@@ -61,6 +56,7 @@ import { IssuanceFilters, IssuancePoints, IssuanceSubtotal } from './IssuancePoi
 import { IssuanceRefresh, IssuanceRowAction } from './IssuanceRefresh';
 import { ReviewedPurchases } from './ReviewedPurchases';
 import { PurchaseHistory as PersonalPurchaseHistory } from './PurchaseHistory';
+import { points, PurchasePointsOverview, PurchaseTotals } from './PurchasePointsOverview';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
 import { findPurchasePoints, purchaseHistoryAction } from './actions';
 
@@ -128,10 +124,6 @@ function isGrantFilter(value: unknown): value is GrantFilter {
   return typeof value === 'string' && Object.hasOwn(grantFilterLabels, value);
 }
 
-function points(value: number): string {
-  return toPersianDigits(groupDigits(String(value)));
-}
-
 const summaryOrderLimit = 1;
 const millisecondsPerDay = 86_400_000;
 
@@ -140,27 +132,6 @@ function periodLabel(from: string, through: string): string {
   const days = (Date.parse(through) - Date.parse(from)) / millisecondsPerDay + 1;
   const day = (value: string): string => jalaliOfCalendarDay(value) ?? toPersianDigits(value);
   return `${day(from)} تا ${day(through)} (${points(days)} روز)`;
-}
-
-function PurchaseTotals({
-  label,
-  summary,
-}: {
-  label: string;
-  summary: { grossPoints: number; orderCount: number };
-}): React.JSX.Element {
-  return (
-    <dl className="grid gap-3 wrap-anywhere sm:grid-cols-2">
-      <div>
-        <dt className="text-sm text-content-muted">{label}</dt>
-        <dd className="mt-1 text-xl font-bold tabular-nums">{points(summary.grossPoints)}</dd>
-      </div>
-      <div>
-        <dt className="text-sm text-content-muted">تعداد سفارش‌های امتیازدار</dt>
-        <dd className="mt-1 text-xl font-bold tabular-nums">{points(summary.orderCount)}</dd>
-      </div>
-    </dl>
-  );
 }
 
 function RuleSubtotals({
@@ -1394,6 +1365,10 @@ export default async function RewardsPage({
         )
       : undefined;
   if (compared?.kind === 'FORBIDDEN' || compared?.kind === 'NOT_FOUND') notFound();
+  const purchasePostingAvailable =
+    purchases && result.kind === 'OK' ? await fetchPurchasePostingAvailability(session) : undefined;
+  const showBreakdown =
+    !!compared || (!rule && result.kind === 'OK' && !!result.data.purchaseSummary?.byRule.length);
   const totalsLabel = discrepancy
     ? discrepancyLabels[discrepancy].total
     : rule
@@ -1657,6 +1632,11 @@ export default async function RewardsPage({
                 <dd className="mt-2 text-3xl font-bold tabular-nums">
                   {points(result.data.balance)}
                 </dd>
+                {purchases && (
+                  <dd className="mt-2 text-sm text-content-muted">
+                    این موجودی همهٔ امتیازهای شما در سازمان فعال را در بر می‌گیرد.
+                  </dd>
+                )}
               </dl>
             )}
             <Section
@@ -1786,6 +1766,15 @@ export default async function RewardsPage({
                 </div>
               }
             >
+              {purchases && (
+                <PurchasePointsOverview
+                  purchasePostingAvailable={purchasePostingAvailable}
+                  posted={result.data.purchaseSummary}
+                  reserved={result.data.outstandingSummary}
+                  label={totalsLabel}
+                  comparing={!!compared}
+                />
+              )}
               {purchases && !detail && (
                 <form method="get" action="/rewards#recent-grants" className="mb-4 space-y-3">
                   <ContextField context={pageContext(session)} />
@@ -1880,34 +1869,6 @@ export default async function RewardsPage({
                   <ButtonLink tone="quiet" href={ruleHref()}>
                     نمایش همهٔ قواعد
                   </ButtonLink>
-                </div>
-              )}
-              {result.data.outstandingSummary && (
-                <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
-                  <dl className="grid gap-4 sm:grid-cols-2">
-                    <div>
-                      <dt className="text-sm text-content-muted">
-                        تعداد خریدهای با امتیاز ثبت‌نشده
-                      </dt>
-                      <dd className="mt-1 text-xl font-bold tabular-nums">
-                        {points(result.data.outstandingSummary.orderCount)}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-sm text-content-muted">امتیاز رزروشدهٔ ثبت‌نشده</dt>
-                      <dd className="mt-1 text-xl font-bold tabular-nums">
-                        {result.data.outstandingSummary.outstandingPoints === null
-                          ? 'نامشخص'
-                          : points(result.data.outstandingSummary.outstandingPoints)}
-                      </dd>
-                    </div>
-                  </dl>
-                  <p className="mt-3 text-sm text-content-muted">
-                    این آمار همهٔ خریدهای شما را بدون اعمال فیلترها در بر می‌گیرد. امتیازهای
-                    ثبت‌نشده در موجودی شما محاسبه نمی‌شوند.
-                    {result.data.outstandingSummary.outstandingPoints === null &&
-                      ' اطلاعات رزرو برای محاسبهٔ مجموع امتیازها کامل نیست.'}
-                  </p>
                 </div>
               )}
               {outstanding &&
@@ -2055,10 +2016,14 @@ export default async function RewardsPage({
                     </div>
                   </div>
                 )}
-              {result.data.purchaseSummary && (
+              {result.data.purchaseSummary && showBreakdown && (
                 <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
-                  {compared && dates && grantedFrom && grantedThrough && swapPeriodsHref ? (
-                    <section aria-label="مقایسهٔ امتیاز خرید" className="space-y-3">
+                  {compared && dates && grantedFrom && grantedThrough && swapPeriodsHref && (
+                    <section
+                      aria-label="مقایسهٔ امتیاز خرید"
+                      id="purchase-periods"
+                      className="space-y-3"
+                    >
                       <h3 className="font-semibold">مقایسهٔ امتیاز خرید</h3>
                       <p className="text-sm text-content-muted">
                         امتیاز ناخالص و تعداد سفارش‌های یکتا برای هر بازه جداگانه محاسبه شده‌اند.
@@ -2116,17 +2081,7 @@ export default async function RewardsPage({
                         </div>
                       </div>
                     </section>
-                  ) : (
-                    <PurchaseTotals label={totalsLabel} summary={result.data.purchaseSummary} />
                   )}
-                  <p className="mt-3 text-sm text-content-muted">
-                    {rule
-                      ? 'این آمار فقط پاداش‌های قاعدهٔ انتخابی را با فیلترهای فعلی در همهٔ صفحه‌ها در بر می‌گیرد.'
-                      : grantedFrom || grantedThrough
-                        ? 'این آمار پاداش‌های دریافتی در بازهٔ انتخابی را در همهٔ صفحه‌ها در بر می‌گیرد.'
-                        : 'این آمار فقط خریدهای تکمیل‌شده با امتیاز ثبت‌شده را در بر می‌گیرد.'}{' '}
-                    هر سفارش با چند پاداش هم فقط یک بار شمرده می‌شود.
-                  </p>
                   {!compared && !rule && (
                     <RuleSubtotals rows={result.data.purchaseSummary.byRule} ruleHref={ruleHref} />
                   )}

@@ -620,6 +620,8 @@ describe('Tehran purchase period comparison', () => {
         purchaseGrant.id,
     ]);
     const section = comparisonSection(html);
+    expect(html).toContain('href="#purchase-periods"');
+    expect(section).toContain('id="purchase-periods"');
     const fields = html.match(/<fieldset[^]*?name="compareThrough"[^]*?<\/fieldset>/)?.[0];
     expect(fields).toMatch(/grid-cols-1[^"]*sm:grid-cols-2/);
     expect(section).toMatch(/grid-cols-1[^"]*lg:grid-cols-2/);
@@ -2863,6 +2865,134 @@ const pendingPurchase = {
   matchedGrantId: null,
 };
 
+describe('personal purchase points overview', () => {
+  const rulesUrl = 'http://gateway.test:3000/v1/rewards/rules';
+  const unknown = 'امکان دریافت امتیاز از تکمیل سفارش خرید مشخص نیست.';
+  const posted = { balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase };
+  const partial = {
+    ...posted,
+    outstandingPurchases: [
+      { ...pendingPurchase, matchedGrantId: purchaseGrant.id, outstandingRuleCount: 1 },
+    ],
+    outstandingSummary: {
+      ...owner,
+      triggerEvent: pendingPurchase.triggerEvent,
+      orderCount: 1,
+      outstandingPoints: 5,
+    },
+  };
+  const rule = {
+    organizationId: owner.organizationId,
+    triggerEvent: pendingPurchase.triggerEvent,
+    status: 'ACTIVE',
+    points: 9876,
+    periodCap: null,
+    periodType: null,
+    validFrom: grant.grantedAt,
+    validTo: null,
+    label: 'private-rule',
+  };
+
+  function overview(session: WebSession): Promise<string> {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    return render({ history: 'purchases', ctx: pageContext(session) });
+  }
+
+  function answerRules(data: unknown, status = 200): void {
+    const fallback = gateway.getMockImplementation();
+    if (!fallback) throw new Error('Missing personal reads');
+    gateway.mockImplementation(async (...args) =>
+      String(args[0]) === rulesUrl ? Response.json(data, { status }) : fallback(...args),
+    );
+  }
+
+  it.each([true, false])(
+    'keeps historical grants and reservations when posting is %s',
+    async (enabled) => {
+      const session = member(['ORGANIZATION_ADMIN']);
+      answer(partial);
+      answerRules({
+        items: [rule],
+        purchasePostingAvailable: enabled,
+        purchaseTriggerAvailable: !enabled,
+        grantsAvailable: !enabled,
+      });
+      const html = await overview(session);
+      expect(html).toContain(
+        enabled
+          ? 'امکان ثبت امتیاز غیرنقدی وجود دارد'
+          : 'حتی با وجود قاعدهٔ معتبر امتیازی ثبت نمی‌شود',
+      );
+      expect(html).toMatch(/ثبت‌شده \(ناخالص\).*?>۱٬۲۰۰<\/dd>/);
+      expect(html).toMatch(/امتیاز رزروشدهٔ ثبت‌نشده.*?>۵<\/dd>/);
+      expect(html).toContain('بدون اعمال فیلترها');
+      expect(html).toContain('>۱٬۲۳۴</dd>');
+      expectNotDisclosed(html, [
+        unknown,
+        '۹٬۸۷۶',
+        'private-rule',
+        'ORG-A',
+        'USR-A',
+        purchaseGrant.id,
+      ]);
+      expect(gateway.mock.calls.map(([url]) => String(url)).sort()).toEqual(
+        [purchasesUrl, rewardsUrl + '/participation', rewardsUrl + '/recognition', rulesUrl].sort(),
+      );
+      for (const [, init] of gateway.mock.calls) {
+        expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+        const headers = new Headers(init.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+        expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+      }
+    },
+  );
+
+  it('does not request rules as a driver or manufacture a net or reserved amount', async () => {
+    answer({
+      ...posted,
+      purchasePostingAvailable: true,
+      compensationPoints: '-9876',
+      netPoints: '-8676',
+    });
+    const html = await overview(member());
+    expect(html).toContain(unknown);
+    expect(html).toContain('اطلاعات رزرو در دسترس نیست.');
+    expect(html).toContain('مقدار کسر امتیاز بابت برگشت در دسترس نیست.');
+    expectNotDisclosed(html, ['۹٬۸۷۶', '۸٬۶۷۶', '9876', '8676', 'امتیاز رزروشدهٔ ثبت‌نشده']);
+    expect(gateway.mock.calls.map(([url]) => String(url))).not.toContain(rulesUrl);
+  });
+
+  it.each([
+    [200, { items: [], grantsAvailable: true, purchaseTriggerAvailable: true }],
+    [200, { items: [], purchasePostingAvailable: 'false' }],
+    [200, { items: [{ ...rule, organizationId: 'ORG-B' }], purchasePostingAvailable: true }],
+    [403, { items: [], purchasePostingAvailable: true }],
+    [503, { items: [], purchasePostingAvailable: false }],
+  ] as const)(
+    'retains verified history without trusted posting evidence (%s, case %#)',
+    async (status, data) => {
+      answer(partial);
+      answerRules(data, status);
+      const html = await overview(member(['UNION_ADMIN']));
+      expect(html).toContain(unknown);
+      expect(html).toContain('>۱٬۲۰۰</dd>');
+      expect(html).toContain('>۵</dd>');
+      expectNotDisclosed(html, ['ORG-B', '۹٬۸۷۶', 'private-rule']);
+    },
+  );
+
+  it.each([{ organizationId: 'ORG-B' }, { userId: 'USR-B' }])(
+    'rejects foreign reservations before reading rules (%#)',
+    async (foreign) => {
+      answer({ ...partial, outstandingSummary: { ...partial.outstandingSummary, ...foreign } });
+      const html = await overview(member(['ORGANIZATION_ADMIN']));
+      expect(html).toContain('دریافت امتیازها ممکن نشد');
+      expectNotDisclosed(html, ['وضعیت امتیاز خرید', '۱٬۲۳۴', '۱٬۲۰۰', 'ORG-B', 'USR-B']);
+      expect(gateway.mock.calls.map(([url]) => String(url))).not.toContain(rulesUrl);
+    },
+  );
+});
+
 it('keeps six purchases in the summary across pages, partial posting and replay', async () => {
   const query = { ctx: pageContext(member()), history: 'purchases' };
   const rows = Array.from({ length: 6 }, (_, i) => ({
@@ -3693,6 +3823,7 @@ describe('selected purchase reversal recheck', () => {
     for (const html of [changed, unchanged, sibling]) {
       expect(html).toContain('برگشت کل مبلغ تسویه ثبت شده است.');
       expect(html).toContain('این وضعیت به معنی کسر امتیاز نیست.');
+      expect(html).toContain('مقدار کسر امتیاز بابت برگشت در دسترس نیست.');
       expect(html).toMatch(/جمع ناخالص امتیازهای این خرید.*>۱٬۲۰۰ امتیاز</);
       expect(html).toContain('>۱٬۲۳۴</dd>');
       expectNotDisclosed(html, [id, 'APPLIED', 'PENDING', 'private-']);
