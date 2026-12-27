@@ -2532,6 +2532,38 @@ describe('posted transaction pages', () => {
     expect(creditReads()).toEqual([]);
   });
 
+  it.each([topUp.id, 'TXN_00000000000000000000000001'])(
+    'forwards a standalone transaction cursor %s only in its original page context',
+    async (cursor) => {
+      const link = { cursor, ctx: pageContext(session()) };
+      transactionListResponse = undefined;
+      items = [];
+      const original = await render(link);
+      expect(cursors()).toEqual([cursor]);
+      expect(original).toContain('در این صفحه تراکنشی نیست');
+      expect(original).not.toContain(restarted);
+      expectReadOnlyRequests();
+
+      const foreign = session('ORG-B');
+      jest.mocked(currentSession).mockResolvedValue(foreign);
+      requests = [];
+      const switched = await render(link);
+      expect(cursors()).toEqual([null]);
+      expect(switched).toContain('هیچ تراکنشی ثبت نشده');
+      expect(switched).not.toContain(cursor);
+      expectReadOnlyRequests(requests, foreign);
+    },
+  );
+
+  it('restarts a malformed standalone transaction cursor even in the matching context', async () => {
+    const cursor = 'CURSOR_OF_A';
+    const html = await render({ cursor, ctx: pageContext(session()) });
+    expect(cursors()).toEqual([null]);
+    expect(html).toContain(restarted);
+    expect(html).not.toContain(cursor);
+    expectReadOnlyRequests();
+  });
+
   it('does not reissue a deep link cursor rejected by the scoped transaction service', async () => {
     transactionListResponse = () => new Response(null, { status: 400 });
     const html = await render({ ...query(), cursor: 'TXN-FOREIGN' });
