@@ -86,7 +86,7 @@ it.each([
   },
 );
 
-it('checks a lost requeue response without resubmitting the command, even after an inconclusive check', async () => {
+it('automatically checks a lost requeue response and offers only reads after an inconclusive check', async () => {
   const submissionId = 'original-submission';
   const recordedAt = '2026-02-01T10:01:00.000Z';
   const reason = 'بررسی دوبارهٔ تراکنش';
@@ -109,14 +109,18 @@ it('checks a lost requeue response without resubmitting the command, even after 
   fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(screen.getByRole('button', { name: 'بازگرداندن به صف بررسی' }));
 
-  fireEvent.click(await screen.findByRole('button', check));
   await screen.findByText(/نتیجه همچنان نامشخص است/);
+  expect(submit).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole('status')).toBeNull();
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.queryByRole('button', { name: /ارسال دوبارهٔ همین درخواست/ })).toBeNull();
+  expect(screen.queryByRole('button', followUp)).toBeNull();
   expect(screen.getByRole('textbox').hasAttribute('readonly')).toBe(true);
   fireEvent.click(screen.getByRole('button', check));
   const receipt = await screen.findByRole('status');
   expect(receipt.querySelector('time')?.dateTime).toBe(recordedAt);
   expect(receipt.textContent).toContain('این به معنی تکمیل بازپرداخت نیست');
+  expect(refreshRequeueStatus).not.toHaveBeenCalled();
   expect(screen.queryByRole('button', check)).toBeNull();
   const doneAt = '2026-02-01T10:06:00.000Z';
   const refresh = jest.mocked(refreshRequeueStatus);
@@ -142,6 +146,61 @@ it('checks a lost requeue response without resubmitting the command, even after 
     });
   }
 });
+
+it.each(['recorded', 'disconnected'])(
+  'keeps the original unconfirmed requeue through an automatic case read (%s)',
+  async (firstRead) => {
+    const submissionId = 'original-submission';
+    const lost = { kind: 'UNCONFIRMED', correlationId: 'original', submissionId } as const;
+    const reason = 'بررسی دوباره\nپس از اختلال';
+    const submit = jest.mocked(submitRequeue);
+    submit.mockResolvedValueOnce(lost);
+    if (firstRead === 'disconnected') submit.mockRejectedValueOnce(new Error('private-error'));
+    submit.mockResolvedValueOnce({
+      kind: 'REQUEUE_RECORDED',
+      recordedAt: '2026-02-01T10:01:00.000Z',
+      statusTicket: 'recovered',
+    });
+    render(
+      <ReconciliationForm
+        operation="requeue"
+        csrfToken="form-token"
+        ticket="original-ticket"
+        submissionId={submissionId}
+      />,
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'بازگرداندن به صف بررسی' }));
+
+    if (firstRead === 'disconnected') {
+      const alert = await screen.findByRole('alert');
+      expect(alert.textContent).toContain('نتیجه همچنان نامشخص است');
+      expect(alert.textContent).not.toContain('private-error');
+      expect(submit).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('status')).toBeNull();
+      expect(screen.getAllByRole('button')).toHaveLength(1);
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی وضعیت بدون ارسال دوباره' }));
+    }
+    const receipt = await screen.findByRole('status');
+    expect(receipt.textContent).toContain('با همین دلیل ثبت شده است');
+    expect(receipt.textContent).toContain('این به معنی تکمیل بازپرداخت نیست');
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(submit).toHaveBeenCalledTimes(firstRead === 'disconnected' ? 3 : 2);
+    expect(submit.mock.calls[0]?.[1].get('confirm')).toBe('requeue');
+    for (const [previous, form] of submit.mock.calls.slice(1)) {
+      expect(previous).toMatchObject(lost);
+      expect(Object.fromEntries(form)).toEqual({
+        checkRequeue: '1',
+        [CSRF_FIELD]: 'form-token',
+        [SUBMISSION_FIELD]: submissionId,
+        ticket: 'original-ticket',
+        reason,
+      });
+    }
+    expect(refreshRequeueStatus).not.toHaveBeenCalled();
+  },
+);
 
 it('keeps the receipt through retries, a verified reversal and failed reads without resubmitting', async () => {
   const reason = 'بررسی دوبارهٔ تراکنش';

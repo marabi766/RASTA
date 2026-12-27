@@ -44,7 +44,7 @@ function message(state: ReconciliationState, operation: Operation): string {
       if (state.checked && operation !== 'requeue')
         return 'ثبت این درخواست قابل تأیید نبود. نتیجه همچنان نامشخص است. می‌توانید دوباره وضعیت را بررسی کنید.';
       if (state.checked)
-        return 'بررسی سابقه، بازگرداندن به صف را تأیید نکرد. نتیجه همچنان نامشخص است. می‌توانید دوباره وضعیت را بررسی کنید.';
+        return 'ثبت بازگرداندن به صف قابل تأیید نبود. نتیجه همچنان نامشخص است. کمی بعد وضعیت همین پرونده را دوباره بررسی کنید یا صف را تازه کنید.';
       if (operation === 'requeue')
         return 'نتیجهٔ درخواست مشخص نیست. می‌توانید بدون ارسال دوباره، سابقهٔ همین پرونده را بررسی کنید.';
       return 'نتیجهٔ درخواست مشخص نیست. وضعیت را بررسی کنید. اگر لازم بود، همین درخواست را با همان دلیل دوباره بفرستید.';
@@ -143,22 +143,8 @@ export function ReconciliationForm({
   const [outcome, setOutcome] = useState('');
   const [evidence, setEvidence] = useState('');
   const [reason, setReason] = useState('');
-  const [state, send, busy] = useActionState<ReconciliationState, FormData>(
-    async (previous, form) => {
-      try {
-        return await submit(previous, form);
-      } catch {
-        // The browser may also lose the server action's answer after dispatch.
-        return previous.kind === 'UNCONFIRMED'
-          ? { ...previous, checked: form.has('checkRequeue') || form.has('checkResolution') }
-          : { kind: 'UNCONFIRMED', correlationId: '-', submissionId };
-      }
-    },
-    { kind: 'IDLE' },
-  );
-  const retry = state.kind === 'UNCONFIRMED';
-  const canSend = state.kind === 'IDLE' || state.kind === 'INVALID' || retry;
-  function checkStatus(): void {
+
+  function statusForm(): FormData {
     const form = new FormData();
     form.set(operation === 'requeue' ? 'checkRequeue' : 'checkResolution', '1');
     if (proposing) {
@@ -169,8 +155,50 @@ export function ReconciliationForm({
     form.set(SUBMISSION_FIELD, submissionId);
     form.set('ticket', ticket);
     form.set('reason', reason);
-    startTransition(() => send(form));
+    return form;
   }
+
+  async function submitOnce(
+    previous: ReconciliationState,
+    form: FormData,
+  ): Promise<ReconciliationState> {
+    try {
+      return await submit(previous, form);
+    } catch {
+      // The browser may also lose the server action's answer after dispatch.
+      return previous.kind === 'UNCONFIRMED'
+        ? { ...previous, checked: form.has('checkRequeue') || form.has('checkResolution') }
+        : { kind: 'UNCONFIRMED', correlationId: '-', submissionId };
+    }
+  }
+
+  const [state, send, busy] = useActionState<ReconciliationState, FormData>(
+    async (previous, form) => {
+      if (
+        operation === 'requeue' &&
+        (previous.kind === 'REQUEUE_RECORDED' || previous.kind === 'CONFIRMED')
+      )
+        return previous;
+      const result = await submitOnce(previous, form);
+      // Check once on the transition into uncertainty. Further reads are explicit.
+      if (
+        operation === 'requeue' &&
+        previous.kind !== 'UNCONFIRMED' &&
+        result.kind === 'UNCONFIRMED'
+      )
+        return submitOnce(result, statusForm());
+      return result;
+    },
+    { kind: 'IDLE' },
+  );
+  const retry = state.kind === 'UNCONFIRMED';
+  const showForm = state.kind === 'IDLE' || state.kind === 'INVALID' || retry;
+  const canConfirm = !retry || operation !== 'requeue';
+
+  function checkStatus(): void {
+    startTransition(() => send(statusForm()));
+  }
+
   return (
     <div dir="rtl" className="mt-4 space-y-3 border-t border-border pt-4 text-sm">
       {state.kind !== 'IDLE' && (
@@ -203,7 +231,7 @@ export function ReconciliationForm({
         state.statusTicket && (
           <RequeueFollowUp csrfToken={csrfToken} statusTicket={state.statusTicket} />
         )}
-      {canSend && (
+      {showForm && (
         <form action={send} className="space-y-3" aria-label={label}>
           <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
           <input type="hidden" name="ticket" value={ticket} />
@@ -278,25 +306,33 @@ export function ReconciliationForm({
               />
             )}
           </Field>
-          <label className="flex items-start gap-2" htmlFor={confirmId} id={confirmId + '-label'}>
-            <input
-              id={confirmId}
-              aria-labelledby={confirmId + '-label'}
-              type="checkbox"
-              name="confirm"
-              value={operation}
-              required
-              disabled={busy}
-            />
-            {proposing
-              ? 'تأیید می‌کنم که فقط پیشنهاد بررسی بازپرداخت شبیه‌سازی‌شده ثبت شود. تصمیم نهایی با بررسی‌کنندهٔ دیگری است.'
-              : rejecting
-                ? 'تأیید می‌کنم که فقط این پیشنهاد رد شود. وجهی جابه‌جا نمی‌شود و وضعیت مسدودی تغییر نمی‌کند.'
-                : 'تأیید می‌کنم که تعداد تلاش‌ها صفر شود و وضعیت این بازپرداخت دوباره از ارائه‌دهنده پرسیده شود.'}
-          </label>
-          <Button type="submit" disabled={busy}>
-            {busy ? 'در حال پردازش…' : retry ? 'ارسال دوبارهٔ همین درخواست' : label}
-          </Button>
+          {canConfirm && (
+            <>
+              <label
+                className="flex items-start gap-2"
+                htmlFor={confirmId}
+                id={confirmId + '-label'}
+              >
+                <input
+                  id={confirmId}
+                  aria-labelledby={confirmId + '-label'}
+                  type="checkbox"
+                  name="confirm"
+                  value={operation}
+                  required
+                  disabled={busy}
+                />
+                {proposing
+                  ? 'تأیید می‌کنم که فقط پیشنهاد بررسی بازپرداخت شبیه‌سازی‌شده ثبت شود. تصمیم نهایی با بررسی‌کنندهٔ دیگری است.'
+                  : rejecting
+                    ? 'تأیید می‌کنم که فقط این پیشنهاد رد شود. وجهی جابه‌جا نمی‌شود و وضعیت مسدودی تغییر نمی‌کند.'
+                    : 'تأیید می‌کنم که تعداد تلاش‌ها صفر شود و وضعیت این بازپرداخت دوباره از ارائه‌دهنده پرسیده شود.'}
+              </label>
+              <Button type="submit" disabled={busy}>
+                {busy ? 'در حال پردازش…' : retry ? 'ارسال دوبارهٔ همین درخواست' : label}
+              </Button>
+            </>
+          )}
         </form>
       )}
     </div>
