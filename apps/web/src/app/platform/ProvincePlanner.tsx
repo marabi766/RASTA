@@ -1,7 +1,15 @@
 'use client';
 
-import { Check, Download, Layers3, RotateCcw, Settings2 } from 'lucide-react';
-import { useId, useState, type ReactElement, type ReactNode } from 'react';
+import { Check, Download, FileSearch, Layers3, RotateCcw, Settings2 } from 'lucide-react';
+import {
+  useId,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
+import { z } from 'zod';
 import type { ProvinceModule } from '@rasta/config';
 
 import { toPersianDigits } from '@/lib/format';
@@ -19,10 +27,70 @@ function count(value: number): string {
   return toPersianDigits(String(value));
 }
 
-function dependencies(
+// Match the exact download accepted by scripts/province-change-plan.mjs.
+const PLAN_FORMAT = 'province-change-v1';
+const MAX_PLAN_BYTES = 4096;
+
+function encodePlan(source: string, selected: ReadonlySet<ProvinceModule>): string {
+  return JSON.stringify({ format: PLAN_FORMAT, source, modules: [...selected].sort() });
+}
+
+const reviewMessages = {
+  reading: 'در حال بررسی فایل طرح…',
+  size: 'یک فایل غیرخالی با حجم حداکثر ' + count(MAX_PLAN_BYTES) + ' بایت انتخاب کنید.',
+  invalid: 'فایل طرح معتبر نیست. فایل اصلی دریافت‌شده از این صفحه را بدون ویرایش انتخاب کنید.',
+  unreadable: 'خواندن فایل ممکن نشد. دوباره انتخاب کنید.',
+  stale: 'طرح با نمایهٔ فعلی این استان هم‌خوان نیست. طرح تازه‌ای از همین صفحه دریافت کنید.',
+  incomplete: 'پیش‌نیازهای ماژول‌های این طرح کامل نیست. طرح را دوباره تنظیم کنید.',
+  unchanged: 'ماژول‌های این طرح با وضعیت فعلی یکسان است.',
+};
+type Review = keyof typeof reviewMessages | ReadonlySet<ProvinceModule>;
+
+async function inspectPlan(
+  file: File,
+  source: string,
+  options: readonly ModuleOption[],
+): Promise<Review> {
+  if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_PLAN_BYTES)
+    return 'size';
+  let raw: string;
+  try {
+    raw = await file.text();
+  } catch {
+    return 'unreadable';
+  }
+  if (raw.length > MAX_PLAN_BYTES || new TextEncoder().encode(raw).length > MAX_PLAN_BYTES)
+    return 'size';
+  const schema = z.strictObject({
+    format: z.literal(PLAN_FORMAT),
+    source: z.string().regex(/^[a-f0-9]{64}$/),
+    modules: z
+      .array(z.enum(options.map((item) => item.id)))
+      .min(1)
+      .max(options.length),
+  });
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return 'invalid';
+  }
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) return 'invalid';
+  const selected = new Set(parsed.data.modules);
+  // Re-encoding the set also rejects duplicate fields, repeated IDs and noncanonical order.
+  if (raw.trim() !== encodePlan(parsed.data.source, selected)) return 'invalid';
+  if (parsed.data.source !== source) return 'stale';
+  const plan = compare(options, selected);
+  if (!plan.valid) return 'incomplete';
+  if (!plan.changed) return 'unchanged';
+  return selected;
+}
+
+function dependencyClosure(
   options: readonly ModuleOption[],
   selected: ReadonlySet<ProvinceModule>,
-): ModuleOption[] {
+): ReadonlySet<ProvinceModule> {
   const closure = new Set(selected);
   let previous = 0;
   while (previous !== closure.size) {
@@ -31,7 +99,7 @@ function dependencies(
       if (closure.has(item.id)) for (const dep of item.requires) closure.add(dep);
     }
   }
-  return options.filter((x) => closure.has(x.id) && !selected.has(x.id));
+  return closure;
 }
 
 function serviceNames(items: readonly ModuleOption[]): Set<string> {
@@ -48,6 +116,51 @@ function changes(title: string, items: readonly string[]): ReactElement | null {
   );
 }
 
+function compare(options: readonly ModuleOption[], selected: ReadonlySet<ProvinceModule>) {
+  const current = options.filter((item) => item.selected);
+  const proposed = options.filter((item) => selected.has(item.id));
+  const currentServices = serviceNames(current);
+  const nextServices = serviceNames(proposed);
+  const added = proposed.filter((x) => !x.selected).map((x) => x.label);
+  const removed = current.filter((x) => !selected.has(x.id)).map((x) => x.label);
+  const closure = dependencyClosure(options, selected);
+  return {
+    added,
+    removed,
+    missing: options.filter((x) => closure.has(x.id) && !selected.has(x.id)),
+    valid: closure.size === selected.size && selected.size > 0,
+    changed: added.length + removed.length > 0,
+    nextServices,
+    newServices: [...nextServices].filter((label) => !currentServices.has(label)),
+    retiredServices: [...currentServices].filter((label) => !nextServices.has(label)),
+  };
+}
+
+function PlanImpact({ plan }: { plan: ReturnType<typeof compare> }): ReactElement {
+  const { added, removed, valid, changed, nextServices, newServices, retiredServices } = plan;
+  return (
+    <>
+      <dl>
+        {changes('فعال‌سازی', added)}
+        {changes('غیرفعال‌سازی', removed)}
+        {valid && changes('سرویس‌های موردنیاز جدید', newServices)}
+        {valid && changes('سرویس‌هایی که دیگر لازم نیستند', retiredServices)}
+      </dl>
+      {valid && changed && !newServices.length && !retiredServices.length && (
+        <p className="pb-3 text-sm text-content-muted">سرویس‌های موردنیاز تغییری نمی‌کنند.</p>
+      )}
+      {valid && (
+        <details className="border-t border-border py-3 text-sm">
+          <summary className="cursor-pointer py-1 font-medium text-content focus-visible:outline-focus">
+            سرویس‌های موردنیاز ({count(nextServices.size)})
+          </summary>
+          <p className="mt-2 leading-7 text-content-muted">{[...nextServices].join('، ')}</p>
+        </details>
+      )}
+    </>
+  );
+}
+
 /** A local draft; neither this view nor its export changes runtime configuration. */
 export function ProvincePlanner({
   options,
@@ -60,32 +173,51 @@ export function ProvincePlanner({
 }): ReactElement {
   const [open, setOpen] = useState(false);
   const current = options.filter((item) => item.selected);
-  const currentServices = serviceNames(current);
-  const [selected, setSelected] = useState(() => new Set(current.map((item) => item.id)));
+  const [selected, setSelected] = useState<ReadonlySet<ProvinceModule>>(
+    () => new Set(current.map((item) => item.id)),
+  );
+  const [review, setReview] = useState<Review | null>(null);
+  const candidate = typeof review === 'string' ? null : review;
+  const readId = useRef(0);
+  const picker = useRef<HTMLInputElement>(null);
+  const preview = useRef<HTMLElement>(null);
   const panelId = useId();
   const helpId = useId();
-  const missing = dependencies(options, selected);
-  const proposed = options.filter((item) => selected.has(item.id));
-  const added = proposed.filter((x) => !x.selected).map((x) => x.label);
-  const removed = current.filter((x) => !selected.has(x.id)).map((x) => x.label);
-  const nextServices = serviceNames(proposed);
-  const changed = added.length + removed.length > 0;
-  const valid = missing.length === 0 && selected.size > 0;
-  const proposal =
-    valid && changed
-      ? JSON.stringify({
-          format: 'province-change-v1',
-          source,
-          modules: [...selected].sort(),
-        })
-      : null;
+  const plan = compare(options, selected);
+  const { missing, nextServices, changed, valid } = plan;
+  const proposal = valid && changed ? encodePlan(source, selected) : null;
+
+  function clearReview(): void {
+    readId.current++;
+    setReview(null);
+  }
+
+  async function selectFile(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const id = ++readId.current;
+    const { files } = event.currentTarget;
+    const file = files?.length === 1 ? files[0] : undefined;
+    event.currentTarget.value = '';
+    if (!file) {
+      setReview('size');
+      return;
+    }
+    setReview('reading');
+    const result = await inspectPlan(file, source, options);
+    if (readId.current === id) setReview(result);
+  }
+
   const summary = !selected.size
     ? 'دست‌کم یک ماژول را انتخاب کنید.'
     : missing.length
       ? 'برای تکمیل پیش‌نیازها، ' + missing.map((x) => x.label).join(' و ') + ' را هم انتخاب کنید.'
-      : !changed
-        ? 'انتخاب شما با وضعیت فعلی یکسان است.'
-        : count(selected.size) + ' ماژول و ' + count(nextServices.size) + ' سرویس در طرح پیشنهادی';
+      : !valid
+        ? 'یکی از پیش‌نیازها در فهرست ماژول‌ها موجود نیست.'
+        : !changed
+          ? 'انتخاب شما با وضعیت فعلی یکسان است.'
+          : count(selected.size) +
+            ' ماژول و ' +
+            count(nextServices.size) +
+            ' سرویس در طرح پیشنهادی';
   return (
     <Section
       headingId="province-configuration"
@@ -98,7 +230,10 @@ export function ProvincePlanner({
           tone="secondary"
           aria-expanded={open}
           aria-controls={panelId}
-          onClick={() => setOpen(!open)}
+          onClick={() => {
+            clearReview();
+            setOpen(!open);
+          }}
         >
           <Settings2 size={17} aria-hidden />
           {open ? 'نمایش وضعیت فعلی' : 'بررسی تغییر ماژول‌ها'}
@@ -110,6 +245,80 @@ export function ProvincePlanner({
           <div className="space-y-5">{children}</div>
         ) : (
           <div className="grid min-w-0 items-start gap-5 lg:grid-cols-summary-detail" dir="rtl">
+            <section
+              aria-label="بررسی فایل طرح"
+              className="min-w-0 rounded-lg border border-border p-4 lg:col-span-2"
+            >
+              <div className="flex flex-wrap items-center gap-3">
+                <label
+                  htmlFor={panelId + '-file'}
+                  className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus"
+                >
+                  <FileSearch size={17} aria-hidden />
+                  <span id={panelId + '-file-label'}>انتخاب فایل طرح</span>
+                  <input
+                    ref={picker}
+                    id={panelId + '-file'}
+                    className="sr-only"
+                    type="file"
+                    accept=".json,application/json"
+                    aria-labelledby={panelId + '-file-label'}
+                    aria-describedby={panelId + '-file-help'}
+                    onChange={selectFile}
+                  />
+                </label>
+                <p id={panelId + '-file-help'} className="text-sm leading-6 text-content-muted">
+                  فایل JSON طرح (حداکثر {count(MAX_PLAN_BYTES)} بایت) فقط در این مرورگر بررسی می‌شود
+                  و به سرور فرستاده نمی‌شود.
+                </p>
+              </div>
+              {typeof review === 'string' && (
+                <p
+                  role={review === 'reading' ? 'status' : 'alert'}
+                  className="mt-3 text-sm leading-7 text-content"
+                >
+                  {reviewMessages[review]}
+                </p>
+              )}
+              {candidate && (
+                <div className="mt-4">
+                  <p role="status" className="mb-3 font-semibold text-content">
+                    تغییرهای فایل نسبت به وضعیت فعلی
+                  </p>
+                  <PlanImpact plan={compare(options, candidate)} />
+                  <p className="text-sm leading-7 text-content-muted">
+                    هم‌خوانی با نمایهٔ استان، اصالت فایل را تأیید نمی‌کند. پیش‌نمایش این طرح جایگزین
+                    انتخاب‌های شما می‌شود و تنظیمات فعال استان را تغییر نمی‌دهد.
+                  </p>
+                </div>
+              )}
+              {review !== null && (
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {candidate && (
+                    <Button
+                      type="button"
+                      onClick={() => {
+                        setSelected(candidate);
+                        clearReview();
+                        preview.current?.focus();
+                      }}
+                    >
+                      پیش‌نمایش طرح فایل
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    tone="quiet"
+                    onClick={() => {
+                      clearReview();
+                      picker.current?.focus();
+                    }}
+                  >
+                    کنار گذاشتن فایل
+                  </Button>
+                </div>
+              )}
+            </section>
             <fieldset className="min-w-0" aria-describedby={helpId}>
               <legend className="font-semibold text-content">ماژول‌های پیشنهادی</legend>
               <p className="mb-3 mt-1 text-sm leading-6 text-content-muted" id={helpId}>
@@ -172,14 +381,19 @@ export function ProvincePlanner({
                 className="mt-2"
                 type="button"
                 tone="quiet"
-                disabled={!changed}
-                onClick={() => setSelected(new Set(current.map((item) => item.id)))}
+                disabled={!changed && review === null}
+                onClick={() => {
+                  clearReview();
+                  setSelected(new Set(current.map((item) => item.id)));
+                }}
               >
                 <RotateCcw size={16} aria-hidden />
                 بازنشانی انتخاب‌ها
               </Button>
             </fieldset>
             <section
+              ref={preview}
+              tabIndex={-1}
               aria-label="مقایسه با وضعیت فعلی"
               className="min-w-0 rounded-lg bg-surface-sunken p-4 sm:p-5"
             >
@@ -201,30 +415,7 @@ export function ProvincePlanner({
                   افزودن پیش‌نیازها
                 </Button>
               )}
-              <dl>
-                {changes('فعال‌سازی', added)}
-                {changes('غیرفعال‌سازی', removed)}
-                {valid &&
-                  changes(
-                    'سرویس‌های موردنیاز جدید',
-                    [...nextServices].filter((label) => !currentServices.has(label)),
-                  )}
-                {valid &&
-                  changes(
-                    'سرویس‌هایی که دیگر لازم نیستند',
-                    [...currentServices].filter((label) => !nextServices.has(label)),
-                  )}
-              </dl>
-              {valid && (
-                <details className="border-t border-border py-3 text-sm">
-                  <summary className="cursor-pointer py-1 font-medium text-content focus-visible:outline-focus">
-                    سرویس‌های موردنیاز ({count(nextServices.size)})
-                  </summary>
-                  <p className="mt-2 leading-7 text-content-muted">
-                    {[...nextServices].join('، ')}
-                  </p>
-                </details>
-              )}
+              <PlanImpact plan={plan} />
               {proposal && (
                 <div className="space-y-3 border-t border-border pt-3">
                   <p className="flex items-center gap-2 text-sm text-accent-on-surface">
