@@ -10,13 +10,15 @@
  * request with no usable session is `NO_SESSION`. Before, all of them said
  * "your session has ended" — a login that may come back, told to sign in again.
  *
- * Each action is called with its own arguments padded by placeholders: the
- * session is the first gate, so nothing after it runs either way.
+ * Some private reads validate their request before looking up the session.
+ * Require the cookie lookup so a parse failure cannot pass as a refusal.
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+import { SESSION_COOKIE } from '@/server/session';
 
 import { DIRECT_REFUSALS, directFormArgs, REQUEUE_STATUS } from './test/direct-form-actions';
 import {
@@ -31,6 +33,7 @@ import {
 } from './test/server-action-discovery';
 
 let forwarded = new Headers();
+const readCookie = jest.fn(() => undefined);
 
 // The quotation action seals the form before its session lookup.
 jest.mock('@/server/env', () => ({
@@ -39,7 +42,7 @@ jest.mock('@/server/env', () => ({
 }));
 jest.mock('next/headers', () => ({
   headers: async () => forwarded,
-  cookies: async () => ({ get: () => undefined }),
+  cookies: async () => ({ get: readCookie }),
 }));
 jest.mock('next/navigation', () => ({
   redirect: (url: string) => {
@@ -114,7 +117,7 @@ const NO_SESSION_READS = new Map<string, unknown>([
       'apps/web/src/app/procurement/discovery/[id]/evaluation-actions.ts',
       'checkFinalization',
     ),
-    { kind: 'UNCONFIRMED', correlationId: '-', status: 'UNAVAILABLE' },
+    { kind: 'UNCONFIRMED', correlationId: 'test-finalization', status: 'UNAVAILABLE' },
   ],
   [
     actionKey(
@@ -204,29 +207,87 @@ const REDIRECT_CASES = EXPORTS.filter(
 ).map(({ key, label, value }) => ({ key, label, action: value as Action }));
 
 /** Only stateful actions receive a previous state between their ids and the form. */
-async function call(key: string, action: Action): Promise<unknown> {
+function actionArgs(key: string, action: Action): unknown[] {
   const form = new FormData();
+  const direct = directFormArgs(key, form);
+  if (direct) return direct;
+  if (action.length === 1) return [form];
   const ids = Array.from({ length: Math.max(0, action.length - 2) }, (_, i) => `ID_${i + 1}`);
   const previous =
     action ===
     ACTIONS['apps/web/src/app/procurement/discovery/[id]/quotation-actions.ts']?.submitQuotation
       ? null
       : { kind: 'IDLE' };
-  const args = directFormArgs(key, form) ?? [...ids, previous, form];
+  return [...ids, previous, form];
+}
+
+async function withoutDispatch(action: Action, args: unknown[]): Promise<unknown> {
   const network = jest
     .spyOn(globalThis, 'fetch')
     .mockRejectedValue(new Error('unexpected dispatch'));
   try {
-    const result = await (action as (...args: unknown[]) => Promise<unknown>)(...args);
-    expect(network).not.toHaveBeenCalled();
-    return result;
+    return await (action as (...args: unknown[]) => Promise<unknown>)(...args);
   } finally {
+    const calls = network.mock.calls;
     network.mockRestore();
+    expect(calls).toHaveLength(0);
+  }
+}
+
+async function call(key: string, action: Action, args = actionArgs(key, action)): Promise<unknown> {
+  try {
+    return await withoutDispatch(action, args);
+  } finally {
+    expect(readCookie).toHaveBeenCalledWith(SESSION_COOKIE);
   }
 }
 
 beforeEach(() => {
+  readCookie.mockClear();
   forwarded = new Headers();
+});
+
+// These malformed requests return the same private result as the valid calls
+// above. Keep this early return separate from the missing-session assertions.
+const DISCOVERY = 'apps/web/src/app/procurement/discovery';
+it.each([
+  [`${DISCOVERY}/[id]/cancel-actions.ts`, 'checkRfqCancel'],
+  [`${DISCOVERY}/aggregations/[id]/issue-actions.ts`, 'checkRfqIssue'],
+  [`${DISCOVERY}/quotation-status-actions.ts`, 'checkQuotationStatus'],
+] as const)('%s %s rejects a previous state in place of its request', async (route, name) => {
+  const action = ACTIONS[route]?.[name] as Action;
+  expect(await withoutDispatch(action, [{ kind: 'IDLE' }, new FormData()])).toEqual(
+    NO_SESSION_READS.get(actionKey(route, name)),
+  );
+  expect(readCookie).not.toHaveBeenCalled();
+});
+
+it.each(['NO_SESSION', 'SESSION_UNAVAILABLE'] as const)(
+  'a held quotation stays unconfirmed when the receipt check returns %s',
+  async (reason) => {
+    if (reason === 'SESSION_UNAVAILABLE') forwarded.set(SESSION_STATE_HEADER, REFRESH_UNAVAILABLE);
+    const route = `${DISCOVERY}/[id]/quotation-actions.ts`;
+    const key = actionKey(route, 'checkQuotationReceipt');
+    const action = ACTIONS[route]?.checkQuotationReceipt as Action;
+    const held = { kind: 'UNCONFIRMED', correlationId: 'COR-TEST-1' };
+    expect(await call(key, action, [held, ...actionArgs(key, action)])).toEqual({
+      ...held,
+      check: { kind: 'REFUSED', reason },
+    });
+  },
+);
+
+it('keeps an invalid finalization reference private when the session is missing', async () => {
+  const route = `${DISCOVERY}/[id]/evaluation-actions.ts`;
+  const action = ACTIONS[route]?.checkFinalization as Action;
+  const held = { kind: 'UNCONFIRMED', correlationId: 'invalid reference' };
+  expect(await call(actionKey(route, 'checkFinalization'), action, [held, new FormData()])).toEqual(
+    {
+      kind: 'UNCONFIRMED',
+      correlationId: '-',
+      status: 'UNAVAILABLE',
+    },
+  );
 });
 
 it('finds the server-action modules', () => {
@@ -465,16 +526,23 @@ it('covers every exported action through a refusal, a private read or a redirect
 describe.each(REDIRECT_CASES)('$label', ({ key, action }) => {
   it('a request with no session is sent to sign in', async () => {
     const entry = NO_SESSION_REDIRECTS.get(key);
-    const thrown = await (action as (...args: unknown[]) => Promise<unknown>)(
-      ...(entry?.args() ?? []),
-    ).then(
-      () => undefined,
-      (error: unknown) => error,
-    );
     // Exact message: `toThrow(string)` would also accept a longer URL.
-    expect((thrown as Error | undefined)?.message).toBe(`NEXT_REDIRECT:${entry?.to}`);
+    await expect(call(key, action, entry?.args())).rejects.toEqual(
+      new Error(`NEXT_REDIRECT:${entry?.to}`),
+    );
   });
 });
+
+it.each(['statement', 'breakdown'] as const)(
+  'the %s lookup redirects to sign in without returning purchase details',
+  async (intent) => {
+    const route = 'apps/web/src/app/rewards/actions.ts';
+    const action = ACTIONS[route]?.findPurchasePoints as Action;
+    await expect(
+      call(actionKey(route, 'findPurchasePoints'), action, [new FormData(), intent]),
+    ).rejects.toEqual(new Error('NEXT_REDIRECT:/login?returnTo=/rewards'));
+  },
+);
 
 describe.each(CASES)('$label', ({ key, action }) => {
   it('a request middleware marked "refresh unavailable": SESSION_UNAVAILABLE, not ended', async () => {

@@ -163,6 +163,29 @@ describe('the guard fails where it must', () => {
     expect(rules(COMPLIANT)).toEqual([]);
   });
 
+  it('follows the owner of Link in a fenced order form', () => {
+    const withLink = (source: string): string =>
+      edit(
+        [
+          'export function ThingForm()',
+          `import Link from '${source}';\nexport function ThingForm()`,
+        ],
+        [
+          'return <button onClick={() => clearThing()} />;',
+          'return <Link href="/orders">سفارش‌ها</Link>;',
+        ],
+      );
+    expect(rules(withLink('next/link'))).toEqual([]);
+    // Both the fenced form and the app-wide gate check must catch the re-export.
+    expect(
+      rules(withLink('./Link'), {
+        'app/thing/Link.tsx':
+          "export { QuarantineGate as default } from '@/app/UnresolvedQuarantine';",
+      }),
+    ).toEqual(['drawn', 'drawn']);
+    expect(rules(withLink('@/app/UnresolvedQuarantine'))).toEqual(['unresolved']);
+  });
+
   it('a form built on a marker store (a store built on a fencedSlot store) is found too', () => {
     const marker = {
       'lib/thing-marker.ts': `

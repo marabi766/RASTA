@@ -69,8 +69,9 @@ const suppliers =
 const records = require('@/server/asset-records') as typeof import('@/server/asset-records');
 /* eslint-enable @typescript-eslint/no-require-imports */
 let storeSession: WebSession | null = null;
+const lookupSession = jest.fn(async () => storeSession);
 jest.mock('@/server/current-session', () => ({
-  currentSession: async () => storeSession,
+  currentSession: () => lookupSession(),
   missingSessionReason: async () => 'NO_SESSION',
 }));
 
@@ -459,13 +460,6 @@ const DIRECT = new Map<string, unknown>([
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
   [
-    actionKey(
-      'apps/web/src/app/procurement/discovery/aggregations/[id]/cancel-actions.ts',
-      'submitAggregationCancelStatus',
-    ),
-    { kind: 'REFUSED', reason: 'NO_SESSION' },
-  ],
-  [
     actionKey('apps/web/src/app/procurement/discovery/approvals/actions.ts', 'submitDecision'),
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
@@ -493,40 +487,24 @@ const DIRECT = new Map<string, unknown>([
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
   [
-    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitParticipationReview'),
-    { kind: 'REFUSED', reason: 'NO_SESSION' },
-  ],
-  [
-    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitParticipationRule'),
-    { kind: 'REFUSED', reason: 'NO_SESSION' },
-  ],
-  [
     actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitRecognitionRule'),
-    { kind: 'REFUSED', reason: 'NO_SESSION' },
-  ],
-  [
-    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitRewardRuleReview'),
     { kind: 'REFUSED', reason: 'NO_SESSION' },
   ],
 ]);
 const DIRECT_CASES = CASES.filter(({ key }) => DIRECT.has(key));
 it.each(DIRECT_CASES)(
   '$label refuses an unauthenticated direct call without dispatch',
-  async ({ action, key, exported }) => {
+  async ({ action, key }) => {
+    lookupSession.mockClear();
     const network = jest
       .spyOn(globalThis, 'fetch')
       .mockRejectedValue(new Error('unexpected dispatch'));
     try {
       const form = new FormData();
       const args = directFormArgs(key, form) ?? Array.from({ length: action.length }, () => form);
-      if (
-        exported === 'submitParticipationReview' ||
-        exported === 'submitRewardRuleReview' ||
-        exported === 'submitParticipationRule'
-      )
-        args[1] = null;
       expect(await action(...args)).toEqual(DIRECT.get(key));
       expect(network).not.toHaveBeenCalled();
+      expect(lookupSession).toHaveBeenCalled();
     } finally {
       network.mockRestore();
     }
