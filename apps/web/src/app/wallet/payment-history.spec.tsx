@@ -1391,6 +1391,18 @@ it('offers only the owner-bound reference immediately after the top-up response 
   expect(requests.every(({ url }) => !url.href.includes(submissionId))).toBe(true);
 });
 
+it('withholds the intent and proof from the submit result for a different organization', async () => {
+  const foreignReference = (key: string | null): ReturnType<typeof ownerReference> =>
+    ownerReference(key, payment.amountMinor, { organizationId: 'ORG-B' });
+  referenceResponse = (key) => Response.json(foreignReference(key));
+  const { submissionId, state } = await loseTopUpResponse();
+  const serialized = JSON.stringify(state);
+  expect(serialized).not.toContain(exactId);
+  expect(serialized).not.toContain(foreignReference(submissionId).referenceProof);
+  expect(requests.filter(({ url }) => url.pathname === referencePath)).toHaveLength(1);
+  expect(await restoreTopUp(session(), wallet.id)).toMatchObject({ kind: 'HELD', submissionId });
+});
+
 it('does not trust an ID posted back with a duplicate attempt or submit the payment again', async () => {
   const { submissionId, state, form } = await loseTopUpResponse();
   if (state.kind !== 'UNCONFIRMED') throw new Error('expected an unresolved top-up');
@@ -1441,7 +1453,7 @@ it('recovers a delayed reference from the hold and rechecks the exact off-page p
   expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
 });
 
-it('retries a failed held reference by scoped GET until the owner returns a verified ID', async () => {
+it('recovers the same verified intent on repeated reads without resubmitting the held top-up', async () => {
   const before = await prepareHeldWallet();
   const readAt = Date.now();
   const held = await readHeldSnapshot(readAt);
@@ -1470,31 +1482,40 @@ it('retries a failed held reference by scoped GET until the owner returns a veri
     expect(html).not.toMatch(/PRIVATE_CODE|private-reference/);
   }
 
-  referenceResponse = (key) => Response.json(ownerReference(key));
+  const reference = ownerReference(held.submissionId);
+  referenceResponse = () => Response.json(reference);
   const recovered = await render(again);
-  expect(historyTarget(recovered, exactRecheckLabel)).toEqual({
-    ctx,
-    paymentId: exactId,
-    paymentRefresh: 'true',
-  });
-  expect(recovered).not.toContain(retryReference);
-  expect(recovered).not.toContain(failedReference);
-  expect(recovered).not.toContain(ownerReference(held.submissionId).referenceProof);
-  for (const html of [down, malformed, recovered]) {
+  const reloaded = await render(again);
+  for (const html of [recovered, reloaded]) {
+    expect(historyTarget(html, exactRecheckLabel)).toEqual({
+      ctx,
+      paymentId: exactId,
+      paymentRefresh: 'true',
+    });
+    expect(html).not.toContain(retryReference);
+    expect(html).not.toContain(failedReference);
+    expect(html).not.toContain(reference.referenceProof);
+  }
+  for (const html of [down, malformed, recovered, reloaded]) {
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>افزایش موجودی نمایشی<\/button>/);
     expect(html).not.toContain(creditPosted);
   }
   const reads = requests.slice(before);
-  const references = reads.filter(({ url }) => url.pathname === referencePath);
-  expect(references).toHaveLength(3);
-  for (const { init, url } of references) {
-    expect(url.search).toBe('');
-    expect(new Headers(init.headers).get('x-top-up-submission')).toBe(held.submissionId);
+  expect(reads.filter(({ url }) => url.pathname === referencePath)).toHaveLength(4);
+  for (const { init, url } of requests) {
+    const isReference = url.pathname === referencePath;
+    if (isReference) expect(url.search).toBe('');
+    expect(url.href).not.toContain(held.submissionId);
+    expect(new Headers(init.headers).get('x-top-up-submission')).toBe(
+      isReference ? held.submissionId : null,
+    );
   }
   expect(detailReads()).toEqual([]);
   expect(creditReads()).toEqual([]);
   expectReadOnlyRequests(reads);
-  expect(requests.filter(({ init }) => init.method === 'POST')).toHaveLength(1);
+  const writes = requests.filter(({ init }) => init.method === 'POST');
+  expect(writes).toHaveLength(1);
+  expect(new Headers(writes[0]?.init.headers).get('idempotency-key')).toBe(held.submissionId);
   expect(await readHeldSnapshot(readAt)).toEqual(held);
 });
 
