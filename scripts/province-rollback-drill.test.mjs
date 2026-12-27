@@ -189,8 +189,10 @@ function rewardRollback(fault = '') {
     const fault = ${JSON.stringify(fault)};
     const trace = (value) => fs.writeSync(3, value + '\\n');
     const { writeFileSync, renameSync, rmSync, readFileSync } = fs;
-    let backup, pinned, working;
+    let backup, pinned, working, restoredEconomic;
     fs.writeFileSync = (file, data, options) => {
+      if (basename(file) === 'rows.json' && basename(dirname(file)) === 'rasta_economic')
+        restoredEconomic = file;
       if (basename(file) === api.pendingFixtureFile && data.length) {
         if (basename(dirname(file)) === 'retained') {
           backup = file;
@@ -204,7 +206,19 @@ function rewardRollback(fault = '') {
     };
     fs.renameSync = (from, to) => {
       renameSync(from, to);
-      if (basename(to) === 'active.json') trace(JSON.parse(readFileSync(to)).slot);
+      if (basename(to) !== 'active.json') return;
+      const slot = JSON.parse(readFileSync(to)).slot;
+      trace(slot);
+      // Only after journal recovery and reselection, leave the pinned dump,
+      // payment rows and ledger intact and damage a restored purchase detail.
+      if (slot !== 'previous' || !working ||
+          !['missing purchase detail', 'foreign purchase detail'].includes(fault)) return;
+      const data = JSON.parse(readFileSync(restoredEconomic));
+      const [a, b] = data.records;
+      if (fault === 'missing purchase detail') a[5].pop();
+      else a[5][0].organizationId = b[5][0].organizationId;
+      writeFileSync(restoredEconomic, JSON.stringify(data));
+      trace(fault);
     };
     fs.rmSync = (path, options) => {
       if (working && path === dirname(working))
@@ -295,7 +309,19 @@ test('reward rollback resumes only the interrupted compensation and a second reo
     resumed: 1,
   });
   assert.doesNotMatch(run.stdout, /ORG-DRILL|USR-TEST|RWR_|ORD_|amountMinor|\.sqlite|\.province-/i);
+  assert.doesNotMatch(
+    run.stdout,
+    /synthetic-buyer-|order-[01]|event-[01]|rule-[12]|periodKey|subjectUserId/,
+  );
 });
+
+for (const fault of ['missing purchase detail', 'foreign purchase detail']) {
+  test('reward rollback withholds restart on ' + fault + ' after reselection', () => {
+    const { run, steps } = rewardRollback(fault);
+    assertStopped(run, 'recovery verification');
+    assert.deepEqual(steps.slice(-4), ['previous', fault, 'advanced', 'retained']);
+  });
+}
 
 for (const [fault, description, expected] of /** @type {const} */ ([
   [
