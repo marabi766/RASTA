@@ -3379,6 +3379,59 @@ describe('admin requeue', () => {
     expect(onRequeue).toHaveBeenCalledTimes(1);
   });
 
+  it('holds an in-progress requeue under its original identity until a separate history check', async () => {
+    actor = asResolver();
+    const form = await offeredForm();
+    const pending = {
+      kind: 'IN_PROGRESS',
+      submissionId: String(form.get('submission')),
+      correlationId: 'COR-WAIT',
+      retryAfterSeconds: 1,
+      values: { reason: 'private-reason' },
+    } as const;
+    const held = {
+      kind: 'UNCONFIRMED',
+      submissionId: pending.submissionId,
+      correlationId: pending.correlationId,
+    };
+    const before = requests.length;
+    const result = await submitRequeue(pending, form);
+    expect(result).toEqual(held);
+    form.set('submission', 'another-key');
+    expect(await submitRequeue(pending, form)).toEqual(held);
+    expect(await submitRequeue({ ...pending, correlationId: '<private>' }, form)).toEqual({
+      ...held,
+      correlationId: '-',
+    });
+    expect(requests).toHaveLength(before);
+
+    form.set('submission', pending.submissionId);
+    form.delete('confirm');
+    form.set('checkRequeue', '1');
+    detailResponse = recorded;
+    expect(await submitRequeue(result, form)).toMatchObject({
+      kind: 'REQUEUE_RECORDED',
+      submissionId: pending.submissionId,
+      recordedAt: record.createdAt,
+    });
+    expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+      DISCLOSURE,
+      detailPath(0),
+    ]);
+  });
+
+  it('rejects a second confirmation after a requeue receipt without dispatching again', async () => {
+    actor = asResolver();
+    const form = await offeredForm();
+    onRequeue = jest.fn(() => Response.json(receipt));
+    const confirmed = await submitRequeue(idle, form);
+    expect(confirmed.kind).toBe('CONFIRMED');
+    const before = requests.length;
+    expect(await submitRequeue(confirmed, form)).toEqual({ kind: 'STALE' });
+    expect(requests).toHaveLength(before);
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps repeated confirmations read-only when the case is unchanged or denied', async () => {
     actor = asResolver();
     const form = await offeredForm();

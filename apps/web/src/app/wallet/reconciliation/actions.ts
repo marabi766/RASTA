@@ -2,6 +2,7 @@
 
 import { z } from 'zod';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import type { InProgressWriteState } from '@/lib/in-progress-write';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import {
@@ -14,7 +15,7 @@ import {
   type ReconciliationState,
   type RequeueStatus,
 } from '@/server/refund-reconciliation';
-import { keepUnconfirmedWith } from '@/server/unconfirmed-retry';
+import { keepUnconfirmed, keepUnconfirmedWith } from '@/server/unconfirmed-retry';
 
 const reasonSchema = z.string().trim().min(3).max(500);
 
@@ -124,9 +125,16 @@ export async function submitProposal(
 }
 
 export async function submitRequeue(
-  previous: ReconciliationState,
+  previous: ReconciliationState | InProgressWriteState<unknown>,
   form: FormData,
 ): Promise<ReconciliationState> {
+  if (previous.kind === 'IN_PROGRESS') {
+    // Keep only the pending request's identity. The form checks history separately
+    // on entering UNCONFIRMED, so even a matching confirmation must not dispatch.
+    const { correlationId, submissionId } = previous;
+    const held = { kind: 'UNCONFIRMED', correlationId, submissionId } as const;
+    return keepUnconfirmed(held, form, async () => held);
+  }
   if (previous.kind !== 'IDLE' && previous.kind !== 'INVALID' && previous.kind !== 'UNCONFIRMED')
     return { kind: 'STALE' };
   return submit(previous, form, 'requeue');
