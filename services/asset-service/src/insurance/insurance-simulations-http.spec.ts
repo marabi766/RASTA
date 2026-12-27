@@ -8,7 +8,11 @@ import request from 'supertest';
 import { AllExceptionsFilter, getContext, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
 import { expectNotDisclosed } from '@rasta/testing';
-import { attemptDelegate } from '../../test/insurance-attempt-store';
+import {
+  attemptDelegate,
+  recoveryHistory,
+  recoveryHistorySize,
+} from '../../test/insurance-attempt-store';
 import { recordTestContext } from '../../test/record-context';
 import { AssetController } from '../asset/asset.controller';
 import { AssetRepository } from '../asset/asset.repository';
@@ -158,6 +162,15 @@ describe('POST insurance-simulations', () => {
     await start(instance);
   }
 
+  async function seedHistory(
+    endpoint: Parameters<typeof recoveryHistory>[1],
+    prefix?: string,
+  ): Promise<void> {
+    const data = recoveryHistory('org-a', endpoint, prefix);
+    await expect(attempts.createMany({ data })).resolves.toEqual({ count: data.length });
+    jest.mocked(attempts.createMany).mockClear();
+  }
+
   beforeEach(async () => {
     jest.clearAllMocks();
     simulate.mockReset().mockImplementation(recordReply);
@@ -181,6 +194,7 @@ describe('POST insurance-simulations', () => {
         : null,
     );
     attempts = attemptDelegate();
+    jest.spyOn(attempts, 'count');
     jest.spyOn(attempts, 'findMany');
     jest.spyOn(attempts, 'findFirst');
     jest.spyOn(attempts, 'createMany');
@@ -540,6 +554,32 @@ describe('POST insurance-simulations', () => {
       return body;
     }
 
+    it('recovers a unique renewal beyond 1,024 claims without redispatch', async () => {
+      await seedHistory('insurance:renewal:fixture:v1');
+      const body = await loseReceipt();
+      const result = await recover().send(recovery).expect(200);
+      expect(result.body).toEqual({
+        status: 'RECOVERED',
+        reference: expect.stringMatching(/^SIM-/),
+        selection: body.selection,
+        ownershipBinding: body.ownershipBinding,
+        receiptProof: expect.any(String),
+      });
+      expect(attempts.findMany).toHaveBeenCalledWith({
+        where: {
+          organizationId: 'org-a',
+          endpoint: 'insurance:renewal:fixture:v1',
+          key: { gt: expect.any(String) },
+        },
+        orderBy: { key: 'asc' },
+        select: { key: true, requestHash: true, createdAt: false },
+        take: 2,
+      });
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    });
+
     it('recovers the unique reviewed renewal across restart without a browser key or a fresh quote', async () => {
       const body = await loseReceipt();
       const compare = jest.spyOn(insurance, 'compareQuotes');
@@ -580,8 +620,9 @@ describe('POST insurance-simulations', () => {
       expect(result.text).not.toContain(key);
       expect(attempts.findMany).toHaveBeenCalledWith({
         where: { organizationId: 'org-a', endpoint: 'insurance:renewal:fixture:v1' },
-        select: { key: true, requestHash: true },
-        take: 1025,
+        orderBy: { key: 'asc' },
+        select: { key: true, requestHash: true, createdAt: false },
+        take: 1,
       });
       await recover(nonce).send(recovery).expect(200, receipt);
       jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
@@ -639,12 +680,13 @@ describe('POST insurance-simulations', () => {
       expect(attempts.createMany).toHaveBeenCalledTimes(1);
     });
 
-    it('never chooses between two matching attempts or dispatches when none exists', async () => {
+    it('never chooses between matches on different pages or dispatches when none exists', async () => {
       const body = await review();
       await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
       expect(attempts.createMany).not.toHaveBeenCalled();
+      await seedHistory('insurance:renewal:fixture:v1', '8');
       await loseReceipt();
-      await submit().set('Idempotency-Key', randomUUID()).send(body).expect(200);
+      await submit().set('Idempotency-Key', 'another-simulation-key').send(body).expect(200);
       await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
       await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
       expect(lookup).not.toHaveBeenCalled();
@@ -652,23 +694,21 @@ describe('POST insurance-simulations', () => {
       expect(attempts.createMany).toHaveBeenCalledTimes(2);
     });
 
-    it('does not trust an incomplete candidate set or expose storage errors', async () => {
+    it('withholds a first-page renewal on a short or failed later read', async () => {
+      await seedHistory('insurance:renewal:fixture:v1', 'f');
       await loseReceipt();
       const candidates = jest.mocked(attempts.findMany);
       const rows = await attempts.findMany({
         where: { organizationId: 'org-a', endpoint: 'insurance:renewal:fixture:v1' },
-        take: 1,
+        orderBy: { key: 'asc' },
+        take: 256,
       });
-      expect(rows).toHaveLength(1);
-      candidates.mockResolvedValueOnce([
-        ...rows,
-        ...Array.from({ length: 1024 }, (_, index) => ({
-          ...rows[0]!,
-          key: hashRequest({ index }),
-        })),
-      ]);
+      expect(rows[0]!.key).toBe(hashRequest({ organizationId: 'org-a', key }));
+      candidates.mockResolvedValueOnce(rows).mockResolvedValueOnce([]);
       await recover().send(recovery).expect(200, { status: 'UNVERIFIED' });
-      candidates.mockRejectedValueOnce(new Error('private database detail'));
+      candidates
+        .mockResolvedValueOnce(rows)
+        .mockRejectedValueOnce(new Error('private database detail'));
       const error = await recover().send(recovery).expect(500);
       expectNotDisclosed(error.body, [
         'private database detail',
@@ -699,6 +739,7 @@ describe('POST insurance-simulations', () => {
     });
 
     it('checks ownership again during a recovery lookup before sealing or disclosing the receipt', async () => {
+      await seedHistory('insurance:renewal:fixture:v1');
       await loseReceipt();
       lookup.mockImplementationOnce(async function (this: FixtureNewSaleProvider, binding: string) {
         const reply = await readReply.call(this, binding);
@@ -1492,6 +1533,23 @@ describe('POST insurance-simulations', () => {
       await restart(service(enabled, undefined, { newSale: new FixtureNewSaleProvider(shared) }));
     }
 
+    it('recovers a unique sale beyond 1,024 claims without redispatch', async () => {
+      await seedHistory('insurance:new-sale:fixture:v1');
+      await loseReceipt();
+      jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
+      const result = await recover().expect(200);
+      expect(result.body).toEqual({
+        status: 'RECOVERED',
+        reference: expect.stringMatching(/^SIM-/),
+        selection,
+        ownershipBinding: expect.any(String),
+        receiptProof: expect.any(String),
+      });
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    });
+
     it('retries only the original lookup after restart, lost storage and a date change', async () => {
       await loseReceipt();
       const compare = jest.spyOn(insurance, 'compareQuotes');
@@ -1582,6 +1640,7 @@ describe('POST insurance-simulations', () => {
     });
 
     it('discloses nothing when ownership changes during the lookup', async () => {
+      await seedHistory('insurance:new-sale:fixture:v1');
       await loseReceipt();
       lookup.mockImplementationOnce(async function (this: FixtureNewSaleProvider, binding: string) {
         const reply = await readReply.call(this, binding);
@@ -1594,12 +1653,13 @@ describe('POST insurance-simulations', () => {
       expect(simulate).toHaveBeenCalledTimes(1);
     });
 
-    it('does not guess between missing, pending and completed attempts', async () => {
+    it('does not guess between pending and completed sales on different pages', async () => {
       await recover().expect(200, { status: 'UNVERIFIED' });
       expect(attempts.createMany).not.toHaveBeenCalled();
+      await seedHistory('insurance:new-sale:fixture:v1', '8');
       await loseReceipt();
       await authorized()
-        .set('Idempotency-Key', randomUUID())
+        .set('Idempotency-Key', 'another-simulation-key')
         .send({ selection: { ...selection, sample: 'sampleB', offer: offers.sampleB } })
         .expect(200);
       await recover().expect(200, { status: 'UNVERIFIED' });
@@ -1622,27 +1682,45 @@ describe('POST insurance-simulations', () => {
       expect(attempts.createMany).toHaveBeenCalledTimes(2);
     });
 
-    it('rejects incomplete searches and keeps failures and candidate hashes private', async () => {
+    it('withholds the receipt on a short recheck after lookup, then reads the same sealed claim', async () => {
+      await seedHistory('insurance:new-sale:fixture:v1');
+      await loseReceipt();
+      lookup.mockImplementationOnce(async function (this: FixtureNewSaleProvider, binding: string) {
+        const reply = await readReply.call(this, binding);
+        jest.mocked(attempts.findMany).mockResolvedValueOnce([]);
+        return reply;
+      });
+      await recover().expect(200, { status: 'UNVERIFIED' });
+      const verified = await recover().expect(200);
+      expect(verified.body).toMatchObject({ status: 'RECOVERED', selection });
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects repeated pages and count changes and keeps storage failures private', async () => {
+      await seedHistory('insurance:new-sale:fixture:v1', 'f');
       await loseReceipt();
       const candidates = jest.mocked(attempts.findMany);
       const query = {
         where: { organizationId: 'org-a', endpoint: 'insurance:new-sale:fixture:v1' },
-        select: { key: true, requestHash: true, createdAt: true },
-        take: 1025,
-      };
+        orderBy: { key: 'asc' },
+        take: 256,
+      } as const;
       const rows = await attempts.findMany(query);
-      expect(rows).toHaveLength(1);
+      expect(rows[0]!.key).toBe(hashRequest({ organizationId: 'org-a', key }));
       candidates.mockClear();
-      candidates.mockResolvedValueOnce([
-        ...rows,
-        ...Array.from({ length: 1024 }, (_, index) => ({
-          ...rows[0]!,
-          key: hashRequest({ index }),
-        })),
-      ]);
+      candidates.mockResolvedValueOnce(rows).mockResolvedValueOnce(rows);
       await recover().expect(200, { status: 'UNVERIFIED' });
-      expect(candidates).toHaveBeenCalledWith(query);
-      candidates.mockRejectedValueOnce(new Error('private database detail'));
+      expect(candidates).toHaveBeenCalledWith({
+        ...query,
+        select: { key: true, requestHash: true, createdAt: true },
+      });
+      jest.mocked(attempts.count).mockResolvedValueOnce(recoveryHistorySize);
+      await recover().expect(200, { status: 'UNVERIFIED' });
+      candidates
+        .mockResolvedValueOnce(rows)
+        .mockRejectedValueOnce(new Error('private database detail'));
       const error = await recover().expect(500);
       expectNotDisclosed(
         [error.body, audit.mock.calls],

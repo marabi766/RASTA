@@ -316,30 +316,28 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
 
     // The durable claim predates dispatch. Rebuild only the closed fixture
     // terms for that UTC day and require the complete owner-bound v1 hash.
-    type Candidate = { key: string; requestHash: string; selection: NewSaleSelection };
-    const match = async (): Promise<Candidate | undefined> => {
-      let found: Candidate | undefined;
-      for (const { key, requestHash, createdAt } of await this.attempts.newSaleCandidates()) {
-        const window = fixtureSaleWindow(createdAt);
-        for (const sample of ['sampleA', 'sampleB'] as const) {
-          const selection: NewSaleSelection = {
-            kind: 'REVIEWED',
-            sample,
-            window,
-            offer: fixtureOffers[sample],
-            ...(saleBindings && { adapterBinding: saleBindings[sample] }),
-          };
-          if (newSaleHash(key, userId, assetId, selection, ownershipBinding) !== requestHash)
-            continue;
-          if (found) return undefined;
-          found = { key, requestHash, selection };
-        }
-      }
-      return found;
-    };
+    const match = () =>
+      this.attempts.uniqueRecovery<NewSaleSelection>({
+        kind: 'newSale',
+        matches: ({ key, requestHash, createdAt }) => {
+          const window = fixtureSaleWindow(createdAt);
+          return (['sampleA', 'sampleB'] as const)
+            .map((sample): NewSaleSelection => ({
+              kind: 'REVIEWED',
+              sample,
+              window,
+              offer: fixtureOffers[sample],
+              ...(saleBindings && { adapterBinding: saleBindings[sample] }),
+            }))
+            .filter(
+              (selection) =>
+                newSaleHash(key, userId, assetId, selection, ownershipBinding) === requestHash,
+            );
+        },
+      });
     const candidate = await match();
     if (!candidate) return unverified;
-    const { key, selection } = candidate;
+    const { key, review: selection } = candidate;
     const prepared = await this.prepareReview(
       key,
       userId,

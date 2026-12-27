@@ -21,6 +21,7 @@ import {
   insuranceQuoteResponseSchema,
 } from '../src/insurance/insurance-quotes';
 import { asActor, id, newPrisma, tenants } from './helpers';
+import { recoveryHistorySize, seedRecoveryHistory } from './insurance-attempt-store';
 import { recordTestContext } from './record-context';
 import { clearingOwners } from './transfer-clearance.fake';
 
@@ -270,6 +271,9 @@ describe('durable fixture issuance', () => {
           code: 'IDEMPOTENCY_KEY_REUSED',
         });
       }
+      await expect(asActor(actor, () => cold.adapter.recover(assetId))).resolves.toEqual({
+        status: 'UNVERIFIED',
+      });
       expect(cold.simulate).not.toHaveBeenCalled();
       expect(cold.lookup).not.toHaveBeenCalled();
     } finally {
@@ -277,7 +281,7 @@ describe('durable fixture issuance', () => {
     }
   });
 
-  it('keeps one reviewed HTTP sale after a lost reply and resolves it only by authorized status', async () => {
+  it('recovers the authorized HTTP sale beyond 1,024 claims only with complete, unique evidence', async () => {
     const { org, actor, where, assetId, expectNoPolicyEffects } = await seedSale();
     const key = randomUUID();
     const path = `/v1/assets/${assetId}`;
@@ -395,6 +399,14 @@ describe('durable fixture issuance', () => {
       });
       await post(app).send(sale).expect(200, receipt.body);
       await post(app).send(status).expect(200, receipt.body);
+      const sealed = await attempts();
+      expect(sealed).toEqual([
+        {
+          ...original[0],
+          claimToken: expect.stringMatching(/^[a-f0-9]{64}$/),
+          responseBody: result,
+        },
+      ]);
       // A fresh challenge after storage loss resolves the same durable row.
       // Neither the old submission key nor the selection is sent by the caller.
       jest.setSystemTime(new Date('2028-03-02T00:00:00Z'));
@@ -409,6 +421,16 @@ describe('durable fixture issuance', () => {
         .set('Idempotency-Key', randomUUID())
         .send(recovery)
         .expect(200, uncertain);
+      const { incomplete, conflict } = await asActor(actor, () =>
+        seedRecoveryHistory(first.client, org.a, 'insurance:new-sale:fixture:v1', scope),
+      );
+      const partial = new NewSaleIssuanceAdapter(
+        app.get(InsuranceService),
+        new FixtureNewSaleProvider(),
+        timeoutMs,
+        incomplete,
+      );
+      await expect(asActor(actor, () => partial.recover(assetId))).resolves.toEqual(uncertain);
       const recovered = await post(app)
         .set('Idempotency-Key', randomUUID())
         .send(recovery)
@@ -420,15 +442,33 @@ describe('durable fixture issuance', () => {
         ownershipBinding,
         receiptProof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
       });
+      await asActor(actor, () =>
+        first.client.idempotencyKey.createMany({
+          data: {
+            ...conflict,
+            createdAt: original[0]!.createdAt,
+            requestHash: hashRequest({
+              scope: conflict.key,
+              userId: actor.userId,
+              assetId,
+              selection: reviewed,
+              ownershipBinding,
+            }),
+          },
+        }),
+      );
+      await post(app).set('Idempotency-Key', randomUUID()).send(recovery).expect(200, uncertain);
       expect(simulate.mock.calls).toEqual([[binding]]);
       expect(lookup.mock.calls).toEqual([[binding], [binding]]);
-      await expect(attempts()).resolves.toEqual([
-        {
-          ...original[0],
-          claimToken: expect.stringMatching(/^[a-f0-9]{64}$/),
-          responseBody: result,
-        },
-      ]);
+      await asActor(actor, async () => {
+        const scopeFilter = { ...where, endpoint: conflict.endpoint };
+        await expect(restarted.client.idempotencyKey.count({ where: scopeFilter })).resolves.toBe(
+          recoveryHistorySize + 2,
+        );
+        await expect(
+          restarted.client.idempotencyKey.findFirst({ where: { ...scopeFilter, key: scope } }),
+        ).resolves.toEqual(sealed[0]);
+      });
       await expectNoPolicyEffects();
     } finally {
       jest.restoreAllMocks();

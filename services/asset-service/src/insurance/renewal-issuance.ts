@@ -46,8 +46,8 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
   Pick<InsuranceService, 'compareQuotes' | 'assertRenewalStatusAccess' | 'renewalReceiptContext'>
 > {
   async recover(assetId: string, renewalPolicyId: string): Promise<Recovery> {
-    const { userId, authType } = getContext();
-    if (authType !== 'USER' || !userId) throw RastaError.forbidden();
+    const { organizationId, userId, authType } = getContext();
+    if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const { window, ownershipBinding } = await this.insurance.renewalReceiptContext(
       assetId,
       renewalPolicyId,
@@ -60,17 +60,12 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       ownershipBinding,
       selection: { kind: 'REVIEWED', sample, window, offer: fixtureOffers[sample] },
     }));
-    const match = async (): Promise<{ key: string; review: BoundReview } | undefined> => {
-      let found: { key: string; review: BoundReview } | undefined;
-      for (const { key, requestHash } of await this.attempts.renewalCandidates()) {
-        for (const review of reviews) {
-          if (renewalHash(key, userId, review) !== requestHash) continue;
-          if (found) return undefined;
-          found = { key, review };
-        }
-      }
-      return found;
-    };
+    const match = () =>
+      this.attempts.uniqueRecovery<BoundReview>({
+        kind: 'renewal',
+        matches: ({ key, requestHash }) =>
+          reviews.filter((review) => renewalHash(key, userId, review) === requestHash),
+      });
     const candidate = await match();
     if (!candidate) return { status: 'UNVERIFIED' };
     const { key, review } = candidate;
@@ -78,7 +73,9 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const result = await this.runPrepared(prepared, 'lookup');
     if (result.status !== 'SIMULATED') return result;
     // A second attempt or transfer may have arrived during reconciliation.
-    if ((await match())?.key !== key) return { status: 'UNVERIFIED' };
+    const current = await match();
+    if (current?.key !== key || current.requestHash !== candidate.requestHash)
+      return { status: 'UNVERIFIED' };
     await prepared.recheckReceipt?.();
     return {
       status: 'RECOVERED',
