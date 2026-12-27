@@ -26,6 +26,7 @@ import {
   canCompareAfterExpiry,
   canPreviewRenewal,
   canRecoverRenewal,
+  canRetryClaimRead,
   expiredPolicyBaseline,
   freshInsuranceComparisonHref,
   insuranceComparisonSchemaFor,
@@ -392,12 +393,12 @@ function hasUniquePolicyReferences(rows: readonly InsurancePolicySummary[]): boo
   );
 }
 
-function claimLinksByPolicy(
+function claimFollowUps(
   policies: readonly InsurancePolicySummary[],
   claims: AssetRecordsProps['claims'],
-): Map<string, ReactNode[]> {
+): { links: ReadonlyMap<string, ReactNode[]>; claims: AssetRecordsProps['claims'] } {
   const links = new Map<string, ReactNode[]>();
-  if (claims?.kind !== 'OK') return links;
+  if (claims?.kind !== 'OK') return { links, claims };
 
   // The server verifies the incident against the policy. Only its scoped history
   // fragment identifies the record, including for readers without quote access.
@@ -406,13 +407,29 @@ function claimLinksByPolicy(
     const anchor = policy.historyAnchor;
     if (anchor) history.set(anchor, history.has(anchor) ? null : policy);
   }
-  claims.data.forEach((claim, index) => {
-    if (!claim.policy || !claim.anchor) return;
+  const data = claims.data.map((claim, index): ClaimFollowUp => {
+    if (!claim.policy) return claim;
     const [, anchor, extra] = claim.policy.href.split('#');
-    if (!anchor || extra !== undefined) return;
-    const policy = history.get(anchor);
-    if (!policy || policy.policyNumber !== claim.policy.number || policy.status === 'CANCELLED')
-      return;
+    const policy = anchor && history.get(anchor);
+    if (
+      !claim.anchor ||
+      !anchor ||
+      extra !== undefined ||
+      !policy ||
+      policy.policyNumber !== claim.policy.number ||
+      policy.status === 'CANCELLED'
+    ) {
+      // Both directions must belong to this history before showing evidence or a retry.
+      const { anchor, incidentAt, status } = claim;
+      return {
+        anchor,
+        incidentAt,
+        status,
+        policy: null,
+        canStartReview: false,
+        evidenceHref: null,
+      };
+    }
 
     const items = links.get(anchor) ?? [];
     items.push(
@@ -424,8 +441,9 @@ function claimLinksByPolicy(
       </li>,
     );
     links.set(anchor, items);
+    return claim;
   });
-  return links;
+  return { links, claims: { ...claims, data } };
 }
 
 function policyRefresh(
@@ -445,7 +463,7 @@ function policyRefresh(
 function PolicyList({
   context,
   policies,
-  claims,
+  followUps,
   now,
   quoteLinks,
   verificationAssetId,
@@ -454,7 +472,7 @@ function PolicyList({
   rejectedRenewalId,
 }: {
   policies: readonly InsurancePolicySummary[];
-  claims: AssetRecordsProps['claims'];
+  followUps: ReadonlyMap<string, ReactNode[]>;
   now: Date;
   context: string | undefined;
   quoteLinks: AssetRecordsProps['quoteLinks'];
@@ -476,7 +494,6 @@ function PolicyList({
       <Alert tone="warning">سوابق بیمه‌نامه‌ها ناقص یا تکراری است. مقایسه در دسترس نیست.</Alert>
     );
   }
-  const followUps = claimLinksByPolicy(policies, claims);
   const continuity = continuityByExpiry(policies, now);
   // Count exactly the links this snapshot can offer, including a late rejection.
   const rows = policies.map((policy) => ({
@@ -956,6 +973,14 @@ const CLAIM_STAGES: Record<ClaimFollowUp['status'], [string, string]> = {
   SETTLED: ['تسویه ثبت شده', 'پرونده بسته شده است.'],
 };
 
+function ClaimEvidenceRetry({ href }: { href: string }): ReactNode {
+  return (
+    <a className="font-medium underline underline-offset-4" href={href}>
+      تلاش دوباره برای بررسی مدارک پرونده
+    </a>
+  );
+}
+
 function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
   const { evidence, evidenceHref } = claim;
   if (!evidence) {
@@ -974,7 +999,12 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
     return <Alert tone="info">اجازهٔ مشاهدهٔ مدارک پرونده را ندارید.</Alert>;
   }
   if (evidence.kind !== 'OK') {
-    return <Alert tone="warning">وضعیت مدارک نامشخص است. صفحه را دوباره بارگذاری کنید.</Alert>;
+    return (
+      <Alert tone="warning">
+        وضعیت مدارک نامشخص است.{' '}
+        {evidenceHref && canRetryClaimRead(evidence) && <ClaimEvidenceRetry href={evidenceHref} />}
+      </Alert>
+    );
   }
   const { coveragePeriod, attached, removed } = evidence.data;
   return (
@@ -1125,7 +1155,7 @@ function ClaimRows({ claims }: { claims: readonly ClaimFollowUp[] }): ReactNode 
 
 export function AssetRecords({
   policies,
-  claims,
+  claims: claimRead,
   policyRetryHref,
   claimRetryHref,
   quotes,
@@ -1136,6 +1166,10 @@ export function AssetRecords({
   policyForm,
   inspectionForm,
 }: AssetRecordsProps) {
+  const { links: followUps, claims } = claimFollowUps(
+    policies?.kind === 'OK' ? policies.data : [],
+    claimRead,
+  );
   // Coverage may have changed between the policy list and the comparison request.
   const rejectedRenewalId =
     quotes?.kind === 'UNAVAILABLE' && quotes.status === 422 ? renewal?.id : undefined;
@@ -1258,7 +1292,7 @@ export function AssetRecords({
                   : (policies.data[0]?.historyAnchor ?? policies.data[0]?.id)
               }
               policies={policies.data}
-              claims={claims}
+              followUps={followUps}
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
               verificationAssetId={verificationAssetId}
@@ -1277,9 +1311,7 @@ export function AssetRecords({
           {policies.kind === 'UNAVAILABLE' && claimRetryHref && (
             <Alert tone="warning">
               بیمه‌نامه‌ها موقتاً در دسترس نیستند. وضعیت مدارک پروندهٔ انتخابی هنوز بررسی نشده است.{' '}
-              <a className="font-medium underline underline-offset-4" href={claimRetryHref}>
-                تلاش دوباره برای بررسی مدارک پرونده
-              </a>
+              <ClaimEvidenceRetry href={claimRetryHref} />
             </Alert>
           )}
           {policyForm}
