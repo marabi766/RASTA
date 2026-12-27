@@ -27,6 +27,8 @@ const file = (text: string) => ({
 const picker = () => screen.getByLabelText('انتخاب فایل طرح');
 const preview = () => screen.queryByRole('button', { name: 'پیش‌نمایش طرح فایل' });
 const reset = () => fireEvent.click(screen.getByRole('button', { name: 'بازنشانی انتخاب‌ها' }));
+const confirmRemoval = (): HTMLElement =>
+  screen.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' });
 function pick(...files: ReturnType<typeof file>[]): void {
   fireEvent.change(picker(), { target: { files } });
 }
@@ -79,11 +81,126 @@ it('keeps the original selection, prevents an empty plan and makes removal impac
   expect(screen.getByText('پاداش‌ها').closest('li')).toHaveTextContent('غیرفعال');
   expect(getPlan()).toBeNull();
 });
-it('invalidates export after a prerequisite is removed and resets drafts across deployments', () => {
+
+it('previews RFQ removal, restores the exact draft on cancel and exports only after confirmation', async () => {
+  const { container } = boot(['parts', 'procurement', 'rfq']);
+  toggle('بیمه');
+  const before = download();
+  const demands = screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' });
+  const rfq = screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' });
+  fireEvent.click(demands);
+
+  const warning = within(screen.getByRole('alert'));
+  expect(warning.getByText('حذف «تجمیع تقاضاها» از پیش‌نویس؟')).toBeInTheDocument();
+  expect(warning.getByRole('listitem')).toHaveTextContent('استعلام محرمانهٔ قیمت');
+  expect(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' })).toHaveFocus();
+  expect(screen.getByText('سرویس‌هایی که دیگر لازم نیستند').parentElement).toHaveTextContent(
+    'تدارکات',
+  );
+  expect(demands).toBeChecked();
+  expect(rfq).toBeChecked();
+  expect(getPlan()).toBeNull();
+  expect(await axe(container)).toHaveNoViolations();
+
+  fireEvent.click(warning.getByRole('button', { name: 'انصراف' }));
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(demands).toHaveFocus();
+  expect(demands).toBeChecked();
+  expect(rfq).toBeChecked();
+  expect(download()).toBe(before);
+
+  fireEvent.click(demands);
+  fireEvent.click(confirmRemoval());
+  expect(demands).not.toBeChecked();
+  expect(rfq).not.toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'بیمه' })).toBeChecked();
+  const exported = download();
+  expect(JSON.parse(exported)).toMatchObject({ modules: ['insurance', 'parts'] });
+  reset();
+  pick(file(exported));
+  expect(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' })).toBeEnabled();
+  fireEvent.click(screen.getByRole('button', { name: 'نمایش وضعیت فعلی' }));
+  expect(screen.getByText('استعلام محرمانهٔ قیمت').closest('li')).not.toHaveTextContent('غیرفعال');
+});
+
+it.each([
+  ['سفارش مستقیم قطعات', 'inventory'],
+  ['مدیریت موجودی انبار', 'parts'],
+])(
+  'removes draft-only returns when disabling %s and keeps the other prerequisite',
+  (label, kept) => {
+    boot(['parts', 'inventory', 'procurement', 'rfq']);
+    toggle('حمل مرجوعی قطعات');
+    toggle(label);
+    expect(within(screen.getByRole('alert')).getByRole('listitem')).toHaveTextContent(
+      'حمل مرجوعی قطعات',
+    );
+    fireEvent.click(confirmRemoval());
+    expect(screen.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' })).not.toBeChecked();
+    expect(JSON.parse(download())).toMatchObject({ modules: [kept, 'procurement', 'rfq'] });
+  },
+);
+
+it('lists only selected transitive dependents once, regardless of registry order', () => {
+  render(
+    <ProvincePlanner
+      source={plan.source}
+      options={[
+        { id: 'rfq', label: 'پایانی', selected: true, requires: ['procurement'], services: [] },
+        {
+          id: 'inventory',
+          label: 'انتخاب‌نشده',
+          selected: false,
+          requires: ['parts'],
+          services: [],
+        },
+        { id: 'procurement', label: 'میانی', selected: true, requires: ['parts'], services: [] },
+        { id: 'parts', label: 'پایه', selected: true, requires: [], services: [] },
+        { id: 'insurance', label: 'مستقل', selected: true, requires: [], services: [] },
+      ]}
+    >
+      وضعیت فعلی
+    </ProvincePlanner>,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  toggle('پایه');
+  const items = within(screen.getByRole('alert')).getAllByRole('listitem');
+  expect(items.map((item) => item.textContent)).toEqual(['پایانی', 'میانی']);
+  expect(screen.getByRole('checkbox', { name: 'پایانی' })).toBeChecked();
+  fireEvent.click(confirmRemoval());
+  expect(screen.getByRole('checkbox', { name: 'پایانی' })).not.toBeChecked();
+  expect(JSON.parse(download())).toMatchObject({ modules: ['insurance'] });
+});
+
+it('blocks empty and incomplete removals and drops the pending choice on edit or reset', () => {
+  boot(['procurement', 'rfq']);
+  toggle('تجمیع تقاضاها');
+  expect(screen.getByRole('status')).toHaveTextContent('دست‌کم یک ماژول');
+  expect(confirmRemoval()).toBeDisabled();
+  fireEvent.click(confirmRemoval());
+  expect(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' })).toBeChecked();
+  expect(getPlan()).toBeNull();
+  toggle('حمل مرجوعی قطعات');
+  expect(screen.queryByRole('alert')).toBeNull();
+  toggle('تجمیع تقاضاها');
+  expect(screen.getByRole('status')).toHaveTextContent('پیش‌نیازها');
+  expect(screen.queryByRole('button', { name: 'افزودن پیش‌نیازها' })).toBeNull();
+  expect(confirmRemoval()).toBeDisabled();
+  expect(getPlan()).toBeNull();
+  reset();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('checkbox', { name: 'استعلام محرمانهٔ قیمت' })).toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' })).not.toBeChecked();
+  expect(getPlan()).toBeNull();
+});
+
+it('discards a pending removal and resets drafts across deployments', () => {
   const { rerender } = boot(['procurement', 'rfq']);
   toggle('بیمه');
   expect(getPlan()).toBeInTheDocument();
   toggle('تجمیع تقاضاها');
+  expect(confirmRemoval()).toBeEnabled();
   expect(getPlan()).toBeNull();
   jest
     .mocked(provinceProfile)
@@ -93,6 +210,7 @@ it('invalidates export after a prerequisite is removed and resets drafts across 
   rerender(<ProvinceConfiguration />);
   expect(screen.queryByRole('checkbox')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.getByRole('checkbox', { name: 'بیمه' })).not.toBeChecked();
   expect(getPlan()).toBeNull();
 });
@@ -183,6 +301,27 @@ const plan = {
   modules: ['parts'],
 };
 const raw = JSON.stringify(plan);
+
+it('keeps file review and removal confirmation mutually exclusive even for a late file read', async () => {
+  boot(['insurance']);
+  toggle('تجمیع تقاضاها');
+  toggle('استعلام محرمانهٔ قیمت');
+  const draft = download();
+  let resolve!: (value: string) => void;
+  const pending = new Promise<string>((done) => {
+    resolve = done;
+  });
+  pick({ ...file(raw), text: () => pending });
+  toggle('تجمیع تقاضاها');
+  await act(async () => resolve(raw));
+  expect(preview()).toBeNull();
+  expect(confirmRemoval()).toBeEnabled();
+  expect(getPlan()).toBeNull();
+  pick(file(raw));
+  expect(await screen.findByRole('button', { name: 'پیش‌نمایش طرح فایل' })).toBeEnabled();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(download()).toBe(draft);
+});
 
 it.each([
   ['malformed JSON', '{"private-value"'],
