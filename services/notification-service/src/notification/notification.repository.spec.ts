@@ -3,6 +3,7 @@ import { parseProvinceProfile } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
+import { fundsReleased, holdNotices } from '../../test/funds-released';
 import { claimNotices } from '../../test/insurance-claim-opened';
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { paymentAuthorized } from '../../test/payment-authorized';
@@ -24,7 +25,10 @@ import { returnInspected } from '../../test/return-inspected';
 import { returnReceived } from '../../test/return-received';
 import { refundEvents } from '../../test/refund-events';
 import { rewardLevelChanged } from '../../test/reward-granted';
-import { expectPrivateSettlementNotice, settlementNotices } from '../../test/settlement-completed';
+import {
+  expectPrivateSettlementNotice as expectPrivateFinanceNotice,
+  settlementNotices,
+} from '../../test/settlement-completed';
 import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
 import { DispatcherConsumer } from '../intake/dispatcher.consumer';
 import { decideIntake, type IntentInput } from '../intake/intake';
@@ -281,19 +285,26 @@ describe('notification dedupe window', () => {
     }
   });
 
+  async function ingestFinance(
+    repository: NotificationRepository,
+    envelope: EventEnvelope,
+  ): Promise<string> {
+    const decision = decideIntake(envelope, economicSource, financeRules);
+    if (decision.kind !== 'INTENT') throw new Error('Expected a finance intent');
+    return (await repository.ingest(decision.intent, 1)).kind;
+  }
+
   const payerEvents = [
     ...settlementNotices.map(({ createEvent }) => createEvent('ORG-ONE', 'ORG-TWO')),
+    fundsReleased('ORG-ONE', 'REFUNDED'),
     paymentAuthorized('ORG-ONE'),
   ];
   it.each(payerEvents)('stores one $eventName intent across both replay forms', async (event) => {
     const db = new DatabaseSync(':memory:');
     try {
       const { repository, create } = dedupeRepository(db, () => start);
-      const ingest = async (envelope: EventEnvelope): Promise<string> => {
-        const decision = decideIntake(envelope, economicSource, financeRules);
-        if (decision.kind !== 'INTENT') throw new Error('Expected a payer intent');
-        return (await repository.ingest(decision.intent, 1)).kind;
-      };
+      const ingest = (envelope: EventEnvelope): Promise<string> =>
+        ingestFinance(repository, envelope);
       await expect(ingest({ ...event, streamKey: 'TXN_' + ulid() })).rejects.toMatchObject({
         reason: 'PAYLOAD_INVALID',
       });
@@ -307,6 +318,30 @@ describe('notification dedupe window', () => {
           .prepare('SELECT subject_id FROM notification_intent WHERE organization_id = ?')
           .all('ORG-ONE'),
       ).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('retains both released holds on one transaction even when the later one arrives first', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { repository } = dedupeRepository(db, () => start);
+      const transactionId = 'TXN_' + ulid();
+      const first = fundsReleased('ORG-ONE', 'RELEASED', transactionId);
+      const later = { ...fundsReleased('ORG-ONE', 'RELEASED', transactionId), streamSeq: 3 };
+      later.payload.walletId = first.payload.walletId!;
+      for (const event of [later, first]) {
+        expect(await ingestFinance(repository, event)).toBe('CREATED');
+        expect(await ingestFinance(repository, event)).toBe('DUPLICATE_EVENT');
+        expect(await ingestFinance(repository, { ...event, eventId: ulid() })).toBe('DEDUPED');
+      }
+      const rows = db
+        .prepare(
+          'SELECT DISTINCT subject_id FROM notification_intent WHERE organization_id = ? AND source_partition_key = ? AND status = ?',
+        )
+        .all('ORG-ONE', transactionId, 'PENDING');
+      expect(rows).toHaveLength(2);
     } finally {
       db.close();
     }
@@ -1022,20 +1057,28 @@ describe('notification dispatch transaction', () => {
     expect(h.writes).toEqual({});
   });
 
-  it.each(settlementNotices)('dispatches $ruleKey once to the payer', async (notice) => {
+  const financeNotices = [
+    ...settlementNotices.map((notice) => ({ ...notice, actionPath: null })),
+    ...holdNotices,
+  ];
+  it.each(financeNotices)('dispatches $title once to an opted-in reader', async (notice) => {
     const h = fixture();
     const event = notice.createEvent('ORG-ONE', 'ORG-TWO');
     const decision = decideIntake(event, economicSource, financeRules);
-    if (decision.kind !== 'INTENT') throw new Error('Expected a settlement intent');
+    if (decision.kind !== 'INTENT') throw new Error('Expected a finance intent');
     Object.assign(h.intent, decision.intent);
     h.recipients[0].role = 'ORGANIZATION_ADMIN';
     h.recipients[1].role = 'SYSTEM_ADMIN';
+    const readers = ['one', 'union', 'system'];
     h.recipients.push(
+      { userId: 'union', role: 'UNION_ADMIN', email: null },
+      { userId: 'system', role: 'SYSTEM_ADMIN', email: null },
+      { userId: 'audit', role: 'AUDITOR', email: null },
       { userId: 'mixed', role: 'ORGANIZATION_ADMIN', email: null },
       { userId: 'mixed', role: 'AUDITOR', email: null },
       { userId: 'muted', role: 'UNION_ADMIN', email: null },
     );
-    for (const userId of ['one', 'three', 'mixed', 'muted']) {
+    for (const userId of [...readers, 'three', 'audit', 'mixed', 'muted']) {
       h.preferences.push({
         userId,
         scope: 'CATEGORY',
@@ -1109,20 +1152,23 @@ describe('notification dispatch transaction', () => {
         .prepare('SELECT notice FROM inbox WHERE organization_id = ?')
         .all(organizationId)
         .map(({ notice }): unknown => JSON.parse(String(notice)));
-      expect(rows).toMatchObject([
-        {
-          organizationId: 'ORG-ONE',
-          userId: 'one',
-          ruleKey: notice.ruleKey,
-          title: notice.title,
-          body: notice.body,
-          actionPath: null,
-        },
-      ]);
-      expectPrivateSettlementNotice(rows, event);
+      expect(rows).toHaveLength(readers.length);
+      for (const userId of readers) {
+        expect(rows).toContainEqual(
+          expect.objectContaining({
+            organizationId: 'ORG-ONE',
+            userId,
+            ruleKey: notice.ruleKey,
+            title: notice.title,
+            body: notice.body,
+            actionPath: notice.actionPath,
+          }),
+        );
+      }
+      expectPrivateFinanceNotice(rows, event);
       expect(h.deliveries).toHaveBeenCalledWith({
         data: expect.arrayContaining(
-          ['one', 'two', 'muted'].map((userId) =>
+          [...readers, 'two', 'muted'].map((userId) =>
             expect.objectContaining({
               userId,
               channel: 'EMAIL',
@@ -1751,6 +1797,7 @@ describe('provincial notification claims', () => {
   const financeKeys = [
     'settlement.completed',
     'settlement.refused',
+    'funds.released',
     'payment.authorized',
     'payment.completed',
     'payment.failed',

@@ -13,6 +13,7 @@ import { InAppRepository } from '../src/api/in-app.repository';
 import { NotificationApiService } from '../src/api/notification.service';
 import type { NotificationEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
+import { fundsReleased, holdNotices } from './funds-released';
 import { claimNotices } from './insurance-claim-opened';
 import { insuranceRecorded } from './insurance-recorded';
 import { policyWorker } from './policy-worker';
@@ -195,12 +196,12 @@ describeWithKafka('event flow over Kafka', () => {
     await w.prisma.stop();
   }, 120_000);
 
-  async function optIntoRewards(
+  async function optIntoRule(
     organizationId: string,
     userId: string,
-    scopeKey = 'reward.granted',
+    scopeKey: string,
   ): Promise<void> {
-    await runUnscoped('seed scoped in-app reward consent', () =>
+    await runUnscoped('seed scoped in-app rule consent', () =>
       w.prisma.client.notificationPreference.create({
         data: {
           id: 'NPF_' + ulid(),
@@ -477,8 +478,8 @@ describeWithKafka('event flow over Kafka', () => {
         { userId: other, role: 'ORGANIZATION_ADMIN' },
         { userId, role: 'DRIVER' },
       ]);
-      await optIntoRewards(organizationId, userId);
-      await optIntoRewards(organizationId, other);
+      await optIntoRule(organizationId, userId, 'reward.granted');
+      await optIntoRule(organizationId, other, 'reward.granted');
 
       const parts = rulesForProfile(
         parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
@@ -558,8 +559,8 @@ describeWithKafka('event flow over Kafka', () => {
         { userId: other, role: 'ORGANIZATION_ADMIN' },
         { userId, role: 'DRIVER' },
       ]);
-      await optIntoRewards(organizationId, userId, levelRuleKey);
-      await optIntoRewards(organizationId, other, levelRuleKey);
+      await optIntoRule(organizationId, userId, levelRuleKey);
+      await optIntoRule(organizationId, other, levelRuleKey);
       const first = rewardLevelChanged(organizationId, userId, null, 'private-first', 1);
       const next = rewardLevelChanged(organizationId, userId, 'private-first', 'private-next', 2);
       const sameName = rewardLevelChanged(
@@ -639,7 +640,7 @@ describeWithKafka('event flow over Kafka', () => {
       for (const tenant of [organizationId, foreign]) {
         organizations.push(tenant);
         w.recipients.answers.set(tenant, [{ userId, role: 'DRIVER' }]);
-        await optIntoRewards(tenant, userId, levelRuleKey);
+        await optIntoRule(tenant, userId, levelRuleKey);
       }
       // A valid record on the same partition fences the preceding rejected records.
       for (const event of [
@@ -697,9 +698,9 @@ describeWithKafka('event flow over Kafka', () => {
       const event = rewardGranted(organizationId, userId);
       const other = { userId: newUserId(), role: 'DRIVER' };
       const owner = { userId, role: 'DRIVER' };
-      await optIntoRewards(organizationId, other.userId);
+      await optIntoRule(organizationId, other.userId, 'reward.granted');
       const membershipTenant = scenario === 'foreign' ? organization() : organizationId;
-      if (scenario !== 'no consent') await optIntoRewards(membershipTenant, userId);
+      if (scenario !== 'no consent') await optIntoRule(membershipTenant, userId, 'reward.granted');
       w.recipients.answers.set(organizationId, [other]);
       w.recipients.answers.set(membershipTenant, [
         owner,
@@ -732,6 +733,127 @@ describeWithKafka('event flow over Kafka', () => {
       }
     },
     DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
+  it(
+    'delivers one private wallet link per resolved hold to consenting readers of its organization',
+    async () => {
+      const organizationId = 'ORG_' + ulid();
+      const foreign = 'ORG_' + ulid();
+      organizations.push(organizationId, foreign);
+      const roles = ['ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'];
+      const readers = roles.map((role) => ({ userId: newUserId(), role }));
+      const mixed = newUserId();
+      const auditor = newUserId();
+      const driver = newUserId();
+      const unconsented = newUserId();
+      w.recipients.answers.set(organizationId, [
+        ...readers,
+        { userId: mixed, role: 'ORGANIZATION_ADMIN' },
+        { userId: mixed, role: 'AUDITOR' },
+        { userId: auditor, role: 'AUDITOR' },
+        { userId: driver, role: 'DRIVER' },
+        { userId: unconsented, role: 'SYSTEM_ADMIN' },
+      ]);
+      for (const userId of [...readers.map((reader) => reader.userId), mixed, auditor, driver]) {
+        await optIntoRule(organizationId, userId, 'funds.released');
+      }
+      // Consent and membership in the other tenant cannot authorize a local delivery.
+      w.recipients.answers.set(foreign, [{ userId: unconsented, role: 'SYSTEM_ADMIN' }]);
+      await optIntoRule(foreign, unconsented, 'funds.released');
+
+      const topic = SOURCE_TOPICS.economic;
+      const transactionId = 'TXN_' + ulid();
+      const events = holdNotices.map(({ resolution }, index) => ({
+        ...fundsReleased(organizationId, resolution, transactionId),
+        streamSeq: index + 2,
+      }));
+      const invalid = fundsReleased(organizationId, 'REFUNDED', transactionId);
+      await expect(deliver(w, { ...invalid, tenantId: foreign }, topic)).rejects.toMatchObject({
+        reason: 'TENANT_MISMATCH',
+      });
+      for (const patch of [{ aggregateId: 'HLD_' + ulid() }, { streamKey: 'TXN_' + ulid() }]) {
+        await expect(deliver(w, { ...invalid, ...patch }, topic)).rejects.toMatchObject({
+          reason: 'PAYLOAD_INVALID',
+        });
+      }
+      for (const event of events) {
+        await publish(topic, event);
+        await waitFor(
+          'hold intent',
+          intentFor(event.eventId, organizationId),
+          DELIVERY_TIMEOUT_MS,
+          250,
+        );
+        await w.worker.tick();
+        await replayAndWait(topic, organizationId, event);
+        expect(w.recipients.queries).toContainEqual(
+          expect.objectContaining({
+            organizationId,
+            roles,
+            excludedRoles: ['AUDITOR'],
+            fresh: true,
+            correlationId: event.correlationId,
+          }),
+        );
+      }
+      await w.worker.tick();
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(rows.intents).toHaveLength(events.length);
+      expect(new Set(rows.intents.map(({ subjectId }) => subjectId)).size).toBe(events.length);
+      for (const event of events) {
+        const intent = rows.intents.find(({ sourceEventId }) => sourceEventId === event.eventId);
+        expect(intent).toMatchObject({
+          sourcePartitionKey: transactionId,
+          status: 'DISPATCHED',
+          subjectId: expect.stringMatching(/^[a-f0-9]{64}$/),
+        });
+        expect(intent?.contextData).toEqual({ resolution: event.payload.resolution });
+      }
+      expect(rows.inApp).toHaveLength(events.length * readers.length);
+      const resolved = rows.resolutions.map(({ userId }) => userId);
+      for (const excluded of [mixed, auditor, driver]) expect(resolved).not.toContain(excluded);
+      expect(rows.emailDeliveries).toHaveLength((readers.length + 1) * events.length);
+      for (const delivery of rows.emailDeliveries) {
+        expect(delivery).toMatchObject({ status: 'SUPPRESSED', attemptCount: 0 });
+      }
+      expect(await rowsFor(w.prisma, foreign)).toMatchObject({ intents: [], inApp: [] });
+      for (const { userId } of readers) {
+        const page = await asUser(organizationId, userId, () => inbox.list({ limit: 3 }));
+        expect(page.items).toHaveLength(events.length);
+        for (const { ruleKey, title, body, actionPath } of holdNotices) {
+          expect(page.items).toContainEqual(
+            expect.objectContaining({
+              ruleKey,
+              title,
+              body,
+              actionPath,
+              subjectType: 'WalletHold',
+            }),
+          );
+        }
+        for (const { payload } of events) {
+          expectNotDisclosed(page, Object.values(payload), { input: payload });
+        }
+      }
+      for (const [tenant, userId] of [
+        [organizationId, mixed],
+        [organizationId, auditor],
+        [organizationId, driver],
+        [organizationId, unconsented],
+        [foreign, readers[0]!.userId],
+        [foreign, unconsented],
+      ] as const) {
+        await asUser(tenant, userId, async () => {
+          expect((await inbox.list({ limit: 3 })).items).toEqual([]);
+          await expect(inbox.get(rows.inApp[0]!.id)).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+            status: 404,
+          });
+        });
+      }
+    },
+    4 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
   it(
