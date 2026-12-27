@@ -330,20 +330,25 @@ function RefundNotice({
     REJECTED: 'بازپرداخت این پرونده رد شده و اعتباری برای آن ثبت نشده است.',
     UNVERIFIED: 'وضعیت بازپرداخت قابل تأیید نیست. بسته شدن بازگشت کالا به معنی بازگشت وجه نیست.',
   };
-  const canRecheck =
+  const canRecheckStatus =
     refund.status === 'UNLINKED' || refund.status === 'PENDING' || refund.status === 'UNVERIFIED';
+  const canRecheckTransaction = refund.status === 'APPLIED' && !refund.transactionHref;
   return (
     <Alert
       tone={refund.status === 'UNVERIFIED' ? 'warning' : 'info'}
       className="mt-3"
       actions={
         <>
-          {canRecheck ? (
+          {canRecheckStatus || canRecheckTransaction ? (
             <RefreshReturn
               pageHref={pageHref}
               context={context}
               walletRefund={walletRefund}
-              label="بررسی دوبارهٔ وضعیت بازپرداخت"
+              label={
+                canRecheckTransaction
+                  ? 'بررسی دوبارهٔ تراکنش بازپرداخت'
+                  : 'بررسی دوبارهٔ وضعیت بازپرداخت'
+              }
             />
           ) : null}
           {walletRefund ? (
@@ -380,11 +385,16 @@ function RefundNotice({
             <bdi>{formatMoney(refund.receivedValueMinor, IRR)}</bdi> است. این مقایسه نشان‌دهندهٔ
             بدهی یا طلب نیست.
           </p>
+          {canRecheckTransaction ? (
+            <p className="mt-2">
+              پیوند تراکنش در دسترس نیست. بررسی دوباره درخواست بازپرداخت تازه‌ای ثبت نمی‌کند.
+            </p>
+          ) : null}
         </>
       ) : (
         <>
           <p>{messages[refund.status]}</p>
-          {canRecheck ? (
+          {canRecheckStatus ? (
             <p className="mt-2">
               مبلغ بازپرداخت پس از تأیید سند برگشت در دفتر کل نمایش داده می‌شود. بررسی دوباره
               درخواست بازپرداخت تازه‌ای ثبت نمی‌کند.

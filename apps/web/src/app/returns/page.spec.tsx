@@ -501,6 +501,7 @@ describe('resolved return to payer settlement', () => {
   const retryName = 'تلاش دوباره برای خواندن درخواست بازگشت';
   const retryListName = 'تلاش دوباره برای خواندن فهرست بازگشت‌ها';
   const refreshName = 'بررسی دوبارهٔ وضعیت بازپرداخت';
+  const refreshTransactionName = 'بررسی دوبارهٔ تراکنش بازپرداخت';
   const refreshListName = 'بررسی دوبارهٔ وضعیت بازپرداخت‌های این صفحه';
   const refreshReturnName = 'بررسی دوبارهٔ وضعیت بازگشت کالا';
   const evidence = [
@@ -1199,6 +1200,19 @@ describe('resolved return to payer settlement', () => {
       }
     });
 
+    it('drops the wallet selection from the applied refund retry after a transaction outage', async () => {
+      const url = await fromPayment(true);
+      respond(request, order, shipments, reversal);
+      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'transaction-unavailable'));
+      await detail(payer, url);
+      expectCreditWithoutTransaction();
+      expect(screen.queryByRole('link', { name: back })).toBeNull();
+      expect(document.querySelector('[name="walletRefund"]')).toBeNull();
+
+      await verifyRecovery(submitRefresh(refreshTransactionName), [...evidence, transactionPath]);
+      expect(screen.queryByRole('link', { name: back })).toBeNull();
+    });
+
     it('keeps independently verified credit but drops an origin with a changed posting', async () => {
       const url = await fromPayment(true);
       const changed = {
@@ -1362,6 +1376,17 @@ describe('resolved return to payer settlement', () => {
     expect(callGatewayWrite).not.toHaveBeenCalled();
   });
 
+  function verifiedTransactionUrl(): URL {
+    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: transactionName });
+    expect(anchor).toBeVisible();
+    expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const url = new URL(anchor.href);
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe(`/transactions/${transaction.id}`);
+    expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
+    return url;
+  }
+
   async function verifyRecovery(url: URL, firstReads: string[]): Promise<void> {
     respond(request, order, shipments, reversal, transaction, settlement);
     await detail(payer, url);
@@ -1374,8 +1399,10 @@ describe('resolved return to payer settlement', () => {
     expect(screen.getByText(credit)).toBeVisible();
     expect(screen.getByText(/در تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
     expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
+    expect(screen.queryByRole('button', { name: refreshTransactionName })).toBeNull();
     expect(screen.queryByRole('button', { name: retryName })).toBeNull();
-    expect(screen.getByRole('link', { name: transactionName })).toBeVisible();
+    expect(screen.queryByText(/پیوند تراکنش در دسترس نیست/)).toBeNull();
+    verifiedTransactionUrl();
     expectScopedReads(payer, [...firstReads, ...detailReads]);
   }
 
@@ -1474,7 +1501,10 @@ describe('resolved return to payer settlement', () => {
     jest.mocked(callGatewayWrite).mockClear();
     respond(request, order, shipments, { ...reversal, outcome: { status: 'PENDING' } });
     await detail(payer);
-    const url = submitRefresh();
+    await expectRefreshReauthorized(submitRefresh());
+  });
+
+  async function expectRefreshReauthorized(url: URL): Promise<void> {
     gateway.mockClear();
     await expect(detail(payee, url)).rejects.toMatchObject({
       digest: expect.stringContaining(';replace;/returns;'),
@@ -1485,16 +1515,18 @@ describe('resolved return to payer settlement', () => {
     await detail(buyer, url);
     expect(screen.getByText(RETURN_ID)).toBeVisible();
     expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
+    expect(screen.queryByRole('button', { name: refreshTransactionName })).toBeNull();
     expect(screen.queryByRole('link', { name })).toBeNull();
+    expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
     expect(document.body.textContent).not.toContain('ریال');
     expectNotDisclosed(document.body.innerHTML, [
       reversal.outcome.grossMinor,
       credit,
       settlement.id,
+      transaction.id,
     ]);
-    expect(gateway.mock.calls.map(([call]) => call.path)).toEqual(evidence.slice(0, 3));
-    expect(callGatewayWrite).not.toHaveBeenCalled();
-  });
+    expectScopedReads(buyer, evidence.slice(0, 3));
+  }
 
   it.each([
     ['PARTIALLY_REVERSED', 'برگشت‌خورده جزئی'],
@@ -1506,11 +1538,7 @@ describe('resolved return to payer settlement', () => {
     await detail(payer);
     expect(screen.getByText(credit)).toBeVisible();
     expectNotDisclosed(document.body.innerHTML, [transaction.disputeReason, settlement.journalId]);
-    const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: transactionName });
-    expect(anchor).toHaveAttribute('referrerpolicy', 'no-referrer');
-    const url = new URL(anchor.href);
-    expect(url.pathname).toBe(`/transactions/${transaction.id}`);
-    expect([...url.searchParams]).toEqual([['ctx', pageContext(payer)]]);
+    const url = verifiedTransactionUrl();
 
     const followTransaction = (): Promise<React.JSX.Element> =>
       TransactionPage({
@@ -1583,6 +1611,7 @@ describe('resolved return to payer settlement', () => {
     respond(request, order, shipments, { ...reversal, outcome: { status: 'REJECTED' } });
     await detail(payer);
     expect(screen.getByText(/بازپرداخت این پرونده رد شده/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: refreshTransactionName })).toBeNull();
     expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
     expectNotDisclosed(document.body.innerHTML, [credit, 'ریال', transaction.id]);
     expectScopedReads(payer, evidence);
@@ -1590,6 +1619,13 @@ describe('resolved return to payer settlement', () => {
 
   function expectCreditWithoutTransaction(): void {
     expect(screen.getByText(credit)).toBeVisible();
+    expect(screen.getByText(/ثبت سند برگشت در دفتر کل تأیید شد/)).toHaveTextContent(credit);
+    expect(screen.getByText(/در تسویهٔ نمایشی/)).toHaveTextContent('هیچ انتقال بانکی واقعی');
+    expect(screen.getByText(/پیوند تراکنش در دسترس نیست/)).toHaveTextContent(
+      'درخواست بازپرداخت تازه‌ای ثبت نمی‌کند',
+    );
+    expect(screen.queryByRole('button', { name: refreshName })).toBeNull();
+    expect(screen.getByRole('button', { name: refreshTransactionName })).toBeVisible();
     expect(screen.getByRole('link', { name })).toBeVisible();
     expect(screen.queryByRole('link', { name: transactionName })).toBeNull();
     expectNotDisclosed(document.body.innerHTML, [
@@ -1601,6 +1637,50 @@ describe('resolved return to payer settlement', () => {
       STRANGER,
     ]);
   }
+
+  async function retryAfterPostingOutage(): Promise<URL> {
+    jest.mocked(callGatewayWrite).mockClear();
+    respond(request, order, shipments, reversal, transaction);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'settlement-unavailable'));
+    await detail(payer);
+    expectCreditWithoutTransaction();
+    expectScopedReads(payer, detailReads);
+    return submitRefresh(refreshTransactionName);
+  }
+
+  it('restores the verified transaction on an applied refund retry after a posting outage', async () => {
+    await verifyRecovery(await retryAfterPostingOutage(), detailReads);
+  });
+
+  it('keeps the credit without a link when an applied refund retry finds a different posting', async () => {
+    const url = await retryAfterPostingOutage();
+    respond(request, order, shipments, reversal, transaction, {
+      ...settlement,
+      transactionId: 'TXN-2',
+    });
+    await detail(payer, url);
+    expectCreditWithoutTransaction();
+    expectScopedReads(payer, [...detailReads, ...detailReads]);
+  });
+
+  it.each([
+    ['transaction', [], [...evidence, transactionPath]],
+    ['settlement', [transaction], detailReads],
+  ] as const)(
+    'keeps the credit without a link when an applied refund retry is denied %s access',
+    async (resource, priorRows, retryReads) => {
+      const url = await retryAfterPostingOutage();
+      respond(request, order, shipments, reversal, ...priorRows);
+      gateway.mockRejectedValueOnce(new GatewayRequestError(403, `${resource}-denied`));
+      await detail(payer, url);
+      expectCreditWithoutTransaction();
+      expectScopedReads(payer, [...detailReads, ...retryReads]);
+    },
+  );
+
+  it('rechecks the organization and buyer permissions on an applied refund retry', async () => {
+    await expectRefreshReauthorized(await retryAfterPostingOutage());
+  });
 
   it.each([
     ['wrong transaction', { id: 'TXN-2' }],
