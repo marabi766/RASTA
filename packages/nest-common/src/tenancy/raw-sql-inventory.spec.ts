@@ -328,6 +328,7 @@ describe('economic purchase rewards', () => {
     [compensation, [bound, bound]],
     ['purchase-reservation.repository.ts', [insert, insert, bound]],
     ['purchase-reservation.ts', [insert, bound, bound]],
+    ['purchase-reservation-evidence.ts', [bound]],
     ['purchase-reversal-impact.ts', [bound]],
     ['purchase-reversal.ts', [bound, bound, bound, bound, bound, bound, bound]],
     ['purchase-settlement.ts', [bound]],
@@ -367,7 +368,7 @@ describe('economic purchase rewards', () => {
     ['fixture-recovery-run.spec.ts', 'fixture.db.$executeRaw', 5],
     ['fixture-recovery.spec.ts', 'db.$queryRaw', 2],
     ['purchase-compensation.spec.ts', allMockReferences, 19],
-    ['purchase-points.spec.ts', allMockReferences, 23],
+    ['purchase-points.spec.ts', allMockReferences, 34],
     ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 53],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
     ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 25],
@@ -431,6 +432,25 @@ describe('economic purchase rewards', () => {
     ['purchase-reversal.ts', 'CASE WHEN ${includeMembers}', 'CASE WHEN TRUE'],
     ['purchase-settlement.ts', 'AND s.payer_organization_id = ${organizationId}', ''],
     ['purchase-snapshot.ts', 'AND e.subject_user_id = ${userId}', ''],
+    ['purchase-snapshot.ts', '${selection}', 'TRUE'],
+    ['purchase-snapshot.ts', '${outstanding}', 'SELECT 0'],
+    ['purchase-snapshot.ts', 'AND e.source_reference <> ${sourceReference}', ''],
+    ['purchase-settlement.ts', 'r.organization_id = ${organizationId}', 'TRUE'],
+    ['purchase-settlement.ts', 'r.transaction_id = t.id OR r.settlement_id = s.id', 'FALSE'],
+    ['purchase-settlement.ts', 'OR r.journal_id IS NOT NULL', ''],
+    ['purchase-reservation-evidence.ts', 'e.organization_id = ${organizationId}', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'd.organization_id = e.organization_id', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'c.organization_id = d.organization_id', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'g.organization_id = d.organization_id', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'sibling.organization_id = e.organization_id', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'e.event_id = ${eventId}', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'e.subject_user_id = ${userId}', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'e.occurred_at = ${at}', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'd.rule_id = ${ruleId}', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'g.points = d.points', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'NOT g.monetised', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'g.credit_amount_minor = 0', 'TRUE'],
+    ['purchase-reservation-evidence.ts', 'count(*) = cardinality(e.rule_ids)', 'TRUE'],
     [
       'reward.service.ts',
       'SELECT ${organizationId}, ${PURCHASE_TRIGGER}',
@@ -531,6 +551,48 @@ describe('interpolated SQL fragments and compensation guards', () => {
   // Call hashes stop at interpolations. Compensation also relies on the caller's
   // tenant, the locked grant plan, replay checks and rollback on a short batch.
   it.each<[string, Record<string, string>]>([
+    // A retained read must preserve source verification, the lock order, cap accounting and the no-write boundary.
+    [
+      reward + 'purchase-points.ts',
+      {
+        'verifiedBuyer()': '9122869ee9c0238385f688bddb41893c3b2e0cdb2700b185cfef1ee998392c2e',
+        'verifyPurchaseCompletion()':
+          '1c4ed5eaa655bf7f7d51e83391c90023c470ac583acf93ae1cf3c5cd68354bfc',
+        'matchesReservedPoints()':
+          'cad8107346fcc33b42fdfaa301f65d220ab5304919b3f445514f468963750bcf',
+      },
+    ],
+    [
+      reward + 'purchase-reservation-evidence.ts',
+      {
+        retainedDetail: '63bfcd19a1d2e7fcd7e87efc724bb45860854a06306fc63d8807d9f3301e6be5',
+        'inspectPurchaseReservationInTransaction()':
+          'a9000349f1b75fb6265cfcc75812b34e534feffe8f5476bf0c19bc771206aad9',
+      },
+    ],
+    [
+      reward + 'purchase-reservation.ts',
+      {
+        'lockedSnapshot()': 'd89e77ae1664e189f62b2f7c0777d4612784913947662da861a69d2bdc12b16d',
+        'lockPurchaseSubject()': 'de418891ad1cff320b2792b0681c0d604dd036fc69a4bf2b06fdadd72abcaecb',
+        'lockedPurchaseReader()':
+          '6422b9253d436dcc0bbe8b377c98fc521d3f60366781c7946884673d0f1c2a16',
+      },
+    ],
+    [
+      reward + 'purchase-snapshot.ts',
+      {
+        'purchaseSnapshotReader()':
+          'fc9b33dd0abaa63a599935171e20c2a04343eb6cd5ce5718ebe1d4f1ebd94df9',
+      },
+    ],
+    [
+      reward + 'purchase-settlement.ts',
+      {
+        'purchaseSettlementReader()':
+          '436805f612d5bc4a5ad56e5b92e0bfc876bfadb732d5450af59e7b100ac79255',
+      },
+    ],
     // Candidate rows and cursors must stay inside the SYSTEM payer's applied cases.
     [
       'services/economic-service/src/settlement/purchase-reversal-catch-up.ts',
