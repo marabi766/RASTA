@@ -43,7 +43,7 @@ function progressLabel(progress: Progress, journal?: PaymentDetail['refundJourna
   return progress === 'REFUNDED' && journal === 'POSTED' ? 'بازپرداخت تکمیل شد' : labels[progress];
 }
 
-function selectedDetail(selection?: PaymentSelection): PaymentDetail | undefined {
+export function selectedDetail(selection?: PaymentSelection): PaymentDetail | undefined {
   if (selection?.result.kind !== 'OK') return undefined;
   const detail = selection.result.data;
   return detail.id === selection.id ? detail : undefined;
@@ -97,12 +97,29 @@ function RefundSummary({ items }: Pick<PaymentPage, 'items'>): JSX.Element {
   );
 }
 
+function RefundCaseLink({
+  href,
+  paymentId,
+}: {
+  href?: string;
+  paymentId: string;
+}): JSX.Element | null {
+  if (!href) return null;
+  return (
+    <ButtonLink tone="secondary" href={href} aria-label={`مشاهدهٔ پروندهٔ بازپرداخت ${paymentId}`}>
+      مشاهدهٔ پروندهٔ بازپرداخت
+    </ButtonLink>
+  );
+}
+
 function PaymentDetailView({
   result,
+  caseHref,
   transactionHref,
   reversal,
 }: {
   result: ReadResult<PaymentDetail>;
+  caseHref?: string;
   transactionHref: (id: string) => string;
   reversal?: { open: boolean; href: string };
 }): JSX.Element {
@@ -152,6 +169,7 @@ function PaymentDetailView({
           <p role="status" className="font-semibold">
             {progressLabel(row.progress, row.refundJournal)}
           </p>
+          <RefundCaseLink href={caseHref} paymentId={row.id} />
           {row.originalCredit === 'POSTED' && (
             <>
               <p>افزایش موجودی کیف پول بابت این پرداخت ثبت شد.</p>
@@ -274,15 +292,7 @@ function Rows({
                         >
                           مشاهدهٔ پرداخت
                         </ButtonLink>
-                        {caseHref && (
-                          <ButtonLink
-                            tone="secondary"
-                            href={caseHref}
-                            aria-label={`مشاهدهٔ پروندهٔ بازپرداخت ${row.id}`}
-                          >
-                            مشاهدهٔ پروندهٔ بازپرداخت
-                          </ButtonLink>
-                        )}
+                        <RefundCaseLink href={caseHref} paymentId={row.id} />
                       </div>
                     </td>
                   </tr>
@@ -308,6 +318,7 @@ function historyFields(fields: Record<string, string | undefined>): JSX.Element 
 export function PaymentHistory({
   result,
   caseLinks,
+  selectedCaseHref,
   offerLookup,
   selection,
   paymentTransactionId,
@@ -324,6 +335,7 @@ export function PaymentHistory({
 }: {
   result: ReadResult<PaymentPage>;
   caseLinks?: ReadonlyMap<string, string>;
+  selectedCaseHref?: string;
   offerLookup: boolean;
   selection?: PaymentSelection;
   paymentTransactionId?: string;
@@ -448,6 +460,7 @@ export function PaymentHistory({
       {selection && (
         <PaymentDetailView
           result={selection.result}
+          caseHref={selectedCaseHref}
           reversal={reversal}
           transactionHref={(id) =>
             contextHref(context, `/transactions/${encodeURIComponent(id)}`, {

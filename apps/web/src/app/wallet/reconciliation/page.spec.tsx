@@ -820,6 +820,134 @@ describe('payment from a reconciliation case', () => {
       return follow(html, 'بازگشت به کیف پول', '/wallet#payment-history');
     }
 
+    it('opens the off-page callback discrepancy and returns to the same payment', async () => {
+      paymentRows = [{ ...refund, id: 'PAY-OTHER', transactionId: 'TXN-OTHER' }];
+      paymentResponse = () => Response.json(refund);
+      const callback = { ctx: pageContext(actor), paymentId: payment.id };
+      const history = await wallet({ ...callback, callback: 'success' });
+      expect(history).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
+      expect(history).toContain(label + ' PAY-OTHER');
+      expect(history).toMatch(/<dt>در انتظار نتیجهٔ قطعی از ارائه‌دهنده<\/dt><dd[^>]*>۱<\/dd>/);
+      expect(history).not.toContain('private-');
+      expect(history).not.toContain('مشاهدهٔ پرداخت ' + payment.id);
+      expect(getFormFields(history, 'به‌روزرسانی وضعیت', '/wallet#payment-history')).toEqual({
+        ...callback,
+        paymentRefresh: 'true',
+      });
+      const target = follow(
+        history,
+        label + ' ' + payment.id,
+        '/wallet/reconciliation#refund-detail',
+      );
+      expect(Object.keys(target).sort()).toEqual(['ctx', 'refundCase']);
+      expect(requests).toEqual([]);
+      const html = await render(target);
+      expect(html).toContain(readOnly);
+      expect(html).toContain(payment.id);
+      expect(html).toContain('درخواست بازپرداخت به ارائه‌دهنده نرسیده است');
+      expect(html).not.toContain('PAY-OTHER');
+      expect(requests.map(({ url }) => url.pathname)).toEqual([detailPath(0), DISCLOSURE]);
+
+      const returned = await wallet(toHistory(html));
+      expect(back(returned)).toEqual(target);
+      expect(returned).not.toContain(label + ' ' + payment.id);
+      expect(getFormFields(returned, 'به‌روزرسانی وضعیت', '/wallet#payment-history')).toEqual({
+        ...target,
+        paymentRefresh: 'true',
+      });
+      expect(walletReads.filter(({ url }) => url.pathname === paymentPath)).toHaveLength(2);
+    });
+
+    it('keeps one link as the selected payment enters the page and removes it on release', async () => {
+      paymentRows = [];
+      paymentResponse = () => Response.json(refund);
+      const selected = { ctx: pageContext(actor), paymentId: payment.id };
+      const direct = await wallet(selected);
+      expect(direct.match(/refundCase=/g)).toHaveLength(1);
+      paymentRows = [refund];
+      const listed = await wallet(
+        getFormFields(direct, 'به‌روزرسانی وضعیت', '/wallet#payment-history'),
+      );
+      expect(listed.match(/refundCase=/g)).toHaveLength(1);
+      expect(listed).toContain('aria-current="true"');
+      paymentRows = [];
+      paymentResponse = () => Response.json({ ...refund, failureReason: null });
+      const released = await wallet(
+        getFormFields(listed, 'به‌روزرسانی وضعیت', '/wallet#payment-history'),
+      );
+      expect(released).toContain('پرداخت تأیید شد');
+      expect(released).not.toMatch(/refundCase=|مشاهدهٔ پروندهٔ بازپرداخت/);
+      expect(requests).toEqual([]);
+    });
+
+    it('opens a resolved refund outside the pending page without implying settlement', async () => {
+      paymentRows = [];
+      paymentResponse = () =>
+        Response.json({ ...refunded, refundJournal: 'UNVERIFIED', refundJournalPostedAt: null });
+      detailResponse = done;
+      const selected = {
+        ctx: pageContext(actor),
+        pendingRefund: 'true',
+        paymentCursor: 'PAY-OLD',
+        paymentId: payment.id,
+      };
+      const history = await wallet(selected);
+      expect(history).toContain('بازپرداخت در سامانه گزارش شده است');
+      expect(history).not.toMatch(/بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت|private-/);
+      expect(getFormFields(history, 'به‌روزرسانی وضعیت', '/wallet#payment-history')).toEqual({
+        ...selected,
+        paymentRefresh: 'true',
+      });
+      const target = follow(
+        history,
+        label + ' ' + payment.id,
+        '/wallet/reconciliation#refund-detail',
+      );
+      const html = await render(target);
+      expect(html).toContain('بسته شدن پرونده به معنی تأیید تسویه نیست.');
+      expect(html).toContain(readOnly);
+      expect(toHistory(html)).toEqual(target);
+      detailResponse = active;
+      expect(await render(target)).toContain(stale);
+    });
+
+    it.each([
+      ['forbidden', () => Response.json({}, { status: 403 })],
+      ['missing', () => Response.json({}, { status: 404 })],
+      ['other payment', () => Response.json({ ...refund, id: 'PAY-OTHER' })],
+      ['other organization', () => Response.json({ ...refund, organizationId: 'ORG-B' })],
+      ['other wallet', () => Response.json({ ...refund, walletId: 'WLT-B' })],
+    ] as const)(
+      'withholds the off-page case for an inaccessible callback (%s)',
+      async (_, read) => {
+        paymentRows = [];
+        paymentResponse = read;
+        const history = await wallet({ ctx: pageContext(actor), paymentId: payment.id });
+        expect(history).not.toContain(label);
+        expect(history).not.toMatch(
+          /refundCase=|PAY-OTHER|ORG-B|WLT-B|private-|آخرین وضعیت پرداخت/,
+        );
+        expect(walletReads.filter(({ url }) => url.pathname === paymentPath)).toHaveLength(1);
+        expect(walletReads.some(({ url }) => url.pathname === creditPath)).toBe(false);
+        expect(requests).toEqual([]);
+      },
+    );
+
+    it('keeps off-page cases private when reconciliation access is absent or ownership changes', async () => {
+      paymentRows = [];
+      paymentResponse = () => Response.json(refund);
+      const selected = { ctx: pageContext(actor), paymentId: payment.id };
+      const target = follow(await wallet(selected), label, '/wallet/reconciliation#refund-detail');
+      actor = { ...actor, subject: 'USR-OTHER' };
+      expect(await render({ ...target, ctx: pageContext(actor) })).toContain(stale);
+      actor = session('ORG-A', ['ORGANIZATION_ADMIN']);
+      const history = await wallet({ ...selected, ctx: pageContext(actor) });
+      expect(history).toContain('نتیجهٔ بازپرداخت هنوز مشخص نیست');
+      expect(history).not.toMatch(/refundCase=|مشاهدهٔ پروندهٔ بازپرداخت/);
+      expect(await render(target)).toContain('دسترسی ندارید');
+      expect(requests).toEqual([]);
+    });
+
     it.each([
       ['completion', done, 'بسته شدن پرونده به معنی تأیید تسویه نیست.'],
       ['escalation', active, 'درخواست بازپرداخت به ارائه‌دهنده نرسیده است'],

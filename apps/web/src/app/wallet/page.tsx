@@ -30,7 +30,7 @@ import {
   mayReadRefundQueue,
   paymentRefundCaseLinks,
 } from '@/server/refund-reconciliation';
-import { PaymentHistory, reconcilePaymentHistory } from './PaymentHistory';
+import { PaymentHistory, reconcilePaymentHistory, selectedDetail } from './PaymentHistory';
 import { REVERSAL_VIEW } from './transaction-navigation';
 import { WalletScreen } from './WalletScreen';
 import { actingScope } from '@/server/session-organization';
@@ -256,16 +256,24 @@ export default async function WalletPage({
       ? selection.id
       : retryPaymentId;
   const history = reconcilePaymentHistory(payments, selection);
+  const caseRows =
+    scope !== 'rejected' && paymentCursor.success && history.kind === 'OK'
+      ? history.data.items
+      : undefined;
+  // A callback or lookup may select a payment outside this page. Only its
+  // verified detail can supply a case target. Keep the list and counts intact.
+  const direct = !fromPosting && !fromReview ? selectedDetail(selection) : undefined;
+  const offPage =
+    direct && caseRows && !caseRows.some(({ id }) => id === direct.id) ? direct : undefined;
+  const caseLinks =
+    caseRows && paymentRefundCaseLinks(session, offPage ? [...caseRows, offPage] : caseRows);
   return shell(
     <>
       {screen(paymentTransactionLinks(postings, selection, posting))}
       <PaymentHistory
         result={history}
-        caseLinks={
-          scope !== 'rejected' && paymentCursor.success && history.kind === 'OK'
-            ? paymentRefundCaseLinks(session, history.data.items)
-            : undefined
-        }
+        caseLinks={caseLinks}
+        selectedCaseHref={offPage && caseLinks?.get(offPage.id)}
         offerLookup={
           topUp?.kind === 'HELD' &&
           !fromReview &&
