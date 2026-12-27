@@ -316,6 +316,44 @@ it.each(['lost reply', 'in progress'])(
 const openingQuery = (): Query => ({ side: 'BUYER', opening: '1', ctx: pageContext(buyer) });
 const openingControl = 'درخواست بازگشایی و دریافت کد';
 
+async function stillOpenAfterLostClose(): Promise<FormData> {
+  const form = await closeForm();
+  gateway.mockRejectedValueOnce(new Error(privateText));
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'UNCONFIRMED' });
+  answer(rfq);
+  expect(await checkRfqClose(form)).toEqual({ kind: 'PUBLISHED' });
+  expect(gateway.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
+  return form;
+}
+
+it('replays the original buyer key and deadline when the buyer confirms the close again', async () => {
+  const form = await stillOpenAfterLostClose();
+  answer(closed);
+  await expect(submitRfqClose(null, form)).rejects.toThrow(
+    '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(buyer),
+  );
+  expect(gateway).toHaveBeenCalledTimes(3);
+  expect(gateway.mock.calls[2]?.[0]).toEqual(gateway.mock.calls[0]?.[0]);
+  expect(gateway.mock.calls[2]?.[1]?.method).toBe('POST');
+  const original = new Headers(gateway.mock.calls[0]?.[1]?.headers);
+  const retry = new Headers(gateway.mock.calls[2]?.[1]?.headers);
+  for (const name of ['idempotency-key', 'idempotency-replay-deadline', 'x-organization-id']) {
+    expect(original.get(name)).toBeTruthy();
+    expect(retry.get(name)).toBe(original.get(name));
+  }
+});
+
+it.each([member('ORG-A', 'PROCUREMENT_USER'), member('ORG-B', 'ORGANIZATION_ADMIN')])(
+  'revalidates buyer access after the published read and before a retry (case %#)',
+  async (viewer) => {
+    const form = await stillOpenAfterLostClose();
+    session.mockResolvedValue(viewer);
+    expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+    expect(await checkRfqClose(form)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+  },
+);
+
 it('reconciles a lost reply through PUBLISHED then CLOSED with one close and a separate audited read', async () => {
   const form = await closeForm();
   gateway.mockRejectedValueOnce(new Error(privateText));

@@ -1,14 +1,26 @@
 'use client';
 
-import { useActionState } from 'react';
+import { useActionState, useState } from 'react';
 
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
-import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import type { RfqCloseFields } from '@/server/rfq-close';
+import { isRedirect, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import type { RfqCloseFields, RfqCloseState } from '@/server/rfq-close';
 import { Alert, Button, ButtonLink } from '@/ui';
 
 import { checkRfqClose, submitRfqClose, type CloseCheck } from './close-actions';
+
+const MISSING_CORRELATION_ID = '-';
+
+async function submit(previous: RfqCloseState | null, form: FormData): Promise<RfqCloseState> {
+  if (previous) return previous;
+  try {
+    return await submitRfqClose(previous, form);
+  } catch (error) {
+    if (isRedirect(error)) throw error;
+    return { kind: 'UNCONFIRMED', correlationId: MISSING_CORRELATION_ID };
+  }
+}
 
 async function recheck(_previous: CloseCheck | null, form: FormData): Promise<CloseCheck> {
   try {
@@ -18,8 +30,30 @@ async function recheck(_previous: CloseCheck | null, form: FormData): Promise<Cl
   }
 }
 
-export function RfqCloseForm({ csrfToken, baseline }: RfqCloseFields): React.JSX.Element {
-  const [state, action, pending] = useActionState(submitRfqClose, null);
+export function RfqCloseForm(fields: RfqCloseFields): React.JSX.Element {
+  const [retry, setRetry] = useState<{ attempt: number; correlationId: string } | null>(null);
+  const attempt = retry?.attempt ?? 0;
+  // Reset both action queues together. The signed baseline still binds the same close and replay key.
+  return (
+    <CloseAttempt
+      key={attempt}
+      {...fields}
+      previousId={retry?.correlationId}
+      onReturn={(correlationId) => setRetry({ attempt: attempt + 1, correlationId })}
+    />
+  );
+}
+
+function CloseAttempt({
+  csrfToken,
+  baseline,
+  previousId,
+  onReturn,
+}: RfqCloseFields & {
+  previousId: string | undefined;
+  onReturn: (correlationId: string) => void;
+}): React.JSX.Element {
+  const [state, action, pending] = useActionState(submit, null);
   const [check, readStatus, checking] = useActionState(recheck, null);
   const uncertain = state?.kind === 'UNCONFIRMED';
   return (
@@ -36,6 +70,12 @@ export function RfqCloseForm({ csrfToken, baseline }: RfqCloseFields): React.JSX
         <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>
       )}
       {state?.kind === 'RELOAD' && <Alert tone="warning">{state.message}</Alert>}
+      {previousId !== undefined && !state && (
+        <p role="status">
+          برای تأیید و ارسال دوبارهٔ همان درخواست، «بستن استعلام» را انتخاب کنید.
+          {previousId !== MISSING_CORRELATION_ID && <> کد پیگیری قبلی: {previousId}</>}
+        </p>
+      )}
       <div>
         <Button type="submit" disabled={pending || state !== null}>
           {pending ? 'در حال ارسال…' : 'بستن استعلام'}
@@ -54,9 +94,19 @@ export function RfqCloseForm({ csrfToken, baseline }: RfqCloseFields): React.JSX
             </>
           ) : (
             <>
-              <UnconfirmedWriteAlert correlationId={state.correlationId} />
-              {!checking && check?.kind === 'PUBLISHED' && (
-                <p>استعلام هنوز باز است. کمی بعد دوباره وضعیت را بررسی کنید.</p>
+              {!checking && check?.kind === 'PUBLISHED' ? (
+                <>
+                  <p>طبق آخرین بررسی، استعلام هنوز باز است. کد پیگیری: {state.correlationId}</p>
+                  <Button
+                    type="button"
+                    tone="secondary"
+                    onClick={() => onReturn(state.correlationId)}
+                  >
+                    بازگشت به تأیید بستن استعلام
+                  </Button>
+                </>
+              ) : (
+                <UnconfirmedWriteAlert correlationId={state.correlationId} />
               )}
               {!checking && check?.kind === 'UNAVAILABLE' && (
                 <Alert tone="warning">
