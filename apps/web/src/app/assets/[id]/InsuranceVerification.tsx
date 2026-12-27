@@ -24,11 +24,32 @@ import {
 import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
 
 type Refresh = NonNullable<InsurancePolicySummary['verificationRefresh']>;
-type State = VerificationState | { kind: 'PENDING' };
+type FixtureResult = Extract<VerificationState, { kind: 'CHECKED' }>['result'];
+type State = VerificationState | { kind: 'PENDING'; previous: FixtureResult | undefined };
 type Lookup = ComponentProps<typeof AssetRecordsPolicyLookup>;
 type Row = Lookup['history'][number] & { refresh: Refresh | undefined };
 type Choice = { row: Row; refresh: Refresh; pending: boolean };
 const fa = (count: number): string => toPersianDigits(String(count));
+
+// Keep the current filter and action stable during a read, without showing the old verdict.
+function fixtureResult(state: State | undefined): FixtureResult | undefined {
+  if (!state) return undefined;
+  if (state.kind === 'PENDING') return state.previous;
+  return state.kind === 'CHECKED' ? state.result : 'UNAVAILABLE';
+}
+
+function fixtureMessage(state: State): string {
+  switch (state.kind) {
+    case 'PENDING':
+      return 'در حال بررسی نمونه…';
+    case 'CHECKED':
+      return state.message;
+    case 'REFUSED':
+      return 'بررسی دوبارهٔ نمونه ممکن نشد. صفحه را تازه کنید.';
+    case 'UNAVAILABLE':
+      return 'بررسی دوبارهٔ نمونه ممکن نشد. دوباره تلاش کنید.';
+  }
+}
 
 const Verification = createContext<{
   states: ReadonlyMap<string, State>;
@@ -149,13 +170,14 @@ export function VerificationProvider({ children }: { children: ReactNode }): Rea
     )
       return;
     for (const { token } of targets) pending.current.add(token);
-    const update = (stateFor: (id: string) => State): void =>
+    const update = (stateFor: (id: string, previous: State | undefined) => State): void =>
       setStates((previous) => {
         const next = new Map(previous);
-        for (const { token, policyId } of targets) next.set(token, stateFor(policyId));
+        for (const { token, policyId } of targets)
+          next.set(token, stateFor(policyId, previous.get(token)));
         return next;
       });
-    update(() => ({ kind: 'PENDING' }));
+    update((_, previous) => ({ kind: 'PENDING', previous: fixtureResult(previous) }));
     try {
       const form = new FormData();
       form.set(CSRF_FIELD, first.csrfToken);
@@ -206,14 +228,14 @@ export function VerificationList({
   const { states, check } = context;
   const rows = history.map((row) => {
     const state = row.refresh && states.get(row.refresh.token);
-    return state && state.kind === 'CHECKED'
-      ? {
-          ...row,
-          mismatch: state.result === 'MISMATCH',
-          unavailable: state.result === 'UNAVAILABLE',
-          verification: state.message,
-        }
-      : row;
+    if (!state) return row;
+    const result = fixtureResult(state);
+    return {
+      ...row,
+      mismatch: result ? result === 'MISMATCH' : row.mismatch,
+      unavailable: result ? result === 'UNAVAILABLE' : row.unavailable,
+      verification: fixtureMessage(state),
+    };
   });
   const eligible = new Map<string, Choice>();
   for (const row of rows) {
@@ -243,13 +265,13 @@ export function VerificationRow({
   ...props
 }: ComponentProps<'li'> & { token: string | undefined }): ReactNode {
   const context = useContext(Verification);
-  const state = token && context?.states.get(token);
-  if (!state || state.kind !== 'CHECKED') return <li {...props} />;
+  const result = token && fixtureResult(context?.states.get(token));
+  if (!result) return <li {...props} />;
   return (
     <li
       {...props}
-      data-mismatch={state.result === 'MISMATCH'}
-      data-unavailable={state.result === 'UNAVAILABLE'}
+      data-mismatch={result === 'MISMATCH'}
+      data-unavailable={result === 'UNAVAILABLE'}
     />
   );
 }
@@ -299,40 +321,45 @@ export function FixtureStatus({
   refresh,
   initial,
   allowRetry = true,
-  label = 'بررسی دوبارهٔ نمونه',
+  renewalReceipt = false,
 }: {
   allowRetry?: boolean;
-  label?: string;
+  renewalReceipt?: boolean;
   refresh: Refresh;
   initial: string;
 }): ReactNode {
   const context = useContext(Verification);
   const state = context?.states.get(refresh.token);
-  const pending = state?.kind === 'PENDING';
-  const resolved = state?.kind === 'CHECKED' && state.result !== 'UNAVAILABLE';
-  return (
+  const result = fixtureResult(state);
+  const resolved = result === 'MATCH' || result === 'MISMATCH';
+  const label = resolved ? 'بررسی دوبارهٔ وضعیت نمونه' : 'بررسی دوبارهٔ نمونه';
+  const action = allowRetry && context && state?.kind !== 'REFUSED' && (
+    <Button
+      type="button"
+      tone="secondary"
+      disabled={state?.kind === 'PENDING'}
+      onClick={() => void context.check([refresh])}
+    >
+      {renewalReceipt ? `${label}ٔ بیمه‌نامهٔ فعلی` : label}
+    </Button>
+  );
+  const comparison = (
     <span dir="rtl" className="flex flex-wrap items-center gap-2">
-      <span role="status">
-        {!state
-          ? initial
-          : pending
-            ? 'در حال بررسی نمونه…'
-            : state.kind === 'CHECKED'
-              ? state.message
-              : state.kind === 'REFUSED'
-                ? 'بررسی دوبارهٔ نمونه ممکن نشد. صفحه را تازه کنید.'
-                : 'بررسی دوبارهٔ نمونه ممکن نشد. دوباره تلاش کنید.'}
-      </span>
-      {allowRetry && context && !resolved && state?.kind !== 'REFUSED' && (
-        <Button
-          type="button"
-          tone="secondary"
-          disabled={pending}
-          onClick={() => void context.check([refresh])}
-        >
-          {label}
-        </Button>
-      )}
+      <span role="status">{state ? fixtureMessage(state) : initial}</span>
+      {(!renewalReceipt || !resolved) && action}
     </span>
+  );
+  if (!renewalReceipt) return comparison;
+  return (
+    <div dir="rtl" className="flex flex-col items-start gap-2">
+      <div role="group" aria-label="بررسی بیمه‌نامهٔ فعلی" className="flex flex-col gap-2">
+        <p className="font-medium">مقایسهٔ بیمه‌نامهٔ فعلی با نمونه</p>
+        {comparison}
+        <p className="text-content-muted">
+          این مقایسه پوشش فعلی را تغییر نمی‌دهد و به معنی تأیید صدور یا تمدید بیمه‌نامه نیست.
+        </p>
+      </div>
+      {resolved && action}
+    </div>
   );
 }

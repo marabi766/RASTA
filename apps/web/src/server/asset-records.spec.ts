@@ -4168,6 +4168,29 @@ describe('reading', () => {
       },
     );
 
+    it('reads a changed fixture after a match but withholds a now-expired signed policy', async () => {
+      const token = await selection();
+      const check = () => submitPolicyVerification(ASSET, row.id, token, csrf());
+      expect(await withFetch(answering([match]).impl, check)).toMatchObject({
+        kind: 'CHECKED',
+        result: 'MATCH',
+      });
+
+      const changed = {
+        ...row,
+        verification: { ...outage, result: 'MISMATCH', mismatchedFields: ['validTo'] },
+        issuance: { ...issued, simulated: true },
+      };
+      expect(await withFetch(answering([changed]).impl, check)).toEqual({
+        kind: 'CHECKED',
+        result: 'MISMATCH',
+        message: 'مغایرت با نمونه در تاریخ پایان اعتبار',
+        issuance: 'UNAVAILABLE',
+      });
+      const expired = { ...match, status: 'EXPIRED', issuance: issued };
+      expect(await withFetch(answering([expired]).impl, check)).toEqual({ kind: 'UNAVAILABLE' });
+    });
+
     it('rejects stale targets, write fields, invalid CSRF and lost role or tenant before reading', async () => {
       const token = await selection();
       const { impl, urls } = answering([match]);

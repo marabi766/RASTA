@@ -1435,22 +1435,7 @@ function OfferTerms({
         refresh.assetId === review.assetId &&
         refresh.policyId === review.renewalPolicyId &&
         refresh.csrfToken === review.csrfToken && (
-          <div
-            dir="rtl"
-            role="group"
-            aria-label="بررسی بیمه‌نامهٔ فعلی"
-            className="flex flex-col gap-2"
-          >
-            <p className="font-medium">مقایسهٔ بیمه‌نامهٔ فعلی با نمونه</p>
-            <FixtureStatus
-              refresh={refresh}
-              initial="اطلاعات نمونه در دسترس نیست."
-              label="بررسی دوبارهٔ نمونهٔ بیمه‌نامهٔ فعلی"
-            />
-            <p className="text-content-muted">
-              این مقایسه پوشش فعلی را تغییر نمی‌دهد و به معنی تأیید صدور یا تمدید بیمه‌نامه نیست.
-            </p>
-          </div>
+          <FixtureStatus refresh={refresh} initial="اطلاعات نمونه در دسترس نیست." renewalReceipt />
         )}
       {simulated && renewal && renewalHref && (
         <a href={renewalHref} className="self-start underline underline-offset-4">
