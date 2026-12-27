@@ -6003,6 +6003,160 @@ describe('fixture comparison', () => {
       validFrom: '2028-01-14T23:59:59.999Z',
       validTo: '2028-02-01T00:00:00Z',
     };
+    const current = { ...source, historyAnchor: 'policy-current' };
+    const earlier = {
+      ...first,
+      policyNumber: current.policyNumber,
+      insurerName: 'بیمه‌گر نخست',
+      historyAnchor: 'policy-earlier',
+    };
+    const later = {
+      ...last,
+      policyNumber: current.policyNumber,
+      insurerName: 'بیمه‌گر دوم',
+      historyAnchor: 'policy-later',
+    };
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: current.id,
+      tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+      preview: { current, window, offers: bothAvailable.offers },
+    };
+    const linked = {
+      ...props,
+      renewal: current,
+      policies: ok([current, earlier, later]),
+      quotes: { ...ok({ ...bothAvailable, window }), review },
+    };
+    const laterHref = '/assets/AST-TEST?policyFocus=policy-later&ctx=pinned#policy-later';
+    const blocked = {
+      ...current,
+      renewalEligible: false,
+      renewalUnavailableReason: 'OVERLAP' as const,
+      renewalBlockingPolicyIds: [later.id],
+      renewalRecoveryKey: 'blocked-status',
+    };
+    const selected = { name: 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ پیشنهاد انتخاب‌شده' };
+    const reviewedWindow = { ...window, validFrom: earlier.validTo };
+    function reviewOffer(): ReturnType<typeof render> {
+      jest.mocked(submitInsuranceReview).mockClear().mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        confirmation: 'signed-renewal',
+        recoveryReference: 'renewal-status',
+        sample: 'sampleA',
+        window: reviewedWindow,
+        offer: bothAvailable.offers.sampleA,
+      });
+      const view = render(<AssetRecords {...linked} />);
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+      return view;
+    }
+
+    it('links each renewal window to its exact visible records and clears a stale offer without submitting', async () => {
+      reviewOffer();
+      const section = within(screen.getByRole('region', region));
+      const list = within(await section.findByRole('list', selected));
+      const proposed = section.getByText(
+        'بیمه‌نامه‌های دارای هم‌پوشانی زمانی در سوابق قابل مشاهده',
+      );
+      const links = within(proposed.parentElement!).getAllByRole('link');
+      expect(links.map((link) => link.getAttribute('href'))).toEqual([
+        '/assets/AST-TEST?policyFocus=policy-earlier&ctx=pinned#policy-earlier',
+        laterHref,
+      ]);
+      const target = list.getByRole('link');
+      expect(target).toHaveAttribute('href', laterHref);
+      expect(target).toHaveTextContent(later.insurerName);
+      expect(target).toHaveTextContent(current.policyNumber);
+      expect(document.getElementById(later.historyAnchor)).toHaveTextContent(later.insurerName);
+      expect(list.queryByText(/ریال/)).toBeNull();
+      target.addEventListener('click', (event) => event.preventDefault(), { once: true });
+      fireEvent.click(target);
+      fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+      expect(section.queryByRole('list', selected)).toBeNull();
+      expect(section.queryByRole('button', { name: 'تأیید شبیه‌سازی تمدید' })).toBeNull();
+      const action = jest.mocked(submitInsuranceReview);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(Array.from(action.mock.calls[0]![3].entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens.sampleA],
+      ]);
+    });
+
+    it('drops links at touching endpoints, on inaccessible history and on a stale renewal selection', async () => {
+      const { rerender } = reviewOffer();
+      const section = within(screen.getByRole('region', region));
+      expect(await section.findByRole('list', selected)).toBeVisible();
+      const adjacent = { ...later, validFrom: reviewedWindow.validTo };
+      rerender(<AssetRecords {...linked} policies={ok([current, earlier, adjacent])} />);
+      expect(section.queryByRole('list', selected)).toBeNull();
+      expect(section.queryByText(later.insurerName)).toBeNull();
+      rerender(<AssetRecords {...linked} policies={{ kind: 'FORBIDDEN' }} />);
+      expect(section.queryByText(earlier.insurerName)).toBeNull();
+      expect(section.getByText(/اطلاعات برای بررسی کامل هم‌پوشانی/)).toBeVisible();
+      rerender(<AssetRecords {...linked} />);
+      expect(within(section.getByRole('list', selected)).getByRole('link')).toBeVisible();
+      rerender(
+        <AssetRecords
+          {...linked}
+          quotes={{ ...linked.quotes, review: { ...review, renewalPolicyId: 'INS-OTHER' } }}
+        />,
+      );
+      expect(screen.queryByRole('list', selected)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'تأیید شبیه‌سازی تمدید' })).toBeNull();
+      expect(jest.mocked(submitInsuranceReview)).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps only the confirmed blocker navigable when a refreshed policy invalidates a reviewed renewal', async () => {
+      const { rerender } = reviewOffer();
+      expect(await screen.findByRole('list', selected)).toBeVisible();
+      rerender(<AssetRecords {...linked} policies={ok([blocked, earlier, later])} />);
+      const blockers = within(screen.getByRole('list', { name: 'بیمه‌نامه‌های مانع تمدید' }));
+      expect(blockers.getByRole('link')).toHaveAttribute('href', laterHref);
+      expect(screen.queryByRole('button', { name: 'تأیید شبیه‌سازی تمدید' })).toBeNull();
+      expect(screen.queryByRole('list', selected)).toBeNull();
+      expect(jest.mocked(submitInsuranceReview)).toHaveBeenCalledTimes(1);
+    });
+
+    it('links a visible blocker without a quote or with receipt-only access, unless the asset scope is stale', () => {
+      const action = jest.mocked(submitInsuranceReview).mockClear();
+      const noQuote = {
+        ...linked,
+        renewal: blocked,
+        policies: ok([blocked, earlier, later]),
+        quotes: { kind: 'NOT_FOUND' as const },
+      };
+      const receipt = {
+        kind: 'RECEIPT_ONLY' as const,
+        review: {
+          assetId: quoteLinks.assetId,
+          renewalPolicyId: blocked.id,
+          csrfToken: review.csrfToken,
+          recoveryKey: blocked.renewalRecoveryKey,
+          tokens: {},
+        },
+      };
+      const { rerender } = render(<AssetRecords {...noQuote} />);
+      const list = { name: 'بیمه‌نامه‌های مانع تمدید' };
+      expect(within(screen.getByRole('list', list)).getByRole('link')).toHaveAttribute(
+        'href',
+        laterHref,
+      );
+      rerender(<AssetRecords {...noQuote} quotes={receipt} />);
+      expect(within(screen.getByRole('list', list)).getByRole('link')).toHaveAttribute(
+        'href',
+        laterHref,
+      );
+      expect(screen.queryByRole('button', { name: 'تأیید شبیه‌سازی تمدید' })).toBeNull();
+      rerender(
+        <AssetRecords
+          {...noQuote}
+          quotes={{ ...receipt, review: { ...receipt.review, assetId: 'AST-OTHER' } }}
+        />,
+      );
+      expect(within(screen.getByRole('list', list)).queryByRole('link')).toBeNull();
+      expect(action).not.toHaveBeenCalled();
+    });
 
     it('clips both ends of the proposed renewal to exact Tehran instants without implying issuance', async () => {
       const { container } = render(
@@ -6205,6 +6359,10 @@ describe('fixture comparison', () => {
     };
     const { rerender } = render(<AssetRecords {...props} />);
     const list = within(screen.getByRole('list', { name: 'بیمه‌نامه‌های مانع تمدید' }));
+    expect(list.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual([
+      '/assets/AST-TEST?policyFocus=near-record&ctx=pinned#near-record',
+      '/assets/AST-TEST?policyFocus=late-record&ctx=pinned#late-record',
+    ]);
     const actions = list.getAllByRole('button', blockerAction);
     expect(actions).toHaveLength(2);
     const period = (name: RegExp): string[] =>
@@ -6236,6 +6394,7 @@ describe('fixture comparison', () => {
 
     rerender(<AssetRecords {...props} quotes={{ kind: 'FORBIDDEN' }} />);
     expect(screen.queryByRole('button', blockerAction)).toBeNull();
+    expect(screen.queryByRole('link', { name: /شمارهٔ/ })).toBeNull();
     expect(screen.queryByRole('table')).toBeNull();
     expect(source).toHaveValue('');
     expect(target).toBeDisabled();
@@ -6254,6 +6413,7 @@ describe('fixture comparison', () => {
       />,
     );
     expect(screen.queryByRole('button', blockerAction)).toBeNull();
+    expect(screen.queryByRole('link', { name: /شمارهٔ/ })).toBeNull();
     expect(screen.queryByRole('combobox', { name: 'بیمه‌نامهٔ اول' })).toBeNull();
     expect(screen.queryByRole('table')).toBeNull();
     expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();

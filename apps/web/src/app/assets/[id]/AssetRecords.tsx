@@ -393,6 +393,39 @@ function hasUniquePolicyReferences(rows: readonly InsurancePolicySummary[]): boo
   );
 }
 
+// Numbers can repeat, and a duplicate fragment would focus the wrong history card.
+function policyHistoryLinks(
+  rows: readonly InsurancePolicySummary[],
+  links: NonNullable<AssetRecordsProps['quoteLinks']>,
+): ReadonlyMap<string, string> {
+  const anchors = new Set<string>();
+  const destinations = new Map<string, string>();
+  for (const { id, historyAnchor } of rows) {
+    if (!historyAnchor) continue;
+    if (anchors.has(historyAnchor)) return new Map();
+    anchors.add(historyAnchor);
+    const href = policyRecordHref(links, historyAnchor);
+    if (href) destinations.set(id, href);
+  }
+  return destinations;
+}
+
+function PolicyReference({
+  href,
+  children,
+}: {
+  href: string | undefined;
+  children: ReactNode;
+}): ReactNode {
+  return href ? (
+    <a className="self-start underline underline-offset-4" href={href}>
+      {children}
+    </a>
+  ) : (
+    <span>{children}</span>
+  );
+}
+
 function claimFollowUps(
   policies: readonly InsurancePolicySummary[],
   claims: AssetRecordsProps['claims'],
@@ -463,6 +496,7 @@ function policyRefresh(
 function PolicyList({
   context,
   policies,
+  historyLinks,
   followUps,
   now,
   quoteLinks,
@@ -472,6 +506,7 @@ function PolicyList({
   rejectedRenewalId,
 }: {
   policies: readonly InsurancePolicySummary[];
+  historyLinks: ReadonlyMap<string, string> | undefined;
   followUps: ReadonlyMap<string, ReactNode[]>;
   now: Date;
   context: string | undefined;
@@ -621,9 +656,9 @@ function PolicyList({
                 <ul dir="rtl" aria-label="بیمه‌نامه‌های مانع تمدید" className="flex flex-col gap-2">
                   {blockers.map(({ policy: blocker }) => (
                     <li key={blocker.id} className="flex flex-col gap-1">
-                      <span>
+                      <PolicyReference href={historyLinks?.get(blocker.id)}>
                         شمارهٔ <Identifier>{blocker.policyNumber}</Identifier>
-                      </span>
+                      </PolicyReference>
                       <PolicyPeriod policy={blocker} />
                       <CompareBlocker sourceId={policy.id} blockerId={blocker.id} />
                     </li>
@@ -838,12 +873,14 @@ function CoveragePeriod({
 function ComparisonOverlap({
   period,
   renewalId,
+  historyLinks,
   policies,
   quoteLinks,
   now,
 }: Pick<AssetRecordsProps, 'policies' | 'quoteLinks' | 'now'> & {
   period: InsuranceComparison['window'];
   renewalId: string | undefined;
+  historyLinks: ReadonlyMap<string, string> | undefined;
 }): ReactNode {
   // Visible asset history can span ownership changes. A date match is not a
   // service decision about renewal eligibility (see renewalBlockers).
@@ -882,10 +919,10 @@ function ComparisonOverlap({
               const overlapEnd = Math.min(end, to);
               return (
                 <li key={policy.id} className="flex flex-col gap-1">
-                  <span>
+                  <PolicyReference href={historyLinks?.get(policy.id)}>
                     <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
                     <Identifier>{policy.policyNumber}</Identifier>
-                  </span>
+                  </PolicyReference>
                   <dl dir="rtl" className="grid gap-2 sm:grid-cols-2">
                     <Pair term="دورهٔ بیمه‌نامه">
                       <CoveragePeriod start={from} end={to} />
@@ -1176,8 +1213,12 @@ export function AssetRecords({
   const showComparison = quotes
     ? quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND' && quotes.kind !== 'RECEIPT_ONLY'
     : renewal === null && !!quoteLinks;
+  const history =
+    policies?.kind === 'OK' && hasUniquePolicyReferences(policies.data) ? policies.data : undefined;
+  const originalPolicy = renewal ? history?.find((policy) => policy.id === renewal.id) : undefined;
   const validComparison =
     renewal !== null &&
+    originalPolicy?.renewalUnavailableReason !== 'OVERLAP' &&
     quotes?.kind === 'OK' &&
     insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success;
   const newSale =
@@ -1199,15 +1240,17 @@ export function AssetRecords({
     renewal === undefined && review?.recoveryKey && (validComparison || recoveryOnly)
       ? { assetId: review.assetId, csrfToken: review.csrfToken }
       : undefined;
-  const canCompareHistory =
-    !!quoteLinks && quotes?.kind !== 'RECEIPT_ONLY' && (!quotes?.review || !!review);
+  const showRenewalDetails = !!quoteLinks && quotes?.kind !== 'FORBIDDEN';
+  const reviewMatches = !quotes?.review || !!review;
+  const canCompareHistory = !!quoteLinks && quotes?.kind !== 'RECEIPT_ONLY' && reviewMatches;
   const verificationAssetId =
     canCompareHistory && quotes?.kind !== 'FORBIDDEN' && quotes?.kind !== 'NOT_FOUND'
       ? quoteLinks?.assetId
       : undefined;
-  const originalPolicy =
-    renewal && policies?.kind === 'OK' && hasUniquePolicyReferences(policies.data)
-      ? policies.data.find((policy) => policy.id === renewal.id)
+  // A blocked policy can still have visible history even when no quote can be issued.
+  const historyLinks =
+    showRenewalDetails && reviewMatches && history && (renewal === undefined || originalPolicy)
+      ? policyHistoryLinks(history, quoteLinks)
       : undefined;
   const recoveryPolicy =
     review?.recoveryKey &&
@@ -1235,14 +1278,17 @@ export function AssetRecords({
     policies?.kind === 'OK'
       ? policies.data
           .filter((policy) => policy.status === 'ACTIVE' && policy.id !== renewal?.id)
-          .map(({ coverage, validFrom, validTo, insurerName, policyNumber, historyAnchor }) => ({
-            coverage,
-            start: Date.parse(validFrom),
-            end: Date.parse(validTo),
-            insurerName,
-            policyNumber,
-            href: renewal ? undefined : policyRecordHref(quoteLinks, historyAnchor),
-          }))
+          .map(
+            ({ id, coverage, validFrom, validTo, insurerName, policyNumber, historyAnchor }) => ({
+              coverage,
+              start: Date.parse(validFrom),
+              end: Date.parse(validTo),
+              insurerName,
+              policyNumber,
+              href: renewal ? undefined : policyRecordHref(quoteLinks, historyAnchor),
+              renewalReviewHref: renewal ? historyLinks?.get(id) : undefined,
+            }),
+          )
       : undefined;
   const baseline =
     policies &&
@@ -1292,11 +1338,12 @@ export function AssetRecords({
                   : (policies.data[0]?.historyAnchor ?? policies.data[0]?.id)
               }
               policies={policies.data}
+              historyLinks={historyLinks}
               followUps={followUps}
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
               verificationAssetId={verificationAssetId}
-              showRenewalDetails={!!quoteLinks && quotes?.kind !== 'FORBIDDEN'}
+              showRenewalDetails={showRenewalDetails}
               recovery={historyRecovery}
               rejectedRenewalId={rejectedRenewalId}
             />
@@ -1379,6 +1426,7 @@ export function AssetRecords({
                 <ComparisonOverlap
                   period={quotes.data.window}
                   renewalId={renewal?.id}
+                  historyLinks={renewal ? historyLinks : undefined}
                   policies={policies}
                   quoteLinks={quoteLinks}
                   now={now}
