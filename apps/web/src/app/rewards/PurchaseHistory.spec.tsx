@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { currentSession, missingSessionReason } from '@/server/current-session';
@@ -45,6 +45,7 @@ const start = 'نمایش سابقهٔ آزمایشی خرید';
 const more = 'صفحهٔ بعدی خریدها';
 const back = 'صفحهٔ قبلی خریدها';
 const refreshPage = 'به‌روزرسانی خریدهای این صفحه';
+const checkPage = 'بررسی دوبارهٔ صورت‌حساب‌های این صفحه';
 const restart = 'نمایش از ابتدا';
 const secondOrder = {
   orderId: 'ORD_' + '2'.repeat(26),
@@ -134,6 +135,7 @@ it('discards an expired continuation locally and restarts with a clean, empty fi
   await screen.findByText('سفارش آزمایشی ثبت نشده است.');
   expect(gateway.mock.calls[1]![0].body).toEqual({ limit: 5 });
   expect(screen.queryByText(more)).toBeNull();
+  expect(screen.queryByText(checkPage)).toBeNull();
 });
 
 function expectFirstPageRequest(call: Parameters<typeof callGatewayWrite>[0]): void {
@@ -309,6 +311,13 @@ it.each([
   { ...first, items: [{ ...item, netPoints: '1' }] },
   { ...first, items: [{ ...item, amount: '1' }] },
   { ...first, items: [item, item] },
+  {
+    source: 'FIXTURE',
+    items: Array.from({ length: 6 }, (_, index) => ({
+      ...item,
+      orderId: 'ORD_' + String(index + 1).repeat(26),
+    })),
+  },
   { ...first, nextCursor: 'ORD_' + '3'.repeat(26) },
 ])('rejects malformed or non-fixture pages (#%#)', async (data) => {
   reply(data);
@@ -430,6 +439,177 @@ function expectChanges(row: HTMLElement, expected: [string, string, string]): vo
   ]);
   expect(changes.getAllByRole('definition').map((value) => value.textContent)).toEqual(expected);
 }
+
+const retryFailed = /^تلاش دوباره فقط برای/;
+const corrected = { originalPoints: '50', compensationPoints: '-10', netPoints: '40' };
+const reversed = {
+  originalPoints: item.originalPoints,
+  compensationPoints: '-' + item.originalPoints,
+  netPoints: '0',
+};
+
+function holdStatement(): (statement: unknown) => void {
+  let finish!: (statement: unknown) => void;
+  gateway.mockReturnValueOnce(
+    new Promise((resolve, reject) => {
+      finish = (statement) => {
+        if (statement instanceof GatewayRequestError) reject(statement);
+        else resolve({ correlationId: 'test', data: { source: 'FIXTURE', statement } });
+      };
+    }),
+  );
+  return finish;
+}
+
+it('checks only the loaded signed rows in sequence and links late corrections despite identical suffixes', async () => {
+  await showFirst(sameSuffix);
+  const rows = screen.getAllByRole('listitem');
+  const finish = holdStatement();
+  reply({ source: 'FIXTURE', statement: corrected });
+  const check = screen.getByRole('button', { name: checkPage });
+  fireEvent.click(check);
+  expect(check).toBeDisabled();
+  for (const row of rows) expect(within(row).getByRole('button')).toBeDisabled();
+  fireEvent.click(check);
+  await waitFor(() => expect(gateway).toHaveBeenCalledTimes(2));
+  expect(screen.getByText(/۲ صورت‌حساب باقی مانده است/)).toBeInTheDocument();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  await act(async () => finish(reversed));
+  expect(check).toBeEnabled();
+  expectChanges(rows[0]!, ['۰', '−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳', '−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳']);
+  expect(within(rows[0]!).getByLabelText('امتیازهای فعلی سفارش')).toHaveTextContent('امتیاز خالص۰');
+  expectChanges(rows[1]!, ['۰', '−۹', '−۹']);
+  expect(within(rows[1]!).getByText(/بابت اصلاح این سفارش، ۹ امتیاز آزمایشی/)).toBeInTheDocument();
+  expect(screen.getByText(more)).toBeEnabled();
+  expectFirstPageRequest(gateway.mock.calls[0]![0]);
+  expect(gateway.mock.calls.slice(1).map(([call]) => call.body)).toEqual([
+    { orderId },
+    { orderId: otherId },
+  ]);
+  for (const [call] of gateway.mock.calls.slice(1)) {
+    expect(call.path).toBe('/v1/rewards/me/purchase/statement');
+    expect(call.method).toBe('POST');
+    expect(call.idempotencyKey).toBeUndefined();
+    expect(credentialHeaders(call.credential)).toEqual({
+      authorization: 'Bearer ' + member().accessToken,
+      'x-organization-id': 'ORG-A',
+    });
+  }
+  for (const id of [orderId, otherId]) expect(document.body.innerHTML).not.toContain(id);
+});
+
+it('retries only unavailable rows of a full page, keeping the last successful comparison per order', async () => {
+  const fourth = { ...secondOrder, orderId: 'ORD_' + '3'.repeat(26) };
+  const fifth = { ...secondOrder, orderId: 'ORD_' + '4'.repeat(26) };
+  const items = [...sameSuffix.items, secondOrder, fourth, fifth];
+  await showFirst({ ...first, items, nextCursor: fifth.orderId });
+  const rows = screen.getAllByRole('listitem');
+  reply({ source: 'FIXTURE', statement: corrected });
+  fireEvent.click(within(rows[1]!).getByText(refresh));
+  await screen.findByText('۴۰');
+
+  reply({ source: 'FIXTURE', statement: null });
+  gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
+  const unchanged = { originalPoints: '75', compensationPoints: '0', netPoints: '75' };
+  reply({ source: 'FIXTURE', statement: unchanged });
+  reply({ source: 'LIVE', statement: corrected });
+  reply({
+    source: 'FIXTURE',
+    statement: { ...unchanged, compensationPoints: '-12', netPoints: '63' },
+  });
+  fireEvent.click(screen.getByText(checkPage));
+  await within(rows[4]!).findByText('۶۳');
+  expect(screen.getByText(/از ۵ سفارش بررسی‌شده، ۲ صورت‌حساب/)).toBeInTheDocument();
+  expect(rows[0]).toHaveTextContent('پیدا نشد');
+  for (const index of [1, 3]) expect(rows[index]).toHaveTextContent('دریافت صورت‌حساب انجام نشد');
+  for (const index of [0, 1, 3]) expect(within(rows[index]!).queryByRole('definition')).toBeNull();
+  expect(rows[2]).toHaveTextContent('تغییری نکرده‌اند');
+  expectChanges(rows[4]!, ['۰', '−۱۲', '−۱۲']);
+
+  reply({
+    source: 'FIXTURE',
+    statement: { ...corrected, compensationPoints: '-50', netPoints: '0' },
+  });
+  reply({ source: 'FIXTURE', statement: unchanged });
+  const retry = screen.getByRole('button', { name: retryFailed });
+  expect(retry).toHaveTextContent('۲ صورت‌حساب');
+  fireEvent.click(retry);
+  await within(rows[3]!).findByText(/تغییری نکرده‌اند/);
+  expect(screen.getByText(/از ۵ سفارش بررسی‌شده، ۴ صورت‌حساب/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: retryFailed })).toBeNull();
+  expectChanges(rows[1]!, ['۰', '−۴۰', '−۴۰']);
+  expectChanges(rows[4]!, ['۰', '−۱۲', '−۱۲']);
+  expect(rows[0]).toHaveTextContent('پیدا نشد');
+  expect(gateway.mock.calls.slice(1).map(([call]) => call.body)).toEqual([
+    { orderId: otherId },
+    ...items.map(({ orderId }) => ({ orderId })),
+    { orderId: otherId },
+    { orderId: fourth.orderId },
+  ]);
+});
+
+it.each([
+  { kind: 'correction', response: reversed },
+  {
+    kind: 'denial',
+    response: new GatewayRequestError(403, 'test', { code: 'FORBIDDEN', message: orderId }),
+  },
+])(
+  'discards an old page $kind without dispatching its next row or unlocking a newer check',
+  async ({ response }) => {
+    await showFirst(sameSuffix);
+    const late = holdStatement();
+    fireEvent.click(screen.getByText(checkPage));
+    await waitFor(() => expect(gateway).toHaveBeenCalledTimes(2));
+    reply(second);
+    fireEvent.click(screen.getByText(more));
+    await screen.findByText('222222');
+    const current = holdStatement();
+    fireEvent.click(screen.getByText(checkPage));
+    await waitFor(() => expect(gateway).toHaveBeenCalledTimes(4));
+    await act(async () => late(response));
+    expect(screen.getByText(checkPage)).toBeDisabled();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByLabelText(comparison)).toBeNull();
+    expect(screen.queryByText('111111')).toBeNull();
+    await act(async () =>
+      current({ originalPoints: '75', compensationPoints: '-5', netPoints: '70' }),
+    );
+    expectChanges(screen.getByRole('listitem'), ['۰', '−۵', '−۵']);
+    expect(screen.getByText(back)).toBeEnabled();
+    expect(gateway.mock.calls.map(([call]) => call.body)).toEqual([
+      { limit: 5 },
+      { orderId },
+      { limit: 5, cursor: otherId },
+      { orderId: secondOrder.orderId },
+    ]);
+  },
+);
+
+it.each([
+  member('ORG-B'),
+  member('ORG-A', ['DRIVER'], 'USR-B'),
+  member('ORG-A', ['AUDITOR', 'DRIVER']),
+  { ...member(), csrfToken: 'changed' },
+  null,
+])(
+  'clears partial results and stops before another read when the owner is refused (#%#)',
+  async (other) => {
+    await showFirst({ ...second, items: [...sameSuffix.items, secondOrder] });
+    session.mockResolvedValueOnce(member()).mockResolvedValueOnce(other);
+    if (!other) jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+    reply({ source: 'FIXTURE', statement: reversed });
+    fireEvent.click(screen.getByText(checkPage));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      other ? /دسترسی|معتبر نیست/ : SESSION_REFUSAL_MESSAGES.NO_SESSION,
+    );
+    expect(screen.queryByRole('listitem')).toBeNull();
+    expect(screen.queryByText(checkPage)).toBeNull();
+    expect(screen.queryByText(more)).toBeNull();
+    expect(screen.queryByRole('button', { name: retryFailed })).toBeNull();
+    expect(gateway.mock.calls.map(([call]) => call.body)).toEqual([{ limit: 5 }, { orderId }]);
+  },
+);
 
 async function showHistoryDuringOutage(): Promise<ReturnType<typeof within>> {
   jest.mocked(callGateway).mockReset().mockRejectedValue(new GatewayRequestError(503, 'test'));
