@@ -67,13 +67,7 @@ function scope(now = Date.now()): { csrfToken: string; baseline: string } {
   if (!fields) throw new Error('Missing issuance scope');
   return { csrfToken: fields.csrfToken, baseline: fields.baseline };
 }
-beforeEach(() => {
-  gateway.mockReset();
-  session.mockResolvedValue(buyer);
-});
-
-it('recovers a buyer link after a lost reply with exactly one issue POST and one scoped GET', async () => {
-  const tokens = scope();
+function issueForm(tokens: ReturnType<typeof scope>): FormData {
   const post = new FormData();
   post.set(CSRF_FIELD, tokens.csrfToken);
   post.set(BASELINE_FIELD, tokens.baseline);
@@ -85,6 +79,17 @@ it('recovers a buyer link after a lost reply with exactly one issue POST and one
   post.set('weightBp.0', '10000');
   post.set('scoringMethod.0', 'MANUAL_SCORE');
   post.set('maxScore.0', '10');
+  return post;
+}
+
+beforeEach(() => {
+  gateway.mockReset();
+  session.mockResolvedValue(buyer);
+});
+
+it('recovers a buyer link after a lost reply with exactly one issue POST and one scoped GET', async () => {
+  const tokens = scope();
+  const post = issueForm(tokens);
   gateway
     .mockRejectedValueOnce(new Error('private-lost-reply'))
     .mockResolvedValueOnce(Response.json({ ...issued, privateField: 'private-marker' }));
@@ -99,6 +104,21 @@ it('recovers a buyer link after a lost reply with exactly one issue POST and one
     ['GET', '/v1/aggregations/AGG-1'],
   ]);
   expect(gateway.mock.calls[1]![1]?.body).toBeUndefined();
+});
+
+it('blocks another buying organization from issuing or replaying a lost receipt with its own CSRF token', async () => {
+  const post = issueForm(scope());
+  gateway.mockRejectedValueOnce(new Error('private-lost-reply'));
+  const lost = await submitRfqIssue(null, post);
+  if (lost.kind !== 'UNCONFIRMED') throw new Error('Expected unresolved issuance');
+  expect(gateway).toHaveBeenCalledTimes(1);
+
+  const otherBuyer = { ...member('ORG-G'), csrfToken: 'other-buyer-csrf' };
+  session.mockResolvedValue(otherBuyer);
+  post.set(CSRF_FIELD, otherBuyer.csrfToken);
+  await expect(submitRfqIssue(lost, post)).resolves.toEqual(lost);
+  await expect(submitRfqIssue(null, post)).resolves.toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).toHaveBeenCalledTimes(1);
 });
 
 it('rejects a switched tenant, changed principal, lost grant or logout before doing a read', async () => {
