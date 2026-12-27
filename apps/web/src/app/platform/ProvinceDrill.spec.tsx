@@ -32,11 +32,14 @@ const recovery = {
   databases,
   dumpManifestSha256: hash(manifest),
 };
+const requiredRestores = services.map(({ service }, index) => ({
+  service,
+  database: databases[index],
+}));
+const restartRecommendation = { scope: 'isolated-rehearsal', slot: 'previous', requiredRestores };
 // province-restore-drill.mjs spreads the rollback result under report.province.
-const province = {
+const restored = {
   databases,
-  candidateStatus: 200,
-  failedRoute: '/v1/rewards/me',
   restored: 'previous',
   enabled: [
     '/v1/orders',
@@ -47,27 +50,37 @@ const province = {
   ],
   disabled: ['/v1/rewards/me', '/v1/warehouses', '/v1/insurance-policies'],
   recovery,
+  restartRecommendation,
 };
+const province = { ...restored, candidateStatus: 200, failedRoute: '/v1/rewards/me' };
+const exposed = { ...restored, candidateStatus: 200, failedRoute: '/v1/warehouses' };
+const unhealthy = { ...restored, candidateStatus: 503 };
 const report = {
+  project: 'restore-drill-0123456789abcdef',
+  temporary: '/private/operator-directory/rasta-restore-drill-ABC123',
+  recoveryId: 'b'.repeat(32),
   version: 5,
-  temporary: '/private/operator-directory',
   signals: [],
   startedAt: '2026-01-01T10:00:00.000Z',
   passed: true,
   fixture: 'synthetic provincial tenant markers',
   databases: [],
   cleanup: { passed: true },
+  temporaryIdentity: { dev: '1', ino: '2', kind: 'directory', birth: '3' },
+  processGroups: [],
+  province,
   finishedAt: '2026-01-01T10:02:00.000Z',
   interrupted: false,
-  province,
 };
-const raw = JSON.stringify(report, null, 2) + '\n';
+const writeReport = (evidence: unknown): string =>
+  JSON.stringify({ ...report, province: evidence }, null, 2) + '\n';
+const raw = writeReport(province);
 const check = (text: string) => inspectDrill(text, hash(manifest), source, services);
 const withProvince = (changes: Partial<typeof province>) =>
-  JSON.stringify({ ...report, province: { ...province, ...changes } });
+  writeReport({ ...province, ...changes });
 
 it('checks the restored build against the active profile and distinguishes the rejected build', () => {
-  expect(check(raw)).toBe('matching');
+  expect(check(raw)).toBe('misrouted');
   for (const change of [
     { ...rejected, rejected: { pin: recovery.pin, profileDigest: source, revision } },
     { rejected: { ...rejected, profileDigest: source } },
@@ -80,11 +93,96 @@ it('checks the restored build against the active profile and distinguishes the r
   expect(inspectDrill(raw, hash(manifest), hash('new profile'), services)).toBe('mismatch');
 });
 
-it('requires complete, unique coverage in both copies of the database list', () => {
+it('rejects contradictions between candidate health, failed route and restored routes', () => {
+  for (const invalid of [
+    { ...unhealthy, failedRoute: province.failedRoute },
+    { ...unhealthy, failedRoute: exposed.failedRoute },
+    { ...unhealthy, failedRoute: null },
+    { ...restored, candidateStatus: 200 },
+    { ...exposed, candidateStatus: 502 },
+    { ...exposed, failedRoute: '/v1/insurance-policies' },
+    { ...exposed, failedRoute: '/v1/warehouses/other' },
+    { ...exposed, disabled: restored.disabled.filter((route) => route !== exposed.failedRoute) },
+    { ...unhealthy, enabled: [...restored.enabled, exposed.failedRoute] },
+  ]) {
+    expect(check(writeReport(invalid))).toBe('unverified');
+  }
+});
+
+it.each([unhealthy, exposed])(
+  'binds candidate status $candidateStatus to both builds and the exact dump',
+  (evidence) => {
+    for (const invalid of [
+      { ...recovery, dumpManifestSha256: recovery.dumpManifestSha256.slice(1) },
+      { ...recovery, profileDigest: source.toUpperCase() },
+      { ...recovery, rejected: { ...rejected, pin: 'z'.repeat(64) } },
+      { ...recovery, rejected: { ...rejected, profileDigest: '' } },
+    ]) {
+      expect(check(writeReport({ ...evidence, recovery: invalid }))).toBe('unverified');
+    }
+    expect(inspectDrill(writeReport(evidence), hash('other'), source, services)).toBe('mismatch');
+    expect(
+      inspectDrill(writeReport(evidence), hash(manifest), rejected.profileDigest, services),
+    ).toBe('mismatch');
+  },
+);
+
+it('accepts a completed cleanup retry and rejects unfinished or conflicting cleanup evidence', () => {
+  const orphanRetry = { retried: [42], remaining: [] };
+  const final = {
+    ...report,
+    province: exposed,
+    orphanProcessGroups: [],
+    cleanup: { passed: true, orphanRetry },
+  };
+  expect(check(JSON.stringify(final))).toBe('exposed');
+  for (const change of [
+    { cleanup: undefined },
+    { cleanup: { passed: true, foreign: true } },
+    { cleanup: { passed: true, leftovers: ['volume'] } },
+    { cleanup: { passed: true, unverified: ['network'] } },
+    { cleanup: { passed: true, orphanRetry: { ...orphanRetry, remaining: [42] } } },
+    { processGroups: [42] },
+    { orphanProcessGroups: [42] },
+    { provinceCheck: { phase: 'cleanup' } },
+    { provinceFailure: { phase: 'cleanup' } },
+    { province: { ...exposed, restartRecommendation: undefined } },
+    {
+      province: {
+        ...exposed,
+        restartRecommendation: { ...restartRecommendation, slot: 'candidate' },
+      },
+    },
+    {
+      province: {
+        ...unhealthy,
+        restartRecommendation: { ...restartRecommendation, scope: 'live' },
+      },
+    },
+  ]) {
+    expect(check(JSON.stringify({ ...final, ...change }))).toBe('unverified');
+  }
+});
+
+it('requires complete, unique coverage in the database lists and isolated restart recommendation', () => {
   const missing = databases.slice(1);
   expect(check(withProvince({ databases: missing }))).toBe('incomplete');
   expect(check(withProvince({ recovery: { ...recovery, databases: missing } }))).toBe('incomplete');
-  expect(check(withProvince({ databases: [...databases].reverse() }))).toBe('matching');
+  expect(check(withProvince({ databases: [...databases].reverse() }))).toBe('misrouted');
+  const withRestores = (rows: typeof requiredRestores) =>
+    check(
+      withProvince({ restartRecommendation: { ...restartRecommendation, requiredRestores: rows } }),
+    );
+  expect(withRestores(requiredRestores.slice(1))).toBe('incomplete');
+  expect(withRestores([...requiredRestores, requiredRestores[0]])).toBe('mismatch');
+  const [first, second, ...rest] = requiredRestores;
+  expect(
+    withRestores([
+      { ...first, database: second.database },
+      { ...second, database: first.database },
+      ...rest,
+    ]),
+  ).toBe('mismatch');
   for (const extra of ['unexpected', databases[0]]) {
     expect(
       check(withProvince({ recovery: { ...recovery, databases: [...databases, extra] } })),
@@ -92,7 +190,14 @@ it('requires complete, unique coverage in both copies of the database list', () 
   }
   const limited = services.filter(({ service }) => service !== 'procurement');
   const subset = databases.filter((db) => db !== 'rasta_procurement');
-  const partial = withProvince({ databases: subset, recovery: { ...recovery, databases: subset } });
+  const partial = withProvince({
+    databases: subset,
+    recovery: { ...recovery, databases: subset },
+    restartRecommendation: {
+      ...restartRecommendation,
+      requiredRestores: requiredRestores.filter(({ service }) => service !== 'procurement'),
+    },
+  });
   expect(inspectDrill(partial, hash(manifest), source, limited)).toBe('incomplete');
 });
 
@@ -149,6 +254,43 @@ beforeEach(() => {
 afterEach(() => {
   jest.restoreAllMocks();
 });
+
+it.each([
+  { fault: '503', evidence: unhealthy, reason: 'پاسخ ۵۰۳ در بررسی سلامت' },
+  { fault: 'exposed', evidence: exposed, reason: 'باز بودن غیرمجاز مسیر انبارها' },
+])(
+  'shows the $fault failure and reported recovery only for final evidence',
+  async ({ fault, evidence, reason }) => {
+    const { input, container } = open();
+    select(input, file(manifest));
+    const picker = await screen.findByLabelText(reportLabel);
+    const text = writeReport(evidence);
+    expect(check(text)).toBe(fault);
+    select(picker, file(text));
+    const outcome = await screen.findByText(/ساخت قبلی بازگردانده شد/);
+    expect(outcome).toHaveTextContent(
+      `طبق گزارش تمرین، ساخت پیشنهادی به‌دلیل ${reason} رد شد و ساخت قبلی بازگردانده شد`,
+    );
+    expect(outcome).not.toHaveTextContent(/پاداش/);
+    expect(screen.getByText(/بازیابی واقعی پایگاه داده را تأیید نمی‌کند/)).toBeVisible();
+    for (const secret of [
+      report.temporary,
+      report.recoveryId,
+      report.project,
+      exposed.failedRoute,
+      source,
+      rejected.pin,
+    ]) {
+      expect(container.innerHTML).not.toContain(secret);
+    }
+    select(
+      picker,
+      file(JSON.stringify({ ...report, province: evidence, cleanup: { passed: false } })),
+    );
+    expect(await screen.findByText(/شواهد تأیید نشد/)).toBeVisible();
+    expect(screen.queryByText(/ساخت قبلی بازگردانده شد/)).toBeNull();
+  },
+);
 
 it('binds to the exact original bytes, alone or with a restore list, without disclosing file data', async () => {
   const { input, container } = open();
