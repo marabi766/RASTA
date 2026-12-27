@@ -25,6 +25,20 @@ function percent(value: number) {
   return amount(String(value / 100)) + '٪';
 }
 
+function hasShortfall(
+  record: SupplierPerformance | undefined,
+): record is Extract<SupplierPerformance, { minSampleCount: number }> {
+  return (
+    record?.status === 'UNAVAILABLE' &&
+    'minSampleCount' in record &&
+    (record.reason === 'INSUFFICIENT_DATA' || record.reason === 'INSUFFICIENT_COVERAGE') &&
+    Number.isInteger(record.eligibleSampleCount) &&
+    Number.isInteger(record.minSampleCount) &&
+    Number.isInteger(record.coverageBp) &&
+    Number.isInteger(record.minCoverageBp)
+  );
+}
+
 export function PerformancePanel({
   supplier,
   result,
@@ -62,6 +76,24 @@ export function PerformancePanel({
         }
       >
         <p className="text-sm text-content-muted">{message}</p>
+        {hasShortfall(record) ? (
+          <dl className="mt-3 grid gap-3 rounded-xl bg-surface-sunken p-4 text-sm sm:grid-cols-2">
+            <div>
+              <dt className="text-content-muted">سفارش‌های واجد شرایط</dt>
+              <dd className="mt-1 tabular-nums">
+                {amount(record.eligibleSampleCount)} سفارش · حداقل لازم{' '}
+                {amount(record.minSampleCount)} سفارش
+              </dd>
+            </div>
+            <div>
+              <dt className="text-content-muted">پوشش شاخص‌ها</dt>
+              <dd className="mt-1 tabular-nums">
+                <bdi dir="ltr">{percent(record.coverageBp)}</bdi> · حداقل لازم{' '}
+                <bdi dir="ltr">{percent(record.minCoverageBp)}</bdi>
+              </dd>
+            </div>
+          </dl>
+        ) : null}
       </Section>
     );
   }

@@ -71,21 +71,119 @@ it('never renders another record or organization score', () => {
   );
   expect(screen.queryByRole('progressbar')).toBeNull();
 });
-it('shows why there is no score without a placeholder value', () => {
-  render(
+
+const unavailable = {
+  supplierId: supplier.id,
+  organizationId: supplier.organizationId,
+  status: 'UNAVAILABLE',
+} as const;
+const belowCoverage = {
+  ...unavailable,
+  reason: 'INSUFFICIENT_COVERAGE',
+  eligibleSampleCount: 8,
+  minSampleCount: 6,
+  coverageBp: 7499,
+  minCoverageBp: 7500,
+} as const;
+
+it.each([
+  {
+    data: {
+      ...belowCoverage,
+      reason: 'INSUFFICIENT_DATA',
+      eligibleSampleCount: 2,
+      minSampleCount: 7,
+      coverageBp: 10000,
+      minCoverageBp: 8325,
+    },
+    message: /تعداد سفارش‌های واجد شرایط.*کافی نیست/,
+    orders: '۲ سفارش · حداقل لازم ۷ سفارش',
+    coverage: '۱۰۰٪ · حداقل لازم ۸۳٫۲۵٪',
+  },
+  {
+    data: { ...belowCoverage, reason: 'INSUFFICIENT_DATA', eligibleSampleCount: 0, coverageBp: 0 },
+    message: /تعداد سفارش‌های واجد شرایط.*کافی نیست/,
+    orders: '۰ سفارش · حداقل لازم ۶ سفارش',
+    coverage: '۰٪ · حداقل لازم ۷۵٪',
+  },
+  {
+    data: belowCoverage,
+    message: /اطلاعات موجود برای ارزیابی شاخص‌ها/,
+    orders: '۸ سفارش · حداقل لازم ۶ سفارش',
+    coverage: '۷۴٫۹۹٪ · حداقل لازم ۷۵٪',
+  },
+  {
+    data: { ...belowCoverage, eligibleSampleCount: 6, coverageBp: 0, minCoverageBp: 0 },
+    message: /اطلاعات موجود برای ارزیابی شاخص‌ها/,
+    orders: '۶ سفارش · حداقل لازم ۶ سفارش',
+    coverage: '۰٪ · حداقل لازم ۰٪',
+  },
+] as const)(
+  'shows observations without a score for $data.reason with $data.eligibleSampleCount orders',
+  async ({ data, message, orders, coverage }) => {
+    const { container } = render(
+      <PerformancePanel supplier={supplier} result={{ kind: 'OK', data }} />,
+    );
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.getByText('سفارش‌های واجد شرایط')).toBeInTheDocument();
+    expect(screen.getByText('پوشش شاخص‌ها')).toBeInTheDocument();
+    const definitions = screen.getAllByRole('definition');
+    expect(definitions).toHaveLength(2);
+    expect(definitions[0]).toHaveTextContent(orders);
+    expect(definitions[1]).toHaveTextContent(coverage);
+    expect(container).not.toHaveTextContent(/امتیاز کل|نسخهٔ فرمول|بدون داده/);
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  },
+);
+
+it.each([
+  ['INSUFFICIENT_DATA', /تعداد سفارش‌های واجد شرایط.*کافی نیست/],
+  ['INSUFFICIENT_COVERAGE', /اطلاعات موجود برای ارزیابی شاخص‌ها/],
+  ['NO_ACTIVE_FORMULA', /هنوز فرمول/],
+  ['INCOMPATIBLE_FORMULA', /فرمول امتیازدهی نیاز به بررسی/],
+  ['INCOMPATIBLE_EVIDENCE', /سوابق سفارش‌ها.*سازگار نیستند/],
+] as const)('keeps %s reason-only when no observations were supplied', (reason, message) => {
+  const { container } = render(
     <PerformancePanel
       supplier={supplier}
-      result={{
-        kind: 'OK',
-        data: {
-          supplierId: supplier.id,
-          organizationId: supplier.organizationId,
-          status: 'UNAVAILABLE',
-          reason: 'NO_ACTIVE_FORMULA',
-        },
-      }}
+      result={{ kind: 'OK', data: { ...unavailable, reason } }}
     />,
   );
-  expect(screen.getByText(/هنوز فرمول/)).toBeInTheDocument();
+  expect(screen.getByText(message)).toBeInTheDocument();
+  expect(container).not.toHaveTextContent(/[۰-۹0-9٪]|حداقل|پوشش شاخص‌ها|undefined|NaN/);
   expect(screen.queryByRole('progressbar')).toBeNull();
 });
+
+it.each([
+  {
+    data: { ...unavailable, reason: 'INSUFFICIENT_DATA', minSampleCount: 6 },
+    message: /تعداد سفارش‌های واجد شرایط/,
+  },
+  {
+    data: { ...belowCoverage, reason: 'INCOMPATIBLE_EVIDENCE' },
+    message: /سوابق سفارش‌ها.*سازگار نیستند/,
+  },
+] as const)('omits incomplete or unrelated observations for $data.reason', ({ data, message }) => {
+  const { container } = render(
+    <PerformancePanel supplier={supplier} result={{ kind: 'OK', data }} />,
+  );
+  expect(screen.getByText(message)).toBeInTheDocument();
+  expect(screen.queryByRole('definition')).toBeNull();
+  expect(container).not.toHaveTextContent(/[۰-۹0-9٪]|حداقل|undefined|NaN/);
+});
+
+it.each([{ supplierId: 'SUP_OTHER' }, { organizationId: 'ORG_OTHER' }])(
+  'withholds the reason and observations for a mismatched identity %j',
+  (identity) => {
+    const { container } = render(
+      <PerformancePanel
+        supplier={supplier}
+        result={{ kind: 'OK', data: { ...belowCoverage, ...identity } }}
+      />,
+    );
+    expect(screen.getByText(/در دسترس نیست/)).toBeInTheDocument();
+    expect(container).not.toHaveTextContent(/[۰-۹0-9٪]|شاخص‌ها|سفارش|حداقل/);
+    expect(screen.queryByRole('progressbar')).toBeNull();
+  },
+);
