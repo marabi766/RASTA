@@ -995,7 +995,8 @@ async function evaluationView({
       ) : (
         <p>هنوز امتیاز کاملی برای نمایش وجود ندارد.</p>
       )}
-      {fields && <RfqFinalizeForm {...fields} />}
+      {/* A fragment-free GET drops the action state and keeps only the validated list origin. */}
+      {fields && <RfqFinalizeForm {...fields} refreshHref={rankedPanelHref()} />}
     </div>
   );
   return { view, approvalHref };
