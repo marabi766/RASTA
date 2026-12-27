@@ -297,12 +297,14 @@ type ScopeOutcome = {
   stopReason: RecoveryRun['stopReason'] | 'FAILED';
 };
 
+export type LocalRecoveryResult = { scopes: ScopeOutcome[]; unavailable: number };
+
 /** Look up permitted keys only. A saved head takes precedence over a fresh
  * scan. An incompatible head contributes only to the anonymous unavailable count. */
 export async function recoverPendingFixtures(
   store: LocalPendingFixtureStore,
   { permitted, maxPagesPerScope, scan, inScope, restore }: LocalRecoveryOptions,
-): Promise<{ scopes: ScopeOutcome[]; unavailable: number } | null> {
+): Promise<LocalRecoveryResult | null> {
   if (process.env.NODE_ENV !== 'test') return null;
   const budget = pageBudget.safeParse(maxPagesPerScope).data;
   const allowed = validateScopes(permitted);
@@ -343,10 +345,7 @@ export async function recoverPendingFixtures(
           )
             return;
         }
-        const result = await journal.run({ organizationId }, recovery, budget);
-        if (!result) return;
-        const reason = result.scan?.stopReason ?? 'RETRY';
-        outcome.stopReason = reason === 'EXHAUSTED' && result.queued ? 'BUDGET_EXHAUSTED' : reason;
+        outcome.stopReason = await recovery.runJournal(journal, organizationId, budget);
       });
     } catch {
       // Only a verified candidate can report FAILED. Keep other failures anonymous.
@@ -401,11 +400,33 @@ export class RewardFixtureRecovery {
   // Validate both positions before either store can offset points. Frozen local
   // continuations cannot be spliced across tenants or unrelated fixture stores.
   readonly #continuations = new WeakMap<object, RecoveryRequest>();
+  readonly #resuming = new Set<string>();
 
   constructor(
     private readonly purchases: Purchases,
     private readonly issuances: Issuances,
   ) {}
+
+  /** Startup and subsequent passes share these simulations. Only one pass
+   * can dispatch a tenant's head before the journal checkpoints its work. */
+  async runJournal(
+    journal: RewardFixtureJournal,
+    organizationId: string,
+    maxPages: number,
+  ): Promise<ScopeOutcome['stopReason']> {
+    if (process.env.NODE_ENV !== 'test' || !canAccessPurchaseReservation(organizationId))
+      return 'FAILED';
+    if (this.#resuming.has(organizationId)) return 'RETRY';
+    this.#resuming.add(organizationId);
+    try {
+      const result = await journal.run({ organizationId }, this, maxPages);
+      if (!result) return 'FAILED';
+      const reason = result.scan?.stopReason ?? 'RETRY';
+      return reason === 'EXHAUSTED' && result.queued ? 'BUDGET_EXHAUSTED' : reason;
+    } finally {
+      this.#resuming.delete(organizationId);
+    }
+  }
 
   purchaseCheckpoint(
     scope: unknown,
