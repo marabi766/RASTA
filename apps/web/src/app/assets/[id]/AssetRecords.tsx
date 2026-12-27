@@ -1004,6 +1004,55 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
   );
 }
 
+type OpenClaimStatus = Exclude<ClaimFollowUp['status'], 'REJECTED' | 'SETTLED'>;
+
+function ClaimStages({ claims }: { claims: readonly ClaimFollowUp[] }): ReactNode {
+  const stages: Record<OpenClaimStatus, { label: string; links: ReactNode[] }> = {
+    SUBMITTED: { label: CLAIM_STAGES.SUBMITTED[0], links: [] },
+    UNDER_REVIEW: { label: CLAIM_STAGES.UNDER_REVIEW[0], links: [] },
+    APPROVED: { label: 'تأیید شده، در انتظار ثبت تسویه', links: [] },
+  };
+  let closed = 0;
+  claims.forEach(({ status, anchor }, index) => {
+    if (status === 'REJECTED' || status === 'SETTLED') {
+      closed += 1;
+      return;
+    }
+
+    // Keep the dossier's numbering and leave its scoped focus query intact.
+    const stage = stages[status];
+    stage.links.push(
+      <a
+        key={anchor}
+        href={`#${anchor}`}
+        className="inline-flex min-h-11 min-w-11 items-center font-medium underline underline-offset-4"
+      >
+        خسارت {fa(index + 1)}
+        <span className="sr-only">، {stage.label}</span>
+      </a>,
+    );
+  });
+
+  const Summary = closed === claims.length ? 'section' : 'nav';
+  return (
+    <Summary
+      dir="rtl"
+      aria-label="پرونده‌های خسارت به تفکیک مرحله"
+      className="rounded-lg border border-border p-4"
+    >
+      <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {Object.values(stages).map(({ label, links }) => (
+          <Pair key={label} term={label}>
+            {fa(links.length)} پرونده
+            {links.length > 0 && <div className="flex flex-wrap gap-x-3">{links}</div>}
+          </Pair>
+        ))}
+        <Pair term="بسته (رد یا تسویه)">{fa(closed)} پرونده</Pair>
+      </dl>
+    </Summary>
+  );
+}
+
 function ClaimList({ claims }: { claims: InsuranceClaimRead }): ReactNode {
   if (claims.kind === 'NOT_FOUND') return <Alert tone="info">سوابق خسارت در دسترس نیست.</Alert>;
   if (claims.kind !== 'OK') {
@@ -1027,8 +1076,17 @@ function ClaimList({ claims }: { claims: InsuranceClaimRead }): ReactNode {
     );
   }
   return (
+    <>
+      <ClaimStages claims={claims.data} />
+      <ClaimRows claims={claims.data} />
+    </>
+  );
+}
+
+function ClaimRows({ claims }: { claims: readonly ClaimFollowUp[] }): ReactNode {
+  return (
     <ul dir="rtl" className="flex flex-col gap-3">
-      {claims.data.map((claim, index) => (
+      {claims.map((claim, index) => (
         <li
           key={claim.anchor}
           id={claim.anchor}

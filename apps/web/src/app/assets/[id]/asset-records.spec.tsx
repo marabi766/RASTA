@@ -121,6 +121,78 @@ describe('claim follow-up', () => {
     canStartReview: false,
     evidenceHref: '/assets/AST-TEST?claimFocus=claim-selected&ctx=pinned#claim-selected',
   };
+  const stageSummary = 'پرونده‌های خسارت به تفکیک مرحله';
+  const stageNavigation = (): HTMLElement => screen.getByRole('navigation', { name: stageSummary });
+
+  function incident(anchor: string, status: ClaimFollowUp['status']): ClaimFollowUp {
+    return {
+      ...claim,
+      anchor,
+      status,
+      evidenceHref: `/assets/AST-TEST?claimFocus=${anchor}&ctx=pinned#${anchor}`,
+    };
+  }
+
+  it('groups open claims by stage while keeping dossier numbers, focused evidence and policy links', async () => {
+    const claims = [
+      incident('claim-rejected', 'REJECTED'),
+      incident('claim-review', 'UNDER_REVIEW'),
+      { ...claim, evidence: ok({ coveragePeriod, attached: 1, removed: 0 }) },
+      incident('claim-settled', 'SETTLED'),
+      incident('claim-approved', 'APPROVED'),
+      incident('claim-later', 'UNDER_REVIEW'),
+    ];
+    const { container } = render(<AssetRecords {...props} claims={ok(claims)} />);
+    const navigation = stageNavigation();
+    expect(navigation).toHaveAttribute('dir', 'rtl');
+    expect(navigation).not.toHaveTextContent(recorded.policyNumber);
+    const expectStage = (label: string, count: string, targets: string[]): void => {
+      const group = within(within(navigation).getByText(label).parentElement!);
+      expect(group.getByText(count)).toBeVisible();
+      expect(group.queryAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
+        targets,
+      );
+    };
+    expectStage('ثبت شده', '۱ پرونده', ['#claim-selected']);
+    expectStage('در حال بررسی', '۲ پرونده', ['#claim-review', '#claim-later']);
+    expectStage('تأیید شده، در انتظار ثبت تسویه', '۱ پرونده', ['#claim-approved']);
+    expectStage('بسته (رد یا تسویه)', '۲ پرونده', []);
+
+    const focused = new URL(claim.evidenceHref!, location.origin);
+    const jumps = within(navigation).getAllByRole('link');
+    expect(jumps).toHaveLength(4);
+    for (const [index, number] of ['۳', '۲', '۶', '۵'].entries()) {
+      const jump = jumps[index]!;
+      expect(jump).toHaveAccessibleName(new RegExp(`خسارت ${number}`));
+      const target = new URL(jump.getAttribute('href')!, focused);
+      expect(target.search).toBe(focused.search);
+      const row = screen.getByRole('listitem', { name: new RegExp(`خسارت ${number}`) });
+      expect(row).toHaveAttribute('id', target.hash.slice(1));
+      expect(row).toHaveAttribute('tabindex', '-1');
+    }
+    const selected = within(screen.getByRole('listitem', { name: /خسارت ۳/ }));
+    expect(selected.getByText(/دورهٔ اعتبار بیمه‌نامه در زمان حادثه/)).toBeVisible();
+    expect(selected.getByRole('link', { name: /بیمه‌نامهٔ زمان حادثه/ })).toHaveAttribute(
+      'href',
+      claim.policy?.href,
+    );
+    expect(screen.getByRole('link', { name: /پیگیری خسارت ۳/ })).toHaveAttribute(
+      'href',
+      focused.hash,
+    );
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('counts rejected and settled claims as closed without offering a next step', () => {
+    const claims = [incident('claim-rejected', 'REJECTED'), incident('claim-settled', 'SETTLED')];
+    render(<AssetRecords {...props} claims={ok(claims)} />);
+    const summary = within(screen.getByRole('region', { name: stageSummary }));
+    expect(summary.getAllByText('۰ پرونده')).toHaveLength(3);
+    expect(summary.getByText('۲ پرونده')).toBeVisible();
+    expect(summary.queryByRole('link')).toBeNull();
+    expect(screen.getByRole('heading', { name: 'خسارت ۱ · رد ثبت شده' })).toBeVisible();
+    expect(screen.getByRole('heading', { name: 'خسارت ۲ · تسویه ثبت شده' })).toBeVisible();
+  });
 
   it('links the policy and requests evidence separately without assuming a decision or missing file', () => {
     render(<AssetRecords {...props} claims={ok([claim])} />);
@@ -193,23 +265,32 @@ describe('claim follow-up', () => {
     const { rerender } = render(<AssetRecords {...visible} />);
     const followUp = (): HTMLElement | null => screen.queryByRole('link', { name: /پیگیری خسارت/ });
     expect(followUp()).toHaveAttribute('href', '#claim-selected');
+    expect(stageNavigation()).toBeVisible();
     rerender(
       <AssetRecords {...visible} policies={ok([policy({ historyAnchor: 'policy-new' })])} />,
     );
     expect(followUp()).toBeNull();
+    rerender(<AssetRecords {...visible} claims={ok([])} />);
+    expect(screen.getByText('پروندهٔ خسارتی ثبت نشده')).toBeVisible();
+    expect(screen.queryByLabelText(stageSummary)).toBeNull();
     rerender(<AssetRecords {...visible} claims={{ kind: 'NOT_FOUND' }} />);
     expect(screen.getByText('سوابق خسارت در دسترس نیست.')).toBeInTheDocument();
+    expect(screen.queryByLabelText(stageSummary)).toBeNull();
     expect(screen.queryByText('پروندهٔ خسارتی ثبت نشده')).toBeNull();
     expect(followUp()).toBeNull();
     for (const unavailable of [
+      { claims: { kind: 'MALFORMED', correlationId: 'test' } },
       { claims: { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' } },
       { claims: { kind: 'FORBIDDEN' } },
+      { policies: ok([]) },
+      { policies: { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' } },
       { policies: { kind: 'FORBIDDEN' } },
     ] as const) {
       rerender(<AssetRecords {...visible} />);
       expect(followUp()).toBeVisible();
       rerender(<AssetRecords {...visible} {...unavailable} />);
       expect(followUp()).toBeNull();
+      expect(screen.queryByLabelText(stageSummary)).toBeNull();
       expect(screen.queryByText('پروندهٔ خسارتی ثبت نشده')).toBeNull();
       expect(document.getElementById(claim.anchor)).toBeNull();
       expect(screen.queryByRole('link', { name: 'بررسی مدارک پرونده' })).toBeNull();
@@ -328,12 +409,15 @@ describe('claim follow-up', () => {
       );
       expect(evidence.searchParams.get('ctx')).toBe(pageContext(original));
       expect(evidence.searchParams.get('claimFocus')).toBeTruthy();
+      const jump = new URL(within(stageNavigation()).getByRole<HTMLAnchorElement>('link').href);
+      expect(jump.search).toBe(destination.search);
+      expect(jump.hash).toBe(evidence.hash);
 
       jest.mocked(currentSession).mockResolvedValue(manager('ORG_2'));
       jest.mocked(fetchDossier).mockClear();
       jest.mocked(readFromGateway).mockClear();
       gateway.mockClear();
-      for (const url of [destination, evidence]) {
+      for (const url of [destination, evidence, jump]) {
         expect(url.pathname).toBe(path);
         const shell: ReactElement<{ children: React.ReactNode }> = await AssetDossierPage({
           params: Promise.resolve({ id: assetId }),
@@ -346,6 +430,7 @@ describe('claim follow-up', () => {
         expect(writeThroughGateway).not.toHaveBeenCalled();
         rerender(<>{shell.props.children}</>);
         expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+        expect(screen.queryByLabelText(stageSummary)).toBeNull();
         expect(document.body.innerHTML).not.toContain(recorded.policyNumber);
         expect(document.body.innerHTML).not.toContain(assetId);
       }
@@ -355,6 +440,7 @@ describe('claim follow-up', () => {
       const { rerender } = render(await records(503));
       for (const status of [503, 200]) {
         expectHistory();
+        expect(screen.queryByLabelText(stageSummary)).toBeNull();
         expect(screen.queryByRole('link', { name: /پیگیری خسارت/ })).toBeNull();
         const anchor = screen.getByRole<HTMLAnchorElement>('link', { name: retry });
         const previous = window.location.search;
@@ -381,6 +467,7 @@ describe('claim follow-up', () => {
       expectHistory();
       expect(screen.queryByRole('link', { name: retry })).toBeNull();
       const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+      expect(within(stageNavigation()).getByRole('link')).toHaveAttribute('href', `#${row.id}`);
       expect(screen.getByRole('link', { name: /پیگیری خسارت/ })).toHaveAttribute(
         'href',
         `#${row.id}`,
@@ -394,6 +481,7 @@ describe('claim follow-up', () => {
       const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
       rerender(await records(403));
       expectHistory();
+      expect(screen.queryByLabelText(stageSummary)).toBeNull();
       expect(screen.getByText(/اجازهٔ دیدن پرونده‌های خسارت/)).toBeVisible();
       expect(screen.queryByRole('link', { name: retry })).toBeNull();
       expect(screen.queryByRole('link', { name: /پیگیری خسارت|بررسی مدارک پرونده/ })).toBeNull();
@@ -517,11 +605,14 @@ describe('claim follow-up', () => {
     },
   );
 
-  it('withholds links on mismatch and respects both read denials', () => {
+  it('jumps only to the warning on policy mismatch and respects both read denials', () => {
     const { rerender } = render(
       <AssetRecords {...props} claims={ok([{ ...claim, policy: null }])} />,
     );
-    expect(screen.getByText(/تطبیق بیمه‌نامه/)).toBeInTheDocument();
+    const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+    expect(within(stageNavigation()).getByRole('link')).toHaveAttribute('href', `#${row.id}`);
+    expect(within(row).getByText(/تطبیق بیمه‌نامه/)).toBeVisible();
+    expect(within(row).queryByRole('link')).toBeNull();
     expect(screen.queryByRole('link', { name: /بررسی مدارک پرونده/ })).toBeNull();
     rerender(<AssetRecords {...props} claims={{ kind: 'FORBIDDEN' }} />);
     expect(screen.getByText(/اجازهٔ دیدن پرونده‌های خسارت/)).toBeInTheDocument();
