@@ -62,6 +62,12 @@ import {
 } from './issuance-posting-simulation';
 import { issuanceReaderRoles } from './issuance-reversal-simulation';
 import {
+  compensationRequest,
+  lockPurchaseCompensation,
+  type PurchaseCompensationAudit,
+  type PurchaseCompensationResult,
+} from './purchase-compensation';
+import {
   type PersonalPurchaseBreakdown,
   type PersonalPurchaseHistory,
   type PersonalPurchaseHistoryRequest,
@@ -860,6 +866,65 @@ export class RewardService {
     );
   }
 
+  /** Internal recovery of previously posted purchase grants. Never run on a member read. */
+  async reconcilePurchaseReversal(
+    request: unknown,
+    appendAudit: PurchaseCompensationAudit,
+  ): Promise<PurchaseCompensationResult> {
+    const mode = this.env.ECONOMIC_PURCHASE_REWARD_MODE;
+    if (!this.purchaseOwner || (mode !== 'RESERVE' && mode !== 'POINTS')) return 'DISABLED';
+    const claim = compensationRequest.safeParse(request);
+    if (!claim.success) return 'SOURCE_UNCONFIRMED';
+    if (typeof appendAudit !== 'function') return 'UPSTREAM_UNAVAILABLE';
+    try {
+      return await this.prisma.transaction(async (tx) => {
+        const plan = await lockPurchaseCompensation(tx, claim.data);
+        if (typeof plan === 'string') return plan;
+        const { organizationId, orderId, userId, grants, points } = plan;
+        const balance = await this.lockBalance(tx, organizationId, userId);
+        if (balance.totalPoints < points) return 'SOURCE_UNCONFIRMED';
+
+        // A sibling case and a redelivery share the same immutable award key.
+        // An unexpected conflict must roll back every line in this batch.
+        const inserted = await tx.$executeRaw`
+          INSERT INTO reward_purchase_reservation_compensation_detail
+            (organization_id, trigger_event, source_reference, rule_id,
+             reserved_points, compensation_points)
+          SELECT ${organizationId}, ${PURCHASE_TRIGGER}, ${orderId}, d.rule_id, d.points, -d.points
+            FROM unnest(${grants.map((g) => g.ruleId)}::text[], ${grants.map((g) => g.points)}::integer[])
+              AS d(rule_id, points)
+          ON CONFLICT (organization_id, trigger_event, source_reference, rule_id) DO NOTHING
+        `;
+        if (inserted !== grants.length) throw new Error('UPSTREAM_UNAVAILABLE');
+        const totalPoints = balance.totalPoints - points;
+        const at = new Date();
+        const { levelId } = await this.applyLevel(
+          tx,
+          organizationId,
+          userId,
+          totalPoints,
+          balance.levelId,
+          0n,
+          at,
+          'reversal',
+        );
+        const audited = await appendAudit(tx, {
+          ...plan,
+          actor: SERVICE_NAME,
+          correlationId: getContext().correlationId,
+          occurredAt: at.toISOString(),
+          totalPoints,
+          previousLevelId: balance.levelId,
+          levelId,
+        });
+        if (audited !== 1) throw new Error('UPSTREAM_UNAVAILABLE');
+        return 'COMPENSATED';
+      });
+    } catch {
+      return 'UPSTREAM_UNAVAILABLE';
+    }
+  }
+
   // The legacy worker subscribes to both fleet and maintenance. Neither is
   // eligible in this fork. Enabling awards requires approved, scoped sources
   // and a replay policy for retained events, independent of module selection.
@@ -1381,7 +1446,7 @@ export class RewardService {
     );
 
     const totalPoints = balance.totalPoints + decision.points;
-    const levelChange = await this.applyLevel(
+    const { levelChangedTo } = await this.applyLevel(
       tx,
       input.organizationId,
       input.userId,
@@ -1426,7 +1491,7 @@ export class RewardService {
       points: decision.points,
       creditAmountMinor: decision.creditAmountMinor,
       monetised: decision.monetised,
-      levelChangedTo: levelChange,
+      levelChangedTo,
     } as GrantOutcome;
   }
 
@@ -1639,7 +1704,8 @@ export class RewardService {
     previousLevelId: string | null,
     creditDeltaMinor: bigint,
     at: Date,
-  ): Promise<string | null> {
+    cause: 'grant' | 'reversal' = 'grant',
+  ): Promise<{ levelId: string | null; levelChangedTo: string | null }> {
     const levels = await runUnscoped(
       'reward levels are platform-wide or organization-specific; the OR below is the scope',
       () =>
@@ -1649,19 +1715,20 @@ export class RewardService {
     );
 
     const level = levelFor(levels, totalPoints);
+    const levelId = level?.id ?? (cause === 'grant' ? previousLevelId : null);
 
     await runUnscoped('the reward balance belongs to the event tenant, not the reader', () =>
       tx.rewardBalance.update({
         where: { organizationId_userId: { organizationId, userId } },
         data: {
           totalPoints,
-          levelId: level?.id ?? previousLevelId ?? null,
+          levelId,
           lifetimeCreditMinor: { increment: creditDeltaMinor },
         },
       }),
     );
 
-    if (!level || level.id === previousLevelId) return null;
+    if (!level || level.id === previousLevelId) return { levelId, levelChangedTo: null };
 
     const previous = levels.find((candidate) => candidate.id === previousLevelId) ?? null;
 
@@ -1679,7 +1746,7 @@ export class RewardService {
       },
     });
 
-    return level.name;
+    return { levelId, levelChangedTo: level.name };
   }
 
   /**
