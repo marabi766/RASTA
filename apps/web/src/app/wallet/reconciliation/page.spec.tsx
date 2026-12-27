@@ -704,6 +704,7 @@ function originalCredit(payment: typeof postedPayment) {
 
 describe('payment from a reconciliation case', () => {
   const payment = postedPayment;
+  const recheckCredit = 'بررسی دوبارهٔ ثبت در دفتر کل';
   let walletReads: typeof requests;
   let paymentRows: unknown[];
   let paymentResponse: () => Response;
@@ -830,7 +831,7 @@ describe('payment from a reconciliation case', () => {
       expect(history).toMatch(/<dt>در انتظار نتیجهٔ قطعی از ارائه‌دهنده<\/dt><dd[^>]*>۱<\/dd>/);
       expect(history).not.toContain('private-');
       expect(history).not.toContain('مشاهدهٔ پرداخت ' + payment.id);
-      expect(getFormFields(history, 'به‌روزرسانی وضعیت', '/wallet#payment-history')).toEqual({
+      expect(getFormFields(history, recheckCredit, '/wallet#payment-history')).toEqual({
         ...callback,
         paymentRefresh: 'true',
       });
@@ -851,7 +852,7 @@ describe('payment from a reconciliation case', () => {
       const returned = await wallet(toHistory(html));
       expect(back(returned)).toEqual(target);
       expect(returned).not.toContain(label + ' ' + payment.id);
-      expect(getFormFields(returned, 'به‌روزرسانی وضعیت', '/wallet#payment-history')).toEqual({
+      expect(getFormFields(returned, recheckCredit, '/wallet#payment-history')).toEqual({
         ...target,
         paymentRefresh: 'true',
       });
@@ -865,15 +866,13 @@ describe('payment from a reconciliation case', () => {
       const direct = await wallet(selected);
       expect(direct.match(/refundCase=/g)).toHaveLength(1);
       paymentRows = [refund];
-      const listed = await wallet(
-        getFormFields(direct, 'به‌روزرسانی وضعیت', '/wallet#payment-history'),
-      );
+      const listed = await wallet(getFormFields(direct, recheckCredit, '/wallet#payment-history'));
       expect(listed.match(/refundCase=/g)).toHaveLength(1);
       expect(listed).toContain('aria-current="true"');
       paymentRows = [];
       paymentResponse = () => Response.json({ ...refund, failureReason: null });
       const released = await wallet(
-        getFormFields(listed, 'به‌روزرسانی وضعیت', '/wallet#payment-history'),
+        getFormFields(listed, recheckCredit, '/wallet#payment-history'),
       );
       expect(released).toContain('پرداخت تأیید شد');
       expect(released).not.toMatch(/refundCase=|مشاهدهٔ پروندهٔ بازپرداخت/);
@@ -894,7 +893,7 @@ describe('payment from a reconciliation case', () => {
       const history = await wallet(selected);
       expect(history).toContain('بازپرداخت در سامانه گزارش شده است');
       expect(history).not.toMatch(/بازپرداخت تکمیل شد|مشاهدهٔ سند برگشت|private-/);
-      expect(getFormFields(history, 'به‌روزرسانی وضعیت', '/wallet#payment-history')).toEqual({
+      expect(getFormFields(history, recheckCredit, '/wallet#payment-history')).toEqual({
         ...selected,
         paymentRefresh: 'true',
       });
@@ -1423,8 +1422,8 @@ describe('payment from a reconciliation case', () => {
     return follow(html, 'بازگشت به پروندهٔ بازپرداخت', '/wallet/reconciliation#refund-detail');
   }
 
-  function refreshFields(html: string): Record<string, string> {
-    const fields = getFormFields(html, 'به‌روزرسانی وضعیت', '/wallet#payment-history');
+  function refreshFields(html: string, label = recheckCredit): Record<string, string> {
+    const fields = getFormFields(html, label, '/wallet#payment-history');
     expect(fields).not.toHaveProperty('paymentId');
     expect(fields.refundSelection).toBeDefined();
     return fields;
@@ -1461,7 +1460,7 @@ describe('payment from a reconciliation case', () => {
     expect(opened).toContain('id="payment-reversal"');
     expect(opened).not.toContain('private-');
     expect(back(opened)).toEqual(origin);
-    expect(refreshFields(opened)).toEqual({ ...link, paymentRefresh: 'true' });
+    expect(refreshFields(opened, 'به‌روزرسانی وضعیت')).toEqual({ ...link, paymentRefresh: 'true' });
     expect(follow(opened, 'بستن جزئیات سند برگشت', '/wallet#payment-history')).toEqual(target);
 
     // Queue membership must still hold when an existing link is opened again.
