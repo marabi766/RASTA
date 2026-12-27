@@ -17,7 +17,7 @@ import { fundsReleased, holdNotices } from './funds-released';
 import { claimNotices } from './insurance-claim-opened';
 import { insuranceRecorded } from './insurance-recorded';
 import { policyWorker } from './policy-worker';
-import { rewardGranted, rewardLevelChanged } from './reward-granted';
+import { rewardGranted, rewardLevelChanged, rewardRuleChanged } from './reward-granted';
 import { refundEvents } from './refund-events';
 import { returnInspected } from './return-inspected';
 import { cancellationCases, returnReceipts } from './return-receipts';
@@ -77,6 +77,10 @@ if (!brokerList) {
 describeWithKafka('event flow over Kafka', () => {
   let w: Wiring;
   let inbox: NotificationApiService;
+  let disabledInbox: NotificationApiService;
+  const parts = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+  );
   let dispatcher: DispatcherConsumer;
   // RUN-006: publish each active topic as its owner.
   const producers = new Map<string, Producer>();
@@ -123,6 +127,11 @@ describeWithKafka('event flow over Kafka', () => {
       new InAppRepository(w.prisma, events, rules),
       silentLogger,
       rules,
+    );
+    disabledInbox = new NotificationApiService(
+      new InAppRepository(w.prisma, events, parts),
+      silentLogger,
+      parts,
     );
 
     const topics = subscribedTopics(rules);
@@ -287,6 +296,26 @@ describeWithKafka('event flow over Kafka', () => {
     }
     await optOutOfCategory(buyer, muted, 'ORDERS');
     return { buyer, supplier, foreign, userId, muted, driver };
+  }
+
+  async function expectPrivateRewards(
+    organizationId: string,
+    userId: string,
+    other: string,
+    receipts: readonly { id: string }[],
+  ): Promise<void> {
+    for (const [tenant, reader, api] of [
+      [organizationId, other, inbox],
+      [organization(), userId, inbox],
+      [organizationId, userId, disabledInbox],
+    ] as const) {
+      await asUser(tenant, reader, async () => {
+        expect((await api.list({ limit: 1 })).items).toHaveLength(0);
+        for (const receipt of receipts) {
+          await expect(api.get(receipt.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        }
+      });
+    }
   }
 
   async function expectPrivateReturns(
@@ -481,9 +510,6 @@ describeWithKafka('event flow over Kafka', () => {
       await optIntoRule(organizationId, userId, 'reward.granted');
       await optIntoRule(organizationId, other, 'reward.granted');
 
-      const parts = rulesForProfile(
-        parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
-      );
       const disabled = wire(silentLogger, {}, parts, w.prisma);
       await expect(deliver(disabled, event, SOURCE_TOPICS.economic)).resolves.toBe('SKIPPED');
       expect((await rowsFor(w.prisma, organizationId)).intents).toHaveLength(0);
@@ -526,24 +552,68 @@ describeWithKafka('event flow over Kafka', () => {
         [userId, event.aggregateId, /\b98765\b/, /\b45678901\b/, 'IRR', 'private-reference'],
         { input: event.payload },
       );
-      const publisher = new EventPublisher({ SERVICE_VERSION: '0.1.0' } as NotificationEnv);
-      const disabledInbox = new NotificationApiService(
-        new InAppRepository(w.prisma, publisher, parts),
-        silentLogger,
-        parts,
-      );
-      for (const [tenant, actor, api] of [
-        [organizationId, other, inbox],
-        [organization(), userId, inbox],
-        [organizationId, userId, disabledInbox],
-      ] as const) {
-        await asUser(tenant, actor, async () => {
-          expect((await api.list({ limit: 2 })).items).toHaveLength(0);
-          await expect(api.get(page.items[0]!.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
-        });
-      }
+      await expectPrivateRewards(organizationId, userId, other, page.items);
     },
     2 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
+  );
+
+  it(
+    'delivers one private in-app receipt per draft change across broker replays',
+    async () => {
+      const organizationId = organization();
+      const userId = newUserId();
+      const other = newUserId();
+      const ruleKey = 'reward.rule-changed';
+      w.recipients.answers.set(organizationId, [
+        { userId: other, role: 'SYSTEM_ADMIN' },
+        { userId, role: 'SYSTEM_ADMIN' },
+      ]);
+      await optIntoRule(organizationId, userId, ruleKey);
+      await optIntoRule(organizationId, other, ruleKey);
+      const ruleId = 'RWR_' + ulid();
+      const changes = [1, 2, 3].map((seq) =>
+        rewardRuleChanged(organizationId, userId, ruleId, seq),
+      );
+      for (const event of changes) {
+        await publish(SOURCE_TOPICS.economic, event);
+        await waitFor(
+          'rule change intent',
+          intentFor(event.eventId, organizationId),
+          DELIVERY_TIMEOUT_MS,
+          250,
+        );
+        await w.worker.tick();
+        await replayAndWait(SOURCE_TOPICS.economic, organizationId, event);
+        await w.worker.tick();
+      }
+
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(rows.intents).toHaveLength(changes.length);
+      expect(rows.inApp).toHaveLength(changes.length);
+      expect(rows.resolutions).toHaveLength(changes.length);
+      expect(rows.emailDeliveries).toHaveLength(changes.length);
+      for (const event of changes) {
+        const intent = rows.intents.find((row) => row.sourceEventId === event.eventId);
+        expect(intent?.contextData).toEqual({ notice: 'DRAFT_' + event.payload.change });
+        const recipient = { userId, intentId: intent!.id };
+        expect(rows.resolutions).toContainEqual(
+          expect.objectContaining({ ...recipient, emailSnapshot: null }),
+        );
+        expect(rows.emailDeliveries).toContainEqual(
+          expect.objectContaining({ ...recipient, status: 'SUPPRESSED', attemptCount: 0 }),
+        );
+        expect(rows.inApp).toContainEqual(expect.objectContaining({ ...recipient, ruleKey }));
+      }
+      const page = await asUser(organizationId, userId, () =>
+        inbox.list({ limit: changes.length + 1 }),
+      );
+      expect(page.items).toHaveLength(changes.length);
+      expectNotDisclosed(page, [userId, ruleId, 'private-label', 'private-value', /\b98765\b/], {
+        input: changes,
+      });
+      await expectPrivateRewards(organizationId, userId, other, page.items);
+    },
+    6 * DELIVERY_TIMEOUT_MS + GROUP_JOIN_TIMEOUT_MS,
   );
 
   const levelRuleKey = 'reward.level-changed';

@@ -114,8 +114,8 @@ export interface NotificationRule<TPayload = unknown> {
   /** Validates the fields this rule reads. Failure is a poison event. */
   readonly payloadSchema: z.ZodType<TPayload>;
   matches?(payload: TPayload): boolean;
-  /** The recipient tenant in the validated payload must match the envelope. */
-  organizationId(payload: TPayload): string;
+  /** Must match the envelope. Platform-wide records have no recipient tenant. */
+  organizationId(payload: TPayload): string | null;
   readonly subjectType: string;
   subjectId(payload: TPayload): string;
   /** Personal notices bind the intended reader to the opaque inbox subject. */
@@ -1326,7 +1326,12 @@ const rewardGrantedPayload = z.object({
   userId: userIdSchema,
 });
 
-function rewardSubject(organizationId: string, sourcePartitionKey: string, userId: string): string {
+function rewardSubject(
+  organizationId: string | null,
+  sourcePartitionKey: string,
+  userId: string,
+): string {
+  if (organizationId === null) throw new Error('A reward receipt requires a tenant');
   return createHash('sha256')
     .update([organizationId, sourcePartitionKey, userId].join('|'))
     .digest('hex');
@@ -1424,6 +1429,108 @@ export const REWARD_LEVEL_CHANGED_RULE: NotificationRule<
     body: 'برای بررسی جزئیات، به بخش پاداش‌ها بروید.',
   },
 };
+
+const REWARD_RULE_PREFIX = 'RWR_';
+const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
+const rewardRuleSnapshot = z
+  .object({
+    organizationId: organizationIdSchema.nullable(),
+    triggerEvent: z.enum([PURCHASE_TRIGGER, 'USAGE_RECORDED', 'MAINTENANCE_COMPLETED']),
+    rewardType: z.enum(['POINTS', 'CASHBACK']),
+    creditPerPointMinor: amountMinorSchema.nullable(),
+    status: z.enum(['ACTIVE', 'INACTIVE']),
+  })
+  .refine(
+    (terms) =>
+      terms.triggerEvent !== PURCHASE_TRIGGER ||
+      (terms.status === 'INACTIVE' &&
+        terms.rewardType === 'POINTS' &&
+        terms.creditPerPointMinor === null),
+    { path: ['status'] },
+  );
+
+const rewardRuleId = z
+  .string()
+  .startsWith(REWARD_RULE_PREFIX)
+  .refine((id) => ULID_REGEX.test(id.slice(REWARD_RULE_PREFIX.length)));
+const rewardRuleNotices = new Map([
+  ['DRAFT_CREATED', 'پیش‌نویس قاعدهٔ پاداش خرید ثبت شد و غیرفعال است.'],
+  ['DRAFT_UPDATED', 'پیش‌نویس قاعدهٔ پاداش خرید ویرایش شد و همچنان غیرفعال است.'],
+  ['CREATED', 'قاعدهٔ پاداش ثبت شد.'],
+  ['UPDATED', 'قاعدهٔ پاداش ویرایش شد.'],
+  ['ACTIVATED', 'قاعدهٔ پاداش فعال شد.'],
+  ['DEACTIVATED', 'قاعدهٔ پاداش غیرفعال شد.'],
+] as const);
+const rewardRuleReceipt = z.object({
+  organizationId: organizationIdSchema.nullable(),
+  ruleId: rewardRuleId,
+  changedBy: userIdSchema,
+  notice: z.enum([...rewardRuleNotices.keys()]),
+});
+
+const rewardRuleChangedPayload = z
+  .object({
+    ruleId: rewardRuleId,
+    change: z.enum(['CREATED', 'UPDATED']),
+    changedBy: userIdSchema,
+    changedAt: z.iso.datetime(),
+    before: rewardRuleSnapshot.nullable(),
+    after: rewardRuleSnapshot,
+  })
+  .refine(({ change, before }) => (change === 'CREATED') === (before === null), {
+    path: ['before'],
+  })
+  .refine(
+    ({ before, after }) =>
+      before === null ||
+      (before.organizationId === after.organizationId &&
+        before.triggerEvent === after.triggerEvent &&
+        before.rewardType === after.rewardType &&
+        before.creditPerPointMinor === after.creditPerPointMinor),
+    { path: ['before'] },
+  )
+  .transform(({ ruleId, changedBy, change, before, after }) => {
+    // Derive the only display field here. Never forward either snapshot or a supplied notice.
+    let notice: z.infer<typeof rewardRuleReceipt>['notice'] = change;
+    if (after.triggerEvent === PURCHASE_TRIGGER) notice = `DRAFT_${change}`;
+    else if (before && before.status !== after.status) {
+      notice = after.status === 'ACTIVE' ? 'ACTIVATED' : 'DEACTIVATED';
+    }
+    return { organizationId: after.organizationId, ruleId, changedBy, notice };
+  })
+  .pipe(rewardRuleReceipt);
+
+export const REWARD_RULE_CHANGED_RULE: NotificationRule<z.infer<typeof rewardRuleChangedPayload>> =
+  {
+    ...privateReward,
+    ruleKey: 'reward.rule-changed',
+    eventName: 'REWARD_RULE_CHANGED',
+    payloadSchema: rewardRuleChangedPayload,
+    organizationId: ({ organizationId }) => organizationId,
+    subjectType: 'RewardRule',
+    sourceIdentity: ({ ruleId }) => ({
+      aggregateId: ruleId,
+      streamKey: ruleId,
+      requireSequence: true,
+    }),
+    subjectId: ({ organizationId, ruleId, changedBy }) =>
+      rewardSubject(organizationId, ruleId, changedBy),
+    dedupeBucket: (_payload, streamSeq) => 'change:' + streamSeq,
+    recipientRoles: ['SYSTEM_ADMIN'],
+    excludedRoles: ['AUDITOR'],
+    matchesRecipient: (intent, userId, roles) =>
+      roles.includes('SYSTEM_ADMIN') && privateReward.matchesRecipient(intent, userId, roles),
+    contextAllowlist: ['notice'],
+    template: {
+      version: TEMPLATE_CATALOGUE_VERSION,
+      key: 'reward.rule-changed.in-app',
+      requiredVariables: ['notice'],
+      actionPath: '/rewards/rules',
+      title: 'رسید تغییر قاعدهٔ پاداش',
+      body: '{{notice}}',
+      choice: { variable: 'notice', labels: rewardRuleNotices },
+    },
+  };
 
 const settlementParties = z
   .object({
@@ -1878,6 +1985,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   ],
   [REWARD_GRANTED_RULE.eventName, REWARD_GRANTED_RULE as NotificationRule],
   [REWARD_LEVEL_CHANGED_RULE.eventName, REWARD_LEVEL_CHANGED_RULE as NotificationRule],
+  [REWARD_RULE_CHANGED_RULE.eventName, REWARD_RULE_CHANGED_RULE as NotificationRule],
   [ORDER_CREATED_RULE.eventName, ORDER_CREATED_RULE as NotificationRule],
   [ORDER_FUNDS_HELD_RULE.eventName, ORDER_FUNDS_HELD_RULE as NotificationRule],
   [ORDER_CONFIRMED_RULE.eventName, ORDER_CONFIRMED_RULE as NotificationRule],
@@ -1904,6 +2012,12 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
 
+const rewardEvents = new Set([
+  REWARD_GRANTED_RULE.eventName,
+  REWARD_LEVEL_CHANGED_RULE.eventName,
+  REWARD_RULE_CHANGED_RULE.eventName,
+]);
+
 export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()): ActiveRules {
   const services = provinceServices(profile);
   // Inspection notices share the insurance topic, independently of policy coverage.
@@ -1914,7 +2028,7 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
         (rule.category === 'ORDERS' && profile.modules.includes('parts')) ||
         (rule.category === 'SUPPLIERS' && services.has('supplier')) ||
         (rule.category === 'FINANCE' &&
-          (event === REWARD_GRANTED_RULE.eventName || event === REWARD_LEVEL_CHANGED_RULE.eventName
+          (rewardEvents.has(event)
             ? profile.modules.includes('rewards')
             : services.has('economic'))) ||
         ((event === INSURANCE_EXPIRING_RULE.eventName ||
