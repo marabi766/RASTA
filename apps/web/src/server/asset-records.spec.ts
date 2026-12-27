@@ -46,6 +46,7 @@ import {
   submitNewSaleRecovery,
   submitPolicyVerification,
   submitPolicyVerifications,
+  submitReceiptPolicies,
   submitRenewalRecovery,
   type InsuranceReviewState,
 } from '@/app/assets/[id]/insurance-actions';
@@ -1754,6 +1755,283 @@ describe('reading', () => {
         const binding = 'A'.repeat(43);
         const boundRenewal = { ...renewing, ownershipBinding: binding };
 
+        describe('read-only policy follow-up from a verified receipt', () => {
+          const verification = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' };
+          const issuance = {
+            source: 'OFFLINE',
+            assetId: ASSET,
+            policyId: otherPolicy,
+            status: 'ISSUED',
+            verified: true,
+            simulated: false,
+          };
+          const candidate = {
+            ...renewal,
+            ...both.window,
+            id: otherPolicy,
+            policyNumber: 'NEW-07',
+            renewalEligible: false,
+            verification,
+            issuance,
+            premiumMinor: '234560',
+          };
+          const anotherAsset = 'AST_01J00000000000000000000001';
+          function csrf(): FormData {
+            const form = new FormData();
+            form.set(CSRF_FIELD, manager.csrfToken);
+            return form;
+          }
+
+          async function lookupFor(source: string | null): Promise<string> {
+            const form = source ? await renewalConfirmation() : await confirmationForm();
+            const state = await withFetch(
+              async (url, init) => {
+                if (String(url).endsWith('/insurance-policies'))
+                  return answering([renewal]).impl(url, init);
+                if (init?.method === 'GET')
+                  return answering(source ? boundRenewal : both).impl(url, init);
+                return answering(
+                  boundReceipt(
+                    new Headers(init?.headers),
+                    'sampleB',
+                    source
+                      ? {
+                          validFrom: renewing.window.validFrom,
+                          validTo: renewing.window.validTo,
+                          renewalPolicyId: source,
+                          ownershipBinding: binding,
+                        }
+                      : {},
+                  ),
+                ).impl(url, init);
+              },
+              () => submit(form, ASSET, source),
+            );
+            if (state.kind !== 'SIMULATED') throw new Error('Missing receipt');
+            const payload = JSON.parse(
+              Buffer.from(state.policyLookup.split('.')[0]!, 'base64url').toString(),
+            );
+            expect(payload).toEqual({
+              scope: expect.any(String),
+              window: state.window,
+              exp: expect.any(Number),
+            });
+            return state.policyLookup;
+          }
+
+          it.each([null, renewal.id])(
+            'uses one fresh authenticated GET to find every independent record for %s',
+            async (source) => {
+              const token = await lookupFor(source);
+              const row = { ...candidate, ...(source ? renewing.window : both.window) };
+              const revokedId = 'INS_01J00000000000000000000002';
+              const records = [
+                ...(source ? [renewal] : []),
+                { ...row, validFrom: row.validFrom.replace('Z', '.000Z') },
+                {
+                  ...row,
+                  id: revokedId,
+                  status: 'CANCELLED',
+                  policyNumber: 'OLD-06',
+                  issuance: { ...issuance, policyId: revokedId, status: 'REVOKED' },
+                },
+                { ...row, id: 'INS_01J00000000000000000000003', verification: undefined },
+                { ...row, id: 'INS_01J00000000000000000000004', coverage: 'BODY' },
+                {
+                  ...row,
+                  id: 'INS_01J00000000000000000000005',
+                  validTo: row.validTo.replace('Z', '.000001Z'),
+                },
+              ];
+              const get = jest.fn(answering(records).impl);
+              const result = await withFetch(get, () =>
+                submitReceiptPolicies(ASSET, source, token, csrf()),
+              );
+              expect(get).toHaveBeenCalledTimes(1);
+              const [url, init] = get.mock.calls[0]!;
+              expect(String(url)).toBe(endpoint + '/insurance-policies');
+              expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+              const headers = new Headers(init?.headers);
+              expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+              expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+              expect(headers.has('Idempotency-Key')).toBe(false);
+              if (result.kind !== 'POLICIES') throw new Error('Missing policies');
+              expect(result.policies).toEqual([
+                {
+                  insurerName: row.insurerName,
+                  policyNumber: 'NEW-07',
+                  status: 'ACTIVE',
+                  issuance: 'ISSUED',
+                  period: { kind: 'EXACT' },
+                  href: expect.any(String),
+                },
+                {
+                  insurerName: row.insurerName,
+                  policyNumber: 'OLD-06',
+                  status: 'CANCELLED',
+                  issuance: 'REVOKED',
+                  period: { kind: 'EXACT' },
+                  href: expect.any(String),
+                },
+              ]);
+              const ids = [row.id, revokedId];
+              for (const [index, { href }] of result.policies.entries()) {
+                const target = new URL(href, 'https://web.test');
+                expect(target.pathname).toBe(`/assets/${ASSET}`);
+                expect(target.hash).toBe(`#${policyHistoryAnchor(manager, ASSET, ids[index]!)}`);
+                expect(Object.fromEntries(target.searchParams)).toEqual({
+                  ctx: pageContext(manager),
+                  policyFocus: target.hash.slice(1),
+                  policyRetry: expect.stringMatching(
+                    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
+                  ),
+                });
+                expect(href).not.toContain(token);
+              }
+              expect(result.policies[0]?.href).not.toBe(result.policies[1]?.href);
+              expect(result.historyHref).toContain('#policies');
+            },
+          );
+
+          it.each([null, renewal.id])(
+            'distinguishes records entered on the same Tehran dates from the exact %s window',
+            async (source) => {
+              const token = await lookupFor(source);
+              const period = source ? renewing.window : both.window;
+              const parsed = parseRecordPolicyForm({
+                ...POLICY_FORM,
+                coverage: 'THIRD_PARTY',
+                validFrom: localDateFromIso(period.validFrom),
+                validTo: localDateFromIso(period.validTo),
+              });
+              if (!parsed.ok) throw new Error('Invalid policy dates');
+              const { validFrom, validTo } = parsed.body;
+              expect(Date.parse(validFrom)).toBeLessThan(Date.parse(period.validFrom));
+              expect(Date.parse(validTo)).toBeLessThan(Date.parse(period.validTo));
+              const local = { ...candidate, ...parsed.body, issuance: undefined };
+              const get = jest.fn(
+                answering([
+                  ...(source ? [renewal] : []),
+                  local,
+                  { ...local, id: 'INS_01J00000000000000000000003', validFrom: period.validFrom },
+                  { ...local, id: 'INS_01J00000000000000000000004', validTo: period.validTo },
+                  {
+                    ...local,
+                    id: 'INS_01J00000000000000000000005',
+                    validFrom: validFrom.replace('.000Z', '.001Z'),
+                  },
+                  { ...local, id: 'INS_01J00000000000000000000006', verification: undefined },
+                ]).impl,
+              );
+              const result = await withFetch(get, () =>
+                submitReceiptPolicies(ASSET, source, token, csrf()),
+              );
+              expect(get).toHaveBeenCalledTimes(1);
+              expect(result).toMatchObject({
+                kind: 'POLICIES',
+                policies: [
+                  {
+                    policyNumber: parsed.body.policyNumber,
+                    issuance: 'UNAVAILABLE',
+                    period: { kind: 'FORM_DATES', validFrom, validTo },
+                    href: expect.stringContaining(
+                      '#' + policyHistoryAnchor(manager, ASSET, local.id),
+                    ),
+                  },
+                ],
+              });
+            },
+          );
+
+          it('distinguishes no record from bad history, wrong scope and untrusted evidence', async () => {
+            const token = await lookupFor(null);
+            const read = (rows: unknown, code = 200) =>
+              withFetch(answering(rows, code).impl, () =>
+                submitReceiptPolicies(ASSET, null, token, csrf()),
+              );
+            expect(await read([])).toMatchObject({ kind: 'POLICIES', policies: [] });
+            for (const evidence of [
+              undefined,
+              { ...issuance, policyId: renewal.id },
+              { ...issuance, assetId: anotherAsset },
+              { ...issuance, verified: false },
+              { ...issuance, simulated: true },
+            ]) {
+              expect(await read([{ ...candidate, issuance: evidence }])).toMatchObject({
+                kind: 'POLICIES',
+                policies: [{ issuance: 'UNAVAILABLE' }],
+              });
+            }
+            for (const rows of [
+              [candidate, candidate],
+              [{ ...candidate, organizationId: 'ORG_2' }],
+              [{ ...candidate, assetId: anotherAsset }],
+            ]) {
+              expect(await read(rows)).toEqual({ kind: 'UNAVAILABLE' });
+            }
+            expect(await read([], 503)).toEqual({ kind: 'UNAVAILABLE' });
+          });
+
+          it('rechecks the renewal source and period, including after a transfer', async () => {
+            const token = await lookupFor(renewal.id);
+            for (const rows of [
+              [],
+              [{ ...renewal, renewalEligible: false }],
+              [{ ...renewal, validTo: '2027-01-13T00:00:00Z' }],
+            ]) {
+              const reply = answering([...rows, { ...candidate, ...renewing.window }]);
+              expect(
+                await withFetch(reply.impl, () =>
+                  submitReceiptPolicies(ASSET, renewal.id, token, csrf()),
+                ),
+              ).toEqual({ kind: 'UNAVAILABLE' });
+              expect(reply.urls).toEqual([endpoint + '/insurance-policies']);
+            }
+          });
+
+          it('blocks forged or stale selections, writes, unauthorized sessions and cross-context reads before dispatch', async () => {
+            const token = await lookupFor(null);
+            const confirmation = await confirmationForm();
+            const reply = answering([candidate]);
+            const denied = { kind: 'UNAVAILABLE' };
+            const read = (form = csrf()) => submitReceiptPolicies(ASSET, null, token, form);
+            await withFetch(reply.impl, async () => {
+              expect(await read(new FormData())).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              const twice = csrf();
+              twice.append(CSRF_FIELD, manager.csrfToken);
+              expect(await read(twice)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              expect(await read(confirmation)).toEqual(denied);
+              expect(await submitReceiptPolicies(anotherAsset, null, token, csrf())).toEqual(
+                denied,
+              );
+              expect(await submitReceiptPolicies(ASSET, renewal.id, token, csrf())).toEqual(denied);
+              for (const invalid of [token + 'A', String(confirmation.get(SUBMISSION_FIELD))]) {
+                expect(await submitReceiptPolicies(ASSET, null, invalid, csrf())).toEqual(denied);
+              }
+              const write = csrf();
+              write.set(SUBMISSION_FIELD, token);
+              expect(await submit(write)).toMatchObject(denied);
+              for (const session of [
+                SESSION,
+                { ...manager, subject: 'another-buyer' },
+                {
+                  ...manager,
+                  organizationId: 'ORG_2',
+                  accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+                },
+              ]) {
+                jest.mocked(currentSession).mockResolvedValueOnce(session);
+                expect(await read()).toEqual(denied);
+              }
+              jest.mocked(currentSession).mockResolvedValueOnce(null);
+              expect(await read()).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+              jest.setSystemTime(new Date('2037-01-01T00:00:00Z'));
+              expect(await read()).toEqual(denied);
+            });
+            expect(reply.urls).toEqual([]);
+          });
+        });
+
         describe('new-sale receipt without browser state', () => {
           const selection = {
             kind: 'REVIEWED',
@@ -1829,6 +2107,7 @@ describe('reading', () => {
                 jest.setSystemTime(new Date(both.window.validFrom));
                 expect(await submitRead()).toEqual({
                   kind: 'SIMULATED',
+                  policyLookup: expect.any(String),
                   sample: 'sampleB',
                   window: both.window,
                   offer: selected,
@@ -1978,6 +2257,7 @@ describe('reading', () => {
             };
             const expected = {
               kind: 'SIMULATED',
+              policyLookup: expect.any(String),
               sample: 'sampleB',
               window: renewing.window,
               offer: selected,
@@ -2376,6 +2656,7 @@ describe('reading', () => {
               const saved = await submit(form, ASSET, renewal.id);
               expect(saved).toEqual({
                 kind: 'SIMULATED',
+                policyLookup: expect.any(String),
                 sample: 'sampleB',
                 window: renewing.window,
                 offer: selected,
@@ -2397,7 +2678,10 @@ describe('reading', () => {
                 jest.mocked(currentSession).mockResolvedValueOnce(session);
                 expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
               }
-              expect(await submit(form, ASSET, renewal.id)).toEqual(saved);
+              expect(await submit(form, ASSET, renewal.id)).toEqual({
+                ...saved,
+                policyLookup: expect.any(String),
+              });
             },
           );
           const key = posts[0]?.key;
@@ -2584,6 +2868,7 @@ describe('reading', () => {
               expect(await submit(form, ASSET, renewal.id)).toEqual(retry);
               expect(await submit(form, ASSET, renewal.id)).toEqual({
                 kind: 'SIMULATED',
+                policyLookup: expect.any(String),
                 sample: 'sampleB',
                 window: renewing.window,
                 offer: selected,
@@ -2850,6 +3135,7 @@ describe('reading', () => {
             const retry = { kind: 'RETRY', confirmation: form.get(SUBMISSION_FIELD) };
             const confirmed = {
               kind: 'SIMULATED',
+              policyLookup: expect.any(String),
               sample,
               window: both.window,
               offer: both.offers[sample],
@@ -3038,6 +3324,7 @@ describe('reading', () => {
                 status.set(NEW_SALE_STATUS_FIELD, form.recoveryReference);
                 expect(await submit(status)).toEqual({
                   kind: 'SIMULATED',
+                  policyLookup: expect.any(String),
                   sample: 'sampleB',
                   window: both.window,
                   offer: selected,
@@ -3174,6 +3461,7 @@ describe('reading', () => {
             expect(await submit(status)).toMatchObject({ kind: 'RETRY' });
             expect(await submit(status)).toEqual({
               kind: 'SIMULATED',
+              policyLookup: expect.any(String),
               sample: 'sampleB',
               window: both.window,
               offer: repriced.offers.sampleB,
@@ -3274,6 +3562,7 @@ describe('reading', () => {
               expect(await submit(form)).toEqual(retry);
               expect(await submit(form)).toEqual({
                 kind: 'SIMULATED',
+                policyLookup: expect.any(String),
                 sample: 'sampleB',
                 window: both.window,
                 offer: both.offers.sampleB,

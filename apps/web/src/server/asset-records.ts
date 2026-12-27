@@ -53,7 +53,7 @@ import {
   type AssetDocumentSummary,
   type ReadResult,
 } from './assets';
-import { BIDI_CONTROL, localDateToIso } from './drivers';
+import { BIDI_CONTROL, localDateFromIso, localDateToIso } from './drivers';
 import { webServerEnv } from './env';
 import { moduleEnabled } from './province';
 import { renderableDate, utcInstant } from './instant';
@@ -437,6 +437,7 @@ async function readInsuranceQuotes(
 const HTTP_UNAUTHORIZED = 401;
 const REVIEW_PURPOSE = 'insurance-fixture-review';
 const SIMULATION_PURPOSE = 'insurance-fixture-simulation';
+const RECEIPT_POLICIES_PURPOSE = 'insurance-receipt-policies';
 const RECOVERY_MAX_LENGTH = 2048;
 const RECOVERY_HEADER = { alg: 'dir', enc: 'A256GCM' };
 
@@ -477,7 +478,7 @@ function canReviewInsurance(session: WebSession, assetId: string): boolean {
 const claimStatus = z.enum(['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'SETTLED']);
 // Asset timestamps have millisecond precision. Date.parse would hide finer differences.
 const claimInstant = utcInstant.refine((value) => !/\.\d{3}0*[1-9]/.test(value));
-const claimCoveragePeriod = z
+const policyCoveragePeriod = z
   .strictObject({ validFrom: claimInstant, validTo: claimInstant })
   .refine(({ validFrom, validTo }) => Date.parse(validFrom) < Date.parse(validTo));
 
@@ -489,7 +490,7 @@ export interface ClaimFollowUp {
   canStartReview: boolean;
   evidenceHref: string | null;
   evidence?: ReadResult<{
-    coveragePeriod: z.infer<typeof claimCoveragePeriod>;
+    coveragePeriod: z.infer<typeof policyCoveragePeriod>;
     attached: number;
     removed: number;
   }>;
@@ -575,7 +576,7 @@ export async function fetchInsuranceClaims(
   for (const { id, policyId: recordedId, status, incidentAt } of list.data) {
     const anchor = `claim-${insuranceDigest('claim', session, assetId, id).toString('base64url')}`;
     const policy = history.get(recordedId);
-    const period = claimCoveragePeriod.safeParse({
+    const period = policyCoveragePeriod.safeParse({
       validFrom: policy?.validFrom,
       validTo: policy?.validTo,
     });
@@ -619,7 +620,7 @@ export async function fetchInsuranceClaims(
           policyId: z.literal(recordedId),
           incidentAt: z.literal(incidentAt),
           status: z.literal(status),
-          coveragePeriod: claimCoveragePeriod.refine(
+          coveragePeriod: policyCoveragePeriod.refine(
             ({ validFrom, validTo }) =>
               Date.parse(validFrom) === Date.parse(policy.validFrom) &&
               Date.parse(validTo) === Date.parse(policy.validTo),
@@ -1016,9 +1017,37 @@ type ReviewedTerms = {
   offer: Extract<InsuranceComparison['offers'][Sample], { status: 'AVAILABLE' }>;
 };
 
+type VerifiedReceipt = ReviewedTerms & { kind: 'SIMULATED'; policyLookup: string };
+const receiptPolicySelection = z.object({
+  scope: opaqueBinding,
+  window: storedOffer.shape.window,
+});
+
+// Only a proof-checked receipt can start this read. No payment, provider reference,
+// policy number or submission key belongs in the browser's lookup token.
+function verifiedReceipt(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+  { sample, window, offer }: ReviewedTerms,
+): VerifiedReceipt {
+  return {
+    kind: 'SIMULATED',
+    sample,
+    window,
+    offer,
+    policyLookup: signPayload(
+      session,
+      RECEIPT_POLICIES_PURPOSE,
+      { scope: insuranceRecoveryKey(session, assetId, renewalPolicyId), window },
+      webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+    ),
+  };
+}
+
 export type InsuranceSimulationResult =
   | ReviewFailure
-  | ({ kind: 'SIMULATED' } & ReviewedTerms)
+  | VerifiedReceipt
   | { kind: 'STATUS_TERMS_CHANGED'; confirmation: string }
   | { kind: 'UNVERIFIED'; confirmation: string }
   | { kind: 'RETRY'; confirmation: string; retryConfirmation?: true };
@@ -1164,7 +1193,7 @@ export async function reviewInsuranceQuote(
 }
 
 export type InsuranceRecoveryResult =
-  ({ kind: 'SIMULATED' } & ReviewedTerms) | { kind: 'UNVERIFIED' } | { kind: 'UNAVAILABLE' };
+  VerifiedReceipt | { kind: 'UNVERIFIED' } | { kind: 'UNAVAILABLE' };
 
 export async function recoverInsuranceRenewal(
   session: WebSession,
@@ -1245,7 +1274,7 @@ async function recoverInsuranceReceipt(
     .digest('base64url');
   if (!timingSafeEqual(Buffer.from(expected), Buffer.from(result.data.receiptProof)))
     return { kind: 'UNAVAILABLE' };
-  return { kind: 'SIMULATED', sample, window, offer };
+  return verifiedReceipt(session, assetId, renewalPolicyId, { sample, window, offer });
 }
 
 export async function confirmInsuranceSimulation(
@@ -1394,7 +1423,7 @@ export async function confirmInsuranceSimulation(
         .digest('base64url');
       if (!timingSafeEqual(Buffer.from(expected), Buffer.from(result.data.receiptProof)))
         return retry;
-      return { kind: 'SIMULATED', ...reviewed };
+      return verifiedReceipt(session, assetId, renewalPolicyId, reviewed);
     }
     case 'FORBIDDEN':
     case 'NOT_FOUND':
@@ -1464,6 +1493,94 @@ function readPolicyList<T extends InsurancePolicySummary>(
     `/v1/assets/${encodeURIComponent(assetId)}/insurance-policies${query ? '?' + query.toString() : ''}`,
     schema,
   );
+}
+
+export type ReceiptPolicies = {
+  kind: 'POLICIES';
+  historyHref: string;
+  policies: Array<
+    Pick<InsurancePolicySummary, 'insurerName' | 'policyNumber' | 'status'> & {
+      href: string;
+      issuance: PolicyIssuanceStatus;
+      period: { kind: 'EXACT' } | ({ kind: 'FORM_DATES' } & z.infer<typeof policyCoveragePeriod>);
+    }
+  >;
+};
+
+// The date-only record form saves Tehran midnight. Quote windows use UTC
+// midnight. Reproduce the form conversion for discovery only, never for a
+// coverage check or an assertion that the two intervals are identical.
+function policyFormMidnight(instant: string): number | undefined {
+  const midnight = localDateToIso(localDateFromIso(instant));
+  return midnight ? Date.parse(midnight) : undefined;
+}
+
+// The service has no simulation-to-policy relation. Discover independent
+// records without inferring issuance from a date or price.
+export async function fetchReceiptPolicies(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+  token: string,
+): Promise<ReceiptPolicies | undefined> {
+  const organizationId = actingOrganizationId(session);
+  if (
+    !organizationId ||
+    !insuranceEnabled() ||
+    !canReviewInsurance(session, assetId) ||
+    (renewalPolicyId !== null && !policyId.safeParse(renewalPolicyId).success)
+  )
+    return;
+  const selection = verifyPayload(session, RECEIPT_POLICIES_PURPOSE, token, receiptPolicySelection);
+  if (!selection || selection.scope !== insuranceRecoveryKey(session, assetId, renewalPolicyId))
+    return;
+  const result = await readPolicyList(session, assetId, scopedPolicies(organizationId, assetId));
+  if (result.kind !== 'OK') return;
+  const { coverage, validFrom, validTo } = selection.window;
+  const start = Date.parse(validFrom);
+  const end = Date.parse(validTo);
+  const formStart = policyFormMidnight(validFrom);
+  const formEnd = policyFormMidnight(validTo);
+  if (renewalPolicyId !== null) {
+    const source = uniquePolicy(result, renewalPolicyId);
+    if (!source || !canRecoverRenewal(source, new Date()) || renewalStart(source.validTo) !== start)
+      return;
+  }
+  // Force a fresh page read even if the buyer is already on this history fragment.
+  const path = `/assets/${encodeURIComponent(assetId)}`;
+  const policyRetry = randomUUID();
+  return {
+    kind: 'POLICIES',
+    historyHref: pageHref(session, `${path}#policies`, { policyRetry }),
+    policies: result.data.flatMap((row): ReceiptPolicies['policies'] => {
+      // Only current ownership generations receive verification from the asset service.
+      if (
+        !row.verification ||
+        row.id === renewalPolicyId ||
+        !policyId.safeParse(row.id).success ||
+        row.coverage !== coverage ||
+        !policyCoveragePeriod.safeParse({ validFrom: row.validFrom, validTo: row.validTo }).success
+      )
+        return [];
+      const from = Date.parse(row.validFrom);
+      const to = Date.parse(row.validTo);
+      const exact = from === start && to === end;
+      if (!exact && (from !== formStart || to !== formEnd)) return [];
+      const anchor = policyHistoryAnchor(session, assetId, row.id);
+      return [
+        {
+          insurerName: row.insurerName,
+          policyNumber: row.policyNumber,
+          status: row.status,
+          issuance: row.issuance ?? 'UNAVAILABLE',
+          period: exact
+            ? { kind: 'EXACT' }
+            : { kind: 'FORM_DATES', validFrom: row.validFrom, validTo: row.validTo },
+          href: pageHref(session, `${path}#${anchor}`, { policyRetry, policyFocus: anchor }),
+        },
+      ];
+    }),
+  };
 }
 
 const VERIFICATION_PURPOSE = 'insurance-fixture-status';

@@ -28,15 +28,17 @@ import {
   TableScroll,
   controlClassName,
 } from '@/ui';
-import { FixtureStatus } from './InsuranceVerification';
+import { FixtureStatus, issuanceText } from './InsuranceVerification';
 import {
   refreshInsuranceComparison,
   submitInsuranceReview,
   submitNewSaleRecovery,
+  submitReceiptPolicies,
   submitRenewalRecovery,
   type ComparisonState,
   type InsuranceRecoveryState,
   type InsuranceReviewState,
+  type ReceiptPoliciesState,
 } from './insurance-actions';
 
 type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
@@ -1056,7 +1058,11 @@ function RenewalReceiptComparison({
   );
 }
 
-function CoveragePeriod({ period }: { period: Quote['window'] }): ReactElement {
+function CoveragePeriod({
+  period,
+}: {
+  period: Pick<Quote['window'], 'validFrom' | 'validTo'>;
+}): ReactElement {
   return (
     <>
       از <Identifier>{formatJalaliDateTime(period.validFrom)}</Identifier> تا{' '}
@@ -1526,6 +1532,93 @@ function PolicyOverlaps({
   );
 }
 
+const recordStatus = {
+  ACTIVE: 'فعال',
+  EXPIRED: 'منقضی',
+  CANCELLED: 'لغوشده',
+} as const;
+
+function ReceiptPolicyLookup({
+  review,
+  token,
+}: {
+  review: ReceiptScope;
+  token: string;
+}): ReactElement {
+  const [result, check, pending] = useActionState(async (): Promise<ReceiptPoliciesState> => {
+    const form = new FormData();
+    form.set(CSRF_FIELD, review.csrfToken);
+    try {
+      return await submitReceiptPolicies(review.assetId, review.renewalPolicyId, token, form);
+    } catch {
+      return { kind: 'UNAVAILABLE' };
+    }
+  }, null);
+  return (
+    <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
+      <Button
+        type="button"
+        tone="secondary"
+        disabled={pending}
+        aria-busy={pending}
+        onClick={() => startTransition(() => check())}
+      >
+        بررسی سوابق و مدرک صدور
+      </Button>
+      {pending ? (
+        <p>در حال بررسی سوابق بیمهٔ این دارایی…</p>
+      ) : result?.kind === 'REFUSED' ? (
+        <Alert tone="info">{STATUS_GUIDANCE[result.reason]}</Alert>
+      ) : result?.kind === 'UNAVAILABLE' ? (
+        <Alert tone="info">
+          بررسی سوابق ممکن نشد. دوباره تلاش کنید یا صفحه را تازه کنید و وضعیت همین درخواست را پیگیری
+          کنید.
+        </Alert>
+      ) : result?.kind === 'POLICIES' ? (
+        <>
+          {result.policies.length === 0 ? (
+            <p>
+              در سوابق قابل بررسی برای مالک فعلی، بیمه‌نامه‌ای با نوع پوشش و تاریخ‌های روی رسید پیدا
+              نشد. از این جست‌وجو نمی‌توان نتیجه گرفت که دارایی بیمه ندارد.
+            </p>
+          ) : (
+            <>
+              <p>
+                این سوابق مالک فعلی بر اساس نوع پوشش و تاریخ شروع و پایان پیدا شده‌اند. مدرک صدور هر
+                بیمه‌نامه مستقل است و ارتباط آن با شبیه‌سازی، پرداخت یا اعتبار فعلی پوشش را ثابت
+                نمی‌کند.
+              </p>
+              <ul className="flex flex-col gap-3">
+                {result.policies.map((policy) => (
+                  <li key={policy.href} className="flex flex-col items-start gap-1">
+                    <a className="underline underline-offset-4" href={policy.href}>
+                      مشاهدهٔ بیمه‌نامهٔ <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
+                      <Identifier>{policy.policyNumber}</Identifier>
+                    </a>
+                    {policy.period.kind === 'EXACT' ? (
+                      <p>زمان شروع و پایان با رسید یکسان است.</p>
+                    ) : (
+                      <p>
+                        روزهای شروع و پایان یکسان‌اند، اما ساعت‌ها با رسید فرق دارند. دورهٔ ثبت‌شده{' '}
+                        <CoveragePeriod period={policy.period} />
+                      </p>
+                    )}
+                    <p>وضعیت ثبت‌شده در سامانه «{recordStatus[policy.status]}»</p>
+                    <p>{issuanceText[policy.issuance]}</p>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          <a className="underline underline-offset-4" href={result.historyHref}>
+            مشاهدهٔ همهٔ سوابق بیمهٔ این دارایی
+          </a>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 function OfferTerms({
   state,
   samples,
@@ -1612,6 +1705,19 @@ function OfferTerms({
       )}
       <p>حق بیمهٔ نمونه {formatMoney(state.offer.premiumMinor)}</p>
       <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
+      {simulated && (
+        <ReceiptPolicyLookup
+          key={JSON.stringify([
+            review.assetId,
+            review.renewalPolicyId,
+            review.csrfToken,
+            state.sample,
+            state.policyLookup,
+          ])}
+          review={review}
+          token={state.policyLookup}
+        />
+      )}
       {simulated && renewal && source && (
         <RenewalReceiptComparison source={source} receipt={state} />
       )}

@@ -311,7 +311,7 @@ export function VerificationRow({
   );
 }
 
-const issuanceText: Record<PolicyIssuanceStatus, string> = {
+export const issuanceText: Record<PolicyIssuanceStatus, string> = {
   ISSUED: 'مدرک آفلاین، صدور این بیمه‌نامه را تأیید می‌کند.',
   REVOKED: 'طبق مدرک آفلاین، صدور این بیمه‌نامه لغو شده است.',
   UNAVAILABLE: 'مدرک معتبری برای بررسی صدور در دسترس نیست.',
