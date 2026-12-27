@@ -1,5 +1,6 @@
 import { render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import { renderToString } from 'react-dom/server';
 
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { MemberPage } from '@/server/members';
@@ -79,6 +80,28 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('the role picker offers what the service would accept', () => {
+  it('leaves a working native form before hydration, including the locked role', () => {
+    const root = document.createElement('div');
+    root.innerHTML = renderToString(
+      <MemberRolesForm
+        membershipId="MBR_2"
+        memberName="همکار نمونه"
+        currentRoles={['DRIVER', 'UNION_ADMIN']}
+        grantableRoles={ORG_ADMIN_GRANTS}
+        csrfToken={CSRF}
+        submissionId={SUBMISSION}
+      />,
+    );
+    const form = root.querySelector('form');
+    if (!form) throw new Error('Missing native role form');
+    expect(form).toHaveAttribute('action', '/organizations#action');
+    expect(form.querySelector('button[type="submit"]')).toBeEnabled();
+    expect(form.querySelector('[role="status"]')).toBeNull();
+    within(form).getByLabelText('راننده').click();
+    within(form).getByLabelText('اپراتور').click();
+    expect(new FormData(form).getAll('roles')).toEqual(['UNION_ADMIN', 'OPERATOR']);
+  });
+
   it('renders one checkbox per grantable role, and no others', () => {
     render(
       <MemberRolesForm
@@ -174,6 +197,40 @@ describe('the role picker offers what the service would accept', () => {
 });
 
 describe('what the roles form says after an attempt', () => {
+  it('limits a validation echo to this membership and the current grant ladder', () => {
+    currentState = {
+      kind: 'INVALID',
+      submissionId: 'sub_BBBBBBBBBBBBBBBBBBBB',
+      values: {
+        membershipId: 'MBR_2',
+        roles: ['SYSTEM_ADMIN', 'OPERATOR'],
+        reason: 'درخواست نمونه',
+      },
+      fieldErrors: { reason: 'دلیل را اصلاح کنید' },
+      message: null,
+    };
+    const props = {
+      memberName: 'همکار نمونه',
+      currentRoles: ['DRIVER', 'UNION_ADMIN'],
+      grantableRoles: ORG_ADMIN_GRANTS,
+      csrfToken: CSRF,
+      submissionId: SUBMISSION,
+    };
+    const { container, rerender } = render(<MemberRolesForm {...props} membershipId="MBR_2" />);
+    const fields = () => new FormData(container.querySelector('form') ?? undefined);
+    expect(fields().getAll('roles')).toEqual(['UNION_ADMIN', 'OPERATOR']);
+    expect(fields().get(SUBMISSION_FIELD)).toBe(currentState.submissionId);
+    expect(screen.getByRole('status')).not.toHaveTextContent('مدیر سامانه');
+    expect(screen.getByRole('textbox')).toHaveValue('درخواست نمونه');
+    expect(screen.getByText('دلیل را اصلاح کنید')).toBeInTheDocument();
+
+    rerender(<MemberRolesForm {...props} membershipId="MBR_3" />);
+    expect(fields().getAll('roles')).toEqual(['UNION_ADMIN', 'DRIVER']);
+    expect(fields().get(SUBMISSION_FIELD)).toBe(SUBMISSION);
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    expect(screen.queryByText('دلیل را اصلاح کنید')).toBeNull();
+  });
+
   it('renders the ladder refusal as a refusal, with its correlation id', () => {
     currentState = { kind: 'FORBIDDEN', correlationId: 'corr-1' };
     render(
@@ -284,7 +341,7 @@ describe('the members list', () => {
     const { container } = render(
       <MembersScreen
         mintSubmissionId={mint}
-        result={page([MEMBER, { ...MEMBER, id: 'USR_2', membershipId: 'MBR_2', username: 'b' }])}
+        result={page([MEMBER, { ...MEMBER, id: 'USR_3', membershipId: 'MBR_3', username: 'b' }])}
         query={{ context: TEST_CONTEXT }}
         grantableRoles={ORG_ADMIN_GRANTS}
         csrfToken={CSRF}
