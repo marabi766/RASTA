@@ -13,7 +13,7 @@ import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
-import { OrdersScreen, receiptQueueOrders } from './OrdersScreen';
+import { OrdersScreen, orderQueuePosition, receiptQueueOrders } from './OrdersScreen';
 
 /**
  * The `/orders` route — سفارش‌ها (docs/16 § ۱۶٫۶, `PROCUREMENT_USER`,
@@ -56,13 +56,11 @@ export default async function OrdersPage({
   // A dispute without an order ID links here with only the buyer's or supplier's context.
   if (kind === 'rejected') return renderOrdersPage(session, null);
 
-  const query: OrderListQuery = {
-    role: side(one(params.role)),
-    status: one(params.status),
-    cursor: one(params.cursor),
-  };
-
-  const result = await fetchOrders(session, query);
+  const role = side(one(params.role));
+  const position = orderQueuePosition(params, role);
+  const query: OrderListQuery = position?.query ?? { role, status: one(params.status) };
+  // The queue and its detail links keep the history. Marketplace accepts one order ID.
+  const result = await fetchOrders(session, { ...query, cursor: position?.cursors.at(-1) });
   const demoMode = await fetchDemoMode(session);
   const shipments =
     query.role === 'BUYER' && result.kind === 'OK'
