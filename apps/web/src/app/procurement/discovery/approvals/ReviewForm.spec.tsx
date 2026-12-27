@@ -22,6 +22,29 @@ function renderReview(): void {
   );
 }
 
+async function confirmedRetry(): Promise<HTMLButtonElement> {
+  const retry = await screen.findByRole<HTMLButtonElement>('button', {
+    name: 'تلاش دوباره برای ثبت بررسی',
+  });
+  expect(screen.getByRole('alert').textContent).toContain('نتیجهٔ ثبت بررسی مشخص نیست.');
+  expect(screen.queryByRole('radio')).toBeNull();
+  const confirmation = screen.getByRole<HTMLInputElement>('checkbox');
+  if (!confirmation.checked) fireEvent.click(confirmation);
+  return retry;
+}
+
+function expectSameReview(attempts: number): void {
+  expect(submitReview).toHaveBeenCalledTimes(attempts);
+  for (const [form] of jest.mocked(submitReview).mock.calls)
+    expect(Object.fromEntries(form)).toEqual({
+      csrf: 'fixture',
+      review: 'sealed',
+      confirmed: 'yes',
+    });
+  expect(submitDecision).not.toHaveBeenCalled();
+  expect(submitDecisionReceipt).not.toHaveBeenCalled();
+}
+
 it('requires confirmation and keeps the same review after losing the server action reply', async () => {
   const submit = jest.mocked(submitReview);
   submit.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ kind: 'RECORDED' });
@@ -33,20 +56,92 @@ it('requires confirmation and keeps the same review after losing the server acti
 
   fireEvent.click(checkbox);
   fireEvent.click(button);
-  expect((await screen.findByRole('alert')).textContent).toContain('مشخص نیست');
-  if (!(checkbox as HTMLInputElement).checked) fireEvent.click(checkbox);
-  fireEvent.click(screen.getByRole('button', { name: /تلاش دوباره/ }));
+  fireEvent.click(await confirmedRetry());
   const status = await screen.findByRole('status');
   expect(status.textContent).toContain('بررسی این گام ثبت شد');
   expect(status.textContent).toContain('به معنای تأیید یا رد درخواست یا صدور سفارش خرید نیست');
   expect(screen.queryByRole('button')).toBeNull();
-  expect(submit).toHaveBeenCalledTimes(2);
-  for (const [form] of submit.mock.calls)
-    expect(Object.fromEntries(form)).toEqual({
-      csrf: 'fixture',
-      review: 'sealed',
-      confirmed: 'yes',
-    });
+  expectSameReview(2);
+});
+
+it('keeps an unavailable retry uncertain and offers a decision only after a recorded retry with proof', async () => {
+  jest
+    .mocked(submitReview)
+    .mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME' })
+    .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+    .mockResolvedValueOnce({ kind: 'RECORDED', proof: 'recorded' });
+  renderReview();
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button'));
+  fireEvent.click(await confirmedRetry());
+  fireEvent.click(await confirmedRetry());
+  const decision = await screen.findByRole('button', { name: 'ثبت تصمیم این گام' });
+  expect(decision.hasAttribute('disabled')).toBe(true);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('status').textContent).toContain(
+    'به معنای تأیید یا رد درخواست یا صدور سفارش خرید نیست',
+  );
+  expectSameReview(3);
+});
+
+it.each(['NO_SESSION', 'NO_ORGANIZATION', 'SESSION_UNAVAILABLE'] as const)(
+  'shows %s on a refused retry without settling the lost review or exposing stale controls',
+  async (reason) => {
+    jest
+      .mocked(submitReview)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ kind: 'REFUSED', reason });
+    renderReview();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button'));
+    fireEvent.click(await confirmedRetry());
+
+    await screen.findByText(SESSION_REFUSAL_MESSAGES[reason]);
+    expect(screen.getByRole('alert').textContent).toContain('نتیجهٔ ثبت بررسی مشخص نیست.');
+    expect(screen.queryByText(/از همین فرم دوباره تلاش کنید/)).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByText(/سفارش خرید|ثبت شد/)).toBeNull();
+    expect(document.querySelector('form')).toBeNull();
+    expect(document.body.innerHTML).not.toMatch(/fixture|sealed|opaque-step|opaque-scope/);
+    expectSameReview(2);
+  },
+);
+
+it('drops a queued submission when the pending review retry loses its session', async () => {
+  jest
+    .mocked(submitReview)
+    .mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME' })
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+  renderReview();
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button'));
+  const retry = await confirmedRetry();
+  const form = retry.form;
+  if (!form) throw new Error('Missing review form');
+  fireEvent.click(retry);
+  expect(retry.disabled).toBe(true);
+  fireEvent.submit(form);
+
+  await screen.findByText(SESSION_REFUSAL_MESSAGES.NO_SESSION);
+  expect(screen.getByRole('alert').textContent).toContain('نتیجهٔ ثبت بررسی مشخص نیست.');
+  expect(document.querySelector('form')).toBeNull();
+  expectSameReview(2);
+});
+
+it('reports a first refusal without claiming a lost review', async () => {
+  jest.mocked(submitReview).mockResolvedValueOnce({ kind: 'REFUSED', reason: 'NO_SESSION' });
+  renderReview();
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button'));
+  expect((await screen.findByRole('alert')).textContent).toBe(SESSION_REFUSAL_MESSAGES.NO_SESSION);
+  expect(document.querySelector('form')).toBeNull();
+  expect(screen.queryByRole('link')).toBeNull();
+  expectSameReview(1);
 });
 
 async function submitRejection(): Promise<void> {
