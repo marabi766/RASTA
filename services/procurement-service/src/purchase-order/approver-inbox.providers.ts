@@ -12,7 +12,7 @@ import { createApprovalRefusalAudit } from './approval-refusal-audit';
 import type { ApproverInboxDependencies } from './approver-inbox';
 import { APPROVER_INBOX_DEPENDENCIES } from './approver-inbox.controller';
 
-// ADR-070 §6. Only the isolated HTTP fixture registers these providers.
+// ADR-070 §6. The enabled RFQ profile binds reads and their refusal audit together.
 export const approverInboxProvider = {
   provide: APPROVER_INBOX_DEPENDENCIES,
   inject: [
@@ -36,6 +36,7 @@ export const approverInboxProvider = {
   },
 } satisfies FactoryProvider<ApproverInboxDependencies>;
 
+// Only the isolated HTTP fixtures register observation storage.
 export const approvalObservationProvider = {
   provide: APPROVAL_OBSERVATIONS,
   inject: [PrismaService],

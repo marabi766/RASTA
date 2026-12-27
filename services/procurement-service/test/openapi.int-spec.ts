@@ -24,7 +24,8 @@ import { startSupplierStub, type SupplierStub } from './supplier-stub';
  *   `aggregation-cancel.int-spec.ts`, `tenancy.int-spec.ts` and the `rfq-*.int-spec.ts` suites.
  *
  *   **It accepts what the application answers** (PR-327 r1 F3): every documented status of every
- *   route, provoked here once, has its real body validated against the document's own schema for
+ *   route, including the private detail success in `approver-inbox-flow.int-spec.ts`, has its
+ *   real body validated against the document's own schema for
  *   that operation and status — the envelope `AllExceptionsFilter` writes (`timestamp`, `path`,
  *   `correlationId`) included.
  */
@@ -238,6 +239,8 @@ describe('the published OpenAPI contract (real application)', () => {
     const RFQS = '/v1/rfqs';
     const RFQ = '/v1/rfqs/{id}';
     const APPROVALS = RFQ + '/purchase-order-approvals';
+    const INBOX = '/v1/purchase-order-approvals';
+    const INBOX_DETAIL = INBOX + '/{id}';
     const CLOSE = '/v1/rfqs/{id}/close';
     const CANCEL_RFQ = '/v1/rfqs/{id}/cancel';
     const rfqProduct = newProductId();
@@ -312,6 +315,18 @@ describe('the published OpenAPI contract (real application)', () => {
     documentedAs('GET', APPROVALS, await unlinked.get(statusPath));
     documentedAs('GET', APPROVALS, await as.get(APPROVALS.replace('{id}', missing.rfq)));
 
+    const missingApproval = INBOX + '/POA_' + ulid();
+    const inboxReads = [
+      [INBOX, INBOX],
+      [INBOX_DETAIL, missingApproval],
+    ] as const;
+    for (const [route, url] of inboxReads) {
+      documentedAs('GET', route, await issuer.get(url));
+      documentedAs('GET', route, await issuer.get(url + '?unexpected=1'));
+      documentedAs('GET', route, await anonymous().get(url));
+      documentedAs('GET', route, await unlinked.get(url));
+    }
+
     const unavailable = jest
       .spyOn(api.get(OpeningMemberships), 'read')
       .mockRejectedValue(new Error('offline'));
@@ -319,6 +334,12 @@ describe('the published OpenAPI contract (real application)', () => {
       documentedAs('GET', RFQS, await as.rfqs('?side=BUYER'));
       documentedAs('GET', RFQ, await as.rfq(rfqId));
       documentedAs('GET', APPROVALS, await as.get(statusPath));
+      for (const [route, url] of inboxReads) documentedAs('GET', route, await issuer.get(url));
+      unavailable.mockResolvedValueOnce({
+        asOf: (await clock.now(api.prisma.client)).toISOString(),
+        memberships: [],
+      });
+      documentedAs('GET', INBOX, await issuer.get(INBOX));
       documentedAs('POST', CLOSE, await issuer.closeRfq(rfqId));
       documentedAs('POST', CANCEL_RFQ, await issuer.cancelRfq(rfqId, 1));
     } finally {
@@ -478,11 +499,14 @@ describe('the published OpenAPI contract (real application)', () => {
     clock.set(null);
 
     expect(problems).toEqual([]);
-    // Every status the document gives a route was answered here, but the 500 nothing provokes.
+    // The verified pending detail is validated with its frozen RFQ in approver-inbox-flow.int-spec.ts.
     const documented = Object.entries(document.paths ?? {}).flatMap(([path, item]) =>
       Object.entries(item as Record<string, { responses?: object }>).flatMap(([method, op]) =>
         Object.keys(op.responses ?? {})
-          .filter((status) => status !== '500')
+          .filter(
+            (status) =>
+              status !== '500' && !(method === 'get' && path === INBOX_DETAIL && status === '200'),
+          )
           .map((status) => `${method.toUpperCase()} ${path} ${status}`),
       ),
     );

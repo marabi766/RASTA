@@ -86,6 +86,8 @@ describe('the committed OpenAPI document', () => {
   const committedPath = join(docs, 'procurement-service.openapi.json');
   const previewPath = '/v1/rfqs/{id}/purchase-order/approval-preview';
   const statusPath = '/v1/rfqs/{id}/purchase-order-approvals';
+  const inboxPath = '/v1/purchase-order-approvals';
+  const inboxDetailPath = inboxPath + '/{id}';
   const planned = JSON.parse(
     readFileSync(join(docs, 'procurement-service.planned.openapi.json'), 'utf8'),
   ) as { paths: Record<string, Record<string, { 'x-step'?: string }>> };
@@ -131,7 +133,9 @@ describe('the committed OpenAPI document', () => {
           .filter(
             ([method, operation]) =>
               (path === previewPath && method === 'post' && operation['x-step'] === 'PR 12') ||
-              (path === statusPath && method === 'get' && operation['x-step'] === 'PR 12') ||
+              ([statusPath, inboxPath, inboxDetailPath].includes(path) &&
+                method === 'get' &&
+                operation['x-step'] === 'PR 12') ||
               (((path === '/v1/rfqs/{id}/evaluate' && method === 'post') ||
                 (path === '/v1/rfqs/{id}/evaluations' && method === 'post') ||
                 (path === '/v1/rfqs/{id}/evaluation' && method === 'get')) &&
@@ -365,14 +369,60 @@ describe('the committed OpenAPI document', () => {
     ]);
   });
 
+  it('publishes only private approver reads with exact monetary strings', () => {
+    const document = buildProcurementOpenApiDocument(app);
+    for (const path of [inboxPath, inboxDetailPath]) {
+      const item = document.paths[path]!;
+      expect(Object.keys(item)).toEqual(['get']);
+      const read = item.get!;
+      expect(read.requestBody).toBeUndefined();
+      expect(Object.keys(read.responses)).toEqual([
+        '200',
+        '400',
+        '401',
+        '403',
+        '404',
+        '500',
+        '503',
+      ]);
+      const success = read.responses['200'];
+      expect(success).toMatchObject({
+        headers: { 'Cache-Control': { schema: { enum: ['private, no-store'] } } },
+      });
+      const terms =
+        'content.application/json.schema.properties.' +
+        (path === inboxPath ? 'items.items.properties.' : '') +
+        'terms';
+      expect(success).toHaveProperty(terms + '.additionalProperties', false);
+      for (const field of ['amountMinor', 'unitPriceMinor']) {
+        expect(success).toHaveProperty(
+          terms + '.properties.' + field,
+          expect.objectContaining({
+            type: 'string',
+            pattern: '^\\d{1,30}$',
+          }),
+        );
+      }
+    }
+  });
+
   it('limits money fields to sealed submission, opened buyer review and private approval reads', () => {
     const text = readFileSync(committedPath, 'utf8');
     // Count across the entire document, including components and error schemas.
     const named = [...text.matchAll(/"([^"]*(?:amount|price)[^"]*)"\s*:/gi)].map((m) => m[1]);
-    // The preview and each of the three approval variants include both amounts.
+    // The preview, three history variants and both inbox reads include both amounts.
     const terms = ['amountMinor', 'unitPriceMinor'];
     expect(named.sort()).toEqual(
-      [...terms, ...terms, ...terms, ...terms, 'unitPriceMinor', 'unitPriceMinor'].sort(),
+      [
+        ...terms,
+        ...terms,
+        ...terms,
+        ...terms,
+        ...terms,
+        ...terms,
+        'unitPriceMinor',
+        'unitPriceMinor',
+      ].sort(),
     );
     const review = operations().find((o) => o.key === 'GET /v1/rfqs/{id}/quotations')!;
     const response = review.operation.responses['200'] as {

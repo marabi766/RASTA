@@ -54,6 +54,14 @@ import {
   BUYER_APPROVAL_STATUS_DEPENDENCIES,
   BuyerApprovalStatusController,
 } from './purchase-order/approval-status.controller';
+import { ApprovalDecisionController } from './purchase-order/approval-decision.controller';
+import { APPROVAL_OBSERVATIONS } from './purchase-order/approval-observation';
+import {
+  APPROVER_INBOX_DEPENDENCIES,
+  ApprovalObservationController,
+  ApproverInboxReadController,
+} from './purchase-order/approver-inbox.controller';
+import { PurchaseOrderController } from './purchase-order/purchase-order.controller';
 import { OpeningMemberships } from './rfq/opening-memberships.client';
 import { RfqOpeningService } from './rfq/opening.service';
 import { RfqQualificationService } from './rfq/qualification.service';
@@ -86,6 +94,8 @@ const unrelatedId = 'ORG-C';
 const firstBuyer = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U1' });
 const secondBuyer = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U2' });
 const rfqId = 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA';
+const inboxPath = '/v1/purchase-order-approvals';
+const inboxDetail = inboxPath + '/POA_01JAAAAAAAAAAAAAAAAAAAAAAA';
 const buyerList = '/v1/rfqs?side=BUYER';
 const emptyBuyerList = buyerList + '&status=CLOSED';
 const criterion: Criterion = {
@@ -755,6 +765,7 @@ it.each([
   { binding: 'RFQ repository', token: RfqRepository },
   { binding: 'authorization', token: ProcurementAccess },
   { binding: 'approval status', token: BUYER_APPROVAL_STATUS_DEPENDENCIES },
+  { binding: 'approver inbox', token: APPROVER_INBOX_DEPENDENCIES },
   { binding: 'key provider', token: RFQ_KEY_PROVIDER },
   { binding: 'opening service', token: OpeningProbe },
   { binding: 'internal tokens', token: InternalTokenService },
@@ -780,8 +791,13 @@ async function assertProtectedRoutes(app: INestApplication, id: string): Promise
       .set('Idempotency-Key', key())
       .expect(403);
   }
-  for (const action of ['quotations', 'evaluation', 'purchase-order-approvals']) {
-    const path = `/v1/rfqs/${id}/${action}`;
+  for (const path of [
+    `/v1/rfqs/${id}/quotations`,
+    `/v1/rfqs/${id}/evaluation`,
+    `/v1/rfqs/${id}/purchase-order-approvals`,
+    inboxPath,
+    inboxDetail,
+  ]) {
     await api.get(path).expect(401);
     await api.get(path).set('Authorization', `Bearer ${unlinked}`).expect(403);
   }
@@ -1091,6 +1107,8 @@ it.each(deployments)(
         OpeningMemberships,
         BuyerApprovalStatusController,
         BUYER_APPROVAL_STATUS_DEPENDENCIES,
+        ApproverInboxReadController,
+        APPROVER_INBOX_DEPENDENCIES,
         RfqEvidenceClient,
         RfqOpeningService,
         RfqQualificationService,
@@ -1099,6 +1117,8 @@ it.each(deployments)(
       }
       for (const response of [
         await client({ app }, firstBuyer).rfq(rfqId).expect(403),
+        await client({ app }, firstBuyer).get(inboxPath).expect(403),
+        await client({ app }, firstBuyer).get(inboxDetail).expect(403),
         await client({ app }, firstBuyer)
           .get('/v1/rfqs/' + rfqId + '/purchase-order-approvals')
           .expect(403),
@@ -1185,7 +1205,7 @@ it.each(deployments)(
   },
 );
 
-describe('buyer approval status without purchase-order commands', () => {
+describe('approval reads without purchase-order commands', () => {
   const command = '/v1/rfqs/' + rfqId + '/purchase-order';
   const status = command + '-approvals';
 
@@ -1197,10 +1217,67 @@ describe('buyer approval status without purchase-order commands', () => {
       .mockResolvedValue(undefined);
     const allocate = jest.fn().mockResolvedValue([{ allocated: 1n }]);
     transaction.mockImplementation((work) =>
-      work({ $queryRawUnsafe: allocate, outboxMessage: { create: recordRefusal } }),
+      work({
+        $queryRaw: readApprovals,
+        $queryRawUnsafe: allocate,
+        outboxMessage: { create: recordRefusal },
+      }),
     );
     return { app, readApprovals, recordRefusal, enqueue };
   }
+
+  it('scopes the inbox to the active authority and rechecks access on every read', async () => {
+    const identity = liveMemberships();
+    const { app, readApprovals, recordRefusal, enqueue } = await bootStatus();
+    const approver = client({ app }, firstBuyer);
+    const other = client(
+      { app },
+      actor(unrelatedId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U1' }),
+    );
+    readApprovals.mockResolvedValue([]);
+    await approver
+      .get(inboxPath)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, { items: [], nextCursor: null });
+    expect(readApprovals).toHaveBeenNthCalledWith(
+      1,
+      expect.any(Array),
+      buyerId,
+      ['ORGANIZATION_ADMIN'],
+      expect.anything(),
+    );
+    expect(recordRefusal).not.toHaveBeenCalled();
+    const hidden = await other.get(inboxDetail).expect(404);
+    expect(hidden.text).not.toContain(buyerId);
+    expect(readApprovals).toHaveBeenNthCalledWith(
+      2,
+      expect.any(Array),
+      unrelatedId,
+      ['ORGANIZATION_ADMIN'],
+      expect.anything(),
+    );
+
+    identity.organizations.delete(buyerId);
+    for (const path of [inboxPath, inboxDetail]) {
+      const denied = await approver.get(path).expect(404);
+      expect(denied.text).not.toContain(unrelatedId);
+    }
+    expect(identity.reads).toBe(4);
+    expect(readApprovals).toHaveBeenCalledTimes(2);
+    expect(recordRefusal).toHaveBeenCalledTimes(3);
+    const tenants = [unrelatedId, buyerId, buyerId];
+    for (const [index, [call]] of recordRefusal.mock.calls.entries()) {
+      const refusal = eventEnvelopeSchema.parse(call.data.payload);
+      expect(refusal.payload).toMatchObject({
+        action: 'INBOX',
+        organizationId: tenants[index],
+        actorId: 'U1',
+        refusalCode: 'NOT_FOUND',
+      });
+      expect(JSON.stringify(refusal)).not.toContain('POA_');
+    }
+    expect(enqueue).not.toHaveBeenCalled();
+  });
 
   it('reads the scoped approval through the registered identity and storage providers', async () => {
     const identity = liveMemberships();
@@ -1310,6 +1387,7 @@ describe.each(enabledProfiles)('reviewed RFQ routes with $modules', ({ modules }
     for (const token of [
       OpeningMemberships,
       BuyerApprovalStatusController,
+      ApproverInboxReadController,
       RfqEvidenceClient,
       RfqOpeningService,
       RfqQualificationService,
@@ -1317,6 +1395,19 @@ describe.each(enabledProfiles)('reviewed RFQ routes with $modules', ({ modules }
       expect(app.get(token)).toBeInstanceOf(token);
     }
     await assertProtectedRoutes(app, rfqId);
+    for (const token of [
+      ApprovalObservationController,
+      APPROVAL_OBSERVATIONS,
+      ApprovalDecisionController,
+      PurchaseOrderController,
+    ]) {
+      expect(() => app.get(token)).toThrow(/could not find/i);
+    }
+    for (const suffix of ['/observation', '/decision', '/decision/receipt']) {
+      await client({ app }, firstBuyer)
+        .post(inboxDetail + suffix, {}, key())
+        .expect(404);
+    }
     expect(repository.lockRfq).not.toHaveBeenCalled();
     expect(repository.moveRfq).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
