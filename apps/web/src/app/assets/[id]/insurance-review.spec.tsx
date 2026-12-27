@@ -3967,7 +3967,11 @@ describe('saved renewal simulation against its source policy', () => {
   const pending = 'opaque-pending-renewal';
   const earlier = { name: /^مشاهدهٔ رسید قبلی تمدید شمارهٔ ۱/ };
   const status = { name: 'بررسی وضعیت شبیه‌سازی' };
-  const recoveryView = (history: boolean, recoveryKey = 'renewal') => {
+  const recoveryView = (
+    history: boolean,
+    recoveryKey = 'renewal',
+    href: string | null = renewalHref,
+  ) => {
     const policyReview = { ...review, renewalPolicyId: source.id, recoveryKey, preview };
     return history ? (
       <HistoryReceipt
@@ -3975,10 +3979,16 @@ describe('saved renewal simulation against its source policy', () => {
         review={policyReview}
         recoveryKey={policyReview.recoveryKey}
         policyNumber={source.policyNumber}
+        renewalHref={href ?? undefined}
         samples={samples}
       />
     ) : (
-      <InsuranceReview {...choiceProps} requireSelection review={policyReview} />
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection
+        review={policyReview}
+        renewalHref={href ?? undefined}
+      />
     );
   };
 
@@ -4011,18 +4021,25 @@ describe('saved renewal simulation against its source policy', () => {
       ]);
       expect(action).toHaveBeenCalledTimes(1);
       expect(container).not.toHaveTextContent(/ریال|opaque-|other-policy/);
+      expect(screen.queryByRole('link', renewalRecord)).toBeNull();
       fireEvent.click(older);
       expect(
         await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB }),
       ).toBeVisible();
       expect(container).toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
       expect(container).toHaveTextContent('بیمه‌نامهٔ فعلی تمدید نشد.');
+      expect(container).toHaveTextContent(
+        /هیچ پرداختی انجام نشد.*بیمه‌نامه‌ای صادر نشد.*پوششی ایجاد نشد/,
+      );
+      expectReceiptRecord(source.id);
+      expect(screen.getByRole('button', retry)).toBeEnabled();
       expect(screen.queryByRole('button', confirm)).toBeNull();
       expect(screen.queryByRole('radio')).toBeNull();
       expect({ ...sessionStorage }).toEqual(original);
 
       fireEvent.click(denied);
       expect(await screen.findByText(/رسید در دسترس نیست/)).toBeVisible();
+      expect(screen.queryByRole('link', renewalRecord)).toBeNull();
       expect(container).not.toHaveTextContent(/ریال|رسید شبیه‌سازی بیمه‌گر/);
       expect(container.innerHTML).not.toContain(foreign);
       expect({ ...sessionStorage }).toEqual(original);
@@ -4122,6 +4139,7 @@ describe('saved renewal simulation against its source policy', () => {
       fireEvent.click(summary);
       expect(await screen.findByLabelText(field)).toBeVisible();
       expect(screen.queryByRole('button', earlier)).toBeNull();
+      expect(screen.queryByRole('link', renewalRecord)).toBeNull();
       return view;
     }
 
@@ -4141,6 +4159,8 @@ describe('saved renewal simulation against its source policy', () => {
           .mockResolvedValueOnce(receipt);
         submitReference(missing);
         expect(await screen.findByRole('heading', heading)).toBeVisible();
+        expectReceiptRecord(source.id);
+        expect(container).toHaveTextContent('پوششی ایجاد نشد.');
         expect(csrf).toHaveBeenCalledTimes(1);
         expect(check.mock.calls.map(([, ...args]) => args)).toEqual([
           [review.assetId, source.id, missing, 'RENEWAL_STATUS'],
@@ -4161,8 +4181,42 @@ describe('saved renewal simulation against its source policy', () => {
         fireEvent.click(screen.getByRole('button', retry));
         expect(await screen.findByRole('button', earlier)).toBeVisible();
         expect(screen.queryByRole('heading', heading)).toBeNull();
+        expect(screen.queryByRole('link', renewalRecord)).toBeNull();
         expect({ ...sessionStorage }).toEqual(original);
         expectOnlyStatus(pending, missing, pending);
+      },
+    );
+
+    it.each([
+      null,
+      `https://example.invalid${renewalHref}`,
+      renewalHref.replace(review.assetId, 'AST-OTHER'),
+      renewalHref.replace('#policy-source', '#policy-other'),
+      renewalHref.replace('&ctx=org-a', ''),
+      renewalHref.replace('#', '&reference=unexpected#'),
+    ])(
+      'withholds an absent or mismatched source link on both earlier receipt routes (case %#)',
+      async (href) => {
+        sessionStorage.setItem(pendingSlot, pending);
+        const original = { ...sessionStorage };
+        action
+          .mockRejectedValueOnce(new Error('pending status interrupted'))
+          .mockResolvedValueOnce(receipt)
+          .mockResolvedValueOnce(receipt);
+        render(recoveryView(true, 'renewal', href));
+        fireEvent.click(screen.getByRole('button', historyStatus));
+        fireEvent.click(await screen.findByRole('button', earlier));
+        expect(await screen.findByRole('heading', heading)).toBeVisible();
+        expect(screen.queryByRole('link')).toBeNull();
+
+        fireEvent.click(screen.getByText(disclosure));
+        await screen.findByLabelText(field);
+        submitReference(missing);
+        expect(await screen.findByRole('heading', heading)).toBeVisible();
+        expect(screen.queryByRole('link')).toBeNull();
+        expect(screen.getByRole('button', historyStatus)).toBeEnabled();
+        expect({ ...sessionStorage }).toEqual(original);
+        expectOnlyStatus(pending, reference, missing);
       },
     );
 
@@ -4267,6 +4321,7 @@ describe('saved renewal simulation against its source policy', () => {
         ]);
         expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
         expect(container.innerHTML).not.toContain(foreign);
+        expect(screen.queryByRole('link', renewalRecord)).toBeNull();
         expect(sessionStorage.getItem(otherSlot)).toBe(foreign);
         expect({ ...sessionStorage }).toEqual(original);
         if (unresolved) {
@@ -4322,7 +4377,7 @@ describe('saved renewal simulation against its source policy', () => {
       },
     );
 
-    it.each(['scope', 'history', 'close'])(
+    it.each(['scope', 'source', 'history', 'close'])(
       'discards a delayed receipt after leaving and restoring the pending lookup (%s)',
       async (change) => {
         const { container, rerender } = await openPendingLookup(true);
@@ -4331,6 +4386,9 @@ describe('saved renewal simulation against its source policy', () => {
         expect(await screen.findByRole('button', { name: 'در حال بررسی وضعیت…' })).toBeDisabled();
         if (change === 'scope') {
           rerender(recoveryView(true, 'another-holder'));
+          rerender(recoveryView(true));
+        } else if (change === 'source') {
+          rerender(recoveryView(true, 'renewal', overlapHref));
           rerender(recoveryView(true));
         } else if (change === 'history') {
           sessionStorage.removeItem(slot);
@@ -4342,6 +4400,7 @@ describe('saved renewal simulation against its source policy', () => {
         }
         await act(async () => finish());
         expect(screen.queryByLabelText(field)).toBeNull();
+        expect(screen.queryByRole('link', renewalRecord)).toBeNull();
         expect(screen.getByRole('button', historyStatus)).toBeEnabled();
         expect(container).not.toHaveTextContent(/ریال|بیمه‌گر نمونه/);
         expect(container.innerHTML).not.toContain(missing);
@@ -4417,6 +4476,7 @@ describe('saved renewal simulation against its source policy', () => {
       const retry = screen.getByRole('button', retryMissing);
       expect(retry).toHaveTextContent('تلاش دوباره برای بررسی رسید شمارهٔ ' + number);
       expect(container).toHaveTextContent(formatMoney(verified.offer.premiumMinor));
+      expectReceiptRecord(source.id);
       expect(container).not.toHaveTextContent(formatMoney(missing.offer.premiumMinor));
       expect(container).not.toHaveTextContent(formatMoney('123456'));
       expect(container.innerHTML).not.toContain(reference);
@@ -4546,6 +4606,7 @@ describe('saved renewal simulation against its source policy', () => {
     ).toBeVisible();
     view.rerender(page(source.validTo, null, false, 'another-scope'));
     expect(screen.queryByRole('button', earlier)).toBeNull();
+    expect(screen.queryByRole('link', renewalRecord)).toBeNull();
     expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
     view.rerender(recoveryView(false));
     expect(screen.queryByRole('button', earlier)).toBeNull();
@@ -5826,6 +5887,7 @@ describe('saved new-sale simulation in policy history', () => {
         screen.getByText('هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.'),
       ).toBeVisible();
       expect(container.innerHTML).not.toMatch(/older-reference|opaque-history-status/);
+      expect(screen.queryByRole('link', renewalRecord)).toBeNull();
       expect(screen.queryByRole('button', confirm)).toBeNull();
       expect(screen.queryByRole('radio')).toBeNull();
       expect({ ...sessionStorage }).toEqual(unresolved);

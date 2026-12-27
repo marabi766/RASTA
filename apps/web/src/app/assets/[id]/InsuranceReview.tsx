@@ -16,6 +16,7 @@ import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields'
 import { NEW_SALE_STATUS_FIELD, RENEWAL_STATUS_FIELD } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney, toLatinDigits, toPersianDigits } from '@/lib/format';
 import { policyCoverageLabel } from '@/lib/labels';
+import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { InsurancePolicySummary, InsuranceReviewForm } from '@/server/asset-records';
 import {
@@ -1684,15 +1685,14 @@ function SavedReceiptComparison({
   );
 }
 
+type ReceiptViewProps = Pick<ReviewProps, 'samples' | 'renewalHref'> & { review: ReceiptScope };
+
 function ReadOnlyReceipt({
   receipt,
   samples,
   review,
-}: {
-  receipt: SavedReceipt;
-  samples: Labels;
-  review: ReceiptScope;
-}): ReactElement {
+  renewalHref,
+}: ReceiptViewProps & { receipt: SavedReceipt }): ReactElement {
   return (
     <OfferTerms
       state={receipt}
@@ -1700,7 +1700,7 @@ function ReadOnlyReceipt({
       samples={samples}
       review={review}
       refresh={undefined}
-      renewalHref={undefined}
+      renewalHref={renewalHref}
       source={undefined}
       quote={undefined}
       overlapCandidates={undefined}
@@ -1713,13 +1713,12 @@ function ReceiptPairResult({
   references,
   samples,
   review,
+  renewalHref,
   policyLabel,
   check,
-}: {
+}: ReceiptViewProps & {
   comparison: Exclude<ReceiptLookup, { kind: 'SINGLE' }>;
   references: string[];
-  samples: Labels;
-  review: ReceiptScope;
   policyLabel: string;
   check: (selection: ReceiptSelection) => void;
 }): ReactElement {
@@ -1741,7 +1740,12 @@ function ReceiptPairResult({
           تلاش دوباره برای بررسی رسید شمارهٔ {number(missing)}
           {policyLabel}
         </Button>
-        <ReadOnlyReceipt receipt={comparison.receipt} samples={samples} review={review} />
+        <ReadOnlyReceipt
+          receipt={comparison.receipt}
+          samples={samples}
+          review={review}
+          renewalHref={renewalHref}
+        />
       </>
     );
   }
@@ -1775,15 +1779,27 @@ function ReceiptPairResult({
   );
 }
 
-type EarlierReceiptsProps = {
-  review: ReceiptScope;
-  samples: Labels;
+type EarlierReceiptsProps = ReceiptViewProps & {
   slot: string;
   pendingReference: string;
   policyLabel?: string;
 };
 
 type EarlierReceiptListProps = EarlierReceiptsProps & { references: string[] };
+
+// AssetRecords selects the authorized policy. Only carry its exact, context-bound
+// history link through a pending lookup, never a URL derived from a receipt reference.
+function earlierRenewalHref({ review, renewalHref }: ReceiptViewProps): string | undefined {
+  if (!review.renewalPolicyId || !renewalHref) return undefined;
+  const [path, anchor] = renewalHref.split('#');
+  if (!anchor || !/^policy-[\w-]+$/.test(anchor)) return undefined;
+  const context = new URLSearchParams(path?.split('?')[1]).get(CONTEXT_PARAM);
+  if (!context || !/^[\w-]+$/.test(context)) return undefined;
+  const expected = contextHref(context, `/assets/${encodeURIComponent(review.assetId)}#${anchor}`, {
+    policyFocus: anchor,
+  });
+  return renewalHref === expected ? renewalHref : undefined;
+}
 
 function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
   const { slot, pendingReference, review } = props;
@@ -1795,18 +1811,20 @@ function EarlierReceipts(props: EarlierReceiptsProps): ReactElement | null {
   );
   if (raw === null || !isReference(pendingReference)) return null;
   const references = receiptReferences(raw).filter((ref) => ref !== pendingReference);
-  // Discard verified terms on any change to the pending request or saved list.
+  const renewalHref = earlierRenewalHref(props);
+  // Discard verified terms on any change to the source, pending request or saved list.
   const key = JSON.stringify([
     slot,
     review.assetId,
     review.renewalPolicyId,
+    renewalHref,
     pendingReference,
     references,
   ]);
-  if (review.renewalPolicyId)
-    return <EarlierRenewals key={key} {...props} references={references} />;
+  const listProps = { ...props, renewalHref, references };
+  if (review.renewalPolicyId) return <EarlierRenewals key={key} {...listProps} />;
   if (!references.length) return null;
-  const list = <EarlierReceiptList key={key} {...props} references={references} />;
+  const list = <EarlierReceiptList key={key} {...listProps} />;
   // Keep the pending sale retry primary when there is no pair to compare.
   if (references.length > 1) return list;
   return (
@@ -1847,6 +1865,7 @@ function EarlierRenewals(props: EarlierReceiptListProps): ReactElement {
 function EarlierReceiptList({
   review,
   samples,
+  renewalHref,
   slot,
   pendingReference,
   policyLabel = '',
@@ -1926,12 +1945,18 @@ function EarlierReceiptList({
           references={references}
           review={review}
           samples={samples}
+          renewalHref={renewalHref}
           check={check}
           policyLabel={policyLabel}
         />
       )}
       {result?.kind === 'SIMULATED' ? (
-        <ReadOnlyReceipt receipt={result} samples={samples} review={review} />
+        <ReadOnlyReceipt
+          receipt={result}
+          samples={samples}
+          review={review}
+          renewalHref={renewalHref}
+        />
       ) : result ? (
         <Alert tone="info">
           {result.kind === 'REFUSED'
@@ -2050,14 +2075,13 @@ function LostReceipt({
 function KnownRenewalReceipt({
   review,
   samples,
+  renewalHref,
   slot,
   references,
   pendingReference = '',
   policyLabel,
   onBack,
-}: {
-  review: ReceiptScope;
-  samples: Labels;
+}: ReceiptViewProps & {
   slot: string;
   references: string[];
   pendingReference?: string;
@@ -2094,7 +2118,12 @@ function KnownRenewalReceipt({
         </p>
       )}
       {result && typeof result !== 'string' ? (
-        <ReadOnlyReceipt receipt={result} samples={samples} review={review} />
+        <ReadOnlyReceipt
+          receipt={result}
+          samples={samples}
+          review={review}
+          renewalHref={renewalHref}
+        />
       ) : (
         <form
           className="flex flex-col items-start gap-2"
@@ -2285,6 +2314,7 @@ function ReceiptHistory({
           <EarlierReceipts
             review={review}
             samples={samples}
+            renewalHref={renewalHref}
             slot={slot}
             pendingReference={pendingReference}
             policyLabel={policyLabel}
@@ -3066,6 +3096,7 @@ function OfferReview({
           <EarlierReceipts
             review={review}
             samples={samples}
+            renewalHref={renewalHref}
             slot={slot}
             pendingReference={state.confirmation}
           />
