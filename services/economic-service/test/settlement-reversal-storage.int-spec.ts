@@ -123,8 +123,9 @@ describe('settlement reversal storage (real database, runtime role)', () => {
   });
 
   // Only the marketplace owner can originate ORDER obligations, including fixtures.
-  const createOrder = (counterpartyOrganizationId: string, gross: bigint, holdFunds: boolean) =>
-    runWithContext(
+  const createOrder = (counterpartyOrganizationId: string, gross: bigint, holdFunds: boolean) => {
+    const orderId = `ORD_${ulid()}`;
+    return runWithContext(
       createSystemContext({
         organizationId: payer,
         callerService: 'marketplace-service',
@@ -134,7 +135,8 @@ describe('settlement reversal storage (real database, runtime role)', () => {
         wiring.transactions.create({
           transactionType: 'MARKETPLACE_ORDER',
           sourceType: 'ORDER',
-          sourceReference: `ORD_${ulid()}`,
+          sourceReference: orderId,
+          idempotencyKey: `order:${orderId}:hold`,
           ...(counterpartyOrganizationId === chargedPayee
             ? { businessLine: 'PARTS' as const }
             : {}),
@@ -145,6 +147,7 @@ describe('settlement reversal storage (real database, runtime role)', () => {
           ...(holdFunds ? { holdNotAfter: ORDER_HOLD_DEADLINE } : {}),
         }),
     );
+  };
 
   /** A really settled transaction, through the service's own settlement path. */
   async function settled(charged = false, holdFunds = true): Promise<Settled> {
