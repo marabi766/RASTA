@@ -489,6 +489,9 @@ describe('RFQ pages', () => {
   function respond(...responses: unknown[]): void {
     for (const data of responses) gateway.mockResolvedValueOnce({ data, correlationId: 'COR-1' });
   }
+  function link(name: string | RegExp): URL {
+    return new URL(screen.getByRole<HTMLAnchorElement>('link', { name }).href);
+  }
   function clickRetry(read: () => Promise<React.JSX.Element>): Promise<React.JSX.Element> {
     // Simulate the App Router fetching the same server page only on refresh.
     expect(mockRefresh).not.toHaveBeenCalled();
@@ -539,10 +542,6 @@ describe('RFQ pages', () => {
       rfqId: rfq.id,
     };
     const open = { ...issued, status: 'OPEN', closedAt: null, rfqId: null, version: 1 };
-
-    function link(name: string): URL {
-      return new URL(screen.getByRole<HTMLAnchorElement>('link', { name }).href);
-    }
 
     it.each([undefined, 'OPEN'] as const)(
       'restores the applied grouped status %s after retry despite an unsent edit',
@@ -716,7 +715,7 @@ describe('RFQ pages', () => {
     });
   });
 
-  describe('supplier list and quotation retry', () => {
+  describe('RFQ list and quotation retry', () => {
     const supplier = {
       ...buyer,
       organizationId: 'ORG-B',
@@ -744,64 +743,225 @@ describe('RFQ pages', () => {
       jest.useRealTimers();
     });
 
-    async function retryList(): Promise<void> {
-      const searchParams = Promise.resolve({
-        ctx: pageContext(supplier),
+    describe.each([
+      {
+        view: 'buyer',
+        side: 'BUYER',
+        actor: buyer,
+        item: rfq,
+        back: 'بازگشت به استعلام‌های سازمان',
+      },
+      {
         view: 'supplier',
-        status: 'PUBLISHED',
-        cursor: 'RFQ-2+&side=BUYER',
+        side: 'SUPPLIER',
+        actor: supplier,
+        item: published,
+        back: 'بازگشت به دعوت‌های تأمین‌کننده',
+      },
+    ] as const)('$view discovery recovery', ({ view, side, actor, item, back }) => {
+      const cursor = view === 'buyer' ? 'RFQ-2+&side=SUPPLIER' : 'RFQ-2+&side=BUYER';
+      const status = item.status;
+      const firstPath = `/v1/rfqs?side=${side}&limit=20&status=${status}`;
+      const listPath = `${firstPath}&cursor=${encodeURIComponent(cursor)}`;
+      const results = { items: [item], nextCursor: null };
+
+      beforeEach(() => {
+        jest.mocked(currentSession).mockResolvedValue(actor);
       });
-      const list = (): Promise<React.JSX.Element> => DiscoveryPage({ searchParams });
-      const { rerender } = render(await list());
-      expect(screen.getByText('COR-503')).toBeInTheDocument();
-      expect(screen.getByRole('combobox')).toHaveValue('PUBLISHED');
-      expect(screen.queryByText('product-marker')).toBeNull();
-      expect(gateway).toHaveBeenCalledTimes(1);
 
-      // An unapplied edit must not change the page being retried or mislabel its rows.
-      fireEvent.change(screen.getByRole('combobox'), { target: { value: 'CLOSED' } });
-      rerender(await clickRetry(list));
-
-      expect(gateway).toHaveBeenCalledTimes(2);
-      for (const [call] of gateway.mock.calls) {
-        expect(call.method ?? 'GET').toBe('GET');
-        expect(call.credential.organizationId).toBe(supplier.organizationId);
-        expect(call.path).toBe(
-          '/v1/rfqs?side=SUPPLIER&limit=20&status=PUBLISHED&cursor=RFQ-2%2B%26side%3DBUYER',
-        );
+      function list(requestCursor: string | string[] = cursor): Promise<React.JSX.Element> {
+        return DiscoveryPage({
+          searchParams: Promise.resolve({
+            ctx: pageContext(actor),
+            view,
+            status,
+            cursor: requestCursor,
+          }),
+        });
       }
-      expect(checkQuotationStatus).not.toHaveBeenCalled();
-      expect(screen.getByRole('main').innerHTML).not.toMatch(
-        /COR-503|COR-DENIED|AGG-1|QOT-2|ORG-C|private-note|987654321|۹۸۷٬۶۵۴٬۳۲۱/,
-      );
-      expect(screen.queryByRole('button', { name: 'تلاش دوباره' })).toBeNull();
-    }
 
-    it('restores the filtered supplier list and its detail link on retry after 503', async () => {
-      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-503'));
-      respond({ items: [published], nextCursor: null });
-      await retryList();
-      expect(screen.getByRole('combobox')).toHaveValue('PUBLISHED');
-      expect(screen.getByText('product-marker')).toBeInTheDocument();
-      expect(screen.getByRole('link', { name: /RFQ-1/ })).toHaveAttribute(
-        'href',
-        `/procurement/discovery/RFQ-1?side=SUPPLIER&status=PUBLISHED&cursor=RFQ-2%2B%26side%3DBUYER&ctx=${pageContext(supplier)}`,
-      );
-    });
+      function openDetail(detail: URL): Promise<React.JSX.Element> {
+        return RfqPage({
+          params: Promise.resolve({ id: detail.pathname.split('/').pop() ?? '' }),
+          searchParams: Promise.resolve(Object.fromEntries(detail.searchParams)),
+        });
+      }
 
-    it.each([401, 403, 404])(
-      'offers no further retry or write after %i on refresh',
-      async (status) => {
-        gateway
-          .mockRejectedValueOnce(new GatewayRequestError(503, 'COR-503'))
-          .mockRejectedValueOnce(new GatewayRequestError(status, 'COR-DENIED'));
-        await retryList();
+      function itemLink(): URL {
+        expect(screen.getByText('product-marker')).toBeVisible();
+        const check = screen.queryByRole('button', { name: /بررسی وضعیت پیشنهاد من.*RFQ-1/ });
+        if (view === 'supplier') expect(check).toBeEnabled();
+        else expect(check).toBeNull();
+        return link(/استعلام RFQ-1/);
+      }
+
+      function expectReads(...paths: string[]): void {
+        expect(gateway.mock.calls.map(([call]) => call.path)).toEqual(paths);
+        for (const [call] of gateway.mock.calls) {
+          expect(call.method ?? 'GET').toBe('GET');
+          expect(call.credential.organizationId).toBe(actor.organizationId);
+        }
+        expect(checkQuotationStatus).not.toHaveBeenCalled();
+        const main = screen.getByRole('main');
+        expect(main.innerHTML).not.toMatch(
+          /COR-DENIED|QOT-2|ORG-C|private-note|درجه دو|987654321|۹۸۷٬۶۵۴٬۳۲۱/,
+        );
+        if (view === 'supplier') expect(main.innerHTML).not.toContain('AGG-1');
+      }
+
+      async function outage(read = list): Promise<ReturnType<typeof render>> {
+        gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-503'));
+        const rendered = render(await read());
+        expect(screen.getByText('COR-503')).toBeInTheDocument();
+        expect(screen.getByRole('combobox')).toHaveValue(status);
+        expect(screen.queryByText('product-marker')).toBeNull();
+        expect(gateway).toHaveBeenCalledTimes(1);
+        // An unsent edit must neither change the retry nor mislabel its results.
+        fireEvent.change(screen.getByRole('combobox'), { target: { value: 'CLOSED' } });
+        return rendered;
+      }
+
+      async function outageAfterSuccess(): Promise<{
+        detail: URL;
+        rerender: ReturnType<typeof render>['rerender'];
+      }> {
+        respond(results);
+        const { rerender } = render(await list());
+        const detail = itemLink();
+        gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-503'));
+        rerender(await list());
+        const main = screen.getByRole('main');
+        expect(main.innerHTML).not.toMatch(/RFQ-1|product-marker|AGG-1/);
+        expect(main.querySelector('form[method="post"], [name="operation"]')).toBeNull();
+        expect(screen.queryByRole('button', { name: /بررسی وضعیت پیشنهاد من/ })).toBeNull();
+        return { detail, rerender };
+      }
+
+      it('reopens the authorized RFQ and returns to the same filtered page after retry', async () => {
+        const { rerender } = await outage();
+        respond(results);
+        rerender(await clickRetry(list));
+        expectReads(listPath, listPath);
+        expect(screen.queryByText('COR-503')).toBeNull();
+        expect(screen.queryByRole('button', { name: 'تلاش دوباره' })).toBeNull();
+        expect(screen.getByRole('combobox')).toHaveValue(status);
+        const detail = itemLink();
+        const ctx = pageContext(actor);
+        expect(detail.pathname).toBe(`/procurement/discovery/${item.id}`);
+        expect([...detail.searchParams]).toEqual(Object.entries({ side, status, cursor, ctx }));
+
+        respond(item);
+        if (view === 'supplier') respond(undefined); // No receipt on the authorized /mine read.
+        rerender(await openDetail(detail));
+        expect(screen.getByRole('heading', { name: 'مشخصات استعلام' })).toBeVisible();
+        expect(screen.getByText('product-marker')).toBeVisible();
+        const origin = link(back);
+        expect(origin.pathname).toBe('/procurement/discovery');
+        expect([...origin.searchParams]).toEqual(Object.entries({ view, status, cursor, ctx }));
+        const detailReads = view === 'supplier' ? [detailPath, minePath] : [detailPath];
+        expectReads(listPath, listPath, ...detailReads);
+
+        respond(results);
+        rerender(
+          await DiscoveryPage({
+            searchParams: Promise.resolve(Object.fromEntries(origin.searchParams)),
+          }),
+        );
+        expect(itemLink().href).toBe(detail.href);
+        expect(screen.getByRole('combobox')).toHaveValue(status);
+        expectReads(listPath, listPath, ...detailReads, listPath);
+      });
+
+      it('drops a repeated cursor from both reads and the recovered link', async () => {
+        const read = (): Promise<React.JSX.Element> => list([cursor, 'private-cursor']);
+        const { rerender } = await outage(read);
+        respond(results);
+        rerender(await clickRetry(read));
+        expectReads(firstPath, firstPath);
+        expect([...itemLink().searchParams]).toEqual(
+          Object.entries({ side, status, ctx: pageContext(actor) }),
+        );
+        expect(screen.queryByText('از ابتدای فهرست')).toBeNull();
+      });
+
+      it('restores the applied status even when the retry is also unavailable', async () => {
+        const { rerender } = await outage();
+        gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'COR-RETRY'));
+        rerender(await clickRetry(list));
+        expectReads(listPath, listPath);
+        expect(screen.getByText('COR-RETRY')).toBeInTheDocument();
+        expect(screen.queryByText('COR-503')).toBeNull();
+        expect(screen.getByRole('combobox')).toHaveValue(status);
+        expect(screen.getByRole('button', { name: 'تلاش دوباره' })).toBeEnabled();
+      });
+
+      it('refuses the retry and saved item before a new read when the role is lost', async () => {
+        const { detail } = await outageAfterSuccess();
+        jest.mocked(currentSession).mockResolvedValue({
+          ...actor,
+          accessToken: actingAccessToken(actor.organizationId, [
+            view === 'buyer' ? 'SUPPLIER' : 'ORGANIZATION_ADMIN',
+          ]),
+        });
+        await expect(clickRetry(list)).rejects.toThrow('not found');
+        await expect(openDetail(detail)).rejects.toThrow('not found');
+        expectReads(listPath, listPath);
+      });
+
+      it('discards the old list state when the active organization changes before retry', async () => {
+        const { rerender } = await outage();
+        const other = view === 'buyer' ? supplier : buyer;
+        jest.mocked(currentSession).mockResolvedValue(other);
+        respond({ items: [], nextCursor: null });
+        rerender(await clickRetry(list));
+        const freshPath =
+          other === supplier ? '/v1/rfqs?side=SUPPLIER&limit=20' : '/v1/aggregations?limit=20';
+        expect(
+          gateway.mock.calls.map(([call]) => [
+            call.method ?? 'GET',
+            call.credential.organizationId,
+            call.path,
+          ]),
+        ).toEqual([
+          ['GET', actor.organizationId, listPath],
+          ['GET', other.organizationId, freshPath],
+        ]);
+        const main = screen.getByRole('main');
+        expect(main.innerHTML).not.toContain(pageContext(actor));
+        expect(main.innerHTML).not.toMatch(/COR-503|cursor=|RFQ-1|product-marker/);
+        expect(screen.getByRole('combobox')).toHaveValue('');
+        expect(checkQuotationStatus).not.toHaveBeenCalled();
+      });
+
+      it.each([401, 403, 404])('removes the refused list and actions after %i', async (code) => {
+        const { rerender } = await outage();
+        gateway.mockRejectedValueOnce(new GatewayRequestError(code, 'COR-DENIED'));
+        rerender(await clickRetry(list));
+        expectReads(listPath, listPath);
         const main = screen.getByRole('main');
         expect(main).toHaveTextContent(/در دسترس نیست/);
         expect(main.querySelector('form, button, [name="operation"]')).toBeNull();
-        expect(main.innerHTML).not.toMatch(/RFQ-1|product-marker|cursor=/);
-      },
-    );
+        expect(main.querySelector(`a[href*="view=${view}"]`)).toBeNull();
+        expect(main.innerHTML).not.toMatch(/COR-503|RFQ-1|product-marker|cursor=/);
+      });
+
+      it('clears prior rows and commands when the retried page mixes unauthorized data', async () => {
+        const { rerender } = await outageAfterSuccess();
+        const invalid =
+          view === 'buyer'
+            ? { organizationId: 'ORG-C' }
+            : { invitedSupplierOrganizationIds: ['ORG-C'] };
+        respond({ items: [item, { ...item, id: 'RFQ-0', ...invalid }], nextCursor: null });
+        rerender(await clickRetry(list));
+        expectReads(listPath, listPath, listPath);
+        const main = screen.getByRole('main');
+        expect(main).toHaveTextContent(/فهرست خوانده نشد/);
+        expect(main.innerHTML).not.toMatch(/COR-503|RFQ-[01]|product-marker|AGG-1|cursor=/);
+        expect(main.querySelector('form[method="post"], [name="operation"]')).toBeNull();
+        expect(screen.queryByRole('button', { name: /بررسی وضعیت پیشنهاد من/ })).toBeNull();
+        expect(screen.queryByRole('link', { name: 'صفحه بعد' })).toBeNull();
+      });
+    });
 
     function failReceipt(error = new GatewayRequestError(503, 'COR-503')): void {
       respond(published);
