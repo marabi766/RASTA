@@ -57,6 +57,11 @@ type ReconciliationResult = Result | { status: 'ACTIVE'; addedPoints: 0 };
 const refused = Object.freeze({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' } as const);
 const replay = Object.freeze({ status: 'REPLAY', addedPoints: 0 } as const);
 
+/** A signal cannot choose the tenant for a SYSTEM delivery or its retry. */
+export function issuanceDeliveryRefusal(organizationId: string): typeof refused | null {
+  return canAccessPurchaseReservation(organizationId) ? null : refused;
+}
+
 function enabled(owner: Owner): boolean {
   return moduleSelected(owner.profile, 'insurance') && moduleSelected(owner.profile, 'rewards');
 }
@@ -247,7 +252,7 @@ export class IssuanceReversalSimulation {
     const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
     if (!scope || !Number.isFinite(cutoff)) return refused;
     const { organizationId, issuanceId } = scope;
-    if (!canAccessPurchaseReservation(organizationId) || !enabled(owner)) return refused;
+    if (issuanceDeliveryRefusal(organizationId) || !enabled(owner)) return refused;
     let record: z.infer<typeof evidence> | undefined;
     try {
       record = parseOwnerRecord(
@@ -258,7 +263,7 @@ export class IssuanceReversalSimulation {
     } catch {
       return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
     }
-    if (!record || !canAccessPurchaseReservation(organizationId) || !enabled(owner)) return refused;
+    if (!record || issuanceDeliveryRefusal(organizationId) || !enabled(owner)) return refused;
     if (record.status === 'ISSUED') return record;
 
     const target = resolve(Object.freeze(record));

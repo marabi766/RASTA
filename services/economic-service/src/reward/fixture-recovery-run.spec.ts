@@ -19,6 +19,7 @@ import {
 import { maxPendingFixtureBytes, RewardFixtureJournal } from './fixture-journal';
 import { RewardFixtureRecovery } from './fixture-recovery';
 import { createPendingFixtureDirectory, openPendingFixtureStore } from './fixture-store';
+import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
   issuanceHistoryMaxLimit,
   IssuancePostingFixtureStore,
@@ -991,6 +992,114 @@ describe('durable retained delivery and bounded compensation', () => {
         },
       });
       expectCompensatedOnce(saved);
+    }));
+
+  it('retries one interrupted revocation without changing the sibling statement', () =>
+    runWithContext(system, async () => {
+      const fixture = missedAwards();
+      const journal = await drainAwards(fixture);
+      const { issuances, readIssuance, recovery } = fixture;
+      const [{ award: sibling }, { award: target }] = rows;
+      const read = readIssuance.getMockImplementation();
+      if (!read) throw new Error('Missing issuance reader');
+      readIssuance.mockImplementation(async (org: string, id: string) => {
+        const record = await read(org, id);
+        return record && id === sibling.issuanceId
+          ? { ...record, status: 'ISSUED', revokedAt: null }
+          : record;
+      });
+
+      const statements = (simulation: IssuancePostingSimulation) =>
+        runWithContext(owner, () =>
+          rows.map(({ award }) => simulation.myStatement(award.issuanceId)),
+        );
+      const active = {
+        originalPoints: String(points),
+        compensationPoints: '0',
+        remainingPoints: String(points),
+      };
+      const reversed = { ...active, compensationPoints: String(-points), remainingPoints: '0' };
+      expect(statements(issuances)).toStrictEqual([active, active]);
+      expect(journal.startScan(start, asOf, recovery)).toBe(true);
+      expect(await restart(fixture, 1)).toMatchObject({
+        scan: {
+          stopReason: 'BUDGET_EXHAUSTED',
+          pages: [
+            { issuances: [{ issuanceId: sibling.issuanceId, status: 'ACTIVE', addedPoints: 0 }] },
+          ],
+        },
+      });
+
+      // Interrupt after applying the offset in memory, before saving the page and cursor together.
+      const store = open();
+      const savePostings = jest.fn(store.savePostings).mockReturnValueOnce(false);
+      const interrupted = new RewardFixtureJournal({ ...store, savePostings }, env);
+      expect(await interrupted.run(tenant, recovery, 1)).toBeNull();
+      expect(savePostings).toHaveBeenCalledTimes(1);
+      expect(statements(issuances)).toStrictEqual([active, reversed]);
+      expectPosition(
+        { cursor: rows[0].purchase.orderId, limit: 1 },
+        { cursor: sibling.issuanceId, limit: 1 },
+      );
+
+      const resumed = reopenHistories(fixture);
+      const signal = { ...tenant, issuanceId: target.issuanceId, status: 'REVOKED' };
+      const foreign = { organizationId: 'ORG-TEST-OTHER' };
+      const pending = new LocalIssuanceDispatcher(resumed.issuances, env);
+      // Even a valid request from another tenant cannot reuse the interrupted owner's evidence.
+      const evidence: unknown = await readIssuance.mock.results.at(-1)?.value;
+      expect(evidence).toMatchObject({ ...target, status: 'REVOKED' });
+      readIssuance.mockResolvedValueOnce(evidence);
+      await expect(
+        runWithContext({ ...system, ...foreign }, () =>
+          pending.dispatch({ ...signal, ...foreign }, asOf),
+        ),
+      ).resolves.toStrictEqual({ status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' });
+      expect(
+        runWithContext({ ...owner, ...foreign }, () =>
+          resumed.issuances.myStatement(target.issuanceId),
+        ),
+      ).toBeNull();
+      expect(statements(resumed.issuances)).toStrictEqual([active, active]);
+      expect(await restart(resumed, 1)).toMatchObject({
+        delivery: null,
+        scan: {
+          stopReason: 'EXHAUSTED',
+          pages: [
+            {
+              issuances: [
+                { issuanceId: target.issuanceId, status: 'SIMULATED', addedPoints: -points },
+              ],
+            },
+          ],
+        },
+      });
+      expect(open().read(organizationId)).toBeNull();
+
+      const restored = reopenHistories(fixture).issuances;
+      const adapter = new LocalIssuanceDispatcher(restored, env);
+      await expect(adapter.dispatch(signal, asOf)).resolves.toStrictEqual({
+        status: 'REPLAY',
+        addedPoints: 0,
+      });
+      expect(readIssuance.mock.calls).toStrictEqual([
+        [organizationId, sibling.issuanceId],
+        [organizationId, target.issuanceId],
+        [foreign.organizationId, target.issuanceId],
+        [organizationId, target.issuanceId],
+        [organizationId, target.issuanceId],
+      ]);
+      expect(restored.reversal(sibling)?.balance(sibling)).toStrictEqual({
+        netPoints: points,
+        offsets: [],
+      });
+      expect(restored.reversal(target)?.balance(target)).toMatchObject({
+        netPoints: 0,
+        offsets: [
+          { issuanceId: target.issuanceId, ruleId: fixture.detail.ruleId, points: -points },
+        ],
+      });
+      expect(statements(restored)).toStrictEqual([active, reversed]);
     }));
 
   it('reads and compensates only the enabled stream while retaining the other history', () =>
