@@ -450,9 +450,11 @@ async function readIssuancePage<S extends z.ZodType>(
   session: WebSession,
   limit: number,
   cursor: string | undefined,
+  compensatedOnly: boolean,
   schema: S,
 ): Promise<IssuancePageRead<z.infer<S>>> {
   const query = new URLSearchParams({ limit: String(limit), sortDir: issuanceOrder });
+  if (compensatedOnly) query.set('compensatedOnly', 'true');
   if (cursor) query.set('cursor', cursor);
   const result = await readFromGateway(session, issuancePath + '?' + query.toString(), schema);
   if (cursor && result.kind === 'UNAVAILABLE' && result.status === 400) return { kind: 'STALE' };
@@ -495,6 +497,7 @@ interface IssuancePrefix {
 async function priorIssuances(
   session: WebSession,
   page: IssuancePage,
+  compensatedOnly: boolean,
   target?: IssuanceResponse,
 ): Promise<IssuancePageRead<IssuancePrefix>> {
   const forward = 'seen' in page ? page : undefined;
@@ -517,13 +520,16 @@ async function priorIssuances(
       .refine(({ history, nextCursor, summary: current }) => {
         const increase = BigInt(current.originalPoints) - BigInt(originalPoints);
         if (
+          // New awards need not appear in a reversal-only prefix. Restart if its base changed.
+          (compensatedOnly && increase !== 0n) ||
           increase < 0n ||
           nextCursor !== history.at(-1)?.issuanceId ||
           (summary && !sameIssuanceSummary(current, summary))
         )
           return false;
         for (const row of history) {
-          if (seen.has(row.issuanceId)) return false;
+          if ((compensatedOnly && row.compensationPoints === 0) || seen.has(row.issuanceId))
+            return false;
           seen.add(row.issuanceId);
           if (addedRetained + addedRevoked < increase) {
             added.add(row.issuanceId);
@@ -551,7 +557,7 @@ async function priorIssuances(
               revoked + BigInt(forward.unseenRevoked) === -BigInt(current.compensationPoints)))
         );
       });
-    const result = await readIssuancePage(session, limit, cursor, prefix);
+    const result = await readIssuancePage(session, limit, cursor, compensatedOnly, prefix);
     if (result.kind !== 'OK') return result;
     // Don't let an untrusted total trigger an unbounded scan. A burst larger
     // than one service page requires a fresh traversal.
@@ -578,6 +584,7 @@ async function priorIssuances(
 // refresh or return can rebuild its compensation evidence.
 function reconcileIssuance(
   { history, summary, nextCursor }: IssuanceResponse,
+  compensatedOnly: boolean,
   prior?: IssuancePrefix,
 ): IssuancePosition | null | false {
   const previous = prior?.previous;
@@ -588,7 +595,7 @@ function reconcileIssuance(
     previous &&
     !prior?.verified &&
     !sameIssuanceSummary(previous.summary, summary) &&
-    BigInt(summary.originalPoints) <= BigInt(previous.summary.originalPoints)
+    (compensatedOnly || BigInt(summary.originalPoints) <= BigInt(previous.summary.originalPoints))
   )
     return false;
   const retained = BigInt(summary.remainingPoints);
@@ -598,18 +605,21 @@ function reconcileIssuance(
   let unseenRevoked = previous ? BigInt(previous.unseenRevoked) : revoked;
   const seen = new Set(prior?.ids);
   for (const { issuanceId, compensationPoints, remainingPoints } of history) {
+    if (compensatedOnly && compensationPoints === 0) return false;
     if (seen.has(issuanceId) || prior?.verified?.added.has(issuanceId)) return false;
     seen.add(issuanceId);
     unseenRetained -= BigInt(remainingPoints);
     unseenRevoked += BigInt(compensationPoints);
   }
-  if (!nextCursor) return unseenRetained === 0n && unseenRevoked === 0n ? null : false;
+  // Statement totals include retained grants even when the query excludes them.
+  const outstanding = compensatedOnly ? unseenRevoked : unseenRetained + unseenRevoked;
+  if (!nextCursor) return outstanding === 0n && unseenRevoked === 0n ? null : false;
   if (
     history.length !== issuanceLimit ||
     history.at(-1)?.issuanceId !== nextCursor ||
     unseenRetained < 0n ||
     unseenRevoked < 0n ||
-    unseenRetained + unseenRevoked === 0n
+    outstanding === 0n
   )
     return false;
   return {
@@ -734,18 +744,26 @@ export async function lookupIssuance(
   };
 }
 
+function issuanceFilter(value: PageParams['issuance']): IssuanceNavigation['issuance'] {
+  return value === 'retained' || value === 'compensated' ? value : undefined;
+}
+
 export async function fetchMyIssuance(
   session: WebSession,
   page?: string | string[],
+  selection?: PageParams['issuance'],
 ): Promise<IssuanceRead | null> {
   const owner = issuanceOwner(session);
   if (!owner) return null;
   const actor = owner.userId.value;
   const secret = webServerEnv().WEB_SESSION_SECRET;
+  const filter = issuanceFilter(selection);
+  const compensatedOnly = filter === 'compensated';
+  const purpose = issuancePagePurpose + '-' + (filter ?? 'all');
   let prior: IssuancePrefix | undefined;
   let throughPage: string | undefined;
   if (page !== undefined) {
-    const link = verifyPayload(session, issuancePagePurpose, page, comparisonReference);
+    const link = verifyPayload(session, purpose, page, comparisonReference);
     const binding = { actor: z.literal(actor), issuedAt: z.literal(session.issuedAt) };
     const position =
       link &&
@@ -755,7 +773,7 @@ export async function fetchMyIssuance(
         z.union([issuancePosition.extend(binding), issuanceReturn.extend(binding)]),
       );
     if (!position) return { kind: 'STALE' };
-    const prefix = await priorIssuances(session, position);
+    const prefix = await priorIssuances(session, position, compensatedOnly);
     if (prefix.kind !== 'OK') return prefix;
     prior = prefix.data;
     if ('throughPage' in position) throughPage = position.throughPage;
@@ -776,7 +794,7 @@ export async function fetchMyIssuance(
   let continuation: IssuancePosition | null = null;
   const full = issuanceHistory
     .refine((data) => {
-      const next = reconcileIssuance(data, prior);
+      const next = reconcileIssuance(data, compensatedOnly, prior);
       if (next === false) return false;
       if (throughPage && pageFingerprint(data, next) !== throughPage) return false;
       continuation = next;
@@ -787,6 +805,7 @@ export async function fetchMyIssuance(
     session,
     issuanceLimit,
     previous?.cursor,
+    compensatedOnly,
     previous ? full : z.union([full, originalOnlyIssuance]),
   );
   if (result.kind !== 'OK') return result;
@@ -800,13 +819,13 @@ export async function fetchMyIssuance(
   // An inline continuation normally needs one read. If totals grew, verify
   // the leading awards and the entire signed prefix before disclosing the page.
   if (previous && !prior?.verified && !sameIssuanceSummary(previous.summary, summary)) {
-    const checked = await priorIssuances(session, previous, result.data);
+    const checked = await priorIssuances(session, previous, compensatedOnly, result.data);
     if (checked.kind !== 'OK') return checked;
   }
   const pageRef = (position: IssuancePage): string =>
     signPayload(
       session,
-      issuancePagePurpose,
+      purpose,
       {
         sealed: seal({ ...position, actor, issuedAt: session.issuedAt }, secret),
       },
@@ -873,10 +892,7 @@ export function issuanceNavigation(
   // Only the latest statement response may supply the separate issuance reference.
   return {
     context: pageContext(session),
-    issuance:
-      params.issuance === 'retained' || params.issuance === 'compensated'
-        ? params.issuance
-        : undefined,
+    issuance: issuanceFilter(params.issuance),
     issuancePage:
       result && result.kind !== 'STALE' && typeof params.issuancePage === 'string'
         ? params.issuancePage

@@ -965,7 +965,8 @@ function IssuanceDetails({
       </>
     );
   const { history, summary, offset = 0, previousPage, nextPage } = result.data;
-  if (!history.length) return <p>هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است.</p>;
+  if (!history.length && summary.originalPoints === '0')
+    return <p>هنوز امتیازی برای صدور بیمه‌نامه ثبت نشده است.</p>;
   const matches = rows.filter(({ visible }) => visible);
   const retained = rows.filter(({ row }) => row.compensationPoints === 0).length;
   const paged = offset > 0 || !!nextPage;
@@ -982,16 +983,22 @@ function IssuanceDetails({
     <>
       <h3 className="font-semibold">جمع امتیازهای صدور در کل سابقه</h3>
       <IssuancePoints values={summary} />
-      {paged && <p>فیلترها و تعداد موارد هر فیلتر فقط برای همین صفحه‌اند.</p>}
+      {paged && (
+        <p>
+          فیلتر «باطل‌شده با کسر کامل امتیاز» کل سابقه را جست‌وجو می‌کند. فیلتر «با امتیاز
+          باقی‌مانده» فقط برای همین صفحه است.
+        </p>
+      )}
       <nav aria-label="فیلتر سابقهٔ صدور" className="flex flex-wrap gap-2">
         {options.map(({ value, label, count }) => (
           <ButtonLink
             key={value ?? 'all'}
-            href={href(value, page)}
+            href={href(value, value === filter ? page : undefined)}
             tone={filter === value ? 'primary' : 'secondary'}
             aria-current={filter === value ? 'true' : undefined}
           >
-            {label} ({points(count)})
+            {label}
+            {!paged && filter !== 'compensated' && ' (' + points(count) + ')'}
           </ButtonLink>
         ))}
       </nav>
@@ -1349,7 +1356,7 @@ export default async function RewardsPage({
         ),
         fetchMyParticipation(session),
         fetchMyRecognition(session),
-        fetchMyIssuance(session, params.issuancePage),
+        fetchMyIssuance(session, params.issuancePage, params.issuance),
       ]);
   const purchaseOutage = result.kind === 'UNAVAILABLE' && isHistoryOutage(result.status);
   const retrySelection = purchaseOutage ? result.retrySelection : undefined;
