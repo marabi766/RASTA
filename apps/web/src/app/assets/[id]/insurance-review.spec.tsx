@@ -2271,6 +2271,150 @@ it.each(['before', 'during'])(
   },
 );
 
+describe('fresh renewal comparison after a saved receipt no longer matches', () => {
+  const slot = 'rasta:insurance:scope';
+  const receiptSlot = slot + ':receipt';
+  const reference = 'saved-reference';
+  const scope = { ...review, recoveryKey: 'scope', renewalPolicyId: policyId, preview };
+  const comparison = {
+    kind: 'COMPARISON',
+    quote: { source: 'FIXTURE', ...choiceProps.newSale },
+    tokens: { sampleB: 'fresh-baseline' },
+    current: { ...preview.current, premiumMinor: '9223372036854775806' },
+  } as const;
+
+  async function changedReceipt(): Promise<HTMLElement> {
+    sessionStorage.setItem(receiptSlot, reference);
+    action.mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: reference });
+    render(<InsuranceReview {...choiceProps} requireSelection={false} review={scope} />);
+    fireEvent.click(screen.getByRole('button', reopen));
+    const refresh = await screen.findByRole('button', refreshComparison);
+    expect(screen.getByText(/اطلاعات بیمه‌نامهٔ فعلی یا شرایط تمدید تغییر کرده/)).toBeVisible();
+    expectNoReceipt(policyId);
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(Array.from(reviewCall(0)[3])).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [RENEWAL_STATUS_FIELD, reference],
+    ]);
+    expect(refreshOffers).not.toHaveBeenCalled();
+    return refresh;
+  }
+
+  it('uses the changed current premium and only the newly selected, reviewed and confirmed offer', async () => {
+    refreshOffers.mockResolvedValueOnce(comparison);
+    fireEvent.click(await changedReceipt());
+    const choice = await screen.findByRole('radio', { name: samples.sampleB });
+    expect(refreshOffers).toHaveBeenCalledWith(
+      review.assetId,
+      policyId,
+      'scope',
+      expect.any(FormData),
+    );
+    expect(Array.from(refreshOffers.mock.calls[0]![3])).toEqual([[CSRF_FIELD, review.csrfToken]]);
+    expect(screen.queryByRole('radio', { name: samples.sampleA })).toBeNull();
+    expect(choice).not.toBeChecked();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    fireEvent.click(choice);
+    const amounts = screen.getByRole('table', { name: /مقایسهٔ پیش از بررسی/ });
+    expect(amounts).toHaveTextContent(formatMoney(comparison.current.premiumMinor));
+    expect(amounts).not.toHaveTextContent(formatMoney(preview.current.premiumMinor));
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    action.mockResolvedValueOnce(freshSecond).mockResolvedValueOnce({
+      kind: 'SIMULATED',
+      sample: 'sampleB',
+      window: coverageWindow,
+      offer: freshSecond.offer,
+    });
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const confirmation = await screen.findByRole('button', confirm);
+    expect(Array.from(reviewCall(1)[3])).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, comparison.tokens.sampleB],
+    ]);
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(sessionStorage.getItem(receiptSlot)).toBe(reference);
+    fireEvent.click(confirmation);
+    expect(await screen.findByText(/^رسید شبیه‌سازی/)).toBeVisible();
+    expect(Array.from(reviewCall(2)[3])).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, freshSecond.confirmation],
+    ]);
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(JSON.parse(sessionStorage.getItem(receiptSlot)!)).toEqual([
+      freshSecond.recoveryReference,
+      reference,
+    ]);
+  });
+
+  it('retries only the scoped comparison after loss of eligibility or a dropped response', async () => {
+    refreshOffers
+      .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ...comparison, tokens: {} })
+      .mockResolvedValueOnce(comparison);
+    let refresh = await changedReceipt();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      fireEvent.click(refresh);
+      refresh = await screen.findByRole('button', refreshComparison);
+      expect(screen.getByText(/مقایسهٔ تازهٔ تمدید در دسترس نیست/)).toBeVisible();
+      expectNoReceipt(policyId);
+      expect(screen.queryByRole('radio')).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(sessionStorage.getItem(receiptSlot)).toBe(reference);
+    }
+    fireEvent.click(refresh);
+    expect(await screen.findByRole('radio', { name: samples.sampleB })).not.toBeChecked();
+    expect(refreshOffers).toHaveBeenCalledTimes(4);
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps old terms and review controls hidden on refusal', async () => {
+    refreshOffers.mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+    fireEvent.click(await changedReceipt());
+    expect(await screen.findByText(/فرم معتبر نیست/)).toBeVisible();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expectNoReceipt(policyId);
+    expect(sessionStorage.getItem(receiptSlot)).toBe(reference);
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['before', 'during'])(
+    'keeps an outstanding renewal status-only when it appears %s refresh',
+    async (when) => {
+      const refresh = await changedReceipt();
+      const pending = 'outstanding';
+      const status = { name: 'بررسی وضعیت شبیه‌سازی' };
+      if (when === 'before') sessionStorage.setItem(slot, pending);
+      refreshOffers.mockImplementationOnce(async () => {
+        sessionStorage.setItem(slot, pending);
+        return comparison;
+      });
+      fireEvent.click(refresh);
+      const check = await screen.findByRole('button', status);
+      expect(refreshOffers).toHaveBeenCalledTimes(when === 'before' ? 0 : 1);
+      expect(screen.getAllByRole('button')).toEqual([check]);
+      action.mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: pending });
+      fireEvent.click(check);
+      expect(await screen.findByRole('button', status)).toBeEnabled();
+      expect(screen.queryByRole('button', refreshComparison)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.queryByRole('radio')).toBeNull();
+      expect(Array.from(reviewCall(1)[3])).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [RENEWAL_STATUS_FIELD, pending],
+      ]);
+      expect(action).toHaveBeenCalledTimes(2);
+      expect(sessionStorage.getItem(slot)).toBe(pending);
+      expect(sessionStorage.getItem(receiptSlot)).toBe(reference);
+    },
+  );
+});
+
 it('compares the reviewed renewal fixture at confirmation and requires fresh selection', async () => {
   const comparisonHref = '/assets/AST-TEST?renewalPolicyId=INS-TEST#insurance-quotes';
   const updated = { ...offer, premiumMinor: '510002', deductibleMinor: '0' };
@@ -3427,6 +3571,26 @@ describe('saved renewal simulation against its source policy', () => {
       }),
     );
   }
+
+  it('drops both receipt amounts if terms change during a saved renewal comparison', async () => {
+    sessionStorage.setItem(slot, JSON.stringify(['first', 'second']));
+    action
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'first' });
+    await compareRenewals();
+    expect(
+      await screen.findByRole('link', { name: 'مقایسهٔ تازهٔ پیشنهادهای تمدید' }),
+    ).toBeVisible();
+    expect(document.body).not.toHaveTextContent(formatMoney(receipt.offer.premiumMinor));
+    expect(screen.queryByRole('table', savedComparison)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(Array.from(reviewCall(2)[3].entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [RENEWAL_STATUS_FIELD, 'first'],
+    ]);
+  });
 
   it('compares only renewals of the selected policy through status fields', async () => {
     sessionStorage.setItem(slot, JSON.stringify(['first', 'second']));

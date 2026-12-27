@@ -2438,6 +2438,54 @@ describe('reading', () => {
           }
         });
 
+        it('re-reads the changed renewal premium for comparison and stops quoting at expiry', async () => {
+          const expiry = Date.parse(renewal.validTo);
+          jest.setSystemTime(expiry - 1);
+          const { key, form } = await comparisonRequest(true);
+          const status = await renewalConfirmation();
+          status.delete(SUBMISSION_FIELD);
+          status.set(RENEWAL_STATUS_FIELD, status.recoveryReference);
+          const policy = { ...renewal, premiumMinor: '450001' };
+          const expired = {
+            ...policy,
+            status: 'EXPIRED',
+            renewalEligible: false,
+            renewalUnavailableReason: 'EXPIRED',
+          };
+          const policies = endpoint + '/insurance-policies';
+          const quotes =
+            endpoint + '/insurance-quotes?renewalPolicyId=' + renewal.id + '&bindOwnership=true';
+          const reads: string[] = [];
+          const compare = () => refreshInsuranceComparison(ASSET, renewal.id, key, form);
+          await withFetch(
+            async (url, init) => {
+              reads.push(String(url));
+              expect(init?.method).toBe('GET');
+              expect(init?.body).toBeUndefined();
+              return answering(
+                String(url) === policies ? [Date.now() < expiry ? policy : expired] : boundRenewal,
+              ).impl(url, init);
+            },
+            async () => {
+              expect(await submit(status, ASSET, renewal.id)).toEqual({
+                kind: 'STATUS_TERMS_CHANGED',
+                confirmation: status.recoveryReference,
+              });
+              expect(reads).toEqual([policies]);
+              const fresh = await compare();
+              expect(fresh).toMatchObject({
+                kind: 'COMPARISON',
+                current: { premiumMinor: policy.premiumMinor },
+                tokens: { sampleB: expect.any(String) },
+              });
+              expect(reads).toEqual([policies, policies, quotes]);
+              jest.setSystemTime(expiry);
+              expect(await compare()).toEqual({ kind: 'UNAVAILABLE' });
+              expect(reads).toEqual([policies, policies, quotes, policies]);
+            },
+          );
+        });
+
         async function checkLostRenewal(afterExpiry: boolean): Promise<void> {
           const expiry = Date.parse(renewal.validTo);
           if (afterExpiry) jest.setSystemTime(expiry - 1);

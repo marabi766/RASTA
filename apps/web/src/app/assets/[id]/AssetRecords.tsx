@@ -638,6 +638,11 @@ function PolicyList({
             recoveryKey={policy.renewalRecoveryKey}
             review={{ ...recovery, renewalPolicyId: policy.id }}
             allowPending={!canPreviewRenewal(policy, now) && canRecoverRenewal(policy, now)}
+            renewalComparisonHref={
+              link && quoteLinks && quoteLinks.assetId === recovery.assetId
+                ? freshInsuranceComparisonHref(quoteLinks.context, quoteLinks.assetId, policy.id)
+                : undefined
+            }
             policyNumber={policy.policyNumber}
             refresh={unavailable ? refresh : undefined}
             source={renewalSource(policy)}
