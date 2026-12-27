@@ -358,9 +358,9 @@ describe('economic purchase rewards', () => {
     ['fixture-recovery-run.spec.ts', 'fixture.db.$executeRaw', 5],
     ['fixture-recovery.spec.ts', 'db.$queryRaw', 2],
     ['purchase-points.spec.ts', 'tx.$executeRaw', 21],
-    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 51],
+    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 53],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
-    ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 21],
+    ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 25],
   ])('does not extend mock reviews in %s to SQL calls', (name, reference, count) => {
     const file = reward + name;
     const source = readFileSync(join(root, file), 'utf8');
@@ -453,7 +453,7 @@ describe('interpolated SQL fragments', () => {
         frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
         'outstandingBoundary()': 'c29afeedf897ddc5cd89564fc8c09917d1fe4e9629681958070de25ffa27160a',
         'outstandingEvaluations()':
-          'ba3a93cf35bf98e1b34708ff9005ebb4c3be43e25eb1853c90d83cce46a78cf6',
+          'ab7834f972d41b1ee01424f019fa6befc07dc619aad9d3fe330c8a333cdcd5ae',
         posted: '5d07cb104b32f2f5b9b45ecf8243a4763305d2b3e329a9d93aa86689602b9359',
         'purchaseDiscrepancy()': '1ceee4c52b8f33deeeeb5476f7e25414be65a42fa914595221482fc64d904511',
         'purchaseScope()': '1bef223237b5d1277c2b3a6ac0114cb8274194356486ae6076e3559470b8d0f8',
