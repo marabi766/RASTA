@@ -1,6 +1,18 @@
+import { createHash } from 'node:crypto';
+
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+
 import { actionKey } from './server-action-discovery';
 
 type InsuranceActions = typeof import('@/app/assets/[id]/insurance-actions');
+type RecordActions = typeof import('@/app/assets/[id]/record-actions');
+type CancelActions = typeof import('@/app/procurement/discovery/[id]/cancel-actions');
+type EvaluationActions = typeof import('@/app/procurement/discovery/[id]/evaluation-actions');
+type QuotationActions = typeof import('@/app/procurement/discovery/[id]/quotation-actions');
+type AggregationCancelActions =
+  typeof import('@/app/procurement/discovery/aggregations/[id]/cancel-actions');
+type IssueActions = typeof import('@/app/procurement/discovery/aggregations/[id]/issue-actions');
+type QuotationStatusActions = typeof import('@/app/procurement/discovery/quotation-status-actions');
 type RewardsActions = typeof import('@/app/rewards/actions');
 type RuleActions = typeof import('@/app/rewards/rules/actions');
 type ReconciliationActions = typeof import('@/app/wallet/reconciliation/actions');
@@ -10,6 +22,9 @@ export const REQUEUE_STATUS = actionKey(
   'apps/web/src/app/wallet/reconciliation/actions.ts',
   'refreshRequeueStatus',
 );
+
+const DISCOVERY = 'apps/web/src/app/procurement/discovery';
+const RFQ_SCOPE = { baseline: 'test-baseline', csrfToken: 'test-csrf' } as const;
 
 // These actions refuse a missing session but have no previous-state parameter.
 // Keep their call sites type-checked and keyed by the exact runtime export.
@@ -40,6 +55,18 @@ export const DIRECT_REFUSALS = new Map<string, (form: FormData) => unknown[]>([
     (form): Parameters<RewardsActions['submitHistoryPurchaseLookup']> => [form],
   ],
   [
+    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitParticipationReview'),
+    (form): Parameters<RuleActions['submitParticipationReview']> => [form, null],
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitRewardRuleReview'),
+    (form): Parameters<RuleActions['submitRewardRuleReview']> => [form, null],
+  ],
+  [
+    actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitParticipationRule'),
+    (form): Parameters<RuleActions['submitParticipationRule']> => [form, 'review-token'],
+  ],
+  [
     actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitOrderRuleEditReview'),
     (form): Parameters<RuleActions['submitOrderRuleEditReview']> => [form, null],
   ],
@@ -48,11 +75,56 @@ export const DIRECT_REFUSALS = new Map<string, (form: FormData) => unknown[]>([
     actionKey('apps/web/src/app/rewards/rules/actions.ts', 'submitOrderRuleEdit'),
     (form): Parameters<RuleActions['submitOrderRuleEdit']> => [form, 'review-token'],
   ],
+  [
+    actionKey(`${DISCOVERY}/aggregations/[id]/cancel-actions.ts`, 'submitAggregationCancelStatus'),
+    (): Parameters<AggregationCancelActions['submitAggregationCancelStatus']> => [{ ...RFQ_SCOPE }],
+  ],
+]);
+
+// Several reads return the same private fallback for invalid input and a missing
+// session. Pass their actual request shape, including the held cancellation choice.
+const READ_ARGS = new Map<string, (form: FormData) => unknown[]>([
+  [REQUEUE_STATUS, (form): Parameters<ReconciliationActions['refreshRequeueStatus']> => [form]],
+  [
+    actionKey('apps/web/src/app/assets/[id]/record-actions.ts', 'preflightPolicy'),
+    (form): Parameters<RecordActions['preflightPolicy']> => ['AST_1', form],
+  ],
+  [
+    actionKey(`${DISCOVERY}/[id]/cancel-actions.ts`, 'checkRfqCancel'),
+    (form): Parameters<CancelActions['checkRfqCancel']> => {
+      form.set(BASELINE_FIELD, RFQ_SCOPE.baseline);
+      form.set(CSRF_FIELD, RFQ_SCOPE.csrfToken);
+      const heldChoice = createHash('sha256').update(RFQ_SCOPE.baseline).digest('hex');
+      return [heldChoice, form];
+    },
+  ],
+  [
+    actionKey(`${DISCOVERY}/[id]/evaluation-actions.ts`, 'checkFinalization'),
+    (form): Parameters<EvaluationActions['checkFinalization']> => [
+      { kind: 'UNCONFIRMED', correlationId: 'test-finalization' },
+      form,
+    ],
+  ],
+  [
+    actionKey(`${DISCOVERY}/[id]/quotation-actions.ts`, 'checkQuotationReceipt'),
+    (): Parameters<QuotationActions['checkQuotationReceipt']> => [{ ...RFQ_SCOPE }],
+  ],
+  [
+    actionKey(`${DISCOVERY}/aggregations/[id]/issue-actions.ts`, 'checkRfqIssue'),
+    (): Parameters<IssueActions['checkRfqIssue']> => [{ ...RFQ_SCOPE }],
+  ],
+  [
+    actionKey(`${DISCOVERY}/aggregations/[id]/issue-actions.ts`, 'loadRfqSuppliers'),
+    (): Parameters<IssueActions['loadRfqSuppliers']> => [{ ...RFQ_SCOPE, cursor: null }],
+  ],
+  [
+    actionKey(`${DISCOVERY}/quotation-status-actions.ts`, 'checkQuotationStatus'),
+    (): Parameters<QuotationStatusActions['checkQuotationStatus']> => [
+      { rfqId: 'RFQ-7', context: 'test-context', csrfToken: RFQ_SCOPE.csrfToken },
+    ],
+  ],
 ]);
 
 export function directFormArgs(key: string, form: FormData): unknown[] | undefined {
-  if (key === REQUEUE_STATUS) {
-    return [form] satisfies Parameters<ReconciliationActions['refreshRequeueStatus']>;
-  }
-  return DIRECT_REFUSALS.get(key)?.(form);
+  return DIRECT_REFUSALS.get(key)?.(form) ?? READ_ARGS.get(key)?.(form);
 }
