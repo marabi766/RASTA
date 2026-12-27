@@ -1,12 +1,13 @@
-import { rmSync } from 'node:fs';
+import { copyFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { completedPurchase, economic } from './province-purchase-fixtures.mjs';
 
 const { RewardFixtureJournal } = economic('./dist/reward/fixture-journal.js');
-const { createPendingFixtureDirectory, openPendingFixtureStore } = economic(
+const { createPendingFixtureDirectory, openPendingFixtureStore, pendingFixtureFile } = economic(
   './dist/reward/fixture-store.js',
 );
 
-export function localJournalStore(t) {
+function localJournalDirectory(t) {
   // node --test leaves NODE_ENV unset. Never override an explicit environment.
   if (process.env.NODE_ENV === undefined) {
     process.env.NODE_ENV = 'test';
@@ -16,6 +17,11 @@ export function localJournalStore(t) {
   }
   const directory = createPendingFixtureDirectory();
   t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+export function localJournalStore(t) {
+  const directory = localJournalDirectory(t);
   return () => openPendingFixtureStore(directory);
 }
 
@@ -38,11 +44,17 @@ export function interruptedJournal(store, options) {
 export async function provinceRewardScenario(t, options) {
   const order = await completedPurchase(t, options.RASTA_PROVINCE_PROFILE);
   const tenant = { organizationId: order.scope.organizationId };
-  const reopen = localJournalStore(t);
+  const directory = localJournalDirectory(t);
   return {
     ...order,
     tenant,
-    reopen,
+    reopen: () => openPendingFixtureStore(directory),
+    // Each operation closes SQLite. Copy only an idle fixture into a fresh private file.
+    restoreCopy() {
+      const restored = localJournalDirectory(t);
+      copyFileSync(join(directory, pendingFixtureFile), join(restored, pendingFixtureFile));
+      return () => openPendingFixtureStore(restored);
+    },
     batch: (issuances) => ({ ...tenant, purchases: [order.record], issuances }),
   };
 }

@@ -851,6 +851,17 @@ node scripts/province-rollback-drill.mjs --offline-health-recheck
 node --test --test-concurrency=1 scripts/province-restore-drill.test.mjs scripts/province-rollback-drill.test.mjs
 ```
 
+برای آزمون بازیابی، خروجی ساخت محلی `marketplace-service` و `economic-service` باید
+از همین بازبینی باشد. آزمون با داده‌های ساختگی، پس از توقف پردازشگر، نسخه‌ای
+از سوابق پاداش را در مسیر خصوصی تازه‌ای بازیابی می‌کند. پیش و پس از بازپخش،
+صاحب هر پاداش با احراز هویت از مسیر `POST /v1/rewards/me/purchase/statement`
+یا `POST /v1/rewards/me/issuance/statement` امتیاز اولیه، جبران و ماندهٔ صفر
+را می‌بیند. مشتری دیگر به این جزئیات دسترسی ندارد. با غیرفعال شدن ماژول،
+دسترسی به صورت‌حساب مربوط بسته می‌شود.
+با نبودن سابقهٔ یکی از دو جریان، بازیابی کامل رد می‌شود و کار در انتظار می‌ماند.
+این بررسی فقط در آزمون اجرا می‌شود. فرمان تمرین `RASTA_PROVINCE_REWARD_JOURNAL_DRILL`
+همچنان فقط شمارش‌ها را برمی‌گرداند.
+
 آزمون نسخه‌دار `province-postgres-v1` برای بستهٔ `parts`، `procurement` و `rfq`
 اثر انگشت سفارش و اقلام، درخواست و تجمیع، استعلام و پیشنهاد محرمانهٔ دو مستأجر
 را پس از بازیابی و دوباره پس از بازگشت مقایسه می‌کند. ساخت آزمایشی با وجود پاسخ
