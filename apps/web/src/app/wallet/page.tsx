@@ -353,7 +353,7 @@ export default async function WalletPage({
       : refreshPaymentId
         ? (review?.fields ?? { paymentId: refreshPaymentId })
         : undefined;
-  const history = reconcilePaymentHistory(payments, selection);
+  const history = reconcilePaymentHistory(payments, filter, selection);
   // Rebuild the link from the sealed hold after every reload, even when the
   // initial response never arrived. A rejected read cannot supply a reference.
   const heldReference =
@@ -372,9 +372,9 @@ export default async function WalletPage({
     session,
     wallet.data,
     filter,
-    payments.kind === 'OK'
-      ? payments.data
-      : { cursor: payments.kind === 'UNAVAILABLE' ? paymentCursor.data : undefined },
+    history.kind === 'OK'
+      ? history.data
+      : { cursor: history.kind === 'UNAVAILABLE' ? paymentCursor.data : undefined },
     paymentCursor.success ? historyParams.paymentTrail : undefined,
   );
   const caseRows =

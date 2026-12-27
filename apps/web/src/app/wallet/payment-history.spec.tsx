@@ -1099,6 +1099,109 @@ it('refreshes only the callback row and its refund counts while the list trails 
   expectReadOnlyRequests();
 });
 
+it.each([
+  ['unresolved', filteredSearch],
+  ['pendingRefund', refundSearch],
+] as const)(
+  'keeps %s pageable when a callback resolves its last visible row',
+  async (mode, search) => {
+    const ctx = pageContext(session());
+    const page = { ctx, [mode]: 'true', paymentCursor: 'PAY-OLD' };
+    const query = { ...page, paymentId: payment.id };
+    const older = { ...refund, id: 'PAY-OLDER', transactionId: 'TXN-OLDER' };
+    items = [
+      ...Array.from({ length: 9 }, (_, i) => ({
+        ...refund,
+        id: `PAY-${i}`,
+        transactionId: `TXN-${i}`,
+      })),
+      refund,
+      older,
+    ];
+    detailResponse = () => Response.json({ ...awaitingReversal, capturedAt: createdAt });
+    const opened = await render(query);
+    expectRefundCounts(opened, '۹', '۱', '۰');
+    expect(historyTarget(opened, olderPayments).paymentCursor).toBe(payment.id);
+    const remaining = historyRows(opened).slice(0, -1);
+    expect(remaining).toHaveLength(9);
+
+    // The callback lands after the queue snapshot. The list still trails the detail on retry.
+    const resolved = { ...reconciled, capturedAt: createdAt };
+    historyResponse = () => {
+      const snapshot = Response.json({ items });
+      detailResponse = () => Response.json(resolved);
+      return snapshot;
+    };
+    const refreshed = await render(historyRefreshFields(opened));
+    const again = historyRefreshFields(refreshed);
+    expect(again).toEqual(query);
+    const repeated = await render(again);
+    for (const html of [refreshed, repeated]) {
+      expect(historyRows(html)).toEqual(remaining);
+      expectRefundCounts(html, '۹', '۰', '۰');
+      expect(html).toContain(reportedRefund);
+      expect(html).toContain(reversalUnknown);
+      expect(html).not.toContain(reversalPosted);
+      expect(html).not.toMatch(/بازپرداخت تکمیل شد|PAY-OLDER|TXN-OLDER|TXN-\d/);
+      expectOriginalCreditLink(html);
+      expect(historyTarget(html, olderPayments).paymentCursor).toBe('PAY-8');
+    }
+
+    historyResponse = undefined;
+    items = [older];
+    const next = await render(historyTarget(repeated, olderPayments));
+    expect(historyRows(next)).toEqual([expect.stringContaining(older.id)]);
+    expect(historyTarget(next, previousPayments)).toEqual(page);
+    items = [resolved];
+    const all = await render(historyTarget(repeated, 'نمایش همهٔ سوابق'));
+    expect(historyRows(all)).toEqual([expect.stringContaining(reportedRefund)]);
+    expect(all).not.toContain('بازپرداخت تکمیل شد');
+    expect(historySearches()).toEqual([
+      ...Array(3).fill(`${search}&cursor=PAY-OLD`),
+      `${search}&cursor=PAY-8`,
+      '?limit=11',
+    ]);
+    expect(detailReads()).toEqual(Array(3).fill('/v1/payment-intents/PAY-A'));
+    expect(creditReads()).toEqual(Array(3).fill('/v1/transactions/TXN-A'));
+    expectReadOnlyRequests();
+  },
+);
+
+it.each([
+  [
+    'unresolved',
+    pending,
+    { ...pending, status: 'FAILED', failureReason: 'PRIVATE_CODE' },
+    'افزایش موجودی ناموفق بود',
+  ],
+  [
+    'pendingRefund',
+    { ...payment, failureReason: 'REFUND_DECLINED_RELEASE_PENDING' },
+    payment,
+    creditUnknown,
+  ],
+] as const)(
+  'removes a resolved %s row only after the amount matches exactly',
+  async (mode, listed, resolved, label) => {
+    const query = { ctx: pageContext(session()), [mode]: 'true', paymentId: payment.id };
+    items = [listed];
+    transactionResponse = unavailable;
+    detailResponse = () => Response.json({ ...resolved, amountMinor: '9007199254740992' });
+    const rejected = await render(query);
+    expect(rejected).toContain('اطلاعات این پرداخت قابل تأیید نیست');
+    expect(historyRows(rejected)).toEqual([expect.stringContaining(payment.id)]);
+    expect(creditReads()).toEqual([]);
+
+    detailResponse = () => Response.json(resolved);
+    const verified = await render(query);
+    expect(verified).toContain('درخواستی برای نمایش وجود ندارد');
+    expect(verified).toContain(label);
+    expect(verified).not.toContain(creditPosted);
+    expect(verified).not.toMatch(/مشاهدهٔ پروندهٔ بازپرداخت|بازپرداخت تکمیل شد|TXN-A|PRIVATE_CODE/);
+    expectReadOnlyRequests();
+  },
+);
+
 it('updates the authorized case link when a callback reports a refund hold and its release', async () => {
   const actor = session('ORG-A', ['SYSTEM_ADMIN']);
   jest.mocked(currentSession).mockResolvedValue(actor);
@@ -1157,7 +1260,7 @@ it('reopens a pending payment and refreshes its outcome after it leaves the filt
     Response.json({ ...pending, status: 'AUTHORIZED', failureReason: 'CAPTURED_NOT_CREDITED' });
   const selected = { ...query, paymentId: payment.id };
   const opened = await render(selected);
-  expect(opened).toContain('در انتظار تعیین نتیجهٔ پرداخت');
+  expect(historyRows(opened)).toEqual([expect.stringContaining('در انتظار تعیین نتیجهٔ پرداخت')]);
   expect(opened).not.toContain(creditPosted);
   expect(opened).not.toContain('/transactions/');
   expect(opened).not.toMatch(/زمان تأیید پرداخت|زمان تکمیل بازپرداخت/);
@@ -2039,7 +2142,9 @@ it('refreshes a pending callback row through a timeout and repeated confirmation
   expect(again).toEqual(query);
   const repeated = await render(again);
   for (const html of [posted, repeated]) {
-    expect(historyRows(html)).toEqual([expect.stringContaining('پرداخت تأیید شد')]);
+    expect(html).toContain('درخواستی برای نمایش وجود ندارد');
+    expect(html).not.toContain(refundHeading);
+    expect(html).toContain('پرداخت تأیید شد');
     expect(html).not.toContain('درخواست افزایش موجودی ثبت شد');
     expect(html).toContain(creditPosted);
     expect(html).toContain(formatMoney(payment.amountMinor));
