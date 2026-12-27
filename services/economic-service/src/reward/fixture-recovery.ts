@@ -519,6 +519,45 @@ export class RewardFixtureRecovery {
       : null;
   }
 
+  reconcileRevocations(
+    scope: unknown,
+    provinceId: string,
+    previous: unknown,
+    latest: unknown,
+    asOf: Date,
+    scan?: RecoveryCheckpoint,
+    purchaseCheckpoint?: unknown,
+  ): {
+    issuances: NonNullable<ReturnType<IssuancePostingSimulation['checkpointTenant']>>;
+    scan?: RecoveryCheckpoint;
+  } | null {
+    if (!(this.issuances instanceof IssuancePostingSimulation)) return null;
+    const merged = this.issuances.reconcileRevocations(scope, provinceId, previous, latest, asOf);
+    if (!merged) return null;
+    if (!scan) return { issuances: merged.checkpoint };
+    // Offsets on consumed rows participate in the digest. Verify the winner
+    // before rebinding the same cursors and counts to the compensated history.
+    // The competing worker may have observed different settlement reversals.
+    // Both checks must use its committed purchase history, never our pending offsets.
+    const purchases =
+      purchaseCheckpoint === undefined
+        ? this.purchases
+        : this.purchases instanceof PurchasePostingSimulation
+          ? this.purchases.restoreForEvidence(scope, purchaseCheckpoint)
+          : null;
+    if (!purchases) return null;
+    const before = new RewardFixtureRecovery(purchases, merged.before);
+    const verified = before.#verifyScan(scope, scan, 'resume');
+    if (!verified) return null;
+    const { saved, streams } = verified;
+    const after = new RewardFixtureRecovery(purchases, merged.after);
+    const evidence = after.#evidence(
+      { position: saved, cutoff: saved.cutoff, streams },
+      saved.evidence,
+    );
+    return evidence ? { issuances: merged.checkpoint, scan: { ...saved, evidence } } : null;
+  }
+
   /** Replay one caller-retained batch against these same local stores, including
    * sources with no posted history. Results follow input order. Pause each
    * stream on uncertainty so later awards cannot consume its cap first.

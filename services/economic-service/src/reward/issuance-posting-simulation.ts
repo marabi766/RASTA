@@ -695,6 +695,71 @@ export class IssuancePostingSimulation {
     return current;
   }
 
+  /** Rebase only verified terminal facts after another worker committed. The
+   * winner must extend the same history. Never publish a losing grant or cap. */
+  reconcileRevocations(
+    scope: unknown,
+    provinceId: string,
+    previous: unknown,
+    latest: unknown,
+    asOf: Date,
+  ): {
+    before: IssuancePostingSimulation;
+    after: IssuancePostingSimulation;
+    checkpoint: StoreCheckpoint;
+  } | null {
+    const live = this.checkpointTenant(scope, provinceId, previous);
+    if (!live) return null;
+    const owner = this.store.owner;
+    const restored = IssuancePostingFixtureStore.restore(owner, scope, latest, asOf);
+    if (!restored) return null;
+    const before = new IssuancePostingSimulation(restored);
+    const winner = before.checkpointTenant(scope, provinceId, previous);
+    if (!winner) return null;
+    const awards = new Map(winner.awards.map((award) => [award.grant.issuanceId, award]));
+    const retained = new Set(winner.retained.map((record) => record.issuanceId));
+    let changed = false;
+    for (const { grant, evidence } of live.awards) {
+      if (!evidence.offsets.length) continue;
+      const target = awards.get(grant.issuanceId);
+      if (!target || target.evidence.offsets.length) continue;
+      if (
+        !isDeepStrictEqual(target.grant, grant) ||
+        !isDeepStrictEqual(target.evidence.original, evidence.original)
+      )
+        return null;
+      target.evidence.offsets = evidence.offsets;
+      changed = true;
+    }
+    for (const record of live.retained) {
+      if (retained.has(record.issuanceId)) continue;
+      const target = awards.get(record.issuanceId);
+      if (!target) {
+        winner.retained.push(record);
+      } else {
+        if (target.evidence.offsets.length) continue;
+        const { organizationId, issuanceId, beneficiaryUserId } = target.grant;
+        const key = { organizationId, issuanceId, beneficiaryUserId };
+        const reversal = IssuanceReversalSimulation.restore(
+          owner,
+          key,
+          target.evidence,
+          asOf,
+          record,
+        );
+        const evidence = reversal?.checkpoint(key);
+        if (!evidence) return null;
+        target.evidence = evidence;
+      }
+      changed = true;
+    }
+    if (!changed) return null;
+    const updated = IssuancePostingFixtureStore.restore(owner, scope, winner, asOf);
+    return updated
+      ? { before, after: new IssuancePostingSimulation(updated), checkpoint: winner }
+      : null;
+  }
+
   reversal(input: unknown): IssuanceReversalSimulation | null {
     return this.store.reversal(input);
   }

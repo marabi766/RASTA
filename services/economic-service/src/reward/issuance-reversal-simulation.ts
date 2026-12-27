@@ -158,6 +158,7 @@ export class IssuanceReversalSimulation {
     input: unknown,
     snapshot: unknown,
     asOf: Date,
+    retained?: ConfirmedRevocation,
   ): IssuanceReversalSimulation | null {
     const scope = issuanceReversalScope.safeParse(input).data;
     if (!scope || !canAccessPurchaseReservation(scope.organizationId)) return null;
@@ -165,7 +166,8 @@ export class IssuanceReversalSimulation {
     const cutoff = asOf instanceof Date ? asOf.getTime() : NaN;
     if (!saved || !(Date.parse(saved.original.issuedAt) <= cutoff)) return null;
     const simulation = this.seed(owner, [saved.original]);
-    const entry = simulation?.lookup(scope);
+    if (!simulation) return null;
+    const entry = simulation.lookup(scope);
     if (!entry) return null;
     const [offset] = saved.offsets;
     if (offset) {
@@ -181,6 +183,13 @@ export class IssuanceReversalSimulation {
       )
         return null;
       entry.offset = linked;
+    }
+    // A concurrent delivery may have posted the grant after another worker
+    // verified and retained its revocation. Use only the winning frozen award.
+    if (retained) {
+      const record = parseIssuanceEvidence(retained, scope, cutoff);
+      if (record?.status !== 'REVOKED' || simulation.#revoke(record).status === 'REFUSED')
+        return null;
     }
     return simulation;
   }

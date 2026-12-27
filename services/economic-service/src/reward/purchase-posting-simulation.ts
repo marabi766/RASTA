@@ -425,6 +425,12 @@ export class PurchasePostingFixtureStore {
       : null;
   }
 
+  restoreForEvidence(scope: unknown, checkpoint: unknown): PurchasePostingFixtureStore | null {
+    return this.reversalDb
+      ? PurchasePostingFixtureStore.restoreTenant(this.reversalDb, scope, checkpoint)
+      : null;
+  }
+
   postingEvidence(scope: unknown, range: PostingRange): PostingEvidence | null {
     const target = tenant.safeParse(scope).data;
     if (!target || !this.reversalDb || !canAccessPurchaseReservation(target.organizationId))
@@ -881,6 +887,10 @@ export class PurchasePostingSimulation {
 
   postedPoints(scope: Scope, ruleId: string): number | undefined {
     return this.store.postedPoints(scope, ruleId);
+  }
+
+  restoreForEvidence(scope: unknown, checkpoint: unknown): PurchasePostingFixtureStore | null {
+    return this.store.restoreForEvidence(scope, checkpoint);
   }
 
   postingEvidence(scope: unknown, range: PostingRange): PostingEvidence | null {
