@@ -328,29 +328,6 @@ test('permission loss blocks revision and only the latest authorized terms reach
       events: 1,
     });
 
-    async function submitDenied(button: Locator, notice: RegExp): Promise<void> {
-      const [submission] = await Promise.all([
-        supplier.waitForRequest(
-          (outgoing) => outgoing.method() === 'POST' && new URL(outgoing.url()).pathname === detail,
-        ),
-        button.click(),
-      ]);
-      await expect(supplier.getByText(notice)).toBeVisible();
-      await expect(button).toHaveCount(0);
-      const refusal = await submission.response();
-      expect(refusal?.status()).toBe(200);
-      expectNotDisclosed(await refusal?.text(), [...confidential, quote, digest]);
-    }
-
-    // Keep the person, tenant and CSRF binding of the already reviewed form.
-    const pending = await reviewReplacement(supplier, refused);
-    const restricted = await setSession(supplier.context(), 'supplier', supplierCsrf, 'DRIVER');
-    await submitDenied(pending, /نشست، سازمان یا دسترسی شما تغییر کرده/);
-    await expect(receipt).toHaveCount(0);
-    const editor = supplier.getByLabel(/نوع درخواست|قیمت واحد|کیفیت|یادداشت اختیاری/);
-    await expect(editor).toHaveCount(0);
-    expectNotDisclosed(await supplier.content(), confidential);
-
     const protectedFields = [
       ...confidential,
       quote,
@@ -364,6 +341,35 @@ test('permission loss blocks revision and only the latest authorized terms reach
       'product-marker',
       'کیفیت کالا',
     ];
+    async function deniedResponseBody(): Promise<string> {
+      const submission = await supplier.waitForRequest((outgoing) => {
+        const target = new URL(outgoing.url());
+        return outgoing.method() === 'POST' && target.origin === url && target.pathname === detail;
+      });
+      const response = await submission.response();
+      if (!response) throw new Error('Missing quotation action response');
+      expect(response.status()).toBe(200);
+      return response.text();
+    }
+
+    async function submitDenied(button: Locator, notice: RegExp): Promise<void> {
+      // Start reading before the click settles or Chromium may evict the body on navigation.
+      const [body] = await Promise.all([deniedResponseBody(), button.click()]);
+      expect(body.trim().length).toBeGreaterThan(0);
+      expectNotDisclosed(body, protectedFields);
+      await expect(supplier.getByText(notice)).toBeVisible();
+      await expect(button).toHaveCount(0);
+    }
+
+    // Keep the person, tenant and CSRF binding of the already reviewed form.
+    const pending = await reviewReplacement(supplier, refused);
+    const restricted = await setSession(supplier.context(), 'supplier', supplierCsrf, 'DRIVER');
+    await submitDenied(pending, /نشست، سازمان یا دسترسی شما تغییر کرده/);
+    await expect(receipt).toHaveCount(0);
+    const editor = supplier.getByLabel(/نوع درخواست|قیمت واحد|کیفیت|یادداشت اختیاری/);
+    await expect(editor).toHaveCount(0);
+    expectNotDisclosed(await supplier.content(), confidential);
+
     const reopened = await supplier.reload();
     // Next can stream the layout before notFound() resolves the session.
     expect([200, 404]).toContain(reopened?.status());
