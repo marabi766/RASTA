@@ -18,6 +18,9 @@ import type { DemandListQuery, DemandPage, DemandRecord, ReadResult } from '@/se
 import { formatCount } from '../ProcurementFacts';
 
 const DEMANDS_PATH = '/procurement/demands';
+const RETRYABLE_READ_STATUSES = new Set([408, 429]);
+const SERVER_ERROR_MIN = 500;
+const SERVER_ERROR_MAX = 599;
 
 /**
  * The organization's demands (`/procurement/demands`), newest first. A pure
@@ -127,14 +130,23 @@ function DemandsBody({ result, query }: Pick<DemandsScreenProps, 'result' | 'que
     );
   }
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
+    // UNAVAILABLE also covers an expired session or a rejected cursor.
+    const canRetry =
+      result.kind === 'UNAVAILABLE' &&
+      (RETRYABLE_READ_STATUSES.has(result.status) ||
+        (result.status >= SERVER_ERROR_MIN && result.status <= SERVER_ERROR_MAX));
     return (
       <div className="flex flex-col items-center gap-3">
         <ErrorState
           className="w-full wrap-anywhere"
-          description="فهرست نیازها خوانده نشد. کمی بعد دوباره تلاش کنید."
+          description={
+            canRetry
+              ? 'فهرست نیازها خوانده نشد. کمی بعد دوباره تلاش کنید.'
+              : 'فهرست نیازها خوانده نشد.'
+          }
           correlationId={result.correlationId}
         />
-        {result.kind === 'UNAVAILABLE' && (
+        {canRetry && (
           <ButtonLink href={demandsHref(query)} tone="secondary">
             تلاش دوباره برای خواندن فهرست نیازها
           </ButtonLink>
