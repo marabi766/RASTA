@@ -31,10 +31,11 @@ import { FixtureStatus } from './InsuranceVerification';
 import {
   refreshInsuranceComparison,
   submitInsuranceReview,
+  submitNewSaleRecovery,
   submitRenewalRecovery,
   type ComparisonState,
+  type InsuranceRecoveryState,
   type InsuranceReviewState,
-  type RenewalRecoveryState,
 } from './insurance-actions';
 
 type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
@@ -1636,34 +1637,50 @@ function EarlierReceiptList({
   );
 }
 
-function LostRenewalReceipt({
+function LostReceipt({
   review,
   samples,
   policyLabel = '',
+  compact = false,
   onStart,
   onReturn,
 }: {
-  review: ReceiptScope;
+  review: ReceiptScope & Pick<InsuranceReviewForm, 'recoveryKey'>;
   samples: Labels;
   policyLabel?: string;
+  compact?: boolean;
   onStart?: () => void;
   onReturn?: () => void;
 }): ReactElement {
-  const [result, check, pending] = useActionState(async (): Promise<RenewalRecoveryState> => {
-    if (!review.renewalPolicyId) return { kind: 'UNAVAILABLE' };
+  const renewal = review.renewalPolicyId !== null;
+  const [open, setOpen] = useState(false);
+  const [result, check, pending] = useActionState(async (): Promise<InsuranceRecoveryState> => {
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
     try {
+      if (review.renewalPolicyId === null) {
+        if (!isReference(review.recoveryKey)) return { kind: 'UNAVAILABLE' };
+        return await submitNewSaleRecovery(review.assetId, review.recoveryKey, form);
+      }
+      if (!review.renewalPolicyId) return { kind: 'UNAVAILABLE' };
       return await submitRenewalRecovery(review.assetId, review.renewalPolicyId, form);
     } catch {
       return { kind: 'UNAVAILABLE' };
     }
   }, null);
-  const label = 'پیگیری تمدید بدون رسید';
-  return (
+  const label = renewal ? 'پیگیری تمدید بدون رسید' : 'پیگیری خرید بیمهٔ جدید بدون رسید';
+  const unverified = renewal
+    ? 'درخواست یکتایی برای این بیمه‌نامه تأیید نشد. نتیجهٔ تمدید آزمایشی مشخص نیست.'
+    : 'درخواست یکتایی برای این دارایی تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.';
+  const unavailable = renewal
+    ? 'پیگیری فعلاً ممکن نیست. نتیجهٔ تمدید آزمایشی مشخص نیست.'
+    : 'پیگیری فعلاً ممکن نیست. نتیجهٔ خرید آزمایشی مشخص نیست.';
+  const lookup = (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       <p className="text-sm text-content-muted">
-        اگر به رسید دسترسی ندارید، می‌توانید با همین بیمه‌نامه وضعیت درخواست قبلی خود را بررسی کنید.
+        {renewal
+          ? 'اگر به رسید دسترسی ندارید، می‌توانید با همین بیمه‌نامه وضعیت درخواست قبلی خود را بررسی کنید.'
+          : 'اگر به رسید دسترسی ندارید، می‌توانید وضعیت درخواست قبلی خرید بیمه برای همین دارایی را بررسی کنید.'}{' '}
         درخواست تازه‌ای برای شبیه‌سازی، صدور یا پرداخت ارسال نمی‌شود.
       </p>
       <Button
@@ -1696,8 +1713,8 @@ function LostRenewalReceipt({
           {result.kind === 'REFUSED'
             ? reviewMessage(result)
             : result.kind === 'UNVERIFIED'
-              ? 'درخواست یکتایی برای این بیمه‌نامه تأیید نشد. نتیجهٔ تمدید آزمایشی مشخص نیست.'
-              : 'پیگیری فعلاً ممکن نیست. نتیجهٔ تمدید آزمایشی مشخص نیست.'}
+              ? unverified
+              : unavailable}
         </Alert>
       ) : null}
       {onReturn && result && !pending && (
@@ -1706,6 +1723,17 @@ function LostRenewalReceipt({
         </Button>
       )}
     </div>
+  );
+  if (!compact) return lookup;
+  return (
+    <details
+      dir="rtl"
+      className="min-w-0 rounded-lg border border-border p-3 text-sm"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className="cursor-pointer font-medium">رسید خرید قبلی بیمه را ندارم</summary>
+      {open && lookup}
+    </details>
   );
 }
 
@@ -1733,17 +1761,16 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
     () => pendingSnapshot(pendingSlot),
     () => null,
   );
-  if (
-    !references &&
-    !pendingReference &&
-    !props.emptyMessage &&
-    !(props.allowPending && renewalPolicyId)
-  )
-    return null;
+  // With no new-sale comparison, the asset's history is the only recovery surface.
+  const canFindReceipt =
+    props.allowPending &&
+    (renewalPolicyId !== null || (!props.newSale && isReference(props.recoveryKey)));
+  if (!references && !pendingReference && !props.emptyMessage && !canFindReceipt) return null;
   return (
     <ReceiptHistory
       key={JSON.stringify([props.recoveryKey, assetId, renewalPolicyId])}
       {...props}
+      canFindReceipt={canFindReceipt}
       references={references ?? []}
       pendingReference={pendingReference}
     />
@@ -1752,7 +1779,7 @@ export function HistoryReceipt(props: HistoryProps): ReactElement | null {
 
 function ReceiptHistory({
   review,
-  allowPending,
+  canFindReceipt,
   refresh,
   emptyMessage,
   recoveryKey,
@@ -1764,7 +1791,11 @@ function ReceiptHistory({
   overlapCandidates,
   references,
   pendingReference,
-}: HistoryProps & { references: string[]; pendingReference: string | null }): ReactElement | null {
+}: HistoryProps & {
+  canFindReceipt: boolean;
+  references: string[];
+  pendingReference: string | null;
+}): ReactElement | null {
   const slot = recoverySlot(recoveryKey);
   const [limits, setLimits] = useState(EMPTY_LIMITS);
   if (limits.fromPolicy && limits.premium !== source?.premiumMinor) {
@@ -1861,11 +1892,15 @@ function ReceiptHistory({
     );
   }
   if (!references.length && !unavailable) {
-    if (renewal && allowPending)
+    if (canFindReceipt)
       return (
         <div dir="rtl" className="flex flex-col gap-2">
           {emptyMessage && <Alert tone="info">{emptyMessage}</Alert>}
-          <LostRenewalReceipt review={review} samples={samples} policyLabel={policyLabel} />
+          <LostReceipt
+            review={{ ...review, recoveryKey }}
+            samples={samples}
+            policyLabel={policyLabel}
+          />
         </div>
       );
     return emptyMessage ? <Alert tone="info">{emptyMessage}</Alert> : null;
@@ -2192,18 +2227,19 @@ function OfferReview({
     ) : null;
   }
   const findReceipt =
-    renewal &&
     slot &&
     !pending &&
     (recovering ||
-      (state.kind === 'IDLE' && revision === 0 && (preview || canRecoverWithoutQuotes)) ||
-      state.kind === 'STORAGE_FAILED' ||
-      state.kind === 'RECOVERY_FAILED' ||
-      state.kind === 'RECEIPT_UNAVAILABLE') ? (
-      <LostRenewalReceipt
-        key="renewal-recovery"
+      (state.kind === 'IDLE' && revision === 0 && (quote || canRecoverWithoutQuotes)) ||
+      (renewal &&
+        (state.kind === 'STORAGE_FAILED' ||
+          state.kind === 'RECOVERY_FAILED' ||
+          state.kind === 'RECEIPT_UNAVAILABLE'))) ? (
+      <LostReceipt
+        key="receipt-recovery"
         review={review}
         samples={samples}
+        compact={!renewal && !requireSelection && choices.length > 0 && !recovering}
         onStart={() => setRecovering(true)}
         {...(choices.length > 0 && { onReturn: () => select('LEAVE_RECEIPT') })}
       />

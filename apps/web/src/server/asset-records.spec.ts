@@ -24,6 +24,7 @@ import {
   recordInspection,
   recordInspectionFormValues,
   recordInsurancePolicy,
+  recoverInsuranceNewSale,
   recoverInsuranceRenewal,
   recordPolicyFormValues,
   validityWindowOf,
@@ -42,6 +43,7 @@ import {
 import {
   refreshInsuranceComparison,
   submitInsuranceReview,
+  submitNewSaleRecovery,
   submitPolicyVerification,
   submitPolicyVerifications,
   submitRenewalRecovery,
@@ -1751,6 +1753,159 @@ describe('reading', () => {
 
         const binding = 'A'.repeat(43);
         const boundRenewal = { ...renewing, ownershipBinding: binding };
+
+        describe('new-sale receipt without browser state', () => {
+          const selection = {
+            kind: 'REVIEWED',
+            sample: 'sampleB',
+            window: both.window,
+            offer: selected,
+          };
+          const recovered = {
+            status: 'RECOVERED',
+            reference: receipt.reference,
+            ownershipBinding: binding,
+            selection,
+          };
+          async function saleSlot(): Promise<string> {
+            const page = await withFetch(answering(both).impl, () =>
+              fetchInsuranceQuotes(manager, ASSET),
+            );
+            const key = page?.review?.recoveryKey;
+            if (!key) throw new Error('Missing new-sale recovery key');
+            return key;
+          }
+
+          function proof(headers: Headers, actor = manager.subject): string {
+            return createHmac('sha256', manager.accessToken)
+              .update(
+                JSON.stringify([
+                  'rasta:insurance-new-sale-recovery:v1',
+                  manager.organizationId,
+                  actor,
+                  ASSET,
+                  headers.get('Idempotency-Key'),
+                  receipt.reference,
+                  binding,
+                  'sampleB',
+                  both.window.coverage,
+                  both.window.validFrom,
+                  both.window.validTo,
+                  selected.currency,
+                  selected.premiumMinor,
+                  selected.deductibleMinor,
+                ]),
+              )
+              .digest('base64url');
+          }
+
+          it('authenticates a status-only retry with a new proof key and discloses only verified terms', async () => {
+            const slot = await saleSlot();
+            const form = new FormData();
+            form.set(CSRF_FIELD, manager.csrfToken);
+            const submitRead = () => submitNewSaleRecovery(ASSET, slot, form);
+            const keys = new Set<string>();
+            const calls: string[] = [];
+            await withFetch(
+              async (url, init) => {
+                const headers = new Headers(init?.headers);
+                calls.push(String(url));
+                expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+                expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+                expect(init?.cache).toBe('no-store');
+                expect(init?.method).toBe('POST');
+                expect(JSON.parse(String(init?.body))).toEqual({
+                  operation: 'NEW_SALE_RECOVERY',
+                  receipt: 'BOUND_V1',
+                });
+                const key = headers.get('Idempotency-Key');
+                if (!key) throw new Error('Missing receipt request id');
+                keys.add(key);
+                if (calls.length === 1) return answering({}, 503).impl(url, init);
+                return answering({ ...recovered, receiptProof: proof(headers) }).impl(url, init);
+              },
+              async () => {
+                expect(await submitRead()).toEqual({ kind: 'UNAVAILABLE' });
+                jest.setSystemTime(new Date(both.window.validFrom));
+                expect(await submitRead()).toEqual({
+                  kind: 'SIMULATED',
+                  sample: 'sampleB',
+                  window: both.window,
+                  offer: selected,
+                });
+              },
+            );
+            expect(keys.size).toBe(2);
+            expect(calls).toEqual(Array(2).fill(endpoint + '/insurance-simulations'));
+          });
+
+          it('rejects missing session, CSRF failures, purchase data and a stale or unauthorized slot before the gateway', async () => {
+            const slot = await saleSlot();
+            const form = new FormData();
+            const submitRead = () => submitNewSaleRecovery(ASSET, slot, form);
+            const denied = answering([]);
+            await withFetch(denied.impl, async () => {
+              jest.mocked(currentSession).mockResolvedValueOnce(null);
+              expect(await submitRead()).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+              expect(await submitRead()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, 'wrong');
+              expect(await submitRead()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              form.append(CSRF_FIELD, manager.csrfToken);
+              expect(await submitRead()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              form.set(SUBMISSION_FIELD, 'forged');
+              expect(await submitRead()).toEqual({ kind: 'UNAVAILABLE' });
+              form.delete(SUBMISSION_FIELD);
+              for (const session of [
+                SESSION,
+                { ...manager, subject: 'USR_2' },
+                {
+                  ...manager,
+                  organizationId: 'ORG_2',
+                  accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+                },
+              ]) {
+                jest.mocked(currentSession).mockResolvedValueOnce(session);
+                expect(await submitRead()).toEqual({ kind: 'UNAVAILABLE' });
+              }
+              expect(
+                await recoverInsuranceNewSale({ ...manager, csrfToken: 'rotated' }, ASSET, slot),
+              ).toBeUndefined();
+              expect(
+                await recoverInsuranceNewSale(manager, ASSET.slice(0, -1) + '1', slot),
+              ).toBeUndefined();
+              expect(await recoverInsuranceNewSale(manager, ASSET, 'stale')).toBeUndefined();
+            });
+            expect(denied.urls).toEqual([]);
+          });
+
+          it('withholds ambiguous status, replayed or foreign proofs, changed ownership, prices and extra data', async () => {
+            const slot = await saleSlot();
+            const read = () => recoverInsuranceNewSale(manager, ASSET, slot);
+            expect(await withFetch(answering({ status: 'UNVERIFIED' }).impl, read)).toEqual({
+              kind: 'UNVERIFIED',
+            });
+            for (const change of [
+              (h: Headers) => ({ receiptProof: proof(h, 'USR_2') }),
+              () => ({ receiptProof: proof(new Headers()) }),
+              () => ({ ownershipBinding: 'B'.repeat(43) }),
+              () => ({ selection: { ...selection, offer: { ...selected, ...fresh } } }),
+              () => ({ policyNumber: renewal.policyNumber }),
+              () => ({ status: 'UNVERIFIED' }),
+            ]) {
+              const result = await withFetch(async (url, init) => {
+                const headers = new Headers(init?.headers);
+                return answering({
+                  ...recovered,
+                  receiptProof: proof(headers),
+                  ...change(headers),
+                }).impl(url, init);
+              }, read);
+              expect(result).toEqual({ kind: 'UNAVAILABLE' });
+            }
+          });
+        });
 
         describe('renewal receipt without browser state', () => {
           function proof(headers: Headers, actor = manager.subject): string {
