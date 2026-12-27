@@ -2,13 +2,15 @@
 
 import { CheckCircle2, Files, RotateCcw, ShieldCheck } from 'lucide-react';
 import { useId, useRef, useState, type ChangeEvent, type ReactElement } from 'react';
-import { Button } from '@/ui';
+import { Alert, Button, ButtonLink } from '@/ui';
 import { databaseName, inspectFiles, MAX_LIST_BYTES, type BackupTarget } from './province-backup';
 import {
   inspectDrillDetails,
+  missingTransactionOwners,
   type DrillInspection,
   type Evidence,
   type EvidenceSection,
+  type TransactionOwner,
 } from './province-drill';
 
 const fa = new Intl.NumberFormat('fa-IR');
@@ -38,6 +40,37 @@ const sectionLabels: Record<EvidenceSection, string> = {
   recovery: 'بخش بازیابی',
   restart: 'پیشنهاد راه‌اندازی دوباره',
 };
+
+const ownerLabels: Record<TransactionOwner, string> = {
+  marketplace: 'بازارگاه',
+  procurement: 'تدارکات',
+  economic: 'مالی',
+};
+
+function OwnerWarning({ owners }: { owners: readonly TransactionOwner[] }): ReactElement {
+  return (
+    <Alert
+      tone="warning"
+      title="نمایهٔ فعال برای تمرین بازیابی کامل نیست"
+      actions={
+        <ButtonLink tone="secondary" href="#province-configuration">
+          بازگشت به پیکربندی استان
+        </ButtonLink>
+      }
+    >
+      <p>این سرویس‌ها برای بررسی تراکنش‌ها لازم‌اند و در نمایهٔ فعال نیستند.</p>
+      <p className="font-semibold">{owners.map((owner) => ownerLabels[owner]).join('، ')}</p>
+      <p className="mt-2">
+        در «بررسی تغییر ماژول‌ها»، پیش‌نویس را برای سفارش مستقیم قطعات، تجمیع تقاضاها و استعلام
+        محرمانهٔ قیمت بازبینی کنید.
+      </p>
+      <p>
+        پس از فعال شدن نمایهٔ جدید، صفحه را دوباره بارگذاری کنید و فهرست پشتیبان و گزارش نهایی تمرین
+        تازه را برای همان نمایه انتخاب کنید.
+      </p>
+    </Alert>
+  );
+}
 
 function Findings({ result }: { result: Result }): ReactElement | null {
   if (!result) return null;
@@ -108,6 +141,7 @@ export function ProvinceBackup(props: Props): ReactElement {
 
 function BackupView({ services, source }: Props): ReactElement {
   const hint = useId();
+  const ownerHint = useId();
   const picker = useId();
   const label = useId();
   const reportHint = useId();
@@ -118,6 +152,8 @@ function BackupView({ services, source }: Props): ReactElement {
   const [result, setResult] = useState<Result>(null);
   const [evidence, setEvidence] = useState<DrillInspection | { kind: 'reading' } | null>(null);
   const coverage = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
+  const missingOwners = missingTransactionOwners(services);
+  const needsOwners = missingOwners.length > 0;
   function reset(): void {
     ticket.current++;
     setResult(null);
@@ -170,6 +206,11 @@ function BackupView({ services, source }: Props): ReactElement {
         </span>
       </summary>
       <div className="mt-3 space-y-3 text-sm leading-7 text-content">
+        {needsOwners && (
+          <div id={ownerHint}>
+            <OwnerWarning owners={missingOwners} />
+          </div>
+        )}
         <p id={hint} className="text-content-muted">
           دو فهرست بازیابی و پشتیبان را هم‌زمان انتخاب کنید. برای بررسی گزارش تمرین، فهرست پشتیبان
           به‌تنهایی کافی است. بررسی فایل‌های JSON در همین مرورگر انجام می‌شود. فایل‌ها و نام آن‌ها
@@ -187,7 +228,7 @@ function BackupView({ services, source }: Props): ReactElement {
               type="file"
               multiple
               accept=".json,application/json"
-              aria-describedby={hint}
+              aria-describedby={needsOwners ? `${ownerHint} ${hint}` : hint}
               className="sr-only"
               onChange={select}
             />
@@ -230,13 +271,19 @@ function BackupView({ services, source }: Props): ReactElement {
                 type="file"
                 accept=".json,application/json"
                 aria-labelledby={reportLabel}
-                aria-describedby={reportHint}
+                aria-describedby={needsOwners ? `${ownerHint} ${reportHint}` : reportHint}
                 className="sr-only"
                 onChange={selectReport}
               />
             </label>
             <div role="status" aria-atomic="true" className="space-y-1 break-words">
-              {evidence && <p>{messages[evidence.kind]}</p>}
+              {evidence && (
+                <p>
+                  {evidence.kind === 'incomplete' && evidence.missingOwners.length > 0
+                    ? 'پوشش سرویس‌ها در گزارش ناقص است. تا زمانی که نمایهٔ فعال سرویس‌های لازم را نداشته باشد، انتخاب گزارش دیگری کافی نیست.'
+                    : messages[evidence.kind]}
+                </p>
+              )}
               {evidence?.kind === 'incomplete' && evidence.missing.length > 0 && (
                 <ul aria-label="سرویس‌های دارای شواهد ناقص" className="list-inside list-disc">
                   {evidence.missing.map(({ label, sections }) => (

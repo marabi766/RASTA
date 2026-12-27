@@ -166,6 +166,7 @@ describe('restore evidence for the active province', () => {
   });
   const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
   const missing = { name: 'سرویس‌های دارای شواهد ناقص' };
+  const configure = { name: 'بازگشت به پیکربندی استان' };
   const matched = /شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است/;
 
   beforeEach(() => {
@@ -175,7 +176,7 @@ describe('restore evidence for the active province', () => {
     jest.restoreAllMocks();
   });
 
-  async function openDrill(current = active) {
+  function drillFiles(current = active) {
     const profileDigest = hash(JSON.stringify([current.provinceId, [...current.modules].sort()]));
     const requiredRestores: { service: string; database: string }[] = [
       ...provinceServices(current),
@@ -217,9 +218,6 @@ describe('restore evidence for the active province', () => {
       ],
       disabled: ['/v1/rewards/me', '/v1/warehouses', '/v1/insurance-policies'],
     };
-    const { select, container } = open(current);
-    select(file(manifest));
-    const picker = await screen.findByLabelText('انتخاب گزارش تمرین');
     function importReport(changes: Partial<typeof province> = {}): void {
       const report = JSON.stringify({
         version: 5,
@@ -233,10 +231,51 @@ describe('restore evidence for the active province', () => {
         cleanup: { passed: true },
         province: { ...province, ...changes },
       });
-      fireEvent.change(picker, { target: { files: [file(report)] } });
+      fireEvent.change(screen.getByLabelText('انتخاب گزارش تمرین'), {
+        target: { files: [file(report)] },
+      });
     }
-    return { container, importReport, databases, recovery, restartRecommendation };
+    return { manifest, importReport, databases, recovery, restartRecommendation };
   }
+
+  async function openDrill(current = active) {
+    const drill = drillFiles(current);
+    const { select, container } = open(current);
+    select(file(drill.manifest));
+    await screen.findByLabelText('انتخاب گزارش تمرین');
+    return { container, ...drill };
+  }
+
+  it.each([
+    { modules: ['parts'], owners: ['تدارکات'] },
+    { modules: ['procurement'], owners: ['بازارگاه', 'مالی'] },
+    { modules: ['procurement', 'rfq'], owners: ['بازارگاه'] },
+    { modules: ['inventory'], owners: ['بازارگاه', 'تدارکات', 'مالی'] },
+  ])(
+    'shows only absent transaction owners before file selection for $modules',
+    ({ modules, owners }) => {
+      const { input, container } = open(
+        parseProvinceProfile({ provinceId: profile.provinceId, modules }),
+      );
+      const warning = screen.getByRole('alert');
+      expect(within(warning).getByText(owners.join('، '))).toBeVisible();
+      for (const owner of owners) {
+        expect(input).toHaveAccessibleDescription(expect.stringContaining(owner));
+      }
+      expect(warning).toHaveTextContent(/پیش‌نویس/);
+      expect(warning).toHaveTextContent(/بررسی تغییر ماژول‌ها/);
+      expect(warning).toHaveTextContent(
+        /سفارش مستقیم قطعات، تجمیع تقاضاها و استعلام محرمانهٔ قیمت/,
+      );
+      const heading = screen.getByRole('heading', { name: 'پیکربندی استان' });
+      expect(within(warning).getByRole('link', configure)).toHaveAttribute(
+        'href',
+        '#' + heading.id,
+      );
+      expect(screen.queryByLabelText('انتخاب گزارش تمرین')).toBeNull();
+      expect(container.innerHTML).not.toMatch(/rasta_|private-example|profileDigest/);
+    },
+  );
 
   it('names each missing service once, then replaces the findings on corrected reimport', async () => {
     const { importReport, databases, recovery, restartRecommendation, container } =
@@ -298,10 +337,70 @@ describe('restore evidence for the active province', () => {
   });
 
   it('withholds a match when the active profile itself lacks a required transaction owner', async () => {
-    const { importReport } = await openDrill(profile);
+    const { importReport, container } = await openDrill(profile);
+    expect(screen.getByLabelText('انتخاب گزارش تمرین')).toHaveAccessibleDescription(/تدارکات/);
     importReport();
     expect(await screen.findByText(/پوشش سرویس‌ها در گزارش ناقص است/)).toBeVisible();
     expect(screen.queryByRole('list', missing)).toBeNull();
     expect(screen.queryByText(matched)).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent('تدارکات');
+    expect(screen.getByRole('link', configure)).toBeVisible();
+    expect(screen.getByText(/انتخاب گزارش دیگری کافی نیست/)).toBeVisible();
+    expect(screen.getByRole('alert')).toHaveTextContent(/فهرست پشتیبان و گزارش نهایی تمرین تازه/);
+    expect(await axe(container)).toHaveNoViolations();
+
+    importReport({ databases: [] });
+    const gaps = await screen.findByRole('list', missing);
+    expect(gaps).toHaveTextContent('بازارگاه');
+    expect(gaps).not.toHaveTextContent('تدارکات');
+    expect(screen.getByRole('alert')).toHaveTextContent('تدارکات');
+    expect(screen.queryByText(matched)).toBeNull();
   });
+
+  it.each([
+    { previous: profile, priorResult: /پوشش سرویس‌ها در گزارش ناقص است/ },
+    {
+      previous: parseProvinceProfile({
+        provinceId: profile.provinceId,
+        modules: ['parts', 'procurement'],
+      }),
+      priorResult: matched,
+    },
+  ])(
+    'requires a fresh manifest and report after revising $previous.modules',
+    async ({ previous, priorResult }) => {
+      const { rerender, select } = open(previous);
+      const old = drillFiles(previous);
+      select(file(old.manifest));
+      await screen.findByLabelText('انتخاب گزارش تمرین');
+      old.importReport();
+      await screen.findByText(priorResult);
+
+      jest.mocked(provinceProfile).mockReturnValue(active);
+      rerender(<ProvinceConfiguration />);
+      fireEvent.click(screen.getByText('بررسی پوشش پشتیبان'));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.queryByRole('link', configure)).toBeNull();
+      expect(screen.queryByLabelText('انتخاب گزارش تمرین')).toBeNull();
+      expect(screen.queryByText(matched)).toBeNull();
+      expect(screen.queryByText(/پوشش سرویس‌ها در گزارش ناقص است/)).toBeNull();
+
+      const input = screen.getByLabelText('انتخاب دو فهرست');
+      fireEvent.change(input, { target: { files: [file(old.manifest)] } });
+      expect(await screen.findByText(/با پیکربندی فعلی این استان هم‌خوانی ندارد/)).toBeVisible();
+      expect(screen.queryByLabelText('انتخاب گزارش تمرین')).toBeNull();
+      const fresh = drillFiles();
+      fireEvent.change(input, { target: { files: [file(fresh.manifest)] } });
+      await screen.findByLabelText('انتخاب گزارش تمرین');
+      old.importReport();
+      expect(await screen.findByText(/شواهد با فهرست، نمایه یا مشخصات ساخت‌ها/)).toBeVisible();
+      expect(screen.queryByText(matched)).toBeNull();
+      fresh.importReport({ databases: [] });
+      expect(await screen.findByRole('list', missing)).toBeVisible();
+      expect(screen.queryByText(matched)).toBeNull();
+      fresh.importReport();
+      expect(await screen.findByText(matched)).toBeVisible();
+      expect(screen.queryByRole('list', missing)).toBeNull();
+    },
+  );
 });
