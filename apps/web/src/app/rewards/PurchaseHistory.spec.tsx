@@ -45,6 +45,7 @@ jest.mock('@/server/gateway', () => ({
 const gateway = jest.mocked(callGatewayWrite);
 const session = jest.mocked(currentSession);
 const historyRequest = { limit: 5, sortDir: 'desc' };
+const compensatedRequest = { ...historyRequest, compensatedOnly: true };
 const orderId = 'ORD_' + '1'.repeat(26);
 const item = {
   orderId,
@@ -54,6 +55,7 @@ const item = {
 };
 const first = { source: 'FIXTURE', items: [item], nextCursor: orderId };
 const start = 'نمایش سابقهٔ آزمایشی خرید';
+const deductions = 'فقط خریدهای دارای کسر امتیاز';
 const more = 'صفحهٔ بعدی خریدها';
 const back = 'صفحهٔ قبلی خریدها';
 const refreshPage = 'به‌روزرسانی خریدهای این صفحه';
@@ -80,10 +82,11 @@ function member(organizationId = 'ORG-A', roles = ['DRIVER'], userId = 'USR-A'):
   };
 }
 
-function request(owner = member(), next?: string): FormData {
+function request(owner = member(), next?: string, compensatedOnly = false): FormData {
   const form = new FormData();
   form.set(CSRF_FIELD, owner.csrfToken);
   form.set(SUBMISSION_FIELD, mintSubmissionId(owner));
+  if (compensatedOnly) form.set('compensatedOnly', 'true');
   if (next) form.set('continuation', next);
   return form;
 }
@@ -195,30 +198,38 @@ function expectFirstPageRequest(call: Parameters<typeof callGatewayWrite>[0]): v
   });
 }
 
-it('pages past a fresh insert without repeating purchases and shows it first on restart', async () => {
-  const purchase = (digit: string): typeof secondOrder => ({
-    ...secondOrder,
-    orderId: 'ORD_' + digit.repeat(26),
+function purchase(digit: string): typeof secondOrder {
+  return { ...secondOrder, orderId: 'ORD_' + digit.repeat(26) };
+}
+
+function mockPostingHistory(postings: readonly (typeof secondOrder)[]): void {
+  const query = z.strictObject({
+    limit: z.number(),
+    sortDir: z.enum(['asc', 'desc']).prefault('asc'),
+    compensatedOnly: z.boolean().optional(),
+    cursor: z.string().optional(),
   });
+  gateway.mockImplementation(async ({ body }) => {
+    const { limit, sortDir, cursor, compensatedOnly } = query.parse(body);
+    const matches = compensatedOnly
+      ? postings.filter((row) => row.compensationPoints !== '0')
+      : postings;
+    const ordered = sortDir === 'desc' ? [...matches].reverse() : matches;
+    const offset = cursor ? ordered.findIndex((entry) => entry.orderId === cursor) + 1 : 0;
+    const items = ordered.slice(offset, offset + limit);
+    const nextCursor = offset + limit < ordered.length ? items.at(-1)?.orderId : undefined;
+    return { correlationId: 'test', data: { source: 'FIXTURE', items, nextCursor } };
+  });
+}
+
+it('pages past a fresh insert without repeating purchases and shows it first on restart', async () => {
   // Posting order deliberately differs from ID order. A correction does not move its purchase.
   const postings = [
     { ...item, compensationPoints: '0', netPoints: item.originalPoints },
     secondOrder,
     ...['7', '4', '8', '3', '6'].map(purchase),
   ];
-  const query = z.strictObject({
-    limit: z.number(),
-    sortDir: z.enum(['asc', 'desc']).prefault('asc'),
-    cursor: z.string().optional(),
-  });
-  gateway.mockImplementation(async ({ body }) => {
-    const { limit, sortDir, cursor } = query.parse(body);
-    const ordered = sortDir === 'desc' ? [...postings].reverse() : postings;
-    const offset = cursor ? ordered.findIndex((entry) => entry.orderId === cursor) + 1 : 0;
-    const items = ordered.slice(offset, offset + limit);
-    const nextCursor = offset + limit < ordered.length ? items.at(-1)?.orderId : undefined;
-    return { correlationId: 'test', data: { source: 'FIXTURE', items, nextCursor } };
-  });
+  mockPostingHistory(postings);
   const suffixes = (): (string | null)[] =>
     screen.getAllByRole('listitem').map((row) => within(row).getByText(/^[0-9]{6}$/u).textContent);
 
@@ -338,6 +349,43 @@ it('drops all previous positions when starting over', async () => {
   expect(gateway.mock.calls[2]![0].body).toEqual(historyRequest);
 });
 
+it('resets both trails when switching modes and retries the same filtered page after an outage', async () => {
+  await showSecond();
+  const filter = screen.getByRole('checkbox', { name: deductions });
+  expect(filter).not.toBeChecked();
+  reply(first);
+  fireEvent.click(filter);
+  await screen.findByText('−۴');
+  expect(screen.queryByText(back)).toBeNull();
+  expect(screen.queryByText('222222')).toBeNull();
+  gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test'));
+  fireEvent.click(screen.getByText(more));
+  await screen.findByRole('alert');
+  expect(filter).toBeChecked();
+  expect(screen.queryByRole('listitem')).toBeNull();
+
+  const older = { ...secondOrder, compensationPoints: '-75', netPoints: '0' };
+  reply({ source: 'FIXTURE', items: [older] });
+  fireEvent.click(screen.getByText('تلاش دوباره'));
+  await screen.findByText('−۷۵');
+  expect(screen.getByText(back)).toBeEnabled();
+  reply({ source: 'FIXTURE', items: [older] });
+  fireEvent.click(screen.getByText(refreshPage));
+  await screen.findByText('−۷۵');
+  reply(first);
+  fireEvent.click(filter);
+  await screen.findByText('−۴');
+  expect(filter).not.toBeChecked();
+  expect(screen.queryByText(back)).toBeNull();
+  expect(gateway.mock.calls.slice(2).map(([call]) => call.body)).toEqual([
+    compensatedRequest,
+    { ...compensatedRequest, cursor: orderId },
+    { ...compensatedRequest, cursor: orderId },
+    { ...compensatedRequest, cursor: orderId },
+    historyRequest,
+  ]);
+});
+
 it.each([back, refreshPage])('blocks %s locally after a tenant switch', async (action) => {
   await showSecond();
   session.mockResolvedValue(member('ORG-B'));
@@ -388,13 +436,50 @@ it.each([
   member('ORG-A', ['DRIVER'], 'USR-B'),
   { ...member(), csrfToken: 'new-login' },
 ])('rejects a continuation after a change of tenant, actor or login (#%#)', async (other) => {
-  reply(first);
-  const result = await readPurchaseHistory(request());
-  if (result.kind !== 'page' || !result.next) throw new Error('Expected a continuation');
-  expect(JSON.stringify(result)).not.toContain(orderId);
-  expect(Buffer.from(result.next.split('.')[0]!, 'base64url').toString()).not.toContain(orderId);
-  session.mockResolvedValue(other);
-  expect(await readPurchaseHistory(request(other, result.next))).toEqual({ kind: 'stale' });
+  for (const compensatedOnly of [false, true]) {
+    session.mockResolvedValue(member());
+    reply(first);
+    const result = await readPurchaseHistory(request(member(), undefined, compensatedOnly));
+    if (result.kind !== 'page' || !result.next) throw new Error('Expected a continuation');
+    expect(JSON.stringify(result)).not.toContain(orderId);
+    expect(Buffer.from(result.next.split('.')[0]!, 'base64url').toString()).not.toContain(orderId);
+    session.mockResolvedValue(other);
+    expect(await readPurchaseHistory(request(other, result.next, compensatedOnly))).toEqual({
+      kind: 'stale',
+    });
+  }
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+it('rejects valid continuations in the opposite mode before dispatch even for the same order', async () => {
+  for (const compensatedOnly of [false, true]) {
+    reply(first);
+    const result = await readPurchaseHistory(request(member(), undefined, compensatedOnly));
+    if (result.kind !== 'page' || !result.next) throw new Error('Expected a continuation');
+    const mismatch = request(member(), result.next, !compensatedOnly);
+    expect(await readPurchaseHistory(mismatch)).toEqual({ kind: 'stale' });
+    if (compensatedOnly) {
+      mismatch.set('compensatedOnly', 'false');
+      expect(await readPurchaseHistory(mismatch)).toEqual({ kind: 'stale' });
+    }
+  }
+  expect(gateway.mock.calls.map(([call]) => call.body)).toEqual([
+    historyRequest,
+    compensatedRequest,
+  ]);
+});
+
+it('rejects ambiguous filters locally and withholds an unfiltered reply in deductions mode', async () => {
+  for (const values of [['1'], [''], ['true', 'true'], ['false', 'true']]) {
+    const form = request();
+    for (const value of values) form.append('compensatedOnly', value);
+    expect(await readPurchaseHistory(form)).toEqual({ kind: 'forbidden' });
+  }
+  expect(gateway).not.toHaveBeenCalled();
+  reply({ ...second, items: [item, secondOrder] });
+  expect(await readPurchaseHistory(request(member(), undefined, true))).toEqual({
+    kind: 'unavailable',
+  });
   expect(gateway).toHaveBeenCalledTimes(1);
 });
 
@@ -506,6 +591,11 @@ it('retries only the selected purchase despite identical suffixes and opens its 
       'x-organization-id': owner.organizationId,
     });
   }
+  await expectSignedBreakdownAfterOutage();
+  expect(gateway).toHaveBeenCalledTimes(3);
+});
+
+async function expectSignedBreakdownAfterOutage(): Promise<void> {
   const url = new URL(mockPush.mock.calls[0]![0], 'https://test.invalid');
   expect(url.pathname).toBe('/rewards');
   expect(url.hash).toBe('#recent-grants');
@@ -555,8 +645,7 @@ it('retries only the selected purchase despite identical suffixes and opens its 
   );
   expect(document.body.innerHTML).not.toContain(otherId);
   expect(document.body.innerHTML).not.toContain(grantId);
-  expect(gateway).toHaveBeenCalledTimes(3);
-});
+}
 
 it('keeps the statement without inventing a grant on a private miss', async () => {
   await showFirst();
@@ -740,6 +829,39 @@ const reversed = {
   netPoints: '0',
 };
 
+it('finds an older reversal beyond page one and opens its own signed source through a detail outage', async () => {
+  mockPostingHistory([
+    { orderId: otherId, ...reversed },
+    item,
+    ...['3', '4', '5', '6', '7'].map(purchase),
+  ]);
+  await openHistory();
+  expect(screen.getAllByRole('listitem')).toHaveLength(historyRequest.limit);
+  expect(screen.queryByText('111111')).toBeNull();
+  fireEvent.click(screen.getByRole('checkbox', { name: deductions }));
+  await screen.findByText('−۴');
+  expect(screen.getAllByText('111111')).toHaveLength(2);
+  expect(screen.queryByText(more)).toBeNull();
+  const row = within(screen.getAllByRole('listitem')[1]!);
+  expect(row.getByText('−۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۷')).toBeInTheDocument();
+  expect(row.getByText('۰')).toBeInTheDocument();
+  expect(gateway.mock.calls.map(([call]) => call.body)).toEqual([
+    historyRequest,
+    compensatedRequest,
+  ]);
+
+  reply({ ...owner, grantId });
+  fireEvent.click(row.getByText(awards));
+  await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1));
+  expect(gateway.mock.calls[2]![0]).toMatchObject({
+    method: 'POST',
+    path: lookupPath,
+    body: { orderId: otherId },
+  });
+  await expectSignedBreakdownAfterOutage();
+  expect(gateway).toHaveBeenCalledTimes(3);
+});
+
 function holdStatement(): (statement: unknown) => void {
   let finish!: (statement: unknown) => void;
   gateway.mockReturnValueOnce(
@@ -905,14 +1027,33 @@ it.each([
   },
 );
 
-async function showHistoryDuringOutage(): Promise<ReturnType<typeof within>> {
+async function renderDuringOutage(): Promise<ReturnType<typeof within>> {
   jest.mocked(callGateway).mockReset().mockRejectedValue(new GatewayRequestError(503, 'test'));
   const searchParams = Promise.resolve({ ctx: pageContext(member()), history: 'purchases' });
   render(await RewardsPage({ searchParams }));
   expect(screen.getByText('دریافت امتیازها ممکن نشد')).toBeInTheDocument();
   expect(document.querySelector('input[name="orderId"]')).toHaveValue('');
   expect(gateway).not.toHaveBeenCalled();
-  const history = within(screen.getByRole('region', { name: 'سابقهٔ آزمایشی خریدهای من' }));
+  return within(screen.getByRole('region', { name: 'سابقهٔ آزمایشی خریدهای من' }));
+}
+
+it('allows a private filtered first read during a rewards outage and distinguishes no matches', async () => {
+  const history = await renderDuringOutage();
+  const filter = history.getByRole('checkbox', { name: deductions });
+  expect(filter).toHaveAccessibleDescription(/در کل سابقهٔ آزمایشی خود/);
+  fireEvent.click(filter);
+  expect(gateway).not.toHaveBeenCalled();
+  reply({ source: 'FIXTURE', items: [] });
+  fireEvent.click(history.getByText(start));
+  await history.findByText('خرید آزمایشی با کسر امتیاز پیدا نشد.');
+  expect(filter).toBeChecked();
+  expect(history.queryByText('سفارش آزمایشی ثبت نشده است.')).toBeNull();
+  expect(history.queryByText(more)).toBeNull();
+  expect(gateway.mock.calls.map(([call]) => call.body)).toEqual([compensatedRequest]);
+});
+
+async function showHistoryDuringOutage(): Promise<ReturnType<typeof within>> {
+  const history = await renderDuringOutage();
   reply({ source: 'FIXTURE', items: [secondOrder] });
   fireEvent.click(history.getByText(start));
   await history.findByText('222222');
@@ -1124,6 +1265,7 @@ it('keeps the order sealed and rejects swapped, repeated, tampered or unbound fi
     'organizationId',
     'userId',
     'continuation',
+    'compensatedOnly',
   ]) {
     const form = refreshForm(ref);
     form.set(field, orderId);

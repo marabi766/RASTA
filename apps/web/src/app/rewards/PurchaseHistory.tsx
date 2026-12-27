@@ -1,5 +1,6 @@
 'use client';
 
+import { Label } from '@radix-ui/react-label';
 import { unstable_rethrow, useRouter } from 'next/navigation';
 import { startTransition, useEffect, useId, useRef, useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -193,12 +194,17 @@ export function PurchaseHistory({
   csrf,
   submission,
   loadAction,
+  filterHint,
 }: {
   csrf: string;
   submission: string;
   loadAction: (form: FormData) => Promise<PurchaseHistoryResult>;
+  filterHint?: string;
 }): React.JSX.Element {
   const router = useRouter();
+  const labelId = useId();
+  const hintId = useId();
+  const [compensatedOnly, setCompensatedOnly] = useState(false);
   const [result, setResult] = useState<HistoryState | null>(null);
   const active = useRef<symbol | null>(null);
   useEffect(
@@ -290,13 +296,17 @@ export function PurchaseHistory({
   }
 
   // Each step holds only the opaque continuation into that page. Page one has no steps.
-  async function load(trail: readonly string[] = []): Promise<void> {
+  async function load(
+    trail: readonly string[] = [],
+    onlyDeductions = compensatedOnly,
+  ): Promise<void> {
     // Navigating or reloading supersedes any remaining reads for the old page.
     const operation = Symbol();
     active.current = operation;
     setResult({ kind: 'loading' });
     const continuation = trail.at(-1);
     const form = historyForm();
+    if (onlyDeductions) form.set('compensatedOnly', 'true');
     if (continuation) form.set('continuation', continuation);
     let response: PurchaseHistoryResult;
     try {
@@ -330,6 +340,8 @@ export function PurchaseHistory({
   const next = page?.next;
   const currentTrail = result?.kind === 'unavailable' ? result.trail : page?.trail;
   const error = result && result.kind !== 'loading' && result.kind !== 'page' ? result.kind : null;
+  const canRead =
+    !error || error === 'stale' || error === 'unavailable' || error === 'SESSION_UNAVAILABLE';
   return (
     <section
       dir="rtl"
@@ -338,10 +350,37 @@ export function PurchaseHistory({
     >
       <h3 className="font-bold">سابقهٔ آزمایشی خریدهای من</h3>
       <p>
-        سفارش‌های آزمایشی شما از جدیدترین به قدیمی‌ترین نمایش داده می‌شوند. فیلترهای بالا روی این
-        فهرست اثری ندارند. این امتیازها به موجودی پاداش شما اضافه نمی‌شوند و قابل خرج کردن نیستند.
-        مشاهدهٔ جزئیات پاداش فقط سوابق ثبت‌شده را می‌خواند.
+        سفارش‌های آزمایشی شما از جدیدترین به قدیمی‌ترین نمایش داده می‌شوند. این امتیازها به موجودی
+        پاداش شما اضافه نمی‌شوند و قابل خرج کردن نیستند. مشاهدهٔ جزئیات پاداش فقط سوابق ثبت‌شده را
+        می‌خواند.
       </p>
+      {canRead && (
+        <div>
+          <Label className="inline-flex min-h-11 cursor-pointer items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              name="compensatedOnly"
+              value="true"
+              className="size-5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              aria-labelledby={labelId}
+              aria-describedby={filterHint ? hintId : undefined}
+              checked={compensatedOnly}
+              disabled={navigationLocked || result?.kind === 'loading'}
+              onChange={(event) => {
+                const checked = event.currentTarget.checked;
+                setCompensatedOnly(checked);
+                if (result) void load([], checked);
+              }}
+            />
+            <span id={labelId}>فقط خریدهای دارای کسر امتیاز</span>
+          </Label>
+          {filterHint && (
+            <p id={hintId} className="text-content-muted">
+              {filterHint}
+            </p>
+          )}
+        </div>
+      )}
 
       {result?.kind === 'loading' && <p role="status">در حال دریافت سابقهٔ خرید…</p>}
       {error && <p role="alert">{messages[error]}</p>}
@@ -350,7 +389,9 @@ export function PurchaseHistory({
           <p role="status">
             {page.items.length
               ? `${toPersianDigits(String(page.items.length))} سفارش در این صفحه`
-              : 'سفارش آزمایشی ثبت نشده است.'}
+              : compensatedOnly
+                ? 'خرید آزمایشی با کسر امتیاز پیدا نشد.'
+                : 'سفارش آزمایشی ثبت نشده است.'}
           </p>
           {page.items.length > 0 && (
             <>
@@ -396,57 +437,53 @@ export function PurchaseHistory({
           {page.trail.length > 0 && <p>برای دیدن خریدهای تازه، «نمایش از ابتدا» را بزنید.</p>}
         </>
       )}
-      {result?.kind !== 'loading' &&
-        (!error ||
-          error === 'stale' ||
-          error === 'unavailable' ||
-          error === 'SESSION_UNAVAILABLE') && (
-          <div className="flex flex-wrap gap-2">
-            {page && page.trail.length > 0 && (
-              <Button
-                type="button"
-                tone="secondary"
-                className="min-h-11"
-                disabled={navigationLocked}
-                onClick={() => void load(page.trail.slice(0, -1))}
-              >
-                صفحهٔ قبلی خریدها
-              </Button>
-            )}
-            {page && next && (
-              <Button
-                type="button"
-                className="min-h-11"
-                disabled={navigationLocked}
-                onClick={() => void load([...page.trail, next])}
-              >
-                صفحهٔ بعدی خریدها
-              </Button>
-            )}
-            {currentTrail && (
-              <Button
-                type="button"
-                tone={page ? 'secondary' : 'primary'}
-                className="min-h-11"
-                disabled={navigationLocked}
-                onClick={() => void load(currentTrail)}
-              >
-                {page ? 'به‌روزرسانی خریدهای این صفحه' : 'تلاش دوباره'}
-              </Button>
-            )}
-            {(!currentTrail || currentTrail.length > 0) && (
-              <Button
-                type="button"
-                tone="secondary"
-                className="min-h-11"
-                disabled={navigationLocked}
-                onClick={() => void load()}
-              >
-                {result ? 'نمایش از ابتدا' : 'نمایش سابقهٔ آزمایشی خرید'}
-              </Button>
-            )}
-          </div>
-        )}
+      {result?.kind !== 'loading' && canRead && (
+        <div className="flex flex-wrap gap-2">
+          {page && page.trail.length > 0 && (
+            <Button
+              type="button"
+              tone="secondary"
+              className="min-h-11"
+              disabled={navigationLocked}
+              onClick={() => void load(page.trail.slice(0, -1))}
+            >
+              صفحهٔ قبلی خریدها
+            </Button>
+          )}
+          {page && next && (
+            <Button
+              type="button"
+              className="min-h-11"
+              disabled={navigationLocked}
+              onClick={() => void load([...page.trail, next])}
+            >
+              صفحهٔ بعدی خریدها
+            </Button>
+          )}
+          {currentTrail && (
+            <Button
+              type="button"
+              tone={page ? 'secondary' : 'primary'}
+              className="min-h-11"
+              disabled={navigationLocked}
+              onClick={() => void load(currentTrail)}
+            >
+              {page ? 'به‌روزرسانی خریدهای این صفحه' : 'تلاش دوباره'}
+            </Button>
+          )}
+          {(!currentTrail || currentTrail.length > 0) && (
+            <Button
+              type="button"
+              tone="secondary"
+              className="min-h-11"
+              disabled={navigationLocked}
+              onClick={() => void load()}
+            >
+              {result ? 'نمایش از ابتدا' : 'نمایش سابقهٔ آزمایشی خرید'}
+            </Button>
+          )}
+        </div>
+      )}
     </section>
   );
 }
