@@ -229,7 +229,8 @@ type PreviousTerms = Pick<
 type OfferPair = Record<keyof Labels, OfferAmounts>;
 // Only display data survives a failed read. A snapshot can never authorize a review.
 type ComparisonSnapshot = PreviousTerms & { history?: OfferPair | { updated: OfferAmounts } };
-type RefreshedComparison = { previous: ComparisonSnapshot; result: ComparisonState };
+// A changed receipt provides no verified terms to display alongside fresh offers.
+type RefreshedComparison = { previous: ComparisonSnapshot | undefined; result: ComparisonState };
 
 function displayedTerms({ sample, window, offer }: PreviousTerms): PreviousTerms {
   return { sample, window, offer };
@@ -249,6 +250,7 @@ type LocalState =
   | { kind: 'STATUS_UNAVAILABLE'; confirmation: string }
   | { kind: 'STATUS_REFUSED'; confirmation: string; reason: RefusalReason }
   | { kind: 'SAVED_RECEIPT' | 'RECEIPT_RETRY'; reference: string; statusRetry?: boolean }
+  | { kind: 'RENEWAL_CHANGED'; reference: string }
   | { kind: 'STORAGE_FAILED' | 'RECOVERY_FAILED' | 'RECEIPT_UNAVAILABLE' };
 
 type RefusalReason = Extract<InsuranceReviewState, { kind: 'REFUSED' }>['reason'];
@@ -668,7 +670,7 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
 
 function ScopedReview(props: ReviewProps): ReactElement {
   const [refreshed, setRefreshed] = useState<RefreshedComparison>();
-  const [loading, setLoading] = useState<ComparisonSnapshot>();
+  const [loading, setLoading] = useState<Pick<RefreshedComparison, 'previous'>>();
   // Remount the action even when discarding a default offer with no explicit selection.
   const [selection, select] = useReducer(
     (current: Selection, change: SelectionChange): Selection => {
@@ -694,20 +696,20 @@ function ScopedReview(props: ReviewProps): ReactElement {
       returnedFromReceipt: false,
     },
   );
-  async function refreshOffers(previous: ComparisonSnapshot): Promise<void> {
+  async function refreshOffers(previous?: ComparisonSnapshot): Promise<void> {
     const { assetId, renewalPolicyId, csrfToken, recoveryKey } = props.review;
     if (!isReference(recoveryKey) || loading) return;
     // Remount for a status check if a request appeared since the review opened.
     select(undefined);
     const existing = restore(recoverySlot(recoveryKey));
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
-    setLoading(previous);
+    setLoading({ previous });
     const form = new FormData();
     form.set(CSRF_FIELD, csrfToken);
     try {
       const result = await refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
       setRefreshed({
-        previous: result.kind === 'COMPARISON' ? displayedTerms(previous) : previous,
+        previous: previous && result.kind === 'COMPARISON' ? displayedTerms(previous) : previous,
         result,
       });
     } catch {
@@ -731,7 +733,9 @@ function ScopedReview(props: ReviewProps): ReactElement {
     return (
       <div dir="rtl" className="flex flex-col gap-3">
         <p role="status">در حال دریافت پیشنهادهای تازه…</p>
-        <PreviousComparison previous={loading} samples={props.samples} />
+        {loading.previous && (
+          <PreviousComparison previous={loading.previous} samples={props.samples} />
+        )}
       </div>
     );
   // Replace the entire set, including unavailable offers. Never reuse an old
@@ -967,6 +971,12 @@ async function reopenReceipt(
     } catch {
       return { kind: 'STORAGE_FAILED' };
     }
+  } else if (
+    review.renewalPolicyId !== null &&
+    result.kind === 'STATUS_TERMS_CHANGED' &&
+    result.confirmation === reference
+  ) {
+    return { kind: 'RENEWAL_CHANGED', reference };
   }
   if (result.kind === 'SIMULATED')
     return { ...result, reopened: true, recoveryReference: reference };
@@ -981,6 +991,7 @@ async function reopenReceipt(
 }
 
 const RECEIPT_RETRY_MESSAGE = 'تأیید رسید فعلاً ممکن نیست. کمی بعد دوباره بررسی کنید.';
+const RENEWAL_CHANGED_MESSAGE = 'اطلاعات بیمه‌نامهٔ فعلی یا شرایط تمدید تغییر کرده است.';
 const RECEIPT_UNAVAILABLE_MESSAGE = 'رسید در دسترس نیست یا مهلت نمایش آن پایان یافته است.';
 
 function RenewalReceiptComparison({
@@ -1793,6 +1804,7 @@ type HistoryProps = {
   policyNumber?: string;
   source?: RenewalSource;
   renewalHref?: string | undefined;
+  renewalComparisonHref?: string | undefined;
   samples: Labels;
   newSale?: Quote | undefined;
   overlapCandidates?: ReviewProps['overlapCandidates'];
@@ -1832,6 +1844,7 @@ function ReceiptHistory({
   recoveryKey,
   policyNumber,
   renewalHref,
+  renewalComparisonHref,
   source,
   samples,
   newSale,
@@ -1887,6 +1900,7 @@ function ReceiptHistory({
   const comparison = pair?.references.every((ref) => references.includes(ref)) ? pair : null;
   const removed =
     (single?.result.kind === 'SIMULATED' && opened === null) ||
+    (single?.result.kind === 'RENEWAL_CHANGED' && !references.includes(single.reference)) ||
     (pair !== null && comparison === null);
   useLayoutEffect(() => {
     // Restoring a removed reference in session storage must require a fresh status check.
@@ -2040,6 +2054,19 @@ function ReceiptHistory({
               </>
             )}
             {result?.kind === 'RECEIPT_RETRY' && <Alert tone="info">{RECEIPT_RETRY_MESSAGE}</Alert>}
+            {result?.kind === 'RENEWAL_CHANGED' && (
+              <>
+                <Alert tone="info">تأیید رسید فعلاً ممکن نیست. {RENEWAL_CHANGED_MESSAGE}</Alert>
+                {renewalComparisonHref && (
+                  <a
+                    className="self-start font-medium underline underline-offset-4"
+                    href={renewalComparisonHref}
+                  >
+                    مقایسهٔ تازهٔ پیشنهادهای تمدید
+                  </a>
+                )}
+              </>
+            )}
             {result?.kind === 'REFUSED' && <Alert tone="info">{reviewMessage(result)}</Alert>}
           </div>
         );
@@ -2189,7 +2216,7 @@ function OfferReview({
 }: ReviewProps &
   Selection & {
     refreshed: RefreshedComparison | undefined;
-    refreshOffers: (previous: ComparisonSnapshot) => Promise<void>;
+    refreshOffers: (previous?: ComparisonSnapshot) => Promise<void>;
     recordedPremium: string | null;
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
@@ -2209,6 +2236,7 @@ function OfferReview({
   const [invalidated, setInvalidated] = useState(false);
   if (
     invalidated ||
+    (state.kind === 'RENEWAL_CHANGED' && state.reference !== saved[0]) ||
     (state.kind === 'SIMULATED' &&
       state.reopened &&
       (!state.recoveryReference || state.recoveryReference !== saved[0]))
@@ -2227,6 +2255,40 @@ function OfferReview({
   const { preview } = review;
   const renewal = review.renewalPolicyId !== null;
   const quote = renewal ? preview : newSale;
+  const receiptComparison =
+    renewal &&
+    refreshed &&
+    !refreshed.previous &&
+    (state.kind === 'IDLE' || state.kind === 'SAVED_RECEIPT')
+      ? refreshed.result
+      : undefined;
+  const changedReceipt = state.kind === 'RENEWAL_CHANGED';
+  if (
+    changedReceipt ||
+    (receiptComparison &&
+      (!preview ||
+        !SAMPLES.some((id) => preview.offers[id].status === 'AVAILABLE' && review.tokens[id])))
+  ) {
+    const refused = receiptComparison?.kind === 'REFUSED';
+    return (
+      <div dir="rtl" className="flex flex-col gap-2" aria-live="polite">
+        <Alert tone="info">
+          {changedReceipt
+            ? RENEWAL_CHANGED_MESSAGE +
+              ' برای شبیه‌سازی تمدید، پیشنهاد تازه‌ای انتخاب و پس از بررسی تأیید کنید.'
+            : refused
+              ? STATUS_GUIDANCE[receiptComparison.reason]
+              : 'مقایسهٔ تازهٔ تمدید در دسترس نیست. امکان تمدید را در سابقهٔ بیمه‌نامه بررسی کنید یا دوباره تلاش کنید.'}
+        </Alert>
+        <p className="text-sm text-content-muted">درخواست قبلی دوباره ارسال نمی‌شود.</p>
+        {!refused && (
+          <Button type="button" tone="secondary" onClick={() => refreshOffers()}>
+            دریافت پیشنهادهای تازه برای مقایسه
+          </Button>
+        )}
+      </div>
+    );
+  }
   const comparison = compareOffers(quote?.offers, limits ?? EMPTY_LIMITS);
   const choices = comparison.matches.filter((id) => review.tokens[id]);
   const explicit = requireSelection || (renewal && (limits !== undefined || returnedFromReceipt));
@@ -2337,7 +2399,7 @@ function OfferReview({
     !recovering &&
     (choosing || reviewed || expired) ? (
       <div dir="rtl" className="flex flex-col gap-2">
-        {(choosing || reviewed) && refreshed && (
+        {(choosing || reviewed) && refreshed?.previous && (
           <PreviousComparison
             previous={refreshed.previous}
             samples={samples}

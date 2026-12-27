@@ -4192,6 +4192,7 @@ describe('fixture comparison', () => {
     const saved = slot + ':receipt';
     const otherSaved = 'rasta:insurance:scope-b:receipt';
     const receipt = /نمایش رسید شبیه‌سازی تمدید/;
+    const compareAgain = { name: 'مقایسهٔ تازهٔ پیشنهادهای تمدید' };
     const row = (item: InsurancePolicySummary) =>
       within(
         screen
@@ -4492,10 +4493,26 @@ describe('fixture comparison', () => {
       expect(page.container.innerHTML).not.toContain('opaque-');
       open(second);
       expect(await row(second).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+      const link = row(second).getByRole<HTMLAnchorElement>('link', compareAgain);
+      const url = new URL(link.href);
+      expect(url.pathname).toBe('/assets/' + review.assetId);
+      expect(url.hash).toBe('#insurance-quotes');
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual({
+        ctx: quoteLinks.context,
+        renewalPolicyId: second.id,
+        recompare: expect.any(String),
+      });
+      expect(insuranceComparisonTarget({ kind: 'valid', params }, home.policies)).toEqual({
+        renewal: second,
+        requireSelection: true,
+      });
+      expect(row(first).queryByRole('link', compareAgain)).toBeNull();
       expect(screen.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
       expect(sessionStorage.getItem(otherSaved)).toBe('opaque-b');
       open(second);
       expect(await row(second).findByText('رسید شبیه‌سازی بیمه‌گر نمونهٔ ب')).toBeVisible();
+      expect(row(second).queryByRole('link', compareAgain)).toBeNull();
       expect(row(first).queryByText(/حق بیمهٔ نمونه/)).toBeNull();
       open(first);
       expect(await row(first).findByText('رسید شبیه‌سازی بیمه‌گر نمونهٔ الف')).toBeVisible();
@@ -4576,6 +4593,21 @@ describe('fixture comparison', () => {
         review: { ...review, recoveryKey: first.renewalRecoveryKey, renewalPolicyId: first.id },
       },
     } as const;
+
+    it('keeps a changed saved receipt read-only after renewal eligibility expires', async () => {
+      action.mockResolvedValueOnce({ kind: 'STATUS_TERMS_CHANGED', confirmation: 'opaque-a' });
+      render(<AssetRecords {...expiredHome} />);
+      open(first);
+      expect(await row(first).findByText(/تأیید رسید فعلاً ممکن نیست/)).toBeVisible();
+      expect(row(first).queryByRole('link', compareAgain)).toBeNull();
+      expect(row(first).queryByRole('button', { name: /تأیید شبیه‌سازی/ })).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(Array.from(action.mock.calls[0]![3])).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [RENEWAL_STATUS_FIELD, 'opaque-a'],
+      ]);
+      expect(sessionStorage.getItem(saved)).toBe('opaque-a');
+    });
 
     it('rechecks only the same reference on the original expired link across reloads', async () => {
       const reference = 'private-pending-renewal';
