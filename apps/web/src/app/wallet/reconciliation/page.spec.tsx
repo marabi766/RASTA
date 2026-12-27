@@ -2131,6 +2131,32 @@ describe('payment from a reconciliation case', () => {
     return fields;
   }
 
+  it('rejects a repeated payment cursor before resolving a signed review and scopes its restart', async () => {
+    const { target } = await openCase();
+    requests = [];
+    const html = await wallet({
+      ...target,
+      pendingRefund: 'true',
+      paymentCursor: ['PAY-OLD', 'PAY-OTHER'],
+      paymentView: 'reversal',
+    });
+    expect(requests).toEqual([]);
+    expect(walletReads.some(({ url }) => url.pathname.startsWith('/v1/payment-intents'))).toBe(
+      false,
+    );
+    expect(walletReads.some(({ url }) => url.pathname === creditPath)).toBe(false);
+    expect(html).not.toMatch(/refundSelection|PAY-|private-|id="payment-reversal"/);
+    const restart = follow(html, 'نمایش سوابق از ابتدا', '/wallet#payment-history');
+    expect(restart).toEqual({ ctx: pageContext(actor), pendingRefund: 'true' });
+
+    actor = session('ORG-B');
+    const switched = await wallet(restart);
+    const history = walletReads.filter(({ url }) => url.pathname === '/v1/payment-intents');
+    expect(history.map(({ url }) => url.search)).toEqual(['?limit=11']);
+    expect(switched).not.toMatch(/refundSelection|PAY-|private-|id="payment-reversal"/);
+    expect(requests).toEqual([]);
+  });
+
   it('opens the exact off-page payment and returns to the selected filtered review after refresh', async () => {
     const { origin, target } = await openCase();
     expect(origin).toMatchObject({

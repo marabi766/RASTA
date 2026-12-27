@@ -432,6 +432,95 @@ describe('from a wallet transaction to payment evidence', () => {
     transactionItems = [topUp];
   });
 
+  it.each([
+    { paymentCursor: 'TXN-OTHER', mode: 'unresolved', search: filteredSearch },
+    { paymentCursor: '', mode: 'pendingRefund', search: refundSearch },
+    { paymentCursor: ' PAY-OLD ', mode: 'unresolved', search: filteredSearch },
+    { paymentCursor: ['PAY-OLD', 'PAY-OLD'], mode: 'pendingRefund', search: refundSearch },
+    { paymentCursor: ['PAY-OLD', 'PAY-OTHER'], mode: 'unresolved', search: filteredSearch },
+  ])(
+    'rejects an invalid payment cursor before reading evidence and restarts $mode ($#)',
+    async ({ paymentCursor, mode, search }) => {
+      const filter = { ctx: pageContext(session()), [mode]: 'true' };
+      items = [refund];
+      detailResponse = () => Response.json(reversed);
+      const rejected = await render({
+        ...filter,
+        paymentCursor,
+        paymentTrail: 'private-trail',
+        paymentId: payment.id,
+        paymentView: 'reversal',
+        paymentRefresh: 'true',
+      });
+      expect(historySearches()).toEqual([]);
+      expect(detailReads()).toEqual([]);
+      expect(creditReads()).toEqual([]);
+      expect(rejected).toContain('پیوند صفحهٔ سوابق پرداخت معتبر نیست.');
+      expect(rejected).not.toContain(linkLabel);
+      expect(rejected).not.toMatch(/PAY-A|PAY-OLD|PAY-OTHER|TXN-OTHER|private-trail|paymentCursor/);
+
+      const restart = historyTarget(rejected, 'نمایش سوابق از ابتدا');
+      expect(restart).toEqual(filter);
+      const recovered = await render(restart);
+      expect(historySearches()).toEqual([search]);
+      expect(creditRow(recovered)).toContain(linkLabel);
+      expect(historyTarget(recovered, linkLabel)).toEqual(fromTransaction());
+      expect(detailReads()).toEqual([]);
+      expect(creditReads()).toEqual([]);
+      for (const html of [rejected, recovered]) {
+        expect(html).not.toContain(creditPosted);
+        expect(html).not.toContain(reversalPosted);
+        expect(html).not.toMatch(/id="payment-reversal"|مشاهدهٔ سند برگشت|private-reference/);
+      }
+      expectReadOnlyRequests();
+    },
+  );
+
+  it('drops the posting and reversal on a repeated payment cursor until a fresh selection', async () => {
+    items = [reversed];
+    detailResponse = () => Response.json(reversed);
+    const rejected = await render({
+      ...fromTransaction(),
+      paymentCursor: ['PAY-OLD', 'PAY-OLD'],
+      paymentView: 'reversal',
+    });
+    expect(historySearches()).toEqual([]);
+    expect(rejected).not.toContain(linkLabel);
+    const restart = historyTarget(rejected, 'نمایش سوابق از ابتدا');
+    expect(restart).toEqual({});
+
+    items = [payment];
+    detailResponse = () => Response.json(payment);
+    const recovered = await render(restart);
+    expect(historySearches()).toEqual(['?limit=11']);
+    expect(detailReads()).toEqual([]);
+    expect(creditReads()).toEqual([]);
+    const opened = await render(historyTarget(recovered, linkLabel));
+    expect(opened).toContain(creditPosted);
+    expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+    expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+    for (const html of [rejected, recovered, opened]) {
+      expect(html).not.toContain(reversalPosted);
+      expect(html).not.toMatch(/id="payment-reversal"|مشاهدهٔ سند برگشت|private-reference/);
+    }
+    expectReadOnlyRequests();
+  });
+
+  it('forwards a valid payment cursor once and verifies the selected posting', async () => {
+    items = [refund];
+    detailResponse = () => Response.json(refund);
+    const query = { ...fromTransaction(), pendingRefund: 'true', paymentCursor: 'PAY-OLD' };
+    const html = await render(query);
+    expect(historySearches()).toEqual([`${refundSearch}&cursor=PAY-OLD`]);
+    expect(detailReads()).toEqual(['/v1/payment-intents/PAY-A']);
+    expect(creditReads()).toEqual(['/v1/transactions/TXN-A']);
+    expect(creditRow(html)).toContain(linkLabel);
+    expect(html).toContain(creditPosted);
+    expect(html).not.toContain(reversalPosted);
+    expect(historyRefreshFields(html)).toEqual({ ...query, paymentRefresh: 'true' });
+    expectReadOnlyRequests();
+  });
+
   it('opens only the exact credit, keeps the scoped transaction filters and rechecks on refresh', async () => {
     const query = {
       status: 'SETTLED',
@@ -3378,13 +3467,16 @@ it('pages all four pending markers and clears payment state when changing filter
 
 it.each([
   { pendingRefund: 'true', unresolved: 'true' },
+  { pendingRefund: 'true', unresolved: 'true', paymentCursor: ['PAY-OLD', 'PAY-OTHER'] },
   { pendingRefund: ['true', 'false'] },
   { pendingRefund: 'invalid' },
 ])('rejects invalid filters before reading any payment %#', async (filters) => {
   const html = await render({ ctx: pageContext(session()), paymentId: payment.id, ...filters });
   expect(html).toContain('فیلتر سوابق پرداخت معتبر نیست');
+  expect(historyTarget(html, 'نمایش همهٔ سوابق')).toEqual({});
   expect(historySearches()).toEqual([]);
   expect(detailReads()).toEqual([]);
+  expectReadOnlyRequests();
 });
 
 const invalidCursor = {
