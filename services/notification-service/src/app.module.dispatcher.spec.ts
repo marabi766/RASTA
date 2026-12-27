@@ -19,15 +19,16 @@ describe('AppModule dispatcher subscriptions', () => {
   const inspections = [SOURCE_TOPICS.insurance];
   const withFinance = [...inspections, SOURCE_TOPICS.economic];
 
-  const withParts = [...withFinance, SOURCE_TOPICS.marketplace];
+  const withSuppliers = [...inspections, SOURCE_TOPICS.supplier];
+  const withParts = [...withFinance, SOURCE_TOPICS.marketplace, SOURCE_TOPICS.supplier];
 
   it.each([
-    { modules: ['procurement'], topics: inspections },
+    { modules: ['procurement'], topics: withSuppliers },
     { modules: ['inventory'], topics: inspections },
     { modules: ['insurance'], topics: inspections },
-    { modules: ['procurement', 'inventory', 'insurance'], topics: inspections },
+    { modules: ['procurement', 'inventory', 'insurance'], topics: withSuppliers },
     { modules: ['parts'], topics: withParts },
-    { modules: ['procurement', 'rfq'], topics: withFinance },
+    { modules: ['procurement', 'rfq'], topics: [...withFinance, SOURCE_TOPICS.supplier] },
     { modules: ['rewards'], topics: withFinance },
     { modules: ['parts', 'inventory', 'return-shipments'], topics: withParts },
     { modules: ['parts', 'procurement', 'rfq', 'insurance'], topics: withParts },

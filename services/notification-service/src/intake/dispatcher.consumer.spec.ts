@@ -21,6 +21,13 @@ import { returnDecisions } from '../../test/return-decisions';
 import { returnInTransit } from '../../test/return-in-transit';
 import { returnReceived } from '../../test/return-received';
 import { returnResolved } from '../../test/return-resolved';
+import {
+  privateActor,
+  privateReason,
+  supplierDelivery,
+  supplierTransition,
+  supplierTransitions,
+} from '../../test/supplier-suspension';
 import { emailTemplateForRule } from '../channels/email-templates';
 import { renderInApp } from '../rules/render';
 import {
@@ -148,6 +155,95 @@ describe('DispatcherConsumer.handle', () => {
       consumer: new DispatcherConsumer(noConsumer, repository, 45, logger, rules),
     };
   }
+
+  describe('supplier suspension notices', () => {
+    const retry = { ...supplierDelivery, topic: supplierDelivery.topic + '.retry' };
+
+    it.each(supplierTransitions)(
+      'retries %s privately and skips both forms of replay',
+      async (name) => {
+        const { consumer, ingest, logger } = setup('procurement');
+        const event = supplierTransition(name);
+        const replay = { ...event, eventId: ulid(), streamSeq: 4 };
+        const unavailable = new Error('ingest unavailable');
+        const processed = new Set<string>();
+        const created = new Set<string>();
+        ingest
+          .mockRejectedValueOnce(unavailable)
+          .mockImplementation(async ({ sourceEventId, dedupeKey }): Promise<IngestOutcome> => {
+            if (processed.has(sourceEventId)) return { kind: 'DUPLICATE_EVENT' };
+            processed.add(sourceEventId);
+            if (created.has(dedupeKey)) return { kind: 'DEDUPED', seenCount: 2 };
+            created.add(dedupeKey);
+            return { kind: 'CREATED' };
+          });
+        await expect(consumer.handle(event, supplierDelivery)).rejects.toBe(unavailable);
+        await expect(consumer.handle(event, retry)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, supplierDelivery)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle(replay, retry)).resolves.toBe('SKIPPED');
+
+        expect(ingest).toHaveBeenCalledTimes(4);
+        expect(processed).toEqual(new Set([event.eventId, replay.eventId]));
+        const intent = ingest.mock.calls[0]![0];
+        expect(intent).toMatchObject({
+          organizationId: event.tenantId,
+          subjectType: 'Suspension',
+          subjectId: event.aggregateId,
+          sourcePartitionKey: event.streamKey,
+          sourceTopic: supplierDelivery.topic,
+        });
+        expect(intent.contextData).toEqual({ supplierId: event.streamKey });
+        expect(created).toEqual(new Set([intent.dedupeKey]));
+        expect(emailTemplateForRule(intent.ruleKey)).toBeUndefined();
+        const notice = renderInApp(ruleForKey(intent.ruleKey)!.template, intent.contextData);
+        expect(notice.actionPath).toBe('/suppliers/' + event.streamKey);
+        expectNotDisclosed(
+          [{ ...intent, sourceStreamSeq: String(intent.sourceStreamSeq) }, notice, logger.lines],
+          [privateReason, privateActor],
+          { input: event.payload },
+        );
+      },
+    );
+
+    it('keeps the two transitions and later episodes distinct on one supplier stream', async () => {
+      const { consumer, ingest } = setup();
+      const first = supplierTransition('SUPPLIER_SUSPENDED');
+      const lifted = supplierTransition('SUPPLIER_REINSTATED', first.streamKey, first.aggregateId);
+      const next = supplierTransition('SUPPLIER_SUSPENDED', first.streamKey);
+      for (const event of [first, lifted, { ...next, streamSeq: 4 }]) {
+        await consumer.handle(event, supplierDelivery);
+      }
+      expect(new Set(ingest.mock.calls.map(([row]) => row.dedupeKey)).size).toBe(3);
+    });
+
+    it.each(supplierTransitions)(
+      'rejects misrouted or malformed %s before ingest',
+      async (name) => {
+        const { consumer, ingest, logger } = setup();
+        const event = supplierTransition(name);
+        const other = name === 'SUPPLIER_SUSPENDED' ? 'SUPPLIER_REINSTATED' : 'SUPPLIER_SUSPENDED';
+        for (const override of [
+          { tenantId: 'ORG-FOREIGN' },
+          { producer: 'marketplace-service' },
+          { eventVersion: 2 },
+          { aggregateType: 'Supplier' },
+          { aggregateId: 'SSP_' + ulid() },
+          { streamKey: 'SUP_' + ulid() },
+          { streamSeq: 0 },
+          { eventName: other },
+          { payload: { ...event.payload, suspensionId: privateActor }, aggregateId: privateActor },
+          { payload: { ...event.payload, supplierId: privateActor }, streamKey: privateActor },
+        ]) {
+          await expect(consumer.handle({ ...event, ...override }, retry)).rejects.toBeInstanceOf(
+            PoisonEventError,
+          );
+        }
+        await expect(consumer.handle(event, delivery)).rejects.toBeInstanceOf(PoisonEventError);
+        expect(ingest).not.toHaveBeenCalled();
+        expectNotDisclosed(logger.lines, [privateReason, privateActor], { input: event.payload });
+      },
+    );
+  });
 
   describe('parts order notifications', () => {
     const buyer = 'ORG-BUYER';

@@ -4,6 +4,11 @@ import { InternalTokenService, tryGetContext } from '@rasta/nest-common';
 import type { NotificationIntent } from '../generated/prisma';
 import { insuranceRecorded } from '../../test/insurance-recorded';
 import { settlementNotices } from '../../test/settlement-completed';
+import {
+  supplierDelivery,
+  supplierTransition,
+  supplierTransitions,
+} from '../../test/supplier-suspension';
 import { decideIntake } from '../intake/intake';
 import type { ReadPolicyStanding } from './policy-standing';
 import {
@@ -17,7 +22,7 @@ import {
 } from '../recipients/recipient.port';
 import { IdentityHttpRecipientAdapter } from '../recipients/identity-http.adapter';
 import type { ScrubbedLogger } from '../logging/scrub';
-import { REWARD_GRANTED_RULE, REWARD_LEVEL_CHANGED_RULE } from '../rules/rules';
+import { REWARD_GRANTED_RULE, REWARD_LEVEL_CHANGED_RULE, RULES_BY_EVENT } from '../rules/rules';
 import { ResolutionWorker, type ResolutionWorkerOptions } from './resolution.worker';
 
 const options: ResolutionWorkerOptions = {
@@ -277,6 +282,96 @@ describe('policy recording at dispatch', () => {
     expect(repo.deferred).toMatchObject([{ errorClass: reason }]);
     expect(logger.lines.join(' ')).not.toContain('private upstream content');
   });
+});
+
+describe('supplier suspension recipients', () => {
+  const affected = 'ORG-AFFECTED';
+  const roles = ['ORGANIZATION_ADMIN', 'SUPPLIER', 'WORKSHOP', 'CONTRACTOR'];
+
+  function setup(
+    name: (typeof supplierTransitions)[number],
+    localRoles: string[],
+    failFirst = false,
+  ) {
+    const event = supplierTransition(name);
+    const decision = decideIntake(event, supplierDelivery, RULES_BY_EVENT);
+    if (decision.kind !== 'INTENT') throw new Error('Expected supplier intent');
+    const row = intent(decision.intent);
+    const repo = fakeRepository([row]);
+    const active = { status: 'ACTIVE', email: 'member@example.test' };
+    const members = [
+      { ...active, id: 'foreign', org: 'ORG-FOREIGN', roles: ['SUPPLIER'] },
+      { ...active, id: 'auditor', org: affected, roles: ['SUPPLIER', 'AUDITOR'] },
+      { ...active, id: 'inactive', org: affected, roles, status: 'SUSPENDED' },
+      { ...active, id: 'buyer', org: affected, roles: ['PROCUREMENT_USER'] },
+      { ...active, id: 'operator', org: affected, roles: ['SYSTEM_ADMIN', 'UNION_ADMIN'] },
+      ...localRoles.map((role) => ({ ...active, id: role, org: affected, roles: [role] })),
+    ];
+    const tokens = new InternalTokenService(randomBytes(32).toString('hex'), 'rasta-internal', 300);
+    const scopes: (string | undefined)[] = [];
+    const directory = new IdentityHttpRecipientAdapter(
+      { baseUrl: 'http://identity.test', timeoutMs: 1000 },
+      tokens,
+      async (_url, init) => {
+        const token = new Headers(init?.headers).get('x-internal-token');
+        if (!token) throw new Error('Missing signed tenant');
+        const claims = await tokens.verify(token, 'identity-service');
+        scopes.push(claims.organizationId);
+        if (failFirst && scopes.length === 1) return new Response(null, { status: 503 });
+        const items = members.filter(({ org }) => org === claims.organizationId);
+        return Response.json({ items });
+      },
+    );
+    const resolve = jest.spyOn(directory, 'resolve');
+    const worker = new ResolutionWorker(repo.repository, directory, options, silent());
+    return { worker, repo, row, scopes, resolve };
+  }
+
+  it.each(supplierTransitions)(
+    'uses fresh, signed membership after a failed lookup for %s',
+    async (name) => {
+      const { worker, repo, row, scopes, resolve } = setup(name, roles, true);
+      await worker.tick();
+      expect(repo.deferred).toMatchObject([{ id: row.id, errorClass: 'REFUSED' }]);
+      expect(repo.dispatched).toEqual([]);
+      expect(repo.suppressed).toEqual([]);
+      repo.claimed.push(row);
+      await worker.tick();
+      expect(resolve).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          organizationId: affected,
+          roles,
+          excludedRoles: ['AUDITOR'],
+          fresh: true,
+        }),
+      );
+      expect(new Set(scopes)).toEqual(new Set([affected]));
+      expect(repo.dispatched).toMatchObject([
+        {
+          recipients: roles.map((role) => ({ userId: role, role, email: null })),
+          emailTemplate: null,
+          rule: { category: 'SUPPLIERS', requiresScopedOptIn: true },
+          rendered: {
+            title:
+              name === 'SUPPLIER_SUSPENDED'
+                ? 'فعالیت تأمین‌کننده تعلیق شد'
+                : 'تعلیق تأمین‌کننده رفع شد',
+          },
+        },
+      ]);
+    },
+  );
+
+  it.each(supplierTransitions)(
+    'suppresses %s when only a foreign supplier is eligible',
+    async (name) => {
+      const { worker, repo, row, scopes } = setup(name, []);
+      await worker.tick();
+      expect(new Set(scopes)).toEqual(new Set([affected]));
+      expect(repo.suppressed).toEqual([{ id: row.id, reason: 'NO_ELIGIBLE_RECIPIENT' }]);
+      expect(repo.dispatched).toEqual([]);
+    },
+  );
 });
 
 describe('ResolutionWorker', () => {

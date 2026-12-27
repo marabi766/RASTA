@@ -64,6 +64,7 @@ export const SOURCE_TOPICS = {
   insurance: 'rasta.insurance.v1',
   maintenance: 'rasta.maintenance.v1',
   marketplace: 'rasta.marketplace.v1',
+  supplier: 'rasta.supplier.v1',
 } as const;
 
 // The consumer declaration scanner checks every possible topic across profiles.
@@ -93,6 +94,7 @@ export const NOTIFICATION_CATEGORIES = [
   'ORDERS',
   'CLAIMS',
   'POLICIES',
+  'SUPPLIERS',
 ] as const;
 export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
 
@@ -730,6 +732,76 @@ const orderCompletedPayload = orderWithAmount
   .refine((payload) => payload.buyerOrganizationId !== payload.supplierOrganizationId, {
     path: ['supplierOrganizationId'],
   });
+
+// The supplier stream spans episodes. Bind each transition to its suspension
+// and project only the supplier reference into the inbox.
+const SUSPENSION_PREFIX = 'SSP_';
+const supplierSuspension = z.object({
+  supplierId: prefixedIdSchema(ID_PREFIXES.supplier),
+  organizationId: organizationIdSchema,
+  suspensionId: z
+    .string()
+    .startsWith(SUSPENSION_PREFIX)
+    .refine((id) => ULID_REGEX.test(id.slice(SUSPENSION_PREFIX.length))),
+});
+type SupplierSuspension = z.infer<typeof supplierSuspension>;
+
+const supplierRule = {
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.supplier,
+  subjectProducer: 'supplier-service',
+  sourceIdentity: (payload: SupplierSuspension) => ({
+    aggregateId: payload.suspensionId,
+    streamKey: payload.supplierId,
+    requireSequence: true,
+  }),
+  organizationId: (payload: SupplierSuspension) => payload.organizationId,
+  subjectType: 'Suspension',
+  subjectId: (payload: SupplierSuspension) => payload.suspensionId,
+  contextAllowlist: ['supplierId'],
+  classification: 'ROUTINE',
+  category: 'SUPPLIERS',
+  requiresScopedOptIn: true,
+  mandatoryChannels: [],
+  // Match supplier-service's own-organization access, including the auditor veto.
+  recipientRoles: ['ORGANIZATION_ADMIN', 'SUPPLIER', 'WORKSHOP', 'CONTRACTOR'],
+  excludedRoles: ['AUDITOR'],
+} as const;
+
+const supplierTemplate = {
+  version: TEMPLATE_CATALOGUE_VERSION,
+  requiredVariables: ['supplierId'],
+  actionPath: '/suppliers/{{supplierId}}',
+  body: 'برای بررسی وضعیت فعلی، پروندهٔ تأمین‌کننده را ببینید.',
+} as const;
+
+export const SUPPLIER_SUSPENDED_RULE: NotificationRule<SupplierSuspension> = {
+  ...supplierRule,
+  ruleKey: 'supplier.suspended',
+  eventName: 'SUPPLIER_SUSPENDED',
+  payloadSchema: supplierSuspension.extend({ until: z.null(), suspendedAt: z.iso.datetime() }),
+  severity: 'WARNING',
+  dedupeBucket: () => 'suspended',
+  template: {
+    ...supplierTemplate,
+    key: 'supplier.suspended.in-app',
+    title: 'فعالیت تأمین‌کننده تعلیق شد',
+  },
+};
+
+export const SUPPLIER_REINSTATED_RULE: NotificationRule<SupplierSuspension> = {
+  ...supplierRule,
+  ruleKey: 'supplier.reinstated',
+  eventName: 'SUPPLIER_REINSTATED',
+  payloadSchema: supplierSuspension.extend({ reinstatedAt: z.iso.datetime() }),
+  severity: 'INFO',
+  dedupeBucket: () => 'reinstated',
+  template: {
+    ...supplierTemplate,
+    key: 'supplier.reinstated.in-app',
+    title: 'تعلیق تأمین‌کننده رفع شد',
+  },
+};
 
 const buyerOrderRule = {
   topic: SOURCE_TOPICS.marketplace,
@@ -1826,22 +1898,25 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [RETURN_RECEIVED_RULE.eventName, RETURN_RECEIVED_RULE as NotificationRule],
   [RETURN_INSPECTED_RULE.eventName, RETURN_INSPECTED_RULE as NotificationRule],
   [RETURN_RESOLVED_RULE.eventName, RETURN_RESOLVED_RULE as NotificationRule],
+  [SUPPLIER_SUSPENDED_RULE.eventName, SUPPLIER_SUSPENDED_RULE as NotificationRule],
+  [SUPPLIER_REINSTATED_RULE.eventName, SUPPLIER_REINSTATED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
 
 export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()): ActiveRules {
-  const financeEnabled = provinceServices(profile).has('economic');
+  const services = provinceServices(profile);
   // Inspection notices share the insurance topic, independently of policy coverage.
   return new Map(
     [...RULES_BY_EVENT].filter(
       ([event, rule]) =>
         event === INSPECTION_EXPIRING_RULE.eventName ||
         (rule.category === 'ORDERS' && profile.modules.includes('parts')) ||
+        (rule.category === 'SUPPLIERS' && services.has('supplier')) ||
         (rule.category === 'FINANCE' &&
           (event === REWARD_GRANTED_RULE.eventName || event === REWARD_LEVEL_CHANGED_RULE.eventName
             ? profile.modules.includes('rewards')
-            : financeEnabled)) ||
+            : services.has('economic'))) ||
         ((event === INSURANCE_EXPIRING_RULE.eventName ||
           event === INSURANCE_EXPIRED_RULE.eventName ||
           event === INSURANCE_RECORDED_RULE.eventName ||

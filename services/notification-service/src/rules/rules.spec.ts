@@ -8,6 +8,7 @@ import { cancellationCases, returnReceipts } from '../../test/return-receipts';
 import { decideIntake, PoisonEventError } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import { resolvePreference } from '../preferences/precedence';
+import { preferenceInputSchema } from '../preferences/preferences.dto';
 import {
   FUNDS_RELEASED_RULE,
   INSPECTION_EXPIRING_RULE,
@@ -59,6 +60,8 @@ import {
   SETTLEMENT_COMPLETED_RULE,
   SETTLEMENT_REFUSED_RULE,
   subscribedTopics,
+  SUPPLIER_REINSTATED_RULE,
+  SUPPLIER_SUSPENDED_RULE,
   TEMPLATE_CATALOGUE_VERSION,
   type NotificationRule,
 } from './rules';
@@ -132,8 +135,11 @@ const RULES = [
   REWARD_LEVEL_CHANGED_RULE,
   SETTLEMENT_COMPLETED_RULE,
   SETTLEMENT_REFUSED_RULE,
+  SUPPLIER_SUSPENDED_RULE,
+  SUPPLIER_REINSTATED_RULE,
 ] as const;
 
+const supplierEvents = ['SUPPLIER_SUSPENDED', 'SUPPLIER_REINSTATED'];
 const financeEvents = [
   'INSPECTION_EXPIRING',
   'SETTLEMENT_COMPLETED',
@@ -154,6 +160,8 @@ describe('rule catalogue', () => {
   it.each([
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
+    SUPPLIER_SUSPENDED_RULE,
+    SUPPLIER_REINSTATED_RULE,
     INSURANCE_RECORDED_RULE,
     SETTLEMENT_COMPLETED_RULE,
     SETTLEMENT_REFUSED_RULE,
@@ -170,8 +178,10 @@ describe('rule catalogue', () => {
     const specific = { ...enabled, scope: 'RULE', scopeKey: rule.ruleKey } as const;
     const allowed = (rows: Parameters<typeof resolvePreference>[0]): boolean =>
       resolvePreference(rows, rule, 'IN_APP', CHANNEL_DEFAULTS).enabled;
+    expect(preferenceInputSchema.parse(category)).toEqual(category);
     expect(allowed([])).toBe(false);
     expect(allowed([enabled])).toBe(false);
+    expect(allowed([{ ...category, scopeKey: 'ORDERS' }])).toBe(false);
     expect(allowed([{ ...category, scopeKey: 'EXPIRY' }])).toBe(false);
     expect(allowed([{ ...category, scopeKey: 'CLAIMS' }])).toBe(false);
     expect(allowed([category])).toBe(true);
@@ -426,6 +436,8 @@ describe('rule catalogue', () => {
       'REWARD_LEVEL_CHANGED',
       'SETTLEMENT_COMPLETED',
       'SETTLEMENT_REFUSED',
+      'SUPPLIER_REINSTATED',
+      'SUPPLIER_SUSPENDED',
     ]);
     expect(RULES_BY_KEY.size).toBe(RULES.length);
     expect(ruleForEvent('BREAKDOWN_REPORTED')).toBeUndefined();
@@ -457,11 +469,12 @@ describe('rule catalogue', () => {
         'RETURN_RECEIVED',
         'RETURN_INSPECTED',
         'RETURN_RESOLVED',
+        ...supplierEvents,
       ],
     },
-    { modules: ['procurement', 'rfq'], events: financeEvents },
+    { modules: ['procurement', 'rfq'], events: [...financeEvents, ...supplierEvents] },
     { modules: ['rewards'], events: [...financeEvents, 'REWARD_GRANTED', 'REWARD_LEVEL_CHANGED'] },
-    { modules: ['procurement'], events: ['INSPECTION_EXPIRING'] },
+    { modules: ['procurement'], events: ['INSPECTION_EXPIRING', ...supplierEvents] },
     {
       modules: ['insurance'],
       events: [
@@ -482,6 +495,8 @@ describe('rule catalogue', () => {
     const topics = ['rasta.insurance.v1'];
     if (events.includes('PAYMENT_REFUND_UNRECONCILED')) topics.push('rasta.economic.v1');
     if (modules.includes('parts')) topics.push('rasta.marketplace.v1');
+    if (modules.includes('parts') || modules.includes('procurement'))
+      topics.push('rasta.supplier.v1');
     expect(subscribedTopics(rules)).toEqual(topics);
     expect(ruleForKey('maintenance.due')).toBe(MAINTENANCE_DUE_RULE);
   });
@@ -939,6 +954,14 @@ describe('the producers still declare the fields the catalogue reads', () => {
     const field = new RegExp(`^${block[1]}  (\\w+)[:,]`, 'gm');
     return [...fields.matchAll(field)].map((match) => match[1] as string);
   }
+
+  it.each([
+    ['supplierSuspendedPayload', SUPPLIER_SUSPENDED_RULE],
+    ['supplierReinstatedPayload', SUPPLIER_REINSTATED_RULE],
+  ] as const)('%s', (schema, rule) => {
+    const upstream = fieldsOf(producerSource('supplier-service/src/events/events.ts'), schema);
+    for (const key of declaredKeys(rule)) expect(upstream).toContain(key);
+  });
 
   it('INSURANCE_EXPIRING', () => {
     const upstream = fieldsOf(assetEvents, 'insuranceExpiringPayload');
