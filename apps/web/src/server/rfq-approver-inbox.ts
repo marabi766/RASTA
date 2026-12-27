@@ -32,6 +32,7 @@ const INBOX_QUERY_PREFIX = INBOX_PATH + '?';
 const MAX_HREF_LENGTH = 2048;
 const continuationHref = z.string().max(MAX_HREF_LENGTH).startsWith(INBOX_QUERY_PREFIX);
 const LIST = '/v1/purchase-order-approvals';
+const RETRYABLE_READ_STATUSES = new Set([408, 429]);
 const EXCLUDED = new Set(['SUPPLIER', 'SYSTEM_ADMIN', 'AUDITOR']);
 const PAGE_SIZE = 20;
 const MAX_STEPS = 20;
@@ -74,6 +75,7 @@ const item = z.strictObject({
 });
 const page = z.strictObject({ items: z.array(item).max(PAGE_SIZE), nextCursor: cursor.nullable() });
 type Approval = z.infer<typeof item>;
+type DetailLinks = { refreshHref: string; returnHref: string };
 type Inbox =
   | {
       kind: 'OK';
@@ -86,7 +88,7 @@ type Inbox =
       first: boolean;
     }
   | { kind: 'STALE'; returnHref: string }
-  | { kind: 'UNAVAILABLE'; correlationId: string }
+  | { kind: 'UNAVAILABLE'; correlationId: string; recovery?: DetailLinks }
   | { kind: 'FORBIDDEN' | 'EXPIRED' };
 
 // ADR-070 §6. The buyer position is confidential and never chooses the acting authority.
@@ -253,7 +255,7 @@ export async function readApproverInbox(
   if (context.kind === 'rejected' || !params.success) return { kind: 'EXPIRED' };
   const { key, memberships } = scope;
   const correlationId = randomUUID();
-  let returnHref: string | null = null;
+  let recovery: DetailLinks | undefined;
 
   try {
     if ('refresh' in params.data) {
@@ -265,13 +267,15 @@ export async function readApproverInbox(
       // Keep navigation out of the review and decision proofs.
       const { inboxCursor, ...step } = selected.data;
       if (inboxCursor && !(await readPosition(inboxCursor, key))) return { kind: 'EXPIRED' };
-      returnHref = inboxCursor
+      const returnHref = inboxCursor
         ? pageHref(session, INBOX_PATH, { cursor: inboxCursor })
         : approverInboxHref(session);
+      // Reuse the validated selection, including its original expiry and submission ID.
+      const refreshHref = pageHref(session, INBOX_PATH, { refresh: params.data.refresh });
+      recovery = { refreshHref, returnHref };
       const detail = await readDetail(session, step, memberships, correlationId);
       if (detail === 'UNAVAILABLE') return { kind: 'UNAVAILABLE', correlationId };
       if (detail === 'STALE') return { kind: 'STALE', returnHref };
-      const refreshHref = pageHref(session, INBOX_PATH, { refresh: params.data.refresh });
       const review = observationTransport()
         ? await new EncryptJWT({ review: step })
             .setProtectedHeader(HEADER)
@@ -365,10 +369,13 @@ export async function readApproverInbox(
       first: !after,
     };
   } catch (error) {
-    if (returnHref && error instanceof GatewayRequestError && error.status === 404)
-      return { kind: 'STALE', returnHref };
-    if (error instanceof GatewayRequestError && [401, 403, 404].includes(error.status))
-      return { kind: 'FORBIDDEN' };
+    if (error instanceof GatewayRequestError) {
+      const { status } = error;
+      if (recovery && status === 404) return { kind: 'STALE', returnHref: recovery.returnHref };
+      if ([401, 403, 404].includes(status)) return { kind: 'FORBIDDEN' };
+      const transient = RETRYABLE_READ_STATUSES.has(status) || (status >= 500 && status < 600);
+      if (recovery && transient) return { kind: 'UNAVAILABLE', correlationId, recovery };
+    }
     return { kind: 'UNAVAILABLE', correlationId };
   }
 }

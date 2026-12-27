@@ -11,6 +11,7 @@ import {
   AppShell,
   ButtonLink,
   EmptyState,
+  ErrorState,
   Identifier,
   NoAccessState,
   PageHeader,
@@ -150,12 +151,34 @@ export default async function ApprovalsPage({
         {result.kind === 'FORBIDDEN' && (
           <NoAccessState description="کارتابل برای سازمان یا نقش فعلی در دسترس نیست." />
         )}
-        {result.kind === 'UNAVAILABLE' && (
-          <ProcurementReadError
-            description="دریافت کارتابل ممکن نشد. کمی بعد دوباره تلاش کنید."
-            correlationId={result.correlationId}
-          />
-        )}
+        {result.kind === 'UNAVAILABLE' &&
+          (result.recovery ? (
+            <>
+              <ErrorState
+                className="wrap-anywhere"
+                title="دریافت جزئیات این گام ممکن نشد"
+                description="کمی بعد دوباره تلاش کنید یا به کارتابل برگردید."
+                correlationId={result.correlationId}
+              />
+              <nav aria-label="پیوندهای گام انتخاب‌شده" className="flex flex-wrap gap-3">
+                <ButtonLink href={result.recovery.refreshHref} referrerPolicy="no-referrer">
+                  تلاش دوباره برای مشاهدهٔ این گام
+                </ButtonLink>
+                <ButtonLink
+                  href={result.recovery.returnHref}
+                  tone="secondary"
+                  referrerPolicy="no-referrer"
+                >
+                  بازگشت به کارتابل
+                </ButtonLink>
+              </nav>
+            </>
+          ) : (
+            <ProcurementReadError
+              description="دریافت کارتابل ممکن نشد. کمی بعد دوباره تلاش کنید."
+              correlationId={result.correlationId}
+            />
+          ))}
         {result.kind === 'EXPIRED' && context.kind === 'bare' && (
           <EmptyState
             title="برای مشاهدهٔ درخواست‌ها، کارتابل سازمان فعلی را باز کنید."

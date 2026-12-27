@@ -462,16 +462,20 @@ it('binds backward navigation to the original reviewer, login, authority and exp
   }
 });
 
-it.each([401, 403, 404, 503])(
+it.each([401, 403, 404, 408, 429, 503])(
   'clears selected terms on detail refusal or outage %i',
   async (status) => {
     const params = await selectLast();
     gateway.mockResolvedValueOnce(Response.json(last, { status }));
     const html = await render(params);
     withheld(html);
-    if (status === 404) expect(html).toContain('بازگشت به کارتابل');
-    else expect(html).not.toContain('بازگشت به کارتابل');
-    if (status === 503) expect(html).toContain('تلاش دوباره');
+    if (status === 401 || status === 403) {
+      expect(html).not.toMatch(/بازگشت به کارتابل|\?refresh=/);
+    } else {
+      returnParams(html);
+      if (status === 404) expect(html).not.toContain('?refresh=');
+      else expect(refreshParams(html)).toEqual(params);
+    }
     expectOnlyReads(1);
   },
 );
@@ -489,7 +493,7 @@ it.each([
   const html = await render(params);
   withheld(html);
   expect(html).not.toContain(items[0]!.approvalId);
-  expect(html).not.toMatch(/ORG-FOREIGN|withhold-me/);
+  expect(html).not.toMatch(/ORG-FOREIGN|withhold-me|\?refresh=/);
   expectOnlyReads(1);
 });
 
@@ -590,6 +594,7 @@ it('shows only a retry with a local reference after a transport failure', async 
   const html = await render(params);
   withheld(html);
   expect(html).toContain('تلاش دوباره');
+  expect(html).not.toMatch(/بازگشت به کارتابل|\?refresh=/);
 });
 
 it.each([
@@ -687,6 +692,35 @@ describe('explicit review after detail refresh', () => {
     return key!;
   }
 
+  it('reopens the exact selection and original page after a detail transport failure', async () => {
+    const origin = await secondPage();
+    gateway.mockClear();
+    const selected = await selectOnSecondPage(origin);
+    gateway.mockRejectedValueOnce(new Error(terms.justification));
+    const failed = await render(selected);
+    withheld(failed);
+    expect(failed.match(/\?refresh=/g) ?? []).toHaveLength(1);
+    expect(failed).toContain('تلاش دوباره');
+    const headers = new Headers(gateway.mock.calls.at(-1)![1].headers);
+    expect(failed).toContain(headers.get('x-correlation-id'));
+    const retry = refreshParams(failed);
+    expect(retry).toEqual(selected);
+    const back = returnParams(failed, origin);
+
+    gateway.mockResolvedValueOnce(Response.json(last));
+    const reopened = await render(retry, true);
+    expect(reopened).toContain(last.approvalId);
+    expect(reopened).toContain(formatMoney(terms.amountMinor));
+    expect(refreshParams(reopened)).toEqual(selected);
+    returnParams(reopened, origin);
+    expectOnlyReads(2, secondPath);
+
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+    withheld(await render(back));
+    expectOnlyReads(0, secondPath);
+  });
+
   it('only records a review on 204, under the authority and for the exact displayed detail', async () => {
     const form = await reviewed(await selectLast());
     expectOnlyReads(1);
@@ -711,7 +745,8 @@ describe('explicit review after detail refresh', () => {
       .mockRejectedValueOnce(new Error(terms.justification));
     await expect(submitReview(form)).resolves.toEqual({ kind: 'UNKNOWN_OUTCOME' });
     const key = postKey();
-    const retry = await reviewed(params);
+    gateway.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const retry = await reviewed(refreshParams(await render(params)));
     gateway
       .mockResolvedValueOnce(Response.json(last))
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
@@ -970,6 +1005,41 @@ describe('explicit review after detail refresh', () => {
       form.set('organizationId', terms.organizationId);
       await invalid();
       expect(gateway).not.toHaveBeenCalled();
+      expect(adapter).not.toHaveBeenCalled();
+    });
+
+    it('blocks recovery and earlier proofs after role revocation or a terms change', async () => {
+      const { form, refresh, review } = await recordedForm();
+      gateway.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      const failed = await render(refresh);
+      withheld(failed);
+      const retry = refreshParams(failed);
+      expect(retry).toEqual(refresh);
+      expectReadPaths([detailPath]);
+      gateway.mockClear();
+
+      session.mockResolvedValue(actor(authority, { org_roles: ['ORG-A:AUDITOR'] }));
+      const denied = await render(retry);
+      withheld(denied);
+      expect(denied).not.toMatch(/بازگشت به کارتابل|\?refresh=/);
+      await expect(submitReview(review)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      expect(gateway).not.toHaveBeenCalled();
+
+      session.mockResolvedValue(actor());
+      const changed = { ...last, terms: { ...terms, revision: 3 } };
+      gateway.mockResolvedValueOnce(Response.json(changed));
+      const stale = await render(retry);
+      withheld(stale);
+      expect(stale).toContain('گام انتخاب‌شده دیگر در دسترس نیست');
+      expect(stale).not.toContain('?refresh=');
+      returnParams(stale);
+      gateway
+        .mockResolvedValueOnce(Response.json(changed))
+        .mockResolvedValueOnce(Response.json(changed));
+      await expect(submitReview(review)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      await expect(submitDecision(form)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+      expectReadPaths([detailPath, detailPath, detailPath]);
       expect(adapter).not.toHaveBeenCalled();
     });
 
@@ -1310,11 +1380,16 @@ describe('explicit next match', () => {
     gateway.mockResolvedValueOnce(Response.json({ items: [target], nextCursor: null }));
     const result = await submitNextMatch(form);
     if (result.kind !== 'FOUND') throw new Error('missing match');
-    gateway.mockResolvedValueOnce(Response.json(target));
     const selection = new URL(result.matches[0]!.refreshHref, 'http://localhost');
-    const detail = await render(Object.fromEntries(selection.searchParams));
+    gateway.mockResolvedValueOnce(new Response(null, { status: 502 }));
+    const failed = await render(Object.fromEntries(selection.searchParams));
+    withheld(failed);
+    expect(failed).not.toMatch(/G-TARGET|RFQ_77|ORG-HIDDEN/);
+    gateway.mockResolvedValueOnce(Response.json(target));
+    const detail = await render(refreshParams(failed));
+    const back = returnParams(failed, cursorParams(detail));
     gateway.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
-    const empty = await render(cursorParams(detail));
+    const empty = await render(back);
     const previous = navigationParams(empty, 'صفحه قبل');
     gateway.mockClear();
     const fresh = { ...target, terms: { ...target.terms, organizationId: 'ORG-TARGET-NEW' } };
