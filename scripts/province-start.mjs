@@ -21,6 +21,50 @@ const TARGET_PARAMETERS = new Set([
   'port',
 ]);
 
+// Only these instructions may reach stderr. Even parser errors can contain credentials.
+const ORIGIN_FORMAT = ' to an HTTP(S) origin without credentials, path, query or fragment.';
+const CORRECTIONS = {
+  usage: 'Run node start.mjs --check with no other arguments.',
+  bundle:
+    'Run from the application directory. Restore package.json, selection.json and @rasta/config from the same trusted bundle.',
+  profile:
+    'Set RASTA_PROVINCE_PROFILE to JSON with a provinceId and a nonempty modules array. Include each module once and include dependencies (rfq requires procurement).',
+  mismatch:
+    'Match RASTA_PROVINCE_PROFILE to the provinceId and modules used at build time or rebuild the bundle for the intended profile.',
+  disabled:
+    'Service disabled by RASTA_PROVINCE_PROFILE. Run only selected services or rebuild with the required modules.',
+  credentials:
+    'Remove privileged, migrator or malformed PostgreSQL credentials. Use only the assigned service runtime role.',
+  inherited:
+    'Remove inherited database settings such as DATABASE_URL and PGDATABASE. Keep only the service-specific URL and none for web or gateway.',
+  database:
+    'Set DATABASE_URL_<SERVICE> to a PostgreSQL URL with runtime role rasta_<service> and path /rasta_<service>. Remove fragments and target overrides.',
+  SUPPLIER_SERVICE_URL: 'Set SUPPLIER_SERVICE_URL' + ORIGIN_FORMAT,
+  ASSET_SERVICE_URL: 'Set ASSET_SERVICE_URL' + ORIGIN_FORMAT,
+};
+
+class PreflightFailure extends Error {
+  /** @param {keyof typeof CORRECTIONS} reason */
+  constructor(reason) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+
+/**
+ * @template T
+ * @param {keyof typeof CORRECTIONS} reason
+ * @param {() => T} validate
+ * @returns {T}
+ */
+function checkedInput(reason, validate) {
+  try {
+    return validate();
+  } catch {
+    throw new PreflightFailure(reason);
+  }
+}
+
 /**
  * @param {{provinceId: string, modules: readonly string[]}} profile
  * @returns {string}
@@ -42,7 +86,7 @@ function runtimeDatabaseSetting(packageName, services) {
       return DATABASE_PREFIX + service.replaceAll('-', '_').toUpperCase();
     }
   }
-  throw new Error('Unexpected province application.');
+  throw new PreflightFailure('disabled');
 }
 
 /** @param {string} setting @returns {string} */
@@ -59,10 +103,10 @@ function databaseOwner(setting) {
  * @returns {string | null}
  */
 function checkedSetting(services, digest, packageName, selection) {
-  if (digest !== selection.digest) throw new Error('Province profile mismatch.');
   // Selection metadata must agree with the package, never grant it database access.
   const own = runtimeDatabaseSetting(packageName, services);
-  if (selection.databaseSetting !== own) throw new Error('Unexpected database setting.');
+  if (digest !== selection.digest) throw new PreflightFailure('mismatch');
+  if (selection.databaseSetting !== own) throw new PreflightFailure('bundle');
   return own;
 }
 
@@ -93,11 +137,15 @@ export function recoveryPreflight(services, digest, readApplication) {
 
 /** Internal clients supply the whole path. Reject even paths a URL parser normalizes away.
  * @param {typeof import('../packages/config/dist/index.js')} config
- * @param {string | undefined} value
+ * @param {NodeJS.ProcessEnv} env
+ * @param {'SUPPLIER_SERVICE_URL' | 'ASSET_SERVICE_URL'} setting
+ * @returns {void}
  */
-function checkServiceOrigin(config, value) {
-  const url = config.serviceUrlSchema.parse(value);
-  if (!/^https?:\/\/[^\s/?#@\\]+\/?$/i.test(url)) throw new Error('Expected service origin.');
+function checkServiceOrigin(config, env, setting) {
+  const result = config.serviceUrlSchema.safeParse(env[setting]);
+  if (!result.success || !/^https?:\/\/[^\s/?#@\\]+\/?$/i.test(result.data)) {
+    throw new PreflightFailure(setting);
+  }
 }
 
 /**
@@ -108,8 +156,8 @@ function checkServiceOrigin(config, value) {
  * @returns {void}
  */
 function checkRuntime(config, packageName, selection, env) {
-  config.assertNoMigratorCredentials(env);
-  const profile = config.loadProvinceProfile(env);
+  checkedInput('credentials', () => config.assertNoMigratorCredentials(env));
+  const profile = checkedInput('profile', () => config.loadProvinceProfile(env));
   const own = checkedSetting(
     config.provinceServices(profile),
     profileDigest(profile),
@@ -117,14 +165,14 @@ function checkRuntime(config, packageName, selection, env) {
     selection,
   );
   if (packageName === '@rasta/marketplace-service') {
-    checkServiceOrigin(config, env.SUPPLIER_SERVICE_URL);
+    checkServiceOrigin(config, env, 'SUPPLIER_SERVICE_URL');
   }
   const assetSetting =
     packageName === NOTIFICATION_PACKAGE
       ? config.provinceNotificationAssetSetting(profile)
       : undefined;
   if (selection.notificationAssetSetting !== assetSetting) {
-    throw new Error('Unexpected notification asset setting.');
+    throw new PreflightFailure('bundle');
   }
   for (const [name, value] of Object.entries(env)) {
     if (name === own) continue;
@@ -132,12 +180,12 @@ function checkRuntime(config, packageName, selection, env) {
       /^(DATABASE_URL|POSTGRES_PASSWORD|PGUSER|PGDATABASE|PGSERVICE|PGPASSFILE)/i.test(name) ||
       /^postgres(?:ql)?:/i.test(value?.trimStart() ?? '')
     ) {
-      throw new Error('Unexpected database setting.');
+      throw new PreflightFailure('inherited');
     }
   }
   if (own !== null) {
     const value = env[own] ?? '';
-    const url = config.readUrl(value);
+    const url = checkedInput('database', () => config.readUrl(value));
     // matchRestoreTargets uses the same service stem for the database as for the role.
     const owner = databaseOwner(own);
     // Check the literal path too. URL parsing collapses dot segments, including %2e%2e.
@@ -149,14 +197,14 @@ function checkRuntime(config, packageName, selection, env) {
       value.includes('#') ||
       [...url.searchParams.keys()].some((key) => TARGET_PARAMETERS.has(key.toLowerCase()))
     ) {
-      throw new Error('Expected the service runtime role and database.');
+      throw new PreflightFailure('database');
     }
   }
   if (packageName === NOTIFICATION_PACKAGE) {
     // Ignore inherited endpoints outside insurance. A missing selected origin
     // leaves recording intents pending in the notification worker.
     if (!assetSetting) delete env.ASSET_SERVICE_URL;
-    else if (env[assetSetting] !== undefined) checkServiceOrigin(config, env[assetSetting]);
+    else if (env[assetSetting] !== undefined) checkServiceOrigin(config, env, assetSetting);
   }
 }
 
@@ -168,14 +216,14 @@ function main(args) {
   let packageName;
   try {
     // A mistyped or combined check flag must never start the application.
-    if (args.length && !checkOnly) throw new Error('Unexpected arguments.');
-    if (process.cwd() !== import.meta.dirname) throw new Error('Unexpected working directory.');
+    if (args.length && !checkOnly) throw new PreflightFailure('usage');
+    if (process.cwd() !== import.meta.dirname) throw new PreflightFailure('bundle');
     packageName = require('./package.json').name;
     const selection = JSON.parse(readFileSync('selection.json', 'utf8'));
     checkRuntime(require('@rasta/config'), packageName, selection, process.env);
-  } catch {
-    // Even URL parser errors can contain credentials.
-    process.stderr.write('Invalid province runtime configuration.\n');
+  } catch (error) {
+    const reason = error instanceof PreflightFailure ? error.reason : 'bundle';
+    process.stderr.write('Invalid province runtime configuration. ' + CORRECTIONS[reason] + '\n');
     process.exit(1);
   }
   if (checkOnly) return;

@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
+import { assertLauncherError } from './__tests__/province-start-errors.mjs';
 import { profileDigest, recoveryPreflight } from './province-start.mjs';
 
 const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
@@ -384,7 +385,7 @@ for (const modules of [['insurance'], ['parts', 'procurement', 'rfq']]) {
         const rejected = start(app, { ...env, ASSET_SERVICE_URL: invalid });
         assert.equal(rejected.status, 1);
         assert.equal(rejected.stdout, '');
-        assert.equal(rejected.stderr, 'Invalid province runtime configuration.\n');
+        assertLauncherError(rejected.stderr, 'asset');
       }
     }
     const path = join(runtime, app, 'selection.json');
@@ -489,7 +490,7 @@ test('parts marketplace requires a supplier origin without disclosing invalid se
     const result = start('marketplace-service', { ...env, SUPPLIER_SERVICE_URL: supplier });
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+    assertLauncherError(result.stderr, 'supplier');
   }
   const result = start('marketplace-service', {
     ...env,
@@ -517,24 +518,26 @@ test('launch guard binds the province and accepts only its own runtime role', (t
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'production');
   }
-  assert.equal(start('web', { DATABASE_URL_ASSET: url }).status, 1);
-  for (const extra of [
-    { DATABASE_URL_ASSET: undefined },
-    { DATABASE_URL_ASSET: marker },
-    { DATABASE_URL_ASSET: url.replace('postgresql:', 'https:') },
-    { DATABASE_URL_ASSET: url.replace('rasta_asset', 'rasta_identity') },
-    { PGDATABASE: 'rasta_identity' },
-    { DATABASE_URL: url },
-    { DATABASE_URL_INVENTORY: url },
-    { OTHER: url.replace('rasta_asset', 'rasta_asset_migrator') },
-    { POSTGRES_PASSWORD_ASSET_MIGRATOR: marker },
-    { RASTA_PROVINCE_PROFILE: profile(['parts']) },
-    { RASTA_PROVINCE_PROFILE: profile(['parts', 'procurement', 'rfq']).replace('آزمایش', marker) },
+  const web = start('web', { DATABASE_URL_ASSET: url });
+  assert.equal(web.status, 1);
+  assertLauncherError(web.stderr, 'inherited');
+  for (const [issue, extra] of [
+    ['database', { DATABASE_URL_ASSET: undefined }],
+    ['database', { DATABASE_URL_ASSET: marker }],
+    ['database', { DATABASE_URL_ASSET: url.replace('postgresql:', 'https:') }],
+    ['database', { DATABASE_URL_ASSET: url.replace('rasta_asset', 'rasta_identity') }],
+    ['inherited', { PGDATABASE: 'rasta_identity' }],
+    ['inherited', { DATABASE_URL: url }],
+    ['inherited', { DATABASE_URL_INVENTORY: url }],
+    ['credentials', { OTHER: url.replace('rasta_asset', 'rasta_asset_migrator') }],
+    ['credentials', { POSTGRES_PASSWORD_ASSET_MIGRATOR: marker }],
+    ['mismatch', { RASTA_PROVINCE_PROFILE: profile(['parts']) }],
+    ['mismatch', { RASTA_PROVINCE_PROFILE: profile(['parts', 'procurement', 'rfq'], marker) }],
   ]) {
     const result = start('asset-service', { DATABASE_URL_ASSET: url, ...extra });
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+    assertLauncherError(result.stderr, issue);
   }
 });
 
@@ -575,7 +578,7 @@ test('launch guard requires one explicit restore target for the runtime role', a
       const result = start('asset-service', { DATABASE_URL_ASSET: assetServer + target });
       assert.equal(result.status, 1);
       assert.equal(result.stdout, '');
-      assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+      assertLauncherError(result.stderr, 'database');
     });
   }
   const matching = start('asset-service', {
@@ -609,7 +612,7 @@ for (const { app, databaseSetting, forgedEnv, validEnv } of [
       const result = start(app, env);
       assert.equal(result.status, 1);
       assert.equal(result.stdout, '');
-      assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+      assertLauncherError(result.stderr, 'bundle');
     }
   });
 }
@@ -627,7 +630,7 @@ test('a matching database setting cannot enable a service outside the profile', 
   });
   assert.equal(result.status, 1);
   assert.equal(result.stdout, '');
-  assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+  assertLauncherError(result.stderr, 'disabled');
 });
 
 for (const app of ['web', 'api-gateway', 'procurement-service']) {
