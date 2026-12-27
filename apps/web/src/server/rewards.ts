@@ -430,6 +430,7 @@ export interface IssuanceHistory {
   offset?: number;
   previousPage?: string;
   nextPage?: string;
+  refreshPage?: string;
 }
 
 // Leave space for the cursor, totals, actor and both base64url envelopes under
@@ -462,8 +463,8 @@ function sameIssuanceSummary(
   );
 }
 
-// Forward navigation continues the original snapshot. Going back rebuilds
-// the prefix from fresh bounded reads so a later reversal can be reconciled.
+// Forward navigation continues the original snapshot. Going back or refreshing
+// rebuilds the prefix from fresh bounded reads to reconcile later reversals.
 async function priorIssuances(
   session: WebSession,
   page: IssuancePage,
@@ -684,6 +685,14 @@ export async function fetchMyIssuance(
     if ('throughPage' in position) throughPage = position.throughPage;
     query.set('cursor', previous.cursor);
   }
+  // A return link always has a successor. Bind a refresh of the last page
+  // separately so neither a truncated history nor an appended page can pass.
+  const pageFingerprint = (data: IssuanceResponse, next: IssuancePosition | null): string =>
+    next
+      ? issuanceFingerprint(next.seen)
+      : issuanceHash(
+          JSON.stringify({ last: [...priorIds, ...data.history.map((row) => row.issuanceId)] }),
+        );
   // Keep the gateway correlation ID on any reconciliation failure. This
   // schema and its continuation are local to this one response.
   let continuation: IssuancePosition | null = null;
@@ -691,7 +700,7 @@ export async function fetchMyIssuance(
     .refine((data) => {
       const next = reconcileIssuance(data, priorIds, previous);
       if (next === false) return false;
-      if (throughPage && (!next || issuanceFingerprint(next.seen) !== throughPage)) return false;
+      if (throughPage && pageFingerprint(data, next) !== throughPage) return false;
       continuation = next;
       return true;
     })
@@ -726,6 +735,12 @@ export async function fetchMyIssuance(
           throughPage: issuanceFingerprint(previous.seen),
         })
       : undefined;
+  // Only a forward cursor pins old totals. Once a page has been verified,
+  // an explicit refresh can pin its ordered awards instead, even on retry.
+  const refreshPage =
+    previous && !throughPage
+      ? pageRef({ offset: previous.offset, throughPage: pageFingerprint(result.data, next) })
+      : undefined;
   // Bind before filtering. Equal points and display positions cannot identify an issuance.
   const history = result.data.history.map(
     ({ issuanceId, originalPoints, compensationPoints, remainingPoints }) => ({
@@ -742,6 +757,7 @@ export async function fetchMyIssuance(
       history,
       ...(previous && { offset: previous.offset }),
       ...(previousPage && { previousPage }),
+      ...(refreshPage && { refreshPage }),
       ...(next && { nextPage: pageRef(next) }),
     },
   };
